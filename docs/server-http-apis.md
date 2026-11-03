@@ -597,6 +597,11 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
   current model keeps between requests for the next one (DeepSeek's parked rows and live restore points; a live slot
   of the model bills them instead), published each tick with or without `--metrics`; a donated checkout's buffers,
   which the entry bills until release, count once.
+- **Usage history and Serving Stats** (`GET /v1/usage`):
+  Aggregated local serving statistics persisted to `~/.sushi/usage_history.json` with 400-day rolling retention.
+  Supports `range=today|yesterday|7d|30d|all` and optional `model=<name>`.
+  Returns `{range, requests, total_tokens, prompt_tokens, output_tokens, cached_tokens, cache_efficiency_pct, prefill_speed_tok_s, decode_speed_tok_s, models:[...]}`.
+  Also embedded in `/metrics.json` under the `"usage"` key for real-time dashboard display with zero extra scrape overhead.
 
 ## SSD prefix cache and settings (`/v1/prefix-cache`, `/v1/settings`)
 
