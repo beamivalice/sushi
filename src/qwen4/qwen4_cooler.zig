@@ -73,6 +73,14 @@ pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
             _ = mlx.mlx_vector_array_append_value(vec, arr);
         };
     }
+    if (q.model) |st| if (st.control_vectors) |*cvs| {
+        for (cvs.d_col) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, arr);
+        };
+        for (cvs.d_row) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, arr);
+        };
+    };
 }
 
 /// On a Cooler load, every weight the init built with an op moves from the engine's pool into an owned region.
