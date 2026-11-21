@@ -6,6 +6,7 @@ LOCAL_BIN="$SCRIPT_DIR/zig-out/bin/sushi"
 OFFICIAL_BIN="$(which sushi 2>/dev/null || echo "/opt/homebrew/bin/sushi")"
 
 # 支持命令行参数指定，如:
+#   ./run_qwen_flash.sh stq-4-uncensored --local --perf --256k
 #   ./run_qwen_flash.sh 2.75-v2 --local --cool --256k
 #   ./run_qwen_flash.sh 2.75-v2-uncensored --local --perf --256k
 #   ./run_qwen_flash.sh 4 --official --perf --clean --public --500k
@@ -78,24 +79,35 @@ fi
 if [ -z "$QUANT_CHOICE" ]; then
     echo "=========================================="
     echo "请选择要启动的 Qwen3.8-Flash-Next 版本:"
-    echo "  1) 4bpw                    (推荐用于 96GB+ 机器，wired_limit ~88GB)"
-    echo "  2) 4bpw-uncensored         (4bpw 版本 + 去除审查向量 china-v1)"
-    echo "  3) 2.75bpw v2.0            (STQ，需要 Sushi 1.5.1 或更新版本)"
-    echo "  4) 2.75bpw v2.0            (STQ + 去除审查向量 china-v1)"
+    echo "  1) STQ-4bpw                (新版 4bpw，Cooler 原生支持，96GB+ 机器)"
+    echo "  2) STQ-4bpw-uncensored     (新版 STQ-4bpw + 去除审查向量 china-v1)"
+    echo "  3) 4bpw                    (旧版 EXL3 4bpw，wired_limit ~88GB)"
+    echo "  4) 4bpw-uncensored         (旧版 4bpw + 去除审查向量 china-v1)"
+    echo "  5) 2.75bpw v2.0            (STQ，需要 Sushi 1.5.1 或更新版本)"
+    echo "  6) 2.75bpw v2.0            (STQ + 去除审查向量 china-v1)"
     echo "=========================================="
-    read -rp "输入选项 [1–4，默认 4]: " USER_INPUT
+    read -rp "输入选项 [1–6，默认 6]: " USER_INPUT
     case "$USER_INPUT" in
-        2|4-uncensored)
+        1|stq-4|stq-4bpw)
+            QUANT_CHOICE="stq-4"
+            ;;
+        2|stq-4-uncensored)
+            QUANT_CHOICE="stq-4-uncensored"
+            ;;
+        3|4|4bpw)
+            QUANT_CHOICE="4"
+            ;;
+        4-uncensored)
             QUANT_CHOICE="4-uncensored"
             ;;
-        3|2.75-v2|2.75bpw-v2)
+        5|2.75|2.75bpw|2.75-v2|2.75bpw-v2)
             QUANT_CHOICE="2.75-v2"
             ;;
-        4|2.75-v2-uncensored|"")
+        6|2.75-v2-uncensored|"")
             QUANT_CHOICE="2.75-v2-uncensored"
             ;;
-        1|4|4bpw|*)
-            QUANT_CHOICE="4"
+        *)
+            QUANT_CHOICE="2.75-v2-uncensored"
             ;;
     esac
 
@@ -182,16 +194,21 @@ THERMAL_MODE="${THERMAL_MODE:-perf}"
 
 MODEL_ROOT="$HOME/.sushi/models"
 STQ_V2=false
-MODEL_DIR_FLAGS=()
 CVECTOR_FLAG=()
 case "$QUANT_CHOICE" in
-    2.75-v2|2.75bpw-v2|2.75-v2-uncensored)
+    stq-4|stq-4bpw|stq-4-uncensored)
+        TARGET_LIMIT=88000
+        MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-4bpw"
+        case "$QUANT_CHOICE" in
+            stq-4-uncensored)
+                CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
+                ;;
+        esac
+        ;;
+    2.75|2.75bpw|2.75-v2|2.75bpw-v2|2.75-v2-uncensored)
         TARGET_LIMIT=69000
         MODEL_NAME="Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw"
         STQ_V2=true
-        MODEL_ROOT="$HOME/.sushi/pack-staging/qwen-flash-2.0/.sushi/models"
-        # 同名模型以第一个目录为准，同时保留常规模型目录中的 4bpw。
-        MODEL_DIR_FLAGS=(--model-dir "$MODEL_ROOT" --model-dir "$HOME/.sushi/models")
         case "$QUANT_CHOICE" in
             2.75-v2-uncensored)
                 CVECTOR_FLAG=(--control-vector "$HOME/.lmstudio/models/zjj1993/Qwen3.8-Flash-Next-uncensored-china/china-v1.safetensors")
@@ -304,7 +321,6 @@ fi
 
 exec "${RUN_CMD[@]}" \
   --model "$MODEL_PATH" \
-  ${MODEL_DIR_FLAGS[@]+"${MODEL_DIR_FLAGS[@]}"} \
   ${HOST_FLAGS[@]+"${HOST_FLAGS[@]}"} \
   --qwen-gdn 16 \
   ${CVECTOR_FLAG[@]+"${CVECTOR_FLAG[@]}"} \
