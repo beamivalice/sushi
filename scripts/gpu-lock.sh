@@ -23,6 +23,9 @@
 # `status` also names a QUIET marker (~/.sushi/runs/QUIET) and its age: a stale one blocks every build on the box.
 # A holder whose recorded PID (`run`, or `acquire --pid`) is gone is freed by the next `acquire` or `status`. A live holder past its
 # --max-min (default 15) is only flagged OVERDUE; stopping it is the coordinator's call.
+# A holder with a recorded PID (`run`, `acquire --pid`) may take the lock again from that process or any child of it:
+# the inner acquire or run neither queues nor waits, and the inner release is a no-op. Everyone else waits.
+# An acquire that exits or is signalled before it returns withdraws its ticket and any lock it took.
 # Waiters are served first-come-first-served: only the lowest live ticket may take
 # the lock. A ticket whose waiter process is gone is skipped and pruned.
 # GPU_LOCK_DIR overrides the lock directory; every agent on the box must share it.
@@ -43,6 +46,8 @@ for a KLD beside it. A timing taken beside other work is stated as contended; a 
 box to empty.'
 
 L="${GPU_LOCK_DIR:-/tmp/sushi-gpu.lock.d}"
+# Absolute: the lock is a symlink, and a relative target resolves against the link's own folder.
+case "$L" in /*) ;; *) L="$PWD/$L" ;; esac
 Q="$L.queue"
 POLL="${GPU_LOCK_POLL_S:-5}"
 SETTLE_MAX="${GPU_LOCK_SETTLE_MAX_S:-60}"
@@ -69,18 +74,46 @@ live() {
 
 alive() { kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1; }
 
-# The lock dir holds `owner` (old format: "<owner> <time>") and, additively, `start` (epoch), `max_min` and `pid`.
-# `pid` is written last, so a lock without one is old-format or still being filled and is never auto-freed.
-# Renaming `pid` away is the claim: of several reapers only one wins.
-reap() {
-  local p o
-  [ -d "$L" ] && p=$(cat "$L/pid" 2>/dev/null) && [ -n "$p" ] && ! alive "$p" || return 1
-  o=$(cat "$L/owner" 2>/dev/null)
-  mv "$L/pid" "$L/pid.reap.$$" 2>/dev/null || return 1
-  if [ "$(cat "$L/pid.reap.$$")" != "$p" ]; then mv "$L/pid.reap.$$" "$L/pid" 2>/dev/null; return 1; fi
-  rm -rf "$L"
-  echo "gpu-lock: freed the lock of ${o%% *}: holder pid $p is gone" >&2
+# The lock is a symlink to a holder dir ($L.holder.*) filled before it is published: `owner` ("<owner> <time>"),
+# `start` (epoch), `max_min` and, for a holder tied to a process, `pid`. An older script's lock is a plain dir.
+# Every change of holder runs in `mutate`, under a kernel lock that dies with its process, so a check and the change
+# it allows never interleave with another holder's.
+mutate() { GPU_LOCK_DIR="$L" /usr/bin/lockf -k -t 5 "$L.mutation" "$BASH" "$0" _mutate "$@"; }
+
+# Removes the published lock and its holder dir; call it only inside `mutate`.
+drop() {
+  local d
+  if [ -L "$L" ]; then
+    d=$(readlink "$L")
+    rm -f "$L"
+    case "$d" in "$L".holder.*) rm -rf "$d" ;; esac
+  else
+    rm -rf "$L"
+  fi
 }
+
+# A holder whose recorded PID is gone is freed; a lock without a `pid` file never is.
+reap() {
+  local p
+  p=$(cat "$L/pid" 2>/dev/null) && [ -n "$p" ] && ! alive "$p" && mutate reap
+}
+
+# A sleep a trapped signal interrupts at once (bash runs a trap only after its foreground command ends).
+nap() { sleep "$1" & wait $!; }
+
+# True when the holder's recorded PID is this process or one of its ancestors.
+nested() {
+  local want p=$$ i=0
+  want=$(cat "$L/pid" 2>/dev/null) && [ -n "$want" ] || return 1
+  while [ "$p" -gt 1 ] && [ "$i" -lt 64 ]; do
+    [ "$p" = "$want" ] && return 0
+    p=$(ps -o ppid= -p "$p" 2>/dev/null | tr -d ' ')
+    case "$p" in '' | *[!0-9]*) return 1 ;; esac
+    i=$((i + 1))
+  done
+  return 1
+}
+nest_file() { printf '%s/nested.%s' "$L" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_')"; }
 
 # Available memory in MiB: free, inactive, speculative and purgeable pages (GPU_LOCK_MEM_CMD replaces it in tests).
 avail_mb() {
@@ -95,7 +128,7 @@ settle() {
   [ "$SETTLE_MAX" -gt 0 ] || return 0
   prev=$(avail_mb)
   for ((i = 0; i < SETTLE_MAX / (SETTLE_POLL > 0 ? SETTLE_POLL : 1); i++)); do
-    sleep "$SETTLE_POLL"
+    nap "$SETTLE_POLL"
     cur=$(avail_mb)
     [ $((cur - prev)) -lt 512 ] && return 0
     prev=$cur
@@ -103,10 +136,11 @@ settle() {
   echo "gpu-lock: available memory still rising after ${SETTLE_MAX}s; starting anyway" >&2
 }
 
-# take <owner> <pid|empty> <max-min>
+# take <owner> <pid|empty> <max-min>: sets $claim (this take's holder dir) and $n (its ticket) for `abandon`.
 take() {
-  local owner=$1 n last t ahead
-  mkdir -p "$Q"
+  local owner=$1 last t ahead
+  mkdir -p "$Q" || exit 1
+  claim=$(mktemp -d "$L.holder.XXXXXXXX") || exit 1
   last=$(tickets | tail -1)
   n=$((${last:-0} + 1))
   until ln -s "$$ $owner" "$Q/$n" 2>/dev/null; do n=$((n + 1)); done
@@ -118,27 +152,30 @@ take() {
       if live "$t"; then ahead=$t; break; fi
       rm -f "$Q/$t"
     done
-    [ -z "$ahead" ] && mkdir "$L" 2>/dev/null && break
-    sleep "$POLL"
+    if [ -z "$ahead" ]; then
+      { echo "$owner $(date '+%Y-%m-%d %H:%M:%S')" > "$claim/owner" && date +%s > "$claim/start" &&
+        echo "$3" > "$claim/max_min" && { [ -z "$2" ] || echo "$2" > "$claim/pid"; }; } || exit 1
+      mutate claim "$claim" && break
+    fi
+    nap "$POLL"
   done
-  echo "$owner $(date '+%Y-%m-%d %H:%M:%S')" > "$L/owner"
-  date +%s > "$L/start"
-  echo "$3" > "$L/max_min"
-  [ -z "$2" ] || echo "$2" > "$L/pid"
   ln -s done "$Q/.done.$$" && mv -f "$Q/.done.$$" "$Q/$n"
   settle
 }
 
-# release_as <owner> [break]: fails unless <owner> holds the lock
-release_as() {
-  local holder
-  holder=$(cut -d' ' -f1 "$L/owner" 2>/dev/null)
-  if [ "$holder" != "$1" ]; then
-    echo "gpu-lock: $1 does not hold the lock (holder: ${holder:-none})" >&2
-    return 1
-  fi
-  [ "${2:-}" = break ] && echo "gpu-lock: broke the lock held by $(cat "$L/owner")" >&2
-  rm -rf "$L"
+# Until the caller has the lock, any exit or signal withdraws this take: its ticket, its holder dir, its lock.
+arm() {
+  claim= n=
+  trap abandon EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+abandon() {
+  [ -n "$claim" ] || return 0
+  [ "$(readlink "$L" 2>/dev/null)" != "$claim" ] || mutate cancel "$claim"
+  [ "$(readlink "$L" 2>/dev/null)" = "$claim" ] || rm -rf "$claim"
+  [ -z "$n" ] || [ "$(readlink "$Q/$n" 2>/dev/null)" != "$$ $owner" ] || rm -f "$Q/$n"
 }
 
 usage() {
@@ -170,20 +207,24 @@ case "${1:-}" in
     shift 2
     pid= max=15
     parse acquire "$@"
+    if nested && echo "$$ $owner" > "$(nest_file "$owner")" 2>/dev/null; then exit 0; fi
+    arm
     take "$owner" "$pid" "$max"
+    trap - EXIT
     ;;
   run)
     owner="${2:-}"; [ -n "$owner" ] || usage
     shift 2
     pid= max=15
     parse run "$@"
+    nested && exec "${REST[@]}"
+    arm
     take "$owner" "$$" "$max"
     child=
-    trap 'release_as "$owner"' EXIT
     trap 'kill -TERM "$child" 2>/dev/null' INT TERM HUP
     "${REST[@]}" <&0 &
     child=$!
-    echo "$child" > "$L/pid"
+    echo "$child" > "$L/pid.$$" && mv -f "$L/pid.$$" "$L/pid"
     while :; do
       wait "$child"
       rc=$?
@@ -193,7 +234,35 @@ case "${1:-}" in
     ;;
   release | break)
     owner="${2:-}"; [ -n "$owner" ] || usage
-    release_as "$owner" "$1" || exit 1
+    if [ "$1" = release ] && [ -e "$(nest_file "$owner")" ]; then rm -f "$(nest_file "$owner")"; exit 0; fi
+    mutate "$1" "$owner" || exit 1
+    ;;
+  _mutate)
+    case "${2:-}" in
+      claim)
+        # A link whose holder dir is gone (a /tmp sweep) is free. Over an older script's plain dir, ln would put the
+        # link inside it, hence the readlink check.
+        if [ -L "$L" ] && [ ! -e "$L" ]; then rm -f "$L"; fi
+        [ ! -e "$L" ] && [ ! -L "$L" ] && ln -s "$3" "$L" 2>/dev/null && [ "$(readlink "$L")" = "$3" ]
+        ;;
+      cancel) [ "$(readlink "$L" 2>/dev/null)" != "$3" ] || drop ;;
+      reap)
+        p=$(cat "$L/pid" 2>/dev/null) && [ -n "$p" ] && ! alive "$p" || exit 1
+        o=$(cat "$L/owner" 2>/dev/null)
+        drop
+        echo "gpu-lock: freed the lock of ${o%% *}: holder pid $p is gone" >&2
+        ;;
+      release | break)
+        holder=$(cut -d' ' -f1 "$L/owner" 2>/dev/null)
+        if [ "$holder" != "$3" ]; then
+          echo "gpu-lock: $3 does not hold the lock (holder: ${holder:-none})" >&2
+          exit 1
+        fi
+        [ "$2" = break ] && echo "gpu-lock: broke the lock held by $(cat "$L/owner")" >&2
+        drop
+        ;;
+      *) exit 2 ;;
+    esac
     ;;
   rule)
     echo "$RULE"

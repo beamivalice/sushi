@@ -51,6 +51,11 @@ scripts/gpu-lock.sh run <owner> [--max-min N] -- <cmd...>
   status` prints the holder (or `free`), then the queue in order.
 - `run` takes the lock, runs the command, releases on any exit (a signal included) and exits with the command's
   status. It records the command's PID as the holder. Prefer it to `acquire` + `release`.
+- A holder with a recorded PID (`run`, `acquire --pid`) can take the lock again from that process or a child: the inner
+  `acquire` or `run` returns at once and the inner `release` is a no-op. A plain `acquire` records no PID, so its
+  children queue like anyone else.
+- The lock is a symlink to a holder dir filled before it is published, and every change of holder runs under one
+  `lockf`: an acquire killed before it returns leaves neither ticket nor lock, and a stale release never frees a newer holder.
 - Plain `acquire <owner> [--max-min N]` records no holder PID (its caller often exits before the job runs), so it is
   never auto-freed: only `release` or the coordinator's `break` frees it. `--pid P` (the job's PID) opts into
   auto-free. In a script: `trap "scripts/gpu-lock.sh release <owner>" EXIT` right after the acquire.

@@ -22,6 +22,10 @@
 #      still coming back), at most the settle cap; with memory flat it starts at once
 #  16. status names a QUIET marker and its age
 #  17. `rule` prints the rule the lock enforces, and `usage` names it
+#  18. an acquire cancelled while it writes its holder record leaves no lock behind
+#  19. a stale second release never frees the next holder's lock
+#  20. a command run under the lock takes it again (acquire, or a run inside the run) without waiting for itself; a
+#      process outside an acquire --pid holder's tree still waits
 #
 # No GPU, no model, seconds.
 #
@@ -256,6 +260,79 @@ R=$($LOCK rule); [ $? = 0 ]; check $? "rule exits 0"
 echo "$R" | grep -q "never there to block"; check $? "rule says the lock never blocks others"
 echo "$R" | grep -q "M5 Ultra"; check $? "rule names the M5 Ultra's memory sum"
 $LOCK nope 2>&1 | grep -q "| rule"; check $? "usage names rule"
+
+# Cancel: a `date` that holds the acquire while it writes its holder record, then a SIGTERM.
+mkdir -p "$TMP/slowdate"
+cat > "$TMP/slowdate/date" <<'DATE'
+#!/bin/bash
+: > "$DATE_READY"
+while [ ! -e "$DATE_CONTINUE" ]; do sleep 0.01; done
+exec /bin/date "$@"
+DATE
+chmod +x "$TMP/slowdate/date"
+PATH="$TMP/slowdate:$PATH" DATE_READY="$TMP/date-ready" DATE_CONTINUE="$TMP/date-continue" \
+  $LOCK acquire cancelled & CANCELLED=$!; BG="$BG $CANCELLED"
+for i in $(seq 100); do [ -e "$TMP/date-ready" ] && break; sleep 0.05; done
+[ -e "$TMP/date-ready" ]; check $? "the cancelled acquire reaches its holder record"
+kill -TERM $CANCELLED
+: > "$TMP/date-continue"
+wait_exit $CANCELLED 5; [ $? != 0 ]; check $? "the cancelled acquire exits non-zero"
+[ "$($LOCK status)" = free ]; check $? "a cancelled acquire leaves no lock (got: $($LOCK status | head -1))"
+GPU_LOCK_POLL_S=0.1 $LOCK acquire after-cancel & AFTERC=$!; BG="$BG $AFTERC"
+wait_exit $AFTERC 5; check $? "the next acquire takes the lock after a cancel"
+$LOCK release after-cancel 2> /dev/null
+
+# Stale release: a `cut` that holds the first release after it has read the holder.
+mkdir -p "$TMP/slowcut"
+cat > "$TMP/slowcut/cut" <<'CUT'
+#!/bin/bash
+value=$(/usr/bin/cut "$@") || exit $?
+if [ "${RELEASE_BARRIER:-0}" = 1 ]; then
+  : > "$CUT_READY"
+  while [ ! -e "$CUT_CONTINUE" ]; do sleep 0.01; done
+fi
+printf '%s\n' "$value"
+CUT
+chmod +x "$TMP/slowcut/cut"
+$LOCK acquire old
+PATH="$TMP/slowcut:$PATH" RELEASE_BARRIER=1 CUT_READY="$TMP/cut-ready" CUT_CONTINUE="$TMP/cut-continue" \
+  $LOCK release old & STALE=$!; BG="$BG $STALE"
+for i in $(seq 100); do [ -e "$TMP/cut-ready" ] && break; sleep 0.05; done
+[ -e "$TMP/cut-ready" ]; check $? "the first release has read the holder"
+$LOCK release old 2> /dev/null & SECOND=$!; BG="$BG $SECOND"
+GPU_LOCK_POLL_S=0.05 $LOCK acquire successor & SUCCESSOR=$!; BG="$BG $SUCCESSOR"
+sleep 0.5
+kill -0 $SECOND 2>/dev/null; check $? "a second release waits for the first to finish"
+: > "$TMP/cut-continue"
+wait_exit $STALE 5; check $? "the first release succeeds"
+wait_exit $SECOND 5; [ $? = 1 ]; check $? "the stale second release is refused"
+wait_exit $SUCCESSOR 5; check $? "the successor takes the lock"
+$LOCK status | grep -q '^successor '; check $? "the stale release left the successor's lock (got: $($LOCK status | head -1))"
+GPU_LOCK_POLL_S=0.1 $LOCK acquire later & LATER=$!; BG="$BG $LATER"
+sleep 0.5
+kill -0 $LATER 2>/dev/null; check $? "a later acquire waits behind the successor"
+$LOCK release successor
+wait_exit $LATER 5; check $? "the later acquire is served after the successor"
+$LOCK release later
+
+# Nested: the holder's command, or a child of it, takes the lock again.
+$LOCK run outer -- bash -c "$LOCK acquire inner && $LOCK status > '$TMP/inner-status' && $LOCK release inner" \
+  & NEST=$!; BG="$BG $NEST"
+wait_exit $NEST 5; check $? "a command run under the lock takes it again and releases it without waiting"
+grep -q '^outer ' "$TMP/inner-status" 2>/dev/null; check $? "the outer holder keeps the lock during the inner hold"
+[ "$($LOCK status)" = free ]; check $? "the outer run releases the lock after the inner hold"
+$LOCK run outer -- $LOCK run inner -- true & NEST=$!; BG="$BG $NEST"
+wait_exit $NEST 5; check $? "a run inside a run does not wait for itself"
+sleep 60 & JOB=$!; BG="$BG $JOB"
+$LOCK acquire job --pid $JOB
+GPU_LOCK_POLL_S=0.1 $LOCK acquire outsider & OUT=$!; BG="$BG $OUT"
+sleep 0.5
+kill -0 $OUT 2>/dev/null; check $? "a process outside the holder's tree still waits"
+$LOCK release job
+wait_exit $OUT 5; check $? "the outsider is served once the holder releases"
+$LOCK release outsider
+kill $JOB 2>/dev/null; wait $JOB 2>/dev/null
+[ "$($LOCK status)" = free ]; check $? "status is free after the nested holds"
 
 echo "gpu-lock: $PASS passed, $FAIL failed"
 [ $FAIL = 0 ]
