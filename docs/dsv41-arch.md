@@ -1482,3 +1482,30 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
   against 1,179-1,313 (six boots, mean 1,243), chunk 1 2,026 ms against 2,081-3,382, the 31-row pass 188 ms against
   646-664; the same greedy tokens and top-5 logprobs on all four requests. The warm adds 0.2-0.5 s on a cached boot
   (10.9 s against 10.4-10.8 s, one cached boot) and the same on an uncached one (38.9 against 37.6-38.1 s).
+
+<a id="loop"></a>
+## Looped decoder (`--loop`, experimental)
+
+kforge's looped DeepSeek (`exl3_mlx/loop.py`, stem layout) runs a span of the ratio-1 consumer layers (the core,
+`[core_start, core_end)`, 24..31 in the SFT run) T times. `dsv41_loop.zig` reads the export; `dsv41_model.runLayers`
+drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`extendState` stops before the core):
+- Pass 0 is the stock core. Pass q >= 1 starts from `entryApply(anchor, s_{q-1}, E[min(q, P-1)])` (kforge
+  `entry_apply`, f32 inside, rounded once; zero gates give the anchor itself), the anchor's collapse weights and the
+  anchor's index selection (`Shared.topk`, `cand`), and runs the core with the core LoRA on window rings of its own
+  (`State.layers[cfg.layers + (q-1) * core_len + j]`, swapped in for the pass). The coda takes its LoRA when T > 1. A
+  control export runs both adapters at T = 1 and refuses T > 1.
+- Re-running a consumer layer changes no compressed row or index key: its only state is its window ring
+  (`cfg.loop_layers` rings are billed in `stateFixedBytes` and held in the restore points; the SSD namespace takes
+  `-loop<digest>-T<n>`).
+- LoRA sites (`loraFinish`): wq_a and wkv before the q norm, wq_b, each wo_a group, wo_b, the shared expert's w1, w3,
+  w2. `lora_round` `trainer` (the loop trainer's default) adds the delta to the projection of the f32 input and rounds
+  once, as kforge's `block.lora_apply`; `sushi` rounds base and delta apart. An adapted site never takes a fused arm
+  that has no point for its delta: the stacked normed wq_a/wkv launch, the wo_a/wo_b pair, side-laid and expanding
+  launches, the one-token FFN kernels, the shared expert folded into the routed chains and the expand they fold.
+- Off with a loop: Sushi Cooler (`coolerGap`), DSpark (`arch.dsparkOn`), route speculation (`specOn`), the expert
+  prefetch (`prefetchTarget`), joined rows (`extendRows`) and the layer-major capture.
+- Proofs (`DSV41_TINY`, CPU stream): the entry op and both roundings of every site at 1, 5 and 40 rows are the
+  trainer's bits (`src/fixtures/dsv41_loop_ref.safetensors`, kforge `tools/loop_v0_dump.py`); an identity export at T
+  = 2 and 3 is the stock model bit for bit through a CED prefill and decode steps; open gates with every site bound
+  give the same rows in one wide prefill as in a prefill followed by a five-row and one-row steps (a shared ring fails
+  it by 2.5).

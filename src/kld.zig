@@ -168,6 +168,9 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             o.mtp = true;
         } else if (std.mem.eql(u8, a, "--layer-major")) {
             o.layer_major = true;
+        } else if (arch_flags.parseOption(args, &i)) |parsed| {
+            // An arch's own flag (`--loop`, `--ds41-mlx-engine`) applies to the model this run loads.
+            if (parsed == .refused) return error.BadFlagValue;
         } else if (valueFlag(a)) |flag| {
             if (i + 1 >= args.len) return error.MissingFlagValue;
             i += 1;

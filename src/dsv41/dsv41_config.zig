@@ -113,6 +113,9 @@ pub const Config = struct {
 
     /// 0 = window only, r = compressed r-to-1; one entry per backbone layer.
     ratios: [max_layers]u8 = @splat(0),
+    /// `--loop`: the window rings a state holds past the backbone's, one per core layer of every pass past the first
+    /// (`dsv41_loop.extraLayers`); they sit after the backbone's in `State.layers`.
+    loop_layers: u16 = 0,
     /// Bit l = layer l makes the shared compressed rows / the shared index selection.
     kv_sources: u64 = 0,
     index_sources: u64 = 0,
@@ -224,7 +227,7 @@ pub const Config = struct {
             // An open pooling group: up to ratio - 1 rows of kv and of gate, f32.
             if (self.isKvSource(l) and self.ratios[l] > 1) pending += (@as(u64, self.ratios[l]) - 1) * self.head_dim * 4 * 2;
         }
-        const base = @as(u64, self.layers) * self.window * self.head_dim * act_bytes + pending;
+        const base = (@as(u64, self.layers) + self.loop_layers) * self.window * self.head_dim * act_bytes + pending;
         if (!dspark) return base;
         return base + (@as(u64, self.n_mtp) * self.window + @as(u64, self.layers) * ring_slack) * self.head_dim * act_bytes;
     }
@@ -672,6 +675,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
             return refuse("swiglu_limit {d} is not a whole number in 1..128, which STQ experts need", .{c.swiglu_limit});
     }
     if (field(root, "trunk_quant")) |b| c.trunk_dec = try stqDecode(b);
+    c.loop_layers = @intCast(@import("dsv41_loop.zig").extraLayers());
+    if (c.layers + c.loop_layers > max_layers) return refuse("--loop: {d} layers and {d} loop rings exceed {d}", .{ c.layers, c.loop_layers, max_layers });
     return c;
 }
 

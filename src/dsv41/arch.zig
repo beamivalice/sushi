@@ -117,6 +117,8 @@ pub const cooler_contract = @import("dsv41_contract.zig");
 /// Does this load keep the DSpark stages resident? They are its MTP head: `--mtp` under streaming.
 pub fn drafterOn(config: *const Config) bool {
     const c = config.dsv41 orelse return false;
+    // `--loop` past one pass, or a control export: DSpark's stages read layers the loop changes.
+    if (@import("dsv41_loop.zig").active()) return false;
     return config.stream_mtp_head and c.dspark.block > 0;
 }
 
@@ -174,6 +176,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
 /// Every DeepSeek pack runs on Sushi Cooler, STQ or the release's own FP8 trunk and MXFP4 experts, on any GPU (the
 /// arms a GPU has are `device`'s): only the user's opt-out keeps one on MLX.
 pub fn coolerGap(_: *const Config) ?[]const u8 {
+    if (@import("dsv41_loop.zig").meta != null) return "the looped decoder (--loop) runs on MLX";
     return null;
 }
 

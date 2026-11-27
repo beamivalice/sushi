@@ -10,9 +10,18 @@ const source = @import("dsv41_source.zig");
 const arch_serve = @import("../arch/serve.zig");
 const depth_bounds = @import("../mtp_depth_bounds.zig");
 const log = @import("../log.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 
 pub const help = [_]flags.HelpChunk{
     .{ .before = "  --kv-quant", .text =
+        \\  --loop <dir>        DeepSeek-V4.1 only: run a looped core exported by kforge's
+        \\                      tools/loop_export_sushi.py (loop.json, entry.safetensors,
+        \\                      core/ and coda/ adapters): its layers run --loop-depth
+        \\                      passes. On MLX; DSpark, route speculation and the
+        \\                      expert prefetch are off past one pass.
+        \\  --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
+        \\                      passes; 1 is the stock model unless the export is a
+        \\                      control run).
         \\  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
         \\                      the engine of our own (the default on an STQ pack
         \\                      with a matrix-unit GPU). An opt-out if Sushi Cooler
@@ -22,6 +31,19 @@ pub const help = [_]flags.HelpChunk{
         \\
     },
 };
+
+/// `--loop <dir>` and `--loop-depth T` (`dsv41_loop`).
+pub const options = [_]flags.Option{
+    .{ .name = "--loop", .takes_value = true, .apply = dsv41_loop.applyDir, .expected = "expected a loop export directory (kforge tools/loop_export_sushi.py); the export was refused", .boot_line = loopLine },
+    .{ .name = "--loop-depth", .takes_value = true, .apply = dsv41_loop.applyDepth, .expected = "expected a pass count in 1.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_depth}) },
+};
+
+var loop_line_buf: [256]u8 = undefined;
+
+fn loopLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+    const mt = dsv41_loop.meta orelse return null;
+    return std.fmt.bufPrint(&loop_line_buf, "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s}); DSpark, route speculation and the expert prefetch are off past one pass", .{ mt.core_start, mt.core_end - 1, dsv41_loop.depth(), mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" }) catch null;
+}
 
 pub const settings_kv_quant_ignored = "model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)";
 
@@ -72,6 +94,7 @@ pub fn refusal(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
     if (use.kv_quant) return "--kv-quant has no effect on deepseek_v41: its compressed state is stored as the QAT round trips left it, so there is no KV cache to quantize; drop the flag";
     if (use.qwen_gdn_16) return "--qwen-gdn has no effect on deepseek_v41: it has no GatedDeltaNet layers; drop the flag";
     if (use.mtp_head_kv_quant) return "--mtp-head-kv-quant has no effect on deepseek_v41: its DSpark stages keep their own windows; drop the flag";
+    if (dsv41_loop.refusal(if (config.dsv41) |c| c.layers else 0)) |why| return why;
     const block = if (config.dsv41) |c| c.dspark.block else 0;
     if (block > 0) {
         if (use.mtp_max_depth > block) return depthAboveBlock("--mtp-max-depth", use.mtp_max_depth, block);

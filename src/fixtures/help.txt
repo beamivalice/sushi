@@ -204,6 +204,14 @@ Options:
                       if Sushi Cooler misbehaves; report it at
                       https://github.com/beamivalice/sushi/issues/new.
                       Outranks the model's qwen_cooler setting.
+  --loop <dir>        DeepSeek-V4.1 only: run a looped core exported by kforge's
+                      tools/loop_export_sushi.py (loop.json, entry.safetensors,
+                      core/ and coda/ adapters): its layers run --loop-depth
+                      passes. On MLX; DSpark, route speculation and the
+                      expert prefetch are off past one pass.
+  --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
+                      passes; 1 is the stock model unless the export is a
+                      control run).
   --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
                       the engine of our own (the default on an STQ pack
                       with a matrix-unit GPU). An opt-out if Sushi Cooler

@@ -22,6 +22,8 @@ const owned_mod = @import("../owned_weights.zig");
 const model_mod = @import("../model.zig");
 const exl3 = @import("sushi_exl3");
 const expert_usage = @import("../expert_usage.zig");
+const loop_mod = @import("dsv41_loop.zig");
+const lora_mod = @import("dsv41_lora.zig");
 const transient_peak = @import("../transient_peak.zig");
 
 const A = sc_mod.A;
@@ -295,7 +297,72 @@ const Layer = struct {
     top_k: usize,
     /// wq_a and wkv (and a ratio-1 compressor's wkv) stacked into one bank: they all project the attention input.
     in_shared: ?exl3.linear.Shared = null,
+    /// `--loop`: the adapter this layer runs in the current pass (`runLayers` sets it); null runs the stock layer.
+    lora: ?*const LayerLora = null,
 };
+
+/// A LoRA pair on one projection: A `[in, r]` and B `[r, out]` in f32 (`[G, in, r]` / `[G, r, out]` for wo_a's groups),
+/// its scale (alpha / rank) and how the site rounds.
+pub const LoraPair = struct { a: A, b: A, scale: f32, round: loop_mod.Round };
+
+/// One layer's adapter in one role of the loop (the core's passes >= 1, the coda): null where a site is not adapted or
+/// its B is all zero, so that projection keeps the base path bit for bit.
+pub const LayerLora = struct {
+    q: ?LoraPair = null,
+    kv: ?LoraPair = null,
+    qb: ?LoraPair = null,
+    oa: ?LoraPair = null,
+    o: ?LoraPair = null,
+    sh: [3]?LoraPair = .{ null, null, null },
+
+    fn attnIn(self: *const LayerLora) bool {
+        return self.q != null or self.kv != null;
+    }
+    fn out(self: *const LayerLora) bool {
+        return self.oa != null or self.o != null;
+    }
+    fn shared(self: *const LayerLora) bool {
+        return self.sh[0] != null or self.sh[1] != null or self.sh[2] != null;
+    }
+};
+
+/// Whether layer `ly` runs an adapted shared expert this pass: the fused chains that fold the shared expert into the
+/// routed launches have no point to add its deltas, so it runs unfused.
+fn sharedLora(ly: *const Layer) bool {
+    return if (ly.lora) |ll| ll.shared() else false;
+}
+
+/// `base` (the projection of `x`; f32 for a `trainer` pair) plus the pair's delta `scale * ((f32(x) @ A) @ B)`, as
+/// kforge's `block.lora_apply` rounds it: `trainer` once, `(base + delta)` to x's dtype; `sushi` the base and the delta
+/// each to x's dtype, then added.
+pub fn loraFinish(sc: *Scope, x: A, base: A, p: LoraPair) !A {
+    const dt = mlx.mlx_array_dtype(x);
+    const z = try sc.matmul(try sc.matmul(try sc.astype(x, .float32), p.a), p.b);
+    const d = try sc.mul(try sc.f(p.scale), z);
+    return switch (p.round) {
+        .trainer => sc.astype(try sc.add(try sc.astype(base, .float32), d), dt),
+        .sushi => sc.add(try sc.astype(base, dt), try sc.astype(d, dt)),
+    };
+}
+
+/// The site of `lin` over `x` with `pair` (null: `stock`, the projection the stock path made): a `trainer` pair takes
+/// its base from the f32 input, so it is rounded once with the delta.
+fn loraSite(sc: *Scope, lin: *const Lin, x: A, stock: A, pair: ?LoraPair) !A {
+    const p = pair orelse return stock;
+    const base = if (p.round == .trainer) try lin.apply(sc, try sc.astype(x, .float32)) else stock;
+    return loraFinish(sc, x, base, p);
+}
+
+/// `lin` over `x` with its pair's delta.
+fn linLora(sc: *Scope, lin: *const Lin, x: A, pair: ?LoraPair) !A {
+    const p = pair orelse return lin.apply(sc, x);
+    return loraFinish(sc, x, try lin.apply(sc, if (p.round == .trainer) try sc.astype(x, .float32) else x), p);
+}
+
+/// The q-normed `qr` through wq_b, with the layer's delta.
+fn qProj(sc: *Scope, ly: *const Layer, qr: A) !A {
+    return linLora(sc, &ly.wq_b, qr, if (ly.lora) |ll| ll.qb else null);
+}
 
 const EngramLayer = struct {
     layer: usize,
@@ -826,6 +893,8 @@ pub const Model = struct {
     drain_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
     /// Tests: named intermediates of a chunk.
     trace: ?*Trace = null,
+    /// `--loop`: the looped core and its adapters (`attachLoop`); null runs the stock layers.
+    loop: ?*Loop = null,
     /// A calibration capture's view of the linears' inputs.
     tap: ?Tap = null,
     /// The fused Metal kernels of `dsv41_kernels.zig` serve where they apply; off, the op chains they replace
@@ -1007,6 +1076,7 @@ pub const Model = struct {
             for (ds.stq) |*rb| rb.deinit();
             self.gpa.free(ds.stq);
         }
+        freeLoop(self);
         for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
         self.owned.deinit(self.gpa);
         self.gpa.free(self.layers);
@@ -1600,7 +1670,8 @@ var state_ids: u64 = 0;
 
 pub fn newState(m: *const Model) !State {
     const c = &m.cfg;
-    const layers = try m.gpa.alloc(LState, c.layers);
+    // `--loop`: a window ring per core layer for every pass past the first, after the backbone's.
+    const layers = try m.gpa.alloc(LState, c.layers + c.loop_layers);
     var made: usize = 0;
     errdefer {
         for (layers[0..made]) |*l| l.deinit();
@@ -2270,7 +2341,7 @@ fn attention(sc: *Scope, m: *const Model, st: *State, li: usize, h: A, p0: usize
     if (pf) |p| try p.mark(.attn_in, &in);
     const qr = in[0];
     try tapInput(m, li, .q_lora, qr);
-    const q_proj = try sc.reshape(try ly.wq_b.apply(sc, qr), &.{ ci(L), ci(H), ci(hd) });
+    const q_proj = try sc.reshape(try qProj(sc, ly, qr), &.{ ci(L), ci(H), ci(hd) });
     if (decodeAttnFits(sc, m, st, li, L)) {
         const dh = try decodeHeads(sc, m, st, li, h, L, in, q_proj, p0, sh, if (ride) |rs| rs.z else null);
         return decodeOut(sc, m, li, dh, ride);
@@ -2469,7 +2540,7 @@ fn attentionRowsJoined(sc: *Scope, m: *const Model, li: usize, h: A, segs: []con
     const ly = &m.layers[li];
     const n = segs.len;
     const in = try attnQuery(sc, m, ly, h, m.maxJoinedRows());
-    const q_all = try sc.reshape(try ly.wq_b.apply(sc, in[0]), &.{ ci(L), ci(c.heads), ci(c.head_dim) });
+    const q_all = try sc.reshape(try qProj(sc, ly, in[0]), &.{ ci(L), ci(c.heads), ci(c.head_dim) });
     const os = try sc.a.alloc(A, n);
     defer sc.a.free(os);
     const parts = try sc.a.alloc(A, 3 * n);
@@ -2531,6 +2602,14 @@ fn attnIn(sc: *Scope, ly: *const Layer, h: A, max_rows: usize) ![3]A {
 /// `attnIn` with its first output through `q_norm`: the query's low-rank row, normed. At decode widths the stacked
 /// launch's finish norms it, one dispatch for the two.
 fn attnQuery(sc: *Scope, m: *const Model, ly: *const Layer, h: A, max_rows: usize) ![3]A {
+    // An adapted wq_a's delta lands before the q norm, which the stacked launch's finish applies: that launch is skipped.
+    if (ly.lora) |ll| if (ll.attnIn()) {
+        var in = try attnIn(sc, ly, h, max_rows);
+        in[0] = try loraSite(sc, &ly.wq_a, h, in[0], ll.q);
+        in[1] = try loraSite(sc, &ly.wkv, h, in[1], ll.kv);
+        in[0] = try sc.rms(in[0], ly.q_norm, m.cfg.eps);
+        return in;
+    };
     if (ly.in_shared) |sh| if (dim(h, 0) <= max_rows) {
         var outs: [3]A = .{ none, none, none };
         const norm: exl3.project_rows.Norm = .{ .w = ly.q_norm, .eps = try kernels.hcEps(sc, m.cfg.eps, m.cfg.hc_eps), .cols = sh.cols[1] };
@@ -2584,6 +2663,13 @@ fn attnOut(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, o: A, round
 /// expand its rows into the request's streams (`done`), which then come back in place of the output.
 fn attnOutGrouped(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, obg: A, expand: ?*ExpandReq) !A {
     const L = dim(obg, 1);
+    // Adapted, the deltas land between the two projections and after the second: no paired, side-laid or expanding launch.
+    if (ly.lora) |ll| if (ll.out()) {
+        const oa = if (ll.oa) |p| try loraFinish(sc, obg, try woaApply(sc, ly, if (p.round == .trainer) try sc.astype(obg, .float32) else obg), p) else try woaApply(sc, ly, obg);
+        const mid = try sc.reshape(try sc.transpose(oa, &.{ 1, 0, 2 }), &.{ ci(L), -1 });
+        try tapInput(m, li, .wo_b_in, mid);
+        return linLora(sc, &ly.wo_b, mid, ll.o);
+    };
     // Two trellis projections in a row: at one row the second sums the first's partials where it reads its input, a
     // dispatch fewer. From two rows that finish, repeated in every threadgroup, costs more than the dispatch it saves.
     if (L == 1 and m.tap == null) if (ly.wo_a.stq) |qa| if (ly.wo_b.stq) |qb| {
@@ -2595,18 +2681,7 @@ fn attnOutGrouped(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, obg:
     };
     // From two rows the first projection's finish lays its banks side by side in each row, as the second reads them.
     const side: ?A = if (L > 1 and m.tap == null) if (ly.wo_a.stq) |q| try exl3.linear.linearGroupedRows(sc.s, obg, q.p, q.dec, .{ .rows = sc.rows }) else null else null;
-    const oa = if (side != null)
-        none
-    else if (ly.wo_a.stq) |q|
-        try q.applyGrouped(sc, obg)
-    else if (ly.wo_a.s.ctx == null)
-        try sc.matmul(obg, try sc.transpose(ly.wo_a.w, &.{ 0, 2, 1 }))
-    else if (exact_matmul)
-        try sc.matmul(obg, try sc.transpose(try dequant(sc, ly.wo_a.w, ly.wo_a.s, 8, "mxfp8", mlx.mlx_array_dtype(obg)), &.{ 0, 2, 1 }))
-    else blk: {
-        var ro = mlx.mlx_array_new();
-        break :blk try sc.res(mlx.mlx_quantized_matmul(&ro, obg, ly.wo_a.w, ly.wo_a.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &ro);
-    };
+    const oa = if (side != null) none else try woaApply(sc, ly, obg);
     const mid = if (side) |sd| try sc.keep(sd) else try sc.reshape(try sc.transpose(oa, &.{ 1, 0, 2 }), &.{ ci(L), -1 });
     try tapInput(m, li, .wo_b_in, mid);
     if (expand) |q| if (m.tap == null) if (ly.wo_b.stq) |qb| if (try exl3.linear.linearExpanded(sc.s, mid, qb.p, qb.dec, .{ .rows = sc.rows }, q.e)) |x1| {
@@ -2614,6 +2689,15 @@ fn attnOutGrouped(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, obg:
         return sc.keep(x1);
     };
     return ly.wo_b.apply(sc, mid);
+}
+
+/// The grouped wo_a over `obg` `[og, L, in]`: `[og, L, o_lora]` in obg's dtype, bank g serving `obg[g]`.
+fn woaApply(sc: *Scope, ly: *const Layer, obg: A) !A {
+    if (ly.wo_a.stq) |q| return q.applyGrouped(sc, obg);
+    if (ly.wo_a.s.ctx == null) return sc.matmul(obg, try sc.transpose(ly.wo_a.w, &.{ 0, 2, 1 }));
+    if (exact_matmul) return sc.matmul(obg, try sc.transpose(try dequant(sc, ly.wo_a.w, ly.wo_a.s, 8, "mxfp8", mlx.mlx_array_dtype(obg)), &.{ 0, 2, 1 }));
+    var ro = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_quantized_matmul(&ro, obg, ly.wo_a.w, ly.wo_a.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), &ro);
 }
 
 // ── routed experts, Engram, the block ────────────────────────────────────
@@ -2757,7 +2841,7 @@ fn sharedQuant(ly: *const Layer) ?kernels.SharedLins {
 /// into `x1` by `sf`): the new stream, or null where they do not apply.
 fn ffnDecode(sc: *Scope, m: *const Model, li: usize, h: A, x1: A, mix: *HcMix) !?A {
     const c = &m.cfg;
-    if (c.expert_dec != null or m.tap != null or !fusedOn(sc, m) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter)) return null;
+    if (c.expert_dec != null or m.tap != null or !fusedOn(sc, m) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter) or sharedLora(&m.layers[li])) return null;
     const sh = sharedQuant(&m.layers[li]) orelse return null;
     const r = try router(sc, m, li, h, none, mix, false);
     const sf = try mix.splitOnce(sc, m);
@@ -3055,12 +3139,13 @@ fn sharedFused(sc: *Scope, m: *const Model, ly: *const Layer, h: A) !?A {
 }
 
 fn sharedExpert(sc: *Scope, m: *const Model, li: usize, ly: *const Layer, h: A) !A {
-    if (try sharedFused(sc, m, ly, h)) |y| return y;
-    const g = try ly.shared[0].apply(sc, h);
-    const u = try ly.shared[1].apply(sc, h);
+    const ll: ?*const LayerLora = if (sharedLora(ly)) ly.lora.? else null;
+    if (ll == null) if (try sharedFused(sc, m, ly, h)) |y| return y;
+    const g = try linLora(sc, &ly.shared[0], h, if (ll) |l| l.sh[0] else null);
+    const u = try linLora(sc, &ly.shared[1], h, if (ll) |l| l.sh[1] else null);
     const act = try sc.astype(try clampedSwiglu(sc, g, u, m.cfg.swiglu_limit), m.act);
     try tapInput(m, li, .shared_act, act);
-    return ly.shared[2].apply(sc, act);
+    return linLora(sc, &ly.shared[2], act, if (ll) |l| l.sh[2] else null);
 }
 
 /// Whether layer `li`'s experts are all resident, so its picks map to slots on the GPU and the host never reads them.
@@ -3080,7 +3165,7 @@ fn residentLayer(m: *const Model, li: usize) bool {
 fn foldsExpand(m: *const Model, sh: *const Shared, li: usize, x1: A) bool {
     const rows = dim(x1, 0);
     return m.fused and mlx.streamIsGpu(m.s) and (sh.spec_on or (residentLayer(m, li) and m.layers[li].shared[0].stq != null)) and sh.img.ctx == null and m.experts == .hook and m.cfg.expert_dec != null and
-        li < m.cfg.layers and rows <= exl3.kernels.DECODE_ROWS_MAX and m.trace == null and m.tap == null and prof(m, rows) == null and
+        li < m.cfg.layers and !sharedLora(&m.layers[li]) and rows <= exl3.kernels.DECODE_ROWS_MAX and m.trace == null and m.tap == null and prof(m, rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == m.act;
 }
 
@@ -3127,8 +3212,9 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
         if (early) try submitWith(r.idx, ride);
         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
-        const wide = m.tap == null and m.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
-        const rides = !wide and m.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(m, li);
+        const own_shared = sharedLora(ly);
+        const wide = !own_shared and m.tap == null and m.shared_fold and dim(h, 0) > exl3.kernels.DECODE_ROWS_MAX and ly.shared[0].stq != null;
+        const rides = !own_shared and !wide and m.tap == null and pf == null and ly.shared[0].stq != null and residentLayer(m, li);
         const sy: SharedOp = if (wide) .{ .layer = .{ .m = m, .li = li } } else if (rides) .{ .layer = .{ .m = m, .li = li, .expand = expand } } else .{ .array = try sharedExpert(sc, m, li, ly, h) };
         if (sy == .array) {
             if (early) try submit(sy.array);
@@ -3570,7 +3656,7 @@ pub fn takeBoundState(m: *Model) bool {
 
 /// The rows each layer's compressed-row store holds now, by layer (`kv_cache.Room.rows`); 0 where a layer has none.
 pub fn rowCaps(st: *const State, into: *[cfg_mod.max_layers]u32) void {
-    for (st.layers, 0..) |*ls, li| into[li] = if (ls.comp) |r| @intCast(r.cap) else 0;
+    for (st.layers[0..@min(st.layers.len, cfg_mod.max_layers)], 0..) |*ls, li| into[li] = if (ls.comp) |r| @intCast(r.cap) else 0;
 }
 
 /// The state the model runs; null when it holds none.
@@ -3981,7 +4067,7 @@ pub fn rowRatios(c: *const cfg_mod.Config, li: usize) [2]u32 {
 
 /// `slotCount` for a config.
 pub fn slotCountFor(c: *const cfg_mod.Config, dspark: bool) usize {
-    return 2 * c.layers + (if (dspark) c.n_mtp else 0);
+    return 2 * (c.layers + c.loop_layers) + (if (dspark) c.n_mtp else 0);
 }
 
 /// The first `n` rows of `x` as a view.
@@ -4601,6 +4687,8 @@ const Undo = struct {
 
 /// Whether layer `li` of the pass queues its routed chain from the stream's cache map.
 fn specOn(m: *const Model, p: *const Pass, li: usize) bool {
+    // A loop's core repeats: its layers' picks are not the cache map's guess, and a rebuild would cross a pass.
+    if (m.loop != null) return false;
     if (!m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or p.rollbacks >= m.route_spec_rebuilds + li / 3) return false;
     if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
     const hk = switch (m.experts) {
@@ -4617,7 +4705,8 @@ fn prefetchTarget(m: *const Model, li: usize, rows: usize) ?usize {
         .resident => return null,
         .hook => |hk| hk,
     };
-    if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS) return null;
+    // A loop's next layer after the core's last is the core's first again, not li + lead.
+    if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS or m.loop != null) return null;
     const lead: usize = m.prefetch_lead_rows;
     if (lead == 0 or li + lead >= m.cfg.layers) return null;
     if (hk.can_prefetch) |can| if (!can(hk.ctx, li + lead)) return null;
@@ -4697,6 +4786,232 @@ fn settleLast(m: *const Model, p: *Pass) !bool {
     _ = mlx.mlx_array_free(p.x);
     p.x = exact;
     return true;
+}
+
+// ── the looped decoder (`--loop`, `dsv41_loop.zig`) ─────────────────────
+
+/// One pass's workspace entry, f32 as kforge trained it; `zero`: both gates are exactly zero (the entry is the anchor).
+pub const EntryW = struct { gs: A, gm: A, a: A, b: A, zero: bool };
+
+/// A loaded loop: the core `[core_start, core_end)` runs `depth` passes; `entries[q - 1]` enters pass q (clamped to the
+/// trained ones), `core` adapts the core's layers on passes >= 1 and `coda` the layers after it when depth > 1 (a
+/// control export: both at depth 1). Every pass past the first keeps its own window ring per core layer, at
+/// `State.layers[cfg.layers + (q - 1) * core_len + j]`.
+pub const Loop = struct {
+    meta: loop_mod.Meta,
+    depth: usize,
+    entries: []EntryW,
+    core: []LayerLora,
+    coda: []LayerLora,
+    /// What a stored state computed under this loop is keyed by (`dsv41_prefix.layoutKey`).
+    digest: u64,
+};
+
+/// kforge `loop.entry_apply` over the streams `[L, hc, dim]`, op for op: f32 inside, rounded once to the anchor's dtype.
+/// `x = a + tanh(gs) (rms_match(norm s, a) - a) + gm (concat[norm s, norm a] @ A @ B)`.
+pub fn entryApply(sc: *Scope, anchor: A, s: A, e: EntryW) !A {
+    const af = try sc.astype(anchor, .float32);
+    const sf = try sc.astype(s, .float32);
+    const ns = try sc.op2(mlx.mlx_divide, sf, try entryRms(sc, sf));
+    const na = try sc.op2(mlx.mlx_divide, af, try entryRms(sc, af));
+    const s_hat = try sc.mul(ns, try sc.op2(mlx.mlx_divide, try entryRms(sc, af), try entryRms(sc, ns)));
+    const delta = try sc.matmul(try sc.matmul(try sc.concat(&.{ ns, na }, -1), e.a), e.b);
+    const mixed = try sc.add(af, try sc.mul(try sc.op1(mlx.mlx_tanh, e.gs), try sc.sub(s_hat, af)));
+    return sc.astype(try sc.add(mixed, try sc.mul(e.gm, delta)), mlx.mlx_array_dtype(anchor));
+}
+
+/// kforge `loop._rms`: `sqrt(mean(x * x) + 1e-6)` over the last axis, kept.
+fn entryRms(sc: *Scope, x: A) !A {
+    return sc.op1(mlx.mlx_sqrt, try sc.add(try sc.mean(try sc.mul(x, x), -1, true), try sc.f(1e-6)));
+}
+
+/// A host factor as an f32 array the model owns (MLX copies the data).
+fn ownHost(m: *Model, data: []const f32, shape: []const c_int) !A {
+    return m.own(try mlx.newData(data.ptr, shape, .float32));
+}
+
+fn ownPair(m: *Model, p: ?lora_mod.Pair, scale: f32, round: loop_mod.Round) !?LoraPair {
+    const pr = p orelse return null;
+    if (pr.b.zero) return null;
+    const g = pr.a.groups;
+    const a = if (g > 1) try ownHost(m, pr.a.data, &.{ ci(g), ci(pr.a.rows), ci(pr.a.cols) }) else try ownHost(m, pr.a.data, &.{ ci(pr.a.rows), ci(pr.a.cols) });
+    const b = if (g > 1) try ownHost(m, pr.b.data, &.{ ci(g), ci(pr.b.rows), ci(pr.b.cols) }) else try ownHost(m, pr.b.data, &.{ ci(pr.b.rows), ci(pr.b.cols) });
+    return .{ .a = a, .b = b, .scale = scale, .round = round };
+}
+
+/// `ad`'s pairs on the layers `[first, first + out.len)`, checked against the layers' projections first.
+fn bindAdapter(m: *Model, ad: *const lora_mod.Adapter, first: usize, out: []LayerLora, round: loop_mod.Round) !void {
+    for (ad.layers) |al| {
+        if (al.index < first or al.index >= first + out.len) return error.LoopAdapterLayers;
+        for (al.wide.rx) |p| if (p != null) return error.LoraRoutedUnsupported;
+        const ly = &m.layers[al.index];
+        if (al.q.b.cols != ly.wq_a.outDim() or al.o.b.cols != ly.wo_b.outDim()) return error.LoraShape;
+        if (al.wide.q_b) |p| if (p.b.cols != ly.wq_b.outDim()) return error.LoraShape;
+        if (al.wide.kv) |p| if (p.b.cols != ly.wkv.outDim()) return error.LoraShape;
+        if (al.wide.o_a) |p| if (p.a.groups != m.cfg.o_groups or p.b.groups != m.cfg.o_groups or p.b.cols != m.cfg.o_lora) return error.LoraShape;
+        for (al.wide.sh, ly.shared) |op, l| if (op) |p| if (p.b.cols != l.outDim()) return error.LoraShape;
+    }
+    for (ad.layers) |al| {
+        const sc = ad.scale;
+        out[al.index - first] = .{
+            .q = try ownPair(m, al.q, sc, round),
+            .o = try ownPair(m, al.o, sc, round),
+            .qb = try ownPair(m, al.wide.q_b, sc, round),
+            .kv = try ownPair(m, al.wide.kv, sc, round),
+            .oa = try ownPair(m, al.wide.o_a, sc, round),
+            .sh = .{ try ownPair(m, al.wide.sh[0], sc, round), try ownPair(m, al.wide.sh[1], sc, round), try ownPair(m, al.wide.sh[2], sc, round) },
+        };
+    }
+}
+
+/// Binds the export `ex` at `depth` passes, before any state is made. The core must be ratio-1 consumer layers past the
+/// CED split (re-running them changes no compressed row); the state then holds a window ring per core layer for every
+/// pass past the first. A control export runs at depth 1 only.
+pub fn attachLoop(m: *Model, ex: *const loop_mod.Export, depth: usize) !void {
+    const mt = ex.meta;
+    const c = &m.cfg;
+    if (m.loop != null or m.dec_state != null or m.bound != null) return error.LoopAttachLate;
+    if (depth < 1 or depth > loop_mod.max_depth or (mt.control and depth > 1)) return error.LoopDepth;
+    if (mt.core_end > c.layers or mt.dim != c.dim or mt.hc != c.hc_mult or ex.entries.len + 1 != mt.passes) return error.LoopGeometry;
+    for (mt.core_start..mt.core_end) |li| if (m.layers[li].comp != null or c.isKvSource(li) or c.ratios[li] != 1) return error.LoopCoreNotConsumer;
+    if (m.ced_split) |sp| if (mt.core_start <= sp) return error.LoopCoreNotConsumer;
+    const rings = (depth - 1) * mt.coreLen();
+    if (c.layers + rings > cfg_mod.max_layers) return error.LoopDepth;
+    const lp = try m.gpa.create(Loop);
+    errdefer m.gpa.destroy(lp);
+    const entries = try m.gpa.alloc(EntryW, ex.entries.len);
+    errdefer m.gpa.free(entries);
+    const core = try m.gpa.alloc(LayerLora, mt.coreLen());
+    errdefer m.gpa.free(core);
+    const coda = try m.gpa.alloc(LayerLora, c.layers - mt.core_end);
+    errdefer m.gpa.free(coda);
+    @memset(core, .{});
+    @memset(coda, .{});
+    const D: c_int = ci(mt.dim);
+    for (ex.entries, entries) |e, *w| w.* = .{
+        .gs = try ownHost(m, e.gs, &.{ ci(mt.hc), D }),
+        .gm = try ownHost(m, e.gm, &.{ ci(mt.hc), D }),
+        .a = try ownHost(m, e.a, &.{ 2 * D, ci(mt.entry_rank) }),
+        .b = try ownHost(m, e.b, &.{ ci(mt.entry_rank), D }),
+        .zero = e.zero,
+    };
+    if (ex.core) |*a| try bindAdapter(m, a, mt.core_start, core, mt.round);
+    if (ex.coda) |*a| try bindAdapter(m, a, mt.core_end, coda, mt.round);
+    lp.* = .{ .meta = mt, .depth = depth, .entries = entries, .core = core, .coda = coda, .digest = ex.digest(depth) };
+    c.loop_layers = @intCast(rings);
+    m.loop = lp;
+}
+
+fn freeLoop(m: *Model) void {
+    const lp = m.loop orelse return;
+    m.gpa.free(lp.entries);
+    m.gpa.free(lp.core);
+    m.gpa.free(lp.coda);
+    m.gpa.destroy(lp);
+    m.loop = null;
+}
+
+/// Each layer from `first` on runs `set[li - first]` (null: the stock layer).
+fn setLora(m: *Model, first: usize, set: ?[]const LayerLora, n: usize) void {
+    for (first..first + n) |li| m.layers[li].lora = if (set) |s| &s[li - first] else null;
+}
+
+/// The selection the index sources hand down (`Shared.topk`), kept at the anchor: each pass re-reads it there.
+const Selection = struct {
+    topk: []A,
+    ratio: []u8,
+    cand: []A,
+
+    fn take(gpa: std.mem.Allocator, sh: *const Shared) !Selection {
+        const t = try gpa.alloc(A, sh.topk.len);
+        errdefer gpa.free(t);
+        const r = try gpa.dupe(u8, sh.topk_ratio);
+        errdefer gpa.free(r);
+        const cd = try gpa.alloc(A, sh.cand.len);
+        for (sh.topk, t) |x, *o| o.* = handle(x);
+        for (sh.cand, cd) |x, *o| o.* = handle(x);
+        return .{ .topk = t, .ratio = r, .cand = cd };
+    }
+
+    fn put(self: *const Selection, sh: *Shared) void {
+        for (sh.topk, self.topk) |*x, a| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
+            x.* = handle(a);
+        }
+        for (sh.cand, self.cand) |*x, a| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
+            x.* = handle(a);
+        }
+        @memcpy(sh.topk_ratio, self.ratio);
+    }
+
+    fn deinit(self: *Selection, gpa: std.mem.Allocator) void {
+        for (self.topk) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (self.cand) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        gpa.free(self.topk);
+        gpa.free(self.ratio);
+        gpa.free(self.cand);
+    }
+};
+
+/// Swaps the core layers' window rings with pass `q`'s own (q >= 1); a second call swaps them back.
+fn swapRings(m: *const Model, st: *State, lp: *const Loop, q: usize) void {
+    const n = lp.meta.coreLen();
+    for (0..n) |j| std.mem.swap(LState, &st.layers[lp.meta.core_start + j], &st.layers[m.cfg.layers + (q - 1) * n + j]);
+}
+
+/// Layers `[from, to)` of the pass. With a loop: the prelude, the core `depth` times (kforge `LoopModel._forward_rows`:
+/// pass q >= 1 starts from `entry(anchor, s_{q-1})` with the anchor's collapse weights and selection, on its own rings,
+/// with the core adapter), then the coda (with its adapter when depth > 1). A pass may not start inside the core.
+pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
+    const lp = m.loop orelse {
+        for (from..to) |li| try passLayer(m, p, li);
+        return;
+    };
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    if (to <= cs) {
+        for (from..to) |li| try passLayer(m, p, li);
+        return;
+    }
+    if (from > cs or to != m.cfg.layers) return error.LoopPassSplit;
+    defer setLora(m, cs, null, m.cfg.layers - cs);
+    for (from..cs) |li| try passLayer(m, p, li);
+    _ = try settleLast(m, p);
+    const anchor_x = handle(p.x);
+    defer _ = mlx.mlx_array_free(anchor_x);
+    const anchor_pre = handle(p.cpre);
+    defer _ = mlx.mlx_array_free(anchor_pre);
+    var sel = try Selection.take(m.gpa, &p.sh);
+    defer sel.deinit(m.gpa);
+    for (0..lp.depth) |q| {
+        if (q > 0) {
+            _ = try settleLast(m, p);
+            const e = lp.entries[lp.meta.entryOf(q) - 1];
+            const x = if (e.zero) handle(anchor_x) else blk: {
+                var sc = m.scope();
+                defer sc.deinit();
+                break :blk sc.out(try entryApply(&sc, anchor_x, p.x, e));
+            };
+            _ = mlx.mlx_array_free(p.x);
+            p.x = x;
+            _ = mlx.mlx_array_free(p.cpre);
+            p.cpre = handle(anchor_pre);
+            sel.put(&p.sh);
+        }
+        setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
+        if (q > 0) swapRings(m, p.st, lp, q);
+        defer if (q > 0) swapRings(m, p.st, lp, q);
+        for (cs..ce) |li| try passLayer(m, p, li);
+        // The rings swap back once this pass's last layer is settled: a rebuild after a miss writes the pass's own.
+        _ = try settleLast(m, p);
+    }
+    setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
+    for (ce..to) |li| try passLayer(m, p, li);
 }
 
 /// Layer `li` over the pass's rows, evaluated, with the new state arrays. At decode widths the layer's routed chain is
@@ -4934,7 +5249,7 @@ pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision:
     pass.ahead = ahead;
     planCed(m, &pass, want);
     try prefetchEngram(m, &pass);
-    for (0..m.cfg.layers) |li| try passLayer(m, &pass, li);
+    try runLayers(m, &pass, 0, m.cfg.layers);
     const logits = try finishPass(m, &pass, want);
     return logits;
 }
@@ -4949,6 +5264,7 @@ pub const Seg = struct { request: *Request, ids: []const u32 };
 /// model's `.rows` arm, `serves_rows`). Solo only, by design: the lazy first layer, layer pipelining and the CED
 /// decoder (none runs at one row of a resident load) and route speculation (a streamed load's).
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
+    if (m.loop != null) return error.Dsv41LoopRows;
     const n = segs.len;
     if (n == 0 or n > m.maxJoinedRows()) return error.Dsv41RowsWidth;
     for (segs, 0..) |sg, i| {
@@ -5148,7 +5464,7 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
         try st.hist.append(m.gpa, comp);
     }
     try prefetchEngram(m, &pass);
-    for (1..m.cfg.layers) |li| try passLayer(m, &pass, li);
+    try runLayers(m, &pass, 1, m.cfg.layers);
     m.lazy_starts += 1;
     const logits = try finishPass(m, &pass, .last);
     return logits;
@@ -8600,4 +8916,216 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     const err = maxRelErr(try sc_mod.hostF32(actual), truth);
     errdefer std.debug.print("relative error {e}\n", .{err});
     try testing.expect(err < kernels.attn_nax_bar);
+}
+
+// ── tests: the looped decoder (`--loop`) ──
+
+/// The safetensors `src/fixtures/dsv41_loop_ref.safetensors` (kforge `tools/loop_v0_dump.py`: the trainer's own
+/// `loop.entry_apply` and `block.lora_apply` under both roundings, on the CPU) as a fixture weights map.
+fn loopRef(tmp: *std.testing.TmpDir) !model_mod.Weights {
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "ref.safetensors", .data = @embedFile("../fixtures/dsv41_loop_ref.safetensors") });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+    return loadFixture(root, "ref.safetensors");
+}
+
+fn expectSameBits(label: []const u8, got: A, want: A) !void {
+    var sc = Scope.plain(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer sc.deinit();
+    try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
+    const g = try sc_mod.hostF32(try sc.astype(got, .float32));
+    const w = try sc_mod.hostF32(try sc.astype(want, .float32));
+    try testing.expectEqual(w.len, g.len);
+    for (g, w, 0..) |a, b, i| if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) {
+        std.debug.print("{s}: element {d} is {e}, the trainer's {e}\n", .{ label, i, a, b });
+        return error.TestExpectedEqual;
+    };
+}
+
+test "dsv41 loop: the entry op and every LoRA site rounding are the trainer's bit for bit at 1, 5 and 40 rows (kforge tools/loop_v0_dump.py)" {
+    try mlx.requireGpu();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx = try loopRef(&tmp);
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const e: EntryW = .{ .gs = fx.get("entry.gs").?, .gm = fx.get("entry.gm").?, .a = fx.get("entry.a").?, .b = fx.get("entry.b").?, .zero = false };
+    const scale = (try sc_mod.hostF32(fx.get("lora.scale").?))[0];
+    var name: [64]u8 = undefined;
+    for ([_]usize{ 1, 5, 40 }) |w| {
+        const k = struct {
+            fn at(buf: []u8, comptime f: []const u8, width: usize) [:0]const u8 {
+                return std.fmt.bufPrintSentinel(buf, f, .{width}, 0) catch unreachable;
+            }
+        };
+        const anchor = fx.get(k.at(&name, "entry.w{d}.anchor", w)).?;
+        const s_in = fx.get(k.at(&name, "entry.w{d}.s", w)).?;
+        try expectSameBits("entry", try entryApply(&sc, anchor, s_in, e), fx.get(k.at(&name, "entry.w{d}.out", w)).?);
+        for ([_]loop_mod.Round{ .trainer, .sushi }) |round| {
+            const x = fx.get(k.at(&name, "lora.w{d}.x", w)).?;
+            const base = fx.get(k.at(&name, "lora.w{d}.base", w)).?;
+            const p: LoraPair = .{ .a = fx.get("lora.a").?, .b = fx.get("lora.b").?, .scale = scale, .round = round };
+            var nb: [64]u8 = undefined;
+            const want = fx.get(std.fmt.bufPrintSentinel(&nb, "lora.w{d}.{s}", .{ w, @tagName(round) }, 0) catch unreachable).?;
+            // The sushi rounding takes the stock projection, already in the activation dtype.
+            const b_in = if (round == .sushi) try sc.astype(base, .bfloat16) else base;
+            try expectSameBits("lora", try loraFinish(&sc, x, b_in, p), want);
+            // wo_a's groups: the stacked pair over `[G, L, in]`, laid side by side as attnOutGrouped lays them.
+            const gx = fx.get(k.at(&name, "lora_g.w{d}.x", w)).?;
+            const gbase = fx.get(k.at(&name, "lora_g.w{d}.base", w)).?;
+            const gp: LoraPair = .{ .a = fx.get("lora_g.a").?, .b = fx.get("lora_g.b").?, .scale = scale, .round = round };
+            const oa = try loraFinish(&sc, gx, if (round == .sushi) try sc.astype(gbase, .bfloat16) else gbase, gp);
+            const side = try sc.reshape(try sc.transpose(oa, &.{ 1, 0, 2 }), &.{ ci(w), -1 });
+            const gwant = fx.get(std.fmt.bufPrintSentinel(&nb, "lora_g.w{d}.{s}", .{ w, @tagName(round) }, 0) catch unreachable).?;
+            try expectSameBits("lora wo_a", side, gwant);
+        }
+    }
+}
+
+/// Tests: deterministic LoRA factors for every site of backbone layer `index` at the model's geometry (B all zero when
+/// `zero_b`), owned by the adapter.
+fn loopTestLayer(gpa: std.mem.Allocator, g: lora_mod.Geometry, index: u32, r: usize, seed: u32, zero_b: bool) !lora_mod.Layer {
+    const T = struct {
+        fn ten(a: std.mem.Allocator, groups: usize, rows: usize, cols: usize, s: u32, amp: f32, zero: bool) !lora_mod.Tensor {
+            const d = try a.alloc(f32, groups * rows * cols);
+            var rng = std.Random.DefaultPrng.init(s);
+            for (d) |*v| v.* = if (zero) 0 else amp * (rng.random().float(f32) * 2 - 1);
+            return .{ .data = d, .rows = rows, .cols = cols, .zero = zero, .groups = groups };
+        }
+        fn pair(a: std.mem.Allocator, groups: usize, in: usize, out: usize, rk: usize, s: u32, zero: bool) !lora_mod.Pair {
+            return .{ .a = try ten(a, groups, in, rk, s, 1 / @sqrt(@as(f32, @floatFromInt(in))), false), .b = try ten(a, groups, rk, out, s + 1, 0.3, zero) };
+        }
+    };
+    return .{
+        .index = index,
+        .q = try T.pair(gpa, 1, g.dim, g.q_lora, r, seed, zero_b),
+        .o = try T.pair(gpa, 1, g.o_in, g.dim, r, seed + 2, zero_b),
+        .wide = .{
+            .q_b = try T.pair(gpa, 1, g.q_lora, g.q_out, r, seed + 4, zero_b),
+            .kv = try T.pair(gpa, 1, g.dim, g.kv_out, r, seed + 6, zero_b),
+            .o_a = try T.pair(gpa, g.o_groups, g.gin, g.o_lora, r, seed + 8, zero_b),
+            .sh = .{ try T.pair(gpa, 1, g.dim, g.inter, r, seed + 10, zero_b), try T.pair(gpa, 1, g.dim, g.inter, r, seed + 12, zero_b), try T.pair(gpa, 1, g.inter, g.dim, r, seed + 14, zero_b) },
+        },
+    };
+}
+
+/// Tests: an export over the tiny model's ratio-1 consumers, core [6, 7) and coda [7, 8), `passes` trained, gates
+/// `gate` (0: identity entries), adapters on every site (B zero when `zero_b`) or none.
+fn loopTestExport(m: *const Model, passes: u32, gate: f32, adapters: bool, zero_b: bool, round: loop_mod.Round) !loop_mod.Export {
+    const a = testing.allocator;
+    const f = try loop_mod.fakeLoop(a, .{ 6, 7 }, passes, m.cfg.hc_mult, m.cfg.dim, 4, gate, "");
+    defer f.deinit(a);
+    var mt = try loop_mod.parseMeta(a, f.json);
+    mt.round = round;
+    var ex: loop_mod.Export = .{ .gpa = a, .meta = mt, .entries = try loop_mod.parseEntries(a, mt, f.entry) };
+    errdefer ex.deinit();
+    if (!adapters) return ex;
+    const g = lora_mod.Geometry.of(&m.cfg);
+    for ([_]struct { u32, *?lora_mod.Adapter }{ .{ 6, &ex.core }, .{ 7, &ex.coda } }) |sl| {
+        const layers = try a.alloc(lora_mod.Layer, 1);
+        layers[0] = try loopTestLayer(a, g, sl[0], 2, 100 + sl[0] * 20, zero_b);
+        sl[1].* = .{ .gpa = a, .rank = 2, .alpha = 6, .scale = 3, .layers = layers, .sha256 = @splat(@intCast(sl[0])) };
+    }
+    return ex;
+}
+
+/// Tests: the last-row logits of a prefill of `ids[0..n]` and of each one-token step after it, on the tiny model with
+/// `ex` bound at `depth` (null: stock), as one host row list.
+fn loopLogits(dir: []const u8, s: S, opts: Opts, ids: []const u32, n: usize, ex: ?*const loop_mod.Export, depth: usize, ced: bool) ![]f32 {
+    const m = try tinyModel(dir, opts, s);
+    defer m.deinit();
+    if (ex) |e| try attachLoop(m, e, depth);
+    if (!ced) m.ced_split = null;
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    var out: std.ArrayList(f32) = .empty;
+    errdefer out.deinit(testing.allocator);
+    const pre = try extend(m, ids[0..n], .last);
+    defer _ = mlx.mlx_array_free(pre);
+    try out.appendSlice(testing.allocator, try sc_mod.hostF32(try sc.astype(pre, .float32)));
+    for (ids[n..]) |t| {
+        const logits = try extend(m, &.{t}, .last);
+        defer _ = mlx.mlx_array_free(logits);
+        try out.appendSlice(testing.allocator, try sc_mod.hostF32(try sc.astype(logits, .float32)));
+    }
+    return out.toOwnedSlice(testing.allocator);
+}
+
+test "dsv41 loop: an identity export at T = 2 and 3 is the stock model bit for bit through a CED prefill and decode, and open gates are not (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const stock = try loopLogits(dir, cpu, .{}, ids, TINY_S, null, 1, true);
+    defer testing.allocator.free(stock);
+    const probe = try tinyModel(dir, .{}, cpu);
+    defer probe.deinit();
+    try testing.expect(probe.ced_split != null and probe.ced_split.? < 6);
+    // Zero gates and every B zero: each pass past the first re-runs the stock core from the anchor on rings of its own.
+    for ([_]usize{ 2, 3 }) |depth| {
+        var ex = try loopTestExport(probe, 3, 0, true, true, .trainer);
+        defer ex.deinit();
+        const got = try loopLogits(dir, cpu, .{}, ids, TINY_S, &ex, depth, true);
+        defer testing.allocator.free(got);
+        try testing.expectEqualSlices(u32, @ptrCast(stock), @ptrCast(got));
+    }
+    var open = try loopTestExport(probe, 2, 0.5, false, false, .trainer);
+    defer open.deinit();
+    const moved = try loopLogits(dir, cpu, .{}, ids, TINY_S, &open, 2, true);
+    defer testing.allocator.free(moved);
+    try testing.expect(!std.mem.eql(u32, @ptrCast(stock), @ptrCast(moved)));
+}
+
+test "dsv41 loop: with open gates and every LoRA site bound, one-row and five-row steps after a prefill give the rows of one wide prefill (per-pass rings, DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    exact_matmul = true;
+    defer exact_matmul = false;
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const n = 24;
+    const end = 32;
+    const opts: Opts = .{ .act = .float32, .qat = false };
+    for ([_]loop_mod.Round{ .trainer, .sushi }) |round| for ([_]usize{ 2, 3 }) |depth| {
+        const m = try tinyModel(dir, opts, cpu);
+        defer m.deinit();
+        var ex = try loopTestExport(m, 2, 0.5, true, false, round);
+        defer ex.deinit();
+        try attachLoop(m, &ex, depth);
+        m.ced_split = null;
+        const whole = try extend(m, ids[0..end], .all);
+        defer _ = mlx.mlx_array_free(whole);
+        const want = try hostRows(&sc, whole);
+        defer testing.allocator.free(want);
+        resetState(m);
+        const vocab = m.head.outDim();
+        _ = mlx.mlx_array_free(try extend(m, ids[0..n], .last));
+        const five = try extend(m, ids[n .. n + 5], .all);
+        defer _ = mlx.mlx_array_free(five);
+        const got5 = try hostRows(&sc, five);
+        defer testing.allocator.free(got5);
+        try compare("five rows", got5, want[n * vocab .. (n + 5) * vocab], 1e-4);
+        for (ids[n + 5 .. end], n + 5..) |t, row| {
+            const one = try extend(m, &.{t}, .last);
+            defer _ = mlx.mlx_array_free(one);
+            const got = try hostRows(&sc, one);
+            defer testing.allocator.free(got);
+            try compare("one row", got, want[row * vocab ..][0..vocab], 1e-4);
+        }
+    };
 }

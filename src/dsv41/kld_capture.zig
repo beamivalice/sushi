@@ -901,6 +901,8 @@ const Run = struct {
         const pin_ns = self.pin_ns;
         const extra_ns = self.capture.extra_ns;
         var clock = expert_stream.Clock.init();
+        // The layer-major walk runs every layer once a window; a looped core runs some several times.
+        if (m.loop != null) return error.Dsv41LoopLayerMajor;
         const windows = try a.alloc(Window, end - first);
         defer a.free(windows);
         var made: usize = 0;

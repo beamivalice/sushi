@@ -27,6 +27,8 @@ const io_util_mod = @import("../io_util.zig");
 const ModelConfig = model_mod.ModelConfig;
 const Weights = model_mod.Weights;
 const diagEnvValueOn = io_util_mod.diagEnvValueOn;
+const dsv41_loop = @import("dsv41_loop.zig");
+const dsv41_lora = @import("dsv41_lora.zig");
 const diagEnvOn = io_util_mod.diagEnvOn;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const Trunk = trunk_mod.Trunk;
@@ -34,6 +36,22 @@ const initModuleShell = trunk_mod.initModuleShell;
 
 /// Layers ahead of a layer whose picks its router input predicts.
 const prefetch_lead_rows: u8 = 3;
+
+/// `--loop`: reads the export against the model and binds it (`dsv41_model.attachLoop`).
+fn attachLoop(allocator: std.mem.Allocator, mdl: *dsv41_model.Model) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var ex = dsv41_loop.load(allocator, io, dsv41_loop.dir.?, dsv41_lora.Geometry.of(&mdl.cfg)) catch |e| {
+        log.err("--loop {s}: {s}\n", .{ dsv41_loop.dir.?, dsv41_loop.describe(e) });
+        return e;
+    };
+    defer ex.deinit();
+    dsv41_model.attachLoop(mdl, &ex, dsv41_loop.depth()) catch |e| {
+        log.err("--loop {s}: the export does not fit this model ({s})\n", .{ dsv41_loop.dir.?, @errorName(e) });
+        return e;
+    };
+    const lp = mdl.loop.?;
+    log.info("[dsv41] loop: layers {d}..{d} x {d} passes, {d} entries, LoRA rounding {s}{s}\n", .{ lp.meta.core_start, lp.meta.core_end - 1, lp.depth, lp.entries.len, @tagName(lp.meta.round), if (lp.meta.control) " (control)" else "" });
+}
 
 pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, s: mlx.mlx_stream) !Trunk {
     const stq = config.dsv41.?.expert_dec != null;
@@ -69,6 +87,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     var mdl_mine: ?*dsv41_model.Model = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode });
     errdefer if (mdl_mine) |m| m.deinit();
     const mdl = mdl_mine.?;
+    if (dsv41_loop.active()) try attachLoop(allocator, mdl);
     dsv41_model.logMemory(mdl);
     var line_buf: [256]u8 = undefined;
     log.info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[dsv41] decode forwards (one row, DSpark draft and verify rows)", &config)});
