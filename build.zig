@@ -598,7 +598,7 @@ const test_domains = [_]TestDomain{
         "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
-    .{ .name = "server", .compile_gib = 10, .run_gib = 2, .files = &.{
+    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .files = &.{
         "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
         "http_conn",     "http_head",      "launch",      "main",          "metrics",     "model_settings", "models_api",
         "request_media", "request_policy", "responses",   "responses_api", "server",      "server_test",    "settings_api",

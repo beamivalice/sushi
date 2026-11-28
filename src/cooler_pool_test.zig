@@ -1723,25 +1723,34 @@ test "cooler contract: a long reserved request, plain or speculative, holds no m
     for ([_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL" }) |env| {
         if (!fixtureChosen(selection(), env)) continue;
         const dir = std.mem.span(std.c.getenv(env) orelse continue);
-        try requestWithinBillOn(Q, dir);
-        ran = true;
+        if (try requestWithinBillOn(Q, dir)) ran = true;
     }
     if (!ran) return error.SkipZigTest;
 }
 
-fn requestWithinBillOn(comptime Q: type, dir: []const u8) !void {
+fn requestWithinBillOn(comptime Q: type, dir: []const u8) !bool {
     const a = testing.allocator;
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    const ld = try contract.heldLoad(Q, dir);
     const bills = @import("bills.zig");
     // Past the threshold, so the cache reserves the prompt and the whole reply up front.
     const len: usize = @intCast(@import("kv_cache.zig").KVCache.RESERVE_MIN_TOKENS + 1024);
     const n: u32 = 1024;
+    // Static-ledger loads size their D97 arena to the model's reach (bounded by its context window); skip tiny
+    // fixtures whose window cannot hold `RESERVE_MIN_TOKENS + 1024 + n` before loading weights (avoiding a
+    // throwaway load of `QWEN4_STQ_TINY` that `heldLoad(QWEN4_TEST_MODEL)` would immediately evict), while
+    // still covering `QWEN4_TEST_MODEL`.
+    {
+        var cfg = try contract.prepareConfig(Q, dir, true);
+        defer cfg.deinit(a);
+        if (bills.ledgerArch(&cfg) and len + n > bills.ledgerWindow(&cfg)) return false;
+    }
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    const ld = try contract.heldLoad(Q, dir);
+    const c = &ld.config;
+    if (bills.ledgerArch(c) and len + n > bills.getEffectiveContextLength(c)) return false;
     const long = try a.alloc(u32, len);
     defer a.free(long);
     for (long, 0..) |*t, i| t.* = ids[i % ids.len];
-    const c = &ld.config;
     const kv = bills.configuredKvQuantFor(c);
     const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
     const chunk = @import("prefill_plan.zig").requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
@@ -1782,6 +1791,7 @@ fn requestWithinBillOn(comptime Q: type, dir: []const u8) !void {
         if (held > bill) std.debug.print("cooler contract: {s}: a {d}-token request with {d} new tokens (MTP {}) held {d} KB over its {d} KB bill\n", .{ dir, len, n, spec, (held - bill) >> 10, bill >> 10 });
         try testing.expect(held <= bill);
     }
+    return true;
 }
 
 test "cooler contract: a Cooler request's bill is its larger phase, the prefill's or the decode's, the pool holds each in use under its bill and in all within the load's sized bill and the margin, its cache reserves its last row before its first chunk writes and grows no buffer in decode, and the dearest regrow of the load's own cache is the term, plain and speculative" {
