@@ -695,6 +695,22 @@ test "safetensors: native save/load round-trips all dtypes on both MLX and Sushi
     try testing.expect(!mlx.engine.isOurs(on_cpu.get("w").?));
 }
 
+test "safetensors: a tensor whose name needs JSON escaping is read back under that name" {
+    const a = testing.allocator;
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const vals = [_]u8{ 1, 2, 3 };
+    const arr = try mlx.newData(&vals, &.{3}, .uint8);
+    defer _ = mlx.mlx_array_free(arr);
+    const name = "layers.0.\"q\"\\w";
+    const image = try serialize(a, &.{.{ .key = name, .arr = arr }}, &.{}, s);
+    defer a.free(image);
+    var back = try loadBytes(a, image, s);
+    defer back.deinit();
+    try testing.expectEqual(@as(usize, 1), back.count());
+    try testing.expectEqualSlices(u8, &vals, bytesOf(back.get(name) orelse return error.TestExpectedEqual).?);
+}
+
 test "safetensors: malformed headers, bad offsets, and truncated payloads are refused" {
     const a = testing.allocator;
     const s = mlx.mlx_default_cpu_stream_new();
