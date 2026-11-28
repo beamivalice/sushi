@@ -490,22 +490,33 @@ pub fn encodeHeader(allocator: std.mem.Allocator, src: anytype, meta: []const Me
     errdefer header.deinit(allocator);
     try header.appendNTimes(allocator, 0, 8);
     try header.appendSlice(allocator, "{\"__metadata__\":{");
+    var seen_meta: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_meta.deinit(allocator);
+    if (meta.len > 1) try seen_meta.ensureTotalCapacity(allocator, @intCast(meta.len));
     for (meta, 0..) |m, mi| {
         if (!plainJsonAscii(m.key) or !plainJsonAscii(m.value)) return error.DiskCacheBadMetadata;
+        if (meta.len > 1 and (try seen_meta.getOrPut(allocator, m.key)).found_existing) return error.DiskCacheBadMetadata;
         if (mi > 0) try header.appendSlice(allocator, ",");
         try header.print(allocator, "\"{s}\":\"{s}\"", .{ m.key, m.value });
     }
     try header.appendSlice(allocator, "}");
+    const n_tensors = src.len();
+    var seen_keys: std.StringHashMapUnmanaged(void) = .empty;
+    defer seen_keys.deinit(allocator);
+    if (n_tensors > 1) try seen_keys.ensureTotalCapacity(allocator, @intCast(n_tensors));
     var off: u64 = 0;
-    for (0..src.len()) |ti| {
+    for (0..n_tensors) |ti| {
         const t = try src.desc(ti);
+        if (!plainJsonAscii(t.key) or std.mem.eql(u8, t.key, "__metadata__")) return error.DiskCacheBadMetadata;
+        if (n_tensors > 1 and (try seen_keys.getOrPut(allocator, t.key)).found_existing) return error.DiskCacheBadMetadata;
+        const end = std.math.add(u64, off, t.nbytes) catch return error.DiskCacheBadMetadata;
         try header.print(allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ t.key, t.dtype });
         for (t.shape, 0..) |d, i| {
             if (i > 0) try header.appendSlice(allocator, ",");
             try header.print(allocator, "{d}", .{d});
         }
-        try header.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ off, off + t.nbytes });
-        off += t.nbytes;
+        try header.print(allocator, "],\"data_offsets\":[{d},{d}]}}", .{ off, end });
+        off = end;
     }
     try header.appendSlice(allocator, "}");
     std.mem.writeInt(u64, header.items[0..8], @intCast(header.items.len - 8), .little);
@@ -784,4 +795,18 @@ test "safetensors header: a metadata value that needs JSON escaping is refused" 
     try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &bad));
     const ctl = [_]MetaPair{.{ .key = "k", .value = "a\nb" }};
     try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &ctl));
+    const dup_meta = [_]MetaPair{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } };
+    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &dup_meta));
+}
+
+test "safetensors header: bad, reserved, or duplicate tensor keys are refused" {
+    const bad_key = [_]TensorDesc{.{ .key = "a\"b", .dtype = "F32", .shape = &.{1}, .nbytes = 4 }};
+    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &bad_key }, &.{}));
+    const reserved = [_]TensorDesc{.{ .key = "__metadata__", .dtype = "F32", .shape = &.{1}, .nbytes = 4 }};
+    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &reserved }, &.{}));
+    const dup = [_]TensorDesc{
+        .{ .key = "w", .dtype = "F32", .shape = &.{1}, .nbytes = 4 },
+        .{ .key = "w", .dtype = "F32", .shape = &.{1}, .nbytes = 4 },
+    };
+    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &dup }, &.{}));
 }

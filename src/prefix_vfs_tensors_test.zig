@@ -583,8 +583,46 @@ test "tensor files on the vfs: a refused input stages nothing" {
     try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "y", &good, &.{}, &.{.{ .axis = 0, .per_row = 0 }}, .kv, s));
     try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "z", &good, &.{}, &.{ null, null }, .kv, s));
     try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "m", &good, &.{.{ .key = "k", .value = "a\"b" }}, &.{}, .kv, s));
-    for ([_][]const u8{ "w", "x", "y", "z", "m" }) |p| try testing.expect(vfs.stat(p) == null);
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dm", &good, &.{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } }, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "bk", &.{.{ .key = "a\"b", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "rk", &.{.{ .key = "__metadata__", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dk", &.{ .{ .key = "k", .arr = good[0].arr }, .{ .key = "k", .arr = good[0].arr } }, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "ov", &good, &.{}, &.{.{ .axis = 0, .pos0 = std.math.maxInt(u64) }}, .kv, s));
+    for ([_][]const u8{ "w", "x", "y", "z", "m", "dm", "bk", "rk", "dk", "ov" }) |p| try testing.expect(vfs.stat(p) == null);
     try testing.expectEqual(phys, vfs.physicalBytes());
+}
+
+test "tensor files on the vfs: a row-tagged block on a zero-trailing-dim tensor is refused as corrupt, never divide-by-zero" {
+    try mlx.requireGpu();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+
+    const json = "{\"__metadata__\":{},\"z\":{\"dtype\":\"F32\",\"shape\":[1,2,4,0],\"data_offsets\":[0,0]}}";
+    var head: [8 + json.len]u8 = undefined;
+    std.mem.writeInt(u64, head[0..8], json.len, .little);
+    @memcpy(head[8..], json);
+    const segs = try ta.alloc(prefix_vfs.Segment, 2);
+    segs[0] = .{ .bytes = try ta.dupe(u8, "abcd"), .tensor = (2 + 1) << 24, .group = 0 };
+    segs[1] = .{ .bytes = try ta.dupe(u8, &head) };
+    const t = try vfs.hold("bad_row", .replace, .{ .kind = .kv, .segments = segs });
+    _ = try vfs.publish(t);
+
+    try testing.expectError(error.MlxError, loadMlx(vfs, "bad_row"));
+    try testing.expectError(error.VfsCorrupt, vt.regenerate(vfs, ta, "bad_row"));
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    const EmptySink = struct {
+        fn dest(_: *anyopaque, _: vt.Named) anyerror!?[]u8 {
+            return &.{};
+        }
+    };
+    var dummy: u8 = 0;
+    try testing.expectError(error.MlxError, vt.readInto(vfs, "bad_row", arena.allocator(), .{ .ctx = &dummy, .dest = EmptySink.dest }));
 }
 
 test "tensor files on the vfs: a flipped pack byte refuses that file with the tier's MLX error and no other" {

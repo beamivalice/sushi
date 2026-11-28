@@ -79,10 +79,13 @@ const Cut = struct {
 fn cutRows(list: *std.ArrayList(Cut), allocator: Allocator, ti: usize, map: RowMap, rows: usize) !void {
     var i: usize = 0;
     while (i < rows) {
-        const g = (map.pos0 + @as(u64, i) * map.per_row) / GROUP_TOKENS;
-        if (g > std.math.maxInt(u32)) return error.DiskCacheBadShape;
+        const step = std.math.mul(u64, @intCast(i), map.per_row) catch return error.DiskCacheBadShape;
+        const pos = std.math.add(u64, map.pos0, step) catch return error.DiskCacheBadShape;
+        const g = pos / GROUP_TOKENS;
+        if (g >= prefix_vfs.UNTAGGED) return error.DiskCacheBadShape;
         // The first row of the next group: the smallest j with pos0 + j * per_row >= (g + 1) * GROUP_TOKENS.
-        const edge = (g + 1) * GROUP_TOKENS - map.pos0;
+        const next_group = std.math.mul(u64, g + 1, GROUP_TOKENS) catch return error.DiskCacheBadShape;
+        const edge = next_group - map.pos0;
         const next = std.math.divCeil(u64, edge, map.per_row) catch unreachable;
         const to: usize = @intCast(@min(next, rows));
         if (to <= i) return error.DiskCacheBadShape;
@@ -292,6 +295,23 @@ const Entry = struct {
     }
 };
 
+/// Validated row-tensor geometry shared by `Decoded.tensorBytes` and `fillEntry`.
+const RowLayout = struct { rows: usize, outer: usize, inner_bytes: usize, run_unit: usize };
+
+fn rowLayout(e: *const Entry) !RowLayout {
+    const axis = e.code - 1;
+    if (axis >= e.shape.len or e.nbytes == 0) return error.VfsCorrupt;
+    const rows: usize = @intCast(e.shape[axis]);
+    var outer: usize = 1;
+    for (e.shape[0..axis]) |d| outer = std.math.mul(usize, outer, @intCast(d)) catch return error.VfsCorrupt;
+    const outer_rows = std.math.mul(usize, outer, rows) catch return error.VfsCorrupt;
+    if (outer_rows == 0 or e.nbytes % outer_rows != 0) return error.VfsCorrupt;
+    const inner_bytes = e.nbytes / outer_rows;
+    const run_unit = std.math.mul(usize, outer, inner_bytes) catch return error.VfsCorrupt;
+    if (inner_bytes == 0 or run_unit == 0) return error.VfsCorrupt;
+    return .{ .rows = rows, .outer = outer, .inner_bytes = inner_bytes, .run_unit = run_unit };
+}
+
 /// A file's payload, parsed: the header's tensors and which blocks hold each.
 const Decoded = struct {
     arena: std.heap.ArenaAllocator,
@@ -332,30 +352,23 @@ const Decoded = struct {
             if (off != e.nbytes) return error.VfsCorrupt;
             return out;
         }
-        const axis = e.code - 1;
-        if (axis >= e.shape.len) return error.VfsCorrupt;
-        const rows: usize = @intCast(e.shape[axis]);
-        var outer: usize = 1;
-        for (e.shape[0..axis]) |d| outer *= @intCast(d);
-        if (outer * rows == 0) return error.VfsCorrupt;
-        const inner_bytes = e.nbytes / (outer * rows);
+        const rl = try rowLayout(e);
         var at: usize = 0;
         var prev: ?u32 = null;
         for (e.blocks.items) |bi| {
             const sg = segs[bi];
             if (prev != null and sg.group <= prev.?) return error.VfsCorrupt;
             prev = sg.group;
-            const run_unit = outer * inner_bytes;
-            if (sg.bytes.len == 0 or sg.bytes.len % run_unit != 0) return error.VfsCorrupt;
-            const n = sg.bytes.len / run_unit;
-            if (n > rows - at) return error.VfsCorrupt;
-            const run = n * inner_bytes;
-            for (0..outer) |o| @memcpy(out[(o * rows + at) * inner_bytes ..][0..run], sg.bytes[o * run ..][0..run]);
+            if (sg.bytes.len == 0 or sg.bytes.len % rl.run_unit != 0) return error.VfsCorrupt;
+            const n = sg.bytes.len / rl.run_unit;
+            if (n > rl.rows - at) return error.VfsCorrupt;
+            const run = n * rl.inner_bytes;
+            for (0..rl.outer) |o| @memcpy(out[(o * rl.rows + at) * rl.inner_bytes ..][0..run], sg.bytes[o * run ..][0..run]);
             at += n;
             a.free(sg.bytes);
             segs[bi].bytes = &.{};
         }
-        if (at != rows) return error.VfsCorrupt;
+        if (at != rl.rows) return error.VfsCorrupt;
         return out;
     }
 };
@@ -539,27 +552,20 @@ fn fillEntry(vfs: *Vfs, pf: Vfs.PinnedFile, checked: []bool, e: *const Entry, ou
         if (off != e.nbytes) return error.VfsCorrupt;
         return;
     }
-    const axis = e.code - 1;
-    if (axis >= e.shape.len) return error.VfsCorrupt;
-    const rows: usize = @intCast(e.shape[axis]);
-    var outer: usize = 1;
-    for (e.shape[0..axis]) |d| outer *= @intCast(d);
-    if (outer * rows == 0) return error.VfsCorrupt;
-    const inner_bytes = e.nbytes / (outer * rows);
-    const run_unit = outer * inner_bytes;
+    const rl = try rowLayout(e);
     var at: usize = 0;
     var prev: ?u32 = null;
     for (e.blocks.items) |bi| {
         const pl = pf.placed[bi];
         if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
         prev = pl.group;
-        if (pl.len == 0 or pl.len % run_unit != 0) return error.VfsCorrupt;
-        const n = pl.len / run_unit;
-        if (n > rows - at) return error.VfsCorrupt;
-        const run = n * inner_bytes;
+        if (pl.len == 0 or pl.len % rl.run_unit != 0) return error.VfsCorrupt;
+        const n = pl.len / rl.run_unit;
+        if (n > rl.rows - at) return error.VfsCorrupt;
+        const run = n * rl.inner_bytes;
         var h: xxh3.Stream = .{};
-        for (0..outer) |o| {
-            const d = out[(o * rows + at) * inner_bytes ..][0..run];
+        for (0..rl.outer) |o| {
+            const d = out[(o * rl.rows + at) * rl.inner_bytes ..][0..run];
             try vfs.readPlaced(pl, o * run, d);
             if (!pl.verified) h.update(d);
         }
@@ -569,7 +575,7 @@ fn fillEntry(vfs: *Vfs, pf: Vfs.PinnedFile, checked: []bool, e: *const Entry, ou
         }
         at += n;
     }
-    if (at != rows) return error.VfsCorrupt;
+    if (at != rl.rows) return error.VfsCorrupt;
 }
 
 fn loadError(path: []const u8, err: anyerror) anyerror {

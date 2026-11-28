@@ -81,7 +81,11 @@ pub const Loaded = struct {
     }
 
     pub fn count(self: *const Loaded) usize {
-        return self.tensors.count();
+        var n: usize = 0;
+        for (self.tensors.values()) |arr| if (arr.ctx != null) {
+            n += 1;
+        };
+        return n;
     }
 
     /// Borrowed handle for `key`, or null if absent (or already taken via `take`).
@@ -630,10 +634,11 @@ fn roundTripOnStream(s: mlx.mlx_stream) !void {
         try testing.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(loaded.get("empty").?));
     }
 
-    // `take` transfers ownership without disturbing the other entries.
+    // `take` transfers ownership without disturbing the other entries and decrements `count()`.
     const taken = from_file.take("u8").?;
     defer _ = mlx.mlx_array_free(taken);
     try testing.expect(from_file.get("u8") == null);
+    try testing.expectEqual(@as(usize, tensors.len - 1), from_file.count());
     try testing.expectEqualSlices(u8, &u8_vals, bytesOf(taken).?);
 
     // Streaming Sink reads only the requested tensor directly into caller bytes.
