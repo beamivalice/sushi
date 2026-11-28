@@ -15,6 +15,8 @@ pub const Report = struct {
     /// Pipelines now waiting for their first launch.
     made: usize = 0,
     failed: usize = 0,
+    /// Pipelines the job's archive did not hold, made from `sushi.metallib` instead.
+    archive_missed: usize = 0,
     first_error: [160]u8 = undefined,
     first_error_len: usize = 0,
 
@@ -73,6 +75,7 @@ pub const Job = struct {
     archive: ?Archive = null,
     next: std.atomic.Value(usize) = .init(0),
     failed: std.atomic.Value(usize) = .init(0),
+    archive_missed: std.atomic.Value(usize) = .init(0),
     error_claimed: std.atomic.Value(bool) = .init(false),
     first_error: [160]u8 = undefined,
     first_error_len: usize = 0,
@@ -110,15 +113,16 @@ pub const Job = struct {
         defer gpa.free(function);
         switch (r.kind) {
             .source => return error.MetalCompile,
-            .stock => {
+            .stock, .stock_flags => {
                 const lib = job.lib orelse return error.MetalUnavailable;
-                if (job.archive) |arch| return dev.pipelineFromArchive(arch, lib, function, &.{}, &.{}, false);
-                return dev.pipelineOf(lib, function);
-            },
-            .stock_flags => {
-                const lib = job.lib orelse return error.MetalUnavailable;
-                if (job.archive) |arch| return dev.pipelineFromArchive(arch, lib, function, r.flags, r.ints, false);
-                return dev.pipelineOfConstants(lib, function, r.flags, r.ints);
+                // A stock recipe carries no constants, as `writeArchive` adds it.
+                const arch = job.archive orelse return dev.pipelineOfConstants(lib, function, r.flags, r.ints);
+                // A miss is asked for by name: Metal would compile it in silence, and the archive would stay short.
+                return dev.pipelineFromArchive(arch, lib, function, r.flags, r.ints, true) catch {
+                    const p = try dev.pipelineOfConstants(lib, function, r.flags, r.ints);
+                    _ = job.archive_missed.fetchAdd(1, .monotonic);
+                    return p;
+                };
             },
             .marker => unreachable,
         }
@@ -174,7 +178,7 @@ pub fn finish(job: *Job) Report {
         gpa.free(job.skip);
         gpa.destroy(job);
     }
-    var report: Report = .{ .failed = job.failed.load(.acquire) };
+    var report: Report = .{ .failed = job.failed.load(.acquire), .archive_missed = job.archive_missed.load(.acquire) };
     @memcpy(report.first_error[0..job.first_error_len], job.first_error[0..job.first_error_len]);
     report.first_error_len = job.first_error_len;
     for (job.recipes, job.pipelines, job.skip) |r, made, skipped| {
@@ -325,4 +329,17 @@ test "pipeline cache: writeArchive persists stock and specialized pipelines and 
     const report = finish(try startWithArchive(&both, 2, arch));
     try testing.expectEqual(@as(usize, 2), report.made);
     try testing.expectEqual(@as(usize, 0), report.failed);
+    try testing.expectEqual(@as(usize, 0), report.archive_missed);
+
+    // An archive that holds one of the two: the other is still made, from the library, and counted.
+    const short_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/short.bin", .{dir_buf[0..dir_len]}, 0);
+    try testing.expectEqual(@as(usize, 1), try writeArchive(testing.io, &.{r_stock}, short_path));
+    stock.forget(r_stock.key);
+    stock.forget(r_custom.key);
+    const short = try openArchive(short_path);
+    defer short.release();
+    const partial = finish(try startWithArchive(&both, 2, short));
+    try testing.expectEqual(@as(usize, 2), partial.made);
+    try testing.expectEqual(@as(usize, 0), partial.failed);
+    try testing.expectEqual(@as(usize, 1), partial.archive_missed);
 }

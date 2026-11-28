@@ -749,8 +749,11 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
    refused by name and never read partly.
 2. `archive.bin` (`MTLBinaryArchive`, `src/metal.zig`, `src/tensor/pipeline_cache.zig`): the compiled GPU pipeline
    machine code for every recipe in the manifest, written atomically (temp + rename) beside `manifest.bin` whenever
-   missing or after the recipe count grows. It inherits `<scope>-<build>` (binary SHA-256, `sushi.metallib` size/mtime,
-   GPU architecture, OS build, manifest version) and is pruned together with older build directories by `manifest.prune`.
+   missing, after the recipe count grows, or after a load made a recipe it did not hold: a manifest a request wrote
+   again with a pipeline it compiled late names a recipe the archive was not written with, so a load asks the archive
+   for each by name (`Report.archive_missed`) and never takes the manifest's count for the archive's. It inherits
+   `<scope>-<build>` (binary SHA-256, `sushi.metallib` size/mtime, GPU architecture, OS build, manifest version) and
+   is pruned together with older build directories by `manifest.prune`.
    On DeepSeek-V4.1, `initDsv41` writes `manifest.bin` only (`storeManifestOnly`) and `model_load.warmLoad` finalizes
    `archive.bin` once (`finalizeLate`) after vision and served warm complete so all ~1,210+ pipelines land in one pass.
 
@@ -791,8 +794,9 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   recipe are not in it.
 - **Same key.** `Plan.settle` opens `archive.bin` when present (logging a warning and falling back to `sushi.metallib`
   AIR if unreadable) and creates all pipelines on up to 8 worker threads (`(binary archive)` in the `[pipelines]` log
-  line); the inference thread installs them into `pipeline_registry`. Every launch takes its pipeline from the
-  preloaded table (`core.pipelines_preloaded`), logging **0 `[engine] compiled` lines** on a warm load. The engine's
+  line, with `N not in it` when the archive was short: those are made from AIR and the load writes it again); the
+  inference thread installs them into `pipeline_registry`. Every launch takes its pipeline from the preloaded table
+  (`core.pipelines_preloaded`), logging **0 `[engine] compiled` lines** on a warm load. The engine's
   warm forwards are skipped (`WarmScope.mlx` for DeepSeek; `[warm] served requests skipped` for every Cooler arch). A
   reload reads the same recipes again, so `pipeline_registry.putStock` keeps one copy per key, and `encode` allocates
   its buffer once at its exact size so reload loops do not climb in RSS.
