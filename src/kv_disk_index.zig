@@ -93,6 +93,7 @@ pub fn entryIdFromPath(self: *const DiskTier, path: []const u8) ?u64 {
 /// Whether entry `id` is still on the tier, unpoisoned, with a restore point at `pos`: the budget, a cache clear,
 /// a poisoned read or a thinning of the entry's points can each take one away after it was written.
 pub fn holdsPoint(self: *const DiskTier, id: u64, pos: usize) bool {
+    if (pos > std.math.maxInt(u32)) return false;
     for (self.entries.items) |*e| {
         if (e.id != id) continue;
         return !e.poisoned and std.mem.indexOfScalar(u32, e.ssm_positions, @intCast(pos)) != null;
@@ -394,7 +395,7 @@ pub fn diskBytes(self: *const DiskTier) u64 {
 /// point that fits, or dropped whole when none does, so the tier is never left over its cap.
 pub fn enforceBudget(self: *DiskTier) void {
     self.gcToBudget();
-    if (self.max_bytes == 0 or self.total_bytes <= self.max_bytes) return;
+    if (self.max_bytes == 0 or self.total_bytes <= self.max_bytes or self.entries.items.len == 0) return;
     const e = &self.entries.items[0];
     // A poisoned entry cannot be restored; honouring the cap means dropping it, not keeping a cut corpse.
     if (e.poisoned) {
@@ -447,7 +448,7 @@ pub fn entryCutTarget(self: *const DiskTier, e: *const IndexEntry) ?u32 {
 /// its token tail gone. Inherited (linked) files it never billed do not count; the QSA history stays whole.
 pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
     var b: u64 = e.bytes;
-    const keep: usize = (@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens;
+    const keep: usize = @min((@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens, e.chunk_bytes.len);
     for (e.chunk_bytes[keep..], keep..) |cb, i| {
         if (i >= e.inherited_chunks) b -|= cb;
     }
@@ -462,13 +463,15 @@ pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
         for (e.ssm_positions) |pos| {
             if (pos <= p) top = pos;
         }
-        for (e.grown[top / e.grown_span ..], top / e.grown_span..) |gb, i| {
+        const keep_grown: usize = @min(top / e.grown_span, e.grown.len);
+        for (e.grown[keep_grown..], keep_grown..) |gb, i| {
             if (i >= e.inherited_grown) b -|= gb;
         }
     }
     b -|= e.spec_bytes;
-    for (e.spec_segs[e.spec_segs_inherited..]) |sg| b -|= sg.bytes;
-    b -|= @as(u64, e.tokens.len - p) * 4;
+    const spec_inh = @min(e.spec_segs_inherited, e.spec_segs.len);
+    for (e.spec_segs[spec_inh..]) |sg| b -|= sg.bytes;
+    b -|= @as(u64, e.tokens.len -| p) * 4;
     return b;
 }
 
@@ -476,19 +479,23 @@ pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
 /// record and its manifest, and credit the volume and the tier's bill with exactly what left.
 pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
     const e = &self.entries.items[idx];
+    if (p > e.tokens.len) return;
     const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return;
     defer self.allocator.free(dir_abs);
+    const tokens = self.allocator.dupe(u32, e.tokens[0..p]) catch return;
     if (self.writer) |w| w.fence(dir_abs);
     self.dropHeldOf(e.id);
     var freed: u64 = 0;
-    const keep: usize = (@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens;
+    const keep: usize = @min((@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens, e.chunk_bytes.len);
     var name_buf: [32]u8 = undefined;
     for (keep..e.chunk_bytes.len) |i| {
         const name = std.fmt.bufPrint(&name_buf, "c{d:0>6}.safetensors", .{i}) catch continue;
         freed += self.deleteCountFreed(dir_abs, name);
         if (i >= e.inherited_chunks) e.bytes -|= e.chunk_bytes[i];
     }
-    e.chunk_bytes = self.allocator.realloc(e.chunk_bytes, keep) catch e.chunk_bytes;
+    if (keep < e.chunk_bytes.len) {
+        e.chunk_bytes = self.allocator.realloc(e.chunk_bytes, keep) catch e.chunk_bytes;
+    }
     if (e.inherited_chunks > e.chunk_bytes.len) e.inherited_chunks = @intCast(e.chunk_bytes.len);
     var w: usize = 0;
     for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
@@ -517,24 +524,26 @@ pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
     }
     e.rings = self.allocator.realloc(e.rings, w) catch e.rings;
     if (e.grown.len > 0 and e.grown_span > 0) {
-        const segs = p / e.grown_span;
+        const segs: usize = @min(p / e.grown_span, e.grown.len);
         for (e.grown[segs..], segs..) |gb, i| {
             const name = std.fmt.bufPrint(&name_buf, "g{d:0>5}.safetensors", .{i + 1}) catch continue;
             freed += self.deleteCountFreed(dir_abs, name);
             if (i >= e.inherited_grown) e.bytes -|= gb;
         }
-        e.grown = self.allocator.realloc(e.grown, segs) catch e.grown;
+        if (segs < e.grown.len) {
+            e.grown = self.allocator.realloc(e.grown, segs) catch e.grown;
+        }
         if (e.inherited_grown > e.grown.len) e.inherited_grown = @intCast(e.grown.len);
     }
     // The spec describes the whole record; a cut record carries none (as the commit-time cut does).
     freed += self.deleteCountFreed(dir_abs, "spec.safetensors");
-    for (e.spec_segs[e.spec_segs_inherited..], e.spec_segs_inherited..) |sg, j| {
-        _ = sg;
+    for (0..e.spec_segs.len) |j| {
         const name = std.fmt.bufPrint(&name_buf, "p{d:0>5}.safetensors", .{j}) catch continue;
         freed += self.deleteCountFreed(dir_abs, name);
     }
     e.bytes -|= e.spec_bytes;
-    for (e.spec_segs[e.spec_segs_inherited..]) |sg| e.bytes -|= sg.bytes;
+    const spec_inh = @min(e.spec_segs_inherited, e.spec_segs.len);
+    for (e.spec_segs[spec_inh..]) |sg| e.bytes -|= sg.bytes;
     self.allocator.free(e.spec_segs);
     e.spec_segs = &.{};
     e.spec_segs_inherited = 0;
@@ -542,7 +551,6 @@ pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
     e.spec_dflash = null;
     e.spec_mtp = null;
     const tail: u64 = @as(u64, e.tokens.len - p) * 4;
-    const tokens = self.allocator.dupe(u32, e.tokens[0..p]) catch return;
     self.allocator.free(e.tokens);
     e.tokens = tokens;
     e.bytes -|= tail;
@@ -765,7 +773,7 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
     if (chunk_tokens != self.chunk_tokens) return null;
     if (kv_len == 0 or kv_len > n_tokens) return null;
 
-    const n_chunks: u64 = (kv_len + chunk_tokens - 1) / chunk_tokens;
+    const n_chunks: u64 = std.math.divCeil(u64, kv_len, chunk_tokens) catch return null;
     if (chunk_bytes_items.len != n_chunks) return null;
 
     // Validate each chunk file's size against the recorded one. A kill -9
@@ -804,7 +812,11 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
     };
     defer self.allocator.free(raw);
     // Longer is an extend's append that died before its manifest landed: the first `n_tokens` are the record.
-    if (raw.len < n_tokens * 4) {
+    const want_tok_bytes = std.math.mul(u64, n_tokens, 4) catch {
+        self.allocator.free(chunk_bytes);
+        return null;
+    };
+    if (raw.len < want_tok_bytes) {
         self.allocator.free(chunk_bytes);
         return null;
     }
@@ -1022,6 +1034,7 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
         if (spec_dflash == null and spec_mtp == null) {
             self.allocator.free(spec_segs);
             spec_segs = &.{};
+            spec_segs_inherited = 0;
             break :parse_spec;
         }
         spec_bytes = rec_bytes;

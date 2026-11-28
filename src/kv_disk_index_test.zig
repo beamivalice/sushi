@@ -1402,3 +1402,157 @@ test "DiskTier: a lowered budget on a restart cuts a sole hybrid entry to the ch
     try testing.expectEqual(@as(u32, 512), again.entries.items[0].kv_len);
     try testing.expectEqualSlices(u32, &.{512}, again.entries.items[0].ssm_positions);
 }
+
+test "DiskTier: cutting a chunkless recurrent entry and inherited spec segments leaves no OOB panic or orphan files" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-cut-chunkless", 0, 128);
+    defer tier.deinit();
+
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir);
+    try tier.fs.mkdirExclusive(dir);
+
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{dir});
+    defer testing.allocator.free(tpath);
+    try tier.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(&toks), toks.len * 4);
+
+    const p0 = try std.fmt.allocPrint(testing.allocator, "{s}/p00000.safetensors", .{dir});
+    defer testing.allocator.free(p0);
+    const p1 = try std.fmt.allocPrint(testing.allocator, "{s}/p00001.safetensors", .{dir});
+    defer testing.allocator.free(p1);
+    const s256 = try std.fmt.allocPrint(testing.allocator, "{s}/s0000256.safetensors", .{dir});
+    defer testing.allocator.free(s256);
+    const s512 = try std.fmt.allocPrint(testing.allocator, "{s}/s0000512.safetensors", .{dir});
+    defer testing.allocator.free(s512);
+    const stub16: [16]u8 = @splat(0xab);
+    const stub100: [100]u8 = @splat(0xcd);
+    try tier.fs.writeAt(p0, true, 0, &stub16, stub16.len);
+    try tier.fs.writeAt(p1, true, 0, &stub16, stub16.len);
+    try tier.fs.writeAt(s256, true, 0, &stub100, stub100.len);
+    try tier.fs.writeAt(s512, true, 0, &stub100, stub100.len);
+
+    const entry_bytes: u64 = toks.len * 4 + 200 + 16;
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = entry_bytes,
+        .chunk_bytes = try testing.allocator.alloc(u64, 0),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{ 256, 512 }),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{ 100, 100 }),
+        .spec_segs = try testing.allocator.dupe(disk.SideSeg, &.{ .{ .hash = 1, .bytes = 16 }, .{ .hash = 2, .bytes = 16 } }),
+        .spec_segs_inherited = 1,
+        .last_used = 1,
+    });
+    tier.total_bytes = entry_bytes;
+
+    // cutBytes and cutEntryTo must handle chunk_bytes.len == 0 cleanly.
+    const est = tier.cutBytes(&tier.entries.items[0], 256);
+    try testing.expectEqual(@as(u64, 256 * 4 + 100), est);
+
+    tier.cutEntryTo(0, 256);
+    const e = &tier.entries.items[0];
+    try testing.expectEqual(@as(u32, 256), e.kv_len);
+    try testing.expectEqual(@as(usize, 0), e.chunk_bytes.len);
+    try testing.expectEqualSlices(u32, &.{256}, e.ssm_positions);
+    try testing.expectEqual(@as(usize, 0), e.spec_segs.len);
+    try testing.expectEqual(@as(u32, 0), e.spec_segs_inherited);
+    // Both inherited and own spec segments must be removed from the directory.
+    try testing.expect(tier.fs.stat(p0) == null);
+    try testing.expect(tier.fs.stat(p1) == null);
+    try testing.expect(tier.fs.stat(s512) == null);
+    try testing.expect(tier.fs.stat(s256) != null);
+}
+
+test "DiskTier: loadEntry resets spec_segs_inherited on dropped spec and rejects overflowing token counts" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-load-guards", 0, 128);
+    defer tier.deinit();
+
+    // e1: spec sidecar with inherited spec_segs but neither dflash nor mtp metadata.
+    const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(d1);
+    try tier.fs.mkdirExclusive(d1);
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const stub: [16]u8 = @splat(0x55);
+    const files1 = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "tokens.bin", .data = std.mem.sliceAsBytes(&toks) },
+        .{ .name = "c000000.safetensors", .data = &stub },
+        .{ .name = "c000001.safetensors", .data = &stub },
+        .{ .name = "c000002.safetensors", .data = &stub },
+        .{ .name = "c000003.safetensors", .data = &stub },
+        .{ .name = "spec.safetensors", .data = &stub },
+        .{ .name = "p00000.safetensors", .data = &stub },
+        .{ .name = "meta.json", .data = "{\"v\":4,\"kv_len\":512,\"tokens\":512,\"has_tools\":false,\"scheme\":\"off\",\"bits\":0,\"group_size\":0,\"chunk_tokens\":128,\"inherited_chunks\":0,\"bytes\":0,\"chunk_bytes\":[16,16,16,16],\"ssm\":[],\"spec\":{\"bytes\":16,\"segs\":{\"inherited\":1,\"files\":[[16,\"1\"]]}}}" },
+    };
+    for (files1) |f| {
+        const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ d1, f.name });
+        defer testing.allocator.free(p);
+        try tier.fs.writeAt(p, true, 0, f.data, f.data.len);
+    }
+
+    var loaded = tier.loadEntry(1) orelse return error.TestUnexpectedResult;
+    defer tier.freeIndexEntryOwned(&loaded.e);
+    try testing.expectEqual(@as(usize, 0), loaded.e.spec_segs.len);
+    try testing.expectEqual(@as(u32, 0), loaded.e.spec_segs_inherited);
+    _ = tier.cutBytes(&loaded.e, 256);
+
+    // e2: corrupt meta.json with tokens = 2^62 (would overflow n_tokens * 4).
+    const d2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2", .{tier.root});
+    defer testing.allocator.free(d2);
+    try tier.fs.mkdirExclusive(d2);
+    const files2 = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "tokens.bin", .data = &stub },
+        .{ .name = "c000000.safetensors", .data = &stub },
+        .{ .name = "meta.json", .data = "{\"v\":2,\"kv_len\":128,\"tokens\":4611686018427387904,\"has_tools\":false,\"scheme\":\"off\",\"bits\":0,\"group_size\":0,\"chunk_tokens\":128,\"inherited_chunks\":0,\"bytes\":0,\"chunk_bytes\":[16],\"ssm\":[]}" },
+    };
+    for (files2) |f| {
+        const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ d2, f.name });
+        defer testing.allocator.free(p);
+        try tier.fs.writeAt(p, true, 0, f.data, f.data.len);
+    }
+    try testing.expect(tier.loadEntry(2) == null);
+}
+
+test "DiskTier: enforceBudget handles empty entries and holdsPoint handles positions past u32" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-budget-empty", 100, 128);
+    defer tier.deinit();
+    tier.total_bytes = 200;
+    tier.enforceBudget();
+
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2 }),
+        .kv_len = 2,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = 8,
+        .chunk_bytes = try testing.allocator.alloc(u64, 0),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{2}),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{8}),
+        .last_used = 1,
+    });
+    try testing.expect(!tier.holdsPoint(1, @as(usize, std.math.maxInt(u32)) + 1));
+    try testing.expect(tier.holdsPoint(1, 2));
+}
