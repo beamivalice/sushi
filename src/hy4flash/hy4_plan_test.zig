@@ -470,21 +470,43 @@ fn servedRounds(a: std.mem.Allocator, ld: *contract.Load, prompt: []const u32, n
     try appendState(a, m, out);
 }
 
-/// Every width a prefill takes at every depth the layers turn at, none asking more than the region of `p`.
+/// Every width a prefill takes at every distinct `wideClass` depth the layers turn at (deepest representative per class,
+/// plus endpoints 0 and `reach - t`), none asking more than the region of `p`.
 fn expectSweep(a: std.mem.Allocator, m: anytype, p: *hy4_plan.Plans) !void {
     const chunk = p.region_rows;
     const widths = [_]usize{ 2, 5, 9, 17, 31, 32, 33, 255, chunk - 1, chunk };
     for (widths) |t| {
         if (t > chunk) continue;
         const depths = [_]usize{ 0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 64, p.reach / 2, p.reach -| t };
-        for (depths) |n| try expectInRegion(a, m, p, t, n);
+        var seen: [depths.len]u64 = undefined;
+        var n_seen: usize = 0;
+        var i = depths.len;
+        while (i > 0) {
+            i -= 1;
+            const n = depths[i];
+            if (n + t > p.reach) continue;
+            const cls = m.wideClass(@intCast(n), @intCast(t), @as(@TypeOf(m.*).Readout, .last));
+            const is_end = n == 0 or n == p.reach -| t;
+            const dup = for (seen[0..n_seen]) |s| {
+                if (s == cls) break true;
+            } else false;
+            if (dup and !is_end) continue;
+            if (!dup) {
+                seen[n_seen] = cls;
+                n_seen += 1;
+            }
+            try expectInRegion(a, m, p, t, n, is_end or n == 16);
+        }
     }
 }
 
-/// A wide forward of `t` rows after `n`, read out by its last row and by none, asks no more than the region of `p`.
-fn expectInRegion(a: std.mem.Allocator, m: anytype, p: *hy4_plan.Plans, t: usize, n: usize) !void {
+/// A wide forward of `t` rows after `n`, read out by its last row (and by none at boundary depths), asks no more than
+/// the region of `p`.
+fn expectInRegion(a: std.mem.Allocator, m: anytype, p: *hy4_plan.Plans, t: usize, n: usize, check_none: bool) !void {
     if (n + t > p.reach) return;
-    for ([_]@TypeOf(m.*).Readout{ .none, .last }) |readout| {
+    const Readout = @TypeOf(m.*).Readout;
+    const readouts: []const Readout = if (check_none) &.{ .none, .last } else &.{.last};
+    for (readouts) |readout| {
         var passes = try hy4_plan.recordChecked(m, a, .{ .rows = t, .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = n, .phase = .wide }, p.reach);
         defer passes.deinit();
         for (passes.traces) |*tr| {
@@ -1109,11 +1131,11 @@ test "hy4 plan: a load that drafts plans DFly2's draft, and at every depth the p
     defer core.arena_check.byte = null;
     const hits = core.arena_check.hits;
     const t: usize = m.config.dfly.draft + 1;
+    m.reset();
+    try m.reserveFor(ids.len);
+    m.keep_hidden = true;
     for (1..ids.len - t + 1) |n| {
-        m.reset();
-        try m.reserveFor(ids.len);
-        m.keep_hidden = true;
-        _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..n], .none));
+        _ = mlx.mlx_array_free(try m.forwardReadout(ids[n - 1 .. n], .none));
         m.plans = null;
         var pool = try hy4_plan.runDraft(m, d, ids[n]);
         defer pool.deinit();

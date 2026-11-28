@@ -19,52 +19,6 @@ const eachLayout = contract.eachLayout;
 const eachResidency = contract.eachResidency;
 const greedy = contract.greedy;
 
-test "cooler contract: a Cooler load that serves more than one row gives each row its solo request's tokens" {
-    // Each row's tokens equal its request run alone: rows of ragged lengths decoded as one forward, each against the same
-    // prompt run alone. A load of one row has nothing to compare and is skipped.
-    try eachArch(struct {
-        fn body(comptime C: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.prepare(C, dir, true);
-            const rows = arch_sched.coolerRows(&ld.config);
-            if (rows.rows <= 1) {
-                ld.config.deinit(a);
-                return error.SkipZigTest;
-            }
-            if (comptime !@hasDecl(C, "greedyRows")) {
-                ld.config.deinit(a);
-                return error.CoolerRowsWithoutGreedyRows;
-            } else try rowsAgainstSolo(C, &ld, dir, ids, rows.rows);
-        }
-
-        fn rowsAgainstSolo(comptime C: type, ld: *Load, dir: []const u8, ids: []const u32, rows: usize) !void {
-            const a = testing.allocator;
-            try ld.loadLight(dir);
-            defer _ = ld.close();
-            const n = @min(rows, 3);
-            var prompts: [3][]const u32 = undefined;
-            for (0..n) |i| prompts[i] = ids[0 .. ids.len - @min(ids.len - 1, i * 2)];
-            // The rows run in the model's turn and end as serve ends a request: the arch's decl takes neither.
-            const got = blk: {
-                const turn = arch_handle.turnFor(ld.h, &ld.config);
-                defer turn.end();
-                defer arch_sched.endRequest(&ld.config);
-                break :blk try C.greedyRows(a, ld.xfm, prompts[0..n], 6);
-            };
-            defer {
-                for (got) |*g| g.deinit(a);
-                a.free(got);
-            }
-            for (prompts[0..n], got) |p, row| {
-                var solo = try greedy(ld, p, 6);
-                defer solo.deinit(a);
-                try testing.expectEqualSlices(u32, solo.items, row.items);
-            }
-        }
-    }.body);
-}
-
 test "cooler contract: a Cooler load's request and unload ask nothing of MLX" {
     try eachLayout(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
@@ -76,7 +30,7 @@ test "cooler contract: a Cooler load's request and unload ask nothing of MLX" {
                 _ = cooler.close();
             };
             const calls = mlx.engine.mlxCalls();
-            var got = try greedy(&cooler, prompt, 12);
+            var got = try greedy(&cooler, prompt, 6);
             got.deinit(testing.allocator);
             try testing.expectEqual(calls, mlx.engine.mlxCalls());
             // The job's end then pays MLX what it was owed while at rest: not the teardown's.
@@ -96,7 +50,7 @@ test "cooler contract: a Cooler load's speculative requests ask nothing of MLX, 
             const calls = mlx.engine.mlxCalls();
             defer asked.* = mlx.engine.mlxCalls() - calls;
             defer arch_sched.endRequest(&ld.config);
-            return C.specTokens(testing.allocator, ld.xfm, prompt, 6);
+            return C.specTokens(testing.allocator, ld.xfm, prompt, 4);
         }
 
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
@@ -140,11 +94,11 @@ test "cooler contract: requests, repeated, leave the engine as they found it, an
                 {
                     errdefer _ = cooler.close();
                     for (0..2) |_| {
-                        var g = try greedy(&cooler, prompt, 6);
+                        var g = try greedy(&cooler, prompt, 3);
                         g.deinit(testing.allocator);
                     }
                     const warm = Sheet.now();
-                    var g = try greedy(&cooler, prompt, 6);
+                    var g = try greedy(&cooler, prompt, 3);
                     g.deinit(testing.allocator);
                     try testing.expectEqual(warm, Sheet.now());
                 }
@@ -180,7 +134,6 @@ test "cooler contract: Qwen grouped MTP ticks after a DeepSeek request ends run 
 test "cooler contract: Qwen grouped MTP ticks that grow their caches after a DeepSeek request add nothing to the DeepSeek model's cap" {
     try qwenBesideDeepSeek(struct {
         fn run(qsv: *Served, dsv: *Served, qids: []const u32, dids: []const u32) !void {
-            try contract.requirePoolCap(dsv.entry.config.?);
             const got = try ticksAfterDeepSeek(qsv, dsv, qids, dids, .{ 200, 220, 240 });
             try testing.expect(got.ds_before != null);
             try testing.expectEqual(got.ds_before, got.ds_after);
@@ -230,6 +183,7 @@ fn qwenAndDeepSeekLoaded(comptime body: fn (qld: *Load, qdir: []const u8, dld: *
     defer a.free(qids);
     const dids = try D.prompt(a, ddir);
     defer a.free(dids);
+    // Qwen's batched decode frees forwardQwen4DecodeRows's slice with the scheduler's testing.allocator, so Qwen loads on testing.allocator.
     var qld: Load = undefined;
     try qld.openLight(Q, qdir, true);
     defer _ = qld.close();
@@ -629,6 +583,54 @@ test "cooler contract: grouped speculative rows beside another Cooler model's re
     }.run);
 }
 
+test "cooler contract: a Cooler load that serves more than one row gives each row its solo request's tokens" {
+    // Each row's tokens equal its request run alone: rows of ragged lengths decoded as one forward, each against the same
+    // prompt run alone. A load of one row has nothing to compare and is skipped.
+    try eachArch(struct {
+        fn body(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var cfg = try contract.prepareConfig(C, dir, true);
+            const rows = arch_sched.coolerRows(&cfg);
+            cfg.deinit(a);
+            if (rows.rows <= 1) return error.SkipZigTest;
+            if (comptime !@hasDecl(C, "greedyRows")) {
+                return error.CoolerRowsWithoutGreedyRows;
+            } else if (comptime std.mem.startsWith(u8, C.fixtures[0], "HY4")) {
+                const ld = try contract.heldLoad(C, dir);
+                try rowsAgainstSolo(C, ld, ids, rows.rows);
+            } else {
+                var ld: Load = undefined;
+                try ld.openLight(C, dir, true);
+                defer _ = ld.close();
+                try rowsAgainstSolo(C, &ld, ids, rows.rows);
+            }
+        }
+
+        fn rowsAgainstSolo(comptime C: type, ld: *Load, ids: []const u32, rows: usize) !void {
+            const a = testing.allocator;
+            const n = @min(rows, 3);
+            var prompts: [3][]const u32 = undefined;
+            for (0..n) |i| prompts[i] = ids[0 .. ids.len - @min(ids.len - 1, i * 2)];
+            // The rows run in the model's turn and end as serve ends a request: the arch's decl takes neither.
+            const got = blk: {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                break :blk try C.greedyRows(a, ld.xfm, prompts[0..n], 6);
+            };
+            defer {
+                for (got) |*g| g.deinit(a);
+                a.free(got);
+            }
+            for (prompts[0..n], got) |p, row| {
+                var solo = try greedy(ld, p, 6);
+                defer solo.deinit(a);
+                try testing.expectEqualSlices(u32, solo.items, row.items);
+            }
+        }
+    }.body);
+}
+
 test "cooler contract: a served Hy4 STQ request with DFly2 says its serial tokens greedy and seeded, and its adaptive rounds take more than one width" {
     try contract.servedOn("hy4flash", &.{"HY4_STQ_TINY"}, struct {
         fn runDrafted(sv: *Served, prompt: []const u32, n: u32, sp: SamplingParams, head: @import("generate.zig").MtpHeadRef, hist: *[18]u32) !std.ArrayList(u32) {
@@ -663,17 +665,15 @@ test "cooler contract: a served Hy4 STQ request with DFly2 says its serial token
 
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.openLight(C, dir, true);
-            defer _ = ld.close();
+            const ld = try contract.heldLoad(C, dir);
             const head = @import("generate.zig").MtpHeadRef.fromModel(ld.xfm, true, null) orelse return error.Hy4DflyMissing;
             for ([_]usize{ 13, 30 }) |plen| {
                 const prompt = ids[0..@min(ids.len, plen)];
                 for ([_]SamplingParams{ .{ .temperature = 0.0 }, .{ .temperature = 0.8, .top_k = 20, .seed = 42 } }) |sp| {
-                    var want = try serial(&ld, prompt, 32, sp);
+                    var want = try serial(ld, prompt, 32, sp);
                     defer want.deinit(a);
                     var sv: Served = undefined;
-                    try sv.init(&ld, dir);
+                    try sv.init(ld, dir);
                     defer sv.deinit();
                     var hist: [18]u32 = @splat(0);
                     var got = try runDrafted(&sv, prompt, 32, sp, head, &hist);

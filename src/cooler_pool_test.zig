@@ -32,6 +32,26 @@ const serialWith = contract.serialWith;
 const servedOn = contract.servedOn;
 const servedRows = contract.servedRows;
 
+fn requirePoolCapDir(comptime C: type, dir: []const u8) !void {
+    var cfg = try contract.prepareConfig(C, dir, true);
+    defer cfg.deinit(testing.allocator);
+    try contract.requirePoolCap(&cfg);
+}
+
+fn resetQwenHeld(ld: *Load) !void {
+    try ld.xfm.resetCache();
+    if (ld.xfm.ssm_entries) |entries| for (entries) |*e| {
+        e.qsa_reserve_rows = 0;
+        e.qsa_end_rows = 0;
+    };
+    if (comptime @hasField(@TypeOf(ld.xfm.arch_state), "qwen4")) {
+        if (ld.xfm.arch_state.qwen4.mtp) |*m| {
+            m.entry.qsa_reserve_rows = 0;
+            m.entry.qsa_end_rows = 0;
+        }
+    }
+}
+
 test "cooler contract: a Cooler request ends with its pass closed and at most its resting cap free in the pool, and the unload leaves the pool empty" {
     try eachResidency(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
@@ -98,107 +118,6 @@ fn BoundaryLog(comptime D: type) type {
     };
 }
 
-test "cooler contract: a DeepSeek chunk's cache growth is billed from the rows its stores hold at the chunk's boundary, as its stores grow" {
-    try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
-        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            const bills = @import("bills.zig");
-            var ld: Load = undefined;
-            try ld.openLight(D, dir, true);
-            defer _ = ld.close();
-            // Stores no request has bound grow by the policy: a sixteenth in some chunks, the rows asked in others.
-            const prompt = try a.alloc(u32, 3000);
-            defer a.free(prompt);
-            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
-            var run_: D.UnboundChunks = .{};
-            defer run_.deinit(a);
-            try D.unboundChunks(a, ld.xfm, prompt, 64, &run_);
-            const bits = bills.defaultKvBits(&ld.config);
-            var wrong: usize = 0;
-            var grew: usize = 0;
-            var stayed: usize = 0;
-            for (0..run_.at.items.len - 1) |k| {
-                var room: @import("kv_cache.zig").Room = .{};
-                room.rows = run_.stores.items[k].rows;
-                const rows = run_.at.items[k + 1] - run_.at.items[k];
-                const billed = bills.chunkGrowthBytes(&ld.config, bits, rows, run_.at.items[k], room);
-                // Equal, not at most: a bill under what the stores take is a cap a forward exceeds, one over it a refusal
-                // of a request that fits.
-                const took = run_.stores.items[k].madeBy(&run_.stores.items[k + 1]);
-                if (took > 0) grew += 1 else stayed += 1;
-                if (billed != took) {
-                    wrong += 1;
-                    if (wrong <= 6) std.debug.print("cooler contract: the {d}-row chunk at {d}: billed {d} B of growth, its stores took {d} B\n", .{ rows, run_.at.items[k], billed, took });
-                }
-            }
-            // The prompt reaches both: chunks that regrow the stores and chunks that fit the rows they hold.
-            try testing.expect(grew > 0 and stayed > 0);
-            try testing.expectEqual(@as(usize, 0), wrong);
-        }
-    }.run);
-}
-
-test "cooler contract: a DeepSeek request's row stores are made at its last row before its first chunk, and no chunk grows one" {
-    try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
-        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.openLight(D, dir, true);
-            defer _ = ld.close();
-            const prompt = try a.alloc(u32, 3000);
-            defer a.free(prompt);
-            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
-            const Log = BoundaryLog(D);
-            var log: Log = .{ .xfm = ld.xfm };
-            var got = try serialWith(&ld, prompt, 1, .{ .temperature = 0.0 }, .{ .pinned_prefill_chunk = 64, .chunk_width_hook = .{ .ctx = &log, .call = Log.call, .confirm = Log.confirm } });
-            got.deinit(a);
-            if (log.failed) |e| return e;
-            const end = try D.rowStores(ld.xfm);
-            var grown: usize = 0;
-            for (log.stores[0..log.n]) |boundary| {
-                if (!std.mem.eql(u32, &boundary.rows, &end.rows)) grown += 1;
-            }
-            // The bill's own term for them: what a request ending at its last row holds, at pool size classes.
-            const request_end = log.room[0].hold.end;
-            try testing.expect(request_end >= prompt.len and request_end != @import("kv_cache.zig").Room.unbound_end);
-            const reserved = ld.config.dsv41.?.stateReservedBytes(true, request_end);
-            if (end.total() != reserved) std.debug.print("cooler contract: the stores hold {d} B when the request ends, its bill's state term is {d} B\n", .{ end.total(), reserved });
-            try testing.expectEqual(reserved, end.total());
-            if (grown > 0) std.debug.print("cooler contract: the stores hold {d} B when the request ends; {d} of {d} chunk boundaries found them at other row counts, the first at {d} B\n", .{ end.total(), grown, log.n, log.stores[0].total() });
-            try testing.expectEqual(@as(usize, 0), grown);
-            // So no chunk it runs from its first boundary on is billed a growth.
-            const bills = @import("bills.zig");
-            const bits = bills.defaultKvBits(&ld.config);
-            for (0..log.n - 1) |k| try testing.expectEqual(@as(u64, 0), bills.chunkGrowthBytes(&ld.config, bits, log.pos[k + 1] - log.pos[k], log.pos[k], log.room[k]));
-        }
-    }.run);
-}
-
-test "cooler contract: a DeepSeek request whose row stores are made at its last row gives the tokens of one whose stores grow by the policy" {
-    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
-        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.openLight(D, dir, true);
-            defer _ = ld.close();
-            // Long enough that the policy regrows the stores several times; the model's own state, no request having bound its stores.
-            const prompt = try a.alloc(u32, 1500);
-            defer a.free(prompt);
-            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
-            var bound = try greedy(&ld, prompt, 8);
-            defer bound.deinit(a);
-            var grown = blk: {
-                const turn = arch_handle.turnFor(ld.h, &ld.config);
-                defer turn.end();
-                defer arch_sched.endRequest(&ld.config);
-                break :blk try D.greedyUnbound(a, ld.xfm, prompt, 8);
-            };
-            defer grown.deinit(a);
-            try testing.expectEqualSlices(u32, grown.items, bound.items);
-        }
-    }.run);
-}
-
 test "cooler contract: a contract load bills a chunk from what its trunk serves, the facts its load recorded past the parse (a probe serving the arm the parse did not guess) included" {
     try eachArch(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
@@ -223,80 +142,6 @@ test "cooler contract: a contract load bills a chunk from what its trunk serves,
             try testing.expectEqual(served, billed);
         }
     }.run);
-}
-
-test "cooler contract: a long reserved request, plain or speculative, holds no more than its admission bill, prefill and decode" {
-    const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(Q, "prompt") or !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    var ran = false;
-    for ([_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL" }) |env| {
-        if (!fixtureChosen(selection(), env)) continue;
-        const dir = std.mem.span(std.c.getenv(env) orelse continue);
-        try requestWithinBillOn(Q, dir);
-        ran = true;
-    }
-    if (!ran) return error.SkipZigTest;
-}
-
-fn requestWithinBillOn(comptime Q: type, dir: []const u8) !void {
-    const a = testing.allocator;
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.openLight(Q, dir, true);
-    defer _ = ld.close();
-    const bills = @import("bills.zig");
-    // Past the threshold, so the cache reserves the prompt and the whole reply up front.
-    const len: usize = @intCast(@import("kv_cache.zig").KVCache.RESERVE_MIN_TOKENS + 1024);
-    const n: u32 = 1024;
-    const long = try a.alloc(u32, len);
-    defer a.free(long);
-    for (long, 0..) |*t, i| t.* = ids[i % ids.len];
-    const c = &ld.config;
-    const kv = bills.configuredKvQuantFor(c);
-    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-    const chunk = @import("prefill_plan.zig").requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
-    for ([_]bool{ false, true }) |spec| {
-        // The pool parks free buffers up to the cap of the load's sizing, which prices the head where the load runs it: a request's
-        // held bytes are under the bill of the request as the load sizes it.
-        const bill = bills.prefillNeededAtChunk(c, len, n, kv_bits, chunk, .{ .mtp_on = spec or bills.mtpHeadDefaultOn(c) });
-        const turn = arch_handle.turnFor(ld.h, c);
-        defer turn.end();
-        defer arch_sched.endRequest(c);
-        var tok = Tokenizer.initEmpty(a);
-        defer tok.deinit();
-        try ld.xfm.resetCache();
-        mlx.engine.close();
-        mlx.engine.trim();
-        const held0 = mlx.engine.poolTotal();
-        mlx.engine.resetPoolPeak(.process);
-        var mlx0: usize = 0;
-        _ = mlx.mlx_get_active_memory(&mlx0);
-        _ = mlx.mlx_reset_peak_memory();
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
-        defer gen.deinit(a);
-        var emitted: u32 = 0;
-        if (spec) {
-            while (try gen.nextMtp(a)) |r| {
-                emitted += @intCast(r.tokens.len);
-                a.free(r.tokens);
-                if (emitted >= 32) break;
-            }
-        } else while (try gen.next(a)) |_| {
-            emitted += 1;
-            if (emitted >= 32) break;
-        }
-        mlx.engine.close();
-        var mlx_peak: usize = 0;
-        _ = mlx.mlx_get_peak_memory(&mlx_peak);
-        const held = (mlx.engine.poolHeldPeak(.process) -| held0) + (@as(u64, mlx_peak) -| mlx0);
-        if (held > bill) std.debug.print("cooler contract: {s}: a {d}-token request with {d} new tokens (MTP {}) held {d} KB over its {d} KB bill\n", .{ dir, len, n, spec, (held - bill) >> 10, bill >> 10 });
-        try testing.expect(held <= bill);
-    }
 }
 
 test "an MLX Flash-Next prefill with its MTP head holds no more per prompt token than its bill's storage" {
@@ -354,645 +199,6 @@ fn headPrefillWithinStorage(comptime Q: type, dir: []const u8) !void {
     const billed = storage[1] -| storage[0];
     if (grew > billed) std.debug.print("{s}: from {d} to {d} prompt tokens at {d}-row chunks a chunk started on {d} KB more, the billed storage {d} KB more\n", .{ dir, lens[0], lens[1], chunk, grew >> 10, billed >> 10 });
     try testing.expect(grew <= billed);
-}
-
-/// A greedy request's slot, submitted and prefilled as the inference loop runs it (`failPrefill` on a failure).
-/// `refuse_first`: its prefill's first pool buffer is refused, as when it meets a full pool.
-fn servedAdmit(sv: *Served, prompt: []const u32, n: u32, refuse_first: bool) !*Served.scheduler.Slot {
-    const scheduler = Served.scheduler;
-    const sch = &sv.sch;
-    const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = n });
-    for (sch.pending.items, 0..) |p, k| if (p == slot) {
-        _ = sch.pending.orderedRemove(k);
-        break;
-    };
-    if (refuse_first) mlx.engine.fault.arm(1);
-    const prefilled = scheduler.runPrefill(sch, slot);
-    mlx.engine.fault.disarm();
-    prefilled catch |e| scheduler.failPrefill(slot, e);
-    if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(testing.allocator, slot);
-    return slot;
-}
-
-/// One decode tick of the scheduler's decoding slots, as the inference loop runs it (`failTick` on a failure).
-fn servedTick(sv: *Served) void {
-    const scheduler = Served.scheduler;
-    var act: [4]*scheduler.Slot = undefined;
-    var k: usize = 0;
-    for (sv.sch.decoding.items) |s| if (s.joinsTick() and k < act.len) {
-        act[k] = s;
-        k += 1;
-    };
-    if (k > 0) scheduler.runDecodeTick(&sv.sch, act[0..k]) catch |e| scheduler.failTick(act[0..k], e, "[scheduler]");
-    scheduler.cullDecoding(&sv.sch);
-}
-
-test "cooler contract: a served request refused at its prefill's first pool buffer fails alone as TransientCapExceeded; the request after it and one decoding beside it say their solo tokens" {
-    const Body = struct {
-        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.openLight(C, dir, true);
-            defer _ = ld.close();
-            var sv: Served = undefined;
-            try sv.init(&ld, dir);
-            defer sv.deinit();
-            var other: [27]u32 = undefined;
-            for (&other, 0..) |*t, i| t.* = ids[(i * 7 + 3) % ids.len];
-            var refused: [19]u32 = undefined;
-            for (&refused, 0..) |*t, i| t.* = ids[(i * 5 + 1) % ids.len];
-            var f: u32 = 0;
-            var solo = try sv.request(&other, 12, &f);
-            defer solo.deinit(a);
-            // The refused request arrives before the other one is admitted, then after it has decoded three tokens.
-            for ([_]u32{ 0, 3 }) |ticks_before| {
-                errdefer std.debug.print("cooler contract: the refused request arrived after {d} ticks of the other\n", .{ticks_before});
-                var slots: [2]*Served.scheduler.Slot = undefined;
-                var made: usize = 0;
-                defer {
-                    for (slots[0..made]) |s| sv.sch.complete(s);
-                    for (sv.sch.cleanup_queue.items) |s| s.deinit();
-                    sv.sch.cleanup_queue.clearRetainingCapacity();
-                }
-                const other_first = ticks_before > 0;
-                if (other_first) {
-                    slots[made] = try servedAdmit(&sv, &other, 12, false);
-                    made += 1;
-                    for (0..ticks_before) |_| servedTick(&sv);
-                }
-                slots[made] = try servedAdmit(&sv, &refused, 12, true);
-                const r = slots[made];
-                made += 1;
-                if (!other_first) {
-                    slots[made] = try servedAdmit(&sv, &other, 12, false);
-                    made += 1;
-                }
-                const o = if (other_first) slots[0] else slots[1];
-                while (o.joinsTick()) servedTick(&sv);
-                try testing.expectEqualStrings("TransientCapExceeded", r.error_code orelse "served");
-                try testing.expect(o.error_code == null);
-                try testing.expectEqualSlices(u32, solo.items, o.legacy_gen.?.generated_ids.items);
-                try testing.expect(!mlx.errorPending());
-            }
-        }
-    };
-    var ran = false;
-    inline for (.{ .{ "qwen4", "QWEN4_STQ_TINY" }, .{ "dsv41", "DSV41_STQ_TINY" } }) |arm| {
-        if (servedOn(arm[0], &.{arm[1]}, Body.run)) |_| {
-            ran = true;
-        } else |e| if (e != error.SkipZigTest) return e;
-    }
-    if (!ran) return error.SkipZigTest;
-}
-
-test "cooler contract: a pool refusal in one request of a mixed tick fails that request alone by its name and leaves the others their solo tokens" {
-    try qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld: Load = undefined;
-            try ld.openLight(Q, dir, true);
-            defer _ = ld.close();
-            var sv: Served = undefined;
-            try sv.init(&ld, dir);
-            defer sv.deinit();
-            var b: [3][64]u32 = undefined;
-            var p: [3][]u32 = undefined;
-            for (&b, 0..) |*x, i| {
-                p[i] = x[0 .. 21 + 9 * i];
-                for (p[i], 0..) |*t, k| t.* = ids[(k * (7 + 2 * i) + i + 2) % ids.len];
-            }
-            const seeded: SamplingParams = .{ .temperature = 0.8, .top_k = 20, .seed = 5 };
-            const penalised: SamplingParams = .{ .temperature = 0.0, .presence_penalty = 0.5 };
-            var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
-            defer seen.deinit(testing.allocator);
-            // A penalised request decodes serially and two speculative ones run their own rounds: three forwards a tick.
-            try MixedTick.faultSweep(Q, &sv, &.{ .{ .prompt = p[0], .n = 6, .sampling = penalised }, .{ .prompt = p[1], .n = 6, .mtp = true }, .{ .prompt = p[2], .n = 6, .mtp = true, .sampling = seeded } }, &seen);
-            // One of them leaves after two ticks: the sites its commit and drain between the others' ticks add.
-            try MixedTick.faultSweep(Q, &sv, &.{ .{ .prompt = p[0], .n = 6, .sampling = penalised }, .{ .prompt = p[1], .n = 6, .mtp = true, .cancel_at = 2 }, .{ .prompt = p[2], .n = 6, .mtp = true, .sampling = seeded } }, &seen);
-        }
-    }.run);
-}
-
-test "cooler contract: a Cooler request's bill is its larger phase, the prefill's or the decode's, the pool holds each in use under its bill and in all within the load's sized bill and the margin, its cache reserves its last row before its first chunk writes and grows no buffer in decode, and the dearest regrow of the load's own cache is the term, plain and speculative" {
-    const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
-    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    const a = testing.allocator;
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.openLight(Q, dir, true);
-    defer _ = ld.close();
-    const bills = @import("bills.zig");
-    const KV = @import("kv_cache.zig").KVCache;
-    const pool_class = @import("tensor/pool_class.zig");
-    const s = mlx.engine.stream();
-    const c = &ld.config;
-    const kv = bills.configuredKvQuantFor(c);
-    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-    // The last layer that caches rows: the four small buffers it has not yet grown are what a rebuild's peak leaves.
-    var last_kv: u32 = 0;
-    for (0..c.num_hidden_layers) |li| if (c.isKvPerTokenLayer(@intCast(li))) {
-        last_kv = @intCast(li);
-    };
-    var over: usize = 0;
-    // A request of each mode first, so that every shape below is measured as a request after the load's first: the size classes
-    // and tables a process's first request makes once are made here, and the pool is emptied of what they leave free.
-    for ([_]bool{ false, true }) |spec| {
-        const prompt = try a.alloc(u32, 40);
-        defer a.free(prompt);
-        for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
-        const turn = arch_handle.turnFor(ld.h, c);
-        defer turn.end();
-        defer arch_sched.endRequest(c);
-        var tok = Tokenizer.initEmpty(a);
-        defer tok.deinit();
-        try ld.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, 8, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
-        defer gen.deinit(a);
-        if (spec) {
-            while (try gen.nextMtp(a)) |r| a.free(r.tokens);
-        } else while (try gen.next(a) != null) {}
-    }
-    // A reply that regrows the cache from a prompt under the reservation, a short prompt, a long one with a short reply, and one so
-    // long that the MTP head's attention layer, under its selection's mask, is the pool's fullest moment.
-    for ([_]bool{ false, true }) |spec| for ([_]struct { len: usize, n: u32 }{ .{ .len = 40, .n = 300 }, .{ .len = 1984, .n = 128 }, .{ .len = 3000, .n = 64 }, .{ .len = 6000, .n = 64 } }) |req| {
-        const prompt = try a.alloc(u32, req.len);
-        defer a.free(prompt);
-        for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
-        const chunk = prefill_plan.requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, req.len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
-        const warm: bills.WarmPrefix = .{ .mtp_on = spec };
-        const phases = bills.requestPhasesFor(c, req.len, req.n, kv_bits, chunk, warm);
-        const terms = bills.prefillRequestTerms(c, req.len, req.n, kv_bits, chunk, warm);
-        const billed_rows = bills.cacheCapacityTokens(c, req.len, req.n, chunk, bills.getEffectiveContextLength(c), bills.speculativeRowsPastEnd(c, warm), kv_bits);
-        try testing.expectEqual(phases.peak(), bills.requestHeldBytes(c, req.len, req.n, kv_bits, chunk, warm));
-        const turn = arch_handle.turnFor(ld.h, c);
-        defer turn.end();
-        defer arch_sched.endRequest(c);
-        var tok = Tokenizer.initEmpty(a);
-        defer tok.deinit();
-        try ld.xfm.resetCache();
-        mlx.engine.close();
-        mlx.engine.trim();
-        const held0 = mlx.engine.poolTotal();
-        mlx.engine.resetPoolPeak(.process);
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
-        defer gen.deinit(a);
-        mlx.engine.close();
-        const prefill_peak = mlx.engine.poolHeldPeak(.process) -| held0;
-        const prefill_inuse = mlx.engine.poolPeak(.process) -| held0;
-        const held_rows = ld.xfm.cache.residentCapacityTokens();
-        const head_held: usize = if (spec) Q.headCacheTokens(ld.xfm) else 0;
-        const grows = KV.kv_cap_buf_grows;
-        const state_held = Q.stateHeldBytes(ld.xfm);
-        mlx.engine.resetPoolPeak(.process);
-        // The decode: a plain request regrows its cache ahead of each step as the forward does (`growAhead`), here beforehand so
-        // that the regrow's peak past the grown cache is read alone, beside what the step's own forward holds.
-        var dearest: u64 = 0;
-        var events: usize = 0;
-        var later_most: u64 = 0;
-        var decode_peak: u64 = 0;
-        var decode_inuse: u64 = 0;
-        if (spec) {
-            while (try gen.nextMtp(a)) |r| a.free(r.tokens);
-            mlx.engine.close();
-            decode_peak = mlx.engine.poolHeldPeak(.process) -| held0;
-            decode_inuse = mlx.engine.poolPeak(.process) -| held0;
-        } else while (true) {
-            const cache = &ld.xfm.cache;
-            const entry = &cache.entries[last_kv];
-            const old_rows = KV.bufferCapacity(entry.keys.array);
-            const full = entry.offset + 1 > old_rows;
-            mlx.engine.close();
-            const before = mlx.engine.poolHeldPeak(.process);
-            decode_peak = @max(decode_peak, before -| held0);
-            decode_inuse = @max(decode_inuse, mlx.engine.poolPeak(.process) -| held0);
-            if (full) {
-                mlx.engine.trim();
-                mlx.engine.resetPoolPeak(.process);
-                try cache.growAhead(1, s);
-                mlx.engine.close();
-                const peak = mlx.engine.poolPeak(.process);
-                mlx.engine.trim();
-                dearest = @max(dearest, peak -| (mlx.engine.poolTotal() - mlx.engine.poolFree()));
-                var later: u64 = 0;
-                for ([_]mlx.mlx_array{ entry.keys_scales.array, entry.keys_biases.array, entry.values_scales.array, entry.values_biases.array }) |buf| {
-                    const row = mlx.mlx_array_size(buf) * mlx.mlx_array_itemsize(buf) / KV.bufferCapacity(buf);
-                    later += pool_class.poolBytes(KV.bufferCapacity(buf) * row) - pool_class.poolBytes(old_rows * row);
-                }
-                later_most = @max(later_most, later);
-                events += 1;
-            }
-            if (try gen.next(a) == null) break;
-        }
-        mlx.engine.close();
-        decode_peak = @max(decode_peak, mlx.engine.poolHeldPeak(.process) -| held0);
-        decode_inuse = @max(decode_inuse, mlx.engine.poolPeak(.process) -| held0);
-        const head_after: usize = if (spec) Q.headCacheTokens(ld.xfm) else 0;
-        if (held_rows != billed_rows or ld.xfm.cache.residentCapacityTokens() != held_rows or head_after != head_held or KV.kv_cap_buf_grows != grows or Q.stateHeldBytes(ld.xfm) > state_held or terms.decode_regrow_bytes != 0) {
-            over += 1;
-            std.debug.print("cooler contract: a {d}-token prompt + {d} (MTP {}): {d} rows after its prefill against {d} billed, {d} after its decode, {d} buffer grows in the decode, the head {d} -> {d}, the history and head state {d} -> {d} B, regrow billed {d} B\n", .{ req.len, req.n, spec, held_rows, billed_rows, ld.xfm.cache.residentCapacityTokens(), KV.kv_cap_buf_grows - grows, head_held, head_after, state_held, Q.stateHeldBytes(ld.xfm), terms.decode_regrow_bytes });
-        }
-        // Each phase's peak in use is under its own bill. The pool holds the buffers it has freed beside them up to the cap of the
-        // load's sizing (`arch/cooler.forwardCap`: the sizer's reserve, which prices the head where the load runs it, and the one
-        // margin), so the whole is held under the bill of the request as the load sizes it, the head on where the load runs it.
-        const sized = bills.requestPhasesFor(c, req.len, req.n, kv_bits, chunk, .{ .mtp_on = spec or bills.mtpHeadDefaultOn(c) });
-        if (prefill_inuse > phases.prefill or decode_inuse > phases.decode or prefill_peak > sized.prefill + bills.BILL_MARGIN_BYTES or decode_peak > sized.decode + bills.BILL_MARGIN_BYTES) {
-            over += 1;
-            std.debug.print("cooler contract: a {d}-token prompt + {d} (MTP {}): the pool had {d} B in use ({d} B held) in the prefill against {d} B, {d} B in use ({d} B held) in the decode against {d} B\n", .{ req.len, req.n, spec, prefill_inuse, prefill_peak, phases.prefill, decode_inuse, decode_peak, phases.decode });
-        }
-        // The dearest regrow the load's own cache makes is the term, to the buffers a rebuild has not yet grown and the size-class sixteenth.
-        if (!spec and (((events > 0) != (terms.decode_regrow_bytes > 0)) or dearest > terms.decode_regrow_bytes or terms.decode_regrow_bytes > dearest + later_most + terms.decode_regrow_bytes / 16)) {
-            over += 1;
-            std.debug.print("cooler contract: a {d}-token prompt + {d}: {d} regrows, the dearest holds {d} B past the grown cache, billed {d} B\n", .{ req.len, req.n, events, dearest, terms.decode_regrow_bytes });
-        }
-    };
-    try testing.expectEqual(@as(usize, 0), over);
-}
-
-test "cooler contract: a commit hands its checkpoint the QSA history's own rows, the copy it holds is what the bill prices, and the slot's reservation is not pinned" {
-    const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
-    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    const a = testing.allocator;
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.openLight(Q, dir, true);
-    defer _ = ld.close();
-    const bills = @import("bills.zig");
-    const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
-    const c = &ld.config;
-    const kv = bills.configuredKvQuantFor(c);
-    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-    for ([_]bool{ false, true }) |spec| for ([_]struct { len: usize, n: u32 }{ .{ .len = 1000, .n = 6000 }, .{ .len = 3000, .n = 64 } }) |req| {
-        const prompt = try a.alloc(u32, req.len);
-        defer a.free(prompt);
-        for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
-        const warm: bills.WarmPrefix = .{ .mtp_on = spec };
-        const chunk = prefill_plan.requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, req.len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
-        var wide = c.*;
-        wide.pinned_context = 1 << 20;
-        const turn = arch_handle.turnFor(ld.h, c);
-        defer turn.end();
-        defer arch_sched.endRequest(c);
-        var tok = Tokenizer.initEmpty(a);
-        defer tok.deinit();
-        try ld.xfm.resetCache();
-        var opts = if (spec) Q.specOptions(ld.xfm, 0) else Generator.InitOptions{};
-        opts.ssm_checkpoint_stride = 256;
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, opts);
-        defer gen.deinit(a);
-        try testing.expect(gen.ssm_checkpoints.items.len > 0);
-        const cp = &gen.ssm_checkpoints.items[gen.ssm_checkpoints.items.len - 1];
-        const live = gen.ctx.ssm_entries.?;
-        mlx.engine.close();
-        mlx.engine.trim();
-        const before = mlx.engine.poolTotal() - mlx.engine.poolFree();
-        mlx.engine.resetPoolPeak(.process);
-        try qsa_state.commitQsaHistoryToLatest(gen.ssm_checkpoints.items, live, ld.xfm.s);
-        mlx.engine.close();
-        const copied = mlx.engine.poolPeak(.process) -| before;
-        const priced = bills.commitQsaCopyBytes(&wide, cp.pos);
-        const terms = bills.prefillRequestTerms(&wide, req.len, req.n, kv_bits, chunk, warm);
-        errdefer std.debug.print("cooler contract: a {d}-token prompt + {d} (MTP {}): the handoff at {d} rows held {d} B past the slot, priced {d} B, the commit term {d} B\n", .{ req.len, req.n, spec, cp.pos, copied, priced, terms.commit_trim_bytes });
-        try testing.expect(priced > 0);
-        // The bill prices each bank at its size class's sixteenth over its bytes, which a page-rounded buffer stays under.
-        try testing.expect(copied <= priced and priced - copied <= copied / 16);
-        try testing.expect(copied <= terms.commit_trim_bytes);
-        // What the checkpoint keeps is those buffers alone: the slot's reservation goes with the slot.
-        const kept = mlx.engine.poolTotal() - mlx.engine.poolFree() -| before;
-        try testing.expectEqual(copied, kept);
-    };
-}
-
-/// One served request that stops on `stop` after its prompt, asked for `n` tokens: it reserved its whole reply and used
-/// none of it. Its entry is committed to the RAM tier, the SSD record flushed.
-fn stoppedAfterPrompt(sv: *Served, prompt: []const u32, n: u32, stop: u32, mtp: bool) !void {
-    const sch = &sv.sch;
-    const scheduler = Served.scheduler;
-    const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;
-    const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{stop}, .max_tokens = n, .enable_mtp = mtp, .mtp = head });
-    defer {
-        sch.complete(slot);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
-    }
-    _ = sch.pending.orderedRemove(0);
-    try scheduler.runPrefill(sch, slot);
-    if (!scheduler.postPrefillTerminal(sch, slot)) {
-        try sch.decoding.append(testing.allocator, slot);
-        var one = [_]*scheduler.Slot{slot};
-        while (slot.joinsTick()) try scheduler.runDecodeTick(sch, &one);
-        scheduler.cullDecoding(sch);
-    }
-    if (slot.error_code) |e| {
-        std.debug.print("cooler contract: the served request failed ({s})\n", .{e});
-        return error.RequestFailed;
-    }
-    const hc = &sv.entry.prefix_cache.?;
-    hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
-    hc.disk.?.drainWriter();
-}
-
-test "cooler contract: a request that stops far short of its reserved reply commits the rows it holds, so its RAM entry keeps those rows' bytes whatever it reserved and the pool takes the reservation back, plain and speculative" {
-    try qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.open(Q, dir, true);
-            defer _ = ld.close();
-            const KV = @import("kv_cache.zig").KVCache;
-            const prefix_cache = @import("prefix_cache.zig");
-            const prompt = try a.alloc(u32, 1000);
-            defer a.free(prompt);
-            for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
-            // The token the model says after this prompt stops the request at once.
-            var stop: u32 = 0;
-            {
-                var probe: Served = undefined;
-                try probe.init(&ld, dir);
-                defer probe.deinit();
-                var f: u32 = 0;
-                var said = try probe.request(prompt, 1, &f);
-                defer said.deinit(a);
-                stop = said.items[0];
-            }
-            for ([_]bool{ false, true }) |mtp| {
-                // The same request asking for 16 tokens and for 6,000: the entry it commits is the same.
-                var kept: [2]u64 = undefined;
-                var bytes: [2]u64 = undefined;
-                for ([_]u32{ 16, 6000 }, 0..) |n, k| {
-                    var sv: Served = undefined;
-                    try sv.initTiers(&ld, dir, 1 << 30);
-                    defer sv.deinit();
-                    mlx.engine.close();
-                    mlx.engine.trim();
-                    const before = mlx.engine.poolTotal() - mlx.engine.poolFree();
-                    try stoppedAfterPrompt(&sv, prompt, n, stop, mtp);
-                    mlx.engine.close();
-                    mlx.engine.trim();
-                    kept[k] = mlx.engine.poolTotal() - mlx.engine.poolFree() -| before;
-                    const hc = &sv.entry.prefix_cache.?;
-                    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
-                    const e = &hc.entries.items[0];
-                    bytes[k] = hc.residentBytes();
-                    // Every buffer of the entry holds the rows it used, and no more.
-                    var slack: usize = 0;
-                    for (e.snapshot.entries) |*l| {
-                        if (l.initialized and !l.ringed and KV.bufferCapacity(l.keys.array) != l.offset) slack += 1;
-                    }
-                    if (e.mtp) |*m| for (m.snapshot.entries) |*l| {
-                        if (l.initialized and !l.ringed and KV.bufferCapacity(l.keys.array) != l.offset) slack += 1;
-                    };
-                    errdefer std.debug.print("cooler contract: MTP {} asking {d} tokens: {d} buffers of the entry hold more than their rows; its KV is {d} B, the entry bills {d} B, the pool holds {d} B beyond the load\n", .{ mtp, n, slack, prefix_cache.HotPrefixCache.snapshotBytes(&e.snapshot), bytes[k], kept[k] });
-                    try testing.expectEqual(@as(usize, 0), slack);
-                }
-                // The pool holds the entry and no more whatever the request asked: the QSA history a checkpoint keeps is its
-                // rows' own copy, not a view that pins the slot's reservation.
-                errdefer std.debug.print("cooler contract: MTP {}: asking 16 tokens the entry bills {d} B and the pool holds {d} B, asking 6,000 {d} B and {d} B\n", .{ mtp, bytes[0], kept[0], bytes[1], kept[1] });
-                try testing.expectEqual(bytes[0], bytes[1]);
-                try testing.expectEqual(kept[0], kept[1]);
-            }
-        }
-    }.run);
-}
-
-test "cooler contract: a prefill cancelled between two chunks commits the rows it forwarded and no reservation, as a finished request does" {
-    try qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.open(Q, dir, true);
-            defer _ = ld.close();
-            const KV = @import("kv_cache.zig").KVCache;
-            const prompt = try a.alloc(u32, 20000);
-            defer a.free(prompt);
-            for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
-            var sv: Served = undefined;
-            try sv.initTiers(&ld, dir, 1 << 30);
-            defer sv.deinit();
-            const scheduler = Served.scheduler;
-            const sch = &sv.sch;
-            const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 6000 });
-            defer {
-                sch.complete(slot);
-                for (sch.cleanup_queue.items) |s| s.deinit();
-                sch.cleanup_queue.clearRetainingCapacity();
-            }
-            _ = sch.pending.orderedRemove(0);
-            scheduler.cancel_after_chunks_for_test = 1;
-            defer scheduler.cancel_after_chunks_for_test = null;
-            try testing.expectError(error.Cancelled, scheduler.runPrefill(sch, slot));
-            scheduler.commitCancelledAtCleanup(sch, slot, scheduler.commitSlotIfApplicable);
-            const hc = &sv.entry.prefix_cache.?;
-            hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
-            hc.disk.?.drainWriter();
-            try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
-            const e = &hc.entries.items[0];
-            var rows: usize = 0;
-            var slack: usize = 0;
-            for (e.snapshot.entries) |*l| {
-                if (!l.initialized or l.ringed) continue;
-                rows = @max(rows, @as(usize, @intCast(l.offset)));
-                if (KV.bufferCapacity(l.keys.array) != l.offset) slack += 1;
-            }
-            errdefer std.debug.print("cooler contract: the entry a prefill cancelled after {d} of 20000 rows committed holds {d} rows, {d} of its buffers hold more than their rows\n", .{ slot.prefill_computed, rows, slack });
-            try testing.expect(rows > 0 and rows < prompt.len);
-            try testing.expectEqual(@as(usize, slot.prefill_computed), rows);
-            try testing.expectEqual(@as(usize, 0), slack);
-        }
-    }.run);
-}
-
-test "cooler contract: a speculative request whose reply ends at a cache step grows its KV and its draft head's KV no further than the rows its bill prices" {
-    const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
-    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    const a = testing.allocator;
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.openLight(Q, dir, true);
-    defer _ = ld.close();
-    const bills = @import("bills.zig");
-    const depth_bounds = @import("mtp_depth_bounds.zig");
-    const saved = depth_bounds.active;
-    defer depth_bounds.active = saved;
-    depth_bounds.active = .{ .min = 6, .max = 6 };
-    var buf: [1280]u32 = undefined;
-    for (&buf, 0..) |*t, i| t.* = ids[i % ids.len];
-    const ctx: u64 = bills.getEffectiveContextLength(&ld.config);
-    var over: usize = 0;
-    // A reply that ends at, or a draft block short of, a 256-row step and a +25% step.
-    for ([_]u32{ 256, 1280 }) |end| {
-        const prompt = buf[0 .. end - 32];
-        for ([_]u32{ 0, 1, 6 }) |less| {
-            const n: u32 = 32 - less;
-            const billed = bills.cacheCapacityTokens(&ld.config, prompt.len, n, ld.config.prefillStartWidth(), ctx, bills.speculativeRowsPastEnd(&ld.config, .{ .mtp_on = true }), bills.defaultKvBits(&ld.config));
-            const turn = arch_handle.turnFor(ld.h, &ld.config);
-            defer turn.end();
-            defer arch_sched.endRequest(&ld.config);
-            var tok = Tokenizer.initEmpty(a);
-            defer tok.deinit();
-            try ld.xfm.resetCache();
-            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
-            defer gen.deinit(a);
-            var head: usize = 0;
-            while (try gen.nextMtp(a)) |r| {
-                a.free(r.tokens);
-                if (gen.mtp_cache) |*mc| mc.activate();
-                head = @max(head, Q.headCacheTokens(ld.xfm));
-            }
-            const trunk_rows = ld.xfm.cache.residentCapacityTokens();
-            if (head > billed or trunk_rows > billed) {
-                over += 1;
-                std.debug.print("cooler contract: prompt {d} + max_tokens {d}: KV capacity {d} rows, the head's {d}, past the {d} its bill prices\n", .{ prompt.len, n, trunk_rows, head, billed });
-            }
-        }
-    }
-    try testing.expectEqual(@as(usize, 0), over);
-}
-
-test "cooler contract: a speculative request's growth commit, less its resident KV as admission reads it, never drops below what its KV, histories and draft head still grow" {
-    const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(Q, "stateHeldBytes")) return error.SkipZigTest;
-    try mlx.requireGpu();
-    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
-    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was_enabled);
-    const a = testing.allocator;
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.openLight(Q, dir, true);
-    defer _ = ld.close();
-    const bills = @import("bills.zig");
-    const outstandingGrowth = @import("slot_admission.zig").outstandingGrowth;
-    const depth_bounds = @import("mtp_depth_bounds.zig");
-    const saved = depth_bounds.active;
-    defer depth_bounds.active = saved;
-    depth_bounds.active = .{ .min = 6, .max = 6 };
-    var buf: [1000]u32 = undefined;
-    for (&buf, 0..) |*t, i| t.* = ids[i % ids.len];
-    const kv = ld.xfm.cache.config;
-    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-    var under: usize = 0;
-    for ([_]u32{ 256, 1280 }) |end| {
-        const prompt: []const u32 = if (end == 1280) &buf else ids[0..@min(ids.len, 9)];
-        for ([_]u32{ 0, 6 }) |less| {
-            const n: u32 = end - @as(u32, @intCast(prompt.len)) - less;
-            const commit = bills.admissionCommitBytes(&ld.config, prompt.len, n, kv_bits, ld.config.prefillStartWidth(), .{ .mtp_on = true });
-            const turn = arch_handle.turnFor(ld.h, &ld.config);
-            defer turn.end();
-            defer arch_sched.endRequest(&ld.config);
-            var tok = Tokenizer.initEmpty(a);
-            defer tok.deinit();
-            try ld.xfm.resetCache();
-            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
-            defer gen.deinit(a);
-            // At each round's end: what admission holds outstanding (the slot side reads the trunk's KV as resident), and
-            // everything the request's storage holds.
-            var points: std.ArrayList([2]u64) = .empty;
-            defer points.deinit(a);
-            while (true) {
-                if (gen.mtp_cache) |*mc| mc.activate();
-                const trunk_kv = ld.xfm.cache.residentBytes();
-                try points.append(a, .{ outstandingGrowth(commit, trunk_kv), trunk_kv + Q.stateHeldBytes(ld.xfm) });
-                const r = try gen.nextMtp(a) orelse break;
-                a.free(r.tokens);
-            }
-            var peak: u64 = 0;
-            var i = points.items.len;
-            while (i > 0) {
-                i -= 1;
-                const p = points.items[i];
-                peak = @max(peak, p[1]);
-                if (p[0] < peak - p[1]) {
-                    under += 1;
-                    std.debug.print("cooler contract: prompt {d} + max_tokens {d}, round {d}: {d} B outstanding, {d} B still to grow\n", .{ prompt.len, n, i, p[0], peak - p[1] });
-                    break;
-                }
-            }
-        }
-    }
-    try testing.expectEqual(@as(usize, 0), under);
-}
-
-test "cooler contract: a served request, plain or speculative, solo or joined, short or past a chunk, holds no more in use than the exact part of its bill" {
-    try eachQwenServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            const bills = @import("bills.zig");
-            const depth_bounds = @import("mtp_depth_bounds.zig");
-            const saved = depth_bounds.active;
-            defer depth_bounds.active = saved;
-            var ld: Load = undefined;
-            try ld.openLight(Q, dir, true);
-            defer _ = ld.close();
-            var sv: Served = undefined;
-            try sv.init(&ld, dir);
-            defer sv.deinit();
-            const c = &ld.config;
-            const kv = bills.configuredKvQuantFor(c);
-            const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-            const chunk: u64 = c.prefillStartWidth();
-            // The unnamed small tensors of a request: well under one recurrent state set.
-            const small: u64 = 4 << 20;
-            const long = try a.alloc(u32, chunk + 1);
-            defer a.free(long);
-            for (long, 0..) |*t, i| t.* = ids[(i * 7) % ids.len];
-            var other: [9]u32 = undefined;
-            for (&other, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
-            const n: u32 = 16;
-            var over: usize = 0;
-            const Ask = struct { sv: *Served, prompts: []const []const u32, n: u32, mtp: bool };
-            // Depth 1 verifies two rows (the fold), depth 6 seven (the replay).
-            for ([_]?u32{ null, 1, 6 }) |depth| for ([_][]const u32{ ids[0..@min(ids.len, 9)], long }) |p| for ([_]usize{ 1, 2 }) |rows| {
-                if (rows == 2 and p.len > 9) continue;
-                const mtp = depth != null;
-                if (depth) |d| depth_bounds.active = .{ .min = d, .max = d };
-                defer depth_bounds.active = saved;
-                const prompts = [2][]const u32{ p, &other };
-                var exact: u64 = 0;
-                for (prompts[0..rows]) |q| exact += bills.requestHeldBytes(c, q.len, n, kv_bits, chunk, .{ .mtp_on = mtp });
-                const asked = try inUsePeak(Ask{ .sv = &sv, .prompts = prompts[0..rows], .n = n, .mtp = mtp }, struct {
-                    fn go(q: Ask) !void {
-                        if (q.prompts.len == 1) {
-                            var f: u32 = 0;
-                            var got = try q.sv.requestWith(q.prompts[0], q.n, .{ .temperature = 0.0 }, q.mtp, &f);
-                            got.deinit(testing.allocator);
-                        } else {
-                            var o: [2]std.ArrayList(u32) = undefined;
-                            try servedRows(q.sv, q.prompts[0..2].*, q.n, q.mtp, &o);
-                            for (&o) |*x| x.deinit(testing.allocator);
-                        }
-                    }
-                }.go);
-                if (asked > exact + small) {
-                    over += 1;
-                    std.debug.print("cooler contract: {s}: {d} row(s) of a {d}-token prompt + {d}, depth {?d}: {d} KB in use at the peak, {d} KB past the exact bill ({d} KB)\n", .{ dir, rows, p.len, n, depth, asked >> 10, (asked - exact) >> 10, exact >> 10 });
-                }
-            };
-            try testing.expectEqual(@as(usize, 0), over);
-        }
-    }.run);
 }
 
 /// A box whose free memory is `base` plus what the decoder pools gave back, less a resident pack's union workspace (as
@@ -1126,13 +332,13 @@ test "cooler contract: a DeepSeek prefill that releases decoder pools keeps them
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try requirePoolCapDir(D, dir);
     const a = testing.allocator;
     const ids = try D.prompt(a, dir);
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
     defer _ = ld.close();
-    try contract.requirePoolCap(&ld.config);
     if ((arch_sched.rowCap(&ld.config) orelse 1) < 2) return error.SkipZigTest;
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const xfm = arch_handle.trunk(ld.h);
@@ -1644,13 +850,13 @@ test "cooler contract: a DeepSeek decode whose read-back of a released pool is r
     defer test_support.restoreEngine(was_enabled);
     defer mlx.engine.fault.disarm();
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try requirePoolCapDir(D, dir);
     const a = testing.allocator;
     const ids = try D.prompt(a, dir);
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
     defer _ = ld.close();
-    try contract.requirePoolCap(&ld.config);
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const xfm = arch_handle.trunk(ld.h);
     const engine = xfm.expert_stream.?;
@@ -1765,13 +971,13 @@ test "cooler contract: a DeepSeek layer left released with no union workspace is
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try requirePoolCapDir(D, dir);
     const a = testing.allocator;
     const ids = try D.prompt(a, dir);
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
     defer _ = ld.close();
-    try contract.requirePoolCap(&ld.config);
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const engine = arch_handle.trunk(ld.h).expert_stream.?;
     var sv: Served = undefined;
@@ -1841,13 +1047,13 @@ test "cooler contract: a DeepSeek decode forward reads back every pool its prefi
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try requirePoolCapDir(D, dir);
     const a = testing.allocator;
     const ids = try D.prompt(a, dir);
     defer a.free(ids);
     var ld: Load = undefined;
     try ld.openLight(D, dir, true);
     defer _ = ld.close();
-    try contract.requirePoolCap(&ld.config);
     const borrow = @import("dsv41/dsv41_borrow.zig");
     const pool_class = @import("tensor/pool_class.zig");
     const xfm = arch_handle.trunk(ld.h);
@@ -1903,12 +1109,12 @@ test "cooler contract: a DeepSeek request admitted while an earlier borrower's p
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try requirePoolCapDir(D, dir);
     const bills = @import("bills.zig");
     const borrow = @import("dsv41/dsv41_borrow.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, true);
     defer lease.close();
-    try contract.requirePoolCap(&lease.ld.config);
     const engine = lease.engine;
     const config = &lease.ld.config;
     const m = @import("dsv41/dsv41_state.zig").modelOf(arch_handle.trunk(lease.ld.h)).?;
@@ -1999,11 +1205,11 @@ test "cooler contract: a DeepSeek prefill's chunk width holds where it held befo
     mlx.engine.enabled = true;
     defer test_support.restoreEngine(was_enabled);
     const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    try requirePoolCapDir(D, dir);
     const bills = @import("bills.zig");
     var lease: LentLease = undefined;
     try lease.open(dir, true);
     defer lease.close();
-    try contract.requirePoolCap(&lease.ld.config);
     const engine = lease.engine;
     const config = &lease.ld.config;
     // The working set is the ceiling the width reads, whatever wired limit the box declares.
@@ -2051,57 +1257,285 @@ test "cooler contract: a DeepSeek prefill's chunk width holds where it held befo
     try testing.expectEqual(chunk, picked);
 }
 
-/// A request whose prompt reaches `generate` as one token: a full hot-cache match leaves `full_prompt[hot_matched..]`
-/// one token long, and its cache must be bound at the request's end like any other.
-fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
-    try mlx.requireGpu();
-    const was_enabled = mlx.engine.enabled;
-    mlx.engine.enabled = cooler;
-    defer test_support.restoreEngine(was_enabled);
-    const a = testing.allocator;
-    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
-    const ids = try Q.prompt(a, dir);
-    defer a.free(ids);
-    var ld: Load = undefined;
-    try ld.openLight(Q, dir, cooler);
-    defer _ = ld.close();
-    const bills = @import("bills.zig");
-    const c = &ld.config;
-    const kv = bills.configuredKvQuantFor(c);
-    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-    const chunk: u64 = c.prefillStartWidth();
-    const n: u32 = 520;
-    const one = [_]u32{ids[0]};
-    const turn = arch_handle.turnFor(ld.h, c);
-    defer turn.end();
-    defer arch_sched.endRequest(c);
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.deinit();
-    try ld.xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, &one, n, .{ .temperature = 0.0 }, &.{}, .{});
-    defer gen.deinit(a);
-    var steps: usize = 0;
-    while (try gen.next(a)) |_| steps += 1;
-    var held: usize = 0;
-    for (ld.xfm.cache.entries) |entry| if (entry.initialized) {
-        held = @max(held, @import("kv_cache.zig").KVCache.bufferCapacity(entry.keys.array));
+test "cooler contract: a pool refusal in one request of a mixed tick fails that request alone by its name and leaves the others their solo tokens" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            var ld: Load = undefined;
+            try ld.openLight(Q, dir, true);
+            defer _ = ld.close();
+            var sv: Served = undefined;
+            try sv.init(&ld, dir);
+            defer sv.deinit();
+            var b: [3][64]u32 = undefined;
+            var p: [3][]u32 = undefined;
+            for (&b, 0..) |*x, i| {
+                p[i] = x[0 .. 21 + 9 * i];
+                for (p[i], 0..) |*t, k| t.* = ids[(k * (7 + 2 * i) + i + 2) % ids.len];
+            }
+            const seeded: SamplingParams = .{ .temperature = 0.8, .top_k = 20, .seed = 5 };
+            const penalised: SamplingParams = .{ .temperature = 0.0, .presence_penalty = 0.5 };
+            var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+            defer seen.deinit(testing.allocator);
+            // A penalised request decodes serially and two speculative ones run their own rounds: three forwards a tick.
+            try MixedTick.faultSweep(Q, &sv, &.{ .{ .prompt = p[0], .n = 6, .sampling = penalised }, .{ .prompt = p[1], .n = 6, .mtp = true }, .{ .prompt = p[2], .n = 6, .mtp = true, .sampling = seeded } }, &seen);
+            // One of them leaves after two ticks: the sites its commit and drain between the others' ticks add.
+            try MixedTick.faultSweep(Q, &sv, &.{ .{ .prompt = p[0], .n = 6, .sampling = penalised }, .{ .prompt = p[1], .n = 6, .mtp = true, .cancel_at = 2 }, .{ .prompt = p[2], .n = 6, .mtp = true, .sampling = seeded } }, &seen);
+        }
+    }.run);
+}
+
+test "cooler contract: a served request, plain or speculative, solo or joined, short or past a chunk, holds no more in use than the exact part of its bill" {
+    try eachQwenServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const bills = @import("bills.zig");
+            const depth_bounds = @import("mtp_depth_bounds.zig");
+            const saved = depth_bounds.active;
+            defer depth_bounds.active = saved;
+            var ld: Load = undefined;
+            try ld.openLight(Q, dir, true);
+            defer _ = ld.close();
+            var sv: Served = undefined;
+            try sv.init(&ld, dir);
+            defer sv.deinit();
+            const c = &ld.config;
+            const kv = bills.configuredKvQuantFor(c);
+            const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+            const chunk: u64 = c.prefillStartWidth();
+            // The unnamed small tensors of a request: well under one recurrent state set.
+            const small: u64 = 4 << 20;
+            const long = try a.alloc(u32, chunk + 1);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[(i * 7) % ids.len];
+            var other: [9]u32 = undefined;
+            for (&other, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+            const n: u32 = 16;
+            var over: usize = 0;
+            const Ask = struct { sv: *Served, prompts: []const []const u32, n: u32, mtp: bool };
+            // Depth 1 verifies two rows (the fold), depth 6 seven (the replay).
+            for ([_]?u32{ null, 1, 6 }) |depth| for ([_][]const u32{ ids[0..@min(ids.len, 9)], long }) |p| for ([_]usize{ 1, 2 }) |rows| {
+                if (rows == 2 and p.len > 9) continue;
+                const mtp = depth != null;
+                if (depth) |d| depth_bounds.active = .{ .min = d, .max = d };
+                defer depth_bounds.active = saved;
+                const prompts = [2][]const u32{ p, &other };
+                var exact: u64 = 0;
+                for (prompts[0..rows]) |q| exact += bills.requestHeldBytes(c, q.len, n, kv_bits, chunk, .{ .mtp_on = mtp });
+                const asked = try inUsePeak(Ask{ .sv = &sv, .prompts = prompts[0..rows], .n = n, .mtp = mtp }, struct {
+                    fn go(q: Ask) !void {
+                        if (q.prompts.len == 1) {
+                            var f: u32 = 0;
+                            var got = try q.sv.requestWith(q.prompts[0], q.n, .{ .temperature = 0.0 }, q.mtp, &f);
+                            got.deinit(testing.allocator);
+                        } else {
+                            var o: [2]std.ArrayList(u32) = undefined;
+                            try servedRows(q.sv, q.prompts[0..2].*, q.n, q.mtp, &o);
+                            for (&o) |*x| x.deinit(testing.allocator);
+                        }
+                    }
+                }.go);
+                if (asked > exact + small) {
+                    over += 1;
+                    std.debug.print("cooler contract: {s}: {d} row(s) of a {d}-token prompt + {d}, depth {?d}: {d} KB in use at the peak, {d} KB past the exact bill ({d} KB)\n", .{ dir, rows, p.len, n, depth, asked >> 10, (asked - exact) >> 10, exact >> 10 });
+                }
+            };
+            try testing.expectEqual(@as(usize, 0), over);
+        }
+    }.run);
+}
+
+/// A greedy request's slot, submitted and prefilled as the inference loop runs it (`failPrefill` on a failure).
+/// `refuse_first`: its prefill's first pool buffer is refused, as when it meets a full pool.
+fn servedAdmit(sv: *Served, prompt: []const u32, n: u32, refuse_first: bool) !*Served.scheduler.Slot {
+    const scheduler = Served.scheduler;
+    const sch = &sv.sch;
+    const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = n });
+    for (sch.pending.items, 0..) |p, k| if (p == slot) {
+        _ = sch.pending.orderedRemove(k);
+        break;
     };
-    const st = bills.cacheStorage(c, 1, n, kv_bits, chunk, .{});
-    if (held > st.rows) std.debug.print("cooler contract: cooler {}: a 1-token prompt, {d} decoded, end_tokens {d}: the cache holds {d} rows, the bill prices {d}\n", .{ cooler, steps, ld.xfm.cache.end_tokens, held, st.rows });
-    try testing.expect(ld.xfm.cache.end_tokens >= 1 + n);
-    try testing.expect(held <= st.rows);
+    if (refuse_first) mlx.engine.fault.arm(1);
+    const prefilled = scheduler.runPrefill(sch, slot);
+    mlx.engine.fault.disarm();
+    prefilled catch |e| scheduler.failPrefill(slot, e);
+    if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(testing.allocator, slot);
+    return slot;
 }
 
-test "cooler contract: a Qwen request reaching generate as one token holds no more cache rows than its bill, on Cooler" {
-    const Q = ContractOf("qwen4");
-    if (comptime !@hasDecl(Q, "prompt")) return error.SkipZigTest;
-    try oneTokenRequestHeld(Q, true);
+/// One decode tick of the scheduler's decoding slots, as the inference loop runs it (`failTick` on a failure).
+fn servedTick(sv: *Served) void {
+    const scheduler = Served.scheduler;
+    var act: [4]*scheduler.Slot = undefined;
+    var k: usize = 0;
+    for (sv.sch.decoding.items) |s| if (s.joinsTick() and k < act.len) {
+        act[k] = s;
+        k += 1;
+    };
+    if (k > 0) scheduler.runDecodeTick(&sv.sch, act[0..k]) catch |e| scheduler.failTick(act[0..k], e, "[scheduler]");
+    scheduler.cullDecoding(&sv.sch);
 }
 
-const dsv41_tinies: []const [:0]const u8 = &.{ "DSV41_STQ_TINY", "DSV41_TINY" };
+test "cooler contract: a served request refused at its prefill's first pool buffer fails alone as TransientCapExceeded; the request after it and one decoding beside it say their solo tokens" {
+    const Body = struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var ld: Load = undefined;
+            try ld.openLight(C, dir, true);
+            defer _ = ld.close();
+            var sv: Served = undefined;
+            try sv.init(&ld, dir);
+            defer sv.deinit();
+            var other: [27]u32 = undefined;
+            for (&other, 0..) |*t, i| t.* = ids[(i * 7 + 3) % ids.len];
+            var refused: [19]u32 = undefined;
+            for (&refused, 0..) |*t, i| t.* = ids[(i * 5 + 1) % ids.len];
+            var f: u32 = 0;
+            var solo = try sv.request(&other, 12, &f);
+            defer solo.deinit(a);
+            // The refused request arrives before the other one is admitted, then after it has decoded three tokens.
+            for ([_]u32{ 0, 3 }) |ticks_before| {
+                errdefer std.debug.print("cooler contract: the refused request arrived after {d} ticks of the other\n", .{ticks_before});
+                var slots: [2]*Served.scheduler.Slot = undefined;
+                var made: usize = 0;
+                defer {
+                    for (slots[0..made]) |s| sv.sch.complete(s);
+                    for (sv.sch.cleanup_queue.items) |s| s.deinit();
+                    sv.sch.cleanup_queue.clearRetainingCapacity();
+                }
+                const other_first = ticks_before > 0;
+                if (other_first) {
+                    slots[made] = try servedAdmit(&sv, &other, 12, false);
+                    made += 1;
+                    for (0..ticks_before) |_| servedTick(&sv);
+                }
+                slots[made] = try servedAdmit(&sv, &refused, 12, true);
+                const r = slots[made];
+                made += 1;
+                if (!other_first) {
+                    slots[made] = try servedAdmit(&sv, &other, 12, false);
+                    made += 1;
+                }
+                const o = if (other_first) slots[0] else slots[1];
+                while (o.joinsTick()) servedTick(&sv);
+                try testing.expectEqualStrings("TransientCapExceeded", r.error_code orelse "served");
+                try testing.expect(o.error_code == null);
+                try testing.expectEqualSlices(u32, solo.items, o.legacy_gen.?.generated_ids.items);
+                try testing.expect(!mlx.errorPending());
+            }
+        }
+    };
+    var ran = false;
+    inline for (.{ .{ "qwen4", "QWEN4_STQ_TINY" }, .{ "dsv41", "DSV41_STQ_TINY" } }) |arm| {
+        if (servedOn(arm[0], &.{arm[1]}, Body.run)) |_| {
+            ran = true;
+        } else |e| if (e != error.SkipZigTest) return e;
+    }
+    if (!ran) return error.SkipZigTest;
+}
+
+test "cooler contract: a DeepSeek chunk's cache growth is billed from the rows its stores hold at the chunk's boundary, as its stores grow" {
+    try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
+        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const bills = @import("bills.zig");
+            var ld: Load = undefined;
+            try ld.openLight(D, dir, true);
+            defer _ = ld.close();
+            // Stores no request has bound grow by the policy: a sixteenth in some chunks, the rows asked in others.
+            const prompt = try a.alloc(u32, 3000);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+            var run_: D.UnboundChunks = .{};
+            defer run_.deinit(a);
+            try D.unboundChunks(a, ld.xfm, prompt, 64, &run_);
+            const bits = bills.defaultKvBits(&ld.config);
+            var wrong: usize = 0;
+            var grew: usize = 0;
+            var stayed: usize = 0;
+            for (0..run_.at.items.len - 1) |k| {
+                var room: @import("kv_cache.zig").Room = .{};
+                room.rows = run_.stores.items[k].rows;
+                const rows = run_.at.items[k + 1] - run_.at.items[k];
+                const billed = bills.chunkGrowthBytes(&ld.config, bits, rows, run_.at.items[k], room);
+                // Equal, not at most: a bill under what the stores take is a cap a forward exceeds, one over it a refusal
+                // of a request that fits.
+                const took = run_.stores.items[k].madeBy(&run_.stores.items[k + 1]);
+                if (took > 0) grew += 1 else stayed += 1;
+                if (billed != took) {
+                    wrong += 1;
+                    if (wrong <= 6) std.debug.print("cooler contract: the {d}-row chunk at {d}: billed {d} B of growth, its stores took {d} B\n", .{ rows, run_.at.items[k], billed, took });
+                }
+            }
+            // The prompt reaches both: chunks that regrow the stores and chunks that fit the rows they hold.
+            try testing.expect(grew > 0 and stayed > 0);
+            try testing.expectEqual(@as(usize, 0), wrong);
+        }
+    }.run);
+}
+
+test "cooler contract: a DeepSeek request's row stores are made at its last row before its first chunk, and no chunk grows one" {
+    try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
+        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var ld: Load = undefined;
+            try ld.openLight(D, dir, true);
+            defer _ = ld.close();
+            const prompt = try a.alloc(u32, 3000);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+            const Log = BoundaryLog(D);
+            var log: Log = .{ .xfm = ld.xfm };
+            var got = try serialWith(&ld, prompt, 1, .{ .temperature = 0.0 }, .{ .pinned_prefill_chunk = 64, .chunk_width_hook = .{ .ctx = &log, .call = Log.call, .confirm = Log.confirm } });
+            got.deinit(a);
+            if (log.failed) |e| return e;
+            const end = try D.rowStores(ld.xfm);
+            var grown: usize = 0;
+            for (log.stores[0..log.n]) |boundary| {
+                if (!std.mem.eql(u32, &boundary.rows, &end.rows)) grown += 1;
+            }
+            // The bill's own term for them: what a request ending at its last row holds, at pool size classes.
+            const request_end = log.room[0].hold.end;
+            try testing.expect(request_end >= prompt.len and request_end != @import("kv_cache.zig").Room.unbound_end);
+            const reserved = ld.config.dsv41.?.stateReservedBytes(true, request_end);
+            if (end.total() != reserved) std.debug.print("cooler contract: the stores hold {d} B when the request ends, its bill's state term is {d} B\n", .{ end.total(), reserved });
+            try testing.expectEqual(reserved, end.total());
+            if (grown > 0) std.debug.print("cooler contract: the stores hold {d} B when the request ends; {d} of {d} chunk boundaries found them at other row counts, the first at {d} B\n", .{ end.total(), grown, log.n, log.stores[0].total() });
+            try testing.expectEqual(@as(usize, 0), grown);
+            // So no chunk it runs from its first boundary on is billed a growth.
+            const bills = @import("bills.zig");
+            const bits = bills.defaultKvBits(&ld.config);
+            for (0..log.n - 1) |k| try testing.expectEqual(@as(u64, 0), bills.chunkGrowthBytes(&ld.config, bits, log.pos[k + 1] - log.pos[k], log.pos[k], log.room[k]));
+        }
+    }.run);
+}
+
+test "cooler contract: a DeepSeek request whose row stores are made at its last row gives the tokens of one whose stores grow by the policy" {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
+        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            var ld: Load = undefined;
+            try ld.openLight(D, dir, true);
+            defer _ = ld.close();
+            // Long enough that the policy regrows the stores several times; the model's own state, no request having bound its stores.
+            const prompt = try a.alloc(u32, 1500);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+            var bound = try greedy(&ld, prompt, 8);
+            defer bound.deinit(a);
+            var grown = blk: {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                break :blk try D.greedyUnbound(a, ld.xfm, prompt, 8);
+            };
+            defer grown.deinit(a);
+            try testing.expectEqualSlices(u32, grown.items, bound.items);
+        }
+    }.run);
+}
 
 test "cooler contract: a DeepSeek request restored from a tier makes no store grow, from the SSD or RAM, after a prompt or after a reply" {
-    try servedOn("dsv41", dsv41_tinies, struct {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
@@ -2135,7 +1569,7 @@ test "cooler contract: a DeepSeek request restored from a tier makes no store gr
 }
 
 test "cooler contract: DeepSeek requests decoding together keep their stores whole and say their solo tokens" {
-    try servedOn("dsv41", dsv41_tinies, struct {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
@@ -2166,7 +1600,7 @@ test "cooler contract: DeepSeek requests decoding together keep their stores who
 }
 
 test "cooler contract: a DeepSeek request cancelled well before its last row gives back the stores it was made for" {
-    try servedOn("dsv41", dsv41_tinies, struct {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
@@ -2191,7 +1625,7 @@ test "cooler contract: a DeepSeek request cancelled well before its last row giv
 }
 
 test "cooler contract: a DeepSeek request restored from a point makes its stores once, at its last row" {
-    try servedOn("dsv41", dsv41_tinies, struct {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
@@ -2211,7 +1645,7 @@ test "cooler contract: a DeepSeek request restored from a point makes its stores
 }
 
 test "cooler contract: a DeepSeek request's first forward finds its whole state made: the stores and the window rings" {
-    try servedOn("dsv41", dsv41_tinies, struct {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             _ = ids;
             var ld: Load = undefined;
@@ -2228,7 +1662,7 @@ test "cooler contract: a DeepSeek request's first forward finds its whole state 
 }
 
 test "cooler contract: a DeepSeek wide forward's pool growth, the buffers its pass pins included, stays within its cap" {
-    try servedOn("dsv41", dsv41_tinies, struct {
+    try servedOn("dsv41", &.{ "DSV41_STQ_TINY", "DSV41_TINY" }, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
@@ -2254,12 +1688,12 @@ test "cooler contract: a DeepSeek wide forward's pool growth, the buffers its pa
 test "cooler contract: a DeepSeek prefill holds no more than the needed and the lendable its admission bill names" {
     try servedOn("dsv41", &.{"DSV41_STQ_TINY"}, struct {
         fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
+            try requirePoolCapDir(D, dir);
             const a = testing.allocator;
             const bills = @import("bills.zig");
             var ld: Load = undefined;
             try ld.openLight(D, dir, true);
             defer _ = ld.close();
-            try contract.requirePoolCap(&ld.config);
             // Wide enough that the prefill's cap, not the decode forward's, is the term the bill nets the lendable from.
             const rows: usize = 8192;
             const prompt = try a.alloc(u32, rows);
@@ -2276,4 +1710,579 @@ test "cooler contract: a DeepSeek prefill holds no more than the needed and the 
             try testing.expect(grew.footprint <= bill.needed +| bill.lendable);
         }
     }.run);
+}
+
+test "cooler contract: a long reserved request, plain or speculative, holds no more than its admission bill, prefill and decode" {
+    const Q = ContractOf("qwen4");
+    if (comptime !@hasDecl(Q, "prompt") or !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    var ran = false;
+    for ([_][:0]const u8{ "QWEN4_STQ_TINY", "QWEN4_TEST_MODEL" }) |env| {
+        if (!fixtureChosen(selection(), env)) continue;
+        const dir = std.mem.span(std.c.getenv(env) orelse continue);
+        try requestWithinBillOn(Q, dir);
+        ran = true;
+    }
+    if (!ran) return error.SkipZigTest;
+}
+
+fn requestWithinBillOn(comptime Q: type, dir: []const u8) !void {
+    const a = testing.allocator;
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    const ld = try contract.heldLoad(Q, dir);
+    const bills = @import("bills.zig");
+    // Past the threshold, so the cache reserves the prompt and the whole reply up front.
+    const len: usize = @intCast(@import("kv_cache.zig").KVCache.RESERVE_MIN_TOKENS + 1024);
+    const n: u32 = 1024;
+    const long = try a.alloc(u32, len);
+    defer a.free(long);
+    for (long, 0..) |*t, i| t.* = ids[i % ids.len];
+    const c = &ld.config;
+    const kv = bills.configuredKvQuantFor(c);
+    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+    const chunk = @import("prefill_plan.zig").requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
+    for ([_]bool{ false, true }) |spec| {
+        // The pool parks free buffers up to the cap of the load's sizing, which prices the head where the load runs it: a request's
+        // held bytes are under the bill of the request as the load sizes it.
+        const bill = bills.prefillNeededAtChunk(c, len, n, kv_bits, chunk, .{ .mtp_on = spec or bills.mtpHeadDefaultOn(c) });
+        const turn = arch_handle.turnFor(ld.h, c);
+        defer turn.end();
+        defer arch_sched.endRequest(c);
+        var tok = Tokenizer.initEmpty(a);
+        defer tok.deinit();
+        try resetQwenHeld(ld);
+        mlx.engine.close();
+        mlx.engine.trim();
+        const held0 = mlx.engine.poolTotal();
+        mlx.engine.resetPoolPeak(.process);
+        var mlx0: usize = 0;
+        _ = mlx.mlx_get_active_memory(&mlx0);
+        _ = mlx.mlx_reset_peak_memory();
+        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
+        defer gen.deinit(a);
+        var emitted: u32 = 0;
+        if (spec) {
+            while (try gen.nextMtp(a)) |r| {
+                emitted += @intCast(r.tokens.len);
+                a.free(r.tokens);
+                if (emitted >= 8) break;
+            }
+        } else while (try gen.next(a)) |_| {
+            emitted += 1;
+            if (emitted >= 8) break;
+        }
+        mlx.engine.close();
+        var mlx_peak: usize = 0;
+        _ = mlx.mlx_get_peak_memory(&mlx_peak);
+        const held = (mlx.engine.poolHeldPeak(.process) -| held0) + (@as(u64, mlx_peak) -| mlx0);
+        if (held > bill) std.debug.print("cooler contract: {s}: a {d}-token request with {d} new tokens (MTP {}) held {d} KB over its {d} KB bill\n", .{ dir, len, n, spec, (held - bill) >> 10, bill >> 10 });
+        try testing.expect(held <= bill);
+    }
+}
+
+test "cooler contract: a Cooler request's bill is its larger phase, the prefill's or the decode's, the pool holds each in use under its bill and in all within the load's sized bill and the margin, its cache reserves its last row before its first chunk writes and grows no buffer in decode, and the dearest regrow of the load's own cache is the term, plain and speculative" {
+    const Q = ContractOf("qwen4");
+    if (comptime !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const a = testing.allocator;
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    const ld = try contract.heldLoad(Q, dir);
+    const bills = @import("bills.zig");
+    const KV = @import("kv_cache.zig").KVCache;
+    const pool_class = @import("tensor/pool_class.zig");
+    const s = mlx.engine.stream();
+    const c = &ld.config;
+    const kv = bills.configuredKvQuantFor(c);
+    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+    // The last layer that caches rows: the four small buffers it has not yet grown are what a rebuild's peak leaves.
+    var last_kv: u32 = 0;
+    for (0..c.num_hidden_layers) |li| if (c.isKvPerTokenLayer(@intCast(li))) {
+        last_kv = @intCast(li);
+    };
+    var over: usize = 0;
+    // A request of each mode first, so that every shape below is measured as a request after the load's first: the size classes
+    // and tables a process's first request makes once are made here, and the pool is emptied of what they leave free.
+    for ([_]bool{ false, true }) |spec| {
+        const prompt = try a.alloc(u32, 40);
+        defer a.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+        const turn = arch_handle.turnFor(ld.h, c);
+        defer turn.end();
+        defer arch_sched.endRequest(c);
+        var tok = Tokenizer.initEmpty(a);
+        defer tok.deinit();
+        try resetQwenHeld(ld);
+        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, 8, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
+        defer gen.deinit(a);
+        if (spec) {
+            while (try gen.nextMtp(a)) |r| a.free(r.tokens);
+        } else while (try gen.next(a) != null) {}
+    }
+    // A reply that regrows the cache from a prompt under the reservation, a short prompt, a long one with a short reply, and one so
+    // long that the MTP head's attention layer, under its selection's mask, is the pool's fullest moment.
+    for ([_]bool{ false, true }) |spec| for ([_]struct { len: usize, n: u32 }{ .{ .len = 40, .n = 300 }, .{ .len = 1984, .n = 128 }, .{ .len = 3000, .n = 16 }, .{ .len = 6000, .n = 16 } }) |req| {
+        const prompt = try a.alloc(u32, req.len);
+        defer a.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+        const chunk = prefill_plan.requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, req.len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
+        const warm: bills.WarmPrefix = .{ .mtp_on = spec };
+        const phases = bills.requestPhasesFor(c, req.len, req.n, kv_bits, chunk, warm);
+        const terms = bills.prefillRequestTerms(c, req.len, req.n, kv_bits, chunk, warm);
+        const billed_rows = bills.cacheCapacityTokens(c, req.len, req.n, chunk, bills.getEffectiveContextLength(c), bills.speculativeRowsPastEnd(c, warm), kv_bits);
+        try testing.expectEqual(phases.peak(), bills.requestHeldBytes(c, req.len, req.n, kv_bits, chunk, warm));
+        const turn = arch_handle.turnFor(ld.h, c);
+        defer turn.end();
+        defer arch_sched.endRequest(c);
+        var tok = Tokenizer.initEmpty(a);
+        defer tok.deinit();
+        try resetQwenHeld(ld);
+        mlx.engine.close();
+        mlx.engine.trim();
+        const held0 = mlx.engine.poolTotal();
+        mlx.engine.resetPoolPeak(.process);
+        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, if (spec) Q.specOptions(ld.xfm, 0) else .{});
+        defer gen.deinit(a);
+        mlx.engine.close();
+        const prefill_peak = mlx.engine.poolHeldPeak(.process) -| held0;
+        const prefill_inuse = mlx.engine.poolPeak(.process) -| held0;
+        const held_rows = ld.xfm.cache.residentCapacityTokens();
+        const head_held: usize = if (spec) Q.headCacheTokens(ld.xfm) else 0;
+        const grows = KV.kv_cap_buf_grows;
+        const state_held = Q.stateHeldBytes(ld.xfm);
+        mlx.engine.resetPoolPeak(.process);
+        // The decode: a plain request regrows its cache ahead of each step as the forward does (`growAhead`), here beforehand so
+        // that the regrow's peak past the grown cache is read alone, beside what the step's own forward holds.
+        var dearest: u64 = 0;
+        var events: usize = 0;
+        var later_most: u64 = 0;
+        var decode_peak: u64 = 0;
+        var decode_inuse: u64 = 0;
+        if (spec) {
+            while (try gen.nextMtp(a)) |r| a.free(r.tokens);
+            mlx.engine.close();
+            decode_peak = mlx.engine.poolHeldPeak(.process) -| held0;
+            decode_inuse = mlx.engine.poolPeak(.process) -| held0;
+        } else while (true) {
+            const cache = &ld.xfm.cache;
+            const entry = &cache.entries[last_kv];
+            const old_rows = KV.bufferCapacity(entry.keys.array);
+            const full = entry.offset + 1 > old_rows;
+            mlx.engine.close();
+            const before = mlx.engine.poolHeldPeak(.process);
+            decode_peak = @max(decode_peak, before -| held0);
+            decode_inuse = @max(decode_inuse, mlx.engine.poolPeak(.process) -| held0);
+            if (full) {
+                mlx.engine.trim();
+                mlx.engine.resetPoolPeak(.process);
+                try cache.growAhead(1, s);
+                mlx.engine.close();
+                const peak = mlx.engine.poolPeak(.process);
+                mlx.engine.trim();
+                dearest = @max(dearest, peak -| (mlx.engine.poolTotal() - mlx.engine.poolFree()));
+                var later: u64 = 0;
+                for ([_]mlx.mlx_array{ entry.keys_scales.array, entry.keys_biases.array, entry.values_scales.array, entry.values_biases.array }) |buf| {
+                    const row = mlx.mlx_array_size(buf) * mlx.mlx_array_itemsize(buf) / KV.bufferCapacity(buf);
+                    later += pool_class.poolBytes(KV.bufferCapacity(buf) * row) - pool_class.poolBytes(old_rows * row);
+                }
+                later_most = @max(later_most, later);
+                events += 1;
+            }
+            if (try gen.next(a) == null) break;
+        }
+        mlx.engine.close();
+        decode_peak = @max(decode_peak, mlx.engine.poolHeldPeak(.process) -| held0);
+        decode_inuse = @max(decode_inuse, mlx.engine.poolPeak(.process) -| held0);
+        const head_after: usize = if (spec) Q.headCacheTokens(ld.xfm) else 0;
+        if (held_rows != billed_rows or ld.xfm.cache.residentCapacityTokens() != held_rows or head_after != head_held or KV.kv_cap_buf_grows != grows or Q.stateHeldBytes(ld.xfm) > state_held or terms.decode_regrow_bytes != 0) {
+            over += 1;
+            std.debug.print("cooler contract: a {d}-token prompt + {d} (MTP {}): {d} rows after its prefill against {d} billed, {d} after its decode, {d} buffer grows in the decode, the head {d} -> {d}, the history and head state {d} -> {d} B, regrow billed {d} B\n", .{ req.len, req.n, spec, held_rows, billed_rows, ld.xfm.cache.residentCapacityTokens(), KV.kv_cap_buf_grows - grows, head_held, head_after, state_held, Q.stateHeldBytes(ld.xfm), terms.decode_regrow_bytes });
+        }
+        // Each phase's peak in use is under its own bill. The pool holds the buffers it has freed beside them up to the cap of the
+        // load's sizing (`arch/cooler.forwardCap`: the sizer's reserve, which prices the head where the load runs it, and the one
+        // margin), so the whole is held under the bill of the request as the load sizes it, the head on where the load runs it.
+        const sized = bills.requestPhasesFor(c, req.len, req.n, kv_bits, chunk, .{ .mtp_on = spec or bills.mtpHeadDefaultOn(c) });
+        if (prefill_inuse > phases.prefill or decode_inuse > phases.decode or prefill_peak > sized.prefill + bills.BILL_MARGIN_BYTES or decode_peak > sized.decode + bills.BILL_MARGIN_BYTES) {
+            over += 1;
+            std.debug.print("cooler contract: a {d}-token prompt + {d} (MTP {}): the pool had {d} B in use ({d} B held) in the prefill against {d} B, {d} B in use ({d} B held) in the decode against {d} B\n", .{ req.len, req.n, spec, prefill_inuse, prefill_peak, phases.prefill, decode_inuse, decode_peak, phases.decode });
+        }
+        // The dearest regrow the load's own cache makes is the term, to the buffers a rebuild has not yet grown and the size-class sixteenth.
+        if (!spec and (((events > 0) != (terms.decode_regrow_bytes > 0)) or dearest > terms.decode_regrow_bytes or terms.decode_regrow_bytes > dearest + later_most + terms.decode_regrow_bytes / 16)) {
+            over += 1;
+            std.debug.print("cooler contract: a {d}-token prompt + {d}: {d} regrows, the dearest holds {d} B past the grown cache, billed {d} B\n", .{ req.len, req.n, events, dearest, terms.decode_regrow_bytes });
+        }
+    };
+    try testing.expectEqual(@as(usize, 0), over);
+}
+
+test "cooler contract: a commit hands its checkpoint the QSA history's own rows, the copy it holds is what the bill prices, and the slot's reservation is not pinned" {
+    const Q = ContractOf("qwen4");
+    if (comptime !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const a = testing.allocator;
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    const ld = try contract.heldLoad(Q, dir);
+    const bills = @import("bills.zig");
+    const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
+    const c = &ld.config;
+    const kv = bills.configuredKvQuantFor(c);
+    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+    for ([_]bool{ false, true }) |spec| for ([_]struct { len: usize, n: u32 }{ .{ .len = 1000, .n = 6000 }, .{ .len = 3000, .n = 64 } }) |req| {
+        const prompt = try a.alloc(u32, req.len);
+        defer a.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
+        const warm: bills.WarmPrefix = .{ .mtp_on = spec };
+        const chunk = prefill_plan.requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, req.len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
+        var wide = c.*;
+        wide.pinned_context = 1 << 20;
+        const turn = arch_handle.turnFor(ld.h, c);
+        defer turn.end();
+        defer arch_sched.endRequest(c);
+        var tok = Tokenizer.initEmpty(a);
+        defer tok.deinit();
+        try resetQwenHeld(ld);
+        var opts = if (spec) Q.specOptions(ld.xfm, 0) else Generator.InitOptions{};
+        opts.ssm_checkpoint_stride = 256;
+        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, req.n, .{ .temperature = 0.0 }, &.{}, opts);
+        defer gen.deinit(a);
+        try testing.expect(gen.ssm_checkpoints.items.len > 0);
+        const cp = &gen.ssm_checkpoints.items[gen.ssm_checkpoints.items.len - 1];
+        const live = gen.ctx.ssm_entries.?;
+        mlx.engine.close();
+        mlx.engine.trim();
+        const before = mlx.engine.poolTotal() - mlx.engine.poolFree();
+        mlx.engine.resetPoolPeak(.process);
+        try qsa_state.commitQsaHistoryToLatest(gen.ssm_checkpoints.items, live, ld.xfm.s);
+        mlx.engine.close();
+        const copied = mlx.engine.poolPeak(.process) -| before;
+        const priced = bills.commitQsaCopyBytes(&wide, cp.pos);
+        const terms = bills.prefillRequestTerms(&wide, req.len, req.n, kv_bits, chunk, warm);
+        errdefer std.debug.print("cooler contract: a {d}-token prompt + {d} (MTP {}): the handoff at {d} rows held {d} B past the slot, priced {d} B, the commit term {d} B\n", .{ req.len, req.n, spec, cp.pos, copied, priced, terms.commit_trim_bytes });
+        try testing.expect(priced > 0);
+        // The bill prices each bank at its size class's sixteenth over its bytes, which a page-rounded buffer stays under.
+        try testing.expect(copied <= priced and priced - copied <= copied / 16);
+        try testing.expect(copied <= terms.commit_trim_bytes);
+        // What the checkpoint keeps is those buffers alone: the slot's reservation goes with the slot.
+        const kept = mlx.engine.poolTotal() - mlx.engine.poolFree() -| before;
+        try testing.expectEqual(copied, kept);
+    };
+}
+
+/// One served request that stops on `stop` after its prompt, asked for `n` tokens: it reserved its whole reply and used
+/// none of it. Its entry is committed to the RAM tier, the SSD record flushed.
+fn stoppedAfterPrompt(sv: *Served, prompt: []const u32, n: u32, stop: u32, mtp: bool) !void {
+    const sch = &sv.sch;
+    const scheduler = Served.scheduler;
+    const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;
+    const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{stop}, .max_tokens = n, .enable_mtp = mtp, .mtp = head });
+    defer {
+        sch.complete(slot);
+        scheduler.drainSlots(sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+    _ = sch.pending.orderedRemove(0);
+    try scheduler.runPrefill(sch, slot);
+    if (!scheduler.postPrefillTerminal(sch, slot)) {
+        try sch.decoding.append(testing.allocator, slot);
+        var one = [_]*scheduler.Slot{slot};
+        while (slot.joinsTick()) try scheduler.runDecodeTick(sch, &one);
+        scheduler.cullDecoding(sch);
+    }
+    if (slot.error_code) |e| {
+        std.debug.print("cooler contract: the served request failed ({s})\n", .{e});
+        return error.RequestFailed;
+    }
+    const hc = &sv.entry.prefix_cache.?;
+    hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
+    hc.disk.?.drainWriter();
+}
+
+test "cooler contract: a request that stops far short of its reserved reply commits the rows it holds, so its RAM entry keeps those rows' bytes whatever it reserved and the pool takes the reservation back, plain and speculative" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try contract.heldLoad(Q, dir);
+            const KV = @import("kv_cache.zig").KVCache;
+            const prefix_cache = @import("prefix_cache.zig");
+            const prompt = try a.alloc(u32, 1000);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            // The token the model says after this prompt stops the request at once.
+            var stop: u32 = 0;
+            {
+                var probe: Served = undefined;
+                try probe.init(ld, dir);
+                defer probe.deinit();
+                var f: u32 = 0;
+                var said = try probe.requestWith(prompt, 1, .{ .temperature = 0.0 }, true, &f);
+                defer said.deinit(a);
+                stop = said.items[0];
+            }
+            for ([_]bool{ false, true }) |mtp| {
+                // The same request asking for 16 tokens and for 6,000: the entry it commits is the same.
+                var kept: [2]u64 = undefined;
+                var bytes: [2]u64 = undefined;
+                for ([_]u32{ 16, 6000 }, 0..) |n, k| {
+                    var sv: Served = undefined;
+                    try sv.initTiers(ld, dir, 1 << 30);
+                    defer sv.deinit();
+                    mlx.engine.close();
+                    mlx.engine.trim();
+                    const before = mlx.engine.poolTotal() - mlx.engine.poolFree();
+                    try stoppedAfterPrompt(&sv, prompt, n, stop, mtp);
+                    mlx.engine.close();
+                    mlx.engine.trim();
+                    kept[k] = mlx.engine.poolTotal() - mlx.engine.poolFree() -| before;
+                    const hc = &sv.entry.prefix_cache.?;
+                    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+                    const e = &hc.entries.items[0];
+                    bytes[k] = hc.residentBytes();
+                    // Every buffer of the entry holds the rows it used, and no more.
+                    var slack: usize = 0;
+                    for (e.snapshot.entries) |*l| {
+                        if (l.initialized and !l.ringed and KV.bufferCapacity(l.keys.array) != l.offset) slack += 1;
+                    }
+                    if (e.mtp) |*m| for (m.snapshot.entries) |*l| {
+                        if (l.initialized and !l.ringed and KV.bufferCapacity(l.keys.array) != l.offset) slack += 1;
+                    };
+                    errdefer std.debug.print("cooler contract: MTP {} asking {d} tokens: {d} buffers of the entry hold more than their rows; its KV is {d} B, the entry bills {d} B, the pool holds {d} B beyond the load\n", .{ mtp, n, slack, prefix_cache.HotPrefixCache.snapshotBytes(&e.snapshot), bytes[k], kept[k] });
+                    try testing.expectEqual(@as(usize, 0), slack);
+                }
+                // The pool holds the entry and no more whatever the request asked: the QSA history a checkpoint keeps is its
+                // rows' own copy, not a view that pins the slot's reservation.
+                errdefer std.debug.print("cooler contract: MTP {}: asking 16 tokens the entry bills {d} B and the pool holds {d} B, asking 6,000 {d} B and {d} B\n", .{ mtp, bytes[0], kept[0], bytes[1], kept[1] });
+                try testing.expectEqual(bytes[0], bytes[1]);
+                try testing.expectEqual(kept[0], kept[1]);
+            }
+        }
+    }.run);
+}
+
+test "cooler contract: a prefill cancelled between two chunks commits the rows it forwarded and no reservation, as a finished request does" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try contract.heldLoad(Q, dir);
+            const KV = @import("kv_cache.zig").KVCache;
+            const prompt = try a.alloc(u32, 20000);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            var sv: Served = undefined;
+            try sv.initTiers(ld, dir, 1 << 30);
+            defer sv.deinit();
+            const scheduler = Served.scheduler;
+            const sch = &sv.sch;
+            const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 6000 });
+            defer {
+                sch.complete(slot);
+                for (sch.cleanup_queue.items) |s| s.deinit();
+                sch.cleanup_queue.clearRetainingCapacity();
+            }
+            _ = sch.pending.orderedRemove(0);
+            scheduler.cancel_after_chunks_for_test = 1;
+            defer scheduler.cancel_after_chunks_for_test = null;
+            try testing.expectError(error.Cancelled, scheduler.runPrefill(sch, slot));
+            scheduler.commitCancelledAtCleanup(sch, slot, scheduler.commitSlotIfApplicable);
+            const hc = &sv.entry.prefix_cache.?;
+            hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
+            hc.disk.?.drainWriter();
+            try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+            const e = &hc.entries.items[0];
+            var rows: usize = 0;
+            var slack: usize = 0;
+            for (e.snapshot.entries) |*l| {
+                if (!l.initialized or l.ringed) continue;
+                rows = @max(rows, @as(usize, @intCast(l.offset)));
+                if (KV.bufferCapacity(l.keys.array) != l.offset) slack += 1;
+            }
+            errdefer std.debug.print("cooler contract: the entry a prefill cancelled after {d} of 20000 rows committed holds {d} rows, {d} of its buffers hold more than their rows\n", .{ slot.prefill_computed, rows, slack });
+            try testing.expect(rows > 0 and rows < prompt.len);
+            try testing.expectEqual(@as(usize, slot.prefill_computed), rows);
+            try testing.expectEqual(@as(usize, 0), slack);
+        }
+    }.run);
+}
+
+test "cooler contract: a speculative request whose reply ends at a cache step grows its KV and its draft head's KV no further than the rows its bill prices" {
+    const Q = ContractOf("qwen4");
+    if (comptime !@hasDecl(Q, "specOptions")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const a = testing.allocator;
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    const ld = try contract.heldLoad(Q, dir);
+    const bills = @import("bills.zig");
+    const depth_bounds = @import("mtp_depth_bounds.zig");
+    const saved = depth_bounds.active;
+    defer depth_bounds.active = saved;
+    depth_bounds.active = .{ .min = 6, .max = 6 };
+    var buf: [1280]u32 = undefined;
+    for (&buf, 0..) |*t, i| t.* = ids[i % ids.len];
+    const ctx: u64 = bills.getEffectiveContextLength(&ld.config);
+    var over: usize = 0;
+    // A reply that ends at, or a draft block short of, a 256-row step and a +25% step.
+    for ([_]u32{ 256, 1280 }) |end| {
+        const prompt = buf[0 .. end - 32];
+        for ([_]u32{ 0, 1, 6 }) |less| {
+            const n: u32 = 32 - less;
+            const billed = bills.cacheCapacityTokens(&ld.config, prompt.len, n, ld.config.prefillStartWidth(), ctx, bills.speculativeRowsPastEnd(&ld.config, .{ .mtp_on = true }), bills.defaultKvBits(&ld.config));
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+            var tok = Tokenizer.initEmpty(a);
+            defer tok.deinit();
+            try resetQwenHeld(ld);
+            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
+            defer gen.deinit(a);
+            var head: usize = 0;
+            while (try gen.nextMtp(a)) |r| {
+                a.free(r.tokens);
+                if (gen.mtp_cache) |*mc| mc.activate();
+                head = @max(head, Q.headCacheTokens(ld.xfm));
+            }
+            const trunk_rows = ld.xfm.cache.residentCapacityTokens();
+            if (head > billed or trunk_rows > billed) {
+                over += 1;
+                std.debug.print("cooler contract: prompt {d} + max_tokens {d}: KV capacity {d} rows, the head's {d}, past the {d} its bill prices\n", .{ prompt.len, n, trunk_rows, head, billed });
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), over);
+}
+
+test "cooler contract: a speculative request's growth commit, less its resident KV as admission reads it, never drops below what its KV, histories and draft head still grow" {
+    const Q = ContractOf("qwen4");
+    if (comptime !@hasDecl(Q, "stateHeldBytes")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    if (!fixtureChosen(selection(), "QWEN4_STQ_TINY")) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const a = testing.allocator;
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    const ld = try contract.heldLoad(Q, dir);
+    const bills = @import("bills.zig");
+    const outstandingGrowth = @import("slot_admission.zig").outstandingGrowth;
+    const depth_bounds = @import("mtp_depth_bounds.zig");
+    const saved = depth_bounds.active;
+    defer depth_bounds.active = saved;
+    depth_bounds.active = .{ .min = 6, .max = 6 };
+    var buf: [1000]u32 = undefined;
+    for (&buf, 0..) |*t, i| t.* = ids[i % ids.len];
+    const kv = ld.xfm.cache.config;
+    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+    var under: usize = 0;
+    for ([_]u32{ 256, 1280 }) |end| {
+        const prompt: []const u32 = if (end == 1280) &buf else ids[0..@min(ids.len, 9)];
+        for ([_]u32{ 0, 6 }) |less| {
+            const n: u32 = end - @as(u32, @intCast(prompt.len)) - less;
+            const commit = bills.admissionCommitBytes(&ld.config, prompt.len, n, kv_bits, ld.config.prefillStartWidth(), .{ .mtp_on = true });
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+            var tok = Tokenizer.initEmpty(a);
+            defer tok.deinit();
+            try resetQwenHeld(ld);
+            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
+            defer gen.deinit(a);
+            // At each round's end: what admission holds outstanding (the slot side reads the trunk's KV as resident), and
+            // everything the request's storage holds.
+            var points: std.ArrayList([2]u64) = .empty;
+            defer points.deinit(a);
+            while (true) {
+                if (gen.mtp_cache) |*mc| mc.activate();
+                const trunk_kv = ld.xfm.cache.residentBytes();
+                try points.append(a, .{ outstandingGrowth(commit, trunk_kv), trunk_kv + Q.stateHeldBytes(ld.xfm) });
+                const r = try gen.nextMtp(a) orelse break;
+                a.free(r.tokens);
+            }
+            var peak: u64 = 0;
+            var i = points.items.len;
+            while (i > 0) {
+                i -= 1;
+                const p = points.items[i];
+                peak = @max(peak, p[1]);
+                if (p[0] < peak - p[1]) {
+                    under += 1;
+                    std.debug.print("cooler contract: prompt {d} + max_tokens {d}, round {d}: {d} B outstanding, {d} B still to grow\n", .{ prompt.len, n, i, p[0], peak - p[1] });
+                    break;
+                }
+            }
+        }
+    }
+    try testing.expectEqual(@as(usize, 0), under);
+}
+
+/// A request whose prompt reaches `generate` as one token: a full hot-cache match leaves `full_prompt[hot_matched..]`
+/// one token long, and its cache must be bound at the request's end like any other.
+fn oneTokenRequestHeld(comptime Q: type, cooler: bool) !void {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = cooler;
+    defer test_support.restoreEngine(was_enabled);
+    const a = testing.allocator;
+    const dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const ids = try Q.prompt(a, dir);
+    defer a.free(ids);
+    var own_ld: Load = undefined;
+    const ld: *Load = if (cooler) try contract.heldLoad(Q, dir) else blk: {
+        try own_ld.openLight(Q, dir, false);
+        break :blk &own_ld;
+    };
+    defer if (!cooler) {
+        _ = own_ld.close();
+    };
+    const bills = @import("bills.zig");
+    const c = &ld.config;
+    const kv = bills.configuredKvQuantFor(c);
+    const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+    const chunk: u64 = c.prefillStartWidth();
+    const n: u32 = 520;
+    const one = [_]u32{ids[0]};
+    const turn = arch_handle.turnFor(ld.h, c);
+    defer turn.end();
+    defer arch_sched.endRequest(c);
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    try resetQwenHeld(ld);
+    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, &one, n, .{ .temperature = 0.0 }, &.{}, .{});
+    defer gen.deinit(a);
+    var steps: usize = 0;
+    while (try gen.next(a)) |_| steps += 1;
+    var held: usize = 0;
+    for (ld.xfm.cache.entries) |entry| if (entry.initialized) {
+        held = @max(held, @import("kv_cache.zig").KVCache.bufferCapacity(entry.keys.array));
+    };
+    const st = bills.cacheStorage(c, 1, n, kv_bits, chunk, .{});
+    if (held > st.rows) std.debug.print("cooler contract: cooler {}: a 1-token prompt, {d} decoded, end_tokens {d}: the cache holds {d} rows, the bill prices {d}\n", .{ cooler, steps, ld.xfm.cache.end_tokens, held, st.rows });
+    try testing.expect(ld.xfm.cache.end_tokens >= 1 + n);
+    try testing.expect(held <= st.rows);
+}
+
+test "cooler contract: a Qwen request reaching generate as one token holds no more cache rows than its bill, on Cooler" {
+    const Q = ContractOf("qwen4");
+    if (comptime !@hasDecl(Q, "prompt")) return error.SkipZigTest;
+    try oneTokenRequestHeld(Q, true);
 }

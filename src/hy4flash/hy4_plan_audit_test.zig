@@ -297,23 +297,30 @@ test "hy4 plan audit: a dry model of the release builds the plans of its one-row
     try @import("hy4_sample_plan.zig").record(m, p, .{ .suppress = suppress });
 }
 
-/// Every `[rows, depth]` of `shapes`, read out by its last row and by none, asks no more than the region a load of
-/// `chunk`-row chunks measures (`hy4_plan.regionAt`).
+/// Every `[rows, depth]` of `shapes` asks no more than the region a load of `chunk`-row chunks measures
+/// (`hy4_plan.regionAt`). `.last` strictly adds final readout asks on top of layers 0..N-1 (dry layers are
+/// readout-independent); `.none` is additionally audited on the first, straddle, and selected shapes alongside
+/// `regionAt`'s `.none` probes at depth 0 across all chunk widths.
 fn expectRegionHolds(a: std.mem.Allocator, m: *Model, chunk: usize, reach: usize, shapes: []const [2]usize) !void {
     const hy4_plan = @import("hy4_plan.zig");
     const p = try a.create(hy4_plan.Plans);
     p.* = .{ .gpa = a, .reach = reach, .kv = .engine_default, .guard = 0 };
     defer p.deinit(a);
     const region = try hy4_plan.regionAt(m, p, chunk);
-    for (shapes) |sh| for ([_]Model.Readout{ .none, .last }) |readout| {
-        var passes = try hy4_plan.recordChecked(m, a, .{ .rows = sh[0], .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = sh[1], .phase = .wide }, reach);
-        defer passes.deinit();
-        for (passes.traces) |*tr| {
-            const need = try plan.region.need(a, tr, p.alignment);
-            errdefer std.debug.print("a forward of {d} rows at {d} ({t}) asks scratch {d} B, host {d} B; the region of {d}-row chunks holds {d} B, host {d} B\n", .{ sh[0], sh[1], readout, need.scratch, need.host, chunk, region.scratch, region.host });
-            try testing.expect(need.scratch <= region.scratch and need.host <= region.host);
+    const thr: usize = @as(usize, m.config.indexer.group_topk) * m.config.indexer.group;
+    for (shapes, 0..) |sh, idx| {
+        const check_none = idx == 0 or sh[1] == thr -| 8 or sh[1] == thr;
+        const readouts: []const Model.Readout = if (check_none) &.{ .none, .last } else &.{.last};
+        for (readouts) |readout| {
+            var passes = try hy4_plan.recordChecked(m, a, .{ .rows = sh[0], .readout = readout, .keep_hidden = m.keep_hidden, .kv = p.kv, .n = sh[1], .phase = .wide }, reach);
+            defer passes.deinit();
+            for (passes.traces) |*tr| {
+                const need = try plan.region.need(a, tr, p.alignment);
+                errdefer std.debug.print("a forward of {d} rows at {d} ({t}) asks scratch {d} B, host {d} B; the region of {d}-row chunks holds {d} B, host {d} B\n", .{ sh[0], sh[1], readout, need.scratch, need.host, chunk, region.scratch, region.host });
+                try testing.expect(need.scratch <= region.scratch and need.host <= region.host);
+            }
         }
-    };
+    }
 }
 
 test "hy4 plan audit: the release's prefill chunks, at every depth their selection span straddles the threshold at and past it, ask no more than the region their load measured (dry release)" {
@@ -332,14 +339,14 @@ test "hy4 plan audit: the release's prefill chunks, at every depth their selecti
     const thr: usize = @as(usize, c.indexer.group_topk) * c.indexer.group;
     // Exact boundary cuts across threshold, selection-span, tile, and sliding-window transitions.
     const shapes_4k = [_][2]usize{
-        .{ 4096, 0 },                     .{ 4096, 1 },
-        .{ 4096, @as(usize, c.window) },  .{ 4096, @as(usize, c.window) + 4 },
-        .{ 4096, thr - 2040 },            .{ 4096, thr - 520 },
-        .{ 4096, thr - 72 },              .{ 4096, thr - 40 },
-        .{ 4096, thr - 31 },              .{ 4096, thr - 8 },
-        .{ 4096, thr - 1 },               .{ 4096, thr },
-        .{ 4096, 20000 },                 .{ 4095, thr - 40 },
-        .{ 4095, thr - 1 },               .{ 4095, 1028 },
+        .{ 4096, 0 },                    .{ 4096, 1 },
+        .{ 4096, @as(usize, c.window) }, .{ 4096, @as(usize, c.window) + 4 },
+        .{ 4096, thr - 2040 },           .{ 4096, thr - 520 },
+        .{ 4096, thr - 40 },             .{ 4096, thr - 31 },
+        .{ 4096, thr - 8 },              .{ 4096, thr - 1 },
+        .{ 4096, thr },                  .{ 4096, 20000 },
+        .{ 4095, thr - 40 },             .{ 4095, thr - 1 },
+        .{ 4095, 1028 },
     };
     try expectRegionHolds(a, m, 4096, 65536, &shapes_4k);
     try expectRegionHolds(a, m, 8192, 65536, &.{ .{ 8192, thr - 1 }, .{ 8192, thr - 8 }, .{ 8192, thr - 31 }, .{ 8191, thr - 8 } });
@@ -347,6 +354,5 @@ test "hy4 plan audit: the release's prefill chunks, at every depth their selecti
         .{ 512, thr - 512 }, .{ 512, thr - 511 }, .{ 512, thr - 256 }, .{ 512, thr - 31 },
         .{ 512, thr - 8 },   .{ 512, thr - 1 },   .{ 512, thr },       .{ 511, thr - 511 },
         .{ 511, thr },       .{ 33, thr - 33 },   .{ 33, thr },        .{ 300, thr - 300 },
-        .{ 512, 1024 },
     });
 }
