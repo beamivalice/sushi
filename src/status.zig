@@ -118,16 +118,37 @@ pub fn getAppMemFootprintMb() u32 {
     return @intCast(info.phys_footprint / (1024 * 1024));
 }
 
-/// Bytes the OS will grant a new wiring: free (less speculative, which `external` carries
-/// back), file-backed and purgeable pages (volatile anonymous memory the OS drops on demand), capped
-/// by the RAM outside wired + compressor. Mach's page classes overlap: a resident model's GPU-wired pages sit in `wired` AND in the anonymous
-/// set, so subtracting `wired + compressor + internal` charges them twice. Anonymous pressure
-/// still shows, as it consumes free pages and raises wired. 0 on a failed query.
-fn computeAvailableBytes(total_mem: u64, free_pages: u64, speculative_pages: u64, external_pages: u64, wire_pages: u64, compressor_pages: u64, purgeable_pages: u64, page: u64) u64 {
+/// macOS VM pressure level (`kern.memorystatus_vm_pressure_level`): 1 = normal, 2 = warning, 4 = critical.
+/// Returns 2 (conservative) if the sysctl is unavailable or fails.
+fn readVmPressureLevel() u32 {
+    var level: u32 = 0;
+    var len: usize = @sizeOf(u32);
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", @ptrCast(&level), &len, null, 0) != 0 or len != @sizeOf(u32)) return 2;
+    return level;
+}
+
+/// Bytes the OS will grant a new wiring:
+///   - `base`: free (less speculative, which `external` carries back), file-backed, and purgeable pages
+///     (volatile anonymous memory the OS drops on demand), capped by `outside = total_mem - (wired + compressor)`.
+///   - Under normal macOS VM pressure (`vm_pressure == 1`), XNU's VM compressor (~2.5-3x ratio) reclaims
+///     unwired anonymous app memory (`outside - reclaimable`), so we credit 70% of it up to `outside - os_reserve`
+///     (`os_reserve = clamp(total_mem / 16, 2 GiB, 6 GiB)`), floored at `base` so clean/idle boxes lose 0 bytes.
+///   - Under Warning/Critical pressure (`vm_pressure != 1`), falls back to strict `base`.
+/// Mach's page classes overlap: a resident model's GPU-wired pages sit in `wired` AND in the anonymous set,
+/// so subtracting `wired + compressor + internal` charges them twice; `outside` avoids that double-count.
+/// 0 on a failed query.
+fn computeAvailableBytes(total_mem: u64, free_pages: u64, speculative_pages: u64, external_pages: u64, wire_pages: u64, compressor_pages: u64, purgeable_pages: u64, page: u64, vm_pressure: u32) u64 {
     if (total_mem == 0) return 0;
-    const reclaimable: u64 = (free_pages -| speculative_pages) +| external_pages +| purgeable_pages;
+    const reclaimable: u64 = ((free_pages -| speculative_pages) +| external_pages +| purgeable_pages) *| page;
     const outside: u64 = total_mem -| (wire_pages +| compressor_pages) *| page;
-    return @min(reclaimable *| page, outside);
+    const base: u64 = @min(reclaimable, outside);
+    if (vm_pressure != 1) return base;
+    const gib: u64 = 1024 * 1024 * 1024;
+    const os_reserve: u64 = @min(6 * gib, @max(2 * gib, total_mem / 16));
+    const cap: u64 = outside -| os_reserve;
+    const unwired_anon: u64 = outside -| reclaimable;
+    const compressible: u64 = reclaimable +| (unwired_anon / 10) *| 7 +| (unwired_anon % 10) * 7 / 10;
+    return @max(base, @min(compressible, cap));
 }
 
 extern "c" fn os_proc_available_memory() usize;
@@ -180,7 +201,7 @@ pub fn getAvailableMemBytes() u64 {
     var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
     if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return 0;
 
-    return computeAvailableBytes(total_mem, vm.free_count, vm.speculative_count, vm.external_page_count, vm.wire_count, vm.compressor_page_count, vm.purgeable_count, page);
+    return computeAvailableBytes(total_mem, vm.free_count, vm.speculative_count, vm.external_page_count, vm.wire_count, vm.compressor_page_count, vm.purgeable_count, page, readVmPressureLevel());
 }
 
 test "computeAvailableBytes sums the reclaimable classes, capped by wired headroom" {
@@ -188,28 +209,29 @@ test "computeAvailableBytes sums the reclaimable classes, capped by wired headro
     const page: u64 = 16384;
     const ppg: u64 = GB / page; // pages per GB
 
+    // Under VM warning pressure (level 2), only strictly reclaimable classes count (no compressible anonymous credit).
     // free_count already contains the speculative pages, which are file-backed inside external.
-    try std.testing.expectEqual(@as(u64, 32 * GB), computeAvailableBytes(128 * GB, 8 * ppg, 2 * ppg, 26 * ppg, 83 * ppg, ppg, 0, page));
+    try std.testing.expectEqual(@as(u64, 32 * GB), computeAvailableBytes(128 * GB, 8 * ppg, 2 * ppg, 26 * ppg, 83 * ppg, ppg, 0, page, 2));
 
     // The cap: wired + compressor bound the figure.
-    try std.testing.expectEqual(@as(u64, 6 * GB), computeAvailableBytes(16 * GB, 6 * ppg, 0, 6 * ppg, 9 * ppg, ppg, 0, page));
+    try std.testing.expectEqual(@as(u64, 6 * GB), computeAvailableBytes(16 * GB, 6 * ppg, 0, 6 * ppg, 9 * ppg, ppg, 0, page, 2));
 
-    // A 7 GB model resident in the anonymous set consumed the free and file pages of a 16 GB
+    // Under pressure, a 7 GB model resident in the anonymous set consumed the free and file pages of a 16 GB
     // box (9 GB anonymous, 3 wired, 1 compressed), so a second 7 GB load is still refused.
-    try std.testing.expectEqual(@as(u64, 3 * GB), computeAvailableBytes(16 * GB, 2 * ppg, 0, 1 * ppg, 3 * ppg, 1 * ppg, 0, page));
+    try std.testing.expectEqual(@as(u64, 3 * GB), computeAvailableBytes(16 * GB, 2 * ppg, 0, 1 * ppg, 3 * ppg, 1 * ppg, 0, page, 2));
 
     // Disagreeing counters never underflow; a failed query or a box with no headroom reports 0.
-    try std.testing.expectEqual(@as(u64, 4 * GB), computeAvailableBytes(16 * GB, ppg, 5 * ppg, 4 * ppg, 0, 0, 0, page));
-    try std.testing.expectEqual(@as(u64, 0), computeAvailableBytes(0, 1, 1, 1, 1, 1, 0, page));
-    try std.testing.expectEqual(@as(u64, 0), computeAvailableBytes(16 * GB, 6 * ppg, 0, 6 * ppg, 16 * ppg, 0, 0, page));
+    try std.testing.expectEqual(@as(u64, 4 * GB), computeAvailableBytes(16 * GB, ppg, 5 * ppg, 4 * ppg, 0, 0, 0, page, 2));
+    try std.testing.expectEqual(@as(u64, 0), computeAvailableBytes(0, 1, 1, 1, 1, 1, 0, page, 1));
+    try std.testing.expectEqual(@as(u64, 0), computeAvailableBytes(16 * GB, 6 * ppg, 0, 6 * ppg, 16 * ppg, 0, 0, page, 1));
 }
 
 test "computeAvailableBytes counts purgeable pages as reclaimable, still capped by wired headroom" {
     const GB: u64 = 1024 * 1024 * 1024;
     const page: u64 = 16384;
     const ppg: u64 = GB / page;
-    try std.testing.expectEqual(@as(u64, 5 * GB), computeAvailableBytes(64 * GB, 2 * ppg, 0, 1 * ppg, 8 * ppg, ppg, 2 * ppg, page));
-    try std.testing.expectEqual(@as(u64, 4 * GB), computeAvailableBytes(16 * GB, 2 * ppg, 0, 1 * ppg, 12 * ppg, 0, 3 * ppg, page));
+    try std.testing.expectEqual(@as(u64, 5 * GB), computeAvailableBytes(64 * GB, 2 * ppg, 0, 1 * ppg, 8 * ppg, ppg, 2 * ppg, page, 2));
+    try std.testing.expectEqual(@as(u64, 4 * GB), computeAvailableBytes(16 * GB, 2 * ppg, 0, 1 * ppg, 12 * ppg, 0, 3 * ppg, page, 2));
 }
 
 test "computeAvailableBytes: a resident model's wired pages are not charged a second time" {
@@ -223,7 +245,38 @@ test "computeAvailableBytes: a resident model's wired pages are not charged a se
     const compressor: u64 = 32_238;
     // What the OS grants a new wiring: the free and file-backed pages, 19.25 GiB. Charging the
     // anonymous pages (1,823,546) on top of `wired` left 4.54 GiB.
-    try std.testing.expectEqual((free_count - speculative + external) * page, computeAvailableBytes(8_388_608 * page, free_count, speculative, external, wired, compressor, 0, page));
+    const base = (free_count - speculative + external) * page;
+    try std.testing.expectEqual(base, computeAvailableBytes(8_388_608 * page, free_count, speculative, external, wired, compressor, 0, page, 2));
+    // Under normal VM pressure, compressor credit is strictly >= base and stays below outside - 6 GiB.
+    const normal = computeAvailableBytes(8_388_608 * page, free_count, speculative, external, wired, compressor, 0, page, 1);
+    try std.testing.expect(normal >= base);
+    try std.testing.expect(normal <= (8_388_608 - wired - compressor) * page - 6 * (1024 * 1024 * 1024));
+}
+
+test "computeAvailableBytes credits 70% of compressible anonymous RAM under normal pressure, floored at base and capped by OS reserve" {
+    const GB: u64 = 1024 * 1024 * 1024;
+    const page: u64 = 16384;
+    const ppg: u64 = GB / page;
+
+    // 64 GB desktop: 12 wired, 2 compressed, 25 anon, 10 free, 15 external -> base 25 GB, outside 50 GB, reserve 4 GB (cap 46 GB).
+    // 70% of 25 GB unwired anon = +17.5 GB -> 42.5 GB under normal pressure; falls back to 25 GB under Warn/Critical/unknown.
+    const desktop64 = computeAvailableBytes(64 * GB, 10 * ppg, 0, 15 * ppg, 12 * ppg, 2 * ppg, 0, page, 1);
+    try std.testing.expectEqual(42 * GB + GB / 2, desktop64);
+    try std.testing.expectEqual(25 * GB, computeAvailableBytes(64 * GB, 10 * ppg, 0, 15 * ppg, 12 * ppg, 2 * ppg, 0, page, 2));
+    try std.testing.expectEqual(25 * GB, computeAvailableBytes(64 * GB, 10 * ppg, 0, 15 * ppg, 12 * ppg, 2 * ppg, 0, page, 4));
+    try std.testing.expectEqual(25 * GB, computeAvailableBytes(64 * GB, 10 * ppg, 0, 15 * ppg, 12 * ppg, 2 * ppg, 0, page, 0));
+
+    // Clean idle 64 GB box (base 52 GB > cap 51 GB): floored at base, zero regression vs previous formula.
+    try std.testing.expectEqual(52 * GB, computeAvailableBytes(64 * GB, 30 * ppg, 0, 22 * ppg, 8 * ppg, 1 * ppg, 0, page, 1));
+
+    // 128 GB desktop: 5 wired, 2 compressed, 52 anon, 9 free, 60 external -> base 69 GB, outside 121 GB, reserve 6 GB (cap 115 GB).
+    // 70% of 52 GB = 36.4 GB -> 105.4 GB.
+    const desktop128 = computeAvailableBytes(128 * GB, 9 * ppg, 0, 60 * ppg, 5 * ppg, 2 * ppg, 0, page, 1);
+    try std.testing.expectEqual(69 * GB + (52 * GB / 10) * 7 + (52 * GB % 10) * 7 / 10, desktop128);
+
+    // 16 GB desktop: 3 wired, 1 compressed, 6 anon, 2 free, 4 external -> base 6 GB, outside 12 GB, reserve 2 GB (cap 10 GB).
+    // 6 + 70% * 6 = 10.2 GB, capped by os_reserve at 10 GB.
+    try std.testing.expectEqual(10 * GB, computeAvailableBytes(16 * GB, 2 * ppg, 0, 4 * ppg, 3 * ppg, 1 * ppg, 0, page, 1));
 }
 
 pub fn getSysMemPct() u32 {
