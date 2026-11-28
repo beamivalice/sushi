@@ -1018,6 +1018,8 @@ pub fn writeSegments(
     kind: write_stats.Kind,
     s: mlx.mlx_stream,
 ) !SegResult {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const span = self.seg_span;
     var n: u32 = if (span > 0 and rows > 0) (rows - 1) / span else 0;
     for (list.items) |*t| {
@@ -1284,6 +1286,8 @@ pub fn appendLayerSlices(
 /// Write (or, with the writer, stage) one safetensors file at `path`, which it takes.
 /// Returns the file's byte size.
 pub fn saveNamed(self: *DiskTier, path: []u8, list: []NamedTensor, meta: []const MetaPair, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     if (self.writer) |w| {
         // Held points give way to a staged write: they go to the writer first, so they never hold its permit.
         while (self.held.items.len > 0 and w.pendingBytes() + self.held_bytes + dataLen(list) > w.permit_bytes) self.flushHeldAt(0, s) catch |err| {
@@ -1620,6 +1624,8 @@ pub fn persistSsmCheckpoints(
     max_spend: u64,
     tokens: []const u32,
 ) !SsmPersistResult {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const cps: []const trunk.SSMCheckpoint = cps_opt orelse &[_]trunk.SSMCheckpoint{};
     var grown = std.ArrayList(u64).empty;
     errdefer grown.deinit(self.allocator);
@@ -1769,6 +1775,8 @@ pub fn encodePoint(
     span: u32,
     held: ?*[]u8,
 ) !u64 {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const divs: []const u32 = if (self.grown) |g| g.divs else &.{};
     var list = std.ArrayList(NamedTensor).empty;
     defer self.freeNamed(&list);
@@ -1985,6 +1993,8 @@ pub fn persistRings(
     written_bytes: *u64,
     s: mlx.mlx_stream,
 ) ![]RingFile {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const target = try self.ringTargetPositions(old, srcs);
     defer self.allocator.free(target);
     for (old) |r| {
@@ -2110,6 +2120,8 @@ pub fn flushHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!void {
         self.lost_points.append(self.allocator, .{ .id = h.id, .pos = h.pos }) catch {};
     }
     if (@import("builtin").is_test and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     var loaded = try vt.loadBytes(self.allocator, h.bytes, s);
     defer loaded.deinit();
     var list = std.ArrayList(NamedTensor).empty;

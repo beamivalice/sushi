@@ -4,6 +4,7 @@ const qwen4_forward = @import("qwen4_forward.zig");
 const mlx = @import("../mlx.zig");
 const trunk = @import("../trunk.zig");
 const qwen4_state = @import("qwen4_state.zig");
+const qwen4_sched = @import("qwen4_sched.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
@@ -69,7 +70,7 @@ const config_file = @import("qwen4_config.zig");
 const arch_config = @import("../arch/config.zig");
 pub const config_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text" };
 pub const discovery_types = config_types;
-pub const config_facts: arch_config.Facts = .{ .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .mtp_head_marker = "\"language_model.mtp.fc_hidden.weight\"", .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true };
+pub const config_facts: arch_config.Facts = .{ .thinks_by_default = true, .hyper_connected = true, .chip_capped_drafter_block = false, .dflash_by_flag = true, .long_ctx_gated = true, .sushi_quant_memory_bill = true, .thinking_off_checkpoint = true, .skips_mtp_weights_when_off = true, .expert_source = .language_model_banks, .mtp_head_marker = "\"language_model.mtp.fc_hidden.weight\"", .streams_rate_groups = true, .mtp_draft_temp = 1.0, .cost_layout = .long, .reads_yarn = true, .static_chunk_max = 8192, .static_chunk_default = 4096 };
 pub const pack_layout: arch_config.PackLayout = .{ .prefix = "language_model.model", .head = .{ .layer = "language_model.mtp.layers.0" }, .streams_groups = true };
 pub const parseConfig = config_file.parseFamily;
 pub const parseDir = config_file.parseDir;
@@ -141,15 +142,15 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("model type", config.model_type);
     for ([_]struct { []const u8, u64 }{
-        .{ "layers", config.num_hidden_layers },        .{ "hidden", config.hidden_size },
-        .{ "heads", config.num_attention_heads },       .{ "vocab", config.vocab_size },
-        .{ "experts", config.num_experts },             .{ "expert width", config.moe_intermediate_size },
-        .{ "indexer budget", config.indexer_budget },   .{ "expert layout", @intFromEnum(config.expert_layout) },
-        .{ "codebook", @intFromEnum(config.expert_quant_codebook) }, .{ "window", @intFromEnum(config.expert_quant_window) },
-        .{ "table", config.expert_quant_table orelse 0xff }, .{ "rate", config.expert_quant_rate.n },
-        .{ "rates", @truncate(config.expert_quant_rates orelse 0) }, .{ "tile order", @intFromEnum(config.expert_tile_order) },
-        .{ "quant bits", config.quant_bits },           .{ "quant group", config.quant_group_size },
-        .{ "trunk codebook", if (config.trunk_quant) |t| @intFromEnum(t.codebook) else 0xff },
+        .{ "layers", config.num_hidden_layers },                                              .{ "hidden", config.hidden_size },
+        .{ "heads", config.num_attention_heads },                                             .{ "vocab", config.vocab_size },
+        .{ "experts", config.num_experts },                                                   .{ "expert width", config.moe_intermediate_size },
+        .{ "indexer budget", config.indexer_budget },                                         .{ "expert layout", @backingInt(config.expert_layout) },
+        .{ "codebook", @backingInt(config.expert_quant_codebook) },                           .{ "window", @backingInt(config.expert_quant_window) },
+        .{ "table", config.expert_quant_table orelse 0xff },                                  .{ "rate", config.expert_quant_rate.n },
+        .{ "rates", @truncate(config.expert_quant_rates orelse 0) },                          .{ "tile order", @backingInt(config.expert_tile_order) },
+        .{ "quant bits", config.quant_bits },                                                 .{ "quant group", config.quant_group_size },
+        .{ "trunk codebook", if (config.trunk_quant) |t| @backingInt(t.codebook) else 0xff },
     }) |f| d.addInt(f[0], f[1]);
     @import("../arch/cooler_pipelines.zig").addRecipeEnv(&d);
     return d.hex();
@@ -163,7 +164,7 @@ fn trunkWarmMarker(scope: [16]u8, kv: @import("../kv_quant.zig").KVQuantConfig) 
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
     d.add("qwen4 trunk warm", &scope);
-    d.addInt("kv scheme", @intFromEnum(kv.scheme));
+    d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
     return d.hex();
@@ -179,6 +180,101 @@ pub fn warmup(xfm: Model) !void {
     };
     try xfm.warmupTrunk();
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("qwen4 trunk warm", &mk);
+}
+
+const qwen4_plan = @import("qwen4_plan.zig");
+const qwen4_sample_plan = @import("qwen4_sample_plan.zig");
+
+pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower) !void {
+    const qs = &xfm.arch_state.qwen4;
+    if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null or qs.recorded != null) return;
+    if (qs.model == null) return;
+    const bills = @import("../bills.zig");
+    const chunk_cap: usize = @intCast(bills.chunkBoundsOf(&xfm.config).max);
+    const warm_reach: usize = @intCast(bills.warmLongestPrompt(&xfm.config, chunk_cap) +| bills.WARM_REPLY_TOKENS);
+    const reach: usize = @max(@as(usize, bills.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
+    const kv = bills.configuredKvQuantFor(&xfm.config);
+    const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
+    const p = try qwen4_plan.record(xfm, xfm.allocator, reach, kv, joined);
+    errdefer {
+        p.deinit();
+        xfm.allocator.destroy(p);
+    }
+    try qwen4_sample_plan.record(xfm, p, .{ .suppress = xfm.suppress_mask });
+    if (xfm.config.qwen_vision and xfm.config.keeps_tower) {
+        if (loaded_tower) |t| switch (t.arch) {
+            .qwen4 => |*qv| {
+                const max_patches = @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config));
+                try qwen4_plan.recordEncode(p, .{ .tower = qv, .max_patches = max_patches });
+            },
+            else => {},
+        };
+    }
+    qs.recorded = p;
+}
+
+pub fn planArena(xfm: Model, chunk: u32) !?u64 {
+    const qs = &xfm.arch_state.qwen4;
+    const p = qs.recorded orelse qs.plans orelse return null;
+    const need = try qwen4_plan.regionAt(xfm, p, @min(@as(usize, chunk), p.reach));
+    return p.layoutWith(need).arenaBytes();
+}
+
+pub fn planBuild(xfm: Model) !void {
+    const qs = &xfm.arch_state.qwen4;
+    if (!@import("../cooler_side.zig").onEngine(&xfm.config) or qs.plans != null) return;
+    if (qs.model == null) return;
+    try planRecord(xfm, null);
+    const p = qs.recorded orelse return;
+    const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
+    _ = try qwen4_plan.regionAt(xfm, p, chunk);
+    try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, xfm.expert_stream, .within_wide);
+    qs.recorded = null;
+    qs.plans = p;
+}
+
+pub fn sampleBegin(xfm: Model, mix: @import("../sampler.zig").Mix) !bool {
+    return qwen4_sample_plan.begin(xfm, mix);
+}
+
+pub fn sampleToken(xfm: Model, lazy: mlx.mlx_array) !mlx.mlx_array {
+    return qwen4_sample_plan.token(xfm, lazy);
+}
+
+pub fn sampleForced(xfm: Model, id: u32) !?mlx.mlx_array {
+    return qwen4_sample_plan.forced(xfm, id);
+}
+
+pub fn sampleEnd(xfm: Model) !void {
+    return qwen4_sample_plan.end(xfm);
+}
+
+pub fn sampleFail(xfm: Model) void {
+    qwen4_sample_plan.fail(xfm);
+}
+
+pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
+    return qwen4_plan.idsInput(xfm, ids);
+}
+
+pub fn glueBegin(xfm: Model) !bool {
+    if (xfm.arch_state.qwen4.plans == null) return false;
+    if (@import("../tensor/plan/plan_api.zig").session.mode != .off) return false;
+    try xfm.arch_state.qwen4.plans.?.releaseAliasLease();
+    try @import("../tensor/core.zig").beginNarrow();
+    return true;
+}
+
+pub fn glueKeep(xfm: Model, arr: *mlx.mlx_array) !void {
+    return qwen4_plan.keepGlue(xfm, arr);
+}
+
+pub fn glueEnd(_: Model) !void {
+    return @import("../tensor/core.zig").endNarrow();
+}
+
+pub fn glueAbort(_: Model) void {
+    @import("../tensor/core.zig").abortNarrow();
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {

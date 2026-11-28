@@ -28,6 +28,7 @@ const SubLap = mtp_policy.SubLap;
 const Trunk = trunk.Trunk;
 const arch_state = @import("arch/arch_state.zig");
 const arch_config = @import("arch/config.zig");
+const arch_cooler = @import("arch/cooler.zig");
 const isEosId = spec_types.isEosId;
 const mtpAdaptiveEnabled = Generator.mtpAdaptiveEnabled;
 const mtpAdaptiveSerialEnabled = Generator.mtpAdaptiveSerialEnabled;
@@ -77,9 +78,11 @@ pub fn draftConfidenceGraph(logits: mlx.mlx_array, draft_id: mlx.mlx_array, s: m
 /// chunk's draft ids (needed on the CPU later anyway) plus their
 /// confidences, and returns the chain log-confidence
 /// `Σ min(0, ln p_head(draft_i))` for the extension gate.
-fn readChainConfidence(draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx.mlx_array, s: mlx.mlx_stream) !f32 {
+fn readChainConfidence(xfm: *Trunk, draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx.mlx_array, s: mlx.mlx_stream) !f32 {
+    const glue = try arch_cooler.beginGlue(xfm);
+    errdefer glue.abort();
     var conf_vec = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conf_vec);
+    errdefer _ = mlx.mlx_array_free(conf_vec);
     {
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -98,7 +101,11 @@ fn readChainConfidence(draft_arrs: []const mlx.mlx_array, conf_arrs: []const mlx
     }
     try mlx.check(mlx.mlx_array_eval(conf_vec));
     const data = mlx.mlx_array_data_float32(conf_vec) orelse return error.MlxArrayDataNull;
-    return Generator.mtpChainLogConf(data[0..conf_arrs.len]);
+    const res = Generator.mtpChainLogConf(data[0..conf_arrs.len]);
+    _ = mlx.mlx_array_free(conf_vec);
+    conf_vec = .{ .ctx = null };
+    try glue.end();
+    return res;
 }
 
 /// Round origin of the MTP head cache: with a pending stash the cache
@@ -189,14 +196,21 @@ pub fn mtpChainInit(self: *Generator, allocator: std.mem.Allocator, plan: MtpRou
     const conf_arrs: ?[]mlx.mlx_array = if (consider_ext) try allocator.alloc(mlx.mlx_array, plan.m_lo) else null;
     errdefer if (conf_arrs) |slots| allocator.free(slots);
     const q_probs: ?[]mlx.mlx_array = if (mtpKeepsDraftProbs(self.mtpDraftSampling(), self.mtpDrawsAtPositions())) try allocator.alloc(mlx.mlx_array, plan.m_hi) else null;
+    errdefer if (q_probs) |slots| allocator.free(slots);
     const t1_i32: i32 = @intCast(t1);
     const t1_shape = [_]c_int{1};
+    const glue = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue.abort();
+    var t1_arr = try mlx.newData(&t1_i32, &t1_shape, .int32);
+    errdefer _ = mlx.mlx_array_free(t1_arr);
+    try glue.keep(&t1_arr);
+    try glue.end();
     return .{
         .plan = plan,
         .off0 = mtpRoundOff0(self.mtp_hist_stash, self.mtp_cache.?.step()),
         .head_input_rows = @intCast(1 + if (self.mtp_hist_stash) |stash| stash.n else @as(usize, 0)),
         .t1 = t1,
-        .t1_arr = try mlx.newData(&t1_i32, &t1_shape, .int32),
+        .t1_arr = t1_arr,
         .drafts = drafts,
         .draft_arrs = undefined,
         .n_drafted = 0,
@@ -319,14 +333,20 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
     errdefer for (draft_arrs[0..made]) |arr| {
         _ = mlx.mlx_array_free(arr);
     };
+    const glue = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue.abort();
     const one = [_]c_int{1};
     for (drafts, draft_arrs[0..k]) |d, *arr| {
         const v: i32 = @intCast(d);
         arr.* = try mlx.newData(&v, &one, .int32);
         made += 1;
+        try glue.keep(arr);
     }
     const t1_i32: i32 = @intCast(t1);
-    const t1_arr = try mlx.newData(&t1_i32, &one, .int32);
+    var t1_arr = try mlx.newData(&t1_i32, &one, .int32);
+    errdefer _ = mlx.mlx_array_free(t1_arr);
+    try glue.keep(&t1_arr);
+    try glue.end();
     var lplan = plan;
     lplan.m_lo = k;
     lplan.m_hi = k;
@@ -399,6 +419,8 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             // Drop the previous round's stale draft tail — the old
             // Phase 5a truncate, moved to consume time (offset-only).
             try mc.truncate(st.off0, s);
+            const glue_cat = try arch_cooler.beginGlue(xfm);
+            errdefer glue_cat.abort();
             var merged_ids = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(merged_ids);
             var merged_hidden = mlx.mlx_array_new();
@@ -415,6 +437,9 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
                 _ = mlx.mlx_vector_array_append_value(hv, h_prev_arg);
                 try mlx.check(mlx.mlx_concatenate_axis(&merged_hidden, hv, 1, s));
             }
+            try glue_cat.keep(&merged_ids);
+            try glue_cat.keep(&merged_hidden);
+            try glue_cat.end();
             var merged_host: [mtp_mod.MAX_DEPTH + 2]u32 = undefined;
             @memcpy(merged_host[0..st.n], st.host_ids[0..st.n]);
             merged_host[st.n] = chain.t1;
@@ -436,42 +461,59 @@ pub fn mtpChainBuild(self: *Generator, chain: *MtpPreDraft, from: u32, to: u32) 
             if (try head.draftShortlist(xfm, rerank_x, draft_sampling.suppress_mask)) |shortlist| {
                 var sl = shortlist;
                 defer sl.deinit();
+                const glue_sl = try arch_cooler.beginGlue(xfm);
+                errdefer glue_sl.abort();
                 const at = self.mtpDraftDraw(draft_sampling, i);
                 if (chain.q_probs) |slots| {
                     const prop = try sampler.shortlistProposal(sl, at, s);
                     chain.draft_arrs[i] = prop.id;
                     slots[i] = prop.q;
+                    try glue_sl.keep(&slots[i]);
                 } else chain.draft_arrs[i] = try sampler.shortlistDraw(sl, at, s);
+                try glue_sl.keep(&chain.draft_arrs[i]);
+                try glue_sl.end();
             } else {
                 // The coarse head just retired: propose greedily and hand
                 // the verify the one-hot q that proposal really has.
                 const id = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
                 if (chain.q_probs) |slots| {
+                    const glue_sl = try arch_cooler.beginGlue(xfm);
+                    errdefer glue_sl.abort();
                     const prop = try sampler.argmaxStepProposal(id, xfm.lmHeadRows(), s);
+                    _ = mlx.mlx_array_free(id);
                     chain.draft_arrs[i] = prop.id;
                     slots[i] = prop.q;
+                    try glue_sl.keep(&chain.draft_arrs[i]);
+                    try glue_sl.keep(&slots[i]);
+                    try glue_sl.end();
                 } else chain.draft_arrs[i] = id;
             }
             if (chain.q_probs != null) chain.n_qp = i + 1;
         } else if (use_rerank) {
             const rerank_x = if (step_out.rerank_x.ctx != null) step_out.rerank_x else step_out.hidden_next;
             chain.draft_arrs[i] = try head.draftSelect(xfm, rerank_x, draft_sampling.suppress_mask);
-        } else if (chain.q_probs) |slots| {
-            const prop = try sampler.logitsStepProposal(step_out.logits, self.mtpSamplingDraw(draft_sampling), s);
-            slots[i] = prop.q;
-            chain.n_qp = i + 1;
-            chain.draft_arrs[i] = prop.id;
         } else {
-            chain.draft_arrs[i] = try sampler.sampleTokenLazy(step_out.logits, self.mtpDraftDraw(draft_sampling, i), s);
+            const glue_step = try arch_cooler.beginGlue(xfm);
+            errdefer glue_step.abort();
+            if (chain.q_probs) |slots| {
+                const prop = try sampler.logitsStepProposal(step_out.logits, self.mtpSamplingDraw(draft_sampling), s);
+                slots[i] = prop.q;
+                chain.n_qp = i + 1;
+                chain.draft_arrs[i] = prop.id;
+                try glue_step.keep(&slots[i]);
+            } else {
+                chain.draft_arrs[i] = try sampler.sampleTokenLazy(step_out.logits, self.mtpDraftDraw(draft_sampling, i), s);
+            }
+            chain.n_drafted = i + 1;
+            if (chain.conf_arrs != null and i < chain.plan.m_lo) {
+                chain.conf_arrs.?[i] = try draftConfidenceGraph(step_out.logits, chain.draft_arrs[i], s);
+                chain.n_conf = i + 1;
+                try glue_step.keep(&chain.conf_arrs.?[i]);
+            }
+            try glue_step.keep(&chain.draft_arrs[i]);
+            try glue_step.end();
         }
         chain.n_drafted = i + 1;
-        if (chain.conf_arrs != null and i < chain.plan.m_lo) {
-            // Chunk-A confidence: log p_head(draft) — built from the
-            // step's own logits BEFORE they're freed (lazy graphs
-            // hold their inputs internally).
-            chain.conf_arrs.?[i] = try draftConfidenceGraph(step_out.logits, chain.draft_arrs[i], s);
-            chain.n_conf = i + 1;
-        }
         if (step_out.logits.ctx != null) _ = mlx.mlx_array_free(step_out.logits);
         step_out.logits = .{ .ctx = null };
         if (chain.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
@@ -615,10 +657,16 @@ pub fn mtpGroupSampledDrafts(
             try mlx.check(mlx.mlx_slice(&xk, stacked_x, &[_]c_int{ k_c, 0, 0 }, 3, &[_]c_int{ k_c + 1, 1, xsh[xsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             const id = try g.mtp.?.draftSelect(xfm, xk, g.sampling.suppress_mask);
             if (c.q_probs) |slots| {
+                const glue_arg = try arch_cooler.beginGlue(xfm);
+                errdefer glue_arg.abort();
                 const prop = try sampler.argmaxStepProposal(id, vocab, s);
+                _ = mlx.mlx_array_free(id);
                 c.draft_arrs[step] = prop.id;
                 slots[step] = prop.q;
                 c.n_qp = step + 1;
+                try glue_arg.keep(&c.draft_arrs[step]);
+                try glue_arg.keep(&slots[step]);
+                try glue_arg.end();
             } else c.draft_arrs[step] = id;
             c.n_drafted = step + 1;
         }
@@ -626,6 +674,8 @@ pub fn mtpGroupSampledDrafts(
     }
     defer for (shortlists[0..n]) |*sl| sl.deinit();
 
+    const glue_grp = try arch_cooler.beginGlue(xfm);
+    errdefer glue_grp.abort();
     // Which rows sample, and whether one batched draw can serve them all. A row that draws by position draws alone.
     var sampled: [32]usize = undefined;
     var params: [32]sampler.SamplingParams = undefined;
@@ -638,6 +688,7 @@ pub fn mtpGroupSampledDrafts(
         if (c.q_probs == null) {
             c.draft_arrs[step] = try sampler.shortlistDraw(shortlists[row], g.mtpDraftDraw(row_params, step), s);
             c.n_drafted = step + 1;
+            try glue_grp.keep(&c.draft_arrs[step]);
             continue;
         }
         sampled[k_sampled] = row;
@@ -652,6 +703,7 @@ pub fn mtpGroupSampledDrafts(
         if (samples[row]) continue;
         c.draft_arrs[step] = try mtp_mod.shortlistArgmax(s, shortlists[row]);
         c.n_drafted = step + 1;
+        try glue_grp.keep(&c.draft_arrs[step]);
     }
     if (!batched) {
         for (sampled[0..k_sampled], params[0..k_sampled]) |row, row_params| {
@@ -660,7 +712,10 @@ pub fn mtpGroupSampledDrafts(
             chains[row].n_drafted = step + 1;
             chains[row].q_probs.?[step] = prop.q;
             chains[row].n_qp = step + 1;
+            try glue_grp.keep(&chains[row].draft_arrs[step]);
+            try glue_grp.keep(&chains[row].q_probs.?[step]);
         }
+        try glue_grp.end();
         return;
     }
     var draws: [32]sampler.SamplingParams = undefined;
@@ -671,7 +726,10 @@ pub fn mtpGroupSampledDrafts(
         chains[row].n_drafted = step + 1;
         chains[row].q_probs.?[step] = group.qs[j];
         chains[row].n_qp = step + 1;
+        try glue_grp.keep(&chains[row].draft_arrs[step]);
+        try glue_grp.keep(&chains[row].q_probs.?[step]);
     }
+    try glue_grp.end();
 }
 
 pub fn mtpBatchHeadPosition(pos_base: c_int, seq_offset: usize) c_int {
@@ -694,7 +752,6 @@ pub fn mtpChainBuildBatchedActive(gens: []const *Generator, chains: []MtpPreDraf
     var ctxs: [@import("sched_policy.zig").MAX_BATCH_GROUP]*ForwardCtx = undefined;
     if (gens.len > ctxs.len) return error.BatchTooWide;
     for (gens, ctxs[0..gens.len]) |g, *c| c.* = &g.ctx;
-    @import("arch/sched.zig").enterJoinedRows(gens[0].xfm);
     try gens[0].mtp.?.buildBatchedChains(gens, chains, from, to);
 }
 
@@ -1006,7 +1063,7 @@ pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?Dr
     const token = self.next_token_id;
     const tok_i32: i32 = @intCast(token);
     const tok_shape = [_]c_int{ 1, 1 };
-    const tok_input = try mlx.newData(&tok_i32, &tok_shape, .int32);
+    const tok_input = try arch_cooler.forwardIds(self.xfm, &.{tok_i32}) orelse try mlx.newData(&tok_i32, &tok_shape, .int32);
     defer _ = mlx.mlx_array_free(tok_input);
 
     var hidden = mlx.mlx_array_new();
@@ -1275,7 +1332,7 @@ pub fn mtpRoundAfterChain(
     // pre-drafted (ids + confidences already materialized).
     if (m_max > m_lo) {
         var sync_watch = io_util.Stopwatch.init(self.timer.io);
-        const chain_ln = try readChainConfidence(chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
+        const chain_ln = try readChainConfidence(self.xfm, chain.draft_arrs[0..m_lo], chain.conf_arrs.?[0..m_lo], s);
         const sync_ns = sync_watch.read();
         // Live sync-cost EMA: measured only on considered rounds, so it
         // holds the true per-sync cost (not the suppressed-round average).
@@ -1326,14 +1383,16 @@ pub fn mtpRoundAfterChain(
     const moe_seq_offset_snap = self.ctx.moe_seq_offset.*;
 
     // ── Phase 3: verify input [t1, drafts...] as one [1, 1+m] tensor ──
-    const reshape_2d = [_]c_int{ 1, 1 };
-    var t1_2d = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(t1_2d);
-    try mlx.check(mlx.mlx_reshape(&t1_2d, chain.t1_arr, &reshape_2d, 2, s));
-
+    const glue_v = try arch_cooler.beginGlue(self.xfm);
+    errdefer glue_v.abort();
     var verify_input = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(verify_input);
     {
+        const reshape_2d = [_]c_int{ 1, 1 };
+        var t1_2d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(t1_2d);
+        try mlx.check(mlx.mlx_reshape(&t1_2d, chain.t1_arr, &reshape_2d, 2, s));
+
         var drafts_2d_buf: [mtp_mod.MAX_DEPTH]mlx.mlx_array = undefined;
         const drafts_2d = drafts_2d_buf[0..m];
         var drafts_2d_n: usize = 0;
@@ -1351,6 +1410,8 @@ pub fn mtpRoundAfterChain(
         for (drafts_2d) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
         try mlx.check(mlx.mlx_concatenate_axis(&verify_input, vec, 1, s));
     }
+    try glue_v.keep(&verify_input);
+    try glue_v.end();
 
     return .{
         .chain = chain,
@@ -1522,10 +1583,29 @@ pub fn mtpGroupAccept(gens: []const *Generator, states: []const *MtpRoundState) 
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_hidden_all);
         if (!sampler.isGreedyTemperature(gen.sampling.temperature)) continue;
+        const glue_a = try arch_cooler.beginGlue(gen.xfm);
+        errdefer glue_a.abort();
         st.verify_argmax = try verifyArgmax(st.verify_logits, gen.sampling.suppress_mask, s);
+        if (st.verify_argmax.present()) try glue_a.keep(&st.verify_argmax.arr);
+        try glue_a.end();
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_argmax.lazy());
     }
-    try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
+    {
+        const glue_sa = try arch_cooler.beginGlue(gens[0].xfm);
+        errdefer glue_sa.abort();
+        try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
+        for (states[0..n]) |st| {
+            if (st.accept_p.ctx != null) try glue_sa.keep(&st.accept_p);
+            if (st.accept_q.ctx != null) try glue_sa.keep(&st.accept_q);
+            if (st.corr.ctx != null) try glue_sa.keep(&st.corr);
+        }
+        try glue_sa.end();
+        for (states[0..n]) |st| {
+            if (st.accept_p.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
+            if (st.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
+            if (st.corr.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
+        }
+    }
     try mlx.check(mlx.mlx_async_eval(eval_vec));
 }
 
@@ -1549,6 +1629,7 @@ pub fn mtpGroupSampledAccept(
     eval_vec: mlx.mlx_vector_array,
     s: mlx.mlx_stream,
 ) !void {
+    _ = eval_vec;
     var rows: [MTP_GROUP_ROWS_MAX]usize = undefined;
     var params: [MTP_GROUP_ROWS_MAX]sampler.SamplingParams = undefined;
     var k: usize = 0;
@@ -1556,7 +1637,6 @@ pub fn mtpGroupSampledAccept(
         if (sampler.isGreedyTemperature(gen.sampling.temperature)) continue;
         if (gen.mtpDrawsAtPositions()) {
             st.corr = try sampler.verifyDraws(st.verify_logits, st.chain.m, gen.sampling, s);
-            _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
             continue;
         }
         if (st.chain.m == 0 or st.verify_len != 1 + st.chain.m) return;
@@ -1612,9 +1692,6 @@ pub fn mtpGroupSampledAccept(
         st.accept_p = bg.accept_p;
         st.accept_q = bg.accept_q;
         st.corr = bg.corr_samples;
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
-        if (st.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
     }
 }
 
@@ -1720,26 +1797,38 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         st.accept_q = .{ .ctx = null };
         st.corr = .{ .ctx = null };
     } else if (by_draws) {
+        const glue_f = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_f.abort();
         corr_batch = try sampler.verifyDraws(verify_logits, m, self.sampling, s);
+        try glue_f.keep(&corr_batch);
+        try glue_f.end();
     } else if (stochastic) {
         // A group-padded row filters only the 1+m positions it reads.
-        var live_logits = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(live_logits);
-        try mlx.check(mlx.mlx_slice(&live_logits, verify_logits, &.{ 0, 0, 0 }, 3, &.{ vl_shape[0], @intCast(1 + m), vl_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-        const probs_all = try sampler.probsAllPositions(live_logits, self.sampling, s);
-        defer _ = mlx.mlx_array_free(probs_all);
-        const bg = try mtpBatchedAcceptGraph(
-            probs_all,
-            draft_arrs[0..m],
-            if (q_probs) |qs| qs[0..m] else null,
-            m,
-            self.mtpSamplingDraw(self.sampling),
-            s,
-        );
-        corr_batch = bg.corr_samples;
-        _ = mlx.mlx_array_free(accept_p_vec);
-        accept_p_vec = bg.accept_p;
-        accept_q_vec = bg.accept_q;
+        const glue_f = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_f.abort();
+        {
+            var live_logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(live_logits);
+            try mlx.check(mlx.mlx_slice(&live_logits, verify_logits, &.{ 0, 0, 0 }, 3, &.{ vl_shape[0], @intCast(1 + m), vl_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+            const probs_all = try sampler.probsAllPositions(live_logits, self.sampling, s);
+            defer _ = mlx.mlx_array_free(probs_all);
+            const bg = try mtpBatchedAcceptGraph(
+                probs_all,
+                draft_arrs[0..m],
+                if (q_probs) |qs| qs[0..m] else null,
+                m,
+                self.mtpSamplingDraw(self.sampling),
+                s,
+            );
+            corr_batch = bg.corr_samples;
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = bg.accept_p;
+            accept_q_vec = bg.accept_q;
+        }
+        try glue_f.keep(&corr_batch);
+        try glue_f.keep(&accept_p_vec);
+        if (accept_q_vec.ctx != null) try glue_f.keep(&accept_q_vec);
+        try glue_f.end();
     }
 
     const group_argmax = st.verify_argmax.present();
@@ -1747,7 +1836,11 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     st.verify_argmax = .{};
     defer verify_argmax.deinit();
     if (!group_argmax and !stochastic) {
+        const glue_arg = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_arg.abort();
         verify_argmax = try verifyArgmax(verify_logits, self.sampling.suppress_mask, s);
+        if (verify_argmax.present()) try glue_arg.keep(&verify_argmax.arr);
+        try glue_arg.end();
     }
     _ = mlx.mlx_array_free(verify_logits);
     verify_logits = .{ .ctx = null };
@@ -1877,7 +1970,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         ids_i32[0] = @intCast(t1);
         for (drafts[0..n_commit], 0..) |d, idx| ids_i32[1 + idx] = @intCast(d);
         const id_shape = [_]c_int{@intCast(1 + n_commit)};
-        const stash_ids = try mlx.newData(ids_i32.ptr, &id_shape, .int32);
+        const glue_h = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue_h.abort();
+        var stash_ids = try mlx.newData(ids_i32.ptr, &id_shape, .int32);
         errdefer _ = mlx.mlx_array_free(stash_ids);
 
         var hist_hidden = mlx.mlx_array_new();
@@ -1898,6 +1993,9 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             _ = mlx.mlx_vector_array_append_value(vec, vh_slice);
             try mlx.check(mlx.mlx_concatenate_axis(&hist_hidden, vec, 1, s));
         }
+        try glue_h.keep(&stash_ids);
+        try glue_h.keep(&hist_hidden);
+        try glue_h.end();
         self.mtp_hist_stash = .{
             .ids = stash_ids,
             .hidden = hist_hidden,
@@ -1996,7 +2094,12 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         // the restore-based fallback (same rule as the serial path).
         try self.ctx.cache.truncate(moe_seq_offset_snap + accepted_len, s);
         self.ctx.cache.step = kv_step_snap;
-        try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+        {
+            const glue_rb = try arch_cooler.beginGlue(xfm);
+            errdefer glue_rb.abort();
+            try self.rollbackSsmFromCapture(self.ctx.ssm_entries.?, accepted, st.verify_len, s);
+            try glue_rb.end();
+        }
         self.ctx.moe_seq_offset.* = moe_seq_offset_snap + accepted_len;
 
         const vh_shape = mlx.getShape(verify_hidden_all);
@@ -2014,7 +2117,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         re_input_buf[0] = @intCast(t1);
         for (drafts[0..accepted], 0..) |d, idx| re_input_buf[1 + idx] = @intCast(d);
         const re_shape = [_]c_int{ 1, re_seq_len };
-        const re_input = try mlx.newData(re_input_buf.ptr, &re_shape, .int32);
+        const re_input = try generate_mod.idsArray(xfm, @ptrCast(re_input_buf.ptr), &re_shape);
         defer _ = mlx.mlx_array_free(re_input);
 
         const re_logits = try xfm.forwardWithCapture(&self.ctx, re_input, &re_new_hidden);

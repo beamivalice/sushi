@@ -91,6 +91,10 @@ pub fn headDigest(xfm: *trunk_mod.Trunk, h: *std.crypto.hash.sha2.Sha256, s: mlx
     }
 }
 
+pub fn bindRows(xfm: *trunk_mod.Trunk, ctx: *const trunk_mod.ForwardCtx, end: usize) !void {
+    if (xfm.arch_state.qwen4.plans == null and xfm.arch_state.qwen4.recorded == null) return;
+    try @import("qwen4_store.zig").reserveFor(xfm, ctx.cache, ctx.ssm_entries, end, null);
+}
 
 /// The SSD namespace of a streamed load whose picks depend on what the cache held (`--expert-pick-tolerance`,
 /// `--expert-cache-bias`): the config's tag and each non-zero setting, so no exact boot reads its states. Null keeps

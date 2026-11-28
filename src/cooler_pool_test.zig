@@ -22,7 +22,6 @@ const Served = contract.Served;
 const Sheet = contract.Sheet;
 const inUsePeak = contract.inUsePeak;
 const eachArch = contract.eachArch;
-const eachFixture = contract.eachFixture;
 const eachQwenServed = contract.eachQwenServed;
 const eachResidency = contract.eachResidency;
 const fixtureChosen = contract.fixtureChosen;
@@ -32,7 +31,6 @@ const selection = contract.selection;
 const serialWith = contract.serialWith;
 const servedOn = contract.servedOn;
 const servedRows = contract.servedRows;
-
 
 test "cooler contract: a Cooler request ends with its pass closed and at most its resting cap free in the pool, and the unload leaves the pool empty" {
     try eachResidency(struct {
@@ -62,53 +60,6 @@ test "cooler contract: a Cooler request ends with its pass closed and at most it
             // Every array a cache kept for the engine's side goes with its last model (`side_cache.dropAll`): the
             // pool holds only what was in use before the load, nothing when this test runs alone.
             try testing.expectEqual(before.in_use, st.pool_bytes);
-        }
-    }.run);
-}
-
-test "cooler contract: a Cooler prefill chunk, the widest on the load's first request and any width on a later one, grows the engine's pool by no more than the chunk's bill" {
-    try eachFixture(struct {
-        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            var ld: Load = undefined;
-            try ld.prepare(C, dir, true);
-            contract.requirePoolCap(&ld.config) catch |e| {
-                ld.config.deinit(a);
-                return e;
-            };
-            if (@import("arch/config.zig").isOf(&ld.config, "dsv41") and ld.config.expert_tile_order == .pair_major) {
-                ld.config.deinit(a);
-                return error.SkipZigTest;
-            }
-            try ld.loadLight(dir);
-            defer _ = ld.close();
-            const bills = @import("bills.zig");
-            const kv = bills.configuredKvQuantFor(&ld.config);
-            const top: usize = 8192;
-            const long = try a.alloc(u32, top + 1);
-            defer a.free(long);
-            for (long, 0..) |*t, i| t.* = ids[i % ids.len];
-            const cfg = &ld.xfm.config;
-            // The widest is the load's first request; a narrower width, then the widest again, run after another ended.
-            for ([_]usize{ top, 1024, top }, 0..) |pin, at| {
-                const prompt = long[0 .. pin + 1];
-                const width = prefill_plan.requestPrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, prompt.len, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), pin, @import("bills.zig").checkpointStrideBase(cfg), @import("bills.zig").chunkBoundsOf(cfg).max_given);
-                // The request's own hold on the cache's growth, which a chunk at the prompt's end regrows from full.
-                const hold: @import("kv_cache.zig").Hold = .{ .reserve = prefill_plan.reservedPrefillTokens(&ld.config, prompt.len, 1, width, 0), .end = prompt.len + 1 };
-                const bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
-                // A reserved request's cache is its admission commit's, which this request, never admitted, does not carry.
-                const commit: u64 = if (hold.reserve > 0) bills.cacheCommitBytes(&ld.config, prompt.len, 1, bits, width, false) else 0;
-                const bill = bills.prefillChunkHeldMax(&ld.config, bits, width, prompt.len, .{ .hold = hold }) +| commit;
-                mlx.engine.trim();
-                mlx.engine.resetPoolPeak(.process);
-                const held = mlx.engine.poolTotal();
-                errdefer std.debug.print("cooler contract: request {d}, {d} tokens pinned at {d} rows a chunk ({d} served), bill {d} MB\n", .{ at, prompt.len, pin, width, bill >> 20 });
-                var got = try serialWith(&ld, prompt, 1, .{ .temperature = 0.0 }, .{ .pinned_prefill_chunk = pin });
-                got.deinit(a);
-                const grew = mlx.engine.poolHeldPeak(.process) -| held;
-                if (grew > bill) std.debug.print("cooler contract: the pool grew {d} MB\n", .{grew >> 20});
-                try testing.expect(grew <= bill);
-            }
         }
     }.run);
 }
@@ -266,8 +217,8 @@ test "cooler contract: a contract load bills a chunk from what its trunk serves,
             // The config the cells bill from, given what the trunk recorded at its load as a served load hands it over.
             var recorded = ld.config;
             @import("arch/config.zig").adoptLoaded(&recorded, &ld.xfm.config);
-            const billed = bills.prefillChunkHeldMax(&ld.config, bits, top, top + 1, room);
-            const served = bills.prefillChunkHeldMax(&recorded, bits, top, top + 1, room);
+            const billed = bills.prefillChunkCost(&ld.config, bits, top, top + 1, room);
+            const served = bills.prefillChunkCost(&recorded, bits, top, top + 1, room);
             errdefer std.debug.print("cooler contract: a {d}-row chunk billed {d} KB from the load's config, {d} KB with what its trunk recorded\n", .{ top, billed >> 10, served >> 10 });
             try testing.expectEqual(served, billed);
         }
@@ -947,38 +898,38 @@ test "cooler contract: a speculative request's growth commit, less its resident 
         const prompt: []const u32 = if (end == 1280) &buf else ids[0..@min(ids.len, 9)];
         for ([_]u32{ 0, 6 }) |less| {
             const n: u32 = end - @as(u32, @intCast(prompt.len)) - less;
-        const commit = bills.admissionCommitBytes(&ld.config, prompt.len, n, kv_bits, ld.config.prefillStartWidth(), .{ .mtp_on = true });
-        const turn = arch_handle.turnFor(ld.h, &ld.config);
-        defer turn.end();
-        defer arch_sched.endRequest(&ld.config);
-        var tok = Tokenizer.initEmpty(a);
-        defer tok.deinit();
-        try ld.xfm.resetCache();
-        var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
-        defer gen.deinit(a);
-        // At each round's end: what admission holds outstanding (the slot side reads the trunk's KV as resident), and
-        // everything the request's storage holds.
-        var points: std.ArrayList([2]u64) = .empty;
-        defer points.deinit(a);
-        while (true) {
-            if (gen.mtp_cache) |*mc| mc.activate();
-            const trunk_kv = ld.xfm.cache.residentBytes();
-            try points.append(a, .{ outstandingGrowth(commit, trunk_kv), trunk_kv + Q.stateHeldBytes(ld.xfm) });
-            const r = try gen.nextMtp(a) orelse break;
-            a.free(r.tokens);
-        }
-        var peak: u64 = 0;
-        var i = points.items.len;
-        while (i > 0) {
-            i -= 1;
-            const p = points.items[i];
-            peak = @max(peak, p[1]);
-            if (p[0] < peak - p[1]) {
-                under += 1;
-                std.debug.print("cooler contract: prompt {d} + max_tokens {d}, round {d}: {d} B outstanding, {d} B still to grow\n", .{ prompt.len, n, i, p[0], peak - p[1] });
-                break;
+            const commit = bills.admissionCommitBytes(&ld.config, prompt.len, n, kv_bits, ld.config.prefillStartWidth(), .{ .mtp_on = true });
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+            var tok = Tokenizer.initEmpty(a);
+            defer tok.deinit();
+            try ld.xfm.resetCache();
+            var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, prompt, n, .{ .temperature = 0.0 }, &.{}, Q.specOptions(ld.xfm, 6));
+            defer gen.deinit(a);
+            // At each round's end: what admission holds outstanding (the slot side reads the trunk's KV as resident), and
+            // everything the request's storage holds.
+            var points: std.ArrayList([2]u64) = .empty;
+            defer points.deinit(a);
+            while (true) {
+                if (gen.mtp_cache) |*mc| mc.activate();
+                const trunk_kv = ld.xfm.cache.residentBytes();
+                try points.append(a, .{ outstandingGrowth(commit, trunk_kv), trunk_kv + Q.stateHeldBytes(ld.xfm) });
+                const r = try gen.nextMtp(a) orelse break;
+                a.free(r.tokens);
             }
-        }
+            var peak: u64 = 0;
+            var i = points.items.len;
+            while (i > 0) {
+                i -= 1;
+                const p = points.items[i];
+                peak = @max(peak, p[1]);
+                if (p[0] < peak - p[1]) {
+                    under += 1;
+                    std.debug.print("cooler contract: prompt {d} + max_tokens {d}, round {d}: {d} B outstanding, {d} B still to grow\n", .{ prompt.len, n, i, p[0], peak - p[1] });
+                    break;
+                }
+            }
         }
     }
     try testing.expectEqual(@as(usize, 0), under);

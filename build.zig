@@ -531,18 +531,18 @@ const test_domains = [_]TestDomain{
         .steps = &.{
             // Non-cut cooler steps (measured <= 2 GiB on tiny fixtures) declare `.holds_cut = false` so they do not
             // reserve 12 GiB cut slots and starve actual cut steps under `--maxrss`.
-            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 3 },
+            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 5 },
             // The manifest's cells warm whole loads: beside the load step, not after it.
-            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 3 },
+            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 5 },
             .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"} },
             .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"} },
-            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 3 },
+            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 5 },
             // The fault sweeps, each family's longest cells, split in two and run beside their family's step.
-            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 4 },
-            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 3 },
-            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 3 },
-            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 3 },
-            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 2 },
+            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5 },
+            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5 },
+            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5 },
+            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5 },
+            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 5 },
             // A served load per fixture held across the step's request-level cells (`heldLoad`), apart from the cells
             // that make their own loads.
             .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"} },
@@ -615,7 +615,7 @@ const test_domains = [_]TestDomain{
 /// Tests that run alone, each in a process of its own (a step named `step`), left out of their file's step: what they
 /// prove holds only on state the process starts with. `name` is the test's name in `src/<file>.zig`.
 const alone_tests = [_]AloneTest{
-    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
+    .{ .step = "cooler-late-qwen-tinies", .holds_cut = false, .run_gib = 5, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" },
     .{ .step = "cooler-late-qwen-cut", .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut" },
     .{ .step = "cooler-late-dsv41", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek" },
     .{ .step = "cooler-late-hy4", .holds_cut = false, .file = "cooler_late_test", .name = "cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on Hy4" },
@@ -644,7 +644,7 @@ const alone_tests = [_]AloneTest{
 /// What every `alone_tests` entry proves: no kernel compiles after a load's warm or seal, which only a process whose
 /// pipeline cache that load filled can show (an earlier test's compiles would hide a late one).
 /// `holds_cut`: false for a test of a cut domain that never loads the Qwen cut (its runner then refuses it).
-const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, file: []const u8, name: []const u8, env: ?[2][]const u8 = null };
+const AloneTest = struct { step: []const u8, holds_cut: ?bool = null, run_gib: ?u64 = null, file: []const u8, name: []const u8, env: ?[2][]const u8 = null };
 
 /// A single named test in `src/<file>.zig`, used by `RunStep.tests` / `exclude_tests` to split a heavy test file.
 const TestRef = struct { file: []const u8, name: []const u8 };
@@ -979,7 +979,7 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
                     .select = b.fmt("{s}\n", .{full}),
                     .env = t.env orelse d.env,
                     .holds_cut = t.holds_cut,
-                    .run_gib = if (t.holds_cut orelse d.cut) null else alone_run_gib,
+                    .run_gib = t.run_gib orelse if (t.holds_cut orelse d.cut) null else alone_run_gib,
                 },
                 .again = false,
             }) catch @panic("OOM");

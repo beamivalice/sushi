@@ -1,4 +1,6 @@
-//! Flash-Next's own terms of the bill: the MTP head's KV, ring and state, and the thought-point checkpoint.
+//! Flash-Next's own terms of the bill: the MTP head's KV, ring and state, the thought-point checkpoint, and
+//! closed-form static-ledger request terms (`ledgerTerms`).
+const std = @import("std");
 const qwen4_forward = @import("qwen4_forward.zig");
 const model_mod = @import("../model.zig");
 const bills = @import("../bills.zig");
@@ -7,7 +9,11 @@ const qwen4_exp = @import("qwen4_exp.zig");
 const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
-const attn_kernels = @import("../attn_kernels.zig");
+const ledger = @import("../ledger.zig");
+const kv_cache = @import("../kv_cache.zig");
+const round_cost = @import("../round_cost.zig");
+const prefill_plan = @import("../prefill_plan.zig");
+const pool_class = @import("../tensor/pool_class.zig");
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
 
@@ -36,119 +42,72 @@ pub fn roundCaptureStates(config: *const model_mod.ModelConfig) ?u64 {
 /// `a served request, plain or speculative, solo or joined...`.
 pub const joined_round_states: u64 = 2;
 
-/// On Sushi Cooler, the bytes each prefill row holds at the peak of each kind of layer, f16 unless named, from the
-/// buffers alive there (`SUSHI_ENGINE_POOL_PEAK_TRACE`). A chunk peaks in one kind; the trunk's rows are held across all.
-pub const PrefillRows = struct {
-    /// A GatedDeltaNet layer: its qkv projection and the prework's copy, the f32 decay and beta rows, and four value-wide
-    /// planes (the recurrence's output, the gate projection, its normed product, the output projection's input).
-    gdn: u64,
-    /// A full-attention layer: the gated query projection, four query-wide planes (the roped query, its gather, the
-    /// attention output and the gated tail) and the rope's angle rows.
-    attn: u64,
-    /// A rate-grouped EXL3 MoE layer at its down combine (`bills.rateGroupedPrefillBytesPerRow`).
-    moe: u64,
-    /// The n-gram PLE layer's entry: nine stream-wide planes (key, its norm, the normed query, their product, the
-    /// gated value, its norm, the conv's input, output and activation), the value and the n-gram embedding.
-    ple: u64,
-    /// The MTP head's forward over the chunk's rows (its drafter history), where the head runs: its MoE layer, and
-    /// four stream-wide rows past the trunk's (the history row, its projection, the gated mix and the hc write).
-    mtp: u64,
-    /// The hc stream pending its write, and five hidden-wide rows: the token embedding, the read's mixed and injected
-    /// rows, and the two trunk projections that outlive their layer.
-    trunk: u64,
-    /// The down GEMM's two planes a MoE layer frees while the GPU still binds them (its SwiGLU input and its output),
-    /// when the next layer asks for its own: room for them lets that layer go on without waiting for the pass (a cap
-    /// without them waits about once a layer: +1.3% at 4,096 rows on the stq4 cut).
-    inflight: u64,
+/// Request terms on the static ledger for Flash-Next (`bills.ledgerArch`).
+pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u64) ?ledger.RequestTerms {
+    const attn_layers: u64 = config.attnCacheLayerCount();
+    const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| attn_layers;
+    const trunk_kv = bills.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    const trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
+    const has_mtp = bills.mtpHeadDefaultOn(config);
+    const head_kv = if (has_mtp) headKvPerToken(config) orelse 0 else 0;
+    const head_qsa = if (has_mtp) trunk_qsa / @max(attn_layers, 1) else 0;
 
-    pub fn peak(r: PrefillRows) u64 {
-        return @max(@max(@max(r.gdn, r.attn), @max(r.moe, r.ple)), r.mtp) + r.trunk + r.inflight;
-    }
-};
+    const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa;
+    const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
 
-pub fn coolerPrefillRows(config: *const model_mod.ModelConfig) PrefillRows {
-    const hidden: u64 = config.hidden_size;
-    const stream: u64 = @as(u64, config.hc_count) * hidden * 2;
-    const value: u64 = @as(u64, config.linear_num_value_heads) * config.linear_value_head_dim;
-    const qkv: u64 = 2 * @as(u64, config.linear_num_key_heads) * config.linear_key_head_dim + value;
-    const query: u64 = @as(u64, config.num_attention_heads) * config.head_dim;
+    const kv_floor = kv_cache.KVCache.chunk_step *| (trunk_kv +| head_kv);
+    const has_score = config.qsaScoreBankBytesPerToken() > 0;
+    const qsa_blk_row = config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) * 4 else 0);
+    const qsa_layers = attn_layers + @as(u64, if (has_mtp) 1 else 0);
+    const qsa_floor = kv_cache.KVCache.chunk_step *| qsa_layers *| qsa_blk_row;
+    const qsa_rings = config.qsaRingBytes() +| (if (has_mtp) headQsaRing(config) orelse 0 else 0);
+
+    const dk: u64 = config.linear_key_head_dim;
+    const dv: u64 = config.linear_value_head_dim;
+    const hk: u64 = config.linear_num_key_heads;
+    const hv: u64 = config.linear_num_value_heads;
+    const kernel: u64 = @max(config.linear_conv_kernel_dim, 1);
+    const conv_dim: u64 = dk * hk * 2 + dv * hv;
+    const conv_bytes: u64 = (kernel - 1) * conv_dim * 2;
+    const state_bytes: u64 = hv * dv * dk * (if (config.gdn_state_f32) @as(u64, 4) else 2);
+    const ssm_pairs: u64 = 2 *| linear_layers *| (conv_bytes +| state_bytes);
+    const ple_state_len: u64 = (config.ple_conv_kernel -| 1) *| config.ngram_size;
+    const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
+    const ple_bytes: u64 = if (config.ple_layer_idx >= 0) ple_state_len *| ple_width *| 2 else 0;
+    const ple_pairs: u64 = 2 *| ple_bytes;
+    const max_verify: u64 = @intCast(round_cost.MAX_WIDTH);
+    const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (max_verify *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 2 *| max_verify *| hv *| 2) +|
+        (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
+
+    const head_bits = if (has_mtp) headKvBits(config) orelse 16 else 16;
+    const kv_bufs: u64 = @as(u64, if (kv_bits >= 16) 2 else 6) * attn_layers +
+        (if (has_mtp) @as(u64, if (head_bits >= 16) 2 else 6) else 0);
+    const qsa_bufs: u64 = if (config.indexer_budget > 0 and config.indexer_head_dim > 0)
+        qsa_layers * (2 + @as(u64, if (has_score) 1 else 0))
+    else
+        0;
+    const ssm_bufs: u64 = linear_layers * (4 + @as(u64, if (has_mtp) 4 else 0)) +
+        (if (config.ple_layer_idx >= 0) @as(u64, if (has_mtp) 3 else 2) else 0);
+
+    const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| max_verify *| raw_rate;
+    const fixed = fixed_raw +| (std.math.divCeil(u64, fixed_raw, pool_class.steps) catch unreachable) +|
+        (kv_bufs +| qsa_bufs +| ssm_bufs) *| pool_class.page_bytes;
+
+    const per_cp = config.ssmCheckpointBytes();
+    const base = bills.launchCheckpointStride(config);
+    const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
+    const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
+    const disk_on = stride > 0 and bills.diskTierOn(config) and !bills.launch_state.prefix_cache_ram_enabled;
+    const copy_cap: u64 = if (disk_on) bills.launch_state.disk_writer_permit_bytes else 0;
+    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap + 1 else if (bills.launch_state.ssm_checkpoint_max > 0) @as(u64, bills.launch_state.ssm_checkpoint_max) + 1 else 0;
+    const points = cp_max *| per_cp +| (if (per_cp > 0 and stride > 0) config.qsaRingBytes() else 0);
+
     return .{
-        .gdn = 2 * qkv * 2 + 2 * @as(u64, config.linear_num_value_heads) * 4 + 4 * value * 2,
-        .attn = 2 * query * 2 + 4 * query * 2 + 2 * @as(u64, config.head_dim) * 2,
-        .moe = bills.rateGroupedPrefillBytesPerRow(config),
-        .ple = if (config.ple_layer_idx >= 0) 9 * stream + hidden * 2 + @as(u64, config.ple_embed_dim) * 2 else 0,
-        .mtp = if (bills.mtpHeadDefaultOn(config)) bills.rateGroupedPrefillBytesPerRow(config) + headStreamRowBytes(config) else 0,
-        .trunk = stream + 5 * hidden * 2,
-        .inflight = @as(u64, @max(config.num_experts_per_tok, 1)) * (hidden + @as(u64, config.moe_intermediate_size)) * 2,
+        .per_token = rate,
+        .fixed = fixed,
+        .points = points,
+        .copy_cap = copy_cap,
     };
-}
-
-/// The exact Cooler prefill rows where every layer kind has its account: an STQ (rate-grouped EXL3) pack; null keeps
-/// the fitted envelope.
-pub fn coolerPrefillRowBytes(config: *const model_mod.ModelConfig) ?u64 {
-    if (bills.rateGroupedPrefillBytesPerRow(config) == 0) return null;
-    return coolerPrefillRows(config).peak();
-}
-
-/// The most rows a trellis trunk linear's matmul holds beside its decoded weight (`bills.trunkDecodeScratchBytes`): its
-/// own layer kind's (attention, GatedDeltaNet, PLE) or a MoE layer's shared expert's, whose gate, up and SwiGLU planes
-/// and output sit beside the router's f32 logits, ids and scores and the routed sum but never the routed planes; in the
-/// MTP head, past its four stream-wide rows.
-pub fn coolerPrefillDecodeSiteRowBytes(config: *const model_mod.ModelConfig) ?u64 {
-    if (bills.rateGroupedPrefillBytesPerRow(config) == 0) return null;
-    const r = coolerPrefillRows(config);
-    const hidden: u64 = config.hidden_size;
-    const top_k: u64 = @max(config.num_experts_per_tok, 1);
-    const shared = 3 * @as(u64, config.shared_expert_intermediate_size) * 2 + 2 * hidden * 2 + @as(u64, config.num_experts) * 4 + top_k * 8;
-    const head = if (bills.mtpHeadDefaultOn(config)) headStreamRowBytes(config) + @max(r.attn, shared) else 0;
-    return @max(@max(@max(r.gdn, r.attn), @max(r.ple, shared)), head) + r.trunk + r.inflight;
-}
-
-/// The rows held beside a full-attention layer's dense KV rebuild (`kv_view`, released as the layer returns): its own,
-/// the trunk's, the planes in flight and its selected blocks (`indexer_budget / ratio` a row, i32).
-pub fn coolerPrefillAttnRowBytes(config: *const model_mod.ModelConfig) ?u64 {
-    if (bills.rateGroupedPrefillBytesPerRow(config) == 0) return null;
-    const r = coolerPrefillRows(config);
-    const blocks: u64 = if (config.indexer_compress_ratio > 0) @as(u64, config.indexer_budget) / config.indexer_compress_ratio * 4 else 0;
-    return r.attn + r.trunk + r.inflight + blocks;
-}
-
-/// The rows held beside the MTP head's attention layer's dense KV rebuild, for a forward of `fwd` rows over `keys`. The head
-/// attends under the bool mask (the trunk gathers its selected blocks): the layer's rows at their dearest moment
-/// (`attnKernelRowBytes`), the trunk's, the planes in flight and the head's four stream-wide rows. Null where no head runs.
-pub fn coolerPrefillHeadAttnRowBytes(config: *const model_mod.ModelConfig, fwd: u64, keys: u64) ?u64 {
-    if (bills.rateGroupedPrefillBytesPerRow(config) == 0 or !bills.mtpHeadDefaultOn(config)) return null;
-    const r = coolerPrefillRows(config);
-    return attnKernelRowBytes(config, fwd, keys) + r.trunk + r.inflight + headStreamRowBytes(config);
-}
-
-/// What the head's attention layer holds a row while its fused causal attention runs (`attn_kernels.attnPdDispatch`): the gated
-/// query projection, the key and value projections and the roped query and key, the rope's angle rows, and the kernel's
-/// output. The keys split into dispatches of `fused256KvChunkLen`, the f32 accumulator carried from one to the next: a
-/// first or last dispatch holds one of them (the last beside its bf16 output), a middle one the accumulator it reads and
-/// the one it writes.
-fn attnKernelRowBytes(config: *const model_mod.ModelConfig, fwd: u64, keys: u64) u64 {
-    const heads: u64 = config.num_attention_heads;
-    const hd: u64 = config.head_dim;
-    const query = heads * hd * 2;
-    const kv = @as(u64, config.num_key_value_heads) * hd * 2;
-    const chunk: u64 = @intCast(attn_kernels.fused256KvChunkLen(1, @intCast(heads), @intCast(fwd), @intCast(keys), attn_kernels.fused256DispatchBudget(.simd)));
-    const dispatches = (keys + chunk - 1) / @max(chunk, 1);
-    const f32_plane = heads * hd * 4;
-    const out: u64 = if (dispatches >= 3) 2 * f32_plane else if (dispatches == 2) f32_plane + query else query;
-    return 2 * query + 3 * kv + query + out + 2 * hd * 2;
-}
-
-/// The MTP head's four stream-wide rows (its history row, its projection, the gated mix and the hc write), held through
-/// its forward's layers.
-fn headStreamRowBytes(config: *const model_mod.ModelConfig) u64 {
-    return 4 * @as(u64, config.hc_count) * config.hidden_size * 2;
-}
-
-/// The rows held where a full-attention layer selects its QSA blocks: the trunk's alone.
-pub fn coolerPrefillEntryRowBytes(config: *const model_mod.ModelConfig) ?u64 {
-    if (bills.rateGroupedPrefillBytesPerRow(config) == 0) return null;
-    return coolerPrefillRows(config).trunk;
 }
 
 pub fn pageCacheClaim() u64 {
@@ -207,4 +166,3 @@ pub fn residentCheckpointCap(config: *const model_mod.ModelConfig) ?u64 {
     if (!bills.diskTierOn(config)) return null;
     return trunk_mod.SSM_RESIDENT_MAX;
 }
-

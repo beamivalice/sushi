@@ -553,6 +553,7 @@ pub const Slot = struct {
         }
         errdefer if (ssm_entries) |entries| {
             for (entries) |*e| {
+                trunk.ssm_cache.ssmFreeFixed(e);
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
                 arch_prefix.aux.ssmFreeQsaState(e);
@@ -681,6 +682,7 @@ pub const Slot = struct {
             if (self.model.handle) |h| arch_state.dropGroup(arch_handle.trunk(h), entries);
             for (entries) |*e| {
                 trunk.ssmFreeSpecCapture(e);
+                trunk.ssm_cache.ssmFreeFixed(e);
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
                 arch_prefix.aux.ssmFreeQsaState(e);

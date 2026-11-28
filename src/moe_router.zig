@@ -64,7 +64,6 @@ pub fn moeRoutingChainOn(router_logits: mlx.mlx_array, select: mlx.mlx_array, k:
     return .{ .inds = inds, .norm_scores = norm_scores };
 }
 
-
 // ── Fused MoE router (top-K selection + weight normalization in ONE kernel) ──
 //
 // The op chains above are ~11 dispatches each — sigmoid/softmax, bias add,
@@ -419,6 +418,14 @@ const RouterCfgSlot = struct {
 var router_cfg_cache: [4]RouterCfgSlot = .{ .{}, .{}, .{}, .{} };
 
 var route_scales: @import("sushi_exl3").side_cache.SideCache(f32, 1) = .{};
+
+pub fn prepareSharedCache(s: mlx.mlx_stream, v: f32) !void {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (route_scales.get(side, v) != null) return;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    _ = try route_scales.put(side, v, mlx.mlx_array_new_float(v));
+}
 
 /// The route scale as an array of the stream's side: a cached array belongs to the side that made it.
 fn routeScale(s: mlx.mlx_stream, v: f32) !mlx.mlx_array {

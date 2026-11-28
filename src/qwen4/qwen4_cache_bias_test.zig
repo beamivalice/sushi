@@ -30,6 +30,8 @@ const Run = struct {
 };
 
 fn bytesHash(arr: mlx.mlx_array, s: mlx.mlx_stream) !u64 {
+    const wide_phase = mlx.engine.widePhase();
+    defer wide_phase.end();
     var wide = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wide);
     try mlx.check(mlx.mlx_astype(&wide, arr, .float32, s));
@@ -51,17 +53,21 @@ fn resetEngineCaches(engine: *expert_stream.Engine) void {
     for (engine.layers) |*layer| {
         resetGroupCache(&layer.cache);
         if (layer.grouped) |gl| for (gl.caches[0..gl.caches_made]) |*c| resetGroupCache(c);
-        if (layer.spec_slots.ctx != null) {
-            _ = mlx.mlx_array_free(layer.spec_slots);
-            layer.spec_slots = .{ .ctx = null };
-        }
-        if (layer.spec_raw.ctx != null) {
-            _ = mlx.mlx_array_free(layer.spec_raw);
-            layer.spec_raw = .{ .ctx = null };
-        }
-        if (layer.spec_pen.ctx != null) {
-            _ = mlx.mlx_array_free(layer.spec_pen);
-            layer.spec_pen = .{ .ctx = null };
+        if (!layer.spec_fixed) {
+            if (layer.spec_slots.ctx != null) {
+                _ = mlx.mlx_array_free(layer.spec_slots);
+                layer.spec_slots = .{ .ctx = null };
+            }
+            if (layer.spec_raw.ctx != null) {
+                _ = mlx.mlx_array_free(layer.spec_raw);
+                layer.spec_raw = .{ .ctx = null };
+            }
+            if (layer.spec_pen.ctx != null) {
+                _ = mlx.mlx_array_free(layer.spec_pen);
+                layer.spec_pen = .{ .ctx = null };
+            }
+        } else {
+            layer.spec_dirty = true;
         }
         if (layer.spec_host.len != 0) @memset(layer.spec_host, -2);
     }
@@ -133,9 +139,10 @@ test "qwen4 cache bias: bias 0 routes as no flag, a bias favours cached experts 
             defer exact.deinit();
             try testing.expect(exact.key == null);
 
-            resetEngineCaches(ld.xfm.expert_stream.?);
             ld.xfm.expert_stream.?.cache_bias = 8;
             ld.config.expert_cache_bias_override = 8;
+            resetEngineCaches(ld.xfm.expert_stream.?);
+            try ld.xfm.expert_stream.?.fixSpecMaps();
             var biased = try runOnLoaded(&ld, dir, ids);
             defer biased.deinit();
             // A wide chunk routes exactly; a one-row step takes a cached expert over a better one it would read.

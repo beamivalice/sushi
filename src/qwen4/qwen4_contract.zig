@@ -15,40 +15,6 @@ pub fn specIsGreedy(config: *const model_mod.ModelConfig) bool {
     return @import("qwen4_cooler.zig").formatOf(config) == .stq;
 }
 
-/// The kinds of layer an exact Cooler prefill bill names (`qwen4_bill.PrefillRows`). The PLE layer has no stand-in, so
-/// every set holds it.
-pub const PrefillKinds = struct { gdn: bool = true, attn: bool = true, moe: bool = true };
-
-/// The sets whose chunks the contract measures against their rows: all, and each kind left as the peak by standing in
-/// the others.
-pub const prefill_kind_sets = [_]PrefillKinds{ .{}, .{ .attn = false, .moe = false }, .{ .gdn = false, .moe = false }, .{ .gdn = false, .attn = false, .moe = false } };
-
-/// The forward runs only `kinds` (the rest stood in); null runs every layer.
-pub fn standInAllBut(kinds: ?PrefillKinds) void {
-    const fwd = @import("qwen4_forward.zig");
-    fwd.qwen4_standin_override = if (kinds) |k| .{ .gdn = !k.gdn, .attn = !k.attn, .mlp = !k.moe } else null;
-}
-
-/// Whether a forward that runs only `kinds` selects QSA blocks (its attention layers do).
-pub fn selectsBlocks(kinds: PrefillKinds) bool {
-    return kinds.attn;
-}
-
-/// The bytes a prefill row of a forward that runs only `kinds` holds at its peak.
-pub fn prefillRowsOf(config: *const model_mod.ModelConfig, kinds: PrefillKinds) u64 {
-    const r = @import("qwen4_bill.zig").coolerPrefillRows(config);
-    var top = r.ple;
-    if (kinds.gdn) top = @max(top, r.gdn);
-    if (kinds.attn) top = @max(top, r.attn);
-    if (kinds.moe) top = @max(top, r.moe);
-    return top + r.trunk + r.inflight;
-}
-
-/// The bytes a row of the bill names beyond what a chunk asks: room for a plane the GPU still binds.
-pub fn prefillAllowanceRows(config: *const model_mod.ModelConfig) u64 {
-    return @import("qwen4_bill.zig").coolerPrefillRows(config).inflight;
-}
-
 /// Prompt lengths a request of the contract takes: one row, the verify widths' edge, a chunk past it.
 pub const prompt_lengths = [_]usize{ 1, 2, 7, 8, 9, 40 };
 
@@ -202,7 +168,7 @@ pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u3
         }
         const logits = try slots[i].forward(xfm, ids[ids.len - 1 ..]);
         defer _ = mlx.mlx_array_free(logits);
-        try got[i].append(a, try lastArgmax(logits, xfm.s));
+        try got[i].append(a, try lastArgmax(xfm, logits));
     }
     const ctxs = try a.alloc(*@import("../trunk.zig").ForwardCtx, rows);
     defer a.free(ctxs);
@@ -218,22 +184,29 @@ pub fn greedyRows(a: std.mem.Allocator, xfm: *Trunk, prompts: []const []const u3
             for (out) |o| _ = mlx.mlx_array_free(o);
             a.free(out);
         }
-        for (out, 0..) |o, i| try got[i].append(a, try lastArgmax(o, xfm.s));
+        for (out, 0..) |o, i| try got[i].append(a, try lastArgmax(xfm, o));
     }
     return got;
 }
 
-fn lastArgmax(logits: mlx.mlx_array, s: mlx.mlx_stream) !u32 {
+fn lastArgmax(xfm: *Trunk, logits: mlx.mlx_array) !u32 {
+    const s = xfm.s;
     const shape = mlx.getShape(logits);
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, logits, &[_]c_int{ -1, shape[shape.len - 1] }, 2, s));
-    var am = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(am);
-    try mlx.check(mlx.mlx_argmax_axis(&am, flat, 1, false, s));
-    try mlx.check(mlx.mlx_array_eval(am));
-    const ids = mlx.mlx_array_data_uint32(am) orelse return error.NoArgmax;
-    return ids[mlx.mlx_array_size(am) - 1];
+    var ex = try @import("qwen4_plan.zig").beginExec(xfm, false);
+    errdefer @import("qwen4_plan.zig").abortExec(&ex);
+    const tok: u32 = blk: {
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, logits, &[_]c_int{ -1, shape[shape.len - 1] }, 2, s));
+        var am = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(am);
+        try mlx.check(mlx.mlx_argmax_axis(&am, flat, 1, false, s));
+        try mlx.check(mlx.mlx_array_eval(am));
+        const ids = mlx.mlx_array_data_uint32(am) orelse return error.NoArgmax;
+        break :blk ids[mlx.mlx_array_size(am) - 1];
+    };
+    try @import("qwen4_plan.zig").endExec(&ex);
+    return tok;
 }
 
 const generate = @import("../generate.zig");

@@ -45,4 +45,12 @@ pub const VisionEncoder = struct {
         if (self.tower) |*t| return t.forwardVideo(patches, grid_t, grid_h, grid_w);
         return error.NoVideoEncoder;
     }
+
+    /// Whether the loaded vision tower supports video inputs.
+    pub fn supportsVideo(self: *const VisionEncoder) bool {
+        const t = &(self.tower orelse return false);
+        return switch (t.arch) {
+            inline else => |arm| @hasDecl(@TypeOf(arm), "forwardVideo"),
+        };
+    }
 };

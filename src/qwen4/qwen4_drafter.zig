@@ -67,7 +67,13 @@ pub const Cache = struct {
     /// The head's KV at the request's reserved rows, billed as `bills.mtpHeadKvBytesPerToken` per reserved token.
     pub fn reserve(self: *const Cache, hold: trunk_mod.Hold, s: mlx.mlx_stream) !void {
         self.activate();
-        const kv_cache = &self.t.arch_state.qwen4.mtp.?.cache;
+        const m = &self.t.arch_state.qwen4.mtp.?;
+        if (self.t.arch_state.qwen4.plans != null) {
+            var live = qwen4_forward.qwen4MtpLiveModule(m);
+            try @import("qwen4_store.zig").reserveMtpLive(self.t, &live, @intCast(@max(hold.reserve, hold.end)));
+            return;
+        }
+        const kv_cache = &m.cache;
         kv_cache.reserve(@intCast(hold.reserve));
         kv_cache.bound(@intCast(hold.end));
         try kv_cache.growToReservation(s);
@@ -160,17 +166,31 @@ fn step(t: Head, id_arr: mlx.mlx_array, hidden: mlx.mlx_array, rope_offset: c_in
 }
 
 pub fn appendHistory(t: Head, _: *Trunk, cache: *Cache, token_ids: []const u32, hidden: mlx.mlx_array, rope_offset: c_int, mrope_ctx: ?mtp_mod.MropeContext, allocator: std.mem.Allocator) !void {
-    var ids_buf: [mtp_mod.MAX_DEPTH + 1]i32 = undefined;
-    const on_heap = token_ids.len > ids_buf.len;
-    const ids_i32 = if (on_heap) try allocator.alloc(i32, token_ids.len) else ids_buf[0..token_ids.len];
-    defer if (on_heap) allocator.free(ids_i32);
-    for (token_ids, 0..) |tok, i| ids_i32[i] = @intCast(tok);
-    const shape = [_]c_int{@intCast(token_ids.len)};
-    const id_arr = try mlx.newData(ids_i32.ptr, &shape, .int32);
-    defer _ = mlx.mlx_array_free(id_arr);
+    const plan_mod = @import("qwen4_plan.zig");
+    const store_mod = @import("qwen4_store.zig");
     cache.activate();
-    const out = try step(t, id_arr, hidden, rope_offset, .none, mrope_ctx);
-    _ = mlx.mlx_array_free(out.hidden_next);
+    if (t.arch_state.qwen4.plans != null and @import("../tensor/plan/plan_api.zig").session.mode == .off) {
+        if (t.arch_state.qwen4.mtp) |*m| {
+            var live = qwen4_forward.qwen4MtpLiveModule(m);
+            try store_mod.reserveMtpLive(t, &live, @max(live.cache.end_tokens, live.seq_offset.* + token_ids.len));
+        }
+    }
+    const verify_max: usize = @min(mtp_mod.MAX_DEPTH + 1, 17);
+    var ex = try plan_mod.beginExec(t, token_ids.len > verify_max);
+    errdefer plan_mod.abortExec(&ex);
+    {
+        var ids_buf: [mtp_mod.MAX_DEPTH + 1]i32 = undefined;
+        const on_heap = token_ids.len > ids_buf.len;
+        const ids_i32 = if (on_heap) try allocator.alloc(i32, token_ids.len) else ids_buf[0..token_ids.len];
+        defer if (on_heap) allocator.free(ids_i32);
+        for (token_ids, 0..) |tok, i| ids_i32[i] = @intCast(tok);
+        const shape = [_]c_int{@intCast(token_ids.len)};
+        const id_arr = (try plan_mod.idsInput(t, ids_i32)) orelse try mlx.newData(ids_i32.ptr, &shape, .int32);
+        defer _ = mlx.mlx_array_free(id_arr);
+        const out = try step(t, id_arr, hidden, rope_offset, .none, mrope_ctx);
+        _ = mlx.mlx_array_free(out.hidden_next);
+    }
+    try plan_mod.endExec(&ex);
 }
 
 /// Built lazily on the first ask: `loadQwen4Mtp` runs while the Trunk is still under construction and its

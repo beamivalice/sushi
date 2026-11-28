@@ -23,7 +23,7 @@ pub const CaptureLayers = model_handle.CaptureLayers;
 pub const ForwardCtx = model_handle.ForwardCtx;
 const mlx_util = @import("mlx_util.zig");
 pub const slidingDecodeMask = mlx_util.slidingDecodeMask;
-const ssm_cache = @import("ssm_cache.zig");
+pub const ssm_cache = @import("ssm_cache.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const nax_gate = @import("nax_gate.zig");
 const attn_kernels = @import("attn_kernels.zig");
@@ -530,23 +530,10 @@ pub fn getGdnKernel(vector_gate: bool) !mlx.mlx_fast_metal_kernel {
 // construction, so `qsaNaxArm` runs it once (tiny apply + eval, inference
 // thread) and a failure latches the stock gather for the process.
 
-
-
-
-
-
-
-
-
-
-
-
 pub const SingleVerifyFeature = enum { routing, down_reduce, hc_graph };
 /// The widest single-stream verify: `MAX_DEPTH` drafts and the round's first token.
 pub const SINGLE_VERIFY_ROWS_MAX: c_int = mtp_mod.MAX_DEPTH + 1;
 pub var single_verify_test_features: [3]bool = @splat(true);
-
-
 
 pub var mtp_coarse_pair_dispatches: u64 = 0;
 
@@ -557,25 +544,13 @@ pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
 
-
-
 const SharedProjKind = enum { qmatmul, mtp_rows, verify_rows };
 
-
-
 pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
-
 
 // The lane -> (row, col) map (`fm`/`fn`) is the matmul2d cooperative-fragment layout,
 // hand-derived from the SDK; every A, B and C fragment must use it. K stays 8 ascending
 // 16-deep `op.run` calls: that is the stock tf32 GEMM's order and the bit-identity contract.
-
-
-
-
-
-
-
 
 // ── QSA arm meters ──
 //
@@ -587,8 +562,6 @@ pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
 // run. These three pieces make the arm that ran observable: one-shot bits
 // per (arm, width bucket) for engagement, one-shot bits per reason for
 // declines, and a per-request tally.
-
-
 
 const model_mod = @import("model.zig");
 const arch_load = @import("arch/load.zig");
@@ -604,16 +577,10 @@ pub const Weights = model_mod.Weights;
 
 // ── SSM Cache (for GatedDeltaNet linear attention layers) ──
 
-
-
-
-
-
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn unsetenv(name: [*:0]const u8) c_int;
 
 test "a streamed expert engine whose imatrix collector fails is deinit'd, not only freed" {
-
     try test_note.needArchs(&.{"qwen4"});
     try mlx.requireGpu();
     const t = std.testing;
@@ -674,24 +641,6 @@ test "batched decode mask at verify width: row j of slot n sees its own causal p
 
 // ── MoE model per-layer weights ──
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 // ── Trunk ──
 
 /// The encoder's view of the projections a forward runs: `record(ctx, w, x)` before each `x @ w` that goes
@@ -703,7 +652,6 @@ pub const LinearTap = struct {
 };
 
 /// The old name of the trunk, kept until the arch stages move their callers to `Trunk`.
-
 /// Scalars and tables a forward would rebuild on every call, made on first use and kept to `deinitTrunk` (`TrunkCells`).
 const TrunkConsts = struct {
     mask_zero: ?mlx.mlx_array = null,
@@ -826,7 +774,7 @@ pub var head_rows_for_test: u64 = 0;
 fn rowsOf(x: mlx.mlx_array) u64 {
     const sh = mlx.getShape(x);
     var n: u64 = 1;
-    for (sh[0 .. sh.len -| 1]) |d| n *= @intCast(d);
+    for (sh[0..sh.len -| 1]) |d| n *= @intCast(d);
     return n;
 }
 
@@ -857,7 +805,6 @@ pub const Trunk = struct {
     lm_head: Linear = .absent,
     /// `[hidden, vocab]` view of a dense bf16 head, built at load; null-ctx for a head stored quantized.
     lm_head_wt: mlx.mlx_array = .{ .ctx = null },
-
 
     owns_lm_head: bool,
     owns_norms: bool,
@@ -916,8 +863,6 @@ pub const Trunk = struct {
 
     ones_hidden: ?mlx.mlx_array = null,
 
-
-
     // YaRN RoPE scaling. `rope_freqs_yarn` is the per-dim RoPE DENOMINATOR
     // array handed to mlx_fast_rope (angle = pos/freqs), `yarn_mscale` the
     // [head_dim] vector carrying attention_factor on the rotated dims (1.0 on
@@ -939,7 +884,6 @@ pub const Trunk = struct {
     expert_bf16_kernels: bool = true,
     imatrix: ?*imatrix_capture.Collector = null,
 
-
     // MoE-specific (null/empty for standard models)
     moe_layers: ?[]MoeLayerWeights,
     ssm_entries: ?[]SSMCacheEntry,
@@ -947,7 +891,6 @@ pub const Trunk = struct {
     // Pre-transposed plain-bf16 linear_attn weights owned by the Trunk
     // (Unsloth Dynamic checkpoints — null for the common all-quantized case).
     moe_owned_bf16: ?[]mlx.mlx_array = null,
-
 
     // Vision: set before prefill when images are present, cleared after.
     // Shape: [B, num_image_tokens, hidden_size]. Spliced at image_token_id positions.
@@ -1333,6 +1276,7 @@ pub const Trunk = struct {
         if (self.ssm_entries) |entries| {
             for (entries) |*e| {
                 ssmFreeSpecCapture(e);
+                ssm_cache.ssmFreeFixed(e);
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
                 prefix_arch.aux.ssmFreeQsaState(e);
@@ -1471,21 +1415,9 @@ pub const Trunk = struct {
         return 0;
     }
 
-
-
-
-
-
-
-
-
-
-
-
     /// Result type for the MoE routing helpers. Both fields are owned arrays —
     /// caller is responsible for freeing them.
     pub const MoeRouting = struct { inds: mlx.mlx_array, norm_scores: mlx.mlx_array, gate_logit: mlx.mlx_array = .{ .ctx = null } };
-
 
     /// Reference implementation of the MoE routing chain (used both as fallback
     /// and as the body the compiled closure traces). Returns owned `inds` +
@@ -1493,7 +1425,6 @@ pub const Trunk = struct {
     pub fn moeRoutingUncompiled(self: *const Trunk, router_logits: mlx.mlx_array, k: c_int) !MoeRouting {
         return moeRoutingChain(router_logits, k, self.s);
     }
-
 
     /// The streamed layer's `--expert-cache-bias` penalty for a decode-width softmax route; null picks exactly.
     fn cachePenaltyOf(self: *const Trunk, stream_ctx: ?MoeStreamCtx, router_logits: mlx.mlx_array) !?mlx.mlx_array {
@@ -1613,6 +1544,7 @@ pub const Trunk = struct {
         if (self.ssm_entries) |entries| {
             for (entries) |*e| {
                 ssmFreeSpecCapture(e);
+                ssm_cache.ssmFreeFixed(e);
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
                 prefix_arch.aux.ssmFreeQsaState(e);
@@ -2239,7 +2171,6 @@ pub const Trunk = struct {
 
     const DECODE_ASYNC_LADDER_AUTO: u32 = 8;
 
-
     /// Fire the ladder at this layer boundary, if it is one. `h` is the live
     /// residual; handing it to `mlx_async_eval` starts every op it depends on.
     pub fn ladderStep(self: *Trunk, h: mlx.mlx_array, layer_idx: usize, seq_len: c_int) void {
@@ -2400,6 +2331,7 @@ pub const Trunk = struct {
         pub fn deinit(sl: *SpecWarmSlot, alloc: std.mem.Allocator) void {
             for (sl.entries) |*e| {
                 ssmFreeSpecCapture(e);
+                ssm_cache.ssmFreeFixed(e);
                 _ = mlx.mlx_array_free(e.conv_state);
                 _ = mlx.mlx_array_free(e.ssm_state);
                 prefix_arch.aux.ssmFreeQsaState(e);
@@ -2465,7 +2397,6 @@ pub const Trunk = struct {
         }
         return self.forwardWith(ctx, token_ids);
     }
-
 
     pub const VerifyLaps = struct {
         build_ns: u64 = 0,
@@ -2701,8 +2632,6 @@ pub const Trunk = struct {
         return ssmConcatAxis0(s, parts);
     }
 
-
-
     // Pads each slot's dense KV view (shape [1, kv_h, kv_len_i, head_dim]) to a
     // common kv_max along axis 2 with bf16 zeros and concatenates axis 0 →
     // [N, kv_h, kv_max, head_dim]. Views come from KVCache.denseView so quant
@@ -2800,8 +2729,6 @@ pub const Trunk = struct {
 
     // ── qwen4_exp (Qwen3.8-Flash-Next) ──
 
-
-
     pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: SingleVerifyFeature, grouped: bool, batch: c_int, width: c_int) bool {
         if (!arch_state_mod.rowVerify(&self.arch_state)) return false;
         if (grouped) return true;
@@ -2810,21 +2737,6 @@ pub const Trunk = struct {
         // same shape but must keep the ordinary forward path and shared expert.
         return self.spec_capture_ssm and batch == 1 and width >= 2 and width <= SINGLE_VERIFY_ROWS_MAX;
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     pub var qsa_engaged_logged: bool = false;
 
@@ -2863,12 +2775,14 @@ pub const Trunk = struct {
         var inv_freq = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(inv_freq);
         try mlx.check(mlx.mlx_exp(&inv_freq, jl, self.s)); // [half]
-        if (self.consts) |c| for (&c.rope_inv) |*slot| if (slot.* == null) {
-            var kept = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&kept, inv_freq));
-            slot.* = .{ .dims = rope_dims, .theta = theta, .arr = kept };
-            break;
-        };
+        if (@import("tensor/plan/plan_api.zig").session.mode == .off) {
+            if (self.consts) |c| for (&c.rope_inv) |*slot| if (slot.* == null) {
+                var kept = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&kept, inv_freq));
+                slot.* = .{ .dims = rope_dims, .theta = theta, .arr = kept };
+                break;
+            };
+        }
         return inv_freq;
     }
 
@@ -2976,22 +2890,6 @@ pub const Trunk = struct {
         return out;
     }
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     pub const ExpertStreamParts = struct { engine: *expert_stream_mod.Engine, imatrix: ?*imatrix_capture.Collector };
     pub const ExpertEngineOpts = struct { defer_resident_load: bool = false };
 
@@ -3039,41 +2937,11 @@ pub const Trunk = struct {
         return .{ .engine = engine, .imatrix = im };
     }
 
-
-
-
-
-
-
-
-
-
-
     /// `--mtp-head-kv-quant` opts the qwen4 MTP head's KV into `--kv-quant`; the default
     /// stays dense bf16 (the head is a lossy draft and short prompts dequantize under the
     /// fused-kernel floor). Set once at parse; the override is a test seam.
     pub var mtp_head_kv_quant_override: ?bool = null;
     pub var mtp_head_kv_quant_flag: bool = false;
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_head: bool) !mlx.mlx_array {
         const sh = mlx.getShape(x);
@@ -3108,22 +2976,6 @@ pub const Trunk = struct {
         }
         return concatAxis0(self.s, parts[0..n]);
     }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
     // ── Full Attention for MoE models (with optional output gate) ──
 
@@ -3251,9 +3103,6 @@ pub const Trunk = struct {
         return out;
     }
 
-
-
-
     /// Multi-row variant for the hd-256 fused path at verify widths: one
     /// [rows, rd] table for positions offset..offset+rows-1, same per-forward
     /// cache (every layer of one verify round shares the table).
@@ -3275,6 +3124,36 @@ pub const Trunk = struct {
         slot.rd = rd;
         slot.rows = rows;
         return slot.arr;
+    }
+
+    pub fn clearQkAngleCache(self: *Trunk) void {
+        for (&self.qk_angle_cache) |*slot| {
+            if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
+            slot.* = .{};
+        }
+    }
+
+    /// Pre-warms lazily built scalar and RoPE inverse-frequency constants before dry/planned execution.
+    pub fn prepareSharedConsts(self: *Trunk, rope_dims: c_int, theta: f32) !void {
+        const ms = try self.maskScalars();
+        ms.deinit();
+        if (self.consts) |c| {
+            const dts = [_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 };
+            for (dts, 0..) |dt, i| {
+                if (c.inv_sqrt2[i] == null) {
+                    const a = try scalarOf(0.70710678118654752, dt, self.s);
+                    try mlx.check(mlx.mlx_array_eval(a));
+                    c.inv_sqrt2[i] = a;
+                }
+            }
+            if (c.mask_zero) |z| try mlx.check(mlx.mlx_array_eval(z));
+            if (c.mask_neg_inf) |ni| try mlx.check(mlx.mlx_array_eval(ni));
+        }
+        if (rope_dims > 0 and !self.yarnActive()) {
+            const inv = try self.ropeInvFreq(rope_dims, theta);
+            defer _ = mlx.mlx_array_free(inv);
+            try mlx.check(mlx.mlx_array_eval(inv));
+        }
     }
 
     pub const GdnVerifyInputs = struct {
@@ -3300,9 +3179,6 @@ pub const Trunk = struct {
         }
     };
 
-
-
-
     // ── Dense MLP (SwiGLU: SiLU(gate(x)) * up(x) -> down) ──
 
     pub fn denseMLP(self: *Trunk, x: mlx.mlx_array, dw: *const DenseMlpWeights) !mlx.mlx_array {
@@ -3327,7 +3203,6 @@ pub const Trunk = struct {
     pub const GdnProj = struct { qkv: mlx.mlx_array, z: mlx.mlx_array };
 
     // ── Sparse MoE MLP ──
-
 
     fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
         if (try arch_moe.routerLogits(self, router_x, mw)) |logits| return logits;
@@ -3603,9 +3478,6 @@ pub const Trunk = struct {
         }
     };
 
-
-
-
     fn swapMissedExperts(self: *Trunk, engine: *expert_stream_mod.Engine, layer: u16, occurrences: []u16, logits: mlx.mlx_array, tolerance: f32) !void {
         const experts: usize = @intCast(self.config.num_experts);
         const k: usize = @intCast(self.config.num_experts_per_tok);
@@ -3668,11 +3540,12 @@ pub const Trunk = struct {
             if (!mlx.engine.isStream(self.s)) try handOffStreamedResult(out, streamRows(mlx.getShape(inds)));
             return out;
         };
-        if (engine.routeProbeActive()) {
+        const dry = mlx.engine.dryOn();
+        if (!dry and engine.routeProbeActive()) {
             try mlx.check(mlx.mlx_array_eval(expert_x));
             detail.x_wait_ns = sync_clock.lap();
         }
-        const spec_route = if (expertSpecApplies(self.imatrix != null, mlx.getShape(inds))) try engine.specRoute(stream_ctx.layer) else null;
+        const spec_route = if (!dry and expertSpecApplies(self.imatrix != null, mlx.getShape(inds))) try engine.specRoute(stream_ctx.layer) else null;
         var spec_picked = mlx.mlx_array{ .ctx = null };
         defer if (spec_picked.ctx != null) {
             _ = mlx.mlx_array_free(spec_picked);
@@ -3690,7 +3563,7 @@ pub const Trunk = struct {
                 picked_slots = pick.slots;
             } else |err| if (err != error.UnsupportedShape) return err;
         };
-        if (shared_eligible or swap_logits.ctx != null) {
+        if (!dry and (shared_eligible or swap_logits.ctx != null)) {
             // The picked ids ride the ids' command buffer, so reading them never
             // waits on the experts queued behind them.
             var early: [3]mlx.mlx_array = .{ ids_contiguous, undefined, undefined };
@@ -3706,9 +3579,11 @@ pub const Trunk = struct {
         }
         if (shared_eligible) {
             shared_early = try self.moeSharedGated(expert_x, mw);
-            const early_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{shared_early.?}, 1);
-            defer _ = mlx.mlx_vector_array_free(early_vec);
-            try mlx.check(mlx.mlx_async_eval(early_vec));
+            if (!dry) {
+                const early_vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{shared_early.?}, 1);
+                defer _ = mlx.mlx_vector_array_free(early_vec);
+                try mlx.check(mlx.mlx_async_eval(early_vec));
+            }
         }
         var spec_host: ?[]const i32 = null;
         var spec_result = mlx.mlx_array{ .ctx = null };
@@ -3765,22 +3640,38 @@ pub const Trunk = struct {
         const spec_host = work.map;
         var detail = work.detail;
         var sync_clock = ProfClock.init();
-        try mlx.check(mlx.mlx_array_eval(ids_contiguous));
-        detail.ids_wait_ns = sync_clock.lap();
-        const ids_ptr = mlx.mlx_array_data_int32(ids_contiguous) orelse return error.ExpertIdsUnreadable;
+        const dry = mlx.engine.dryOn();
         const id_count = mlx.mlx_array_size(ids_contiguous);
         const occurrences = try self.allocator.alloc(u16, id_count);
         defer self.allocator.free(occurrences);
-        for (occurrences, 0..) |*expert, i| {
-            if (ids_ptr[i] < 0 or ids_ptr[i] >= self.config.num_experts) return error.ExpertOutOfRange;
-            expert.* = @intCast(ids_ptr[i]);
+        if (dry) {
+            const n_exp = @max(self.config.num_experts, 1);
+            for (occurrences, 0..) |*expert, i| expert.* = @intCast(i % n_exp);
+        } else {
+            try mlx.check(mlx.mlx_array_eval(ids_contiguous));
+            detail.ids_wait_ns = sync_clock.lap();
+            const ids_ptr = mlx.mlx_array_data_int32(ids_contiguous) orelse return error.ExpertIdsUnreadable;
+            for (occurrences, 0..) |*expert, i| {
+                if (ids_ptr[i] < 0 or ids_ptr[i] >= self.config.num_experts) return error.ExpertOutOfRange;
+                expert.* = @intCast(ids_ptr[i]);
+            }
         }
-        const routed_ids = if (spec_host != null) try self.allocator.dupe(u16, occurrences) else &[_]u16{};
-        defer if (spec_host != null) self.allocator.free(routed_ids);
-        if (swap_logits.ctx != null) try self.swapMissedExperts(engine, stream_ctx.layer, occurrences, swap_logits, expert_stream_mod.pick_tolerance);
+        const routed_ids = if (!dry and spec_host != null) try self.allocator.dupe(u16, occurrences) else &[_]u16{};
+        defer if (routed_ids.len > 0) self.allocator.free(routed_ids);
+        if (!dry and swap_logits.ctx != null) try self.swapMissedExperts(engine, stream_ctx.layer, occurrences, swap_logits, expert_stream_mod.pick_tolerance);
         detail.read_ns = sync_clock.lap();
-        engine.noteRoute(stream_ctx.layer, self.moe_layers.?[stream_ctx.layer].attn == .full, detail);
-        var prepared = try engine.prepareHost(stream_ctx.layer, occurrences);
+        if (!dry) engine.noteRoute(stream_ctx.layer, self.moe_layers.?[stream_ctx.layer].attn == .full, detail);
+        var prepared = if (dry) blk: {
+            const layer_st = &engine.layers[stream_ctx.layer];
+            const has_ws = if (layer_st.grouped != null)
+                engine.grouped_union.len == layer_st.slabs.len
+            else if (engine.store.quantized != null)
+                engine.union_slabs.len == engine.store.componentCount()
+            else
+                false;
+            const use_ws = has_ws and (!engine.plan.resident or engine.routeMayOverflow(stream_ctx.layer, occurrences.len));
+            break :blk try engine.prepareDry(stream_ctx.layer, occurrences, use_ws);
+        } else try engine.prepareHost(stream_ctx.layer, occurrences);
         defer prepared.deinit();
         const remapped_host = try self.allocator.alloc(i32, prepared.remapped.len);
         defer self.allocator.free(remapped_host);
@@ -3792,7 +3683,7 @@ pub const Trunk = struct {
         var compute_clock = ProfClock.init();
         // Both arms index the slab by REMAPPED slot; the capture keys on the
         // routing's own global ids.
-        const tap = try ImatrixTap.forLayer(self.imatrix, stream_ctx.layer, ids_contiguous, rows, topk, self.s);
+        const tap = if (!dry) try ImatrixTap.forLayer(self.imatrix, stream_ctx.layer, ids_contiguous, rows, topk, self.s) else null;
         defer if (tap) |t| t.deinit();
         if (spec_host) |map| {
             var kept = false;
@@ -3812,7 +3703,7 @@ pub const Trunk = struct {
             noteExpertSpec(kept);
             if (kept) {
                 if (kept_out) |flag| flag.* = true;
-                engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
+                if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
                 return standinRef(work.result);
             }
         }
@@ -3827,7 +3718,7 @@ pub const Trunk = struct {
                 .shared_gated = shared_early,
             });
             errdefer _ = mlx.mlx_array_free(slab_result);
-            engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
+            if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
             try handOffStreamedResult(slab_result, rows);
             return slab_result;
         }
@@ -3867,7 +3758,7 @@ pub const Trunk = struct {
             expert_sum = narrowed;
         }
         if (mw.shared_expert_gate_w == null or arch_kernels.moeStandin().moe_shared) {
-            engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
+            if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
             try handOffStreamedResult(expert_sum, rows);
             return expert_sum;
         }
@@ -3875,7 +3766,7 @@ pub const Trunk = struct {
         _ = mlx.mlx_array_free(expert_sum);
         sum_owned = false;
         errdefer _ = mlx.mlx_array_free(result);
-        engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
+        if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
         try handOffStreamedResult(result, rows);
         return result;
     }
@@ -4592,7 +4483,6 @@ pub const Trunk = struct {
         }
 
         if (skip_shared) return expert_sum;
-
 
         // No shared-expert gate: the routed sum is the whole output.
         if (mw.shared_expert_gate_w == null or arch_kernels.moeStandin().moe_shared) return expert_sum;
@@ -5451,7 +5341,12 @@ pub fn fusedSwiGLU(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_array) !?
     };
 
     const sigtab = try swigluSigTable(s, dt, std.heap.c_allocator);
-    const inputs_arr = [_]mlx.mlx_array{ gate, up, sigtab, try cachedScalarInt(ni) };
+    const n_owned = mlx.engine.isStream(s);
+    const n_arr = if (n_owned) try mlx.newInt(ni) else try cachedScalarInt(ni);
+    defer if (n_owned) {
+        _ = mlx.mlx_array_free(n_arr);
+    };
+    const inputs_arr = [_]mlx.mlx_array{ gate, up, sigtab, n_arr };
     const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
     defer _ = mlx.mlx_vector_array_free(inputs_vec);
     const kernel = try getSwigluKernel();
@@ -5741,7 +5636,6 @@ test "fused SwiGLU declines mismatched shapes rather than reading out of bounds"
 // (not just the last) — mirrors what `ssmRollbackFromCapture` slices out.
 
 // ── GDN blocked-seq kernel test harness ──
-
 
 test "decodeAsyncLadderStride: ships OFF (measured negative); auto/<n> opt in" {
     const t = testing;
@@ -6255,8 +6149,6 @@ test "diagEnvOnCached answers once and latches" {
     cache = true;
     try testing.expectEqual(true, diagEnvOnCached(&cache, "SUSHI_NO_SUCH_DIAG_SWITCH_PROBE"));
 }
-
-
 
 test "sushi coder GPU grouped layer matches the original uniform bank" {
     try mlx.requireGpu();

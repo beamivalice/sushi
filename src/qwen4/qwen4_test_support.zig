@@ -82,11 +82,13 @@ pub const Qwen4TestSlot = struct {
     pub fn deinit(sl: *Qwen4TestSlot, alloc: std.mem.Allocator) void {
         for (sl.entries) |*e| {
             ssmFreeSpecCapture(e);
+            trunk_mod.ssm_cache.ssmFreeFixed(e);
             _ = mlx.mlx_array_free(e.conv_state);
             _ = mlx.mlx_array_free(e.ssm_state);
             ssmFreeQsaState(e);
         }
         alloc.free(sl.entries);
+        trunk_mod.ssm_cache.ssmFreeFixed(&sl.head.entry);
         _ = mlx.mlx_array_free(sl.head.entry.conv_state);
         _ = mlx.mlx_array_free(sl.head.entry.ssm_state);
         sl.head.cache.deinit();
@@ -105,7 +107,7 @@ pub const Qwen4TestSlot = struct {
     pub fn forward(sl: *Qwen4TestSlot, xfm: *Trunk, ids: []const i32) !mlx.mlx_array {
         sl.bindPass(ids.len);
         const shape = [_]c_int{ 1, @intCast(ids.len) };
-        const arr = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &shape, 2, .int32);
+        const arr = try @import("../generate.zig").idsArray(xfm, @ptrCast(ids.ptr), &shape);
         defer _ = mlx.mlx_array_free(arr);
         return xfm.forwardWith(&sl.ctx, arr);
     }

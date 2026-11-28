@@ -2821,6 +2821,14 @@ pub const Engine = struct {
         for (self.layers, 0..) |*layer, li| {
             const target = self.groupedLayer(@intCast(li)) orelse self.routeLayer(@intCast(li)) orelse continue;
             target.spec_fixed = true;
+            if (self.cache_bias > 0 and target.spec_pen.ctx == null and target.spec_slots.ctx != null) {
+                _ = mlx.mlx_array_free(target.spec_slots);
+                target.spec_slots = .{ .ctx = null };
+                if (target.spec_raw.ctx != null) _ = mlx.mlx_array_free(target.spec_raw);
+                target.spec_raw = .{ .ctx = null };
+            } else if (target.spec_slots.ctx != null) {
+                target.spec_dirty = true;
+            }
             try target.refreshSpec(self.allocator, self.s, self.cache_bias);
             _ = layer;
         }
@@ -2927,7 +2935,9 @@ pub const Engine = struct {
             };
             for (0..n) |ci| {
                 if (!read_set[ci].present) continue;
-                quant_raw[ci] = if (workspace) try read_set[ci].viewAs(layer.slabs[ci].array, self.s) else read_set[ci].array;
+                var op = read_set[ci];
+                if (workspace) op.stride = layer.slabs[ci].stride;
+                quant_raw[ci] = if (workspace) try op.viewAs(layer.slabs[ci].array, self.s) else op.array;
             }
             return .{
                 .allocator = self.allocator,

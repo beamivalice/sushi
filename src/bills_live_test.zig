@@ -16,7 +16,6 @@ const testing = std.testing;
 const trunk = @import("trunk.zig");
 
 test "GLM serving memory bills one latent at the request's KV width and pooled index per token" {
-
     try test_note.needArchs(&.{"glm5"});
     const cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const saved = launch_state.configured_kv_quant;
@@ -41,7 +40,6 @@ test "GLM serving memory bills one latent at the request's KV width and pooled i
 }
 
 test "a streamed GLM bills its fill peak per request and its latent at the KV width plus the pooled index per planned token" {
-
     try test_note.needArchs(&.{"glm5"});
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const saved = launch_state.configured_kv_quant;
@@ -62,7 +60,6 @@ test "a streamed GLM bills its fill peak per request and its latent at the KV wi
 }
 
 test "GLM requests prefill at 2048 and step down a rung only where a chunk stops fitting" {
-
     try test_note.needArchs(&.{"glm5"});
     const t = std.testing;
     const cfg = try fixtures.glmAssistantFixture();
@@ -97,7 +94,6 @@ test "GLM requests prefill at 2048 and step down a rung only where a chunk stops
 }
 
 test "GLM near the top of its context keeps fewer checkpoints at the start width instead of being refused" {
-
     try test_note.needArchs(&.{"glm5"});
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     cfg.dflash_loaded = true;
@@ -233,7 +229,6 @@ test "getEffectiveContextLength computes safe default from GPU memory" {
 }
 
 test "a second GLM admission leaves free the cache growth the first was admitted to allocate" {
-
     try test_note.needArchs(&.{"glm5"});
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     cfg.pinned_context = 1_048_576;
@@ -481,11 +476,11 @@ fn everyArchConfig(fx: *const fixtures.PinFx, glm_dflash: *const model_mod.Model
 fn billSweepPoints(buf: *[96]u64, ctx: u64, chunk: u64, edge: u64) []const u64 {
     var n: usize = 0;
     const landmarks = [_]u64{
-        1,          2,          3,          4,          8,          16,         32,         64,
-        128,        255,        256,        257,        511,        512,        513,        1023,
-        1024,       1025,       2047,       2048,       2049,       chunk -| 1, chunk,      chunk + 1,
-        edge -| 2,  edge -| 1,  edge,       edge + 1,   edge + 2,   ctx -| 512, ctx -| 257, ctx -| 256,
-        ctx -| 255, ctx -| 64,  ctx -| 16,  ctx -| 2,   ctx -| 1,   ctx,
+        1,          2,         3,         4,        8,        16,         32,         64,
+        128,        255,       256,       257,      511,      512,        513,        1023,
+        1024,       1025,      2047,      2048,     2049,     chunk -| 1, chunk,      chunk + 1,
+        edge -| 2,  edge -| 1, edge,      edge + 1, edge + 2, ctx -| 512, ctx -| 257, ctx -| 256,
+        ctx -| 255, ctx -| 64, ctx -| 16, ctx -| 2, ctx -| 1, ctx,
     };
     for (landmarks) |p| if (p >= 1 and p <= ctx) {
         buf[n] = p;
@@ -540,8 +535,8 @@ test "a request's prefill phase and its decode phase less the decode transient n
                 } else {
                     const phases = bills.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
                     prefill = phases.prefill;
-                    // What the decode phase holds past the terms both phases hold: the larger of the regrow and a round.
-                    common = phases.decode - @max(terms.decode_regrow_bytes, terms.round_bytes) * terms.uplift_16ths / 16;
+                    // What the decode phase holds past the terms both phases hold: the cache's regrow.
+                    common = phases.decode - terms.decode_regrow_bytes * terms.uplift_16ths / 16;
                 }
                 if (prefill < prev_prefill or common < prev_common or (regrow < prev_regrow and regrow != 0)) {
                     falls += 1;
@@ -780,7 +775,6 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
 }
 
 test "DeepSeek streamed under a declared wired limit reads the limit's floor as its headroom, however little free RAM other apps leave (#110)" {
-
     try test_note.needArchs(&.{"dsv41"});
     const dsv41_config = @import("dsv41/dsv41_config.zig");
     var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
@@ -800,7 +794,6 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
 }
 
 test "a Qwen request commits the cache its admitted width reserves, not the default chunk's" {
-
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
     const status = @import("status.zig");
@@ -848,7 +841,6 @@ fn readsDeclaredFloor(cfg: *const model_mod.ModelConfig, machine: Machine, floor
 }
 
 test "owner ruling: a declared iogpu.wired_limit_mb is the ceiling of every load, GLM and MiMo resident on MLX and DeepSeek resident included, at any size" {
-
     try test_note.needArchs(&.{"dsv41"});
     const MiB: u64 = 1 << 20;
     var glm = try model_mod.parseConfigFromJson(testing.allocator, @embedFile("fixtures/glm5_config.json"));
@@ -976,7 +968,7 @@ test "a margin written while a load reads takes one margin per reading" {
     }
     stop.store(true, .monotonic);
     th.join();
-        try t.expectEqual(@as(usize, 0), torn);
+    try t.expectEqual(@as(usize, 0), torn);
 }
 
 // The same reader beside a model already loaded (pure readings, as the bills tests build them): a 128 GB Mac at
@@ -998,7 +990,6 @@ test "beside a loaded model an MLX load's preflight reads at most the declared f
 // after the eviction pass. Readings: no declared limit, a 64 GB Mac; admission reads `before` free, the eviction pass
 // returns 8 GiB of hot cache and the re-ask reads that much more.
 test "a Qwen request's growth commit covers the cache it reserves at the width the post-eviction re-ask runs it at" {
-
     try test_note.needArchs(&.{"qwen4"});
     const cfg = fixtures.qwen4ExpOomConfig();
     const MiB: u64 = 1 << 20;

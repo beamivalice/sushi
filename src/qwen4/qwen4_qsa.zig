@@ -73,7 +73,6 @@ const sliceAttentionSeq = trunk_mod.sliceAttentionSeq;
 const splitMaskedSdpa256 = qwen4_forward.splitMaskedSdpa256;
 const verifyQmmNaxAvailable = trunk_mod.verifyQmmNaxAvailable;
 
-
 pub fn qsaPrefillGatherMinKv() c_int {
     if (qwen4_qsa_gather.qsa_gather_min_kv_override != null) return qsaGatherMinKv();
     const serving = qsaNaxEnabled() and qsaNaxOsOk() and verifyQmmNaxAvailable();
@@ -522,6 +521,7 @@ var split_made: [8]c_int = @splat(0);
 /// pick (`qsaSelectTgFor`, `qsaSelectDigitBits`): a forward's rows, a chunk's remainder among them, take any count.
 pub fn makeSelectAhead(s: mlx.mlx_stream, kb: c_int) anyerror!void {
     if (!qsaSelectKernelEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (@import("../tensor/plan/plan_api.zig").session.mode == .dry) return;
     const slot = for (&select_made) |*k| {
         if (k.* == kb) return;
         if (k.* == 0) break k;
@@ -556,6 +556,7 @@ var select_made: [8]c_int = @splat(0);
 
 fn makeSplitAhead(s: mlx.mlx_stream, kb: c_int) !void {
     if (!qsaSelectSplitEnabled() or mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (@import("../tensor/plan/plan_api.zig").session.mode == .dry) return;
     const slot = for (&split_made) |*k| {
         if (k.* == kb) return;
         if (k.* == 0) break k;
@@ -1081,10 +1082,17 @@ pub fn qsaScoreBank(self: *Trunk, entry: *SSMCacheEntry, batch: c_int, nb: c_int
         }
     }
     if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
-    entry.qsa_score_buf.deinit();
     entry.qsa_score_bank = .{ .ctx = null };
-    entry.qsa_score_buf = .none;
     entry.qsa_score_blocks = 0;
+    const keep_buf = if (entry.qsa_score_buf.array.ctx != null) blk: {
+        const arr = entry.qsa_score_buf.array;
+        const ash = mlx.getShape(arr);
+        break :blk mlx.mlx_array_dtype(arr) == .float32 and ash.len == 4 and ash[0] == batch and ash[1] == 1 and ash[2] == idx_hd and ash[3] >= nb;
+    } else false;
+    if (!keep_buf) {
+        entry.qsa_score_buf.deinit();
+        entry.qsa_score_buf = .none;
+    }
     const cols = try qsaScoreCols(self, entry.qsa_pooled, batch, nb, idx_hd);
     defer _ = mlx.mlx_array_free(cols);
     try capBufAppend(self.s, &entry.qsa_score_buf, &entry.qsa_score_bank, &entry.qsa_score_blocks, cols, 3, hold, ratio);
@@ -1132,14 +1140,34 @@ pub fn qsaPooledCosSin(self: *Trunk, ctx: *ForwardCtx, rope_dims: c_int, base: c
 /// one fused kernel, bit-identical to the chain; M-RoPE and other shapes keep the chain.
 pub fn qsaPooledKeys(self: *Trunk, ctx: *ForwardCtx, kb4: mlx.mlx_array, norm_w: mlx.mlx_array, rope_dims: c_int, base: c_int) !mlx.mlx_array {
     const sh = mlx.getShape(kb4);
-    if (ctx.arch_ctx.qwen4.mrope_pos == null and qsaPoolRopeFusedEnabled() and mlx.mlx_array_dtype(norm_w) == .bfloat16) {
-        const cs = try qsaPooledCosSin(self, ctx, rope_dims, base, sh[2], sh[1], .bfloat16);
+    const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
+    const is_mrope = ctx.arch_ctx.qwen4.mrope_pos != null;
+    if (!is_mrope and qsaPoolRopeFusedEnabled() and mlx.mlx_array_dtype(norm_w) == .bfloat16) {
+        const cs = if (transient)
+            try self.ropeCosSinFromFreqs(rope_dims, try self.ropeInvFreq(rope_dims, self.config.rope_theta), @floatFromInt(base), @floatFromInt(sh[2]), sh[1], .bfloat16)
+        else
+            try qsaPooledCosSin(self, ctx, rope_dims, base, sh[2], sh[1], .bfloat16);
+        defer if (transient) {
+            _ = mlx.mlx_array_free(cs.cos);
+            _ = mlx.mlx_array_free(cs.sin);
+        };
         if (try qsaPoolNormRopeFused(self.s, kb4, norm_w, self.config.rms_norm_eps, cs.cos, cs.sin, rope_dims)) |out| return out;
     }
     const pn = try qsaPoolNorm(self, kb4, norm_w);
     defer _ = mlx.mlx_array_free(pn);
-    const cs = try qsaPooledCosSin(self, ctx, rope_dims, base, sh[2], sh[1], mlx.mlx_array_dtype(pn));
-    if (ctx.arch_ctx.qwen4.mrope_pos == null) return qsaPooledRopeComposed(self, pn, rope_dims, cs.cos, cs.sin);
+    const dt = mlx.mlx_array_dtype(pn);
+    const cs = if (transient)
+        if (is_mrope)
+            try self.mropeCosSinAt(ctx.arch_ctx.qwen4.mrope().?, @intCast(base), @intCast(sh[2]), @intCast(sh[1]), dt)
+        else
+            try self.ropeCosSinFromFreqs(rope_dims, try self.ropeInvFreq(rope_dims, self.config.rope_theta), @floatFromInt(base), @floatFromInt(sh[2]), sh[1], dt)
+    else
+        try qsaPooledCosSin(self, ctx, rope_dims, base, sh[2], sh[1], dt);
+    defer if (transient) {
+        _ = mlx.mlx_array_free(cs.cos);
+        _ = mlx.mlx_array_free(cs.sin);
+    };
+    if (!is_mrope) return qsaPooledRopeComposed(self, pn, rope_dims, cs.cos, cs.sin);
     var pn4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pn4);
     try mlx.check(mlx.mlx_expand_dims(&pn4, pn, 1, self.s));
@@ -1440,8 +1468,10 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     };
     if (!all_vis or nb <= block_topk) vis3 = try qsaBlockVisibility(self, offset, seq_len, nb, ratio);
 
-    try self.arch_state.qwen4.qsa_consts.ensure(self.s, nb, ratio);
-    return qsaSelectMaskOps(self.allocator, self.s, scores, vis3, self.arch_state.qwen4.qsa_consts.tie_bias, offset, seq_len, kv, nb, ratio, block_topk, batch);
+    const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
+    const qconsts = try self.arch_state.qwen4.qsa_consts.acquire(self.s, nb, ratio, transient);
+    defer qconsts.deinit();
+    return qsaSelectMaskOps(self.allocator, self.s, scores, vis3, qconsts.tie_bias, offset, seq_len, kv, nb, ratio, block_topk, batch);
 }
 
 /// Block selection -> dense `[B,1,S,kv]` QSA mask, as pure ops. `vis3` may be null-ctx
@@ -1508,7 +1538,7 @@ pub fn qsaSelectMaskOps(
         }
         var falses = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(falses);
-        try mlx.check(mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb }, 3, .bool_, s));
+        try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb }, 3, .bool_, s));
         const true_v = try mlx.newBool(true);
         defer _ = mlx.mlx_array_free(true_v);
         var picked = mlx.mlx_array_new();
@@ -1528,7 +1558,9 @@ pub fn qsaSelectMaskOps(
 /// cache position p iff blk*ratio + ratio - 1 <= p. The block-end column comes from `qsa_consts`.
 pub fn qsaBlockVisibility(self: *Trunk, offset: c_int, seq_len: c_int, nb: c_int, ratio: c_int) !mlx.mlx_array {
     const s = self.s;
-    try self.arch_state.qwen4.qsa_consts.ensure(s, nb, ratio);
+    const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
+    const qconsts = try self.arch_state.qwen4.qsa_consts.acquire(s, nb, ratio, transient);
+    defer qconsts.deinit();
     var pos_col = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pos_col);
     try mlx.check(mlx.mlx_arange(&pos_col, @floatFromInt(offset), @floatFromInt(offset + seq_len), 1.0, .int32, s));
@@ -1537,7 +1569,7 @@ pub fn qsaBlockVisibility(self: *Trunk, offset: c_int, seq_len: c_int, nb: c_int
     try mlx.check(mlx.mlx_reshape(&pos2, pos_col, &[_]c_int{ seq_len, 1 }, 2, s));
     var vis = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(vis);
-    try mlx.check(mlx.mlx_less_equal(&vis, self.arch_state.qwen4.qsa_consts.blk_end2, pos2, s)); // [S, nb]
+    try mlx.check(mlx.mlx_less_equal(&vis, qconsts.blk_end2, pos2, s)); // [S, nb]
     var vis3 = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(vis3);
     try mlx.check(mlx.mlx_expand_dims(&vis3, vis, 0, s)); // [1,S,nb]
@@ -1563,8 +1595,10 @@ pub fn qsaChunkSelect(self: *Trunk, scores: mlx.mlx_array, canonical: mlx.mlx_ar
     };
     if (!all_vis) vis3 = try qsaBlockVisibility(self, row0, rows, nb, ratio);
     if (canonical.ctx == null) {
-        try self.arch_state.qwen4.qsa_consts.ensure(self.s, nb, ratio);
-        return qsaSelectComposedOps(self.s, scores, vis3, self.arch_state.qwen4.qsa_consts.tie_bias, rows, nb, kb, block_topk, all_vis);
+        const transient = self.arch_state.qwen4.plans != null or @import("../tensor/plan/plan_api.zig").session.mode != .off;
+        const qconsts = try self.arch_state.qwen4.qsa_consts.acquire(self.s, nb, ratio, transient);
+        defer qconsts.deinit();
+        return qsaSelectComposedOps(self.s, scores, vis3, qconsts.tie_bias, rows, nb, kb, block_topk, all_vis);
     }
     // `nb <= block_topk`: every block is a pick, only visibility can remove one.
     var top_idx = mlx.mlx_array_new();
@@ -1714,16 +1748,44 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         view = tmp;
     }
     if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-    entry.qsa_key_buf.deinit();
     entry.aux_state = .{ .ctx = null };
-    entry.qsa_key_buf = .none;
     entry.qsa_key_rows = 0;
-    // The ring's own fixed rows, shared with `src`: a ring keeps its size off the page grid.
-    entry.qsa_key_buf = if (fresh and n == rows and rows == QSA_RING_ROWS) blk: {
-        var kept = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&kept, src));
-        break :blk mlx_pages.InPlace.adopt(kept, .ring);
-    } else try seedCapBuf(s, view, 1, @intCast(QSA_RING_ROWS));
+    const is_ring_buf = struct {
+        fn ok(buf: *const mlx_pages.InPlace, b: c_int, hd: c_int, stream: mlx.mlx_stream) bool {
+            const arr = buf.array;
+            if (arr.ctx == null) return false;
+            const ash = mlx.getShape(arr);
+            return mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == b and ash[1] >= QSA_RING_ROWS and ash[2] == hd and buf.writable(stream);
+        }
+    }.ok;
+    // If an external snapshot/rollback shares `qsa_key_buf`, flip to `qsa_key_alt` before writing in-place.
+    if (mlx.engine.isStream(s) and is_ring_buf(&entry.qsa_key_buf, sh[0], sh[2], s) and mlx.engine.isOurs(entry.qsa_key_buf.array) and !(try mlx.engine.sole(entry.qsa_key_buf.array))) {
+        if (is_ring_buf(&entry.qsa_key_alt, sh[0], sh[2], s) and (!mlx.engine.isOurs(entry.qsa_key_alt.array) or try mlx.engine.sole(entry.qsa_key_alt.array))) {
+            std.mem.swap(mlx_pages.InPlace, &entry.qsa_key_buf, &entry.qsa_key_alt);
+        }
+    }
+    const keep_fixed = @import("../tensor/plan/plan_api.zig").session.mode != .off or
+        (mlx.engine.isStream(s) and @import("../tensor/core.zig").poolGate() != .open);
+    const reuse_ring = is_ring_buf(&entry.qsa_key_buf, sh[0], sh[2], s) and
+        (keep_fixed or !(fresh and n == rows and rows == QSA_RING_ROWS));
+    if (reuse_ring) {
+        var updated = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(updated);
+        const next = try entry.qsa_key_buf.write(&updated, view, &.{ 0, 0, 0 }, &.{ sh[0], n, sh[2] }, s);
+        _ = mlx.mlx_array_free(entry.qsa_key_buf.array);
+        entry.qsa_key_buf = next;
+        updated = .{ .ctx = null };
+        try entry.qsa_key_buf.landed(s);
+    } else {
+        entry.qsa_key_buf.deinit();
+        entry.qsa_key_buf = .none;
+        // The ring's own fixed rows, shared with `src`: a ring keeps its size off the page grid.
+        entry.qsa_key_buf = if (fresh and n == rows and rows == QSA_RING_ROWS) blk: {
+            var kept = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&kept, src));
+            break :blk mlx_pages.InPlace.adopt(kept, .ring);
+        } else try seedCapBuf(s, view, 1, @intCast(QSA_RING_ROWS));
+    }
     entry.qsa_key_rows = n;
     var start = [_]c_int{ 0, 0, 0 };
     var stop = [_]c_int{ sh[0], n, sh[2] };
@@ -1740,16 +1802,36 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
 pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, offset: c_int) !void {
     const s = self.s;
     const add = mlx.getShape(k_raw)[1];
-    const held: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
+    var held: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
     const hist = qsaHistoryRows(entry);
 
     if (!(entry.qsa_key_buf.array.ctx != null and hist == offset and held == entry.qsa_key_rows)) {
-        entry.qsa_key_buf.deinit();
-        entry.qsa_key_buf = .none;
-        entry.qsa_key_rows = 0;
-        if (held > 0) {
-            entry.qsa_key_buf = try seedCapBuf(s, entry.aux_state, 1, @intCast(QSA_RING_ROWS));
-            entry.qsa_key_rows = held;
+        const ksh = mlx.getShape(k_raw);
+        const reuse_key_buf = if (entry.qsa_key_buf.array.ctx != null) blk: {
+            const arr = entry.qsa_key_buf.array;
+            const ash = mlx.getShape(arr);
+            break :blk mlx.mlx_array_dtype(arr) == .bfloat16 and ash.len == 3 and ash[0] == ksh[0] and ash[1] >= QSA_RING_ROWS and ash[2] == ksh[2];
+        } else false;
+        if (reuse_key_buf) {
+            if (held > 0) {
+                var src_keep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(src_keep);
+                try mlx.check(mlx.mlx_array_set(&src_keep, entry.aux_state));
+                try qsaInstallRing(self, entry, src_keep, s, false);
+                held = entry.qsa_key_rows;
+            } else {
+                if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+                entry.aux_state = .{ .ctx = null };
+                entry.qsa_key_rows = 0;
+            }
+        } else {
+            entry.qsa_key_buf.deinit();
+            entry.qsa_key_buf = .none;
+            entry.qsa_key_rows = 0;
+            if (held > 0) {
+                entry.qsa_key_buf = try seedCapBuf(s, entry.aux_state, 1, @intCast(QSA_RING_ROWS));
+                entry.qsa_key_rows = held;
+            }
         }
     }
 
@@ -1758,29 +1840,53 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
     if (add >= QSA_RING_ROWS or entry.qsa_key_buf.array.ctx == null) {
         try qsaInstallRing(self, entry, k_raw, s, false);
     } else if (held + add <= QSA_RING_ROWS) {
-        try capBufAppend(s, &entry.qsa_key_buf, &entry.aux_state, &entry.qsa_key_rows, k_raw, 1, .{ .reserve = ring_cap, .end = ring_cap }, 1);
+        if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+        entry.aux_state = .{ .ctx = null };
+        entry.qsa_key_rows = 0;
+        if (mlx.engine.isStream(s) and entry.qsa_key_buf.array.ctx != null and mlx.engine.isOurs(entry.qsa_key_buf.array) and !(try mlx.engine.sole(entry.qsa_key_buf.array)) and entry.qsa_key_alt.array.ctx != null) {
+            if (held > 0) {
+                const ash = mlx.getShape(entry.qsa_key_buf.array);
+                var old_head = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(old_head);
+                try mlx.check(mlx.mlx_slice(&old_head, entry.qsa_key_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ ash[0], held, ash[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                var cat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cat);
+                const parts = [_]mlx.mlx_array{ old_head, k_raw };
+                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+                try qsaInstallRing(self, entry, cat, s, true);
+            } else {
+                try qsaInstallRing(self, entry, k_raw, s, false);
+            }
+        } else {
+            entry.qsa_key_rows = held;
+            try capBufAppend(s, &entry.qsa_key_buf, &entry.aux_state, &entry.qsa_key_rows, k_raw, 1, .{ .reserve = ring_cap, .end = ring_cap }, 1);
+        }
     } else {
         const keep_old = QSA_RING_ROWS - add;
         const sh = mlx.getShape(entry.aux_state);
-        var old_tail = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(old_tail);
-        try mlx.check(mlx.mlx_slice(
-            &old_tail,
-            entry.aux_state,
-            &[_]c_int{ 0, held - keep_old, 0 },
-            3,
-            &[_]c_int{ sh[0], held, sh[2] },
-            3,
-            &[_]c_int{ 1, 1, 1 },
-            3,
-            s,
-        ));
         var cat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cat);
-        const parts = [_]mlx.mlx_array{ old_tail, k_raw };
-        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+        {
+            var old_tail = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(old_tail);
+            try mlx.check(mlx.mlx_slice(
+                &old_tail,
+                entry.aux_state,
+                &[_]c_int{ 0, held - keep_old, 0 },
+                3,
+                &[_]c_int{ sh[0], held, sh[2] },
+                3,
+                &[_]c_int{ 1, 1, 1 },
+                3,
+                s,
+            ));
+            const parts = [_]mlx.mlx_array{ old_tail, k_raw };
+            const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+        }
         try qsaInstallRing(self, entry, cat, s, true);
     }
     entry.qsa_hist_rows = offset + add;
@@ -1791,17 +1897,95 @@ pub fn qsaAppendKeys(self: *Trunk, entry: *SSMCacheEntry, k_raw: mlx.mlx_array, 
 pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array, nb_cached: c_int) !void {
     const s = self.s;
     if (!(entry.qsa_pooled_buf.array.ctx != null and entry.qsa_pooled_blocks == nb_cached)) {
-        entry.qsa_pooled_buf.deinit();
-        entry.qsa_pooled_buf = .none;
-        entry.qsa_pooled_blocks = 0;
-        if (nb_cached > 0 and entry.qsa_pooled.ctx != null) {
-            const seed_ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
-            entry.qsa_pooled_buf = try seedCapBuf(s, entry.qsa_pooled, 1, entry.qsa_reserve_rows / seed_ratio);
-            entry.qsa_pooled_blocks = nb_cached;
+        const nsh = mlx.getShape(new3);
+        const total = nb_cached + nsh[1];
+        const reuse_pooled_buf = if (entry.qsa_pooled_buf.array.ctx != null) blk: {
+            const arr = entry.qsa_pooled_buf.array;
+            const ash = mlx.getShape(arr);
+            break :blk mlx.mlx_array_dtype(arr) == mlx.mlx_array_dtype(new3) and ash.len == 3 and ash[0] == nsh[0] and ash[1] >= total and ash[2] == nsh[2];
+        } else false;
+        if (reuse_pooled_buf) {
+            if (nb_cached > 0 and entry.qsa_pooled.ctx != null) {
+                var p_keep = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(p_keep);
+                try mlx.check(mlx.mlx_slice(&p_keep, entry.qsa_pooled, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ nsh[0], nb_cached, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                if (mlx.engine.isStream(s) and mlx.engine.isOurs(entry.qsa_pooled_buf.array) and !(try mlx.engine.sole(entry.qsa_pooled_buf.array)) and entry.qsa_pooled_alt.array.ctx != null) {
+                    const a_sh = mlx.getShape(entry.qsa_pooled_alt.array);
+                    if (mlx.mlx_array_dtype(entry.qsa_pooled_alt.array) == mlx.mlx_array_dtype(new3) and a_sh.len == 3 and a_sh[0] == nsh[0] and a_sh[1] >= total and a_sh[2] == nsh[2] and (!mlx.engine.isOurs(entry.qsa_pooled_alt.array) or try mlx.engine.sole(entry.qsa_pooled_alt.array))) {
+                        std.mem.swap(mlx_pages.InPlace, &entry.qsa_pooled_buf, &entry.qsa_pooled_alt);
+                    }
+                }
+                var updated = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(updated);
+                const next = try entry.qsa_pooled_buf.write(&updated, p_keep, &.{ 0, 0, 0 }, &.{ nsh[0], nb_cached, nsh[2] }, s);
+                _ = mlx.mlx_array_free(entry.qsa_pooled_buf.array);
+                entry.qsa_pooled_buf = next;
+                updated = .{ .ctx = null };
+                try entry.qsa_pooled_buf.landed(s);
+                _ = mlx.mlx_array_free(entry.qsa_pooled);
+                entry.qsa_pooled = mlx.mlx_array_new();
+                errdefer entry.qsa_pooled = .{ .ctx = null };
+                try mlx.check(mlx.mlx_slice(&entry.qsa_pooled, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ nsh[0], nb_cached, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                entry.qsa_pooled_blocks = nb_cached;
+            } else {
+                if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
+                entry.qsa_pooled = .{ .ctx = null };
+                entry.qsa_pooled_blocks = 0;
+            }
+        } else {
+            entry.qsa_pooled_buf.deinit();
+            entry.qsa_pooled_buf = .none;
+            entry.qsa_pooled_blocks = 0;
+            if (nb_cached > 0 and entry.qsa_pooled.ctx != null) {
+                const seed_ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
+                entry.qsa_pooled_buf = try seedCapBuf(s, entry.qsa_pooled, 1, entry.qsa_reserve_rows / seed_ratio);
+                entry.qsa_pooled_blocks = nb_cached;
+            }
         }
     }
     // One row per completed block of `ratio` tokens.
     const ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
+    if (mlx.engine.isStream(s) and entry.qsa_pooled_buf.array.ctx != null) {
+        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
+        entry.qsa_pooled = .{ .ctx = null };
+        const need_swap = mlx.engine.isOurs(entry.qsa_pooled_buf.array) and !(try mlx.engine.sole(entry.qsa_pooled_buf.array));
+        if (need_swap and entry.qsa_pooled_alt.array.ctx != null and (!mlx.engine.isOurs(entry.qsa_pooled_alt.array) or try mlx.engine.sole(entry.qsa_pooled_alt.array))) {
+            const nsh = mlx.getShape(new3);
+            const total = nb_cached + nsh[1];
+            const ash = mlx.getShape(entry.qsa_pooled_alt.array);
+            if (mlx.mlx_array_dtype(entry.qsa_pooled_alt.array) == mlx.mlx_array_dtype(new3) and ash.len == 3 and ash[0] == nsh[0] and ash[1] >= total and ash[2] == nsh[2]) {
+                var cat = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cat);
+                var write_src = new3;
+                if (nb_cached > 0) {
+                    var old_head = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(old_head);
+                    try mlx.check(mlx.mlx_slice(&old_head, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ nsh[0], nb_cached, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                    const parts = [_]mlx.mlx_array{ old_head, new3 };
+                    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+                    defer _ = mlx.mlx_vector_array_free(vec);
+                    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+                    write_src = cat;
+                }
+                std.mem.swap(mlx_pages.InPlace, &entry.qsa_pooled_buf, &entry.qsa_pooled_alt);
+                var updated = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(updated);
+                const next = try entry.qsa_pooled_buf.write(&updated, write_src, &.{ 0, 0, 0 }, &.{ nsh[0], total, nsh[2] }, s);
+                _ = mlx.mlx_array_free(entry.qsa_pooled_buf.array);
+                entry.qsa_pooled_buf = next;
+                updated = .{ .ctx = null };
+                try entry.qsa_pooled_buf.landed(s);
+                entry.qsa_pooled_blocks = total;
+                entry.qsa_pooled = mlx.mlx_array_new();
+                errdefer {
+                    _ = mlx.mlx_array_free(entry.qsa_pooled);
+                    entry.qsa_pooled = .{ .ctx = null };
+                }
+                try mlx.check(mlx.mlx_slice(&entry.qsa_pooled, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &.{ nsh[0], total, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                return;
+            }
+        }
+    }
     try capBufAppend(s, &entry.qsa_pooled_buf, &entry.qsa_pooled, &entry.qsa_pooled_blocks, new3, 1, qwen4_qsa_state.qsaHold(entry) orelse return error.QsaHistoryUnbound, ratio);
 }
 

@@ -4,7 +4,6 @@ const mlx = @import("../mlx.zig");
 const model_handle = @import("../model_handle.zig");
 const registry = @import("registry.zig");
 const transient_peak = @import("../transient_peak.zig");
-const arch_cooler = @import("cooler.zig");
 const Arch = registry.Arch;
 
 /// One prefill chunk, decode step or verify block, as `ctx` says.
@@ -12,14 +11,17 @@ const Arch = registry.Arch;
 var where_buf: [48]u8 = undefined;
 
 pub fn forward(a: Arch, ctx: *model_handle.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {
-    const config = @import("handle.zig").config(a);
-    const rows = arch_cooler.enterForward(config, ctx, ids, @import("handle.zig").trunk(a), transient_peak.enabled());
-    const where = if (rows) |r| std.fmt.bufPrint(&where_buf, "a forward of {d} rows to {d}", .{ r.rows, r.seq }) catch "a forward" else "a forward";
+    const peak_on = transient_peak.enabled();
+    const rows: u64 = if (peak_on) blk: {
+        const shape = mlx.getShape(ids);
+        break :blk if (shape.len == 0) 1 else @intCast(shape[shape.len - 1]);
+    } else 0;
+    const seq: u64 = if (peak_on) @as(u64, ctx.cache.kvLenForBatching()) + rows else 0;
+    const where = if (peak_on) std.fmt.bufPrint(&where_buf, "a forward of {d} rows to {d}", .{ rows, seq }) catch "a forward" else "a forward";
     const was = mlx.engine.lateWhere(where);
     defer _ = mlx.engine.lateWhere(was);
-    // Paired: `rows` is read whenever the peak diagnostic is on.
     transient_peak.begin();
-    defer if (rows) |r| transient_peak.end(.ofRows(r.rows), r.rows, r.cap(config));
+    defer if (peak_on) transient_peak.end(.ofRows(rows), rows, null);
     const one = if (recordings) |r| try r.begin(ids) else null;
     defer if (one) |o| recordings.?.end(o);
     return switch (a) {

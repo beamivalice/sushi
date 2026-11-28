@@ -254,6 +254,8 @@ pub fn imageRequest(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gen
     var ve = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ve);
     {
+        const wide_phase = mlx.engine.widePhase();
+        defer wide_phase.end();
         const scope = mlx.engine.enter(xfm.s);
         defer scope.end();
         try mlx.check(mlx.mlx_zeros(&ve, &[_]c_int{ 1, @intCast(rows), @intCast(c.hidden_size) }, 3, .bfloat16, xfm.s));

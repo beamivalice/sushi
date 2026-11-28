@@ -107,7 +107,7 @@ pub fn SideCache(comptime K: type, comptime n: usize) type {
 }
 
 /// Int scalars by value, as kernels take their sizes.
-var ints: SideCache(c_int, 16) = .{};
+var ints: SideCache(c_int, 256) = .{};
 
 /// A 0-d int32 scalar of `v` on `side`, the cache's.
 pub fn int(side: u1, v: c_int) error{ HostArrayRefused, CacheFillDry }!mlx.mlx_array {

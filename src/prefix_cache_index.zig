@@ -146,7 +146,6 @@ pub fn highestCoveringCheckpoint(cps: []const SSMCheckpoint, limit: usize) ?*con
     return null;
 }
 
-
 /// The rows a restore will deliver, which is not the rows it matched: a hybrid restore is
 /// clamped to its highest SSM checkpoint at or below the match, so the lien test must weigh this.
 pub fn deliverableShare(cps: ?[]const SSMCheckpoint, hybrid: bool, shared: usize) usize {
@@ -175,6 +174,7 @@ pub fn qsaHistorySource(cps: []const SSMCheckpoint, restored: *const SSMCheckpoi
 /// recurrent state instead of stale conv/ssm buffers.
 pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
     for (entries) |*ssm| {
+        trunk_mod.ssm_cache.ssmFreeFixed(ssm);
         _ = mlx.mlx_array_free(ssm.conv_state);
         _ = mlx.mlx_array_free(ssm.ssm_state);
         ssm.conv_state = mlx.mlx_array_new();
@@ -185,7 +185,6 @@ pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
     }
     trunk_mod.ssmDetachFromGroup(entries);
 }
-
 
 /// Find the entry with the longest EFFECTIVELY RESTORABLE prefix shared
 /// with `prompt_ids` and matching `(has_tools, quant_config)`. For a hybrid
@@ -778,7 +777,7 @@ pub fn lookupImpl(
         log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });
     } else {
         log.info("  [hot-cache] reused {d}/{d} tokens (matched {d}; entry {d}/{d}; lost {d}{s}{s})\n", .{
-            effective_matched,          prompt_ids.len, m.shared, m.idx + 1, self.entries.items.len, m.shared - effective_matched,
+            effective_matched,                              prompt_ids.len,                             m.shared, m.idx + 1, self.entries.items.len, m.shared - effective_matched,
             if (m.shared > effective_matched) ": " else "", lostReason(e, m.shared, effective_matched),
         });
     }
@@ -827,7 +826,6 @@ pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32) RestoreMat
 pub fn restoreEntryTokens(self: *const HotPrefixCache, prompt: []const u32) u64 {
     return self.restoreEntry(prompt).tokens;
 }
-
 
 /// Bytes an eviction pass can prove it will get back: the residency minus the largest
 /// single entry (a restore pins at most one, and the guard cannot know which).

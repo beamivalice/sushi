@@ -125,30 +125,6 @@ test "chooseRequestPrefillChunk: the rung the gate widened clears its bill by th
     try t.expectEqual(@as(u32, 4096), bills.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, narrow_bill, pin, .{}));
 }
 
-test "chooseRequestPrefillChunk: on Sushi Cooler the widened rung clears its exact bill alone, no estimator margin" {
-    const qsa_fused_off = qsaScoreFusedOffGuard();
-    defer qsa_fused_off.deinit();
-    const t = std.testing;
-    var cfg = fixtures.qwen4RequestTestConfig();
-    cfg.cooler_for_test = true;
-    cfg.expert_layout = .exl3_k4;
-    cfg.expert_quant_codebook = .spec1;
-    cfg.trunk_quant = null;
-    cfg.quant_bits = 0;
-    try t.expect(bills.coolerPrefillRowBytes(&cfg) > 0);
-    const kv_bits: u64 = 8;
-    const seq: u64 = 300_000;
-    const pin = cfg.pinned_prefill_chunk;
-    try t.expectEqual(@as(u64, 4096), bills.rungWidth(&cfg, seq, 8192, false));
-    const sr = @import("../settings_resolve.zig");
-    const saved = sr.launch;
-    defer sr.launch = saved;
-    sr.launch = .{ .prefill_chunk_max = 8192 };
-    const wide_bill = bills.prefillNeededAtChunk(&cfg, seq, 2048, kv_bits, 8192, .{});
-    try t.expectEqual(@as(u32, 8192), bills.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, wide_bill, pin, .{}));
-    try t.expectEqual(@as(u32, 4096), bills.chooseRequestPrefillChunk(&cfg, seq, 2048, kv_bits, wide_bill - 1, pin, .{}));
-}
-
 test "prefillNeededAtChunk: the deployed pack's 8192 step is at least the measured peak step" {
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();

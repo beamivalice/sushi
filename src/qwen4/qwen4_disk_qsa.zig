@@ -152,6 +152,8 @@ const QsaWrite = struct { bytes: u64 = 0, segs: []kd.SideSeg = &.{}, inherited: 
 /// `qsa.safetensors` and its whole segments (`DiskTier.writeSegments`): a segment the entry or its donor holds
 /// byte for byte is kept or linked.
 fn writeQsaHistory(self: *DiskTier, dir_rel: []const u8, cp: *const trunk_mod.SSMCheckpoint, s: mlx.mlx_stream, prev: DiskTier.SegPrev) !QsaWrite {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     var list = std.ArrayList(NamedTensor).empty;
     defer self.freeNamed(&list);
     var meta = std.ArrayList(MetaPair).empty;

@@ -23,7 +23,10 @@ pub fn openTurn(h: ?@import("arch/handle.zig").Handle, config: *const @import("m
 /// nothing of this one's.
 pub fn restoreEngine(was: bool) void {
     mlx.engine.enabled = was;
-    if (!was) for ([_]u1{ 0, 1 }) |side| sushi_exl3.dropHostArrays(side);
+    if (!was) {
+        sushi_exl3.dropHostArrays(0);
+        if (!mlx.engine.holding()) sushi_exl3.dropHostArrays(1);
+    }
 }
 
 pub const Exl3MoeHarness = struct {
@@ -416,6 +419,8 @@ pub fn attn256MaxDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f3
 }
 
 pub fn qwen4ReadF32(alloc: std.mem.Allocator, arr: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
+    const wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (wide) |w| w.end();
     var f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f);
     try mlx.check(mlx.mlx_astype(&f, arr, .float32, s));

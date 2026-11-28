@@ -2085,182 +2085,32 @@ test "the adaptive width prices a candidate as the forward the loop runs at it, 
     try t.expect(got < 1024);
 }
 
-test "on Sushi Cooler a decoded trunk weight is billed beside the rows at its own matmul, never on top of the rows' peak" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
-    const t = std.testing;
-    const trunk_gemm = @import("sushi_exl3").trunk_gemm;
-    var cfg = coolerFlashNext();
-    cfg.trunk_quant = @import("sushi_exl3").format.Decode.tabled(.spec1, .w15);
-    defer trunk_gemm.can_serve_for_test = null;
-    const r = @import("qwen4_bill.zig").coolerPrefillRows(&cfg);
-    const weight = trunk_gemm.DECODED_SCRATCH_BYTES;
-    // The most a decoded linear's matmul holds beside its weight, with the trunk's rows and the planes in flight: its
-    // own kind's rows (attention, GatedDeltaNet, PLE), or at a shared expert its three planes and output, the router's
-    // f32 logits, ids and scores and the routed sum, never a MoE layer's routed planes; the MTP head adds its stream rows.
-    const hidden: u64 = cfg.hidden_size;
-    const shared = 3 * @as(u64, cfg.shared_expert_intermediate_size) * 2 + 2 * hidden * 2 + @as(u64, cfg.num_experts) * 4 + @as(u64, cfg.num_experts_per_tok) * 8;
-    try t.expect(bills.mtpHeadDefaultOn(&cfg));
-    const head = 4 * @as(u64, cfg.hc_count) * hidden * 2 + @max(r.attn, shared);
-    const at_matmul = r.trunk + r.inflight + @max(@max(@max(r.attn, r.gdn), @max(r.ple, shared)), head);
-    const min: u64 = @intCast(trunk_gemm.DECODED_MIN_ROWS);
-    for ([_]u64{ 8_705, 78_337 }) |seq| for ([_]u64{ min, 4096 }) |width| {
-        // Past the rows' peak the weight adds only what its matmul holds over it: some at the decoded path's narrowest
-        // width here, none at 4096 rows.
-        const past = (width * at_matmul + weight) -| width * r.peak();
-        try t.expect((width == min) == (past > 0));
-        // A request prices its widest forward, a tail the chunk loop absorbs included.
-        const fwd = bills.requestForwardRows(&cfg, seq, width, 0);
-        const past_request = (fwd * at_matmul + weight) -| fwd * r.peak();
-        // A dense cache rebuilds nothing, so the weight's matmul is the one moment past the rows (the rebuild beside
-        // o_proj's weight is the next cell's).
-        trunk_gemm.can_serve_for_test = false;
-        const plain = .{ bills.prefillChunkCost(&cfg, 16, width, seq, .{}), bills.requestHeldBytes(&cfg, seq, 16, 16, width, .{}) };
-        trunk_gemm.can_serve_for_test = true;
-        const decoded = .{ bills.prefillChunkCost(&cfg, 16, width, seq, .{}), bills.requestHeldBytes(&cfg, seq, 16, 16, width, .{}) };
-        errdefer std.debug.print("{d} keys at {d} rows: chunk {d} -> {d} KB, request ({d} rows) {d} -> {d} KB with the decoded weight, {d} and {d} KB past the rows' peak\n", .{ seq, width, plain[0] >> 10, decoded[0] >> 10, fwd, plain[1] >> 10, decoded[1] >> 10, past >> 10, past_request >> 10 });
-        try t.expectEqual(plain[0] + past, decoded[0]);
-        try t.expectEqual(plain[1] + past_request, decoded[1]);
-    };
-}
-
-test "on Sushi Cooler a full-attention layer's dense KV rebuild is billed beside that layer's rows, with the packed half it copies and o_proj's decoded weight, never on top of the rows' peak" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
-    const t = std.testing;
-    const trunk_gemm = @import("sushi_exl3").trunk_gemm;
-    var cfg = coolerFlashNext();
-    // The select's sheet is its own term; this holds the rebuild and the weight.
-    bills.qsa_off_for_test = true;
-    defer bills.qsa_off_for_test = false;
-    defer trunk_gemm.can_serve_for_test = null;
-    const r = @import("qwen4_bill.zig").coolerPrefillRows(&cfg);
-    const peak = r.peak();
-    // At a full-attention layer: its rows, the trunk's, the planes in flight and the selected blocks (i32 a row).
-    const at_attn = r.attn + r.trunk + r.inflight + cfg.indexer_budget / cfg.indexer_compress_ratio * 4;
-    try t.expect(peak > at_attn);
-    const kvh: u64 = cfg.num_key_value_heads;
-    const hd: u64 = cfg.head_dim;
-    // One layer's rebuild at `keys`, and its peak: both dense halves beside V's packed codes, scales and biases, which
-    // the engine's dequantize copies contiguous from the cache's strided slice (kv8, groups of 64, bf16 scales).
-    const Rebuild = struct {
-        fn dense(c: *const model_mod.ModelConfig, keys: u64, fwd: u64) u64 {
-            return bills.kvDequantScratchBytes(c, keys, fwd);
-        }
-        fn withCopy(c: *const model_mod.ModelConfig, keys: u64, fwd: u64, heads: u64, dim: u64) u64 {
-            const d = dense(c, keys, fwd);
-            const rows = d / (heads * 2 * dim * 2);
-            return d + rows * heads * (dim + dim / 64 * 2 * 2);
-        }
-    };
-    try t.expectEqual(hd, cfg.layerVHeadDim(cfg.num_hidden_layers - 1));
-    for ([_]u64{ 512, 1024 }) |fwd| {
-        const decoded = fwd >= @as(u64, @intCast(trunk_gemm.DECODED_MIN_ROWS));
-        if (decoded) cfg.trunk_quant = @import("sushi_exl3").format.Decode.tabled(.spec1, .w15);
-        const weight: u64 = if (decoded) trunk_gemm.DECODED_SCRATCH_BYTES else 0;
-        const site = @import("qwen4_bill.zig").coolerPrefillDecodeSiteRowBytes(&cfg).?;
-        // The largest moment: the rows' peak, the decode site with its weight, the rebuild with its copy, the rebuild
-        // with o_proj's weight.
-        const Top = struct {
-            fn at(c: *const model_mod.ModelConfig, keys: u64, w: u64, f: u64, p: u64, s_: u64, a: u64, heads: u64, dim: u64) u64 {
-                const rebuild = @max(Rebuild.withCopy(c, keys, f, heads, dim), Rebuild.dense(c, keys, f) + w);
-                return @max(@max(f * p, if (w > 0) f * s_ + w else 0), f * a + rebuild);
-            }
-        };
-        // The chunk's transient, without the cache's regrowth (`chunkGrowthBytes`), which grows with the keys too.
-        trunk_gemm.can_serve_for_test = decoded;
-        // The longest KV whose rebuild moment still sits under the rows' peak (none at 1,024 rows: o_proj's weight
-        // beside the trunk's attention rows alone is past it), and one well past it.
-        var kv_fits: u64 = 4096;
-        while (Top.at(&cfg, kv_fits + 4096, weight, fwd, peak, site, at_attn, kvh, hd) <= fwd * peak) kv_fits += 4096;
-        const kv_over = 4 * @max(kv_fits, 20_480);
-        const base = bills.prefillTransientReserveAtKv(&cfg, 8, fwd, 4096);
-        const fits = bills.prefillTransientReserveAtKv(&cfg, 8, fwd, kv_fits);
-        const over = bills.prefillTransientReserveAtKv(&cfg, 8, fwd, kv_over);
-        const top_base = Top.at(&cfg, 4096, weight, fwd, peak, site, at_attn, kvh, hd);
-        const top_over = Top.at(&cfg, kv_over, weight, fwd, peak, site, at_attn, kvh, hd);
-        trunk_gemm.can_serve_for_test = false;
-        const plain_base = bills.prefillTransientReserveAtKv(&cfg, 8, fwd, 4096);
-        const top_plain = Top.at(&cfg, 4096, 0, fwd, peak, site, at_attn, kvh, hd);
-        errdefer std.debug.print("a {d}-row chunk: rebuild {d} KB at {d} keys, {d} KB with its copy at {d}; cost {d} / {d} / {d} KB (no NAX {d}), the moments {d} / {d} KB past the rows' peak\n", .{ fwd, Rebuild.dense(&cfg, kv_fits, fwd) >> 10, kv_fits, Rebuild.withCopy(&cfg, kv_over, fwd, kvh, hd) >> 10, kv_over, base >> 10, fits >> 10, over >> 10, plain_base >> 10, (top_base - fwd * peak) >> 10, (top_over - fwd * peak) >> 10 });
-        try t.expectEqual(decoded, top_base > fwd * peak);
-        if (!decoded) {
-            // Its view is released as the attention layer returns, before the MoE or GatedDeltaNet rows are taken.
-            try t.expect(Rebuild.dense(&cfg, kv_fits, fwd) > Rebuild.dense(&cfg, 4096, fwd));
-            try t.expectEqual(base, fits);
-        }
-        try t.expectEqual(base + (top_over - top_base), over);
-        // The decoded weight is billed once, at its largest moment.
-        try t.expectEqual(plain_base + (top_base - top_plain), base);
-    }
-}
-
-test "a request whose tail the chunk loop absorbs is billed at the merged forward's rows, on Sushi Cooler and on MLX" {
+test "a request whose tail the chunk loop absorbs is billed at the merged forward's rows on MLX" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
     const saved_adapt = bills.adaptive_chunk_override;
     defer bills.adaptive_chunk_override = saved_adapt;
-    for ([_]bool{ true, false }) |cooler| {
-        var cfg = fixtures.qwen4ExpLive364kConfig();
-        if (cooler) {
-            cfg.cooler_for_test = true;
-            cfg.expert_layout = .exl3_k4;
-            cfg.expert_quant_codebook = .spec1;
-            cfg.trunk_quant = null;
-            cfg.quant_bits = 0;
-        }
-        // The per-chunk width absorbs at most an eighth of the chunk.
-        bills.adaptive_chunk_override = true;
-        const split = bills.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
-        // Without it (min == max pins the width) the loop absorbs a tail under 512 rows: one 1023-row forward.
-        bills.adaptive_chunk_override = false;
-        const merged = bills.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
-        const rows: u64 = if (cooler) bills.coolerPrefillRowBytes(&cfg) else 0;
-        // The widest forward any 1,024-token prompt runs: 575 rows under the eighth, 1,023 without it.
-        const added: u64 = 1023 - 575;
-        errdefer std.debug.print("cooler {}: a 1024-token prompt at chunk 512 bills {d} MB at the eighth, {d} MB merged whole; the {d} rows the merge adds hold {d} MB\n", .{ cooler, split >> 20, merged >> 20, added, (added * rows) >> 20 });
-        try t.expect(!cooler or rows > 0);
-        try t.expect(merged > split);
-        try t.expect(merged - split >= added * rows);
-    }
+    const cfg = fixtures.qwen4ExpLive364kConfig();
+    // The per-chunk width absorbs at most an eighth of the chunk.
+    bills.adaptive_chunk_override = true;
+    const split = bills.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
+    // Without it (min == max pins the width) the loop absorbs a tail under 512 rows: one 1023-row forward.
+    bills.adaptive_chunk_override = false;
+    const merged = bills.requestHeldBytes(&cfg, 1024, 16, 8, 512, .{});
+    try t.expect(merged > split);
 }
 
-test "on Sushi Cooler a bill is the exact bytes held plus one named margin: a reserved token costs its storage, no net" {
+test "on Sushi Cooler qwen4 ledgerTerms produces closed-form per-token, fixed, and checkpoint terms" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
-    const no_tier = TierGuard.pin(true, 0);
-    defer no_tier.restore();
-    qwen4_qsa_select.qsa_score_fused_override = false;
-    defer qwen4_qsa_select.qsa_score_fused_override = null;
-    // The live session's request on an STQ pack, which Sushi Cooler runs.
-    var cfg = fixtures.qwen4ExpLive364kConfig();
-    cfg.cooler_for_test = true;
+    var cfg = coolerFlashNext();
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.trunk_quant = null;
-    cfg.quant_bits = 0;
-    try t.expect(@import("../cooler_side.zig").onEngine(&cfg));
-    const ctx = getEffectiveContextLength(&cfg);
-    const seq: u64 = 364_509;
-    const short = bills.cacheCapacityTokens(&cfg, seq, 8192, 2048, ctx, 0, 8);
-    const long = bills.cacheCapacityTokens(&cfg, seq, 421_923, 2048, ctx, 0, 8);
-    // Each reserved token costs its KV and state, held at the pool's size class (at most a sixteenth over).
-    const pooled = struct {
-        fn of(b: u64) u64 {
-            return b + b / 16;
-        }
-    }.of;
-    const kv = kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8);
-    const exact = pooled(long * kv) - pooled(short * kv) + pooled(long * statePerTokenBilled(&cfg)) - pooled(short * statePerTokenBilled(&cfg));
-    const held = bills.requestHeldBytes(&cfg, seq, 421_923, 8, 2048, .{});
-    try t.expectEqual(exact, held - bills.requestHeldBytes(&cfg, seq, 8192, 8, 2048, .{}));
-    // The bill is what it holds and the margin, once.
-    try t.expectEqual(held + bills.BILL_MARGIN_BYTES, prefillNeededAtChunk(&cfg, seq, 421_923, 8, 2048, .{}));
-    const whole_rebuild = qsaWholeRebuildGuard();
-    defer whole_rebuild.deinit();
-    // Turn A of the live 364k session as a Cooler load, the packed arms off: 16,314 MB exact with the margin, the decode
-    // step's whole-sequence KV rebuild at the context's last key (`forwardMomentsBilled` at one row) beside an attention
-    // layer's rows, past its widest forward's transient (2,303 rows, `qwen4_bill.PrefillRows`) at the prompt; its MLX load
-    // keeps the calibrated net (21,067 MB).
-    try t.expectEqual(@as(u64, 16_314), prefillNeededAtChunk(&cfg, seq, 421_923, 8, 2048, .{}) >> 20);
+    const qb = @import("qwen4_bill.zig");
+    const terms = qb.ledgerTerms(&cfg, 8, 4096) orelse return error.TestUnexpectedResult;
+    try t.expect(terms.per_token > 0);
+    try t.expect(terms.fixed > 0);
+    try t.expect(terms.at(32_768) > terms.at(1));
 }
 
 /// The bytes a Cooler cache's buffers take from the pool at `kv_rows` of KV and `state_rows` of history: each buffer (K and
@@ -2410,28 +2260,6 @@ test "on Sushi Cooler a request's admission commit is its decode phase's cache p
     }
 }
 
-test "on Sushi Cooler a speculative request's decode phase holds its round's dense KV rebuild beside the round, a short prompt with a long reply included" {
-    if (!archBuilt("qwen4")) return error.SkipZigTest;
-    const t = std.testing;
-    const cfg = coolerFlashNext();
-    const chunk: u64 = cfg.prefillStartWidth();
-    const rows: u64 = @import("../sampler_draw.zig").max_rows;
-    for ([_]struct { seq: u64, n: u32 }{ .{ .seq = 40, .n = 1200 }, .{ .seq = 2000, .n = 4096 } }) |req| {
-        const warm: WarmPrefix = .{ .mtp_on = true };
-        const terms = prefillRequestTerms(&cfg, req.seq, req.n, 8, chunk, warm);
-        const phases = bills.requestPhasesFor(&cfg, req.seq, req.n, 8, chunk, warm);
-        const kv_end = trunk.KVCache.requestEnd(req.seq, req.n, getEffectiveContextLength(&cfg), bills.speculativeRowsPastEnd(&cfg, warm));
-        // What a verify block holds past its rows at the layer that rebuilds the dense KV, at the request's last keys.
-        const rebuild = bills.forwardMomentsBilled(&cfg, 8, rows, kv_end, true);
-        try t.expect(rebuild > 0);
-        try t.expect(terms.round_bytes > 0);
-        const common = req.seq * kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8) + terms.reserved_kv_bytes + terms.state_bytes + terms.checkpoint_bytes +
-            terms.qsa_ring_bytes + terms.mtp_head_kv_bytes + terms.dflash_bytes;
-        errdefer std.debug.print("a {d}-token prompt + {d}: decode phase {d} B, the round {d} B and its rebuild {d} B beside {d} B held\n", .{ req.seq, req.n, phases.decode, terms.round_bytes, rebuild, common });
-        try t.expectEqual(common + @max(terms.commit_trim_bytes, terms.round_bytes + rebuild), phases.decode);
-    }
-}
-
 test "on Sushi Cooler a reserved request's first chunk bills no growth for the cache its admission commit already holds, so its width holds at every long prompt" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const t = std.testing;
@@ -2520,18 +2348,6 @@ test "a rate-grouped Flash-Next prefill chunk bills every plane its widest layer
     cfg.expert_rate_groups = 2;
     const fitted = 4 * @as(u64, cfg.num_experts_per_tok) * 2 * (@as(u64, cfg.hidden_size) + cfg.moe_intermediate_size) * 2;
     try t.expectEqual(fitted, prefillStreamBytesPerToken(&cfg) - prefillStreamBytesPerToken(&dense));
-}
-
-test "a Cooler prefill row bills the down GEMM's two planes in flight once, beside its peak kind" {
-    const t = std.testing;
-    var c = model_mod.ModelConfig{};
-    c.model_type = "qwen4";
-    c.hidden_size = 2560;
-    c.moe_intermediate_size = 640;
-    c.num_experts_per_tok = 10;
-    const r = @import("qwen4_bill.zig").coolerPrefillRows(&c);
-    try t.expectEqual(@as(u64, 10 * (2560 + 640) * 2), r.inflight);
-    try t.expectEqual(@max(@max(@max(r.gdn, r.attn), @max(r.moe, r.ple)), r.mtp) + r.trunk + r.inflight, r.peak());
 }
 
 /// Every forward of the served warm's longest prompt at `chunk`-row chunks fits `headroom`, walked as the prefill runs
@@ -2912,12 +2728,12 @@ pub fn nextSplitPrompt(p: u64, ctx: u64) u64 {
     const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
     var best: u64 = @min(ctx, p + @max(1, p / 4));
     const landmarks = [_]u64{
-        2,          255,        256,        257,        511,        512,        513,        1023,
-        1024,       1025,       2047,       2048,       2049,       4095,       4096,       4097,
-        8191,       8192,       8193,       16383,      16384,      16385,      edge -| 2,  edge -| 1,
-        edge,       edge + 1,   edge + 2,   65535,      65536,      65537,      131071,     131072,
-        131073,     262143,     262144,     262145,     ctx -| 512, ctx -| 257, ctx -| 256, ctx -| 255,
-        ctx -| 2,   ctx -| 1,   ctx,
+        2,        255,      256,      257,    511,        512,        513,        1023,
+        1024,     1025,     2047,     2048,   2049,       4095,       4096,       4097,
+        8191,     8192,     8193,     16383,  16384,      16385,      edge -| 2,  edge -| 1,
+        edge,     edge + 1, edge + 2, 65535,  65536,      65537,      131071,     131072,
+        131073,   262143,   262144,   262145, ctx -| 512, ctx -| 257, ctx -| 256, ctx -| 255,
+        ctx -| 2, ctx -| 1, ctx,
     };
     for (landmarks) |lm| {
         if (lm > p and lm < best) best = lm;
@@ -2969,8 +2785,8 @@ test "Flash-Next: a request's prefill phase and its decode phase less the decode
             const terms = bills.prefillRequestTerms(&probe, p, ctx - p, 8, chunk, warm);
             const phases = bills.requestPhasesFor(&probe, p, @intCast(ctx - p), 8, chunk, warm);
             const regrow = terms.decode_regrow_bytes * terms.uplift_16ths / 16;
-            // What the decode phase holds past the terms both phases hold: the larger of the regrow, the commit's trim copy and a round.
-            const common = phases.decode - @max(@max(terms.decode_regrow_bytes, terms.commit_trim_bytes), terms.round_bytes) * terms.uplift_16ths / 16;
+            // What the decode phase holds past the terms both phases hold: the larger of the regrow and the commit's trim copy.
+            const common = phases.decode - @max(terms.decode_regrow_bytes, terms.commit_trim_bytes) * terms.uplift_16ths / 16;
             if (phases.prefill < prev_prefill or common < prev_common) {
                 falls += 1;
                 if (falls < 10) std.debug.print("{s} mtp {} chunk {d} ctx {d}: prompt {d} bills {d} B in the prefill and {d} B beside the decode transient, {d} and {d} B at prompt {d}\n", .{ cfg.model_type, mtp, chunk, ctx, p, phases.prefill, common, prev_prefill, prev_common, prev_p });

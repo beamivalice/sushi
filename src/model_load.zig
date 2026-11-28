@@ -3362,8 +3362,10 @@ fn meterPrefillChunk(allocator: std.mem.Allocator, xfm: *Trunk, ctx: *@import("m
     var done: usize = 0;
     while (done < tokens) {
         const n_chunk = @min(stride, tokens - done);
-        const shape = [_]c_int{ 1, @intCast(n_chunk) };
-        const ti = try mlx.newData(ids.ptr, &shape, .int32);
+        const ti = (try @import("arch/cooler.zig").forwardIds(xfm, ids[0..n_chunk])) orelse blk: {
+            const shape = [_]c_int{ 1, @intCast(n_chunk) };
+            break :blk try mlx.newData(ids.ptr, &shape, .int32);
+        };
         defer _ = mlx.mlx_array_free(ti);
         const logits = try xfm.forwardWith(ctx, ti);
         defer _ = mlx.mlx_array_free(logits);

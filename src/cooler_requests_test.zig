@@ -19,7 +19,6 @@ const eachLayout = contract.eachLayout;
 const eachResidency = contract.eachResidency;
 const greedy = contract.greedy;
 
-
 test "cooler contract: a Cooler load that serves more than one row gives each row its solo request's tokens" {
     // Each row's tokens equal its request run alone: rows of ragged lengths decoded as one forward, each against the same
     // prompt run alone. A load of one row has nothing to compare and is skipped.
@@ -156,39 +155,6 @@ test "cooler contract: requests, repeated, leave the engine as they found it, an
     }.run);
 }
 
-test "cooler contract: a wide forward's cap is its own model's to lift: another Cooler model's narrow forward between leaves it, and the model's own next narrow forward lifts it" {
-    try mlx.requireGpu();
-    const was = mlx.engine.enabled;
-    mlx.engine.enabled = true;
-    defer test_support.restoreEngine(was);
-    mlx.engine.hold();
-    defer arch_handle.engineHoldEnd();
-    const cooler = @import("arch/cooler.zig");
-    const config: @import("model.zig").ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler_for_test = true };
-    var made = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(made);
-    try mlx.check(mlx.mlx_zeros(&made, &[_]c_int{64}, 1, .float32, mlx.engine.stream()));
-    try mlx.check(mlx.mlx_array_eval(made));
-    var a: mlx.engine.BudgetSlot = .{};
-    var b: mlx.engine.BudgetSlot = .{};
-    defer mlx.engine.forgetSlot(&a);
-    defer mlx.engine.forgetSlot(&b);
-    {
-        const turn = mlx.engine.turnToModel(true, &a);
-        defer turn.end();
-        cooler.enterWide(&a, 1 << 20);
-    }
-    {
-        const turn = mlx.engine.turnToModel(true, &b);
-        defer turn.end();
-        cooler.enterJoined(&config, &b);
-    }
-    const turn = mlx.engine.turnToModel(true, &a);
-    defer turn.end();
-    cooler.enterJoined(&config, &a);
-    try testing.expectEqual(@as(?u64, null), capInForce());
-}
-
 /// The pool's cap in force; null when none is (a lifted cap is the largest one).
 pub fn capInForce() ?u64 {
     const limit = mlx.engine.poolLimit() orelse return null;
@@ -252,6 +218,14 @@ fn qwenAndDeepSeekLoaded(comptime body: fn (qld: *Load, qdir: []const u8, dld: *
     const qdir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
     const ddir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
     const a = testing.allocator;
+    {
+        var qcfg = try contract.prepareConfig(Q, qdir, true);
+        defer qcfg.deinit(a);
+        try contract.requirePoolCap(&qcfg);
+        var dcfg = try contract.prepareConfig(D, ddir, true);
+        defer dcfg.deinit(a);
+        try contract.requirePoolCap(&dcfg);
+    }
     const qids = try Q.prompt(a, qdir);
     defer a.free(qids);
     const dids = try D.prompt(a, ddir);
@@ -522,6 +496,7 @@ pub const Group = struct {
 
         pub fn deinit(self: *Out) void {
             for (&self.published) |*t| t.deinit(testing.allocator);
+            for (self.failed) |f| if (f) |ec| testing.allocator.free(ec);
         }
     };
 
@@ -575,7 +550,7 @@ pub const Group = struct {
         }
         out.ticks = tick;
         for (slots[0..made], 0..) |s, i| {
-            out.failed[i] = s.error_code;
+            out.failed[i] = if (s.error_code) |ec| try a.dupe(u8, ec) else null;
             if (s.legacy_gen) |*g| out.planner[i] = .{ g.mtp_planner_plain_ticks, g.mtp_planner_prime_ticks, g.mtp_planner_spec_rounds };
             try out.published[i].appendSlice(a, s.out_buf.items);
         }

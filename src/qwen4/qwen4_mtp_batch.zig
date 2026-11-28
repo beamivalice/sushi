@@ -1,6 +1,7 @@
 //! Flash-Next's draft step for several requests' MTP chains in one head forward (`Drafter.buildBatchedChains`).
 const qwen4_forward = @import("qwen4_forward.zig");
 const mlx = @import("../mlx.zig");
+const arch_cooler = @import("../arch/cooler.zig");
 const generate = @import("../generate.zig");
 const mtp_round = @import("../mtp_round.zig");
 const sampler = @import("../sampler.zig");
@@ -42,6 +43,8 @@ pub fn build(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32
                 defer stash.deinit();
                 try qwen4_forward.qwen4MtpTruncateOn(qref.t, st, stash.off0);
                 // Owned before the first call that can fail: the step's defer frees them on any error.
+                const glue = try arch_cooler.beginGlue(xfm);
+                errdefer glue.abort();
                 merged_ids[k] = mlx.mlx_array_new();
                 own_ids[k] = true;
                 merged_hidden[k] = mlx.mlx_array_new();
@@ -56,6 +59,9 @@ pub fn build(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32
                 _ = mlx.mlx_vector_array_append_value(hv, stash.hidden);
                 _ = mlx.mlx_vector_array_append_value(hv, h_prev_arg);
                 try mlx.check(mlx.mlx_concatenate_axis(&merged_hidden[k], hv, 1, xfm.s));
+                try glue.keep(&merged_ids[k]);
+                try glue.keep(&merged_hidden[k]);
+                try glue.end();
             } else {
                 merged_ids[k] = prev_tok_arr;
                 merged_hidden[k] = h_prev_arg;
@@ -78,12 +84,16 @@ pub fn build(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32
         }
         var mixed_parts: [32]mlx.mlx_array = undefined;
         if (use_rerank) {
+            const glue_stack = try arch_cooler.beginGlue(xfm);
+            errdefer glue_stack.abort();
             for (outs, 0..) |o, k| mixed_parts[k] = o.mixed;
             const mvec = mlx.mlx_vector_array_new_data(mixed_parts[0..n].ptr, n);
             defer _ = mlx.mlx_vector_array_free(mvec);
             var stacked_x = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(stacked_x);
             try mlx.check(mlx.mlx_concatenate_axis(&stacked_x, mvec, 0, xfm.s));
+            try glue_stack.keep(&stacked_x);
+            try glue_stack.end();
             var any_sampled = false;
             for (chains) |*c| {
                 if (c.sampled) any_sampled = true;
@@ -109,12 +119,15 @@ pub fn build(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32
             }
         } else {
             for (gens, chains, 0..) |g, *c, k| {
+                const glue = try arch_cooler.beginGlue(xfm);
+                errdefer glue.abort();
                 const draft_sampling = g.mtpDraftSampling();
                 if (c.q_probs) |slots| {
                     const prop = try sampler.logitsStepProposal(outs[k].logits, g.mtpSamplingDraw(draft_sampling), xfm.s);
                     slots[i] = prop.q;
                     c.n_qp = i + 1;
                     c.draft_arrs[i] = prop.id;
+                    try glue.keep(&slots[i]);
                 } else {
                     c.draft_arrs[i] = try sampler.sampleTokenLazy(outs[k].logits, g.mtpDraftDraw(draft_sampling, i), xfm.s);
                 }
@@ -122,7 +135,10 @@ pub fn build(gens: []const *Generator, chains: []MtpPreDraft, from: u32, to: u32
                 if (c.conf_arrs != null and i < c.plan.m_lo) {
                     c.conf_arrs.?[i] = try mtp_round.draftConfidenceGraph(outs[k].logits, c.draft_arrs[i], xfm.s);
                     c.n_conf = i + 1;
+                    try glue.keep(&c.conf_arrs.?[i]);
                 }
+                try glue.keep(&c.draft_arrs[i]);
+                try glue.end();
                 if (c.h_chain) |h_old| _ = mlx.mlx_array_free(h_old);
                 c.h_chain = outs[k].stream;
                 outs[k].stream = .{ .ctx = null };

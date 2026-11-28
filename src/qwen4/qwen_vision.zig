@@ -175,8 +175,8 @@ const Load = struct {
     }
 };
 
-/// An image encode on the engine the vision queue runs under its whole bill (`qwen4_flags.serve.enterVision`), from
-/// before its first patch array to its last span: no forward installs or lifts a cap of its own inside it.
+/// An image encode on the engine that manages its own whole-encode pool bill (`encode_billed`), from before its first
+/// patch array to its last span: no forward installs or lifts a cap of its own inside it.
 pub var encode_billed = false;
 
 pub const QwenVision = struct {
@@ -889,10 +889,21 @@ pub const QwenVision = struct {
     }
 
     /// Encode one image. `patches` = pixel_values [N, C*tps*ps*ps] (merge order).
-
     /// The engine's stream when the tower runs there: where its caller makes patch arrays and joins spans.
     pub fn ownStream(self: *const QwenVision) ?mlx.mlx_stream {
         return if (self.own) self.s else null;
+    }
+
+    pub fn writesMedia(self: *const QwenVision) bool {
+        return self.own;
+    }
+
+    pub fn makeMedia(self: *const QwenVision, rows: usize) !mlx.mlx_array {
+        return @import("qwen4_encode_plan.zig").makeMedia(self.out_hidden, rows);
+    }
+
+    pub fn encodeInto(self: *QwenVision, xfm: *@import("../trunk.zig").Trunk, media: *mlx.mlx_array, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
+        return @import("qwen4_encode_plan.zig").run(xfm.arch_state.qwen4.plans, self, media, row0, pixels, grid_h, grid_w);
     }
 
     pub fn forward(self: *QwenVision, patches: mlx.mlx_array, grid_h: u32, grid_w: u32) !mlx.mlx_array {
@@ -901,8 +912,9 @@ pub const QwenVision = struct {
         defer if (run) |made| made.end();
         const n: c_int = @intCast(grid_h * grid_w);
         // On the engine the encode runs inside its bill: an over-run is a named refusal, never a Metal OOM. An encode
-        // the vision queue billed (`encode_billed`) is under that bill already, its patches with it.
-        const capped = self.own and !encode_billed;
+        // the vision queue billed (`encode_billed`) is under that bill already, or on the static arena when planned.
+        const planned = @import("../tensor/plan/plan_api.zig").session.mode != .off;
+        const capped = self.own and !encode_billed and !planned;
         if (capped) try mlx.engine.budget(scratchOf(.{ .heads = self.heads, .head_dim = self.head_dim, .hidden = self.hidden, .intermediate = self.intermediate }, true, self.attn_rows, @intCast(n)));
         defer if (capped) mlx.engine.budget(std.math.maxInt(u64)) catch {};
         // The residual: replaced in place, and freed on any failure.
@@ -1437,7 +1449,9 @@ test "qwen forwardVideo == per-group forward()+concat (self-consistency)" {
         defer _ = mlx.mlx_array_free(group_arr);
         manual_parts[g] = try qv.forward(group_arr, 2, 2);
     }
-    defer for (manual_parts) |p| { _ = mlx.mlx_array_free(p); };
+    defer for (manual_parts) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
     const cat_vec = mlx.mlx_vector_array_new_data(&manual_parts, manual_parts.len);
     defer _ = mlx.mlx_vector_array_free(cat_vec);
     var out_manual = mlx.mlx_array_new();
@@ -2370,7 +2384,6 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
     const was = mlx.engine.enabled;
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
-    const arch_serve = @import("../arch/serve.zig");
     var cfg = servedTowerConfig(2, 1152, 16, 4304, 2560, 2304);
     @import("../cooler_side.zig").forTest(&cfg, true);
     var w = try servedTower(cfg);
@@ -2403,9 +2416,13 @@ test "a Qwen encode on the engine admitted at its bill, with a request's rest of
             // visionEncodeBill on a served config: the tower's scratch, the patches and three copies of the rows out.
             const bill = encodeScratchBytes(&cfg, n) + n * 384 + 3 * (n / 4) * cfg.qv_out_hidden * 2;
             mlx.engine.resetPoolPeak(.process);
-            // As the vision queue runs an encode: under its bill from before its first array.
-            arch_serve.enterVision(bill, &cfg);
-            defer arch_serve.leaveVision(&cfg);
+            // As a pool-billed encode runs: under its bill from before its first array.
+            try mlx.engine.budget(bill);
+            encode_billed = true;
+            defer {
+                encode_billed = false;
+                mlx.engine.budget(std.math.maxInt(u64)) catch {};
+            }
             const patches = blk: {
                 const scope = mlx.engine.enter(s);
                 defer scope.end();

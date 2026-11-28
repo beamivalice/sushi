@@ -131,7 +131,6 @@ pub var qsa_cap_buf_allocs: usize = 0;
 /// How many times a QSA history accelerator was re-seeded from its authority (`seedCapBuf`).
 pub var qsa_history_seeds: usize = 0;
 
-
 /// Pooled blocks every entry's history buffer has room for: the fewest, and 0 where none holds one (a cold or restored
 /// history grows its first buffer at its first append). What the chunk bill prices the history's next growth from.
 pub fn qsaPooledCapacity(entries: ?[]const SSMCacheEntry) usize {
@@ -148,6 +147,8 @@ pub fn qsaPooledCapacity(entries: ?[]const SSMCacheEntry) usize {
 /// and every layer's old buffer was alive beside its new one until the step ran: the whole history twice, unbilled. The
 /// capacity is the one `capBufAppend` would take (`qsaKeyAppendPlan`), so the forward finds it grown and appends in place.
 pub fn growQsaHistoryAhead(entries: ?[]SSMCacheEntry, rows: usize, s: mlx.mlx_stream) !void {
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
     for (entries orelse return) |*e| {
         const hold = qsaHold(e) orelse continue;
         if (e.qsa_pooled_buf.array.ctx == null or e.qsa_pooled.ctx == null or e.qsa_ratio <= 0) continue;
@@ -252,8 +253,10 @@ pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !
     }
     if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
     entry.qsa_score_bank = .{ .ctx = null };
-    entry.qsa_score_buf.deinit();
-    entry.qsa_score_buf = .none;
+    if (!mlx.engine.isStream(s)) {
+        entry.qsa_score_buf.deinit();
+        entry.qsa_score_buf = .none;
+    }
     entry.qsa_score_blocks = 0;
     return true;
 }
@@ -567,6 +570,8 @@ fn qsaPooledBufferHoldsPast(src: *const SSMCacheEntry, keep: c_int) bool {
 }
 
 fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntry, s: mlx.mlx_stream, mode: QsaAttachMode) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     if (cps.len == 0) return;
     const cp = &cps[cps.len - 1];
     if (cp.layers.len != live.len) return error.SsmCheckpointLayerMismatch;
@@ -668,6 +673,8 @@ pub fn entriesHaveQsaHistory(entries: []const SSMCacheEntry) bool {
 /// source is a transient such as the SSD tier's overlay.
 pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint, pos: usize, s: mlx.mlx_stream, materialize: bool) !void {
     if (entries.len != src_cp.layers.len) return error.SsmCheckpointLayerMismatch;
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const keep: c_int = @intCast(pos);
     for (entries, src_cp.layers) |*dst, src| {
         if (!snapshotHasQsaHistory(&src)) continue;
@@ -682,6 +689,10 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
         dst.aux_state = .{ .ctx = null };
         // A failure below hands the entry its own leftover back, for the caller's reset to free.
         errdefer dst.aux_state = own;
+        dst.qsa_key_buf.deinit();
+        dst.qsa_key_buf = .none;
+        dst.qsa_pooled_buf.deinit();
+        dst.qsa_pooled_buf = .none;
         if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
         dst.qsa_pooled = .{ .ctx = null };
         const ratio = @max(src.qsa_ratio, 1);
@@ -723,6 +734,8 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
 /// capture, which is what the keep-own arm relies on when the source cannot supply them.
 pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpoint, pos: usize, s: mlx.mlx_stream) !void {
     if (dst.layers.len != src.layers.len) return error.SsmCheckpointLayerMismatch;
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const keep: c_int = @intCast(pos);
     for (dst.layers, src.layers) |*d, s_l| {
         if (!snapshotHasQsaHistory(&s_l)) continue;

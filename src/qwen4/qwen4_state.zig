@@ -16,6 +16,7 @@ const qwen4_qsa_attn = @import("qwen4_qsa_attn.zig");
 const qwen4_hc = @import("qwen4_hc.zig");
 const qwen4_qsa = @import("qwen4_qsa.zig");
 const qwen4_ssm_group = @import("qwen4_ssm_group.zig");
+const qwen4_plan = @import("qwen4_plan.zig");
 const model = @import("../model.zig");
 const mtp_mod = @import("../mtp.zig");
 const sushi_exl3 = @import("sushi_exl3");
@@ -46,6 +47,8 @@ pub const State = struct {
     gdn_q_scale: ?mlx.mlx_array = null,
     gdn_k_scale: ?mlx.mlx_array = null,
     gdn_eps: ?mlx.mlx_array = null,
+    gdn_zero_state: ?mlx.mlx_array = null,
+    gdn_zero_conv: ?mlx.mlx_array = null,
     /// exp(-exp(A_log)·softplus(a+dt_bias)) as one kernel.
     compiled_gdn_gate: ?mlx.mlx_closure = null,
     /// The hyper-connection elementwise tails, one kernel each: silu(down), mean(σ(up)·normed), 2σ(inject),
@@ -57,6 +60,9 @@ pub const State = struct {
     ssm_group: trunk.PersistentSsmGroup = .{},
     /// The batched decode's async-eval layer stride (0 = off); serial decode uses the trunk's `decode_async_ladder`.
     decode_async_ladder: u32 = 0,
+    /// D97 static-bill arena plans (`qwen4_plan`): `recorded` between `planRecord` and `planBuild`; `plans` once live.
+    recorded: ?*qwen4_plan.Plans = null,
+    plans: ?*qwen4_plan.Plans = null,
 
     /// The n-gram hash and table are read-only. Every per-request thing lives on the slot's `SSMCacheEntry` (GDN pair,
     /// PLE window and tokens, QSA keys and pooled blocks), so slots interleave and batch; the MTP head's cache is the
@@ -127,6 +133,16 @@ pub const State = struct {
 
     /// Frees what `init` made and what the forward grew beside it; safe to call twice.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
+        if (self.plans) |p| {
+            p.deinit();
+            allocator.destroy(p);
+            self.plans = null;
+        }
+        if (self.recorded) |p| {
+            p.deinit();
+            allocator.destroy(p);
+            self.recorded = null;
+        }
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();
         if (self.mtp) |*m| m.deinit(allocator);
@@ -137,7 +153,7 @@ pub const State = struct {
             self.model = null;
         }
         self.clearCompiled();
-        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps }) |a| {
+        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps, &self.gdn_zero_state, &self.gdn_zero_conv }) |a| {
             if (a.*) |arr| _ = mlx.mlx_array_free(arr);
             a.* = null;
         }

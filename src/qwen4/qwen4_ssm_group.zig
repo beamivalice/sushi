@@ -88,6 +88,8 @@ pub fn ssmSplitLayer(s: mlx.mlx_stream, m: *const SSMCacheEntry, ctxs: []const *
 }
 
 fn ssmMergeAll(alloc: std.mem.Allocator, s: mlx.mlx_stream, ctxs: []const *ForwardCtx, kinds: []const SsmMergeKind) ![]SSMCacheEntry {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const merged = try alloc.alloc(SSMCacheEntry, kinds.len);
     var built: usize = 0;
     errdefer {
@@ -107,6 +109,8 @@ fn ssmMergeAll(alloc: std.mem.Allocator, s: mlx.mlx_stream, ctxs: []const *Forwa
 }
 
 pub fn ssmSplitAll(s: mlx.mlx_stream, merged: []const SSMCacheEntry, ctxs: []const *ForwardCtx, kinds: []const SsmMergeKind) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     for (merged, 0..) |*m, l| {
         if (!kinds[l].linear and !kinds[l].ple) continue;
         try ssmSplitLayer(s, m, ctxs, l, kinds[l]);
@@ -176,6 +180,8 @@ pub fn ssmBumpMemberGen(ctx: *ForwardCtx) void {
 /// Hands a row back to its slot as an owned, evaluated array and bumps the
 /// slot's `member_gen`, so a later failed repack can never re-adopt it.
 fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const entries = group.member_entries[row];
     if (entries.len > 0 and entries[0].group == null) return;
     var exported: [3 * 256]mlx.mlx_array = undefined;
@@ -244,6 +250,8 @@ fn ssmRepackMembers(
     members: []const SsmGroupMember,
     kinds: []const SsmMergeKind,
 ) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     var i: usize = 0;
     while (i < group.n) : (i += 1) {
         var found = false;

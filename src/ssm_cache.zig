@@ -90,6 +90,21 @@ pub const SSMCacheEntry = struct {
     /// Bumped on every write to this entry outside its group; the group refuses a
     /// member whose gen moved. Read only from the entries, never from a ctx copy.
     member_gen: u64 = 0,
+    /// Static-bill Cooler fixed buffers: rotating pairs for recurrent updates written in place
+    /// without escaping the arena (`turn` selects the slot the next step writes into).
+    conv_fixed: [2]?mlx.mlx_array = .{ null, null },
+    conv_turn: u1 = 0,
+    ssm_fixed: [2]?mlx.mlx_array = .{ null, null },
+    ssm_turn: u1 = 0,
+    ple_fixed: [2]?mlx.mlx_array = .{ null, null },
+    ple_turn: u1 = 0,
+    spec_state_fixed: ?mlx.mlx_array = null,
+    spec_conv_fixed: ?mlx.mlx_array = null,
+    spec_ple_fixed: ?mlx.mlx_array = null,
+    spec_a_fixed: ?mlx.mlx_array = null,
+    spec_b_fixed: ?mlx.mlx_array = null,
+    qsa_key_alt: mlx_pages.InPlace = .none,
+    qsa_pooled_alt: mlx_pages.InPlace = .none,
 };
 
 /// Raw indexer-key rows kept per layer (tokens): verify width plus one block.
@@ -242,6 +257,7 @@ pub fn capBufAppend(s: mlx.mlx_stream, buf: *mlx_pages.InPlace, view: *mlx.mlx_a
         _ = mlx.mlx_array_free(buf.array);
         buf.* = next;
     }
+    try buf.landed(s);
     count.* = @intCast(plan.new_rows);
 
     start[axis] = 0;
@@ -371,6 +387,8 @@ pub const SSMCacheEntrySnapshot = struct {
 
 /// `s`: the caller's stream (the engine's on Sushi Cooler), on which a live group row is copied out.
 pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySnapshot {
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
     var out: SSMCacheEntrySnapshot = .{
         .conv_state = mlx.mlx_array_new(),
         .ssm_state = mlx.mlx_array_new(),
@@ -467,6 +485,8 @@ pub fn ssmSnapshotDeinit(snap: *SSMCacheEntrySnapshot) void {
 
 /// `s`: the caller's stream (the engine's on Sushi Cooler), on which a live group row is patched.
 pub fn ssmRestore(dst: *SSMCacheEntry, snap: *const SSMCacheEntrySnapshot, s: mlx.mlx_stream) !void {
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
     _ = mlx.mlx_array_free(dst.conv_state);
     _ = mlx.mlx_array_free(dst.ssm_state);
     dst.conv_state = mlx.mlx_array_new();
@@ -536,6 +556,139 @@ pub fn ssmFreeSpecCapture(entry: *SSMCacheEntry) void {
         entry.spec_ple_input = .{ .ctx = null };
     }
     entry.spec_ple_len = 0;
+}
+
+/// Clear Cooler fixed-buffer handles without releasing them (for non-owning struct copies).
+pub fn ssmZeroFixed(entry: *SSMCacheEntry) void {
+    entry.conv_fixed = .{ null, null };
+    entry.conv_turn = 0;
+    entry.ssm_fixed = .{ null, null };
+    entry.ssm_turn = 0;
+    entry.ple_fixed = .{ null, null };
+    entry.ple_turn = 0;
+    entry.spec_state_fixed = null;
+    entry.spec_conv_fixed = null;
+    entry.spec_ple_fixed = null;
+    entry.spec_a_fixed = null;
+    entry.spec_b_fixed = null;
+    entry.qsa_key_alt = .none;
+    entry.qsa_pooled_alt = .none;
+}
+
+/// Release and null all Cooler fixed buffers held on `entry`.
+pub fn ssmFreeFixed(entry: *SSMCacheEntry) void {
+    inline for (.{ &entry.conv_fixed, &entry.ssm_fixed, &entry.ple_fixed }) |pair| {
+        for (pair) |*slot| {
+            if (slot.*) |arr| {
+                _ = mlx.mlx_array_free(arr);
+                slot.* = null;
+            }
+        }
+    }
+    inline for (.{ &entry.spec_state_fixed, &entry.spec_conv_fixed, &entry.spec_ple_fixed, &entry.spec_a_fixed, &entry.spec_b_fixed }) |slot| {
+        if (slot.*) |arr| {
+            _ = mlx.mlx_array_free(arr);
+            slot.* = null;
+        }
+    }
+    entry.qsa_key_alt.deinit();
+    entry.qsa_pooled_alt.deinit();
+    entry.conv_turn = 0;
+    entry.ssm_turn = 0;
+    entry.ple_turn = 0;
+}
+
+fn ciFixed(v: anytype) c_int {
+    return @intCast(v);
+}
+
+fn headRowsFixed(buf: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(buf);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_slice(&out, buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ciFixed(rows), sh[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    return out;
+}
+
+/// `value` written over the fixed ring block `buf` from element 0 in place. Reallocates only on
+/// shape/dtype mismatch or when null.
+pub fn writeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, full: []const c_int, s: mlx.mlx_stream) !void {
+    const dt = mlx.mlx_array_dtype(value);
+    if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
+        _ = mlx.mlx_array_free(b);
+        buf.* = null;
+    };
+    if (buf.* == null) {
+        buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
+    }
+    const sh = mlx.getShape(value);
+    const start: [4]c_int = @splat(0);
+    const next = blk: {
+        var up = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(up);
+        break :blk try mlx_pages.InPlace.adopt(buf.*.?, .ring).write(&up, value, start[0..sh.len], sh, s);
+    };
+    _ = mlx.mlx_array_free(buf.*.?);
+    buf.* = next.array;
+    try next.landed(s);
+}
+
+/// Copies `value` into the first `size(value)` elements of `[>= cap_elems, 1]` ring owner `buf`
+/// and returns a zero-copy view reshaped to `value`'s exact shape.
+pub fn storeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, cap_elems: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = mlx.getShape(value);
+    const n: c_int = @intCast(mlx.mlx_array_size(value));
+    const target_cap = @max(cap_elems, n);
+    const dt = mlx.mlx_array_dtype(value);
+    if (buf.*) |b| {
+        const bsh = mlx.getShape(b);
+        if (mlx.mlx_array_dtype(b) != dt or bsh.len != 2 or bsh[1] != 1 or bsh[0] < target_cap) {
+            _ = mlx.mlx_array_free(b);
+            buf.* = null;
+        }
+    }
+    const actual_cap = if (buf.*) |b| mlx.getShape(b)[0] else target_cap;
+    var cont = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cont);
+    try mlx.check(mlx.mlx_contiguous(&cont, value, false, s));
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, cont, &[_]c_int{ n, 1 }, 2, s));
+    try writeFixed(buf, flat, &.{ actual_cap, 1 }, s);
+    const head = try headRowsFixed(buf.*.?, @intCast(n), s);
+    if (sh.len == 2 and sh[1] == 1) return head;
+    defer _ = mlx.mlx_array_free(head);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
+    return out;
+}
+
+/// Picks a sole slot from a rotating 2-slot pair, preferring `turn_ptr.*` and falling back
+/// to `turn_ptr.* ^ 1` when another view retains the preferred slot.
+pub fn pickSolePair(blocks: *[2]?mlx.mlx_array, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
+    const first = turn_ptr.*;
+    if (mlx.engine.isStream(s)) {
+        for ([2]u1{ first, first ^ 1 }) |idx| {
+            const b = blocks[idx] orelse {
+                turn_ptr.* = idx ^ 1;
+                return idx;
+            };
+            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
+                turn_ptr.* = idx ^ 1;
+                return idx;
+            }
+        }
+        return error.Qwen4FixedBlocksHeld;
+    }
+    turn_ptr.* = first ^ 1;
+    return first;
+}
+
+/// Writes `value` into whichever slot of `blocks` is sole, returning a view reshaped to `value`'s shape.
+pub fn storeFixedPair(blocks: *[2]?mlx.mlx_array, turn_ptr: *u1, value: mlx.mlx_array, cap_elems: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const turn = try pickSolePair(blocks, turn_ptr, s);
+    return storeFixed(&blocks[turn], value, cap_elems, s);
 }
 
 fn ssmAxisView(s: mlx.mlx_stream, arr: mlx.mlx_array, axis: usize, i: usize) !mlx.mlx_array {
@@ -617,9 +770,15 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         var view = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, entry.spec_ple_input, &start, 3, &stop, 3, &strides, 3, s));
-        const owned = try materializedOwnedCopy(s, view);
-        ssmFreeQsaState(entry);
-        entry.aux_state = owned;
+        if (entry.ple_fixed[0] != null) {
+            if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+            entry.aux_state = .{ .ctx = null };
+            entry.aux_state = try storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), s);
+        } else {
+            const owned = try materializedOwnedCopy(s, view);
+            ssmFreeQsaState(entry);
+            entry.aux_state = owned;
+        }
         const ctx_len: usize = @as(usize, entry.spec_ple_len) - @as(usize, verify_len);
         for (0..ctx_len) |i| entry.ple_prev[i] = entry.spec_ple_tokens[1 + accepted + i];
         entry.ple_prev_valid = true;
@@ -660,7 +819,13 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
     if (entry.spec_state_seq.ctx == null and entry.spec_replay.held() and entry.spec_conv_input.ctx != null) {
         const replayed = try arch_aux.replayState(entry.spec_replay, entry.spec_conv_input, acc + 1, s);
         _ = mlx.mlx_array_free(entry.ssm_state);
-        entry.ssm_state = replayed;
+        entry.ssm_state = .{ .ctx = null };
+        if (entry.ssm_fixed[0] != null) {
+            defer _ = mlx.mlx_array_free(replayed);
+            entry.ssm_state = try storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, replayed, @intCast(mlx.mlx_array_size(replayed)), s);
+        } else {
+            entry.ssm_state = replayed;
+        }
         patch_ssm = true;
     } else if (entry.spec_state_seq.ctx != null) {
         const seq_shape = mlx.getShape(entry.spec_state_seq); // [T, B, Hv, Dv, Dk]
@@ -677,7 +842,13 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
             var reshaped = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_reshape(&reshaped, sliced, &new_shape, 4, s));
             _ = mlx.mlx_array_free(entry.ssm_state);
-            entry.ssm_state = reshaped;
+            entry.ssm_state = .{ .ctx = null };
+            if (entry.ssm_fixed[0] != null) {
+                defer _ = mlx.mlx_array_free(reshaped);
+                entry.ssm_state = try storeFixedPair(&entry.ssm_fixed, &entry.ssm_turn, reshaped, @intCast(mlx.mlx_array_size(reshaped)), s);
+            } else {
+                entry.ssm_state = reshaped;
+            }
             patch_ssm = true;
         }
     }
@@ -694,7 +865,13 @@ pub fn ssmRollbackFromCapture(entry: *SSMCacheEntry, accepted: u32, verify_len: 
         var new_conv = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_slice(&new_conv, entry.spec_conv_input, &start, 3, &stop, 3, &strides, 3, s));
         _ = mlx.mlx_array_free(entry.conv_state);
-        entry.conv_state = new_conv;
+        entry.conv_state = .{ .ctx = null };
+        if (entry.conv_fixed[0] != null) {
+            defer _ = mlx.mlx_array_free(new_conv);
+            entry.conv_state = try storeFixedPair(&entry.conv_fixed, &entry.conv_turn, new_conv, @intCast(mlx.mlx_array_size(new_conv)), s);
+        } else {
+            entry.conv_state = new_conv;
+        }
         patch_conv = true;
     }
     if (entry.group) |g| {
@@ -809,6 +986,7 @@ pub fn ssmFreeMergedLayer(m: *SSMCacheEntry) void {
     if (m.ssm_state.ctx != null) _ = mlx.mlx_array_free(m.ssm_state);
     if (m.aux_state.ctx != null) _ = mlx.mlx_array_free(m.aux_state);
     ssmFreeSpecCapture(m);
+    ssmFreeFixed(m);
     m.conv_state = .{ .ctx = null };
     m.ssm_state = .{ .ctx = null };
     m.aux_state = .{ .ctx = null };
@@ -1014,6 +1192,8 @@ pub fn captureSsmCheckpoint(
     pos: usize,
     s: mlx.mlx_stream,
 ) !SSMCheckpoint {
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
     const layers = try allocator.alloc(SSMCacheEntrySnapshot, ssm_entries.len);
     var built: usize = 0;
     errdefer {
@@ -1093,6 +1273,8 @@ pub fn handOverSsmCheckpoint(
     pos: usize,
     s: mlx.mlx_stream,
 ) !SSMCheckpoint {
+    const owned = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned) |w| w.end();
     const layers = try allocator.alloc(SSMCacheEntrySnapshot, ssm_entries.len);
     var built: usize = 0;
     errdefer {
@@ -1429,7 +1611,6 @@ test "captureSsmCheckpoint materializes state copies (parent-buffer retention cl
 }
 
 test "handOverSsmCheckpoint moves a tight live state without a copy, gives a view its own buffer, and leaves the QSA history live" {
-
     try test_note.needArchs(&.{"qwen4"});
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -1574,7 +1755,6 @@ test "hidden capture: a verify's stays lazy for its one dispatch, a prefill chun
 }
 
 test "a QSA pooled bank and score bank append in place at a reservation off MLX's page grid when MLX's pool holds buffers two pages past them" {
-
     try test_note.needArchs(&.{"qwen4"});
     try mlx.requireGpu();
     const s = mlx.gpuStream();

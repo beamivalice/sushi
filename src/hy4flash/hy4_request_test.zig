@@ -499,7 +499,6 @@ test "hy4 request: three drafting requests join as plain rows, then the last res
     }
 }
 
-
 test "hy4 request: three drafting requests in company verify their drafts as groups and say their solo DFly2 tokens (HY4_STQ_TINY)" {
     try mlx.requireGpu();
     const a = testing.allocator;
@@ -573,7 +572,6 @@ test "hy4 request: three drafting requests in company verify their drafts as gro
             toks[i] = slot.legacy_gen.?.next_token_id;
             ctxs[i] = &slot.legacy_gen.?.ctx;
         }
-        @import("../arch/sched.zig").enterJoinedRows(xfm);
         const out = try hy4_sched.batchedForward(&sv.sch, a, xfm, &batch, toks[0..n], ctxs[0..n], &.{}, .{ .moe_positions = false, .advances_offset = true }, null);
         for (out) |o| _ = mlx.mlx_array_free(o);
         a.free(out);
@@ -600,7 +598,6 @@ test "hy4 request: three drafting requests in company verify their drafts as gro
         try testing.expect(gen.generated_ids.items.len > gen.drafter_stats.rounds);
     }
 }
-
 
 fn expectBlockShapes(m: *const hy4_model.Model, slots: []const *scheduler.Slot) !void {
     const want = [2]c_int{ m.logits_rows, @intCast(m.config.vocab) };
@@ -664,7 +661,6 @@ test "hy4 request: a request's logits blocks keep one shape across a group tick,
             toks[i] = slot.legacy_gen.?.next_token_id;
             ctxs[i] = &slot.legacy_gen.?.ctx;
         }
-        @import("../arch/sched.zig").enterJoinedRows(xfm);
         const out = try hy4_sched.batchedForward(&sv.sch, a, xfm, &batch, &toks, &ctxs, &.{}, .{ .moe_positions = false, .advances_offset = true }, null);
         for (out) |o| _ = mlx.mlx_array_free(o);
         a.free(out);

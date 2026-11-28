@@ -451,6 +451,8 @@ pub const KVCache = struct {
     /// 640-row ring per sliding layer). The retained rows are unchanged, so
     /// `base`, `offset` and every rewind the ring's slack allows are as well.
     pub fn snapshotRetained(self: *const KVCache, s: mlx.mlx_stream) !KVCacheSnapshot {
+        const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned_wide) |w| w.end();
         var snap = try self.snapshot();
         errdefer snap.deinit();
         const scope = mlx.engine.enter(s);
@@ -715,12 +717,19 @@ pub const KVCache = struct {
     /// capacity grows every layer inside one forward, all the old buffers alive beside the new.
     pub fn growToReservation(self: *KVCache, s: mlx.mlx_stream) !void {
         if (self.reserve_tokens == 0) return;
+        const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned_wide) |w| w.end();
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         for (self.entries) |*entry| {
             if (!entry.initialized or entry.ringed) continue;
             const cur_cap = bufferCapacity(entry.keys.array);
-            if (inPlaceCapacity(entry) >= self.reserve_tokens) continue;
-            const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, self.reserve_tokens, &entryRowBytes(entry, n), s));
+            const shared_shrink = self.copiesSharedRestore(entry, self.reserve_tokens);
+            const need_grow = shared_shrink or inPlaceCapacity(entry) < self.reserve_tokens;
+            if (!need_grow and !entry.shared_view) continue;
+            const new_cap: c_int = @intCast(if (need_grow)
+                try self.grownCapacity(entry, if (shared_shrink) 0 else cur_cap, self.reserve_tokens, &entryRowBytes(entry, n), s)
+            else
+                cur_cap);
             const views = [_]*mlx.mlx_array{ &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
             for (views) |view| {
                 _ = mlx.mlx_array_free(view.*);
@@ -742,12 +751,103 @@ pub const KVCache = struct {
         }
     }
 
+    /// Pre-allocate a non-ringed attention layer's capacity buffers up to `max(reserve_tokens, end_tokens)`
+    /// under `widePhase()` so static-bill Cooler forwards can write KV entries in place with pool closed.
+    pub fn preallocateGlobalLayer(
+        self: *KVCache,
+        layer: u32,
+        B: c_int,
+        heads: c_int,
+        k_dim: c_int,
+        v_dim: c_int,
+        dtype: mlx.mlx_dtype,
+        s: mlx.mlx_stream,
+    ) !void {
+        const entry = &self.entries[layer];
+        if (entry.ringed) return;
+        const asked = self.hold() orelse return error.KvCacheUnbound;
+        const target = @max(self.reserve_tokens, @max(asked.end, entry.offset + 1));
+        const shared_shrink = self.copiesSharedRestore(entry, target);
+        const need_grow = !entry.initialized or shared_shrink or inPlaceCapacity(entry) < target;
+        if (!need_grow and !entry.shared_view) return;
+
+        const n: usize = if (self.config.scheme == .off) 2 else 6;
+        const new_cap: c_int = @intCast(if (!need_grow)
+            bufferCapacity(entry.keys.array)
+        else if (entry.initialized) blk: {
+            const parts = entryRowBytes(entry, n);
+            break :blk try self.grownCapacity(entry, if (shared_shrink) 0 else bufferCapacity(entry.keys.array), target, &parts, s);
+        } else blk: {
+            var cold_parts: [6]u64 = @splat(0);
+            if (!mlx.engine.isStream(s)) {
+                if (self.config.scheme == .off) {
+                    cold_parts[0] = rowBytes(B, heads, k_dim, dtype);
+                    cold_parts[1] = rowBytes(B, heads, v_dim, dtype);
+                } else {
+                    const bits = self.config.bits;
+                    const gs: c_int = @intCast(self.config.group_size);
+                    cold_parts[0] = rowBytes(B, heads, kv_quant.packedWords(k_dim, bits), .uint32);
+                    cold_parts[1] = rowBytes(B, heads, @divExact(k_dim, gs), dtype);
+                    cold_parts[2] = cold_parts[1];
+                    cold_parts[3] = rowBytes(B, heads, kv_quant.packedWords(v_dim, bits), .uint32);
+                    cold_parts[4] = rowBytes(B, heads, @divExact(v_dim, gs), dtype);
+                    cold_parts[5] = cold_parts[4];
+                }
+            }
+            break :blk @as(usize, @intCast(heldRows(0, target, asked, if (mlx.engine.isStream(s)) &.{} else cold_parts[0..n])));
+        });
+
+        if (entry.initialized) {
+            const views = [_]*mlx.mlx_array{ &entry.key_view, &entry.value_view, &entry.key_scales_view, &entry.key_biases_view, &entry.value_scales_view, &entry.value_biases_view };
+            for (views) |view| {
+                _ = mlx.mlx_array_free(view.*);
+                view.* = mlx.mlx_array_new();
+            }
+        }
+
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+
+        if (self.config.scheme == .off) {
+            try growQuantBuf(s, &entry.keys, entry.initialized, false, entry.offset, new_cap, B, heads, k_dim, dtype);
+            try growQuantBuf(s, &entry.values, entry.initialized, false, entry.offset, new_cap, B, heads, v_dim, dtype);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
+        } else {
+            const bits = self.config.bits;
+            const gs: c_int = @intCast(self.config.group_size);
+            const k_words = kv_quant.packedWords(k_dim, bits);
+            const v_words = kv_quant.packedWords(v_dim, bits);
+            const k_groups = @divExact(k_dim, gs);
+            const v_groups = @divExact(v_dim, gs);
+            try growQuantBuf(s, &entry.keys, entry.initialized, false, entry.offset, new_cap, B, heads, k_words, .uint32);
+            try growQuantBuf(s, &entry.keys_scales, entry.initialized, false, entry.offset, new_cap, B, heads, k_groups, dtype);
+            try growQuantBuf(s, &entry.keys_biases, entry.initialized, false, entry.offset, new_cap, B, heads, k_groups, dtype);
+            try growQuantBuf(s, &entry.values, entry.initialized, false, entry.offset, new_cap, B, heads, v_words, .uint32);
+            try growQuantBuf(s, &entry.values_scales, entry.initialized, false, entry.offset, new_cap, B, heads, v_groups, dtype);
+            try growQuantBuf(s, &entry.values_biases, entry.initialized, false, entry.offset, new_cap, B, heads, v_groups, dtype);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.keys.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.values.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales.array);
+            _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases.array);
+        }
+
+        entry.shared_view = false;
+        entry.initialized = true;
+        try mlx.check(mlx.mlx_eval(vec));
+        _ = mlx.mlx_clear_cache();
+    }
+
     /// Cut every owned, non-ringed layer to the rows it holds (capacity == rows), for a cache about to be committed to the hot
     /// cache: a request reserves its last row (`reservedTokens`, `prefill_plan.reservedPrefillTokens`), and a hot-cache entry bills
     /// the capacity of its buffers (`prefix_cache.snapshotBytes`). A buffer at a time, each evaluated and its old copy released
     /// before the next, so the copy beside the cache is the widest buffer's rows (`bills.commitTrimBytes`). A shared restore's
     /// buffers are the entry's, not this cache's to cut.
     pub fn shrinkToRows(self: *KVCache, s: mlx.mlx_stream) !void {
+        const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned_wide) |w| w.end();
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         for (self.entries) |*entry| {
             if (!entry.initialized or entry.ringed or entry.shared_view or entry.offset == 0) continue;
@@ -784,6 +884,8 @@ pub const KVCache = struct {
     /// eval, before a forward builds. Left to the forward, a decode step past the capacity grew every layer inside its
     /// lazy graph, each old buffer alive beside its new one until the step ran: the whole cache twice, unbilled.
     pub fn growAhead(self: *KVCache, rows: usize, s: mlx.mlx_stream) !void {
+        const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned_wide) |w| w.end();
         const n: usize = if (self.config.scheme == .off) 2 else 6;
         for (self.entries) |*entry| {
             if (!entry.initialized or entry.ringed or entry.shared_view) continue;
@@ -1090,8 +1192,8 @@ pub const KVCache = struct {
             const ksc_dt = mlx.mlx_array_dtype(new_kq.scales);
             const vsc_dt = mlx.mlx_array_dtype(new_vq.scales);
             const parts = [_]u64{
-                rowBytes(B, heads, q_last, .uint32),   rowBytes(B, heads, vq_last, .uint32),
-                rowBytes(B, heads, sc_last, ksc_dt),   rowBytes(B, heads, vsc_last, vsc_dt),
+                rowBytes(B, heads, q_last, .uint32), rowBytes(B, heads, vq_last, .uint32),
+                rowBytes(B, heads, sc_last, ksc_dt), rowBytes(B, heads, vsc_last, vsc_dt),
             };
             const new_cap: c_int = @intCast(try self.grownCapacity(entry, cur_cap, needed, &parts, s));
             kv_cap_buf_grows += 1;
@@ -1698,6 +1800,8 @@ pub const KVCacheSnapshot = struct {
     /// packed codes [B,H,T,D*bits/32] — all carry T at axis 2).
     /// `ring_cp` (`KVCache.ringCheckpoint`) supplies the ringed layers' rows below the ring.
     pub fn trimmedCopy(self: *const KVCacheSnapshot, len: usize, ring_cp: ?*const KVCacheSnapshot, s: mlx.mlx_stream) !KVCacheSnapshot {
+        const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned_wide) |w| w.end();
         if (ring_cp) |cp| {
             std.debug.assert(cp.entries.len == self.entries.len);
             if (cp.step < len) return error.SlidingRingRewindPastWindow;
@@ -3772,7 +3876,7 @@ test "a Flash-Next cache restored at its rows or cold holds no more rows than it
     // {context, restored, prompt, reply}: up to a chunk no reservation (`prefill_plan.reservedPrefillTokens`), so the
     // cache grows by the policy from where the restore left it; the last three end at their context.
     const cases = [_][4]c_int{
-        .{ 0, 0, 1950, 50 },    .{ 0, 1900, 1950, 50 },    .{ 0, 1600, 1700, 300 }, .{ 0, 1000, 1100, 900 },
+        .{ 0, 0, 1950, 50 },      .{ 0, 1900, 1950, 50 },   .{ 0, 1600, 1700, 300 },     .{ 0, 1000, 1100, 900 },
         .{ 4100, 0, 3000, 1100 }, .{ 4100, 0, 2000, 2100 }, .{ 4100, 1900, 1950, 2150 },
     };
     var over: usize = 0;

@@ -99,7 +99,6 @@ pub var qsa_attn_packed_max_s_override: ?c_int = null;
 /// dense gather is cheaper (measured crossover, 4k-256k keys).
 pub const QSA_PACKED_GATHER_MAX_REUSE: u64 = 4;
 
-
 /// Rows a QSA forward of width `fwd` on a packed cache can rebuild: the dense span below the
 /// indexer budget (plus a verify block's cut rows), and past the split-K widths every cache the
 /// packed gather declines. Null = the packed arms are switched off: the whole cache rebuilds.
@@ -200,7 +199,8 @@ pub fn qsaSparseAttn(
         .quant = quant,
         .sparse = true,
         .nsg = @divTrunc(gqa + 7, 8),
-        .nsgt = qsaAttnSimdgroups(seq_len, h_kv, @divTrunc(gqa + 7, 8), qsaAttnNSplit()),        .nsplit = qsaAttnNSplit(),
+        .nsgt = qsaAttnSimdgroups(seq_len, h_kv, @divTrunc(gqa + 7, 8), qsaAttnNSplit()),
+        .nsplit = qsaAttnNSplit(),
         .bk = qsaAttnBk(),
         .ratio = ratio,
         .dtype = .bfloat16,
@@ -356,7 +356,6 @@ pub const QsaArmCounts = struct {
         self.* = .{};
     }
 };
-
 
 /// Engagement meters, one-shot per (arm, width bucket): bit = arm*4 + bucket.
 pub var qsa_engaged_bits: OneShotBits = .{};
@@ -876,7 +875,7 @@ pub fn qsaVerifyGatherAttn(
     try mlx.check(mlx.mlx_where(&safe_b, valid_b, blocks, sink_arr, s));
     var falses = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(falses);
-    try mlx.check(mlx.mlx_zeros(&falses, &[_]c_int{ 1, seq_len, sel_w }, 3, .bool_, s));
+    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ 1, seq_len, sel_w }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ 1, seq_len, sel_w }, 3, .bool_, s));
     const true_v = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(true_v);
     var sel3 = mlx.mlx_array_new();
@@ -1094,7 +1093,7 @@ pub fn qsaMaskFromBlocks(s: mlx.mlx_stream, blocks: mlx.mlx_array, kv: c_int, ra
     try mlx.check(mlx.mlx_where(&safe, valid, blocks, nb_i, s));
     var falses = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(falses);
-    try mlx.check(mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, 3, .bool_, s));
+    try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, .bool_) else mlx.mlx_zeros(&falses, &[_]c_int{ batch, seq_len, nb + 1 }, 3, .bool_, s));
     const true_v = try mlx.newBool(true);
     defer _ = mlx.mlx_array_free(true_v);
     var put = mlx.mlx_array_new();
@@ -1133,7 +1132,7 @@ pub fn qsaMaskFromBlockSel(s: mlx.mlx_stream, blk_sel: mlx.mlx_array, offset: c_
     if (pad > 0) {
         var zeros_pad = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(zeros_pad);
-        try mlx.check(mlx.mlx_zeros(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, 3, .bool_, s));
+        try mlx.check(if (mlx.engine.isStream(s)) mlx.engine.zerosOnGpu(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, .bool_) else mlx.mlx_zeros(&zeros_pad, &[_]c_int{ batch, seq_len, pad }, 3, .bool_, s));
         const parts = [_]mlx.mlx_array{ sel_tok, zeros_pad };
         const vec = mlx.mlx_vector_array_new_data(&parts, 2);
         defer _ = mlx.mlx_vector_array_free(vec);

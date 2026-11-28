@@ -70,27 +70,17 @@ pub fn qsaSelectKernelEnabled() bool {
     return qsa_select_kernel_override orelse true;
 }
 
-
-
-
-
-
 pub var qsa_select_split_override: ?bool = null;
 
 pub fn qsaSelectSplitEnabled() bool {
     return qsa_select_split_override orelse true;
 }
 
-
-
-
-
 pub const QsaSelectSplitCfgKey = struct { rows: c_int, k: c_int, slice_tg: c_int, merge_tg: c_int, digits: c_int };
 pub var qsa_select_split_cfgs = QsaCfgCache(QsaSelectSplitCfgKey, 2){};
 pub fn qsaSelectSplitCfgBuilds() usize {
     return qsa_select_split_cfgs.builds;
 }
-
 
 pub const QsaScoreLayout = enum(u8) { base = 0, h4 = 1 };
 
@@ -182,9 +172,6 @@ fn qsaScoreTf32Enabled() bool {
     qsa_score_tf32_env = v;
     return v;
 }
-
-
-
 
 fn qsaScoreLayoutFor(rows: c_int) QsaScoreLayout {
     if (qsa_score_layout_override) |v| return v;
@@ -545,8 +532,6 @@ pub const QsaPooledRope = struct {
     }
 };
 
-
-
 /// The nb-keyed constants of the QSA block selection, built once per (nb, ratio) instead of
 /// once per full-attention layer. A key mismatch rebuilds.
 pub const QsaBlockConsts = struct {
@@ -566,6 +551,42 @@ pub const QsaBlockConsts = struct {
         self.tie_bias = .{ .ctx = null };
         self.nb = 0;
         self.ratio = 0;
+    }
+
+    pub const Temp = struct {
+        blk_end2: mlx.mlx_array,
+        tie_bias: mlx.mlx_array,
+        owned: bool,
+
+        pub fn deinit(t: Temp) void {
+            if (!t.owned) return;
+            if (t.blk_end2.ctx != null) _ = mlx.mlx_array_free(t.blk_end2);
+            if (t.tie_bias.ctx != null) _ = mlx.mlx_array_free(t.tie_bias);
+        }
+    };
+
+    /// Returns `{ blk_end2, tie_bias }` cached when `transient == false`, or freshly built
+    /// temporary arrays that `Temp.deinit` frees inside the current scope when `transient == true`.
+    pub fn acquire(self: *QsaBlockConsts, s: mlx.mlx_stream, nb: c_int, ratio: c_int, transient: bool) !Temp {
+        if (!transient) {
+            try self.ensure(s, nb, ratio);
+            return .{ .blk_end2 = self.blk_end2, .tie_bias = self.tie_bias, .owned = false };
+        }
+        var blk_end = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(blk_end);
+        try mlx.check(mlx.mlx_arange(&blk_end, @floatFromInt(ratio - 1), @floatFromInt(nb * ratio), @floatFromInt(ratio), .int32, s));
+        var blk_end2 = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(blk_end2);
+        try mlx.check(mlx.mlx_reshape(&blk_end2, blk_end, &[_]c_int{ 1, nb }, 2, s));
+        var blk_idx_f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(blk_idx_f);
+        try mlx.check(mlx.mlx_arange(&blk_idx_f, 0, @floatFromInt(nb), 1.0, .float32, s));
+        const tie_eps = try mlx.newFloat(1e-7);
+        defer _ = mlx.mlx_array_free(tie_eps);
+        var tie_bias = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(tie_bias);
+        try mlx.check(mlx.mlx_multiply(&tie_bias, blk_idx_f, tie_eps, s));
+        return .{ .blk_end2 = blk_end2, .tie_bias = tie_bias, .owned = true };
     }
 
     /// After this returns, `blk_end2`/`tie_bias` are borrowed handles valid until the next `ensure` with a different key.
@@ -595,7 +616,6 @@ pub const QsaBlockConsts = struct {
 pub var qsa_pool_rope_dispatches: usize = 0;
 /// Config builds whose template args changed; each new tuple is a pipeline compile.
 var qsa_pool_rope_tpl_switches: usize = 0;
-
 
 // Ported from upstream mlx-serve #556 (Samuel Reed). Mirrors each rounding of the composed chain:
 //   mean = f32 sum in row order r = 0..R-1 times f32(1/R), then bf16 (MLX's order only while

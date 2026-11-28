@@ -117,7 +117,7 @@ fn specWarmMarker(scope: [16]u8, max_width: u32, kv: KVQuantConfig) [16]u8 {
     var d: manifest.Digest = .{};
     d.add("qwen4 spec warm", &scope);
     d.addInt("max width", max_width);
-    d.addInt("kv scheme", @intFromEnum(kv.scheme));
+    d.addInt("kv scheme", @backingInt(kv.scheme));
     d.addInt("kv bits", kv.bits);
     d.addInt("kv group", kv.group_size);
     d.addInt("verify nax", @intFromBool(verifyQmmNaxAvailable()));
@@ -166,6 +166,8 @@ const SPEC_WARM_PREFILL_ROWS: usize = 64;
 // each JIT their Metal pipelines on first dispatch; left to the first live request that compile
 // lands inside a measured round and the table folds it as that width's price.
 fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !void {
+    const owned_wide = if (self.arch_state.qwen4.plans != null) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     forward_diag.moe_dump_warmup_depth += 1;
     defer forward_diag.moe_dump_warmup_depth -= 1;
     var lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
@@ -192,6 +194,9 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
         // Counted before its forward, so a forward that fails gives the slot back with the rest.
         const sl = slots[n_slots];
         n_slots += 1;
+        if (self.arch_state.qwen4.plans != null) {
+            try @import("qwen4_store.zig").reserveFor(self, &sl.cache, sl.entries, SPEC_WARM_PREFILL_ROWS, null);
+        }
         var prompt_ids: [SPEC_WARM_PREFILL_ROWS]i32 = undefined;
         // The first slot's prompt is prefill-shaped, so the first request does not pay the prefill kernels' first use.
         const prompt = try specWarmIds(prompt_ids[0..if (first) SPEC_WARM_PREFILL_ROWS else 8]);
@@ -202,6 +207,8 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
         };
         qwen4_state.ctxOf(&sl.ctx).capture_stream_all = if (first) &stream else null;
         defer qwen4_state.ctxOf(&sl.ctx).capture_stream_all = null;
+        sl.ctx.skip_lm_head = first;
+        defer sl.ctx.skip_lm_head = false;
         const logits = try self.forwardWith(&sl.ctx, prompt);
         errdefer _ = mlx.mlx_array_free(logits);
         if (first and stream.ctx != null) {
@@ -226,8 +233,6 @@ fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !voi
     log.info("[spec-warmup] verify widths 1..{d} solo, group rows 2..{d} at up to {d} tokens each, head width 1 ({d} ms).\n", .{ width_cap, n_slots, group_seq_max, lap.read() / std.time.ns_per_ms });
 }
 
-
-
 // Mirror of `mtp_tick.mtpSubGroupSize`: the slots one row-axis tick can carry at this row
 // budget (NAX wide lane 16, stock lane 7) and the drafts each slot gets.
 fn specWarmGroupRows(group_cap: usize) usize {
@@ -244,6 +249,10 @@ fn specWarmHead(self: *Trunk, stream_row: mlx.mlx_array) !void {
     // No request runs the warm: its head state is bound at the two one-row steps it writes.
     st.cache.bound(2);
     st.entry.qsa_end_rows = 2;
+    if (self.arch_state.qwen4.plans != null) {
+        var live = qwen4_forward.qwen4MtpLiveState(&st);
+        try @import("qwen4_store.zig").reserveMtpLive(self, &live, 2);
+    }
     var id_buf: [1]i32 = undefined;
     const id_arr = try specWarmIds(&id_buf);
     defer _ = mlx.mlx_array_free(id_arr);

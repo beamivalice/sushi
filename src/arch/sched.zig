@@ -242,18 +242,12 @@ pub fn batchedForward(
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
     const tag = tagOfModel(xfm) orelse return error.NoBatchedKernel;
-    enterJoinedRows(xfm);
     return switch (tag) {
         inline else => |t| if (comptime has(t, "batchedForward"))
             S(t).batchedForward(sch, allocator, xfm, batch, next_tokens, ctxs, rope_offsets, arm, hidden_rows)
         else
             error.NoBatchedKernel,
     };
-}
-
-/// A joined forward of the model of `xfm` begins (`arch_cooler.enterJoined`).
-pub fn enterJoinedRows(xfm: *Trunk) void {
-    @import("cooler.zig").enterJoined(&xfm.config, &xfm.cooler_budget);
 }
 
 /// A joined tick's draws on a load whose arch plans its samples: each row through its own request's planned root.
@@ -278,7 +272,6 @@ pub fn hasRowsForward(xfm: *const Trunk) bool {
 /// them for `arm`, for an arch with `hasRowsForward`.
 pub fn rowsForward(xfm: *Trunk, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, arm: BatchArm, hidden_rows: ?*?[]mlx.mlx_array) ![]mlx.mlx_array {
     const tag = tagOfModel(xfm) orelse return error.NoBatchedKernel;
-    enterJoinedRows(xfm);
     return switch (tag) {
         inline else => |t| if (comptime has(t, "rowsForward")) S(t).rowsForward(xfm, next_tokens, ctxs, rope_offsets, arm, hidden_rows) else error.NoBatchedKernel,
     };
@@ -580,15 +573,13 @@ pub fn flushResident(entry: *model_registry.LoadedModel, why: []const u8) void {
 }
 
 const known_hooks = [_][]const u8{
-    "facts",           "batches",       "rowCap",         "modelBatches",             "padsBatch",       "batchArm",
-    "readyToBatch",    "coolerRows",    "sampleJoinedRows",
-    "batchedForward",  "rowsForward",   "plannerObservesPlainRows",        "tickClass",                "mtpGroupable",    "initRequest",
-    "checkKvQuant",    "coldLoadBill",  "modelStateBytes", "parkedStateBytes",      "releaseParked", "commitsAtCull",
-    "prepareCommit",   "publishLive",   "commitOwn",      "cancelledNeedsCheckpoints", "handoffHistory",  "mtpHeadCommit",
-    "restoreTarget",   "restoreEnd",    "writeThrough",  "nativeDflashArmed",                          "thoughtGrid",     "armThoughtPoint",
-    "afterSpecBlock",  "endRequest",    "resetForRetry",  "flushResident",
-    "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min",
-    "joined_rows_min",
+    "facts",                     "batches",            "rowCap",               "modelBatches",          "padsBatch",        "batchArm",
+    "readyToBatch",              "coolerRows",         "sampleJoinedRows",     "batchedForward",        "rowsForward",      "plannerObservesPlainRows",
+    "tickClass",                 "mtpGroupable",       "initRequest",          "checkKvQuant",          "coldLoadBill",     "modelStateBytes",
+    "parkedStateBytes",          "releaseParked",      "commitsAtCull",        "prepareCommit",         "publishLive",      "commitOwn",
+    "cancelledNeedsCheckpoints", "handoffHistory",     "mtpHeadCommit",        "restoreTarget",         "restoreEnd",       "writeThrough",
+    "nativeDflashArmed",         "thoughtGrid",        "armThoughtPoint",      "afterSpecBlock",        "endRequest",       "resetForRetry",
+    "flushResident",             "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min", "joined_rows_min",
 };
 
 fn isHook(comptime name: []const u8) bool {

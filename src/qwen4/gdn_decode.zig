@@ -484,7 +484,7 @@ var replay_ahead_key: ?Widths = null;
 /// rounds may never take: before the seal, on the engine, a captured verify also runs that kernel at each count up to
 /// its own, so a request compiles none.
 fn makeReplayAhead(g: Geometry, t_len: c_int, in: Inputs, s: mlx.mlx_stream) anyerror!void {
-    if (mlx.engine.sealed() or !mlx.engine.isStream(s)) return;
+    if (mlx.engine.sealed() or !mlx.engine.isStream(s) or @import("../tensor/core.zig").dryOn()) return;
     const widths = Widths{ .g = g, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
     if (replay_ahead_key == null or !std.meta.eql(replay_ahead_key.?, widths)) {
         replay_ahead = @splat(false);
@@ -603,7 +603,6 @@ pub const Fold = struct {
     }
 };
 
-
 const FOLD_NT: c_int = 1024;
 pub var fold_nt_override: ?c_int = null;
 var fold_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -670,9 +669,12 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
     // Probe with independent zeros: evaluating real inputs here could read a PLE
     // leaf before the caller fills it, or synchronize a still-lazy draft chain.
     if (fold_ok[idx] == null) {
+        if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
         if (mlx.errorPending()) return error.MlxError;
         var dummy: [ins.len]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (dummy) |a| { if (a.ctx != null) _ = mlx.mlx_array_free(a); };
+        defer for (dummy) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        };
         for (ins, 0..) |a, i| {
             dummy[i] = mlx.mlx_array_new();
             const shape = mlx.getShape(a);
@@ -702,9 +704,91 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, fold_kernel.?, iv, fold_cfgs[idx].?, s));
     var out = Fold{ .gated = mlx.mlx_array_new(), .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .state_seq = mlx.mlx_array_new(), .conv_input = mlx.mlx_array_new() };
     errdefer out.deinit();
-    inline for (.{ &out.gated, &out.conv_state, &out.ssm_state, &out.state_seq, &out.conv_input }, 0..) |a, i|
-        try mlx.check(mlx.mlx_vector_array_get(a, ov, i));
+    try mlx.check(mlx.mlx_vector_array_get(&out.gated, ov, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_state, ov, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&out.ssm_state, ov, 2));
+    try mlx.check(mlx.mlx_vector_array_get(&out.state_seq, ov, 3));
+    try mlx.check(mlx.mlx_vector_array_get(&out.conv_input, ov, 4));
     return out;
+}
+
+/// Pre-warms `stepFold` and `makeReplayAhead` verdicts/pipelines outside dry recording.
+pub fn prepareFoldAndReplay(
+    g: Geometry,
+    max_seq: c_int,
+    state_dtype: mlx.mlx_dtype,
+    gate_dtype: mlx.mlx_dtype,
+    swish: bool,
+    q_scale: mlx.mlx_array,
+    k_scale: mlx.mlx_array,
+    eps: mlx.mlx_array,
+    s: mlx.mlx_stream,
+) !void {
+    if (!mlx.streamIsGpu(s) or max_seq < 2) return;
+    if (g.dk != 128 or g.dv != 128 or g.hk < 1 or @rem(g.hv, g.hk) != 0) return;
+    const cap: c_int = @min(max_seq, MAX_SEQ);
+    const c = 2 * g.hk * g.dk + g.hv * g.dv;
+    var conv_state = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_state);
+    try mlx.check(mlx.mlx_zeros(&conv_state, &.{ 1, 3, c }, 3, .bfloat16, s));
+    var ssm_state = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ssm_state);
+    try mlx.check(mlx.mlx_zeros(&ssm_state, &.{ 1, g.hv, g.dv, g.dk }, 4, state_dtype, s));
+    var conv_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(conv_w);
+    try mlx.check(mlx.mlx_zeros(&conv_w, &.{ c, 4, 1 }, 3, .bfloat16, s));
+    var a_log = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_log);
+    try mlx.check(mlx.mlx_zeros(&a_log, &.{g.hv}, 1, .float32, s));
+    var dt_bias = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dt_bias);
+    try mlx.check(mlx.mlx_zeros(&dt_bias, &.{g.hv}, 1, .bfloat16, s));
+    var norm_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(norm_w);
+    try mlx.check(mlx.mlx_zeros(&norm_w, &.{g.dv}, 1, .bfloat16, s));
+    var qkv = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qkv);
+    try mlx.check(mlx.mlx_zeros(&qkv, &.{ 1, cap, c }, 3, .bfloat16, s));
+    var a_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a_in);
+    try mlx.check(mlx.mlx_zeros(&a_in, &.{ 1, cap, g.hv }, 3, .bfloat16, s));
+    var b_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b_in);
+    try mlx.check(mlx.mlx_zeros(&b_in, &.{ 1, cap, g.hv }, 3, .bfloat16, s));
+    var z_in = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z_in);
+    try mlx.check(mlx.mlx_zeros(&z_in, &.{ 1, cap, g.hv * g.dv }, 3, .bfloat16, s));
+
+    const in_full = Inputs{
+        .qkv = qkv,
+        .a = a_in,
+        .b = b_in,
+        .conv_state = conv_state,
+        .ssm_state = ssm_state,
+        .conv_w = conv_w,
+        .A_log = a_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_scale,
+        .k_scale = k_scale,
+        .gate_dtype = gate_dtype,
+    };
+    try makeReplayAhead(g, cap, in_full, s);
+    var rows: c_int = 2;
+    while (rows <= cap) : (rows += 1) {
+        const sub_qkv = try rowsOf(qkv, 0, rows, s);
+        defer _ = mlx.mlx_array_free(sub_qkv);
+        const sub_a = try rowsOf(a_in, 0, rows, s);
+        defer _ = mlx.mlx_array_free(sub_a);
+        const sub_b = try rowsOf(b_in, 0, rows, s);
+        defer _ = mlx.mlx_array_free(sub_b);
+        const sub_z = try rowsOf(z_in, 0, rows, s);
+        defer _ = mlx.mlx_array_free(sub_z);
+        var sub_in = in_full;
+        sub_in.qkv = sub_qkv;
+        sub_in.a = sub_a;
+        sub_in.b = sub_b;
+        if (try stepFold(g, rows, sub_in, sub_z, norm_w, eps, swish, s)) |f| f.deinit();
+    }
 }
 
 test "gdn recur: on the engine before the seal a captured verify makes the replay kernel at each count up to its own" {

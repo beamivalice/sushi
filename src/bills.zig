@@ -815,15 +815,19 @@ pub fn expertCacheRefusal(config: *const model_mod.ModelConfig, resident_bytes: 
         const beside = expertStreamingBesideBudgetBytes(config);
         // The ceiling the preflight and admission read: a declared limit's floor, else Metal's working set.
         const limit = c.planning();
-        if (!ssdBudgetAdmits(budget, beside, limit)) return .{ .err = error.SsdBudgetExceedsWiredLimit, .refusal = .{
-            .needed = budget +| beside,
-            .avail = .{ .bytes = limit, .free = null, .gpu = if (declared) null else limit, .declared = if (declared) limit else null },
-            .wired_limit_mb = (c.declared orelse 0) >> 20,
-            // The budget is admitted against the limit as a whole, less what stays unplanned under it.
-            .wired_beside = c.unplanned,
-            .total_ram = c.total_ram,
-            .check = .budget,
-        }, .readings = r };
+        if (!ssdBudgetAdmits(budget, beside, limit)) return .{
+            .err = error.SsdBudgetExceedsWiredLimit,
+            .refusal = .{
+                .needed = budget +| beside,
+                .avail = .{ .bytes = limit, .free = null, .gpu = if (declared) null else limit, .declared = if (declared) limit else null },
+                .wired_limit_mb = (c.declared orelse 0) >> 20,
+                // The budget is admitted against the limit as a whole, less what stays unplanned under it.
+                .wired_beside = c.unplanned,
+                .total_ram = c.total_ram,
+                .check = .budget,
+            },
+            .readings = r,
+        };
     }
     const ceiling = c.runtime(r.active +| r.cache, r.free);
     if (expertStreamingConfigFits(config, ceiling, r.active, resident_bytes)) return null;
@@ -970,14 +974,12 @@ pub fn prefillTransientReserveAtKv(
             .state_bytes = if (mtpHeadDefaultOn(config)) mtpHeadRingBytes(config) else 0,
             .qsa_ring_bytes = slotRingBytes(config, kv_bits),
             .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(chunk, seq)),
-            .uplift_16ths = if (coolerPrefillRowBytes(config) > 0) 16 else fittedNet16ths(config, seq),
-            .cooler_row_bytes = coolerPrefillRowBytes(config),
-            .cooler_turnover_bytes = config.ssmCheckpointBytes(),
+            .uplift_16ths = fittedNet16ths(config, seq),
         },
-    ) + qsaMaskBilled(config, @min(chunk, @max(seq, 1)), seq) +
+    ) + qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
         slidingBandScoreBytes(config, @min(chunk, @max(seq, 1))) +
         fp8DequantScratchBytes(config, @min(chunk, @max(seq, 1))) +
-        forwardMomentsBilled(config, kv_bits, @min(chunk, @max(seq, 1)), seq, mtpHeadDefaultOn(config)) +
+        trunkDecodeScratchBytes(config, @min(chunk, @max(seq, 1))) +
         (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
         cadenceInflightBytes(mlx_mb_per_buffer);
 }
@@ -1097,57 +1099,6 @@ pub fn qsaMaskBytes(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64
     if (archHook("gatheredMaskBytes", u64, config, .{ fwd, kv })) |bytes| return bytes;
     const mask = QSA_MASK_BYTES_PER_KEY * fwd * kv;
     return if (cooler_side.onEngine(config)) mask else mask * 5 / 4;
-}
-
-/// What the QSA select adds to a chunk's bill. On an exact Cooler bill it runs at a full-attention layer's entry,
-/// beside the trunk's rows alone, so it adds only what that moment holds past the rows' peak.
-fn qsaMaskBilled(config: *const model_mod.ModelConfig, fwd: u64, kv: u64) u64 {
-    if (@import("builtin").is_test and qsa_off_for_test) return 0;
-    return atTrunkRows(config, fwd, qsaMaskBytes(config, fwd, kv));
-}
-
-/// What `bytes` held where a chunk holds only the trunk's rows (a full-attention layer's entry, the head's readout
-/// past the last layer) adds to its bill: on an exact Cooler bill, only what they hold past the rows' peak.
-pub fn atTrunkRows(config: *const model_mod.ModelConfig, fwd: u64, bytes: u64) u64 {
-    return pastRowsPeak(config, fwd, archHook("coolerPrefillEntryRowBytes", u64, config, .{}), bytes);
-}
-
-/// What `bytes` held beside `site` bytes a row adds to a chunk's bill: on an exact Cooler bill, only what that moment
-/// holds past the rows' peak; an arch that names no site holds them at the peak.
-fn pastRowsPeak(config: *const model_mod.ModelConfig, fwd: u64, site: ?u64, bytes: u64) u64 {
-    const rows = coolerPrefillRowBytes(config);
-    if (rows == 0 or bytes == 0) return bytes;
-    return (fwd *| (site orelse rows) +| bytes) -| fwd *| rows;
-}
-
-/// What the transients a forward holds at one moment of a layer add to a chunk's bill. A decoded trunk weight lives
-/// through its own linear's matmul, beside the rows that matmul holds (`coolerPrefillDecodeSiteRowBytes`). A
-/// full-attention layer's dense KV rebuild lives through that layer (`coolerPrefillAttnRowBytes`): beside the packed
-/// half it is dequantizing (`kvRebuildPeakBytes`), and beside o_proj's decoded weight, as o_proj runs before the view is
-/// released. On an exact Cooler bill that is the largest of these moments past the rows' peak; elsewhere the weight
-/// whole, and the rebuild in `prefillMemoryNeeded`'s terms. `head`: the request runs the MTP head, whose own attention layer
-/// is one more such moment (`coolerPrefillHeadAttnRowBytes`).
-pub fn forwardMomentsBilled(config: *const model_mod.ModelConfig, kv_bits: u64, fwd: u64, seq: u64, head: bool) u64 {
-    const weight = trunkDecodeScratchBytes(config, fwd);
-    const rows = coolerPrefillRowBytes(config);
-    if (rows == 0) return weight;
-    var top: u64 = fwd *| rows;
-    if (weight > 0) top = @max(top, fwd *| (archHook("coolerPrefillDecodeSiteRowBytes", u64, config, .{}) orelse rows) +| weight);
-    const dense = if (kv_bits >= 16) 0 else kvRebuildDenseBytes(config, seq, fwd);
-    if (dense > 0) {
-        const at_attn = fwd *| (archHook("coolerPrefillAttnRowBytes", u64, config, .{}) orelse rows);
-        top = @max(top, at_attn +| @max(kvRebuildPeakBytes(config, kv_bits, seq, fwd), dense +| weight));
-    }
-    // The MTP head's attention layer attends under the bool mask of its selection (a byte a row and key), over its own cache,
-    // which rebuilds nothing where it is dense.
-    if (head) {
-        if (archHook("coolerPrefillHeadAttnRowBytes", u64, config, .{ fwd, seq })) |head_row| {
-            const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
-            const rebuild = if (head_bits >= 16) 0 else @max(kvRebuildPeakBytes(config, head_bits, seq, fwd), kvRebuildDenseBytes(config, seq, fwd) +| weight);
-            top = @max(top, fwd *| head_row +| fwd *| seq +| rebuild);
-        }
-    }
-    return top -| fwd *| rows;
 }
 
 /// Widths `resolvePrefillChunk` will step down through. Descending, floored at
@@ -2606,20 +2557,12 @@ pub const PrefillRequestTerms = struct {
     /// `2 · seq · kv_heads · hdim · 2` below, which is exact for every arch
     /// whose caching layers share one head count and one width.
     dequant_scratch_bytes: u64 = 0,
-    /// Prefill phase. Sushi Cooler: the bytes each forward row holds at the chunk's peak, from the arch's own buffers
-    /// (`coolerPrefillRowBytes`). Nonzero replaces the fitted envelope and MLX's runtime floor.
-    cooler_row_bytes: u64 = 0,
-    /// Beside them, the recurrent states a chunk replaces (`ModelConfig.ssmCheckpointBytes`).
-    cooler_turnover_bytes: u64 = 0,
     /// The decode phase's. The request's last key, which a decode step's dense KV rebuild reads up to.
     decode_keys: u64 = 0,
     /// The decode phase's. The dense rebuild of a packed cache one decode forward makes (`decodeForwardRows` wide), priced
     /// as the prefill's is (`kvDequantScratchBytes`); zero = the generic rebuild of the keys below
-    /// `DECODE_REBUILD_KEYS_MAX`. Nothing on an exact Cooler bill: its forward moments hold it.
+    /// `DECODE_REBUILD_KEYS_MAX`.
     decode_dequant_scratch_bytes: u64 = 0,
-    /// The decode phase's. A speculative round's transient (`roundTransientBytes`): the phase's transient is the larger
-    /// of the cache's regrow and the round.
-    round_bytes: u64 = 0,
 };
 
 /// What a request holds at the peak of each of its two phases, each phase's bytes whole (the terms both hold included).
@@ -2665,8 +2608,7 @@ pub fn requestPhases(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim:
     const fwd: u64 = @min(chunk, @max(seq, 1));
     const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
     const scores: u64 = if (!trunk.prefillHeadDimFused(@intCast(score_hdim))) heads * fwd * @min(attn_keys, seq) * 2 else 0;
-    // An exact Cooler bill holds the rebuild among its forward's moments (`forwardMomentsBilled`).
-    const dequant: u64 = if (kv_bits >= 16 or req.cooler_row_bytes > 0) 0 else if (req.dequant_scratch_bytes > 0)
+    const dequant: u64 = if (kv_bits >= 16) 0 else if (req.dequant_scratch_bytes > 0)
         req.dequant_scratch_bytes
     else
         2 * seq * kv_heads * hdim * 2;
@@ -2678,24 +2620,23 @@ pub fn requestPhases(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim:
     // historical 3-envelope bill so no arch's admission ever LOOSENS: that
     // figure is conservative on plain attention archs and would be a 33%
     // UNDER-bill on a GatedDeltaNet hybrid.
-    // An exact Cooler forward's rows, and each linear layer's state replaced beside the old until its pass has run.
-    const envelope: u64 = if (req.cooler_row_bytes > 0) fwd * req.cooler_row_bytes + req.cooler_turnover_bytes else @max(3 * mlp, mlp + fwd * stream_per_tok);
-    const runtime_floor: u64 = if (req.cooler_row_bytes > 0) 0 else PREFILL_RUNTIME_FLOOR_BYTES;
+    const envelope: u64 = @max(3 * mlp, mlp + fwd * stream_per_tok);
+    const runtime_floor: u64 = PREFILL_RUNTIME_FLOOR_BYTES;
     // The dequant+GEMM prefill route (verify_moe.prefillDqGemm) materializes
     // a bf16 copy of the weight it is about to multiply plus its transpose,
     // and only at forwards wide enough to take that route. Measured against
     // the route off: ~0 at chunk 8192 where the envelope already dominates.
     const dq_weights: u64 = if (fwd >= trunk.PREFILL_DQ_GEMM_MIN_M) dequant_weights else 0;
-    // A decode step is a forward of one row (a round's verify is `round_bytes`).
-    const decode_envelope: u64 = if (req.cooler_row_bytes > 0) req.cooler_row_bytes + req.cooler_turnover_bytes else @max(3 * mlp_row, mlp_row + stream_per_tok);
+    // A decode step is a forward of one row.
+    const decode_envelope: u64 = @max(3 * mlp_row, mlp_row + stream_per_tok);
     const common: u64 = kv_bytes + req.reserved_kv_bytes + req.state_bytes + req.checkpoint_bytes +
         req.qsa_ring_bytes + req.mtp_head_kv_bytes + req.dflash_bytes + runtime_floor;
     const chunk_transient: u64 = req.grow_coexist_bytes + scores + dequant + envelope + dq_weights;
-    const decode_dequant: u64 = if (kv_bits >= 16 or req.cooler_row_bytes > 0) 0 else if (req.decode_dequant_scratch_bytes > 0)
+    const decode_dequant: u64 = if (kv_bits >= 16) 0 else if (req.decode_dequant_scratch_bytes > 0)
         req.decode_dequant_scratch_bytes
     else
         2 * @min(req.decode_keys, DECODE_REBUILD_KEYS_MAX) * kv_heads * hdim * 2;
-    const decode_forward: u64 = @max(req.round_bytes, decode_envelope) + decode_dequant;
+    const decode_forward: u64 = decode_envelope + decode_dequant;
     // The one place a warm turn's resident rows leave the bill, inside the net.
     const phases: RequestPhases = .{
         .prefill = (common + chunk_transient -| req.shared_resident_bytes) * req.uplift_16ths / 16 + extra.prefill + extra.both,
@@ -2706,11 +2647,11 @@ pub fn requestPhases(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim:
     };
     // The one place a budget is argued about: every term, so `--log-level debug` on a live box
     // names what a chunk's bill is made of instead of leaving it to be re-derived by hand.
-    if (log.enabled(.debug)) log.debug("[bill] prefill seq={d} fwd={d} kv={d} reserved={d} state={d} ckpt={d} coexist={d} regrow={d} trim={d} round={d} ring={d} mtpkv={d} dflash={d} scores={d} dequant={d} envelope={d} dq={d} floor={d} shared={d} extra={d}/{d}+{d} | prefill phase={d} decode phase={d} won={s}\n", .{
-        seq, fwd, kv_bytes, req.reserved_kv_bytes, req.state_bytes, req.checkpoint_bytes,
-        req.grow_coexist_bytes, req.decode_regrow_bytes, req.commit_trim_bytes, req.round_bytes, req.qsa_ring_bytes, req.mtp_head_kv_bytes, req.dflash_bytes,
-        scores, dequant, envelope, dq_weights, runtime_floor, req.shared_resident_bytes, extra.prefill, extra.decode, extra.both,
-        phases.prefill, phases.decode, if (phases.decodeWins()) "decode" else "prefill",
+    if (log.enabled(.debug)) log.debug("[bill] prefill seq={d} fwd={d} kv={d} reserved={d} state={d} ckpt={d} coexist={d} regrow={d} trim={d} ring={d} mtpkv={d} dflash={d} scores={d} dequant={d} envelope={d} dq={d} floor={d} shared={d} extra={d}/{d}+{d} | prefill phase={d} decode phase={d} won={s}\n", .{
+        seq,                    fwd,                     kv_bytes,              req.reserved_kv_bytes, req.state_bytes,       req.checkpoint_bytes,
+        req.grow_coexist_bytes, req.decode_regrow_bytes, req.commit_trim_bytes, req.qsa_ring_bytes,    req.mtp_head_kv_bytes, req.dflash_bytes,
+        scores,                 dequant,                 envelope,              dq_weights,            runtime_floor,         req.shared_resident_bytes,
+        extra.prefill,          extra.decode,            extra.both,            phases.prefill,        phases.decode,         if (phases.decodeWins()) "decode" else "prefill",
     });
     return phases;
 }
@@ -2763,41 +2704,9 @@ pub fn prefillStreamBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     return per_tok;
 }
 
-/// Sushi Cooler: the bytes each prefill row holds at a chunk's peak, from the arch's own buffers; 0 where the arch has
-/// no such account (its fitted envelope stands).
-/// Whether the arch's Cooler bill is exact (the held bytes, nothing fitted): an arch that prices prefill rows on the
-/// engine (`coolerPrefillRowBytes`), or one that declares `cooler_bill_exact` for a bill of its own. An exact bill
-/// carries the one margin (`BILL_MARGIN_BYTES`), never an estimator's uplift.
-pub fn coolerBillExact(config: *const model_mod.ModelConfig) bool {
-    if (!cooler_side.onEngine(config)) return false;
-    if (coolerPrefillRowBytes(config) > 0) return true;
-    const tag = arch_registry.ofModelType(config.model_type) orelse return false;
-    switch (tag) {
-        inline else => |t| return comptime @hasDecl(arch_registry.Mod(t), "cooler_bill_exact") and arch_registry.Mod(t).cooler_bill_exact,
-    }
-}
-
-pub fn coolerPrefillRowBytes(config: *const model_mod.ModelConfig) u64 {
-    if (!cooler_side.onEngine(config)) return 0;
-    const rows = archHook("coolerPrefillRowBytes", u64, config, .{}) orelse return 0;
-    return if (@import("builtin").is_test) cooler_rows_for_test orelse rows else rows;
-}
-/// Test seam: a forward whose attention is stood in selects no QSA blocks, so its bill has none.
-pub var qsa_off_for_test = false;
-/// Test seam: the row bytes an exact Cooler bill takes in place of the arch's (one layer kind's, to cost it alone).
-pub var cooler_rows_for_test: ?u64 = null;
-
-/// What the adaptive sizer asks the headroom for a chunk of `cost`: an exact Cooler cost and the margin, else the quarter
-/// the fitted terms were measured under.
-fn chunkAsk(config: *const model_mod.ModelConfig, cost: u64) u64 {
-    return if (coolerBillExact(config)) cost +| BILL_MARGIN_BYTES else cost *| 5 / 4;
-}
-
-/// The most a prefill chunk may grow the engine's pool: its cost, and where that cost is exact the one margin, which
-/// the forward's cap (`cooler.forwardCap`) lets the pool keep in free buffers.
-pub fn prefillChunkHeldMax(config: *const model_mod.ModelConfig, kv_bits: u64, width: u64, kv_len: u64, room: trunk.Room) u64 {
-    const cost = prefillChunkCost(config, kv_bits, width, kv_len, room);
-    return if (coolerBillExact(config)) cost +| BILL_MARGIN_BYTES else cost;
+/// What the adaptive sizer asks the headroom for a chunk of `cost`: the quarter the fitted terms were measured under.
+fn chunkAsk(_: *const model_mod.ModelConfig, cost: u64) u64 {
+    return cost *| 5 / 4;
 }
 
 /// Bytes per prefill row an EXL3 MoE layer holds at its down projection (`rate_groups.moePrefill`), f16 over every
@@ -3217,25 +3126,13 @@ fn prefillRequestTermsWith(
         .dflash_bytes = dflashRequestBytes(config, fwd),
         .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(fwd, seq)),
         .uplift_16ths = billUplift16ths(config, seq),
-        .cooler_row_bytes = coolerPrefillRowBytes(config),
-        .cooler_turnover_bytes = config.ssmCheckpointBytes(),
         .decode_keys = decode_keys,
         .decode_dequant_scratch_bytes = kvDequantScratchBytes(config, decode_keys, decode_rows),
-        .round_bytes = if (past > 0) roundTransientBytes(config, seq +| max_tokens +| past) else 0,
     };
 }
 
 /// Rows a speculative round's verify forward is billed at: a verify block's.
 const ROUND_ROWS: u64 = @import("sampler_draw.zig").max_rows;
-
-/// A speculative round's transient beside the request's storage, where the bill's rows are exact (0 elsewhere): its
-/// verify block's rows and state turnover, the recurrent states its capture keeps from the verify to the rollback
-/// (`roundCaptureBytes`), and the verify's QSA mask over every key up to `kv_end`.
-pub fn roundTransientBytes(config: *const model_mod.ModelConfig, kv_end: u64) u64 {
-    const rows = coolerPrefillRowBytes(config);
-    if (rows == 0) return 0;
-    return ROUND_ROWS *| rows +| config.ssmCheckpointBytes() +| roundCaptureBytes(config) +| qsaMaskBilled(config, ROUND_ROWS, kv_end);
-}
 
 /// The recurrent states a speculative round's capture keeps past the new state, by the arch's rule.
 pub fn roundCaptureBytes(config: *const model_mod.ModelConfig) u64 {
@@ -3430,21 +3327,20 @@ fn requestPhasesWith(
     const rows = decodeForwardRows(past);
     return requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), terms, .{
         .prefill = forwardWidthBytes(config, kv_bits, fwd, seq, head),
-        // The round's own mask is in `round_bytes`.
-        .decode = forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head) -| (if (terms.round_bytes > 0) qsaMaskBilled(config, rows, terms.decode_keys) else 0),
+        .decode = forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head),
         .both = (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
             cadenceInflightBytes(mlx_mb_per_buffer),
     });
 }
 
 /// What a forward of `fwd` rows over `keys` holds past `prefillMemoryNeeded`'s terms: the QSA select's mask, a ringed arch's
-/// band sheet, the FP8 and trellis weight copies and the forward's moments (the dense KV rebuild among them on Cooler).
+/// band sheet, and the FP8 and trellis weight copies.
 /// The prefill chunk and the decode step are priced by it alike.
-pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, fwd: u64, keys: u64, head: bool) u64 {
-    return qsaMaskBilled(config, fwd, keys) +
+pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, _: u64, fwd: u64, keys: u64, _: bool) u64 {
+    return qsaMaskBytes(config, fwd, keys) +
         slidingBandScoreBytes(config, fwd) +
         fp8DequantScratchBytes(config, fwd) +
-        forwardMomentsBilled(config, kv_bits, fwd, keys, head);
+        trunkDecodeScratchBytes(config, fwd);
 }
 
 /// The rows a decode step's forward carries: a speculative round's verify block, else one.
@@ -3499,8 +3395,7 @@ pub fn chooseRequestPrefillChunk(
         if (r > b.max or r < b.min) continue;
         const width: u64 = rungWidth(config, seq, r, config.longCtxGated());
         const bill = prefillNeededAtChunk(config, seq, max_tokens, kv_bits, width, rung_warm);
-        // An exact Cooler bill under-bills nothing, so it carries its one margin and no estimator's.
-        const needed = if (width > rungWidth(config, seq, r, false) and !coolerBillExact(config))
+        const needed = if (width > rungWidth(config, seq, r, false))
             bill *| (100 + PREFILL_WIDE_RUNG_MARGIN_PCT) / 100
         else
             bill;
@@ -4076,6 +3971,7 @@ pub fn logAdmissionDecision(bill: AdmissionBill) void {
 /// right now, with live memory re-read? Every input is forwarded, none defaulted (a hardcoded
 /// `kv_override = null` priced a `kv_quant: 4` request at fp16 and evicted a cache for nothing).
 pub fn prefillFitsNow(config: *const model_mod.ModelConfig, prompt_len: usize, max_tokens: u32, kv_cfg: trunk.KVQuantConfig, unchunked_prefill: bool, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool, checkpoints: scheduler_mod.CheckpointPlan) bool {
+    if (config.static_ledger != null) return true;
     // `fits` reads no hot-cache credit: the pass that calls this evicts and asks again.
     return prefillAdmissionBill(config, null, prompt_len, max_tokens, kv_cfg, unchunked_prefill, null, .{
         .matched_tokens = warm_matched,
@@ -4110,6 +4006,7 @@ pub fn admissionCommitBytes(config: *const model_mod.ModelConfig, prompt_len: us
 
 /// The inference thread's refusal, quoting the numbers it compared.
 pub fn logPrefillRefusal(config: *const model_mod.ModelConfig, model: ?*model_registry_mod.LoadedModel, prompt_len: usize, max_tokens: u32, kv_cfg: trunk.KVQuantConfig, unchunked_prefill: bool, warm_matched: u64, warm_capacity: u64, warm_will_donate: bool, enable_mtp: bool, checkpoints: scheduler_mod.CheckpointPlan) ?model_registry_mod.MemoryContextRefusal {
+    if (config.static_ledger != null) return null;
     // The same warm inputs the probe was refused on, the checkout decision included.
     const warm = WarmPrefix{
         .matched_tokens = warm_matched,
@@ -4222,7 +4119,7 @@ pub const PinGot = struct {
     pub fn add(self: *PinGot, v: anytype) void {
         self.buf[self.n] = switch (@typeInfo(@TypeOf(v))) {
             .bool => @intFromBool(v),
-            .@"enum" => @intFromEnum(v),
+            .@"enum" => @backingInt(v),
             .optional => if (v) |x| @as(u64, @intCast(x)) else 0,
             else => @intCast(v),
         };
@@ -6979,7 +6876,7 @@ test "bill pin: kvBytesPerTokenAtBits" {
     var got = PinGot{};
     for ([_]u64{ 1, 98_304, 12_345_678 }) |dense| for ([_]u64{ 4, 6, 8, 16 }) |bits| got.add(kvBytesPerTokenAtBits(dense, bits));
     try pinEq("kvBytesPerTokenAtBits", &.{
-        0, 0, 0, 1, 27648, 39936, 52224, 98304,
+        0,       0,       0,       1,        27648, 39936, 52224, 98304,
         3472221, 5015431, 6558641, 12345678,
     }, got.slice());
 }
@@ -7019,7 +6916,7 @@ test "bill pin: sessionBytesPerToken" {
 test "bill pin: the MTP head terms" {
     try pinConfigs("mtpHead", &.{
         2048, 8192, 192, 1, 0, 0, 0, 1,
-        0, 0, 0, 0, 0, 0, 0, 0,
+        0,    0,    0,   0, 0, 0, 0, 0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             g.add(mtpHeadKvBytesPerToken(c));
@@ -7033,7 +6930,7 @@ test "bill pin: the MTP head terms" {
 test "bill pin: prefillFfnWidth prefillStreamBytesPerToken prefillDequantWeightBytes" {
     try pinConfigs("prefillWidths", &.{
         7040, 614400, 108134400, 16384, 812032, 0, 18432, 1032192,
-        0, 15360, 0, 0,
+        0,    15360,  0,         0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             g.add(prefillFfnWidth(c));
@@ -7045,14 +6942,14 @@ test "bill pin: prefillFfnWidth prefillStreamBytesPerToken prefillDequantWeightB
 
 test "bill pin: prefillMemoryNeeded" {
     try pinConfigs("prefillMemoryNeeded", &.{
-        1155274240, 945764388, 1167114240, 939458596, 1598768640, 1300559908, 1610608640, 1294254116,
+        1155274240, 945764388,  1167114240, 939458596,  1598768640, 1300559908, 1610608640, 1294254116,
         2457994240, 1846628388, 3286794240, 2635202596, 3989079040, 3071496228, 4817879040, 3860070436,
         1381541280, 1122682020, 1387361280, 1115656228, 2036788640, 1646879908, 2042608640, 1639854116,
         2967161280, 1967242020, 3374561280, 2705416228, 5029579200, 3617176356, 5436979200, 4355350564,
         1530475200, 1245925156, 1534515200, 1233379364, 2340008640, 1893551908, 2344048640, 1881006116,
         2223235200, 1658821156, 2506035200, 2010595364, 4771274880, 3697252900, 5054074880, 4049027108,
-        1153777840, 938423268, 1144060340, 921015476, 1603518640, 1298215908, 1593801140, 1280808116,
-        1901047840, 970991268, 1220822840, 982425476, 3316625440, 2103453348, 2636400440, 2114887556,
+        1153777840, 938423268,  1144060340, 921015476,  1603518640, 1298215908, 1593801140, 1280808116,
+        1901047840, 970991268,  1220822840, 982425476,  3316625440, 2103453348, 2636400440, 2114887556,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             const terms = PrefillRequestTerms{ .reserved_kv_bytes = 1 << 20, .state_bytes = 2 << 20, .checkpoint_bytes = 3 << 20, .shared_resident_bytes = 1 << 19, .grow_coexist_bytes = 5, .qsa_ring_bytes = 7, .mtp_head_kv_bytes = 11, .dflash_bytes = 13, .uplift_16ths = 16, .dequant_scratch_bytes = 17 << 20 };
@@ -7066,9 +6963,9 @@ test "bill pin: prefillMemoryNeeded" {
 
 test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
     try pinConfigs("prefillTransientReserve", &.{
-        913670144, 2007965696, 3841163264, 5598519296, 912621568, 1751965696, 3832774656, 5342519296,
-        1641361120, 1847799520, 6463500000, 6660108000, 1814295680, 1814295680, 6626604160, 6626604160,
-        1637207552, 1701999104, 5399432704, 5462045184, 1635074560, 1747620352, 5397070336, 5505716736,
+        913670144,  2007965696, 3841163264,  5598519296,  912621568,  1751965696, 3832774656,  5342519296,
+        1641361120, 1847799520, 6463500000,  6660108000,  1814295680, 1814295680, 6626604160,  6626604160,
+        1637207552, 1701999104, 5399432704,  5462045184,  1635074560, 1747620352, 5397070336,  5505716736,
         1657405440, 1657405440, 10465443840, 10465443840, 1657405440, 1657405440, 10465443840, 10465443840,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
@@ -7082,14 +6979,14 @@ test "bill pin: prefillTransientReserve and prefillTransientReserveAtKv" {
 
 test "bill pin: the per-forward scratch terms" {
     try pinConfigs("scratchTerms", &.{
-        0, 0, 0, 4231168, 350000, 0, 0, 0,
-        143360000, 431128576, 0, 0, 0, 143360000, 813694976, 65536,
-        0, 0, 167772160, 0, 1090560, 0, 0, 167772160,
-        0, 1090560, 0, 0, 167772160, 0, 0, 0,
-        0, 0, 350000, 0, 0, 0, 0, 179200000,
-        0, 0, 0, 0, 1433600000, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0,
+        0,         0,         0,         4231168, 350000,     0,         0,         0,
+        143360000, 431128576, 0,         0,       0,          143360000, 813694976, 65536,
+        0,         0,         167772160, 0,       1090560,    0,         0,         167772160,
+        0,         1090560,   0,         0,       167772160,  0,         0,         0,
+        0,         0,         350000,    0,       0,          0,         0,         179200000,
+        0,         0,         0,         0,       1433600000, 0,         0,         0,
+        0,         0,         0,         0,       0,          0,         0,         0,
+        0,         0,         0,         0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for ([_]u64{ 1, 512, 4096 }) |fwd| {
@@ -7106,7 +7003,7 @@ test "bill pin: the per-forward scratch terms" {
 test "bill pin: prefillChunkCap" {
     try pinConfigs("prefillChunkCap", &.{
         10737418240, 10737418240, 3221225472, 3221225472, 10737418240, 9663676416, 3221225472, 2147483648,
-        10737418240, 9663676416, 3221225472, 2147483648, 10737418240, 9663676416, 3221225472, 2147483648,
+        10737418240, 9663676416,  3221225472, 2147483648, 10737418240, 9663676416, 3221225472, 2147483648,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for ([_][2]u64{ .{ 100 * pin_gib, 60 * pin_gib }, .{ 32 * pin_gib, 20 * pin_gib } }) |m| for ([_]u64{ 0, 4 * pin_gib }) |ask|
@@ -7120,8 +7017,8 @@ test "bill pin: resolvePrefillChunk and billedPrefillChunk" {
         8192, 8192, 1024, 8192, 8192, 1024, 2048, 2048,
         1024, 2048, 2048, 1024, 4096, 4096, 1024, 4096,
         4096, 1024, 1024, 1024, 1024, 1024, 1024, 1024,
-        2048, 2048, 1024, 2048, 2048, 1024, 512, 512,
-        1024, 512, 512, 1024, 8192, 8192, 1024, 8192,
+        2048, 2048, 1024, 2048, 2048, 1024, 512,  512,
+        1024, 512,  512,  1024, 8192, 8192, 1024, 8192,
         8192, 1024, 2048, 2048, 1024, 2048, 2048, 1024,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
@@ -7136,7 +7033,7 @@ test "bill pin: resolvePrefillChunk and billedPrefillChunk" {
 
 test "bill pin: contextNeutralChunk and advertisedContextAt" {
     try pinConfigs("advertisedContextAt", &.{
-        974848, 2048, 974848, 2048, 1048576, 2048, 1048576, 2048,
+        974848,  2048, 974848,  2048, 1048576, 2048, 1048576, 2048,
         1048576, 2048, 1048576, 2048, 1000000, 2048, 1000000, 2048,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
@@ -7164,9 +7061,9 @@ test "bill pin: sushiContextBytesAt and the max-context search" {
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
     try pinConfigs("maxSushiContext", &.{
-        4802232960, 512, 1048576, 1048576, 200000, 3669110880, 512, 1048576,
-        1048576, 200000, 3049059800, 512, 1048576, 1048576, 200000, 3195170789,
-        512, 1048576, 1048576, 200000,
+        4802232960, 512,     1048576,    1048576, 200000,  3669110880, 512,    1048576,
+        1048576,    200000,  3049059800, 512,     1048576, 1048576,    200000, 3195170789,
+        512,        1048576, 1048576,    200000,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             const at = sushiContextBytesAt(c, 100_000, 8);
@@ -7184,8 +7081,8 @@ test "bill pin: loadServingBill" {
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
     try pinConfigsRagged("loadServingBill", &.{
-        0, 1, 100000, 4802232960, 1048576, 8, 512, 0,
-        1, 100000, 3937546336, 1048576, 8, 512, 0, 0,
+        0, 1,      100000,     4802232960, 1048576, 8,   512, 0,
+        1, 100000, 3937546336, 1048576,    8,       512, 0,   0,
         0, 0,
     }, .{ 7, 7, 2, 2 }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
@@ -7208,7 +7105,7 @@ test "bill pin: loadServingBill" {
 
 test "bill pin: memoryContextAt and memoryContextAtChunk" {
     try pinConfigs("memoryContextAt", &.{
-        1048576, 1048576, 439808, 439808, 2051901, 2159911, 479887, 587897,
+        1048576, 1048576, 439808, 439808,  2051901, 2159911, 479887,  587897,
         3799051, 3953345, 922039, 1076334, 1076224, 1076224, 1076224, 1076224,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
@@ -7222,13 +7119,13 @@ test "bill pin: memoryContextAt and memoryContextAtChunk" {
 
 test "bill pin: the cache reserve and the context margins" {
     try pinConfigs("ctxReserve", &.{
-        0, 2147483648, 536870912, 0, 930, 930, 930, 185344,
-        185344, 185344, 1048576, 2789376, 1048576, 1024, 0, 2147483648,
-        536870912, 0, 930, 930, 930, 185344, 185344, 185344,
-        1048576, 2789376, 1048576, 1024, 0, 2147483648, 536870912, 0,
-        930, 930, 930, 185344, 185344, 185344, 1048576, 2789376,
-        1048576, 1024, 0, 2147483648, 536870912, 0, 930, 930,
-        930, 185344, 185344, 185344, 1048576, 2789376, 1000000, 1076224,
+        0,         2147483648, 536870912, 0,          930,       930,        930,       185344,
+        185344,    185344,     1048576,   2789376,    1048576,   1024,       0,         2147483648,
+        536870912, 0,          930,       930,        930,       185344,     185344,    185344,
+        1048576,   2789376,    1048576,   1024,       0,         2147483648, 536870912, 0,
+        930,       930,        930,       185344,     185344,    185344,     1048576,   2789376,
+        1048576,   1024,       0,         2147483648, 536870912, 0,          930,       930,
+        930,       185344,     185344,    185344,     1048576,   2789376,    1000000,   1076224,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             g.add(ctxSizingCacheReserve(c));
@@ -7253,7 +7150,7 @@ test "bill pin: contextForBudget and safeContextForBudget" {
         got.add(safeContextForBudget(100 * pin_gib, 99 * pin_gib, reserve, per_tok, 0));
     };
     try pinEq("safeContextForBudget", &.{
-        0, 1024, 1024, 0, 1024, 1024, 26214, 26214,
+        0,    1024,  1024,  0,    1024, 1024, 26214, 26214,
         1024, 24903, 24903, 1024,
     }, got.slice());
 }
@@ -7267,23 +7164,23 @@ test "bill pin: clampedPrefixCacheMem and ssdFirstPrefixCacheMem" {
         got.add(ssdFirstPrefixCacheMem(req, 60 * pin_gib, 60 * pin_gib, 4 * pin_gib, pin_gib));
     }
     try pinEq("clampedPrefixCacheMem", &.{
-        37580963840, 1, 4294967296, 4294967296, 2147483648, 1, 6442450944, 4294967296,
+        37580963840, 1, 4294967296,  4294967296, 2147483648, 1, 6442450944, 4294967296,
         37580963840, 1, 41875931136, 4294967296,
     }, got.slice());
 }
 
 test "bill pin: planHotCache" {
     try pinConfigs("planHotCache", &.{
-        8192, 512, 913670144, 1760098304, 40275904512, 1024, 512, 913670144,
-        1760098304, 40275904512, 8192, 512, 913670144, 1760098304, 2147483648, 1024,
-        512, 913670144, 1760098304, 2147483648, 4096, 512, 1641361120, 1431572352,
-        39876739488, 1024, 512, 1641361120, 1431572352, 39876739488, 4096, 512,
-        1641361120, 1431572352, 2147483648, 1024, 512, 1641361120, 1431572352, 2147483648,
-        2048, 512, 1637207552, 816436736, 40496028672, 1024, 512, 1637207552,
-        816436736, 40496028672, 2048, 512, 1637207552, 816436736, 2147483648, 1024,
-        512, 1637207552, 816436736, 2147483648, 8192, 512, 1657405440, 95303744,
-        41196963776, 1024, 512, 1657405440, 95303744, 41196963776, 8192, 512,
-        1657405440, 95303744, 2147483648, 1024, 512, 1657405440, 95303744, 2147483648,
+        8192,        512,         913670144,  1760098304, 40275904512, 1024,        512,        913670144,
+        1760098304,  40275904512, 8192,       512,        913670144,   1760098304,  2147483648, 1024,
+        512,         913670144,   1760098304, 2147483648, 4096,        512,         1641361120, 1431572352,
+        39876739488, 1024,        512,        1641361120, 1431572352,  39876739488, 4096,       512,
+        1641361120,  1431572352,  2147483648, 1024,       512,         1641361120,  1431572352, 2147483648,
+        2048,        512,         1637207552, 816436736,  40496028672, 1024,        512,        1637207552,
+        816436736,   40496028672, 2048,       512,        1637207552,  816436736,   2147483648, 1024,
+        512,         1637207552,  816436736,  2147483648, 8192,        512,         1657405440, 95303744,
+        41196963776, 1024,        512,        1657405440, 95303744,    41196963776, 8192,       512,
+        1657405440,  95303744,    2147483648, 1024,       512,         1657405440,  95303744,   2147483648,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for ([_]u64{ 0, 2 * pin_gib }) |req| for ([_]u32{ 0, 1024 }) |over| {
@@ -7326,11 +7223,11 @@ test "bill pin: clampReserveWidth and perRequestFloorWidth" {
 
 test "bill pin: the unnamed hot-cache ask" {
     try pinConfigs("defaultPrefixCacheAsk", &.{
-        0, 0, 0, 0, 3221225472, 3221225472, 2147483648, 2147483648,
-        5368709120, 5368709120, 5368709120, 5368709120, 0, 0, 0, 0,
+        0,          0,          0,          0,          3221225472, 3221225472, 2147483648, 2147483648,
+        5368709120, 5368709120, 5368709120, 5368709120, 0,          0,          0,          0,
         3221225472, 3221225472, 2147483648, 2147483648, 5368709120, 5368709120, 5368709120, 5368709120,
-        0, 0, 0, 0, 3221225472, 1073741824, 2147483648, 2147483648,
-        5368709120, 5368709120, 5368709120, 5368709120, 0, 0, 0, 0,
+        0,          0,          0,          0,          3221225472, 1073741824, 2147483648, 2147483648,
+        5368709120, 5368709120, 5368709120, 5368709120, 0,          0,          0,          0,
         3221225472, 3221225472, 2147483648, 2147483648, 5368709120, 5368709120, 5368709120, 5368709120,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
@@ -7344,9 +7241,9 @@ test "bill pin: the unnamed hot-cache ask" {
 
 test "bill pin: oneSessionEntryBytes and oneSessionFor" {
     try pinConfigs("oneSession", &.{
-        2250651648, 2250651648, 36432432640, 5443498496, 1073741824, 2250651648, 1526246400, 1526246400,
-        37433413536, 4442517600, 1073741824, 1526246400, 2052183552, 2052183552, 38071504936, 3804426200,
-        1073741824, 2052183552, 96290880, 96290880, 37265182747, 4610748389, 1073741824, 96290880,
+        2250651648,  2250651648, 36432432640, 5443498496, 1073741824,  2250651648, 1526246400,  1526246400,
+        37433413536, 4442517600, 1073741824,  1526246400, 2052183552,  2052183552, 38071504936, 3804426200,
+        1073741824,  2052183552, 96290880,    96290880,   37265182747, 4610748389, 1073741824,  96290880,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             g.add(oneSessionEntryBytes(c, 8, 100_000, 1024));
@@ -7376,86 +7273,86 @@ test "bill pin: reservedCacheTokens" {
 
 test "bill pin: prefillRequestTerms" {
     try pinConfigs("prefillRequestTerms", &.{
-        53790720, 11796480, 115458048, 0, 0, 98304, 0, 0,
-        16, 2048000, 53790720, 12779520, 115458048, 0, 0, 106496,
-        10485760, 0, 16, 2048000, 53790720, 11796480, 0, 66846720,
-        0, 98304, 0, 0, 16, 2048000, 53790720, 12779520,
-        230916096, 0, 0, 106496, 10485760, 0, 16, 2048000,
-        101253120, 11796480, 115458048, 0, 0, 98304, 0, 0,
-        16, 2048000, 101253120, 12779520, 115458048, 0, 0, 106496,
-        10485760, 0, 16, 2048000, 101253120, 11796480, 0, 125829120,
-        0, 98304, 0, 0, 16, 2048000, 101253120, 12779520,
-        230916096, 0, 0, 106496, 10485760, 0, 16, 2048000,
-        84811776, 245366784, 346374144, 0, 0, 98304, 0, 0,
-        20, 204800000, 84811776, 265814016, 346374144, 0, 0, 106496,
-        217579520, 0, 20, 204800000, 84811776, 245366784, 346374144, 783360000,
-        65280000, 98304, 0, 0, 20, 204800000, 84811776, 265814016,
-        461832192, 0, 0, 106496, 217579520, 0, 20, 204800000,
-        153354240, 245366784, 346374144, 0, 0, 98304, 0, 0,
-        20, 204800000, 153354240, 265814016, 346374144, 0, 0, 106496,
-        217579520, 0, 20, 204800000, 153354240, 245366784, 346374144, 1474560000,
-        122880000, 98304, 0, 0, 20, 204800000, 153354240, 265814016,
-        461832192, 0, 0, 106496, 217579520, 0, 20, 204800000,
-        62962560, 0, 0, 0, 1360000, 207572352, 0, 0,
-        20, 3276800, 62962560, 15173632, 0, 0, 1360000, 207572352,
-        0, 0, 20, 3276800, 62962560, 0, 0, 75202560,
-        1360000, 207572352, 0, 0, 20, 3276800, 62962560, 15173632,
-        0, 0, 1360000, 207572352, 0, 0, 20, 3276800,
-        94924800, 0, 0, 0, 2560000, 348541440, 0, 0,
-        20, 3276800, 94924800, 15173632, 0, 0, 2560000, 348541440,
-        0, 0, 20, 3276800, 94924800, 0, 0, 117964800,
-        2560000, 348541440, 0, 0, 20, 3276800, 94924800, 15173632,
-        0, 0, 2560000, 348541440, 0, 0, 20, 3276800,
-        79511040, 0, 0, 0, 136000000, 207572352, 0, 0,
-        20, 167772160, 79511040, 15173632, 0, 0, 136000000, 207572352,
-        0, 0, 20, 167772160, 79511040, 0, 0, 734400000,
-        81600000, 207572352, 0, 0, 20, 167772160, 79511040, 15173632,
-        0, 0, 136000000, 207572352, 0, 0, 20, 167772160,
-        143769600, 0, 0, 0, 256000000, 348541440, 0, 0,
-        20, 167772160, 143769600, 15173632, 0, 0, 256000000, 348541440,
-        0, 0, 20, 167772160, 143769600, 0, 0, 1382400000,
-        153600000, 348541440, 0, 0, 20, 167772160, 143769600, 15173632,
-        0, 0, 256000000, 348541440, 0, 0, 20, 167772160,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        20, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 20, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 20, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 20, 0,
+        53790720,  11796480,  115458048, 0,         0,         98304,     0,         0,
+        16,        2048000,   53790720,  12779520,  115458048, 0,         0,         106496,
+        10485760,  0,         16,        2048000,   53790720,  11796480,  0,         66846720,
+        0,         98304,     0,         0,         16,        2048000,   53790720,  12779520,
+        230916096, 0,         0,         106496,    10485760,  0,         16,        2048000,
+        101253120, 11796480,  115458048, 0,         0,         98304,     0,         0,
+        16,        2048000,   101253120, 12779520,  115458048, 0,         0,         106496,
+        10485760,  0,         16,        2048000,   101253120, 11796480,  0,         125829120,
+        0,         98304,     0,         0,         16,        2048000,   101253120, 12779520,
+        230916096, 0,         0,         106496,    10485760,  0,         16,        2048000,
+        84811776,  245366784, 346374144, 0,         0,         98304,     0,         0,
+        20,        204800000, 84811776,  265814016, 346374144, 0,         0,         106496,
+        217579520, 0,         20,        204800000, 84811776,  245366784, 346374144, 783360000,
+        65280000,  98304,     0,         0,         20,        204800000, 84811776,  265814016,
+        461832192, 0,         0,         106496,    217579520, 0,         20,        204800000,
+        153354240, 245366784, 346374144, 0,         0,         98304,     0,         0,
+        20,        204800000, 153354240, 265814016, 346374144, 0,         0,         106496,
+        217579520, 0,         20,        204800000, 153354240, 245366784, 346374144, 1474560000,
+        122880000, 98304,     0,         0,         20,        204800000, 153354240, 265814016,
+        461832192, 0,         0,         106496,    217579520, 0,         20,        204800000,
+        62962560,  0,         0,         0,         1360000,   207572352, 0,         0,
+        20,        3276800,   62962560,  15173632,  0,         0,         1360000,   207572352,
+        0,         0,         20,        3276800,   62962560,  0,         0,         75202560,
+        1360000,   207572352, 0,         0,         20,        3276800,   62962560,  15173632,
+        0,         0,         1360000,   207572352, 0,         0,         20,        3276800,
+        94924800,  0,         0,         0,         2560000,   348541440, 0,         0,
+        20,        3276800,   94924800,  15173632,  0,         0,         2560000,   348541440,
+        0,         0,         20,        3276800,   94924800,  0,         0,         117964800,
+        2560000,   348541440, 0,         0,         20,        3276800,   94924800,  15173632,
+        0,         0,         2560000,   348541440, 0,         0,         20,        3276800,
+        79511040,  0,         0,         0,         136000000, 207572352, 0,         0,
+        20,        167772160, 79511040,  15173632,  0,         0,         136000000, 207572352,
+        0,         0,         20,        167772160, 79511040,  0,         0,         734400000,
+        81600000,  207572352, 0,         0,         20,        167772160, 79511040,  15173632,
+        0,         0,         136000000, 207572352, 0,         0,         20,        167772160,
+        143769600, 0,         0,         0,         256000000, 348541440, 0,         0,
+        20,        167772160, 143769600, 15173632,  0,         0,         256000000, 348541440,
+        0,         0,         20,        167772160, 143769600, 0,         0,         1382400000,
+        153600000, 348541440, 0,         0,         20,        167772160, 143769600, 15173632,
+        0,         0,         256000000, 348541440, 0,         0,         20,        167772160,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
+        0,         0,         0,         0,         0,         0,         0,         0,
+        20,        0,         0,         0,         0,         0,         0,         0,
+        0,         0,         20,        0,         0,         0,         0,         0,
+        0,         0,         0,         0,         20,        0,         0,         0,
+        0,         0,         0,         0,         0,         0,         20,        0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for ([_]u64{ 1000, 100_000 }) |seq| for (pin_bits) |b| for (pinWarms()) |w| {
@@ -7477,11 +7374,11 @@ test "bill pin: prefillRequestTerms" {
 
 test "bill pin: growCoexistBytes and the eval-window terms" {
     try pinConfigs("growCoexist", &.{
-        0, 0, 491520000, 0, 409600000, 4915200000, 1, 16,
-        20, 1092266666, 1092266666, 655360000, 1092266666, 546133333, 4915199997, 1,
-        20, 20, 0, 0, 536203636, 0, 446836363, 4915199993,
-        1, 20, 20, 0, 0, 491520000, 0, 409600000,
-        4915200000, 4, 20, 20,
+        0,          0,          491520000,  0,         409600000,  4915200000, 1,          16,
+        20,         1092266666, 1092266666, 655360000, 1092266666, 546133333,  4915199997, 1,
+        20,         20,         0,          0,         536203636,  0,          446836363,  4915199993,
+        1,          20,         20,         0,         0,          491520000,  0,          409600000,
+        4915200000, 4,          20,         20,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for (pinWarms()) |w| g.add(growCoexistBytes(c, w, 100_000, 120_000, 98_304));
@@ -7496,8 +7393,8 @@ test "bill pin: growCoexistBytes and the eval-window terms" {
 
 test "bill pin: prefillNeededAtChunk" {
     try pinConfigs("prefillNeededAtChunk", &.{
-        1158641464, 1170118456, 929714176, 1285576504, 1473158464, 1484635456, 1290853696, 1600093504,
-        1215575864, 1227052856, 927666176, 1342510904, 1530092864, 1541569856, 1288805696, 1657027904,
+        1158641464, 1170118456, 929714176,  1285576504, 1473158464, 1484635456, 1290853696, 1600093504,
+        1215575864, 1227052856, 927666176,  1342510904, 1530092864, 1541569856, 1288805696, 1657027904,
         4598979200, 4892344960, 3701379200, 5036667520, 6443059712, 6740603392, 5545459712, 6884925952,
         5838183040, 6131548800, 4148583040, 6275871360, 7712737792, 8010281472, 6023137792, 8154604032,
         1803507840, 1822474880, 1624913280, 1822474880, 2374163840, 2393130880, 2280160640, 2393130880,
@@ -7568,8 +7465,8 @@ test "bill pin: rungWidth" {
         2048, 4096, 512,
         1024, 4096, 512,
         1024, 4096, 512,
-        512, 4096, 512,
-        512, 4096, 512,
+        512,  4096, 512,
+        512,  4096, 512,
         2048, 2048, 512,
         2048, 2048, 512,
         2048, 2048, 512,
@@ -7578,8 +7475,8 @@ test "bill pin: rungWidth" {
         2048, 2048, 512,
         1024, 2048, 512,
         1024, 2048, 512,
-        512, 2048, 512,
-        512, 2048, 512,
+        512,  2048, 512,
+        512,  2048, 512,
         4096, 2048, 512,
         8192, 2048, 512,
         4096, 2048, 512,
@@ -7588,8 +7485,8 @@ test "bill pin: rungWidth" {
         2048, 2048, 512,
         1024, 2048, 512,
         1024, 2048, 512,
-        512, 2048, 512,
-        512, 2048, 512,
+        512,  2048, 512,
+        512,  2048, 512,
         8192, 8192, 512,
         8192, 8192, 512,
         4096, 8192, 512,
@@ -7598,8 +7495,8 @@ test "bill pin: rungWidth" {
         2048, 8192, 512,
         1024, 8192, 512,
         1024, 8192, 512,
-        512, 8192, 512,
-        512, 8192, 512,
+        512,  8192, 512,
+        512,  8192, 512,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for (PREFILL_CHUNK_LADDER) |rung| for ([_]bool{ false, true }) |gated| {
@@ -7613,20 +7510,20 @@ test "bill pin: rungWidth" {
 
 test "bill pin: prefillChunkCost and the adaptive width" {
     try pinConfigs("adaptivePrefillWidth", &.{
-        2015830016, 5661433856, 512, 512, 0, 1, 512, 512,
-        0, 1, 512, 1024, 0, 0, 2048, 2048,
-        0, 0, 512, 1024, 0, 0, 2048, 4096,
-        0, 0, 1, 1, 1854066400, 6710243040, 512, 512,
-        0, 1, 512, 512, 0, 1, 512, 1024,
-        0, 0, 2048, 2048, 0, 0, 512, 1024,
-        0, 0, 2048, 4096, 0, 0, 1, 1,
-        1705423360, 5489439232, 512, 512, 0, 1, 512, 512,
-        0, 1, 512, 1024, 0, 0, 2048, 2048,
-        0, 0, 512, 1024, 0, 0, 2048, 4096,
-        0, 0, 1, 1, 1657647104, 10467377152, 512, 512,
-        0, 1, 512, 512, 0, 1, 512, 1024,
-        0, 0, 2048, 2048, 0, 0, 512, 1024,
-        0, 0, 2048, 4096, 0, 0, 1, 1,
+        2015830016, 5661433856, 512,  512,  0,          1,           512,  512,
+        0,          1,          512,  1024, 0,          0,           2048, 2048,
+        0,          0,          512,  1024, 0,          0,           2048, 4096,
+        0,          0,          1,    1,    1854066400, 6710243040,  512,  512,
+        0,          1,          512,  512,  0,          1,           512,  1024,
+        0,          0,          2048, 2048, 0,          0,           512,  1024,
+        0,          0,          2048, 4096, 0,          0,           1,    1,
+        1705423360, 5489439232, 512,  512,  0,          1,           512,  512,
+        0,          1,          512,  1024, 0,          0,           2048, 2048,
+        0,          0,          512,  1024, 0,          0,           2048, 4096,
+        0,          0,          1,    1,    1657647104, 10467377152, 512,  512,
+        0,          1,          512,  512,  0,          1,           512,  1024,
+        0,          0,          2048, 2048, 0,          0,           512,  1024,
+        0,          0,          2048, 4096, 0,          0,           1,    1,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for ([_]u64{ 512, 4096 }) |width| g.add(prefillChunkCost(c, 8, width, 100_000, .{}));
@@ -7654,20 +7551,20 @@ test "bill pin: admissionAvailable and prefillHeadroomFrom" {
 
 test "bill pin: creditedAdmissionBill and its verdict" {
     try pinConfigs("creditedAdmissionBill", &.{
-        10737418240, 12884901888, 5368709120, 3221225472, 1024, 1, 1, 0,
-        2147483648, 12884901888, 10737418240, 5368709120, 3221225472, 1024, 0, 1,
-        1, 2147483648, 12884901888, 11811160064, 5368709120, 3221225472, 1024, 0,
-        1, 1, 2147483648, 146276352, 10737418240, 12884901888, 5368709120, 3221225472,
-        1024, 1, 1, 0, 2147483648, 12884901888, 10737418240, 5368709120,
-        3221225472, 1024, 0, 1, 1, 2147483648, 12884901888, 11811160064,
-        5368709120, 3221225472, 1024, 0, 1, 1, 2147483648, 0,
-        10737418240, 12884901888, 5368709120, 3221225472, 1024, 1, 1, 0,
-        2147483648, 12884901888, 10737418240, 5368709120, 3221225472, 1024, 0, 1,
-        1, 2147483648, 12884901888, 11811160064, 5368709120, 3221225472, 1024, 0,
-        1, 1, 2147483648, 209273344, 10737418240, 12884901888, 0, 0,
-        1024, 1, 1, 0, 0, 12884901888, 10737418240, 0,
-        0, 1024, 0, 0, 2, 0, 12884901888, 11811160064,
-        0, 0, 1024, 0, 0, 2, 0, 0,
+        10737418240, 12884901888, 5368709120,  3221225472,  1024,        1,           1,           0,
+        2147483648,  12884901888, 10737418240, 5368709120,  3221225472,  1024,        0,           1,
+        1,           2147483648,  12884901888, 11811160064, 5368709120,  3221225472,  1024,        0,
+        1,           1,           2147483648,  146276352,   10737418240, 12884901888, 5368709120,  3221225472,
+        1024,        1,           1,           0,           2147483648,  12884901888, 10737418240, 5368709120,
+        3221225472,  1024,        0,           1,           1,           2147483648,  12884901888, 11811160064,
+        5368709120,  3221225472,  1024,        0,           1,           1,           2147483648,  0,
+        10737418240, 12884901888, 5368709120,  3221225472,  1024,        1,           1,           0,
+        2147483648,  12884901888, 10737418240, 5368709120,  3221225472,  1024,        0,           1,
+        1,           2147483648,  12884901888, 11811160064, 5368709120,  3221225472,  1024,        0,
+        1,           1,           2147483648,  209273344,   10737418240, 12884901888, 0,           0,
+        1024,        1,           1,           0,           0,           12884901888, 10737418240, 0,
+        0,           1024,        0,           0,           2,           0,           12884901888, 11811160064,
+        0,           0,           1024,        0,           0,           2,           0,           0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             for ([_][2]u64{ .{ 10 * pin_gib, 12 * pin_gib }, .{ 12 * pin_gib, 10 * pin_gib }, .{ 12 * pin_gib, 11 * pin_gib } }) |m| {
@@ -7714,7 +7611,6 @@ test "bill pin: the refusal sentences" {
 }
 
 test "a memory refusal names a max_tokens and a maximum context its own request admits, on every served pack's bill" {
-
     try test_note.needArchs(&.{ "qwen4", "mimo2", "glm5", "dsv41" });
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
@@ -7745,10 +7641,10 @@ test "bill pin: requestContextRefusal" {
     defer launch_state.server_config.max_context_size = saved;
     launch_state.server_config.max_context_size = 100_000;
     try pinConfigsRagged("requestContextRefusal", &.{
-        1, 94096, 100000, 32212254720, 22548578304, 8, 1024, 1,
-        94096, 100000, 32212254720, 22548578304, 8, 1024, 1, 94096,
-        100000, 32212254720, 22548578304, 8, 1024, 1,
-        94096, 100000, 32212254720, 22548578304, 8, 1024,
+        1,           94096,       100000,      32212254720, 22548578304, 8,    1024,  1,
+        94096,       100000,      32212254720, 22548578304, 8,           1024, 1,     94096,
+        100000,      32212254720, 22548578304, 8,           1024,        1,    94096, 100000,
+        32212254720, 22548578304, 8,           1024,
     }, .{ 7, 7, 7, 7 }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             var exl3 = c.*;
@@ -7799,10 +7695,10 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(effectiveSsmCheckpointStride(256, 32, false, 4 * pin_gib));
     got.add(effectiveSsmCheckpointStride(256, 0, true, 4 * pin_gib));
     try pinEq("machineLimits", &.{
-        32212254720, 107374182400, 124755378176, 95563022336, 0, 107374182400, 118111600640, 1,
-        0, 92160, 1073741824, 1480589312, 650117120, 32212254720, 96636764160, 0,
-        1120665600, 50, 20, 1000, 8589934592, 2147483648, 102400, 96,
-        80, 256, 0,
+        32212254720, 107374182400, 124755378176, 95563022336, 0,          107374182400, 118111600640, 1,
+        0,           92160,        1073741824,   1480589312,  650117120,  32212254720,  96636764160,  0,
+        1120665600,  50,           20,           1000,        8589934592, 2147483648,   102400,       96,
+        80,          256,          0,
     }, got.slice());
 }
 
@@ -7819,9 +7715,9 @@ test "bill pin: the wire-limit sentences" {
 
 test "bill pin: the streamed-load fit" {
     try pinConfigs("expertStreaming", &.{
-        65536, 1006731264, 4679639040, 3154214912, 1, 0, 65536, 978283392,
-        5371112800, 3125767040, 1, 0, 65536, 585941504, 5012268760, 2733425152,
-        1, 0, 65536, 64630784, 6293757765, 2212114432, 1, 0,
+        65536,      1006731264, 4679639040, 3154214912, 1,          0,          65536,      978283392,
+        5371112800, 3125767040, 1,          0,          65536,      585941504,  5012268760, 2733425152,
+        1,          0,          65536,      64630784,   6293757765, 2212114432, 1,          0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             var s = c.*;
@@ -7849,9 +7745,9 @@ test "bill pin: expertStreamingLoadFits" {
 
 test "bill pin: the SSD ask and tier" {
     try pinConfigs("diskAsk", &.{
-        21474836480, 0, 0, 1, 21474836480, 0, 21474836480, 0,
-        0, 1, 21474836480, 0, 21474836480, 0, 0, 1,
-        21474836480, 0, 21474836480, 0, 0, 1, 21474836480, 0,
+        21474836480, 0, 0,           1, 21474836480, 0, 21474836480, 0,
+        0,           1, 21474836480, 0, 21474836480, 0, 0,           1,
+        21474836480, 0, 21474836480, 0, 0,           1, 21474836480, 0,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             const ask = diskAsk();
@@ -7948,14 +7844,13 @@ test "a warm restore whose buffers hold the prompt but not the reservation bills
     }
 }
 
-
 test "bill pin: the manual context and the KV scheme" {
     const saved = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = saved;
     try pinConfigs("manualContext", &.{
-        0, 8, 8, 1, 262144, 0, 8, 8,
-        1, 262144, 0, 8, 8, 1, 262144, 0,
-        16, 0, 0, 262144,
+        0,  8,      8, 1,      262144, 0, 8,      8,
+        1,  262144, 0, 8,      8,      1, 262144, 0,
+        16, 0,      0, 262144,
     }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             g.add(manualContext(c));
@@ -8554,7 +8449,6 @@ pub fn loadRequirementBytes(config: *const model_mod.ModelConfig, weights_bytes:
     return held +| @max(@max(loadWarmupBytes(config, mtp_on), context_bill), warm);
 }
 
-
 /// Unknown figures (a failed memory query, an unmeasurable size) never block a load.
 /// A figure that was not read (null) never blocks a load; one read as exhausted (0) does.
 pub fn memInsufficientForLoad(weights_bytes: u64, avail_bytes: ?u64, required_bytes: u64) bool {
@@ -8979,11 +8873,11 @@ test "bill pin: streamedLoadRequirementBytes and expertStreamingGateBytes" {
 
 test "bill pin: rerankCoarseBill and the coarse head bytes" {
     try pinLoadConfigs("rerankCoarseBill", &.{
-        0, 0, 0, 0, 0, 0, 278118400, 0,
-        0, 0, 0, 0, 0, 0, 0, 273416192,
-        0, 0, 0, 0, 0, 0, 0, 0,
-        277544960, 0, 0, 0, 0, 0, 0, 0,
-        0, 440509440, 0, 0,
+        0,         0,         0, 0, 0, 0, 278118400, 0,
+        0,         0,         0, 0, 0, 0, 0,         273416192,
+        0,         0,         0, 0, 0, 0, 0,         0,
+        277544960, 0,         0, 0, 0, 0, 0,         0,
+        0,         440509440, 0, 0,
     }, struct {
         fn run(c: *const model_mod.ModelConfig, g: *PinGot) void {
             const affine: model_mod.ResidentSplit = .{ .trunk = 1000, .mtp = 100 };
@@ -9394,7 +9288,6 @@ test "the ssd budget is admitted against the ceiling the preflight and admission
 }
 
 test "a request refusal offers a smaller pack only when the load found one, and one built without that fact offers none" {
-
     try test_note.needArchs(&.{"qwen4"});
     const a = testing.allocator;
     const mib: u64 = 1 << 20;

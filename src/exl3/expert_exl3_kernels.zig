@@ -3226,7 +3226,10 @@ pub fn moePrefill(
     const win = gemmWindowRows();
     const aligned = gemmWindowAligned();
     const gt = mlx.getShape(gate_t);
-    const optimized = (window_meta orelse sorted_windows.gpuWindowPrefillOn(hidden, gt[2] * 16, gt[0], topk)) and aligned;
+    const engine_gpu_meta = host_side.of(s) == 1 and
+        gt[0] >= 1 and gt[0] <= sorted_windows.GPU_WINDOW_MAX_EXPERTS and
+        @rem(hidden, 128) == 0 and topk >= 1 and topk <= REDUCE_MAX_TOPK;
+    const optimized = (window_meta orelse (engine_gpu_meta or sorted_windows.gpuWindowPrefillOn(hidden, gt[2] * 16, gt[0], topk))) and aligned;
     const metadata: ?sorted_windows.GpuWindowTable = if (optimized) try sorted_windows.buildGpuWindowTable(s, sorted_slots, order_i, nslots, win, gt[0]) else null;
     defer if (metadata) |m| {
         _ = mlx.mlx_array_free(m.inverse);
@@ -6797,23 +6800,23 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
 pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
     @setEvalBranchQuota(1000000);
     return laneQuadReads(
-    \\constexpr uint TILE = 16u;
-    \\constexpr uint N = uint(NHW);
-    \\constexpr uint PACKED_W = N / 2u;
-    \\constexpr uint IT = uint(IDIM) / TILE;
-    \\constexpr uint OT = uint(ODIM) / TILE;
-    \\constexpr uint SGS = 4u;
-    \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
-    \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
-    \\const uint first = uint(threadgroup_position_in_grid.y);
-    \\const uint split = uint(threadgroup_position_in_grid.z);
-    \\const uint sg = uint(simdgroup_index_in_threadgroup);
-    \\const uint lane = uint(thread_index_in_simdgroup);
-    \\const uint lid = uint(thread_index_in_threadgroup);
-    \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
-    \\const uint tk0 = split * tiles_per_split;
-    \\const uint tk1 = min(tk0 + tiles_per_split, IT);
-    \\
+        \\constexpr uint TILE = 16u;
+        \\constexpr uint N = uint(NHW);
+        \\constexpr uint PACKED_W = N / 2u;
+        \\constexpr uint IT = uint(IDIM) / TILE;
+        \\constexpr uint OT = uint(ODIM) / TILE;
+        \\constexpr uint SGS = 4u;
+        \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+        \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
+        \\const uint first = uint(threadgroup_position_in_grid.y);
+        \\const uint split = uint(threadgroup_position_in_grid.z);
+        \\const uint sg = uint(simdgroup_index_in_threadgroup);
+        \\const uint lane = uint(thread_index_in_simdgroup);
+        \\const uint lid = uint(thread_index_in_threadgroup);
+        \\const uint tiles_per_split = (IT + uint(NSPLIT) - 1u) / uint(NSPLIT);
+        \\const uint tk0 = split * tiles_per_split;
+        \\const uint tk1 = min(tk0 + tiles_per_split, IT);
+        \\
     ++ GROUP_MEMBERS_SOURCE ++ groupLadder(g, pairPreparedGroupedBody));
 }
 

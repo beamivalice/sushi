@@ -473,6 +473,8 @@ pub const TruncateCheckpointsError = error{ QsaHistorySliceFailed, CheckpointLis
 /// checkpoint, so it is sliced onto the last KEPT one first; a history-less hybrid entry would make
 /// every later restore a silent miss. On error `cps` stays owned by the caller.
 pub fn truncateCheckpoints(allocator: std.mem.Allocator, cps: []SSMCheckpoint, tl: usize, s: mlx.mlx_stream) TruncateCheckpointsError![]SSMCheckpoint {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     var kept: usize = 0;
     while (kept < cps.len and cps[kept].pos <= tl) kept += 1;
     if (kept == cps.len) return cps;
@@ -663,6 +665,8 @@ pub fn victimTrimLen(allow: u64, limit: usize, row_bytes: u64, list: []const SSM
 /// Shrinks idle entry `idx` to a real copy of its prefix so that it frees `need` bytes, dropping its
 /// spec payloads. Null when trimmed; otherwise why not, with the entry untouched.
 pub fn trimVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, need: u64) ?[]const u8 {
+    const owned_wide = if (mlx.engine.isStream(self.arraysStream())) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const e = &self.entries.items[idx];
     const old_snap_bytes = snapshotBytes(&e.snapshot);
     // Only an entry whose whole bill is rows, checkpoints and spec payloads is re-billed here.

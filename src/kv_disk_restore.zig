@@ -151,6 +151,8 @@ pub fn ringPointsHeld(
 /// ring file `pos` (>= len) under the ringed layers (`KVCache.restoreRing`), clamped to
 /// `len`. On error the cache may be half-rebuilt; the caller resets it.
 pub fn restoreIntoRinged(self: *DiskTier, cache: *KVCache, idx: usize, pos: u32, len: u32, s: mlx.mlx_stream) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -242,6 +244,8 @@ pub fn restoreInto(self: *DiskTier, cache: *KVCache, idx: usize, s: mlx.mlx_stre
 /// diverged-prefix "hit" that would otherwise read every stored chunk to
 /// serve a few hundred tokens — slower than a cold prefill).
 pub fn restorePrefixInto(self: *DiskTier, cache: *KVCache, idx: usize, limit: u32, s: mlx.mlx_stream) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -269,6 +273,8 @@ pub fn restoreIntoHybrid(
     cp_pos: u32,
     s: mlx.mlx_stream,
 ) !u32 {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -346,6 +352,8 @@ pub fn restoreIntoKda(
     cp_pos: u32,
     s: mlx.mlx_stream,
 ) !u32 {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     self.drainEntry(self.entries.items[idx].id);
@@ -372,6 +380,8 @@ pub fn restoreCheckpointInto(
     n_layers: usize,
     s: mlx.mlx_stream,
 ) !trunk.SSMCheckpoint {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     self.drainEntry(self.entries.items[idx].id);
@@ -397,6 +407,8 @@ pub const PointSink = struct {
 /// `restoreCheckpointInto` with no array made: the point's arrays are read straight into the bytes `sink` names, a
 /// growing array's rows from the entry's row segments and the point's own file each at their rows.
 pub fn restorePointInto(self: *DiskTier, cache: *KVCache, idx: usize, cp_pos: u32, n_layers: usize, sink: PointSink, s: mlx.mlx_stream) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     self.drainEntry(self.entries.items[idx].id);
@@ -504,6 +516,8 @@ pub fn tokenRecordMatches(self: *DiskTier, e: *const IndexEntry, n: u32) !bool {
 /// checkpoint position for the hybrid path — the final chunk is sliced
 /// down so KV lands exactly at the checkpoint).
 pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, s: mlx.mlx_stream) !void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const quant = e.quant;
     if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
     if (limit == 0 or limit > e.kv_len) return error.DiskCacheEmptyEntry;
@@ -698,9 +712,11 @@ pub fn joinGrownSegments(self: *DiskTier, id: u64, k: u32, layers: []trunk.SSMCa
 /// side.
 pub const Reading = struct {
     s: mlx.mlx_stream,
+    wide: ?@import("tensor/core.zig").Wide,
     scope: mlx.engine.Scope,
 
     pub fn end(r: Reading) void {
+        if (r.wide) |w| w.end();
         r.scope.end();
         _ = mlx.mlx_stream_free(r.s);
     }
@@ -708,7 +724,8 @@ pub const Reading = struct {
 
 pub fn reading(self: *const DiskTier) Reading {
     const s = self.arrays_on orelse mlx.mlx_default_cpu_stream_new();
-    return .{ .s = s, .scope = mlx.engine.enter(s) };
+    const wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    return .{ .s = s, .wide = wide, .scope = mlx.engine.enter(s) };
 }
 
 /// Load a persisted SSM checkpoint file into a transient `SSMCheckpoint`

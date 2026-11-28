@@ -1391,7 +1391,7 @@ pub const Generator = struct {
         // on stride boundaries, so a capped chunk stays compatible.
         // The stride covers the base a load ran with: the named max, else 8192 (a bound-free load keeps its old grid),
         // for every load. Only a per-request loop that cannot widen (its option off) needs no more than its chunk.
-        const cp_stride_base: usize = if (@import("bills.zig").perRequestPrefillChunkEnabled(&xfm.config) and !options.adaptive_chunk_width)
+        const cp_stride_base: usize = if ((@import("bills.zig").perRequestPrefillChunkEnabled(&xfm.config) or xfm.config.static_prefill_chunk != 0) and !options.adaptive_chunk_width)
             PREFILL_CHUNK
         else
             @max(PREFILL_CHUNK, @import("bills.zig").checkpointStrideBase(&xfm.config));
@@ -1985,12 +1985,16 @@ pub const Generator = struct {
             defer _ = mlx.mlx_array_free(raw_logits);
             held = .{ .ctx = null };
             const lshape = mlx.getShape(raw_logits);
+            const glue = try arch_cooler.beginGlue(xfm);
+            errdefer glue.abort();
             var sliced = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(sliced);
             const start = [_]c_int{ 0, lshape[1] - 1, 0 };
             const stop = [_]c_int{ lshape[0], lshape[1], lshape[2] };
             const strides = [_]c_int{ 1, 1, 1 };
             try mlx.check(mlx.mlx_slice(&sliced, raw_logits, &start, 3, &stop, 3, &strides, 3, xfm.outStream()));
+            try glue.keep(&sliced);
+            try glue.end();
             break :blk sliced;
         };
         held = logits;
@@ -2613,14 +2617,20 @@ pub const Generator = struct {
     /// ids and `ids[0..j]` (inclusive): the logits its serial tick would sample. Drafts stay raw.
     pub fn penaltyShiftRows(self: *Generator, logits: *mlx.mlx_array, ids: mlx.mlx_array) !bool {
         if (!sampler.penaltyActive(self.sampling)) return false;
-        const host = mlx.engine.enter(self.xfm.outStream());
-        defer host.end();
-        const shape = mlx.getShape(logits.*);
-        const committed = try seen_penalty.buildCounts(std.heap.page_allocator, self.generated_ids.items, @intCast(shape[shape.len - 1]));
-        defer _ = mlx.mlx_array_free(committed);
+        const glue = try arch_cooler.beginGlue(self.xfm);
+        errdefer glue.abort();
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
-        try seen_penalty.shiftRows(&out, logits.*, ids, committed, sampler.penaltiesOf(self.sampling), self.xfm.outStream());
+        {
+            const host = mlx.engine.enter(self.xfm.outStream());
+            defer host.end();
+            const shape = mlx.getShape(logits.*);
+            const committed = try seen_penalty.buildCounts(std.heap.page_allocator, self.generated_ids.items, @intCast(shape[shape.len - 1]));
+            defer _ = mlx.mlx_array_free(committed);
+            try seen_penalty.shiftRows(&out, logits.*, ids, committed, sampler.penaltiesOf(self.sampling), self.xfm.outStream());
+            try glue.keep(&out);
+        }
+        try glue.end();
         _ = mlx.mlx_array_free(logits.*);
         logits.* = out;
         return true;

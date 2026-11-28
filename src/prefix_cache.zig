@@ -485,6 +485,8 @@ pub const DflashSnap = struct {
 
     /// The MTP snapshot of a commit, over a snapshot of its cache.
     pub fn ofCommit(c: DflashCommit, snapshot: KVCacheSnapshot, s: mlx.mlx_stream) DflashSnap {
+        const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+        defer if (owned_wide) |w| w.end();
         return .{
             .snapshot = snapshot,
             .base_pos = c.base_pos,

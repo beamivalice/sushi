@@ -50,6 +50,52 @@ pub fn batches(config: *const ModelConfig) bool {
     return qwen4_config.supportsBatchedGdnDecode(config);
 }
 
+pub fn sampleJoinedRows(
+    xfm: *Trunk,
+    gens: []const *@import("../generate.zig").Generator,
+    rows: []const mlx.mlx_array,
+    params: []@import("../sampler.zig").SamplingParams,
+    out: []i32,
+) !bool {
+    const p = xfm.arch_state.qwen4.plans orelse return false;
+    if (!p.sample.planned) return false;
+    std.debug.assert(gens.len == rows.len and rows.len == params.len and out.len == rows.len);
+    const chunk_max = @import("qwen4_sample_plan.zig").token_slots / 2;
+    var base: usize = 0;
+    while (base < rows.len) {
+        const count = @min(chunk_max, rows.len - base);
+        var kept: [chunk_max]mlx.mlx_array = undefined;
+        var made: usize = 0;
+        defer for (kept[0..made]) |k| {
+            _ = mlx.mlx_array_free(k);
+        };
+        for (0..count) |j| {
+            const i = base + j;
+            const gen = gens[i];
+            const step = gen.stepFor(rows[i]);
+            const run = try @import("../arch/cooler.zig").beginSample(xfm, step.mix());
+            const lazy = @import("../sampler.zig").sampleStep(std.heap.page_allocator, step, xfm.outStream()) catch |e| {
+                run.fail();
+                return e;
+            };
+            kept[j] = try run.token(lazy);
+            made = j + 1;
+        }
+        const vec = mlx.mlx_vector_array_new_data(&kept, made);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+        for (0..count) |j| {
+            const i = base + j;
+            var token: i32 = 0;
+            try mlx.check(mlx.mlx_array_item_int32(&token, kept[j]));
+            out[i] = token;
+            params[i].draw +%= 1;
+        }
+        base += count;
+    }
+    return true;
+}
+
 pub fn rowCap(config: *const ModelConfig) ?usize {
     return if (qwen4_config.supportsBatchedRows(config)) 8 else null;
 }
@@ -92,8 +138,29 @@ pub fn batchedForward(
     arm: sched.BatchArm,
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
-    _ = .{ sch, allocator, batch };
-    return rowsForward(xfm, next_tokens, ctxs, rope_offsets, arm, hidden_rows);
+    _ = .{ sch, batch };
+    var local_hidden: ?[]mlx.mlx_array = null;
+    const hr_ptr: ?*?[]mlx.mlx_array = if (hidden_rows != null) &local_hidden else null;
+    const raw_logits = try rowsForward(xfm, next_tokens, ctxs, rope_offsets, arm, hr_ptr);
+    if (allocator.ptr == xfm.allocator.ptr) {
+        if (hidden_rows) |hr| hr.* = local_hidden;
+        return raw_logits;
+    }
+    errdefer {
+        for (raw_logits) |a| _ = mlx.mlx_array_free(a);
+        xfm.allocator.free(raw_logits);
+        if (local_hidden) |lh| {
+            for (lh) |a| _ = mlx.mlx_array_free(a);
+            xfm.allocator.free(lh);
+        }
+    }
+    const out_logits = try allocator.dupe(mlx.mlx_array, raw_logits);
+    errdefer allocator.free(out_logits);
+    const out_hidden: ?[]mlx.mlx_array = if (local_hidden) |lh| try allocator.dupe(mlx.mlx_array, lh) else null;
+    xfm.allocator.free(raw_logits);
+    if (local_hidden) |lh| xfm.allocator.free(lh);
+    if (hidden_rows) |hr| hr.* = out_hidden;
+    return out_logits;
 }
 
 pub fn rowsForward(xfm: *Trunk, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, arm: sched.BatchArm, hidden_rows: ?*?[]mlx.mlx_array) ![]mlx.mlx_array {

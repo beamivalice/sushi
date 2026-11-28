@@ -60,12 +60,12 @@ pub fn fewerCheckpointsToAdmit(cap: u32, ctx: ?*anyopaque, fits: *const fn (?*an
     return null;
 }
 
-/// Does the inference thread run the evict-to-admit pass for this model? The connection
-/// thread's credits (`server.creditedAdmissionBill`) read the same predicate. A load on the ledger runs none: its
-/// admission releases the parked state itself (`static_bill.admit`).
+/// Does the inference thread run the evict-to-admit / restore-by-move pass for this model? The connection
+/// thread's credits (`server.creditedAdmissionBill`) read the same predicate. Ledger archs without a RAM hot
+/// cache return false via `admissionEvictsHotCache()`; Qwen4 keeps its RAM hot-cache eviction and takeover pass.
 pub fn admissionPassArmed(cfg: ?*const ModelConfig) bool {
     const c = cfg orelse return false;
-    return c.static_ledger == null and c.admissionEvictsHotCache();
+    return c.admissionEvictsHotCache();
 }
 
 /// What `Generator.InitOptions.adaptive_chunk_width` gets for a slot.

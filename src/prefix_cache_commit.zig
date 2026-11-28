@@ -150,6 +150,8 @@ pub fn commitImpl(
     ring_cps: SlotRingCps,
     tier_rows: TierRows,
 ) !CommitStatus {
+    const owned_wide = if (mlx.engine.isStream(self.arraysStream())) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const end_note = self.commit_end_note;
     self.commit_end_note = "";
     const restored = self.commit_restored;
@@ -797,6 +799,8 @@ pub fn capturePendingDisk(
     ring_cps: ?[]const KVCacheSnapshot,
     rows: ?*const prefix_arch.Rows,
 ) void {
+    const owned_wide = if (mlx.engine.isStream(self.arraysStream())) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const tokens = all_tokens[0..text_len];
     // The spec snapshots cover rows past a cut record.
     const cut = text_len < all_tokens.len;
@@ -1060,6 +1064,8 @@ pub fn writeThroughHybrid(
 /// Write the pending record whole and release it: its rows may be a finished request's own
 /// buffers, which nothing could read again to resume a partial entry.
 pub fn flushPendingRecord(self: *HotPrefixCache, d: *kv_disk_cache.DiskTier, s: mlx.mlx_stream) void {
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     var pending = self.pending_disk orelse return;
     self.pending_disk = null;
     defer pending.deinit(self.allocator);

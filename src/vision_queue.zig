@@ -110,10 +110,10 @@ pub fn encodeMediaAfterRestore(sch: *Scheduler, model: *LoadedModel, d: *const D
     var yielded_ns: u64 = 0;
     var encoded = false;
     defer if (encoded) log.info("  Multimodal: encoded {d} of {d} image(s) and {d} of {d} video(s), {d} of {d} soft tokens (the restored prefix holds {d}): decode {d} ms, encode {d} ms\n", .{
-        images.len, d.images.len,
-        videos.len, d.videos.len,
-        rows,       rows + skip.rows,
-        skip.rows,  decode_ns / std.time.ns_per_ms,
+        images.len,                                     d.images.len,
+        videos.len,                                     d.videos.len,
+        rows,                                           rows + skip.rows,
+        skip.rows,                                      decode_ns / std.time.ns_per_ms,
         (sw.read() -| yielded_ns) / std.time.ns_per_ms,
     }) else log.info("  Multimodal: the encode of {d} image(s) and {d} video(s), {d} soft tokens, failed after {d} ms\n", .{
         images.len, videos.len, rows, sw.read() / std.time.ns_per_ms,
@@ -462,10 +462,11 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
     if (!hooked and vision_enc.writesMedia()) {
         const cfg = req.model.config orelse return finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
         if (req.model.handle == null) return finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
-        if (req.videos.len > 0 or req.audio.len > 0) return finishVisionRequest(sch, req, "NoVideoEncoder");
+        if (req.audio.len > 0 or (req.videos.len > 0 and !vision_enc.supportsVideo())) return finishVisionRequest(sch, req, "NoVideoEncoder");
         const merge = @import("arch/media.zig").preproc(cfg).merge;
         var rows: usize = 0;
         for (req.images) |img| rows += @import("arch/media.zig").imageRows(cfg, merge, img.grid_h, img.grid_w);
+        for (req.videos) |vid| rows += @as(usize, vid.grid_t) * @import("arch/media.zig").imageRows(cfg, merge, vid.grid_h, vid.grid_w);
         media = vision_enc.tower.?.makeMedia(rows) catch |err| return finishVisionRequest(sch, req, mlx.settledErrorName(err));
     }
     for (0..req.images.len + req.videos.len) |block| {
@@ -501,7 +502,23 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
                     continue;
                 }
                 break :blk encodeImageBlock(vision_enc, px);
-            } else encodeVideoGroup(vision_enc, req.videos[next_video], @intCast(step))) catch |err| {
+            } else blk: {
+                if (media) |*md| {
+                    const vid = req.videos[next_video];
+                    const bytes = vid.pixels.len / vid.grid_t;
+                    const group_pixels = vid.pixels[step * bytes ..][0..bytes];
+                    const rows = @import("arch/media.zig").imageRows(req.model.config.?, @import("arch/media.zig").preproc(req.model.config.?).merge, vid.grid_h, vid.grid_w);
+                    vision_enc.tower.?.encodeInto(@import("arch/handle.zig").trunk(req.model.handle.?), md, media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| {
+                        failParts(sch, req, emb_parts.items, mlx.settledErrorName(err));
+                        return;
+                    };
+                    media_row += rows;
+                    n_video += rows;
+                    yieldStep(req);
+                    continue;
+                }
+                break :blk encodeVideoGroup(vision_enc, req.videos[next_video], @intCast(step));
+            }) catch |err| {
                 failParts(sch, req, emb_parts.items, mlx.settledErrorName(err));
                 return;
             };
@@ -523,6 +540,7 @@ pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
         defer req.done_mu.unlock(sch.io);
         req.result = md;
         req.n_vision_tokens = n_vision;
+        req.n_video_tokens = n_video;
         req.done = true;
         req.done_cond.broadcast(sch.io);
         return;
@@ -731,7 +749,6 @@ test "a submit that fails once its slot is built hands the slot to the inference
 }
 
 test "a submit that fails before its slot exists hands the vision array to the inference thread" {
-
     try test_note.needArchs(&.{"glm5"});
     const Probe = struct {
         var inference_id: std.Thread.Id = undefined;

@@ -38,7 +38,6 @@ const standinOnes = trunk.standinOnes;
 const standinRef = trunk.standinRef;
 const verifySharedHardware = trunk.verifySharedHardware;
 
-
 pub fn claimPleSpecCapture(entry: *SSMCacheEntry, n: usize, ctx_len: usize, capturing: bool) bool {
     if (capturing and ctx_len + n <= entry.spec_ple_tokens.len) {
         entry.spec_ple_len = @intCast(ctx_len + n);
@@ -583,14 +582,25 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
         var view = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
-        const owned = try materializedOwnedCopy(self.s, view);
-        ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
-        entry.aux_state = owned;
+        if (entry.ple_fixed[0] != null) {
+            if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+            entry.aux_state = .{ .ctx = null };
+            entry.aux_state = try trunk.ssm_cache.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
+        } else {
+            const owned = try materializedOwnedCopy(self.s, view);
+            ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
+            entry.aux_state = owned;
+        }
     }
     if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
         if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
-        entry.spec_ple_input = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+        entry.spec_ple_input = .{ .ctx = null };
+        if (entry.spec_ple_fixed != null) {
+            entry.spec_ple_input = try trunk.ssm_cache.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
+        } else {
+            entry.spec_ple_input = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+        }
     }
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
@@ -855,6 +865,14 @@ pub const HC_ROW_GROUP: c_int = 8;
 
 /// One a side: an array belongs to the side that made it (1 the engine's, 0 MLX's).
 var hc_fused_eps: @import("sushi_exl3").side_cache.SideCache(f32, 1) = .{};
+
+pub fn prepareSharedCache(s: mlx.mlx_stream, eps: f32) !void {
+    const side: u1 = @intFromBool(mlx.engine.isStream(s));
+    if (hc_fused_eps.get(side, eps) != null) return;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    _ = try hc_fused_eps.put(side, eps, mlx.mlx_array_new_data(&eps, &[_]c_int{1}, 1, .float32));
+}
 
 pub var hc_fused_engaged = false;
 
@@ -1386,7 +1404,8 @@ pub fn pleFillFromIds(self: *Trunk, ctx: *ForwardCtx, ids_c: mlx.mlx_array, entr
     const n: usize = mlx.mlx_array_size(ids_c);
     const ids = try self.allocator.alloc(u32, n);
     defer self.allocator.free(ids);
-    const src = mlx.mlx_array_data_int32(ids_c) orelse return error.TokenIdsUnreadable;
+    const vocab_bound: ?u32 = if (self.config.vocab_size > 0) @intCast(self.config.vocab_size) else null;
+    const src = try mlx.hostResult(i32, ids_c, vocab_bound);
     for (0..n) |i| ids[i] = @intCast(src[i]);
     const nh = st.hash.n_heads;
     const rows = try self.allocator.alloc(i64, n * nh);
@@ -2069,7 +2088,6 @@ fn closureChain(xfm: *Trunk, name: []const u8, in: []const mlx.mlx_array) !mlx.m
     if (std.mem.eql(u8, name, "hc write")) return hcWriteChain(xfm, in[0], in[1], in[2]);
     unreachable;
 }
-
 
 test "a forward's PLE read of a sampled token waits for the sample's pass, not for the forward's layers encoded after it" {
     try mlx.requireGpu();

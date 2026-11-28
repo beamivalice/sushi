@@ -209,7 +209,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
         }
 
         if (cooler.config.image_token_id != 0) {
-            const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+            const turn = @import("test_support.zig").openTurn(cooler.h, &cooler.config);
             defer turn.end();
             const s = cooler.xfm.s;
             const rows: c_int = 300;

@@ -87,88 +87,12 @@ test "cooler contract: a decode after a long Cooler prefill grows the engine's p
                     while (try gen.next(testing.allocator)) |_| steps += 1;
                     mlx.engine.close();
                     const grew = mlx.engine.poolHeldPeak(.process) -| in0;
-                    const cap = @import("arch/cooler.zig").forwardCap(&ld.config, 1, len + steps);
-                    if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB cap\n", .{ steps, len, grew >> 10, cap >> 10 });
+                    const cap = @import("arch/cooler.zig").restCap(&ld.config);
+                    if (grew > cap) std.debug.print("cooler contract: {d} decode steps after a {d}-token prefill grew the pool {d} KB over its {d} KB resting cap\n", .{ steps, len, grew >> 10, cap >> 10 });
                     try testing.expect(grew <= cap);
                 }
             };
             try withPrefilled(cooler, long, 4, 4096, cooler, Body.decode);
-        }
-    }.run);
-}
-
-test "cooler contract: a decode after a wide forward that left free buffers of sizes it never asks for grows the engine's pool by no more than its forward's cap" {
-    try eachArch(struct {
-        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
-            const cooler = @import("arch/cooler.zig");
-            {
-                var cfg = try contract.prepareConfig(C, dir, true);
-                defer cfg.deinit(testing.allocator);
-                // On the ledger a request ends with no free buffer in the pool and asks it nothing (`hy4 close`, and the
-                // lines `hy4 ledger` sums after each request).
-                try contract.requirePoolCap(&cfg);
-                // An arch that installs its own hard caps refuses a buffer past them; its decode cap has its own cells.
-                if (cooler.ownsCaps(&cfg)) {
-                    @import("test_note.zig").notePartSkipped("an arch with its own pool caps");
-                    return error.SkipZigTest;
-                }
-            }
-            const ld = try heldLoad(C, dir);
-            const a = testing.allocator;
-            const wide_rows: usize = 2048;
-            const wide = try a.alloc(u32, wide_rows);
-            defer a.free(wide);
-            for (wide, 0..) |*t, i| t.* = ids[i % ids.len];
-            const turn = arch_handle.turnFor(ld.h, &ld.config);
-            defer turn.end();
-            defer arch_sched.endRequest(&ld.config);
-            try ld.xfm.resetCache();
-            ld.xfm.bindOwnRows(wide_rows + 1);
-            const cap = cooler.forwardCap(&ld.config, 1, wide_rows + 1);
-            {
-                const arr = mlx.mlx_array_new_data(@ptrCast(wide.ptr), &[_]c_int{ 1, wide_rows }, 2, .int32);
-                defer _ = mlx.mlx_array_free(arr);
-                var ctx = ld.xfm.defaultCtx();
-                ctx.skip_lm_head = true;
-                const out = try @import("model_handle.zig").forwardWith(ld.xfm, &ctx, arr);
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
-            }
-            // The wide forward's leftovers, and then some: a decode asks buffers far smaller than these, so none of
-            // them serves it and what stays free past the lift sits on top of its own asks.
-            {
-                const parked_each: usize = 1 << 20;
-                const n = cap / parked_each + 2;
-                const held = try a.alloc(mlx.mlx_array, n);
-                defer a.free(held);
-                var made: usize = 0;
-                defer for (held[0..made]) |h| {
-                    _ = mlx.mlx_array_free(h);
-                };
-                while (made < n) : (made += 1) {
-                    held[made] = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_zeros(&held[made], &[_]c_int{parked_each / 4}, 1, .float32, ld.xfm.s));
-                    try mlx.check(mlx.mlx_array_eval(held[made]));
-                }
-            }
-            {
-                const one = mlx.mlx_array_new_data(@ptrCast(wide.ptr), &[_]c_int{ 1, 1 }, 2, .int32);
-                defer _ = mlx.mlx_array_free(one);
-                var ctx = ld.xfm.defaultCtx();
-                // The decode forward begins: its model's wide cap is lifted and the free buffers past its cap go.
-                // The window opens after that, so it holds the forward's own asks over what the lift left parked.
-                _ = cooler.enterForward(&ld.config, &ctx, one, ld.xfm, false);
-                mlx.engine.close();
-                const in0 = Sheet.now().in_use;
-                mlx.engine.resetPoolPeak(.process);
-                const out = try @import("model_handle.zig").forwardWith(ld.xfm, &ctx, one);
-                defer _ = mlx.mlx_array_free(out);
-                try mlx.check(mlx.mlx_array_eval(out));
-                mlx.engine.close();
-                const grew = mlx.engine.poolHeldPeak(.process) -| in0;
-                if (grew > cap) std.debug.print("cooler contract: a decode forward after a {d}-row one grew the pool {d} KB over its {d} KB cap\n", .{ wide_rows, grew >> 10, cap >> 10 });
-                try testing.expect(grew <= cap);
-            }
         }
     }.run);
 }
@@ -465,10 +389,7 @@ test "cooler contract: a Cooler load's /props names Sushi Cooler as the engine i
 test "cooler contract: two unseeded sampled requests under one sampler decoded at once serve, plain and speculative, each row drawn under its own request's key (#106)" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld_own: Load = undefined;
-            try ld_own.openLight(Q, dir, true);
-            defer _ = ld_own.close();
-            const ld = &ld_own;
+            const ld = try heldLoad(Q, dir);
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
@@ -485,10 +406,7 @@ test "cooler contract: two unseeded sampled requests under one sampler decoded a
 test "cooler contract: a grouped tick after another request's prefill chunk runs under no cap that chunk installed, and both requests serve, plain (#106)" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld_own: Load = undefined;
-            try ld_own.openLight(Q, dir, true);
-            defer _ = ld_own.close();
-            const ld = &ld_own;
+            const ld = try heldLoad(Q, dir);
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
@@ -502,10 +420,7 @@ test "cooler contract: a grouped tick after another request's prefill chunk runs
 test "cooler contract: four requests, three speculative and one plain, the last prefilled beside three decoding, tick under no cap a prefill chunk installed, at every tick and every turn of the model after it, and all serve (#106)" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld_own: Load = undefined;
-            try ld_own.openLight(Q, dir, true);
-            defer _ = ld_own.close();
-            const ld = &ld_own;
+            const ld = try heldLoad(Q, dir);
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
@@ -521,10 +436,7 @@ test "cooler contract: four requests, three speculative and one plain, the last 
 test "cooler contract: three speculative requests, one restored from its last turn and prefilled beside two decoding, tick under no cap that prefill installed, at every tick and every turn of the model after it, and all serve (#112)" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld_own: Load = undefined;
-            try ld_own.openLight(Q, dir, true);
-            defer _ = ld_own.close();
-            const ld = &ld_own;
+            const ld = try heldLoad(Q, dir);
             var sv: Served = undefined;
             try sv.init(ld, dir);
             defer sv.deinit();
@@ -721,10 +633,7 @@ test "cooler contract: an exact Cooler speculative request says its greedy token
 test "cooler contract: a plain request, or one near its token budget, beside long speculative rows leaves them the planner's speculation" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld_own: Load = undefined;
-            try ld_own.openLight(Q, dir, true);
-            defer _ = ld_own.close();
-            const ld = &ld_own;
+            const ld = try heldLoad(Q, dir);
             var bufs: [3][120]u32 = undefined;
             for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
                 t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
@@ -773,10 +682,7 @@ test "cooler contract: a plain request, or one near its token budget, beside lon
 test "cooler contract: a request that cannot join the planner's tick leaves the rows that can their speculation" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            var ld_own: Load = undefined;
-            try ld_own.openLight(Q, dir, true);
-            defer _ = ld_own.close();
-            const ld = &ld_own;
+            const ld = try heldLoad(Q, dir);
             var bufs: [3][700]u32 = undefined;
             for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
                 t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
@@ -858,12 +764,11 @@ test "cooler contract: the decode meter's prefill, whose chunks nobody reads, ru
             mlx.engine.resetPoolPeak(.process);
             try testing.expectEqual(tokens, try @import("model_load.zig").meterPrefill(testing.allocator, ld.xfm, &ctx, tokens));
             mlx.engine.close();
-            // A served chunk reads out no logits, so no chunk holds more than its forward's cap beyond the request
-            // state the prefill commits (the cache it grew), which a cap counts as in use.
-            const cap = @import("arch/cooler.zig").forwardCap(&ld.config, 2048, tokens);
+            // A served chunk reads out no logits and runs inside the planned arena: the pool holds only resting buffers.
+            const cap = @import("arch/cooler.zig").restCap(&ld.config);
             const committed = Sheet.now().in_use -| in0;
             const scratch = mlx.engine.poolHeldPeak(.process) -| in0 -| committed;
-            if (scratch > cap) std.debug.print("cooler contract: the decode meter's {d}-token prefill held {d} KB of scratch over its chunks' {d} KB cap\n", .{ tokens, scratch >> 10, cap >> 10 });
+            if (scratch > cap) std.debug.print("cooler contract: the decode meter's {d}-token prefill held {d} KB of scratch over its {d} KB resting cap\n", .{ tokens, scratch >> 10, cap >> 10 });
             try testing.expect(scratch <= cap);
         }
     }.run);
@@ -1027,7 +932,7 @@ test "cooler contract held loads: the read after each test passes a held load be
             ld.config.num_hidden_layers = was;
             // A dispatch the cell encoded and never closed.
             w = std.Io.Writer.fixed(&buf);
-            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            const turn = test_support.openTurn(ld.h, &ld.config);
             const id = [_]i32{ 1, 2, 3, 4 };
             const x = try @import("generate.zig").idsArray(ld.xfm, &id, &.{ 1, 4 });
             defer _ = mlx.mlx_array_free(x);
@@ -1267,8 +1172,10 @@ fn groupedAfterPrefill(sv: *Served, long: []const u32, mtp: bool) !void {
         if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(a, slot);
         if (made == 1) try scheduler.runDecodeTick(sch, slots[0..1]);
     }
-    // The second request's last chunk left its cap in force.
-    try testing.expect((mlx.engine.poolLimit() orelse uncapped) < uncapped);
+    // The second request's last chunk left its cap in force (pool-cap archs only; ledger archs run uncapped).
+    if (!@import("bills.zig").ledgerArch(sv.entry.config.?)) {
+        try testing.expect((mlx.engine.poolLimit() orelse uncapped) < uncapped);
+    }
     try scheduler.runDecodeTick(sch, slots[0..2]);
     // A grouped tick is a narrow forward: the prefill's cap is lifted for it, as for a one-request step.
     try testing.expectEqual(uncapped, mlx.engine.poolLimit() orelse uncapped);
@@ -1318,7 +1225,7 @@ fn joinedAfterPrefill(sv: *Served, prompts: []const []const u32, mtp: []const bo
         try scheduler.runPrefill(sch, slot);
         sv.reused = slot.cached_tokens;
         if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(a, slot);
-        if (made == prompts.len) try testing.expect(capInForce() != null);
+        if (made == prompts.len and !@import("bills.zig").ledgerArch(sv.entry.config.?)) try testing.expect(capInForce() != null);
         while (true) {
             var live: [4]*scheduler.Slot = undefined;
             var k: usize = 0;
@@ -1403,9 +1310,8 @@ const AdmittedBox = struct {
         const box: *AdmittedBox = @ptrCast(@alignCast(ctx));
         const bills = @import("bills.zig");
         const used = (mlx.engine.poolTotal() - mlx.engine.poolFree()) -| box.in0;
-        const fits = bills.prefillChunkHeldMax(box.cfg, box.bits, want, pos, box.room) <= box.avail -| used;
+        const fits = bills.prefillChunkCost(box.cfg, box.bits, want, pos, box.room) <= box.avail -| used;
         if (fits) box.widened += 1;
         return fits;
     }
 };
-

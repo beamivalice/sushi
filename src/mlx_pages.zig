@@ -146,6 +146,23 @@ pub fn ringBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream)
 /// A buffer of `shape` grown from `kept`, the rows it keeps at the front of `axis`, with a zero tail: one join, so no
 /// second whole-size buffer is held while the rows copy. On the grid unless `ring`.
 pub fn grownBuffer(kept: mlx.mlx_array, shape: []const c_int, axis: usize, dtype: mlx.mlx_dtype, ring: bool, s: mlx.mlx_stream) !InPlace {
+    if (mlx.engine.isStream(s)) {
+        var fresh = if (ring) try ringBuffer(shape, dtype, s) else try inPlaceBuffer(shape, dtype, s);
+        errdefer fresh.deinit();
+        if (mlx.mlx_array_size(kept) > 0) {
+            const ksh = mlx.getShape(kept);
+            var start: [8]c_int = @splat(0);
+            const next = blk: {
+                var up = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(up);
+                break :blk try fresh.write(&up, kept, start[0..shape.len], ksh, s);
+            };
+            _ = mlx.mlx_array_free(fresh.array);
+            fresh = next;
+            try fresh.landed(s);
+        }
+        return fresh;
+    }
     if (!ring) try requireGrid(shape, dtype, s);
     mlx.engine.roomFor(shape, dtype);
     var tail_shape: [4]c_int = undefined;

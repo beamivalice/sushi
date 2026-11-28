@@ -3097,6 +3097,12 @@ test "server: a request that fits once the running one finishes waits for it and
     try eachArch(4, .{ .long_replies = true, .decodes = true }, struct {
         fn run() !void {
             defer clearWiredFloor();
+            const ledger_opt = tinyConfig().static_ledger;
+            const budget_was = if (ledger_opt) |l| l.budget() else 0;
+            defer if (ledger_opt) |l| {
+                l.setBudget(budget_was);
+                l.publish();
+            };
             var running = Background{ .path = "/v1/completions", .body = running_body };
             defer gpa.free(running.out);
             const runner = try std.Thread.spawn(.{}, Background.run, .{&running});
@@ -3118,30 +3124,44 @@ test "server: a request that fits once the running one finishes waits for it and
             defer blocker.join();
             defer PrefillHold.release();
             try PrefillHold.waitHeld();
-            const probe: u64 = 16 << 30;
-            try setWiredFloor(probe);
-            var free_lo: u64 = std.math.maxInt(u64);
-            var free_hi: u64 = 0;
-            for (0..20) |_| {
-                const free = bills.admissionAvailableNow(cfg);
-                free_lo = @min(free_lo, free);
-                free_hi = @max(free_hi, free);
-                var none = [_]std.posix.pollfd{};
-                _ = std.posix.poll(&none, 5) catch {};
-            }
-            const in_use = probe - free_hi;
-            const drift = free_hi - free_lo;
             const live = @import("slot_admission.zig").liveHold(sch);
-            const needed = bills.prefillAdmissionBill(cfg, null, waiting_ids.len, 8, null, false, &waiting_ids, .{}).needed;
-            // The waiting request's floor leaves it short by `margin` at the highest reading now, and over by
-            // `margin` at the lowest once the running requests are gone.
-            const margin = (held -| drift) / 2;
-            errdefer std.debug.print("in use {d} MB (drift {d} KB); the running request holds {d} MB; {d} running billed {d} MB; the waiting one needs {d} MB\n", .{ in_use >> 20, drift >> 10, held >> 20, live.requests, live.bytes >> 20, needed >> 20 });
-            if (live.requests != 2 or needed <= live.bytes + (64 << 20)) return error.NoRoomForTheRefusal;
-            if (margin < 8 << 20 or drift > 1 << 20) return error.WindowTooNarrow;
+            var wait_budget: u64 = 0;
+            var floor_serve: u64 = 0;
+            if (cfg.static_ledger) |l| {
+                const s = l.snapshot();
+                const wait_need = @import("static_bill.zig").reservation(cfg, waiting_ids.len, 8, null).total();
+                const idle = s.modelBill();
+                const slack = @min(@as(u64, 8 << 20), @min(s.of(.state) / 2, wait_need / 2));
+                if (live.requests != 2 or slack == 0) return error.NoRoomForTheRefusal;
+                l.setBudget(idle + wait_need - slack);
+                l.publish();
+                wait_budget = idle + wait_need + slack;
+            } else {
+                const probe: u64 = 16 << 30;
+                try setWiredFloor(probe);
+                var free_lo: u64 = std.math.maxInt(u64);
+                var free_hi: u64 = 0;
+                for (0..20) |_| {
+                    const free = bills.admissionAvailableNow(cfg);
+                    free_lo = @min(free_lo, free);
+                    free_hi = @max(free_hi, free);
+                    var none = [_]std.posix.pollfd{};
+                    _ = std.posix.poll(&none, 5) catch {};
+                }
+                const in_use = probe - free_hi;
+                const drift = free_hi - free_lo;
+                const needed = bills.prefillAdmissionBill(cfg, null, waiting_ids.len, 8, null, false, &waiting_ids, .{}).needed;
+                // The waiting request's floor leaves it short by `margin` at the highest reading now, and over by
+                // `margin` at the lowest once the running requests are gone.
+                const margin = (held -| drift) / 2;
+                errdefer std.debug.print("in use {d} MB (drift {d} KB); the running request holds {d} MB; {d} running billed {d} MB; the waiting one needs {d} MB\n", .{ in_use >> 20, drift >> 10, held >> 20, live.requests, live.bytes >> 20, needed >> 20 });
+                if (live.requests != 2 or needed <= live.bytes + (64 << 20)) return error.NoRoomForTheRefusal;
+                if (margin < 8 << 20 or drift > 1 << 20) return error.WindowTooNarrow;
 
-            // Short by more than the running requests were billed to hold: refused at once, in today's words.
-            try setWiredFloor(in_use + needed - live.bytes - (64 << 20));
+                // Short by more than the running requests were billed to hold: refused at once, in today's words.
+                try setWiredFloor(in_use + needed - live.bytes - (64 << 20));
+                floor_serve = in_use + needed - margin;
+            }
             const refused = try request("POST", "/v1/completions", waiting_body);
             defer gpa.free(refused);
             if (!std.mem.startsWith(u8, refused, "HTTP/1.1 400") or std.mem.indexOf(u8, refused, " does not fit in GPU memory") == null) {
@@ -3150,7 +3170,12 @@ test "server: a request that fits once the running one finishes waits for it and
             }
 
             // Short only of what the running request holds: it waits for it, then is served.
-            try setWiredFloor(in_use + needed - margin);
+            if (cfg.static_ledger) |l| {
+                l.setBudget(wait_budget);
+                l.publish();
+            } else {
+                try setWiredFloor(floor_serve);
+            }
             var waiting = Background{ .path = "/v1/completions", .body = waiting_body };
             defer gpa.free(waiting.out);
             const waiter = try std.Thread.spawn(.{}, Background.run, .{&waiting});
