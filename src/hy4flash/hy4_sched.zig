@@ -228,6 +228,14 @@ const GroupCost = struct {
     }
 };
 
+fn unitProb(x: f64) f64 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
+}
+
+fn unitProbF32(x: f32) f32 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
+}
+
 /// Exact greedy marginal-gain verify width allocator across `n` slots (`sum(out_rows) <= cap`):
 /// starts every slot at `min_rows[i]` (>= 1, clamped so remaining slots always keep at least 1 row inside `cap`),
 /// then iteratively adds +1 verify row to the drafting slot with the highest calibrated prefix survival probability
@@ -242,6 +250,7 @@ fn allocateGroupWidths(
     probs: []const []const f32,
     out_rows: []usize,
 ) void {
+    if (n == 0 or n > max_rows) return;
     var total_rows: usize = 0;
     var exp_tok: f64 = 0;
     var surv: [max_rows]f64 = @splat(1.0);
@@ -253,19 +262,21 @@ fn allocateGroupWidths(
         total_rows += lo;
         exp_tok += 1.0;
         for (0..lo - 1) |j| {
-            const pj: f64 = if (j < probs[i].len) @floatCast(probs[i][j]) else 0.0;
-            surv[i] *= std.math.clamp(pj, 0.0, 1.0);
+            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+            surv[i] *= pj;
             exp_tok += surv[i];
         }
     }
-    var exp_ms: f64 = base_ms + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    if (!std.math.isFinite(row_ms) or row_ms <= 0) return;
+    const safe_base = if (std.math.isFinite(base_ms) and base_ms > 0) base_ms else 1e-3;
+    var exp_ms: f64 = safe_base + row_ms * @as(f64, @floatFromInt(total_rows -| n));
     while (total_rows < cap) {
         var best_i: ?usize = null;
         var best_q: f64 = 0;
         for (0..n) |i| {
             const next_j = out_rows[i] - 1;
             if (out_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
-            const pj: f64 = std.math.clamp(@as(f64, @floatCast(probs[i][next_j])), 0.0, 1.0);
+            const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
             const q = surv[i] * pj;
             if (q > best_q) {
                 best_q = q;
@@ -291,6 +302,7 @@ fn expectedTemplateRate(
     base_ms: f64,
     row_ms: f64,
 ) f64 {
+    if (!std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return 0.0;
     var total_rows: usize = 0;
     var exp_tok: f64 = 0;
     for (0..n) |k| {
@@ -300,7 +312,7 @@ fn expectedTemplateRate(
         const orig = perm[k];
         var surv: f64 = 1.0;
         for (0..w -| 1) |j| {
-            const pj: f64 = if (j < probs[orig].len) std.math.clamp(@as(f64, @floatCast(probs[orig][j])), 0.0, 1.0) else 0.0;
+            const pj: f64 = if (j < probs[orig].len) unitProb(@floatCast(probs[orig][j])) else 0.0;
             surv *= pj;
             exp_tok += surv;
         }
@@ -323,6 +335,7 @@ fn pickPlannedTemplate(
     row_ms: f64,
     allow_plain: bool,
 ) ?usize {
+    if (n == 0 or n > max_rows or !std.math.isFinite(base_ms) or !std.math.isFinite(row_ms) or row_ms < 0) return null;
     const plain_rate = @as(f64, @floatFromInt(n)) / @max(base_ms, 1e-3);
     const min_rate = if (allow_plain) plain_rate * 1.01 else 0.0;
     var best: ?usize = null;
@@ -334,7 +347,7 @@ fn pickPlannedTemplate(
             for (0..n) |k| {
                 const orig = perm[k];
                 const w: usize = tpl[k];
-                if (w > max_rows_slot[orig]) {
+                if (w == 0 or w > max_rows_slot[orig]) {
                     fits = false;
                     break;
                 }
@@ -456,7 +469,7 @@ fn groupForward(
             max_rows_slot[i] = w;
             desired_rows[i] = w;
         } else {
-            const cut = hy4_drafter.rounds.roundRows(gen, b.ids, @min(b.ids.len, cap - n + 1));
+            const cut = hy4_drafter.rounds.roundRows(gen, b.ids, @min(b.ids.len, (cap -| n) + 1));
             const max_w = switch (gen.drafter_diag) {
                 .rows => |r| @min(cut, @max(@as(usize, 1), r)),
                 .off, .log => @min(cut, @max(@as(usize, 1), gen.drafter_policy.range.max_rows)),
@@ -471,7 +484,7 @@ fn groupForward(
             const n_conf = @min(max_rows_slot[i] -| 1, b.conf.len);
             for (0..n_conf) |j| {
                 // Hy4 DFly2 `b.conf` is already sigmoid probability in (0, 1); calibrate directly without double sigmoid.
-                prob_buf[i][j] = group_calib.probability(std.math.clamp(b.conf[j], 0.0, 1.0));
+                prob_buf[i][j] = group_calib.probability(unitProbF32(b.conf[j]));
             }
             prob_slices[i] = prob_buf[i][0..n_conf];
         }
@@ -566,10 +579,9 @@ fn groupForward(
 
     var ids_perm: [max_rows][hy4_drafter.max_rows]u32 = undefined;
     var groups: [max_rows]hy4_model.Model.Group = undefined;
-    var opened_ctxs: [max_rows]*ForwardCtx = undefined;
-    var opened: usize = 0;
+    var opened_ctxs: [max_rows]?*ForwardCtx = @splat(null);
     var rollback_reset = false;
-    errdefer for (opened_ctxs[0..opened]) |ctx| dropVerify(xfm, ctx, rollback_reset);
+    errdefer for (opened_ctxs) |maybe_ctx| if (maybe_ctx) |ctx| dropVerify(xfm, ctx, rollback_reset);
 
     var total_rows: usize = 0;
     for (0..n) |k| {
@@ -579,8 +591,7 @@ fn groupForward(
             const di = slot_draft_idx[orig].?;
             @memcpy(ids_perm[k][0..w_k], draft_out[di].ids[0..w_k]);
             try hy4_drafter.beginGroupVerify(xfm, ctxs[orig], ids_perm[k][0..w_k]);
-            opened_ctxs[opened] = ctxs[orig];
-            opened += 1;
+            opened_ctxs[orig] = ctxs[orig];
         } else {
             ids_perm[k][0] = next_tokens[orig];
         }
@@ -661,6 +672,7 @@ fn groupForward(
     for (0..n_verifying) |vi| {
         const orig = verify_orig[vi];
         try hy4_drafter.finishGroupVerify(xfm, ctxs[orig], verify_verdicts[vi].accepted);
+        opened_ctxs[orig] = null;
     }
     const finish_ns: u64 = timer.read();
 
@@ -693,9 +705,10 @@ fn groupForward(
             vi_cur += 1;
             const di = slot_draft_idx[orig].?;
             const b = &draft_out[di];
-            const result = try hy4_drafter.rounds.commitVerdict(gen, allocator, ids_perm[k][0..cut], b.conf[0 .. cut - 1], verdict, batch_draft_ns, verify_ns);
-            if (comptime !@import("builtin").is_test) if (cut > 1) {
-                group_calib.observeRound(b.conf[0 .. cut - 1], @intCast(cut - 1), @intCast(result.accepted_tokens));
+            const conf_slice = b.conf[0..@min(cut -| 1, b.conf.len)];
+            const result = try hy4_drafter.rounds.commitVerdict(gen, allocator, ids_perm[k][0..cut], conf_slice, verdict, batch_draft_ns, verify_ns);
+            if (comptime !@import("builtin").is_test) if (conf_slice.len > 0) {
+                group_calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(result.accepted_tokens));
             };
             total_tokens += @intCast(result.tokens.len);
             @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, result.tokens);
@@ -819,7 +832,7 @@ pub fn batchedForward(
     const m = xfm.arch_state.hy4flash.model orelse return error.Hy4ModelMissing;
     syncModelState(m, xfm.config.expert_resident);
     const n = ctxs.len;
-    if (n < joined_rows_min) return error.Hy4RowsWidth;
+    if (n < joined_rows_min or n > max_rows) return error.Hy4RowsWidth;
     if (xfm.arch_state.hy4flash.drafter != null and (!@import("builtin").is_test or knobs.groups_on_for_test) and groupable(m, batch.*, ctxs)) {
         const cap: usize = joinedCap(xfm, m);
         const budget = groupBudget(@intCast(m.config.dfly.draft), cap, n);
@@ -1136,4 +1149,26 @@ test "hy4 rows: planned group templates are sorted descending within cap and pic
         sum8 += w;
     }
     try std.testing.expect(sum8 <= 16);
+}
+
+test "hy4 rows: allocateGroupWidths and pickPlannedTemplate treat NaN probabilities as 0 and reject non-finite costs" {
+    const nan = std.math.nan(f32);
+    const nan_p = [_]f32{ nan, nan, nan };
+    const code_p = [_]f32{ 0.96, 0.94, 0.92 };
+    var out: [2]usize = undefined;
+    allocateGroupWidths(2, 16, 33.5, 4.65, &.{ 1, 1 }, &.{ 4, 4 }, &.{ &nan_p, &code_p }, &out);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 4 }, &out);
+
+    // Non-positive or NaN row_ms must not greedily spend rows beyond min_rows.
+    allocateGroupWidths(2, 16, 33.5, std.math.nan(f64), &.{ 1, 1 }, &.{ 4, 4 }, &.{ &code_p, &code_p }, &out);
+    try std.testing.expectEqualSlices(usize, &.{ 1, 1 }, &out);
+
+    // pickPlannedTemplate must not treat NaN probabilities as 100% survival.
+    const hy4_plan = @import("hy4_plan.zig");
+    var templates: [20][max_rows]u16 = undefined;
+    const cnt2 = hy4_plan.groupWidthTemplates(5, 16, 2, &templates);
+    var allowed: [20]bool = @splat(true);
+    const all_nan: [2][]const f32 = .{ &nan_p, &nan_p };
+    const perm2 = [_]usize{ 0, 1 };
+    try std.testing.expectEqual(@as(?usize, null), pickPlannedTemplate(2, templates[0..cnt2], allowed[0..cnt2], &perm2, &.{ 1, 1 }, &.{ 4, 4 }, &all_nan, 33.5, 4.65, true));
 }

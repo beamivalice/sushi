@@ -754,9 +754,9 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
 - **Grouped DSpark** (`dsv41_sched.groupForward`, `dsv41_model.draftBatch`, `finishVerifyJoined`): when two or more
   slots decode together (`rows_company_min = 2`), eligible DSpark slots draft in one batched stage + shared LM-head
   pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
-  (`allocateGroupWidths`, pruning low-confidence slots to 1 plain row with zero rollback overhead while concentrating
+  (`allocateGroupWidths`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
   rows on high-confidence slots), all slots verify in one joined trunk forward with one batched GPU verdict eval
-  (`verdictBegin` + single `mlx_eval`) and one joined `finishVerifyJoined` main-row commit, guarded by per-concurrency
+  (`verdictBegin` + single `mlx_eval`) and one joined `finishVerifyJoined` main-row commit (disarming verify rollback on completion), guarded by per-concurrency
   cost gates (`group_gates[n]`) with fresh-batch reset.
 - **Memory.** Resident, always (`dsv41_source.dsparkBytes`): 3 x 128 mxfp4 experts are 7.2 GB, the stages' trunk tensors
   0.58 GB and the two Markov tables 0.13 GB (both as stored, bf16), about 7.9 GB out of the SSD budget's expert cache. The state bill adds the

@@ -205,6 +205,14 @@ const GroupCost = struct {
     }
 };
 
+fn unitProb(x: f64) f64 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
+}
+
+fn unitProbF32(x: f32) f32 {
+    return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
+}
+
 /// Exact greedy marginal-gain row allocator across `n` slots (`sum(out_rows) <= cap`):
 /// Starts every slot at `min_rows[i]` (at least 1, clamped so remaining slots always keep at least 1 row inside `cap`),
 /// then iteratively grants +1 verify row to the drafting slot with the highest calibrated prefix survival probability
@@ -219,6 +227,7 @@ fn allocateGroupWidths(
     probs: []const []const f32,
     out_rows: []usize,
 ) void {
+    if (n == 0 or n > max_rows) return;
     var total_rows: usize = 0;
     var exp_tok: f64 = 0;
     var surv: [max_rows]f64 = @splat(1.0);
@@ -230,19 +239,21 @@ fn allocateGroupWidths(
         total_rows += lo;
         exp_tok += 1.0;
         for (0..lo - 1) |j| {
-            const pj: f64 = if (j < probs[i].len) @floatCast(probs[i][j]) else 0.0;
-            surv[i] *= std.math.clamp(pj, 0.0, 1.0);
+            const pj: f64 = if (j < probs[i].len) unitProb(@floatCast(probs[i][j])) else 0.0;
+            surv[i] *= pj;
             exp_tok += surv[i];
         }
     }
-    var exp_ms: f64 = base_ms + row_ms * @as(f64, @floatFromInt(total_rows -| n));
+    if (!std.math.isFinite(row_ms) or row_ms <= 0) return;
+    const safe_base = if (std.math.isFinite(base_ms) and base_ms > 0) base_ms else 1e-3;
+    var exp_ms: f64 = safe_base + row_ms * @as(f64, @floatFromInt(total_rows -| n));
     while (total_rows < cap) {
         var best_i: ?usize = null;
         var best_q: f64 = 0;
         for (0..n) |i| {
             const next_j = out_rows[i] - 1;
             if (out_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
-            const pj: f64 = std.math.clamp(@as(f64, @floatCast(probs[i][next_j])), 0.0, 1.0);
+            const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
             const q = surv[i] * pj;
             if (q > best_q) {
                 best_q = q;
@@ -349,7 +360,7 @@ fn groupForward(
         if (!wants_draft[i]) continue;
         const gen = &slot.legacy_gen.?;
         const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
-        const rem = gen.max_tokens - gen.completion_tokens;
+        const rem = gen.max_tokens -| gen.completion_tokens;
         var max_d = @min(draft_w_cap, @min(cap - n, rem -| 1));
         switch (gen.drafter_diag) {
             .rows => |r| max_d = @min(max_d, r -| 1),
@@ -400,7 +411,7 @@ fn groupForward(
         };
         const n_conf = @min(cut -| 1, draft_blocks[d].conf.len);
         for (0..n_conf) |j| {
-            prob_buf[i][j] = gen.drafter_policy.calib.probability(sigmoidF32(draft_blocks[d].conf[j]));
+            prob_buf[i][j] = gen.drafter_policy.calib.probability(unitProbF32(sigmoidF32(draft_blocks[d].conf[j])));
         }
         prob_slices[i] = prob_buf[i][0..n_conf];
     }
@@ -426,13 +437,16 @@ fn groupForward(
     var n_verifying: usize = 0;
     var total_verify_rows: usize = 0;
 
+    var opened_ctxs: [max_rows]*ForwardCtx = undefined;
     var opened: usize = 0;
-    errdefer for (ctxs[0..opened]) |ctx| dsv41_serving.dsv41DropGroupVerify(ctx);
+    errdefer for (opened_ctxs[0..opened]) |ctx| dsv41_serving.dsv41DropGroupVerify(ctx);
     for (ctxs, 0..) |ctx, i| {
         const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
         if (slot_draft_idx[i]) |d| if (chosen_rows[i] >= 2) {
             const cut = chosen_rows[i];
             try dsv41_serving.dsv41BeginGroupVerify(xfm, ctx, cut);
+            opened_ctxs[opened] = ctx;
+            opened += 1;
             segs[i] = .{ .request = req, .ids = draft_blocks[d].ids[0..cut] };
             slot_verify_idx[i] = n_verifying;
             verify_slot_idx[n_verifying] = i;
@@ -440,13 +454,11 @@ fn groupForward(
             verify_reqs[n_verifying] = req;
             n_verifying += 1;
             total_verify_rows += cut;
-            opened = i + 1;
             continue;
         };
         plain_ids[i] = .{next_tokens[i]};
         segs[i] = .{ .request = req, .ids = &plain_ids[i] };
         total_verify_rows += 1;
-        opened = i + 1;
     }
 
     if (!group_dspark_logged and n_verifying > 0) {
@@ -525,6 +537,7 @@ fn groupForward(
 
     // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
     try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs[0..n_verifying], accepteds[0..n_verifying]);
+    opened = 0;
     if (comptime !@import("builtin").is_test) {
         const finish_ms: f64 = @as(f64, @floatFromInt(verify_timer.read())) / 1e6;
         group_cost.observeVerify(n, total_verify_rows, finish_ms, draft_ms);
@@ -549,7 +562,8 @@ fn groupForward(
             const d = verify_draft_idx[vi];
             slot.moe_seq_offset = req.state.?.n;
             const cut = segs[i].ids.len;
-            const result = try dspark.commitVerdict(gen, allocator, segs[i].ids, draft_blocks[d].conf[0 .. cut - 1], verdicts[vi], draft_ns, verify_ns);
+            const conf_slice = draft_blocks[d].conf[0..@min(cut -| 1, draft_blocks[d].conf.len)];
+            const result = try dspark.commitVerdict(gen, allocator, segs[i].ids, conf_slice, verdicts[vi], draft_ns, verify_ns);
             defer allocator.free(result.tokens);
             @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, result.tokens);
             afterSpecBlock(slot, gen, result.tokens);
@@ -575,7 +589,7 @@ fn plainBatchedForward(
     const io_util = @import("../io_util.zig");
     var segs: [max_rows]dsv41_model.Seg = undefined;
     var ids: [max_rows][1]u32 = undefined;
-    if (ctxs.len > max_rows) return error.Dsv41RowsWidth;
+    if (ctxs.len == 0 or ctxs.len > max_rows) return error.Dsv41RowsWidth;
     for (ctxs, next_tokens, 0..) |ctx, t, i| {
         ids[i] = .{t};
         segs[i] = .{ .request = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest, .ids = &ids[i] };
@@ -643,7 +657,7 @@ pub fn batchedForward(
     hidden_rows: ?*?[]mlx.mlx_array,
 ) ![]mlx.mlx_array {
     _ = .{ rope_offsets, arm, hidden_rows };
-    if (ctxs.len > max_rows) return error.Dsv41RowsWidth;
+    if (ctxs.len == 0 or ctxs.len > max_rows) return error.Dsv41RowsWidth;
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
     syncModelState(m, xfm.config.expert_resident);
     if (m.dspark != null and ctxs.len < m.servedJoinedRows()) {
@@ -928,4 +942,20 @@ test "allocateGroupWidths concentrates verify rows on high-confidence slots and 
         sum_out += w;
     }
     try std.testing.expect(sum_out <= 16);
+}
+
+test "allocateGroupWidths treats NaN probabilities as 0 and rejects non-finite row_ms" {
+    const nan = std.math.nan(f32);
+    const nan_p = [_]f32{ nan, nan };
+    const code = [_]f32{ 0.92, 0.88 };
+    var out: [2]usize = undefined;
+    allocateGroupWidths(2, 16, 23.0, 3.8, &.{ 1, 1 }, &.{ 3, 3 }, &.{ &nan_p, &code }, &out);
+    try std.testing.expectEqual([2]usize{ 1, 3 }, out);
+
+    // Non-positive or NaN row_ms keeps min_rows without unbounded greedy expansion.
+    allocateGroupWidths(2, 16, 23.0, std.math.nan(f64), &.{ 1, 1 }, &.{ 3, 3 }, &.{ &code, &code }, &out);
+    try std.testing.expectEqual([2]usize{ 1, 1 }, out);
+
+    // sigmoidF32 on NaN must not turn into 1.0 under unitProbF32.
+    try std.testing.expectEqual(@as(f32, 0.0), unitProbF32(sigmoidF32(nan)));
 }

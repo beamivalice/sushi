@@ -580,7 +580,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   when two or more slots decode together on a resident Cooler load, eligible handover-ready slots (`Model.hasHandover`)
   draft in one batched 5-layer DFly2 pass running `n_use + 1` causal rows/slot on the static arena (`runDraftBatch`),
   verify widths are allocated by calibrated marginal-gain confidence knapsack (`allocateGroupWidths` +
-  `pickPlannedTemplate`) and ordered descending to match recorded `groupWidthTemplates`, and sliding-window layers
+  `pickPlannedTemplate`, treating non-finite probabilities as 0 and disarming finished verify slots from error rollback) and ordered descending to match recorded `groupWidthTemplates`, and sliding-window layers
   past the window run batched attention across all verify rows in three launches (`hy4_latent.ringWindows` +
   `attendJoinedLatentStacked`). Any slot missing handover (e.g. joining mid-plain-pipeline) rides as a plain 1-row slot
   for one tick to refresh `last_hidden` and sparse `last_picks` with zero `PlanMiss`.
