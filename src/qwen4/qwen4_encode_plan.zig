@@ -172,8 +172,11 @@ const Region = struct {
 /// measured wide region when `plans != null`.
 pub fn run(plans: ?*const Plans, t: *QwenVision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
     const p = plans orelse return encodeInto(t, media, row0, pixels, grid_h, grid_w);
-    _ = p;
-    try core.beginWide();
+    try p.acquireAliasLease();
+    {
+        errdefer p.releaseAliasLease() catch {};
+        try core.beginWide();
+    }
     encodeInto(t, media, row0, pixels, grid_h, grid_w) catch |e| {
         core.abortWide();
         if (core.refused_wide) |r| {

@@ -406,10 +406,12 @@ cost of the host work twice, which no tool minds.
   region `[ H × D | G_keep | L ]` whose tail `L` **is** the slab memory of the layers the arch lends, latest first,
   enough that `G_keep + L >= G_wide`. The lent layers' slabs are views of that region; every other slab stays its
   own mapping.
-- **A lease is a statement, not a remap.** An execution whose root block passes `G_keep` needs the lease
-  (`PlanNeedsLease` otherwise): the stream marks those layers empty (their picks read through the union workspace,
-  as today), the prefill writes over their pages, and the lessee's first narrow forward refills them from SSD
-  (`restoreLayer`'s read, without its `mmap`). No unmap, no wait for macOS to unwire, no live headroom.
+- **A lease is a statement, not a remap.** Every wide execution (`beginWide`, including vision encodes) whose root
+  block may pass `G_keep` acquires the tail lease first (`PlanNeedsLease` otherwise) and releases it if `beginWide`
+  fails: the stream marks those layers empty (their picks read through the union workspace, as today), the prefill or
+  encode writes over their pages, and the lessee's first narrow forward refills them from SSD (`restoreLayer`'s read,
+  without its `mmap`). No unmap, no wait for macOS to unwire, no live headroom. Tail aliasing applies only to streamed
+  loads (`!eng.plan.resident`, `aliasEngineForServing`), never resident loads.
 - **The lease's two edges are waits, because slab stores and arena stores over `L` are different stores.** Taking
   it waits for every pass that binds a lent slab (`borrowLayer` drains and syncs today) and begins the execution
   after that mark. Giving it back starts the refill only once the last pass that bound `L` as scratch has run: a

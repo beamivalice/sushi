@@ -1745,6 +1745,21 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     return most;
 }
 
+/// Test hook: allow `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
+/// exercise lent-route paths without artificially forcing SSD streaming.
+pub var force_alias_for_test: bool = false;
+
+/// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
+/// A resident load holds every routed expert in RAM ("routes read no SSD") and already fits the full wide arena
+/// inside its static-bill budget; aliasing a resident layer's slabs forces SSD reads on wide prefill and a
+/// synchronous SSD refill on the next decode tick.
+pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
+    const eng = engine orelse return null;
+    if (!eng.plan.resident) return eng;
+    if (comptime @import("builtin").is_test) if (force_alias_for_test) return eng;
+    return null;
+}
+
 pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream.Engine, mode: BorrowMode) !void {
     p.wide_rows_cap = @max(p.wide_rows_cap, @as(c_int, @intCast(@max(p.region_rows, 1))));
     try p.makeLogitsBlocks(xfm);

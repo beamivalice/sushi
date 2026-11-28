@@ -3088,3 +3088,86 @@ test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group,
         }
     }.run);
 }
+
+test "qwen4 plan: resident planBuild skips wide-arena tail aliasing (QWEN4_STQ_TINY)" {
+    const contract = @import("../cooler_contract_test.zig");
+    const core = @import("../tensor/core.zig");
+    const model_load = @import("../model_load.zig");
+    const qwen4_arch = @import("arch.zig");
+    const plan_api = @import("../tensor/plan/plan_api.zig");
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
+        fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
+            const a = testing.allocator;
+            var ld: contract.Load = undefined;
+            try ld.prepare(C, dir, true);
+            {
+                errdefer ld.config.deinit(a);
+                var budget: u64 = 1 << 30;
+                const sp = while (budget <= 64 << 30) : (budget += 1 << 30) {
+                    break model_load.planExpertStreamingWith(testing.io, a, &ld.config, dir, budget, false, 0) catch continue;
+                } else return error.TestUnexpectedResult;
+                model_load.applyStreamingPlan(&ld.config, sp, budget);
+                if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
+                ld.config.test_skip_warm = true;
+            }
+            try ld.loadServed(dir);
+            defer _ = ld.close();
+            const eng = ld.xfm.expert_stream orelse return error.MissingExpertStream;
+            try testing.expect(eng.layers.len > 0);
+
+            // Rebuild plans with `borrow_from = 0` and `plan.resident = true` (as a mixed-rate resident STQ pack sets).
+            if (ld.xfm.arch_state.qwen4.plans) |old| {
+                old.deinit();
+                ld.xfm.allocator.destroy(old);
+                ld.xfm.arch_state.qwen4.plans = null;
+            }
+            const borrow_was = eng.borrow_from;
+            const resident_was = eng.plan.resident;
+            eng.borrow_from = 0;
+            eng.plan.resident = true;
+            defer {
+                eng.borrow_from = borrow_was;
+                eng.plan.resident = resident_was;
+            }
+
+            ld.xfm.config.static_prefill_chunk = 2048;
+            try qwen4_arch.planBuild(ld.xfm);
+            const plans = ld.xfm.arch_state.qwen4.plans orelse return error.TestUnexpectedResult;
+            // Non-vacuous check: `.within_wide` had enough tail budget to alias at least one layer if ungated.
+            const base_l = plans.layout();
+            const narrow_g = plan_api.region.withNarrowHeadroom(plans.narrow, plans.alignment).scratch;
+            const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+            const h_bytes = base_l.h * base_l.replicas;
+            const keep = std.mem.alignForward(u64, h_bytes + narrow_g, page) - h_bytes;
+            const ap = eng.aliasPlan(eng.borrow_from, base_l.g -| keep);
+            try testing.expect(ap.layer_count > 0);
+
+            try testing.expect(plans.alias_engine == null);
+            try testing.expect(core.arenaTail() == null);
+            for (eng.layers) |*layer| {
+                try testing.expect(!layer.aliased);
+                try testing.expect(!layer.borrowed);
+            }
+        }
+    }.run);
+}
+
+test "qwen4 plan: aliasEngineForServing gates tail aliasing to streamed loads unless force_alias_for_test is set" {
+    const qwen4_plan = @import("qwen4_plan.zig");
+    const was_force = qwen4_plan.force_alias_for_test;
+    defer qwen4_plan.force_alias_for_test = was_force;
+    qwen4_plan.force_alias_for_test = false;
+
+    try testing.expect(qwen4_plan.aliasEngineForServing(null) == null);
+
+    var eng: expert_stream_mod.Engine = undefined;
+    eng.plan = std.mem.zeroes(expert_stream_mod.CachePlan);
+    eng.plan.resident = false;
+    try testing.expectEqual(@as(?*expert_stream_mod.Engine, &eng), qwen4_plan.aliasEngineForServing(&eng));
+
+    eng.plan.resident = true;
+    try testing.expect(qwen4_plan.aliasEngineForServing(&eng) == null);
+
+    qwen4_plan.force_alias_for_test = true;
+    try testing.expectEqual(@as(?*expert_stream_mod.Engine, &eng), qwen4_plan.aliasEngineForServing(&eng));
+}
