@@ -58,6 +58,7 @@ pub fn gemvLayout(out_tiles: c_int) GemvLayout {
 }
 
 pub fn addGemvLayout(cfg: mlx.mlx_fast_metal_kernel_config, layout: GemvLayout) !void {
+    std.debug.assert(layout.tiles == 1 or layout.tiles == 2);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "FUNNEL", @intFromBool(layout.funnel)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "OTPT", layout.tiles));
 }
@@ -2194,7 +2195,12 @@ pub fn indexedGemvCoopF16(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_
 }
 
 pub const DOWN_FUSED_SOURCE: [:0]const u8 =
-    \\threadgroup float partial[4 * 16 * uint(OTPT)];
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr uint OTPT_CAP = 2u;
+    \\#else
+    \\constexpr uint OTPT_CAP = uint(OTPT);
+    \\#endif
+    \\threadgroup float partial[4 * 16 * OTPT_CAP];
     \\threadgroup half prepared[uint(IDIM)];
     \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
     \\uint slot = uint(threadgroup_position_in_grid.y);
@@ -2311,7 +2317,7 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\const uint row1 = prow + 1u;
     \\const uint row2 = prow + 8u;
     \\const uint row3 = prow + 9u;
-    \\float acc[OTPT][4] = {};
+    \\float acc[OTPT_CAP][4] = {};
     \\const device uint* trellis_e = (const device uint*)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\if (FUNNEL) {
     \\  // Both k-tiles' words load before either decodes; a k range is whole H128
@@ -2320,11 +2326,12 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\  const threadgroup half *pp = prepared + (tk0 + sg) * TILE;
     \\  constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
     \\  for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-    \\    exl3_lane_bits<N> merged[2][OTPT];
+    \\    exl3_lane_bits<N> merged[2][OTPT_CAP];
     \\    #pragma clang loop unroll(full)
     \\    for (uint u = 0u; u < 2u; u++) {
     \\      #pragma clang loop unroll(full)
-    \\      for (uint o = 0u; o < uint(OTPT); o++) {
+    \\      for (uint o = 0u; o < OTPT_CAP; o++) {
+    \\        if (o >= uint(OTPT)) break;
     \\        const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
     \\        merged[u][o] = exl3_lane<N>(words, lane);
     \\      }
@@ -2337,7 +2344,8 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\      const float in3 = float(pp[u * SGS * TILE + row3]);
     \\      const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\      #pragma clang loop unroll(full)
-    \\      for (uint o = 0u; o < uint(OTPT); o++) {
+    \\      for (uint o = 0u; o < OTPT_CAP; o++) {
+    \\        if (o >= uint(OTPT)) break;
     \\        #pragma clang loop unroll(full)
     \\        for (uint p = 0u; p < 4u; p++) {
     \\          const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
@@ -2381,7 +2389,9 @@ pub const DOWN_FUSED_SOURCE: [:0]const u8 =
     \\    }
     \\  }
     \\}
-    \\for (uint o = 0u; o < uint(OTPT); o++) {
+    \\#pragma clang loop unroll(full)
+    \\for (uint o = 0u; o < OTPT_CAP; o++) {
+    \\  if (o >= uint(OTPT)) break;
     \\  float clo = acc[o][0] + acc[o][1];
     \\  float chi = acc[o][2] + acc[o][3];
     \\  clo += simd_shuffle_xor(clo, 1u);
@@ -2463,7 +2473,12 @@ pub fn projectIndexed(s: mlx.mlx_stream, x: mlx.mlx_array, trellis: mlx.mlx_arra
 /// k range this threadgroup owns, rather than in a dispatch of its own: the tile
 /// loop then reads its operands from threadgroup memory instead of device.
 pub const PAIR_GEMV_SOURCE: [:0]const u8 =
-    \\threadgroup float partial[4 * 16 * uint(OTPT)];
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr uint OTPT_CAP = 2u;
+    \\#else
+    \\constexpr uint OTPT_CAP = uint(OTPT);
+    \\#endif
+    \\threadgroup float partial[4 * 16 * OTPT_CAP];
     \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
     \\uint slot = uint(threadgroup_position_in_grid.y);
     \\uint split = uint(threadgroup_position_in_grid.z);
@@ -2535,7 +2550,7 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\  const uint xb = proj * KSPAN;
     \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
     \\  device float *y = (proj == 0u) ? yg : yu;
-    \\  float acc[OTPT][4] = {};
+    \\  float acc[OTPT_CAP][4] = {};
     \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW);
     \\  if (FUNNEL) {
     \\    // Both k-tiles' words load before either decodes; a k range is whole H128
@@ -2544,11 +2559,12 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\    const threadgroup half *pp = prepared + xb + sg * TILE;
     \\    constexpr uint sh[8] = {exl3_lane_sh(N, 0u), exl3_lane_sh(N, 1u), exl3_lane_sh(N, 2u), exl3_lane_sh(N, 3u), exl3_lane_sh(N, 4u), exl3_lane_sh(N, 5u), exl3_lane_sh(N, 6u), exl3_lane_sh(N, 7u)};
     \\    for (uint tk = tk0 + sg; tk < tk1; tk += 2u * SGS) {
-    \\      exl3_lane_bits<N> merged[2][OTPT];
+    \\      exl3_lane_bits<N> merged[2][OTPT_CAP];
     \\      #pragma clang loop unroll(full)
     \\      for (uint u = 0u; u < 2u; u++) {
     \\        #pragma clang loop unroll(full)
-    \\        for (uint o = 0u; o < uint(OTPT); o++) {
+    \\        for (uint o = 0u; o < OTPT_CAP; o++) {
+    \\          if (o >= uint(OTPT)) break;
     \\          const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
     \\          merged[u][o] = exl3_lane<N>(words, lane);
     \\        }
@@ -2561,7 +2577,8 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\        const float in3 = float(pp[u * SGS * TILE + row3]);
     \\        const float ins[8] = {in0, in1, in2, in3, in0, in1, in2, in3};
     \\        #pragma clang loop unroll(full)
-    \\        for (uint o = 0u; o < uint(OTPT); o++) {
+    \\        for (uint o = 0u; o < OTPT_CAP; o++) {
+    \\          if (o >= uint(OTPT)) break;
     \\          #pragma clang loop unroll(full)
     \\          for (uint p = 0u; p < 4u; p++) {
     \\            const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
@@ -2605,7 +2622,9 @@ pub const PAIR_GEMV_SOURCE: [:0]const u8 =
     \\      }
     \\    }
     \\  }
-    \\  for (uint o = 0u; o < uint(OTPT); o++) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (uint o = 0u; o < OTPT_CAP; o++) {
+    \\    if (o >= uint(OTPT)) break;
     \\    float clo = acc[o][0] + acc[o][1];
     \\    float chi = acc[o][2] + acc[o][3];
     \\    clo += simd_shuffle_xor(clo, 1u);
@@ -6624,11 +6643,12 @@ fn groupLadder(comptime g: u32, comptime body: fn (comptime u32, comptime []cons
 /// One funnel iteration (two k-tiles, `OTPT` output tiles) over `mc` members; `member_ptr`
 /// points at member j's inputs for this iteration's first k-tile.
 fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_ptr: []const u8) []const u8 {
-    const loads = "exl3_lane_bits<N> merged[2][OTPT];\n" ++
+    const loads = "exl3_lane_bits<N> merged[2][OTPT_CAP];\n" ++
         \\#pragma clang loop unroll(full)
         \\for (uint u = 0u; u < 2u; u++) {
         \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < uint(OTPT); o++) {
+        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\    if (o >= uint(OTPT)) break;
         \\    const device uint *words = wp + u * SGS * OT * PACKED_W + o * PACKED_W;
         \\    merged[u][o] = exl3_lane<N>(words, lane);
         \\  }
@@ -6636,11 +6656,12 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\
     ;
     if (size > GROUP_STASH_ABOVE) return loads ++
-        \\float2 wq[2][OTPT][4];
+        \\float2 wq[2][OTPT_CAP][4];
         \\#pragma clang loop unroll(full)
         \\for (uint u = 0u; u < 2u; u++) {
         \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < uint(OTPT); o++) {
+        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
         \\      wq[u][o][p] = exl3_decode2(uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu));
@@ -6655,7 +6676,8 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    ins[2] = q[prow + 8u];
         \\    ins[3] = q[prow + 9u];
         \\    #pragma clang loop unroll(full)
-        \\    for (uint o = 0u; o < uint(OTPT); o++) {
+        \\    for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\      if (o >= uint(OTPT)) break;
         \\      #pragma clang loop unroll(full)
         \\      for (uint p = 0u; p < 4u; p++) {
         \\        const uint ai = p & 2u;
@@ -6679,7 +6701,8 @@ fn groupFunnelStep(comptime size: u32, comptime mc: []const u8, comptime member_
         \\    ins[j][3] = q[prow + 9u];
         \\  }
         \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < uint(OTPT); o++) {
+        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\    if (o >= uint(OTPT)) break;
         \\    #pragma clang loop unroll(full)
         \\    for (uint p = 0u; p < 4u; p++) {
         \\      const uint2 cw = uint2(exl3_lane_word(merged[u][o], sh[p * 2u]), exl3_lane_word(merged[u][o], sh[p * 2u + 1u])) & uint2(0xffffu);
@@ -6709,7 +6732,8 @@ fn groupEpilogue(comptime size: u32, comptime mc: []const u8, comptime y_at: []c
         "members[j]";
     return "#pragma clang loop unroll(full)\nfor (uint j = 0u; j < " ++ mc ++ "; j++) {\n" ++
         \\  #pragma clang loop unroll(full)
-        \\  for (uint o = 0u; o < uint(OTPT); o++) {
+        \\  for (uint o = 0u; o < OTPT_CAP; o++) {
+        \\    if (o >= uint(OTPT)) break;
         \\    float clo = acc[j][o][0] + acc[j][o][1];
         \\    float chi = acc[j][o][2] + acc[j][o][3];
         \\    clo += simd_shuffle_xor(clo, 1u);
@@ -6768,7 +6792,12 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
     \\constexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);
     \\constexpr uint CHUNK_FIT = (4096u / uint(GROUP)) / 128u * 128u;
     \\constexpr uint CHUNK = CHUNK_FIT < KSPAN ? CHUNK_FIT : KSPAN;
-    \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
+    \\#else
+    \\constexpr uint OTPT_CAP = uint(OTPT);
+    \\#endif
+    \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
     \\threadgroup half prepared[uint(GROUP) * CHUNK];
     \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
     \\const uint first = uint(threadgroup_position_in_grid.y);
@@ -6786,7 +6815,7 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
         \\  const device half *suh = (proj == 0u) ? suhg : suhu;
         \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
         \\  device float *y = (proj == 0u) ? yg : yu;
-        \\  float acc[GROUP][OTPT][4] = {};
+        \\  float acc[GROUP][OTPT_CAP][4] = {};
         \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
         \\  for (uint c0 = tk0; c0 < tk1; c0 += CHUNK / TILE) {
@@ -6838,7 +6867,7 @@ pub fn pairGroupedSource(comptime g: u32) [:0]const u8 {
 }
 
 fn downGroupedBody(comptime size: u32, comptime mc: []const u8) []const u8 {
-    return "float acc[" ++ mc ++ "][OTPT][4] = {};\n" ++
+    return "float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\const device uint *wp = trellis_e + ((size_t)sg * (size_t)OT + ot) * PACKED_W;
         \\const device half *pbase = middle + sg * TILE;
@@ -6863,7 +6892,12 @@ pub fn downGroupedSource(comptime g: u32) [:0]const u8 {
     \\constexpr uint IT = uint(IDIM) / TILE;
     \\constexpr uint OT = uint(ODIM) / TILE;
     \\constexpr uint SGS = 4u;
-    \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
+    \\#else
+    \\constexpr uint OTPT_CAP = uint(OTPT);
+    \\#endif
+    \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
     \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
     \\const uint first = uint(threadgroup_position_in_grid.y);
     \\const uint sg = uint(simdgroup_index_in_threadgroup);
@@ -6984,7 +7018,7 @@ fn pairPreparedGroupedBody(comptime size: u32, comptime mc: []const u8) []const 
     \\  const device ushort *trellis = (proj == 0u) ? tg : tu;
     \\  device float *y = (proj == 0u) ? yg : yu;
     \\
-    ++ "  float acc[" ++ mc ++ "][OTPT][4] = {};\n" ++
+    ++ "  float acc[" ++ mc ++ "][OTPT_CAP][4] = {};\n" ++
         \\  const device uint *trellis_e = (const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * N);
         \\  const device uint *wp = trellis_e + ((size_t)(tk0 + sg) * (size_t)OT + ot) * PACKED_W;
         \\  const device half *pbase = prep + (size_t)proj * uint(IDIM) + (tk0 + sg) * TILE;
@@ -7012,7 +7046,12 @@ pub fn pairPreparedGroupedSource(comptime g: u32) [:0]const u8 {
         \\constexpr uint IT = uint(IDIM) / TILE;
         \\constexpr uint OT = uint(ODIM) / TILE;
         \\constexpr uint SGS = 4u;
-        \\threadgroup float partial[4 * 16 * uint(OTPT) * uint(GROUP)];
+        \\#ifdef SUSHI_METALLIB
+        \\constexpr uint OTPT_CAP = (uint(GROUP) <= 2u) ? 2u : 1u;
+        \\#else
+        \\constexpr uint OTPT_CAP = uint(OTPT);
+        \\#endif
+        \\threadgroup float partial[4 * 16 * OTPT_CAP * uint(GROUP)];
         \\const uint ot = uint(threadgroup_position_in_grid.x) * uint(OTPT);
         \\const uint first = uint(threadgroup_position_in_grid.y);
         \\const uint split = uint(threadgroup_position_in_grid.z);

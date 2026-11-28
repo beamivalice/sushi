@@ -486,7 +486,7 @@ fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass,
         .down_prepared => kernels.DOWN_PREPARED_SOURCE,
     };
     const d = std.mem.indexOf(u8, base, N_DECL) orelse return error.RateGroupSourceAnchor;
-    const a = if (down) std.mem.indexOf(u8, base, "float acc[OTPT][4] = {};") orelse return error.RateGroupSourceAnchor else std.mem.indexOf(u8, base, PAIR_LOOP) orelse return error.RateGroupSourceAnchor;
+    const a = if (down) std.mem.indexOf(u8, base, "float acc[OTPT_CAP][4] = {};") orelse return error.RateGroupSourceAnchor else std.mem.indexOf(u8, base, PAIR_LOOP) orelse return error.RateGroupSourceAnchor;
     // The pair body ends with its projection loop; the down body runs to the end.
     const z = if (down) base.len else std.mem.lastIndexOfScalar(u8, base, '}') orelse return error.RateGroupSourceAnchor;
     if (!(d < a and a < z)) return error.RateGroupSourceAnchor;
@@ -724,6 +724,7 @@ fn decodeLaunch(alloc: std.mem.Allocator, key: DecodeKey) !fuse.Launch {
     try ints.append(alloc, .{ .name = "IDIM", .value = key.in_dim });
     try ints.append(alloc, .{ .name = "ODIM", .value = key.out_dim });
     try ints.append(alloc, .{ .name = "FUNNEL", .value = @intFromBool(key.layout.funnel) });
+    std.debug.assert(key.layout.tiles == 1 or (key.group <= 2 and key.layout.tiles == 2));
     try ints.append(alloc, .{ .name = "OTPT", .value = key.layout.tiles });
     if (key.group > 0) {
         try ints.append(alloc, .{ .name = "GROUP", .value = key.group });
