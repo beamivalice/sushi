@@ -204,7 +204,8 @@ pub const REDUCE_SOURCE: [:0]const u8 = blk: {
         \\
     ;
     const with_finish = kernels.metalReplaceFound(gated, barrier, finish ++ barrier);
-    const r0 = kernels.metalReplaceFound(with_finish, "shared[yb + lane + 32u]", "shv[lane + 32u]");
+    const rc = kernels.metalReplaceFound(with_finish, "shared[yb + c]", "shv[c]");
+    const r0 = kernels.metalReplaceFound(rc, "shared[yb + lane + 32u]", "shv[lane + 32u]");
     const r1 = kernels.metalReplaceFound(r0, "shared[yb + lane + 64u]", "shv[lane + 64u]");
     const r2 = kernels.metalReplaceFound(r1, "shared[yb + lane + 96u]", "shv[lane + 96u]");
     break :blk "threadgroup T shv[128];\n" ++ kernels.metalReplaceFound(r2, "shared[yb + lane]", "shv[lane]");

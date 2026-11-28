@@ -1902,9 +1902,228 @@ pub const GROUP_WINDOW_SOURCE: [:0]const u8 =
 /// The most experts the window threadgroup holds, one thread each.
 pub const PREFILL_MAX_EXPERTS: u32 = 512;
 
+/// Pass 1 of the GPU counting sort for `experts <= PREFILL_MAX_EXPERTS`: each block of slots accumulates a
+/// per-expert histogram in threadgroup memory (`experts` bucket collects any out-of-range sentinel).
+pub const SORT_HIST_SOURCE: [:0]const u8 =
+    \\const uint tid = uint(thread_index_in_threadgroup);
+    \\const uint b = uint(threadgroup_position_in_grid.x);
+    \\const uint n = params[0];
+    \\const uint experts = params[1];
+    \\const uint chunk = params[3];
+    \\const uint stride = experts + 1u;
+    \\threadgroup atomic_uint h[513];
+    \\for (uint i = tid; i < stride; i += 256u) atomic_store_explicit(&h[i], 0u, memory_order_relaxed);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint lo = b * chunk;
+    \\const uint hi = min(lo + chunk, n);
+    \\for (uint i = lo + tid; i < hi; i += 256u) {
+    \\  const uint eid = uint(slots[i]);
+    \\  const uint key = eid < experts ? eid : experts;
+    \\  atomic_fetch_add_explicit(&h[key], 1u, memory_order_relaxed);
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\for (uint i = tid; i < stride; i += 256u) {
+    \\  hist[b * stride + i] = atomic_load_explicit(&h[i], memory_order_relaxed);
+    \\}
+;
+
+/// Pass 2: scans per-block histograms into per-block scatter offsets and builds the per-group `(starts, nlives)`
+/// window table in one 512-thread threadgroup using two-level simdgroup prefix sums.
+pub const SORT_SCAN_SOURCE: [:0]const u8 =
+    \\const uint tid = uint(thread_index_in_threadgroup);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\const uint n = params[0];
+    \\const uint experts = params[1];
+    \\const uint nblocks = params[2];
+    \\const uint groups = params[3];
+    \\const uint win = params[4];
+    \\const uint stride = experts + 1u;
+    \\const uint C = (n + win - 1u) / win;
+    \\const uint capacity = groups * C + experts;
+    \\for (uint i = tid; i < capacity; i += 512u) { starts[i] = 0u; nlives[i] = 0u; }
+    \\uint tot = 0u;
+    \\if (tid < experts) {
+    \\  for (uint b = 0u; b < nblocks; b++) {
+    \\    const uint c = hist[b * stride + tid];
+    \\    offsets[b * stride + tid] = tot;
+    \\    tot += c;
+    \\  }
+    \\}
+    \\const uint my_len = (tid < experts) ? tot : 0u;
+    \\const uint my_wc = (tid < experts) ? ((my_len + win - 1u) / win) : 0u;
+    \\const uint ex_len = simd_prefix_exclusive_sum(my_len);
+    \\const uint ex_wc = simd_prefix_exclusive_sum(my_wc);
+    \\threadgroup uint sg_len[16];
+    \\threadgroup uint sg_wc[16];
+    \\threadgroup uint wprefix[512];
+    \\threadgroup uint total_valid[1];
+    \\if (lane == 31u) {
+    \\  sg_len[sg] = ex_len + my_len;
+    \\  sg_wc[sg] = ex_wc + my_wc;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0u) {
+    \\  const uint vl = (lane < 16u) ? sg_len[lane] : 0u;
+    \\  const uint sl = simd_prefix_exclusive_sum(vl);
+    \\  if (lane < 16u) sg_len[lane] = sl;
+    \\  if (lane == 15u) total_valid[0] = sl + vl;
+    \\  const uint vw = (lane < 16u) ? sg_wc[lane] : 0u;
+    \\  const uint sw = simd_prefix_exclusive_sum(vw);
+    \\  if (lane < 16u) sg_wc[lane] = sw;
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint first = sg_len[sg] + ex_len;
+    \\wprefix[tid] = sg_wc[sg] + ex_wc;
+    \\threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    \\if (tid < experts) {
+    \\  for (uint b = 0u; b < nblocks; b++) offsets[b * stride + tid] += first;
+    \\  const uint group_first = tid - meta[tid * 8u + 7u];
+    \\  const uint woff = meta[tid * 8u + 3u] * C + group_first + (wprefix[tid] - wprefix[group_first]);
+    \\  for (uint i = 0u; i < my_wc; i++) {
+    \\    starts[woff + i] = first + i * win;
+    \\    nlives[woff + i] = min(win, my_len - i * win);
+    \\  }
+    \\}
+    \\if (tid == 0u) {
+    \\  uint acc = total_valid[0];
+    \\  for (uint b = 0u; b < nblocks; b++) {
+    \\    const uint c = hist[b * stride + experts];
+    \\    offsets[b * stride + experts] = acc;
+    \\    acc += c;
+    \\  }
+    \\}
+;
+
+/// Pass 3: scatters `(sorted, order, inverse, local)` in parallel across blocks using per-block offsets.
+pub const SORT_SCATTER_SOURCE: [:0]const u8 =
+    \\const uint tid = uint(thread_index_in_threadgroup);
+    \\const uint b = uint(threadgroup_position_in_grid.x);
+    \\const uint n = params[0];
+    \\const uint experts = params[1];
+    \\const uint chunk = params[3];
+    \\const uint stride = experts + 1u;
+    \\threadgroup atomic_uint off[513];
+    \\for (uint i = tid; i < stride; i += 256u) atomic_store_explicit(&off[i], offsets[b * stride + i], memory_order_relaxed);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\const uint lo = b * chunk;
+    \\const uint hi = min(lo + chunk, n);
+    \\for (uint i = lo + tid; i < hi; i += 256u) {
+    \\  const uint eid = uint(slots[i]);
+    \\  const uint key = eid < experts ? eid : experts;
+    \\  const uint pos = atomic_fetch_add_explicit(&off[key], 1u, memory_order_relaxed);
+    \\  sorted[pos] = eid;
+    \\  order[pos] = int(i);
+    \\  inverse[i] = pos;
+    \\  local[pos] = eid < experts ? meta[eid * 8u + 7u] : 0u;
+    \\}
+;
+
 var group_window_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sort_hist_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sort_scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var sort_scatter_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 const GroupWindows = struct { starts: mlx.mlx_array, nlives: mlx.mlx_array, inverse: mlx.mlx_array, local: mlx.mlx_array, per_all: c_int };
+
+const SortedWindows = struct {
+    sorted: mlx.mlx_array,
+    order_i: mlx.mlx_array,
+    w: GroupWindows,
+
+    fn deinit(self: *SortedWindows) void {
+        for ([_]mlx.mlx_array{ self.sorted, self.order_i, self.w.starts, self.w.nlives, self.w.inverse, self.w.local }) |a| {
+            if (a.ctx != null) _ = mlx.mlx_array_free(a);
+        }
+    }
+};
+
+/// Counting-sorts `slots` by expert id and builds `(sorted, order_i, starts, nlives, inverse, local)` in 3
+/// dispatches when `slots` is u32 and `rb.experts <= PREFILL_MAX_EXPERTS`, else falls back to `argsort + groupWindows`.
+fn sortAndWindows(s: mlx.mlx_stream, rb: *const Ragged, slots: mlx.mlx_array, n: c_int, win: c_int) !SortedWindows {
+    if (win <= 0) return error.BadExl3Shape;
+    const scope = host_side.enter(s);
+    defer scope.end();
+    if (n <= 0 or rb.experts == 0 or rb.experts > PREFILL_MAX_EXPERTS or mlx.mlx_array_dtype(slots) != .uint32) {
+        var order = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(order);
+        try mlx.check(mlx.mlx_argsort_axis(&order, slots, 0, s));
+        var order_i = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(order_i);
+        try mlx.check(mlx.mlx_astype(&order_i, order, .int32, s));
+        var sorted = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(sorted);
+        try mlx.check(mlx.mlx_take_axis(&sorted, slots, order, 0, s));
+        const w = try groupWindows(s, rb, sorted, order_i, n, win);
+        return .{ .sorted = sorted, .order_i = order_i, .w = w };
+    }
+    const experts: c_int = @intCast(rb.experts);
+    const stride: c_int = experts + 1;
+    const nblocks: c_int = @min(64, @max(1, @divTrunc(n + 1023, 1024)));
+    const chunk: c_int = @divTrunc(n + nblocks - 1, nblocks);
+    const per_all = @divTrunc(n + win - 1, win);
+    const capacity = @as(c_int, @intCast(rb.count)) * per_all + experts;
+
+    const p1 = [4]u32{ @intCast(n), @intCast(experts), @intCast(nblocks), @intCast(chunk) };
+    const p2 = [5]u32{ @intCast(n), @intCast(experts), @intCast(nblocks), @intCast(rb.count), @intCast(win) };
+    const p1_arr = try host_side.made(mlx.mlx_array_new_data(&p1, &.{4}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(p1_arr);
+    const p2_arr = try host_side.made(mlx.mlx_array_new_data(&p2, &.{5}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(p2_arr);
+
+    // Pass 1: per-block histograms
+    const c1 = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c1);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c1, &.{nblocks * stride}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c1, nblocks * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c1, 256, 1, 1));
+    const k1 = try kernels.getNamedKernel(&sort_hist_kernel, "sushi_exl3_rg_sort_hist", &.{ "slots", "params" }, &.{"hist"}, SORT_HIST_SOURCE, "");
+    const ov1 = try kernels.applyOuts(s, k1, &.{ slots, p1_arr }, c1, 1);
+    defer _ = mlx.mlx_vector_array_free(ov1);
+    const hist = try getOut(ov1, 0);
+    defer _ = mlx.mlx_array_free(hist);
+
+    // Pass 2: prefix scan + window table
+    const c2 = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c2);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &.{nblocks * stride}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &.{capacity}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c2, &.{capacity}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c2, 512, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c2, 512, 1, 1));
+    const k2 = try kernels.getNamedKernel(&sort_scan_kernel, "sushi_exl3_rg_sort_scan", &.{ "hist", "meta", "params" }, &.{ "offsets", "starts", "nlives" }, SORT_SCAN_SOURCE, "");
+    const ov2 = try kernels.applyOuts(s, k2, &.{ hist, rb.meta, p2_arr }, c2, 3);
+    defer _ = mlx.mlx_vector_array_free(ov2);
+    const offsets = try getOut(ov2, 0);
+    defer _ = mlx.mlx_array_free(offsets);
+
+    var out: SortedWindows = .{
+        .sorted = .{ .ctx = null },
+        .order_i = .{ .ctx = null },
+        .w = .{ .starts = .{ .ctx = null }, .nlives = .{ .ctx = null }, .inverse = .{ .ctx = null }, .local = .{ .ctx = null }, .per_all = per_all },
+    };
+    errdefer out.deinit();
+    out.w.starts = try getOut(ov2, 1);
+    out.w.nlives = try getOut(ov2, 2);
+
+    // Pass 3: parallel scatter of sorted, order, inverse, local
+    const c3 = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c3);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c3, &.{n}, 1, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c3, nblocks * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c3, 256, 1, 1));
+    const k3 = try kernels.getNamedKernel(&sort_scatter_kernel, "sushi_exl3_rg_sort_scatter", &.{ "slots", "offsets", "meta", "params" }, &.{ "sorted", "order", "inverse", "local" }, SORT_SCATTER_SOURCE, "");
+    const ov3 = try kernels.applyOuts(s, k3, &.{ slots, offsets, rb.meta, p1_arr }, c3, 4);
+    defer _ = mlx.mlx_vector_array_free(ov3);
+    out.sorted = try getOut(ov3, 0);
+    out.order_i = try getOut(ov3, 1);
+    out.w.inverse = try getOut(ov3, 2);
+    out.w.local = try getOut(ov3, 3);
+    return out;
+}
 
 /// The grid of a launch spreading `n` rows over threadgroups of `e` threads, whole threadgroups.
 fn groupWindowGrid(n: c_int, e: c_int) c_int {
@@ -2252,31 +2471,20 @@ fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: 
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
-    var order = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(order);
-    try mlx.check(mlx.mlx_argsort_axis(&order, slots, 0, s));
-    var order_i = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(order_i);
-    try mlx.check(mlx.mlx_astype(&order_i, order, .int32, s));
-    var sorted = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sorted);
-    try mlx.check(mlx.mlx_take_axis(&sorted, slots, order, 0, s));
-    const prep = try kernels.pairPrepareFromTokens(s, x, rb.suh[0], rb.suh[1], sorted, order_i, rb.hidden, n, topk);
+    const win = kernels.gemmWindowRows();
+    var sw = try sortAndWindows(s, rb, slots, n, win);
+    defer sw.deinit();
+    const prep = try kernels.pairPrepareFromTokens(s, x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i, rb.hidden, n, topk);
     defer _ = mlx.mlx_array_free(prep[0]);
     defer _ = mlx.mlx_array_free(prep[1]);
-    const win = kernels.gemmWindowRows();
-    const w = try groupWindows(s, rb, sorted, order_i, n, win);
-    defer for ([_]mlx.mlx_array{ w.starts, w.nlives, w.inverse, w.local }) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    const gu = try src.gateUpCombined(s, rb, prep[0], prep[1], sorted, &w, win);
+    const gu = try src.gateUpCombined(s, rb, prep[0], prep[1], sw.sorted, &sw.w, win);
     defer _ = mlx.mlx_array_free(gu.gate);
     defer _ = mlx.mlx_array_free(gu.up);
-    const mid = try kernels.midSwigluPrepWithLimit(s, gu.gate, gu.up, rb.svh[0], rb.svh[1], rb.suh[2], sorted, rb.inter, n, limit);
+    const mid = try kernels.midSwigluPrepWithLimit(s, gu.gate, gu.up, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit);
     defer _ = mlx.mlx_array_free(mid);
-    const d = try groupedGemm(s, mid, rb, 2, sorted, &w, win, null);
+    const d = try groupedGemm(s, mid, rb, 2, sw.sorted, &sw.w, win, null);
     defer _ = mlx.mlx_array_free(d);
-    return sorted_windows.finishSortedInverse(s, d, w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype orelse mlx.mlx_array_dtype(x));
+    return sorted_windows.finishSortedInverse(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype orelse mlx.mlx_array_dtype(x));
 }
 
 // ---- Prefill with the shared expert riding the routed launches ----
@@ -2768,20 +2976,14 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
     const rows = mlx.getShape(x)[0];
     const n = rows * topk;
     logEngaged(.prefill, rb, 0, 0);
-    var order = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(order);
-    try mlx.check(mlx.mlx_argsort_axis(&order, slots, 0, s));
-    var order_i = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(order_i);
-    try mlx.check(mlx.mlx_astype(&order_i, order, .int32, s));
-    var sorted = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(sorted);
-    try mlx.check(mlx.mlx_take_axis(&sorted, slots, order, 0, s));
+    const win = kernels.gemmWindowRows();
+    var sw = try sortAndWindows(s, rb, slots, n, win);
+    defer sw.deinit();
     const zeros = try zerosU32(s, rows);
     defer _ = mlx.mlx_array_free(zeros);
     const geo: PrefillGeo = .{ .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
 
-    const prep_ov = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sorted, order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, 4);
+    const prep_ov = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, 4);
     defer _ = mlx.mlx_vector_array_free(prep_ov);
     const prep_g = try getOut(prep_ov, 0);
     defer _ = mlx.mlx_array_free(prep_g);
@@ -2797,18 +2999,13 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
     const su = try sharedGemm(s, sprep_u, se.bank.up, se.dec, routed_dec, zeros, rows);
     defer _ = mlx.mlx_array_free(su);
 
-    const win = kernels.gemmWindowRows();
-    const w = try groupWindows(s, rb, sorted, order_i, n, win);
-    defer for ([_]mlx.mlx_array{ w.starts, w.nlives, w.inverse, w.local }) |a| {
-        _ = mlx.mlx_array_free(a);
-    };
-    var planes = try src.gateUp(s, rb, prep_g, prep_u, &w, win);
+    var planes = try src.gateUp(s, rb, prep_g, prep_u, &sw.w, win);
     defer planes.gate.deinit();
     defer planes.up.deinit();
 
     const gb = planes.gate.bound();
     const ub = planes.up.bound();
-    const mid_ov = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sorted, rb.meta }), &.{ sg, su, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, 2);
+    const mid_ov = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.meta }), &.{ sg, su, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, 2);
     defer _ = mlx.mlx_vector_array_free(mid_ov);
     const mid = try getOut(mid_ov, 0);
     defer _ = mlx.mlx_array_free(mid);
@@ -2817,9 +3014,9 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
 
     const sd = try sharedGemm(s, smid, se.bank.down, se.dec, routed_dec, zeros, rows);
     defer _ = mlx.mlx_array_free(sd);
-    var dp = try gemmPlanes(s, mid, rb, 2, &w, win, null);
+    var dp = try gemmPlanes(s, mid, rb, 2, &sw.w, win, null);
     defer dp.deinit();
-    const out = try prefillReduce(s, dp.bound(), w.inverse, rb, slots, scores, sd, se, rows, topk);
+    const out = try prefillReduce(s, dp.bound(), sw.w.inverse, rb, slots, scores, sd, se, rows, topk);
     prefill_folded += 1;
     return out;
 }
@@ -4473,5 +4670,322 @@ test "exl3 rate groups: Hy4 1536x1536 multi-row MoE engages prepared + group=2 a
         var cg = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cg);
         try t.expectEqualSlices(u8, want_bytes, try bytesOf(s, got, &cg));
+    }
+}
+
+fn verifySortAndWindowsCase(
+    alloc: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    experts: u32,
+    groups: usize,
+    slots_h: []const u32,
+    win: c_int,
+    check_ref: bool,
+    check_no_lend: bool,
+) !void {
+    const t = std.testing;
+    const n = slots_h.len;
+    var rb: Ragged = .{ .count = groups, .experts = experts };
+    const meta_h = try alloc.alloc(u32, @as(usize, experts) * META_WORDS);
+    defer alloc.free(meta_h);
+    @memset(meta_h, 0);
+    var base: u32 = 0;
+    for (0..groups) |g| {
+        const rem = experts - base;
+        const g_left: u32 = @intCast(groups - g);
+        const cnt: u32 = if (g + 1 == groups) rem else @max(1, rem / g_left);
+        rb.base[g] = base;
+        rb.experts_of[g] = cnt;
+        for (0..cnt) |loc| {
+            const e = base + @as(u32, @intCast(loc));
+            meta_h[@as(usize, e) * META_WORDS + 3] = @intCast(g);
+            meta_h[@as(usize, e) * META_WORDS + 7] = @intCast(loc);
+        }
+        base += cnt;
+    }
+    try t.expectEqual(experts, base);
+    rb.meta = try metaTable(s, meta_h);
+    defer _ = mlx.mlx_array_free(rb.meta);
+
+    const slots_arr = blk: {
+        const scope = host_side.enter(s);
+        defer scope.end();
+        break :blk try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &[_]c_int{@intCast(n)}, 1, .uint32));
+    };
+    defer _ = mlx.mlx_array_free(slots_arr);
+
+    const lends0 = mlx.engine.stats().lends;
+    var sw = try sortAndWindows(s, &rb, slots_arr, @intCast(n), win);
+    defer sw.deinit();
+    for ([_]mlx.mlx_array{ sw.sorted, sw.order_i, sw.w.starts, sw.w.nlives, sw.w.inverse, sw.w.local }) |a|
+        try mlx.check(mlx.mlx_array_eval(a));
+    if (check_no_lend) try t.expectEqual(lends0, mlx.engine.stats().lends);
+
+    const sorted = (mlx.mlx_array_data_uint32(sw.sorted) orelse return error.Unreadable)[0..n];
+    const order = (mlx.mlx_array_data_int32(sw.order_i) orelse return error.Unreadable)[0..n];
+    const inv = (mlx.mlx_array_data_uint32(sw.w.inverse) orelse return error.Unreadable)[0..n];
+    const loc = (mlx.mlx_array_data_uint32(sw.w.local) orelse return error.Unreadable)[0..n];
+    const cap = mlx.mlx_array_size(sw.w.starts);
+    const st = (mlx.mlx_array_data_uint32(sw.w.starts) orelse return error.Unreadable)[0..cap];
+    const nl = (mlx.mlx_array_data_uint32(sw.w.nlives) orelse return error.Unreadable)[0..cap];
+
+    var valid_count: usize = 0;
+    for (slots_h) |e| if (e < experts) {
+        valid_count += 1;
+    };
+    for (0..n) |pos| {
+        const orig: usize = @intCast(order[pos]);
+        try t.expect(orig < n);
+        try t.expectEqual(@as(u32, @intCast(pos)), inv[orig]);
+        try t.expectEqual(slots_h[orig], sorted[pos]);
+        if (pos < valid_count) {
+            try t.expect(sorted[pos] < experts);
+            if (pos > 0) try t.expect(sorted[pos - 1] <= sorted[pos]);
+            try t.expectEqual(meta_h[@as(usize, sorted[pos]) * META_WORDS + 7], loc[pos]);
+        } else {
+            try t.expect(sorted[pos] >= experts);
+            try t.expectEqual(@as(u32, 0), loc[pos]);
+        }
+    }
+
+    if (check_ref) {
+        var r_ord = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r_ord);
+        try mlx.check(mlx.mlx_argsort_axis(&r_ord, slots_arr, 0, s));
+        var r_ord_i = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r_ord_i);
+        try mlx.check(mlx.mlx_astype(&r_ord_i, r_ord, .int32, s));
+        var r_sorted = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r_sorted);
+        try mlx.check(mlx.mlx_take_axis(&r_sorted, slots_arr, r_ord, 0, s));
+        const rw = try groupWindows(s, &rb, r_sorted, r_ord_i, @intCast(n), win);
+        defer for ([_]mlx.mlx_array{ rw.starts, rw.nlives, rw.inverse, rw.local }) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
+        try mlx.check(mlx.mlx_array_eval(rw.starts));
+        try mlx.check(mlx.mlx_array_eval(rw.nlives));
+        const rst = (mlx.mlx_array_data_uint32(rw.starts) orelse return error.Unreadable)[0..cap];
+        const rnl = (mlx.mlx_array_data_uint32(rw.nlives) orelse return error.Unreadable)[0..cap];
+        try t.expectEqualSlices(u32, rst, st);
+        try t.expectEqualSlices(u32, rnl, nl);
+    } else {
+        const counts = try alloc.alloc(u32, experts);
+        defer alloc.free(counts);
+        @memset(counts, 0);
+        for (slots_h) |e| if (e < experts) {
+            counts[e] += 1;
+        };
+        const per_all: usize = (n + @as(usize, @intCast(win)) - 1) / @as(usize, @intCast(win));
+        var first: u32 = 0;
+        for (0..groups) |g| {
+            var wi: usize = g * per_all + rb.base[g];
+            const end_w: usize = wi + per_all + rb.experts_of[g];
+            for (rb.base[g]..rb.base[g] + rb.experts_of[g]) |e| {
+                const cnt = counts[e];
+                var off: u32 = 0;
+                while (off < cnt) : (off += @intCast(win)) {
+                    try t.expectEqual(first + off, st[wi]);
+                    try t.expectEqual(@min(@as(u32, @intCast(win)), cnt - off), nl[wi]);
+                    wi += 1;
+                }
+                first += cnt;
+            }
+            while (wi < end_w) : (wi += 1) {
+                try t.expectEqual(@as(u32, 0), st[wi]);
+                try t.expectEqual(@as(u32, 0), nl[wi]);
+            }
+        }
+    }
+}
+
+test "exl3 rate groups: sortAndWindows matches groupWindows across expert counts, huge slot counts, sentinels, multi-group masks, and engine stream" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const alloc = t.allocator;
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+
+    var prng = std.Random.DefaultPrng.init(0x5047_b00b);
+    const rnd = prng.random();
+
+    for ([_]bool{ false, true }) |on_engine| {
+        mlx.engine.enabled = on_engine;
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+
+        // Boundary expert counts (1, 8, 16, 256 Qwen4, 288 GLM, 384 DS41, 512 Hy4) and group splits.
+        const e_cases = [_]struct { e: u32, g: usize, n: usize, win: c_int }{
+            .{ .e = 1, .g = 1, .n = 1, .win = 32 },
+            .{ .e = 1, .g = 1, .n = 33, .win = 32 },
+            .{ .e = 8, .g = 2, .n = 31, .win = 32 },
+            .{ .e = 16, .g = 4, .n = 1025, .win = 64 },
+            .{ .e = 256, .g = 4, .n = 2049, .win = 32 },
+            .{ .e = 288, .g = 3, .n = 1500, .win = 64 },
+            .{ .e = 384, .g = 5, .n = 4096, .win = 64 },
+            .{ .e = 512, .g = 8, .n = 4096, .win = 64 },
+        };
+        for (e_cases) |c| {
+            const buf = try alloc.alloc(u32, c.n);
+            defer alloc.free(buf);
+            // Sparse active set with duplicates + sentinels (both `experts` and `0xffffffff`).
+            for (buf, 0..) |*v, i| {
+                if (i % 19 == 0) {
+                    v.* = if (i % 38 == 0) c.e else 0xffffffff;
+                } else {
+                    // Leave some experts empty on purpose.
+                    const raw = rnd.intRangeLessThan(u32, 0, c.e);
+                    v.* = if (c.e > 4 and (raw & 3) == 1) raw - 1 else raw;
+                }
+            }
+            try verifySortAndWindowsCase(alloc, s, c.e, c.g, buf, c.win, !on_engine, on_engine);
+        }
+
+        // Single-slot sentinel, all-sentinel, and all-same-expert patterns.
+        try verifySortAndWindowsCase(alloc, s, 16, 2, &.{0xffffffff}, 32, !on_engine, on_engine);
+        const all_sent = try alloc.alloc(u32, 137);
+        defer alloc.free(all_sent);
+        for (all_sent, 0..) |*v, i| v.* = if ((i & 1) == 0) 64 else 0xffffffff;
+        try verifySortAndWindowsCase(alloc, s, 64, 4, all_sent, 32, !on_engine, on_engine);
+
+        const all_same = try alloc.alloc(u32, 2051);
+        defer alloc.free(all_same);
+        @memset(all_same, 37);
+        try verifySortAndWindowsCase(alloc, s, 256, 4, all_same, 64, !on_engine, on_engine);
+
+        // Huge slot counts exercising 64-block multi-stride loop: 8192*10=81,920 and 16384*8=131,072.
+        for ([_]usize{ 8192 * 10, 16384 * 8 }) |big_n| {
+            const big = try alloc.alloc(u32, big_n);
+            defer alloc.free(big);
+            for (big, 0..) |*v, i| {
+                if (i % 997 == 0) {
+                    v.* = 0xffffffff;
+                } else if (big_n == 8192 * 10 and i < 10000) {
+                    v.* = 511; // heavy hot expert crossing many blocks
+                } else {
+                    v.* = rnd.intRangeLessThan(u32, 0, 512);
+                }
+            }
+            try verifySortAndWindowsCase(alloc, s, 512, 4, big, 64, false, on_engine);
+        }
+    }
+
+    // Fallback tests: `experts > 512` returns Exl3RaggedPrefillExperts; `int32` slots uses argsort+groupWindows.
+    mlx.engine.enabled = false;
+    const ms = mlx.gpuStream();
+    {
+        var rb513: Ragged = .{ .count = 1, .experts = PREFILL_MAX_EXPERTS + 1 };
+        const one_slot = [_]u32{0};
+        const sa = try host_side.made(mlx.mlx_array_new_data(&one_slot, &.{1}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(sa);
+        try t.expectError(error.Exl3RaggedPrefillExperts, sortAndWindows(ms, &rb513, sa, 1, 32));
+    }
+    {
+        var meta16: [16 * META_WORDS]u32 = @splat(0);
+        for (0..16) |e| meta16[e * META_WORDS + 7] = @intCast(e);
+        var rb16: Ragged = .{ .count = 1, .experts = 16 };
+        rb16.meta = try metaTable(ms, &meta16);
+        defer _ = mlx.mlx_array_free(rb16.meta);
+        const i32_slots = [_]i32{ 5, 2, 5, 0, 2 };
+        const sa = try host_side.made(mlx.mlx_array_new_data(&i32_slots, &.{i32_slots.len}, 1, .int32));
+        defer _ = mlx.mlx_array_free(sa);
+        var sw = try sortAndWindows(ms, &rb16, sa, i32_slots.len, 32);
+        defer sw.deinit();
+        try mlx.check(mlx.mlx_array_eval(sw.sorted));
+        const got = (mlx.mlx_array_data_int32(sw.sorted) orelse return error.Unreadable)[0..i32_slots.len];
+        try t.expectEqualSlices(i32, &.{ 0, 2, 2, 5, 5 }, got);
+    }
+}
+
+test "exl3 rate groups: shared_trellis 4-SG reduce matches gated separate reduce across topk 1..10 and odd 128-block dim" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const alloc = t.allocator;
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+
+    var prng = std.Random.DefaultPrng.init(0x574e_1115);
+    const rnd = prng.random();
+    const experts: usize = 16;
+    const dim: c_int = 384; // odd multiple of 128 (3 blocks)
+    const nsplit: c_int = 4;
+
+    for ([_]bool{ false, true }) |on_engine| {
+        mlx.engine.enabled = on_engine;
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = host_side.enter(s);
+        defer scope.end();
+
+        const svh_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+        defer alloc.free(svh_h);
+        for (svh_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+        const ssvh_h = try alloc.alloc(u16, @intCast(dim));
+        defer alloc.free(ssvh_h);
+        for (ssvh_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.5);
+
+        const svh = try host_side.made(mlx.mlx_array_new_data(svh_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(svh);
+        const ssvh = try host_side.made(mlx.mlx_array_new_data(ssvh_h.ptr, &.{ 1, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(ssvh);
+
+        for ([_]c_int{ 1, 2, 3, 4, 6, 8, 10 }) |topk| {
+            for ([_]c_int{ 1, 3 }) |rows| {
+                const nslots: usize = @intCast(rows * topk);
+                const inner_h = try alloc.alloc(u16, nslots * @as(usize, @intCast(dim)));
+                defer alloc.free(inner_h);
+                for (inner_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 2.0);
+                const slots_h = try alloc.alloc(u32, nslots);
+                defer alloc.free(slots_h);
+                for (slots_h) |*v| v.* = rnd.intRangeLessThan(u32, 0, experts);
+                const sc_h = try alloc.alloc(f32, nslots);
+                defer alloc.free(sc_h);
+                for (sc_h) |*v| v.* = 0.05 + rnd.float(f32) * 0.4;
+                const spart_h = try alloc.alloc(f32, @intCast(rows * nsplit * dim));
+                defer alloc.free(spart_h);
+                for (spart_h) |*v| v.* = (rnd.float(f32) * 2 - 1) * 1.5;
+                const gate_f = try alloc.alloc(f32, @intCast(rows));
+                defer alloc.free(gate_f);
+                for (gate_f, 0..) |*v, i| v.* = if ((i & 1) == 0) -0.7 else 1.25;
+
+                const inner = try host_side.made(mlx.mlx_array_new_data(inner_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(inner);
+                const slots = try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                defer _ = mlx.mlx_array_free(slots);
+                const sc = try host_side.made(mlx.mlx_array_new_data(sc_h.ptr, &.{@intCast(nslots)}, 1, .float32));
+                defer _ = mlx.mlx_array_free(sc);
+                const spart = try host_side.made(mlx.mlx_array_new_data(spart_h.ptr, &.{ rows * nsplit, dim }, 2, .float32));
+                defer _ = mlx.mlx_array_free(spart);
+                const gate_f32 = try host_side.made(mlx.mlx_array_new_data(gate_f.ptr, &.{rows}, 1, .float32));
+                defer _ = mlx.mlx_array_free(gate_f32);
+                const gate = try cast(s, gate_f32, .bfloat16);
+                defer _ = mlx.mlx_array_free(gate);
+
+                // Reference: finish shared partials with ROWS_FINISH_SOURCE, then gated-shared reduce.
+                const fin_cfg = mlx.mlx_fast_metal_kernel_config_new();
+                defer _ = mlx.mlx_fast_metal_kernel_config_free(fin_cfg);
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(fin_cfg, &.{ rows, dim }, 2, .bfloat16));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(fin_cfg, "OutT", .bfloat16));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(fin_cfg, @divExact(dim, 128) * 32, rows, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(fin_cfg, 32, 1, 1));
+                inline for (.{ "ODIM", "ROWS", "NSPLIT", "SB1", "SB2", "SB3" }, .{ dim, rows, nsplit, dim, dim, dim }) |nm, val|
+                    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(fin_cfg, nm, val));
+                var fin_k_slot: ?mlx.mlx_fast_metal_kernel = null;
+                const fin_k = try kernels.getNamedKernel(&fin_k_slot, "sushi_exl3_rows_finish", &.{ "part", "svh" }, &.{"y"}, project_rows.ROWS_FINISH_SOURCE, project_rows.ROWS_HELPERS);
+                defer _ = mlx.mlx_fast_metal_kernel_free(fin_k);
+                const fin_ov = try kernels.applyOuts(s, fin_k, &.{ spart, ssvh }, fin_cfg, 1);
+                defer _ = mlx.mlx_vector_array_free(fin_ov);
+                const shared_fin = try getOut(fin_ov, 0);
+                defer _ = mlx.mlx_array_free(shared_fin);
+
+                const want = try kernels.downFinishReduceGatedShared(s, inner, svh, slots, sc, dim, rows, topk, shared_fin, gate);
+                defer _ = mlx.mlx_array_free(want);
+                const got = try shared_trellis.reduce(s, inner, svh, slots, sc, dim, rows, topk, spart, ssvh, nsplit, gate);
+                defer _ = mlx.mlx_array_free(got);
+
+                var cw = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cw);
+                var cg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cg);
+                try t.expectEqualSlices(u8, try bytesOf(s, want, &cw), try bytesOf(s, got, &cg));
+            }
+        }
     }
 }

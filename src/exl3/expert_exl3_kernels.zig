@@ -1070,6 +1070,81 @@ pub const TOKEN_PAIR_PREPARE_SOURCE: [:0]const u8 =
     \\yu[yb + lane + 96u] = half((s1 - s3) * sc);
 ;
 
+/// Multi-row (4 SGs x 8 rows = 32 rows/TG) `TOKEN_PAIR_PREPARE_SOURCE` caching `suhg`/`suhu` across
+/// consecutive sorted slots of the same expert; bit-exact with `TOKEN_PAIR_PREPARE_SOURCE`.
+pub const TOKEN_PAIR_PREPARE_MULTI_SOURCE: [:0]const u8 =
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint nslots = uint(slots_shape[0]);
+    \\const uint base = block * 128u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const float sc = 0.08838834764831845f;
+    \\uint prev_eid = 0xffffffffu;
+    \\float4 shg = 0.0f;
+    \\float4 shu = 0.0f;
+    \\for (uint r = 0u; r < 8u; r++) {
+    \\  const uint slot = slot0 + r * 4u;
+    \\  if (slot >= nslots) break;
+    \\  const uint eid = uint(slots[slot]);
+    \\  if (eid >= uint(suhg_shape[0])) continue;
+    \\  if (eid != prev_eid) {
+    \\    prev_eid = eid;
+    \\    const size_t sb = (size_t)eid * (size_t)(IDIM) + base;
+    \\    shg = float4(float(suhg[sb + lane]), float(suhg[sb + lane + 32u]), float(suhg[sb + lane + 64u]), float(suhg[sb + lane + 96u]));
+    \\    shu = float4(float(suhu[sb + lane]), float(suhu[sb + lane + 32u]), float(suhu[sb + lane + 64u]), float(suhu[sb + lane + 96u]));
+    \\  }
+    \\  const uint orig = uint(order[slot]);
+    \\  const uint row = orig / uint(TOPK);
+    \\  const size_t xb = (size_t)row * (size_t)(IDIM) + base;
+    \\  const size_t yb = (size_t)slot * (size_t)(IDIM) + base;
+    \\  const float x0 = float(x[xb + lane]);
+    \\  const float x1 = float(x[xb + lane + 32u]);
+    \\  const float x2 = float(x[xb + lane + 64u]);
+    \\  const float x3 = float(x[xb + lane + 96u]);
+    \\  float4 v = float4(x0 * shg.x, x1 * shg.y, x2 * shg.z, x3 * shg.w);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  float s0 = v.x + v.y;
+    \\  float s1 = v.x - v.y;
+    \\  float s2 = v.z + v.w;
+    \\  float s3 = v.z - v.w;
+    \\  yg[yb + lane] = half((s0 + s2) * sc);
+    \\  yg[yb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yg[yb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yg[yb + lane + 96u] = half((s1 - s3) * sc);
+    \\  v = float4(x0 * shu.x, x1 * shu.y, x2 * shu.z, x3 * shu.w);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  s0 = v.x + v.y;
+    \\  s1 = v.x - v.y;
+    \\  s2 = v.z + v.w;
+    \\  s3 = v.z - v.w;
+    \\  yu[yb + lane] = half((s0 + s2) * sc);
+    \\  yu[yb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yu[yb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yu[yb + lane + 96u] = half((s1 - s3) * sc);
+    \\}
+;
+
 pub const TOKEN_SCATTER_SOURCE: [:0]const u8 =
     \\uint col = uint(thread_position_in_grid.x);
     \\uint slot = uint(thread_position_in_grid.y);
@@ -1662,7 +1737,8 @@ fn innerGemmSortedWinAlign(
     aligned: bool,
 ) !mlx.mlx_array {
     const xsh = mlx.getShape(x);
-    if (xsh.len != 2) return error.BadExl3Shape;
+    const tsh = mlx.getShape(trellis);
+    if (xsh.len != 2 or tsh.len != 4) return error.BadExl3Shape;
     if (win <= 0 or win > GEMM_WINDOW_MAX_ROWS) return error.BadExl3Shape;
     const tab = try gemmWindowTable(s, eids, xsh[0], win, aligned);
     defer _ = mlx.mlx_array_free(tab.starts);
@@ -2650,6 +2726,120 @@ pub const MID_SOURCE: [:0]const u8 =
     \\yd[xb + lane + 96u] = half((s1 - s3) * sc);
 ;
 
+/// Multi-row (4 SGs x 8 rows = 32 rows/TG) `MID_SOURCE` caching `svhg`/`svhu`/`suhd` across
+/// consecutive sorted slots of the same expert; bit-exact with `MID_SOURCE`.
+pub const MID_MULTI_SOURCE: [:0]const u8 =
+    \\const uint block = uint(threadgroup_position_in_grid.x);
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const uint nslots = uint(slots_shape[0]);
+    \\const uint base = block * 128u;
+    \\const uint slot0 = uint(threadgroup_position_in_grid.y) * 32u + sg;
+    \\const float sc = 0.08838834764831845f;
+    \\uint prev_eid = 0xffffffffu;
+    \\float4 shg = 0.0f;
+    \\float4 shu = 0.0f;
+    \\float4 shd = 0.0f;
+    \\for (uint r = 0u; r < 8u; r++) {
+    \\  const uint slot = slot0 + r * 4u;
+    \\  if (slot >= nslots) break;
+    \\  const uint eid = uint(slots[slot]);
+    \\  if (eid >= uint(svhg_shape[0])) continue;
+    \\  if (eid != prev_eid) {
+    \\    prev_eid = eid;
+    \\    const size_t sb = (size_t)eid * (size_t)(ODIM) + base;
+    \\    shg = float4(float(svhg[sb + lane]), float(svhg[sb + lane + 32u]), float(svhg[sb + lane + 64u]), float(svhg[sb + lane + 96u]));
+    \\    shu = float4(float(svhu[sb + lane]), float(svhu[sb + lane + 32u]), float(svhu[sb + lane + 64u]), float(svhu[sb + lane + 96u]));
+    \\    shd = float4(float(suhd[sb + lane]), float(suhd[sb + lane + 32u]), float(suhd[sb + lane + 64u]), float(suhd[sb + lane + 96u]));
+    \\  }
+    \\  const size_t xb = (size_t)slot * (size_t)(ODIM) + base;
+    \\  float4 v = float4(float(ig[xb + lane]), float(ig[xb + lane + 32u]), float(ig[xb + lane + 64u]), float(ig[xb + lane + 96u]));
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  float s0 = v.x + v.y;
+    \\  float s1 = v.x - v.y;
+    \\  float s2 = v.z + v.w;
+    \\  float s3 = v.z - v.w;
+    \\  float g0 = (s0 + s2) * sc * shg.x;
+    \\  float g1 = (s1 + s3) * sc * shg.y;
+    \\  float g2 = (s0 - s2) * sc * shg.z;
+    \\  float g3 = (s1 - s3) * sc * shg.w;
+    \\  v = float4(float(iu[xb + lane]), float(iu[xb + lane + 32u]), float(iu[xb + lane + 64u]), float(iu[xb + lane + 96u]));
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  s0 = v.x + v.y;
+    \\  s1 = v.x - v.y;
+    \\  s2 = v.z + v.w;
+    \\  s3 = v.z - v.w;
+    \\  float u0 = (s0 + s2) * sc * shu.x;
+    \\  float u1 = (s1 + s3) * sc * shu.y;
+    \\  float u2 = (s0 - s2) * sc * shu.z;
+    \\  float u3 = (s1 - s3) * sc * shu.w;
+    \\  if constexpr (CLAMP_LIMIT > 0) {
+    \\    g0 = min(g0, float(CLAMP_LIMIT)); g1 = min(g1, float(CLAMP_LIMIT));
+    \\    g2 = min(g2, float(CLAMP_LIMIT)); g3 = min(g3, float(CLAMP_LIMIT));
+    \\    u0 = clamp(u0, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    u1 = clamp(u1, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    u2 = clamp(u2, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\    u3 = clamp(u3, -float(CLAMP_LIMIT), float(CLAMP_LIMIT));
+    \\  }
+    \\  const float ysig0 = 1 / (1 + exp(abs(g0)));
+    \\  const float ysig1 = 1 / (1 + exp(abs(g1)));
+    \\  const float ysig2 = 1 / (1 + exp(abs(g2)));
+    \\  const float ysig3 = 1 / (1 + exp(abs(g3)));
+    \\  const float sig0 = (g0 < 0) ? ysig0 : 1 - ysig0;
+    \\  const float sig1 = (g1 < 0) ? ysig1 : 1 - ysig1;
+    \\  const float sig2 = (g2 < 0) ? ysig2 : 1 - ysig2;
+    \\  const float sig3 = (g3 < 0) ? ysig3 : 1 - ysig3;
+    \\  const float silu0 = g0 * sig0;
+    \\  const float silu1 = g1 * sig1;
+    \\  const float silu2 = g2 * sig2;
+    \\  const float silu3 = g3 * sig3;
+    \\  const float h0 = silu0 * u0;
+    \\  const float h1 = silu1 * u1;
+    \\  const float h2 = silu2 * u2;
+    \\  const float h3 = silu3 * u3;
+    \\  v = float4(h0 * shd.x, h1 * shd.y, h2 * shd.z, h3 * shd.w);
+    \\  for (ushort bit = 1u; bit <= 16u; bit <<= 1u) {
+    \\    const float p0 = simd_shuffle_xor(v.x, bit);
+    \\    const float p1 = simd_shuffle_xor(v.y, bit);
+    \\    const float p2 = simd_shuffle_xor(v.z, bit);
+    \\    const float p3 = simd_shuffle_xor(v.w, bit);
+    \\    const bool lower = (lane & bit) == 0u;
+    \\    v.x = lower ? v.x + p0 : p0 - v.x;
+    \\    v.y = lower ? v.y + p1 : p1 - v.y;
+    \\    v.z = lower ? v.z + p2 : p2 - v.z;
+    \\    v.w = lower ? v.w + p3 : p3 - v.w;
+    \\  }
+    \\  s0 = v.x + v.y;
+    \\  s1 = v.x - v.y;
+    \\  s2 = v.z + v.w;
+    \\  s3 = v.z - v.w;
+    \\  yd[xb + lane] = half((s0 + s2) * sc);
+    \\  yd[xb + lane + 32u] = half((s1 + s3) * sc);
+    \\  yd[xb + lane + 64u] = half((s0 - s2) * sc);
+    \\  yd[xb + lane + 96u] = half((s1 - s3) * sc);
+    \\}
+;
+
 pub const REDUCE_SOURCE: [:0]const u8 =
     \\threadgroup float vals[uint(TOPK) * 128u];
     \\uint block = uint(threadgroup_position_in_grid.x);
@@ -2683,7 +2873,17 @@ pub const REDUCE_SOURCE: [:0]const u8 =
     \\vals[sg * 128u + lane + 64u] = (s0 - s2) * scv * float(svh[sb + lane + 64u]);
     \\vals[sg * 128u + lane + 96u] = (s1 - s3) * scv * float(svh[sb + lane + 96u]);
     \\threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\if (sg == 0u) {
+    \\if (uint(TOPK) >= 4u) {
+    \\  if (sg < 4u) {
+    \\    const uint c = sg * 32u + lane;
+    \\    float a = 0.0f;
+    \\    for (uint k = 0u; k < uint(TOPK); k++) {
+    \\      a += vals[k * 128u + c] * float(sc[row * uint(TOPK) + k]);
+    \\    }
+    \\    const size_t yb = (size_t)row * (size_t)(ODIM) + base;
+    \\    y[yb + c] = T(a);
+    \\  }
+    \\} else if (sg == 0u) {
     \\  float a0 = 0.0f;
     \\  float a1 = 0.0f;
     \\  float a2 = 0.0f;
@@ -2710,14 +2910,14 @@ pub const REDUCE_SHARED_SOURCE: [:0]const u8 = blk: {
         \\  y[yb + lane + 64u] = T(a2);
         \\  y[yb + lane + 96u] = T(a3);
     ;
-    const at = std.mem.indexOf(u8, REDUCE_SOURCE, stores).?;
     // Preserve the separate routed store's rounding before the shared addition.
-    break :blk REDUCE_SOURCE[0..at] ++
+    const r0 = metalReplaceFound(REDUCE_SOURCE, "    y[yb + c] = T(a);", "    y[yb + c] = T(float(T(a)) + float(shared[yb + c]));");
+    break :blk metalReplaceFound(r0, stores,
         \\  y[yb + lane] = T(float(T(a0)) + float(shared[yb + lane]));
         \\  y[yb + lane + 32u] = T(float(T(a1)) + float(shared[yb + lane + 32u]));
         \\  y[yb + lane + 64u] = T(float(T(a2)) + float(shared[yb + lane + 64u]));
         \\  y[yb + lane + 96u] = T(float(T(a3)) + float(shared[yb + lane + 96u]));
-    ++ REDUCE_SOURCE[at + stores.len ..];
+    );
 };
 
 /// `shared` is the shared expert's raw down projection and `gate[row]` its gate logit, both T = bf16. The gate and the
@@ -2729,8 +2929,14 @@ pub const REDUCE_GATED_SHARED_SOURCE: [:0]const u8 = blk: {
         \\  y[yb + lane + 64u] = T(a2);
         \\  y[yb + lane + 96u] = T(a3);
     ;
-    const at = std.mem.indexOf(u8, REDUCE_SOURCE, stores).?;
-    break :blk REDUCE_SOURCE[0..at] ++
+    const r0 = metalReplaceFound(REDUCE_SOURCE, "    y[yb + c] = T(a);",
+        \\    const T lg = gate[row];
+        \\    const T ex = T(metal::precise::exp(float(metal::abs(lg))));
+        \\    const T rc = T(1.0f / float(T(1.0f + float(ex))));
+        \\    const float sig = float(lg < T(0.0f) ? rc : T(1.0f - float(rc)));
+        \\    y[yb + c] = T(float(T(a)) + float(T(sig * float(shared[yb + c]))));
+    );
+    break :blk metalReplaceFound(r0, stores,
         \\  const T lg = gate[row];
         \\  const T ex = T(metal::precise::exp(float(metal::abs(lg))));
         \\  const T rc = T(1.0f / float(T(1.0f + float(ex))));
@@ -2739,7 +2945,7 @@ pub const REDUCE_GATED_SHARED_SOURCE: [:0]const u8 = blk: {
         \\  y[yb + lane + 32u] = T(float(T(a1)) + float(T(sig * float(shared[yb + lane + 32u]))));
         \\  y[yb + lane + 64u] = T(float(T(a2)) + float(T(sig * float(shared[yb + lane + 64u]))));
         \\  y[yb + lane + 96u] = T(float(T(a3)) + float(T(sig * float(shared[yb + lane + 96u]))));
-    ++ REDUCE_SOURCE[at + stores.len ..];
+    );
 };
 
 const FunnelArm = enum { pair, fused_mid_down, prepared_down, nax, simdmat };
@@ -2867,8 +3073,8 @@ pub fn midSwigluPrepWithLimit(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_
         const sh = [_]c_int{ nslots, dim };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .float16));
         const blocks = @divExact(dim, 128);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * blocks, nslots, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * blocks, @divTrunc(nslots + 31, 32), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "ODIM", dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "CLAMP_LIMIT", limit));
         mid_cfgs.put(key, c);
@@ -2876,7 +3082,7 @@ pub fn midSwigluPrepWithLimit(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_
     };
     const ins = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
     const outs = [_][*:0]const u8{"yd"};
-    const kernel = try getNamedKernel(&mid_kernel, "sushi_exl3_mid_swiglu", &ins, &outs, MID_SOURCE, "");
+    const kernel = try getNamedKernel(&mid_kernel, "sushi_exl3_mid_swiglu", &ins, &outs, MID_MULTI_SOURCE, "");
     const ov = try applyOuts(s, kernel, &.{ ig, iu, svhg, svhu, suhd, slots }, cfg, 1);
     defer _ = mlx.mlx_vector_array_free(ov);
     var a = mlx.mlx_array_new();
@@ -2957,8 +3163,8 @@ pub fn pairPrepareFromTokens(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .float16));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &sh, 2, .float16));
         const blocks = @divExact(in_dim, 128);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * blocks, nslots, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 128 * blocks, @divTrunc(nslots + 31, 32), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 128, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "IDIM", in_dim));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOPK", topk));
         token_pair_prep_cfgs.put(key, c);
@@ -2967,9 +3173,9 @@ pub fn pairPrepareFromTokens(s: mlx.mlx_stream, x: mlx.mlx_array, suhg: mlx.mlx_
     const ins = [_][*:0]const u8{ "x", "suhg", "suhu", "slots", "order" };
     const outs = [_][*:0]const u8{ "yg", "yu" };
     const kernel = if (order != null)
-        try getNamedKernel(&token_pair_prepare_kernel, "sushi_exl3_token_pair_prepare", &ins, &outs, TOKEN_PAIR_PREPARE_SOURCE, "")
+        try getNamedKernel(&token_pair_prepare_kernel, "sushi_exl3_token_pair_prepare", &ins, &outs, TOKEN_PAIR_PREPARE_MULTI_SOURCE, "")
     else
-        try getNamedKernel(&token_pair_unsorted_kernel, "sushi_exl3_token_pair_unsorted", ins[0..4], &outs, metalReplaceFound(TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
+        try getNamedKernel(&token_pair_unsorted_kernel, "sushi_exl3_token_pair_unsorted", ins[0..4], &outs, metalReplaceFound(TOKEN_PAIR_PREPARE_MULTI_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
     const ov = if (order) |sorted|
         try applyOuts(s, kernel, &.{ x, suhg, suhu, slots, sorted }, cfg, 2)
     else
@@ -8957,6 +9163,395 @@ test "exl3 GLM one-row decode chain equals the lane chain to the byte and engage
                 const open = try oneRowChain(s, &f, x, 100, false);
                 defer _ = mlx.mlx_array_free(open);
                 try std.testing.expect(!std.mem.eql(u8, try f32Bytes(open), try f32Bytes(one)));
+            }
+        }
+    }
+}
+
+test "exl3 multi-row token_pair_prepare and mid_swiglu match single-row references across tail counts and sentinel transitions" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const alloc = t.allocator;
+    const ms = mlx.gpuStream();
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+
+    var prng = std.Random.DefaultPrng.init(0x3a00_cafe);
+    const rnd = prng.random();
+    const experts: usize = 12;
+    const dim: c_int = 384; // odd multiple of 128
+    const topk: c_int = 4;
+
+    // Single-row reference kernels compiled directly from TOKEN_PAIR_PREPARE_SOURCE and MID_SOURCE (MLX stream only).
+    var ref_prep_s: ?mlx.mlx_fast_metal_kernel = null;
+    var ref_prep_u: ?mlx.mlx_fast_metal_kernel = null;
+    var ref_mid: ?mlx.mlx_fast_metal_kernel = null;
+    const ins_p = [_][*:0]const u8{ "x", "suhg", "suhu", "slots", "order" };
+    const outs_p = [_][*:0]const u8{ "yg", "yu" };
+    const k_ref_ps = try getNamedKernel(&ref_prep_s, "test_ref_token_pair_prepare_1row", &ins_p, &outs_p, TOKEN_PAIR_PREPARE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_ref_ps);
+    const k_ref_pu = try getNamedKernel(&ref_prep_u, "test_ref_token_pair_unsorted_1row", ins_p[0..4], &outs_p, metalReplaceFound(TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;"), "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_ref_pu);
+    const ins_m = [_][*:0]const u8{ "ig", "iu", "svhg", "svhu", "suhd", "slots" };
+    const outs_m = [_][*:0]const u8{"yd"};
+    const k_ref_m = try getNamedKernel(&ref_mid, "test_ref_mid_swiglu_1row", &ins_m, &outs_m, MID_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_ref_m);
+
+    const suhg_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+    defer alloc.free(suhg_h);
+    const suhu_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+    defer alloc.free(suhu_h);
+    const svhg_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+    defer alloc.free(svhg_h);
+    const svhu_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+    defer alloc.free(svhu_h);
+    const suhd_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+    defer alloc.free(suhd_h);
+    for ([_][]u16{ suhg_h, suhu_h, svhg_h, svhu_h, suhd_h }) |buf| {
+        for (buf) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 1.5);
+    }
+
+    const suhg_m = try host_side.made(mlx.mlx_array_new_data(suhg_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+    defer _ = mlx.mlx_array_free(suhg_m);
+    const suhu_m = try host_side.made(mlx.mlx_array_new_data(suhu_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+    defer _ = mlx.mlx_array_free(suhu_m);
+    const svhg_m = try host_side.made(mlx.mlx_array_new_data(svhg_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+    defer _ = mlx.mlx_array_free(svhg_m);
+    const svhu_m = try host_side.made(mlx.mlx_array_new_data(svhu_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+    defer _ = mlx.mlx_array_free(svhu_m);
+    const suhd_m = try host_side.made(mlx.mlx_array_new_data(suhd_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+    defer _ = mlx.mlx_array_free(suhd_m);
+
+    // Crafted pattern where within each SG (stride 4) slots hit: sentinel-at-0, valid->sentinel->same-valid,
+    // valid->sentinel->different-valid, and back-to-back runs.
+    const pattern = [_]u32{ 0xffffffff, 3, 5, 12, 3, 0xffffffff, 5, 2, 12, 3, 0xffffffff, 2, 3, 7, 9, 2, 7, 7, 9, 0xffffffff, 7, 1, 0, 11 };
+
+    for ([_]usize{ 1, 31, 32, 33, 63, 65 }) |nslots| {
+        const rows: usize = (nslots + @as(usize, @intCast(topk)) - 1) / @as(usize, @intCast(topk));
+        const slots_h = try alloc.alloc(u32, nslots);
+        defer alloc.free(slots_h);
+        const order_h = try alloc.alloc(i32, nslots);
+        defer alloc.free(order_h);
+        for (0..nslots) |i| {
+            slots_h[i] = if (nslots == 1) 4 else pattern[i % pattern.len];
+            order_h[i] = @intCast((i * 7 + 3) % nslots);
+        }
+
+        const xf_h = try alloc.alloc(f32, rows * @as(usize, @intCast(dim)));
+        defer alloc.free(xf_h);
+        for (xf_h) |*v| v.* = (rnd.float(f32) * 2 - 1) * 3.0;
+        const ig_h = try alloc.alloc(u16, nslots * @as(usize, @intCast(dim)));
+        defer alloc.free(ig_h);
+        const iu_h = try alloc.alloc(u16, nslots * @as(usize, @intCast(dim)));
+        defer alloc.free(iu_h);
+        for (ig_h, iu_h) |*g, *u| {
+            g.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 20.0);
+            u.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 20.0);
+        }
+
+        const xf_m = try host_side.made(mlx.mlx_array_new_data(xf_h.ptr, &.{ @intCast(rows), dim }, 2, .float32));
+        defer _ = mlx.mlx_array_free(xf_m);
+        const slots_m = try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(slots_m);
+        const order_m = try host_side.made(mlx.mlx_array_new_data(order_h.ptr, &.{@intCast(nslots)}, 1, .int32));
+        defer _ = mlx.mlx_array_free(order_m);
+        const ig_m = try host_side.made(mlx.mlx_array_new_data(ig_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(ig_m);
+        const iu_m = try host_side.made(mlx.mlx_array_new_data(iu_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(iu_m);
+
+        // 1. Token pair prepare (sorted + unsorted) across f16, bf16, f32.
+        for ([_]mlx.mlx_dtype{ .float16, .bfloat16, .float32 }) |xdt| {
+            if (xdt != .bfloat16 and nslots != 33) continue;
+            var x_m = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_m);
+            try mlx.check(mlx.mlx_astype(&x_m, xf_m, xdt, ms));
+
+            for ([_]bool{ true, false }) |is_sorted| {
+                const rc = mlx.mlx_fast_metal_kernel_config_new();
+                defer _ = mlx.mlx_fast_metal_kernel_config_free(rc);
+                const sh = [_]c_int{ @intCast(nslots), dim };
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(rc, &sh, 2, .float16));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(rc, &sh, 2, .float16));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(rc, 32 * @divExact(dim, 128), @intCast(nslots), 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(rc, 32, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(rc, "IDIM", dim));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(rc, "TOPK", topk));
+                const rov = if (is_sorted)
+                    try applyOuts(ms, k_ref_ps, &.{ x_m, suhg_m, suhu_m, slots_m, order_m }, rc, 2)
+                else
+                    try applyOuts(ms, k_ref_pu, &.{ x_m, suhg_m, suhu_m, slots_m }, rc, 2);
+                defer _ = mlx.mlx_vector_array_free(rov);
+                var rg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rg);
+                var ru = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ru);
+                try mlx.check(mlx.mlx_vector_array_get(&rg, rov, 0));
+                try mlx.check(mlx.mlx_vector_array_get(&ru, rov, 1));
+                try mlx.check(mlx.mlx_array_eval(rg));
+                try mlx.check(mlx.mlx_array_eval(ru));
+                const rg_u16 = (mlx.mlx_array_data_uint16(rg) orelse return error.Unreadable)[0 .. nslots * @as(usize, @intCast(dim))];
+                const ru_u16 = (mlx.mlx_array_data_uint16(ru) orelse return error.Unreadable)[0 .. nslots * @as(usize, @intCast(dim))];
+
+                for ([_]bool{ false, true }) |on_engine| {
+                    mlx.engine.enabled = on_engine;
+                    const s = if (on_engine) mlx.engine.stream() else ms;
+                    const scope = host_side.enter(s);
+                    defer scope.end();
+                    const xf_s = try host_side.made(mlx.mlx_array_new_data(xf_h.ptr, &.{ @intCast(rows), dim }, 2, .float32));
+                    defer _ = mlx.mlx_array_free(xf_s);
+                    var x_s = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(x_s);
+                    try mlx.check(mlx.mlx_astype(&x_s, xf_s, xdt, s));
+                    const suhg_s = try host_side.made(mlx.mlx_array_new_data(suhg_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                    defer _ = mlx.mlx_array_free(suhg_s);
+                    const suhu_s = try host_side.made(mlx.mlx_array_new_data(suhu_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                    defer _ = mlx.mlx_array_free(suhu_s);
+                    const slots_s = try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                    defer _ = mlx.mlx_array_free(slots_s);
+                    const order_s = try host_side.made(mlx.mlx_array_new_data(order_h.ptr, &.{@intCast(nslots)}, 1, .int32));
+                    defer _ = mlx.mlx_array_free(order_s);
+
+                    const got = try pairPrepareFromTokens(s, x_s, suhg_s, suhu_s, slots_s, if (is_sorted) order_s else null, dim, @intCast(nslots), topk);
+                    defer _ = mlx.mlx_array_free(got[0]);
+                    defer _ = mlx.mlx_array_free(got[1]);
+                    try mlx.check(mlx.mlx_array_eval(got[0]));
+                    try mlx.check(mlx.mlx_array_eval(got[1]));
+                    const gg = (mlx.mlx_array_data_uint16(got[0]) orelse return error.Unreadable)[0 .. nslots * @as(usize, @intCast(dim))];
+                    const gu = (mlx.mlx_array_data_uint16(got[1]) orelse return error.Unreadable)[0 .. nslots * @as(usize, @intCast(dim))];
+                    const d_us: usize = @intCast(dim);
+                    for (0..nslots) |slot| {
+                        if (slots_h[slot] >= experts) continue;
+                        try t.expectEqualSlices(u16, rg_u16[slot * d_us ..][0..d_us], gg[slot * d_us ..][0..d_us]);
+                        try t.expectEqualSlices(u16, ru_u16[slot * d_us ..][0..d_us], gu[slot * d_us ..][0..d_us]);
+                    }
+                }
+                mlx.engine.enabled = false;
+            }
+        }
+
+        // 2. Mid SwiGLU prep (unclamped and clamped at 10) vs single-row MID_SOURCE.
+        for ([_]c_int{ 0, 10 }) |limit| {
+            const rc = mlx.mlx_fast_metal_kernel_config_new();
+            defer _ = mlx.mlx_fast_metal_kernel_config_free(rc);
+            const sh = [_]c_int{ @intCast(nslots), dim };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(rc, &sh, 2, .float16));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(rc, 32 * @divExact(dim, 128), @intCast(nslots), 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(rc, 32, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(rc, "ODIM", dim));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(rc, "CLAMP_LIMIT", limit));
+            const rov = try applyOuts(ms, k_ref_m, &.{ ig_m, iu_m, svhg_m, svhu_m, suhd_m, slots_m }, rc, 1);
+            defer _ = mlx.mlx_vector_array_free(rov);
+            var rm = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rm);
+            try mlx.check(mlx.mlx_vector_array_get(&rm, rov, 0));
+            try mlx.check(mlx.mlx_array_eval(rm));
+            const rm_u16 = (mlx.mlx_array_data_uint16(rm) orelse return error.Unreadable)[0 .. nslots * @as(usize, @intCast(dim))];
+
+            for ([_]bool{ false, true }) |on_engine| {
+                mlx.engine.enabled = on_engine;
+                const s = if (on_engine) mlx.engine.stream() else ms;
+                const scope = host_side.enter(s);
+                defer scope.end();
+                const ig_s = try host_side.made(mlx.mlx_array_new_data(ig_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(ig_s);
+                const iu_s = try host_side.made(mlx.mlx_array_new_data(iu_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(iu_s);
+                const svhg_s = try host_side.made(mlx.mlx_array_new_data(svhg_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(svhg_s);
+                const svhu_s = try host_side.made(mlx.mlx_array_new_data(svhu_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(svhu_s);
+                const suhd_s = try host_side.made(mlx.mlx_array_new_data(suhd_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(suhd_s);
+                const slots_s = try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                defer _ = mlx.mlx_array_free(slots_s);
+
+                const got = try midSwigluPrepWithLimit(s, ig_s, iu_s, svhg_s, svhu_s, suhd_s, slots_s, dim, @intCast(nslots), limit);
+                defer _ = mlx.mlx_array_free(got);
+                try mlx.check(mlx.mlx_array_eval(got));
+                const gm_u16 = (mlx.mlx_array_data_uint16(got) orelse return error.Unreadable)[0 .. nslots * @as(usize, @intCast(dim))];
+                const d_us: usize = @intCast(dim);
+                for (0..nslots) |slot| {
+                    if (slots_h[slot] >= experts) continue;
+                    try t.expectEqualSlices(u16, rm_u16[slot * d_us ..][0..d_us], gm_u16[slot * d_us ..][0..d_us]);
+                }
+            }
+            mlx.engine.enabled = false;
+        }
+    }
+}
+
+fn reduceOutBytes(a: mlx.mlx_array) ![]const u8 {
+    try mlx.check(mlx.mlx_array_eval(a));
+    const p: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(a) orelse return error.Unreadable);
+    return p[0 .. mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a)];
+}
+
+test "exl3 4-SG reduce matches 1-SG reference across topk 1..10, odd dim, sentinels, and f16/bf16/f32 outputs" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const alloc = t.allocator;
+    const ms = mlx.gpuStream();
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+
+    // Build 1-SG reference versions of REDUCE_SOURCE, REDUCE_SHARED_SOURCE, REDUCE_GATED_SHARED_SOURCE, SORTED_INVERSE_SOURCE.
+    const ref_plain_src = comptime metalReplaceFound(REDUCE_SOURCE, "if (uint(TOPK) >= 4u) {", "if (false) {");
+    const ref_shared_src = comptime metalReplaceFound(REDUCE_SHARED_SOURCE, "if (uint(TOPK) >= 4u) {", "if (false) {");
+    const ref_gated_src = comptime metalReplaceFound(REDUCE_GATED_SHARED_SOURCE, "if (uint(TOPK) >= 4u) {", "if (false) {");
+    const ref_inv_src = comptime metalReplaceFound(sorted_windows.SORTED_INVERSE_SOURCE, "if (uint(TOPK) >= 4u) {", "if (false) {");
+    var k_rp_s: ?mlx.mlx_fast_metal_kernel = null;
+    var k_rs_s: ?mlx.mlx_fast_metal_kernel = null;
+    var k_rg_s: ?mlx.mlx_fast_metal_kernel = null;
+    var k_ri_s: ?mlx.mlx_fast_metal_kernel = null;
+    const k_rp = try getNamedKernel(&k_rp_s, "test_ref_reduce_1sg", &.{ "inner", "svh", "slots", "sc" }, &.{"y"}, ref_plain_src, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_rp);
+    const k_rs = try getNamedKernel(&k_rs_s, "test_ref_reduce_shared_1sg", &.{ "inner", "svh", "slots", "sc", "shared" }, &.{"y"}, ref_shared_src, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_rs);
+    const k_rg = try getNamedKernel(&k_rg_s, "test_ref_reduce_gated_1sg", &.{ "inner", "svh", "slots", "sc", "shared", "gate" }, &.{"y"}, ref_gated_src, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_rg);
+    const k_ri = try getNamedKernel(&k_ri_s, "test_ref_sorted_inv_1sg", &.{ "inner", "inverse", "svh", "slots", "sc" }, &.{"y"}, ref_inv_src, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(k_ri);
+
+    var prng = std.Random.DefaultPrng.init(0x4560_beef);
+    const rnd = prng.random();
+    const experts: usize = 16;
+    const dim: c_int = 384; // odd multiple of 128
+
+    const svh_h = try alloc.alloc(u16, experts * @as(usize, @intCast(dim)));
+    defer alloc.free(svh_h);
+    for (svh_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 0.75);
+
+    for ([_]c_int{ 1, 2, 3, 4, 6, 8, 10 }) |topk| {
+        for ([_]c_int{ 1, 3 }) |rows| {
+            const nslots: usize = @intCast(rows * topk);
+            const inner_h = try alloc.alloc(u16, nslots * @as(usize, @intCast(dim)));
+            defer alloc.free(inner_h);
+            for (inner_h) |*v| v.* = exl3.f32ToF16Bits((rnd.float(f32) * 2 - 1) * 2.0);
+            const slots_h = try alloc.alloc(u32, nslots);
+            defer alloc.free(slots_h);
+            const inv_slots_h = try alloc.alloc(u32, nslots);
+            defer alloc.free(inv_slots_h);
+            const inv_h = try alloc.alloc(u32, nslots);
+            defer alloc.free(inv_h);
+            for (0..nslots) |i| {
+                slots_h[i] = rnd.intRangeLessThan(u32, 0, experts);
+                inv_slots_h[i] = if (i % 5 == 0) 0xffffffff else slots_h[i];
+                inv_h[i] = @intCast((nslots - 1) - i);
+            }
+            const sc_h = try alloc.alloc(f32, nslots);
+            defer alloc.free(sc_h);
+            for (sc_h) |*v| v.* = 0.05 + rnd.float(f32) * 0.5;
+            const sh_h = try alloc.alloc(f32, @intCast(rows * dim));
+            defer alloc.free(sh_h);
+            for (sh_h) |*v| v.* = (rnd.float(f32) * 2 - 1) * 1.5;
+            const gate_h = try alloc.alloc(f32, @intCast(rows));
+            defer alloc.free(gate_h);
+            for (gate_h, 0..) |*v, i| v.* = if ((i & 1) == 0) -0.8 else 0.9;
+
+            for ([_]mlx.mlx_dtype{ .float16, .bfloat16, .float32 }) |dt| {
+                // Run references on MLX stream.
+                mlx.engine.enabled = false;
+                const inner_m = try host_side.made(mlx.mlx_array_new_data(inner_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(inner_m);
+                const svh_m = try host_side.made(mlx.mlx_array_new_data(svh_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                defer _ = mlx.mlx_array_free(svh_m);
+                const slots_m = try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                defer _ = mlx.mlx_array_free(slots_m);
+                const islots_m = try host_side.made(mlx.mlx_array_new_data(inv_slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                defer _ = mlx.mlx_array_free(islots_m);
+                const inv_m = try host_side.made(mlx.mlx_array_new_data(inv_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                defer _ = mlx.mlx_array_free(inv_m);
+                const sc_m = try host_side.made(mlx.mlx_array_new_data(sc_h.ptr, &.{@intCast(nslots)}, 1, .float32));
+                defer _ = mlx.mlx_array_free(sc_m);
+                const shf_m = try host_side.made(mlx.mlx_array_new_data(sh_h.ptr, &.{ rows, dim }, 2, .float32));
+                defer _ = mlx.mlx_array_free(shf_m);
+                var sh_m = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(sh_m);
+                try mlx.check(mlx.mlx_astype(&sh_m, shf_m, dt, ms));
+                const gf_m = try host_side.made(mlx.mlx_array_new_data(gate_h.ptr, &.{rows}, 1, .float32));
+                defer _ = mlx.mlx_array_free(gf_m);
+                var g_m = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(g_m);
+                try mlx.check(mlx.mlx_astype(&g_m, gf_m, dt, ms));
+
+                const cfg = mlx.mlx_fast_metal_kernel_config_new();
+                defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+                const out_sh = if (rows == 1) [_]c_int{ dim, 0 } else [_]c_int{ rows, dim };
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_sh, if (rows == 1) 1 else 2, dt));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * topk * @divExact(dim, 128), rows, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * topk, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ODIM", dim));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TOPK", topk));
+
+                const ov_rp = try applyOuts(ms, k_rp, &.{ inner_m, svh_m, slots_m, sc_m }, cfg, 1);
+                defer _ = mlx.mlx_vector_array_free(ov_rp);
+                var rp = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rp);
+                try mlx.check(mlx.mlx_vector_array_get(&rp, ov_rp, 0));
+
+                const ov_rs = try applyOuts(ms, k_rs, &.{ inner_m, svh_m, slots_m, sc_m, sh_m }, cfg, 1);
+                defer _ = mlx.mlx_vector_array_free(ov_rs);
+                var rs = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rs);
+                try mlx.check(mlx.mlx_vector_array_get(&rs, ov_rs, 0));
+
+                const ov_rg = try applyOuts(ms, k_rg, &.{ inner_m, svh_m, slots_m, sc_m, sh_m, g_m }, cfg, 1);
+                defer _ = mlx.mlx_vector_array_free(ov_rg);
+                var rg = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(rg);
+                try mlx.check(mlx.mlx_vector_array_get(&rg, ov_rg, 0));
+
+                const ov_ri = try applyOuts(ms, k_ri, &.{ inner_m, inv_m, svh_m, islots_m, sc_m }, cfg, 1);
+                defer _ = mlx.mlx_vector_array_free(ov_ri);
+                var ri = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ri);
+                try mlx.check(mlx.mlx_vector_array_get(&ri, ov_ri, 0));
+
+                for ([_]bool{ false, true }) |on_engine| {
+                    mlx.engine.enabled = on_engine;
+                    const s = if (on_engine) mlx.engine.stream() else ms;
+                    const scope = host_side.enter(s);
+                    defer scope.end();
+
+                    const inner_s = try host_side.made(mlx.mlx_array_new_data(inner_h.ptr, &.{ @intCast(nslots), dim }, 2, .float16));
+                    defer _ = mlx.mlx_array_free(inner_s);
+                    const svh_s = try host_side.made(mlx.mlx_array_new_data(svh_h.ptr, &.{ @intCast(experts), dim }, 2, .float16));
+                    defer _ = mlx.mlx_array_free(svh_s);
+                    const slots_s = try host_side.made(mlx.mlx_array_new_data(slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                    defer _ = mlx.mlx_array_free(slots_s);
+                    const islots_s = try host_side.made(mlx.mlx_array_new_data(inv_slots_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                    defer _ = mlx.mlx_array_free(islots_s);
+                    const inv_s = try host_side.made(mlx.mlx_array_new_data(inv_h.ptr, &.{@intCast(nslots)}, 1, .uint32));
+                    defer _ = mlx.mlx_array_free(inv_s);
+                    const sc_s = try host_side.made(mlx.mlx_array_new_data(sc_h.ptr, &.{@intCast(nslots)}, 1, .float32));
+                    defer _ = mlx.mlx_array_free(sc_s);
+                    const shf_s = try host_side.made(mlx.mlx_array_new_data(sh_h.ptr, &.{ rows, dim }, 2, .float32));
+                    defer _ = mlx.mlx_array_free(shf_s);
+                    var sh_s = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sh_s);
+                    try mlx.check(mlx.mlx_astype(&sh_s, shf_s, dt, s));
+                    const gf_s = try host_side.made(mlx.mlx_array_new_data(gate_h.ptr, &.{rows}, 1, .float32));
+                    defer _ = mlx.mlx_array_free(gf_s);
+                    var g_s = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(g_s);
+                    try mlx.check(mlx.mlx_astype(&g_s, gf_s, dt, s));
+
+                    const gp = try downFinishReduce(s, inner_s, svh_s, slots_s, sc_s, dim, rows, topk, dt);
+                    defer _ = mlx.mlx_array_free(gp);
+                    const gs = try downFinishReduceShared(s, inner_s, svh_s, slots_s, sc_s, dim, rows, topk, dt, sh_s);
+                    defer _ = mlx.mlx_array_free(gs);
+                    const gg = try downFinishReduceWithShared(s, inner_s, svh_s, slots_s, sc_s, dim, rows, topk, dt, sh_s, g_s, false);
+                    defer _ = mlx.mlx_array_free(gg);
+                    const gi = try sorted_windows.finishSortedInverse(s, inner_s, inv_s, svh_s, islots_s, sc_s, dim, rows, topk, dt);
+                    defer _ = mlx.mlx_array_free(gi);
+
+                    try t.expectEqualSlices(u8, try reduceOutBytes(rp), try reduceOutBytes(gp));
+                    try t.expectEqualSlices(u8, try reduceOutBytes(rs), try reduceOutBytes(gs));
+                    try t.expectEqualSlices(u8, try reduceOutBytes(rg), try reduceOutBytes(gg));
+                    try t.expectEqualSlices(u8, try reduceOutBytes(ri), try reduceOutBytes(gi));
+                }
             }
         }
     }

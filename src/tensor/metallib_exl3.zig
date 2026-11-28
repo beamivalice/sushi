@@ -1165,45 +1165,144 @@ fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool, is_
         const new_sum = try std.fmt.allocPrint(a,
             \\    constexpr uint TT = SGS * 32u;
             \\    const uint PER = (uint(ROWS) * 128u + TT - 1u) / TT;
-            \\    if (PER <= 3u && uint(NSPLIT) <= 24u && PER * uint(NSPLIT) <= 96u) {{
-            \\      float pv[3][24];
-            \\      for (uint k = 0u; k < PER; k++) {{
-            \\        const uint i = lid + k * TT;
-            \\        if (i < uint(ROWS) * 128u) {{
-            \\          const uint r = i / 128u;
-            \\          device metal::atomic_float *p = (device metal::atomic_float *){s} + (size_t)r * uint(NSPLIT) * uint(ODIM) + blk * 128u + (i - r * 128u);
-            \\          for (uint s = 0u; s < uint(NSPLIT); s++) pv[k][s] = metal::atomic_load_explicit(p + (size_t)s * uint(ODIM), metal::memory_order_relaxed);
-            \\        }}
-            \\      }}
-            \\      for (uint k = 0u; k < PER; k++) {{
-            \\        const uint i = lid + k * TT;
-            \\        if (i < uint(ROWS) * 128u) {{
-            \\          float acc = 0.0f;
-            \\          for (uint s = 0u; s < uint(NSPLIT); s++) acc += pv[k][s];
-            \\          tgm[i] = acc;
-            \\        }}
-            \\      }}
-            \\    }} else {{
-            \\      for (uint k = 0u; k < PER; k++) {{
-            \\        const uint i = lid + k * TT;
-            \\        if (i < uint(ROWS) * 128u) {{
-            \\          const uint r = i / 128u;
-            \\          device metal::atomic_float *p = (device metal::atomic_float *){s} + (size_t)r * uint(NSPLIT) * uint(ODIM) + blk * 128u + (i - r * 128u);
-            \\          float acc = 0.0f;
-            \\          for (uint s = 0u; s < uint(NSPLIT); s++) acc += metal::atomic_load_explicit(p + (size_t)s * uint(ODIM), metal::memory_order_relaxed);
-            \\          tgm[i] = acc;
-            \\        }}
+            \\    for (uint k = 0u; k < PER; k++) {{
+            \\      const uint i = lid + k * TT;
+            \\      if (i < uint(ROWS) * 128u) {{
+            \\        const uint r = i / 128u;
+            \\        device metal::atomic_float *p = (device metal::atomic_float *){s} + (size_t)r * uint(NSPLIT) * uint(ODIM) + blk * 128u + (i - r * 128u);
+            \\        float acc = 0.0f;
+            \\        for (uint s = 0u; s < uint(NSPLIT); s++) acc += metal::atomic_load_explicit(p + (size_t)s * uint(ODIM), metal::memory_order_relaxed);
+            \\        tgm[i] = acc;
             \\      }}
             \\    }}
-        , .{ pb_expr, pb_expr });
+        , .{pb_expr});
         s = try std.mem.concat(a, u8, &.{ s[0..p_start], new_sum, s[pb_end + old_sum_suffix.len ..] });
 
-        // COUNTED_NORM FC conversions (present on _rms)
+        // COUNTED_NORM FC conversions (present on _rms): avoid stack-spilling `tx[PP][4]` (up to 1 KiB/thread)
+        // by reading L1-hot `fin` in two register-only passes while keeping exact fma/rsqrt/mul order.
         s = try replaceOptAlloc(a, s, "constexpr uint NB = uint(ODIM) / 128u;\n    constexpr uint PAIRS = uint(ROWS) * NB;\n    constexpr uint PP = (PAIRS + SGS - 1u) / SGS;\n    static_assert(NB <= 32u, \"a row's block sums are one simdgroup's lanes\");\n    threadgroup float t_sums[uint(ROWS) * 32u];\n    threadgroup float t_inv[ROWS];", "const uint NB = uint(ODIM) / 128u;\n    const uint PAIRS = uint(ROWS) * NB;\n    const uint PP = (PAIRS + SGS - 1u) / SGS;\n    threadgroup float t_sums[uint(ROW_CAP) * 32u];\n    threadgroup float t_inv[ROW_CAP];");
-        s = try replaceOptAlloc(a, s, "float tx[PP][4];", "float tx[(uint(ROW_CAP) * 32u + SGS - 1u) / SGS][4];");
-        // COUNTED_PAIR_FIN FC conversions (present on _pair)
-        s = try replaceOptAlloc(a, s, "constexpr uint RPS = (uint(ROWS) + SGS - 1u) / SGS;\n  float4 gv[RPS];", "const uint RPS = (uint(ROWS) + SGS - 1u) / SGS;\n  float4 gv[(uint(ROW_CAP) + SGS - 1u) / SGS];");
-        s = try replaceOptAlloc(a, s, "#pragma clang loop unroll(full)\n", "");
+        s = try replaceOptAlloc(
+            a,
+            s,
+            \\    for (uint i = lid; i < uint(ROWS) * 32u; i += SGS * 32u) t_sums[i] = 0.0f;
+            \\    float tx[PP][4];
+            \\    #pragma clang loop unroll(full)
+            \\    for (uint k = 0u; k < PP; k++) {
+            \\      const uint p = sg + k * SGS;
+            \\      if (p < PAIRS) {
+            \\        device metal::atomic_float *fp = (device metal::atomic_float *)fin + (size_t)(p / NB) * uint(ODIM) + (p % NB) * 128u + lane * 4u;
+            \\        for (int i = 0; i < 4; i++) tx[k][i] = metal::atomic_load_explicit(fp + i, metal::memory_order_relaxed);
+            \\      }
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    #pragma clang loop unroll(full)
+            \\    for (uint k = 0u; k < PP; k++) {
+            \\      const uint p = sg + k * SGS;
+            \\      if (p < PAIRS) {
+            \\        float acc = 0.0f;
+            \\        for (int i = 0; i < 4; i++) acc = metal::fma(tx[k][i], tx[k][i], acc);
+            \\        acc = simd_sum(acc);
+            \\        if (lane == 0u) t_sums[(p / NB) * 32u + p % NB] = acc;
+            \\      }
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    for (uint r = sg; r < uint(ROWS); r += SGS) {
+            \\      const float acc = simd_sum(t_sums[r * 32u + lane]);
+            \\      if (lane == 0u) t_inv[r] = metal::precise::rsqrt(acc / uint(ODIM) + eps[0]);
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    #pragma clang loop unroll(full)
+            \\    for (uint k = 0u; k < PP; k++) {
+            \\      const uint p = sg + k * SGS;
+            \\      if (p < PAIRS) {
+            \\        const uint c0 = (p % NB) * 128u + lane * 4u;
+            \\        device float *fr = fin + (size_t)(p / NB) * uint(ODIM) + c0;
+            \\        for (int i = 0; i < 4; i++) fr[i] = float(w[c0 + uint(i)]) * (tx[k][i] * t_inv[p / NB]);
+            \\      }
+            \\    }
+        ,
+            \\    for (uint i = lid; i < uint(ROWS) * 32u; i += SGS * 32u) t_sums[i] = 0.0f;
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    for (uint k = 0u; k < PP; k++) {
+            \\      const uint p = sg + k * SGS;
+            \\      if (p < PAIRS) {
+            \\        device metal::atomic_float *fp = (device metal::atomic_float *)fin + (size_t)(p / NB) * uint(ODIM) + (p % NB) * 128u + lane * 4u;
+            \\        float acc = 0.0f;
+            \\        #pragma clang loop unroll(full)
+            \\        for (int i = 0; i < 4; i++) {
+            \\          const float xv = metal::atomic_load_explicit(fp + i, metal::memory_order_relaxed);
+            \\          acc = metal::fma(xv, xv, acc);
+            \\        }
+            \\        acc = simd_sum(acc);
+            \\        if (lane == 0u) t_sums[(p / NB) * 32u + p % NB] = acc;
+            \\      }
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    for (uint r = sg; r < uint(ROWS); r += SGS) {
+            \\      const float acc = simd_sum(t_sums[r * 32u + lane]);
+            \\      if (lane == 0u) t_inv[r] = metal::precise::rsqrt(acc / uint(ODIM) + eps[0]);
+            \\    }
+            \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+            \\    for (uint k = 0u; k < PP; k++) {
+            \\      const uint p = sg + k * SGS;
+            \\      if (p < PAIRS) {
+            \\        const uint r = p / NB;
+            \\        const uint c0 = (p % NB) * 128u + lane * 4u;
+            \\        device metal::atomic_float *fp = (device metal::atomic_float *)fin + (size_t)r * uint(ODIM) + c0;
+            \\        device float *fr = fin + (size_t)r * uint(ODIM) + c0;
+            \\        const float inv = t_inv[r];
+            \\        #pragma clang loop unroll(full)
+            \\        for (int i = 0; i < 4; i++) {
+            \\          const float xv = metal::atomic_load_explicit(fp + i, metal::memory_order_relaxed);
+            \\          fr[i] = float(w[c0 + uint(i)]) * (xv * inv);
+            \\        }
+            \\      }
+            \\    }
+        );
+        // COUNTED_PAIR_FIN FC conversions (present on _pair): ROW_CAP <= 8 and SGS >= 4 => RPS <= 2,
+        // so two scalar float4 registers replace dynamic array indexing on `gv[q]` with zero stack.
+        s = try replaceOptAlloc(a, s, "constexpr uint RPS = (uint(ROWS) + SGS - 1u) / SGS;\n  float4 gv[RPS];", "const uint RPS = (uint(ROWS) + SGS - 1u) / SGS;\n  float4 gv0 = 0.0f, gv1 = 0.0f;");
+        s = try replaceOptAlloc(
+            a,
+            s,
+            \\    #pragma clang loop unroll(full)
+            \\    for (uint q = 0u; q < RPS; q++) {
+            \\      const uint r = sg + q * SGS;
+            \\      if (r < uint(ROWS)) {
+            \\        const threadgroup float *pr = tgm + r * 128u + lane;
+            \\        const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+            \\        const float4 o = float4(float(OutT(v.x * psc * float(sv[b]))), float(OutT(v.y * psc * float(sv[b + 32u]))), float(OutT(v.z * psc * float(sv[b + 64u]))), float(OutT(v.w * psc * float(sv[b + 96u]))));
+            \\        if (h == 0u) {
+            \\          gv[q] = o;
+            \\        } else {
+            \\          device float *yr = fin + (size_t)r * uint(ODIM) + b;
+            \\          yr[0] = exl3_swiglu(gv[q].x, o.x);
+            \\          yr[32] = exl3_swiglu(gv[q].y, o.y);
+            \\          yr[64] = exl3_swiglu(gv[q].z, o.z);
+            \\          yr[96] = exl3_swiglu(gv[q].w, o.w);
+            \\        }
+            \\      }
+            \\    }
+        ,
+            \\    for (uint q = 0u; q < RPS; q++) {
+            \\      const uint r = sg + q * SGS;
+            \\      if (r < uint(ROWS)) {
+            \\        const threadgroup float *pr = tgm + r * 128u + lane;
+            \\        const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+            \\        const float4 o = float4(float(OutT(v.x * psc * float(sv[b]))), float(OutT(v.y * psc * float(sv[b + 32u]))), float(OutT(v.z * psc * float(sv[b + 64u]))), float(OutT(v.w * psc * float(sv[b + 96u]))));
+            \\        if (h == 0u) {
+            \\          if (q == 0u) gv0 = o; else gv1 = o;
+            \\        } else {
+            \\          const float4 g = (q == 0u) ? gv0 : gv1;
+            \\          device float *yr = fin + (size_t)r * uint(ODIM) + b;
+            \\          yr[0] = exl3_swiglu(g.x, o.x);
+            \\          yr[32] = exl3_swiglu(g.y, o.y);
+            \\          yr[64] = exl3_swiglu(g.z, o.z);
+            \\          yr[96] = exl3_swiglu(g.w, o.w);
+            \\        }
+            \\      }
+            \\    }
+        );
     }
     return s;
 }
@@ -1453,7 +1552,7 @@ fn srcRgMid(a: std.mem.Allocator, _: usize) ![]const u8 {
 }
 
 fn srcTokenPairUnsorted(a: std.mem.Allocator, _: usize) ![]const u8 {
-    return replaceOnceAlloc(a, kernels.TOKEN_PAIR_PREPARE_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
+    return replaceOnceAlloc(a, kernels.TOKEN_PAIR_PREPARE_MULTI_SOURCE, "const uint orig = uint(order[slot]);", "const uint orig = slot;");
 }
 
 fn srcCombine(a: std.mem.Allocator, chained: usize) ![]const u8 {
@@ -1596,7 +1695,7 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32, comptime a_pair1:
             else
                 "const uint split = uint(threadgroup_position_in_grid.z);";
             var s = try replaceOnceAlloc(a, project_rows.ROWS_NAX_PREPPED_SOURCE, "const uint split = uint(threadgroup_position_in_grid.y);", split_rep);
-            s = try replaceOnceAlloc(a, s, "static_assert(UNR == 1 || KPH == 1, \"an unrolled walk steps whole chunks of one slice\");", "");
+            s = try replaceOnceAlloc(a, s, "static_assert(UNR == 1 || UNR == 2, \"unrolled walk is 1 or 2 k-tiles\");", "");
             s = try replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
             s = try replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
             s = try replaceOnceAlloc(a, s, "constexpr uint PART_F = uint(ROWS) * KPARTS * 128u;", "constexpr uint PART_F = 16u * KPARTS * 128u;");
@@ -1604,7 +1703,7 @@ fn srcFzSnaxStage(comptime is_down: bool, comptime group: u32, comptime a_pair1:
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp, lane)", "rows_wfrag<N>(wp, lane, uint(R32), uint(SW))");
             s = try replaceOnceAlloc(a, s, "rows_wfrag<N, R32, SW>(wp + PACKED_W, lane)", "rows_wfrag<N>(wp + PACKED_W, lane, uint(R32), uint(SW))");
             s = try replaceOnceAlloc(a, s, "nfrag wf[UNR][2];", "nfrag wf[2][2];");
-            s = try replaceAllAlloc(a, s, "for (uint u = 0u; u < uint(UNR); u++) {", "#pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) { if (u >= uint(UNR)) break;");
+            s = try replaceAllAlloc(a, s, "#pragma clang loop unroll(full)\n  for (uint u = 0u; u < uint(UNR); u++) {", "#pragma clang loop unroll(full)\n  for (uint u = 0u; u < 2u; u++) { if (u >= uint(UNR)) break;");
             s = try replaceOnceAlloc(a, s, "if constexpr (FOLD || KPARTS > 1u) tgm[", "if constexpr (false) tgm[");
             s = try replaceOnceAlloc(a, s, "if constexpr (FOLD) {", "if constexpr (false) {");
             s = try replaceOnceAlloc(a, s, "} else if constexpr (KPARTS > 1u) {", "} else if constexpr (false) {");
@@ -1760,7 +1859,7 @@ fn srcFoldTrellis(comptime mixed: bool, comptime is_down: bool, comptime with_lo
             const raw_tr = if (is_down) shared_trellis.DOWN_SOURCE else project_rows.ROWS_NAX_SOURCE;
             var tr_body = try transformRowsSource(a, raw_tr, true, false);
             tr_body = try replaceAllAlloc(a, tr_body, "uint(KPH)", "1u");
-            tr_body = try replaceAllAlloc(a, tr_body, "KPH", "1");
+            tr_body = try replaceOptAlloc(a, tr_body, "KPH", "1");
             tr_body = try replaceAllAlloc(a, tr_body, "uint(UNR)", "2u");
             tr_body = try replaceAllAlloc(a, tr_body, "UNR", "2");
             tr_body = try replaceOnceAlloc(a, tr_body, "uint(ROW_CAP)", "16u");
@@ -1874,7 +1973,7 @@ const static_simd_specs = [_]KernelSpec{
     // 2. SwiGLU mid + decode mid + rg_mid + down_lane_prepare
     .{
         .name = "sushi_exl3_mid_swiglu",
-        .source_fn = srcClean(kernels.MID_SOURCE),
+        .source_fn = srcClean(kernels.MID_MULTI_SOURCE),
         .inputs = &.{ inSlot("ig", fix(.float16)), inSlot("iu", fix(.float16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), idxSlot("slots") },
         .outputs = &.{outSlot("yd", fix(.float16))},
         .params = &.{ fcInt("ODIM"), fcInt("CLAMP_LIMIT") },
@@ -1977,7 +2076,7 @@ const static_simd_specs = [_]KernelSpec{
     // 4. Token / Pair / Lane prepare & scatter
     .{
         .name = "sushi_exl3_token_pair_prepare",
-        .source = kernels.TOKEN_PAIR_PREPARE_SOURCE,
+        .source = kernels.TOKEN_PAIR_PREPARE_MULTI_SOURCE,
         .inputs = &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), idxSlot("slots"), idxSlot("order") },
         .outputs = &.{ outSlot("yg", fix(.float16)), outSlot("yu", fix(.float16)) },
         .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcInt("IDIM"), fcInt("TOPK") },
@@ -2031,6 +2130,27 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("eids", fix(.uint32)), idxSlot("order"), inSlot("count", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{ outSlot("starts", fix(.uint32)), outSlot("nlives", fix(.uint32)), outSlot("inverse", fix(.uint32)), outSlot("local", fix(.uint32)) },
         .params = &.{ fcInt("WIN"), .{ .name = "MAX_EXPERTS", .kind = .ct_int, .ints = &.{512} } },
+    },
+    .{
+        .name = "sushi_exl3_rg_sort_hist",
+        .source = rate_groups.SORT_HIST_SOURCE,
+        .inputs = &.{ inSlot("slots", fix(.uint32)), inSlot("params", fix(.uint32)) },
+        .outputs = &.{outSlot("hist", fix(.uint32))},
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_exl3_rg_sort_scan",
+        .source = rate_groups.SORT_SCAN_SOURCE,
+        .inputs = &.{ inSlot("hist", fix(.uint32)), inSlot("meta", fix(.uint32)), inSlot("params", fix(.uint32)) },
+        .outputs = &.{ outSlot("offsets", fix(.uint32)), outSlot("starts", fix(.uint32)), outSlot("nlives", fix(.uint32)) },
+        .params = &.{},
+    },
+    .{
+        .name = "sushi_exl3_rg_sort_scatter",
+        .source = rate_groups.SORT_SCATTER_SOURCE,
+        .inputs = &.{ inSlot("slots", fix(.uint32)), inSlot("offsets", fix(.uint32)), inSlot("meta", fix(.uint32)), inSlot("params", fix(.uint32)) },
+        .outputs = &.{ outSlot("sorted", fix(.uint32)), outSlot("order", fix(.int32)), outSlot("inverse", fix(.uint32)), outSlot("local", fix(.uint32)) },
+        .params = &.{},
     },
     .{
         .name = "sushi_exl3_rg_combine",
@@ -2779,9 +2899,7 @@ fn rowsNaxFilter(vals: []const CtVal) bool {
     const y_t = vals[1].dtype;
     const cap = vals[2].int;
     const kph = vals[3].int;
-    const unr = vals[4].int;
     if (y_t != .float32 and y_t != out_t) return false;
-    if (unr == 2 and kph != 1) return false;
     if (kph == 1 and cap != 16) return false;
     if (kph == 2 and cap != 16) return false;
     if (kph == 4 and cap != 8 and cap != 16) return false;
@@ -2796,11 +2914,9 @@ fn rowsNaxDynFilter(vals: []const CtVal) bool {
     const kph = vals[3].int;
     const unr = vals[4].int;
     if (y_t != .float32 and y_t != out_t) return false;
-    if ((kph == 1 and unr == 2) or (kph == 2 and unr == 1) or (kph == 4 and unr == 1)) {
-        if (kph < 4) return cap == 16;
-        return cap == 8 or cap == 16;
-    }
-    return false;
+    if (unr != 2) return false;
+    if (kph < 4) return cap == 16;
+    return cap == 8 or cap == 16;
 }
 
 fn rowsNaxPendFilter(vals: []const CtVal) bool {
@@ -2813,11 +2929,9 @@ fn rowsNaxPendFilter(vals: []const CtVal) bool {
     const unr = vals[5].int;
     if (out_t != xt) return false;
     if (y_t != .float32 and y_t != out_t) return false;
-    if ((kph == 1 and unr == 2) or (kph == 2 and unr == 1) or (kph == 4 and unr == 1)) {
-        if (kph < 4) return cap == 16;
-        return cap == 8 or cap == 16;
-    }
-    return false;
+    if (unr != 2) return false;
+    if (kph < 4) return cap == 16;
+    return cap == 8 or cap == 16;
 }
 
 fn rowsNaxThruFilter(vals: []const CtVal) bool {
@@ -2826,7 +2940,7 @@ fn rowsNaxThruFilter(vals: []const CtVal) bool {
     const cap = vals[n - 3].int;
     const kph = vals[n - 2].int;
     const unr = vals[n - 1].int;
-    if (unr == 2 and kph != 1) return false;
+    if (unr == 1 and kph != 1) return false;
     if (kph < 4) return cap == 16;
     return cap == 8 or cap == 16;
 }
@@ -2834,9 +2948,8 @@ fn rowsNaxThruFilter(vals: []const CtVal) bool {
 fn rowsNaxCountedFilter(vals: []const CtVal) bool {
     // Variant order: [OutT, (FIN|W)?, ROW_CAP, KPH, UNR]
     const n = vals.len;
-    const kph = vals[n - 2].int;
     const unr = vals[n - 1].int;
-    return (kph == 1 and unr == 2) or (kph == 2 and unr == 1) or (kph == 4 and unr == 1);
+    return unr == 2;
 }
 
 const rows_nax_specs = [_]KernelSpec{
