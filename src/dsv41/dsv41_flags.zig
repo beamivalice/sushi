@@ -17,8 +17,9 @@ pub const help = [_]flags.HelpChunk{
         \\  --loop <dir>        DeepSeek-V4.1 only: run a looped core exported by kforge's
         \\                      tools/loop_export_sushi.py (loop.json, entry.safetensors,
         \\                      core/ and coda/ adapters): its layers run --loop-depth
-        \\                      passes. On MLX; DSpark, route speculation and the
-        \\                      expert prefetch are off past one pass.
+        \\                      passes. On MLX; route speculation and the expert
+        \\                      prefetch are off past one pass, and DSpark verifies
+        \\                      through every pass.
         \\  --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
         \\                      passes; 1 is the stock model unless the export is a
         \\                      control run).
@@ -42,7 +43,7 @@ var loop_line_buf: [256]u8 = undefined;
 
 fn loopLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
     const mt = dsv41_loop.meta orelse return null;
-    return std.fmt.bufPrint(&loop_line_buf, "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s}); DSpark, route speculation and the expert prefetch are off past one pass", .{ mt.core_start, mt.core_end - 1, dsv41_loop.depth(), mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" }) catch null;
+    return std.fmt.bufPrint(&loop_line_buf, "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s}); route speculation and the expert prefetch are off past one pass", .{ mt.core_start, mt.core_end - 1, dsv41_loop.depth(), mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" }) catch null;
 }
 
 pub const settings_kv_quant_ignored = "model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)";

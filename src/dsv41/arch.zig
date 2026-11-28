@@ -117,8 +117,6 @@ pub const cooler_contract = @import("dsv41_contract.zig");
 /// Does this load keep the DSpark stages resident? They are its MTP head: `--mtp` under streaming.
 pub fn drafterOn(config: *const Config) bool {
     const c = config.dsv41 orelse return false;
-    // `--loop` past one pass, or a control export: DSpark's stages read layers the loop changes.
-    if (@import("dsv41_loop.zig").active()) return false;
     return config.stream_mtp_head and c.dspark.block > 0;
 }
 

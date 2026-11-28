@@ -912,3 +912,14 @@ test "a resident DeepSeek load's cold bill holds its Engram row caches, as a str
     const without = try model_load.sushiResidentLoadBytes(io, a, path, &none, false, false);
     try std.testing.expectEqual(caches, with - without);
 }
+
+test "DeepSeek --loop with DSpark: each pass's window ring is billed at the rows a state makes, its verify slack included" {
+    var c = try dsv41_config.parseText(dsv41_config.release_config);
+    try std.testing.expectEqual(c.window + dsv41_config.ring_slack, c.ringRows(true));
+    const ring: u64 = @as(u64, c.ringRows(true)) * c.head_dim * 2;
+    const stock = c.stateFixedBytes(true);
+    // T = 3 over the 8-layer core: 16 rings past the backbone's.
+    c.loop_layers = 16;
+    try std.testing.expectEqual(stock + 16 * ring, c.stateFixedBytes(true));
+    try std.testing.expectEqual(c.stateFixedBytes(false) + 16 * @as(u64, dsv41_config.ring_slack) * c.head_dim * 2 + 40 * @as(u64, dsv41_config.ring_slack) * c.head_dim * 2 + 3 * @as(u64, c.window) * c.head_dim * 2, c.stateFixedBytes(true));
+}

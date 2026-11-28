@@ -47,6 +47,12 @@ pub const Meta = struct {
     }
 };
 
+/// The `State.layers` index of core layer `j`'s window ring in pass `q`: the layer's own in pass 0; past the backbone's
+/// `layers` rings, one per core layer for each later pass (`extraLayers`), which `dsv41_model.swapRings` swaps in.
+pub fn passRing(mt: Meta, layers: usize, q: usize, j: usize) usize {
+    return if (q == 0) mt.core_start + j else layers + (q - 1) * mt.coreLen() + j;
+}
+
 /// The launch's loop, as the flags set it (inference thread reads it at load).
 pub var dir: ?[]const u8 = null;
 pub var meta: ?Meta = null;
@@ -519,4 +525,64 @@ test "dsv41 loop: the flags set the depth, a control export runs at T = 1 only, 
     try testing.expect(refusal(40) != null);
     depth_flag = 0;
     try testing.expect(depth() == 1 and refusal(40) == null);
+}
+
+test "dsv41 loop: DSpark rounds that give rows back leave every pass's window ring as one-row steps leave it" {
+    // The state's window rings as `dsv41_model` addresses them: pass q's ring of core layer j at `passRing`,
+    // `ringRows` rows, a position at `ringSlot`. A round writes its rows into every pass's ring and a verify that keeps
+    // fewer moves only the position (`finishVerify`). Each row a round runs must read, in each pass's ring, its own
+    // pass's rows: the kept history before the round and the round's own rows up to itself.
+    const cfg = @import("dsv41_config.zig");
+    const c = try cfg.parseText(cfg.release_config);
+    const mt: Meta = .{ .core_start = 24, .core_end = 32, .passes = 3, .entry_rank = 64, .dim = 5120, .hc = 4, .lora_scale = 2, .round = .trainer, .control = false, .entry_sha256 = @splat(0), .has_core = true, .has_coda = true };
+    const a = testing.allocator;
+    const depth_t = max_depth;
+    const window: usize = c.window;
+    const cap: usize = c.ringRows(true);
+    const rings = c.layers + (depth_t - 1) * mt.coreLen();
+    const max_pos = 4096;
+    const Row = struct { pos: usize = std.math.maxInt(usize), pass: usize = 0, tag: u32 = 0 };
+    const slots = try a.alloc(Row, rings * cap);
+    defer a.free(slots);
+    @memset(slots, .{});
+    const kept = try a.alloc(u32, depth_t * max_pos);
+    defer a.free(kept);
+    const Sim = struct {
+        fn write(s: []Row, mt_: Meta, layers: usize, cap_: usize, q: usize, p0: usize, n: usize, tag: u32) void {
+            // `Ring.write`: of a chunk of n rows only the last `cap` survive.
+            const first = p0 + n - @min(n, cap_);
+            for (0..mt_.coreLen()) |j| for (first..p0 + n) |p| {
+                s[passRing(mt_, layers, q, j) * cap_ + cfg.ringSlot(cap_, p)] = .{ .pos = p, .pass = q, .tag = tag + @as(u32, @intCast(p - p0)) };
+            };
+        }
+    };
+    var rng = std.Random.DefaultPrng.init(0x5eed);
+    const r = rng.random();
+    var n: usize = 300;
+    for (0..depth_t) |q| {
+        Sim.write(slots, mt, c.layers, cap, q, 0, n, 0);
+        for (0..n) |p| kept[q * max_pos + p] = @intCast(p);
+    }
+    var round: u32 = 1;
+    while (n + cfg.ring_slack < max_pos) : (round += 1) {
+        const rows = r.intRangeAtMost(usize, 1, cfg.ring_slack);
+        const keep = r.intRangeAtMost(usize, 1, rows);
+        const tag = round << 8;
+        for (0..depth_t) |q| {
+            Sim.write(slots, mt, c.layers, cap, q, n, rows, tag);
+            for (0..rows) |i| for (0..mt.coreLen()) |j| for ((n + i + 1) -| window..n + i + 1) |p| {
+                const got = slots[passRing(mt, c.layers, q, j) * cap + cfg.ringSlot(cap, p)];
+                const want: u32 = if (p >= n) tag + @as(u32, @intCast(p - n)) else kept[q * max_pos + p];
+                try testing.expect(got.pos == p and got.pass == q and got.tag == want);
+            };
+            for (0..keep) |i| kept[q * max_pos + n + i] = tag + @as(u32, @intCast(i));
+        }
+        n += keep;
+    }
+    // Every pass past the first has rings of its own, after the backbone's.
+    for (1..depth_t) |q| for (0..mt.coreLen()) |j| {
+        const at = passRing(mt, c.layers, q, j);
+        try testing.expect(at >= c.layers and at < rings);
+        for (0..q) |q0| for (0..mt.coreLen()) |j0| try testing.expect(passRing(mt, c.layers, q0, j0) != at);
+    };
 }

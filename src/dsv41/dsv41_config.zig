@@ -16,6 +16,12 @@ pub const max_block = 16;
 /// still rolls back to any accepted prefix.
 pub const ring_slack: u32 = 16;
 
+/// The slot of position `pos` in a window ring of `cap` rows: a ring is addressed by position alone, so a verify that
+/// keeps fewer rows than it wrote gives the rest back by moving the state's position (`dsv41_model.finishVerify`).
+pub fn ringSlot(cap: usize, pos: usize) usize {
+    return pos % cap;
+}
+
 /// The widest decode pass that queues its routed chains before their picks are read (`dsv41_model.specOn`). The queue
 /// saves a wait a layer and loses a layer's work when a pick is outside the cache map; each row brings `top_k` picks.
 pub const route_spec_rows: u32 = 8;
@@ -219,17 +225,23 @@ pub const Config = struct {
         return raw;
     }
 
-    /// What a request holds whatever its length: every layer's window ring and open pooling group, and with DSpark
-    /// on its stages' windows and the backbone rings' verify slack.
+    /// What a request holds whatever its length: every window ring (`ringRows`: the backbone's and a `--loop`
+    /// pass's), every open pooling group, and with DSpark on its stages' windows.
     pub fn stateFixedBytes(self: *const Config, dspark: bool) u64 {
         var pending: u64 = 0;
         for (0..self.layers) |l| {
             // An open pooling group: up to ratio - 1 rows of kv and of gate, f32.
             if (self.isKvSource(l) and self.ratios[l] > 1) pending += (@as(u64, self.ratios[l]) - 1) * self.head_dim * 4 * 2;
         }
-        const base = (@as(u64, self.layers) + self.loop_layers) * self.window * self.head_dim * act_bytes + pending;
-        if (!dspark) return base;
-        return base + (@as(u64, self.n_mtp) * self.window + @as(u64, self.layers) * ring_slack) * self.head_dim * act_bytes;
+        const rings = (@as(u64, self.layers) + self.loop_layers) * self.ringRows(dspark);
+        const stages: u64 = if (dspark) @as(u64, self.n_mtp) * self.window else 0;
+        return (rings + stages) * self.head_dim * act_bytes + pending;
+    }
+
+    /// The rows of a layer's window ring (`dsv41_model.newState`): the window, and with DSpark a verify chunk's slack, so
+    /// a row a round gives back never lands on a slot a later query reads (`ringSlot`).
+    pub fn ringRows(self: *const Config, dspark: bool) u32 {
+        return self.window + if (dspark) ring_slack else 0;
     }
 
     /// The most one forward of `rows` ending at position `seq` may allocate beyond what is live when it starts: its

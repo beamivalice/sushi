@@ -1502,8 +1502,15 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   once, as kforge's `block.lora_apply`; `sushi` rounds base and delta apart. An adapted site never takes a fused arm
   that has no point for its delta: the stacked normed wq_a/wkv launch, the wo_a/wo_b pair, side-laid and expanding
   launches, the one-token FFN kernels, the shared expert folded into the routed chains and the expand they fold.
-- Off with a loop: Sushi Cooler (`coolerGap`), DSpark (`arch.dsparkOn`), route speculation (`specOn`), the expert
-  prefetch (`prefetchTarget`), joined rows (`extendRows`) and the layer-major capture.
+- Off with a loop: Sushi Cooler (`coolerGap`), route speculation (`specOn`), the expert prefetch (`prefetchTarget`),
+  joined rows (`extendRows`) and the layer-major capture.
+- DSpark runs with a loop: a verify chunk goes through `runLayers` as a step does, every pass writing its rows into its
+  own rings at the chunk's positions. A ring is addressed by position (`ringSlot`) and every ring, a pass's too, holds
+  `ringRows` = window + `ring_slack`, so `finishVerify` gives rejected rows back by `st.n` alone; its store bookkeeping
+  covers the backbone's layers only. The stages read the target layers (37..39, in the coda), so they draft from the
+  post-loop stream. On an exact forward (a DSpark step or verify) the loop's own MLX products, the LoRA `x A B` and the
+  entry op, run row by row (`perRow`): MLX sums one row in a GEMV and several in a GEMM, so a batched verify row would
+  not be its one-row step's bytes.
 - Proofs (`DSV41_TINY`, CPU stream): the entry op and both roundings of every site at 1, 5 and 40 rows are the
   trainer's bits (`src/fixtures/dsv41_loop_ref.safetensors`, kforge `tools/loop_v0_dump.py`); an identity export at T
   = 2 and 3 is the stock model bit for bit through a CED prefill and decode steps; open gates with every site bound

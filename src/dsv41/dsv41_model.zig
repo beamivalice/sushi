@@ -337,12 +337,29 @@ fn sharedLora(ly: *const Layer) bool {
 /// each to x's dtype, then added.
 pub fn loraFinish(sc: *Scope, x: A, base: A, p: LoraPair) !A {
     const dt = mlx.mlx_array_dtype(x);
-    const z = try sc.matmul(try sc.matmul(try sc.astype(x, .float32), p.a), p.b);
+    const z = try perRow(sc, x, mlx.getShape(x).len - 2, p, loraProduct);
     const d = try sc.mul(try sc.f(p.scale), z);
     return switch (p.round) {
         .trainer => sc.astype(try sc.add(try sc.astype(base, .float32), d), dt),
         .sushi => sc.add(try sc.astype(base, dt), try sc.astype(d, dt)),
     };
+}
+
+/// `f32(x) @ A @ B`.
+fn loraProduct(sc: *Scope, x: A, p: LoraPair) anyerror!A {
+    return sc.matmul(try sc.matmul(try sc.astype(x, .float32), p.a), p.b);
+}
+
+/// `op(sc, x, arg)`; on a forward whose rows must be their one-row step's bytes (`Mode.exact`: a DSpark step or
+/// verify), `op` of each row along `axis` alone, joined: MLX sums one row's product in a GEMV and several rows' in a
+/// GEMM, in another order.
+fn perRow(sc: *Scope, x: A, axis: usize, arg: anytype, comptime op: anytype) anyerror!A {
+    const L = dim(x, @intCast(axis));
+    if (!sc.rows.exact or L == 1) return op(sc, x, arg);
+    const parts = try sc.a.alloc(A, L);
+    defer sc.a.free(parts);
+    for (parts, 0..) |*o, r| o.* = try op(sc, try sc.slice(x, @intCast(axis), r, r + 1), arg);
+    return sc.concat(parts, @intCast(axis));
 }
 
 /// The site of `lin` over `x` with `pair` (null: `stock`, the projection the stock path made): a `trainer` pair takes
@@ -580,7 +597,7 @@ const Ring = struct {
         const first = p0 + n - keep_n;
         var done: usize = 0;
         while (done < keep_n) {
-            const slot = (first + done) % self.cap;
+            const slot = cfg_mod.ringSlot(self.cap, first + done);
             const run = @min(keep_n - done, self.cap - slot);
             var part = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(part);
@@ -608,7 +625,7 @@ const Ring = struct {
     fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
         std.debug.assert(hi - lo <= self.cap);
         var idx: [512]i32 = undefined;
-        for (lo..hi, 0..) |p, k| idx[k] = @intCast(p % self.cap);
+        for (lo..hi, 0..) |p, k| idx[k] = @intCast(cfg_mod.ringSlot(self.cap, p));
         return sc.take(self.buf.array, try sc.ints(idx[0 .. hi - lo], &.{ci(hi - lo)}), 0);
     }
 };
@@ -1677,14 +1694,11 @@ pub fn newState(m: *const Model) !State {
         for (layers[0..made]) |*l| l.deinit();
         m.gpa.free(layers);
     }
-    // With DSpark on, the rings hold the rows of a verify chunk beyond the window, so a rejected row never
-    // overwrites a row a later query still reads.
-    const slack: usize = if (m.dspark != null) cfg_mod.ring_slack else 0;
     // The rings are made where the forwards write them: a ring of MLX's would be copied or written in place by the
     // engine's first step, by whether MLX had finished making it.
     const s = stateStream(m);
     for (layers, 0..) |*l, li| {
-        l.* = .{ .win = try Ring.init(c.window + slack, c.head_dim, m.act, s) };
+        l.* = .{ .win = try Ring.init(c.ringRows(m.dspark != null), c.head_dim, m.act, s) };
         made += 1;
         // With the round trips on, the rows are FP4 values and are kept in that format.
         const packed_kv = m.qat_on and m.pack_kv;
@@ -4808,8 +4822,18 @@ pub const Loop = struct {
 };
 
 /// kforge `loop.entry_apply` over the streams `[L, hc, dim]`, op for op: f32 inside, rounded once to the anchor's dtype.
-/// `x = a + tanh(gs) (rms_match(norm s, a) - a) + gm (concat[norm s, norm a] @ A @ B)`.
+/// `x = a + tanh(gs) (rms_match(norm s, a) - a) + gm (concat[norm s, norm a] @ A @ B)`. On an exact forward
+/// (`perRow`) each row runs alone, so a verify row enters as its one-row step does.
 pub fn entryApply(sc: *Scope, anchor: A, s: A, e: EntryW) !A {
+    const L = dim(anchor, 0);
+    if (!sc.rows.exact or L == 1) return entryRows(sc, anchor, s, e);
+    const parts = try sc.a.alloc(A, L);
+    defer sc.a.free(parts);
+    for (parts, 0..) |*o, r| o.* = try entryRows(sc, try sc.slice(anchor, 0, r, r + 1), try sc.slice(s, 0, r, r + 1), e);
+    return sc.concat(parts, 0);
+}
+
+fn entryRows(sc: *Scope, anchor: A, s: A, e: EntryW) !A {
     const af = try sc.astype(anchor, .float32);
     const sf = try sc.astype(s, .float32);
     const ns = try sc.op2(mlx.mlx_divide, sf, try entryRms(sc, sf));
@@ -4961,7 +4985,7 @@ const Selection = struct {
 /// Swaps the core layers' window rings with pass `q`'s own (q >= 1); a second call swaps them back.
 fn swapRings(m: *const Model, st: *State, lp: *const Loop, q: usize) void {
     const n = lp.meta.coreLen();
-    for (0..n) |j| std.mem.swap(LState, &st.layers[lp.meta.core_start + j], &st.layers[m.cfg.layers + (q - 1) * n + j]);
+    for (0..n) |j| std.mem.swap(LState, &st.layers[loop_mod.passRing(lp.meta, m.cfg.layers, 0, j)], &st.layers[loop_mod.passRing(lp.meta, m.cfg.layers, q, j)]);
 }
 
 /// Layers `[from, to)` of the pass. With a loop: the prelude, the core `depth` times (kforge `LoopModel._forward_rows`:
@@ -5892,7 +5916,8 @@ pub fn verify(m: *Model, ids: []const u32) !A {
         .pend_kv = try m.gpa.alloc(A, nl),
         .pend_gate = try m.gpa.alloc(A, nl),
     };
-    for (st.layers, 0..) |*ls, li| {
+    // The backbone's stores only: a loop's pass rings (`State.layers[nl..]`) are window rings, addressed by position.
+    for (st.layers[0..nl], 0..) |*ls, li| {
         v.comp_used[li] = if (ls.comp) |r| r.used else 0;
         v.idx_used[li] = if (ls.idx_k) |r| r.used else 0;
         v.pend_kv[li] = none;
@@ -5917,7 +5942,8 @@ pub fn finishVerify(m: *Model, accepted: usize) !void {
     defer sc.deinit();
     const end = v.n0 + keep;
     if (keep < v.rows) {
-        for (st.layers, 0..) |*ls, li| {
+        // Every window ring, a loop pass's too, gives its rejected rows back by `st.n` alone (`Ring`, `ring_slack`).
+        for (st.layers[0..m.cfg.layers], 0..) |*ls, li| {
             const r = m.ratio(li);
             if (r == 0) continue;
             if (ls.comp) |*rows| rows.used = v.comp_used[li] + (end / r - v.n0 / r);
