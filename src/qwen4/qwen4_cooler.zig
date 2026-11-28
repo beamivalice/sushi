@@ -21,9 +21,11 @@ pub fn formatOf(config: *const ModelConfig) ?Format {
     return null;
 }
 
-/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats.
+/// The loads a Flash-Next pack cannot run on Sushi Cooler (`cooler_side.sideOf` asks): any but its formats,
+/// or a load carrying a DFlash2 sidecar (`--drafter`, which runs on MLX until DFlash2 rounds run on Cooler plans).
 pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
     if (formatOf(config) == null) return "Sushi Cooler runs Flash-Next's STQ packs and its BF16 checkpoint only";
+    if (config.dflash_loaded) return "Sushi Cooler does not support DFlash2 (--drafter) on Flash-Next yet";
     return null;
 }
 
@@ -54,6 +56,80 @@ test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no othe
     c.expert_layout = .exl3_k4;
     c.cooler_for_test = null;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_in_test);
+}
+
+test "qwen4 cooler: DFlash2 (--drafter) routes off Sushi Cooler cleanly via coolerGap" {
+    const cooler_side = @import("../cooler_side.zig");
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler_for_test = true, .dflash_loaded = true };
+    try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
+}
+
+test "qwen4 sample plan: kept refuses when all token slots are held instead of escaping onto arena, and preserves lazy shape" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+    const qwen4_sample = @import("qwen4_sample_plan.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const page: u64 = 65536;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    const p = try t.allocator.create(qwen4_plan.Plans);
+    p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 1 };
+    defer {
+        p.sample.deinit();
+        t.allocator.destroy(p);
+    }
+    p.sample.planned = true;
+    try qwen4_sample.makeTokens(&xfm, &p.sample);
+    xfm.arch_state.qwen4.plans = p;
+
+    // 1. Verify shape preservation: a 1-D [1] lazy token must return a 1-D [1] view, and 0-D [] a 0-D [] view.
+    {
+        try t.expect(try qwen4_sample.begin(&xfm, .{ .entry = .step, .rows = 1 }));
+        var val: u32 = 42;
+        const lazy1 = try mlx.newData(&val, &[_]c_int{1}, .uint32);
+        const out1 = try qwen4_sample.token(&xfm, lazy1);
+        defer _ = mlx.mlx_array_free(out1);
+        try t.expectEqual(@as(usize, 1), mlx.mlx_array_ndim(out1));
+    }
+    {
+        try t.expect(try qwen4_sample.begin(&xfm, .{ .entry = .step, .rows = 1 }));
+        var val: u32 = 7;
+        const lazy0 = try mlx.newData(&val, &.{}, .uint32);
+        const out0 = try qwen4_sample.token(&xfm, lazy0);
+        defer _ = mlx.mlx_array_free(out0);
+        try t.expectEqual(@as(usize, 0), mlx.mlx_array_ndim(out0));
+    }
+
+    // 2. Hold references to all 32 token slots so none is sole. `token()` must fail cleanly with
+    // `Qwen4SampleTokensHeld` (NOT `PlanEscape` and NOT clobbering `p.sample.tokens[turn]`!).
+    var held: [qwen4_sample.token_slots]mlx.mlx_array = undefined;
+    var n_held: usize = 0;
+    defer for (held[0..n_held]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (0..qwen4_sample.token_slots) |i| {
+        try t.expect(try qwen4_sample.begin(&xfm, .{ .entry = .step, .rows = 1 }));
+        var val: u32 = @intCast(i);
+        const lazy = try mlx.newData(&val, &[_]c_int{1}, .uint32);
+        held[i] = try qwen4_sample.token(&xfm, lazy);
+        n_held = i + 1;
+    }
+
+    try t.expect(try qwen4_sample.begin(&xfm, .{ .entry = .step, .rows = 1 }));
+    var extra: u32 = 999;
+    const lazy_extra = try mlx.newData(&extra, &[_]c_int{1}, .uint32);
+    try t.expectError(error.Qwen4SampleTokensHeld, qwen4_sample.token(&xfm, lazy_extra));
 }
 
 const Trunk = @import("../trunk.zig").Trunk;

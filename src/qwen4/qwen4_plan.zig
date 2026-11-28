@@ -140,6 +140,7 @@ pub const Plans = struct {
     pub fn deinit(p: *Plans) void {
         if (p.alias_engine) |eng| {
             eng.releaseAliasedLayers();
+            core.arenaUnbindTail();
             p.alias_engine = null;
         }
         if (p.has_arena) {
@@ -504,7 +505,7 @@ pub const Plans = struct {
                 for (&p.group_all_fixed[ri]) |*b| try ensureRingCap(b, verify_max * hc_hidden, .bfloat16, s);
             }
         } else if (@import("qwen4_sched.zig").batches(cfg)) {
-            const pad_cap: usize = 8;
+            const pad_cap: usize = @min(@max(@as(usize, cfg.max_concurrent), 8), MAX_BATCH_ROWS);
             for (0..pad_cap) |ri| {
                 for (&p.group_logits_fixed[ri]) |*b| try ensureRingCap(b, vocab, .bfloat16, s);
                 for (&p.group_hidden_fixed[ri]) |*b| try ensureRingCap(b, hc_hidden, .bfloat16, s);
@@ -698,9 +699,22 @@ pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
 /// Keeps a `Shortlist` emitted by `qwen4DraftShortlist` / `qwen4DraftShortlistsBatched` outside the arena.
 pub fn keepShortlist(xfm: *Trunk, sl: *mtp_mod.Shortlist) !void {
     const p = xfm.arch_state.qwen4.plans orelse return;
-    if (!mlx.engine.isStream(xfm.s)) return;
-    const idx_slot = try pickSoleSlice(&p.shortlist_idx_fixed, &p.shortlist_turn, xfm.s);
     const s = xfm.s;
+    if (!mlx.engine.isStream(s)) return;
+    const n = p.shortlist_idx_fixed.len;
+    const first = p.shortlist_turn % n;
+    var chosen: ?usize = null;
+    for (0..n) |off| {
+        const idx = (first + off) % n;
+        const idx_ok = if (p.shortlist_idx_fixed[idx]) |b| (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) else true;
+        const lp_ok = if (p.shortlist_lp_fixed[idx]) |b| (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) else true;
+        if (idx_ok and lp_ok) {
+            chosen = idx;
+            break;
+        }
+    }
+    const idx_slot = chosen orelse return error.Qwen4FixedBlocksHeld;
+    p.shortlist_turn = (idx_slot + 1) % n;
     if (sl.cands.ctx != null and mlx.engine.isOurs(sl.cands)) {
         const cap = if (p.shortlist_idx_fixed[idx_slot]) |b| mlx.getShape(b)[0] else @as(c_int, @intCast(mlx.mlx_array_size(sl.cands)));
         const fixed = try qwen4_store.storeFixed(&p.shortlist_idx_fixed[idx_slot], sl.cands, cap, s);
@@ -1168,7 +1182,8 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                         .pos_offset = @intCast(slots[i].head.?.pos_base + @as(c_int, @intCast(slots[i].head.?.seq_offset))),
                     };
                 }
-                const outs = try qwen4_forward.qwen4MtpForwardBatched(xfm, brows[0..n_slots], .mixed_last_row, 1);
+                const proj = if (probe.mtp_project == .none) qwen4_forward.Qwen4MtpProject.mixed_last_row else probe.mtp_project;
+                const outs = try qwen4_forward.qwen4MtpForwardBatched(xfm, brows[0..n_slots], proj, 1);
                 for (outs) |out| {
                     if (out.logits.ctx != null) _ = mlx.mlx_array_free(out.logits);
                     if (out.stream.ctx != null) _ = mlx.mlx_array_free(out.stream);
@@ -1216,6 +1231,23 @@ fn runOneDryProbe(xfm: *Trunk, p: *Plans, gpa: std.mem.Allocator, probe: Probe, 
                 _ = mlx.mlx_array_free(bg.corr_samples);
                 _ = mlx.mlx_array_free(bg.accept_p);
                 if (bg.accept_q.ctx != null) _ = mlx.mlx_array_free(bg.accept_q);
+                // Sampled Cooler rounds draw via `verifyDraws` (position-keyed draws) and `shortlistDraw`/`shortlistProposal`.
+                const v_draws = try sampler.verifyDraws(v_logits, @intCast(m_drafts), sp, s);
+                _ = mlx.mlx_array_free(v_draws);
+                {
+                    var sl_cands = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl_cands);
+                    try mlx.check(mlx.engine.freshArray(&sl_cands, &[_]c_int{32}, .uint32));
+                    var sl_exact = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(sl_exact);
+                    try mlx.check(mlx.engine.freshArray(&sl_exact, &[_]c_int{32}, .bfloat16));
+                    const sl: mtp_mod.Shortlist = .{ .cands = sl_cands, .exact = sl_exact, .rows = vocab };
+                    const sd = try sampler.shortlistDraw(sl, sp, s);
+                    _ = mlx.mlx_array_free(sd);
+                    const sprop = try sampler.shortlistProposal(sl, sp, s);
+                    _ = mlx.mlx_array_free(sprop.id);
+                    _ = mlx.mlx_array_free(sprop.q);
+                }
                 const seen_penalty = @import("../seen_penalty.zig");
                 const committed = try seen_penalty.buildCounts(gpa, &.{ 1, 2, 2 }, cfg.vocab_size);
                 defer _ = mlx.mlx_array_free(committed);
@@ -1388,9 +1420,9 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
         if (d > 0) _ = try vqmm.cachedScalarInt(@intCast(d));
     }
     try warmLinearDims(xfm);
-    const vr_cap: usize = @min(4, mtp_mod.MAX_DEPTH + 1);
+    const vr_cap: usize = mtp_mod.MAX_DEPTH + 1;
     const j_cap: usize = @min(joined, MAX_BATCH_ROWS);
-    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, mtp_mod.MAX_DEPTH + 1, j_cap, vr_cap * j_cap, vr_cap * 2 });
+    try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
 }
 
 fn warmTripleDims(cfg: *const trunk_mod.ModelConfig, w: Arr, s_arr: Arr) !void {
@@ -1612,7 +1644,7 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             probes += 2;
         }
         for ([3]qwen4_forward.Qwen4MtpProject{ .last_row, .mixed_last_row, .none }) |proj| {
-            const mtp_rows = @min(mtp_mod.MAX_DEPTH + 1, reach);
+            const mtp_rows = @min(mtp_mod.MAX_DEPTH + 2, reach);
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_head, .rows = 1, .n = deep, .mtp_project = proj });
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_head, .rows = mtp_rows, .n = deep -| mtp_rows, .mtp_project = proj });
         }
@@ -1624,15 +1656,16 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
     // 3. Grouped decode and grouped verify rows.
     if (p.joined > 1) {
         const deep = reach -| 1;
-        for ([_]usize{ 2, p.joined }) |bn| {
-            if (bn == 2 and p.joined == 2) continue;
+        for ([_]usize{ 2, p.joined }, 0..) |bn, bi| {
+            if (bi > 0 and bn == 2) continue;
             try measureProbe(xfm, p, &p.narrow, .{ .kind = .decode_rows, .rows = 1, .batch_n = bn, .n = deep });
             probes += 1;
             if (p.has_mtp) {
-                const v_row_cap: usize = @min(4, mtp_mod.MAX_DEPTH + 1);
+                const v_row_cap: usize = @min(mtp_mod.MAX_DEPTH + 1, reach);
                 try measureProbe(xfm, p, &p.narrow, .{ .kind = .verify_rows, .rows = v_row_cap, .batch_n = bn, .n = deep -| v_row_cap });
-                try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep });
-                probes += 2;
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .mixed_last_row });
+                try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = bn, .n = deep, .mtp_project = .last_row });
+                probes += 3;
             }
         }
     } else {
@@ -1643,8 +1676,9 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
             probes += 1;
         }
         if (p.has_mtp) {
-            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep });
-            probes += 1;
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .mixed_last_row });
+            try measureProbe(xfm, p, &p.narrow, .{ .kind = .mtp_batch, .rows = 1, .batch_n = 3, .n = deep, .mtp_project = .last_row });
+            probes += 2;
         }
     }
 
@@ -1791,17 +1825,19 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
             }
             try core.arenaFor(p.layout());
             p.has_arena = true;
-            const tail = core.arenaTail() orelse {
-                core.arenaRelease() catch {};
-                p.has_arena = false;
-                return error.TensorUnsupported;
-            };
-            const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
+            const tail = core.arenaBindTail() catch |e| {
                 core.arenaRelease() catch {};
                 p.has_arena = false;
                 return e;
             };
-            if (installed > 0) p.alias_engine = eng;
+            const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
+                eng.releaseAliasedLayers();
+                core.arenaUnbindTail();
+                core.arenaRelease() catch {};
+                p.has_arena = false;
+                return e;
+            };
+            if (installed > 0) p.alias_engine = eng else core.arenaUnbindTail();
             return;
         }
     };

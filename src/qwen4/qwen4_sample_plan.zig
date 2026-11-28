@@ -54,6 +54,7 @@ pub fn begin(xfm: *Trunk, mix: Mix) !bool {
         st.wide = core.widePhase();
         return true;
     }
+    try p.releaseAliasLease();
     try core.beginNarrow();
     st.open = true;
     st.draws += 1;
@@ -128,11 +129,11 @@ fn freeToken(st: *State, sole_only: bool) !usize {
 }
 
 fn kept(xfm: *Trunk, p: *Plans, lazy: Arr) !Arr {
-    errdefer _ = mlx.mlx_array_free(lazy);
+    defer _ = mlx.mlx_array_free(lazy);
     const st = &p.sample;
-    const turn = try freeToken(st, false);
+    const turn = try freeToken(st, true);
     const s = xfm.s;
-    const prev_block = st.tokens[turn].?;
+    const prev_block = st.tokens[turn] orelse return error.Qwen4SampleTokensHeld;
     var one = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(one);
     try mlx.check(mlx.mlx_reshape(&one, lazy, &[_]c_int{1}, 1, s));
@@ -144,10 +145,10 @@ fn kept(xfm: *Trunk, p: *Plans, lazy: Arr) !Arr {
     _ = mlx.mlx_array_free(prev_block);
     st.tokens[turn] = next.array;
     try next.landed(s);
-    _ = mlx.mlx_array_free(lazy);
     var view = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(view);
-    try mlx.check(mlx.mlx_reshape(&view, next.array, &.{}, 0, s));
+    const sh = mlx.getShape(lazy);
+    try mlx.check(mlx.mlx_reshape(&view, next.array, sh.ptr, sh.len, s));
     return view;
 }
 
@@ -374,6 +375,7 @@ pub fn record(xfm: *Trunk, p: *Plans, masks: Masks) !void {
     errdefer st.deinit();
     if (p.verify_logits_fixed[0] == null) try p.makeLogitsBlocks(xfm);
     try @import("../sampler_draw.zig").settle(xfm.config.vocab_size, .float32, xfm.s);
+    try @import("../sampler_draw.zig").settle(xfm.config.vocab_size, .bfloat16, xfm.s);
     try makeTokens(xfm, st);
     const envs = try envelopeMixes(gpa, st);
     defer gpa.free(envs);

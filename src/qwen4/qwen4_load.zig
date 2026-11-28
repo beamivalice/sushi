@@ -82,6 +82,7 @@ pub fn dflashRowBounds(min: ?u32, max: ?u32, config_block: u32) !?u32 {
 }
 
 pub fn bindDflash(_: std.mem.Allocator, xfm: *Trunk, d: *dflash_mod.DflashModel, _: KVQuantConfig, _: *tokenizer_mod.Tokenizer) !bool {
+    if (@import("../cooler_side.zig").onEngine(&xfm.config)) return error.DflashUnsupportedOnCooler;
     d.sliding_serving = true;
     try d.bind(xfm);
     return true;
