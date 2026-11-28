@@ -2635,7 +2635,7 @@ pub fn requestPhases(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim:
     const decode_dequant: u64 = if (kv_bits >= 16) 0 else if (req.decode_dequant_scratch_bytes > 0)
         req.decode_dequant_scratch_bytes
     else
-        2 * @min(req.decode_keys, DECODE_REBUILD_KEYS_MAX) * kv_heads * hdim * 2;
+        2 * @as(u64, @min(req.decode_keys, DECODE_REBUILD_KEYS_MAX)) * kv_heads * hdim * 2;
     const decode_forward: u64 = decode_envelope + decode_dequant;
     // The one place a warm turn's resident rows leave the bill, inside the net.
     const phases: RequestPhases = .{
@@ -2805,7 +2805,8 @@ fn cacheCapacityTokensForHold(config: *const model_mod.ModelConfig, hold: trunk.
 /// a shorter one of several chunks its own length. The one hold `cacheCapacityTokens` and `decodeRegrowBytes` price.
 fn requestHold(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, ctx: u64, past_end: u64) trunk.Hold {
     const reserves = config.reservesKvCapacity();
-    const end = @max(trunk.KVCache.requestEnd(seq, max_tokens, ctx, past_end), seq);
+    // An empty request still runs a one-row forward, and every hold names an end (`trunk.Hold`).
+    const end = @max(trunk.KVCache.requestEnd(seq, max_tokens, ctx, past_end), seq, 1);
     if (reserves and cooler_side.onEngine(config)) return .{ .reserve = end, .end = end };
     const long = if (reserves) reservedCacheTokens(seq, max_tokens, chunk, ctx) else 0;
     return .{
@@ -2901,7 +2902,8 @@ fn commitTrimBytesForHold(config: *const model_mod.ModelConfig, kv_bits: u64, ho
 /// `ssm_cache.truncatePooled` keeps), a bank per layer, each at the pool's size class. Zero where the arch keeps no such history.
 pub fn commitQsaCopyBytes(config: *const model_mod.ModelConfig, keep_rows: u64) u64 {
     if (config.qsaHistoryBytesPerToken() == 0) return 0;
-    const blocks: u64 = @intCast(trunk.keptPooledBlocks(@intCast(keep_rows), @intCast(@max(config.indexer_compress_ratio, 1))));
+    // `keptPooledBlocks` in u64: the max-context search asks rows past a c_int.
+    const blocks: u64 = keep_rows / @max(config.indexer_compress_ratio, 1);
     return @as(u64, config.attnCacheLayerCount()) *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
 }
 
@@ -7418,11 +7420,47 @@ test "bill pin: prefillNeededAtChunk" {
 }
 
 test "bill pin: defaultRequestBill" {
-    try pinConfigs("defaultRequestBill", &.{ 537696256, 1618195840, 1037824640, 3974850117 }, struct {
+    try pinConfigs("defaultRequestBill", &.{ 546347013, 1625568640, 1037824640, 3974850117 }, struct {
         fn run(c: *const PinCfg, g: *PinGot) void {
             g.add(defaultRequestBill(c));
         }
     }.run);
+}
+
+test "bill: an empty request holds the one row its forward runs, so a config with no default context bills its default request" {
+    var fx = try fixtures.PinFx.init();
+    defer fx.deinit();
+    for (fx.all()) |c| {
+        const hold = requestHold(c, 0, 0, 2048, getEffectiveContextLength(c), 0);
+        try testing.expectEqual(@as(u64, 1), hold.end);
+        try testing.expect(defaultRequestBill(c) > 0);
+    }
+}
+
+test "bill: a decode step's dense KV rebuild prices every key up to its cap, past 2,047 keys too" {
+    const kv_heads: u64 = 8;
+    const hdim: u64 = 128;
+    const at = struct {
+        fn decode(keys: u64) u64 {
+            return requestPhases(1, 8, kv_heads, kv_heads * hdim * 4, hdim, hdim, 1024, 1024, 8, 1, 1, 0, 0, .{ .uplift_16ths = 16, .decode_keys = keys }, .{}).decode;
+        }
+    };
+    const none = at.decode(0);
+    for ([_]u64{ 1, 2047, 2048, 3000, DECODE_REBUILD_KEYS_MAX, 1 << 20 }) |keys| {
+        try testing.expectEqual(2 * @as(u64, @min(keys, DECODE_REBUILD_KEYS_MAX)) * kv_heads * hdim * 2, at.decode(keys) - none);
+    }
+}
+
+test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-context search asks, past a c_int too" {
+    var fx = try fixtures.PinFx.init();
+    defer fx.deinit();
+    const c = &fx.qwen;
+    try testing.expect(c.qsaHistoryBytesPerToken() > 0);
+    const ratio: u64 = @max(c.indexer_compress_ratio, 1);
+    for ([_]u64{ 4096, 1 << 31, 1 << 32, std.math.maxInt(u32) }) |rows| {
+        const want = @as(u64, c.attnCacheLayerCount()) * pooledCacheBytes(c, rows / ratio * c.qsaPooledRowBytes());
+        try testing.expectEqual(want, commitQsaCopyBytes(c, rows));
+    }
 }
 
 test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {

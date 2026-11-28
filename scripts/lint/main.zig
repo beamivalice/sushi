@@ -58,6 +58,7 @@ const rules = .{
     @import("in_place_write.zig"),
     @import("cache_room.zig"),
     @import("ceiling_raw_read.zig"),
+    @import("min_narrowed_arith.zig"),
     @import("result_field_free.zig"),
     @import("detached_global_read.zig"),
     @import("errdefer_handover.zig"),
