@@ -280,10 +280,15 @@ pub const Ring = struct {
 
     /// Rows for positions [lo, hi) in order; `hi - lo <= cap`.
     pub fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
-        std.debug.assert(hi - lo <= self.cap);
-        var idx: [512]i32 = undefined;
+        if (lo > hi or hi - lo > self.cap) return error.Dsv41RingBounds;
+        const len = hi - lo;
+        if (len == 0) return sc.slice(self.buf.array, 0, 0, 0);
+        var stack_idx: [512]i32 = undefined;
+        const heap_idx = if (len > stack_idx.len) try std.heap.c_allocator.alloc(i32, len) else null;
+        defer if (heap_idx) |h| std.heap.c_allocator.free(h);
+        const idx = heap_idx orelse stack_idx[0..len];
         for (lo..hi, 0..) |p, k| idx[k] = @intCast(p % self.cap);
-        return sc.take(self.buf.array, try sc.ints(idx[0 .. hi - lo], &.{ci(hi - lo)}), 0);
+        return sc.take(self.buf.array, try sc.ints(idx, &.{ci(len)}), 0);
     }
 };
 
@@ -498,8 +503,10 @@ pub fn rowsOf(x: A) usize {
 
 /// The bytes of rows [0, n) of `x`.
 pub fn rowBytes(x: A, n: usize) usize {
-    if (x.ctx == null or n == 0) return 0;
-    return n * (mlx.mlx_array_size(x) / dim(x, 0)) * mlx.mlx_array_itemsize(x);
+    if (x.ctx == null or n == 0 or mlx.mlx_array_ndim(x) == 0) return 0;
+    const rows = dim(x, 0);
+    if (rows == 0) return 0;
+    return n * (mlx.mlx_array_size(x) / rows) * mlx.mlx_array_itemsize(x);
 }
 
 /// An owned copy of rows [0, n) that keeps every bit (a float add of zero would turn -0.0 into +0.0).
@@ -551,14 +558,20 @@ pub fn copyOf(src: ?A, s: S) !?A {
 /// `value`'s dtype) when it has none or another: it is the state's own, so the forward that writes it leaves nothing of
 /// its own behind (docs/bill_redesign.md part 8).
 pub fn writeFixed(buf: *?A, value: A, full: []const c_int, s: S) !void {
+    if (value.ctx == null) return error.Dsv41CheckpointMismatch;
+    const sh = mlx.getShape(value);
+    const start: [4]c_int = @splat(0);
+    if (sh.len != full.len or sh.len > start.len) return error.Dsv41FixedOverflow;
+    for (sh, full) |d, f| {
+        if (d < 0 or f < 0 or d > f) return error.Dsv41FixedOverflow;
+    }
     const dt = mlx.mlx_array_dtype(value);
     if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
         _ = mlx.mlx_array_free(b);
         buf.* = null;
     };
     if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
-    const sh = mlx.getShape(value);
-    const start: [4]c_int = @splat(0);
+    if (mlx.mlx_array_size(value) == 0) return;
     const next = blk: {
         var up = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(up);
@@ -574,8 +587,32 @@ pub fn writeFixed(buf: *?A, value: A, full: []const c_int, s: S) !void {
 /// dtype) and returns a zero-copy view reshaped to `value`'s exact shape. Callers must free any prior view referencing
 /// `buf.*` before calling so the owner stays sole.
 pub fn storeFixed(buf: *?A, value: A, cap_elems: c_int, s: S) !A {
+    if (value.ctx == null) return error.Dsv41CheckpointMismatch;
     const sh = mlx.getShape(value);
-    const n: c_int = @intCast(mlx.mlx_array_size(value));
+    const n_usize = mlx.mlx_array_size(value);
+    if (cap_elems < 0 or n_usize > @as(usize, @intCast(cap_elems))) return error.Dsv41FixedOverflow;
+    const n: c_int = @intCast(n_usize);
+    if (n == 0) {
+        const dt = mlx.mlx_array_dtype(value);
+        if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), &.{ cap_elems, 1 })) {
+            _ = mlx.mlx_array_free(b);
+            buf.* = null;
+        };
+        if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(&.{ cap_elems, 1 }, dt, s)).array;
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, buf.*.?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 0, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        if (sh.len == 2 and sh[1] == 1) {
+            var out0 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out0);
+            try mlx.check(mlx.mlx_array_set(&out0, head));
+            return out0;
+        }
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
+        return out;
+    }
     var cont = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cont);
     try mlx.check(mlx.mlx_contiguous(&cont, value, false, s));
@@ -754,6 +791,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
 /// Copies the small state (`win`, `pend_kv`, `pend_gate`, `ds`) of `st` into an unused `Points` slot on `st` and
 /// returns refcounted handles in `out` (`slotCountFor` slots, `nil_slot`-initialized by caller).
 pub fn captureFixedSlot(st: *State, c: *const cfg_mod.Config, s: S, out: []Slot) !void {
+    if (out.len < 2 * c.layers + st.ds.len) return error.Dsv41CheckpointMismatch;
     const pts = st.points orelse return error.Dsv41NoPointSlots;
     const slot_idx = try pts.allocSlot(c.layers, st.ds.len);
     const slot = &pts.slots[slot_idx];
@@ -788,6 +826,7 @@ pub fn captureFixedSlot(st: *State, c: *const cfg_mod.Config, s: S, out: []Slot)
 /// Copies `slots` (an SSM checkpoint's small arrays `[win, pend_kv, pend_gate, ds]`) into an unused `Points` slot on
 /// `st`, returning refcounted views into that slot in `out` so the source arrays can be released immediately.
 pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slots: []const Slot, s: S, out: []Slot) !void {
+    if (src_slots.len < 2 * c.layers + st.ds.len or out.len < 2 * c.layers + st.ds.len) return error.Dsv41CheckpointMismatch;
     const pts = st.points orelse return error.Dsv41NoPointSlots;
     const slot_idx = try pts.allocSlot(c.layers, st.ds.len);
     const slot = &pts.slots[slot_idx];
@@ -798,6 +837,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
     for (0..c.layers) |li| {
         const src_a = src_slots[2 * li];
         const dst_a = &out[2 * li];
+        if (!present(src_a[0])) return error.Dsv41CheckpointMismatch;
         const w = c.window + (if (st.ds.len > 0) cfg_mod.ring_slack else 0);
         try writeFixed(&slot.layers[li][0], src_a[0], &.{ ci(w), ci(c.head_dim) }, s);
         try shareInto(&dst_a[0], slot.layers[li][0].?);
@@ -817,6 +857,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
     }
     for (0..st.ds.len) |si| {
         const src_d = src_slots[2 * c.layers + si][0];
+        if (!present(src_d)) return error.Dsv41CheckpointMismatch;
         try writeFixed(&slot.ds[si], src_d, &.{ ci(c.window), ci(c.head_dim) }, s);
         try shareInto(&out[2 * c.layers + si][0], slot.ds[si].?);
     }
@@ -863,7 +904,7 @@ pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype,
 /// Target slice inside `st` for `DiskTier.restorePointInto` at snapshot layer `snap_li`, `field` (`0` conv / `1` ssm),
 /// starting at `row`, with element `dtype` and `shape`. Zero pool asks.
 pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: u1, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
-    if (shape.len != 2 or snap_li >= 2 * (2 * c.layers + st.ds.len)) return error.Dsv41CheckpointMismatch;
+    if (shape.len != 2 or shape[0] < 0 or shape[1] < 0 or snap_li >= 2 * (2 * c.layers + st.ds.len)) return error.Dsv41CheckpointMismatch;
     const slot_idx = snap_li / 2;
     const half = snap_li % 2;
     const k = 2 * half + @as(usize, field);
@@ -901,12 +942,17 @@ pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: 
         block = st.ds[si].buf.array;
     }
     const b = block orelse return error.Dsv41CheckpointMismatch;
+    if (b.ctx == null) return error.Dsv41CheckpointMismatch;
     const bs = mlx.getShape(b);
     const n: usize = @intCast(shape[0]);
-    if (mlx.mlx_array_dtype(b) != dtype or bs.len != 2 or bs[1] != shape[1]) return error.Dsv41CheckpointMismatch;
-    if ((whole and row != 0) or (exact_rows and n != @as(usize, @intCast(bs[0]))) or row + n > @as(usize, @intCast(bs[0]))) return error.Dsv41CheckpointMismatch;
+    if (mlx.mlx_array_dtype(b) != dtype or bs.len != 2 or bs[0] < 0 or bs[1] != shape[1]) return error.Dsv41CheckpointMismatch;
+    const rows_cap: usize = @intCast(bs[0]);
+    const end = std.math.add(usize, row, n) catch return error.Dsv41CheckpointMismatch;
+    if ((whole and row != 0) or (exact_rows and n != rows_cap) or end > rows_cap) return error.Dsv41CheckpointMismatch;
+    if (n == 0) return &.{};
+    if (rows_cap == 0) return error.Dsv41CheckpointMismatch;
     const bytes = try mlx.engine.hostWritable(b);
-    const row_bytes = bytes.len / @as(usize, @intCast(bs[0]));
+    const row_bytes = bytes.len / rows_cap;
     return bytes[row * row_bytes ..][0 .. n * row_bytes];
 }
 
@@ -915,28 +961,24 @@ pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: 
 pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress_id_ctx: anytype, comptime compressFn: fn (@TypeOf(compress_id_ctx), u32) u32, pos: usize, ids: []const u32, counts: []const [2]usize, s: S) !void {
     const n_slots = 2 * c.layers + st.ds.len;
     if (ids.len < pos or counts.len != 2 * n_slots) return error.Dsv41CheckpointMismatch;
+    // Validate every layer and stage count before mutating any state so a mismatch leaves `st` untouched.
     for (st.layers, 0..) |*ls, li| {
         const a0 = counts[4 * li];
         const a1 = counts[4 * li + 1];
         const r = c.ratios[li];
         const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
         if (a0[0] != ls.win.cap or a0[1] != open_want or a1[0] != open_want or a1[1] != 0) return error.Dsv41CheckpointMismatch;
-        if (open_want > 0) {
-            ls.pend_kv = try headRows(ls.pend_kv_buf.?, open_want, s);
-            ls.pend_gate = try headRows(ls.pend_gate_buf.?, open_want, s);
-        }
+        if (open_want > 0 and (ls.pend_kv_buf == null or ls.pend_gate_buf == null)) return error.Dsv41CheckpointMismatch;
         const b0 = counts[4 * li + 2];
         const b1 = counts[4 * li + 3];
         const want_rows = if (r > 0) pos / r else 0;
-        if (ls.comp) |*rows| {
+        if (ls.comp) |rows| {
             const want_s = if (rows.pack != null) want_rows else 0;
-            if (b0[0] != want_rows or b0[1] != want_s) return error.Dsv41CheckpointMismatch;
-            rows.used = want_rows;
+            if (b0[0] != want_rows or b0[1] != want_s or want_rows > rows.cap) return error.Dsv41CheckpointMismatch;
         } else if (b0[0] != 0 or b0[1] != 0) return error.Dsv41CheckpointMismatch;
-        if (ls.idx_k) |*rows| {
+        if (ls.idx_k) |rows| {
             const want_s = if (rows.pack != null) want_rows else 0;
-            if (b1[0] != want_rows or b1[1] != want_s) return error.Dsv41CheckpointMismatch;
-            rows.used = want_rows;
+            if (b1[0] != want_rows or b1[1] != want_s or want_rows > rows.cap) return error.Dsv41CheckpointMismatch;
         } else if (b1[0] != 0 or b1[1] != 0) return error.Dsv41CheckpointMismatch;
     }
     for (st.ds, 0..) |*ring, si| {
@@ -944,11 +986,40 @@ pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress
         const d1 = counts[2 * (2 * c.layers + si) + 1];
         if (d0[0] != ring.cap or d0[1] != 0 or d1[0] != 0 or d1[1] != 0) return error.Dsv41CheckpointMismatch;
     }
-    st.n = pos;
+    if (has_hash) try st.hist.ensureTotalCapacity(st.gpa, pos);
+    var pend_kv: [cfg_mod.max_layers]A = @splat(none);
+    var pend_gate: [cfg_mod.max_layers]A = @splat(none);
+    errdefer {
+        for (pend_kv[0..st.layers.len]) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        for (pend_gate[0..st.layers.len]) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+    }
+    for (st.layers, 0..) |*ls, li| {
+        const r = c.ratios[li];
+        const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
+        if (open_want > 0) {
+            pend_kv[li] = try headRows(ls.pend_kv_buf.?, open_want, s);
+            pend_gate[li] = try headRows(ls.pend_gate_buf.?, open_want, s);
+        }
+    }
+    for (st.layers, 0..) |*ls, li| {
+        const r = c.ratios[li];
+        const want_rows = if (r > 0) pos / r else 0;
+        if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+        if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+        ls.pend_kv = pend_kv[li];
+        ls.pend_gate = pend_gate[li];
+        if (ls.comp) |*rows| rows.used = want_rows;
+        if (ls.idx_k) |*rows| rows.used = want_rows;
+    }
+    st.hist.clearRetainingCapacity();
     if (has_hash) {
-        try st.hist.ensureTotalCapacity(st.gpa, pos);
         for (ids[0..pos]) |t| st.hist.appendAssumeCapacity(compressFn(compress_id_ctx, t));
     }
+    st.n = pos;
 }
 
 fn freeOpt(buf: *?A) void {
@@ -1135,3 +1206,147 @@ pub const PassFixed = struct {
         return total;
     }
 };
+
+// ── Tests ──
+
+const testing = std.testing;
+
+test "dsv41 store: rowBytes handles 0-row arrays and Ring.read handles windows wider than 512 and invalid ranges" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    // 0-row array must not divide by zero in rowBytes.
+    var empty = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(empty);
+    try mlx.check(mlx.mlx_zeros(&empty, &[_]c_int{ 0, 4 }, 2, .float32, s));
+    try testing.expectEqual(@as(usize, 0), rowBytes(empty, 1));
+
+    // Ring wider than 512 (e.g. window 512 + ring_slack) must read all rows without OOB on stack idx[512].
+    const cap: usize = 520;
+    var ring = try Ring.init(cap, 2, .float32, s);
+    defer ring.deinit();
+
+    var data: [cap * 2]f32 = undefined;
+    for (0..cap) |r| {
+        data[2 * r] = @floatFromInt(r);
+        data[2 * r + 1] = @floatFromInt(r + 1000);
+    }
+    const src = blk: {
+        const host = mlx.engine.enter(s);
+        defer host.end();
+        break :blk try mlx.newData(&data, &[_]c_int{ @intCast(cap), 2 }, .float32);
+    };
+    defer _ = mlx.mlx_array_free(src);
+    try ring.write(src, 13, s);
+
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const out = try ring.read(&sc, 13, 13 + cap);
+    const cont = try sc.contiguous(out);
+    try mlx.check(mlx.mlx_array_eval(cont));
+    const got = (mlx.mlx_array_data_float32(cont) orelse return error.HostRead)[0 .. cap * 2];
+    try testing.expectEqualSlices(f32, &data, got);
+
+    try testing.expectError(error.Dsv41RingBounds, ring.read(&sc, 20, 10));
+    try testing.expectError(error.Dsv41RingBounds, ring.read(&sc, 0, cap + 1));
+}
+
+test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overflowing rows, and restoreEnd is atomic on mismatch" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var c: cfg_mod.Config = .{
+        .layers = 2,
+        .window = 4,
+        .head_dim = 4,
+        .kv_sources = 0b11,
+        .index_sources = 0,
+    };
+    c.ratios[0] = 4;
+    c.ratios[1] = 4;
+
+    const layers = try testing.allocator.alloc(LState, 2);
+    for (layers) |*ls| {
+        ls.* = .{
+            .win = try Ring.init(c.window, c.head_dim, .float32, s),
+            .comp = .{ .width = c.head_dim, .dtype = .float32, .pack = null },
+            .idx_k = null,
+        };
+    }
+    var st: State = .{ .gpa = testing.allocator, .layers = layers };
+    defer st.deinit();
+    try reserveState(&st, &c, .float32, false, true, false, 8, s);
+
+    // Layer 0 comp has pack == null so sbuf.array.ctx == null; restoreDest must return mismatch, not crash.
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 1, 0, .uint8, &.{ 1, 4 }));
+    // Negative shape dims and overflowing row + n must return mismatch, not panic.
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 0, 0, 0, .float32, &.{ -1, 4 }));
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 0, std.math.maxInt(usize) - 1, .float32, &.{ 2, 4 }));
+
+    // Layer 0 counts valid for pos=5 (open_want=1, want_rows=1), layer 1 mismatched -> must leave layer 0 untouched!
+    const ids = [_]u32{ 1, 2, 3, 4, 5 };
+    const bad_counts = [_][2]usize{
+        .{ c.window, 1 }, .{ 1, 0 }, .{ 1, 0 }, .{ 0, 0 }, // layer 0 valid
+        .{ c.window, 1 }, .{ 1, 0 }, .{ 99, 0 }, .{ 0, 0 }, // layer 1 comp count mismatch
+    };
+    const idFn = struct {
+        fn f(_: void, t: u32) u32 {
+            return t;
+        }
+    }.f;
+    try testing.expectError(error.Dsv41CheckpointMismatch, restoreEnd(&st, &c, true, {}, idFn, 5, &ids, &bad_counts, s));
+    try testing.expectEqual(@as(usize, 0), st.n);
+    try testing.expectEqual(@as(usize, 0), st.layers[0].comp.?.used);
+    try testing.expect(st.layers[0].pend_kv.ctx == null);
+    try testing.expect(st.layers[0].pend_gate.ctx == null);
+    try testing.expectEqual(@as(usize, 0), st.hist.items.len);
+}
+
+test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handle zero-element tensors, and copyCheckpointIntoFixedSlot rejects missing slots" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var buf: ?A = null;
+    defer freeOpt(&buf);
+
+    var big = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(big);
+    try mlx.check(mlx.mlx_zeros(&big, &[_]c_int{ 2, 4 }, 2, .float32, s));
+    try testing.expectError(error.Dsv41FixedOverflow, writeFixed(&buf, big, &.{ 1, 4 }, s));
+    try testing.expectError(error.Dsv41FixedOverflow, storeFixed(&buf, big, 4, s));
+
+    // Zero-element tensor must not crash mlx_reshape on null headRows.
+    var empty = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(empty);
+    try mlx.check(mlx.mlx_zeros(&empty, &[_]c_int{ 0, 4 }, 2, .float32, s));
+    const view = try storeFixed(&buf, empty, 8, s);
+    defer _ = mlx.mlx_array_free(view);
+    try testing.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(view));
+
+    // copyCheckpointIntoFixedSlot must reject missing window slot without crashing in writeFixed.
+    var c: cfg_mod.Config = .{ .layers = 1, .window = 4, .head_dim = 4 };
+    c.ratios[0] = 1;
+    const layers = try testing.allocator.alloc(LState, 1);
+    layers[0] = .{ .win = try Ring.init(c.window, c.head_dim, .float32, s) };
+    var st: State = .{ .gpa = testing.allocator, .layers = layers };
+    defer st.deinit();
+    try ensureFixedOwners(&st, &c, .float32, false, false, s);
+    var src_slots = [_]Slot{ nil_slot, nil_slot };
+    var out_slots = [_]Slot{ nil_slot, nil_slot };
+    try testing.expectError(error.Dsv41CheckpointMismatch, copyCheckpointIntoFixedSlot(&st, &c, &src_slots, s, &out_slots));
+}

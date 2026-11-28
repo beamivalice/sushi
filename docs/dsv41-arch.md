@@ -1197,10 +1197,13 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   (`dsv41CheckpointReserve`). Log: `[dsv41-prefix] reused N of M prompt tokens from the live state`.
   The rollback keeps the record's tokens up to the point (`Live.open`): a follow-up cancelled or failed before it
   publishes leaves the last turn's points, which its retry rolls back to again and a handover flushes to SSD.
-- **One decode state is resident, and the slot running holds it** (`dsv41_model.Request`, `bind`): a slot's first
+- **One decode state is resident, and the slot running holds it** (`dsv41_model.Request`, `bind`, `dsv41_store`): a slot's first
   forward takes the state the model parked, the slot's request bills it (`sched.requestBytes`), and its end parks it
   again (`Request.reset`), where the model bills it (`dsv41StateBytes`). The rollback above runs on the parked state
-  before the next slot takes it; a miss resets that same storage.
+  before the next slot takes it; a miss resets that same storage. On Cooler, `dsv41_store` validates fixed-owner writes
+  (`writeFixed`, `storeFixed`), checkpoint slot copies (`copyCheckpointIntoFixedSlot`), ring reads wider than 512 rows,
+  and direct SSD restore targets (`restoreDest`, with `restoreEnd` validating all layer/stage counts before mutating
+  state).
 - **Requests joined as rows of one decode forward** (`dsv41_model.extendRows`, `dsv41_serving.forwardRows`): each
   request keeps its own pass (embedding, Engram rows, DSpark targets, head, its state's advance), and a layer joins
   the rows for everything but the attention, which runs per request over its own state, the hc split's ride on its
