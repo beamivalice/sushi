@@ -19,7 +19,6 @@ const CaptureLayers = trunk_mod.CaptureLayers;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const KVCache = trunk_mod.KVCache;
 const Trunk = trunk_mod.Trunk;
-const initModuleShell = trunk_mod.initModuleShell;
 
 pub fn initGlm5(allocator: std.mem.Allocator, config: ModelConfig, weights: *const Weights, s: mlx.mlx_stream) !Trunk {
     const engine = if (config.expert_streaming) try Trunk.newExpertEngine(allocator, &config, s) else null;
@@ -33,7 +32,7 @@ pub fn initGlm5(allocator: std.mem.Allocator, config: ModelConfig, weights: *con
     errdefer mdl.deinit();
     var request = try glm5_mod.Request.initServing(allocator, config.num_hidden_layers);
     errdefer request.deinit();
-    var shell = try initModuleShell(allocator, config, s);
+    var shell = try Trunk.initHost(allocator, config, s);
     shell.arch_state.glm5 = .{ .model = mdl, .request = request };
     shell.expert_stream = engine;
     return shell;

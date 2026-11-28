@@ -1325,7 +1325,7 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
             .dv = @intCast(cfg.linear_value_head_dim),
         }, @intCast(@min(mtp_mod.MAX_DEPTH + 1, gdn_dec.MAX_SEQ)), cfg.gdnStateDtype(), cfg.gdnGateDtype(), !cfg.kda_sigmoid_out_gate, qs, xfm.arch_state.qwen4.gdn_k_scale.?, xfm.arch_state.qwen4.gdn_eps.?, s);
     }
-    if (xfm.yarn_mscale) |ym| _ = try trunk_mod.constTableAs(ym, .bfloat16, &xfm.yarn_mscale_cast, s);
+    if (xfm.yarn.mscale) |ym| _ = try trunk_mod.constTableAs(ym, .bfloat16, &xfm.yarn.mscale_cast, s);
     const rope_dims: c_int = @intFromFloat(@as(f32, @floatFromInt(cfg.head_dim)) * cfg.partial_rotary_factor);
     try xfm.prepareSharedConsts(rope_dims, cfg.rope_theta);
     if (!xfm.yarnActive()) {

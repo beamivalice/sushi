@@ -1400,7 +1400,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         try mlx.check(mlx.mlx_fast_rope(&q_rope, qt, rope_dims, false, mlx.mlx_optional_float{
             .value = cfg.rope_theta,
             .has_value = !use_yarn,
-        }, 1.0, eff_off, if (use_yarn) self.rope_freqs_yarn.? else .{ .ctx = null }, self.s));
+        }, 1.0, eff_off, if (use_yarn) self.yarn.freqs.? else .{ .ctx = null }, self.s));
         if (use_yarn) try qwen4_forward.yarnScaleRotated(self, &q_rope, rope_dims);
     }
 
@@ -2044,8 +2044,7 @@ test "qsa pooled rope: one cos/sin build per forward, not one per full-attention
     t.config.partial_rotary_factor = 0.5;
     t.config.rope_theta = 10_000_000.0;
     t.config.mrope_section = .{ 11, 11, 10 };
-    t.rope_freqs_yarn = null;
-    t.yarn_inv_freq = null;
+    t.yarn = .{};
     t.fwd_gen = 0;
     t.consts = null;
     t.arch_state.qwen4.qsa_pooled_rope = .{};
@@ -2118,8 +2117,7 @@ test "qsa pooled rope: a mark from another thread is observed by the next lookup
     t.config.partial_rotary_factor = 0.5;
     t.config.rope_theta = 10_000_000.0;
     t.config.mrope_section = .{ 11, 11, 10 };
-    t.rope_freqs_yarn = null;
-    t.yarn_inv_freq = null;
+    t.yarn = .{};
     t.fwd_gen = 0;
     t.consts = null;
     t.arch_state.qwen4.qsa_pooled_rope = .{};

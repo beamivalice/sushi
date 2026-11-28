@@ -86,7 +86,7 @@ pub fn releaseOwn() !OwnConfig {
 pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *trunk.Weights, s: mlx.mlx_stream) !Trunk {
     const own = config.hy4flash orelse return error.Hy4ConfigMissing;
     const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
-    var shell = try @import("../layer_weights.zig").initModuleShell(allocator, config, model_stream);
+    var shell = try trunk.Trunk.initHost(allocator, config, model_stream);
     errdefer shell.deinitTrunk();
     // A streamed load's banks stay on SSD; the shell owns the engine from here and frees it with itself.
     // On a resident pack, run the bulk SSD read asynchronously while `hy4_model.Model.initWith` and `Drafter.init` build.
@@ -109,15 +109,6 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         if (quant.trunk) |dec| try kernels.prepareGemmNax(dec, .pack, model_stream);
     }
     st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{ .experts = shell.expert_stream, .dir = dir, .quant = quant, .served = true });
-    // The shell's head is the model's: the shared Cooler seam reads its width for a wide forward's readout.
-    // An STQ head is its trellis bank, as the shared trunk holds one (its width read by `trunk_stq.outDim`).
-    const head = if (st.model.?.lm_head_stq) |b| b.w else st.model.?.lm_head;
-    try mlx.check(mlx.mlx_array_set(&shell.lm_head_w, head));
-    // Freed by `deinit` once loaded; a step after this that fails gives it back here (the trunk's own frees skip it).
-    errdefer {
-        _ = mlx.mlx_array_free(shell.lm_head_w);
-        shell.lm_head_w = .{ .ctx = null };
-    }
     // DFly2, when the load keeps it: the shared drafter rounds over the model's own state (`hy4_drafter`).
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     if (shell.expert_stream) |eng| {
@@ -181,9 +172,6 @@ pub fn drafterOn(config: *const Config) bool {
 
 pub fn deinit(xfm: Model) void {
     xfm.arch_state.hy4flash.deinit(xfm.allocator);
-    // The shell's handle on the model's head (`init`): the trunk frees no head it does not load.
-    if (xfm.lm_head_w.ctx != null) _ = mlx.mlx_array_free(xfm.lm_head_w);
-    xfm.lm_head_w = .{ .ctx = null };
     xfm.deinitTrunk();
 }
 

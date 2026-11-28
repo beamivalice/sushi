@@ -18,7 +18,6 @@ const ModelConfig = model_mod.ModelConfig;
 const QuantMode = model_mod.QuantMode;
 const Weights = model_mod.Weights;
 const testing = std.testing;
-const KVCache = trunk.KVCache;
 const Trunk = trunk.Trunk;
 const seFillBf16 = trunk_helpers_test.seFillBf16;
 
@@ -1095,50 +1094,17 @@ pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, 
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
 }
 
-pub fn initModuleShell(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_stream) !Trunk {
-    const consts = try trunk.ScalarConsts.make(s, config.rms_norm_eps, true, false);
-    errdefer consts.free();
-    const cache = try KVCache.init(allocator, 0);
-    var shell: Trunk = .{
-        .config = config,
-        .cache = cache,
-        .s = s,
-        .allocator = allocator,
-        .emb_w = mlx.mlx_array_new(),
-        .emb_s = mlx.mlx_array_new(),
-        .emb_b = mlx.mlx_array_new(),
-        .emb_scale = null,
-        .final_norm = mlx.mlx_array_new(),
-        .lm_head_w = mlx.mlx_array_new(),
-        .lm_head_s = mlx.mlx_array_new(),
-        .lm_head_b = mlx.mlx_array_new(),
-        .owns_lm_head = false,
-        .owns_norms = false,
-        .gelu_coeff = consts.gelu_coeff,
-        .gelu_inner = consts.gelu_inner,
-        .half = consts.half,
-        .one = consts.one,
-        .rms_eps_arr = consts.rms_eps_arr,
-        .three = consts.three,
-        .neg_one = null,
-        .moe_layers = null,
-        .ssm_entries = null,
-        .moe_seq_offset = 0,
-    };
-    errdefer shell.cache.deinit();
-    // A warm inside the arch's own init dispatches on the shell: it names its arch from birth.
-    shell.arch = @import("arch/registry.zig").ofModelType(config.model_type) orelse return error.ArchitectureUnsupported;
-    try shell.attachCells();
-    return shell;
-}
-
-test "a module shell names its arch from birth, so a dispatch inside the arch's init reaches that arch" {
+test "initHost names its arch from birth without GPU scalar allocations or cells" {
     try mlx.requireGpu();
     const registry = @import("arch/registry.zig");
     const tag = registry.ofModelType("deepseek_v41") orelse return error.SkipZigTest;
-    var shell = try initModuleShell(std.testing.allocator, .{ .model_type = "deepseek_v41" }, mlx.gpuStream());
+    var shell = try Trunk.initHost(std.testing.allocator, .{ .model_type = "deepseek_v41" }, mlx.gpuStream());
     defer shell.deinit();
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&shell)));
+    try std.testing.expect(shell.scalars.half.ctx == null);
+    try std.testing.expect(shell.scalars.one.ctx == null);
+    try std.testing.expect(shell.bits_cache == null);
+    try std.testing.expect(shell.consts == null);
 }
 
 /// [E, out, in] affine-4/g64 expert bank — the stand-in for a streamed MXFP4
@@ -1726,7 +1692,7 @@ test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's glob
         .quant_mode = .affine,
         .hidden_act = .silu,
     };
-    xfm.one = one;
+    xfm.scalars = .{ .one = one };
     xfm.bits_cache = null;
     xfm.arch_state = .{};
     xfm.compiled_moe_routing = null;

@@ -830,8 +830,7 @@ const QsaPoolTestTrunk = struct {
         t.config.indexer_head_dim = 128;
         t.config.indexer_compress_ratio = 4;
         t.config.indexer_budget = 1 << 30; // pool only: never reach the selection
-        t.rope_freqs_yarn = null;
-        t.yarn_inv_freq = null;
+        t.yarn = .{};
         t.fwd_gen = 0;
         t.consts = null;
         t.arch_state.qwen4.qsa_pooled_rope = .{};
@@ -845,8 +844,8 @@ const QsaPoolTestTrunk = struct {
         var den: [32]f32 = undefined;
         for (self.inv, 0..) |v, i| den[i] = @floatCast(1.0 / v);
         self.freqs = try mlx.newData(&den, &[_]c_int{32}, .float32);
-        t.rope_freqs_yarn = self.freqs;
-        t.yarn_inv_freq = &self.inv;
+        t.yarn.freqs = self.freqs;
+        t.yarn.inv_freq = &self.inv;
     }
 
     pub fn deinit(self: *QsaPoolTestTrunk) void {

@@ -605,9 +605,9 @@ fn ssmTickStubXfm(alloc: std.mem.Allocator, s: mlx.mlx_stream, persist: bool) Tr
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.allocator = alloc;
-    xfm.persistent_group_state_override = persist;
     xfm.consts = null;
     xfm.arch_state = .{};
+    xfm.arch_state.qwen4.persistent_group_state_override = persist;
     xfm.arch_state.qwen4.ssm_group = .{ .allocator = alloc };
     return xfm;
 }
@@ -701,7 +701,7 @@ pub fn ssmGroupRelease(self: *Trunk, ctx: *ForwardCtx) !void {
 }
 
 pub fn ssmBindBatched(self: *Trunk, ctxs: []const *ForwardCtx, kinds: []const SsmMergeKind) !void {
-    const persist = self.persistent_group_state_override orelse true;
+    const persist = self.arch_state.qwen4.persistent_group_state_override orelse true;
     const bind = try ssmBindTickState(self.allocator, self.s, &self.arch_state.qwen4.ssm_group, ctxs, kinds, persist);
     if (bind.owned) {
         defer {

@@ -2564,7 +2564,7 @@ pub fn gatedFullAttnProjected(
         .value = self.config.rope_theta,
         .has_value = !use_yarn,
     };
-    const rope_freqs: mlx.mlx_array = if (use_yarn) self.rope_freqs_yarn.? else .{ .ctx = null };
+    const rope_freqs: mlx.mlx_array = if (use_yarn) self.yarn.freqs.? else .{ .ctx = null };
     const rope_mscale: f32 = if (use_yarn) self.config.yarn_attention_factor else 1.0;
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
@@ -2575,15 +2575,15 @@ pub fn gatedFullAttnProjected(
     var fused_qk = false;
     if (batch == 1 and seq_len == 1 and hd == 128 and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
-        self.rms_eps_arr.ctx != null)
+        self.scalars.rms_eps_arr.ctx != null)
     blk: {
         const eff_off: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
         const angles = qkAngleFor(self, rope_family, rope_dims, rope_base, rope_freqs, eff_off, 1.0) catch break :blk;
         const ms: ?mlx.mlx_array = if (use_yarn)
-            try constTableAs(self.yarn_mscale.?, mlx.mlx_array_dtype(queries.?), &self.yarn_mscale_cast, self.s)
+            try constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(queries.?), &self.yarn.mscale_cast, self.s)
         else
             null;
-        const pair = (try fusedQkNormRope(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, ms, self.rms_eps_arr, h_count, kv_h, rope_dims)) orelse break :blk;
+        const pair = (try fusedQkNormRope(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, ms, self.scalars.rms_eps_arr, h_count, kv_h, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
@@ -2594,14 +2594,14 @@ pub fn gatedFullAttnProjected(
     if (!fused_qk and batch == 1 and hd == 256 and
         ctx.arch_ctx.qwen4.mrope_cos_cur == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
-        self.rms_eps_arr.ctx != null)
+        self.scalars.rms_eps_arr.ctx != null)
     blk: {
         const eff_off: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
         // The kernel has no mscale slot: YaRN's factor is uniform across the
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        const pair = (try fusedQkNormRope256(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
+        const pair = (try fusedQkNormRope256(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, self.scalars.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
         _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
@@ -2684,7 +2684,7 @@ pub fn gatedFullAttnProjected(
                 layer,
                 self.s,
                 0,
-                self.batched_kv_append_override orelse true,
+                self.arch_state.qwen4.batched_kv_append_override orelse true,
             );
             _ = mlx.mlx_array_free(k_rope.?);
             k_rope = null;
@@ -4126,7 +4126,7 @@ const Qwen4LadderRig = struct {
         var ones = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{HIDDEN}, 1, .bfloat16, x.s));
         self.keep(ones);
-        x.ones_hidden = ones;
+        x.arch_state.qwen4.ones_hidden = ones;
         const none: mlx.mlx_array = .{ .ctx = null };
         x.arch_state.qwen4.mixer = .{
             .norm_w = try self.weight(r, &.{ HC, HIDDEN }),
@@ -4312,9 +4312,9 @@ const StreamDeferredRig = struct {
         const none: mlx.mlx_array = .{ .ctx = null };
         x.emb_w = try self.weight(r, &.{ 16, 64 });
         x.lm_head_w = try self.weight(r, &.{ 16, 64 });
-        x.one = try mlx.newFloat(1);
-        x.ones_hidden = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_ones(&x.ones_hidden.?, &[_]c_int{64}, 1, .bfloat16, x.s));
+        x.scalars = .{ .one = try mlx.newFloat(1) };
+        x.arch_state.qwen4.ones_hidden = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&x.arch_state.qwen4.ones_hidden.?, &[_]c_int{64}, 1, .bfloat16, x.s));
         var hc_weights = HcWeights{
             .norm_w = try self.weight(r, &.{ 4, 64 }),
             .down_w = try self.weight(r, &.{ 256, 8 }),
@@ -4386,8 +4386,8 @@ const StreamDeferredRig = struct {
             if (@field(x.arch_state.qwen4, name)) |a| {
                 _ = mlx.mlx_array_free(a);
             };
-        if (x.ones_hidden) |a| _ = mlx.mlx_array_free(a);
-        _ = mlx.mlx_array_free(x.one);
+        if (x.arch_state.qwen4.ones_hidden) |a| _ = mlx.mlx_array_free(a);
+        _ = mlx.mlx_array_free(x.scalars.one);
         self.fx.deinit();
     }
 };
@@ -4482,7 +4482,7 @@ pub fn forwardMoeBatchedDecode(
         }
     }
 
-    const persist = self.persistent_group_state_override orelse true;
+    const persist = self.arch_state.qwen4.persistent_group_state_override orelse true;
     self.arch_state.qwen4.ssm_group.allocator = self.allocator;
     const stable = persist and self.arch_state.qwen4.ssm_group.live and self.arch_state.qwen4.ssm_group.matches(ctxs);
     var kinds_buf: []SsmMergeKind = &.{};
@@ -4573,7 +4573,7 @@ pub fn forwardMoeBatchedRows(
     const ml = self.moe_layers orelse return error.BatchedGdnRequiresMoeLayers;
     if (self.arch_state.qwen4.model == null) return error.BatchedRowsNeedQwen4State;
 
-    const persist = self.persistent_group_state_override orelse true;
+    const persist = self.arch_state.qwen4.persistent_group_state_override orelse true;
     self.arch_state.qwen4.ssm_group.allocator = self.allocator;
     const stable = persist and self.arch_state.qwen4.ssm_group.live and self.arch_state.qwen4.ssm_group.matches(ctxs);
     var kinds_buf: []SsmMergeKind = &.{};
@@ -4706,7 +4706,7 @@ pub fn supportsBatchedGdnDecode(self: *const Trunk) bool {
 /// the tensors' dtype: an f32 operand promotes the result, and the f32 then
 /// rides SDPA → o_proj → residual, upcasting every weight read downstream.
 pub fn yarnScaleQK(self: *Trunk, q: *mlx.mlx_array, k: *mlx.mlx_array) !void {
-    const ms = try constTableAs(self.yarn_mscale.?, mlx.mlx_array_dtype(q.*), &self.yarn_mscale_cast, self.s);
+    const ms = try constTableAs(self.yarn.mscale.?, mlx.mlx_array_dtype(q.*), &self.yarn.mscale_cast, self.s);
     var qs = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_multiply(&qs, q.*, ms, self.s));
     _ = mlx.mlx_array_free(q.*);
@@ -4865,8 +4865,8 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
         .quant_group_size = 64,
         .quant_mode = .affine,
     };
-    xfm.one = mlx.mlx_array_new_float(1.0);
-    defer _ = mlx.mlx_array_free(xfm.one);
+    xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
+    defer _ = mlx.mlx_array_free(xfm.scalars.one);
     xfm.bits_cache = null;
     xfm.compiled_moe_routing = null;
     xfm.cost_trace_active = false;
@@ -4970,8 +4970,8 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
         .quant_mode = .affine,
         .hidden_act = .silu,
     };
-    xfm.one = mlx.mlx_array_new_float(1.0);
-    defer _ = mlx.mlx_array_free(xfm.one);
+    xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
+    defer _ = mlx.mlx_array_free(xfm.scalars.one);
     xfm.bits_cache = null;
     xfm.compiled_moe_routing = null;
     xfm.compiled_gelu = null;
@@ -5482,8 +5482,7 @@ test "ropeAtPositions YaRN: cos/sin carry mscale on the rotated slice" {
     t.s = s;
     t.allocator = testing.allocator;
     t.config = c;
-    t.rope_freqs_yarn = freqs;
-    t.yarn_inv_freq = inv;
+    t.yarn = .{ .freqs = freqs, .inv_freq = inv };
     try testing.expect(t.yarnActive());
 
     var ones: [256]f32 = @splat(1.0);

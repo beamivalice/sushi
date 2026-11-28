@@ -179,7 +179,7 @@ pub const MimoExl3MoeHarness = struct {
             .moe_topk_group = 1,
             .moe_route_norm = true,
         };
-        h.xfm.one = one;
+        h.xfm.scalars = .{ .one = one };
         h.xfm.bits_cache = null;
         h.xfm.compiled_moe_routing = null;
         h.xfm.compiled_gelu = null;

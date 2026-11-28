@@ -28,7 +28,6 @@ const diagEnvValueOn = io_util_mod.diagEnvValueOn;
 const diagEnvOn = io_util_mod.diagEnvOn;
 const ForwardCtx = trunk_mod.ForwardCtx;
 const Trunk = trunk_mod.Trunk;
-const initModuleShell = trunk_mod.initModuleShell;
 
 /// Layers ahead of a layer whose picks its router input predicts.
 const prefetch_lead_rows: u8 = 3;
@@ -98,7 +97,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         mdl.profile = try allocator.create(dsv41_model.Profile);
         mdl.profile.?.* = .init(verify_profile);
     }
-    var shell = try initModuleShell(allocator, config, model_stream);
+    var shell = try Trunk.initHost(allocator, config, model_stream);
     // The trunk's bills price the arms this load serves; `arch_config.adoptLoaded` hands them to the caller's config.
     shell.config.dsv41.?.wide_arms = mdl.cfg.wide_arms;
     shell.config.dsv41.?.spill_pools = mdl.cfg.spill_pools;

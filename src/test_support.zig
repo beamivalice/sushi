@@ -137,7 +137,7 @@ pub const Exl3MoeHarness = struct {
             .quant_mode = .affine,
             .hidden_act = .silu,
         };
-        h.xfm.one = one;
+        h.xfm.scalars = .{ .one = one };
         h.xfm.bits_cache = null;
         h.xfm.compiled_moe_routing = null;
         h.xfm.compiled_gelu = null;

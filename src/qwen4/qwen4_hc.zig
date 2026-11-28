@@ -187,7 +187,7 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
     const hidden: c_int = @intCast(self.config.hidden_size);
     const hp = @import("../hc_prefill.zig");
     if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
-        if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
+        if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.scalars.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
             defer n.deinit();
             var read = try hcReadNormed(self, n.normalized, w, batch, seq_len, n.raw_inject);
             errdefer read.deinit();
@@ -304,7 +304,7 @@ pub fn hcGroupNorm(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, batch: c_in
     try mlx.check(mlx.mlx_reshape(&x4, x, &shape4, 4, self.s));
     var n4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(n4);
-    try mlx.check(mlx.mlx_fast_rms_norm(&n4, x4, self.ones_hidden.?, self.config.rms_norm_eps, self.s));
+    try mlx.check(mlx.mlx_fast_rms_norm(&n4, x4, self.arch_state.qwen4.ones_hidden.?, self.config.rms_norm_eps, self.s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_multiply(&out, n4, w, self.s));

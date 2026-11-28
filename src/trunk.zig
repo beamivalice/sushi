@@ -182,14 +182,13 @@ const getLayerWeightOpt = layer_weights.getLayerWeightOpt;
 const getNamedWeight = layer_weights.getNamedWeight;
 const getWeightFmt = layer_weights.getWeightFmt;
 const getWeightFmtOpt = layer_weights.getWeightFmtOpt;
-pub const initModuleShell = layer_weights.initModuleShell;
 pub const kvEntriesBytes = ssm_cache.kvEntriesBytes;
 pub const materializedOwnedCopy = mlx_util.materializedOwnedCopy;
 pub const macosProductVersion = nax_gate.macosProductVersion;
-pub const lastDim = mlx_util.lastDim;
+const lastDim = mlx_util.lastDim;
 pub const loadHcWeights = layer_weights.loadHcWeights;
 const loadPleWeights = layer_weights.loadPleWeights;
-pub const loadSwitchMlpBank = layer_weights.loadSwitchMlpBank;
+const loadSwitchMlpBank = layer_weights.loadSwitchMlpBank;
 const maybeTransposeForBf16 = layer_weights.maybeTransposeForBf16;
 pub const layerCap = forward_diag.layerCap;
 pub const newEmptyKVEntry = kv_cache.newEmptyKVEntry;
@@ -653,7 +652,7 @@ pub const LinearTap = struct {
 
 /// The old name of the trunk, kept until the arch stages move their callers to `Trunk`.
 /// Scalars and tables a forward would rebuild on every call, made on first use and kept to `deinitTrunk` (`TrunkCells`).
-const TrunkConsts = struct {
+pub const TrunkConsts = struct {
     mask_zero: ?mlx.mlx_array = null,
     mask_neg_inf: ?mlx.mlx_array = null,
     /// 1/sqrt(2) in bf16, f16 and f32.
@@ -671,6 +670,25 @@ const TrunkConsts = struct {
         for (self.rope_inv) |e| if (e) |entry| {
             _ = mlx.mlx_array_free(entry.arr);
         };
+        self.* = .{};
+    }
+};
+
+/// YaRN RoPE scaling tables built once at load: `freqs` is the per-dim RoPE denominator array handed to
+/// `mlx_fast_rope` (`angle = pos / freqs`), `mscale` the `[head_dim]` attention_factor vector, and `inv_freq` the
+/// host inverse frequencies filled into M-RoPE and QSA tables (`angle = pos * inv_freq`).
+pub const YarnTables = struct {
+    freqs: ?mlx.mlx_array = null,
+    mscale: ?mlx.mlx_array = null,
+    inv_freq: ?[]const f64 = null,
+    // `mscale` narrowed to the activation dtype, built on first use (`constTableAs`).
+    mscale_cast: DtypeCastCache = .{},
+
+    pub fn deinit(self: *YarnTables, allocator: std.mem.Allocator) void {
+        if (self.freqs) |f| _ = mlx.mlx_array_free(f);
+        if (self.mscale) |m| _ = mlx.mlx_array_free(m);
+        if (self.inv_freq) |f| allocator.free(f);
+        self.mscale_cast.deinit();
         self.* = .{};
     }
 };
@@ -786,42 +804,35 @@ pub const Trunk = struct {
     /// The seal its Cooler build lifted (`arch_cooler.LoadScope.build`): its warm's end takes it (`warmEnded`), and a
     /// model torn down before then ends it, so a failed load leaves the engine as it found it.
     warm_seal: ?mlx.engine.Seal = null,
-    config: ModelConfig,
+    config: ModelConfig = .{},
     cache: KVCache,
-    s: mlx.mlx_stream,
+    s: mlx.mlx_stream = .{ .ctx = null },
     /// On Sushi Cooler, the engine's budget this model last installed; a turn to it installs it again.
     cooler_budget: mlx.engine.BudgetSlot = .{},
     allocator: std.mem.Allocator,
 
-    emb_w: mlx.mlx_array,
-    emb_s: mlx.mlx_array,
-    emb_b: mlx.mlx_array,
-    emb_scale: ?mlx.mlx_array,
-    final_norm: mlx.mlx_array,
-    lm_head_w: mlx.mlx_array,
-    lm_head_s: mlx.mlx_array,
-    lm_head_b: mlx.mlx_array,
+    emb_w: mlx.mlx_array = .{ .ctx = null },
+    emb_s: mlx.mlx_array = .{ .ctx = null },
+    emb_b: mlx.mlx_array = .{ .ctx = null },
+    emb_scale: ?mlx.mlx_array = null,
+    final_norm: mlx.mlx_array = .{ .ctx = null },
+    lm_head_w: mlx.mlx_array = .{ .ctx = null },
+    lm_head_s: mlx.mlx_array = .{ .ctx = null },
+    lm_head_b: mlx.mlx_array = .{ .ctx = null },
     /// The head as the kind it is stored in; absent for a dense head, which `lmHeadProject` reads through a transposed view.
     lm_head: Linear = .absent,
     /// `[hidden, vocab]` view of a dense bf16 head, built at load; null-ctx for a head stored quantized.
     lm_head_wt: mlx.mlx_array = .{ .ctx = null },
 
-    owns_lm_head: bool,
-    owns_norms: bool,
+    owns_lm_head: bool = false,
+    owns_norms: bool = false,
 
     /// Layer stride for the decode async-eval ladder (0 = off). Resolved once
     /// at construction from `SUSHI_DECODE_ASYNC_LADDER` — a per-layer
     /// getenv would cost more than the overlap it buys.
     decode_async_ladder: u32 = 0,
 
-    gelu_coeff: ?mlx.mlx_array,
-    gelu_inner: ?mlx.mlx_array,
-    half: mlx.mlx_array,
-    one: mlx.mlx_array,
-    /// `rms_norm_eps` as a 0-dim f32 array, for the fused residual+RMSNorm
-    /// kernel (built once — an eps array per layer per token is exactly the
-    /// per-call allocation this fusion exists to remove).
-    rms_eps_arr: mlx.mlx_array = .{ .ctx = null },
+    scalars: ScalarConsts = .{},
     /// Reserved-token suppression mask (`[vocab]` bool, true = never
     /// sample), built once at load by `server`'s install step from the
     /// tokenizer's `special: true` set minus template-emitted markers and
@@ -858,25 +869,8 @@ pub const Trunk = struct {
     /// offset: every layer of one decode step shares the row, the next token
     /// replaces it.
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
-    three: ?mlx.mlx_array,
-    neg_one: ?mlx.mlx_array,
 
-    ones_hidden: ?mlx.mlx_array = null,
-
-    // YaRN RoPE scaling. `rope_freqs_yarn` is the per-dim RoPE DENOMINATOR
-    // array handed to mlx_fast_rope (angle = pos/freqs), `yarn_mscale` the
-    // [head_dim] vector carrying attention_factor on the rotated dims (1.0 on
-    // the pass-through tail), and `yarn_inv_freq` the same spectrum as the
-    // HOST inverse frequencies the M-RoPE cos/sin tables and the QSA pooled-key
-    // ladder are filled from (angle = pos×inv_freq). All three null on
-    // unscaled checkpoints.
-    rope_freqs_yarn: ?mlx.mlx_array = null,
-    yarn_mscale: ?mlx.mlx_array = null,
-    yarn_inv_freq: ?[]const f64 = null,
-    // `yarn_mscale` narrowed to the activation dtype, built on first use. See
-    // `constTableAs` — the f32 table is what a bf16 forward must NOT multiply
-    // by directly.
-    yarn_mscale_cast: DtypeCastCache = .{},
+    yarn: YarnTables = .{},
 
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
     fwd_gen: u64 = 0,
@@ -885,9 +879,9 @@ pub const Trunk = struct {
     imatrix: ?*imatrix_capture.Collector = null,
 
     // MoE-specific (null/empty for standard models)
-    moe_layers: ?[]MoeLayerWeights,
-    ssm_entries: ?[]SSMCacheEntry,
-    moe_seq_offset: usize,
+    moe_layers: ?[]MoeLayerWeights = null,
+    ssm_entries: ?[]SSMCacheEntry = null,
+    moe_seq_offset: usize = 0,
     // Pre-transposed plain-bf16 linear_attn weights owned by the Trunk
     // (Unsloth Dynamic checkpoints — null for the common all-quantized case).
     moe_owned_bf16: ?[]mlx.mlx_array = null,
@@ -905,11 +899,6 @@ pub const Trunk = struct {
     /// forward so `gatedDeltaNet`/`conv1dWithCache` (which don't take the ctx)
     /// can capture per-position state. Set+reset only inside `forwardMoeWith`.
     spec_capture_ssm: bool = false,
-    /// Test seam only (no env): `false` runs the old per-tick merge/split path so the
-    /// transition tests can compare bytes. The persistent group is an exact change.
-    persistent_group_state_override: ?bool = null,
-    /// Test seam only (no env): `false` runs the old per-slot KV update for byte comparisons.
-    batched_kv_append_override: ?bool = null,
 
     // Per-weight quantization bit cache (see bitsFor). Populated lazily on first use.
     // Keyed by the scales array's ctx pointer (stable for the lifetime of a weight).
@@ -940,6 +929,24 @@ pub const Trunk = struct {
         const s = arch_life.ownStream(&config) orelse mlx.gpuStream();
         fp8_block.tile_nax = verifyQmmNaxAvailable();
         return arch_life.init(io, allocator, config, weights, s);
+    }
+
+    /// Minimal host handle for module-owned archs (`dsv41`, `hy4flash`, `glm5`) that hold their own weights and run
+    /// their own kernels: zero GPU scalar allocations and no `TrunkCells`.
+    pub fn initHost(allocator: std.mem.Allocator, config: ModelConfig, s: mlx.mlx_stream) !Trunk {
+        const cache = try KVCache.init(allocator, 0);
+        return .{
+            // A warm inside the arch's own init dispatches on the handle: it names its arch from birth.
+            .arch = arch_registry.ofModelType(config.model_type) orelse {
+                var c = cache;
+                c.deinit();
+                return error.ArchitectureUnsupported;
+            },
+            .config = config,
+            .cache = cache,
+            .s = s,
+            .allocator = allocator,
+        };
     }
 
     /// The generic MoE trunk's construction, which qwen4 and mimo2 share.
@@ -1117,19 +1124,6 @@ pub const Trunk = struct {
         const cells = try TrunkCells.create(allocator);
         errdefer cells.destroy(allocator);
 
-        // A hyper-connected trunk: ones(hidden_size) for its weight-less RMS norm.
-        var ones_hidden: ?mlx.mlx_array = null;
-        errdefer if (ones_hidden) |o| {
-            _ = mlx.mlx_array_free(o);
-        };
-        if (arch_config.hyperConnected(&config)) {
-            const one_val = try bf16Scalar(1.0, s);
-            defer _ = mlx.mlx_array_free(one_val);
-            const h_shape = [_]c_int{@intCast(config.hidden_size)};
-            ones_hidden = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_full(&ones_hidden.?, &h_shape, 1, one_val, .bfloat16, s));
-        }
-
         // YaRN (qwen4_exp: the trunk's one rope). Precompute the mlx_fast_rope denominator array, the mscale
         // vector (attention_factor on the rotated dims, 1.0 on the pass-through
         // tail) and the HOST inverse frequencies the M-RoPE tables and the QSA
@@ -1248,17 +1242,12 @@ pub const Trunk = struct {
             .decode_async_ladder = decodeAsyncLadderStride(
                 if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
             ),
-            .gelu_coeff = consts.gelu_coeff,
-            .gelu_inner = consts.gelu_inner,
-            .half = consts.half,
-            .one = consts.one,
-            .rms_eps_arr = consts.rms_eps_arr,
-            .three = consts.three,
-            .neg_one = consts.neg_one,
-            .ones_hidden = ones_hidden,
-            .rope_freqs_yarn = rope_freqs_yarn,
-            .yarn_mscale = yarn_mscale,
-            .yarn_inv_freq = yarn_inv_freq,
+            .scalars = consts,
+            .yarn = .{
+                .freqs = rope_freqs_yarn,
+                .mscale = yarn_mscale,
+                .inv_freq = yarn_inv_freq,
+            },
             .moe_layers = moe_layers,
             .ssm_entries = ssm_entries,
             .moe_seq_offset = 0,
@@ -1521,26 +1510,16 @@ pub const Trunk = struct {
         if (self.compiled_gelu) |cg| _ = mlx.mlx_closure_free(cg);
         if (self.compiled_geglu) |cg| _ = mlx.mlx_closure_free(cg);
         if (self.compiled_moe_routing) |cmr| _ = mlx.mlx_closure_free(cmr);
-        if (self.ones_hidden) |o| _ = mlx.mlx_array_free(o);
-        if (self.rope_freqs_yarn) |f| _ = mlx.mlx_array_free(f);
-        if (self.yarn_mscale) |m| _ = mlx.mlx_array_free(m);
-        if (self.yarn_inv_freq) |f| self.allocator.free(f);
+        self.yarn.deinit(self.allocator);
         if (self.suppress_mask) |m| _ = mlx.mlx_array_free(m);
-        self.yarn_mscale_cast.deinit();
         self.cache.deinit();
         if (self.lm_head_wt.ctx != null) _ = mlx.mlx_array_free(self.lm_head_wt);
         if (self.emb_scale) |es| _ = mlx.mlx_array_free(es);
         if (self.owns_norms) _ = mlx.mlx_array_free(self.final_norm);
-        if (self.gelu_coeff) |g| _ = mlx.mlx_array_free(g);
-        if (self.gelu_inner) |g| _ = mlx.mlx_array_free(g);
-        _ = mlx.mlx_array_free(self.half);
-        _ = mlx.mlx_array_free(self.one);
-        if (self.rms_eps_arr.ctx != null) _ = mlx.mlx_array_free(self.rms_eps_arr);
+        self.scalars.free();
         for (&self.qk_angle_cache) |*slot| {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
-        if (self.three) |t| _ = mlx.mlx_array_free(t);
-        if (self.neg_one) |n| _ = mlx.mlx_array_free(n);
         if (self.ssm_entries) |entries| {
             for (entries) |*e| {
                 ssmFreeSpecCapture(e);
@@ -1604,14 +1583,6 @@ pub const Trunk = struct {
     /// The trunk's full vocabulary projection of `x` (an MTP head's draft logits).
     pub fn lmHeadLogits(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
         return self.lmHeadProject(x, false);
-    }
-
-    /// The engine pool's bytes `lmHeadProject` (the full head) asks over `rows` rows: its 16-bit logits and the head's
-    /// scratch beside them.
-    pub fn lmHeadReadoutBytes(self: *const Trunk, rows: u64) u64 {
-        const vocab: u64 = @intCast(self.lmHeadRows());
-        const logits = @import("tensor/pool_class.zig").poolBytes(rows * vocab * 2);
-        return logits + self.lm_head.scratchBytes(self.linearCtx(), rows, self.config.hidden_size, vocab);
     }
 
     /// The readout's width, whichever way the pack stores the head.
@@ -1914,28 +1885,28 @@ pub const Trunk = struct {
     fn geluUncompiled(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
         var x3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x3);
-        try mlx.check(mlx.mlx_power(&x3, x, self.three.?, self.s));
+        try mlx.check(mlx.mlx_power(&x3, x, self.scalars.three.?, self.s));
         var inner = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(inner);
-        try mlx.check(mlx.mlx_multiply(&inner, self.gelu_inner.?, x3, self.s));
+        try mlx.check(mlx.mlx_multiply(&inner, self.scalars.gelu_inner.?, x3, self.s));
         var sum = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(sum);
         try mlx.check(mlx.mlx_add(&sum, x, inner, self.s));
         var scaled_val = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(scaled_val);
-        try mlx.check(mlx.mlx_multiply(&scaled_val, self.gelu_coeff.?, sum, self.s));
+        try mlx.check(mlx.mlx_multiply(&scaled_val, self.scalars.gelu_coeff.?, sum, self.s));
         var tanh_val = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(tanh_val);
         try mlx.check(mlx.mlx_tanh(&tanh_val, scaled_val, self.s));
         var one_plus = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(one_plus);
-        try mlx.check(mlx.mlx_add(&one_plus, self.one, tanh_val, self.s));
+        try mlx.check(mlx.mlx_add(&one_plus, self.scalars.one, tanh_val, self.s));
         var x_times = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_times);
         try mlx.check(mlx.mlx_multiply(&x_times, x, one_plus, self.s));
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_multiply(&result, x_times, self.half, self.s));
+        try mlx.check(mlx.mlx_multiply(&result, x_times, self.scalars.half, self.s));
         return result;
     }
 
@@ -1989,13 +1960,13 @@ pub const Trunk = struct {
         try mlx.check(mlx.mlx_erf(&erf, scaled, self.s));
         var one_plus = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(one_plus);
-        try mlx.check(mlx.mlx_add(&one_plus, self.one, erf, self.s));
+        try mlx.check(mlx.mlx_add(&one_plus, self.scalars.one, erf, self.s));
         var x_times = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(x_times);
         try mlx.check(mlx.mlx_multiply(&x_times, x, one_plus, self.s));
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
-        try mlx.check(mlx.mlx_multiply(&result, x_times, self.half, self.s));
+        try mlx.check(mlx.mlx_multiply(&result, x_times, self.scalars.half, self.s));
         return result;
     }
 
@@ -2784,7 +2755,7 @@ pub const Trunk = struct {
         // table attention and the M-RoPE tables rotate with. Deriving inv_freq
         // from `theta` in-graph below is the unscaled rope only.
         if (self.yarnActive()) {
-            const yf = self.yarn_inv_freq.?;
+            const yf = self.yarn.inv_freq.?;
             std.debug.assert(half == @as(c_int, @intCast(yf.len)));
             const f32s = try self.allocator.alloc(f32, yf.len);
             defer self.allocator.free(f32s);
@@ -3043,7 +3014,7 @@ pub const Trunk = struct {
         // One spectrum for every rope consumer: the YaRN table built at load
         // (when the config scales) or the plain theta^(-2j/d) one.
         if (self.yarnActive()) {
-            const yf = self.yarn_inv_freq.?;
+            const yf = self.yarn.inv_freq.?;
             std.debug.assert(yf.len == half);
             @memcpy(inv_freq, yf);
         } else mrope.computeInvFreq(inv_freq, rope_dims, cfg.rope_theta);
@@ -3075,7 +3046,7 @@ pub const Trunk = struct {
     /// in the tests, which leave the optionals below undefined. The short-circuit
     /// means an unscaled model never reads them.
     pub fn yarnActive(self: *const Trunk) bool {
-        return self.config.rope_yarn and self.rope_freqs_yarn != null;
+        return self.config.rope_yarn and self.yarn.freqs != null;
     }
 
     /// Apply NeoX RoPE to the first `rope_dims` dims of `arr` [B,H,S,hd] using
@@ -4076,7 +4047,7 @@ pub const Trunk = struct {
             var cur = expert_x_in;
             for (0..n) |_| {
                 var next = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_multiply(&next, cur, self.one, self.s));
+                try mlx.check(mlx.mlx_multiply(&next, cur, self.scalars.one, self.s));
                 if (probe_chain.ctx != null) _ = mlx.mlx_array_free(probe_chain);
                 probe_chain = next;
                 cur = next;
@@ -4560,7 +4531,7 @@ pub const Trunk = struct {
         const shape = [_]c_int{ q_len, kv_len };
         var ones = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(ones);
-        try mlx.check(mlx.mlx_full(&ones, &shape, 2, self.one, .bfloat16, self.s));
+        try mlx.check(mlx.mlx_full(&ones, &shape, 2, self.scalars.one, .bfloat16, self.s));
         var upper = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(upper);
         try mlx.check(mlx.mlx_triu(&upper, ones, offset_val + 1, self.s));

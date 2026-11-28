@@ -750,7 +750,7 @@ pub fn forwardMoeWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) 
                 _ = mlx.mlx_array_free(router_x32);
             };
             const post_fused = if (fuse_norms)
-                try fusedAddRmsNormRouted(self.s, h, attn_out, lw.post_attn_norm, self.rms_eps_arr)
+                try fusedAddRmsNormRouted(self.s, h, attn_out, lw.post_attn_norm, self.scalars.rms_eps_arr)
             else
                 null;
             if (post_fused) |fused| {
@@ -780,7 +780,7 @@ pub fn forwardMoeWith(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array) 
             defer _ = mlx.mlx_array_free(mlp_out);
 
             const next_norm = if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].input_norm else self.final_norm;
-            if (if (fuse_norms) try fusedAddRmsNormUngated(self.s, h, mlp_out, next_norm, self.rms_eps_arr) else null) |fused| {
+            if (if (fuse_norms) try fusedAddRmsNormUngated(self.s, h, mlp_out, next_norm, self.scalars.rms_eps_arr) else null) |fused| {
                 _ = mlx.mlx_array_free(h);
                 h = fused.sum;
                 carried_normed = fused.normed;

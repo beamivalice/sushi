@@ -8,6 +8,7 @@ const mrope_mod = @import("../mrope.zig");
 const layer_weights = @import("../layer_weights.zig");
 const trunk = @import("../trunk.zig");
 const arch_state = @import("../arch/arch_state.zig");
+const arch_config = @import("../arch/config.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
@@ -63,6 +64,12 @@ pub const State = struct {
     /// D97 static-bill arena plans (`qwen4_plan`): `recorded` between `planRecord` and `planBuild`; `plans` once live.
     recorded: ?*qwen4_plan.Plans = null,
     plans: ?*qwen4_plan.Plans = null,
+    ones_hidden: ?mlx.mlx_array = null,
+    /// Test seam only (no env): `false` runs the old per-tick merge/split path so the
+    /// transition tests can compare bytes. The persistent group is an exact change.
+    persistent_group_state_override: ?bool = null,
+    /// Test seam only (no env): `false` runs the old per-slot KV update for byte comparisons.
+    batched_kv_append_override: ?bool = null,
 
     /// The n-gram hash and table are read-only. Every per-request thing lives on the slot's `SSMCacheEntry` (GDN pair,
     /// PLE window and tokens, QSA keys and pooled blocks), so slots interleave and batch; the MTP head's cache is the
@@ -153,7 +160,7 @@ pub const State = struct {
             self.model = null;
         }
         self.clearCompiled();
-        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps, &self.gdn_zero_state, &self.gdn_zero_conv }) |a| {
+        inline for (.{ &self.gdn_ones_w, &self.gdn_q_scale, &self.gdn_k_scale, &self.gdn_eps, &self.gdn_zero_state, &self.gdn_zero_conv, &self.ones_hidden }) |a| {
             if (a.*) |arr| _ = mlx.mlx_array_free(arr);
             a.* = null;
         }
@@ -342,6 +349,18 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         stream = try Trunk.initExpertStreamWithOptions(allocator, &config, s, .{ .defer_resident_load = true });
         if (stream.?.engine.plan.resident) try stream.?.engine.startAsyncResidentLoad();
     }
+    // A hyper-connected trunk: ones(hidden_size) for its weight-less RMS norm.
+    var ones_hidden: ?mlx.mlx_array = null;
+    errdefer if (ones_hidden) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    if (arch_config.hyperConnected(&config)) {
+        const one_val = try trunk.bf16Scalar(1.0, s);
+        defer _ = mlx.mlx_array_free(one_val);
+        const h_shape = [_]c_int{@intCast(config.hidden_size)};
+        ones_hidden = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_full(&ones_hidden.?, &h_shape, 1, one_val, .bfloat16, s));
+    }
     log.info("[qwen4] n-gram table {d} rows x {d} ({d}-bit, {s}), PLE at layer {d}, QSA budget {d}/{d}\n", .{ st.table.rows, st.table.dim, st.table.bits, if (config.expert_streaming and st.table.bits == 16) "sharded pread" else "mmapped", config.ple_layer_idx, config.indexer_budget, config.indexer_compress_ratio });
     self.* = .{
         .model = st,
@@ -350,6 +369,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         .decode_async_ladder = qwen4_forward.qwen4DecodeLadderStride(
             if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
         ),
+        .ones_hidden = ones_hidden,
     };
     return stream;
 }
