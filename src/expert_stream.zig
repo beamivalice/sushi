@@ -2033,6 +2033,14 @@ pub const Staged = struct {
         return 1 + self.groups;
     }
 
+    /// Stage `stage` writes `range` until it lands: marked, and kept to unmark. The room to keep it comes first, so a
+    /// range is never marked with nothing to unmark it.
+    fn mark(self: *Staged, allocator: std.mem.Allocator, stage: usize, range: [2]usize) !void {
+        try self.marks[stage].ensureUnusedCapacity(allocator, 1);
+        fill_marks.add(range[0], range[1] - range[0]);
+        self.marks[stage].appendAssumeCapacity(range[0]);
+    }
+
     /// Stage `stage` has landed: its ranges may be read.
     fn unmark(self: *Staged, stage: usize) void {
         for (self.marks[stage].items) |begin| fill_marks.remove(begin);
@@ -4723,10 +4731,7 @@ pub const Engine = struct {
 
         if (self.range_marks) {
             for (sets[0..st.sets]) |set| for (set[0..n]) |*operand| if (operand.slab) |slab| slab.dropMark();
-            for (0..st.stages()) |stage| for (cover[stage]) |per_set| for (per_set) |range| if (range) |r| {
-                fill_marks.add(r[0], r[1] - r[0]);
-                try st.marks[stage].append(self.allocator, r[0]);
-            };
+            for (0..st.stages()) |stage| for (cover[stage]) |per_set| for (per_set) |range| if (range) |r| try st.mark(self.allocator, stage, r);
         }
 
         st.overflow = overflow;
@@ -7291,6 +7296,23 @@ fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
     for (file[8 + header.items.len ..], 0..) |*byte, i| byte.* = @truncate((i *% 37) +% (i / 19) +% 7);
     try dir.writeFile(std.testing.io, .{ .sub_path = "grouped.safetensors", .data = file });
     try dir.writeFile(std.testing.io, .{ .sub_path = "model.safetensors.index.json", .data = index.items });
+}
+
+test "expert stream: a staged route's range whose record cannot be kept is not left marked" {
+    const t = std.testing;
+    const live = fill_marks.live.load(.acquire);
+    var st: Staged = .{ .layer = 0, .gl = undefined, .groups = 1, .sets = 1 };
+    defer for (&st.marks) |*list| list.deinit(t.allocator);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    try t.expectError(error.OutOfMemory, st.mark(failing.allocator(), 1, .{ 1 << 20, 2 << 20 }));
+    // Nothing unmarks a range the route does not hold: left marked, every pass that binds it is refused for good.
+    try t.expectEqual(live, fill_marks.live.load(.acquire));
+    try t.expect(!fill_marks.snapshot().meets(1 << 20, 1));
+
+    try st.mark(t.allocator, 1, .{ 1 << 20, 2 << 20 });
+    try t.expect(fill_marks.snapshot().meets(1 << 20, 1));
+    st.unmark(1);
+    try t.expectEqual(live, fill_marks.live.load(.acquire));
 }
 
 test "expert stream bulkFillGrouped: resident and async warm fill byte-identical grouped slabs with zero bounce" {
