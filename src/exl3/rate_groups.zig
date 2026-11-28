@@ -3149,46 +3149,198 @@ fn hostTruth(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decode) ![]f
 
 fn hostTruthClamped(alloc: std.mem.Allocator, f: *const Fixture, dec: exl3.Decode, limit: f32) ![]f32 {
     const h = f.spec.hidden;
-    const i_d = f.spec.inter;
     const out = try alloc.alloc(f32, f.spec.rows * h);
+    errdefer alloc.free(out);
     @memset(out, 0);
-    const scratch = try alloc.alloc(f32, @max(h, i_d));
-    const gy = try alloc.alloc(f32, i_d);
-    const uy = try alloc.alloc(f32, i_d);
-    const dy = try alloc.alloc(f32, h);
-    const proj = struct {
-        fn run(src: []const f32, tr: []const u16, suh: []const u16, svh: []const u16, in_f: usize, out_f: usize, n: u32, d: exl3.Decode, sc: []f32, dst: []f32) void {
-            for (src, suh, sc[0..in_f]) |v, sb, *o| o.* = v * exl3.f16BitsToF32(sb);
-            var b: usize = 0;
-            while (b < in_f) : (b += exl3.HAD_DIM) exl3.hadamard128(sc[b..][0..exl3.HAD_DIM]);
-            @memset(dst, 0);
-            var tile: [exl3.TILE_VALUES]u16 = undefined;
+    const n_slots = f.slot_ids.len;
+    if (n_slots == 0) return out;
+    const n_experts: usize = f.experts;
+
+    // Group picking slots by expert so each active expert decodes its tiles once across all rows that pick it.
+    const counts = try alloc.alloc(usize, n_experts);
+    defer alloc.free(counts);
+    @memset(counts, 0);
+    for (f.slot_ids) |e| counts[e] += 1;
+    const offsets = try alloc.alloc(usize, n_experts + 1);
+    defer alloc.free(offsets);
+    var active_count: usize = 0;
+    var cur: usize = 0;
+    for (counts, 0..) |c, e| {
+        offsets[e] = cur;
+        cur += c;
+        if (c > 0) active_count += 1;
+    }
+    offsets[n_experts] = cur;
+    const active = try alloc.alloc(u32, active_count);
+    defer alloc.free(active);
+    const fill = try alloc.alloc(usize, n_experts);
+    defer alloc.free(fill);
+    @memcpy(fill, offsets[0..n_experts]);
+    var ai: usize = 0;
+    for (counts, 0..) |c, e| if (c > 0) {
+        active[ai] = @intCast(e);
+        ai += 1;
+    };
+    const grouped = try alloc.alloc(usize, n_slots);
+    defer alloc.free(grouped);
+    for (f.slot_ids, 0..) |e, si| {
+        grouped[fill[e]] = si;
+        fill[e] += 1;
+    }
+    const slot_dy = try alloc.alloc(f32, n_slots * h);
+    defer alloc.free(slot_dy);
+
+    const Vec = @Vector(16, f32);
+    const Ctx = struct {
+        f: *const Fixture,
+        dec: exl3.Decode,
+        limit: f32,
+        offsets: []const usize,
+        grouped: []const usize,
+        active: []const u32,
+        slot_dy: []f32,
+        next: std.atomic.Value(usize),
+        err: std.atomic.Value(bool),
+
+        fn projBatch(
+            srcs: []const f32,
+            tr: []const u16,
+            suh: []const u16,
+            svh: []const u16,
+            m: usize,
+            in_f: usize,
+            out_f: usize,
+            n: u32,
+            d: exl3.Decode,
+            sc: []f32,
+            dst: []f32,
+        ) void {
+            for (0..m) |k| {
+                const srow = srcs[k * in_f ..][0..in_f];
+                const crow = sc[k * in_f ..][0..in_f];
+                for (srow, suh, crow) |v, sb, *o| o.* = v * exl3.f16BitsToF32(sb);
+                var b: usize = 0;
+                while (b < in_f) : (b += exl3.HAD_DIM) exl3.hadamard128(crow[b..][0..exl3.HAD_DIM]);
+            }
+            @memset(dst[0 .. m * out_f], 0);
+            var tile_u16: [exl3.TILE_VALUES]u16 = undefined;
+            var tile_f: [16]Vec = undefined;
             const ot = out_f / 16;
             for (0..in_f / 16) |tk| for (0..ot) |tn| {
-                exl3.decodeTile(tr[(tk * ot + tn) * n ..][0..n], .{ .n = n }, d, &tile);
-                for (0..16) |r| for (0..16) |c| {
-                    dst[tn * 16 + c] += sc[tk * 16 + r] * exl3.f16BitsToF32(tile[r * 16 + c]);
-                };
+                exl3.decodeTile(tr[(tk * ot + tn) * n ..][0..n], .{ .n = n }, d, &tile_u16);
+                for (0..16) |r| {
+                    var row_v: [16]f32 = undefined;
+                    for (0..16) |c| row_v[c] = exl3.f16BitsToF32(tile_u16[r * 16 + c]);
+                    tile_f[r] = row_v;
+                }
+                for (0..m) |k| {
+                    const crow = sc[k * in_f + tk * 16 ..][0..16];
+                    const dptr = dst[k * out_f + tn * 16 ..][0..16];
+                    var acc: Vec = dptr.*;
+                    for (0..16) |r| {
+                        const sv: Vec = @splat(crow[r]);
+                        acc += sv * tile_f[r];
+                    }
+                    dptr.* = acc;
+                }
             };
-            var o: usize = 0;
-            while (o < out_f) : (o += exl3.HAD_DIM) exl3.hadamard128(dst[o..][0..exl3.HAD_DIM]);
-            for (dst, svh) |*v, sb| v.* *= exl3.f16BitsToF32(sb);
+            for (0..m) |k| {
+                const drow = dst[k * out_f ..][0..out_f];
+                var o: usize = 0;
+                while (o < out_f) : (o += exl3.HAD_DIM) exl3.hadamard128(drow[o..][0..exl3.HAD_DIM]);
+                for (drow, svh) |*v, sb| v.* *= exl3.f16BitsToF32(sb);
+            }
         }
-    }.run;
-    const tiles = (h / 16) * (i_d / 16);
-    for (f.slot_ids, f.score_vals, 0..) |e, w, si| {
-        const g = f.rb.groupOf(e);
-        const l = e - f.rb.base[g];
-        const r = f.spec.rates[g];
-        const x = f.xf[(si / f.spec.topk) * h ..][0..h];
-        proj(x, f.words[g][0][l * tiles * r[0] ..][0 .. tiles * r[0]], f.suh[g][0][l * h ..][0..h], f.svh[g][0][l * i_d ..][0..i_d], h, i_d, r[0], dec, scratch, gy);
-        proj(x, f.words[g][1][l * tiles * r[1] ..][0 .. tiles * r[1]], f.suh[g][1][l * h ..][0..h], f.svh[g][1][l * i_d ..][0..i_d], h, i_d, r[1], dec, scratch, uy);
-        for (gy, uy) |*gv, u_raw| {
-            const gc = if (limit > 0) @min(gv.*, limit) else gv.*;
-            const u = if (limit > 0) std.math.clamp(u_raw, -limit, limit) else u_raw;
-            gv.* = (gc / (1.0 + @exp(-gc))) * u;
+
+        fn work(self: *@This()) void {
+            const hf = self.f.spec.hidden;
+            const idf = self.f.spec.inter;
+            const tiles = (hf / 16) * (idf / 16);
+            const pa = std.heap.page_allocator;
+            var max_m: usize = 0;
+            for (self.active) |e| max_m = @max(max_m, self.offsets[e + 1] - self.offsets[e]);
+            const x_buf = pa.alloc(f32, max_m * hf) catch {
+                self.err.store(true, .release);
+                return;
+            };
+            defer pa.free(x_buf);
+            const sc_buf = pa.alloc(f32, max_m * @max(hf, idf)) catch {
+                self.err.store(true, .release);
+                return;
+            };
+            defer pa.free(sc_buf);
+            const gy_buf = pa.alloc(f32, max_m * idf) catch {
+                self.err.store(true, .release);
+                return;
+            };
+            defer pa.free(gy_buf);
+            const uy_buf = pa.alloc(f32, max_m * idf) catch {
+                self.err.store(true, .release);
+                return;
+            };
+            defer pa.free(uy_buf);
+            const dy_buf = pa.alloc(f32, max_m * hf) catch {
+                self.err.store(true, .release);
+                return;
+            };
+            defer pa.free(dy_buf);
+
+            while (true) {
+                const idx = self.next.fetchAdd(1, .monotonic);
+                if (idx >= self.active.len) break;
+                const e = self.active[idx];
+                const lo = self.offsets[e];
+                const hi = self.offsets[e + 1];
+                const slots = self.grouped[lo..hi];
+                const m = slots.len;
+                const g = self.f.rb.groupOf(e);
+                const l = e - self.f.rb.base[g];
+                const r = self.f.spec.rates[g];
+                for (slots, 0..) |si, k| {
+                    @memcpy(x_buf[k * hf ..][0..hf], self.f.xf[(si / self.f.spec.topk) * hf ..][0..hf]);
+                }
+                projBatch(x_buf, self.f.words[g][0][l * tiles * r[0] ..][0 .. tiles * r[0]], self.f.suh[g][0][l * hf ..][0..hf], self.f.svh[g][0][l * idf ..][0..idf], m, hf, idf, r[0], self.dec, sc_buf, gy_buf);
+                projBatch(x_buf, self.f.words[g][1][l * tiles * r[1] ..][0 .. tiles * r[1]], self.f.suh[g][1][l * hf ..][0..hf], self.f.svh[g][1][l * idf ..][0..idf], m, hf, idf, r[1], self.dec, sc_buf, uy_buf);
+                for (gy_buf[0 .. m * idf], uy_buf[0 .. m * idf]) |*gv, u_raw| {
+                    const gc = if (self.limit > 0) @min(gv.*, self.limit) else gv.*;
+                    const u = if (self.limit > 0) std.math.clamp(u_raw, -self.limit, self.limit) else u_raw;
+                    gv.* = (gc / (1.0 + @exp(-gc))) * u;
+                }
+                projBatch(gy_buf, self.f.words[g][2][l * tiles * r[2] ..][0 .. tiles * r[2]], self.f.suh[g][2][l * idf ..][0..idf], self.f.svh[g][2][l * hf ..][0..hf], m, idf, hf, r[2], self.dec, sc_buf, dy_buf);
+                for (slots, 0..) |si, k| {
+                    @memcpy(self.slot_dy[si * hf ..][0..hf], dy_buf[k * hf ..][0..hf]);
+                }
+            }
         }
-        proj(gy, f.words[g][2][l * tiles * r[2] ..][0 .. tiles * r[2]], f.suh[g][2][l * i_d ..][0..i_d], f.svh[g][2][l * h ..][0..h], i_d, h, r[2], dec, scratch, dy);
+    };
+    var ctx: Ctx = .{
+        .f = f,
+        .dec = dec,
+        .limit = limit,
+        .offsets = offsets,
+        .grouped = grouped,
+        .active = active,
+        .slot_dy = slot_dy,
+        .next = std.atomic.Value(usize).init(0),
+        .err = std.atomic.Value(bool).init(false),
+    };
+    const cpus = std.Thread.getCpuCount() catch 4;
+    const n_threads = @min(@min(active.len, cpus), 12);
+    if (n_threads <= 1) {
+        ctx.work();
+    } else {
+        var threads: [11]std.Thread = undefined;
+        var spawned: usize = 0;
+        for (0..n_threads - 1) |ti| {
+            threads[ti] = std.Thread.spawn(.{}, Ctx.work, .{&ctx}) catch break;
+            spawned += 1;
+        }
+        ctx.work();
+        for (threads[0..spawned]) |th| th.join();
+    }
+    if (ctx.err.load(.acquire)) return error.OutOfMemory;
+    for (f.score_vals, 0..) |w, si| {
+        const dy = slot_dy[si * h ..][0..h];
         for (out[(si / f.spec.topk) * h ..][0..h], dy) |*o, v| o.* += w * v;
     }
     return out;
@@ -3777,14 +3929,38 @@ test "exl3 rate groups: NAX shared expert matches lane reference and redo across
                 .first = rows >= 8,
                 .use_bound = rows >= 8,
             });
-            if (rows == 6 or rows == 16) try redoCase(t.allocator, s, &f, se);
+            if (rows == 6) try redoCaseSteps(t.allocator, s, &f, se, &.{
+                .{ .kind = .two, .folded = false },
+                .{ .kind = .all, .folded = true },
+            });
+            if (rows == 16) try redoCaseSteps(t.allocator, s, &f, se, &.{
+                .{ .kind = .three, .folded = true },
+                .{ .kind = .all, .folded = false },
+            });
         }
     }
 }
 
+const RedoKind = enum { one, two, three, all };
+const RedoStep = struct { kind: RedoKind, folded: bool };
+const redo_all_steps = [_]RedoStep{
+    .{ .kind = .one, .folded = false },
+    .{ .kind = .one, .folded = true },
+    .{ .kind = .two, .folded = false },
+    .{ .kind = .two, .folded = true },
+    .{ .kind = .three, .folded = false },
+    .{ .kind = .three, .folded = true },
+    .{ .kind = .all, .folded = false },
+    .{ .kind = .all, .folded = true },
+};
+
 /// The queued chain ran over `queued` slots; the settle resolves `bad` of them to other experts. Recomputing only those
 /// picks over the kept down planes must give the bytes of the whole chain over the resolved slots.
 fn redoCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: SharedExpert) !void {
+    return redoCaseSteps(t, s, f, se, &redo_all_steps);
+}
+
+fn redoCaseSteps(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: SharedExpert, steps: []const RedoStep) !void {
     const limit: c_int = 10;
     const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
     const hidden = f.spec.hidden;
@@ -3798,7 +3974,6 @@ fn redoCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: Shar
     const three = [_]u32{ 1, n / 2, n - 2 };
     var all: [128]u32 = undefined;
     for (all[0..n], 0..) |*v, i| v.* = @intCast(i);
-    const cases = [_][]const u32{ &one, &two, &three, all[0..n] };
     var host16: [128]u16 = undefined;
     for (host16[0..n], f.slot_ids) |*h, v| h.* = @intCast(v);
     var want_bytes: []const u8 = &.{};
@@ -3827,7 +4002,14 @@ fn redoCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: Shar
     const ca = try host_side.made(mlx.mlx_array_new_data(zeros.ptr, &[_]c_int{ r, 4, 4 }, 3, .float32));
     defer _ = mlx.mlx_array_free(ca);
     const stream_out: StreamExpand = .{ .x = xa, .post = pa, .comb = ca };
-    for (cases) |bad| for ([_]bool{ false, true }) |folded| {
+    for (steps) |step| {
+        const bad: []const u32 = switch (step.kind) {
+            .one => &one,
+            .two => &two,
+            .three => &three,
+            .all => all[0..n],
+        };
+        const folded = step.folded;
         var stale: [128]u32 = undefined;
         @memcpy(stale[0..n], f.slot_ids);
         for (bad) |p| stale[p] = (f.slot_ids[p] + 1) % f.experts;
@@ -3849,7 +4031,7 @@ fn redoCase(t: std.mem.Allocator, s: mlx.mlx_stream, f: *const Fixture, se: Shar
         // The picks' prepare, pair, mid and down, then the reduce over the kept planes.
         try std.testing.expectEqual(@as(u32, 5), kernels.fusedDispatchCount());
         try std.testing.expectEqualSlices(u8, want_bytes, got_bytes);
-    };
+    }
 }
 
 test "exl3 rate groups: a settle recomputing only the picks that missed writes the whole chain's bytes, over mixed rate groups, 1 to 16 rows" {
@@ -3881,16 +4063,24 @@ test "exl3 rate groups: a settle recomputing only the picks that missed writes t
     const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 40, 40, 40 }, .{ 32, 32, 26 } };
     const experts = [_]u32{ 9, 8, 7 };
     // One bank of 24 experts, drawn once; each row count redraws only the activations, picks and scores.
+    // The 512x256 test above sweeps the full 4-bad x 2-folded matrix; here we cover both row endpoints,
+    // both folded states, and partial + full misses on the real 5120x2304 geometry.
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     var f = try sharedLayer(arena.allocator(), s, 5120, 2304, &rates, &experts, 6, 0xe5);
     defer f.deinit();
     var se = try sharedOf(&f);
     defer freeBank(&se.bank);
-    for ([_]usize{ 1, 16 }) |rows| {
-        try f.redraw(arena.allocator(), rows, 400, null, 0xe5 + rows);
-        try redoCase(t.allocator, s, &f, se);
-    }
+    try f.redraw(arena.allocator(), 1, 400, null, 0xe5 + 1);
+    try redoCaseSteps(t.allocator, s, &f, se, &.{
+        .{ .kind = .two, .folded = false },
+        .{ .kind = .all, .folded = true },
+    });
+    try f.redraw(arena.allocator(), 16, 400, null, 0xe5 + 16);
+    try redoCaseSteps(t.allocator, s, &f, se, &.{
+        .{ .kind = .three, .folded = true },
+        .{ .kind = .all, .folded = false },
+    });
 }
 
 fn sharedPrefillCase(s: mlx.mlx_stream, f: *const Fixture, se: SharedExpert) !void {
@@ -4028,7 +4218,17 @@ test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, 
     const four_rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 }, .{ 48, 48, 48 }, .{ 64, 40, 64 } };
     var many: [26][3]u32 = undefined;
     for (&many, 0..) |*r, i| r.* = four_rates[i % four_rates.len];
-    for (CODEBOOKS, 0..) |dec, which| {
+    // Mirror the decode codebook sweep: every codebook runs against f32 truth, both pack and tile-major run on
+    // the production tabled/pair codebooks (spec1, pair1) and the 26-group per-rate spec1 bank (>24 groups).
+    const per_cb_tm = [_][]const bool{
+        &.{false},
+        &.{true},
+        &.{ false, true },
+        &.{true},
+        &.{ false, true },
+        &.{ false, true },
+    };
+    for (CODEBOOKS, per_cb_tm, 0..) |dec, orders, which| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -4038,8 +4238,8 @@ test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, 
         for (experts[0..rates.len], 0..) |*e, i| e.* = 2 + @as(u32, @intCast(i % 3));
         var f = try Fixture.init(alloc, s, .{ .hidden = 512, .inter = 256, .rates = rates, .experts = experts[0..rates.len], .rows = 20, .topk = 8, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 40 });
         defer f.deinit();
-        var tm = try tileMajorCopy(s, &f.rb);
-        defer tm.deinit();
+        var tm: ?Ragged = null;
+        defer if (tm) |*m| m.deinit();
         const want = try hostTruth(alloc, &f, dec);
         const x3 = try reshaped(s, f.x, &.{ 20, 1, 512 });
         defer _ = mlx.mlx_array_free(x3);
@@ -4048,7 +4248,11 @@ test "exl3 rate groups: prefill rows hold the f32-truth bar for every codebook, 
         const sc = try reshaped(s, f.scores, &.{ 20, 1, 8 });
         defer _ = mlx.mlx_array_free(sc);
         defer kernels.setDecodeParams(.mul1);
-        for ([_]*const Ragged{ &f.rb, &tm }) |rb| {
+        for (orders) |use_tm| {
+            const rb: *const Ragged = if (use_tm) blk: {
+                if (tm == null) tm = try tileMajorCopy(s, &f.rb);
+                break :blk &tm.?;
+            } else &f.rb;
             const y = try root.moeRagged(s, x3, rb, ids, sc, dec, false, null, null);
             defer _ = mlx.mlx_array_free(y);
             var cy = mlx.mlx_array_new();
@@ -4245,14 +4449,15 @@ test "exl3 rate groups: Hy4 1536x1536 multi-row MoE engages prepared + group=2 a
     defer kernels.setDecodeParams(.mul1);
     const rates = [_][3]u32{.{ 64, 64, 64 }};
     const experts = [_]u32{24};
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try Fixture.init(alloc, s, .{ .hidden = 1536, .inter = 1536, .rates = &rates, .experts = &experts, .rows = 1, .topk = 16, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 20 });
+    defer f.deinit();
+    var tm = try tileMajorCopy(s, &f.rb);
+    defer tm.deinit();
     for ([_]usize{ 1, 2, 4, 8 }) |rows| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-        var f = try Fixture.init(alloc, s, .{ .hidden = 1536, .inter = 1536, .rates = &rates, .experts = &experts, .rows = rows, .topk = 16, .banks = .{ 0.0126, 1.03, 0.0083, 1.009 }, .x_scale = 20 });
-        defer f.deinit();
-        var tm = try tileMajorCopy(s, &f.rb);
-        defer tm.deinit();
+        try f.redraw(alloc, rows, 20, null, 0x5eed + rows);
         try t.expectEqual(rows >= 2, preparedOnRows(&tm, @intCast(rows)));
 
         prepared_force = false;

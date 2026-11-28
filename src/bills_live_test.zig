@@ -538,7 +538,7 @@ test "a request's prefill phase and its decode phase less the decode transient n
                     prefill = bills.prefillNeededAtChunk(&probe, p, @intCast(ctx - p), 8, chunk, warm);
                     common = prefill;
                 } else {
-                    const phases = bills.requestPhasesFor(&probe, p, @intCast(ctx - p), 8, chunk, warm);
+                    const phases = bills.requestPhasesForTerms(&probe, p, 8, chunk, warm, terms);
                     prefill = phases.prefill;
                     // What the decode phase holds past the terms both phases hold: the larger of the regrow and a round.
                     common = phases.decode - @max(terms.decode_regrow_bytes, terms.round_bytes) * terms.uplift_16ths / 16;

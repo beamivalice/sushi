@@ -2860,17 +2860,33 @@ pub fn statePerTokenBilled(config: *const model_mod.ModelConfig) u64 {
 /// the `past_end` rows a speculative round writes past the reply's last (`speculativeRowsPastEnd`). Null `paged_bits`:
 /// the QSA history, which grows on the policy alone in pooled rows. What the bill and the commit count.
 pub fn cacheCapacityTokens(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, ctx: u64, past_end: u64, paged_bits: ?u64) u64 {
+    return cacheCapacityTokensForHold(config, requestHold(config, seq, max_tokens, chunk, ctx, past_end), paged_bits);
+}
+
+fn cacheCapacityTokensForHold(config: *const model_mod.ModelConfig, hold: trunk.Hold, paged_bits: ?u64) u64 {
     const KV = trunk.KVCache;
-    const hold = requestHold(config, seq, max_tokens, chunk, ctx, past_end);
     // The QSA history grows in pooled rows of `indexer_compress_ratio` tokens (`qsaKeyAppendPlan`).
     const ratio: u64 = @max(config.indexer_compress_ratio, 1);
     const kv_bits = paged_bits orelse return KV.heldRows(0, (hold.end +| ratio - 1) / ratio, hold.per(ratio), &.{}) *| ratio;
     if (cooler_side.onEngine(config)) return KV.heldRows(0, hold.end, hold, &.{});
     var most: u64 = KV.heldRows(0, hold.end, hold, &.{});
+    var seen: [4][4]u64 = undefined;
+    var n_seen: usize = 0;
     var li: u32 = 0;
     while (li < config.num_hidden_layers) : (li += 1) {
         if (!config.isGlobalLayer(li)) continue;
-        most = @max(most, KV.heldRows(0, hold.end, hold, &layerBufferRowBytes(config, li, kv_bits)));
+        const parts = layerBufferRowBytes(config, li, kv_bits);
+        var dup = false;
+        for (seen[0..n_seen]) |p| if (std.mem.eql(u64, &p, &parts)) {
+            dup = true;
+            break;
+        };
+        if (dup) continue;
+        if (n_seen < seen.len) {
+            seen[n_seen] = parts;
+            n_seen += 1;
+        }
+        most = @max(most, KV.heldRows(0, hold.end, hold, &parts));
     }
     return most;
 }
@@ -2909,13 +2925,21 @@ fn layerBufferRowBytes(config: *const model_mod.ModelConfig, li: u32, kv_bits: u
 pub fn decodeRegrowBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
     if (!config.reservesKvCapacity()) return 0;
     const hold = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), speculativeRowsPastEnd(config, warm));
+    const head = headBilled(config, warm);
+    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    return decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits);
+}
+
+fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64) u64 {
+    if (!config.reservesKvCapacity()) return 0;
     const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
+    var most: u64 = ringCompactionBytes(config, kv_bits);
+    // `pagedRows(rows, grid) >= rows`, so once the unpaged policy already holds `hold.end`, every buffer's regrow is 0.
+    if (hold.end > 0 and trunk.KVCache.heldRows(start, seq, hold, &.{}) >= hold.end) return most;
     // The head's cache grows inside its forward's graph, which keeps every buffer's old copy and tail beside the new; it holds
     // the shape of the trunk's first attention layer. The two never coexist: the trunk's grows ahead of its forward.
-    var head_row: u64 = if (headBilled(config, warm)) mtpHeadKvBytesPerToken(config) else 0;
-    const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
+    var head_row: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
     const on_engine = cooler_side.onEngine(config);
-    var most: u64 = ringCompactionBytes(config, kv_bits);
     var last: ?[4]u64 = null;
     var li: u32 = 0;
     while (li < config.num_hidden_layers) : (li += 1) {
@@ -2942,9 +2966,15 @@ pub fn decodeRegrowBytes(config: *const model_mod.ModelConfig, seq: u64, max_tok
 pub fn commitTrimBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
     if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
     const hold = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), speculativeRowsPastEnd(config, warm));
+    const head = headBilled(config, warm);
+    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    return commitTrimBytesForHold(config, kv_bits, hold, head, head_bits);
+}
+
+fn commitTrimBytesForHold(config: *const model_mod.ModelConfig, kv_bits: u64, hold: trunk.Hold, head_init: bool, head_bits: u64) u64 {
+    if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
     const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
-    const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
-    var head = headBilled(config, warm);
+    var head = head_init;
     var widest: u64 = 0;
     var li: u32 = 0;
     while (li < config.num_hidden_layers) : (li += 1) {
@@ -3022,19 +3052,30 @@ pub const CacheStorage = struct {
 pub fn cacheStorage(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) CacheStorage {
     const ctx = getEffectiveContextLength(config);
     const past = speculativeRowsPastEnd(config, warm);
-    // Each buffer grows on its own steps: the KV and the head's on MLX's page grid at their bits, the history on the policy.
-    const rows = @max(cacheCapacityTokens(config, seq, max_tokens, chunk, ctx, past, kv_bits), seq);
-    const state_rows = @max(cacheCapacityTokens(config, seq, max_tokens, chunk, ctx, past, null), seq);
+    const hold = requestHold(config, seq, max_tokens, chunk, ctx, past);
     const head = headBilled(config, warm);
+    const head_bits = if (head) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
+    const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
+    return cacheStorageForHold(config, seq, kv_bits, warm, hold, head, head_bits, kv_per_tok);
+}
+
+fn cacheStorageForHold(config: *const model_mod.ModelConfig, seq: u64, kv_bits: u64, warm: WarmPrefix, hold: trunk.Hold, head: bool, head_bits: u64, kv_per_tok: u64) CacheStorage {
+    // Each buffer grows on its own steps: the KV and the head's on MLX's page grid at their bits, the history on the policy.
+    const rows = @max(cacheCapacityTokensForHold(config, hold, kv_bits), seq);
     const head_state: u64 = if (head) mtpHeadStateBytesPerToken(config) else 0;
-    const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
-    const head_rows = if (head) @max(cacheCapacityTokens(config, seq, max_tokens, chunk, ctx, past, head_bits), seq) else 0;
+    const state_per_tok = statePerTokenBilled(config) +| head_state;
+    const state_rows = if (state_per_tok > 0) @max(cacheCapacityTokensForHold(config, hold, null), seq) else 0;
+    const head_kv_per_tok: u64 = if (head) mtpHeadKvBytesPerToken(config) else 0;
+    const head_rows = if (head_kv_per_tok > 0)
+        (if (head_bits == kv_bits) rows else @max(cacheCapacityTokensForHold(config, hold, head_bits), seq))
+    else
+        0;
     return .{
         .rows = rows,
-        .kv = pooledCacheBytes(config, rows *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits)),
-        .state = pooledCacheBytes(config, state_rows *| (statePerTokenBilled(config) +| head_state)),
-        .head_kv = if (head) pooledCacheBytes(config, head_rows *| mtpHeadKvBytesPerToken(config)) else 0,
-        .regrow = decodeRegrowBytes(config, seq, max_tokens, kv_bits, chunk, warm),
+        .kv = pooledCacheBytes(config, rows *| kv_per_tok),
+        .state = if (state_per_tok > 0) pooledCacheBytes(config, state_rows *| state_per_tok) else 0,
+        .head_kv = if (head_kv_per_tok > 0) pooledCacheBytes(config, head_rows *| head_kv_per_tok) else 0,
+        .regrow = decodeRegrowBytesForHold(config, seq, kv_bits, warm, hold, head, head_bits),
     };
 }
 
@@ -3123,22 +3164,43 @@ pub fn dflashRequestBytes(config: *const model_mod.ModelConfig, chunk: u64) u64 
 
 /// The per-request terms of the admission bill, in one place.
 pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) PrefillRequestTerms {
+    if (!config.reservesKvCapacity()) return .{};
+    const fwd = requestForwardRows(config, seq, chunk, warm.matched_tokens);
+    const past = speculativeRowsPastEnd(config, warm);
+    const mtp_on = headBilled(config, warm);
+    return prefillRequestTermsWith(config, seq, max_tokens, kv_bits, chunk, warm, fwd, past, mtp_on, config.kvBytesPerToken());
+}
+
+fn prefillRequestTermsWith(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    max_tokens: u64,
+    kv_bits: u64,
+    chunk: u64,
+    warm: WarmPrefix,
+    fwd: u64,
+    past: u64,
+    mtp_on: bool,
+    kv_dense_per_tok: u64,
+) PrefillRequestTerms {
     // Arch gate for every term (all new, all measured on qwen4_exp alone; the reservation's
     // allocator twin is gated too, so an ungated guard billed memory never reserved). `.{}` is
     // the identity: `prefillMemoryNeeded` then reduces to the previous expression. A ringed arch
     // joins through the narrower `reservesKvCapacity`; every term it does not have stays zero on
     // its own (no QSA history, no SSM checkpoints); its MTP heads bill `mimo_mtp.State.billedBytes`.
     if (!config.reservesKvCapacity()) return .{};
+    const kv_per_tok = kvBytesPerTokenAtBits(kv_dense_per_tok, kv_bits);
+    const hold = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), past);
+    const head_bits = if (mtp_on) archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config) else 0;
     // The whole cache the request holds by its last row, reserved up front or grown to (`cacheCapacityTokens`).
-    const storage = cacheStorage(config, seq, max_tokens, kv_bits, chunk, warm);
+    const storage = cacheStorageForHold(config, seq, kv_bits, warm, hold, mtp_on, head_bits, kv_per_tok);
     const reserved = storage.rows;
-    const kv_per_tok = kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
-    const mtp_on = headBilled(config, warm);
     const head_qsa_ring: u64 = if (mtp_on) mtpHeadQsaRingBytes(config) else 0;
     // Rows the restore hands over without allocating another copy. KV only: the history is
     // privatised on restore (`seedCapBuf`), so crediting it cancelled the one-copy bill outright.
     const credited = warm.creditedRows(reserved);
-    const decode_keys = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), speculativeRowsPastEnd(config, warm)).end;
+    const decode_keys = hold.end;
+    const decode_rows = decodeForwardRows(past);
     return .{
         // The pool holds each layer's whole cache at its size class, the prompt's rows with the reply's: this prices
         // it whole, less the prompt's raw rows `prefillMemoryNeeded` bills.
@@ -3149,17 +3211,17 @@ pub fn prefillRequestTerms(config: *const model_mod.ModelConfig, seq: u64, max_t
         .shared_resident_bytes = credited *| kv_per_tok,
         .grow_coexist_bytes = growCoexistBytes(config, warm, seq, reserved, kv_per_tok),
         .decode_regrow_bytes = storage.regrow,
-        .commit_trim_bytes = commitTrimBytes(config, seq, max_tokens, kv_bits, chunk, warm),
+        .commit_trim_bytes = commitTrimBytesForHold(config, kv_bits, hold, mtp_on, head_bits),
         .qsa_ring_bytes = slotRingBytes(config, kv_bits) +| head_qsa_ring,
         .mtp_head_kv_bytes = storage.head_kv,
-        .dflash_bytes = dflashRequestBytes(config, requestForwardRows(config, seq, chunk, warm.matched_tokens)),
-        .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(requestForwardRows(config, seq, chunk, warm.matched_tokens), seq)),
+        .dflash_bytes = dflashRequestBytes(config, fwd),
+        .dequant_scratch_bytes = kvDequantScratchBytes(config, seq, @min(fwd, seq)),
         .uplift_16ths = billUplift16ths(config, seq),
         .cooler_row_bytes = coolerPrefillRowBytes(config),
         .cooler_turnover_bytes = config.ssmCheckpointBytes(),
         .decode_keys = decode_keys,
-        .decode_dequant_scratch_bytes = kvDequantScratchBytes(config, decode_keys, decodeForwardRows(config, warm)),
-        .round_bytes = if (speculativeRowsPastEnd(config, warm) > 0) roundTransientBytes(config, seq +| max_tokens +| speculativeRowsPastEnd(config, warm)) else 0,
+        .decode_dequant_scratch_bytes = kvDequantScratchBytes(config, decode_keys, decode_rows),
+        .round_bytes = if (past > 0) roundTransientBytes(config, seq +| max_tokens +| past) else 0,
     };
 }
 
@@ -3325,20 +3387,51 @@ pub fn requestPhasesFor(
     chunk: u64,
     warm: WarmPrefix,
 ) RequestPhases {
+    // The forward terms price the widest forward; the reservation keeps the chunk.
+    const fwd = requestForwardRows(config, seq, chunk, warm.matched_tokens);
+    const past = speculativeRowsPastEnd(config, warm);
+    const head = headBilled(config, warm);
+    const kv_dense = config.kvBytesPerToken();
+    const terms = prefillRequestTermsWith(config, seq, max_tokens, kv_bits, chunk, warm, fwd, past, head, kv_dense);
+    return requestPhasesWith(config, seq, kv_bits, fwd, terms, past, head, kv_dense);
+}
+
+/// `requestPhasesFor` reusing already-computed `terms` for the same `(config, seq, max_tokens, kv_bits, chunk, warm)`.
+pub fn requestPhasesForTerms(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    kv_bits: u64,
+    chunk: u64,
+    warm: WarmPrefix,
+    terms: PrefillRequestTerms,
+) RequestPhases {
+    const fwd = requestForwardRows(config, seq, chunk, warm.matched_tokens);
+    const past = speculativeRowsPastEnd(config, warm);
+    const head = headBilled(config, warm);
+    return requestPhasesWith(config, seq, kv_bits, fwd, terms, past, head, config.kvBytesPerToken());
+}
+
+fn requestPhasesWith(
+    config: *const model_mod.ModelConfig,
+    seq: u64,
+    kv_bits: u64,
+    fwd: u64,
+    terms: PrefillRequestTerms,
+    past: u64,
+    head: bool,
+    kv_dense: u64,
+) RequestPhases {
     const heads: u64 = config.num_attention_heads;
     const kv_heads: u64 = config.num_key_value_heads;
     const hdim: u64 = config.head_dim;
     const hidden: u64 = config.hidden_size;
     const ffn: u64 = prefillFfnWidth(config);
-    // The forward terms price the widest forward; the reservation keeps the chunk.
-    const fwd = requestForwardRows(config, seq, chunk, warm.matched_tokens);
-    const terms = prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm);
     // A decode forward: the verify block's rows where the request speculates, else one.
-    const rows = decodeForwardRows(config, warm);
-    return requestPhases(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), terms, .{
-        .prefill = forwardWidthBytes(config, kv_bits, fwd, seq, headBilled(config, warm)),
+    const rows = decodeForwardRows(past);
+    return requestPhases(seq, heads, kv_heads, kv_dense, hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, fwd, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), terms, .{
+        .prefill = forwardWidthBytes(config, kv_bits, fwd, seq, head),
         // The round's own mask is in `round_bytes`.
-        .decode = forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, headBilled(config, warm)) -| (if (terms.round_bytes > 0) qsaMaskBilled(config, rows, terms.decode_keys) else 0),
+        .decode = forwardWidthBytes(config, kv_bits, rows, terms.decode_keys, head) -| (if (terms.round_bytes > 0) qsaMaskBilled(config, rows, terms.decode_keys) else 0),
         .both = (if (config.expert_streaming) config.expert_fill_peak_bytes else 0) +
             cadenceInflightBytes(mlx_mb_per_buffer),
     });
@@ -3355,8 +3448,8 @@ pub fn forwardWidthBytes(config: *const model_mod.ModelConfig, kv_bits: u64, fwd
 }
 
 /// The rows a decode step's forward carries: a speculative round's verify block, else one.
-fn decodeForwardRows(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
-    return if (speculativeRowsPastEnd(config, warm) > 0) ROUND_ROWS else 1;
+fn decodeForwardRows(past: u64) u64 {
+    return if (past > 0) ROUND_ROWS else 1;
 }
 
 /// The widest forward a request of `seq` tokens, `matched` of them restored, runs at `chunk` (`prefill_plan.widestForward`:
@@ -9626,4 +9719,169 @@ test "a narrowest-chunk refusal one byte short of the free memory names a need a
     var buf: [256]u8 = undefined;
     const line = staticChunkRefusalLine(&buf, 4096, free + 1, free, .auto, .measured);
     try std.testing.expectEqualStrings("[prefill] the load cannot hold its narrowest prefill chunk: 4096 rows need 1025 MB beside the context, and 1024 MB is free; lower --prefill-chunk-min", line);
+}
+
+test "bill hot-path dedup, regrow early-out, and shared hold/terms match the naive per-layer reference" {
+    const t = std.testing;
+    const Naive = struct {
+        fn capacity(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, chunk: u64, ctx: u64, past_end: u64, paged_bits: ?u64) u64 {
+            const KV = trunk.KVCache;
+            const hold = requestHold(config, seq, max_tokens, chunk, ctx, past_end);
+            const ratio: u64 = @max(config.indexer_compress_ratio, 1);
+            const kv_bits = paged_bits orelse return KV.heldRows(0, (hold.end +| ratio - 1) / ratio, hold.per(ratio), &.{}) *| ratio;
+            if (cooler_side.onEngine(config)) return KV.heldRows(0, hold.end, hold, &.{});
+            var most: u64 = KV.heldRows(0, hold.end, hold, &.{});
+            var li: u32 = 0;
+            while (li < config.num_hidden_layers) : (li += 1) {
+                if (!config.isGlobalLayer(li)) continue;
+                most = @max(most, KV.heldRows(0, hold.end, hold, &layerBufferRowBytes(config, li, kv_bits)));
+            }
+            return most;
+        }
+
+        fn regrow(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
+            if (!config.reservesKvCapacity()) return 0;
+            const hold = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), speculativeRowsPastEnd(config, warm));
+            const start = if (warm.matched_tokens > 0) warm.capacity_tokens else 0;
+            var head_row: u64 = if (headBilled(config, warm)) mtpHeadKvBytesPerToken(config) else 0;
+            const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
+            const on_engine = cooler_side.onEngine(config);
+            var most: u64 = ringCompactionBytes(config, kv_bits);
+            var li: u32 = 0;
+            while (li < config.num_hidden_layers) : (li += 1) {
+                if (!config.isKvPerTokenLayer(li)) continue;
+                const parts = layerBufferRowBytes(config, li, kv_bits);
+                if (head_row > 0) {
+                    const head_parts = layerBufferRowBytes(config, li, head_bits);
+                    most = @max(most, lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &head_parts, head_row));
+                    head_row = 0;
+                }
+                most = @max(most, lastRegrowBytes(config, start, seq, hold, if (on_engine) &.{} else &parts, std.mem.max(u64, &parts)));
+            }
+            return most;
+        }
+
+        fn trim(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
+            if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
+            const hold = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), speculativeRowsPastEnd(config, warm));
+            const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
+            const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
+            var head = headBilled(config, warm);
+            var widest: u64 = 0;
+            var li: u32 = 0;
+            while (li < config.num_hidden_layers) : (li += 1) {
+                if (!config.isKvPerTokenLayer(li)) continue;
+                widest = @max(widest, std.mem.max(u64, &layerBufferRowBytes(config, li, kv_bits)));
+                if (head) {
+                    widest = @max(widest, std.mem.max(u64, &layerBufferRowBytes(config, li, head_bits)));
+                    head = false;
+                }
+            }
+            return @max(pooledCacheBytes(config, rows *| widest), commitQsaCopyBytes(config, hold.end));
+        }
+
+        fn storage(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) CacheStorage {
+            const ctx = getEffectiveContextLength(config);
+            const past = speculativeRowsPastEnd(config, warm);
+            const rows = @max(capacity(config, seq, max_tokens, chunk, ctx, past, kv_bits), seq);
+            const state_rows = @max(capacity(config, seq, max_tokens, chunk, ctx, past, null), seq);
+            const head = headBilled(config, warm);
+            const head_state: u64 = if (head) mtpHeadStateBytesPerToken(config) else 0;
+            const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
+            const head_rows = if (head) @max(capacity(config, seq, max_tokens, chunk, ctx, past, head_bits), seq) else 0;
+            return .{
+                .rows = rows,
+                .kv = pooledCacheBytes(config, rows *| kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits)),
+                .state = pooledCacheBytes(config, state_rows *| (statePerTokenBilled(config) +| head_state)),
+                .head_kv = if (head) pooledCacheBytes(config, head_rows *| mtpHeadKvBytesPerToken(config)) else 0,
+                .regrow = regrow(config, seq, max_tokens, kv_bits, chunk, warm),
+            };
+        }
+    };
+
+    var fx = try fixtures.PinFx.init();
+    defer fx.deinit();
+    var prng = std.Random.DefaultPrng.init(0xb1115);
+    const rnd = prng.random();
+    const edge = trunk.KVCache.RESERVE_MIN_TOKENS;
+    const seqs = [_]u64{ 1, 16, 257, 2048, edge - 1, edge, edge + 1, 65_536 };
+    const ctx: u32 = 131_072;
+
+    for (fx.all()) |base| {
+        for ([_]bool{ false, true }) |on_engine| {
+            var cfg = base.*;
+            cfg.pinned_context = ctx;
+            cooler_side.forTest(&cfg, on_engine);
+            for ([_]u64{ 0, 4, 8, 16 }) |kv_bits| {
+                for ([_]u64{ 0, 512, 2048 }) |chunk| {
+                    for (seqs) |seq| {
+                        const max_toks: u32 = @intCast(@min(@as(u64, ctx) - seq, @as(u64, 4096)));
+                        const warms = [_]WarmPrefix{
+                            .{},
+                            .{ .mtp_on = true },
+                            .{ .matched_tokens = @min(seq, 256), .capacity_tokens = 256, .will_donate = true },
+                            .{ .matched_tokens = @min(seq, 1024), .capacity_tokens = seq + 1024, .mtp_on = true, .thought = true },
+                        };
+                        for (warms) |warm| {
+                            const past = speculativeRowsPastEnd(&cfg, warm);
+                            try t.expectEqual(
+                                Naive.capacity(&cfg, seq, max_toks, chunk, ctx, past, kv_bits),
+                                cacheCapacityTokens(&cfg, seq, max_toks, chunk, ctx, past, kv_bits),
+                            );
+                            try t.expectEqual(
+                                Naive.capacity(&cfg, seq, max_toks, chunk, ctx, past, null),
+                                cacheCapacityTokens(&cfg, seq, max_toks, chunk, ctx, past, null),
+                            );
+                            try t.expectEqual(
+                                Naive.regrow(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                                decodeRegrowBytes(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                            );
+                            try t.expectEqual(
+                                Naive.trim(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                                commitTrimBytes(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                            );
+                            try t.expectEqual(
+                                Naive.storage(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                                cacheStorage(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                            );
+                            const terms = prefillRequestTerms(&cfg, seq, max_toks, kv_bits, chunk, warm);
+                            try t.expectEqual(
+                                requestPhasesFor(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                                requestPhasesForTerms(&cfg, seq, kv_bits, chunk, warm, terms),
+                            );
+                        }
+                    }
+                }
+            }
+            // Randomized fuzz sweep across arbitrary prompt, reply, chunk, kv_bits, and restored capacities.
+            for (0..40) |_| {
+                const seq: u64 = 1 + rnd.uintLessThan(u64, ctx);
+                const max_toks: u32 = @intCast(rnd.uintLessThan(u64, @as(u64, ctx) - seq + 1));
+                const bits_choices = [_]u64{ 0, 4, 8, 16 };
+                const kv_bits = bits_choices[rnd.uintLessThan(usize, bits_choices.len)];
+                const chunk = rnd.uintLessThan(u64, 4097);
+                const matched = if (rnd.boolean()) rnd.uintLessThan(u64, seq + 1) else 0;
+                const warm: WarmPrefix = .{
+                    .matched_tokens = matched,
+                    .capacity_tokens = if (matched > 0) rnd.uintLessThan(u64, ctx + 4096) else 0,
+                    .will_donate = rnd.boolean(),
+                    .mtp_on = rnd.boolean(),
+                    .thought = rnd.boolean(),
+                };
+                try t.expectEqual(
+                    Naive.storage(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                    cacheStorage(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                );
+                try t.expectEqual(
+                    Naive.trim(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                    commitTrimBytes(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                );
+                const terms = prefillRequestTerms(&cfg, seq, max_toks, kv_bits, chunk, warm);
+                try t.expectEqual(
+                    requestPhasesFor(&cfg, seq, max_toks, kv_bits, chunk, warm),
+                    requestPhasesForTerms(&cfg, seq, kv_bits, chunk, warm, terms),
+                );
+            }
+        }
+    }
 }
