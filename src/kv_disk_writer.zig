@@ -1014,11 +1014,16 @@ test "kv_disk_writer op: the permit bounds the host bytes staged ops hold" {
         }
     };
     var got = std.atomic.Value(bool).init(false);
-    const t = try std.Thread.spawn(.{}, Waiter.run, .{ &w, &got });
-    while (w.room_waiting_for_test.load(.acquire) == 0) std.Thread.yield() catch {};
-    try testing.expect(!got.load(.acquire));
-    w.setPaused(false);
-    t.join();
+    {
+        const t = try std.Thread.spawn(.{}, Waiter.run, .{ &w, &got });
+        defer {
+            w.setPaused(false);
+            t.join();
+        }
+        var waiting: @import("test_wait.zig").Bounded = .{ .what = "the waiter to block on the permit" };
+        while (w.room_waiting_for_test.load(.acquire) == 0) try waiting.tick();
+        try testing.expect(!got.load(.acquire));
+    }
     try testing.expect(got.load(.acquire));
 }
 

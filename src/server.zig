@@ -4516,11 +4516,19 @@ test "acceptLoop wakes on requestShutdown without waiting out the poll timeout" 
     const prev = server_state.shutdown_requested.swap(false, .acq_rel);
     defer server_state.shutdown_requested.store(prev, .release);
     accept_entered_for_test.store(false, .release);
-    const th = try std.Thread.spawn(.{}, acceptLoop, .{ t.allocator, t.io, @as(?*std.Io.net.Server, null) });
-    while (!accept_entered_for_test.load(.acquire)) std.Thread.yield() catch {};
-    const t0 = io_util.nowMsMonotonic(t.io);
-    requestShutdown();
-    th.join();
+    const t0 = blk: {
+        const th = try std.Thread.spawn(.{}, acceptLoop, .{ t.allocator, t.io, @as(?*std.Io.net.Server, null) });
+        errdefer {
+            requestShutdown();
+            th.join();
+        }
+        var entered: @import("test_wait.zig").Bounded = .{ .what = "the accept loop to start" };
+        while (!accept_entered_for_test.load(.acquire)) try entered.tick();
+        const start = io_util.nowMsMonotonic(t.io);
+        requestShutdown();
+        th.join();
+        break :blk start;
+    };
     const elapsed = io_util.nowMsMonotonic(t.io) - t0;
     try t.expect(elapsed < 500);
 }

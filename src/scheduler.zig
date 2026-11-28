@@ -5712,6 +5712,7 @@ test "complete keeps a slot in decoding until its pass is out, so admission neve
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
     defer sch.cleanup_queue.deinit(allocator);
+    defer while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
     defer sch.prefilling.deinit(allocator);
     var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
@@ -5722,17 +5723,21 @@ test "complete keeps a slot in decoding until its pass is out, so admission neve
     _ = sch.pending.orderedRemove(0);
     try sch.decoding.append(allocator, slot);
     _ = slot.in_pass.fetchAdd(1, .acq_rel);
-    const t = try std.Thread.spawn(.{}, Scheduler.complete, .{ &sch, slot });
-    while (passes_waiting_for_test.load(.acquire) == 0) std.Thread.yield() catch {};
-    sch.queue_mu.lockUncancelable(sch.io);
-    const visible = sch.decoding.items.len + sch.cleanup_queue.items.len;
-    sch.queue_mu.unlock(sch.io);
-    _ = slot.in_pass.fetchSub(1, .acq_rel);
-    t.join();
+    const visible = blk: {
+        const t = try std.Thread.spawn(.{}, Scheduler.complete, .{ &sch, slot });
+        defer {
+            _ = slot.in_pass.fetchSub(1, .acq_rel);
+            t.join();
+        }
+        var waiting: @import("test_wait.zig").Bounded = .{ .what = "complete to wait for the slot's pass" };
+        while (passes_waiting_for_test.load(.acquire) == 0) try waiting.tick();
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        break :blk sch.decoding.items.len + sch.cleanup_queue.items.len;
+    };
     try testing.expectEqual(@as(usize, 1), visible);
     try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
     try testing.expectEqual(@as(usize, 1), sch.cleanup_queue.items.len);
-    while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
 }
 
 test "the live-token gauge adds each slot's new tokens once, whatever the slot's end does around it" {
@@ -5859,8 +5864,10 @@ test "complete waits out an inference pass that still holds the slot" {
         in_pass: std.atomic.Value(u32) = .init(1),
         read_done: std.atomic.Value(bool) = .init(false),
         fn run(p: *@This()) void {
-            while (passes_waiting_for_test.load(.acquire) == 0) std.Thread.yield() catch {};
-            p.read_done.store(true, .release);
+            // A wait that times out still drops the pass, with `read_done` false, which the test reads.
+            var waiting: @import("test_wait.zig").Bounded = .{ .what = "complete to wait for the slot's pass" };
+            const met = while (passes_waiting_for_test.load(.acquire) == 0) waiting.tick() catch break false else true;
+            p.read_done.store(met, .release);
             _ = p.in_pass.fetchSub(1, .acq_rel);
         }
     };
