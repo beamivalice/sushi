@@ -1352,6 +1352,8 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 256);
         }
     }
+    // `sushi_exl3_k4_gemm_simdmat` launches 128 threads; non-NAX GPUs (M1 Max) grant 576 on PAIR1.
+    const min_smat_p1: usize = if (has_nax) 640 else 256;
     for ([_]i32{ 24, 56, 64 }) |n_p1| {
         const smat_targs = [_]catalog.RuntimeTarg{
             .{ .name = "NHW", .value = .{ .int = n_p1 } },
@@ -1360,7 +1362,7 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
             .{ .name = "WIN", .value = .{ .int = 32 } },
         };
         try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_simdmat_pair1", &gemm_ins, &.{.float16}, &smat_targs, &res));
-        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 640);
+        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= min_smat_p1);
     }
     if (has_nax) {
         for ([_]i32{ 24, 32, 36, 56, 64 }) |n_p1| {

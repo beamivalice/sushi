@@ -2830,12 +2830,32 @@ pub const SHARED_PREPARE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
 /// of the routed bf16 sum and the shared bf16 result, stored f32 (the add the forward makes after both).
 const PREFILL_REDUCE_SOURCE: [:0]const u8 = kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(kernels.metalReplaceFound(REDUCE_FUSED_PREFILL_BASE, "const size_t xb = (size_t)slot * (size_t)(ODIM) + base;", "const size_t xb = (own ? (size_t)slot : (size_t)inverse[slot]) * (size_t)(ODIM) + base;"), "y[yb + lane] = T(float(T(a0)) + float(ST(b0)));", "y[yb + lane] = float(T(a0)) + float(ST(b0));"), "y[yb + lane + 32u] = T(float(T(a1)) + float(ST(b1)));", "y[yb + lane + 32u] = float(T(a1)) + float(ST(b1));"), "y[yb + lane + 64u] = T(float(T(a2)) + float(ST(b2)));", "y[yb + lane + 64u] = float(T(a2)) + float(ST(b2));"), "y[yb + lane + 96u] = T(float(T(a3)) + float(ST(b3)));", "y[yb + lane + 96u] = float(T(a3)) + float(ST(b3));");
 
-/// `PREFILL_REDUCE_SOURCE` reading a routed row from the plane of its rate group (`inner0..`).
-pub const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = kernels.metalReplaceFound(
-    PREFILL_REDUCE_SOURCE,
-    "const device half *rows_in = own ? s_inner : inner;",
-    "const uint pg = own ? 0u : meta[uint(slots[slot]) * 8u + 3u];\nconst device half *inner;\n" ++ planePick("inner", "inner") ++ "const device half *rows_in = own ? s_inner : inner;",
-);
+/// `PREFILL_REDUCE_SOURCE` reading a routed row from the plane of its rate group (`inner0..`),
+/// zeroing sentinel slots (`eid >= svh_shape[0]`) so masked picks never read OOB or fold NaN.
+pub const PREFILL_REDUCE_PLANES_SOURCE: [:0]const u8 = blk: {
+    const with_planes = kernels.metalReplaceFound(
+        PREFILL_REDUCE_SOURCE,
+        "const device half *rows_in = own ? s_inner : inner;",
+        "const uint pg = own ? 0u : meta[uint(slots[slot]) * 8u + 3u];\nconst device half *inner;\n" ++ planePick("inner", "inner") ++ "const device half *rows_in = own ? s_inner : inner;",
+    );
+    const guard_open = kernels.metalReplaceFound(
+        with_planes,
+        "const device half *scale = own ? s_svh : svh;",
+        "if (own || uint(slots[slot]) < uint(svh_shape[0])) {\nconst device half *scale = own ? s_svh : svh;",
+    );
+    break :blk kernels.metalReplaceFound(
+        guard_open,
+        "threadgroup_barrier(mem_flags::mem_threadgroup);",
+        \\} else {
+        \\  vals[sg * 128u + lane] = 0.0f;
+        \\  vals[sg * 128u + lane + 32u] = 0.0f;
+        \\  vals[sg * 128u + lane + 64u] = 0.0f;
+        \\  vals[sg * 128u + lane + 96u] = 0.0f;
+        \\}
+        \\threadgroup_barrier(mem_flags::mem_threadgroup);
+        ,
+    );
+};
 
 pub const MID_PLANES_INS = planeNames("ig") ++ planeNames("iu") ++ [_][*:0]const u8{ "svhg", "svhu", "suhd", "slots", "meta" };
 pub const REDUCE_PLANES_INS = planeNames("inner") ++ [_][*:0]const u8{ "svh", "slots", "sc", "s_inner", "s_svh", "unit", "inverse", "meta" };
@@ -4353,6 +4373,114 @@ test "exl3 rate groups: the shared expert riding the prefill launches at 5120x23
         try f.redraw(arena.allocator(), rows, 400, null, 0xd7 + rows);
         try sharedPrefillCase(s, &f, se);
     }
+}
+
+test "exl3 rate groups: prefill shared-fused reduce ignores sentinel slots without reading OOB or propagating NaN" {
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    defer kernels.setDecodeParams(.mul1);
+    const rates = [_][3]u32{ .{ 24, 24, 24 }, .{ 32, 32, 40 } };
+    const experts = [_]u32{ 4, 4 };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try sharedLayer(alloc, s, 256, 128, &rates, &experts, 4, 0x73);
+    defer f.deinit();
+    var se = try sharedOf(&f);
+    defer freeBank(&se.bank);
+    const rows: usize = 17;
+    const topk: usize = 4;
+    const n: usize = rows * topk;
+    const hidden: usize = @intCast(f.rb.hidden);
+    const sentinel: u32 = @intCast(f.rb.experts);
+    try f.redraw(alloc, rows, 400, null, 0x74);
+
+    // Build slots/scores where half of each row's picks are masked to the sentinel expert with score 0.
+    const sl_valid = try alloc.alloc(u32, n);
+    const sl_sent = try alloc.alloc(u32, n);
+    const sc = try alloc.alloc(f32, n);
+    const inv = try alloc.alloc(u32, n);
+    for (0..rows) |r| {
+        for (0..topk) |k| {
+            const idx = r * topk + k;
+            inv[idx] = @intCast(idx);
+            if (k < 2) {
+                const e: u32 = @intCast((r * 2 + k) % f.rb.experts);
+                sl_valid[idx] = e;
+                sl_sent[idx] = e;
+                sc[idx] = 0.5;
+            } else {
+                sl_valid[idx] = 0;
+                sl_sent[idx] = sentinel;
+                sc[idx] = 0.0;
+            }
+        }
+    }
+    const slots_valid = try host_side.made(mlx.mlx_array_new_data(sl_valid.ptr, &[_]c_int{@intCast(n)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(slots_valid);
+    const slots_sent = try host_side.made(mlx.mlx_array_new_data(sl_sent.ptr, &[_]c_int{@intCast(n)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(slots_sent);
+    const scores = try host_side.made(mlx.mlx_array_new_data(sc.ptr, &[_]c_int{@intCast(n)}, 1, .float32));
+    defer _ = mlx.mlx_array_free(scores);
+    const inverse = try host_side.made(mlx.mlx_array_new_data(inv.ptr, &[_]c_int{@intCast(n)}, 1, .uint32));
+    defer _ = mlx.mlx_array_free(inverse);
+
+    // 1. Direct prefillReduce: poison sentinel rows of down planes with f16 NaN (uninitialized GEMM output).
+    // Valid rows hold finite values; masked sentinel slots have score 0 and must contribute 0 (never NaN * 0).
+    const plane_vals = try alloc.alloc(u16, n * hidden);
+    for (0..rows) |r| {
+        for (0..topk) |k| {
+            const row_off = (r * topk + k) * hidden;
+            const bits: u16 = if (k < 2) 0x3C00 else 0x7E00; // 1.0h vs qNaN
+            @memset(plane_vals[row_off .. row_off + hidden], bits);
+        }
+    }
+    const down_plane = try host_side.made(mlx.mlx_array_new_data(plane_vals.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(down_plane);
+    const down_planes: [DIRECT_PLANES]mlx.mlx_array = @splat(down_plane);
+    const sdown_vals = try alloc.alloc(u16, rows * hidden);
+    @memset(sdown_vals, 0x3800); // 0.5h
+    const sdown = try host_side.made(mlx.mlx_array_new_data(sdown_vals.ptr, &[_]c_int{ @intCast(rows), @intCast(hidden) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(sdown);
+
+    const clean_vals = try alloc.alloc(u16, n * hidden);
+    @memset(clean_vals, 0x3C00);
+    const clean_plane = try host_side.made(mlx.mlx_array_new_data(clean_vals.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float16));
+    defer _ = mlx.mlx_array_free(clean_plane);
+    const clean_planes: [DIRECT_PLANES]mlx.mlx_array = @splat(clean_plane);
+
+    const ref_red = try prefillReduce(s, clean_planes, inverse, &f.rb, slots_valid, scores, sdown, se, @intCast(rows), @intCast(topk));
+    defer _ = mlx.mlx_array_free(ref_red);
+    const got_red = try prefillReduce(s, down_planes, inverse, &f.rb, slots_sent, scores, sdown, se, @intCast(rows), @intCast(topk));
+    defer _ = mlx.mlx_array_free(got_red);
+    var c_ref = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_ref);
+    var c_got = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c_got);
+    const ref_bytes = try bytesOf(s, ref_red, &c_ref);
+    const got_bytes = try bytesOf(s, got_red, &c_got);
+    for (std.mem.bytesAsSlice(f32, got_bytes)) |v| try t.expect(std.math.isFinite(v));
+    try t.expectEqualSlices(u8, ref_bytes, got_bytes);
+
+    // 2. Full moePrefillClampedSharedFused with sentinel slots matches moePrefillClampedSharedSeparate byte-for-byte.
+    const xb = try cast(s, f.x, .bfloat16);
+    defer _ = mlx.mlx_array_free(xb);
+    const dec: exl3.Decode = .{ .codebook = .pair1, .window = .w16 };
+    kernels.setDecodeParams(dec);
+    const want = try moePrefillClampedSharedSeparate(s, xb, &f.rb, slots_sent, scores, @intCast(topk), 10, se);
+    defer _ = mlx.mlx_array_free(want);
+    kernels.setDecodeParams(dec);
+    const got = (try moePrefillClampedSharedFused(s, xb, &f.rb, slots_sent, scores, @intCast(topk), 10, se)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(got);
+    var cw = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cw);
+    var cg = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cg);
+    const want_b = try bytesOf(s, want, &cw);
+    const got_b = try bytesOf(s, got, &cg);
+    for (std.mem.bytesAsSlice(f32, got_b)) |v| try t.expect(std.math.isFinite(v));
+    try t.expectEqualSlices(u8, want_b, got_b);
 }
 
 test "exl3 rate groups: a shared expert folded into the clamped f32 reduce is the separate f32 add, to the byte" {
