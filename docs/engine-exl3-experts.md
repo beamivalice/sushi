@@ -702,8 +702,10 @@ into `moeDecodeClamped`'s reduce.
 width, bf16 `x`, SPEC1 n64 shared bank). Three launches carry its threadgroups after the routed ones: the token pair prepare
 (w1 and w3 inputs), the SwiGLU middle and the finish. The middle is one kernel for what the forward builds as two finishes,
 f32 op chain and a down prepare: the routed `MID_SOURCE` with the shared linears' bf16 rounding of gate and up, and one more
-bf16 rounding of the SwiGLU before the down prepare. The finish (`PREFILL_REDUCE_SOURCE`, one more simdgroup per threadgroup)
-stores the f32 sum of the routed bf16 sum and the shared bf16 down result, the add the forward made after both. The grid split
+bf16 rounding of the SwiGLU before the down prepare. The finish (`PREFILL_REDUCE_PLANES_SOURCE`, one more simdgroup per
+threadgroup) stores the f32 sum of the routed bf16 sum and the shared bf16 down result, the add the forward made after
+both, and zeroes sentinel slots (`eid >= svh_shape[0]`) before the barrier so masked picks never read `meta`/`svh` OOB
+or propagate `NaN * 0` from untouched planes. The grid split
 rides an input array (`fuse.sourceRuntime`), so a chunk of another width reuses the compiled kernel. The shared expert's
 three GEMMs stay launches of their own, on the trunk's window table; riding the routed GEMM launches is not built: what
 the fold leaves of the shared stage is those GEMMs (2.2 to 2.6 ms of a 2048-row layer against the routed chain alone).
