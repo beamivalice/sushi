@@ -112,6 +112,9 @@ pub const ForwardCtx = struct {
     batch_rope_offsets: ?mlx.mlx_array = null,
     /// The ids are still a lazy sample: an arch's host-side lookup keyed on them waits for `arch_state.flushDeferred`.
     lazy_ids: bool = false,
+    /// The slot's request runs in thinking mode (the server's resolved `enable_thinking`); false where no slot carries
+    /// the forward.
+    thinking: bool = false,
 };
 
 

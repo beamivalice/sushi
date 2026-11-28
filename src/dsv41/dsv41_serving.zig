@@ -50,6 +50,8 @@ fn attachLoop(allocator: std.mem.Allocator, mdl: *dsv41_model.Model) !void {
         return e;
     };
     const lp = mdl.loop.?;
+    lp.cd_omega = dsv41_loop.cd_omega;
+    lp.cd_ref = dsv41_loop.cd_ref;
     log.info("[dsv41] loop: layers {d}..{d} x {d} passes, {d} entries, LoRA rounding {s}{s}\n", .{ lp.meta.core_start, lp.meta.core_end - 1, lp.depth, lp.entries.len, @tagName(lp.meta.round), if (lp.meta.control) " (control)" else "" });
 }
 
@@ -508,6 +510,7 @@ pub fn tailUnread(window: usize, rows: usize, ahead_min_rows: usize, holds_point
 pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *dsv41_model.Model) !mlx.mlx_array {
     const scope = try dsv41_model.enterForward(m, dsv41_state.requestOf(ctx));
     defer scope.endForward();
+    if (m.loop) |lp| lp.cd_on = dsv41_loop.cdApplies(ctx.thinking, dsv41_state.requestOf(ctx) != null);
     if (ctx.cache.step == 0 and !dsv41_model.takeBoundState(m)) dsv41_model.resetState(m);
     const st = try dsv41_model.ensureState(m);
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
