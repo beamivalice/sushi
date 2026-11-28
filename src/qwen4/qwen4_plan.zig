@@ -1531,6 +1531,13 @@ pub fn record(xfm: *Trunk, gpa: std.mem.Allocator, reach: usize, kv: KVQuantConf
     const t0 = @import("../load_clock.zig").now();
     try prepareSharedCaches(xfm, joined);
     const cfg = &xfm.config;
+    {
+        const qsa_attn = @import("qwen4_qsa_attn.zig");
+        const scope = mlx.engine.enter(xfm.s);
+        defer scope.end();
+        try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
+        if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_forward.qwen4MtpHeadKvConfig(kv));
+    }
     const p = try gpa.create(Plans);
     errdefer gpa.destroy(p);
     const final_span: usize = @max(

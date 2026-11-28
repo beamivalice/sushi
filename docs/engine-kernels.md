@@ -94,7 +94,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   `dot_product` order (bit-equal to the matmul; declines at 32 or fewer experts, K % 8 != 0 or K > 16384).
 - A split-K grid too small to fill the GPU (QSA at one decode row: 32 threadgroups) waits on its tile loads. Extra
   simdgroups that only stage tiles cut it 40% with the output unchanged. They lose at verify widths, so the count is
-  per grid size ([qwen4-perf](qwen4-perf.md#serial-decode-loaders)).
+  per grid size ([qwen4-perf](qwen4-perf.md#serial-decode-loaders)). Because M1/M2 grant `sushi_attn_qsa256_qsplit`
+  (BK 16) 384 threads a group while 16 simdgroups ask 512, `attn_kernels.grantedNsgt` probes and halves loader
+  simdgroups down to what the GPU grants (`qwen4_qsa_attn.settleQsaAttnWidth` settles it before `qwen4_plan.record`).
 - The decode meter splits eval into `mlx_async_eval` wall time and thread CPU. Wall far above CPU means the encoder is
   blocked on in-flight buffers. Host work still counts: the GPU starts each buffer when the host has encoded it, and
   cutting 2 ms of host CPU from a 17 ms forward made it 1.5 ms faster ([qwen4-perf](qwen4-perf.md#host-cpu)).
@@ -435,9 +437,10 @@ parameters rather than `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib
 - **Check PSO occupancy and TG SRAM on every converted kernel.** Static `threadgroup` memory must stay `<= 16 KiB` (or
   use a small `.ct_int` capacity bucket like `CAP ∈ {2, 4, 9}` when smaller TG SRAM preserves wave overlap); verify every
   specialized PSO holds `maxTotalThreadsPerThreadgroup = 1024` on M3+/M5. An M1 Max grants less, by kernel: 640 or more
-  where a launch may ask it, and 384 to 576 for the 256-thread kernels (QSA's split core, the FP8 block gemvs, the
-  gathered down-reduce, DeepSeek's fused FP4 attention). The rule there is the launch's own width, measured on the chip:
-  a rehearsal as another GPU (`MLX_METAL_GPU_ARCH`) does not show its grants.
+  where a launch may ask it, and 384 to 576 for the 256-thread kernels (QSA's split core, which probes down from 512 to
+  256 there via `grantedNsgt`, the FP8 block gemvs, the gathered down-reduce, DeepSeek's fused FP4 attention). The rule
+  there is the launch's own width, measured on the chip: a rehearsal as another GPU (`MLX_METAL_GPU_ARCH`) does not show
+  its grants.
 
 ## Proving a kernel
 
