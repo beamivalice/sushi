@@ -228,7 +228,7 @@ pub fn planBuild(xfm: Model) !void {
     const p = qs.recorded orelse return;
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try qwen4_plan.regionAt(xfm, p, chunk);
-    try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, xfm.expert_stream, .within_wide);
+    try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, qwen4_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
     qs.recorded = null;
     qs.plans = p;
 }

@@ -878,7 +878,10 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     m.route_spec = false;
     const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_model.SPAN, vision, ahead);
     try p.acquireAliasLease();
-    try core.beginWide();
+    {
+        errdefer p.releaseAliasLease() catch {};
+        try core.beginWide();
+    }
     const scope = GemmScope.begin() catch |e| {
         core.abortWide();
         return e;
@@ -902,7 +905,10 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     m.route_spec = false;
     const p = m.plans orelse return dsv41_model.extendState(m, ids, dsv41_model.SPAN, vision, ahead);
     try p.acquireAliasLease();
-    try core.beginWide();
+    {
+        errdefer p.releaseAliasLease() catch {};
+        try core.beginWide();
+    }
     const scope = GemmScope.begin() catch |e| {
         core.abortWide();
         return e;

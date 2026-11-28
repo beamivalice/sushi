@@ -217,7 +217,10 @@ const Region = struct {
 pub fn run(plans: ?*const Plans, t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
     const p = plans orelse return encodeInto(t, media, row0, pixels, grid_h, grid_w);
     try p.acquireAliasLease();
-    try core.beginWide();
+    {
+        errdefer p.releaseAliasLease() catch {};
+        try core.beginWide();
+    }
     encodeInto(t, media, row0, pixels, grid_h, grid_w) catch |e| {
         core.abortWide();
         if (core.refused_wide) |r| {
