@@ -45,8 +45,43 @@ pub const ROWS_SOURCE =
     \\e[(size_t)t * uint(DIM) + i] = acc * (float(suh[i]) * float(svh[id]));
 ;
 
+/// Fused single-token Hadamard-128 (`rowFromId` for DFly2): computes the row Hadamard along `o = 0..127` for the
+/// single column `col = id % 128` first, then the column Hadamard down `k = 0..127`, using `popcount` signs in
+/// registers (64× less work than `COLS_SOURCE` + `ROWS_SOURCE` and zero 64 KiB `had_table` host upload).
+pub const ROW_FROM_ID_SOURCE =
+    \\#pragma clang fp contract(off)
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint ch = threadgroup_position_in_grid.x;
+    \\const uint id = uint(id_arr[0]);
+    \\const uint col = id % 128u;
+    \\constexpr float HSCALE = 0.08838834764831845f;
+    \\threadgroup float tmp[128];
+    \\{
+    \\  const uint k = tid;
+    \\  float acc = 0.0f;
+    \\  const device half *col_ptr = d + ch * 128u + k;
+    \\  for (uint o = 0u; o < 128u; ++o) {
+    \\    const float h = ((metal::popcount(o & col) & 1u) ? -HSCALE : HSCALE);
+    \\    acc = acc + h * float(col_ptr[size_t(o) * uint(DIM)]);
+    \\  }
+    \\  tmp[k] = acc;
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\{
+    \\  const uint c = tid;
+    \\  float acc = 0.0f;
+    \\  for (uint k = 0u; k < 128u; ++k) {
+    \\    const float h = ((metal::popcount(k & c) & 1u) ? -HSCALE : HSCALE);
+    \\    acc = acc + h * tmp[k];
+    \\  }
+    \\  const uint i = ch * 128u + c;
+    \\  e[i] = acc * (float(suh[i]) * float(svh[id]));
+    \\}
+;
+
 var cols_def: metal_def.Def = .{ .name = "hy4_embed_cols", .ins = &.{ "d", "had" }, .outs = &.{"x"}, .source = COLS_SOURCE };
 var rows_def: metal_def.Def = .{ .name = "hy4_embed_rows", .ins = &.{ "x", "had", "suh", "svh", "sel" }, .outs = &.{"e"}, .source = ROWS_SOURCE };
+var row_from_id_def: metal_def.Def = .{ .name = "hy4_embed_row_from_id", .ins = &.{ "d", "suh", "svh", "id_arr" }, .outs = &.{"e"}, .source = ROW_FROM_ID_SOURCE };
 
 /// The signed Hadamard matrix `hadamard128` multiplies by, `had[k][c]` at `k · 128 + c`.
 const had_table: [block * block]f32 = blk: {
@@ -225,7 +260,6 @@ pub const Gather = struct {
         const c128 = try o.own(mlx.mlx_array_new_data(&[_]i32{block}, &[_]c_int{1}, 1, .int32));
         const c8 = try o.own(mlx.mlx_array_new_data(&[_]i32{8}, &[_]c_int{1}, 1, .int32));
         const off = try o.own(mlx.mlx_array_new_data(&[_]i32{ 0, 1, 2, 3, 4, 5, 6, 7 }, &[_]c_int{8}, 1, .int32));
-        const zero = try o.own(mlx.mlx_array_new_data(&[_]i32{0}, &[_]c_int{1}, 1, .int32));
         const base = try o.binary(.mul, try o.binary(.floor_div, id_i32, c128), c8);
         const idx = try o.binary(.add, base, off);
         const sub = try o.contiguous(try o.take(b.w, idx, 2));
@@ -235,13 +269,8 @@ pub const Gather = struct {
             exl3.kernels.active_decode = b.dec;
             break :blk try o.own(try exl3.trunk_gemm.decodeDense(s, sub));
         };
-        const had = try o.own(mlx.mlx_array_new_data(&had_table, &[_]c_int{block * block}, 1, .float32));
-        var xo: [1]Arr = undefined;
-        try metal_def.launch(s, &cols_def, &.{ dense, had }, &.{.{ .shape = &.{ 1, ci(dim), ci(block) }, .dt = .float32 }}, .{ block, block, dim / block }, .{ block, 1, 1 }, &.{.{ .name = "DIM", .v = ci(dim) }}, &.{}, &xo);
-        const x = try o.own(xo[0]);
-        const pairs = try o.concat(&.{ zero, id_i32 }, 0);
         var eo: [1]Arr = undefined;
-        try metal_def.launch(s, &rows_def, &.{ x, had, b.suh, b.svh, pairs }, &.{.{ .shape = &.{ 1, ci(dim) }, .dt = .float32 }}, .{ dim, 1, 1 }, .{ @min(dim, 256), 1, 1 }, &.{.{ .name = "DIM", .v = ci(dim) }}, &.{}, &eo);
+        try metal_def.launch(s, &row_from_id_def, &.{ dense, b.suh, b.svh, id_i32 }, &.{.{ .shape = &.{ 1, ci(dim) }, .dt = .float32 }}, .{ dim, 1, 1 }, .{ block, 1, 1 }, &.{.{ .name = "DIM", .v = ci(dim) }}, &.{}, &eo);
         const part = try o.own(eo[0]);
         if (!mlx.engine.isStream(s)) try mlx.check(mlx.mlx_array_eval(part));
         return o.result(part);

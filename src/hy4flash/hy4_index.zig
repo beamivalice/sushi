@@ -5,6 +5,8 @@
 const std = @import("std");
 const log = @import("../log.zig");
 const mlx = @import("../mlx.zig");
+const metal_def = @import("../metal_def.zig");
+const nax_gate = @import("../nax_gate.zig");
 const Arr = mlx.mlx_array;
 const Ops = @import("../mlx_ops.zig").Ops;
 const kcfg = @import("hy4_kcfg.zig");
@@ -37,6 +39,13 @@ pub const score_source: [:0]const u8 =
     \\#else
     \\threadgroup float qs[IH * P], ks[KPT * P];
     \\#endif
+    \\threadgroup float inv_f[64];
+    \\const bool use_inv = (HALF <= 64);
+    \\if (use_inv && int(tid) < HALF) {
+    \\  const float d = static_cast<float>(tid) / static_cast<float>(HALF);
+    \\  inv_f[tid] = metal::exp2(-d * as_type<float>(BASE));
+    \\}
+    \\if (use_inv) threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\for (int e = int(tid); e < KPT * W; e += TG) {
     \\  const int kki = e / W, ni = n0 + kki;
     \\  const uint j = uint(e % W);
@@ -48,8 +57,7 @@ pub const score_source: [:0]const u8 =
     \\    continue;
     \\  }
     \\  uint i = j - uint(NOPE);
-    \\  float d = static_cast<float>(i) / static_cast<float>(HALF);
-    \\  float inv_freq = metal::exp2(-d * as_type<float>(BASE));
+    \\  float inv_freq = use_inv ? inv_f[i] : metal::exp2(-(static_cast<float>(i) / static_cast<float>(HALF)) * as_type<float>(BASE));
     \\  float Lpos = as_type<float>(KSCALE) * static_cast<float>(0 + ni);
     \\  float theta = Lpos * inv_freq;
     \\  float costheta = metal::fast::cos(theta);
@@ -76,8 +84,7 @@ pub const score_source: [:0]const u8 =
     \\      continue;
     \\    }
     \\    uint i = j - uint(NOPE);
-    \\    float d = static_cast<float>(i) / static_cast<float>(HALF);
-    \\    float inv_freq = metal::exp2(-d * as_type<float>(BASE));
+    \\    float inv_freq = use_inv ? inv_f[i] : metal::exp2(-(static_cast<float>(i) / static_cast<float>(HALF)) * as_type<float>(BASE));
     \\    float Lpos = as_type<float>(QSCALE) * static_cast<float>(meta[0] + l);
     \\    float theta = Lpos * inv_freq;
     \\    float costheta = metal::fast::cos(theta);
@@ -571,6 +578,188 @@ pub fn wideScoresSg(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p
     return out;
 }
 
+pub const wide_nax_header: [:0]const u8 = metal_def.NAX_HEADER ++ "\n" ++
+    \\template <int N, int KK, typename AT, typename BT>
+    \\inline void hy4_idx_nax_mma_nt(thread float* c, thread const AT* a, thread const BT* b) {
+    \\  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, N, KK, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    \\  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+    \\  auto ca = op.template get_left_input_cooperative_tensor<AT, BT, float>();
+    \\  auto cb = op.template get_right_input_cooperative_tensor<AT, BT, float>();
+    \\  auto cc = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(ca)>, metal::remove_addrspace_t<decltype(cb)>, float>();
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < KK / 2; ++i) ca[i] = a[i];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < KK * N / 32; ++i) cb[i] = b[i];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < N / 2; ++i) cc[i] = c[i];
+    \\  op.run(ca, cb, cc);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < N / 2; ++i) c[i] = cc[i];
+    \\}
+    \\
+;
+
+/// Apple M5 NAX wide prefill indexer scores (`IH=16`, 8 query rows × 64 keys per TG, 256 threads): double-buffered
+/// 5 KiB BF16 `kh` TG staging (`<= 8 KiB` for peak occupancy), single-part BF16 NAX `Q @ K^T` (7-bit mantissa — 16×
+/// finer than FP8 for top-k group selection), and zero-TG-memory register head reduction via 3 `simd_shuffle_xor`s.
+pub const wide_score_nax_source: [:0]const u8 =
+    \\using B4 = metal::vec<bfloat16_t, 4>;
+    \\using F4 = metal::vec<float, 4>;
+    \\constexpr int QL = 8, KN = 64, BK = 16, K_STR = BK + 4, IH = 16;
+    \\const int l0 = int(threadgroup_position_in_grid.y) * QL;
+    \\const int n0 = int(threadgroup_position_in_grid.x) * KN;
+    \\const uint tid = thread_index_in_threadgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const ushort lane = thread_index_in_simdgroup;
+    \\const int L = q_shape[0], nb = keys_shape[0];
+    \\const int l = l0 + int(sg);
+    \\const int max_l = metal::min(l0 + QL - 1, L - 1);
+    \\const int max_seen = (meta[0] + max_l + 1) / meta[1];
+    \\if (n0 >= max_seen) {
+    \\  if (l < L) {
+    \\    const int na = n0 + int(lane), nb2 = na + 32;
+    \\    if (na < nb) scores[size_t(l) * size_t(nb) + size_t(na)] = -INFINITY;
+    \\    if (nb2 < nb) scores[size_t(l) * size_t(nb) + size_t(nb2)] = -INFINITY;
+    \\  }
+    \\  return;
+    \\}
+    \\alignas(8) threadgroup bfloat16_t kh[2][KN * K_STR];
+    \\float acc[2][16];
+    \\#pragma clang loop unroll(full)
+    \\for (int nn = 0; nn < 2; ++nn)
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < 16; ++i) acc[nn][i] = 0.0f;
+    \\const int kn = int(tid) >> 2;
+    \\const int c4 = (int(tid) & 3) * 4;
+    \\const int key_idx = n0 + kn;
+    \\const bool key_valid = (key_idx < nb);
+    \\const device float* k_row = keys + size_t(key_valid ? key_idx : 0) * size_t(IHD) + size_t(c4);
+    \\{
+    \\  const F4 kv = key_valid ? *(const device F4*)k_row : F4(0.0f);
+    \\  *(threadgroup B4*)(kh[0] + kn * K_STR + c4) = B4(bfloat16_t(kv[0]), bfloat16_t(kv[1]), bfloat16_t(kv[2]), bfloat16_t(kv[3]));
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\const int r0 = int(dsv41_nax_r(lane, 0)), c0 = int(dsv41_nax_c(lane, 0));
+    \\const device float* q_l = (l < L) ? (q + size_t(l) * size_t(IH) * size_t(IHD)) : q;
+    \\int buf = 0;
+    \\for (int k0 = 0; k0 < IHD; k0 += BK, buf ^= 1) {
+    \\  F4 nkv = F4(0.0f);
+    \\  const bool has_next = (k0 + BK < IHD);
+    \\  if (has_next && key_valid) nkv = *(const device F4*)(k_row + size_t(k0 + BK));
+    \\  if (l < L) {
+    \\    const F4 qa = *(const device F4*)(q_l + size_t(r0) * size_t(IHD) + size_t(k0 + c0));
+    \\    const F4 qb = *(const device F4*)(q_l + size_t(r0 + 8) * size_t(IHD) + size_t(k0 + c0));
+    \\    const bfloat16_t qh[8] = {
+    \\      bfloat16_t(qa[0]), bfloat16_t(qa[1]), bfloat16_t(qa[2]), bfloat16_t(qa[3]),
+    \\      bfloat16_t(qb[0]), bfloat16_t(qb[1]), bfloat16_t(qb[2]), bfloat16_t(qb[3])
+    \\    };
+    \\    const threadgroup bfloat16_t* kh_cur = kh[buf] + r0 * K_STR + c0;
+    \\    #pragma clang loop unroll(full)
+    \\    for (int nn = 0; nn < 2; ++nn) {
+    \\      const int boff = nn * 32 * K_STR;
+    \\      const B4 h0 = *(const threadgroup B4*)(kh_cur + boff + 0 * K_STR);
+    \\      const B4 h1 = *(const threadgroup B4*)(kh_cur + boff + 8 * K_STR);
+    \\      const B4 h2 = *(const threadgroup B4*)(kh_cur + boff + 16 * K_STR);
+    \\      const B4 h3 = *(const threadgroup B4*)(kh_cur + boff + 24 * K_STR);
+    \\      const bfloat16_t bh[16] = {
+    \\        h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3],
+    \\        h2[0], h2[1], h2[2], h2[3], h3[0], h3[1], h3[2], h3[3]
+    \\      };
+    \\      hy4_idx_nax_mma_nt<32, 16>(acc[nn], qh, bh);
+    \\    }
+    \\  }
+    \\  if (has_next) {
+    \\    *(threadgroup B4*)(kh[buf ^ 1] + kn * K_STR + c4) = B4(bfloat16_t(nkv[0]), bfloat16_t(nkv[1]), bfloat16_t(nkv[2]), bfloat16_t(nkv[3]));
+    \\    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  }
+    \\}
+    \\if (l < L) {
+    \\  const int seen = (meta[0] + l + 1) / meta[1];
+    \\  const float sc = wsc[0];
+    \\  const device float* wl = w + size_t(l) * size_t(IH);
+    \\  const float wh0 = wl[r0] * sc;
+    \\  const float wh1 = wl[r0 + 8] * sc;
+    \\  device float* dst = scores + size_t(l) * size_t(nb);
+    \\  #pragma clang loop unroll(full)
+    \\  for (int nn = 0; nn < 2; ++nn) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int ct = 0; ct < 2; ++ct) {
+    \\      const int b = ct * 8;
+    \\      F4 s = wh0 * metal::max(F4(acc[nn][b + 0], acc[nn][b + 1], acc[nn][b + 2], acc[nn][b + 3]), 0.0f)
+    \\           + wh1 * metal::max(F4(acc[nn][b + 4], acc[nn][b + 5], acc[nn][b + 6], acc[nn][b + 7]), 0.0f);
+    \\      s += metal::simd_shuffle_xor(s, ushort(2));
+    \\      s += metal::simd_shuffle_xor(s, ushort(4));
+    \\      s += metal::simd_shuffle_xor(s, ushort(16));
+    \\      if (r0 == 0) {
+    \\        const int col0 = n0 + nn * 32 + ct * 16 + c0;
+    \\        #pragma clang loop unroll(full)
+    \\        for (int e = 0; e < 4; ++e) {
+    \\          const int col = col0 + e;
+    \\          if (col < nb) dst[col] = (col < seen) ? s[e] : -INFINITY;
+    \\        }
+    \\      }
+    \\    }
+    \\  }
+    \\}
+;
+
+var wide_score_nax_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn wideScoreNaxKernel() !mlx.mlx_fast_metal_kernel {
+    if (wide_score_nax_kernel) |k| return k;
+    const ins = [_][*:0]const u8{ "q", "keys", "w", "meta", "wsc" };
+    const outs = [_][*:0]const u8{"scores"};
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_index_wide_nax", iv, ov, wide_score_nax_source, wide_nax_header, true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    wide_score_nax_kernel = k;
+    return k;
+}
+
+const WideNaxKey = struct { l: c_int, nb: c_int, ihd: c_int };
+var wide_nax_cfgs: kcfg.Cache(WideNaxKey) = .{};
+
+fn buildWideNax(k: WideNaxKey) !kcfg.Config {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ k.l, k.nb }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(k.nb + 63, 64) * 256, @divTrunc(k.l + 7, 8), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "IHD", k.ihd));
+    return cfg;
+}
+
+pub fn wideScoresNaxApply(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr) bool {
+    if (!nax_gate.verifyQmmNaxAvailable() or !wideScoresApply(s, q, keys, w)) return false;
+    const qs = mlx.getShape(q);
+    return qs[1] == 16 and @rem(qs[2], 16) == 0;
+}
+
+pub fn wideScoresNax(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
+    const qs = mlx.getShape(q);
+    const ks = mlx.getShape(keys);
+    const cfg = try wide_nax_cfgs.get(.{ .l = qs[0], .nb = ks[0], .ihd = qs[2] }, buildWideNax);
+    const mv = [_]i32{ p0, @intCast(ratio) };
+    const meta = try mlx.newData(&mv, &.{2}, .int32);
+    defer _ = mlx.mlx_array_free(meta);
+    const sv = [_]f32{wscale};
+    const wsc = try mlx.newData(&sv, &.{1}, .float32);
+    defer _ = mlx.mlx_array_free(wsc);
+    const ins = [_]Arr{ q, keys, w, meta, wsc };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try wideScoreNaxKernel(), iv, cfg, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
+    return out;
+}
+
 /// Probes `sparse.topk_tg` (`sparse.probeTopk`, the shared kernels') and `pick_tg` (`sushi_hy4_index_pick`), halving
 /// each while Metal rejects the launch's threadgroup size on constrained GPUs (e.g. 576 cap on M1/M2).
 pub fn probeTopk(s: mlx.mlx_stream) !void {
@@ -822,6 +1011,68 @@ test "hy4 index: simdgroup_float8x8 wide prefill scores match wideScores to f32 
             }
         }
         try testing.expect(max_err < 1e-4);
+    }
+}
+
+test "hy4 index: NAX wide prefill scores match wideScores within BF16 tolerance across release and tail shapes" {
+    try mlx.requireGpu();
+    if (!nax_gate.verifyQmmNaxAvailable()) return error.SkipZigTest;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const Case = struct { h: c_int, d: c_int, g: c_int, t: c_int, p0: ?c_int = null };
+    const cases = [_]Case{
+        .{ .h = 16, .d = 128, .g = 1024, .t = 256 },
+        .{ .h = 16, .d = 128, .g = 1001, .t = 37 },
+        .{ .h = 16, .d = 128, .g = 150, .t = 19 },
+        // Single K-tile (`IHD == BK == 16`), odd `L` / `nb` tails, and all-masked (`max_seen == 0`) boundary.
+        .{ .h = 16, .d = 16, .g = 1, .t = 1 },
+        .{ .h = 16, .d = 16, .g = 63, .t = 7 },
+        .{ .h = 16, .d = 16, .g = 65, .t = 9 },
+        .{ .h = 16, .d = 128, .g = 65, .t = 3, .p0 = 0 },
+    };
+    const ratio: c_int = 4;
+    for (cases, 0..) |c, ci| {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const seed: u64 = 301 * ci + 19;
+        const q = try randomArr(&o, &.{ c.t, c.h, c.d }, seed, 0.6);
+        const keys = try randomArr(&o, &.{ c.g, c.d }, seed + 1, 1);
+        const w = try randomArr(&o, &.{ c.t, c.h }, seed + 2, 0.5);
+        const scale = std.math.pow(f32, @floatFromInt(c.h * c.d), -0.5);
+        const p0: c_int = c.p0 orelse (ratio * c.g - c.t + 1);
+        const want = try o.own(try wideScores(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
+        try mlx.check(mlx.mlx_array_eval(want));
+        try testing.expect(wideScoresNaxApply(es, q, keys, w));
+        // Non-NAX (`device.simdOnly()`) must bypass NAX cleanly.
+        {
+            const device = @import("sushi_exl3").device;
+            const simd = device.withProfile(device.simdOnly());
+            defer simd.end();
+            try testing.expect(!wideScoresNaxApply(es, q, keys, w));
+        }
+        const before = mlx.engine.stats().dispatches;
+        const got = try o.own(try wideScoresNax(es, q, keys, w, scale, p0 - 1, @intCast(ratio)));
+        try mlx.check(mlx.mlx_array_eval(got));
+        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - before);
+        const n = mlx.mlx_array_size(want);
+        const wp = (mlx.mlx_array_data_float32(want) orelse return error.HostRead)[0..n];
+        const gp = (mlx.mlx_array_data_float32(got) orelse return error.HostRead)[0..n];
+        var max_err: f32 = 0;
+        var peak: f32 = 1e-30;
+        for (wp, gp) |a, b| {
+            if (std.math.isInf(a)) {
+                try testing.expect(std.math.isInf(b) and (a < 0) == (b < 0));
+            } else {
+                const diff = @abs(a - b);
+                if (diff > max_err) max_err = diff;
+                if (@abs(a) > peak) peak = @abs(a);
+            }
+        }
+        try testing.expect(max_err / peak < 1e-2);
     }
 }
 

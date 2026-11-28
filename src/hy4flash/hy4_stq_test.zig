@@ -897,9 +897,50 @@ test "hy4 stq: after warmKernels a GPU embedding gather of any block count, in a
         defer _ = mlx.mlx_array_free(e);
         try mlx.check(mlx.mlx_array_eval(e));
     }
+    // Single-token fused Hadamard gather (`rowFromId`) must also compile zero pipelines after `warmKernels`.
+    for ([_]u32{ 0, 1, 63, 127, 128, 255 }) |tid| {
+        const id_arr = try mlx.newData(&[_]u32{tid}, &.{1}, .uint32);
+        defer _ = mlx.mlx_array_free(id_arr);
+        const r = try g.rowFromId(es, id_arr);
+        defer _ = mlx.mlx_array_free(r);
+        try mlx.check(mlx.mlx_array_eval(r));
+    }
     const made = mlx.engine.pipelinesMade().count - before;
     errdefer std.debug.print("gathers after the warm made {d} pipelines\n", .{made});
     try testing.expectEqual(@as(u64, 0), made);
+}
+
+test "hy4 stq: embed Gather.rowFromId matches Gather.rows across block boundaries (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    var p = try Packs.open(es);
+    defer p.close();
+    const m = try @import("hy4_model.zig").Model.initWith(a, p.config, &p.stq, es, .{ .dir = p.stq_dir, .quant = p.quant });
+    defer m.deinit();
+    const g = m.embed_gpu orelse return error.TestUnexpectedResult;
+    const vocab: u32 = @intCast(p.config.vocab);
+    const test_ids = [_]u32{ 0, 1, 63, 127, 128, 129, 255, @min(385, vocab - 1), vocab - 1 };
+    for (test_ids) |tid| {
+        if (tid >= vocab) continue;
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        const want = try hostRows(&o, try o.own(try g.rows(a, es, &.{tid})));
+        const id_arr = try o.own(try mlx.newData(&[_]u32{tid}, &.{1}, .uint32));
+        const got = try hostRows(&o, try o.own(try g.rowFromId(es, id_arr)));
+        try testing.expectEqual(want.len, got.len);
+        var max_diff: f32 = 0;
+        for (want, got) |w, x| {
+            const d = @abs(w - x);
+            if (d > max_diff) max_diff = d;
+        }
+        try testing.expect(max_diff < 1e-4);
+    }
 }
 
 test "hy4 stq: after warmKernels the head of a joined tick of any width the load serves makes no pipeline (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" {
@@ -1335,6 +1376,84 @@ test "hy4 verify: a 6-row verify block's first rows kept in place leave the stat
     };
     errdefer std.debug.print("[keep rows] dispatches: replay {d}, in place {d}\n", .{ dispatches[0], dispatches[1] });
     try testing.expect(dispatches[1] < dispatches[0]);
+}
+
+test "hy4 verify: markSpan across ring wrap-around matches full mark on keepRows, rollbackTo, double rollback and refuses overflowed spans (HY4_STQ_TINY, HY4_BF16_TINY_STQ)" {
+    const hy4_model = @import("hy4_model.zig");
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    var p = try Packs.open(es);
+    defer p.close();
+    const m = try hy4_model.Model.initWith(a, p.config, &p.stq, es, .{ .dir = p.stq_dir, .quant = p.quant });
+    defer m.deinit();
+    m.keep_hidden = true;
+    var ids: [40]u32 = undefined;
+    var rng = std.Random.DefaultPrng.init(0x59a1);
+    for (&ids) |*x| x.* = rng.random().uintLessThan(u32, @intCast(p.config.vocab - 1)) + 1;
+
+    // On tiny fixtures `window == 8`: start positions `6` and `13` (`pos % 8` = 6, 5) wrap across slot 7 -> 0 for span 6.
+    const w: usize = p.config.window;
+    const span: usize = @min(6, w - 1);
+    for ([_]usize{ w - 2, w + w - 3 }) |p0| {
+        for ([_]usize{ 0, 1, 3 }) |keep| {
+            var want: std.ArrayList(u8) = .empty;
+            defer want.deinit(a);
+            var got: std.ArrayList(u8) = .empty;
+            defer got.deinit(a);
+            for ([_]bool{ false, true }) |bounded| {
+                m.reset();
+                _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..p0], .none));
+                var mk = if (bounded) try m.markSpan(span) else try m.mark();
+                defer m.dropMark(&mk);
+                _ = mlx.mlx_array_free(try m.forwardReadout(ids[p0 .. p0 + span], .all));
+                const out = if (bounded) &got else &want;
+                if (keep == 0) {
+                    // Full reject + double rollback (mark stays valid for a second rollback).
+                    try m.rollbackTo(&mk, ids[p0 .. p0 + 2]);
+                    try m.rollbackTo(&mk, &.{});
+                } else if (keep == 1) {
+                    try testing.expect(m.keepRowsApplies(&mk, keep));
+                    try m.keepRows(&mk, keep);
+                } else {
+                    try m.rollbackTo(&mk, ids[p0 .. p0 + keep]);
+                }
+                {
+                    var so: Ops = .{ .s = es };
+                    defer so.deinit();
+                    try appendRoundState(a, &so, m, out);
+                }
+                const lg = try m.forwardReadout(ids[p0 + keep ..][0..1], .last);
+                defer _ = mlx.mlx_array_free(lg);
+                var lo: Ops = .{ .s = es };
+                defer lo.deinit();
+                try appendRaw(a, &lo, out, lg);
+            }
+            try testing.expectEqualSlices(u8, want.items, got.items);
+        }
+    }
+
+    // Overflowed span (`req.pos - mk.pos > mk.span`) must be refused by BOTH `keepRowsApplies` and `rollbackTo`.
+    m.reset();
+    _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..6], .none));
+    var mk_small = try m.markSpan(3);
+    defer m.dropMark(&mk_small);
+    _ = mlx.mlx_array_free(try m.forwardReadout(ids[6..11], .all));
+    try testing.expect(!m.keepRowsApplies(&mk_small, 2));
+    try testing.expectError(error.Hy4PointMismatch, m.keepRows(&mk_small, 2));
+    try testing.expectError(error.Hy4PointMismatch, m.rollbackTo(&mk_small, ids[6..8]));
+
+    // `reserveFor(0)` on a fresh store must still initialize the initial row slab (never leaving `cap == 0` / null bufs).
+    m.reset();
+    try m.reserveFor(0);
+    for (m.reqConst().state[0..m.config.layers], 0..) |*st, l| if (m.layers[l].indexer != null) {
+        try testing.expect(st.rows != null and st.rows.?.cap > 0 and st.rows.?.buf(0).ctx != null);
+    };
 }
 
 /// One site's W_o and the iHC mix after it, on random inputs: `rows` gated rows of `in` through a K6 bank to `d`, four

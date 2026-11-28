@@ -2254,10 +2254,15 @@ pub const Model = struct {
                     .{ .cols = @intCast(groups), .dtype = .bfloat16 },
                     .{ .cols = @intCast(rope), .dtype = .bfloat16 },
                 }, rows_grow_div);
-                try st.rows.?.reserveRows(reach, self.s);
+                const r_rows = &st.rows.?;
+                if (r_rows.cap == 0 or r_rows.cap < reach or !r_rows.fitsBill(row_store.capBound(reach, rows_grow_div), self.s))
+                    try r_rows.reserveRows(reach, self.s);
                 if (reach / g > 0) {
                     if (st.pooled == null) st.pooled = row_store.Store.init(&.{.{ .cols = c.indexer.head_dim, .dtype = .float32 }}, rows_grow_div);
-                    try st.pooled.?.reserveRows(reach / g, self.s);
+                    const p_rows = &st.pooled.?;
+                    const p_need = reach / g;
+                    if (p_rows.cap < p_need or !p_rows.fitsBill(row_store.capBound(p_need, rows_grow_div), self.s))
+                        try p_rows.reserveRows(p_need, self.s);
                 } else if (st.pooled) |*p| {
                     // A reach that closes no group holds no pooled keys, as its bill does.
                     p.deinit();
@@ -2395,6 +2400,59 @@ pub const Model = struct {
         return true;
     }
 
+    /// Copies only the `span` ring slots starting at `pos % window` for each sliding layer (plus each sparse layer's
+    /// open block and handover) into `blocks` and `hidden_block`: 64×–256× less memory traffic than `copySmall` for
+    /// bounded verify blocks (`markSpan`), with zero host-ring allocations (safe under a sealed Cooler engine).
+    fn copySmallSpan(self: *Model, blocks: *[max_layers][point_arrays]?Arr, hidden_block: *?Arr, held: *[max_layers]u8, open: *[max_layers]u8, pos: usize, span: usize) !bool {
+        const req_ = self.req();
+        const n = self.config.layers;
+        const w: usize = self.config.window;
+        for (req_.state[0..n], blocks[0..n], 0..) |*st, *slots, l| {
+            if (self.layers[l].indexer != null) {
+                if (st.open != null) {
+                    if (st.open_buf) |b| {
+                        try writeFixed(&slots[5], b, mlx.getShape(b), self.s);
+                        held[l] |= 1 << 5;
+                    }
+                    open[l] = @intCast(mlx.getShape(st.open.?)[0]);
+                }
+                continue;
+            }
+            inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, .{ 0, 1, 2, 3 }) |f, idx| if (@field(st, f)) |src| {
+                const sh = mlx.getShape(src);
+                const dt = mlx.mlx_array_dtype(src);
+                const cols = sh[1];
+                if (slots[idx]) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), sh)) {
+                    _ = mlx.mlx_array_free(b);
+                    slots[idx] = null;
+                };
+                if (slots[idx] == null) slots[idx] = (try mlx_pages.ringBuffer(sh, dt, self.s)).array;
+                var at = pos;
+                const end = pos + span;
+                while (at < end) {
+                    const slot: c_int = @intCast(at % w);
+                    const run: c_int = @intCast(@min(end - at, w - at % w));
+                    var o: Ops = .{ .s = self.s };
+                    defer o.deinit();
+                    const rows_s = try o.slice(src, 0, slot, slot + run);
+                    const next = blk: {
+                        var up = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(up);
+                        break :blk try mlx_pages.InPlace.adopt(slots[idx].?, .ring).write(&up, rows_s, &.{ slot, 0 }, &.{ slot + run, cols }, self.s);
+                    };
+                    _ = mlx.mlx_array_free(slots[idx].?);
+                    slots[idx] = next.array;
+                    try next.landed(self.s);
+                    at += @intCast(run);
+                }
+                held[l] |= @as(u8, 1) << @intCast(idx);
+            };
+        }
+        const h = req_.last_hidden orelse return false;
+        try writeFixed(hidden_block, h, mlx.getShape(h), self.s);
+        return true;
+    }
+
     /// The blocks of `blocks` that `held` names, in `point_fields`' layout: what a rollback writes back.
     fn heldBlocks(self: *const Model, blocks: *const [max_layers][point_arrays]?Arr, held: *const [max_layers]u8) [max_layers][point_arrays]?Arr {
         var out: [max_layers][point_arrays]?Arr = @splat(@splat(null));
@@ -2433,8 +2491,8 @@ pub const Model = struct {
     }
 
     /// What a rollback writes back: a point's copies, or a mark's blocks with each open group's rows (`open_rows`), whose
-    /// whole block goes back.
-    const Back = struct { pos: usize, arrays: []const [point_arrays]?Arr, hidden: ?Arr, open_rows: ?[]const u8 = null };
+    /// whole block goes back. With `ring_span`, only the ring slots overwritten since `pos` are written back.
+    const Back = struct { pos: usize, arrays: []const [point_arrays]?Arr, hidden: ?Arr, open_rows: ?[]const u8 = null, ring_span: bool = false };
 
     fn rollbackFrom(self: *Model, p: Back, for_rows: usize) !void {
         const req_ = self.req();
@@ -2454,9 +2512,13 @@ pub const Model = struct {
                 if (p.open_rows) |rows| try self.openBlockFrom(st, row[5], rows[l]) else try self.openFrom(st, row[5]);
                 continue;
             }
-            // The point's rings written back over the state's own, in place: the point keeps its copy.
-            inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| try writeFixed(&@field(st, f), src, mlx.getShape(src), self.s);
-            st.ring = @intCast(p.pos);
+            if (p.ring_span) {
+                try self.restoreRing(st, row, p.pos);
+            } else {
+                // The point's rings written back over the state's own, in place: the point keeps its copy.
+                inline for (.{ "c", "k_pe", "c_scales", "c_biases" }, 0..) |f, i| if (row[i]) |src| try writeFixed(&@field(st, f), src, mlx.getShape(src), self.s);
+                st.ring = @intCast(p.pos);
+            }
         }
         req_.history.shrinkRetainingCapacity(p.pos);
         req_.pos = p.pos;
@@ -2668,7 +2730,7 @@ pub const Model = struct {
     /// (`mark_fixed`), whole, so a mark asks for nothing and its bytes do not follow the position. `rollbackTo` returns
     /// to it; `dropMark` lets it go. `held`: which of a layer's blocks it copied (bit `i` for `point_fields[i]`);
     /// `open`: each sparse layer's open rows.
-    pub const Mark = struct { pos: usize, epoch: u64, hidden: bool, held: [max_layers]u8 = @splat(0), open: [max_layers]u8 = @splat(0) };
+    pub const Mark = struct { pos: usize, epoch: u64, hidden: bool, span: usize = 0, held: [max_layers]u8 = @splat(0), open: [max_layers]u8 = @splat(0) };
 
     /// The state blocks a mark copies, and their places in `point_fields`.
     const mark_fields = .{ "c", "k_pe", "c_scales", "c_biases", "open_buf" };
@@ -2679,6 +2741,18 @@ pub const Model = struct {
         if (req_.marked) return error.Hy4MarkHeld;
         var mk: Mark = .{ .pos = req_.pos, .epoch = req_.epoch, .hidden = false };
         mk.hidden = try self.copySmall(&req_.mark_fixed, &req_.mark_hidden, &mk.held, &mk.open);
+        req_.marked = true;
+        return mk;
+    }
+
+    /// Bounded verify-block mark: copies only the `max_rows` ring slots starting at `pos % window` that a verify of at
+    /// most `max_rows` rows can overwrite (falling back to full `mark()` when `max_rows == 0` or `>= window`).
+    pub fn markSpan(self: *Model, max_rows: usize) !Mark {
+        const req_ = self.req();
+        if (req_.marked) return error.Hy4MarkHeld;
+        if (max_rows == 0 or max_rows >= self.config.window) return self.mark();
+        var mk: Mark = .{ .pos = req_.pos, .epoch = req_.epoch, .hidden = false, .span = max_rows };
+        mk.hidden = try self.copySmallSpan(&req_.mark_fixed, &req_.mark_hidden, &mk.held, &mk.open, req_.pos, max_rows);
         req_.marked = true;
         return mk;
     }
@@ -2694,10 +2768,11 @@ pub const Model = struct {
     pub fn rollbackTo(self: *Model, mk: *const Mark, replay: []const u32) !void {
         const req_ = self.req();
         if (!req_.marked or mk.epoch != req_.epoch) return error.Hy4PointMismatch;
+        if (mk.span > 0 and (req_.pos < mk.pos or req_.pos - mk.pos > mk.span)) return error.Hy4PointMismatch;
         const n = self.config.layers;
         const arrays = self.heldBlocks(&req_.mark_fixed, &mk.held);
         // A verify's rollback stays inside its request, whose reservation stands (`reach`): nothing to trim.
-        try self.rollbackFrom(.{ .pos = mk.pos, .arrays = arrays[0..n], .hidden = if (mk.hidden) req_.mark_hidden else null, .open_rows = mk.open[0..n] }, req_.pos);
+        try self.rollbackFrom(.{ .pos = mk.pos, .arrays = arrays[0..n], .hidden = if (mk.hidden) req_.mark_hidden else null, .open_rows = mk.open[0..n], .ring_span = mk.span > 0 }, req_.pos);
         if (replay.len > 0) _ = mlx.mlx_array_free(try @import("hy4_plan.zig").run(self, replay, null, .none));
     }
 
@@ -2708,6 +2783,7 @@ pub const Model = struct {
         const t = req_.pos -| mk.pos;
         const g: usize = self.config.indexer.group;
         if (!req_.marked or mk.epoch != req_.epoch or !self.keep_hidden or req_.rows_streams == null) return false;
+        if (mk.span > 0 and (req_.pos < mk.pos or t > mk.span)) return false;
         if (keep < 1 or keep >= t or t > @as(usize, @intCast(fwd.verify_rows_max)) or t - keep >= self.config.window) return false;
         if (req_.journal_rows != t or req_.journal_pos != mk.pos or req_.history.items.len != req_.pos) return false;
         for (req_.state[0..self.config.layers], 0..) |*st, l| if (self.layers[l].indexer != null) {
@@ -3177,6 +3253,30 @@ pub const Model = struct {
             const e = try g.rows(self.gpa, self.s, &many);
             defer _ = mlx.mlx_array_free(e);
             try mlx.check(mlx.mlx_array_eval(e));
+            // Single-token fused Hadamard gather (`hy4_embed_row_from_id` + index math), used by DFly2 draft steps.
+            const id0 = try mlx.newData(&[_]u32{0}, &.{1}, .uint32);
+            defer _ = mlx.mlx_array_free(id0);
+            const r0 = try g.rowFromId(self.s, id0);
+            defer _ = mlx.mlx_array_free(r0);
+            try mlx.check(mlx.mlx_array_eval(r0));
+        }
+        // NAX wide indexer scores (`sushi_hy4_index_wide_nax`): warm once per model geometry so loads whose warm
+        // chunk never crosses `group_topk * group` (e.g. `--prefill-chunk-max 512`) never compile it late.
+        if (mlx.streamIsGpu(self.s) and self.config.indexer.heads == 16 and @rem(self.config.indexer.head_dim, 16) == 0) {
+            const hy4_index = @import("hy4_index.zig");
+            const ih: c_int = @intCast(self.config.indexer.heads);
+            const ihd: c_int = @intCast(self.config.indexer.head_dim);
+            const l_warm: c_int = hy4_index.rows_max + 1;
+            const nb_warm: c_int = 64;
+            var o: Ops = .{ .s = self.s };
+            defer o.deinit();
+            const q = try o.zeros(&.{ l_warm, ih, ihd }, .float32);
+            const k = try o.zeros(&.{ nb_warm, ihd }, .float32);
+            const w = try o.zeros(&.{ l_warm, ih }, .float32);
+            if (hy4_index.wideScoresNaxApply(self.s, q, k, w)) {
+                const sc = try o.own(try hy4_index.wideScoresNax(self.s, q, k, w, 1.0, 0, @intCast(self.config.indexer.group)));
+                try mlx.check(mlx.mlx_array_eval(sc));
+            }
         }
         // An image prompt's splice takes the embedding's and the tower's rows through one take, which no text prompt makes.
         if (self.config.vision != null) {
@@ -3669,6 +3769,24 @@ pub const Model = struct {
                             if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w_len, groups }, .bfloat16, self.s)).array;
                             if (st.k_pe == null) st.k_pe = (try mlx_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
                             into_dst = .{ .c_dst = st.c.?, .s_dst = st.c_scales.?, .b_dst = st.c_biases.?, .k_dst = st.k_pe.?, .start_row = p0, .ring_len = w_len };
+                        } else if (t <= hy4_latent.append_rows_max) {
+                            var fc = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(fc);
+                            var fs = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(fs);
+                            var fb = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(fb);
+                            var fk = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(fk);
+                            try mlx.check(mlx.engine.freshArray(&fc, &.{ t, words }, .uint32));
+                            try mlx.check(mlx.engine.freshArray(&fs, &.{ t, groups }, .bfloat16));
+                            try mlx.check(mlx.engine.freshArray(&fb, &.{ t, groups }, .bfloat16));
+                            try mlx.check(mlx.engine.freshArray(&fk, &.{ t, L.geometry.rope }, .bfloat16));
+                            fresh.c = try attn_held.own(fc);
+                            fresh.c_scales = try attn_held.own(fs);
+                            fresh.c_biases = try attn_held.own(fb);
+                            fresh.k_pe = try attn_held.own(fk);
+                            into_dst = .{ .c_dst = fresh.c.?, .s_dst = fresh.c_scales.?, .b_dst = fresh.c_biases.?, .k_dst = fresh.k_pe.?, .start_row = 0, .ring_len = 0 };
                         }
                     }
                 }
@@ -3684,8 +3802,10 @@ pub const Model = struct {
                     try self.appendLatent(&o, st, pp.c, pp.k_pe);
                 }
             } else if (pp.stored_into) {
-                st.ring = p0 + t;
-                ring_written = true;
+                if (t == 1) {
+                    st.ring = p0 + t;
+                    ring_written = true;
+                }
             } else {
                 const w: c_int = @intCast(c.window);
                 const c_bf = try o.cast(pp.c, .bfloat16);
@@ -3844,7 +3964,33 @@ pub const Model = struct {
             try next.landed(self.s);
         }
         if (L.indexer == null and t > 1) {
-            if (ring_c != null) try self.writeRingLatent(st, ring_c.?, ring_pe.?, p0, t) else try self.writeRing(st, &fresh, p0, t);
+            if (ring_c != null) {
+                try self.writeRingLatent(st, ring_c.?, ring_pe.?, p0, t);
+            } else if (fresh.c != null and fresh.c_scales != null and fresh.c_biases != null and fresh.k_pe != null and
+                hy4_latent.copyRingApplies(self.s, fresh.c.?, fresh.c_scales.?, fresh.c_biases.?, fresh.k_pe.?, @min(t, @as(c_int, @intCast(c.window)))))
+            {
+                const w_len: c_int = @intCast(c.window);
+                const k = @min(t, w_len);
+                const s0 = t - k;
+                const d0 = @mod(p0 + s0, w_len);
+                if (st.c == null) st.c = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.c.?)[1] }, .uint32, self.s)).array;
+                if (st.c_scales == null) st.c_scales = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.c_scales.?)[1] }, .bfloat16, self.s)).array;
+                if (st.c_biases == null) st.c_biases = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.c_biases.?)[1] }, .bfloat16, self.s)).array;
+                if (st.k_pe == null) st.k_pe = (try mlx_pages.ringBuffer(&.{ w_len, mlx.getShape(fresh.k_pe.?)[1] }, .bfloat16, self.s)).array;
+                try hy4_latent.copyRing(
+                    self.s,
+                    .{ fresh.c.?, fresh.c_scales.?, fresh.c_biases.?, fresh.k_pe.? },
+                    .{ st.c.?, st.c_scales.?, st.c_biases.?, st.k_pe.? },
+                    k,
+                    s0,
+                    d0,
+                    0,
+                    w_len,
+                );
+                st.ring = p0 + t;
+            } else {
+                try self.writeRing(st, &fresh, p0, t);
+            }
         }
         attn_held.deinit();
         attn_held.count = 0;

@@ -26,38 +26,45 @@ const head: [:0]const u8 =
     \\const int l = threadgroup_position_in_grid.y;
     \\const int h0 = threadgroup_position_in_grid.x * HB;
     \\const int H = ql_shape[0];
-    \\const int p0 = meta[0], window = meta[1], N = meta[2], S = meta[3], row0 = meta[5];
-    \\const float scale = as_type<float>(meta[4]);
+    \\const int p0 = meta[0], window = meta[1], N = meta[2], S = meta[3], row0 = meta[5], T = meta[6];
+    \\constexpr float LOG2E = 1.4426950408889634f;
+    \\const float scale2 = as_type<float>(meta[4]) * LOG2E;
     \\const int NL = L / 64;
-    \\constexpr int QS = 2, NK = KT / 16, NJ = KT / 16;
+    \\constexpr int QS = 2, NK = KT / 16, NJ = KT / 16, SP_STRIDE = HB + 2, PF_STR = KT + 4;
     \\const bool rsg = int(sg) == NL, work = int(sg) < NSG;
     \\const int d0 = rsg ? 0 : int(sg) * 64;
-    \\threadgroup float sp[NSG * HB * KT];
-    \\threadgroup bfloat16_t ph[HB * KT], pl[HB * KT];
+    \\alignas(8) threadgroup float sp[NSG * KT * SP_STRIDE];
+    \\alignas(8) threadgroup bfloat16_t ph[HB * PF_STR], pl[HB * PF_STR];
     \\threadgroup float cr[HB], rl[HB];
     \\threadgroup int rsrc[2][KT];
-    \\const int hh = int(tid) / 16, sub = int(tid) % 16;
+    \\const int hh = int(tid) >> 4, sub = int(tid) & 15;
     \\const bool soft = int(tid) < HB * 16;
-    \\float m = soft ? float(sink[metal::min(h0 + hh, H - 1)]) : 0.0f, lsum = 1.0f;
+    \\float m = soft ? float(sink[metal::min(h0 + hh, H - 1)]) * LOG2E : 0.0f, lsum = 1.0f;
     \\bfloat16_t qh[QS][16], qm[QS][16], qo[QS][16];
-    \\#pragma clang loop unroll(full)
-    \\for (int ks = 0; ks < QS; ++ks)
+    \\{
+    \\  const size_t qs0 = size_t(ql_strides[0]), qs1 = size_t(ql_strides[1]), qs2 = size_t(ql_strides[2]);
+    \\  const size_t ps0 = size_t(qp_strides[0]), ps1 = size_t(qp_strides[1]), ps2 = size_t(qp_strides[2]);
+    \\  const size_t qrow_off = size_t(row0 + l) * qs1;
+    \\  const size_t prow_off = size_t(row0 + l) * ps1;
     \\  #pragma clang loop unroll(full)
-    \\  for (int i = 0; i < 16; ++i) {
-    \\    const int ch = ks * 32 + (i / 8) * 16 + hy4_nax_r(lane, i % 8);
-    \\    const int head = h0 + hy4_nax_c(lane, i % 8);
-    \\    float v = 0.0f;
-    \\    if (head < H && work) {
-    \\      if (!rsg) v = ql[head * ql_strides[0] + (row0 + l) * ql_strides[1] + (d0 + ch) * ql_strides[2]];
-    \\      else if (ch < R) v = qp[head * qp_strides[0] + (row0 + l) * qp_strides[1] + ch * qp_strides[2]];
+    \\  for (int ks = 0; ks < QS; ++ks)
+    \\    #pragma clang loop unroll(full)
+    \\    for (int i = 0; i < 16; ++i) {
+    \\      const int ch = ks * 32 + (i / 8) * 16 + hy4_nax_r(lane, i % 8);
+    \\      const int head = h0 + hy4_nax_c(lane, i % 8);
+    \\      float v = 0.0f;
+    \\      if (head < H && work) {
+    \\        if (!rsg) v = ql[size_t(head) * qs0 + qrow_off + size_t(d0 + ch) * qs2];
+    \\        else if (ch < R) v = qp[size_t(head) * ps0 + prow_off + size_t(ch) * ps2];
+    \\      }
+    \\      const bfloat16_t hi = bfloat16_t(v);
+    \\      const float r1 = v - float(hi);
+    \\      const bfloat16_t md = bfloat16_t(r1);
+    \\      qh[ks][i] = hi;
+    \\      qm[ks][i] = md;
+    \\      qo[ks][i] = bfloat16_t(r1 - float(md));
     \\    }
-    \\    const bfloat16_t hi = bfloat16_t(v);
-    \\    const float r1 = v - float(hi);
-    \\    const bfloat16_t md = bfloat16_t(r1);
-    \\    qh[ks][i] = hi;
-    \\    qm[ks][i] = md;
-    \\    qo[ks][i] = bfloat16_t(r1 - float(md));
-    \\  }
+    \\}
     \\float o[32];
     \\#pragma clang loop unroll(full)
     \\for (int i = 0; i < 32; ++i) o[i] = 0.0f;
@@ -78,14 +85,21 @@ const range_rows: [:0]const u8 =
 /// The key rows a row picked: `rows[l, t]` where `keep[l, t]`, a tile's ids made while the tile before it is softmaxed.
 const picks_rows: [:0]const u8 =
     \\const int total = S;
-    \\#define SRC(t) ((t) < S && keep[size_t(l) * S + (t)] && N > 0 && rows[size_t(l) * S + (t)] < uint(N) ? int(rows[size_t(l) * S + (t)]) : -1)
+    \\const device uint* r_row = rows + size_t(l) * size_t(S);
+    \\const device bool* k_row = keep + size_t(l) * size_t(S);
+    \\auto pick_src = [&](int t) -> int {
+    \\  if (t >= S || N <= 0 || !k_row[t]) return -1;
+    \\  const uint ri = r_row[t];
+    \\  return ri < uint(N) ? int(ri) : -1;
+    \\};
     \\#define TSRC(jj) rsrc[bb][(jj)]
-    \\#define PRELUDE if (tid < KT) rsrc[0][tid] = SRC(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\#define PREFETCH if (tid < KT) rsrc[bb ^ 1][tid] = SRC(t0 + KT + int(tid));
+    \\#define PRELUDE if (tid < KT) rsrc[0][tid] = pick_src(int(tid)); threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\#define PREFETCH if (tid < KT) rsrc[bb ^ 1][tid] = pick_src(t0 + KT + int(tid));
 ;
 
 const tile_open: [:0]const u8 =
     \\const short r0 = hy4_nax_r(lane, 0), c0f = hy4_nax_c(lane, 0);
+    \\const device bfloat16_t* kc_d0 = kc + size_t(d0);
     \\int bb = 0;
     \\PRELUDE
     \\for (int t0 = 0; t0 < total; t0 += KT, bb ^= 1) {
@@ -103,27 +117,29 @@ const tile_open: [:0]const u8 =
     \\      for (int g = 0; g < 4; ++g) {
     \\        const int src = (g & 1) ? rb : ra;
     \\        const int ch0 = ks * 32 + (g >> 1) * 16 + c0f;
-    \\        bfloat16_t v[4] = {bfloat16_t(0.0f), bfloat16_t(0.0f), bfloat16_t(0.0f), bfloat16_t(0.0f)};
+    \\        metal::vec<bfloat16_t, 4> bv = metal::vec<bfloat16_t, 4>(bfloat16_t(0.0f));
     \\        if (src >= 0) {
     \\          if (rsg) {
-    \\            if (ch0 < R) {
-    \\              const uint2 w = *(const device uint2*)(kp + size_t(src) * R + ch0);
-    \\              v[0] = as_type<bfloat16_t>(ushort(w.x & 0xffffu)); v[1] = as_type<bfloat16_t>(ushort(w.x >> 16));
-    \\              v[2] = as_type<bfloat16_t>(ushort(w.y & 0xffffu)); v[3] = as_type<bfloat16_t>(ushort(w.y >> 16));
-    \\            }
+    \\            if (ch0 < R) bv = *(const device metal::vec<bfloat16_t, 4>*)(kp + size_t(src) * size_t(R) + size_t(ch0));
     \\          } else {
     \\            KEY4(src, ch0)
     \\          }
     \\        }
-    \\        #pragma clang loop unroll(full)
-    \\        for (int e = 0; e < 4; ++e) kf[kt][ks][g * 4 + e] = v[e];
+    \\        kf[kt][ks][g * 4 + 0] = bv[0];
+    \\        kf[kt][ks][g * 4 + 1] = bv[1];
+    \\        kf[kt][ks][g * 4 + 2] = bv[2];
+    \\        kf[kt][ks][g * 4 + 3] = bv[3];
     \\      }
     \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qo[ks]);
     \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qm[ks]);
     \\      hy4_nax_mma<16, 32>(s, kf[kt][ks], qh[ks]);
     \\    }
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 8; ++i) sp[(int(sg) * HB + hy4_nax_c(lane, i)) * KT + kt * 16 + hy4_nax_r(lane, i)] = s[i];
+    \\    threadgroup float* sp0 = sp + (int(sg) * KT + kt * 16 + int(r0)) * SP_STRIDE + int(c0f);
+    \\    threadgroup float* sp1 = sp0 + 8 * SP_STRIDE;
+    \\    *(threadgroup float2*)(sp0 + 0) = float2(s[0], s[1]);
+    \\    *(threadgroup float2*)(sp0 + 2) = float2(s[2], s[3]);
+    \\    *(threadgroup float2*)(sp1 + 0) = float2(s[4], s[5]);
+    \\    *(threadgroup float2*)(sp1 + 2) = float2(s[6], s[7]);
     \\  }
     \\  }
 ;
@@ -132,15 +148,24 @@ const tile_close: [:0]const u8 =
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (soft) {
     \\    float sv[NJ], tmax = -INFINITY;
+    \\    constexpr int SP_STEP = KT * SP_STRIDE;
     \\    #pragma clang loop unroll(full)
     \\    for (int jj = 0; jj < NJ; ++jj) {
     \\      const int j = sub + jj * 16;
     \\      float v = -INFINITY;
     \\      if (TSRC(j) != -1) {
-    \\        float a = 0.0f;
-    \\        #pragma clang loop unroll(full)
-    \\        for (int g = 0; g < NSG; ++g) a += sp[(g * HB + hh) * KT + j];
-    \\        v = a * scale;
+    \\        const threadgroup float* spp = sp + j * SP_STRIDE + hh;
+    \\        float a;
+    \\        if (NSG == 9) {
+    \\          const float s0 = (spp[0 * SP_STEP] + spp[1 * SP_STEP]) + (spp[2 * SP_STEP] + spp[3 * SP_STEP]);
+    \\          const float s1 = (spp[4 * SP_STEP] + spp[5 * SP_STEP]) + (spp[6 * SP_STEP] + spp[7 * SP_STEP]);
+    \\          a = (s0 + s1) + spp[8 * SP_STEP];
+    \\        } else {
+    \\          a = 0.0f;
+    \\          #pragma clang loop unroll(full)
+    \\          for (int g = 0; g < NSG; ++g) a += spp[g * SP_STEP];
+    \\        }
+    \\        v = a * scale2;
     \\      }
     \\      sv[jj] = v;
     \\      tmax = metal::max(tmax, v);
@@ -148,16 +173,17 @@ const tile_close: [:0]const u8 =
     \\    PREFETCH
     \\    #pragma clang loop unroll(full)
     \\    for (int off = 8; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
-    \\    const float mn = metal::max(m, tmax), corr = metal::precise::exp(m - mn);
+    \\    const float mn = metal::max(m, tmax);
+    \\    const float corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
     \\    float psum = 0.0f;
     \\    #pragma clang loop unroll(full)
     \\    for (int jj = 0; jj < NJ; ++jj) {
     \\      const int j = sub + jj * 16;
-    \\      const float p = metal::precise::exp(sv[jj] - mn);
+    \\      const float p = (sv[jj] > -INFINITY) ? metal::exp2(sv[jj] - mn) : 0.0f;
     \\      const bfloat16_t hi = bfloat16_t(p);
     \\      psum += p;
-    \\      ph[hh * KT + j] = hi;
-    \\      pl[hh * KT + j] = bfloat16_t(p - float(hi));
+    \\      ph[hh * PF_STR + j] = hi;
+    \\      pl[hh * PF_STR + j] = bfloat16_t(p - float(hi));
     \\    }
     \\    #pragma clang loop unroll(full)
     \\    for (int off = 8; off > 0; off >>= 1) psum += metal::simd_shuffle_xor(psum, ushort(off));
@@ -167,13 +193,22 @@ const tile_close: [:0]const u8 =
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (work && !rsg) {
-    \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < 32; ++i) o[i] *= cr[hy4_nax_r(lane, i % 8)];
+    \\    const float cr0 = cr[int(r0)], cr1 = cr[int(r0) + 8];
+    \\    if (metal::simd_any(cr0 != 1.0f || cr1 != 1.0f)) {
+    \\      #pragma clang loop unroll(full)
+    \\      for (int f = 0; f < 4; ++f) {
+    \\        o[f * 8 + 0] *= cr0; o[f * 8 + 1] *= cr0; o[f * 8 + 2] *= cr0; o[f * 8 + 3] *= cr0;
+    \\        o[f * 8 + 4] *= cr1; o[f * 8 + 5] *= cr1; o[f * 8 + 6] *= cr1; o[f * 8 + 7] *= cr1;
+    \\      }
+    \\    }
     \\    #pragma clang loop unroll(full)
     \\    for (int kt = 0; kt < NK; ++kt) {
-    \\      bfloat16_t ah[8], al[8];
-    \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < 8; ++i) { ah[i] = ph[hy4_nax_r(lane, i) * KT + kt * 16 + hy4_nax_c(lane, i)]; al[i] = pl[hy4_nax_r(lane, i) * KT + kt * 16 + hy4_nax_c(lane, i)]; }
+    \\      const metal::vec<bfloat16_t, 4> ah0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + int(r0) * PF_STR + kt * 16 + int(c0f));
+    \\      const metal::vec<bfloat16_t, 4> ah1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(ph + (int(r0) + 8) * PF_STR + kt * 16 + int(c0f));
+    \\      const metal::vec<bfloat16_t, 4> al0 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + int(r0) * PF_STR + kt * 16 + int(c0f));
+    \\      const metal::vec<bfloat16_t, 4> al1 = *(const threadgroup metal::vec<bfloat16_t, 4>*)(pl + (int(r0) + 8) * PF_STR + kt * 16 + int(c0f));
+    \\      const bfloat16_t ah[8] = { ah0[0], ah0[1], ah0[2], ah0[3], ah1[0], ah1[1], ah1[2], ah1[3] };
+    \\      const bfloat16_t al[8] = { al0[0], al0[1], al0[2], al0[3], al1[0], al1[1], al1[2], al1[3] };
     \\      #pragma clang loop unroll(full)
     \\      for (int g = 0; g < QS; ++g) {
     \\        hy4_nax_mma<32, 16>(o + g * 16, al, kf[kt][g]);
@@ -187,15 +222,17 @@ const tile_close: [:0]const u8 =
     \\if (work && !rsg) {
     \\  #pragma clang loop unroll(full)
     \\  for (int hs = 0; hs < 2; ++hs) {
-    \\    const int row = hy4_nax_r(lane, hs * 4);
+    \\    const int row = int(r0) + hs * 8;
     \\    const float inv = rl[row];
     \\    const int head = h0 + row;
     \\    if (head < H) {
-    \\      device float* dst = out + (size_t(head) * meta[6] + l) * L + d0 + c0f;
+    \\      device float* dst = out + (size_t(head) * size_t(T) + size_t(l)) * size_t(L) + size_t(d0 + int(c0f));
     \\      #pragma clang loop unroll(full)
-    \\      for (int f = 0; f < 2 * QS; ++f)
-    \\        #pragma clang loop unroll(full)
-    \\        for (int j = 0; j < 4; ++j) dst[f * 16 + j] = o[f * 8 + hs * 4 + j] * inv;
+    \\      for (int f = 0; f < 2 * QS; ++f) {
+    \\        *(device float4*)(dst + f * 16) = float4(
+    \\          o[f * 8 + hs * 4 + 0] * inv, o[f * 8 + hs * 4 + 1] * inv,
+    \\          o[f * 8 + hs * 4 + 2] * inv, o[f * 8 + hs * 4 + 3] * inv);
+    \\      }
     \\    }
     \\  }
     \\}
@@ -204,9 +241,7 @@ const tile_close: [:0]const u8 =
 /// A latent simdgroup's four channels of a bf16 key row.
 const key4_bf16: [:0]const u8 =
     \\#define KEY4(src, ch0) { \
-    \\  const uint2 w = *(const device uint2*)(kc + size_t(src) * L + d0 + ch0); \
-    \\  v[0] = as_type<bfloat16_t>(ushort(w.x & 0xffffu)); v[1] = as_type<bfloat16_t>(ushort(w.x >> 16)); \
-    \\  v[2] = as_type<bfloat16_t>(ushort(w.y & 0xffffu)); v[3] = as_type<bfloat16_t>(ushort(w.y >> 16)); }
+    \\  bv = *(const device metal::vec<bfloat16_t, 4>*)(kc_d0 + size_t(src) * size_t(L) + size_t(ch0)); }
 ;
 
 /// The matrix-unit fragment layout and product of `metal_def.NAX_HEADER`.
@@ -864,9 +899,10 @@ fn picksCells(es: mlx.mlx_stream) !void {
         // The tiny: 2 heads (a head block of 16 padded), 16 picks a row.
         .{ .h = 2, .latent = 64, .rope = 16, .t = 7, .n = 40, .s = 16, .kv8 = true },
         .{ .h = 2, .latent = 64, .rope = 16, .t = 7, .n = 40, .s = 16, .kv8 = false },
-        // The STQ tiny: 8 heads, latent 128, 16 picks a row.
+        // The STQ tiny: 8 heads, latent 128, 16 picks a row, plus odd non-multiple-of-32 S = 37.
         .{ .h = 8, .latent = 128, .rope = 16, .t = 16, .n = 60, .s = 16, .kv8 = true },
         .{ .h = 8, .latent = 128, .rope = 16, .t = 16, .n = 60, .s = 16, .kv8 = false },
+        .{ .h = 16, .latent = 128, .rope = 32, .t = 5, .n = 50, .s = 37, .kv8 = false },
     }, 0..) |c, ci| {
         var o: Ops = .{ .s = es };
         defer o.deinit();
@@ -889,8 +925,16 @@ fn picksCells(es: mlx.mlx_stream) !void {
             k.* = rnd.uintLessThan(u32, 10) != 0;
         }
         // A row with no key picked at all, and one with only its last pick kept: the sink alone, a tile of masked picks.
+        // Also populate masked entries with OOB/sentinel indices (`0xFFFFFFFF`, `N`, `N + 7`) to verify `pick_src` guards.
         @memset(kept[0..@intCast(c.s)], false);
         @memset(kept[@intCast(c.s)..@intCast(2 * c.s - 1)], false);
+        for (idx, kept, 0..) |*d, k, pos| if (!k) {
+            d.* = switch (pos % 3) {
+                0 => 0xFFFF_FFFF,
+                1 => @intCast(c.n),
+                else => @intCast(c.n + 7),
+            };
+        };
         const rows_idx = try o.own(try mlx.newData(idx.ptr, &.{ c.t, c.s }, .uint32));
         const keep = try o.own(try mlx.newData(kept.ptr, &.{ c.t, c.s }, .bool_));
         try testing.expect(applies(es, arr.q, keys, arr.sinks));

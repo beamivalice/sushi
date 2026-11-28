@@ -246,6 +246,89 @@ pub fn append(s: mlx.mlx_stream, c: Arr, k_pe: Arr, dsts: []const Arr, start_row
     try mlx.check(mlx.kernelApplyInPlace(try getAppendKernel(), iv, cfg, s, dsts) orelse return error.MlxError);
 }
 
+/// Copies `rows` KV8 rows (codes, scales, biases, k_pe) in one launch between linear/ring stores: row `r` reads
+/// `src_ring > 0 ? (src_start + r) % src_ring : (src_start + r)` and writes `dst_ring > 0 ? (dst_start + r) % dst_ring : (dst_start + r)`.
+pub const copy_ring_source: [:0]const u8 =
+    \\const uint col = thread_position_in_grid.x;
+    \\const uint r = thread_position_in_grid.y;
+    \\const uint s0 = uint(meta[0]), d0 = uint(meta[1]), s_ring = uint(meta[2]), d_ring = uint(meta[3]);
+    \\const uint s_row = s_ring > 0u ? ((s0 + r) % s_ring) : (s0 + r);
+    \\const uint d_row = d_ring > 0u ? ((d0 + r) % d_ring) : (d0 + r);
+    \\if (col < uint(WORDS)) {
+    \\  q_dst[size_t(d_row) * size_t(WORDS) + size_t(col)] = q_src[size_t(s_row) * size_t(WORDS) + size_t(col)];
+    \\}
+    \\if (col < uint(GROUPS)) {
+    \\  s_dst[size_t(d_row) * size_t(GROUPS) + size_t(col)] = s_src[size_t(s_row) * size_t(GROUPS) + size_t(col)];
+    \\  b_dst[size_t(d_row) * size_t(GROUPS) + size_t(col)] = b_src[size_t(s_row) * size_t(GROUPS) + size_t(col)];
+    \\}
+    \\if (col < uint(ROPE)) {
+    \\  pe_dst[size_t(d_row) * size_t(ROPE) + size_t(col)] = pe_src[size_t(s_row) * size_t(ROPE) + size_t(col)];
+    \\}
+;
+
+var copy_ring_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+fn getCopyRingKernel() !mlx.mlx_fast_metal_kernel {
+    if (copy_ring_kernel) |k| return k;
+    const ins = [_][*:0]const u8{ "q_src", "s_src", "b_src", "pe_src", "meta" };
+    const outs = [_][*:0]const u8{ "q_dst", "s_dst", "b_dst", "pe_dst" };
+    const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_string_free(iv);
+    const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+    defer _ = mlx.mlx_vector_string_free(ov);
+    const k = mlx.mlx_fast_metal_kernel_new("sushi_hy4_latent_copy_ring", iv, ov, copy_ring_source, "", true, false);
+    if (k.ctx == null) return error.MetalKernelCompileFailed;
+    copy_ring_kernel = k;
+    return k;
+}
+
+const CopyRingKey = struct { rows: c_int, words: c_int, groups: c_int, rope: c_int };
+var copy_ring_cfgs: kcfg.Cache(CopyRingKey) = .{};
+
+fn buildCopyRing(k: CopyRingKey) !kcfg.Config {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const gx = @max(@max(k.words, k.groups), k.rope);
+    const tg_x = @min(gx, 128);
+    const tg_y = @min(k.rows, @divTrunc(256, tg_x));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.words }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.groups }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, k.rope }, 2, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, k.rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_x, tg_y, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WORDS", k.words));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GROUPS", k.groups));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROPE", k.rope));
+    return cfg;
+}
+
+pub fn copyRingApplies(s: mlx.mlx_stream, q_src: Arr, s_src: Arr, b_src: Arr, pe_src: Arr, rows: c_int) bool {
+    if (!mlx.engine.isStream(s) or rows <= 0) return false;
+    if (mlx.mlx_array_dtype(q_src) != .uint32 or mlx.mlx_array_dtype(s_src) != .bfloat16 or mlx.mlx_array_dtype(b_src) != .bfloat16 or mlx.mlx_array_dtype(pe_src) != .bfloat16) return false;
+    const qs = mlx.getShape(q_src);
+    const ss = mlx.getShape(s_src);
+    const bs = mlx.getShape(b_src);
+    const ps = mlx.getShape(pe_src);
+    return qs.len == 2 and ss.len == 2 and bs.len == 2 and ps.len == 2 and
+        qs[0] > 0 and ss[0] == qs[0] and bs[0] == qs[0] and ps[0] == qs[0] and
+        qs[1] > 0 and ss[1] > 0 and ss[1] == bs[1] and ps[1] > 0;
+}
+
+pub fn copyRing(s: mlx.mlx_stream, srcs: [4]Arr, dsts: [4]Arr, rows: c_int, src_start: c_int, dst_start: c_int, src_ring: c_int, dst_ring: c_int) !void {
+    const words = mlx.getShape(srcs[0])[1];
+    const groups = mlx.getShape(srcs[1])[1];
+    const rope = mlx.getShape(srcs[3])[1];
+    const cfg = try copy_ring_cfgs.get(.{ .rows = rows, .words = words, .groups = groups, .rope = rope }, buildCopyRing);
+    const mv = [_]i32{ src_start, dst_start, src_ring, dst_ring };
+    const meta = try mlx.newData(&mv, &.{4}, .int32);
+    defer _ = mlx.mlx_array_free(meta);
+    const ins = [_]Arr{ srcs[0], srcs[1], srcs[2], srcs[3], meta };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    try mlx.check(mlx.kernelApplyInPlace(try getCopyRingKernel(), iv, cfg, s, &dsts) orelse return error.MlxError);
+}
+
 pub const ring_windows_source: [:0]const u8 =
     \\uint col_w = thread_position_in_grid.x;
     \\uint s = thread_position_in_grid.y;
@@ -790,5 +873,135 @@ test "hy4 latent ringWindows: multi-row causal ring windows match sequential one
             const got_pe = try o.cast(try o.reshape(try o.slice(built.pe, 0, ri, ri + 1), &.{ win, rope }), .float32);
             try testing.expectEqualSlices(u8, try bytesOf(&o, want_pe), try bytesOf(&o, got_pe));
         }
+    }
+}
+
+test "hy4 latent copyRing: linear-to-ring and odd ring-to-ring copies match exact slot wrapping in one launch" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    const width: c_int = 128;
+    const rope: c_int = 16;
+    const words = kv_quant.packedWords(width, 8);
+    const groups = @divExact(width, 64);
+
+    // Case 1: linear -> ring with s0 > 0 (t > win) and wrap-around at dst_ring = 8, plus partial span leaving untouched slots.
+    const Case = struct { src_rows: c_int, dst_cap: c_int, rows: c_int, s0: c_int, d0: c_int, s_ring: c_int, d_ring: c_int };
+    for ([_]Case{
+        .{ .src_rows = 12, .dst_cap = 8, .rows = 8, .s0 = 4, .d0 = 6, .s_ring = 0, .d_ring = 8 },
+        .{ .src_rows = 5, .dst_cap = 8, .rows = 5, .s0 = 0, .d0 = 5, .s_ring = 0, .d_ring = 8 },
+        .{ .src_rows = 7, .dst_cap = 9, .rows = 5, .s0 = 5, .d0 = 7, .s_ring = 7, .d_ring = 9 },
+        .{ .src_rows = 7, .dst_cap = 9, .rows = 3, .s0 = 6, .d0 = 0, .s_ring = 7, .d_ring = 9 },
+    }, 0..) |tc, ci| {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        var rng = std.Random.DefaultPrng.init(0xC091_0000 + ci);
+        const s_n: usize = @intCast(tc.src_rows);
+        const d_n: usize = @intCast(tc.dst_cap);
+        const wu: usize = @intCast(words);
+        const gu: usize = @intCast(groups);
+        const ru: usize = @intCast(rope);
+
+        const sq_v = try testing.allocator.alloc(u32, s_n * wu);
+        defer testing.allocator.free(sq_v);
+        const ss_v = try testing.allocator.alloc(f32, s_n * gu);
+        defer testing.allocator.free(ss_v);
+        const sb_v = try testing.allocator.alloc(f32, s_n * gu);
+        defer testing.allocator.free(sb_v);
+        const sp_v = try testing.allocator.alloc(f32, s_n * ru);
+        defer testing.allocator.free(sp_v);
+        for (sq_v) |*v| v.* = rng.random().int(u32);
+        for (ss_v) |*v| v.* = rng.random().floatNorm(f32);
+        for (sb_v) |*v| v.* = rng.random().floatNorm(f32);
+        for (sp_v) |*v| v.* = rng.random().floatNorm(f32);
+
+        const dq_init = try testing.allocator.alloc(u32, d_n * wu);
+        defer testing.allocator.free(dq_init);
+        const ds_init = try testing.allocator.alloc(f32, d_n * gu);
+        defer testing.allocator.free(ds_init);
+        const db_init = try testing.allocator.alloc(f32, d_n * gu);
+        defer testing.allocator.free(db_init);
+        const dp_init = try testing.allocator.alloc(f32, d_n * ru);
+        defer testing.allocator.free(dp_init);
+        for (dq_init) |*v| v.* = rng.random().int(u32);
+        for (ds_init) |*v| v.* = rng.random().floatNorm(f32);
+        for (db_init) |*v| v.* = rng.random().floatNorm(f32);
+        for (dp_init) |*v| v.* = rng.random().floatNorm(f32);
+
+        const src_q = try o.own(try mlx.newData(sq_v.ptr, &.{ tc.src_rows, words }, .uint32));
+        const src_s = try o.cast(try o.own(try mlx.newData(ss_v.ptr, &.{ tc.src_rows, groups }, .float32)), .bfloat16);
+        const src_b = try o.cast(try o.own(try mlx.newData(sb_v.ptr, &.{ tc.src_rows, groups }, .float32)), .bfloat16);
+        const src_p = try o.cast(try o.own(try mlx.newData(sp_v.ptr, &.{ tc.src_rows, rope }, .float32)), .bfloat16);
+        try testing.expect(copyRingApplies(es, src_q, src_s, src_b, src_p, tc.rows));
+
+        // Mismatched row count must be rejected by copyRingApplies.
+        const short_s = try o.slice(src_s, 0, 0, tc.src_rows - 1);
+        try testing.expect(!copyRingApplies(es, src_q, short_s, src_b, src_p, tc.rows));
+
+        const dst_q = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, words }, .uint32, es)).array;
+        defer _ = mlx.mlx_array_free(dst_q);
+        const dst_s = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, groups }, .bfloat16, es)).array;
+        defer _ = mlx.mlx_array_free(dst_s);
+        const dst_b = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, groups }, .bfloat16, es)).array;
+        defer _ = mlx.mlx_array_free(dst_b);
+        const dst_p = (try mlx_pages.ringBuffer(&.{ tc.dst_cap, rope }, .bfloat16, es)).array;
+        defer _ = mlx.mlx_array_free(dst_p);
+
+        const init_q = try o.own(try mlx.newData(dq_init.ptr, &.{ tc.dst_cap, words }, .uint32));
+        const init_s = try o.cast(try o.own(try mlx.newData(ds_init.ptr, &.{ tc.dst_cap, groups }, .float32)), .bfloat16);
+        const init_b = try o.cast(try o.own(try mlx.newData(db_init.ptr, &.{ tc.dst_cap, groups }, .float32)), .bfloat16);
+        const init_p = try o.cast(try o.own(try mlx.newData(dp_init.ptr, &.{ tc.dst_cap, rope }, .float32)), .bfloat16);
+        // Seed dst with non-zero sentinel contents via copyRing linear fill.
+        try copyRing(es, .{ init_q, init_s, init_b, init_p }, .{ dst_q, dst_s, dst_b, dst_p }, tc.dst_cap, 0, 0, 0, tc.dst_cap);
+        try mlx.check(mlx.mlx_array_eval(dst_q));
+        try mlx.check(mlx.mlx_array_eval(dst_s));
+        try mlx.check(mlx.mlx_array_eval(dst_b));
+        try mlx.check(mlx.mlx_array_eval(dst_p));
+
+        // Capture host reference bytes before the tested copy.
+        const exp_q = try testing.allocator.dupe(u8, try rawBytesOf(&o, init_q));
+        defer testing.allocator.free(exp_q);
+        const exp_s = try testing.allocator.dupe(u8, try rawBytesOf(&o, init_s));
+        defer testing.allocator.free(exp_s);
+        const exp_b = try testing.allocator.dupe(u8, try rawBytesOf(&o, init_b));
+        defer testing.allocator.free(exp_b);
+        const exp_p = try testing.allocator.dupe(u8, try rawBytesOf(&o, init_p));
+        defer testing.allocator.free(exp_p);
+        const src_qb = try testing.allocator.dupe(u8, try rawBytesOf(&o, src_q));
+        defer testing.allocator.free(src_qb);
+        const src_sb = try testing.allocator.dupe(u8, try rawBytesOf(&o, src_s));
+        defer testing.allocator.free(src_sb);
+        const src_bb = try testing.allocator.dupe(u8, try rawBytesOf(&o, src_b));
+        defer testing.allocator.free(src_bb);
+        const src_pb = try testing.allocator.dupe(u8, try rawBytesOf(&o, src_p));
+        defer testing.allocator.free(src_pb);
+
+        for (0..@as(usize, @intCast(tc.rows))) |r| {
+            const ri: c_int = @intCast(r);
+            const sr: usize = @intCast(if (tc.s_ring > 0) @mod(tc.s0 + ri, tc.s_ring) else tc.s0 + ri);
+            const dr: usize = @intCast(if (tc.d_ring > 0) @mod(tc.d0 + ri, tc.d_ring) else tc.d0 + ri);
+            @memcpy(exp_q[dr * wu * 4 ..][0 .. wu * 4], src_qb[sr * wu * 4 ..][0 .. wu * 4]);
+            @memcpy(exp_s[dr * gu * 2 ..][0 .. gu * 2], src_sb[sr * gu * 2 ..][0 .. gu * 2]);
+            @memcpy(exp_b[dr * gu * 2 ..][0 .. gu * 2], src_bb[sr * gu * 2 ..][0 .. gu * 2]);
+            @memcpy(exp_p[dr * ru * 2 ..][0 .. ru * 2], src_pb[sr * ru * 2 ..][0 .. ru * 2]);
+        }
+
+        const d0 = mlx.engine.stats().dispatches;
+        try copyRing(es, .{ src_q, src_s, src_b, src_p }, .{ dst_q, dst_s, dst_b, dst_p }, tc.rows, tc.s0, tc.d0, tc.s_ring, tc.d_ring);
+        try mlx.check(mlx.mlx_array_eval(dst_q));
+        try mlx.check(mlx.mlx_array_eval(dst_s));
+        try mlx.check(mlx.mlx_array_eval(dst_b));
+        try mlx.check(mlx.mlx_array_eval(dst_p));
+        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
+
+        try testing.expectEqualSlices(u8, exp_q, try rawBytesOf(&o, dst_q));
+        try testing.expectEqualSlices(u8, exp_s, try rawBytesOf(&o, dst_s));
+        try testing.expectEqualSlices(u8, exp_b, try rawBytesOf(&o, dst_b));
+        try testing.expectEqualSlices(u8, exp_p, try rawBytesOf(&o, dst_p));
     }
 }

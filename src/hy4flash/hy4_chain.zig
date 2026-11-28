@@ -752,6 +752,46 @@ fn sinkSoftmaxMaskImpl(s: mlx.mlx_stream, a: Arr, b: Arr, mask: Arr, sinks: Arr,
     return out[0];
 }
 
+pub const block_mask_source: [:0]const u8 =
+    \\const int col = int(thread_position_in_grid.x);
+    \\const int row = int(thread_position_in_grid.y);
+    \\const int t = meta[0], p0 = meta[1], has_keep = meta[2];
+    \\const int n = p0 + t;
+    \\if (col < n && row < t) {
+    \\  const bool ok = (col < p0) ? (has_keep == 0 || keep_in[col]) : ((col - p0) <= row);
+    \\  out[size_t(row) * size_t(n) + size_t(col)] = ok ? 0.0f : -INFINITY;
+    \\}
+;
+
+var block_mask_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// Builds DFly2's block mask `[t, p0 + t]` f32 in a single launch: `keep` over columns `0..p0` (all visible when
+/// null), causal within the `t` block columns `p0..p0 + t`. Caller frees the returned array.
+pub fn blockMask(s: mlx.mlx_stream, t: c_int, p0: c_int, keep: ?Arr) !Arr {
+    if (t <= 0 or p0 < 0) return error.InvalidShape;
+    if (keep) |kp| {
+        if (mlx.mlx_array_dtype(kp) != .bool_ or mlx.mlx_array_size(kp) < @as(usize, @intCast(p0))) return error.InvalidShape;
+    }
+    const k = try getKernel(&block_mask_kernel, "sushi_hy4_dfly_block_mask", &.{ "keep_in", "meta" }, block_mask_source);
+    const n = p0 + t;
+    const dummy_v = [_]bool{true};
+    const dummy: ?Arr = if (keep == null) try mlx.newData(&dummy_v, &.{1}, .bool_) else null;
+    defer if (dummy) |d| {
+        _ = mlx.mlx_array_free(d);
+    };
+    const mv = [_]i32{ t, p0, @intFromBool(keep != null) };
+    const meta = try intsArr(&mv);
+    defer _ = mlx.mlx_array_free(meta);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ t, n }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, n, t, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(n, 256), 1, 1));
+    var out: [1]Arr = undefined;
+    try applyOuts(s, k, &.{ keep orelse dummy.?, meta }, cfg, &out);
+    return out[0];
+}
+
 pub const ring_keys_source: [:0]const u8 =
     \\uint col = thread_position_in_grid.x;
     \\uint i = thread_position_in_grid.y;
@@ -3062,5 +3102,55 @@ test "hy4 chain: direct BF16 and inline-KV8 steel scores + single sink softmax +
                 try testing.expectEqualSlices(u8, try hostF32(&o2, u_ref), try hostF32(&o2, got_u_row));
             }
         }
+    }
+}
+
+test "hy4 chain blockMask: matches host truth byte for byte across null/bool keep, zero prefix, odd sizes and multi-TG widths in one launch" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+
+    try testing.expectError(error.InvalidShape, blockMask(es, 0, 4, null));
+    try testing.expectError(error.InvalidShape, blockMask(es, 4, -1, null));
+
+    const Case = struct { t: c_int, p0: c_int, has_keep: bool };
+    for ([_]Case{
+        .{ .t = 1, .p0 = 0, .has_keep = false },
+        .{ .t = 6, .p0 = 0, .has_keep = false },
+        .{ .t = 6, .p0 = 13, .has_keep = false },
+        .{ .t = 5, .p0 = 13, .has_keep = true },
+        .{ .t = 7, .p0 = 300, .has_keep = true },
+        .{ .t = 6, .p0 = 513, .has_keep = false },
+    }, 0..) |tc, ci| {
+        var o: Ops = .{ .s = es };
+        defer o.deinit();
+        var rng = std.Random.DefaultPrng.init(0xB10C_0000 + ci);
+        const pu: usize = @intCast(tc.p0);
+        const tu: usize = @intCast(tc.t);
+        const nu: usize = pu + tu;
+
+        const keep_host = try testing.allocator.alloc(bool, pu);
+        defer testing.allocator.free(keep_host);
+        for (keep_host) |*k| k.* = rng.random().boolean();
+        const keep_arr: ?Arr = if (tc.has_keep) try o.own(try mlx.newData(keep_host.ptr, &.{ 1, tc.p0 }, .bool_)) else null;
+
+        const d0 = mlx.engine.stats().dispatches;
+        const got = try o.own(try blockMask(es, tc.t, tc.p0, keep_arr));
+        try mlx.check(mlx.mlx_array_eval(got));
+        try testing.expectEqual(@as(u64, 1), mlx.engine.stats().dispatches - d0);
+
+        const want = try testing.allocator.alloc(f32, tu * nu);
+        defer testing.allocator.free(want);
+        for (0..tu) |r| {
+            for (0..nu) |c| {
+                const ok = if (c < pu) (!tc.has_keep or keep_host[c]) else (c - pu <= r);
+                want[r * nu + c] = if (ok) 0.0 else -std.math.inf(f32);
+            }
+        }
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), try hostF32(&o, got));
     }
 }

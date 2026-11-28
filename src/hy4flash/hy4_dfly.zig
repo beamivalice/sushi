@@ -522,6 +522,10 @@ fn embedRowIds(o: *Ops, m: *Model, ids: Arr, n: usize) !Arr {
 /// The block's mask [T, p0 + T] over the `p0` shared rows and the block: the shared rows the target read (`keep`), and
 /// the block causal within itself (the release trained with `dflash_causal_attn`).
 fn blockMask(o: *Ops, t: c_int, p0: c_int, keep: ?Arr) !Arr {
+    if (mlx.streamIsGpu(o.s) and t > 0 and p0 >= 0 and (keep == null or mlx.mlx_array_dtype(keep.?) == .bool_)) {
+        const k_cont = if (keep) |k| try o.contiguous(k) else null;
+        return o.own(try @import("hy4_chain.zig").blockMask(o.s, t, p0, k_cont));
+    }
     // The shared rows: every one the target's last row read (its selection's `keep`), for every block row.
     const target = if (keep) |k| try o.broadcast(try fwd.additive(o, k), &.{ t, p0 }) else try o.zeros(&.{ t, p0 }, .float32);
     return o.concat(&.{ target, try fwd.causalMask(o, t, t, 0, 0) }, 1);

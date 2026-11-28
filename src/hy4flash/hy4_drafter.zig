@@ -66,7 +66,7 @@ pub fn beginGroupVerify(xfm: *Trunk, ctx: *ForwardCtx, ids: []const u32) !void {
     if (r.pos != ctx.cache.step) return error.Hy4CachePositionMismatch;
     if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
     if (r.verify != null) return error.Hy4VerifyOpen;
-    var v: @import("hy4_state.zig").State.Verify = .{ .mark = if (ids.len > 1) try m.mark() else null, .ids = undefined, .n = ids.len };
+    var v: @import("hy4_state.zig").State.Verify = .{ .mark = if (ids.len > 1) try m.markSpan(ids.len) else null, .ids = undefined, .n = ids.len };
     @memcpy(v.ids[0..ids.len], ids);
     r.verify = v;
 }
@@ -109,7 +109,7 @@ const Hooks = struct {
         if (r.pos != ctx.cache.step) return error.Hy4CachePositionMismatch;
         if (ids.len == 0 or ids.len > max_rows) return error.SpecDecodeUnsupported;
         if (r.verify != null) return error.Hy4VerifyOpen;
-        var v: @import("hy4_state.zig").State.Verify = .{ .mark = if (ids.len > 1) try m.mark() else null, .ids = undefined, .n = ids.len };
+        var v: @import("hy4_state.zig").State.Verify = .{ .mark = if (ids.len > 1) try m.markSpan(ids.len) else null, .ids = undefined, .n = ids.len };
         errdefer if (v.mark) |*mk| m.dropMark(mk);
         @memcpy(v.ids[0..ids.len], ids);
         if (xfm.expert_stream) |engine| engine.beginForward();

@@ -2173,6 +2173,10 @@ fn indexLogitsFrom(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: IndexerGeometr
     // which the indexer never scores (it is forced in below).
     const qt = try o.contiguous(try o.transpose(try o.cast(q, .float32), &.{ 1, 0, 2 }));
     const k_rot = try rotateGroupKeys(o, pooled, g);
+    if (index_kernel_on and t > hy4_index.rows_max and hy4_index.wideScoresNaxApply(o.s, qt, k_rot, hw))
+        return o.own(try hy4_index.wideScoresNax(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
+    if (index_kernel_on and hy4_index.wideScoresSgApply(o.s, qt, k_rot, hw))
+        return o.own(try hy4_index.wideScoresSg(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
     if (index_kernel_on and hy4_index.wideScoresApply(o.s, qt, k_rot, hw))
         return o.own(try hy4_index.wideScores(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
     return o.own(try sparse.indexScores(o.s, qt, k_rot, hw, scale, p0 - 1, @intCast(g.ratio)));
@@ -2279,7 +2283,9 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
     const qt = try o.slice(idx.qt, 0, s0, s1);
     const hw = try o.slice(idx.hw, 0, s0, s1);
-    const logits = if (hy4_index.wideScoresSgApply(o.s, qt, idx.k_rot, hw))
+    const logits = if (t > hy4_index.rows_max and hy4_index.wideScoresNaxApply(o.s, qt, idx.k_rot, hw))
+        try o.own(try hy4_index.wideScoresNax(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
+    else if (hy4_index.wideScoresSgApply(o.s, qt, idx.k_rot, hw))
         try o.own(try hy4_index.wideScoresSg(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))
     else if (hy4_index.wideScoresApply(o.s, qt, idx.k_rot, hw))
         try o.own(try hy4_index.wideScores(o.s, qt, idx.k_rot, hw, scale, p0 - 1, @intCast(g.ratio)))

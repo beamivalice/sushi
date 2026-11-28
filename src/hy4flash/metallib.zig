@@ -839,6 +839,17 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "sushi_hy4_dfly_block_mask",
+        .header = if (custom.is_codegen) hy4_chain.header else "",
+        .source = if (custom.is_codegen) hy4_chain.block_mask_source else "",
+        .inputs = &.{
+            .{ .name = "keep_in", .ty = .{ .fixed = .bool_ } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{.{ .name = "out", .ty = .{ .fixed = .float32 } }},
+        .params = &.{},
+    },
+    .{
         .name = "sushi_hy4_steel_scores_direct",
         .header = if (custom.is_codegen) hy4_chain.header else "",
         .source = if (custom.is_codegen) hy4_chain.steel_scores_direct_source else "",
@@ -1063,6 +1074,18 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "e", .ty = .{ .fixed = .float32 } }},
         .params = &.{.{ .name = "DIM", .kind = .fc_int }},
     },
+    .{
+        .name = "hy4_embed_row_from_id",
+        .source = hy4_embed.ROW_FROM_ID_SOURCE,
+        .inputs = &.{
+            .{ .name = "d", .ty = .{ .fixed = .float16 } },
+            .{ .name = "suh", .ty = .{ .fixed = .float16 } },
+            .{ .name = "svh", .ty = .{ .fixed = .float16 } },
+            .{ .name = "id_arr", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{.{ .name = "e", .ty = .{ .fixed = .float32 } }},
+        .params = &.{.{ .name = "DIM", .kind = .fc_int }},
+    },
 
     // ── hy4_expert_mv ───────────────────────────────────────────────────────────
     .{
@@ -1231,6 +1254,23 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "IHD", .kind = .fc_int },
         },
     },
+    .{
+        .name = "sushi_hy4_index_wide_nax",
+        .nax = true,
+        .header = if (custom.is_codegen) hy4_index.wide_nax_header else "",
+        .source = if (custom.is_codegen) hy4_index.wide_score_nax_source else "",
+        .inputs = &.{
+            .{ .name = "q", .ty = .{ .fixed = .float32 } },
+            .{ .name = "keys", .ty = .{ .fixed = .float32 } },
+            .{ .name = "w", .ty = .{ .fixed = .float32 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+            .{ .name = "wsc", .ty = .{ .fixed = .float32 } },
+        },
+        .outputs = &.{.{ .name = "scores", .ty = .{ .fixed = .float32 } }},
+        .params = &.{
+            .{ .name = "IHD", .kind = .fc_int },
+        },
+    },
 
     // ── hy4_latent ──────────────────────────────────────────────────────────────
     .{
@@ -1280,6 +1320,28 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "pe_dst", .ty = .{ .fixed = .bfloat16 } },
         },
         .params = &.{
+            .{ .name = "GROUPS", .kind = .fc_int },
+            .{ .name = "ROPE", .kind = .fc_int },
+        },
+    },
+    .{
+        .name = "sushi_hy4_latent_copy_ring",
+        .source = hy4_latent.copy_ring_source,
+        .inputs = &.{
+            .{ .name = "q_src", .ty = .{ .fixed = .uint32 } },
+            .{ .name = "s_src", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "b_src", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "pe_src", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "meta", .ty = .{ .fixed = .int32 } },
+        },
+        .outputs = &.{
+            .{ .name = "q_dst", .ty = .{ .fixed = .uint32 } },
+            .{ .name = "s_dst", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "b_dst", .ty = .{ .fixed = .bfloat16 } },
+            .{ .name = "pe_dst", .ty = .{ .fixed = .bfloat16 } },
+        },
+        .params = &.{
+            .{ .name = "WORDS", .kind = .fc_int },
             .{ .name = "GROUPS", .kind = .fc_int },
             .{ .name = "ROPE", .kind = .fc_int },
         },
