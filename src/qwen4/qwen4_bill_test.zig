@@ -2934,3 +2934,100 @@ test "on Sushi Cooler a request's bill never falls as its prompt grows a row at 
     };
     try std.testing.expectEqual(@as(u32, 0), falls);
 }
+
+/// Exact pool bytes `qwen4_store.reserveFor` allocates for one request up to `reach` tokens on Cooler.
+fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach: u64, has_mtp: bool, has_score: bool) u64 {
+    const pool_class = @import("../tensor/pool_class.zig");
+    const round_cost = @import("../round_cost.zig");
+    const kv_quant = @import("../kv_quant.zig");
+    const attn_layers: u64 = cfg.attnCacheLayerCount();
+    const linear_layers: u64 = @as(u64, cfg.num_hidden_layers) -| attn_layers;
+    const target_reach = @max(reach, 1);
+    const kv_rows: u64 = trunk.KVCache.heldRows(0, target_reach, .{ .reserve = @intCast(target_reach), .end = @intCast(target_reach) }, &.{});
+    const ratio: u64 = @max(cfg.indexer_compress_ratio, 1);
+    const h_per = (trunk.Hold{ .reserve = @intCast(target_reach), .end = @intCast(target_reach) }).per(@intCast(ratio));
+    const blocks_cap: u64 = @max(trunk.KVCache.heldRows(0, @max(h_per.reserve, @max(h_per.end, 1)), h_per, &.{}), 1);
+
+    var total: u64 = 0;
+    const kvLayerBytes = struct {
+        fn run(heads: u64, dim: u64, rows: u64, bits: u64) u64 {
+            if (bits >= 16) return 2 * pool_class.poolBytes(rows * heads * dim * 2);
+            const words: u64 = @intCast(kv_quant.packedWords(@intCast(dim), @intCast(bits)));
+            const groups: u64 = dim / 64;
+            return 2 * (pool_class.poolBytes(rows * heads * words * 4) + 2 * pool_class.poolBytes(rows * heads * groups * 2));
+        }
+    }.run;
+
+    total += attn_layers * kvLayerBytes(cfg.num_key_value_heads, cfg.head_dim, kv_rows, kv_bits);
+    if (has_mtp) {
+        const head_bits: u64 = if (@import("qwen4_forward.zig").mtpHeadKvQuantEnabled()) kv_bits else 16;
+        total += kvLayerBytes(cfg.num_key_value_heads, cfg.head_dim, kv_rows, head_bits);
+    }
+
+    const qsa_layers = attn_layers + @as(u64, if (has_mtp) 1 else 0);
+    if (cfg.indexer_budget > 0 and cfg.indexer_head_dim > 0) {
+        const idx_hd: u64 = cfg.indexer_head_dim;
+        const ring_bytes = @as(u64, @intCast(trunk.QSA_RING_ROWS)) * idx_hd * 2;
+        const pooled_bytes = blocks_cap * idx_hd * 2;
+        // `ensureQsaLayerFixed` allocates both primary and alt rings + pooled banks.
+        total += qsa_layers * (2 * pool_class.poolBytes(ring_bytes) + 2 * pool_class.poolBytes(pooled_bytes));
+        if (has_score) total += qsa_layers * pool_class.poolBytes(blocks_cap * idx_hd * 4);
+    }
+
+    const dk: u64 = cfg.linear_key_head_dim;
+    const dv: u64 = cfg.linear_value_head_dim;
+    const hk: u64 = cfg.linear_num_key_heads;
+    const hv: u64 = cfg.linear_num_value_heads;
+    const kernel: u64 = @max(cfg.linear_conv_kernel_dim, 1);
+    const conv_dim: u64 = dk * hk * 2 + dv * hv;
+    const conv_bytes = (kernel - 1) * conv_dim * 2;
+    const state_bytes = hv * dv * dk * (if (cfg.gdn_state_f32) @as(u64, 4) else 2);
+    const max_verify: u64 = @intCast(round_cost.MAX_WIDTH);
+    total += linear_layers * (2 * pool_class.poolBytes(conv_bytes) + 2 * pool_class.poolBytes(state_bytes));
+    if (has_mtp) {
+        total += linear_layers * (pool_class.poolBytes(max_verify * state_bytes) +
+            pool_class.poolBytes((kernel - 1 + max_verify) * conv_dim * 2) +
+            2 * pool_class.poolBytes(max_verify * hv * 2));
+    }
+    if (cfg.ple_layer_idx >= 0) {
+        const ple_state_len: u64 = (cfg.ple_conv_kernel -| 1) *| cfg.ngram_size;
+        const ple_width: u64 = @as(u64, cfg.hc_count) *| cfg.hidden_size;
+        total += 2 * pool_class.poolBytes(ple_state_len * ple_width * 2);
+        if (has_mtp) total += pool_class.poolBytes((ple_state_len + max_verify) * ple_width * 2);
+    }
+    return total;
+}
+
+test "on Sushi Cooler qwen4 ledgerTerms covers every Metal pool buffer reserveFor allocates across kv_bits and context reaches" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const qb = @import("qwen4_bill.zig");
+    const no_tier = TierGuard.pin(false, 0);
+    defer no_tier.restore();
+    const saved_cp = bills.launch_state.ssm_checkpoint_max;
+    bills.launch_state.ssm_checkpoint_max = 0;
+    defer bills.launch_state.ssm_checkpoint_max = saved_cp;
+
+    var cfg = coolerFlashNext();
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    const has_mtp = bills.mtpHeadDefaultOn(&cfg);
+
+    for ([_]bool{ true, false }) |score_fused| {
+        qwen4_qsa_select.qsa_score_fused_override = score_fused;
+        defer qwen4_qsa_select.qsa_score_fused_override = null;
+        for ([_]u64{ 4, 6, 8, 16 }) |kv_bits| {
+            const terms = qb.ledgerTerms(&cfg, kv_bits, 4096) orelse return error.TestUnexpectedResult;
+            try t.expectEqual(@as(u64, 0), terms.points);
+            try t.expectEqual(@as(u64, 0), terms.copy_cap);
+            for ([_]u64{ 1, 256, 4096, 32_768, 65_536, 131_072, 131_328, 262_144, 262_400, 524_544, 1_048_576 }) |reach| {
+                const actual = qwen4ReservePoolBytes(&cfg, kv_bits, reach, has_mtp, !score_fused);
+                const state_billed = terms.per_token *| reach +| terms.fixed;
+                const billed = terms.at(reach);
+                errdefer std.debug.print("UNDER-BILL: score_fused={} kv_bits={d} reach={d} has_mtp={}: actual={d} B > state_billed={d} B (at={d} B, short by {d} B, per_tok={d})\n", .{ score_fused, kv_bits, reach, has_mtp, actual, state_billed, billed, actual -| state_billed, terms.per_token });
+                try t.expect(state_billed >= actual);
+                try t.expect(billed >= actual);
+            }
+        }
+    }
+}
