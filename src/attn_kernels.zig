@@ -1259,9 +1259,132 @@ pub const QsaAttnCfgKey = struct {
 };
 pub var qsa_attn_cfgs = QsaCfgCache(QsaAttnCfgKey, 2){};
 
+/// What a split pass's pipeline is specialized on, less `NSGT`: Metal grants each variant its own most threads a group.
+const QsaPipe = struct { cooler: bool, nsg: c_int, bk: c_int, ratio: c_int, bits: u8, gs: u32, quant: bool, sparse: bool, dk: c_int, dv: c_int, dtype: mlx.mlx_dtype };
+/// A variant's settled width: asked `asked` simdgroups a group, `nsgt` ran.
+const QsaGrant = struct { pipe: QsaPipe, asked: c_int, nsgt: c_int };
+var qsa_grants: [32]?QsaGrant = @splat(null);
+
+/// Every settled width forgotten, as a fresh process holds none: a test seam.
+pub fn forgetQsaGrants() void {
+    qsa_grants = @splat(null);
+}
+
+/// The simdgroups a split pass launches with: `key.nsgt`, or the widest its variant ran where the GPU grants fewer
+/// threads a group (an M1 Max grants the BK 16 pass 384), never below the `nsg` computing ones. Loader simdgroups change
+/// no output bit. A variant settles once, by a launch on zeros outside a planned execution; inside one, an unsettled
+/// variant takes its computing simdgroups.
+pub fn grantedNsgt(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int) !c_int {
+    if (key.nsg < 1 or key.nsgt <= key.nsg or key.nsgt > 32) return key.nsgt;
+    const pipe: QsaPipe = .{ .cooler = mlx.engine.isStream(s), .nsg = key.nsg, .bk = key.bk, .ratio = key.ratio, .bits = key.bits, .gs = key.gs, .quant = key.quant, .sparse = key.sparse, .dk = dk, .dv = key.dv, .dtype = key.dtype };
+    var slot: *?QsaGrant = &qsa_grants[0];
+    for (&qsa_grants) |*g| {
+        const v = g.* orelse {
+            slot = g;
+            break;
+        };
+        if (!std.meta.eql(v.pipe, pipe)) continue;
+        if (key.nsgt <= v.asked) return @max(key.nsg, @min(key.nsgt, v.nsgt));
+        slot = g;
+        break;
+    }
+    if (@import("tensor/plan/plan_api.zig").planned()) return key.nsg;
+    var nsgt = key.nsgt;
+    while (nsgt > key.nsg) : (nsgt = @max(key.nsg, @divTrunc(nsgt, 2))) {
+        if (try probeSplitK(s, key, dk, nsgt)) break;
+    }
+    slot.* = .{ .pipe = pipe, .asked = key.nsgt, .nsgt = nsgt };
+    if (nsgt < key.nsgt) log.info("[engine] split-K attention (BK {d}) runs {d} simdgroups a group on this GPU (asked {d})\n", .{ key.bk, nsgt, key.nsgt });
+    return nsgt;
+}
+
+/// Whether the GPU runs `key`'s split pass at `nsgt` simdgroups a group: one row over zeros, one kv head, one split.
+/// Uses a throwaway config so probing never evicts or counts against `qsa_attn_cfgs`.
+fn probeSplitK(s: mlx.mlx_stream, key: QsaAttnCfgKey, dk: c_int, nsgt: c_int) !bool {
+    const kernel = getQsaAttnQKernel() catch return true;
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    const kv: c_int = @max(key.bk, key.ratio);
+    const hq: c_int = key.nsg * 8;
+    const kcols = if (key.quant) kv_quant.packedWords(dk, key.bits) else dk;
+    const vcols = if (key.quant) kv_quant.packedWords(key.dv, key.bits) else key.dv;
+    const gs: c_int = @intCast(key.gs);
+
+    var owned: [9]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (owned) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    const makeZero = struct {
+        fn run(slot: *mlx.mlx_array, sh: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            slot.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(slot, sh.ptr, sh.len, dt, st));
+        }
+    }.run;
+    try makeZero(&owned[0], &.{ 1, hq, 1, dk }, key.dtype, s);
+    try makeZero(&owned[1], &.{1}, .float32, s);
+    try makeZero(&owned[2], &.{ 1, 1, 1 }, .int32, s);
+    try makeZero(&owned[3], &.{ 1, 1, kv, kcols }, if (key.quant) .uint32 else key.dtype, s);
+    try makeZero(&owned[6], &.{ 1, 1, kv, vcols }, if (key.quant) .uint32 else key.dtype, s);
+    if (key.quant) {
+        try makeZero(&owned[4], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
+        try makeZero(&owned[5], &.{ 1, 1, kv, @divTrunc(dk, gs) }, key.dtype, s);
+        try makeZero(&owned[7], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
+        try makeZero(&owned[8], &.{ 1, 1, kv, @divTrunc(key.dv, gs) }, key.dtype, s);
+    }
+    const inputs_arr = [9]mlx.mlx_array{
+        owned[0], owned[1], owned[2],
+        owned[3], if (key.quant) owned[4] else owned[3], if (key.quant) owned[5] else owned[3],
+        owned[6], if (key.quant) owned[7] else owned[6], if (key.quant) owned[8] else owned[6],
+    };
+
+    const config = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(config);
+    const acc_shape = [_]c_int{ hq, 1, 1, key.dv };
+    const ml_shape = [_]c_int{ hq, 1, 1, 2 };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &acc_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &ml_shape, 4, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(config, 32, nsgt, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(config, 32, nsgt, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSG", key.nsg));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "NSGT", nsgt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BK", key.bk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "RATIO", key.ratio));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "BITS", @intCast(key.bits)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GS", @intCast(key.gs)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "QUANT", @intFromBool(key.quant)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DK", dk));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "DV", key.dv));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "SPARSE", @intFromBool(key.sparse)));
+
+    const inputs_vec = mlx.mlx_vector_array_new_data(&inputs_arr, inputs_arr.len);
+    defer _ = mlx.mlx_vector_array_free(inputs_vec);
+    var parts_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(parts_vec);
+    mlx.expected_refusal = "Thread group size";
+    defer mlx.expected_refusal = null;
+    const apply_rc = mlx.mlx_fast_metal_kernel_apply(&parts_vec, kernel, inputs_vec, config, s);
+    if (apply_rc != 0) {
+        if (mlx.takeErrorIf("Thread group size")) return false;
+        try mlx.check(apply_rc);
+    }
+    const eval_rc = mlx.mlx_eval(parts_vec);
+    if (mlx.takeErrorIf("Thread group size")) return false;
+    try mlx.check(eval_rc);
+    return true;
+}
+
 /// One split-K pass plus its merge. `arrays` = the packed K and V triples, or dense K and V
 /// three times each; `blocks` is read only when `key.sparse`. Null = a kernel failed to build.
 pub fn splitKAttnDispatch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, arrays: [6]mlx.mlx_array, attn_scale: f32, key: QsaAttnCfgKey) !?mlx.mlx_array {
+    const qs = mlx.getShape(q);
+    if (qs.len != 4) return null;
+    var k = key;
+    k.nsgt = try grantedNsgt(s, key, qs[3]);
+    return splitKAttnLaunch(s, q, blocks, arrays, attn_scale, k);
+}
+
+fn splitKAttnLaunch(s: mlx.mlx_stream, q: mlx.mlx_array, blocks: mlx.mlx_array, arrays: [6]mlx.mlx_array, attn_scale: f32, key: QsaAttnCfgKey) !?mlx.mlx_array {
     const qs = mlx.getShape(q);
     if (qs.len != 4) return null;
     if (qs[3] <= 0 or qs[3] > 256 or @rem(qs[3], 8) != 0 or key.dv <= 0 or key.dv > 256 or @rem(key.dv, 8) != 0) return null;
@@ -2614,3 +2737,47 @@ test "attn256 base alignment of an engine view is read off its offset, whether o
     try std.testing.expect(mlx.takeError(&buf) == null);
 }
 
+
+test "split-K attention on Sushi Cooler: where the GPU grants the split pass fewer threads than its loader simdgroups ask, it runs the widest granted and gives the computing simdgroups' bits" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    forgetQsaGrants();
+    defer forgetQsaGrants();
+    defer {
+        mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
+        mlx.engine.kernel.grant_cap_name = "";
+    }
+    var prng = std.Random.DefaultPrng.init(0x5917_C0DE);
+    const rnd = prng.random();
+    const kv: c_int = 300;
+    const q = try test_support.attn256RandBf16(rnd, &.{ 1, 8, 1, 256 }, s);
+    defer _ = mlx.mlx_array_free(q);
+    const k = try test_support.attn256RandBf16(rnd, &.{ 1, 1, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(k);
+    const v = try test_support.attn256RandBf16(rnd, &.{ 1, 1, kv, 256 }, s);
+    defer _ = mlx.mlx_array_free(v);
+    var blocks = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blocks);
+    try mlx.check(mlx.mlx_zeros(&blocks, &[_]c_int{ 1, 1, 1 }, 3, .int32, s));
+    const key: QsaAttnCfgKey = .{ .q_shape = ShapeKey.from(&.{ 1, 8, 1, 256 }), .h_kv = 1, .dv = 256, .bits = 8, .gs = 64, .quant = false, .sparse = false, .nsg = 1, .nsgt = 16, .nsplit = 16, .bk = QSA_ATTN_BK, .ratio = 1, .dtype = .bfloat16 };
+    var floor = key;
+    floor.nsgt = key.nsg;
+    const want = (try splitKAttnDispatch(s, q, blocks, .{ k, k, k, v, v, v }, 1.0 / 16.0, floor)) orelse return error.SplitKDeclined;
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_array_eval(want));
+
+    mlx.engine.kernel.grant_cap = 384;
+    mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+    const got = (try splitKAttnDispatch(s, q, blocks, .{ k, k, k, v, v, v }, 1.0 / 16.0, key)) orelse return error.SplitKDeclined;
+    defer _ = mlx.mlx_array_free(got);
+    try mlx.check(mlx.mlx_array_eval(got));
+    const granted = try grantedNsgt(s, key, 256);
+    try std.testing.expect(granted > key.nsg and granted * 32 <= 384);
+    const n: usize = 8 * 256 * 2;
+    try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(want).?[0..n], mlx.mlx_array_data_uint8(got).?[0..n]);
+}

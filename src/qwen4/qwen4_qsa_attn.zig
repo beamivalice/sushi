@@ -89,6 +89,32 @@ pub fn qsaAttnSimdgroups(seq_len: c_int, h_kv: c_int, nsg: c_int, nsplit: c_int)
     return @max(nsg, @min(qsa_attn_simdgroups_override orelse fallback, 32));
 }
 
+/// Settles the decode split pass's width over a cache stored as `kv` (`attn_kernels.grantedNsgt`), before a load's
+/// plans record: a planned execution settles none.
+pub fn settleQsaAttnWidth(s: mlx.mlx_stream, cfg: *const model_mod.ModelConfig, kv: KVQuantConfig) !void {
+    if (!qsaAttnKernelEnabled() or !mlx.streamIsGpu(s) or cfg.head_dim != 256 or cfg.indexer_compress_ratio == 0) return;
+    const h_kv: c_int = @intCast(cfg.num_key_value_heads);
+    if (h_kv <= 0 or @rem(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv) != 0) return;
+    const gqa = @divExact(@as(c_int, @intCast(cfg.num_attention_heads)), h_kv);
+    const quant = kv.scheme != .off;
+    const nsg = @divTrunc(gqa + 7, 8);
+    _ = try attn_kernels.grantedNsgt(s, .{
+        .q_shape = ShapeKey.from(&.{ 1, gqa * h_kv, 1, 256 }),
+        .h_kv = h_kv,
+        .dv = 256,
+        .bits = if (quant) kv.bits else 8,
+        .gs = if (quant) kv.group_size else 64,
+        .quant = quant,
+        .sparse = true,
+        .nsg = nsg,
+        .nsgt = qsaAttnSimdgroups(1, h_kv, nsg, qsaAttnNSplit()),
+        .nsplit = qsaAttnNSplit(),
+        .bk = qsaAttnBk(),
+        .ratio = @intCast(cfg.indexer_compress_ratio),
+        .dtype = .bfloat16,
+    }, 256);
+}
+
 /// Widest query width the split-K kernel serves on a PACKED cache: past it the gathers win
 /// (measured crossover, 8k-256k keys).
 pub const QSA_ATTN_PACKED_MAX_S: c_int = 40;

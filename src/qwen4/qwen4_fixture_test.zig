@@ -3057,3 +3057,34 @@ test "qwen4 checkpoint affine8 and dense projections are row-identical (QWEN4_TE
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone
 /// sizes its grows (`KVCache.heldRows`).
 const test_request_end: usize = 1 << 20;
+
+test "qwen4 cooler: where the GPU grants the QSA split pass 384 threads a group, the load settles its width before its plans record and its request says the full-width tokens (QWEN4_STQ_TINY)" {
+    const contract = @import("../cooler_contract_test.zig");
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
+        fn tokens(comptime C: type, dir: []const u8, prompt: []const u32) !std.ArrayList(u32) {
+            var ld: contract.Load = undefined;
+            try ld.openLight(C, dir, true);
+            defer _ = ld.close();
+            return contract.greedy(&ld, prompt, 12);
+        }
+
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const attn_kernels = @import("../attn_kernels.zig");
+            const prompt = ids[0..@min(ids.len, 30)];
+            attn_kernels.forgetQsaGrants();
+            defer attn_kernels.forgetQsaGrants();
+            var want = try tokens(C, dir, prompt);
+            defer want.deinit(testing.allocator);
+            attn_kernels.forgetQsaGrants();
+            mlx.engine.kernel.grant_cap = 384;
+            mlx.engine.kernel.grant_cap_name = "sushi_attn_qsa256_qsplit";
+            defer {
+                mlx.engine.kernel.grant_cap = std.math.maxInt(usize);
+                mlx.engine.kernel.grant_cap_name = "";
+            }
+            var got = try tokens(C, dir, prompt);
+            defer got.deinit(testing.allocator);
+            try testing.expectEqualSlices(u32, want.items, got.items);
+        }
+    }.run);
+}
