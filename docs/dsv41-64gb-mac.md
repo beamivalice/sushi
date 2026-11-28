@@ -244,6 +244,28 @@ All KLD scores are exact 7,498-position to-first-EOS readings against the FP8 te
 | Hybrid hot-80 `2.7bpw` / cold-304 `1.75bpw` (`133 GB`) | `0.1543` resident / `0.1929` (42g `b=0.6`) | Faster (`54-111 tok/s` at 50g `--no-vision`), but long-tailed MoE routing leaves KLD past `0.19` once streamed. |
 | Hard pruning (`--drop-expert` to 48 GiB) | `1.073` | Severe quality collapse; soft `--expert-cache-bias` avoids permanently dropping cold experts. |
 | Sub-1-bit LittleBit-2 (`0.32-0.50 bpp`) | `>= 0.723` (FP32 SVD lower bound) | Mathematically ruled out even at infinite-precision low-rank factors. |
+| `AngelSlim/DS-V4.1-Flash-DFly2-B6` (`8.85 GB` MXFP4) & `beamster/DeepSeek-V4.1-Flash-STQ-DFly2` (`4.5 GB` STQ) (`--drafter`) | lossless (speculative) | Still slower than built-in DSpark on TP1 Apple Silicon even in 4.5 GB STQ (`53.0` vs `65.6 tok/s` mean at `80 GiB`, `50.9` vs `54.6 tok/s` at `42 GiB` on `sushi`; `70.6` vs `81.5 tok/s` on `mlx-serve`) due to `2.6-2.9x` higher draft latency (`7.3` vs `2.5 ms` on `sushi`, `10.5` vs `4.1 ms` on `mlx-serve`). |
+
+### Drafter A/B: built-in DSpark vs DFly2 (MXFP4 and STQ)
+
+Built-in DSpark still beats both `AngelSlim/DS-V4.1-Flash-DFly2-B6` (`8.85 GB` MXFP4) and `beamster/DeepSeek-V4.1-Flash-STQ-DFly2` (`4.5 GB` STQ, `SPEC1 K=6` trunk + `PAIR1 K=2.5 pair_major` experts) on TP1 Apple Silicon, though `STQ-DFly2` cuts draft time to `7.3 ms`, restores the full expert cache (`121` slots/layer at `80 GiB`, `48` at `42 GiB`), and closes the gap to `-6.8%` at `42 GiB` (`--ssd-budget-gb 42`, beating DSpark on prose).
+
+Measured on M5 Ultra Studios (`temperature=0`, `ctx=65536`, prefix caches off, `256` gen tokens on short prompts and `46,942p + 128g` on `32k_code`, with `top_k=3`, fused `hcSplit`/`moeDecodeClampedSharedFusedExpand`, and full-vocab `lm_head`):
+
+| Runtime / Pack | Mode | RSS / slots | `prose` | `code` | `echo` | `rename` | `prose_nt` | `code_nt` | `32k_code` | Mean | `draft_ms` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sushi` `STQ-2.7bpw` (`80 GiB`, `b=0.35`, Cooler) | **DSpark** | `77.4 GB / 121` | **`62.8`** | **`69.7`** | **`76.6`** | **`71.3`** | **`52.7`** | **`69.2`** | **`56.8`** | **`65.6`** | `2.5-2.7 ms` |
+| `sushi` `STQ-2.7bpw` (`80 GiB`, `b=0.35`, Cooler) | **STQ-DFly2** (`4.5 GB`) | `77.8 GB / 121` | `53.2` | `61.2` | `59.3` | `50.2` | `42.7` | `56.8` | `47.6` | `53.0` | `7.3 ms` |
+| `sushi` `STQ-2.7bpw` (`80 GiB`, `b=0.35`, Cooler) | STQ-DFly2 (`fixed-6`) | `77.8 GB / 121` | `43.3` | `51.6` | `69.4` | `53.0` | `39.9` | `50.5` | `43.4` | `50.2` | `7.3 ms` |
+| `sushi` `STQ-2.7bpw` (`80 GiB`, `b=0.35`, Cooler) | MXFP4 DFly2 (`bf16` / `q4`) | `79.9 / 79.8 GB / 114` | `44.5 / 45.8` | `56.6 / 54.0` | `53.2 / 59.0` | `67.1 / 52.2` | `40.9 / 43.0` | `49.6 / 60.5` | `42.7 / 45.2` | `50.6 / 51.4` | `9.8 / 7.6 ms` |
+| `sushi` `STQ-2.7bpw` (`42 GiB`, `b=0.9`, Cooler) | **DSpark** | `40.0 GB / 48` | `47.8` | **`61.0`** | **`66.4`** | **`63.6`** | `39.1` | **`54.5`** | **`50.1`** | **`54.6`** | `2.5-2.7 ms` |
+| `sushi` `STQ-2.7bpw` (`42 GiB`, `b=0.9`, Cooler) | **STQ-DFly2** (`4.5 GB`) | `40.3 GB / 48` | **`48.1`** | `49.7` | `64.9` | `57.2` | **`40.1`** | `50.0` | `46.3` | `50.9` | `7.3 ms` |
+| `mlx-serve` `iQ-MLX-3.0bpw` (TP1) | **DSpark** | `83.4 GB` | **`68.2`** | **`86.9`** | **`84.2`** | **`96.8`** | **`64.8`** | **`96.5`** | **`73.4`** | **`81.5`** | `4.0-4.2 ms` |
+| `mlx-serve` `iQ-MLX-3.0bpw` (TP1) | MXFP4 DFly2 (`bf16`) | `91.2 GB` | `63.2` | `71.2` | `77.4` | `71.5` | `62.4` | `76.4` | `72.0` | `70.6` | `10.5 ms` |
+
+`STQ-DFly2` beats `MXFP4 DFly2` (`53.0` vs `50.6 tok/s`, `-2.2 GB` RSS, `+7` expert slots/layer) with zero acceptance loss from `K=2.5` expert quantization (`fixed-6` raw `tau` reaches `2.29-3.94` across the 7 prompts). On `mlx-serve`, `DFly2` beats DSpark's per-round acceptance on 5 of 7 prompts (`prose_nt 1.26 vs 0.67`, `32k_code 1.95 vs 1.22`, `echo 2.64 vs 2.19`, `code 1.91 vs 1.67`, `prose 1.33 vs 1.31`).
+
+The bottleneck on 819 GB/s unified memory is structural draft latency: DFly2 runs 3 MoE/MLA/mHC layers plus 5 sequential `hidden_correction` MLPs, 5 sequential `DSV41AttentiveCorrection` MLAs, and 5 sequential full-vocab `lm_head` passes (`1,171` Metal dispatches / `413` barriers per draft on Cooler, `7.3 ms` even in STQ), compared to DSpark's single parallel pass + rank-256 `markov_head` (`2.5 ms` on `sushi`, `4.1 ms` on `mlx-serve`). Note also that neither `DFly2-B6` nor `STQ-DFly2` was trained with `hidden_correction_topk` - scattering corrected top-K rows into uncorrected `lm_head(h_final)` hurts acceptance (`sushi` STQ-DFly2 drops `53.0 -> 46.6 tok/s` at `K=64`, `mlx-serve` drops `70.6 -> 65.8 tok/s` at `K=256`). Keep built-in DSpark on Mac unless you are heavily verify-bound (slow SSD / low budget where `STQ-DFly2` approaches parity on prose).
 
 ## Troubleshooting
 
