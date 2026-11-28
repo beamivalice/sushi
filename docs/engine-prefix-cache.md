@@ -678,9 +678,11 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   MiMo's ring files (window + 30 rows) hold no whole group, so they store as before. Guards: `DiskTier row groups:`
   (`kv_disk_index_test.zig`, `qwen4_disk_qsa.zig`) and `every row-mapped kind` (`prefix_vfs_tensors_test.zig`).
 - **One safetensors encoding everywhere** (`disk_format.encodeHeader` / `safetensors.zig`): both staged and synchronous
-  saves produce the same header and byte layout. `encodeHeader` refuses non-plain JSON ASCII, reserved (`__metadata__`),
-  or duplicate tensor and metadata keys; `prefix_vfs_tensors.rowLayout` refuses zero-byte or overflowing row-tagged blocks
-  as `VfsCorrupt`.
+  saves produce the same header and byte layout. A tensor's name is its checkpoint's, so it is written as a JSON
+  string, escaped where it needs it (non-UTF-8 is refused as `DiskCacheBadTensorName`); `encodeHeader` refuses
+  non-plain JSON ASCII `__metadata__` pairs, reserved (`__metadata__`) or duplicate tensor and metadata keys, and
+  offset overflow (`DiskCacheBadMetadata`). `prefix_vfs_tensors.rowLayout` refuses zero-byte or overflowing
+  row-tagged blocks as `VfsCorrupt`.
 - **The budget sees physical CAS space accurately**: `refreshDiskBudget` reads free + physical -
   logical (`Fs.freeAsFiles`); `tierBytes` counts a layer's pack, journal and snapshot bytes; the sibling sweep reads a
   layer's entries (manifest mtime, a shared inode once) and deletes through it. The admin listing reads a layer

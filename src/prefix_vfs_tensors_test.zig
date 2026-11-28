@@ -584,7 +584,7 @@ test "tensor files on the vfs: a refused input stages nothing" {
     try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "z", &good, &.{}, &.{ null, null }, .kv, s));
     try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "m", &good, &.{.{ .key = "k", .value = "a\"b" }}, &.{}, .kv, s));
     try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dm", &good, &.{ .{ .key = "k", .value = "1" }, .{ .key = "k", .value = "2" } }, &.{}, .kv, s));
-    try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "bk", &.{.{ .key = "a\"b", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
+    try testing.expectError(error.DiskCacheBadTensorName, vt.saveTensors(vfs, "bk", &.{.{ .key = "w\xff", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
     try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "rk", &.{.{ .key = "__metadata__", .arr = good[0].arr }}, &.{}, &.{}, .kv, s));
     try testing.expectError(error.DiskCacheBadMetadata, vt.saveTensors(vfs, "dk", &.{ .{ .key = "k", .arr = good[0].arr }, .{ .key = "k", .arr = good[0].arr } }, &.{}, &.{}, .kv, s));
     try testing.expectError(error.DiskCacheBadShape, vt.saveTensors(vfs, "ov", &good, &.{}, &.{.{ .axis = 0, .pos0 = std.math.maxInt(u64) }}, .kv, s));

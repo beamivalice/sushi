@@ -507,10 +507,12 @@ pub fn encodeHeader(allocator: std.mem.Allocator, src: anytype, meta: []const Me
     var off: u64 = 0;
     for (0..n_tensors) |ti| {
         const t = try src.desc(ti);
-        if (!plainJsonAscii(t.key) or std.mem.eql(u8, t.key, "__metadata__")) return error.DiskCacheBadMetadata;
+        // A tensor's name is whatever its checkpoint calls it: written as the JSON string it is, as MLX's writer did.
+        if (!std.unicode.utf8ValidateSlice(t.key)) return error.DiskCacheBadTensorName;
+        if (std.mem.eql(u8, t.key, "__metadata__")) return error.DiskCacheBadMetadata;
         if (n_tensors > 1 and (try seen_keys.getOrPut(allocator, t.key)).found_existing) return error.DiskCacheBadMetadata;
         const end = std.math.add(u64, off, t.nbytes) catch return error.DiskCacheBadMetadata;
-        try header.print(allocator, ",\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[", .{ t.key, t.dtype });
+        try header.print(allocator, ",{f}:{{\"dtype\":\"{s}\",\"shape\":[", .{ std.json.fmt(t.key, .{}), t.dtype });
         for (t.shape, 0..) |d, i| {
             if (i > 0) try header.appendSlice(allocator, ",");
             try header.print(allocator, "{d}", .{d});
@@ -799,9 +801,7 @@ test "safetensors header: a metadata value that needs JSON escaping is refused" 
     try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &.{} }, &dup_meta));
 }
 
-test "safetensors header: bad, reserved, or duplicate tensor keys are refused" {
-    const bad_key = [_]TensorDesc{.{ .key = "a\"b", .dtype = "F32", .shape = &.{1}, .nbytes = 4 }};
-    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &bad_key }, &.{}));
+test "safetensors header: reserved, duplicate, or overflowing tensor entries are refused" {
     const reserved = [_]TensorDesc{.{ .key = "__metadata__", .dtype = "F32", .shape = &.{1}, .nbytes = 4 }};
     try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &reserved }, &.{}));
     const dup = [_]TensorDesc{
@@ -809,4 +809,25 @@ test "safetensors header: bad, reserved, or duplicate tensor keys are refused" {
         .{ .key = "w", .dtype = "F32", .shape = &.{1}, .nbytes = 4 },
     };
     try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &dup }, &.{}));
+    const overflow = [_]TensorDesc{
+        .{ .key = "a", .dtype = "U8", .shape = &.{1}, .nbytes = std.math.maxInt(u64) },
+        .{ .key = "b", .dtype = "U8", .shape = &.{1}, .nbytes = 1 },
+    };
+    try testing.expectError(error.DiskCacheBadMetadata, encodeHeader(testing.allocator, TestTensors{ .list = &overflow }, &.{}));
+}
+
+test "safetensors header: a tensor name that needs JSON escaping is written escaped and reads back as itself" {
+    const names = [_][]const u8{ "plain.weight", "quo\"te", "back\\slash", "tab\tname", "caf\u{e9}.weight" };
+    var list: [names.len]TensorDesc = undefined;
+    for (names, &list) |n, *d| d.* = .{ .key = n, .dtype = "U8", .shape = &.{1}, .nbytes = 1 };
+    const head = try encodeHeader(testing.allocator, TestTensors{ .list = &list }, &.{});
+    defer testing.allocator.free(head);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, head[8..], .{});
+    defer parsed.deinit();
+    // The metadata object, then one entry per tensor in order, each under the name it was given.
+    try testing.expectEqual(names.len + 1, parsed.value.object.count());
+    for (names, parsed.value.object.keys()[1..]) |want, got| try testing.expectEqualStrings(want, got);
+    // A name that is not UTF-8 is no JSON string.
+    const not_utf8 = [_]TensorDesc{.{ .key = "w\xff", .dtype = "U8", .shape = &.{1}, .nbytes = 1 }};
+    try testing.expectError(error.DiskCacheBadTensorName, encodeHeader(testing.allocator, TestTensors{ .list = &not_utf8 }, &.{}));
 }
