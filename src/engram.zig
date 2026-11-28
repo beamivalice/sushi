@@ -1496,7 +1496,8 @@ test "engram: a prefetch is the next chunk's only when its grid starts there and
     other[9] ^= 1;
     try testing.expect(!pf.matches(7, &other) and pf.matches(7, other[0..8]));
     for (0..2) |layer| (try pf.take(7, layer, 0)).deinit(testing.allocator);
-    while (!pf.finished()) std.Thread.yield() catch {};
+    var read: @import("test_wait.zig").Bounded = .{ .what = "the prefetch thread to finish its reads" };
+    while (!pf.finished()) try read.tick();
 }
 
 test "engram: a module drawn with its own hash id and a seed, as Hy4-Flash's four are" {
@@ -1734,10 +1735,15 @@ test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitt
         }
     };
     var waiter: Waiter = .{ .pf = &manual };
-    const th = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
-    while (!waiter.entered.load(.acquire)) std.Thread.yield() catch {};
-    manual.markEnded();
-    th.join();
+    {
+        const th = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+        defer {
+            manual.markEnded();
+            th.join();
+        }
+        var entered: @import("test_wait.zig").Bounded = .{ .what = "the waiter to enter Prefetch.take" };
+        while (!waiter.entered.load(.acquire)) try entered.tick();
+    }
     try testing.expect(waiter.got_err);
 
     // 3. ReadPool.runRange handles parts == 0 and parts > PAR_THREADS without underflow or worker-table OOB.

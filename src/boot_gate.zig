@@ -93,10 +93,15 @@ test "boot gate: a request waiting for the boot runs only once it opens" {
     var g: Gate = .{};
     g.begin();
     var w: Waiter = .{ .gate = &g };
-    const t = try std.Thread.spawn(.{}, Waiter.run, .{&w});
-    while (g.waiting.load(.acquire) == 0) std.Thread.yield() catch {};
-    try testing.expect(!w.done.load(.acquire));
-    g.open(testing.io);
-    t.join();
+    {
+        const t = try std.Thread.spawn(.{}, Waiter.run, .{&w});
+        defer {
+            g.open(testing.io);
+            t.join();
+        }
+        var arrived: @import("test_wait.zig").Bounded = .{ .what = "the waiter to reach the gate" };
+        while (g.waiting.load(.acquire) == 0) try arrived.tick();
+        try testing.expect(!w.done.load(.acquire));
+    }
     try testing.expect(w.done.load(.acquire));
 }

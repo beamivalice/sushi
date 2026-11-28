@@ -349,6 +349,8 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   the engine's room for it once, as admission bills it.
   `min-narrowed-arith` flags `*`, `+` or `<<` between an integer literal and a `@min` with a comptime-known operand (a
   literal, or a `const` initialised by one): the result has the bound's width ([Zig](engine-mlx-gotchas.md#zig)).
+  `yield-wait-unbounded` flags a `while` whose body is `std.Thread.yield()` and that counts nothing
+  ([how a test is built](#how-a-test-is-built)).
 - `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>`, one per line, for a hit that is deliberate. An entry
   that matches nothing is stale and fails, so the list only shrinks; an entry without a reason fails naming the line.
 - A new rule ships its red probe in `tests/test_lint.sh`, a green case for the near miss it must leave alone, and its
@@ -415,7 +417,10 @@ Timing code still inside a `SUSHI_*_UBENCH` test block moves there.
 - One fixture or pack load per process, shared by the tests that read it.
 - A scenario that needs two models loaded beside each other (a Cooler load and one on MLX) is one test in phases on one
   load pair; a phase gets its own load only when it ends a model, or reads a state only a fresh load has.
-- No sleeps to wait for a thread. Use a hook or a counter. Any wait is bounded and under 100 ms.
+- No fixed sleeps to wait for a thread. Use a hook or a counter; normal handshakes complete well under 100 ms. A test
+  bounds its wait through `test_wait.Bounded` (2 s default hang guard: yields first, then backs off to short sleeps, and
+  fails naming what it waited for; lint `yield-wait-unbounded`), and unblocks/joins any spawned thread on error before
+  stack locals unwind.
 - A served test that waits on another request bounds what it claims (the request is not held: its model is claimed
   soon after the step it waited on), never a wall clock that holds a reload: every load runs its served warm.
 - A test client's read limit only guards against a hang: it budgets a cold first load (its kernel compiles too), and

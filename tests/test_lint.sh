@@ -935,6 +935,20 @@ printf '%s\n' 'const sched = @import("scheduler.zig");' 'test "t" {' '    var p:
   '    var slots: [4]sched.Slot = undefined;' '    var o: ?sched.Slot = undefined;' '    _ = .{ p, slots, o };' '}' > "$TMP/t/src/p.zig"
 expect_green "a Scheduler pointer, a Slot array and an optional Slot"
 
+# rule yield-wait-unbounded
+tree
+printf '%s\n' 'const std = @import("std");' 'test "t" {' '    while (waiting.load(.acquire) == 0) std.Thread.yield() catch {};' '}' > "$TMP/t/src/p.zig"
+expect_red "a test's yield loop with no bound" "src/p.zig:3:5 \[yield-wait-unbounded\] -: a yield loop with no bound"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'fn spin(done: *bool) void {' '    while (!done.*) {' '        std.Thread.yield() catch {};' '    }' '}' > "$TMP/t/src/p.zig"
+expect_red "a yield loop in a block" "src/p.zig:3:5 \[yield-wait-unbounded\] -:"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'test "t" {' '    var spins: u32 = 0;' '    while (!done() and spins < 1000) : (spins += 1) std.Thread.yield() catch {};' \
+  '    var wait: Bounded = .{ .what = "x" };' '    while (!done()) try wait.tick();' '    while (it.next()) |x| use(x);' '}' > "$TMP/t/src/p.zig"
+expect_green "a counted yield loop, a wait through Bounded, and a loop that yields nothing"
+
 # rule conn-read-unbounded
 tree
 printf '%s\n' 'const Conn = struct {' '    fn reader(c: *Conn) *R { return &c.read_state.interface; }' \

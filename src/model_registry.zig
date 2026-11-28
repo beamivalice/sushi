@@ -2523,10 +2523,15 @@ test "ModelRegistry: a shutdown ends a wait on a loading or evicting entry and a
         }
     };
     var drained: error{Shutdown}!bool = true;
-    const t = try std.Thread.spawn(.{}, Drain.run, .{ reg, e, &drained });
-    while (reg.state_waiters.load(.acquire) == 0) std.Thread.yield() catch {};
-    reg.beginShutdown();
-    t.join();
+    {
+        const t = try std.Thread.spawn(.{}, Drain.run, .{ reg, e, &drained });
+        defer {
+            reg.beginShutdown();
+            t.join();
+        }
+        var waiting: @import("test_wait.zig").Bounded = .{ .what = "the drain to wait on the entry" };
+        while (reg.state_waiters.load(.acquire) == 0) try waiting.tick();
+    }
     try testing.expectError(error.Shutdown, drained);
 }
 

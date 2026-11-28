@@ -12,6 +12,7 @@ const registry = @import("arch/registry.zig");
 
 comptime {
     _ = @import("test_note.zig");
+    _ = @import("test_wait.zig");
 }
 
 test {
