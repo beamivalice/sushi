@@ -748,7 +748,7 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   checkpoints, ring files and sidecar would pass the byte budget alone is cut to the highest checkpoint or ring restore
   point that fits (any length on plain attention), without its spec state; nothing fits, nothing is written. The same
   cut applies whenever the budget moves under a resident (a restart at a lowered budget, `set_cap`): the tier cuts its
-  last entry to the same restore point, or drops it whole when none fits (a poisoned entry is dropped, never cut). GLM picks its SSD rows the
+  last entry to the same restore point (clamping chunk/grown slices for chunkless recurrent entries and removing inherited `p*.safetensors` segments when dropping spec state), or drops it whole when none fits (a poisoned entry is dropped, never cut). GLM picks its SSD rows the
   same way (`glmDiskLen` prices every checkpoint at or below them): a 1 GiB tier and 131K rows with eight checkpoints
   is 1.9 GiB, which used to land whole.
 - **The writer's permit bounds the staged host bytes** (`Writer.waitForRoom` runs before a blob's buffer exists, and
