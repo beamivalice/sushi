@@ -1022,7 +1022,8 @@ pub const Model = struct {
     fn rowsOf(self: *const Model, kind: Forward) exl3.project_rows.Mode {
         return switch (kind) {
             .prefill => .{},
-            .step => .{ .exact = (self.dspark != null and self.dspark_exact) or self.serves_rows },
+            // A loop's steps take the exact arm with or without a drafter, so a looped decode is the same bytes either way.
+            .step => .{ .exact = ((self.dspark != null or self.loop != null) and self.dspark_exact) or self.serves_rows },
             .verify => .{ .exact = self.dspark_exact, .wide = true },
             .rows => .{ .exact = true, .wide = true },
         };
@@ -1698,7 +1699,7 @@ pub fn newState(m: *const Model) !State {
     // engine's first step, by whether MLX had finished making it.
     const s = stateStream(m);
     for (layers, 0..) |*l, li| {
-        l.* = .{ .win = try Ring.init(c.ringRows(m.dspark != null), c.head_dim, m.act, s) };
+        l.* = .{ .win = try Ring.init(c.ringRows(m.dspark != null or c.loop_on), c.head_dim, m.act, s) };
         made += 1;
         // With the round trips on, the rows are FP4 values and are kept in that format.
         const packed_kv = m.qat_on and m.pack_kv;
@@ -4923,6 +4924,7 @@ pub fn attachLoop(m: *Model, ex: *const loop_mod.Export, depth: usize) !void {
     if (ex.coda) |*a| try bindAdapter(m, a, mt.core_end, coda, mt.round);
     lp.* = .{ .meta = mt, .depth = depth, .entries = entries, .core = core, .coda = coda, .digest = ex.digest(depth) };
     c.loop_layers = @intCast(rings);
+    c.loop_on = true;
     m.loop = lp;
 }
 
@@ -9154,4 +9156,72 @@ test "dsv41 loop: with open gates and every LoRA site bound, one-row and five-ro
             try compare("one row", got, want[row * vocab ..][0..vocab], 1e-4);
         }
     };
+}
+
+test "dsv41 loop: with DSpark, a verify round's rows are its one-row steps' through every pass, and a rollback leaves every pass's rings as serial decode left them (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    exact_matmul = true;
+    defer exact_matmul = false;
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const opts: Opts = .{ .act = .float32, .qat = false, .dspark = true };
+    const P = TINY_S - 5;
+    for ([_]usize{ 2, 3 }) |depth| {
+        const serial = try tinyModel(dir, opts, cpu);
+        defer serial.deinit();
+        // Open gates and every LoRA site bound: each pass's rows move, so a ring a pass shares or a row a round gave
+        // back shows in the next steps.
+        var ex = try loopTestExport(serial, 2, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        try attachLoop(serial, &ex, depth);
+        serial.ced_split = null;
+        const B = serial.cfg.dspark.block;
+        const V = serial.cfg.vocab;
+        const G = 2 * B + 4;
+        var chain: [40]u32 = undefined;
+        var chain_logits: [40][]f32 = undefined;
+        var made: usize = 0;
+        defer for (chain_logits[0..made]) |l| testing.allocator.free(l);
+        {
+            const lg = try extend(serial, ids[0..P], .last);
+            defer _ = mlx.mlx_array_free(lg);
+            chain[0] = argmaxRow(try sc_mod.hostF32(lg));
+        }
+        for (0..G - 1) |i| {
+            const lg = try extend(serial, chain[i .. i + 1], .last);
+            defer _ = mlx.mlx_array_free(lg);
+            chain_logits[i] = try testing.allocator.dupe(f32, try sc_mod.hostF32(lg));
+            made = i + 1;
+            chain[i + 1] = argmaxRow(chain_logits[i]);
+        }
+        for ([_]usize{ 0, 2, B }) |accept| {
+            const m = try tinyModel(dir, opts, cpu);
+            defer m.deinit();
+            try attachLoop(m, &ex, depth);
+            m.ced_split = null;
+            _ = mlx.mlx_array_free(try extend(m, ids[0..P], .last));
+            // [t1, the next `accept` serial tokens, then tokens the trunk does not pick]
+            var round: [16]u32 = undefined;
+            round[0] = chain[0];
+            for (0..B) |k| round[1 + k] = if (k < accept) chain[1 + k] else (chain[1 + k] + 1) % @as(u32, @intCast(V));
+            const vl = try verify(m, round[0 .. B + 1]);
+            defer _ = mlx.mlx_array_free(vl);
+            const rows = try sc_mod.hostF32(vl);
+            for (0..accept + 1) |k| try compare("verify row", rows[k * V ..][0..V], chain_logits[k], 1e-3);
+            try finishVerify(m, accept);
+            try testing.expectEqual(P + 1 + accept, (try ensureState(m)).n);
+            for (accept + 1..accept + B + 3) |i| {
+                const lg = try extend(m, chain[i .. i + 1], .last);
+                defer _ = mlx.mlx_array_free(lg);
+                try compare("a step after the rollback", try sc_mod.hostF32(lg), chain_logits[i], 1e-3);
+            }
+        }
+    }
 }

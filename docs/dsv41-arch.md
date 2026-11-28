@@ -1511,6 +1511,9 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   post-loop stream. On an exact forward (a DSpark step or verify) the loop's own MLX products, the LoRA `x A B` and the
   entry op, run row by row (`perRow`): MLX sums one row in a GEMV and several in a GEMM, so a batched verify row would
   not be its one-row step's bytes.
+- A looped load is the same bytes with DSpark and without (`--no-mtp`): its steps take the exact arm and its rings hold
+  `ring_slack` rows either way (`Config.loop_on`). Without a loop a DSpark load's greedy text differs from a `--no-mtp`
+  load's on MLX (M1 Ultra, two of two prompts), its rounds still being its own steps' bytes.
 - Proofs (`DSV41_TINY`, CPU stream): the entry op and both roundings of every site at 1, 5 and 40 rows are the
   trainer's bits (`src/fixtures/dsv41_loop_ref.safetensors`, kforge `tools/loop_v0_dump.py`); an identity export at T
   = 2 and 3 is the stock model bit for bit through a CED prefill and decode steps; open gates with every site bound

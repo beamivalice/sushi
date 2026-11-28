@@ -122,6 +122,9 @@ pub const Config = struct {
     /// `--loop`: the window rings a state holds past the backbone's, one per core layer of every pass past the first
     /// (`dsv41_loop.extraLayers`); they sit after the backbone's in `State.layers`.
     loop_layers: u16 = 0,
+    /// `--loop` runs anything but the stock layers (`dsv41_loop.active`): its rings hold a verify's slack with DSpark
+    /// loaded or not, so a looped decode is the same bytes with and without DSpark (`ringRows`).
+    loop_on: bool = false,
     /// Bit l = layer l makes the shared compressed rows / the shared index selection.
     kv_sources: u64 = 0,
     index_sources: u64 = 0,
@@ -233,13 +236,13 @@ pub const Config = struct {
             // An open pooling group: up to ratio - 1 rows of kv and of gate, f32.
             if (self.isKvSource(l) and self.ratios[l] > 1) pending += (@as(u64, self.ratios[l]) - 1) * self.head_dim * 4 * 2;
         }
-        const rings = (@as(u64, self.layers) + self.loop_layers) * self.ringRows(dspark);
+        const rings = (@as(u64, self.layers) + self.loop_layers) * self.ringRows(dspark or self.loop_on);
         const stages: u64 = if (dspark) @as(u64, self.n_mtp) * self.window else 0;
         return (rings + stages) * self.head_dim * act_bytes + pending;
     }
 
-    /// The rows of a layer's window ring (`dsv41_model.newState`): the window, and with DSpark a verify chunk's slack, so
-    /// a row a round gives back never lands on a slot a later query reads (`ringSlot`).
+    /// The rows of a layer's window ring (`dsv41_model.newState`): the window, and with DSpark (or a loop, `loop_on`) a
+    /// verify chunk's slack, so a row a round gives back never lands on a slot a later query reads (`ringSlot`).
     pub fn ringRows(self: *const Config, dspark: bool) u32 {
         return self.window + if (dspark) ring_slack else 0;
     }
@@ -688,6 +691,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     }
     if (field(root, "trunk_quant")) |b| c.trunk_dec = try stqDecode(b);
     c.loop_layers = @intCast(@import("dsv41_loop.zig").extraLayers());
+    c.loop_on = @import("dsv41_loop.zig").active();
     if (c.layers + c.loop_layers > max_layers) return refuse("--loop: {d} layers and {d} loop rings exceed {d}", .{ c.layers, c.loop_layers, max_layers });
     return c;
 }

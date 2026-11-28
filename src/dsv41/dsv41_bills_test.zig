@@ -922,4 +922,8 @@ test "DeepSeek --loop with DSpark: each pass's window ring is billed at the rows
     c.loop_layers = 16;
     try std.testing.expectEqual(stock + 16 * ring, c.stateFixedBytes(true));
     try std.testing.expectEqual(c.stateFixedBytes(false) + 16 * @as(u64, dsv41_config.ring_slack) * c.head_dim * 2 + 40 * @as(u64, dsv41_config.ring_slack) * c.head_dim * 2 + 3 * @as(u64, c.window) * c.head_dim * 2, c.stateFixedBytes(true));
+    // A loop's rings hold the slack without DSpark too: only the stages' windows tell the two loads apart.
+    c.loop_on = true;
+    try std.testing.expectEqual(c.stateFixedBytes(false) + 3 * @as(u64, c.window) * c.head_dim * 2, c.stateFixedBytes(true));
+    try std.testing.expectEqual((40 + 16) * ring + stock - 40 * ring - 3 * @as(u64, c.window) * c.head_dim * 2, c.stateFixedBytes(false));
 }
