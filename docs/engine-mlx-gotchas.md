@@ -221,6 +221,10 @@ Found while holding the engine of our own to MLX's bytes ([engine-own-forward](e
   cast that only dispatches is allowlisted with its reason.
 - A `for (a..b)` whose start can pass its end (`for (1..n)` at `n` 0, `for (2..first)`) is ReleaseFast UB and a safe
   build's `integer overflow`: guard the count, or count up with `while`.
+- `@min` with a comptime-known operand returns the narrowest type that holds it (`@min(keys, 4095)` is a `u12`), and a
+  literal beside it in `*`, `+` or `<<` is computed at that width: widen first (`2 * @as(u64, @min(keys, 4095))`). The
+  `min-narrowed-arith` rule of `zig build lint` holds it. A count cast to `c_int` for a helper overflows past 2^31 rows:
+  a bill computes in `u64`.
 - `clearRetainingCapacity` poisons the cleared bytes (0xAA) in safe builds: never return `list.items` and clear it in a `defer`; drop the length with `items.len = 0`.
 - A test that aliases embedded bytes through an alignment cast is a coin flip per binary: copy fixtures to aligned
   storage (Debug builds catch what ReleaseFast hides).

@@ -95,3 +95,5 @@ pack-state-seam src/cli.zig:pullRepo the pull is the record's and the marker's w
 pack-state-seam src/downloads.zig:partialSize counts the bytes of the partial in flight for the progress bar, not a folder's state
 pack-state-seam src/pack_update.zig:lookWith reads the record's repo and commit for the update check, not the folder's state
 pack-state-seam src/model_registry.zig:markerGate a test gate that stands in for downloads.loadGate with the marker alone
+min-narrowed-arith src/glm5/glm5_rows_tick.zig:glmTreeNodes @min(2, ..) is a u2, which holds the 3 the + 1 makes
+min-narrowed-arith src/tensor/reduce.zig:all @min(.., 1024) is a u11, which holds the 1,055 the + 31 makes

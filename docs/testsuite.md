@@ -347,6 +347,8 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   against that record (no MLX read, so a write adds no host query).
   `cache-room` flags `roomFor` outside `mlx_pages.zig` and `src/tensor/`: the constructor that makes a cache buffer takes
   the engine's room for it once, as admission bills it.
+  `min-narrowed-arith` flags `*`, `+` or `<<` between an integer literal and a `@min` with a comptime-known operand (a
+  literal, or a `const` initialised by one): the result has the bound's width ([Zig](engine-mlx-gotchas.md#zig)).
 - `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>`, one per line, for a hit that is deliberate. An entry
   that matches nothing is stale and fails, so the list only shrinks; an entry without a reason fails naming the line.
 - A new rule ships its red probe in `tests/test_lint.sh`, a green case for the near miss it must leave alone, and its
