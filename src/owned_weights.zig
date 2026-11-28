@@ -76,6 +76,7 @@ pub fn widenF32(x: A) !?A {
     if (n * 4 < model.importFloor(mlx.engine.own_weights)) return null;
     const src = std.mem.bytesAsSlice(u16, try hostBytes(x, n * 2));
     var region: ?*model.MappedRegion = try model.ownedRegion(n * 4);
+    errdefer if (region) |r| model.destroyRegion(r);
     const dst = std.mem.bytesAsSlice(u32, region.?.ptr[0 .. n * 4]);
     const threshold: usize = 4 << 20;
     const cpu = std.Thread.getCpuCount() catch 1;
@@ -143,6 +144,7 @@ pub const StackKind = enum {
 /// `parts` stacked as `mlx_concatenate_axis` (or, for `experts`, `mlx_stack_axis`) would on the axis of `kind`, in an
 /// owned region; null when the result is under the load's floor (`model.importFloor`).
 pub fn stack(parts: []const A, kind: StackKind) !?A {
+    if (parts.len == 0) return error.OwnedSourceLayout;
     const first = parts[0];
     const item = mlx.mlx_array_itemsize(first);
     const dtype = mlx.mlx_array_dtype(first);
@@ -150,6 +152,7 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
     for (parts) |p| total += mlx.mlx_array_size(p) * item;
     if (total < model.importFloor(mlx.engine.own_weights)) return null;
     const sh0 = mlx.getShape(first);
+    if (kind == .trellis and sh0.len != 4) return error.OwnedSourceLayout;
     const ndim = sh0.len + @intFromBool(kind == .experts);
     if (ndim > 4) return error.OwnedSourceLayout;
     var shape: [4]c_int = @splat(0);
@@ -169,15 +172,16 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
         if (sh.len != sh0.len or mlx.mlx_array_dtype(p) != dtype) return error.OwnedSourceLayout;
         if (kind != .experts and axis >= sh.len) return error.OwnedSourceLayout;
         for (sh, sh0, 0..) |d, d0, i| {
+            if (d < 0) return error.OwnedSourceLayout;
             if (kind != .experts and i != axis and d != d0) return error.OwnedSourceLayout;
         }
         switch (kind) {
-            .trellis => shape[2] += sh[2],
-            .rows => shape[0] += sh[0],
-            .cols => shape[1] += sh[1],
+            .trellis => shape[2] = std.math.add(c_int, shape[2], sh[2]) catch return error.OwnedSourceLayout,
+            .rows => shape[0] = std.math.add(c_int, shape[0], sh[0]) catch return error.OwnedSourceLayout,
+            .cols => shape[1] = std.math.add(c_int, shape[1], sh[1]) catch return error.OwnedSourceLayout,
             .experts => {
                 if (!std.mem.eql(c_int, sh, sh0)) return error.OwnedSourceLayout;
-                shape[0] += 1;
+                shape[0] = std.math.add(c_int, shape[0], 1) catch return error.OwnedSourceLayout;
             },
         }
     }
@@ -185,38 +189,43 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
     errdefer if (region) |r| model.destroyRegion(r);
     const out = region.?.ptr[0..total];
     var at: usize = 0;
-    switch (kind) {
-        .trellis => {
-            // Evaluate and validate each source part ONCE outside the row loop (avoids O(rows * parts) eval calls).
-            const max_stack_parts = 32;
-            var srcs_buf: [max_stack_parts][]const u8 = undefined;
-            var widths_buf: [max_stack_parts]usize = undefined;
-            const heap_srcs = if (parts.len > max_stack_parts) try std.heap.c_allocator.alloc([]const u8, parts.len) else null;
-            defer if (heap_srcs) |h| std.heap.c_allocator.free(h);
-            const heap_widths = if (parts.len > max_stack_parts) try std.heap.c_allocator.alloc(usize, parts.len) else null;
-            defer if (heap_widths) |h| std.heap.c_allocator.free(h);
-            const srcs = heap_srcs orelse srcs_buf[0..parts.len];
-            const widths = heap_widths orelse widths_buf[0..parts.len];
-            for (parts, 0..) |p, pi| {
-                widths[pi] = @intCast(mlx.getShape(p)[2] * mlx.getShape(p)[3]);
-                srcs[pi] = try hostBytes(p, mlx.mlx_array_size(p) * item);
+    const interleaved = kind == .trellis or (kind == .cols and shape[0] > 1);
+    if (interleaved) {
+        // Evaluate and validate each source part ONCE outside the row loop (avoids O(rows * parts) eval calls).
+        const max_stack_parts = 32;
+        var srcs_buf: [max_stack_parts][]const u8 = undefined;
+        var widths_buf: [max_stack_parts]usize = undefined;
+        const heap_srcs = if (parts.len > max_stack_parts) try std.heap.c_allocator.alloc([]const u8, parts.len) else null;
+        defer if (heap_srcs) |h| std.heap.c_allocator.free(h);
+        const heap_widths = if (parts.len > max_stack_parts) try std.heap.c_allocator.alloc(usize, parts.len) else null;
+        defer if (heap_widths) |h| std.heap.c_allocator.free(h);
+        const srcs = heap_srcs orelse srcs_buf[0..parts.len];
+        const widths = heap_widths orelse widths_buf[0..parts.len];
+        for (parts, 0..) |p, pi| {
+            const sh = mlx.getShape(p);
+            var w: usize = 1;
+            for (sh[axis..]) |d| w *= @intCast(d);
+            widths[pi] = w;
+            srcs[pi] = try hostBytes(p, mlx.mlx_array_size(p) * item);
+        }
+        // Each outer slice of the stack holds every part's inner slice of that row, parts in order.
+        var rows_n: usize = 1;
+        for (shape[0..axis]) |d| rows_n *= @intCast(d);
+        var row_elems: usize = 1;
+        for (shape[axis..ndim]) |d| row_elems *= @intCast(d);
+        for (0..rows_n) |r| {
+            var col: usize = 0;
+            for (srcs, widths) |src, w| {
+                @memcpy(out[(r * row_elems + col) * item ..][0 .. w * item], src[r * w * item ..][0 .. w * item]);
+                col += w;
             }
-            // Each tile row of the stack holds every part's tiles of that row, parts in order.
-            const row_elems: usize = @intCast(shape[2] * shape[3]);
-            const rows_n: usize = @intCast(shape[1]);
-            for (0..rows_n) |r| {
-                var col: usize = 0;
-                for (srcs, widths) |src, w| {
-                    @memcpy(out[(r * row_elems + col) * item ..][0 .. w * item], src[r * w * item ..][0 .. w * item]);
-                    col += w;
-                }
-            }
-        },
-        .rows, .cols, .experts => for (parts) |p| {
+        }
+    } else {
+        for (parts) |p| {
             const bytes = mlx.mlx_array_size(p) * item;
             parallelMemcpy(out[at..][0..bytes], try hostBytes(p, bytes));
             at += bytes;
-        },
+        }
     }
     return try model.wrapOwned(&region, shape[0..ndim], dtype);
 }
@@ -562,4 +571,54 @@ test "owned weights: a stack whose parts disagree off the joined axis is refused
     try expectStackRefused(&rng, .cols, 1, &.{ &.{ 1, 96 }, &.{ 2, 64 } }, .float16);
     try expectStackRefused(&rng, .trellis, 2, &.{ &.{ 1, 8, 6, 32 }, &.{ 1, 8, 4, 16 } }, .uint16);
     try expectStackRefused(&rng, .trellis, 2, &.{ &.{ 1, 8, 6, 32 }, &.{ 1, 4, 4, 32 } }, .uint16);
+}
+
+test "owned weights: stack rejects empty parts and 3D trellis, and matches mlx_concatenate_axis for multi-row cols and multi-batch trellis" {
+    try mlx.requireGpu();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const min = model.import_min_bytes;
+    model.import_min_bytes = 1;
+    defer model.import_min_bytes = min;
+
+    try testing.expectError(error.OwnedSourceLayout, stack(&.{}, .rows));
+
+    var rng = std.Random.DefaultPrng.init(19);
+    const t3d = try randomArray(&rng, &.{ 8, 6, 32 }, .uint16);
+    defer _ = mlx.mlx_array_free(t3d);
+    try testing.expectError(error.OwnedSourceLayout, stack(&.{ t3d, t3d }, .trellis));
+
+    // Multi-batch trellis [2, 4, 6, 32] + [2, 4, 4, 32] on axis 2.
+    var trel = [_]A{
+        try randomArray(&rng, &.{ 2, 4, 6, 32 }, .uint16),
+        try randomArray(&rng, &.{ 2, 4, 4, 32 }, .uint16),
+    };
+    defer for (trel) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const tv = mlx.mlx_vector_array_new_data(&trel, trel.len);
+    defer _ = mlx.mlx_vector_array_free(tv);
+    var want_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want_t);
+    try mlx.check(mlx.mlx_concatenate_axis(&want_t, tv, 2, cpu));
+    const got_t = (try stack(&trel, .trellis)).?;
+    defer _ = mlx.mlx_array_free(got_t);
+    try expectSameBytes(want_t, got_t);
+
+    // Multi-row cols [2, 64] + [2, 32] on axis 1.
+    var cols = [_]A{
+        try randomArray(&rng, &.{ 2, 64 }, .float16),
+        try randomArray(&rng, &.{ 2, 32 }, .float16),
+    };
+    defer for (cols) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const cv = mlx.mlx_vector_array_new_data(&cols, cols.len);
+    defer _ = mlx.mlx_vector_array_free(cv);
+    var want_c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want_c);
+    try mlx.check(mlx.mlx_concatenate_axis(&want_c, cv, 1, cpu));
+    const got_c = (try stack(&cols, .cols)).?;
+    defer _ = mlx.mlx_array_free(got_c);
+    try expectSameBytes(want_c, got_c);
 }

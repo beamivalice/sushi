@@ -1630,6 +1630,8 @@ pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, worker
     try chunks.ensureTotalCapacity(allocator, reads.len);
     for (reads) |r| {
         if (r.dst.len == 0) continue;
+        const end = std.math.add(u64, r.offset, r.dst.len) catch return error.FillReadFailed;
+        if (std.math.cast(std.c.off_t, end) == null) return error.FillReadFailed;
         var pos: usize = 0;
         while (pos < r.dst.len) {
             const take = @min(r.dst.len - pos, chunk_bytes);
@@ -2131,6 +2133,8 @@ test "preadBatch reads multiple files and unaligned offsets in parallel and repo
 
     var past: [64]u8 = undefined;
     try t.expectError(error.FillShortRead, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = a_bytes.len - 10, .dst = &past }}, 2));
+    try t.expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = std.math.maxInt(u64) - 4, .dst = &past }}, 2));
+    try t.expectError(error.FillReadFailed, preadBatch(t.allocator, &.{.{ .fd = fda, .offset = @intCast(std.math.maxInt(std.c.off_t)), .dst = &past }}, 2));
 }
 
 test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {

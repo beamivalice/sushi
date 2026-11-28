@@ -90,7 +90,9 @@ pub fn diagEnvOnCached(cache: *?bool, name: [*:0]const u8) bool {
 pub fn readExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
     var done: usize = 0;
     while (done < dst.len) {
-        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
+        const off_u64 = std.math.add(u64, offset, done) catch return error.FillReadFailed;
+        const off = std.math.cast(std.c.off_t, off_u64) orelse return error.FillReadFailed;
+        const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.FillReadFailed;

@@ -762,7 +762,8 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   manifest preload (`Plan.startAsync`) before weight reads so pipeline creation overlaps with SSD I/O, joining via
   `Plan.await` before `initTrunk`. Pipelines already present in `stock` (`stock.has`) are skipped on reloads, `buildKey`
   is memoized per process, and warm loads whose `pipeline_registry` generation did not advance skip rewriting
-  `manifest.bin` and `archive.bin`. A request that made a pipeline late writes the manifest again
+  `manifest.bin` and `archive.bin` (`settleMarkers` advances `generation` whenever it drops prior-load markers so stale
+  markers are rewritten away). A request that made a pipeline late writes the manifest again
   (`arch_cooler.endRequest`), so the next load makes it ahead. Both the served warm (`served warm`) and the
   architecture-specific warmups (`hy4 arch warm`, `qwen4 trunk warm`, `qwen4 spec warm`, `dsv41 trunk warm`) record
   keyed markers, so a same-key warm load skips redundant warm forwards while preserving live headroom checks. The
