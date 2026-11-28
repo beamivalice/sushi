@@ -95,30 +95,42 @@ pub const Fit = struct {
         return .{ .at = at, .mark = mark };
     }
 
-    /// Narrow placement preferring cold bytes (`mark < hot_mark`) to avoid spurious intra-pass GPU barriers when
-    /// headroom allows, falling back to coolest fitting gap or `top` if bumping past `top_mark_hi` would exceed `cap`.
+    /// Narrow placement preferring cold bytes (`mark < hot_mark`) for small tensors (`len <= cold_limit`) to avoid
+    /// spurious intra-pass GPU barriers when headroom allows. Large tensors (`len > cold_limit`) always use pure
+    /// address-ordered first-fit (`take`), and small tensors that skip hot bytes are parked exclusively in the top
+    /// headroom band `[cap - cold_limit, cap)` so they never pin mid-arena inside `[0, cap - cold_limit)`.
     pub fn takePreferCold(f: *Fit, gpa: std.mem.Allocator, len: u64, hot_mark: u64, cap: u64, cold_limit: u64) Error!Taken {
-        for (f.gaps.items, 0..) |*g, i| if (g.hi - g.lo >= len and g.mark < hot_mark) {
-            const at = g.lo;
-            const mark = g.mark;
-            if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(i) else g.lo += len;
-            return .{ .at = at, .mark = mark };
-        };
-        if (len <= cold_limit) {
-            if ((f.top >= f.top_mark_hi or f.top_mark < hot_mark) and f.top + len <= cap) {
+        if (len > cold_limit) return f.take(len);
+        const cold_base = cap -| cold_limit;
+        var seen_hot_gap = false;
+        for (f.gaps.items, 0..) |*g, i| {
+            if (g.hi - g.lo < len) continue;
+            if (g.mark < hot_mark and (!seen_hot_gap or g.lo >= cold_base)) {
+                const at = g.lo;
+                const mark = g.mark;
+                if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(i) else g.lo += len;
+                return .{ .at = at, .mark = mark };
+            }
+            if (g.mark >= hot_mark) seen_hot_gap = true;
+        }
+        if (cold_limit > 0 and cold_limit <= cap) {
+            const top_hot = f.top < f.top_mark_hi and f.top_mark >= hot_mark;
+            if (!top_hot and !seen_hot_gap) return f.take(len);
+            const min_cold = if (top_hot) f.top_mark_hi else f.top;
+            const cold_at = @max(min_cold, cold_base);
+            if (cold_at + len <= cap) {
+                if (cold_at > f.top) {
+                    const gap_mark = if (f.top < f.top_mark_hi) f.top_mark else 0;
+                    try f.gaps.append(gpa, .{ .lo = f.top, .hi = cold_at, .mark = gap_mark });
+                    f.top = cold_at;
+                    f.top_mark = 0;
+                    f.top_mark_hi = 0;
+                }
                 const at = f.top;
                 const mark = if (at < f.top_mark_hi) f.top_mark else 0;
                 f.top += len;
                 f.high = @max(f.high, f.top);
                 return .{ .at = at, .mark = mark };
-            } else if (f.top < f.top_mark_hi and f.top_mark >= hot_mark and f.top_mark_hi + len <= cap) {
-                try f.gaps.append(gpa, .{ .lo = f.top, .hi = f.top_mark_hi, .mark = f.top_mark });
-                f.top = f.top_mark_hi;
-                f.top_mark = 0;
-                const at = f.top;
-                f.top += len;
-                f.high = @max(f.high, f.top);
-                return .{ .at = at, .mark = 0 };
             }
         }
         var best_i: ?usize = null;
@@ -364,4 +376,163 @@ test "region: takePreferCold avoids hot gap when headroom allows, falls back on 
     const coolest = try f2.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
     try testing.expectEqual(g1.at, coolest.at);
     try testing.expectEqual(hot + 1, coolest.mark);
+}
+
+test "region: takePreferCold never fragments a narrow-headroom arena into WideFull on a measured trace" {
+    const a = testing.allocator;
+    const mib: u64 = 1 << 20;
+    const hot: u64 = 10;
+
+    // Case 1: Large intermediate A (64 MiB) freed from top with hot mark, followed by small long-lived B (4 KiB),
+    // then large C (65 MiB). `needWithGuard` measures 65 MiB + 4 KiB; `withNarrowHeadroom` adds +32 MiB = 97 MiB + 4 KiB.
+    // Unbounded cold-bumping past `top_mark_hi = 64 MiB` pins B at 64 MiB and forces C to 129 MiB > cap!
+    {
+        var r = trace_mod.Recorder.begin(a);
+        defer r.deinit();
+        const ref_a = try r.ask(64 * mib, false, false);
+        r.free(ref_a);
+        const ref_b = try r.ask(4096, false, false);
+        const ref_c = try r.ask(65 * mib, false, false);
+        r.free(ref_c);
+        r.free(ref_b);
+        var tr = try r.end();
+        defer tr.deinit();
+
+        const raw = try need(a, &tr, default_alignment);
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const cold_limit = @min(@as(u64, 4 << 20), cap / 8);
+
+        var f: Fit = .{};
+        defer f.deinit(a);
+        const pa = try f.takePreferCold(a, 64 * mib, hot, cap, cold_limit);
+        try testing.expect(pa.at + 64 * mib <= cap);
+        try f.give(a, pa.at, pa.at + 64 * mib, hot);
+
+        const pb = try f.takePreferCold(a, 4096, hot, cap, cold_limit);
+        try testing.expect(pb.at + 4096 <= cap);
+        const pc = try f.takePreferCold(a, 65 * mib, hot, cap, cold_limit);
+        try testing.expect(pc.at + 65 * mib <= cap);
+    }
+
+    // Case 2: Large hot gap [0, 64 MiB) sits below a tiny live tensor T at 64 MiB. Small long-lived B arrives;
+    // then T frees, then C (65 MiB) arrives. Skipping the huge hot gap pins B at 64 MiB + 4 KiB -> C overflows cap.
+    {
+        var r = trace_mod.Recorder.begin(a);
+        defer r.deinit();
+        const ref_a = try r.ask(64 * mib, false, false);
+        const ref_t = try r.ask(4096, false, false);
+        r.free(ref_a);
+        const ref_b = try r.ask(4096, false, false);
+        r.free(ref_t);
+        const ref_c = try r.ask(65 * mib, false, false);
+        r.free(ref_c);
+        r.free(ref_b);
+        var tr = try r.end();
+        defer tr.deinit();
+
+        const raw = try need(a, &tr, default_alignment);
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const cold_limit = @min(@as(u64, 4 << 20), cap / 8);
+
+        var f: Fit = .{};
+        defer f.deinit(a);
+        const pa = try f.takePreferCold(a, 64 * mib, hot, cap, cold_limit);
+        const pt = try f.takePreferCold(a, 4096, hot, cap, cold_limit);
+        try f.give(a, pa.at, pa.at + 64 * mib, hot);
+        const pb = try f.takePreferCold(a, 4096, hot, cap, cold_limit);
+        try f.give(a, pt.at, pt.at + 4096, hot);
+        const pc = try f.takePreferCold(a, 65 * mib, hot, cap, cold_limit);
+        try testing.expect(pc.at + 65 * mib <= cap);
+        _ = pb;
+    }
+
+    // Case 3: Multi-layer transformer narrow pass (16 layers alternating 64 MiB temp + 4 KiB long-lived residual/mask).
+    {
+        var r = trace_mod.Recorder.begin(a);
+        defer r.deinit();
+        var kept_refs: [16]trace_mod.Ref = undefined;
+        for (0..16) |layer| {
+            const tmp = try r.ask(64 * mib, false, false);
+            r.free(tmp);
+            kept_refs[layer] = try r.ask(4096, false, false);
+        }
+        const final_big = try r.ask(65 * mib, false, false);
+        r.free(final_big);
+        for (kept_refs) |kr| r.free(kr);
+        var tr = try r.end();
+        defer tr.deinit();
+
+        const raw = try need(a, &tr, default_alignment);
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 << 20), cap / 8), default_alignment);
+        var f: Fit = .{};
+        defer f.deinit(a);
+        for (0..16) |layer| {
+            const tmp = try f.takePreferCold(a, 64 * mib, hot, cap, cold_limit);
+            try testing.expect(tmp.at + 64 * mib <= cap);
+            try f.give(a, tmp.at, tmp.at + 64 * mib, hot + layer);
+            const k = try f.takePreferCold(a, 4096, hot, cap, cold_limit);
+            try testing.expect(k.at + 4096 <= cap);
+        }
+        const fin = try f.takePreferCold(a, 65 * mib, hot, cap, cold_limit);
+        try testing.expect(fin.at + 65 * mib <= cap);
+    }
+
+    // Case 4: Randomized stress test (2,000 traces) verifying `takePreferCold` stays within `withNarrowHeadroom`.
+    var prng = std.Random.DefaultPrng.init(0x51a7_1cb1_1101);
+    const rng = prng.random();
+    const LiveAlloc = struct { ref: trace_mod.Ref, lo: u64, hi: u64, mark: u64 };
+    var live = std.ArrayList(LiveAlloc).empty;
+    defer live.deinit(a);
+    for (0..2000) |_| {
+        var r = trace_mod.Recorder.begin(a);
+        defer r.deinit();
+        live.clearRetainingCapacity();
+        var ops: [48]struct { is_free: bool, idx: usize, bytes: u64, mark: u64 } = undefined;
+        var n_ops: usize = 0;
+        var step: u64 = 1;
+        while (n_ops < ops.len) : (step += 1) {
+            const do_free = live.items.len > 0 and (live.items.len >= 12 or rng.intRangeLessThan(u8, 0, 10) < 4);
+            if (do_free) {
+                const idx = rng.intRangeLessThan(usize, 0, live.items.len);
+                const item = live.swapRemove(idx);
+                r.free(item.ref);
+                ops[n_ops] = .{ .is_free = true, .idx = idx, .bytes = 0, .mark = item.mark };
+            } else {
+                const sz: u64 = switch (rng.intRangeLessThan(u8, 0, 6)) {
+                    0 => 4096,
+                    1 => 64 << 10,
+                    2 => 512 << 10,
+                    3 => 2 << 20,
+                    4 => 8 << 20,
+                    else => 16 << 20,
+                };
+                const ref = try r.ask(sz, false, false);
+                try live.append(a, .{ .ref = ref, .lo = 0, .hi = sz, .mark = hot + (step % 4) });
+                ops[n_ops] = .{ .is_free = false, .idx = 0, .bytes = sz, .mark = hot + (step % 4) };
+            }
+            n_ops += 1;
+        }
+        for (live.items) |item| r.free(item.ref);
+        var tr = try r.end();
+        defer tr.deinit();
+        const raw = try need(a, &tr, default_alignment);
+        if (raw.scratch == 0) continue;
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 << 20), cap / 8), default_alignment);
+
+        var f: Fit = .{};
+        defer f.deinit(a);
+        live.clearRetainingCapacity();
+        for (ops[0..n_ops]) |op| {
+            if (op.is_free) {
+                const item = live.swapRemove(op.idx);
+                try f.give(a, item.lo, item.hi, item.mark);
+            } else {
+                const got = try f.takePreferCold(a, op.bytes, hot, cap, cold_limit);
+                try testing.expect(got.at + op.bytes <= cap);
+                try live.append(a, .{ .ref = 0, .lo = got.at, .hi = got.at + op.bytes, .mark = op.mark });
+            }
+        }
+    }
 }

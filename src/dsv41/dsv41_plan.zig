@@ -75,6 +75,7 @@ pub const Plans = struct {
     pub fn deinit(p: *Plans) void {
         if (p.alias_engine) |eng| {
             eng.releaseAliasedLayers();
+            core.arenaUnbindTail();
             p.alias_engine = null;
         }
         if (p.has_arena) {
@@ -816,17 +817,19 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
             }
             try core.arenaFor(p.layout());
             p.has_arena = true;
-            const tail = core.arenaTail() orelse {
-                core.arenaRelease() catch {};
-                p.has_arena = false;
-                return error.TensorUnsupported;
-            };
-            const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
+            const tail = core.arenaBindTail() catch |e| {
                 core.arenaRelease() catch {};
                 p.has_arena = false;
                 return e;
             };
-            if (installed > 0) p.alias_engine = eng;
+            const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
+                eng.releaseAliasedLayers();
+                core.arenaUnbindTail();
+                core.arenaRelease() catch {};
+                p.has_arena = false;
+                return e;
+            };
+            if (installed > 0) p.alias_engine = eng else core.arenaUnbindTail();
             return;
         }
     };

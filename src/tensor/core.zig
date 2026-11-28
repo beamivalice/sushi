@@ -1451,6 +1451,8 @@ const Arena = struct {
     holders: u32 = 0,
     /// Non-null when `layout.keep != null`: `base` is an `mmap` mapping of `mapped.len` bytes wrapped via `dev.wrap`.
     mapped: ?[]align(std.heap.page_size_max) u8 = null,
+    /// True while a borrower (e.g. `expert_stream.Engine`) has aliased slabs over the tail past `layout.keep`.
+    tail_bound: bool = false,
     /// True while the tail past `layout.keep` is leased from its borrower for GPU use.
     tail_leased: bool = false,
     /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
@@ -1529,6 +1531,7 @@ pub fn arenaRelease() Error!void {
 
 fn arenaDroppable(ar: *const Arena) Error!void {
     if (plan.arenaActive()) return refusing("the arena dropped inside an execution", error.TensorUnsupported);
+    if (ar.tail_bound) return refusing("the arena dropped while its tail is bound by a borrower", error.TensorUnsupported);
     if (ar.tail_leased) return refusing("the arena dropped while its tail lease is held", error.TensorUnsupported);
     if (ar.live.items.len > 0 or ar.escaped > 0) return refusing("the arena dropped while a store of it is alive", error.TensorUnsupported);
 }
@@ -1554,6 +1557,23 @@ pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
     const mapped = ar.mapped orelse return null;
     const tail_off: usize = @intCast(ar.layout.h * ar.layout.replicas + keep);
     return @alignCast(mapped[tail_off..]);
+}
+
+/// Claims exclusive ownership of the mapped arena tail for aliasing (`expert_stream.installAliasedLayers`).
+/// Prevents another borrower from double-aliasing the same bytes and blocks `arenaFor`/`arenaRelease` from
+/// unmapping the backing memory until `arenaUnbindTail()` is called.
+pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
+    const ar = &(arena orelse return refusing("no arena held to bind its tail", error.TensorUnsupported));
+    if (ar.tail_bound) return refusing("the arena tail is already bound by another borrower", error.TensorUnsupported);
+    const tail = arenaTail() orelse return refusing("the arena has no mapped tail to bind", error.TensorUnsupported);
+    ar.tail_bound = true;
+    return tail;
+}
+
+/// Releases the borrower's claim on the mapped arena tail after all aliased slabs have been destroyed.
+pub fn arenaUnbindTail() void {
+    const ar = &(arena orelse return);
+    ar.tail_bound = false;
 }
 
 /// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
@@ -1733,8 +1753,9 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
         region.host_top += place_len;
     } else {
         const cap = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
+        const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 << 20), cap / 8), ar.layout.alignment);
         const got = if (plan.session.mode == .narrow)
-            (region.fit.takePreferCold(gpa, place_len, (s.seq << 32) | 1, cap, @min(@as(u64, 4 << 20), cap / 8)) catch return error.OutOfMemory)
+            (region.fit.takePreferCold(gpa, place_len, (s.seq << 32) | 1, cap, cold_limit) catch return error.OutOfMemory)
         else
             region.fit.take(place_len);
         if (got.at + place_len > cap) {
@@ -3845,4 +3866,29 @@ test "arena tail lease: PlanNeedsLease, arenaTakeLease, ReadsFillingSlab, arenaR
     };
     fill_marks.remove(@intFromPtr(tail.ptr));
     return error.TestUnexpectedResult;
+}
+
+test "arena tail binding: refuses arenaDrop UAF on resize and refuses double-aliasing by a second borrower" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    try arenaFor(.{ .g = 2 * page, .h = page, .keep = page });
+    defer arenaRelease() catch {};
+
+    const tail = try arenaBindTail();
+    defer arenaUnbindTail();
+    try t.expectEqual(page, tail.len);
+
+    // A second borrower cannot double-alias the same bound tail.
+    try t.expectError(error.TensorUnsupported, arenaBindTail());
+
+    // A second model asking for a larger mapped arena with the same `keep` must not munmap the bound tail!
+    try t.expectError(error.TensorUnsupported, arenaFor(.{ .g = 4 * page, .h = page, .keep = page }));
+
+    // Releasing the arena while the tail is still bound must also be refused.
+    try t.expectError(error.TensorUnsupported, arenaRelease());
+
+    // The bound tail remains intact and writable.
+    tail[0] = 0x5a;
+    try t.expectEqual(@as(u8, 0x5a), tail[0]);
 }

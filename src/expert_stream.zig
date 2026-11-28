@@ -4294,6 +4294,7 @@ pub const Engine = struct {
         _ = mlx.mlx_synchronize(self.s);
         var offset: usize = 0;
         var installed: usize = 0;
+        errdefer if (installed > 0) self.releaseAliasedLayers();
         for (self.layers, 0..) |*layer, li| {
             if (li < borrow_from or !layer.active or layer.borrowed or layer.aliased) continue;
             const gl = layer.grouped orelse continue;
