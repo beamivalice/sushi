@@ -443,16 +443,19 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     layer it raises the decode's hit rate, and at n = 8 no decode route misses (`hy4_stq_test`). Lossy; KLD on the
     release pack not yet measured ([engine-expert-streaming](engine-expert-streaming.md#cache-bias)).
   - **Streamed STQ pipelining and `--ssd-prefetch`** (`hy4_model.moeStqStreamed`, `expert_stream.zig`):
-    - Wide prefill chunks (`rows >= 512`) with a grouped union workspace overlap layer `l`'s SSD expert fills with GPU
-      attention/trunk via `startPrefillSplit` / `finishPrefillSplit`, waiting on the prior layer's `last_moe_acc` (or
-      pending readers) before reusing union slabs. Multi-group prefill routes mask out-of-group picks to sentinel
-      `rb.experts` so the sort/window/GEMM/combine/mid/reduce chain skips inactive slots.
+    - Wide prefill chunks (`rows >= 512`) with a grouped union workspace and no dropped expert overlap layer `l`'s SSD
+      expert fills with GPU attention/trunk via `startPrefillSplit` / `finishPrefillSplit`, waiting on the prior layer's
+      `last_moe_acc` (or pending readers) before reusing union slabs; when `--drop-expert` is active, wide prefill falls
+      back to `prepareHostWide`. Multi-group prefill routes mask out-of-group picks to sentinel `rb.experts` so the
+      sort/window/GEMM/combine/mid/reduce chain skips inactive slots.
     - Decode and verify ticks submit `route(l)` first so `hostPicksAsync` overlaps with `lat_down` and `moeShared` on
       the GPU; single-group decode skips zero-init/`putAlong` and defers slab release (`deferReader`) until the next
       layer's readback or final readout.
     - `--ssd-prefetch <0..100>` (`ExpertStreamTraits.prefetch = true`) predicts layer `l + prefetch_lead_rows` router
       logits in pass 1 alongside `route(l)` and submits conservative `prefetch_m = 1` fills after `prepareRoute(l)` so
-      SSD prefetch overlaps with `routed(l)` and `Attention(l + 1)` without stalling `prefetchWait`.
+      SSD prefetch overlaps with `routed(l)` and `Attention(l + 1)` without stalling `prefetchWait`. `rankHy4Picks`
+      fills any unfilled tail slots (e.g. from `NaN` logits) with sentinel `maxInt(u16)` / `-inf`, and
+      `prefetch_plan.rankWanted` skips `NaN` scores so ordering stays strictly weak-ordered.
   - The routed chain is the STQ rate-group chain with the clamped SwiGLU at 1536 × 1536, streamed through the expert
     cache from `--ssd-budget-gb` as DeepSeek's are ([engine-exl3-experts](engine-exl3-experts.md#rate-groups)). Both
     run tile-major: the resident bank is `raggedOwned(.pair_major)` and the stream's pools take the pack's tiles
