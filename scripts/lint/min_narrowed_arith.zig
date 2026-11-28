@@ -2,7 +2,8 @@
 //! operand (`@min(keys, 4095)` is a `u12`), and an integer literal beside it in `*`, `+` or `<<` takes that type too: the
 //! result overflows past the bound's width (`2 * @min(keys, 4095)` at 2,048 keys), illegal behaviour that ReleaseFast
 //! does not stop. Widen first: `2 * @as(u64, @min(keys, 4095))`. A comptime-known operand is an integer literal or a
-//! `const` of the file initialised by one. AST scan, no Sema.
+//! `const` initialised by one that is in scope there: one of an enclosing container, or one declared earlier in an
+//! enclosing block. A parameter or capture that shares a name with another fn's const is not one. AST scan, no Sema.
 const std = @import("std");
 const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
@@ -25,8 +26,37 @@ fn isIntLiteral(tree: *const Ast, node: Ast.Node.Index) bool {
     return hex or std.mem.indexOfAny(u8, s, "eE") == null;
 }
 
+/// The name tokens of the `const`s initialised by an integer literal, by name.
+const Consts = std.StringHashMapUnmanaged(std.ArrayList(Ast.TokenIndex));
+
+/// Whether the const named at `decl` is the one an identifier at `use` reads: Zig lets no name shadow another, so it is
+/// whenever `use` lies in the innermost block or container that holds `decl`, after it when that is a block.
+fn inScope(tree: *const Ast, decl: Ast.TokenIndex, use: Ast.TokenIndex) bool {
+    var first: Ast.TokenIndex = 0;
+    var last: Ast.TokenIndex = @intCast(tree.tokens.len - 1);
+    var ordered = false;
+    for (1..tree.nodes.len) |i| {
+        const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
+        const block = switch (tree.nodeTag(node)) {
+            .block, .block_semicolon, .block_two, .block_two_semicolon => true,
+            else => blk: {
+                var buf: [2]Ast.Node.Index = undefined;
+                if (tree.fullContainerDecl(&buf, node) == null) continue;
+                break :blk false;
+            },
+        };
+        const lo = tree.firstToken(node);
+        const hi = tree.lastToken(node);
+        if (lo > decl or hi < decl or lo < first) continue;
+        first = lo;
+        last = hi;
+        ordered = block;
+    }
+    return use >= first and use <= last and (!ordered or decl < use);
+}
+
 /// The `@min` call `node` is, when one of its operands is comptime-known.
-fn boundedMin(tree: *const Ast, consts: *const std.StringHashMapUnmanaged(void), node: Ast.Node.Index) bool {
+fn boundedMin(tree: *const Ast, consts: *const Consts, node: Ast.Node.Index) bool {
     const n = strip(tree, node);
     switch (tree.nodeTag(n)) {
         .builtin_call_two, .builtin_call_two_comma, .builtin_call, .builtin_call_comma => {},
@@ -38,19 +68,25 @@ fn boundedMin(tree: *const Ast, consts: *const std.StringHashMapUnmanaged(void),
     for (params) |p| {
         const q = strip(tree, p);
         if (isIntLiteral(tree, q)) return true;
-        if (tree.nodeTag(q) == .identifier and consts.contains(tree.tokenSlice(tree.nodeMainToken(q)))) return true;
+        if (tree.nodeTag(q) != .identifier) continue;
+        const use = tree.nodeMainToken(q);
+        const decls = consts.get(tree.tokenSlice(use)) orelse continue;
+        for (decls.items) |decl| if (inScope(tree, decl, use)) return true;
     }
     return false;
 }
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
-    var consts: std.StringHashMapUnmanaged(void) = .empty;
+    var consts: Consts = .empty;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
         const decl = tree.fullVarDecl(node) orelse continue;
         if (tree.tokenTag(decl.ast.mut_token) != .keyword_const) continue;
         const init = decl.ast.init_node.unwrap() orelse continue;
-        if (isIntLiteral(tree, init)) try consts.put(arena, tree.tokenSlice(decl.ast.mut_token + 1), {});
+        if (!isIntLiteral(tree, init)) continue;
+        const gop = try consts.getOrPut(arena, tree.tokenSlice(decl.ast.mut_token + 1));
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(arena, decl.ast.mut_token + 1);
     }
     var owners: ?std.ArrayList(rule.Owner) = null;
     for (0..tree.nodes.len) |i| {

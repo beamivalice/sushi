@@ -348,7 +348,8 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   `cache-room` flags `roomFor` outside `mlx_pages.zig` and `src/tensor/`: the constructor that makes a cache buffer takes
   the engine's room for it once, as admission bills it.
   `min-narrowed-arith` flags `*`, `+` or `<<` between an integer literal and a `@min` with a comptime-known operand (a
-  literal, or a `const` initialised by one): the result has the bound's width ([Zig](engine-mlx-gotchas.md#zig)).
+  literal, or a `const` initialised by one that is in scope there: a name another fn, block or test gives a const of
+  its own is not one): the result has the bound's width ([Zig](engine-mlx-gotchas.md#zig)).
   `yield-wait-unbounded` flags a `while` whose body is `std.Thread.yield()` and that counts nothing
   ([how a test is built](#how-a-test-is-built)).
 - `tests/guards/lint.allow` holds `<rule> <file>:<fn> <reason>`, one per line, for a hit that is deliberate. An entry

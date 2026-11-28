@@ -1025,6 +1025,22 @@ tree
 printf '%s\n' 'const KEYS_MAX: u64 = 4095;' 'fn rebuild(keys: u64, heads: u64, cap: u64, x: f32) u64 {' '    _ = 2.0 * @min(x, 1.0);' '    const mask: u64 = 1 << @min(keys, 63);' '    return mask + 2 * @as(u64, @min(keys, KEYS_MAX)) * heads + heads * @min(keys, KEYS_MAX) + 2 * @min(keys, cap);' '}' > "$TMP/t/src/p.zig"
 expect_green "a widened @min, a literal shifted by @min, a runtime factor beside it, a runtime bound, and floats"
 
+# A const is the bound only where it is in scope: another fn's, container's, block's or test's const of the same name is not.
+tree
+printf '%s\n' 'fn held() u64 {' '    const cap = 4095;' '    return cap;' '}' 'fn rebuild(keys: u64, cap: u64) u64 {' '    return 2 * @min(keys, cap);' '}' \
+  'const S = struct {' '    const span = 16;' '    fn whole() u64 {' '        return span;' '    }' '};' \
+  'fn tail(n: u64, span: u64, xs: []const u64) u64 {' '    var t: u64 = @min(n, span) + 31;' '    {' '        const k = 4;' '        t += k;' '    }' \
+  '    for (xs) |k| t += 2 * @min(n, k);' '    return t;' '}' 'test "t" {' '    const keys = 3;' '    _ = keys;' '}' > "$TMP/t/src/p.zig"
+expect_green "a runtime bound named as a const of another fn, container, block or test"
+
+tree
+printf '%s\n' 'fn rebuild(keys: u64) u64 {' '    return 2 * @min(keys, KEYS_MAX);' '}' 'const KEYS_MAX = 4095;' \
+  'fn tail(n: u64, on: bool) u64 {' '    const span = 1024;' '    if (on) {' '        return @min(n, span) + 31;' '    }' '    return 0;' '}' \
+  'const S = struct {' '    fn shift(n: u64) u64 {' '        return @min(n, bits) << 1;' '    }' '    const bits = 63;' '};' > "$TMP/t/src/p.zig"
+expect_red "a const of the file declared after its use" "src/p.zig:2:14 \[min-narrowed-arith\] rebuild: '\*'"
+expect_red "a const of an enclosing block" "src/p.zig:8:[0-9]* \[min-narrowed-arith\] tail: '+'"
+expect_red "a const of the fn's own container" "src/p.zig:14:[0-9]* \[min-narrowed-arith\] shift: '<<'"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \
