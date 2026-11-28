@@ -97,6 +97,7 @@ test {
     _ = @import("prefill_plan.zig");
     _ = @import("sampler.zig");
     _ = @import("trunk.zig");
+    _ = @import("trunk_test.zig");
     _ = @import("model_handle.zig");
     _ = @import("mlx_util.zig");
     _ = @import("arm_trial.zig");
