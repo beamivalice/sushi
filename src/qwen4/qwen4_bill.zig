@@ -47,20 +47,23 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const attn_layers: u64 = config.attnCacheLayerCount();
     const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| attn_layers;
     const trunk_kv = bills.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
-    const trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
+    const has_qsa = config.indexer_budget > 0 and config.indexer_head_dim > 0;
+    // `qwen4_store.ensureQsaLayerFixed` allocates primary + alt QSA pooled banks and raw key rings per layer.
+    const trunk_qsa = 2 *| config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
     const has_mtp = bills.mtpHeadDefaultOn(config);
-    const head_kv = if (has_mtp) headKvPerToken(config) orelse 0 else 0;
-    const head_qsa = if (has_mtp) trunk_qsa / @max(attn_layers, 1) else 0;
+    const head_bits: u64 = if (has_mtp and qwen4_forward.mtpHeadKvQuantEnabled()) kv_bits else 16;
+    const head_kv = if (has_mtp and attn_layers > 0) bills.kvBytesPerTokenAtBits(config.kvBytesPerToken() / attn_layers, head_bits) else 0;
+    const head_qsa = if (has_mtp and attn_layers > 0) trunk_qsa / attn_layers else 0;
 
     const raw_rate = trunk_kv +| trunk_qsa +| head_kv +| head_qsa;
     const rate = @max(raw_rate +| (std.math.divCeil(u64, raw_rate, pool_class.steps) catch unreachable), 1);
 
     const kv_floor = kv_cache.KVCache.chunk_step *| (trunk_kv +| head_kv);
     const has_score = config.qsaScoreBankBytesPerToken() > 0;
-    const qsa_blk_row = config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) * 4 else 0);
+    const qsa_blk_row = if (has_qsa) 2 *| config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) * 4 else 0) else 0;
     const qsa_layers = attn_layers + @as(u64, if (has_mtp) 1 else 0);
     const qsa_floor = kv_cache.KVCache.chunk_step *| qsa_layers *| qsa_blk_row;
-    const qsa_rings = config.qsaRingBytes() +| (if (has_mtp) headQsaRing(config) orelse 0 else 0);
+    const qsa_rings = 2 *| (config.qsaRingBytes() +| (if (has_mtp) headQsaRing(config) orelse 0 else 0));
 
     const dk: u64 = config.linear_key_head_dim;
     const dv: u64 = config.linear_value_head_dim;
@@ -79,11 +82,10 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (max_verify *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 2 *| max_verify *| hv *| 2) +|
         (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
 
-    const head_bits = if (has_mtp) headKvBits(config) orelse 16 else 16;
     const kv_bufs: u64 = @as(u64, if (kv_bits >= 16) 2 else 6) * attn_layers +
         (if (has_mtp) @as(u64, if (head_bits >= 16) 2 else 6) else 0);
-    const qsa_bufs: u64 = if (config.indexer_budget > 0 and config.indexer_head_dim > 0)
-        qsa_layers * (2 + @as(u64, if (has_score) 1 else 0))
+    const qsa_bufs: u64 = if (has_qsa)
+        qsa_layers * (4 + @as(u64, if (has_score) 1 else 0))
     else
         0;
     const ssm_bufs: u64 = linear_layers * (4 + @as(u64, if (has_mtp) 4 else 0)) +

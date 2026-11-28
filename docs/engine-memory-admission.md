@@ -598,13 +598,14 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   (`ModelBillPastBudget`).
 - **Context, closed form**: `ctx = (B - model bill - fixed - points - forward) / per_token`, capped by the model's
   default context, else its window (`ledger.contextFor`, `bills.ledgerContext`). The arch states the terms as upper
-  bounds of its request bill at every reach (`hy4_ledger.ledgerTerms`: the state's rate as its stores hold it, both the
-  grow slack and the pool's size class counted; the fixed blocks; the restore points; the prefill forward the pool still
-  runs). The seal computes the context once and keeps it on the ledger (`Ledger.context`, which `memoryContextAtChunk`
-  returns). An explicit `--ctx-size`, the model's `ctx_size` or a context a session pinned that the seal's lines no longer
-  hold (the warm's static and pipelines were unknown to the chunk's choice) refuses the load there (`ContextDoesNotFit`),
-  naming its source, the numbers, the context that fits and the widest narrower chunk that holds it (measured dry from
-  the plans). The auto context is pinned at the seal.
+  bounds of its request bill at every reach (`hy4_ledger.ledgerTerms`, `dsv41_bill.ledgerTerms`, `qwen4_bill.ledgerTerms`:
+  every persistent and rotating/alt pool buffer `reserveFor` allocates — including Qwen4's `qsa_key_alt` and
+  `qsa_pooled_alt` — priced at the passed `kv_bits`, with grow slack and pool size-class rounding). The seal computes the
+  context once and keeps it on the ledger (`Ledger.context`, which `memoryContextAtChunk` returns). An explicit `--ctx-size`,
+  the model's `ctx_size` or a context a session pinned that the seal's lines no longer hold (the warm's static and pipelines
+  were unknown to the chunk's choice) refuses the load there (`ContextDoesNotFit`), naming its source, the numbers, the
+  context that fits and the widest narrower chunk that holds it (measured dry from the plans). The auto context is pinned
+  at the seal.
 - **Chunk** (D4): the context first at the narrowest candidate's terms, then the widest candidate whose arena bound
   and request at that context fit the room (`bills.chooseLedgerPrefillChunk`, the arena priced in whole pages, as
   Metal allocates it); none refuses the load with the numbers.
