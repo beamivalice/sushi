@@ -32,9 +32,42 @@ const so_nosigpipe: c_int = 0x1022;
 
 extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
 
+fn hasHeaderCtl(s: []const u8) bool {
+    for (s) |b| if (b == '\r' or b == '\n' or b == 0) return true;
+    return false;
+}
+
+fn parseHexStrict(s: []const u8) ?usize {
+    if (s.len == 0) return null;
+    var val: usize = 0;
+    for (s) |b| {
+        const d: usize = switch (b) {
+            '0'...'9' => b - '0',
+            'a'...'f' => b - 'a' + 10,
+            'A'...'F' => b - 'A' + 10,
+            else => return null,
+        };
+        val = std.math.mul(usize, val, 16) catch return null;
+        val = std.math.add(usize, val, d) catch return null;
+    }
+    return val;
+}
+
+fn parseDecStrict(s: []const u8) ?usize {
+    if (s.len == 0) return null;
+    var val: usize = 0;
+    for (s) |b| {
+        if (b < '0' or b > '9') return null;
+        val = std.math.mul(usize, val, 10) catch return null;
+        val = std.math.add(usize, val, b - '0') catch return null;
+    }
+    return val;
+}
+
 pub fn parseUrl(url: []const u8) ?ParsedUrl {
     const prefix = "http://";
     if (!std.mem.startsWith(u8, url, prefix)) return null;
+    for (url) |b| if (b <= 0x20 or b == 0x7f) return null;
     const rest = url[prefix.len..];
     const slash = std.mem.indexOfScalar(u8, rest, '/');
     const authority = if (slash) |i| rest[0..i] else rest;
@@ -206,7 +239,7 @@ fn chunkedAdvance(raw: []const u8, pos: *usize) ChunkStatus {
         const size_line = raw[i..crlf];
         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
         const trimmed = std.mem.trim(u8, size_line[0..semi], " \t");
-        const chunk_len = std.fmt.parseInt(usize, trimmed, 16) catch return .malformed;
+        const chunk_len = parseHexStrict(trimmed) orelse return .malformed;
         const data_start = crlf + 2;
         if (chunk_len == 0) {
             // Terminating chunk ends with empty trailer line ("\r\n") or trailers followed by "\r\n\r\n".
@@ -231,15 +264,24 @@ fn chunkedAdvance(raw: []const u8, pos: *usize) ChunkStatus {
 
 pub fn decodeChunked(a: std.mem.Allocator, raw: []const u8) ?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    var ok = false;
+    defer if (!ok) out.deinit(a);
     var i: usize = 0;
     while (i < raw.len) {
         const crlf = std.mem.indexOfPos(u8, raw, i, "\r\n") orelse return null;
         const size_line = raw[i..crlf];
         const semi = std.mem.indexOfScalar(u8, size_line, ';') orelse size_line.len;
         const trimmed = std.mem.trim(u8, size_line[0..semi], " \t");
-        const chunk_len = std.fmt.parseInt(usize, trimmed, 16) catch return null;
+        const chunk_len = parseHexStrict(trimmed) orelse return null;
         i = crlf + 2;
-        if (chunk_len == 0) return out.items;
+        if (chunk_len == 0) {
+            const has_empty_trailer = i + 2 <= raw.len and raw[i] == '\r' and raw[i + 1] == '\n';
+            const has_trailers = !has_empty_trailer and std.mem.indexOfPos(u8, raw, i, "\r\n\r\n") != null;
+            if (!has_empty_trailer and !has_trailers) return null;
+            const owned = out.toOwnedSlice(a) catch return null;
+            ok = true;
+            return owned;
+        }
         if (chunk_len > max_body_bytes - out.items.len) return null;
         if (i + chunk_len + 2 > raw.len) return null;
         out.appendSlice(a, raw[i .. i + chunk_len]) catch return null;
@@ -254,7 +296,10 @@ fn parseStatus(line: []const u8) ?u16 {
     const sp = std.mem.indexOfScalar(u8, line, ' ') orelse return null;
     const after = std.mem.trimStart(u8, line[sp + 1 ..], " ");
     if (after.len < 3) return null;
-    return std.fmt.parseInt(u16, after[0..3], 10) catch null;
+    if (after.len > 3 and after[3] != ' ') return null;
+    const code = parseDecStrict(after[0..3]) orelse return null;
+    if (code < 100 or code > 599) return null;
+    return @intCast(code);
 }
 
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
@@ -299,6 +344,8 @@ pub fn fetch(
     timeout_ms: i64,
 ) Outcome {
     const u = parseUrl(url) orelse return .failed;
+    if (origin) |o| if (hasHeaderCtl(o)) return .failed;
+    if (hasHeaderCtl(auth)) return .failed;
     const deadline_ms = monoMs() + @max(timeout_ms, 1);
 
     const fd = switch (connectAddr(u, deadline_ms)) {
@@ -337,6 +384,7 @@ pub fn fetch(
 
         if (header_end == null) {
             if (std.mem.indexOf(u8, raw.items, "\r\n\r\n")) |idx| {
+                if (idx > max_header_bytes) return .failed;
                 header_end = idx + 4;
                 const head = raw.items[0..idx];
                 var lines = std.mem.splitSequence(u8, head, "\r\n");
@@ -346,8 +394,10 @@ pub fn fetch(
                     const name = std.mem.trim(u8, line[0..colon], " \t");
                     const val = std.mem.trim(u8, line[colon + 1 ..], " \t");
                     if (std.ascii.eqlIgnoreCase(name, "content-length")) {
-                        content_length = std.fmt.parseInt(usize, val, 10) catch return .failed;
-                        if (content_length.? > max_body_bytes) return .failed;
+                        const cl = parseDecStrict(val) orelse return .failed;
+                        if (cl > max_body_bytes) return .failed;
+                        if (content_length) |prev| if (prev != cl) return .failed;
+                        content_length = cl;
                     } else if (std.ascii.eqlIgnoreCase(name, "transfer-encoding")) {
                         if (containsIgnoreCase(val, "chunked")) chunked = true;
                     }
@@ -501,4 +551,72 @@ test "http_local: live loopback GET, POST, conn_refused, and timeout" {
 
     const r3 = fetch(arena.allocator(), .GET, url, null, "", "", 120);
     try std.testing.expectEqual(Outcome.failed, r3);
+}
+
+test "http_local: decodeChunked refuses truncated terminators, signed/underscore sizes, and leaks nothing on failure" {
+    const a = std.testing.allocator;
+    try std.testing.expect(decodeChunked(a, "0\r\n") == null);
+    try std.testing.expect(decodeChunked(a, "5\r\nhello\r\n0\r\n") == null);
+    try std.testing.expect(decodeChunked(a, "5\r\nhello\r\n0\r\nX-Trail: 1\r\n") == null);
+    try std.testing.expect(decodeChunked(a, "+5\r\nhello\r\n0\r\n\r\n") == null);
+    try std.testing.expect(decodeChunked(a, "1_0\r\n0123456789abcdef\r\n0\r\n\r\n") == null);
+
+    var pos: usize = 0;
+    try std.testing.expectEqual(ChunkStatus.malformed, chunkedAdvance("+5\r\nhello\r\n", &pos));
+    pos = 0;
+    try std.testing.expectEqual(ChunkStatus.malformed, chunkedAdvance("1_0\r\n0123456789abcdef\r\n", &pos));
+
+    const with_trail = decodeChunked(a, "5\r\nhello\r\n0\r\nX-Trail: 1\r\n\r\n").?;
+    defer a.free(with_trail);
+    try std.testing.expectEqualStrings("hello", with_trail);
+}
+
+test "http_local: rejects malformed status lines, header injection, conflicting Content-Length, and truncated chunked replies" {
+    try std.testing.expect(parseStatus("HTTP/1.1 +20 OK") == null);
+    try std.testing.expect(parseStatus("HTTP/1.1 200garbage") == null);
+    try std.testing.expect(parseStatus("HTTP/1.1 050 OK") == null);
+    try std.testing.expectEqual(@as(?u16, 200), parseStatus("HTTP/1.1 200"));
+    try std.testing.expect(parseUrl("http://127.0.0.1:8080/a\r\nX-Inject: 1") == null);
+    try std.testing.expect(parseUrl("http://127.0.0.1:8080/has space") == null);
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(Outcome.failed, fetch(arena.allocator(), .GET, "http://127.0.0.1:1/health", null, "Bearer tok\r\nX-Bad: 1", "", 200));
+    try std.testing.expectEqual(Outcome.failed, fetch(arena.allocator(), .GET, "http://127.0.0.1:1/health", "http://bad\norigin", "", "", 200));
+
+    const srv = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    try std.testing.expect(srv >= 0);
+    defer _ = std.c.close(srv);
+    var saddr: std.c.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7f000001) };
+    var salen: std.c.socklen_t = @sizeOf(@TypeOf(saddr));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.bind(srv, @ptrCast(&saddr), salen));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.listen(srv, 4));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.getsockname(srv, @ptrCast(&saddr), &salen));
+    const port = std.mem.bigToNative(u16, saddr.port);
+
+    const SrvCtx = struct {
+        fd: c_int,
+        fn run(self: @This()) void {
+            var buf: [1024]u8 = undefined;
+            const replies = [_][]const u8{
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n",
+            };
+            for (replies) |resp| {
+                const c = std.c.accept(self.fd, null, null);
+                if (c >= 0) {
+                    _ = std.c.read(c, &buf, buf.len);
+                    _ = std.c.write(c, resp.ptr, resp.len);
+                    _ = std.c.close(c);
+                }
+            }
+        }
+    };
+    const th = try std.Thread.spawn(.{}, SrvCtx.run, .{SrvCtx{ .fd = srv }});
+    defer th.join();
+
+    var ub: [64]u8 = undefined;
+    const url = try std.fmt.bufPrint(&ub, "http://127.0.0.1:{d}/test", .{port});
+    try std.testing.expectEqual(Outcome.failed, fetch(arena.allocator(), .GET, url, null, "", "", 2000));
+    try std.testing.expectEqual(Outcome.failed, fetch(arena.allocator(), .GET, url, null, "", "", 2000));
 }

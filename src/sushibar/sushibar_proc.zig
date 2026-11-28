@@ -166,7 +166,7 @@ const Bound = struct { port: u16, addr: logic.Addr };
 fn listeningSocket(pid: i32, fd: i32) ?Bound {
     var info: [socket_info_cap]u8 align(8) = undefined;
     const n = proc_pidfdinfo(pid, fd, proc_pidfdsocketinfo, &info, socket_info_cap);
-    if (n < off_lport + 2) return null;
+    if (n < off_laddr + 16) return null;
     const family = std.mem.readInt(i32, info[off_family..][0..4], builtin.cpu.arch.endian());
     const kind = std.mem.readInt(i32, info[off_kind..][0..4], builtin.cpu.arch.endian());
     if (kind != sockinfo_tcp or (family != 2 and family != 30)) return null;
