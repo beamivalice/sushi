@@ -109,9 +109,9 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
 /// The load ends or fails: its ledger goes with it.
 pub fn close(config: *ModelConfig) void {
     const l = config.static_ledger orelse return;
+    config.static_ledger = null;
     l.letGo();
     std.heap.c_allocator.destroy(l);
-    config.static_ledger = null;
 }
 
 /// The load's warm ended: its plans are built and its pool keeps only what the load made. Its model bill is committed
@@ -274,6 +274,50 @@ pub fn holdBill(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, 
 const too_big = "This request does not fit in this model's memory budget; nothing ran.\nTo serve it:\n- Lower max_tokens, shorten the prompt or send fewer or smaller images.";
 const must_wait = "This request fits this model's memory budget only once the running request ends; nothing ran.\nTo serve it:\n- Retry once the running request ends.";
 
+/// Bytes held parked in `entry.prefix_cache` (non-checked-out RAM entries plus SSD-tier held points waiting in RAM).
+/// Checked-out entries belong to an active slot already reserved on `.state` and are never evicted on admission.
+fn hotCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
+    const hc = if (entry.prefix_cache) |*p| p else return 0;
+    var total: u64 = 0;
+    for (hc.entries.items) |e| {
+        if (e.checkout == null) total +|= e.kv_bytes;
+    }
+    if (hc.disk) |*d| total +|= d.held_bytes;
+    return total;
+}
+
+/// All parked state bytes a model holds on the static ledger: arch-owned parked state plus unpinned hot-cache RAM.
+pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
+    return sched.parkedStateBytes(entry) +| hotCacheParkedBytes(entry);
+}
+
+/// Releases arch-owned parked state, flushes any SSD-held points out of RAM, and evicts non-checked-out RAM prefix
+/// cache entries so admission can reclaim `.parked` memory.
+fn releaseParked(entry: *model_registry.LoadedModel) void {
+    sched.releaseParked(entry);
+    if (entry.prefix_cache) |*hc| {
+        if (hc.disk) |*d| {
+            if (d.held.items.len > 0) {
+                if (entry.handle) |h| d.flushHeld("admission", @import("arch/handle.zig").stream(h));
+            }
+        }
+        var evicted = false;
+        while (hc.evictOneLruProgress("admission", null)) evicted = true;
+        if (evicted) @import("mlx.zig").engine.trim();
+    }
+}
+
+/// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
+pub fn syncParked(entry: *model_registry.LoadedModel) void {
+    const config = entry.config orelse return;
+    const l = config.static_ledger orelse return;
+    const was = l.of(.parked);
+    const now = parkedBytes(entry);
+    if (was == now) return;
+    l.replace(&.{.{ .parked, was }}, .parked, now);
+    l.publish();
+}
+
 /// The request in `slot` begins its prefill on a load on the ledger: its reservation is admitted on the ledger's lines
 /// (`ledger.decide`), the parked state released when it must be, the reservation taken, and free RAM read as a gate that
 /// can only refuse. Inference thread, before the request allocates anything, its encode included.
@@ -290,8 +334,9 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
     switch (verdict) {
         .admit => {},
         .release_parked => {
-            sched.releaseParked(slot.model);
-            l.release(.parked, s.of(.parked));
+            releaseParked(slot.model);
+            const after = parkedBytes(slot.model);
+            l.replace(&.{.{ .parked, s.of(.parked) }}, .parked, after);
             l.publish();
         },
         // One request runs a load on the ledger at a time and the scheduler holds the next behind it, so a wait here is
@@ -317,7 +362,7 @@ fn refuse(text: []const u8) error{PrefillDoesNotFit} {
 
 /// The request in `slot` ended on the inference thread (finished, failed, cancelled), or its slot is cleaned up (a client
 /// that left mid-decode never reaches the first): its reservation and the state it took over give way to what the model
-/// now parks for the next one (`sched.parkedStateBytes`), in one step. A slot that holds no reservation (never
+/// now parks for the next one (`parkedBytes`), in one step. A slot that holds no reservation (never
 /// admitted, or already ended) changes nothing. State held past the bill is said, by name.
 pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     const config = slot.model.config orelse return;
@@ -326,10 +371,10 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     slot.ledger = null;
     l.release(.media, r.media);
     const was = l.of(.parked);
-    const held = sched.parkedStateBytes(slot.model);
+    const held = parkedBytes(slot.model);
     if (held > r.state() +| was) log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
-    const committed = l.snapshot().committed;
     l.replace(&.{ .{ .state, r.state() }, .{ .parked, was } }, .parked, held);
+    const committed = l.snapshot().committed;
     l.publish();
     log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb() });
 }

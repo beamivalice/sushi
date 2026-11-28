@@ -436,6 +436,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
             // After the flush, so this turn's entry is the MRU one and any entry spilled
             // already has a complete copy to spill into.
             hc.spillIdleEntries(s);
+            @import("static_bill.zig").syncParked(slot.model);
             publishHotCacheResidency(sch);
             logDiskUsage(slot.model);
         }

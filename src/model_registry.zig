@@ -503,6 +503,7 @@ pub const LoadedModel = struct {
             self.chat_config = null;
         }
         if (self.config) |c| {
+            @import("static_bill.zig").close(c);
             c.deinit(self.allocator);
             self.allocator.destroy(c);
             self.config = null;

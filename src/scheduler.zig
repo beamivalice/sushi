@@ -3204,9 +3204,11 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
 }
 
 /// A cancelled decode-phase slot commits at the cull when its state is not the slot's own, or is reset right after
-/// (`sched.commitsAtCull`): the next exclusive request is admitted as soon as the slot leaves `decoding`.
+/// (`sched.commitsAtCull`), or its model runs on the static ledger (so `static_bill.requestEnded` observes the
+/// committed prefix-cache entry before releasing the slot's reservation).
 fn commitsAtCull(s: *const Slot) bool {
     if (!sched_policy.cancelOpen(s.cancelled.load(.acquire), s.finished, s.error_code != null)) return false;
+    if (s.model.config) |c| if (c.static_ledger != null) return true;
     return sched.commitsAtCull(s);
 }
 

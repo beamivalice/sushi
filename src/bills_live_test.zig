@@ -1100,3 +1100,130 @@ test "a served load whose memory sizes its prefill width below a given min refus
     };
     return error.TestExpectedRefusal;
 }
+
+test "static bill: LoadedModel.deinit closes static_ledger and clears unseen_total without leaking" {
+    const a = testing.allocator;
+    const ledger = @import("ledger.zig");
+    const model_registry = @import("model_registry.zig");
+    const ModelConfig = @import("model.zig").ModelConfig;
+    const before_unseen = ledger.unseenBeside(null);
+    var lm = try a.create(model_registry.LoadedModel);
+    lm.* = .{
+        .allocator = a,
+        .id = try a.dupe(u8, "test-leak"),
+        .path = try a.dupe(u8, "/tmp/test-leak"),
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = try a.create(ModelConfig),
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    lm.config.?.* = .{};
+    const l = try std.heap.c_allocator.create(ledger.Ledger);
+    l.* = .{};
+    l.setBudget(4 << 30);
+    l.holdWhole(1 << 30);
+    lm.config.?.static_ledger = l;
+    try testing.expectEqual(before_unseen + (3 << 30), ledger.unseenBeside(null));
+    lm.deinit();
+    a.destroy(lm);
+    try testing.expectEqual(before_unseen, ledger.unseenBeside(null));
+}
+
+test "static bill: HotPrefixCache RAM entries are billed as parked and evicted on release_parked while keeping checked-out entries" {
+    const a = testing.allocator;
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+    const model_registry = @import("model_registry.zig");
+    const scheduler_mod = @import("scheduler.zig");
+    const pc = @import("prefix_cache.zig");
+    const ModelConfig = @import("model.zig").ModelConfig;
+
+    var cfg: ModelConfig = .{};
+    var l: ledger.Ledger = .{};
+    const budget: u64 = 100 << 20;
+    l.setBudget(budget);
+    l.terms = .{ .per_token = 1 << 20, .fixed = 0 };
+    try l.reserve(.weights, 40 << 20, null);
+    cfg.static_ledger = &l;
+
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 0);
+    errdefer hc.deinit();
+    const tok1 = try a.dupe(u32, &.{ 1, 2, 3 });
+    try hc.entries.append(a, .{
+        .tokens = tok1,
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 3, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 35 << 20,
+    });
+    const tok2 = try a.dupe(u32, &.{ 4, 5, 6 });
+    try hc.entries.append(a, .{
+        .tokens = tok2,
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 3, .allocator = a, .config = .dense },
+        .last_used = 2,
+        .quant_config = .dense,
+        .kv_bytes = 15 << 20,
+        .checkout = .{ .slot = 1, .kind = .whole },
+    });
+    hc.current_kv_bytes = 50 << 20;
+
+    var lm: model_registry.LoadedModel = .{
+        .allocator = a,
+        .id = "qwen4-test",
+        .path = "/tmp/qwen4-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = hc,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+
+    // Request ends: ledger must bill the 35 MiB non-checked-out RAM entry on `.parked` (ignoring the checked-out 15 MiB entry).
+    try l.reserve(.state, 10 << 20, null);
+    var slot = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+    slot.ledger = .{ .reach = 10 << 20 };
+    static_bill.requestEnded(&slot);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+    try testing.expectEqual(@as(u64, 35 << 20), l.of(.parked));
+
+    // Next request needs 40 MiB (committed 75 MiB + 40 MiB > 100 MiB budget, but fits once 35 MiB parked is released).
+    // Note: checked-out entry must NOT be evicted!
+    var slot2 = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+    var prompt40: [32]u32 = @splat(1);
+    slot2.full_prompt = &prompt40;
+    slot2.max_tokens = 8;
+    try static_bill.admit(&slot2);
+    defer static_bill.requestEnded(&slot2);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(usize, 1), lm.prefix_cache.?.entries.items.len);
+    try testing.expect(lm.prefix_cache.?.entries.items[0].checkout != null);
+}
