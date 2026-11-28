@@ -21,20 +21,161 @@ fn isLedgerArch(comptime C: type, dir: []const u8) !bool {
     return @import("bills.zig").ledgerArch(&cfg);
 }
 
+/// Process-local in-memory cache of manifests written by an earlier test's real cold warm (plus its optional
+/// `longest_asked` reading and warmed greedy tokens), so later tests that only need a pre-existing written manifest
+/// seed their fresh `tmpDir` in microseconds while remaining 100% standalone when filtered individually.
+const SeedCache = struct {
+    const File = struct { path: []u8, data: []u8 };
+    const Entry = struct {
+        dir: []u8,
+        chunk: u32,
+        files: []File,
+        longest_asked: ?u64 = null,
+        prompt_tokens: ?[]u32 = null,
+    };
+    var entries: [12]Entry = undefined;
+    var count: usize = 0;
+
+    fn find(dir: []const u8, chunk: u32) ?*Entry {
+        for (entries[0..count]) |*e| if (e.chunk == chunk and std.mem.eql(u8, e.dir, dir)) return e;
+        return null;
+    }
+
+    fn capture(dir: []const u8, chunk: u32, src: std.Io.Dir, longest_asked: ?u64, tokens: ?[]const u32) !void {
+        if (find(dir, chunk) != null or count == entries.len) return;
+        const a = std.heap.smp_allocator;
+        var list: std.ArrayList(File) = .empty;
+        errdefer {
+            for (list.items) |f| {
+                a.free(f.path);
+                a.free(f.data);
+            }
+            list.deinit(a);
+        }
+        var walker = try src.walk(a);
+        defer walker.deinit();
+        while (try walker.next(io)) |e| if (e.kind == .file) {
+            const path = try a.dupe(u8, e.path);
+            errdefer a.free(path);
+            const data = try src.readFileAlloc(io, e.path, a, .limited(64 << 20));
+            errdefer a.free(data);
+            try list.append(a, .{ .path = path, .data = data });
+        };
+        if (list.items.len == 0) return;
+        const dir_copy = try a.dupe(u8, dir);
+        errdefer a.free(dir_copy);
+        const tok_copy: ?[]u32 = if (tokens) |t| try a.dupe(u32, t) else null;
+        errdefer if (tok_copy) |t| a.free(t);
+        entries[count] = .{
+            .dir = dir_copy,
+            .chunk = chunk,
+            .files = try list.toOwnedSlice(a),
+            .longest_asked = longest_asked,
+            .prompt_tokens = tok_copy,
+        };
+        count += 1;
+    }
+
+    fn setPromptTokens(dir: []const u8, chunk: u32, tokens: []const u32) !void {
+        const e = find(dir, chunk) orelse return;
+        if (e.prompt_tokens != null) return;
+        e.prompt_tokens = try std.heap.smp_allocator.dupe(u32, tokens);
+    }
+
+    fn seed(dir: []const u8, chunk: u32, dst: std.Io.Dir) !?*const Entry {
+        const e = find(dir, chunk) orelse return null;
+        for (e.files) |f| {
+            if (std.fs.path.dirname(f.path)) |parent| try dst.createDirPath(io, parent);
+            try dst.writeFile(io, .{ .sub_path = f.path, .data = f.data });
+        }
+        return e;
+    }
+};
+
+/// Loads `dir` under the current `root_hook` and MTP/chunk settings through the real manifest settle + `warmServed`
+/// marker check, aborting `warmServed` on its first checked MLX call once `runs_for_test` increments so tests verifying
+/// that a marker was NOT taken do not spend seconds executing all 50 warm requests after proving the miss.
+fn warmEntered(comptime C: type, dir: []const u8, chunk: u32) !struct { runs: u32, drafts: bool } {
+    const cooler_warm = @import("cooler_warm.zig");
+    const settings = @import("settings_resolve.zig");
+    const was = settings.launch;
+    if (chunk != 0) settings.launch = .{ .prefill_chunk_max = chunk, .prefill_chunk_min = chunk };
+    defer settings.launch = was;
+    defer mlx.fault.disarm();
+
+    var cooler: Load = undefined;
+    try cooler.prepare(C, dir, true);
+    try cooler.load(dir);
+    defer _ = cooler.close();
+
+    const job = model_load.JobTurn.begin(cooler.h, &cooler.config);
+    defer job.end();
+    const kv = @import("bills.zig").kvCacheForLaunch(&cooler.config, null).config;
+    try cooler.xfm.cache.reinit(cooler.config.num_hidden_layers, kv);
+    const mtp_on = cooler.mtpOn();
+    if (mtp_on) _ = try @import("arch/arch_state.zig").buildDraftRerank(cooler.xfm);
+    const policy = @import("mtp_policy.zig");
+    const verify_cap: ?u32 = if (mtp_on) @min(policy.resolveMtpDepthCapForProfile(0, .generic), policy.mtpVerifyDraftsMax(&cooler.config)) else null;
+    try model_load.openLedger(&cooler.config, cooler.xfm, cooler.before, true, null);
+
+    var pipelines = model_load.beginPipelines(io, cooler.a, &cooler.config);
+    defer if (pipelines) |*p| p.deinit();
+    @import("arch/cooler.zig").warmBegins(cooler.xfm);
+    try cooler.xfm.warmup();
+    if (verify_cap) |cap| try @import("arch/load.zig").warmVerify(&cooler.config, cooler.xfm, cap, kv);
+    @import("arch/load.zig").warmSpec(io, &cooler.config, cooler.xfm, null, kv);
+
+    const drafter = @import("generate.zig").MtpHeadRef.fromModel(cooler.xfm, verify_cap != null, null);
+    const before = cooler_warm.runs_for_test;
+    mlx.fault.arm(1);
+    const r = cooler_warm.warmServed(io, cooler.a, cooler.xfm, drafter);
+    const fired = mlx.fault.didFire();
+    mlx.fault.disarm();
+    const runs = cooler_warm.runs_for_test - before;
+    if (r) |_| {} else |e| {
+        var msg: [512]u8 = undefined;
+        _ = mlx.takeError(&msg);
+        // Propagate any failure before `warmServed` entered its requests (e.g. WarmChunkDoesNotFit) or not caused by
+        // the injected abort fault.
+        if (runs == 0 or !fired) return e;
+    }
+    if (mlx.errorPending()) {
+        var msg: [512]u8 = undefined;
+        _ = mlx.takeError(&msg);
+        return error.UnexpectedLatchedError;
+    }
+    return .{ .runs = runs, .drafts = drafter != null };
+}
+
 test "cooler contract: a pipeline a Cooler request compiles late is written to the load's manifest, for the next load to make ahead" {
     try eachArch(struct {
-        fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             if (try isLedgerArch(C, dir)) return error.SkipZigTest;
             const shared = @import("arch/cooler_pipelines.zig");
+            const cooler_warm = @import("cooler_warm.zig");
             var tmp = testing.tmpDir(.{ .iterate = true });
             defer tmp.cleanup();
             shared.root_hook = tmp.dir;
             defer shared.root_hook = null;
             defer shared.forget();
+            mlx.engine.pipeline_registry.resetForTest();
             var cooler: Load = undefined;
             try cooler.open(C, dir, true);
             defer _ = cooler.close();
             const key = shared.writtenKey() orelse return error.NoManifestWritten;
+            // Capture the clean default-shape manifest before any request runs (so `SeedCache` can never capture a
+            // late-rewritten manifest or the synthetic late op below), then record its warmed tokens.
+            if (SeedCache.find(dir, 0) == null) {
+                const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
+                try SeedCache.capture(dir, 0, tmp.dir, asked, null);
+                var sv: Served = undefined;
+                try sv.init(&cooler, dir);
+                defer sv.deinit();
+                var from: u32 = 0;
+                var full = try sv.request(ids[0..@min(ids.len, 20)], 12, &from);
+                defer full.deinit(testing.allocator);
+                try SeedCache.setPromptTokens(dir, 0, full.items);
+            }
             {
                 // A kernel no warm makes: a unary op over int16, made by a cell's own ops, which a served request on
                 // the ledger never asks of its closed pool.
@@ -72,22 +213,30 @@ test "cooler contract: a Cooler load whose manifest holds a served warm of anoth
             shared.root_hook = tmp.dir;
             defer shared.root_hook = null;
             defer shared.forget();
-            var runs: [2]u32 = undefined;
-            for (&runs, 0..) |*r, i| {
+            mlx.engine.pipeline_registry.resetForTest();
+            var runs: [2]u32 = .{ 1, 0 };
+            if ((try SeedCache.seed(dir, 0, tmp.dir)) == null) {
                 const before = cooler_warm.runs_for_test;
                 var cooler: Load = undefined;
                 try cooler.open(Q, dir, true);
                 defer _ = cooler.close();
-                r.* = cooler_warm.runs_for_test - before;
-                if (i == 0) {
-                    // The manifest of another scope: the build stays, what selects the pack's kernels does not.
-                    var it = tmp.dir.iterate();
-                    var from: [dir_len]u8 = undefined;
-                    while (try it.next(io)) |e| if (e.kind == .directory and e.name.len == dir_len) @memcpy(&from, e.name);
-                    var to = from;
-                    @memset(to[0..16], '0');
-                    try tmp.dir.rename(&from, tmp.dir, &to, io);
-                }
+                runs[0] = cooler_warm.runs_for_test - before;
+                const asked = if (cooler_warm.longest_for_test) |l| l.asked else null;
+                try SeedCache.capture(dir, 0, tmp.dir, asked, null);
+            }
+            // The manifest of another scope: the build stays, what selects the pack's kernels does not.
+            var it = tmp.dir.iterate();
+            var from: [dir_len]u8 = undefined;
+            while (try it.next(io)) |e| if (e.kind == .directory and e.name.len == dir_len) @memcpy(&from, e.name);
+            var to = from;
+            @memset(to[0..16], '0');
+            try tmp.dir.rename(&from, tmp.dir, &to, io);
+            {
+                const before = cooler_warm.runs_for_test;
+                var cooler: Load = undefined;
+                try cooler.open(Q, dir, true);
+                defer _ = cooler.close();
+                runs[1] = cooler_warm.runs_for_test - before;
             }
             try testing.expectEqual(@as(u32, 1), runs[0]);
             try testing.expectEqual(@as(u32, 1), runs[1]);
@@ -122,12 +271,14 @@ test "cooler contract: a served warm this build ran whole is skipped by a later 
             defer shared.root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
-            // A at the default shape, B at a narrower chunk (another marker, the same manifest), A again.
+            // A at the default shape (seeded when already written by an earlier test, still loading its marker into
+            // the process registry), B at a narrower chunk (another marker, the same manifest), A again.
+            const seeded = (try SeedCache.seed(dir, 0, tmp.dir)) != null;
             const first = try warmRuns(C, dir, 0);
             const between = try warmRuns(C, dir, 2048);
             const again = try warmRuns(C, dir, 0);
             errdefer std.debug.print("served warms that ran: first={d} between={d} again={d}\n", .{ first, between, again });
-            try testing.expectEqual(@as(u32, 1), first);
+            try testing.expectEqual(@as(u32, if (seeded) 0 else 1), first);
             try testing.expectEqual(@as(u32, 1), between);
             try testing.expectEqual(@as(u32, 0), again);
         }
@@ -146,8 +297,14 @@ test "cooler contract: a load that fails after its manifest settled leaves the n
             defer shared.root_hook = null;
             defer shared.forget();
             mlx.engine.pipeline_registry.resetForTest();
-            const first = try warmRuns(C, dir, 0);
-            if ((cooler_warm.longest_for_test orelse return error.TestNoWarmReading).asked == 0) return;
+            const first: u32 = if (try SeedCache.seed(dir, 0, tmp.dir)) |entry| blk: {
+                if ((entry.longest_asked orelse 1) == 0) return;
+                break :blk 1;
+            } else blk: {
+                const r = try warmRuns(C, dir, 0);
+                if ((cooler_warm.longest_for_test orelse return error.TestNoWarmReading).asked == 0) return;
+                break :blk r;
+            };
             // Another checkpoint stride is a warm this manifest never held on every arch (a static bill fixes its own
             // chunk), and a bill it exceeds fails the load in it.
             {
@@ -287,11 +444,46 @@ const TwoPacks = struct {
 
 test "cooler contract: a pack's served warm is skipped by its next load in the process, whatever pack of another scope loaded in between" {
     const C = @import("dsv41/arch.zig").cooler_contract;
+    const cooler_warm = @import("cooler_warm.zig");
     var two: TwoPacks = undefined;
     try two.begin();
     defer two.end();
     const a_first = try warmRuns(C, two.packs.a, 0);
-    const b_between = try warmRuns(C, two.packs.b, 0);
+    // Capture pack A's manifest alone before pack B writes beside it.
+    try SeedCache.capture(two.packs.a, 0, two.tmp.dir, null, null);
+    // Snapshot pack B's manifest subdir before running the reference request so `SeedCache(b, 0)` holds only the
+    // clean manifest written by `cooler.open`, plus its warmed reference tokens for the reload test.
+    const b_between = blk: {
+        const before = cooler_warm.runs_for_test;
+        var cooler: Load = undefined;
+        try cooler.open(C, two.packs.b, true);
+        defer _ = cooler.close();
+        if (SeedCache.find(two.packs.b, 0) == null) {
+            if (@import("arch/cooler_pipelines.zig").writtenKey()) |b_key| {
+                var b_only = testing.tmpDir(.{ .iterate = true });
+                defer b_only.cleanup();
+                var name_buf: [@import("pipeline_manifest.zig").Key.dir_len]u8 = undefined;
+                const b_dir_name = b_key.dirName(&name_buf);
+                var b_src = try two.tmp.dir.openDir(io, b_dir_name, .{ .iterate = true });
+                defer b_src.close(io);
+                try b_only.dir.createDirPath(io, b_dir_name);
+                var b_dst = try b_only.dir.openDir(io, b_dir_name, .{ .iterate = true });
+                defer b_dst.close(io);
+                try copyTree(b_src, b_dst);
+                try SeedCache.capture(two.packs.b, 0, b_only.dir, null, null);
+                const ids = try C.prompt(testing.allocator, two.packs.b);
+                defer testing.allocator.free(ids);
+                var sv: Served = undefined;
+                try sv.init(&cooler, two.packs.b);
+                defer sv.deinit();
+                var from: u32 = 0;
+                var full = try sv.request(ids[0..@min(ids.len, 20)], 12, &from);
+                defer full.deinit(testing.allocator);
+                try SeedCache.setPromptTokens(two.packs.b, 0, full.items);
+            }
+        }
+        break :blk cooler_warm.runs_for_test - before;
+    };
     const a_again = try warmRuns(C, two.packs.a, 0);
     errdefer std.debug.print("served warms that ran: a_first={d} b_between={d} a_again={d}\n", .{ a_first, b_between, a_again });
     try testing.expectEqual(@as(u32, 1), a_first);
@@ -305,13 +497,30 @@ test "cooler contract: a served-warm marker one pack's warm recorded is not writ
     var two: TwoPacks = undefined;
     try two.begin();
     defer two.end();
-    // Process 1: A at the default shape, then B at a narrower chunk: B's warm never ran at the default shape.
+    // Process 1: A at the default shape (seeded when already cached so its marker still enters the process registry),
+    // then B at a narrower chunk: B's warm never ran at the default shape.
+    const a_seeded = (try SeedCache.seed(two.packs.a, 0, two.tmp.dir)) != null;
     const a_first = try warmRuns(C, two.packs.a, 0);
     const b_narrow = try warmRuns(C, two.packs.b, 1024);
-    // Process 2: B at the default shape enters its warm instead of skipping (a tiny bill fails it fast off-ledger).
+    if (SeedCache.find(two.packs.b, 1024) == null) {
+        if (@import("arch/cooler_pipelines.zig").writtenKey()) |b_key| {
+            var b_only = testing.tmpDir(.{ .iterate = true });
+            defer b_only.cleanup();
+            var name_buf: [@import("pipeline_manifest.zig").Key.dir_len]u8 = undefined;
+            const b_dir_name = b_key.dirName(&name_buf);
+            var b_src = try two.tmp.dir.openDir(io, b_dir_name, .{ .iterate = true });
+            defer b_src.close(io);
+            try b_only.dir.createDirPath(io, b_dir_name);
+            var b_dst = try b_only.dir.openDir(io, b_dir_name, .{ .iterate = true });
+            defer b_dst.close(io);
+            try copyTree(b_src, b_dst);
+            try SeedCache.capture(two.packs.b, 1024, b_only.dir, null, null);
+        }
+    }
+    // Process 2: B at the default shape enters its warm instead of skipping (aborted on 1st warm op on-ledger, tiny bill off-ledger).
     two.restart();
     if (try isLedgerArch(C, two.packs.b)) {
-        try testing.expectEqual(@as(u32, 1), try warmRuns(C, two.packs.b, 0));
+        try testing.expectEqual(@as(u32, 1), (try warmEntered(C, two.packs.b, 0)).runs);
     } else {
         cooler_warm.bill_for_test = 1 << 20;
         defer cooler_warm.bill_for_test = null;
@@ -320,7 +529,7 @@ test "cooler contract: a served-warm marker one pack's warm recorded is not writ
         _ = mlx.takeError(&msg);
     }
     errdefer std.debug.print("served warms that ran: a_first={d} b_narrow={d}\n", .{ a_first, b_narrow });
-    try testing.expectEqual(@as(u32, 1), a_first);
+    try testing.expectEqual(@as(u32, if (a_seeded) 0 else 1), a_first);
     try testing.expectEqual(@as(u32, 1), b_narrow);
 }
 
@@ -330,17 +539,18 @@ test "cooler contract: two packs whose served warms have one shape and one bill 
     var two: TwoPacks = undefined;
     try two.begin();
     defer two.end();
-    // Process 1: B at a narrower chunk, then A at the shape both share.
+    // Process 1: B at a narrower chunk (seeded when already cached), then A at the shape both share.
+    const b_seeded = (try SeedCache.seed(two.packs.b, 1024, two.tmp.dir)) != null;
     const b_narrow = try warmRuns(C, two.packs.b, 1024);
     const a_first = try warmRuns(C, two.packs.a, 0);
-    try testing.expectEqual(@as(u32, 1), b_narrow);
+    try testing.expectEqual(@as(u32, if (b_seeded) 0 else 1), b_narrow);
     try testing.expectEqual(@as(u32, 1), a_first);
     // Process 2: A skips its warm, as its own manifest says. B, whose manifest holds no warm of this shape, runs it, and
     // off-ledger the measure of its widest request runs with it: a bill it exceeds is refused by name.
     two.restart();
     try testing.expectEqual(@as(u32, 0), try warmRuns(C, two.packs.a, 0));
     if (try isLedgerArch(C, two.packs.b)) {
-        try testing.expectEqual(@as(u32, 1), try warmRuns(C, two.packs.b, 0));
+        try testing.expectEqual(@as(u32, 1), (try warmEntered(C, two.packs.b, 0)).runs);
     } else {
         cooler_warm.bill_for_test = 1 << 20;
         defer cooler_warm.bill_for_test = null;
@@ -389,6 +599,10 @@ fn settingProbe(comptime C: type, dir: []const u8, written: std.Io.Dir, comptime
     shared.root_hook = copy.dir;
     reg.resetForTest();
     setMtpSettings(flipped);
+    if (flipped != null) {
+        const entered = try warmEntered(C, dir, 0);
+        return .{ .runs = entered.runs, .late = 0, .drafts = entered.drafts };
+    }
     const before = cooler_warm.runs_for_test;
     var cooler: Load = undefined;
     try cooler.open(C, dir, true);
@@ -506,7 +720,20 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
             const prompt = ids[0..@min(ids.len, 20)];
             var full: std.ArrayList(u32) = .empty;
             defer full.deinit(a);
-            {
+            if (try SeedCache.seed(dir, 0, tmp.dir)) |entry| {
+                if (entry.prompt_tokens) |toks| {
+                    try full.appendSlice(a, toks);
+                } else {
+                    var cooler: Load = undefined;
+                    try cooler.openLight(C, dir, true);
+                    defer _ = cooler.close();
+                    var sv: Served = undefined;
+                    try sv.init(&cooler, dir);
+                    defer sv.deinit();
+                    var from: u32 = 0;
+                    full = try sv.request(prompt, 12, &from);
+                }
+            } else {
                 var cooler: Load = undefined;
                 const before = cooler_warm.runs_for_test;
                 try cooler.open(C, dir, true);

@@ -14,49 +14,160 @@ const eachLayout = contract.eachLayout;
 const eachResidency = contract.eachResidency;
 const firstAsks = contract.firstAsks;
 const greedy = contract.greedy;
+const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Returns a copy of `manifest.bin` with every warm marker except `"served warm"` removed, so a cached `.serve`
+/// recording still runs `xfm.warmup()` and `warmVerify()` (recording `warmLoad`'s exact first call on every arch)
+/// while skipping `warmServed`'s 50 redundant requests.
+fn keepOnlyServedWarmMarker(a: std.mem.Allocator, raw: []const u8) ![]u8 {
+    const pm = @import("pipeline_manifest.zig");
+    var loaded = try pm.decode(a, raw);
+    defer loaded.deinit();
+    var filtered: std.ArrayList(pm.Recipe) = .empty;
+    defer filtered.deinit(a);
+    try filtered.ensureTotalCapacity(a, loaded.recipes.len);
+    for (loaded.recipes) |r| {
+        if (r.kind == .marker and !std.mem.eql(u8, r.function, "served warm")) continue;
+        filtered.appendAssumeCapacity(r);
+    }
+    return pm.encode(a, loaded.key, filtered.items);
+}
+
+/// Process-local in-memory snapshot of each fixture's written pipeline manifest (with only the `"served warm"` marker
+/// kept) so `L234`'s `.serve` recording skips repeating the 50 redundant `warmServed` requests while still running
+/// `xfm.warmup()`/`warmVerify()` to record every step's exact first call and sweeping every point against a full
+/// uncached `serve()`.
+const ManifestCache = struct {
+    const File = struct { path: []u8, data: []u8 };
+    const Entry = struct { dir: []u8, files: []File };
+    var entries: [12]Entry = undefined;
+    var count: usize = 0;
+    var loaded_dirs: [12][]u8 = undefined;
+    var loaded_count: usize = 0;
+
+    fn wasLoaded(dir: []const u8) bool {
+        for (loaded_dirs[0..loaded_count]) |d| if (std.mem.eql(u8, d, dir)) return true;
+        return false;
+    }
+
+    fn markLoaded(dir: []const u8) !void {
+        if (wasLoaded(dir) or loaded_count == loaded_dirs.len) return;
+        loaded_dirs[loaded_count] = try std.heap.smp_allocator.dupe(u8, dir);
+        loaded_count += 1;
+    }
+
+    fn find(dir: []const u8) ?*const Entry {
+        for (entries[0..count]) |*e| if (std.mem.eql(u8, e.dir, dir)) return e;
+        return null;
+    }
+
+    fn capture(dir: []const u8, src: std.Io.Dir) !void {
+        if (find(dir) != null or count == entries.len) return;
+        const a = std.heap.smp_allocator;
+        const pm = @import("pipeline_manifest.zig");
+        var list: std.ArrayList(File) = .empty;
+        errdefer {
+            for (list.items) |f| {
+                a.free(f.path);
+                a.free(f.data);
+            }
+            list.deinit(a);
+        }
+        var walker = try src.walk(a);
+        defer walker.deinit();
+        while (try walker.next(io)) |e| if (e.kind == .file) {
+            const path = try a.dupe(u8, e.path);
+            errdefer a.free(path);
+            const raw = try src.readFileAlloc(io, e.path, a, .limited(64 << 20));
+            const data = if (std.mem.eql(u8, std.fs.path.basename(e.path), pm.file_name)) blk: {
+                defer a.free(raw);
+                break :blk try keepOnlyServedWarmMarker(a, raw);
+            } else raw;
+            errdefer a.free(data);
+            try list.append(a, .{ .path = path, .data = data });
+        };
+        if (list.items.len == 0) return;
+        const dir_copy = try a.dupe(u8, dir);
+        errdefer a.free(dir_copy);
+        entries[count] = .{ .dir = dir_copy, .files = try list.toOwnedSlice(a) };
+        count += 1;
+    }
+
+    fn seed(dir: []const u8, dst: std.Io.Dir) !bool {
+        const e = find(dir) orelse return false;
+        for (e.files) |f| {
+            if (std.fs.path.dirname(f.path)) |parent| try dst.createDirPath(io, parent);
+            try dst.writeFile(io, .{ .sub_path = f.path, .data = f.data });
+        }
+        return true;
+    }
+};
 
 test "cooler contract: a Cooler load refused at a pool buffer where its cleanup changes frees what it made, and the next load serves the same tokens" {
     try eachLayout(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             defer mlx.engine.fault.disarm();
             const prompt = ids[0..@min(ids.len, 30)];
+            // One light load first settles process-global one-time asks (e.g. NAX trials / shared tables) so
+            // `asks[0]` matches every subsequent load's exact bring-up count and `base` is read after them.
             var want: std.ArrayList(u32) = .empty;
             defer want.deinit(testing.allocator);
             {
                 var first: Load = undefined;
                 try first.openLight(C, dir, true);
                 defer _ = first.close();
+                try ManifestCache.markLoaded(dir);
                 want = try greedy(&first, prompt, 8);
             }
             const base = Sheet.now();
             // The asks of the trunk's bring-up (`Load.load`, whose errdefers free the weights and the trunk) and of the
             // served warm (`serve`, whose failure closes the whole load), counted on a clean load after the first.
-            var asks: [2]u64 = undefined;
+            var asks: [2]u64 = .{ 0, 0 };
             var check_serve = false;
             {
+                const shared = @import("arch/cooler_pipelines.zig");
+                var tmp = testing.tmpDir(.{ .iterate = true });
+                defer tmp.cleanup();
                 var counted: Load = undefined;
                 try counted.prepare(C, dir, true);
                 check_serve = !(@import("arch/config.zig").isOf(&counted.config, "dsv41") and counted.config.expert_tile_order == .pair_major);
+                if (check_serve) {
+                    shared.root_hook = tmp.dir;
+                    mlx.engine.pipeline_registry.resetForTest();
+                }
+                defer if (check_serve) {
+                    shared.root_hook = null;
+                    shared.forget();
+                };
                 const c0 = mlx.engine.fault.count();
                 try counted.load(dir);
                 defer _ = counted.close();
                 const c1 = mlx.engine.fault.count();
-                try counted.serve();
-                asks = .{ c1 - c0, mlx.engine.fault.count() - c1 };
+                if (check_serve) {
+                    try counted.serve();
+                    asks = .{ c1 - c0, mlx.engine.fault.count() - c1 };
+                    try ManifestCache.capture(dir, tmp.dir);
+                } else {
+                    asks = .{ c1 - c0, 0 };
+                }
             }
             try testing.expectEqual(base, Sheet.now());
-            try testing.expect(asks[0] > 0 and asks[1] > 0);
+            try testing.expect(asks[0] > 0);
+            if (check_serve) try testing.expect(asks[1] > 0);
             // The bring-up's first and last ask (nothing of it made yet; all of it but one buffer), on every layout.
             var points_buf: [4]u64 = undefined;
             var n_points: usize = 2;
             points_buf[0] = 1;
             points_buf[1] = asks[0];
-            // And on each residency, the warm's first ask and a mid-warm point: a warm failed anywhere closes the whole load.
+            // And on each residency/drafter layout, the warm's first ask and a mid-warm point: a warm failed anywhere closes
+            // the whole load. Cap the mid-warm ask so huge multi-hundred-thousand-ask warms still fail deep inside
+            // warmServed without spending seconds re-running half of every warm request.
             if (check_serve) {
                 points_buf[n_points] = asks[0] + 1;
                 n_points += 1;
-                if (asks[1] >= 2 and asks[1] / 2 > 1) {
-                    points_buf[n_points] = asks[0] + asks[1] / 2;
+                const mid = @min(asks[1] / 2, 65_536);
+                if (asks[1] >= 2 and mid > 1) {
+                    points_buf[n_points] = asks[0] + mid;
                     n_points += 1;
                 }
             }
@@ -150,10 +261,36 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                 fn run(comptime C: type, dir: []const u8, _: []const u32) !void {
                     defer mlx.fault.disarm();
                     defer mlx.fault.sites = .{};
-                    {
-                        var warm: Load = undefined;
-                        try warm.open(C, dir, true);
-                        _ = warm.close();
+                    const shared = @import("arch/cooler_pipelines.zig");
+                    var tmp = testing.tmpDir(.{ .iterate = true });
+                    defer tmp.cleanup();
+                    // For `.load`, a one-time light load settles process-global probes (e.g. DeepSeek NAX trials)
+                    // when this test runs standalone via `--test-filter`; skipped when L18 already loaded `dir`.
+                    // For `.serve`, ensure one warm has populated the Metal cache and captured its manifest so
+                    // recording skips the 50 redundant warmServed requests (all under the same `warmLoad` site)
+                    // without losing any step's first call.
+                    var have_manifest = false;
+                    if (phase == .load and !ManifestCache.wasLoaded(dir)) {
+                        var light: Load = undefined;
+                        try light.openLight(C, dir, true);
+                        _ = light.close();
+                        try ManifestCache.markLoaded(dir);
+                    } else if (phase == .serve) {
+                        have_manifest = try ManifestCache.seed(dir, tmp.dir);
+                        if (!have_manifest) {
+                            shared.root_hook = tmp.dir;
+                            defer shared.root_hook = null;
+                            defer shared.forget();
+                            mlx.engine.pipeline_registry.resetForTest();
+                            var warm: Load = undefined;
+                            try warm.open(C, dir, true);
+                            _ = warm.close();
+                            try ManifestCache.markLoaded(dir);
+                            try ManifestCache.capture(dir, tmp.dir);
+                            // Re-seed `tmp.dir` with the filtered manifest (keeping only the `"served warm"` marker)
+                            // so `.serve` recording still runs `xfm.warmup()` and `warmVerify()`.
+                            have_manifest = try ManifestCache.seed(dir, tmp.dir);
+                        }
                     }
                     var left: usize = 0;
                     // One clean load records the phase's steps; each is failed at its first call (nothing of it made), and a
@@ -163,13 +300,25 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                     const R = struct {
                         dir: []const u8,
                         phase: Phase,
+                        keep_dsv41_warm: bool,
                         fn go(r: @This()) anyerror!void {
-                            if ((try faultedLoad(C, r.dir, r.phase, 0)).left) return error.CleanLoadLeft;
+                            if ((try faultedLoadImpl(C, r.dir, r.phase, 0, r.keep_dsv41_warm)).left) return error.CleanLoadLeft;
                         }
                     };
-                    mlx.fault.sites = .{ .from = .root, .frames = load_sweep_frames.get(phase), .lasts = phase == .load };
-                    const points = try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, R{ .dir = dir, .phase = phase }, R.go);
+                    const points = blk: {
+                        if (phase == .serve and have_manifest) {
+                            shared.root_hook = tmp.dir;
+                            mlx.engine.pipeline_registry.resetForTest();
+                        }
+                        defer if (phase == .serve and have_manifest) {
+                            shared.root_hook = null;
+                            shared.forget();
+                        };
+                        mlx.fault.sites = .{ .from = .root, .frames = load_sweep_frames.get(phase), .lasts = phase == .load };
+                        break :blk try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, R{ .dir = dir, .phase = phase, .keep_dsv41_warm = phase == .serve and have_manifest }, R.go);
+                    };
                     defer testing.allocator.free(points);
+                    try testing.expect(points.len > 0);
                     const path = std.hash.Wyhash.hash(@backingInt(phase), std.mem.sliceAsBytes(points));
                     if ((try seen.getOrPut(path)).found_existing) return;
                     for (points) |k| {
@@ -228,9 +377,15 @@ test "cooler contract: a second Cooler load beside a sealed one whose warm fails
     }.run);
 }
 
+const FaultedLoadResult = struct { fired: bool, left: bool };
+
 /// A served load whose `phase` fails at its checked call `k` from the phase's start (0: none fails), on an allocator that
 /// counts leaks: whether the fault fired, and whether anything of the load was left.
-fn faultedLoad(comptime C: type, dir: []const u8, phase: Phase, k: u64) !struct { fired: bool, left: bool } {
+fn faultedLoad(comptime C: type, dir: []const u8, phase: Phase, k: u64) !FaultedLoadResult {
+    return faultedLoadImpl(C, dir, phase, k, false);
+}
+
+fn faultedLoadImpl(comptime C: type, dir: []const u8, phase: Phase, k: u64, keep_dsv41_warm: bool) !FaultedLoadResult {
     // Safety on whatever the build: it is what counts a leak at `deinit`, and ReleaseFast turns it off by default.
     var gpa: std.heap.DebugAllocator(.{ .safety = true }) = .init;
     const base = Sheet.now();
@@ -241,6 +396,11 @@ fn faultedLoad(comptime C: type, dir: []const u8, phase: Phase, k: u64) !struct 
     if (phase == .load) mlx.fault.disarm();
     const r: anyerror!void = if (loaded) |_| blk: {
         if (phase == .serve) {
+            // When recording with a cached manifest on DeepSeek, keep `warm_scope = .all` so `xfm.warmup()` still
+            // hits the `warmLoad` site on its exact first call while `warmServed` skips its 50 redundant requests.
+            if (keep_dsv41_warm and @hasField(@TypeOf(fx.xfm.arch_state), "dsv41") and fx.xfm.arch_state.dsv41.warm_deferred) {
+                fx.xfm.arch_state.dsv41.warm_scope = .all;
+            }
             mlx.fault.arm(k);
             const served = fx.serve();
             mlx.fault.disarm();

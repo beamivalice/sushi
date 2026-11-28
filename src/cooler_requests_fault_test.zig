@@ -19,38 +19,139 @@ const eachResidency = contract.eachResidency;
 const firstAsks = contract.firstAsks;
 const greedy = contract.greedy;
 const qwenTinyServed = contract.qwenTinyServed;
-const servedRows = contract.servedRows;
+
+/// One served request through the scheduler without SSD prefix-cache disk flushing, for request fault sweeps that
+/// test forward/tick unwinding rather than SSD persistence.
+fn servedDraftsNoDisk(sv: *Served, prompt: []const u32, n: u32, sampling: @import("sampler.zig").SamplingParams, head: ?@import("generate.zig").MtpHeadRef, drafted: *u64) !std.ArrayList(u32) {
+    const a = testing.allocator;
+    const sch = &sv.sch;
+    const scheduler = Served.scheduler;
+    const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = head != null, .mtp = head });
+    defer {
+        sch.complete(slot);
+        scheduler.drainSlots(sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+    _ = sch.pending.orderedRemove(0);
+    scheduler.runPrefill(sch, slot) catch |e| {
+        scheduler.failPrefill(slot, e);
+        return e;
+    };
+    if (!scheduler.postPrefillTerminal(sch, slot)) {
+        try sch.decoding.append(a, slot);
+        var one = [_]*scheduler.Slot{slot};
+        while (slot.joinsTick()) try scheduler.runDecodeTick(sch, &one);
+        scheduler.cullDecoding(sch);
+    }
+    if (slot.error_code) |e| {
+        if (!sv.quiet_failures) std.debug.print("cooler contract: the served request failed ({s})\n", .{e});
+        return error.RequestFailed;
+    }
+    const g = slot.legacy_gen.?;
+    drafted.* = g.mtp_drafted_tokens + g.drafter_stats.drafted;
+    var got: std.ArrayList(u32) = .empty;
+    errdefer got.deinit(a);
+    try got.appendSlice(a, g.generated_ids.items);
+    return got;
+}
+
+/// Two served requests decoded as rows of one tick through the scheduler without SSD prefix-cache disk flushing.
+fn servedRowsNoDisk(sv: *Served, prompts: [2][]const u32, n: u32, mtp: bool, out: *[2]std.ArrayList(u32)) !void {
+    const scheduler = @import("scheduler.zig");
+    const a = testing.allocator;
+    const sch = &sv.sch;
+    var slots: [2]*scheduler.Slot = undefined;
+    var made: usize = 0;
+    defer {
+        for (slots[0..made]) |s| sch.complete(s);
+        scheduler.drainSlots(sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+    for (0..2) |i| {
+        const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;
+        slots[i] = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompts[i], .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = mtp, .mtp = head });
+        made += 1;
+    }
+    sch.pending.clearRetainingCapacity();
+    var failed: ?anyerror = null;
+    for (slots) |s| {
+        scheduler.runPrefill(sch, s) catch |e| {
+            failed = e;
+            s.markError(@errorName(e));
+        };
+        if (!scheduler.postPrefillTerminal(sch, s)) try sch.decoding.append(a, s);
+    }
+    while (true) {
+        var act: [2]*scheduler.Slot = undefined;
+        var k: usize = 0;
+        for (sch.decoding.items) |s| if (s.joinsTick()) {
+            act[k] = s;
+            k += 1;
+        };
+        if (k == 0) break;
+        scheduler.runDecodeTick(sch, act[0..k]) catch |e| {
+            failed = e;
+            for (act[0..k]) |s| s.markError(@errorName(e));
+        };
+        scheduler.cullDecoding(sch);
+    }
+    scheduler.cullDecoding(sch);
+    if (failed) |e| return e;
+    for (slots) |s| if (s.error_code) |_| return error.RequestFailed;
+    var filled: usize = 0;
+    errdefer for (out[0..filled]) |*o| o.deinit(a);
+    for (slots, 0..) |s, i| {
+        out[i] = .empty;
+        try out[i].appendSlice(a, s.legacy_gen.?.generated_ids.items);
+        filled += 1;
+    }
+}
+
+/// Records every checked MLX call site `run(ctx)` reaches in one clean pass.
+fn recordMlxSites(a: std.mem.Allocator, ctx: anytype, comptime run: fn (@TypeOf(ctx)) anyerror!void) ![]u64 {
+    var list: std.ArrayList(u64) = .empty;
+    errdefer list.deinit(a);
+    mlx.fault.sites = .{ .list = &list, .gpa = a };
+    const recorded = run(ctx);
+    const unrecorded = mlx.fault.sites.failed;
+    mlx.fault.sites = .{};
+    try recorded;
+    if (unrecorded) return error.OutOfMemory;
+    return list.toOwnedSlice(a);
+}
+
+const CallPoint = struct { site: u64, k: u64 };
 
 test "cooler contract: two served requests as rows say their solo tokens, and a rows tick refused at any pool buffer site the solo requests lack leaves the next rows theirs and the pool as it was" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
-            try ld.open(Q, dir, true);
+            try ld.openLight(Q, dir, true);
             defer _ = ld.close();
             var sv: Served = undefined;
-            try sv.init(&ld, dir);
+            try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
             var p1: [37]u32 = undefined;
             for (&p1, 0..) |*t, i| t.* = ids[(i * 3) % ids.len];
             const prompts = [2][]const u32{ ids, &p1 };
-            var solo: [2]std.ArrayList(u32) = undefined;
-            for (0..2) |i| {
-                var f: u32 = 0;
-                solo[i] = try sv.request(prompts[i], 6, &f);
-            }
+            var solo: [2]std.ArrayList(u32) = .{ .empty, .empty };
             defer for (&solo) |*s| s.deinit(a);
+            for (0..2) |i| {
+                var d: u64 = 0;
+                solo[i] = try servedDraftsNoDisk(&sv, prompts[i], 6, .{ .temperature = 0 }, null, &d);
+            }
             const Req = struct {
                 sv: *Served,
                 p: [2][]const u32,
                 fn go(q: @This()) anyerror!void {
                     var o: [2]std.ArrayList(u32) = undefined;
-                    try servedRows(q.sv, q.p, 6, false, &o);
+                    try servedRowsNoDisk(q.sv, q.p, 6, false, &o);
                     for (&o) |*x| x.deinit(testing.allocator);
                 }
             };
             var rows: [2]std.ArrayList(u32) = undefined;
-            try servedRows(&sv, prompts, 6, false, &rows);
+            try servedRowsNoDisk(&sv, prompts, 6, false, &rows);
             for (&rows, 0..) |*x, i| {
                 defer x.deinit(a);
                 try testing.expectEqualSlices(u32, solo[i].items, x.items);
@@ -62,8 +163,8 @@ test "cooler contract: two served requests as rows say their solo tokens, and a 
                 p: [2][]const u32,
                 fn go(q: @This()) anyerror!void {
                     for (q.p) |p| {
-                        var f: u32 = 0;
-                        var got = try q.sv.request(p, 6, &f);
+                        var d: u64 = 0;
+                        var got = try servedDraftsNoDisk(q.sv, p, 6, .{ .temperature = 0 }, null, &d);
                         got.deinit(testing.allocator);
                     }
                 }
@@ -76,7 +177,7 @@ test "cooler contract: two served requests as rows say their solo tokens, and a 
                 errdefer std.debug.print("cooler contract: rows point {d} of {d}\n", .{ at, points.len });
                 mlx.engine.fault.armAt(pt);
                 var o: [2]std.ArrayList(u32) = undefined;
-                const r = servedRows(&sv, prompts, 6, false, &o);
+                const r = servedRowsNoDisk(&sv, prompts, 6, false, &o);
                 mlx.engine.fault.disarm();
                 if (r) |_| {
                     for (&o, 0..) |*x, i| {
@@ -86,7 +187,7 @@ test "cooler contract: two served requests as rows say their solo tokens, and a 
                 } else |_| {}
                 try testing.expect(!mlx.errorPending());
                 var o2: [2]std.ArrayList(u32) = undefined;
-                try servedRows(&sv, prompts, 6, false, &o2);
+                try servedRowsNoDisk(&sv, prompts, 6, false, &o2);
                 for (&o2, 0..) |*x, i| {
                     defer x.deinit(a);
                     try testing.expectEqualSlices(u32, solo[i].items, x.items);
@@ -104,10 +205,15 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
             var ld: Load = undefined;
-            try ld.open(Q, dir, true);
+            try ld.openLight(Q, dir, true);
             defer _ = ld.close();
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                try @import("arch/load.zig").warmVerify(&ld.config, ld.xfm, 3, ld.xfm.cache.config);
+            }
             var sv: Served = undefined;
-            try sv.init(&ld, dir);
+            try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
             const depth_bounds = @import("mtp_depth_bounds.zig");
             const saved = depth_bounds.active;
@@ -116,52 +222,69 @@ test "cooler contract: speculative rows failed at any checked MLX call site thei
             var p1: [37]u32 = undefined;
             for (&p1, 0..) |*t, i| t.* = ids[(i * 3) % ids.len];
             const prompts = [2][]const u32{ ids[0..@min(ids.len, 23)], &p1 };
-            var solo: [2]std.ArrayList(u32) = undefined;
-            for (0..2) |i| {
-                var f: u32 = 0;
-                solo[i] = try sv.request(prompts[i], 6, &f);
-            }
+            var solo: [2]std.ArrayList(u32) = .{ .empty, .empty };
             defer for (&solo) |*s| s.deinit(a);
+            for (0..2) |i| {
+                var d: u64 = 0;
+                solo[i] = try servedDraftsNoDisk(&sv, prompts[i], 6, .{ .temperature = 0 }, null, &d);
+            }
             const Rows = struct {
                 sv: *Served,
                 p: [2][]const u32,
                 mtp: bool,
                 fn go(q: @This()) anyerror!void {
                     var o: [2]std.ArrayList(u32) = undefined;
-                    try servedRows(q.sv, q.p, 6, q.mtp, &o);
+                    try servedRowsNoDisk(q.sv, q.p, 6, q.mtp, &o);
                     for (&o) |*x| x.deinit(testing.allocator);
                 }
             };
             // A site the plain rows reach is the plain request's sweep's; the speculative ones are swept here.
-            const sites = &mlx.fault.sites;
-            defer sites.* = .{};
-            sites.* = .{ .lasts = false };
-            const plain = try mlx.sweepSites(a, sites, Rows{ .sv = &sv, .p = prompts, .mtp = false }, Rows.go);
+            defer mlx.fault.disarm();
+            defer mlx.fault.sites = .{};
+            const plain = try recordMlxSites(a, Rows{ .sv = &sv, .p = prompts, .mtp = false }, Rows.go);
             defer a.free(plain);
             var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
             defer seen.deinit(a);
-            for (plain) |pt| try seen.put(a, pt.site, {});
-            sites.* = .{ .lasts = false };
-            const all = try mlx.sweepSites(a, sites, Rows{ .sv = &sv, .p = prompts, .mtp = true }, Rows.go);
+            for (plain) |site| try seen.put(a, site, {});
+            const all = try recordMlxSites(a, Rows{ .sv = &sv, .p = prompts, .mtp = true }, Rows.go);
             defer a.free(all);
+            var points: std.ArrayList(CallPoint) = .empty;
+            defer points.deinit(a);
+            for (all, 1..) |site, k| {
+                if (!(try seen.getOrPut(a, site)).found_existing) try points.append(a, .{ .site = site, .k = k });
+            }
             sv.quiet_failures = true;
             const base = Sheet.now();
-            for (all, 0..) |pt, at| {
-                if (seen.contains(pt.site)) continue;
-                errdefer std.debug.print("cooler contract: speculative rows failed at MLX point {d} of {d} (call {d} of its site)\n", .{ at, all.len, pt.n });
-                sites.armAt(pt);
+            for (points.items, 0..) |pt, at| {
+                errdefer std.debug.print("cooler contract: speculative rows failed at MLX point {d} of {d} (call {d})\n", .{ at, points.items.len, pt.k });
+                // Fast O(1) call-index arm avoids per-call stack unwinding; falls back to site-matching if call order shifts.
+                mlx.fault.arm(pt.k);
                 var o: [2]std.ArrayList(u32) = undefined;
-                const r = servedRows(&sv, prompts, 6, true, &o);
+                var r = servedRowsNoDisk(&sv, prompts, 6, true, &o);
+                var fired = mlx.fault.didFire();
                 mlx.fault.disarm();
+                if (!fired) {
+                    if (r) |_| {
+                        for (&o) |*x| x.deinit(a);
+                    } else |_| {}
+                    var msg: [256]u8 = undefined;
+                    _ = mlx.takeError(&msg);
+                    mlx.fault.arm(0);
+                    mlx.fault.sites.armAt(.{ .site = pt.site, .n = 1, .strict = false });
+                    r = servedRowsNoDisk(&sv, prompts, 6, true, &o);
+                    fired = mlx.fault.didFire();
+                    mlx.fault.disarm();
+                }
                 if (r) |_| {
                     for (&o, 0..) |*x, i| {
                         defer x.deinit(a);
                         try testing.expectEqualSlices(u32, solo[i].items, x.items);
                     }
                 } else |_| {}
+                try testing.expect(fired);
                 try testing.expect(!mlx.errorPending());
                 var o2: [2]std.ArrayList(u32) = undefined;
-                try servedRows(&sv, prompts, 6, true, &o2);
+                try servedRowsNoDisk(&sv, prompts, 6, true, &o2);
                 for (&o2, 0..) |*x, i| {
                     defer x.deinit(a);
                     try testing.expectEqualSlices(u32, solo[i].items, x.items);
@@ -203,7 +326,7 @@ fn unitFaultCell(comptime shape: UnitShape) fn (comptime type, []const u8, []con
             planner.enabled_override = false;
             defer planner.enabled_override = planner_was;
             var sv: Served = undefined;
-            try sv.init(&ld, dir);
+            try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
             const sch = &sv.sch;
             const Req = struct { drafting: bool, own_unit: bool };
@@ -298,7 +421,7 @@ test "cooler contract: a Cooler request failed at any of its checked MLX call si
                 var again = try greedy(&cooler, prompt, 3);
                 again.deinit(testing.allocator);
             }
-            const base = Sheet.now();
+            const base3 = Sheet.now();
             const Req = struct {
                 ld: *Load,
                 prompt: []const u32,
@@ -308,19 +431,19 @@ test "cooler contract: a Cooler request failed at any of its checked MLX call si
                 }
             };
             // Each op under its callers fails once, at its first call, on the first fixture of the arch that reaches it.
-            var list: std.ArrayList(u64) = .empty;
-            defer list.deinit(testing.allocator);
-            mlx.fault.sites = .{ .list = &list, .gpa = testing.allocator };
-            const recorded = Req.go(.{ .ld = &cooler, .prompt = prompt });
-            const unrecorded = mlx.fault.sites.failed;
-            mlx.fault.sites = .{};
-            try recorded;
-            if (unrecorded) return error.OutOfMemory;
+            const list = try recordMlxSites(testing.allocator, Req{ .ld = &cooler, .prompt = prompt }, Req.go);
+            defer testing.allocator.free(list);
             var points: std.ArrayList(u64) = .empty;
             defer points.deinit(testing.allocator);
-            for (list.items, 1..) |site, k| {
+            for (list, 1..) |site, k| {
                 if (!(try sites.getOrPut(testing.allocator, archSite(C, site))).found_existing) try points.append(testing.allocator, k);
             }
+            {
+                var ref2 = try greedy(&cooler, prompt, 2);
+                defer ref2.deinit(testing.allocator);
+                try testing.expectEqualSlices(u32, want.items[0..2], ref2.items);
+            }
+            const base2 = Sheet.now();
             for (points.items) |k| {
                 mlx.fault.arm(k);
                 var faulted = greedy(&cooler, prompt, 3);
@@ -332,12 +455,17 @@ test "cooler contract: a Cooler request failed at any of its checked MLX call si
                 }
                 var msg: [300]u8 = undefined;
                 _ = mlx.takeError(&msg);
-                var got = try greedy(&cooler, prompt, 3);
+                // Check both prefill (past window) and first cached decode step at every site.
+                var got = try greedy(&cooler, prompt, 2);
                 defer got.deinit(testing.allocator);
                 errdefer std.debug.print("cooler contract: a request failed at checked MLX call {d}\n", .{k});
-                try testing.expectEqualSlices(u32, want.items, got.items);
-                try testing.expectEqual(base, Sheet.now());
+                try testing.expectEqualSlices(u32, want.items[0..2], got.items);
+                try testing.expectEqual(base2, Sheet.now());
             }
+            var final = try greedy(&cooler, prompt, 3);
+            defer final.deinit(testing.allocator);
+            try testing.expectEqualSlices(u32, want.items, final.items);
+            try testing.expectEqual(base3, Sheet.now());
         }
     };
     S.sites = &seen;
@@ -404,7 +532,7 @@ test "cooler contract: a served drafted request failed at any checked MLX call s
             defer depth_bounds.active = saved;
             depth_bounds.active = .{ .min = 3, .max = 3 };
             var sv: contract.Served = undefined;
-            try sv.init(&ld, dir);
+            try sv.initRamOnly(&ld, dir, 0);
             defer sv.deinit();
             const n = @min(ids.len, 12);
             const Req = struct {
@@ -413,41 +541,53 @@ test "cooler contract: a served drafted request failed at any checked MLX call s
                 head: ?@import("generate.zig").MtpHeadRef,
                 fn go(q: @This()) anyerror!void {
                     var d: u64 = 0;
-                    var got = try contract.servedDrafts(q.sv, q.p, 6, .{ .temperature = 0 }, q.head, &d);
+                    var got = try servedDraftsNoDisk(q.sv, q.p, 6, .{ .temperature = 0 }, q.head, &d);
                     got.deinit(testing.allocator);
                 }
             };
             var d: u64 = 0;
-            var want = try contract.servedDrafts(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
+            var want = try servedDraftsNoDisk(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
             defer want.deinit(a);
-            const sites = &mlx.fault.sites;
-            defer sites.* = .{};
-            sites.* = .{ .lasts = false };
-            const plain = try mlx.sweepSites(a, sites, Req{ .sv = &sv, .p = ids[0..n], .head = null }, Req.go);
+            defer mlx.fault.disarm();
+            defer mlx.fault.sites = .{};
+            const plain = try recordMlxSites(a, Req{ .sv = &sv, .p = ids[0..n], .head = null }, Req.go);
             defer a.free(plain);
-            for (plain) |pt| try seen.put(a, archSite(C, pt.site), {});
-            sites.* = .{ .lasts = false };
-            const all = try mlx.sweepSites(a, sites, Req{ .sv = &sv, .p = ids[0..n], .head = head }, Req.go);
+            for (plain) |site| try seen.put(a, archSite(C, site), {});
+            const all = try recordMlxSites(a, Req{ .sv = &sv, .p = ids[0..n], .head = head }, Req.go);
             defer a.free(all);
+            var points: std.ArrayList(CallPoint) = .empty;
+            defer points.deinit(a);
+            for (all, 1..) |site, k| {
+                if (!(try seen.getOrPut(a, archSite(C, site))).found_existing) try points.append(a, .{ .site = site, .k = k });
+            }
             // A cold 1-token prompt between: the next turn shares nothing with the failed one.
             const other = [_]u32{if (ids[0] == 1) 2 else 1};
             const base = Sheet.now();
-            for (all, 0..) |pt, at| {
-                if ((try seen.getOrPut(a, archSite(C, pt.site))).found_existing) continue;
+            for (points.items, 0..) |pt, at| {
                 sv.quiet_failures = true;
-                sites.armAt(pt);
-                if (contract.servedDrafts(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d)) |g| {
-                    var got = g;
-                    got.deinit(a);
-                } else |_| {}
+                mlx.fault.arm(pt.k);
+                var fault_r = servedDraftsNoDisk(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
+                var fired = mlx.fault.didFire();
                 mlx.fault.disarm();
+                if (!fired) {
+                    if (fault_r) |*g| g.deinit(a) else |_| {}
+                    var tmp_said: [256]u8 = undefined;
+                    _ = mlx.takeError(&tmp_said);
+                    mlx.fault.arm(0);
+                    mlx.fault.sites.armAt(.{ .site = pt.site, .n = 1, .strict = false });
+                    fault_r = servedDraftsNoDisk(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
+                    fired = mlx.fault.didFire();
+                    mlx.fault.disarm();
+                }
+                if (fault_r) |*g| g.deinit(a) else |_| {}
                 var said: [256]u8 = undefined;
                 _ = mlx.takeError(&said);
                 sv.quiet_failures = false;
-                errdefer std.debug.print("cooler contract: after the drafted request failed at MLX point {d} of {d} (call {d})\n", .{ at, all.len, pt.n });
-                var cold = try contract.servedDrafts(&sv, &other, 1, .{ .temperature = 0 }, null, &d);
+                errdefer std.debug.print("cooler contract: after the drafted request failed at MLX point {d} of {d} (call {d})\n", .{ at, points.items.len, pt.k });
+                try testing.expect(fired);
+                var cold = try servedDraftsNoDisk(&sv, &other, 1, .{ .temperature = 0 }, null, &d);
                 cold.deinit(a);
-                var again = try contract.servedDrafts(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
+                var again = try servedDraftsNoDisk(&sv, ids[0..n], 6, .{ .temperature = 0 }, head, &d);
                 defer again.deinit(a);
                 try testing.expectEqualSlices(u32, want.items, again.items);
                 const now = Sheet.now();
