@@ -117,6 +117,9 @@ fn outSlot(n: []const u8, ty: TypeRef) OutputSlot {
 fn fcInt(n: []const u8) ParamSpec {
     return .{ .name = n, .kind = .fc_int };
 }
+fn fcIntIn(n: []const u8, ints: []const i32) ParamSpec {
+    return .{ .name = n, .kind = .fc_int, .ints = ints };
+}
 fn ign(n: []const u8) ParamSpec {
     return .{ .name = n, .kind = .ignored };
 }
@@ -1350,7 +1353,7 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: RgKind, group: u32, is_pair1: 
     const pair_loop = "for (uint proj = 0u; proj < 2u; proj++) {\n";
 
     const d = std.mem.indexOf(u8, base, n_decl) orelse std.debug.panic("metallib_exl3: rg missing N_DECL", .{});
-    const split_anchor = if (group > 0) "const uint prow = " else if (down) "float acc[OTPT][4] = {};" else pair_loop;
+    const split_anchor = if (group > 0) "const uint prow = " else if (down) "float acc[OTPT_CAP][4] = {};" else pair_loop;
     const anchor_pos = std.mem.indexOf(u8, base, split_anchor) orelse std.debug.panic("metallib_exl3: rg missing split anchor", .{});
     const z = if (group > 0 or down) base.len else std.mem.lastIndexOfScalar(u8, base, '}') orelse unreachable;
 
@@ -2229,17 +2232,17 @@ const gemm_outs = [_]OutputSlot{outSlot("y", fix(.float16))};
 const gemm_sorted_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM"), fcInt("WIN") });
 const gemm_smat_p = nhwParams(&.{ .{ .name = "WIN", .kind = .ct_int, .ints = &.{ 16, 32 } }, fcInt("IDIM"), fcInt("ODIM") });
 const gemv_idx_p = nhwParams(&.{ fcInt("IDIM"), fcInt("ODIM") });
-const down_fused_p = nhwParams(&.{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("FUNNEL") });
-const pair_gemv_p = nhwParams(&.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("FUNNEL") });
-const pair_prep_gemv_p = nhwParams(&.{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("FUNNEL") });
-const down_prep_p = nhwParams(&.{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") });
+const down_fused_p = nhwParams(&.{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("FUNNEL") });
+const pair_gemv_p = nhwParams(&.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("FUNNEL") });
+const pair_prep_gemv_p = nhwParams(&.{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("FUNNEL") });
+const down_prep_p = nhwParams(&.{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") });
 
 fn pairGroupedParams(comptime g: i32, comptime otpts: []const i32, comptime prepared: bool) [if (prepared) 9 else 10]ParamSpec {
     if (prepared) {
         return .{
             fcInt("NHW"),
             .{ .name = "GROUP", .kind = .ct_int, .ints = &.{g} },
-            .{ .name = "OTPT", .kind = .ct_int, .ints = otpts },
+            fcIntIn("OTPT", otpts),
             fcInt("IDIM"),
             fcInt("ODIM"),
             fcInt("NSPLIT"),
@@ -2252,7 +2255,7 @@ fn pairGroupedParams(comptime g: i32, comptime otpts: []const i32, comptime prep
         fcInt("NHW"),
         .{ .name = "X", .kind = .io_dtype, .dtypes = &bf_f16 },
         .{ .name = "GROUP", .kind = .ct_int, .ints = &.{g} },
-        .{ .name = "OTPT", .kind = .ct_int, .ints = otpts },
+        fcIntIn("OTPT", otpts),
         fcInt("IDIM"),
         fcInt("ODIM"),
         fcInt("NSPLIT"),
@@ -2266,7 +2269,7 @@ fn downGroupedParams(comptime g: i32, comptime otpts: []const i32) [7]ParamSpec 
     return .{
         fcInt("NHW"),
         .{ .name = "GROUP", .kind = .ct_int, .ints = &.{g} },
-        .{ .name = "OTPT", .kind = .ct_int, .ints = otpts },
+        fcIntIn("OTPT", otpts),
         fcInt("IDIM"),
         fcInt("ODIM"),
         fcInt("FUNNEL"),
@@ -2278,7 +2281,7 @@ const pg_g2_p = pairGroupedParams(2, &.{ 1, 2 }, false);
 const ppg_g2_p = pairGroupedParams(2, &.{ 1, 2 }, true);
 const dpg_g2_p = downGroupedParams(2, &.{ 1, 2 });
 
-const clamped_md_p = nhwParams(&.{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 4, 8 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("CLAMP_LIMIT") });
+const clamped_md_p = nhwParams(&.{ fcIntIn("OTPT", &.{ 1, 4, 8 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("CLAMP_LIMIT") });
 const coop_t1_p = nhwParams(&.{ .{ .name = "TILES", .kind = .ct_int, .ints = &.{1} }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSLOTS"), fcInt("SERIAL_REDUCTION") });
 const coop_t2_p = nhwParams(&.{ .{ .name = "TILES", .kind = .ct_int, .ints = &.{2} }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSLOTS"), fcInt("SERIAL_REDUCTION") });
 
@@ -2654,7 +2657,7 @@ fn rgPairSpec(comptime is_pair1: bool) KernelSpec {
         .source_fn = srcRg(.pair, 0, is_pair1),
         .inputs = &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) },
-        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") },
+        .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") },
     };
 }
 
@@ -2666,7 +2669,7 @@ fn rgDownSpec(comptime is_pair1: bool) KernelSpec {
         .source_fn = srcRg(.down, 0, is_pair1),
         .inputs = &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{outSlot("y", fix(.float16))},
-        .params = &.{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") },
+        .params = &.{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") },
     };
 }
 
@@ -2681,9 +2684,9 @@ fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
         .inputs = &.{ inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) },
         .params = if (group == 0)
-            &.{ .{ .name = "OTPT", .kind = .ct_int, .ints = otpts }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+            &.{ fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
         else
-            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = otpts }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") },
+            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") },
     };
 }
 
@@ -2698,9 +2701,9 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
         .inputs = &.{ inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{outSlot("y", fix(.float16))},
         .params = if (group == 0)
-            &.{ .{ .name = "OTPT", .kind = .ct_int, .ints = otpts }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+            &.{ fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
         else
-            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = otpts }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") },
+            &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") },
     };
 }
 
@@ -2729,9 +2732,9 @@ fn fzPairSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
     const a_s = if (a_pair1) "_ap1" else "_asc";
     const a_p = if (group == 0)
-        &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+        &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
     else
-        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
     const b_p = &[_]ParamSpec{ fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_NHW"), fcInt("S_ROWS"), ign("S_SHARED_ROWS") };
     return .{
         .name = "sushi_exl3_fz_pair" ++ g_s ++ a_s,
@@ -2750,9 +2753,9 @@ fn fzDownSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
     const a_s = if (a_pair1) "_ap1" else "_asc";
     const a_p = if (group == 0)
-        &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+        &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
     else
-        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
     const b_p = &[_]ParamSpec{ fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_NHW"), fcInt("S_ROWS"), ign("S_SHARED_ROWS") };
     return .{
         .name = "sushi_exl3_fz_down" ++ g_s ++ a_s,
@@ -2783,9 +2786,9 @@ fn foldAffineSpec(comptime mixed: bool, comptime is_down: bool, comptime with_lo
     const b_ins_dn = [_]InputSlot{ inSlot("s_x", fix(.bfloat16)), inSlot("s_w", fix(.uint32)), inSlot("s_sc", fix(.bfloat16)), inSlot("s_bi", fix(.bfloat16)) };
 
     const a_p = if (is_down)
-        (if (mixed) &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("FUNNEL") })
+        (if (mixed) &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("FUNNEL") })
     else
-        (if (mixed) &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("TOPK"), fcInt("FUNNEL") });
+        (if (mixed) &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("TOPK"), fcInt("FUNNEL") });
     const b_p = if (is_down)
         &[_]ParamSpec{ fcInt("S_K"), fcInt("S_N"), fcInt("S_GS"), fcInt("S_FAST") }
     else
@@ -3288,9 +3291,9 @@ fn foldTrellisSpec(comptime mixed: bool, comptime is_down: bool, comptime with_l
     const b_ins_dn = [_]InputSlot{ inSlot("s_x", fix(.bfloat16)), inSlot("s_trellis", fix(.uint16)), inSlot("s_suh", fix(.float16)), inSlot("s_svh", fix(.float16)), inSlot("s_g1", fix(.float32)), inSlot("s_g1svh", fix(.float16)), inSlot("s_sigmoid", fix(.bfloat16)) };
 
     const a_p = if (is_down)
-        (if (mixed) &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("FUNNEL") })
+        (if (mixed) &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("FUNNEL") })
     else
-        (if (mixed) &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("TOPK"), fcInt("FUNNEL") });
+        (if (mixed) &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") } else &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("IDIM"), fcInt("ODIM"), fcInt("NSPLIT"), fcInt("NHW"), fcInt("TOPK"), fcInt("FUNNEL") });
 
     const b_base = [_]ParamSpec{
         fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_ROWS"), fcInt("S_GROUPS"), ign("S_TGRP"), ign("S_KPH"), fcInt("S_NSPLIT"), fcInt("S_CHUNK"), fcInt("S_FOLD"), fcInt("S_NHW"), fcInt("S_SB1"), fcInt("S_SB2"), fcInt("S_SB3"), ign("S_UNR"), fcInt("S_R32"), fcInt("S_SW"),
@@ -3327,9 +3330,9 @@ fn fzPairSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
     const a_s = if (a_pair1) "_ap1" else "_asc";
     const a_p = if (group == 0)
-        &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+        &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
     else
-        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
     const b_p = [_]ParamSpec{
         fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_ROWS"), ign("S_GROUPS"), ign("S_TGRP"), ign("S_KPH"), fcInt("S_NSPLIT"), ign("S_CHUNK"), fcInt("S_FOLD"), fcInt("S_NHW"), fcInt("S_SB1"), fcInt("S_SB2"), fcInt("S_SB3"), fcInt("S_UNR"), fcInt("S_R32"), fcInt("S_SW"),
     };
@@ -3351,9 +3354,9 @@ fn fzDownSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     const g_s = if (group == 0) "" else std.fmt.comptimePrint("_g{d}", .{group});
     const a_s = if (a_pair1) "_ap1" else "_asc";
     const a_p = if (group == 0)
-        &[_]ParamSpec{ .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
+        &[_]ParamSpec{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
     else
-        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, .{ .name = "OTPT", .kind = .ct_int, .ints = &.{ 1, 2 } }, fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
+        &[_]ParamSpec{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") };
     const b_p = [_]ParamSpec{
         fcInt("S_IDIM"), fcInt("S_ODIM"), fcInt("S_ROWS"), ign("S_GROUPS"), ign("S_TGRP"), ign("S_KPH"), fcInt("S_NSPLIT"), ign("S_CHUNK"), ign("S_FOLD"), fcInt("S_NHW"), fcInt("S_SB1"), fcInt("S_SB2"), fcInt("S_SB3"), fcInt("S_UNR"), fcInt("S_R32"), fcInt("S_SW"),
     };
