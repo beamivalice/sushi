@@ -156,12 +156,18 @@ pub fn settleMarkers(trusted: bool) void {
             removed_any = true;
         } else i += 1;
     }
-    if (removed_any) rebuildIndex();
+    if (removed_any) {
+        rebuildIndex();
+        generation += 1;
+    }
     for (accepted_markers.items) |m| freeRecipe(m);
     accepted_markers.clearRetainingCapacity();
     if (trusted) {
-        accepted_markers.appendSlice(gpa, pending_markers.items) catch {};
         for (pending_markers.items) |m| record(m);
+        accepted_markers.appendSlice(gpa, pending_markers.items) catch {
+            for (pending_markers.items) |m| freeRecipe(m);
+            lost +|= std.math.lossyCast(u32, pending_markers.items.len);
+        };
     } else for (pending_markers.items) |m| freeRecipe(m);
     pending_markers.clearRetainingCapacity();
     settled = true;
@@ -195,11 +201,14 @@ pub fn recordMarker(function: []const u8, key: []const u8) void {
 /// TEST-ONLY: the process's recipes forgotten, as a new process has none; pipelines already made stay made.
 pub fn resetForTest() void {
     comptime std.debug.assert(@import("builtin").is_test);
+    for (recorded.items) |r| freeRecipe(r);
     recorded.clearRetainingCapacity();
     recorded_index.clearRetainingCapacity();
     generation = 0;
     lost = 0;
+    for (pending_markers.items) |m| freeRecipe(m);
     pending_markers.clearRetainingCapacity();
+    for (accepted_markers.items) |m| freeRecipe(m);
     accepted_markers.clearRetainingCapacity();
     for (early_markers.items) |m| freeRecipe(m);
     early_markers.clearRetainingCapacity();
@@ -338,4 +347,18 @@ test "pipeline registry: a pipeline put again, as a like-for-like reload's manif
         try testing.expect(!try putStock(stocked, fake));
     }
     try testing.expectEqual(held, Live.bytes);
+}
+
+test "pipeline registry: settleMarkers advances generation when dropping old markers" {
+    resetForTest();
+    defer resetForTest();
+    record(.{ .kind = .stock, .function = "kern_keep", .key = "kern_keep" });
+    settleMarkers(false);
+    recordMarker("served warm", "stale_marker");
+    try testing.expect(markerRecorded("stale_marker"));
+    const gen_before = generation;
+    // Next load drops stale_marker and appends nothing: generation must still advance so manifests rewrite.
+    settleMarkers(false);
+    try testing.expect(!markerRecorded("stale_marker"));
+    try testing.expect(generation > gen_before);
 }
