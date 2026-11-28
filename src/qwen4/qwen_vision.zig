@@ -1850,7 +1850,7 @@ test "qwen vision: on Sushi Cooler the tower, requantized and bf16, asks nothing
         cfg.model_type = "qwen4_exp";
         cfg.expert_layout = .exl3_k4;
         cfg.expert_quant_codebook = .spec1;
-        cfg.cooler_for_test = true;
+        cfg.cooler.for_test = true;
         var on_engine = try QwenVision.initWith(a, cfg, &we, quantize);
         defer on_engine.deinit();
         try std.testing.expect(on_engine.ownStream() != null);
@@ -1907,7 +1907,7 @@ test "qwen vision: an encode on the engine, image or video, refused at a checked
     cfg.model_type = "qwen4_exp";
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     var tower = try QwenVision.initWith(a, cfg, &w, true);
     defer tower.deinit();
     defer mlx.engine.fault.sites = .{};
@@ -2009,7 +2009,7 @@ test "qwen vision: a tower load on the engine refused at a checked call or a poo
     cfg.model_type = "qwen4_exp";
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     for ([_]bool{ false, true }) |pool| {
         // One clean load records the site of every checked call, or pool ask; each site is refused at its first.
         var points: std.ArrayList(u64) = .empty;
@@ -2345,7 +2345,7 @@ test "qwen vision: attention by chunks of query rows gives the whole-sheet atten
         cfg.model_type = "qwen4_exp";
         cfg.expert_layout = .exl3_k4;
         cfg.expert_quant_codebook = .spec1;
-        cfg.cooler_for_test = on_engine;
+        cfg.cooler.for_test = on_engine;
         var tower = try QwenVision.init(a, cfg, &w);
         defer tower.deinit();
         // Three whole chunks; two and a ragged one.
@@ -2468,7 +2468,7 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     cfg.model_type = "qwen4_exp";
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     var tower = try QwenVision.initWith(a, cfg, &we, false);
     defer tower.deinit();
 

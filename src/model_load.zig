@@ -225,29 +225,29 @@ pub fn recordLoadError(sch: *Scheduler, err_name: []const u8) void {
 /// Both load construction sites (here and main.zig's startup load) stamp the
 /// per-model settings onto the config the bills and defaults read.
 pub fn applyModelSettings(config: *ModelConfig, o: model_settings.Override) void {
-    config.ctx_override = o.ctx_size orelse 0;
-    config.kv_quant_override = o.kv_quant;
+    config.overrides.ctx = o.ctx_size orelse 0;
+    config.overrides.kv_quant = o.kv_quant;
     if (o.kv_quant) |k| if (arch_flags.kvQuantRequestRefusal(config, k)) |why| {
-        config.kv_quant_override = null;
+        config.overrides.kv_quant = null;
         log.warn("[model-settings] kv_quant {s} ignored: {s}\n", .{ k.wireName(), why });
     };
-    config.mtp_override = o.mtp;
-    config.ssd_budget_gb_override = o.ssd_budget_gb orelse 0;
-    config.ssd_prefetch_override = o.ssd_prefetch;
-    config.cooler_override = arch_flags.coolerSettingOf(config, o);
-    config.cooler_setting_stray = arch_flags.strayCoolerSetting(config, o);
+    config.overrides.mtp = o.mtp;
+    config.overrides.ssd_budget_gb = o.ssd_budget_gb orelse 0;
+    config.overrides.ssd_prefetch = o.ssd_prefetch;
+    config.overrides.cooler = arch_flags.coolerSettingOf(config, o);
+    config.cooler.setting_stray = arch_flags.strayCoolerSetting(config, o);
     config.stampCooler();
-    config.preserve_thinking_override = o.preserve_thinking;
-    config.vision_override = o.vision;
-    config.max_tokens_override = o.max_tokens;
-    config.expert_cache_bias_override = o.expert_cache_bias;
-    config.prefill_chunk_max_override = o.prefill_chunk_max;
-    config.prefill_chunk_min_override = o.prefill_chunk_min;
-    config.max_concurrent_override = o.max_concurrent;
-    config.max_kv_tokens_override = o.max_kv_tokens;
+    config.overrides.preserve_thinking = o.preserve_thinking;
+    config.overrides.vision = o.vision;
+    config.overrides.max_tokens = o.max_tokens;
+    config.overrides.expert_cache_bias = o.expert_cache_bias;
+    config.overrides.prefill_chunk_max = o.prefill_chunk_max;
+    config.overrides.prefill_chunk_min = o.prefill_chunk_min;
+    config.overrides.max_concurrent = o.max_concurrent;
+    config.overrides.max_kv_tokens = o.max_kv_tokens;
     resolveConcurrency(config);
     if (yarnFactorIgnoredLine(config, o.yarn_factor)) |line| log.warn("{s}\n", .{line});
-    if (resolveSsdBudget(0, config.ssd_budget_gb_override, config.supportsExpertStreaming()).setting_ignored)
+    if (resolveSsdBudget(0, config.overrides.ssd_budget_gb, config.supportsExpertStreaming()).setting_ignored)
         log.warn("[model-settings] ssd_budget_gb ignored: this checkpoint does not stream experts from SSD\n", .{});
 }
 
@@ -276,7 +276,7 @@ pub fn concurrencySourceText(source: model_mod.ConcurrencySource) []const u8 {
 /// `logConcurrency` names a held value once the load has its own.
 pub fn resolveConcurrency(config: *ModelConfig) void {
     const pick = concurrencyPick(config);
-    config.max_kv_tokens = config.max_kv_tokens_override orelse 0;
+    config.max_kv_tokens = config.overrides.max_kv_tokens orelse 0;
     // A context frozen by an earlier load never outlives a lower cap.
     const cap = config.contextCap();
     if (cap > 0 and config.pinned_context > cap) config.pinned_context = cap;
@@ -288,7 +288,7 @@ const ConcurrencyPick = struct { value: u32, source: model_mod.ConcurrencySource
 
 fn concurrencyPick(config: *const ModelConfig) ConcurrencyPick {
     if (server_state.max_concurrent_flag) |v| return .{ .value = v, .source = .flag };
-    if (config.max_concurrent_override) |v| return .{ .value = v, .source = .model_key };
+    if (config.overrides.max_concurrent) |v| return .{ .value = v, .source = .model_key };
     if (server_state.maxConcurrentFile()) |v| return .{ .value = v, .source = .server_key };
     return .{ .value = 1, .source = .default };
 }
@@ -306,21 +306,21 @@ pub fn logConcurrency(config: *const ModelConfig) void {
 
 /// A saved `yarn_factor` the parse did not apply is ignored with this one line, never a refusal: the file outlives the arch it was saved for.
 pub fn yarnFactorIgnoredLine(config: *const ModelConfig, saved: ?u8) ?[]const u8 {
-    if (saved == null or config.yarn_factor_override != null) return null;
+    if (saved == null or config.overrides.yarn_factor != null) return null;
     return model_settings.unavailable("yarn_factor", arch_flags.settingsFit(config)) orelse "model-settings.json yarn_factor is ignored: the config.json was parsed without it";
 }
 
 /// A context the flag or the saved ctx_size asks above the model's `max_kv_tokens`: no request could ever hold it.
 pub fn contextKvTokensRefusal(buf: []u8, config: *const ModelConfig, ctx_flag: u32) ?[]const u8 {
-    const pick = model_settings.contextPick(ctx_flag, config.ctx_override);
-    return model_settings.ctxAboveKvTokensLine(buf, pick.value, config.max_kv_tokens_override orelse 0, pick.source);
+    const pick = model_settings.contextPick(ctx_flag, config.overrides.ctx);
+    return model_settings.ctxAboveKvTokensLine(buf, pick.value, config.overrides.max_kv_tokens orelse 0, pick.source);
 }
 
 /// The line that refuses a load whose `--ctx-size`, or else model-settings.json `ctx_size`, is above the window the config
 /// has under the settings and `--config-overrides`; null when it fits.
 pub fn contextWindowRefusal(buf: []u8, config: *const ModelConfig, ctx_flag: u32) ?[]const u8 {
-    const pick = model_settings.contextPick(ctx_flag, config.ctx_override);
-    return model_settings.ctxAboveWindowLine(buf, pick.value, config.contextWindow(), config.yarn_factor_override, pick.source);
+    const pick = model_settings.contextPick(ctx_flag, config.overrides.ctx);
+    return model_settings.ctxAboveWindowLine(buf, pick.value, config.contextWindow(), config.overrides.yarn_factor, pick.source);
 }
 
 /// The load's warm: faults weight pages and compiles the decode path's kernels with throwaway forwards on this thread's
@@ -495,7 +495,7 @@ pub const LaunchRefusal = struct { err: error{ ArchitectureUnsupported, GlmKvQua
 /// on, a context above its window. The cold-load pre-check, the load and offline mode ask the same question.
 pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?trunk.KVQuantConfig, ctx_flag: u32) ?LaunchRefusal {
     if (model_mod.archGateLine(buf, config)) |line| return .{ .err = error.ArchitectureUnsupported, .line = line };
-    const launch_kv = trunk.KvCacheChoice.resolve(kv_quant, config.kv_quant_override);
+    const launch_kv = trunk.KvCacheChoice.resolve(kv_quant, config.overrides.kv_quant);
     if (arch_flags.kvQuantRequestRefusal(config, launch_kv.config)) |why| {
         const line = std.fmt.bufPrint(buf, "[kv-cache] {s}", .{why}) catch why;
         return .{ .err = error.GlmKvQuantUnsupported, .line = line };
@@ -530,7 +530,7 @@ pub fn logIgnoredSettings(config: *const ModelConfig) void {
 
 /// A load's MTP decision: `--mtp`/`--no-mtp` > the per-model `mtp` > on.
 pub fn mtpChoiceFor(flag: ?bool, config: *const ModelConfig) model_settings.MtpChoice {
-    return model_settings.MtpChoice.resolve(flag, config.mtp_override, model_settings.default_mtp);
+    return model_settings.MtpChoice.resolve(flag, config.overrides.mtp, model_settings.default_mtp);
 }
 
 /// The streaming gate's verdict on a load's MTP choice (`expert_stream.mtpUnderStreaming`). The gate
@@ -618,15 +618,15 @@ const LaunchPicks = struct {
     fn of(mtp_flag: ?bool, kv_flag: ?trunk.KVQuantConfig, config: *const ModelConfig) LaunchPicks {
         return .{
             .mtp = mtpChoiceFor(mtp_flag, config),
-            .kv = trunk.KvCacheChoice.resolve(kv_flag, config.kv_quant_override),
+            .kv = trunk.KvCacheChoice.resolve(kv_flag, config.overrides.kv_quant),
         };
     }
 };
 
 test "an explicit launch flag outranks model-settings.json for MTP and KV" {
     var file = ModelConfig{};
-    file.mtp_override = false;
-    file.kv_quant_override = .dense;
+    file.overrides.mtp = false;
+    file.overrides.kv_quant = .dense;
 
     const unflagged = LaunchPicks.of(null, null, &file);
     try testing.expect(!unflagged.mtp.on);
@@ -643,7 +643,7 @@ test "an explicit launch flag outranks model-settings.json for MTP and KV" {
 test "the width a load warms its spec verify at is the one it resolved, a file kv_quant included" {
     var cfg = ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expectEqual(trunk.KVQuantConfig.engine_default, bills.kvCacheForLaunch(&cfg, null).config);
-    cfg.kv_quant_override = trunk.KVQuantConfig.affine(4);
+    cfg.overrides.kv_quant = trunk.KVQuantConfig.affine(4);
     try testing.expectEqual(trunk.KVQuantConfig.affine(4), bills.kvCacheForLaunch(&cfg, null).config);
     try testing.expectEqual(trunk.KVQuantConfig.affine(6), bills.kvCacheForLaunch(&cfg, trunk.KVQuantConfig.affine(6)).config);
 }
@@ -653,19 +653,19 @@ test "a model-settings kv_quant the MLA latent cannot store is dropped at stampi
     try test_note.needArchs(&.{"glm5"});
     var glm = ModelConfig{ .model_type = "glm5_next" };
     applyModelSettings(&glm, .{ .kv_quant = trunk.KVQuantConfig.affine(4) });
-    try testing.expect(glm.kv_quant_override == null);
+    try testing.expect(glm.overrides.kv_quant == null);
     applyModelSettings(&glm, .{ .kv_quant = trunk.KVQuantConfig.affine(6) });
-    try testing.expectEqual(@as(u8, 6), glm.kv_quant_override.?.bits);
+    try testing.expectEqual(@as(u8, 6), glm.overrides.kv_quant.?.bits);
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
     applyModelSettings(&qwen, .{ .kv_quant = trunk.KVQuantConfig.affine(4) });
-    try testing.expectEqual(@as(u8, 4), qwen.kv_quant_override.?.bits);
+    try testing.expectEqual(@as(u8, 4), qwen.overrides.kv_quant.?.bits);
 }
 
 test "a saved yarn_factor an arch cannot read is ignored with a line naming why; one the parse applied says nothing" {
     var glm = ModelConfig{ .model_type = "glm5_next" };
     try testing.expect(std.mem.indexOf(u8, yarnFactorIgnoredLine(&glm, 4).?, "YaRN") != null);
     try testing.expect(yarnFactorIgnoredLine(&glm, null) == null);
-    var qwen = ModelConfig{ .model_type = "qwen4_exp", .yarn_factor_override = 4 };
+    var qwen = ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .yarn_factor = 4 }};
     try testing.expect(yarnFactorIgnoredLine(&qwen, 4) == null);
 }
 
@@ -1496,7 +1496,7 @@ pub fn coldLoadDrafterDir(
 /// too) > the per-model `vision` > on, except off on a streamed load that is not DeepSeek-V4.1
 /// (its tower comes out of the expert cache; DeepSeek-V4.1 always streams and keeps images on).
 pub fn visionChoiceFor(config: *const ModelConfig, streamed: bool) model_settings.VisionChoice {
-    return model_settings.VisionChoice.resolve(model_settings.vision_flag, config.vision_override, visionDefaultOn(config, streamed));
+    return model_settings.VisionChoice.resolve(model_settings.vision_flag, config.overrides.vision, visionDefaultOn(config, streamed));
 }
 
 pub fn visionDefaultOn(config: *const ModelConfig, streamed: bool) bool {
@@ -1943,9 +1943,9 @@ test "EXL3 streaming CPU settings budget engages the EXL3 loader" {
         .moe_intermediate_size = 128,
         .expert_layout = .exl3_k4,
     };
-    q4.ssd_budget_gb_override = 60;
+    q4.overrides.ssd_budget_gb = 60;
     try t.expect(q4.supportsExpertStreaming());
-    const budget = resolveSsdBudget(0, q4.ssd_budget_gb_override, q4.supportsExpertStreaming());
+    const budget = resolveSsdBudget(0, q4.overrides.ssd_budget_gb, q4.supportsExpertStreaming());
     try t.expect(!budget.setting_ignored);
     try t.expectEqual(@as(u64, 60 << 30), budget.bytes);
     try t.expect(expert_stream_mod.expertStreamingEngaged(q4.supportsExpertStreaming(), q4.expertStreamingRequired(), budget.bytes));
@@ -1965,9 +1965,9 @@ test "coldLoadVision honors --no-vision, --vision and the per-model vision, resi
     try std.testing.expect(coldLoadVision(&cfg, true));
     try std.testing.expect(!coldLoadVision(&ModelConfig{}, true));
     model_settings.vision_flag = null;
-    cfg.vision_override = true;
+    cfg.overrides.vision = true;
     try std.testing.expect(coldLoadVision(&cfg, true));
-    cfg.vision_override = false;
+    cfg.overrides.vision = false;
     try std.testing.expect(!coldLoadVision(&cfg, false));
 }
 
@@ -2133,7 +2133,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             break :attach;
         };
         defer if (layout) |l| allocator.free(l);
-        const fp = disk_placement.modelFingerprintFor(allocator, io, entry.path, layout, config.yarn_factor_override) catch |err| {
+        const fp = disk_placement.modelFingerprintFor(allocator, io, entry.path, layout, config.overrides.yarn_factor) catch |err| {
             log.atLevel(failed, "[disk-cache] fingerprint failed: {s} — persistence off for this model\n", .{@errorName(err)});
             break :attach;
         };
@@ -2333,7 +2333,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         return r.err;
     }
     logIgnoredSettings(params.config);
-    const streaming_budget = resolveSsdBudget(params.ssd_budget_bytes, params.config.ssd_budget_gb_override, params.config.supportsExpertStreaming());
+    const streaming_budget = resolveSsdBudget(params.ssd_budget_bytes, params.config.overrides.ssd_budget_gb, params.config.supportsExpertStreaming());
     const streamed = expert_stream_mod.expertStreamingEngaged(
         params.config.supportsExpertStreaming(),
         params.config.expertStreamingRequired(),
@@ -2374,7 +2374,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             },
             .drop_settings => {
                 log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
-                params.config.mtp_override = false;
+                params.config.overrides.mtp = false;
             },
             .drop_default, .off => {},
         }
@@ -2572,7 +2572,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     errdefer sch.allocator.destroy(weights_ptr);
     var load_config = params.config.*;
     // The resolved launch choice gates lazy native-head tensors before Trunk.init binds them.
-    load_config.mtp_override = mtpChoiceFor(params.mtp, params.config).on;
+    load_config.overrides.mtp = mtpChoiceFor(params.mtp, params.config).on;
     weights_ptr.* = try model_mod.loadWeightsForConfig(sch.io, sch.allocator, params.model_dir, &load_config, load_vision);
     errdefer weights_ptr.deinit();
     model_mod.resolveWeightPrefix(params.config, weights_ptr);
@@ -2588,7 +2588,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const build_t0 = load_clock.now();
     xfm_ptr.* = try initTrunk(sch.io, sch.allocator, &load_config, weights_ptr);
     arch_config.adoptLoaded(params.config, &xfm_ptr.config);
-    xfm_ptr.config.mtp_override = params.config.mtp_override;
+    xfm_ptr.config.overrides.mtp = params.config.overrides.mtp;
     load_clock.buildDone(build_t0);
     errdefer xfm_ptr.deinit();
     publishEngine(xfm_ptr, params.config);
@@ -2606,7 +2606,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // single-slot fallbacks, prompt-cache reuse).
     // An explicit launch flag outranks the per-model settings stamped on the config at BOTH construction sites.
     const kv_cache = bills.kvCacheForLaunch(params.config, params.kv_quant);
-    const load_ctx = model_settings.contextPick(sch.ctx_size_flag, params.config.ctx_override);
+    const load_ctx = model_settings.contextPick(sch.ctx_size_flag, params.config.overrides.ctx);
     var ctx_buf: [16]u8 = undefined;
     log.info("[kv-cache] {s} ({s}); ctx {s} ({s})\n", .{
         kv_cache.label(),                                      kv_cache.sourceName(),
@@ -2626,7 +2626,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var rows_buf: [320]u8 = undefined;
     if (arch_sched.coolerRowsLine(&rows_buf, params.config)) |line| log.info("{s}\n", .{line});
     if (@import("chat.zig").templateTakesPreserveThinking(params.chat_config)) {
-        const keep = settings_resolve.resolve(bool, model_settings.preserve_thinking_flag, params.config.preserve_thinking_override, model_settings.default_preserve_thinking);
+        const keep = settings_resolve.resolve(bool, model_settings.preserve_thinking_flag, params.config.overrides.preserve_thinking, model_settings.default_preserve_thinking);
         log.info("[chat] preserve_thinking {s} ({s})\n", .{ if (keep.value) "on" else "off", settings_resolve.sourceLabel(keep.source, "--preserve-thinking") });
     }
     if (kv_quant_config.scheme != .off) {
@@ -2897,8 +2897,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // grid); every other arch keeps the `rc1` table 26.9.1 wrote and boots warm.
         const rc_layout: round_cost_mod.Layout = round_cost_mod.layoutFor(params.config);
         xfm_ptr.round_cost.layout = rc_layout;
-        const rc_key = round_cost_mod.cacheKey(&xfm_ptr.round_cost_key_buf, chip_mod.chipBrand(), params.model_dir, quant, os_build, rc_layout, round_cost_mod.engineBuildId());
-        xfm_ptr.round_cost_key_len = @intCast(rc_key.len);
+        var rc_key_buf: [64]u8 = undefined;
+        const rc_key = round_cost_mod.cacheKey(&rc_key_buf, chip_mod.chipBrand(), params.model_dir, quant, os_build, rc_layout, round_cost_mod.engineBuildId());
+        xfm_ptr.round_cost_key.set(rc_key);
         if (round_cost_mod.loadCached(sch.allocator, sch.io, rc_key, rc_layout)) |t| {
             xfm_ptr.round_cost = t;
             log.info("[spec-cost] round-cost table restored ({d} width cells, {d} serial cells)\n", .{ t.restored, t.restored_serial });
@@ -4047,7 +4048,7 @@ test "an MLX error latched during a load is named in the log and does not reach 
 
 test "a saved ctx_size above the window the loaded config has is refused by name; a flag, an auto context and a fitting value are not" {
     var buf: [256]u8 = undefined;
-    var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262144, .ctx_override = 1048576 };
+    var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262144, .overrides = .{ .ctx = 1048576 }};
     const line = contextWindowRefusal(&buf, &c, 0).?;
     try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 262144-token window this model has without yarn_factor; lower ctx_size or set yarn_factor", line);
 
@@ -4055,15 +4056,15 @@ test "a saved ctx_size above the window the loaded config has is refused by name
     c.yarn_factor = 2;
     c.yarn_orig_max_pos = 262144;
     c.max_position_embeddings = 524288;
-    c.yarn_factor_override = 2;
+    c.overrides.yarn_factor = 2;
     try testing.expectEqualStrings("[model-settings] ctx_size 1048576 is above the 524288-token window this model has with yarn_factor 2; lower ctx_size or yarn_factor", contextWindowRefusal(&buf, &c, 0).?);
 
-    c.ctx_override = 524288;
+    c.overrides.ctx = 524288;
     try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
-    c.ctx_override = 0;
+    c.overrides.ctx = 0;
     try testing.expect(contextWindowRefusal(&buf, &c, 0) == null);
     // An explicit launch flag outranks the file, so the file's value is not what loads.
-    c.ctx_override = 1048576;
+    c.overrides.ctx = 1048576;
     try testing.expect(contextWindowRefusal(&buf, &c, 100000) == null);
 }
 
@@ -4078,12 +4079,12 @@ test "an explicit --ctx-size above the window is refused by name, under the yarn
     c.yarn_factor = 2;
     c.yarn_orig_max_pos = 262144;
     c.max_position_embeddings = 524288;
-    c.yarn_factor_override = 2;
+    c.overrides.yarn_factor = 2;
     try testing.expectEqualStrings("--ctx-size 1048576 is above the 524288-token window this model has with yarn_factor 2; lower --ctx-size or yarn_factor", contextWindowRefusal(&buf, &c, 1048576).?);
     try testing.expect(contextWindowRefusal(&buf, &c, 524288) == null);
 
     // The flag outranks the file: a fitting flag loads whatever the file holds, a too-large one is the flag's refusal.
-    c.ctx_override = 1048576;
+    c.overrides.ctx = 1048576;
     try testing.expect(contextWindowRefusal(&buf, &c, 100000) == null);
     try testing.expect(std.mem.startsWith(u8, contextWindowRefusal(&buf, &c, 2000000).?, "--ctx-size 2000000 "));
 }
@@ -4094,12 +4095,12 @@ test "a prefill chunk min the arch cannot run is a refusal the next load retries
     var cfg = @import("bills_fixtures_test.zig").mimoV2BillConfig();
     var buf: [512]u8 = undefined;
     settings_resolve.launch = .{};
-    cfg.prefill_chunk_min_override = 8192;
+    cfg.overrides.prefill_chunk_min = 8192;
     const file = launchRefusal(&buf, &cfg, null, 0) orelse return error.TestExpectedRefusal;
     var retried = false;
     for (@import("model_registry.zig").refusals) |name| retried = retried or std.mem.eql(u8, name, @errorName(file.err));
     try testing.expect(retried);
-    cfg.prefill_chunk_min_override = null;
+    cfg.overrides.prefill_chunk_min = null;
     settings_resolve.launch = .{ .prefill_chunk_min = 8192 };
     const flag = launchRefusal(&buf, &cfg, null, 0) orelse return error.TestExpectedRefusal;
     try testing.expectEqual(error.LaunchFlagUnsupported, flag.err);
@@ -4138,7 +4139,7 @@ test "model settings: Hy4-Flash answers max_concurrent by its load, held to its 
 
     var joins = ModelConfig{ .model_type = "hy_v4_flash" };
     joins.expert_resident = true;
-    joins.cooler_for_test = true;
+    joins.cooler.for_test = true;
     const scope = @import("sushi_exl3").device.forceMatrix(false);
     defer scope.end();
     try testing.expect(!arch_config.exclusiveDecode(&joins));
@@ -4226,16 +4227,16 @@ test "model settings: max_concurrent is the launch flag, else the model key, els
 test "a context above the model's max_kv_tokens is refused by name, from the flag or the saved ctx_size; one under it, an unset cap or an auto context is not" {
     var buf: [256]u8 = undefined;
     var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262144 };
-    c.max_kv_tokens_override = 4096;
+    c.overrides.max_kv_tokens = 4096;
     const r = launchRefusal(&buf, &c, null, 16384) orelse return error.TestExpectedRefusal;
     try testing.expectEqual(error.ContextSizeAboveKvTokens, r.err);
     try testing.expectEqualStrings("--ctx-size 16384 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", r.line);
-    c.ctx_override = 8192;
+    c.overrides.ctx = 8192;
     try testing.expectEqualStrings("[model-settings] ctx_size 8192 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower ctx_size or raise max_kv_tokens", (launchRefusal(&buf, &c, null, 0) orelse return error.TestExpectedRefusal).line);
     try testing.expect(launchRefusal(&buf, &c, null, 4096) == null);
-    c.ctx_override = 0;
+    c.overrides.ctx = 0;
     try testing.expect(launchRefusal(&buf, &c, null, 0) == null);
-    c.max_kv_tokens_override = null;
+    c.overrides.max_kv_tokens = null;
     try testing.expect(launchRefusal(&buf, &c, null, 16384) == null);
 }
 

@@ -26,6 +26,9 @@ fail() { FAIL=$((FAIL + 1)); echo "  FAIL: $1"; sed 's/^/    /' "$TMP/out" | hea
 git worktree add --quiet --detach "$TMP/wt" HEAD || exit 1
 ln -s "$ROOT/.zig-toolchain" "$TMP/wt/.zig-toolchain"
 ln -s "$ROOT/lib/mlx" "$TMP/wt/lib/mlx"
+if [ -d "$TMP/wt/lib/mlx-src" ] && [ -z "$(ls -A "$TMP/wt/lib/mlx-src" 2> /dev/null)" ] && [ -d "$ROOT/lib/mlx-src/mlx" ]; then
+  ln -s "$ROOT/lib/mlx-src/mlx" "$TMP/wt/lib/mlx-src/mlx"
+fi
 cd "$TMP/wt" || exit 1
 mkdir src/zz_slice_ok src/zz_slice_bad
 printf '%s\n' 'const host = @import("arch_host");' \

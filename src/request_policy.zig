@@ -692,8 +692,8 @@ test "an omitted max_tokens: --max-tokens, else the model's max_tokens setting, 
     slot.* = 0;
     var dsv41 = model_mod.ModelConfig{ .model_type = "deepseek_v41", .pinned_context = 1_000_000, .serve_defaults = arch_config.releaseServeDefaults("dsv41") };
     var qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .pinned_context = 1_000_000 };
-    dsv41.max_tokens_override = 50_000;
-    qwen.max_tokens_override = 12_000;
+    dsv41.overrides.max_tokens = 50_000;
+    qwen.overrides.max_tokens = 12_000;
     try t.expectEqual(@as(u32, 50_000), filledMaxTokens(&dsv41));
     try t.expectEqual(@as(u32, 12_000), filledMaxTokens(&qwen));
     slot.* = 4096;

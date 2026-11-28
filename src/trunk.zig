@@ -337,6 +337,55 @@ pub const dispatchProbeCount = trunk_kernels.dispatchProbeCount;
 pub const decodeProfReport = trunk_kernels.decodeProfReport;
 pub const initMoeLayers = trunk_moe.initMoeLayers;
 
+/// Compiled JIT closures (fuse ops into single kernels, matching mlx-lm's @mx.compile).
+pub const CompiledClosures = struct {
+    gelu: ?mlx.mlx_closure = null,
+    geglu: ?mlx.mlx_closure = null, // gelu(gate) * up → 1 kernel
+    moe_routing: ?mlx.mlx_closure = null, // negate→argpartition→slice→softmax→take→sum→expand→divide → 1 kernel
+
+    pub fn deinit(self: *CompiledClosures) void {
+        self.clear();
+    }
+
+    pub fn clear(self: *CompiledClosures) void {
+        if (self.gelu) |c| {
+            _ = mlx.mlx_closure_free(c);
+            self.gelu = null;
+        }
+        if (self.geglu) |c| {
+            _ = mlx.mlx_closure_free(c);
+            self.geglu = null;
+        }
+        if (self.moe_routing) |c| {
+            _ = mlx.mlx_closure_free(c);
+            self.moe_routing = null;
+        }
+    }
+};
+
+/// Persistence key of `round_cost` (empty = not persisted).
+pub const RoundCostKey = struct {
+    buf: [64]u8 = undefined,
+    len: u8 = 0,
+
+    pub fn slice(self: *const RoundCostKey) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn set(self: *RoundCostKey, key: []const u8) void {
+        std.debug.assert(key.len <= self.buf.len);
+        @memcpy(self.buf[0..key.len], key);
+        self.len = @intCast(key.len);
+    }
+};
+
+/// Per-forward dispatch arm bitmasks collected while measuring a batched-verify row cost.
+pub const CostTrace = struct {
+    active: bool = false,
+    attention: u8 = 0,
+    moe: u8 = 0,
+};
+
 pub const Trunk = struct {
     /// The arch this model was loaded as, stamped once by `life.init`; every dispatch reads it.
     arch: arch_registry.Tag = undefined,
@@ -387,9 +436,7 @@ pub const Trunk = struct {
     /// spans only its own max_tokens. Inference thread only.
     round_cost: round_cost_mod.Table = .{},
     mtp_group_cost: group_cost_mod.Table = .{},
-    cost_trace_active: bool = false,
-    cost_attention: u8 = 0,
-    cost_moe: u8 = 0,
+    cost_trace: CostTrace = .{},
     verify_laps: VerifyLaps = .{},
     /// The joined `[1, Σ(1+m_i), V]` logits of the last row-axis verify whose
     /// lm_head ran once for the whole group, so the accept side can filter the
@@ -397,8 +444,7 @@ pub const Trunk = struct {
     /// ran per row; the next verify releases it.
     verify_joined_logits: mlx.mlx_array = .{ .ctx = null },
     /// Persistence key of `round_cost` (empty = not persisted).
-    round_cost_key_buf: [64]u8 = undefined,
-    round_cost_key_len: u8 = 0,
+    round_cost_key: RoundCostKey = .{},
     /// MTP depth cap WITHOUT the per-silicon row (explicit --mtp-max-depth, else
     /// the adaptive default), set at load. The row-resolved cap travels as
     /// `mtp_depth` through server -> slot -> Generator and reads there like
@@ -431,9 +477,7 @@ pub const Trunk = struct {
     vision_embeddings: ?mlx.mlx_array = null,
 
     // Compiled closures (fuse ops into single kernels, matching mlx-lm's @mx.compile)
-    compiled_gelu: ?mlx.mlx_closure = null,
-    compiled_geglu: ?mlx.mlx_closure = null, // gelu(gate) * up → 1 kernel
-    compiled_moe_routing: ?mlx.mlx_closure = null, // negate→argpartition→slice→softmax→take→sum→expand→divide → 1 kernel
+    closures: CompiledClosures = .{},
 
     /// PLD spec-decode: mirrors `ForwardCtx.capture_ssm_seq` for the current
     /// forward so `gatedDeltaNet`/`conv1dWithCache` (which don't take the ctx)
@@ -858,9 +902,7 @@ pub const Trunk = struct {
         self.flushImatrix(); // `/v1/unload-model` reaches here on the inference thread
         self.releaseCells();
         self.releaseJoinedVerifyLogits();
-        if (self.compiled_gelu) |cg| _ = mlx.mlx_closure_free(cg);
-        if (self.compiled_geglu) |cg| _ = mlx.mlx_closure_free(cg);
-        if (self.compiled_moe_routing) |cmr| _ = mlx.mlx_closure_free(cmr);
+        self.closures.deinit();
         self.yarn.deinit(self.allocator);
         if (self.suppress_mask) |m| _ = mlx.mlx_array_free(m);
         self.cache.deinit();

@@ -187,7 +187,6 @@ pub fn parseGlm5Fields(c: *ModelConfig, obj: std.json.ObjectMap) !void {
     c.indexer_compress_ratio = try glmU32(obj, "index_kpool");
     const tail = obj.get("index_kpool_always_select_tail") orelse return error.InvalidGlmConfig;
     if (tail != .bool) return error.InvalidGlmConfig;
-    c.indexer_tail = tail.bool;
     if (obj.get("num_nextn_predict_layers")) |v| c.mtp_layers = try cfgInt(u32, v);
     c.full_attention_interval = 4;
     if (c.hc_count != 4 or c.linear_key_head_dim != 128 or c.linear_conv_kernel_dim < 1 or

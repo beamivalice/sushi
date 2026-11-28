@@ -889,7 +889,7 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
     try std.testing.expectEqual(@as(usize, 2), dsv41_config.streamedRowsCap(8, 2, 4, 16));
     try std.testing.expectEqual(@as(usize, 3), dsv41_config.streamedRowsCap(8, 2, 6, 16));
     try std.testing.expectEqual(@as(usize, 1), dsv41_config.streamedRowsCap(8, 2, 3, 16));
-    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler_for_test = true };
+    var cfg = ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .cooler = .{ .for_test = true }};
     cfg.dsv41 = try dsv41_config.releaseStqForTest();
     // Unset or tight streamed cache (< 2 * top_k; release top_k == 6) stays exclusive (1 row).
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
@@ -901,7 +901,7 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
     cfg.expert_cache_slots = 96;
     try std.testing.expectEqual(joinedRowsMax(), coolerRows(&cfg).rows);
     try std.testing.expect(batches(&cfg));
-    cfg.cooler_for_test = false;
+    cfg.cooler.for_test = false;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&cfg).rows);
 }
 

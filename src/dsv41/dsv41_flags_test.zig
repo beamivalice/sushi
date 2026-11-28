@@ -25,21 +25,21 @@ test "the Sushi Cooler choice reaches the DeepSeek config: the flag, else the se
     var cfg = model.ModelConfig{ .model_type = "deepseek_v41" };
     cfg.dsv41 = .{};
     cfg.stampCooler();
-    try std.testing.expectEqual(.none, cfg.cooler_ask);
-    cfg.cooler_override = false;
+    try std.testing.expectEqual(.none, cfg.cooler.ask);
+    cfg.overrides.cooler = false;
     cfg.stampCooler();
-    try std.testing.expectEqual(.setting, cfg.cooler_ask);
-    cfg.cooler_flag = false;
+    try std.testing.expectEqual(.setting, cfg.cooler.ask);
+    cfg.cooler.flag = false;
     cfg.stampCooler();
-    try std.testing.expectEqual(.flag, cfg.cooler_ask);
-    cfg.cooler_flag = null;
-    cfg.cooler_override = true;
+    try std.testing.expectEqual(.flag, cfg.cooler.ask);
+    cfg.cooler.flag = null;
+    cfg.overrides.cooler = true;
     cfg.stampCooler();
-    try std.testing.expectEqual(.none, cfg.cooler_ask);
+    try std.testing.expectEqual(.none, cfg.cooler.ask);
 }
 
 test "dsv41 flags: a Cooler load refuses DFlash2 by the rule every Cooler load takes, naming its own opt-out; its own reasons come first" {
-    var c: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler_for_test = true };
+    var c: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true }};
     try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --ds41-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
     try std.testing.expect(std.mem.startsWith(u8, flags.archFlagRefusal(&c, .{ .kv_quant = true, .drafter = true }).?, "--kv-quant has no effect on deepseek_v41"));
 }

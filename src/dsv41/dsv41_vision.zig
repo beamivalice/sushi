@@ -1273,7 +1273,7 @@ test "dsv41 vision: a Cooler encode of large images and a small last one joins t
     // The request's end closes the pass the join left open, as `endRequestMlx` does.
     defer mlx.engine.close();
     // The encode's caps follow a pack that decodes on the engine.
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const ram_cap = dsv41_borrow.pool_ram_cap;
     dsv41_borrow.pool_ram_cap = 8 << 30;
     defer dsv41_borrow.pool_ram_cap = ram_cap;
@@ -1392,12 +1392,12 @@ test "dsv41 vision: a Cooler load refuses a tower the engine does not port by na
     defer w.deinit();
     try testing.expect(engineGap(engine_vision) != null);
     var cooler = configOf(engine_vision, tiny_dim);
-    cooler.cooler_for_test = true;
+    cooler.cooler.for_test = true;
     const calls = mlx.engine.mlxCalls();
     try testing.expectError(error.VisionTowerNotPorted, Dsv41Vision.init(testing.allocator, cooler, &w));
     try testing.expectEqual(calls, mlx.engine.mlxCalls());
     var mlx_side = configOf(engine_vision, tiny_dim);
-    mlx_side.cooler_for_test = false;
+    mlx_side.cooler.for_test = false;
     var on_mlx = try Dsv41Vision.init(testing.allocator, mlx_side, &w);
     defer on_mlx.deinit();
     try testing.expect(!on_mlx.own and on_mlx.ownStream() == null);
@@ -1431,7 +1431,7 @@ test "dsv41 vision: at the release's geometry the engine's tower loads and encod
     const load_ops = mlx.engine.mlx_ops;
     const load_stats = mlx.engine.stats();
     var cooler = configOf(v, 5120);
-    cooler.cooler_for_test = true;
+    cooler.cooler.for_test = true;
     // The model's load has sealed the engine by the time the tower loads.
     mlx.engine.seal(true);
     defer mlx.engine.seal(false);

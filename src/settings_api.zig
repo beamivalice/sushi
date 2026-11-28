@@ -93,22 +93,22 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
 /// The settings a ready model's load stamped on its config.
 fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
     var o: model_settings.Override = .{
-        .ctx_size = if (config.ctx_override > 0) config.ctx_override else null,
-        .kv_quant = config.kv_quant_override,
-        .mtp = config.mtp_override,
-        .ssd_budget_gb = if (config.ssd_budget_gb_override > 0) config.ssd_budget_gb_override else null,
-        .ssd_prefetch = config.ssd_prefetch_override,
-        .preserve_thinking = config.preserve_thinking_override,
-        .vision = config.vision_override,
-        .max_tokens = config.max_tokens_override,
-        .yarn_factor = config.yarn_factor_override,
-        .expert_cache_bias = config.expert_cache_bias_override,
-        .prefill_chunk_max = config.prefill_chunk_max_override,
-        .prefill_chunk_min = config.prefill_chunk_min_override,
-        .max_concurrent = config.max_concurrent_override,
-        .max_kv_tokens = config.max_kv_tokens_override,
+        .ctx_size = if (config.overrides.ctx > 0) config.overrides.ctx else null,
+        .kv_quant = config.overrides.kv_quant,
+        .mtp = config.overrides.mtp,
+        .ssd_budget_gb = if (config.overrides.ssd_budget_gb > 0) config.overrides.ssd_budget_gb else null,
+        .ssd_prefetch = config.overrides.ssd_prefetch,
+        .preserve_thinking = config.overrides.preserve_thinking,
+        .vision = config.overrides.vision,
+        .max_tokens = config.overrides.max_tokens,
+        .yarn_factor = config.overrides.yarn_factor,
+        .expert_cache_bias = config.overrides.expert_cache_bias,
+        .prefill_chunk_max = config.overrides.prefill_chunk_max,
+        .prefill_chunk_min = config.overrides.prefill_chunk_min,
+        .max_concurrent = config.overrides.max_concurrent,
+        .max_kv_tokens = config.overrides.max_kv_tokens,
     };
-    arch_flags.putCoolerSetting(config, &o, config.cooler_override);
+    arch_flags.putCoolerSetting(config, &o, config.overrides.cooler);
     return o;
 }
 
@@ -118,7 +118,7 @@ pub fn resolvedDefaults(config: *const model_mod.ModelConfig) model_settings.Ove
     var bare = config.*;
     model_load.applyModelSettings(&bare, .{});
     bare.ssd_prefetch = null;
-    bare.cooler_flag = null;
+    bare.cooler.flag = null;
     var o: model_settings.Override = .{
         .kv_quant = server.kvCacheForLaunch(&bare, null).config,
         .mtp = model_load.mtpChoiceFor(null, &bare).on,
@@ -1900,7 +1900,7 @@ test "settings api: a model's default max_concurrent is the value it inherits fr
     defer server_state.max_concurrent_flag = flag_was;
     defer server_state.setMaxConcurrentFile(null);
     server_state.max_concurrent_flag = null;
-    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_concurrent_override = 2 };
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .max_concurrent = 2 }};
     server_state.setMaxConcurrentFile(null);
     try testing.expectEqual(@as(?u32, 1), resolvedDefaults(&qwen).max_concurrent);
     server_state.setMaxConcurrentFile(3);

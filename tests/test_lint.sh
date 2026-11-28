@@ -550,12 +550,12 @@ expect_green "the hot cache's checkout calls, a read, a test and a fn only tests
 
 # rule cooler-side-query
 tree
-printf '%s\n' 'fn side(c: *const C) bool {' '    return c.cooler_ask == .none;' '}' > "$TMP/t/src/p.zig"
-expect_red "a side input read outside cooler_side" "src/p.zig:2:14 \[cooler-side-query\] side: cooler_ask outside src/cooler_side.zig"
+printf '%s\n' 'fn side(c: *const C) bool {' '    return c.cooler.ask == .none;' '}' > "$TMP/t/src/p.zig"
+expect_red "a side input read outside cooler_side" "src/p.zig:2:21 \[cooler-side-query\] side: cooler.ask outside src/cooler_side.zig"
 
 tree
-printf '%s\n' 'fn side(c: *const C) bool {' '    return c.cooler_ask == .none;' '}' > "$TMP/t/src/cooler_side.zig"
-printf '%s\n' 'test "t" {' '    c.cooler_for_test = true;' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'fn side(c: *const C) bool {' '    return c.cooler.ask == .none;' '}' > "$TMP/t/src/cooler_side.zig"
+printf '%s\n' 'test "t" {' '    c.cooler.for_test = true;' '}' > "$TMP/t/src/p.zig"
 expect_green "cooler_side itself, and a test"
 
 # rule detached-global-read

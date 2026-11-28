@@ -400,7 +400,7 @@ test "hy4 dfly: a resident load keeps DFly2 by default where the pack ships it a
     load_cfg.stream_mtp_head = (try model_load.residentHead(mtp, ships)).kept;
     try testing.expect(arch.drafterOn(&load_cfg));
     var off_cfg = cfg;
-    off_cfg.mtp_override = false;
+    off_cfg.overrides.mtp = false;
     off_cfg.stream_mtp_head = (try model_load.residentHead(model_load.mtpChoiceFor(null, &off_cfg), ships)).kept;
     try testing.expect(!arch.drafterOn(&off_cfg));
     var w = try model_mod.loadWeightsForConfig(io, a, dir, &load_cfg, false);

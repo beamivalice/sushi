@@ -114,8 +114,8 @@ pub const BoundsPick = union(enum) {
 
 pub fn chunkBounds(config: *const model_mod.ModelConfig) BoundsPick {
     const Bound = struct { rows: u32, name: []const u8 };
-    const max: ?Bound = if (launch.prefill_chunk_max) |v| .{ .rows = v, .name = "--prefill-chunk-max" } else if (config.prefill_chunk_max_override) |v| .{ .rows = v, .name = file_max_name } else null;
-    const min: ?Bound = if (launch.prefill_chunk_min) |v| .{ .rows = v, .name = "--prefill-chunk-min" } else if (config.prefill_chunk_min_override) |v| .{ .rows = v, .name = file_min_name } else null;
+    const max: ?Bound = if (launch.prefill_chunk_max) |v| .{ .rows = v, .name = "--prefill-chunk-max" } else if (config.overrides.prefill_chunk_max) |v| .{ .rows = v, .name = file_max_name } else null;
+    const min: ?Bound = if (launch.prefill_chunk_min) |v| .{ .rows = v, .name = "--prefill-chunk-min" } else if (config.overrides.prefill_chunk_min) |v| .{ .rows = v, .name = file_min_name } else null;
     for ([_]?Bound{ max, min }) |given| if (given) |g| if (!isStaticChunkRung(g.rows)) {
         return .{ .refused = .{ .not_a_rung = .{ .rows = g.rows, .name = g.name } } };
     };
@@ -171,7 +171,7 @@ test "settings precedence: mtp is flag > file > on" {
         .{ .flag = false, .file = true, .on = false, .source = .flag },
     };
     for (rows) |r| {
-        const config = model_mod.ModelConfig{ .mtp_override = r.file };
+        const config = model_mod.ModelConfig{ .overrides = .{ .mtp = r.file }};
         const got = model_load.mtpChoiceFor(r.flag, &config);
         try testing.expectEqual(r.on, got.on);
         try testing.expectEqual(r.source, got.source);
@@ -297,7 +297,7 @@ test "settings precedence: the chunk bounds are flag > file > the model's defaul
     try testing.expectEqual(defaultChunkMax(&config), quiet.max);
     try testing.expectEqual(@as(u32, 512), quiet.min);
     try testing.expect(!quiet.max_given and !quiet.min_given);
-    config.prefill_chunk_max_override = 2048;
+    config.overrides.prefill_chunk_max = 2048;
     try testing.expectEqual(@as(u32, 2048), chunkBounds(&config).bounds.max);
     try testing.expect(chunkBounds(&config).bounds.max_given);
     launch.prefill_chunk_max = 4096;

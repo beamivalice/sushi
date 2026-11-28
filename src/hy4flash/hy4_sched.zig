@@ -1009,14 +1009,14 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(if (@import("sushi_exl3").kernels.gemmNaxOn()) @as(usize, 16) else 8, want);
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const resident = coolerRows(&config);
     try std.testing.expectEqual(want, resident.rows);
     try std.testing.expect(resident.note != null);
     try std.testing.expect(batches(&config));
     try std.testing.expectEqual(@as(?usize, want), rowCap(&config));
     try std.testing.expect(!padsBatch(&config));
-    config.cooler_for_test = false;
+    config.cooler.for_test = false;
     try std.testing.expectEqual(want, coolerRows(&config).rows);
     config.expert_resident = false;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
@@ -1034,7 +1034,7 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
     try std.testing.expectEqual(@as(usize, 2), hy4_plan.streamedRowsCap(8, 2, 4, 16));
     try std.testing.expectEqual(@as(usize, 3), hy4_plan.streamedRowsCap(8, 2, 6, 16));
     config.hy4flash = try @import("hy4_config.zig").parseText(@import("hy4_config.zig").release_file);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     config.expert_cache_slots = 31;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
     try std.testing.expect(!batches(&config));
@@ -1054,7 +1054,7 @@ test "hy4 rows: a resident Cooler load declares the shared ops' joined rows, its
 test "hy4 rows: without matrix units the joined rows stay 8, the SIMD arm's width, and with them 16" {
     var config = model.ModelConfig{ .model_type = "hy_v4_flash" };
     config.expert_resident = true;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     {
         const scope = @import("sushi_exl3").device.forceMatrix(false);
         defer scope.end();

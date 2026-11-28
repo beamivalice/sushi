@@ -631,7 +631,7 @@ fn streamedDecode(slots: u64, bias: f32) !DecodeRoutes {
     config.expert_streaming = true;
     config.expert_source_dir = try a.dupe(u8, dir);
     config.expert_cache_bytes = slots * config.num_hidden_layers * (try expertBytes(io, dir));
-    config.expert_cache_bias_override = bias;
+    config.overrides.expert_cache_bias = bias;
     var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     model_mod.resolveWeightPrefix(&config, &weights);
@@ -1133,7 +1133,7 @@ test "hy4 stq served: a request that omits max_tokens gets the release's served 
     var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     try testing.expectEqual(@as(u32, 65_536), config.defaultMaxTokens());
-    config.max_tokens_override = 8_000;
+    config.overrides.max_tokens = 8_000;
     try testing.expectEqual(@as(u32, 8_000), config.defaultMaxTokens());
 }
 

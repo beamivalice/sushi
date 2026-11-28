@@ -210,7 +210,7 @@ pub fn persistRoundCost(self: *Generator) void {
     const t = &self.xfm.round_cost;
     const folded = round_cost.totalFolded(t);
     if (folded == t.stored_at) return;
-    round_cost.storeCached(self.timer.io, self.xfm.round_cost_key_buf[0..self.xfm.round_cost_key_len], t);
+    round_cost.storeCached(self.timer.io, self.xfm.round_cost_key.slice(), t);
     t.stored_at = folded;
 }
 

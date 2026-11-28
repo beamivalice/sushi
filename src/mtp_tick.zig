@@ -538,11 +538,9 @@ pub fn mtpCrowdThresholdFor(_: *const Slot) usize {
 
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     const cost_xfm = arch_handle.trunk(group[0].model.handle.?);
-    cost_xfm.cost_trace_active = arch_state.rowVerify(&cost_xfm.arch_state);
-    cost_xfm.cost_attention = 0;
-    cost_xfm.cost_moe = 0;
+    cost_xfm.cost_trace = .{ .active = arch_state.rowVerify(&cost_xfm.arch_state) };
     const head_calls_before = moe_gqmv.mtp_head_row_dispatches;
-    defer cost_xfm.cost_trace_active = false;
+    defer cost_xfm.cost_trace.active = false;
     defer for (group) |slot| {
         if (slot.legacy_gen) |*gen| gen.mtp_batch_head = false;
     };
@@ -701,8 +699,8 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         .n = @intCast(live.len),
         .kv_format = cacheCostFormat(live[0].cache.config),
         .head_format = if (arch_state.headCache(&xfm.arch_state)) |head| cacheCostFormat(head.config) else 0,
-        .attention = xfm.cost_attention,
-        .moe = xfm.cost_moe,
+        .attention = xfm.cost_trace.attention,
+        .moe = xfm.cost_trace.moe,
         .head_calls = @intCast(@min(std.math.maxInt(u16), moe_gqmv.mtp_head_row_dispatches -% head_calls_before)),
     };
     for (live, states, 0..) |slot, st, i| {

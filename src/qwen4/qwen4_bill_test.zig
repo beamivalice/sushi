@@ -463,7 +463,7 @@ test "the clamp bills the context that will be SERVED, not the placeholder" {
     qwen4_qsa_select.qsa_score_fused_override = false;
     defer qwen4_qsa_select.qsa_score_fused_override = null;
     var cfg = fixtures.qwen4RequestTestConfig();
-    cfg.mtp_override = false; // the MTP head's own term: `the load-time bill prices the MTP head ...`
+    cfg.overrides.mtp = false; // the MTP head's own term: `the load-time bill prices the MTP head ...`
     const kv_bits: u64 = 8;
     const MiB: u64 = 1 << 20;
     const active: u64 = 69_827 * MiB;
@@ -509,7 +509,7 @@ test "with no --kv-quant, the per-token KV bill and the auto-context follow the 
 
     // A per-model setting still outranks the default.
     launch_state.configured_kv_quant = null;
-    cfg.kv_quant_override = trunk.KVQuantConfig.dense;
+    cfg.overrides.kv_quant = trunk.KVQuantConfig.dense;
     try t.expectEqual(@as(u64, 16), defaultKvBits(&cfg));
 }
 
@@ -1368,7 +1368,7 @@ test "the load-time session bill is billed at the boot's --kv-quant, not bf16" {
     // assigns only after the load has run its preflight.
     const t = std.testing;
     var cfg = fixtures.qwen4RequestTestConfig();
-    cfg.mtp_override = false; // the MTP head's own term: `the load-time bill prices the MTP head ...`
+    cfg.overrides.mtp = false; // the MTP head's own term: `the load-time bill prices the MTP head ...`
     const MiB: u64 = 1 << 20;
     qwen4_qsa_select.qsa_score_fused_override = false;
     defer qwen4_qsa_select.qsa_score_fused_override = null;
@@ -1819,7 +1819,7 @@ test "prefillRequestTerms: qwen4 MTP head KV is billed when MTP is on and zero w
     defer launch_state.configured_kv_quant = saved_boot;
     launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
     var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.mtp_override = null;
+    cfg.overrides.mtp = null;
     try t.expect(!forceMtpFor(&cfg));
     const seq: u64 = 200_000;
     const chunk: u64 = 4096;
@@ -1861,7 +1861,7 @@ test "prefillRequestTerms: MTP head KV bills the boot scheme, not a request kv_q
     defer launch_state.configured_kv_quant = saved_boot;
     launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
     var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.mtp_override = null;
+    cfg.overrides.mtp = null;
     const seq: u64 = 200_000;
     const chunk: u64 = 4096;
     const max_tokens: u64 = 8192;
@@ -2460,7 +2460,7 @@ fn connBillAt(cfg: *const model_mod.ModelConfig, seq: u64, max_tokens: u32, kv_b
 
 pub fn coolerFlashNext() model_mod.ModelConfig {
     var cfg = fixtures.qwen4ExpLive364kConfig();
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     cfg.expert_layout = .exl3_k4;
     cfg.expert_quant_codebook = .spec1;
     cfg.trunk_quant = null;

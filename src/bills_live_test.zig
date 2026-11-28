@@ -465,9 +465,9 @@ fn everyArchConfig(fx: *const fixtures.PinFx, glm_dflash: *const model_mod.Model
     }
     if (bills.archBuilt("dsv41")) {
         out[n] = .{ .name = "dsv-mlx", .cfg = fx.dsv };
-        out[n].cfg.cooler_for_test = false;
+        out[n].cfg.cooler.for_test = false;
         out[n + 1] = .{ .name = "dsv-cooler", .cfg = fx.dsv };
-        out[n + 1].cfg.cooler_for_test = true;
+        out[n + 1].cfg.cooler.for_test = true;
         n += 2;
     }
     return out[0..n];
@@ -740,7 +740,7 @@ test "a 64 GB Mac at a declared 59,000 MB serves the 2.75 pack at kv8 to 262,144
         // The first chunk's width, asked with the headroom that admitted the request, on the pack's Cooler load: the
         // reservation's rows are its commit's, so the cache's first growth never steps the width below the admitted one.
         var cooler = cfg;
-        cooler.cooler_for_test = true;
+        cooler.cooler.for_test = true;
         cooler.expert_quant_codebook = .spec1;
         cooler.trunk_quant = null;
         cooler.quant_bits = 0;
@@ -782,7 +782,7 @@ test "DeepSeek streamed under a declared wired limit reads the limit's floor as 
     if (comptime bills.archBuilt("dsv41")) cfg.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     cfg.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     cfg.max_position_embeddings = 1_048_576;
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     cfg.expert_borrow_bytes = 0;
     const MiB: u64 = 1 << 20;
     // r-65's box, the owner's decision: a 128 GB M5 at iogpu.wired_limit_mb=125000 with the default 1 GiB margin and

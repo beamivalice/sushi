@@ -63,7 +63,7 @@ pub fn compileGelu(self: *Trunk) void {
     const rc = mlx.mlx_compile(&compiled, raw_closure, true); // shapeless=true
     _ = mlx.mlx_closure_free(raw_closure);
     if (rc == 0 and compiled.ctx != null) {
-        self.compiled_gelu = compiled;
+        self.closures.gelu = compiled;
         log.info("GELU compiled (kernel fusion enabled)\n", .{});
     } else {
         log.warn("GELU compilation failed, using uncompiled path\n", .{});
@@ -84,7 +84,7 @@ pub fn compileGeglu(self: *Trunk) void {
     const rc = mlx.mlx_compile(&compiled, raw_closure, true);
     _ = mlx.mlx_closure_free(raw_closure);
     if (rc == 0 and compiled.ctx != null) {
-        self.compiled_geglu = compiled;
+        self.closures.geglu = compiled;
         log.info("GeGLU compiled (kernel fusion enabled)\n", .{});
     }
 }
@@ -448,7 +448,7 @@ pub fn applyVisionEmbeddingsWith(self: *Trunk, ctx: *ForwardCtx, h: mlx.mlx_arra
 
 /// GELU approximate: dispatches to compiled (fused kernel) when available.
 fn gelu(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
-    if (self.compiled_gelu) |compiled| {
+    if (self.closures.gelu) |compiled| {
         const in_arr = [_]mlx.mlx_array{x};
         const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
         defer _ = mlx.mlx_vector_array_free(in_vec);
@@ -569,7 +569,7 @@ fn reluSquared(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
 /// Fused GeGLU: gelu(gate) * up in a single compiled kernel.
 /// Falls back to separate ops if not compiled.
 pub fn computeGeglu(self: *const Trunk, gate: mlx.mlx_array, up: mlx.mlx_array) !mlx.mlx_array {
-    if (self.compiled_geglu) |compiled| {
+    if (self.closures.geglu) |compiled| {
         const in_arr = [_]mlx.mlx_array{ gate, up };
         const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 2);
         defer _ = mlx.mlx_vector_array_free(in_vec);
@@ -760,8 +760,8 @@ pub fn prefillEvalCadence(
 
 // Per-model forward code lives in the model files; these keep the method API.
 
-/// Free compiled JIT closures (compiled_gelu /
-/// compiled_geglu / compiled_softcap / compiled_moe_routing). They get
+/// Free compiled JIT closures (`closures.gelu` / `closures.geglu` /
+/// `closures.moe_routing`). They get
 /// bound to the calling thread's mlx GPU stream at compile time; once
 /// inference moves to a different thread (Phase 2 scheduler) calls
 /// against them fail with "no Stream(gpu, N) in current thread". Clear
@@ -769,18 +769,7 @@ pub fn prefillEvalCadence(
 /// then optionally re-warm on the new thread to recompile against its
 /// own stream.
 pub fn clearCompiledClosures(self: *Trunk) void {
-    if (self.compiled_gelu) |c| {
-        _ = mlx.mlx_closure_free(c);
-        self.compiled_gelu = null;
-    }
-    if (self.compiled_geglu) |c| {
-        _ = mlx.mlx_closure_free(c);
-        self.compiled_geglu = null;
-    }
-    if (self.compiled_moe_routing) |c| {
-        _ = mlx.mlx_closure_free(c);
-        self.compiled_moe_routing = null;
-    }
+    self.closures.clear();
     arch_state_mod.clearCompiled(&self.arch_state);
 }
 

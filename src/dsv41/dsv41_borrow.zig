@@ -825,7 +825,7 @@ test "dsv41 borrow: a wide chunk on the engine gives the engine's pool the whole
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = &config.dsv41.?;
-            config.cooler_for_test = true;
+            config.cooler.for_test = true;
             for ([_][2]u64{ .{ 2048, 2048 }, .{ 1100, 1 << 20 }, .{ 31, 4096 } }) |chunk| {
                 _ = enterForward(chunk[0], chunk[1], &config, c, PoolProbe.ops);
                 try testing.expectEqual(c.forwardCap(chunk[0], chunk[1]), PoolProbe.own);
@@ -844,7 +844,7 @@ test "dsv41 borrow: a joined decode forward of one request installs that request
             var config = try dsv41Config();
             const c = &config.dsv41.?;
             for ([_]bool{ true, false }) |cooler| {
-                config.cooler_for_test = cooler;
+                config.cooler.for_test = cooler;
                 PoolProbe.reset();
                 _ = enterForward(1, 4097, &config, c, PoolProbe.ops);
                 const solo = .{ PoolProbe.own, PoolProbe.transient };
@@ -866,7 +866,7 @@ test "dsv41 borrow: a forward on the engine runs under its own cap whether or no
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = &config.dsv41.?;
-            config.cooler_for_test = true;
+            config.cooler.for_test = true;
             PoolProbe.own = @import("../arch/cooler.zig").restCap(&config);
             _ = enterForward(4097, 4097, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(4097, 4097), PoolProbe.own);
@@ -887,7 +887,7 @@ test "dsv41 borrow: a wide chunk of a pack that decodes on MLX keeps the whole c
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = &config.dsv41.?;
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             _ = enterForward(2048, 2048, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.mlxForwardCap(2048, 2048), PoolProbe.transient - config.expertPoolBytes());
             try testing.expectEqual(@as(u64, 0), PoolProbe.own);
@@ -901,7 +901,7 @@ test "dsv41 borrow: the load's warm gives each engine forward, of any width, the
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = &config.dsv41.?;
-            config.cooler_for_test = true;
+            config.cooler.for_test = true;
             defer {
                 warm_budget = false;
                 warm_budget_set = false;
@@ -965,7 +965,7 @@ test "dsv41 borrow: every phase installs the cap it bills and the decode pool be
             enterVision(0, &config, PoolProbe.ops);
             try testing.expectEqual(none, PoolProbe.transient_sets);
             // On the engine the bill is the engine's cap for the whole encode, and nothing of MLX's moves.
-            config.cooler_for_test = true;
+            config.cooler.for_test = true;
             enterVision(1_100_000_000, &config, PoolProbe.ops);
             try testing.expectEqual(@as(u64, 1_100_000_000), PoolProbe.own);
             try testing.expect(visionBilled());
@@ -1041,10 +1041,10 @@ test "dsv41 borrow: with decode on the engine of our own every forward installs 
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = &config.dsv41.?;
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             _ = enterForward(1, 9_000, &config, c, PoolProbe.ops);
             try testing.expectEqual(@as(u64, 0), PoolProbe.own);
-            config.cooler_for_test = true;
+            config.cooler.for_test = true;
             _ = enterForward(1, 9_000, &config, c, PoolProbe.ops);
             try testing.expectEqual(c.forwardCap(verify_rows, 9_000), PoolProbe.own);
             // A prefill chunk takes the cap less MLX's share.
@@ -1068,11 +1068,11 @@ test "dsv41 borrow: decode runs on the engine for every pack, the release's own 
     var config = try dsv41Config();
     // A config with no trellis decode is the release's own layout.
     try testing.expect(config.dsv41.?.expert_dec == null and config.dsv41.?.trunk_dec == null);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     try testing.expect(cooler_side.sideOf(&config) == .engine);
-    config.cooler_ask = .flag;
+    config.cooler.ask = .flag;
     try testing.expect(cooler_side.sideOf(&config) == .mlx_by_flag);
-    config.cooler_ask = .setting;
+    config.cooler.ask = .setting;
     try testing.expect(cooler_side.sideOf(&config) == .mlx_by_setting);
 }
 
@@ -1080,11 +1080,11 @@ test "dsv41 borrow: the load line names the side and why, with Sushi Cooler as t
     const what = "[dsv41] decode forwards (one row, DSpark draft and verify rows)";
     var buf: [256]u8 = undefined;
     var config = try dsv41Config();
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     try testing.expectEqualStrings(what ++ ": on Sushi Cooler, the engine of our own", cooler_side.line(&buf, what, &config));
-    config.cooler_ask = .flag;
+    config.cooler.ask = .flag;
     try testing.expectEqualStrings(what ++ ": on MLX because --ds41-mlx-engine was given (Sushi Cooler is off)", cooler_side.line(&buf, what, &config));
-    config.cooler_ask = .setting;
+    config.cooler.ask = .setting;
     try testing.expectEqualStrings(what ++ ": on MLX because model-settings.json ds41_cooler is off (Sushi Cooler is off)", cooler_side.line(&buf, what, &config));
 }
 
@@ -1104,18 +1104,18 @@ test "dsv41 borrow: beside a Cooler model, a model on MLX has its transient cap 
                 const turn = mlx.engine.turnTo(false);
                 defer turn.end();
                 try testing.expectEqual(@as(usize, 0), mlx.setTransientLimit(0));
-                config.cooler_for_test = false;
+                config.cooler.for_test = false;
                 _ = enterForward(1, 9_000, &config, c, mlx_ops);
             }
             {
                 const turn = mlx.engine.turnTo(true);
                 defer turn.end();
-                config.cooler_for_test = true;
+                config.cooler.for_test = true;
                 _ = endRequest(&config, mlx_ops);
             }
             const turn = mlx.engine.turnTo(false);
             defer turn.end();
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             _ = endRequest(&config, mlx_ops);
             try testing.expectEqual(@as(usize, 0), mlx.setTransientLimit(0));
         }
@@ -1145,18 +1145,18 @@ test "dsv41 borrow: beside a Cooler model's forward, a model on MLX drops its po
             {
                 const turn = mlx.engine.turnTo(false);
                 defer turn.end();
-                config.cooler_for_test = false;
+                config.cooler.for_test = false;
                 try testing.expect(enterForward(2048, 2048, &config, c, mlx_ops));
             }
             {
                 const turn = mlx.engine.turnTo(true);
                 defer turn.end();
-                config.cooler_for_test = true;
+                config.cooler.for_test = true;
                 _ = enterForward(1, 4097, &config, c, mlx_ops);
             }
             const turn = mlx.engine.turnTo(false);
             defer turn.end();
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             _ = enterForward(1, 2049, &config, c, mlx_ops);
             var now: usize = 0;
             try mlx.check(mlx.mlx_set_cache_limit(&now, 1 << 40));
@@ -1190,13 +1190,13 @@ test "dsv41 borrow: a Cooler model's unload leaves MLX's lowered pool cap to the
                 try mlx.check(mlx.mlx_set_cache_limit(&prev, 3 << 30));
                 poolCapped(prev);
             }
-            config.cooler_for_test = true;
+            config.cooler.for_test = true;
             unloadModelMlx(&config);
             @import("../arch/handle.zig").engineHoldEnd();
             var now: usize = 0;
             try mlx.check(mlx.mlx_set_cache_limit(&now, 3 << 30));
             try testing.expectEqual(@as(usize, 3 << 30), now);
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             unloadModelMlx(&config);
             try mlx.check(mlx.mlx_set_cache_limit(&now, 1 << 40));
             try testing.expectEqual(@as(usize, 1 << 40), now);
@@ -1210,7 +1210,7 @@ test "dsv41 borrow: a model on MLX never moves the engine's budget, at a forward
         fn run() anyerror!void {
             var config = try dsv41Config();
             const c = &config.dsv41.?;
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             const sets = PoolProbe.own_sets;
             _ = enterForward(1, 9_000, &config, c, PoolProbe.ops);
             _ = enterForward(2048, 2048, &config, c, PoolProbe.ops);
@@ -1226,7 +1226,7 @@ test "dsv41 borrow: two models on MLX: the lowered pool cap goes back when the s
     const Body = struct {
         fn run() anyerror!void {
             var config = try dsv41Config();
-            config.cooler_for_test = false;
+            config.cooler.for_test = false;
             poolCapped(8 << 30);
             poolCapped(1 << 30);
             try testing.expect(!unloadModel(&config, PoolProbe.ops));
@@ -1241,9 +1241,9 @@ test "dsv41 borrow: two models on MLX: the lowered pool cap goes back when the s
 test "dsv41 borrow: the ledger bills the pool that is parked: MLX's decode pool, or a Cooler load's engine buffers under its idle cap" {
     var config = try dsv41Config();
     const c = &config.dsv41.?;
-    config.cooler_for_test = false;
+    config.cooler.for_test = false;
     try testing.expectEqual(cfg_mod.dsv41_pool_bytes, config.expertPoolBytes());
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     try testing.expectEqual(c.forwardCap(verify_rows, 1), config.expertPoolBytes());
     try testing.expect(config.expertPoolBytes() < cfg_mod.dsv41_pool_bytes);
     // What a request's end leaves the engine is what the ledger billed (0 when on the static ledger).
@@ -1265,7 +1265,7 @@ test "the opt-out flag reaches a DeepSeek load's decode side through the parse a
         defer cfg.deinit(a);
         model_load.applyModelSettings(&cfg, .{});
         try testing.expect(cooler_side.sideOf(&cfg) == .mlx_in_test);
-        cfg.cooler_for_test = true;
+        cfg.cooler.for_test = true;
         try testing.expect(cooler_side.onEngine(&cfg));
     }
     {
@@ -1274,7 +1274,7 @@ test "the opt-out flag reaches a DeepSeek load's decode side through the parse a
         var cfg = try model_mod.parseConfig(io, a, dir);
         defer cfg.deinit(a);
         model_load.applyModelSettings(&cfg, .{ .ds41_cooler = true });
-        cfg.cooler_for_test = true;
+        cfg.cooler.for_test = true;
         try testing.expect(cooler_side.sideOf(&cfg) == .mlx_by_flag);
     }
     {

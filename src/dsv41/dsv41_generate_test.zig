@@ -237,8 +237,8 @@ const EngineFixture = struct {
         self.config.expert_cache_bytes = cache_bytes;
         self.config.expert_source_dir = try a.dupe(u8, dir);
         // The side is the load's: every copy of this config carries it for the model's life.
-        if (ask) |x| self.config.cooler_ask = x;
-        self.config.cooler_for_test = self.config.cooler_ask == .none;
+        if (ask) |x| self.config.cooler.ask = x;
+        self.config.cooler.for_test = self.config.cooler.ask == .none;
         self.config.test_skip_warm = true;
     }
 
@@ -730,7 +730,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
         config.expert_streaming = true;
         config.expert_cache_bytes = if (streamed) cache_bytes else 64 << 20;
         config.expert_source_dir = try a.dupe(u8, dir);
-        config.cooler_for_test = true;
+        config.cooler.for_test = true;
         var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
         var xfm = try Trunk.init(io, a, config, &weights);
@@ -2020,7 +2020,7 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const made_before = mlx.engine.pipelinesMade();
     load_clock.begin();
     var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
@@ -2101,7 +2101,7 @@ test "dsv41 serving: a model another model's load evicts writes its live restore
     config.stream_mtp_head = true;
     config.expert_cache_bytes = 64 << 20;
     config.expert_source_dir = try a.dupe(u8, dir);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const weights = try a.create(model_mod.Weights);
     weights.* = try model_mod.loadWeightsForConfig(io, a, dir, config, false);
     victim.weights = weights;
@@ -2229,7 +2229,7 @@ test "dsv41 engine: a Cooler model beside a model on MLX, in phases: the wired l
     // The server's unload hook runs on a config that outlives the model: the Cooler's, which names its side.
     var kept = try model_mod.parseConfig(std.Io.Threaded.global_single_threaded.io(), a, dir);
     defer kept.deinit(a);
-    kept.cooler_for_test = true;
+    kept.cooler.for_test = true;
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     var ids_own: [24]u32 = undefined;
@@ -2589,7 +2589,7 @@ test "dsv41 engine: the load's warm runs every engine forward, decode-width and 
     config.expert_streaming = true;
     config.expert_cache_bytes = 3 * 8 * (256 * 128 * 3 * 64 / 128);
     config.expert_source_dir = try a.dupe(u8, dir);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
     // The Cooler load holds the engine's scope until it is freed: the tests after this one need it gone.
@@ -3016,7 +3016,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         var fx: EngineFixture = undefined;
         try fx.prepare(dir, null, 64 << 20);
         fx.config.stream_mtp_head = dspark;
-        fx.config.mtp_override = dspark;
+        fx.config.overrides.mtp = dspark;
         fx.config.expert_resident = true;
         try fx.load(dir);
         defer fx.deinit();
@@ -3297,7 +3297,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
         config.expert_streaming = true;
         config.expert_cache_bytes = 3 * 8 * (256 * 128 * 3 * 64 / 128);
         config.expert_source_dir = try a.dupe(u8, dir);
-        config.cooler_for_test = true;
+        config.cooler.for_test = true;
         config.test_skip_warm = true;
         var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
         defer weights.deinit();
@@ -3485,7 +3485,7 @@ const HeldFixtures = struct {
         fx.config.stream_mtp_head = true;
         fx.config.expert_cache_bytes = 64 << 20;
         fx.config.expert_source_dir = try gpa.dupe(u8, dir);
-        fx.config.cooler_for_test = true;
+        fx.config.cooler.for_test = true;
         fx.config.test_skip_warm = true;
         fx.weights = try model_mod.loadWeightsForConfig(io, gpa, dir, &fx.config, false);
         errdefer fx.weights.deinit();

@@ -94,13 +94,13 @@ test "visionChoiceFor: DeepSeek-V4.1 loads its tower by default streamed or resi
     try std.testing.expect(!visionChoiceFor(&ds, true).on);
     try std.testing.expect(!coldLoadVision(&ds, true));
     model_settings.vision_flag = null;
-    ds.vision_override = false;
+    ds.overrides.vision = false;
     try std.testing.expect(!visionChoiceFor(&ds, true).on);
     try std.testing.expectEqualStrings("model-settings.json", visionChoiceFor(&ds, true).sourceName());
     model_settings.vision_flag = true;
     try std.testing.expect(visionChoiceFor(&ds, true).on);
     try std.testing.expectEqualStrings("--vision", visionChoiceFor(&ds, true).sourceName());
-    qwen.vision_override = false;
+    qwen.overrides.vision = false;
     try std.testing.expect(visionChoiceFor(&qwen, true).on);
 }
 

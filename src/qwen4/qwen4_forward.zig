@@ -2723,7 +2723,7 @@ pub fn gatedFullAttnProjected(
                     // dense-mask call serves the whole group, so it is billed
                     // to every slot in it — the tally is per REQUEST.
                     noteQsaArmForSlots(slots, .mask);
-                    if (self.cost_trace_active) self.cost_attention |= 16;
+                    if (self.cost_trace.active) self.cost_trace.attention |= 16;
                     const neg_inf = try bf16Scalar(-std.math.inf(f32), self.s);
                     defer _ = mlx.mlx_array_free(neg_inf);
                     var narrowed = mlx.mlx_array_new();
@@ -2780,19 +2780,19 @@ pub fn gatedFullAttnProjected(
         if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
             // One fused dispatch per layer: each row indexes its own selection + tail.
             gathered = try qsaAlignedSparseAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget));
-            if (self.cost_trace_active and gathered != null) self.cost_attention |= 1;
+            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 1;
         }
         if (gathered == null and qsa_ok and seq_len == 1) {
             // Decode width: subset triples (or dense rows) → subset
             // dequant -> dense SDPA over K'<<kv. Declines to the mask arm.
             gathered = try qsaDecodeGatherAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
-            if (self.cost_trace_active and gathered != null) self.cost_attention |= 2;
+            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 2;
         }
         if (gathered == null and qsa_ok and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN) {
             // Verify widths 2..15: the union of the block's rows' selections + tail. The
             // fused kernel's fallback for any width it declines.
             gathered = try qsaVerifyGatherAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
-            if (self.cost_trace_active and gathered != null) self.cost_attention |= 4;
+            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 4;
         }
         // The prefill kernel has no q_len floor of its own; a verify-width
         // selection must never fall into it (it walks the WHOLE cache).
@@ -2809,7 +2809,7 @@ pub fn gatedFullAttnProjected(
                 try kv_view.dense(self.s);
                 gathered = try gatherQsa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_blocks, ratio);
             }
-            if (self.cost_trace_active and gathered != null) self.cost_attention |= 8;
+            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 8;
             if (prof) if (gathered) |g| {
                 try mlx.check(mlx.mlx_array_eval(g));
                 log.info("[qsa-prof] gather S={d} kv={d}: {d:.2} ms\n", .{ seq_len, kv_len, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
@@ -2823,7 +2823,7 @@ pub fn gatedFullAttnProjected(
             // The dense [S, kv] mask arm reads the whole dequantized range, per layer per forward.
             ctx.arch_ctx.qwen4.qsa_arms.note(.mask);
             try kv_view.dense(self.s);
-            if (self.cost_trace_active) self.cost_attention |= 16;
+            if (self.cost_trace.active) self.cost_trace.attention |= 16;
             if (ctx.arch_ctx.qwen4.qsa_mask.ctx == null) ctx.arch_ctx.qwen4.qsa_mask = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, kv_len, ratio);
             if (qwen4Standin().attn_sdpa) {
                 _ = mlx.mlx_array_free(attn_out);
@@ -4868,8 +4868,8 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
     xfm.bits_cache = null;
-    xfm.compiled_moe_routing = null;
-    xfm.cost_trace_active = false;
+    xfm.closures = .{};
+    xfm.cost_trace = .{};
     var mw: MoeMlpWeights = .{
         .router_w = mlx.mlx_array_new(),
         .router_s = mlx.mlx_array_new(),
@@ -4973,10 +4973,8 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
     xfm.bits_cache = null;
-    xfm.compiled_moe_routing = null;
-    xfm.compiled_gelu = null;
-    xfm.compiled_geglu = null;
-    xfm.cost_trace_active = false;
+    xfm.closures = .{};
+    xfm.cost_trace = .{};
     const prev_st = qwen4_standin_override;
     qwen4_standin_override = .{ .moe_shared = true };
     defer qwen4_standin_override = prev_st;

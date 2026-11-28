@@ -232,7 +232,7 @@ test "hy4 bill: a load that streams with a cache bias plans too (D102), so it is
     defer config.deinit(a);
     config.expert_streaming = true;
     config.expert_resident = false;
-    config.expert_cache_bias_override = 0.2;
+    config.overrides.expert_cache_bias = 0.2;
     try testing.expect(ledgerTerms(&config, 8, 4096) != null);
 }
 
@@ -291,7 +291,7 @@ test "hy4 bill: a load on the ledger prices its context first at the min's terms
     try testing.expect(seen[5] and seen[4] and seen[0]);
     try testing.expect(seen[1] or seen[2] or seen[3]);
     // An explicit context is priced as given, and its refusal names where it came from: the model's setting, then the flag.
-    config.ctx_override = 65536;
+    config.overrides.ctx = 65536;
     const exact = narrow_arena + narrow.at(65536);
     const setting = try bills.chooseLedgerPrefillChunk(&config, b, .{ .room = exact - 1, .arena = LinearArena.arena });
     try testing.expectEqual(bills.ContextSource.setting, setting.refused.context);
@@ -401,7 +401,7 @@ test "hy4 bill: a joining load's logits pair is billed at the joined cap, a one-
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     config.expert_resident = true;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const c = config.hy4flash.?;
     const kv = bills.defaultKvBits(&config);
     const verify: u64 = @intCast(@import("hy4_forward.zig").verify_rows_max);

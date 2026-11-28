@@ -321,7 +321,7 @@ pub fn loadWeightsGeneric(io: std.Io, allocator: std.mem.Allocator, model_dir: [
     if (config.expert_streaming) return loadWeightsStreaming(io, allocator, model_dir, config.expert_layout, load_vision, config.stream_mtp_head);
     var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
-    const mtp_off = config.fact("skips_mtp_weights_when_off") and config.mtp_override == false;
+    const mtp_off = config.fact("skips_mtp_weights_when_off") and config.overrides.mtp == false;
     return loadWeightsFromOpenDirMode(io, allocator, dir, model_dir, load_vision, null, mtp_off);
 }
 

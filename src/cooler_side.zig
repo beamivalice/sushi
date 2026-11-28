@@ -43,14 +43,14 @@ pub fn sideOf(config: *const model.ModelConfig) Side {
 fn sideFor(comptime cooler: ?arch_config.Cooler, comptime M: type, config: *const model.ModelConfig) Side {
     const c = cooler orelse return .mlx_no_engine;
     if (c.opt_out == null) return .engine;
-    switch (config.cooler_ask) {
+    switch (config.cooler.ask) {
         .flag => return .mlx_by_flag,
         .setting => return .mlx_by_setting,
         .none => {},
     }
     if (M.coolerGap(config)) |why| return .{ .mlx_gap = why };
     // The tests written against MLX keep it; the engine's own tests name the engine.
-    if (comptime builtin.is_test) return if (config.cooler_for_test orelse false) .engine else .mlx_in_test;
+    if (comptime builtin.is_test) return if (config.cooler.for_test orelse false) .engine else .mlx_in_test;
     return .engine;
 }
 
@@ -66,12 +66,12 @@ pub fn stream(config: *const model.ModelConfig) ?mlx.mlx_stream {
 
 /// Who kept a load on MLX: the user's flag, else the model setting, else nobody. Stamped once at the load.
 pub fn stamp(config: *model.ModelConfig, on: bool, by_flag: bool) void {
-    config.cooler_ask = if (on) .none else if (by_flag) .flag else .setting;
+    config.cooler.ask = if (on) .none else if (by_flag) .flag else .setting;
 }
 
 /// A test names the side its load runs on, before the load.
 pub fn forTest(config: *model.ModelConfig, on: bool) void {
-    config.cooler_for_test = on;
+    config.cooler.for_test = on;
 }
 
 /// The load line of `config`'s side after `what` (the arch's own words for the forwards it moves), naming the arch's
@@ -99,11 +99,11 @@ test "cooler side: an arch on Sushi Cooler with no opt-out runs every load there
     const only: arch_config.Cooler = .{ .opt_out = null };
     var c: model.ModelConfig = .{ .model_type = "cooler_only" };
     try std.testing.expect(sideFor(only, struct {}, &c) == .engine);
-    c.cooler_ask = .flag;
+    c.cooler.ask = .flag;
     try std.testing.expect(sideFor(only, struct {}, &c) == .engine);
-    c.cooler_ask = .setting;
+    c.cooler.ask = .setting;
     try std.testing.expect(sideFor(only, struct {}, &c) == .engine);
-    c.cooler_for_test = false;
+    c.cooler.for_test = false;
     try std.testing.expect(sideFor(only, struct {}, &c) == .engine);
 }
 
@@ -114,17 +114,17 @@ test "cooler side: an opt-out arch reads the asks, then its gap, then a test's s
         }
     };
     const opt: arch_config.Cooler = .{ .opt_out = .{ .flag = "--x-mlx-engine", .setting = "x_cooler" } };
-    var c: model.ModelConfig = .{ .model_type = "opt_out", .cooler_for_test = true };
+    var c: model.ModelConfig = .{ .model_type = "opt_out", .cooler = .{ .for_test = true }};
     try std.testing.expect(sideFor(opt, Gapped, &c) == .engine);
-    c.cooler_ask = .flag;
+    c.cooler.ask = .flag;
     try std.testing.expect(sideFor(opt, Gapped, &c) == .mlx_by_flag);
-    c.cooler_ask = .setting;
+    c.cooler.ask = .setting;
     try std.testing.expect(sideFor(opt, Gapped, &c) == .mlx_by_setting);
-    c.cooler_ask = .none;
+    c.cooler.ask = .none;
     c.quant_bits = 4;
     try std.testing.expectEqualStrings("no 4-bit packs", sideFor(opt, Gapped, &c).mlx_gap);
     c.quant_bits = 0;
-    c.cooler_for_test = null;
+    c.cooler.for_test = null;
     try std.testing.expect(sideFor(opt, Gapped, &c) == .mlx_in_test);
     try std.testing.expect(sideFor(null, Gapped, &c) == .mlx_no_engine);
 }

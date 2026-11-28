@@ -466,7 +466,7 @@ fn warmShiftRows(mdl: *dsv41_model.Model, rows: usize) !void {
 /// A pack without the STQ stream has no expert prefetcher: `--ssd-prefetch` or the file's `ssd_prefetch` does nothing there.
 fn prefetchIgnoredLine(config: *const ModelConfig) ?[]const u8 {
     if (config.ssd_prefetch != null) return "[dsv41] --ssd-prefetch is ignored: this pack has no STQ experts, so there is no expert prefetcher";
-    if (config.ssd_prefetch_override != null) return "[dsv41] model-settings.json ssd_prefetch is ignored: this pack has no STQ experts, so there is no expert prefetcher";
+    if (config.overrides.ssd_prefetch != null) return "[dsv41] model-settings.json ssd_prefetch is ignored: this pack has no STQ experts, so there is no expert prefetcher";
     return null;
 }
 
@@ -834,7 +834,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
 test "a non-STQ DeepSeek pack names an ssd_prefetch it ignores, from the flag or the file" {
     var config = ModelConfig{};
     try std.testing.expect(prefetchIgnoredLine(&config) == null);
-    config.ssd_prefetch_override = 30;
+    config.overrides.ssd_prefetch = 30;
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "model-settings.json ssd_prefetch is ignored") != null);
     config.ssd_prefetch = 50;
     try std.testing.expect(std.mem.indexOf(u8, prefetchIgnoredLine(&config).?, "--ssd-prefetch is ignored") != null);

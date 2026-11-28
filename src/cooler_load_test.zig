@@ -233,8 +233,8 @@ test "cooler contract: a Cooler load under each KV precision and context extensi
                         defer _ = ld.close();
                         errdefer std.debug.print("cooler contract: {s} is offered for this model and did not take effect\n", .{row});
                         if (comptime std.mem.eql(u8, r[1], "kv_quant")) {
-                            try testing.expect(ld.config.kv_quant_override != null);
-                        } else try testing.expect(ld.config.yarn_factor_override != null);
+                            try testing.expect(ld.config.overrides.kv_quant != null);
+                        } else try testing.expect(ld.config.overrides.yarn_factor != null);
                         try testing.expect(ld.onEngine());
                     }
                 };

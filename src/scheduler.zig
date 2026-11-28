@@ -1707,7 +1707,7 @@ pub const Scheduler = struct {
         if ((params.full_prompt orelse params.prompt_ids).len == 0) return error.EmptyPrompt;
         const slot_config: *const ModelConfig = params.model.config orelse return error.ModelNotReady;
         const eff_kv_quant = params.kv_quant_config orelse
-            trunk.KvCacheChoice.resolve(self.kv_quant, slot_config.kv_quant_override).config;
+            trunk.KvCacheChoice.resolve(self.kv_quant, slot_config.overrides.kv_quant).config;
         try sched.checkKvQuant(slot_config, eff_kv_quant);
         return Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     }
@@ -1965,7 +1965,7 @@ pub const Scheduler = struct {
         var victims_buf: [16]*LoadedModel = undefined;
         var n_victims: usize = 0;
 
-        const settings_choice = model_load.resolveSsdBudget(self.ssd_budget_bytes, owned.config.ssd_budget_gb_override, owned.config.supportsExpertStreaming());
+        const settings_choice = model_load.resolveSsdBudget(self.ssd_budget_bytes, owned.config.overrides.ssd_budget_gb, owned.config.supportsExpertStreaming());
         const settings_budget = settings_choice.bytes;
         const streaming_gate_bytes: ?u64 = if (expert_stream_mod.expertStreamingEngaged(
             owned.config.supportsExpertStreaming(),
@@ -1978,7 +1978,7 @@ pub const Scheduler = struct {
             switch (verdict) {
                 .keep => owned.config.stream_mtp_head = true,
                 .refuse => return error.ExpertStreamingMtpUnsupported,
-                .drop_settings => owned.config.mtp_override = false,
+                .drop_settings => owned.config.overrides.mtp = false,
                 .drop_default, .off => {},
             }
             const assistant_bytes = try model_load.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
@@ -5508,16 +5508,14 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
     if (observe_plain) {
         const zeros: [Planner.MAX_ROWS]u8 = @splat(0);
         price_key = mtp_tick.plannerShape(active, zeros[0..N]);
-        xfm_ptr.cost_trace_active = true;
-        xfm_ptr.cost_attention = 0;
-        xfm_ptr.cost_moe = 0;
+        xfm_ptr.cost_trace = .{ .active = true };
         for (active) |slot| {
             const gen = &slot.legacy_gen.?;
             if (gen.pending != null or slot.planner_plain_transition or slot.mtp_plain_tick) price_clean = false;
         }
     }
     defer if (observe_plain) {
-        xfm_ptr.cost_trace_active = false;
+        xfm_ptr.cost_trace.active = false;
     };
 
     // Legacy→batched transition: a slot arriving from a legacy single-slot
@@ -5680,8 +5678,8 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
             if (slot.state != .decoding or slot.cancelled.load(.acquire)) return null;
             gaps[i] = slot.mtp_publish_gap_ms;
         }
-        price_key.attention = xfm_ptr.cost_attention;
-        price_key.moe = xfm_ptr.cost_moe;
+        price_key.attention = xfm_ptr.cost_trace.attention;
+        price_key.moe = xfm_ptr.cost_trace.moe;
         const emitted: [Planner.MAX_ROWS]u32 = @splat(1);
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
         _ = xfm_ptr.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);

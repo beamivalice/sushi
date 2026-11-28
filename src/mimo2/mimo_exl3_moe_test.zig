@@ -181,10 +181,8 @@ pub const MimoExl3MoeHarness = struct {
         };
         h.xfm.scalars = .{ .one = one };
         h.xfm.bits_cache = null;
-        h.xfm.compiled_moe_routing = null;
-        h.xfm.compiled_gelu = null;
-        h.xfm.compiled_geglu = null;
-        h.xfm.cost_trace_active = false;
+        h.xfm.closures = .{};
+        h.xfm.cost_trace = .{};
         h.xfm.expert_stream = null;
         try bindLinears(&h.mw, &h.xfm.config);
         for (h.owned) |a| try mlx.check(mlx.mlx_array_eval(a));

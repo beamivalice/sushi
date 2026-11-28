@@ -100,6 +100,49 @@ pub const DFlashLoad = struct {
     capture_bytes_per_token: u64 = 0,
 };
 
+/// Per-model settings from `model-settings.json`, set at the load construction
+/// site; an explicit launch flag outranks each (`settings_resolve.resolve`).
+/// 0/null = unset; `mtp` true = head loaded AND on by default (`--mtp`, per model).
+pub const LoadOverrides = struct {
+    ctx: u32 = 0,
+    kv_quant: ?kv_quant_mod.KVQuantConfig = null,
+    mtp: ?bool = null,
+    /// Per-model `ssd_budget_gb` (GiB, the `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
+    ssd_budget_gb: u32 = 0,
+    preserve_thinking: ?bool = null,
+    /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
+    expert_cache_bias: ?f32 = null,
+    vision: ?bool = null,
+    max_tokens: ?u32 = null,
+    /// The per-model `yarn_factor` the config was parsed with; null = none applied (unset, or an arch that ignores it).
+    yarn_factor: ?u8 = null,
+    /// The per-model `prefill_chunk_max` / `prefill_chunk_min`; null = unset.
+    prefill_chunk_max: ?u32 = null,
+    prefill_chunk_min: ?u32 = null,
+    /// The per-model `max_concurrent`; null = the launch `--max-concurrent`, else the saved `server.max_concurrent`, else 1.
+    max_concurrent: ?u32 = null,
+    /// The per-model `max_kv_tokens`; null/0 = no cap.
+    max_kv_tokens: ?u64 = null,
+    /// model-settings.json `ssd_prefetch`; the flag wins (`ssdPrefetchPct`).
+    ssd_prefetch: ?u8 = null,
+    /// model-settings.json arch Cooler setting (`ds41_cooler`, `qwen_cooler`, ...); the flag wins (`coolerChoice`).
+    cooler: ?bool = null,
+};
+
+/// Sushi Cooler side policy and lifecycle state: launch opt-out flag, stray setting
+/// warning carrier, stamped side ask, and test-only side selector. The per-model
+/// `model-settings.json` Cooler setting lives in `LoadOverrides.cooler`.
+pub const CoolerPolicy = struct {
+    /// Launch opt-out flag as given (false = off, null = not given); the flag wins (`coolerChoice`).
+    flag: ?bool = null,
+    /// A Cooler setting of another arch the model's settings carry, which its load names as ignored.
+    setting_stray: ?[]const u8 = null,
+    /// Who kept a Sushi Cooler load on MLX, stamped from `coolerChoice` (`cooler_side.stamp`).
+    ask: arch_config.CoolerAsk = .none,
+    /// A test names the side its load runs on, before the load; a served load never sets it.
+    for_test: ?bool = null,
+};
+
 pub const ModelConfig = struct {
     // Architecture identity
     model_type: []const u8 = "",
@@ -179,19 +222,10 @@ pub const ModelConfig = struct {
     expert_cache_bytes: u64 = 0,
     /// `--drop-expert`: routed experts a layer that are never loaded or picked.
     drop_expert: u16 = 0,
-    /// `--ssd-prefetch` as given, and the model-settings.json `ssd_prefetch`; the flag wins (`ssdPrefetchPct`).
+    /// `--ssd-prefetch` as given; `overrides.ssd_prefetch` holds the model-settings.json override (`ssdPrefetchPct`).
     ssd_prefetch: ?u8 = null,
-    ssd_prefetch_override: ?u8 = null,
-    /// Sushi Cooler on or off: the launch flag as given (false = off, null = not given) and the model-settings.json
-    /// `ds41_cooler`; the flag wins (`coolerChoice`).
-    cooler_flag: ?bool = null,
-    cooler_override: ?bool = null,
-    /// A Cooler setting of another arch the model's settings carry, which its load names as ignored.
-    cooler_setting_stray: ?[]const u8 = null,
-    /// Who kept a Sushi Cooler load on MLX, stamped from `coolerChoice` (`cooler_side.stamp`).
-    cooler_ask: arch_config.CoolerAsk = .none,
-    /// A test names the side its load runs on, before the load; a served load never sets it.
-    cooler_for_test: ?bool = null,
+    /// Sushi Cooler side policy and lifecycle state; `overrides.cooler` holds the model-settings.json override.
+    cooler: CoolerPolicy = .{},
     /// A test load that asserts nothing of the warm skips it (read only in test builds); a served load never sets it.
     test_skip_warm: bool = false,
     expert_ssd_budget_bytes: u64 = 0,
@@ -273,7 +307,6 @@ pub const ModelConfig = struct {
     hc_sinkhorn_iters: u32 = 20,
     hc_eps: f32 = 1e-6,
     swiglu_limit: f32 = 10,
-    indexer_tail: bool = true,
     mtp_layers: u32 = 0,
     fp8_block128_trunk: bool = false,
     /// deepseek_v41's own geometry, parsed once from config.json.
@@ -375,26 +408,7 @@ pub const ModelConfig = struct {
 
     /// Per-model settings from `model-settings.json`, set at the load
     /// construction site; an explicit launch flag outranks each (`settings_resolve.resolve`).
-    /// 0/null = unset; `mtp_override` true = head loaded AND on by default (`--mtp`, per model).
-    ctx_override: u32 = 0,
-    kv_quant_override: ?kv_quant_mod.KVQuantConfig = null,
-    mtp_override: ?bool = null,
-    /// Per-model `ssd_budget_gb` (GiB, the `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
-    ssd_budget_gb_override: u32 = 0,
-    preserve_thinking_override: ?bool = null,
-    /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
-    expert_cache_bias_override: ?f32 = null,
-    vision_override: ?bool = null,
-    max_tokens_override: ?u32 = null,
-    /// The per-model `yarn_factor` the config was parsed with; null = none applied (unset, or an arch that ignores it).
-    yarn_factor_override: ?u8 = null,
-    /// The per-model `prefill_chunk_max` / `prefill_chunk_min`; null = unset.
-    prefill_chunk_max_override: ?u32 = null,
-    prefill_chunk_min_override: ?u32 = null,
-    /// The per-model `max_concurrent`; null = the launch `--max-concurrent`, else the saved `server.max_concurrent`, else 1.
-    max_concurrent_override: ?u32 = null,
-    /// The per-model `max_kv_tokens`; null/0 = no cap.
-    max_kv_tokens_override: ?u64 = null,
+    overrides: LoadOverrides = .{},
     /// Resolved at load: requests of this model that run at once, and the token pool they share with its retained
     /// prefix-cache entries (0 = no cap).
     max_concurrent: u32 = 1,
@@ -898,17 +912,17 @@ pub const ModelConfig = struct {
 
     /// Percent of the SSD read rate the expert prefetch may use: the launch flag, else the model setting, else the default.
     pub fn ssdPrefetchPct(self: *const ModelConfig) u8 {
-        return self.ssd_prefetch orelse self.ssd_prefetch_override orelse default_ssd_prefetch;
+        return self.ssd_prefetch orelse self.overrides.ssd_prefetch orelse default_ssd_prefetch;
     }
 
     /// The cache-favoring pick's bias (`--expert-cache-bias`): the launch flag, else the model setting, else 0 (exact).
     pub fn expertCacheBias(self: *const ModelConfig) f32 {
-        return model_settings_mod.expert_cache_bias_flag orelse self.expert_cache_bias_override orelse 0;
+        return model_settings_mod.expert_cache_bias_flag orelse self.overrides.expert_cache_bias orelse 0;
     }
 
     /// Whether DeepSeek-V4.1 decodes on Sushi Cooler: the launch flag, else the model setting, else on.
     pub fn coolerChoice(self: *const ModelConfig) model_settings_mod.CoolerChoice {
-        return model_settings_mod.CoolerChoice.resolve(self.cooler_flag != null, self.cooler_override);
+        return model_settings_mod.CoolerChoice.resolve(self.cooler.flag != null, self.overrides.cooler);
     }
 
     /// Records who kept the load on MLX, which the one side decision reads (`cooler_side`).
@@ -927,7 +941,7 @@ pub const ModelConfig = struct {
     /// The budget of a request that omits `max_tokens`, when `--max-tokens` is not given: the model's `max_tokens` setting,
     /// else the architecture's own; 0 = neither, and `request_policy.filledMaxTokens` takes the engine default.
     pub fn defaultMaxTokens(self: *const ModelConfig) u32 {
-        return self.max_tokens_override orelse self.serve_defaults.max_tokens;
+        return self.overrides.max_tokens orelse self.serve_defaults.max_tokens;
     }
 
     /// Does this load keep deepseek_v41's DSpark stages resident? They are its MTP head: `--mtp` under streaming.

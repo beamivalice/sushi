@@ -300,7 +300,7 @@ test "a quantized pack loaded resident advertises no streaming, the same pack st
     const default_row = try renderModelEntry(t.allocator, io, &entry);
     defer t.allocator.free(default_row);
     try t.expect(std.mem.indexOf(u8, default_row, "\"kv_quant\":\"8\",\"kv_cache\":{\"scheme\":\"kv8\",\"source\":\"default\"}") != null);
-    cfg.kv_quant_override = trunk.KVQuantConfig.dense;
+    cfg.overrides.kv_quant = trunk.KVQuantConfig.dense;
     const setting_row = try renderModelEntry(t.allocator, io, &entry);
     defer t.allocator.free(setting_row);
     try t.expect(std.mem.indexOf(u8, setting_row, "\"kv_quant\":\"off\",\"kv_cache\":{\"scheme\":\"off\",\"source\":\"model-settings.json\"}") != null);
@@ -442,7 +442,7 @@ pub fn renderModelEntry(
             &streaming_buf,
             config.expert_streaming or config.expertStreamingRequired(),
             config.expertStreamingRequired(),
-            rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.ssd_budget_gb_override),
+            rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
         );
 
         return std.fmt.allocPrint(allocator,

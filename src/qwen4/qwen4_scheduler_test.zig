@@ -76,10 +76,10 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
         .moe_intermediate_size = 640,
     };
     applyModelSettings(&moe, .{ .ssd_budget_gb = 60 });
-    try t.expectEqual(@as(u32, 60), moe.ssd_budget_gb_override);
+    try t.expectEqual(@as(u32, 60), moe.overrides.ssd_budget_gb);
     try t.expect(!moe.supportsExpertStreaming());
 
-    const from_setting = resolveSsdBudget(0, moe.ssd_budget_gb_override, moe.supportsExpertStreaming());
+    const from_setting = resolveSsdBudget(0, moe.overrides.ssd_budget_gb, moe.supportsExpertStreaming());
     try t.expectEqual(@as(u64, 0), from_setting.bytes);
     try t.expect(from_setting.setting_ignored);
     const from_flag = resolveSsdBudget(60 * GiB, 0, moe.supportsExpertStreaming());
@@ -99,7 +99,7 @@ test "a non-qwen4 checkpoint never engages streaming: the flag is dropped, the p
     try t.expect(expert_stream_mod.expertStreamingEngaged(
         q4.supportsExpertStreaming(),
         q4.expertStreamingRequired(),
-        resolveSsdBudget(0, q4.ssd_budget_gb_override, q4.supportsExpertStreaming()).bytes,
+        resolveSsdBudget(0, q4.overrides.ssd_budget_gb, q4.supportsExpertStreaming()).bytes,
     ));
 }
 

@@ -182,7 +182,7 @@ const Sizing = struct { budget: model_load.SsdBudgetChoice, batch: u32 };
 /// batch it buys. A RAM default too small for one window is refused by name: only the owner's flag can grant more.
 fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, opts: kld.Options, floor: u64, tier: ?model_load.RamTier) !Sizing {
     const dc = cfg.dsv41.?;
-    const asked = model_load.resolveSsdBudget(opts.ssd_budget_bytes, cfg.ssd_budget_gb_override, cfg.supportsExpertStreaming());
+    const asked = model_load.resolveSsdBudget(opts.ssd_budget_bytes, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills.SettleBudget = .{};
     const budget = try model_load.withRamDefault(io, a, cfg, opts.model_dir, asked, tier, false, 0, &settle);
     if (opts.batch_windows != 0) return .{ .budget = budget, .batch = opts.batch_windows };

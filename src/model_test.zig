@@ -947,7 +947,7 @@ test "a resident load with MTP off never reads the head's bytes; with MTP on it 
         @memcpy(file_bytes[8 + padded_header_len ..], std.mem.sliceAsBytes(&tensor_data)[0..c.payload]);
         try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes });
 
-        var config = ModelConfig{ .model_type = "qwen4_exp", .mtp_override = c.mtp };
+        var config = ModelConfig{ .model_type = "qwen4_exp", .overrides = .{ .mtp = c.mtp }};
         var weights = try loadWeightsForConfig(io, allocator, path_buf[0..path_len], &config, false);
         defer weights.deinit();
         try t.expect(weights.get("language_model.model.layers.0.mlp.gate.weight") != null);
@@ -1398,7 +1398,7 @@ test "--ssd-prefetch is an integer 0..100, the flag outranks the model setting a
     for ([_][]const u8{ "101", "-1", "abc", "", "6.5", "+5", " 5", "1000", "256" }) |bad| try t.expectEqual(@as(?u8, null), parseSsdPrefetch(bad));
     var c = ModelConfig{};
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
-    c.ssd_prefetch_override = 30;
+    c.overrides.ssd_prefetch = 30;
     try t.expectEqual(@as(u8, 30), c.ssdPrefetchPct());
     c.ssd_prefetch = 0;
     try t.expectEqual(@as(u8, 0), c.ssdPrefetchPct());
@@ -1758,10 +1758,10 @@ test "only an architecture with serve defaults carries its own default context a
 
     // The model's own `max_tokens` setting outranks the architecture's default, on any architecture.
     var stamped = dsv41;
-    stamped.max_tokens_override = 32_000;
+    stamped.overrides.max_tokens = 32_000;
     try testing.expectEqual(@as(u32, 32_000), stamped.defaultMaxTokens());
     var qwen = ModelConfig{ .model_type = "qwen4_exp" };
-    qwen.max_tokens_override = 8_000;
+    qwen.overrides.max_tokens = 8_000;
     try testing.expectEqual(@as(u32, 8_000), qwen.defaultMaxTokens());
     // A checkpoint whose window is shorter caps the default.
     const short = ModelConfig{ .model_type = "deepseek_v41", .max_position_embeddings = 262_144, .serve_defaults = defaults };
@@ -2061,7 +2061,7 @@ test "yarn_factor: a native checkpoint is extended from its own window, and the 
     defer plain.deinit(testing.allocator);
     try testing.expect(!plain.rope_yarn);
     try testing.expectEqual(@as(u32, 262_144), plain.max_position_embeddings);
-    try testing.expectEqual(@as(?u8, null), plain.yarn_factor_override);
+    try testing.expectEqual(@as(?u8, null), plain.overrides.yarn_factor);
     for ([_]u8{ 2, 4 }) |factor| {
         var c = try parseConfigFromJsonFor(testing.allocator, doc, factor);
         defer c.deinit(testing.allocator);
@@ -2069,7 +2069,7 @@ test "yarn_factor: a native checkpoint is extended from its own window, and the 
         try testing.expectEqual(@as(f32, @floatFromInt(factor)), c.yarn_factor);
         try testing.expectEqual(@as(u32, 262_144), c.yarn_orig_max_pos);
         try testing.expectEqual(@as(u32, 262_144) * factor, c.max_position_embeddings);
-        try testing.expectEqual(@as(?u8, factor), c.yarn_factor_override);
+        try testing.expectEqual(@as(?u8, factor), c.overrides.yarn_factor);
         try testing.expectEqual(@as(f32, 10_000_000), c.rope_theta);
     }
 }
@@ -2089,7 +2089,7 @@ test "yarn_factor: an arch whose RoPE does not read YaRN parses as if unset; --c
     defer glm.deinit(testing.allocator);
     var glm_plain = try parseConfigFromJson(testing.allocator, @embedFile("fixtures/glm5_config.json"));
     defer glm_plain.deinit(testing.allocator);
-    try testing.expectEqual(@as(?u8, null), glm.yarn_factor_override);
+    try testing.expectEqual(@as(?u8, null), glm.overrides.yarn_factor);
     try testing.expectEqual(glm_plain.max_position_embeddings, glm.max_position_embeddings);
 
     defer setConfigOverrides(null);
@@ -2133,7 +2133,7 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
     var c: ModelConfig = .{};
     model_settings_mod.expert_cache_bias_flag = null;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());
-    c.expert_cache_bias_override = 0.2;
+    c.overrides.expert_cache_bias = 0.2;
     try t.expectEqual(@as(f32, 0.2), c.expertCacheBias());
     model_settings_mod.expert_cache_bias_flag = 0;
     try t.expectEqual(@as(f32, 0), c.expertCacheBias());

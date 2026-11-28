@@ -338,9 +338,9 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
         return r.err;
     }
     if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
-    self.config.ctx_override = model_settings_mod.contextPick(opts.ctx_size, self.config.ctx_override).value;
+    self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
 
-    const kld_budget = model_load.resolveSsdBudget(opts.ssd_budget_bytes, self.config.ssd_budget_gb_override, self.config.supportsExpertStreaming());
+    const kld_budget = model_load.resolveSsdBudget(opts.ssd_budget_bytes, self.config.overrides.ssd_budget_gb, self.config.supportsExpertStreaming());
     if (expert_stream_mod.expertStreamingEngaged(
         self.config.supportsExpertStreaming(),
         self.config.expertStreamingRequired(),
@@ -348,7 +348,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     )) {
         var settle: bills.SettleBudget = .{};
         const budget = try model_load.withRamDefault(io, allocator, &self.config, opts.model_dir, kld_budget, model_load.ramDefaultTierFor(&self.config), false, 0, &settle);
-        const mtp = model_settings_mod.MtpChoice.resolve(opts.mtp, self.config.mtp_override, false);
+        const mtp = model_settings_mod.MtpChoice.resolve(opts.mtp, self.config.overrides.mtp, false);
         switch (expert_stream_mod.mtpUnderStreaming(mtp.on, mtp.source == .model_settings, mtp.source == .default, false)) {
             .keep, .refuse => {
                 log.err("[expert-stream] KLD scoring under expert streaming runs without the MTP head; drop --mtp\n", .{});
@@ -356,7 +356,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
             },
             .drop_settings => {
                 log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
-                self.config.mtp_override = false;
+                self.config.overrides.mtp = false;
             },
             .drop_default, .off => {},
         }
@@ -526,7 +526,7 @@ pub fn ropeOf(config: *const model_mod.ModelConfig) fixture_mod.Rope {
         .factor = if (config.rope_yarn) config.yarn_factor else 1,
         .original = if (config.rope_yarn) config.yarn_orig_max_pos else config.max_position_embeddings,
         .window = config.max_position_embeddings,
-        .source = if (config.yarn_factor_override != null) (if (flag) .both else .model_settings) else if (flag) .launch_flag else .none,
+        .source = if (config.overrides.yarn_factor != null) (if (flag) .both else .model_settings) else if (flag) .launch_flag else .none,
     };
 }
 
@@ -1014,8 +1014,8 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
 
 /// A teacher capture routes exactly: a lossy pick the model's settings carry is dropped, and the line says so.
 fn exactTeacherLine(command: Command, config: *model_mod.ModelConfig) ?[]const u8 {
-    if (command != .capture or (config.expert_cache_bias_override orelse 0) == 0) return null;
-    config.expert_cache_bias_override = null;
+    if (command != .capture or (config.overrides.expert_cache_bias orelse 0) == 0) return null;
+    config.overrides.expert_cache_bias = null;
     return "[kld] capture routes exactly: model-settings expert_cache_bias is ignored";
 }
 
@@ -1023,11 +1023,11 @@ test "kld: a capture ignores the lossy pick a model's settings carry and says so
     const saved = model_settings_mod.expert_cache_bias_flag;
     defer model_settings_mod.expert_cache_bias_flag = saved;
     model_settings_mod.expert_cache_bias_flag = null;
-    var config = model_mod.ModelConfig{ .expert_cache_bias_override = 0.5 };
+    var config = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 }};
     try testing.expectEqualStrings("[kld] capture routes exactly: model-settings expert_cache_bias is ignored", exactTeacherLine(.capture, &config).?);
     try testing.expectEqual(@as(f32, 0), config.expertCacheBias());
     try testing.expect(exactTeacherLine(.capture, &config) == null);
-    var student = model_mod.ModelConfig{ .expert_cache_bias_override = 0.5 };
+    var student = model_mod.ModelConfig{ .overrides = .{ .expert_cache_bias = 0.5 }};
     try testing.expect(exactTeacherLine(.compare, &student) == null);
     try testing.expectEqual(@as(f32, 0.5), student.expertCacheBias());
 }
@@ -1205,7 +1205,7 @@ test "kld: a streamed load with no flag and no setting takes serve's RAM default
     var cfg = try model_mod.parseConfig(io, testing.allocator, fixture);
     defer cfg.deinit(testing.allocator);
     try testing.expect(cfg.expertStreamingRequired());
-    const none = model_load.resolveSsdBudget(0, cfg.ssd_budget_gb_override, cfg.supportsExpertStreaming());
+    const none = model_load.resolveSsdBudget(0, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     for (std.enums.values(model_load.RamTier)) |tier| {
         var serve_wait: bills.SettleBudget = .{};
         var got_wait: bills.SettleBudget = .{};
@@ -1241,7 +1241,7 @@ test "kld: a missing fixture or prompt source is found before any model loads" {
 
 test "kld: ropeOf names the RoPE a model runs under and what overrode it" {
     defer model_mod.setConfigOverrides(null);
-    var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .yarn_factor_override = 2 };
+    var yarn = model_mod.ModelConfig{ .max_position_embeddings = 524_288, .rope_yarn = true, .yarn_factor = 2, .yarn_orig_max_pos = 262_144, .overrides = .{ .yarn_factor = 2 }};
     const native = model_mod.ModelConfig{ .max_position_embeddings = 262_144 };
 
     const stamped = ropeOf(&yarn);

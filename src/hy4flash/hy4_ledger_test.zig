@@ -514,7 +514,7 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     if (tight > room) return error.SkipZigTest;
     const l = ld.config.static_ledger.?;
     l.setBudget(l.budget() - (room - tight));
-    ld.config.ctx_override = ctx;
+    ld.config.overrides.ctx = ctx;
     const chunk = try bills.fixStaticPrefillChunk(&ld.config, .{ .room = tight, .arena = measured.arena() });
     ld.xfm.config.static_prefill_chunk = chunk;
     ld.xfm.config.pinned_prefill_chunk = chunk;

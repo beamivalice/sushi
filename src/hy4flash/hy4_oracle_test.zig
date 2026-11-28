@@ -2327,8 +2327,8 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
     var config = model_mod.ModelConfig{ .model_type = "hy_v4_flash" };
     var buf: [256]u8 = undefined;
     try testing.expectEqual(bills.ChunkBounds{ .min = 512, .max = 4096 }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
-    config.prefill_chunk_max_override = 2048;
-    config.prefill_chunk_min_override = 1024;
+    config.overrides.prefill_chunk_max = 2048;
+    config.overrides.prefill_chunk_min = 1024;
     try testing.expectEqual(bills.ChunkBounds{ .min = 1024, .max = 2048, .max_given = true, .min_given = true, .min_from_file = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
     sr.launch.prefill_chunk_max = 4096;
     sr.launch.prefill_chunk_min = 4096;
@@ -2336,20 +2336,20 @@ test "hy4 bill: a load's chunk bounds default to 512 and 4096; a flag outranks t
     // A flag min under the file's max still binds the max the load takes.
     sr.launch = .{ .prefill_chunk_min = 2048 };
     try testing.expectEqual(bills.ChunkBounds{ .min = 2048, .max = 2048, .max_given = true, .min_given = true }, try boundsOf(bills.prefillChunkBounds(&buf, &config)));
-    config.prefill_chunk_min_override = null;
-    config.prefill_chunk_max_override = null;
+    config.overrides.prefill_chunk_min = null;
+    config.overrides.prefill_chunk_max = null;
     sr.launch = .{ .prefill_chunk_max = 3000 };
     try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
     sr.launch = .{ .prefill_chunk_min = 256 };
     try testing.expectEqualStrings("--prefill-chunk-min 256 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
     sr.launch = .{};
-    config.prefill_chunk_max_override = 9000;
+    config.overrides.prefill_chunk_max = 9000;
     try testing.expectEqualStrings("model-settings.json prefill_chunk_max 9000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
-    config.prefill_chunk_max_override = 4096;
-    config.prefill_chunk_min_override = 1000;
+    config.overrides.prefill_chunk_max = 4096;
+    config.overrides.prefill_chunk_min = 1000;
     try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: 512, 1024, 2048, 4096 or 8192 rows", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
-    config.prefill_chunk_min_override = null;
-    config.prefill_chunk_max_override = 1024;
+    config.overrides.prefill_chunk_min = null;
+    config.overrides.prefill_chunk_max = 1024;
     sr.launch.prefill_chunk_min = 2048;
     try testing.expectEqualStrings("--prefill-chunk-min 2048 is above model-settings.json prefill_chunk_max 1024", try refusedOf(bills.prefillChunkBounds(&buf, &config)));
 }

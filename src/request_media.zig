@@ -329,9 +329,9 @@ test "only a streamed load whose tower is off by default names --vision in its m
     model_settings.vision_flag = false;
     try t.expect(!streamedTowerOffByDefault(&cfg));
     model_settings.vision_flag = null;
-    cfg.vision_override = false;
+    cfg.overrides.vision = false;
     try t.expect(!streamedTowerOffByDefault(&cfg));
-    cfg.vision_override = null;
+    cfg.overrides.vision = null;
     cfg.expert_streaming = false;
     try t.expect(!streamedTowerOffByDefault(&cfg));
     cfg.expert_streaming = true;

@@ -81,9 +81,9 @@ fn qwenGdnLine(config: *const model.ModelConfig, use: flags.LaunchFlagUse) ?[]co
 
 test "qwen4 flags: a Cooler load refuses DFlash2 by name; a load on MLX takes it" {
     const std = @import("std");
-    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler_for_test = true };
+    var c: model.ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }};
     try std.testing.expect(flags.archFlagRefusal(&c, .{}) == null);
     try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --qwen-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
-    c.cooler_ask = .flag;
+    c.cooler.ask = .flag;
     try std.testing.expect(flags.archFlagRefusal(&c, .{ .drafter = true }) == null);
 }

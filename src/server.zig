@@ -960,7 +960,7 @@ pub fn serve(
     const pinned = bills.pinAutoContext(config);
     warnUserWireLimit();
     if (manualContext(config) > 0) {
-        const ctx = model_settings.contextPick(server_state.server_config.max_context_size, config.ctx_override);
+        const ctx = model_settings.contextPick(server_state.server_config.max_context_size, config.overrides.ctx);
         log.info("Context size: {d} tokens ({s})\n", .{ ctx.value, settings_resolve.sourceLabel(ctx.source, "--ctx-size") });
     } else {
         const memory_ctx = computeMemoryContext(config);
@@ -2765,7 +2765,7 @@ pub fn handleChatCompletions(
     // that into a prefill would change what every one of them gets back.
     const continue_final = continueFinalMessageRequested(req, messages.items);
     var tokenize_sw = io_util.Stopwatch.init(stream.io);
-    const render_config = renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.preserve_thinking_override);
+    const render_config = renderConfigFor(chat_config, req.templateKwarg("preserve_thinking"), model_settings.preserve_thinking_flag, config.overrides.preserve_thinking);
     var prompt_ids_raw = cachedFormatChat(allocator, stream.io, lm, tok, &render_config, messages.items, tools_json, tool_choice_instruction, enable_thinking, template_effort, continue_final) catch |err| return generation_stream.sendGenerationError(allocator, stream, err, .openai);
     var schema_proto: rp_mod.Protocol = undefined;
     var schema_proto_active = false;
@@ -2993,7 +2993,7 @@ test "the bill prices the MTP head only for a request that runs it: a DFlash2 re
     try t.expect(requestBillsMtpHead(true, true, false, true, plain));
     try t.expect(!requestBillsMtpHead(true, false, false, true, plain));
     var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.mtp_override = null;
+    cfg.overrides.mtp = null;
     cfg.dflash.loaded = true;
     const seq: u64 = 100_000;
     const dflash = prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = requestBillsMtpHead(true, true, true, true, plain) });
@@ -4372,7 +4372,7 @@ test "a request whose max_tokens alone does not fit is refused on the connection
     server_state.configured_mtp = null;
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     // KV wide enough that no box holds a 1M-token reply beside the weights.
     cfg.num_key_value_heads = 64;
     var prompt: [64]u32 = undefined;
@@ -4406,7 +4406,7 @@ test "admission: a prompt that fits once the running requests finish waits in th
     server_state.server_config.max_context_size = 1_048_576;
     var cfg = fixtures.qwen4RequestTestConfig();
     cfg.expert_layout = .exl3_k4;
-    cfg.cooler_for_test = true;
+    cfg.cooler.for_test = true;
     cfg.num_key_value_heads = 64;
     var prompt: [64]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 10);
@@ -4470,7 +4470,7 @@ test "a request naming another kv_quant than a load on the ledger serves is refu
     };
     for (cases) |c| {
         var l: @import("ledger.zig").Ledger = .{};
-        var cfg = model_mod.ModelConfig{ .model_type = "hy_v4_flash", .kv_quant_override = c.own };
+        var cfg = model_mod.ModelConfig{ .model_type = "hy_v4_flash", .overrides = .{ .kv_quant = c.own }};
         cfg.static_ledger = &l;
         var sv: [2]std.posix.fd_t = undefined;
         try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);

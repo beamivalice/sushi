@@ -139,10 +139,8 @@ pub const Exl3MoeHarness = struct {
         };
         h.xfm.scalars = .{ .one = one };
         h.xfm.bits_cache = null;
-        h.xfm.compiled_moe_routing = null;
-        h.xfm.compiled_gelu = null;
-        h.xfm.compiled_geglu = null;
-        h.xfm.cost_trace_active = false;
+        h.xfm.closures = .{};
+        h.xfm.cost_trace = .{};
         if (act_dtype != .float16) {
             const dense = [_]*mlx.mlx_array{ &h.owned[3], &h.owned[4], &h.owned[5], &h.owned[6], &h.owned[7], &h.owned[8] };
             for (dense) |slot| {

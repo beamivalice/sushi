@@ -55,7 +55,7 @@ test "issue 105: a raised --wired-margin-gib lowers the declared ceiling only, s
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     config.expert_borrow_bytes = 0;
     const MiB: u64 = 1 << 20;
     const GiB: u64 = 1 << 30;
@@ -313,7 +313,7 @@ test "a default context never exceeds the checkpoint's window, and --ctx-size or
     config.pinned_context = 1_000_000;
     bills.launch_state.server_config.max_context_size = 0;
     try t.expectEqual(@as(u32, 1_000_000), bills.getEffectiveContextLength(&config));
-    config.ctx_override = 300_000;
+    config.overrides.ctx = 300_000;
     try t.expectEqual(@as(u32, 300_000), bills.getEffectiveContextLength(&config));
     bills.launch_state.server_config.max_context_size = 250_000;
     try t.expectEqual(@as(u32, 250_000), bills.getEffectiveContextLength(&config));
@@ -325,7 +325,7 @@ test "DeepSeek's unlent bill is what a Cooler request's forwards take from the p
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const c = &config.dsv41.?;
     // The served warm's widest request on the M5 at --ssd-budget-gb 95 (r-62): 8,193 tokens at 8192-row chunks.
     const seq: u64 = 8193;
@@ -355,9 +355,9 @@ test "DeepSeek's request bill on a Cooler load is its exact state and one forwar
         // The request's row stores, made at its last row: MLX's at their rows, the engine's at pool size classes.
         const kept = c.stateFixedBytes(config.drafterOn()) + dsv41_bill.checkpointReserve(&config, seq, 2048);
         const stored_off = c.stateReservedBytes(false, seq + 2048) + kept;
-        config.cooler_for_test = false;
+        config.cooler.for_test = false;
         const off = bills.prefillNeededAtChunk(&config, seq, 2048, 16, 2048, .{});
-        config.cooler_for_test = true;
+        config.cooler.for_test = true;
         const net = stored_off * 5 / 4 - (c.stateReservedBytes(true, seq + 2048) + kept);
         const rows = bills.requestForwardRows(&config, seq, 2048, 0);
         const engine_chunk = c.forwardCapOn(true, rows, seq);
@@ -375,7 +375,7 @@ test "DeepSeek: a request's decode state is billed as growth after admission onl
     config.expert_resident = true;
     // Rows are Sushi Cooler's: a resident load on MLX keeps the one-row decode and its parked state.
     try std.testing.expectEqual(@as(u64, 0), bills.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const c = &config.dsv41.?;
     const state = c.stateReservedBytes(true, 4096 + 512) + c.stateFixedBytes(config.drafterOn());
     try std.testing.expectEqual(state, bills.admissionCommitBytes(&config, 4096, 512, 16, 2048, .{}));
@@ -424,7 +424,7 @@ test "DeepSeek: a streamed load the preflight and the fit admit on a 32 GB Mac l
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler_for_test = false;
+    config.cooler.for_test = false;
     // dsv41-memory, the 32 GB Mac at --ssd-budget-gb 18: trunk, MTP and vision 9.55 GB, workspace 3.70, bounce 0.54,
     // cache 4.23 GB; decoder pools about 2.1 GB, which the warm cannot borrow.
     const MiB: u64 = 1 << 20;
@@ -553,7 +553,7 @@ test "DeepSeek: an admitted prompt is never refused by a forward's borrow, at th
         config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
         config.max_position_embeddings = 1_048_576;
         config.pinned_context = 1_000_000;
-        config.cooler_for_test = cooler;
+        config.cooler.for_test = cooler;
         const bits = bills.defaultKvBits(&config);
         const free = if (cooler) config.expertPoolBytes() else 0;
         // dsv41-memory, the 32 GB Mac at --ssd-budget-gb 18 holds about 2.1 GB of decoder pools; smaller budgets less.
@@ -602,7 +602,7 @@ test "DeepSeek's Cooler request bill carries its one margin once, not once in th
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const c = &config.dsv41.?;
     for ([_]u64{ 100, 9_000, 225_000, 1_000_000 }) |seq| for ([_]u64{ 512, 2048 }) |chunk| {
         const stored = c.stateReservedBytes(true, seq + 2048) + c.stateFixedBytes(config.drafterOn()) + dsv41_bill.checkpointReserve(&config, seq, chunk);
@@ -622,7 +622,7 @@ test "DeepSeek's request bill prices its decode forward at the reply's end, not 
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const c = &config.dsv41.?;
     const seq: u64 = 64;
     const reply: u32 = 1_000_000;
@@ -644,7 +644,7 @@ test "DeepSeek: a refusal caused by max_tokens names the max_tokens and the cont
     config.expert_fill_peak_bytes = model_load.billedFillPeakBytes(&config, 9_911 << 20);
     config.expert_borrow_bytes = 0;
     for ([_]bool{ false, true }) |cooler| {
-        config.cooler_for_test = cooler;
+        config.cooler.for_test = cooler;
         const seq: u64 = 64;
         const asked: u32 = 1_000_000;
         const needed = bills.prefillNeededAtChunk(&config, seq, asked, 16, 512, .{});
@@ -668,7 +668,7 @@ test "DeepSeek: an image encode on a Cooler load reads the headroom a forward of
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const ceiling: u64 = 40 * gb;
     const active: u64 = 30 * gb;
     // The engine keeps a prefill's scratch as free buffers past the decode pool.
@@ -762,7 +762,7 @@ test "DeepSeek: a request at the advertised context is admitted at the readings 
     var bad: u32 = 0;
     var tried: u32 = 0;
     for ([_]bool{ true, false }) |cooler| for ([_]u64{ 0, 2_100_000_000 }) |borrow| {
-        config.cooler_for_test = cooler;
+        config.cooler.for_test = cooler;
         config.expert_borrow_bytes = borrow;
         const bits = bills.defaultKvBits(&config);
         const active: u64 = 20 * GiB;
@@ -801,7 +801,7 @@ fn residentPack(lend: bool) !model_mod.ModelConfig {
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
     config.max_position_embeddings = 1_048_576;
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     config.expert_cache_bytes = 111_400_000_000;
     config.expert_borrow_bytes = if (lend) dsv41_borrow.plannedBytes(&config.dsv41.?, true, config.expert_cache_bytes) - 3_540_000_000 else 0;
     return config;
@@ -825,7 +825,7 @@ test "DeepSeek: a fully resident load whose ceiling fits it and its floor warm s
     const max_span: u64 = 24 * (1 << 30);
     for ([_]bool{ true, false }) |lend| {
         var config = try residentPack(lend);
-        config.cooler_for_test = false;
+        config.cooler.for_test = false;
         const owned = resident_weights + config.expert_cache_bytes;
         const max_ceiling = owned + max_span - 1;
         const bits = bills.defaultKvBits(&config);
@@ -925,7 +925,7 @@ test "DeepSeek: a request's bill never falls as its prompt grows within a contex
     launch.ssm_checkpoint_stride = 2048;
     var falls: u32 = 0;
     for ([_]bool{ false, true }) |engine| for ([_]bool{ false, true }) |ram| for ([_]u64{ 2048, 8192 }) |chunk| for ([_]u64{ 9_000, 131_072, 1_000_000 }) |ctx| {
-        config.cooler_for_test = engine;
+        config.cooler.for_test = engine;
         launch.prefix_cache_ram_enabled = ram;
         config.pinned_context = @intCast(ctx);
         var prev: u64 = 0;
@@ -970,7 +970,7 @@ test "DeepSeek: a request bound to its last row bills its stores whole at the fi
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const c = &config.dsv41.?;
     const end: u32 = 9000;
     var room: @import("../kv_cache.zig").Room = .{};
@@ -981,7 +981,7 @@ test "DeepSeek: a request bound to its last row bills its stores whole at the fi
     const after = dsv41_bill.roomAfter(&config, 2048, 0, room).?;
     try t.expectEqual(@as(u64, 0), dsv41_bill.chunkGrowthBytes(&config, 8, 2048, 2048, after).?);
     // On MLX the generic term stands: its stores are not the engine's.
-    config.cooler_for_test = false;
+    config.cooler.for_test = false;
     try t.expectEqual(@as(?u64, null), dsv41_bill.chunkGrowthBytes(&config, 8, 2048, 0, room));
 }
 
@@ -990,7 +990,7 @@ test "DeepSeek: warmNeedBytes covers warmRequestBill with DSpark on Cooler" {
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
     config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
     config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const floor: u64 = bills.PREFILL_CHUNK_LADDER[bills.PREFILL_CHUNK_LADDER.len - 1];
     const req = bills.warmRequestBill(&config, bills.defaultKvBits(&config), floor, true);
     const need = bills.warmNeedBytes(&config);
@@ -1043,7 +1043,7 @@ test "DeepSeek static bill: ledgerArch on Cooler vs MLX, ledgerTerms covers stat
     };
     const bounds: bills.ChunkBounds = .{ .min = 512, .max = 8192 };
     const ctx: u64 = 16_384;
-    config.ctx_override = @intCast(ctx);
+    config.overrides.ctx = @intCast(ctx);
     const room_8192 = (try arena_struct.iface.of(8192)) + terms.at(ctx);
     try t.expectEqual(@as(u32, 8192), (try bills.chooseLedgerPrefillChunk(&config, bounds, .{ .room = room_8192, .arena = arena_struct.iface })).chunk);
     const room_512 = (try arena_struct.iface.of(512)) + dsv41_bill.ledgerTerms(&config, kv, 512).?.at(ctx);

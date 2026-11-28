@@ -665,7 +665,7 @@ test "Cooler rows: a streamed DeepSeek load serves one row and names why; a full
     config.expert_resident = true;
     // Rows are Sushi Cooler's: a resident load on MLX keeps one row.
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
-    config.cooler_for_test = true;
+    config.cooler.for_test = true;
     const resident = coolerRows(&config);
     try std.testing.expect(resident.rows >= 8);
     try std.testing.expect(resident.why == null);

@@ -270,7 +270,7 @@ fn kvQuantChoices(config: *const model.ModelConfig) []const []const u8 {
 /// A model-settings.json `ssd_prefetch` on an arch with no expert prefetcher is ignored with this one line, as `kv_quant` is.
 /// A pack of the arch that has one but streams no STQ experts says so at its own load.
 pub fn settingsSsdPrefetchIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (admission.expertStream(config).prefetch or model_settings.applies("ssd_prefetch", settingsFit(config)) or config.ssd_prefetch_override == null) return null;
+    if (admission.expertStream(config).prefetch or model_settings.applies("ssd_prefetch", settingsFit(config)) or config.overrides.ssd_prefetch == null) return null;
     return "model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher";
 }
 
@@ -283,7 +283,7 @@ pub fn expertCacheBiasIgnoredLine(config: *const model.ModelConfig) ?[]const u8 
 
 /// Another arch's Sushi Cooler setting in the model's row is ignored with this one line, as `ssd_prefetch` is.
 pub fn settingsCoolerIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    const stray = config.cooler_setting_stray orelse return null;
+    const stray = config.cooler.setting_stray orelse return null;
     inline for (comptime std.meta.tags(registry.Tag)) |t| if (comptime arch_config.coolerOptOut(t)) |opt| {
         if (std.mem.eql(u8, stray, opt.setting)) return "model-settings.json " ++ opt.setting ++ " is ignored: it turns Sushi Cooler off for " ++ registry.Mod(t).model_types[0] ++ " only";
     };
@@ -293,7 +293,7 @@ pub fn settingsCoolerIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
 /// A model-settings.json `kv_quant` on an arch with no KV cache is ignored with this one line, never a refusal:
 /// the file outlives the flags that wrote it, and only an explicit launch flag is a request.
 pub fn settingsKvQuantIgnoredLine(config: *const model.ModelConfig) ?[]const u8 {
-    if (model_settings.applies("kv_quant", settingsFit(config)) or config.kv_quant_override == null) return null;
+    if (model_settings.applies("kv_quant", settingsFit(config)) or config.overrides.kv_quant == null) return null;
     const tag = arch_config.tagOf(config) orelse return null;
     switch (tag) {
         inline else => |t| return if (comptime hasDecl(t, "settings_kv_quant_ignored")) flagsOf(t).settings_kv_quant_ignored else null,
@@ -440,7 +440,7 @@ test "deepseek_v41 refuses the launch flags it cannot act on, and ignores a mode
         try testing.expectEqualStrings(c.why, archFlagRefusal(&dsv41, c.use) orelse return error.TestExpectedRefusal);
     }
     try testing.expect(settingsKvQuantIgnoredLine(&dsv41) == null);
-    dsv41.kv_quant_override = kv_quant.KVQuantConfig.affine(8);
+    dsv41.overrides.kv_quant = kv_quant.KVQuantConfig.affine(8);
     try testing.expectEqualStrings("model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)", settingsKvQuantIgnoredLine(&dsv41).?);
     try testing.expect(settingsKvQuantIgnoredLine(&qwen4) == null);
 }
@@ -456,7 +456,7 @@ test "settingsFit: a latent-cache arch stores only the latent widths and serves 
     const qwen4 = model.ModelConfig{ .model_type = "qwen4_exp" };
     try testing.expect(settingsFit(&qwen4).kv_choices.len == 0 and settingsFit(&qwen4).serves_mtp);
     // A DSpark pack without STQ experts has no prefetcher, and says so at its own load.
-    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .ssd_prefetch_override = 30 };
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41", .overrides = .{ .ssd_prefetch = 30 }};
     try testing.expect(!model_settings.applies("ssd_prefetch", settingsFit(&dsv41)));
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
 }
@@ -465,7 +465,7 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
     if (!built("deepseek_v41")) return error.SkipZigTest;
     const use = LaunchFlagUse{ .ssd_prefetch = true };
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    dsv41.ssd_prefetch_override = 30;
+    dsv41.overrides.ssd_prefetch = 30;
     try testing.expect(archFlagRefusal(&dsv41, use) == null);
     try testing.expect(settingsSsdPrefetchIgnoredLine(&dsv41) == null);
     for ([_][]const u8{ "qwen4_exp", "mimo_v2", "glm5_next" }) |arch| {
@@ -474,7 +474,7 @@ test "--ssd-prefetch is refused where there is no expert prefetcher, before the 
         try testing.expectEqualStrings("--ssd-prefetch has no effect on this model: it has no expert prefetcher; drop the flag", archFlagRefusal(&cfg, use) orelse return error.TestExpectedRefusal);
         try testing.expect(archFlagRefusal(&cfg, .{}) == null);
         try testing.expect(settingsSsdPrefetchIgnoredLine(&cfg) == null);
-        cfg.ssd_prefetch_override = 30;
+        cfg.overrides.ssd_prefetch = 30;
         try testing.expectEqualStrings("model-settings.json ssd_prefetch is ignored: this model has no expert prefetcher", settingsSsdPrefetchIgnoredLine(&cfg).?);
     }
 }
@@ -487,16 +487,16 @@ test "a cache bias on a model whose router has no cache-favoring pick is ignored
         if (!built(arch)) continue;
         var cfg = model.ModelConfig{ .model_type = arch, .expert_layout = .exl3_k4 };
         try testing.expect(expertCacheBiasIgnoredLine(&cfg) == null);
-        cfg.expert_cache_bias_override = 0.5;
+        cfg.overrides.expert_cache_bias = 0.5;
         const applies = admission.expertStream(&cfg).cache_bias;
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         if (!applies) try testing.expectEqualStrings("[expert-bias] ignored: this model has no cache-favoring pick", expertCacheBiasIgnoredLine(&cfg).?);
-        cfg.expert_cache_bias_override = null;
+        cfg.overrides.expert_cache_bias = null;
         model_settings.expert_cache_bias_flag = 0.5;
         try testing.expectEqual(applies, expertCacheBiasIgnoredLine(&cfg) == null);
         model_settings.expert_cache_bias_flag = null;
     }
-    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .expert_cache_bias_override = 0.5 };
+    var bf16 = model.ModelConfig{ .model_type = "qwen4_exp", .expert_layout = .bf16_fused, .overrides = .{ .expert_cache_bias = 0.5 }};
     if (built("qwen4_exp")) try testing.expect(expertCacheBiasIgnoredLine(&bf16) != null);
 }
 
@@ -537,9 +537,9 @@ test "--ds41-mlx-engine takes no value and keeps DeepSeek loads on MLX; a model 
     try testing.expectEqual(@as(usize, 0), i);
     try testing.expectEqual(@as(usize, 1), model.cooler_off.count());
     var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
-    dsv41.cooler_override = coolerSettingOf(&dsv41, .{ .ds41_cooler = false });
-    try testing.expectEqual(@as(?bool, false), dsv41.cooler_override);
-    dsv41.cooler_setting_stray = strayCoolerSetting(&dsv41, .{ .ds41_cooler = false });
+    dsv41.overrides.cooler = coolerSettingOf(&dsv41, .{ .ds41_cooler = false });
+    try testing.expectEqual(@as(?bool, false), dsv41.overrides.cooler);
+    dsv41.cooler.setting_stray = strayCoolerSetting(&dsv41, .{ .ds41_cooler = false });
     for (coolerOffIgnoredLines(&dsv41)) |line| try testing.expect(line == null);
     try testing.expect(archFlagRefusal(&dsv41, .{}) == null);
     try testing.expect(settingsCoolerIgnoredLine(&dsv41) == null);
@@ -557,7 +557,7 @@ test "--ds41-mlx-engine takes no value and keeps DeepSeek loads on MLX; a model 
         try testing.expect(settingsCoolerIgnoredLine(&cfg) == null);
         try testing.expect(!model_settings.applies("ds41_cooler", settingsFit(&cfg)));
         try testing.expectEqual(@as(?bool, null), coolerSettingOf(&cfg, .{ .ds41_cooler = false }));
-        cfg.cooler_setting_stray = strayCoolerSetting(&cfg, .{ .ds41_cooler = false });
+        cfg.cooler.setting_stray = strayCoolerSetting(&cfg, .{ .ds41_cooler = false });
         try testing.expectEqualStrings("model-settings.json ds41_cooler is ignored: it turns Sushi Cooler off for deepseek_v41 only", settingsCoolerIgnoredLine(&cfg).?);
     }
 }
@@ -578,7 +578,7 @@ test "--qwen-mlx-engine takes no value and keeps Flash-Next loads on MLX; a mode
     try testing.expectEqual(@as(?bool, false), coolerSettingOf(&qwen, .{ .qwen_cooler = false, .ds41_cooler = true }));
     // DeepSeek's setting, stray on a Qwen load, is named only where DeepSeek is built.
     if (built("deepseek_v41")) {
-        qwen.cooler_setting_stray = strayCoolerSetting(&qwen, .{ .qwen_cooler = false, .ds41_cooler = true });
+        qwen.cooler.setting_stray = strayCoolerSetting(&qwen, .{ .qwen_cooler = false, .ds41_cooler = true });
         try testing.expectEqualStrings("model-settings.json ds41_cooler is ignored: it turns Sushi Cooler off for deepseek_v41 only", settingsCoolerIgnoredLine(&qwen).?);
     }
     for ([_][]const u8{ "deepseek_v41", "mimo_v2", "glm5_next" }) |arch| {
@@ -592,7 +592,7 @@ test "--qwen-mlx-engine takes no value and keeps Flash-Next loads on MLX; a mode
         };
         try testing.expectEqual(@as(usize, 1), named);
         try testing.expect(!model_settings.applies("qwen_cooler", settingsFit(&cfg)));
-        cfg.cooler_setting_stray = strayCoolerSetting(&cfg, .{ .qwen_cooler = false });
+        cfg.cooler.setting_stray = strayCoolerSetting(&cfg, .{ .qwen_cooler = false });
         try testing.expectEqualStrings("model-settings.json qwen_cooler is ignored: it turns Sushi Cooler off for qwen4_exp only", settingsCoolerIgnoredLine(&cfg).?);
     }
 }

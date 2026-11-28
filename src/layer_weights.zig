@@ -1695,10 +1695,8 @@ test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's glob
     xfm.scalars = .{ .one = one };
     xfm.bits_cache = null;
     xfm.arch_state = .{};
-    xfm.compiled_moe_routing = null;
-    xfm.compiled_gelu = null;
-    xfm.compiled_geglu = null;
-    xfm.cost_trace_active = false;
+    xfm.closures = .{};
+    xfm.cost_trace = .{};
     xfm.imatrix = col;
 
     // Slots DESCEND, so the sorted arm's row order is not the routing's: a
@@ -1774,7 +1772,7 @@ test "exl3 shared add releases routed output study3" {
     var xfm: Trunk = undefined;
     xfm.config = .{};
     xfm.bits_cache = null;
-    xfm.compiled_geglu = null;
+    xfm.closures = .{};
     xfm.allocator = testing.allocator;
     xfm.s = s;
     xfm.config.expert_layout = .exl3_k4;
@@ -2120,13 +2118,12 @@ fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
     var xfm: Trunk = undefined;
     xfm.config = .{ .hidden_size = hidden, .moe_intermediate_size = inter, .quant_bits = 4, .quant_group_size = 64, .hidden_act = .silu, .num_experts = experts, .num_experts_per_tok = 2 };
     xfm.bits_cache = null;
-    xfm.compiled_geglu = null;
-    xfm.compiled_moe_routing = null;
+    xfm.closures = .{};
     xfm.allocator = testing.allocator;
     xfm.s = s;
     xfm.expert_stream = null;
     xfm.imatrix = null;
-    xfm.cost_trace_active = false;
+    xfm.cost_trace = .{};
     const gate = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
     const up = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
     const down = try quantizedExperts(s, rnd, experts, hidden, inter, bits, group);

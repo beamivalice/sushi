@@ -102,7 +102,7 @@ pub fn compileMoeRouting(self: *Trunk) void {
     const rc = mlx.mlx_compile(&compiled, raw_closure, false);
     _ = mlx.mlx_closure_free(raw_closure);
     if (rc == 0 and compiled.ctx != null) {
-        self.compiled_moe_routing = compiled;
+        self.closures.moe_routing = compiled;
         log.info("MoE routing compiled (kernel fusion enabled)\n", .{});
     }
 }
@@ -177,7 +177,7 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
         0,
         gate,
     )) |fused| return fused;
-    if (self.compiled_moe_routing) |compiled| {
+    if (self.closures.moe_routing) |compiled| {
         const in_arr = [_]mlx.mlx_array{router_logits};
         const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
         defer _ = mlx.mlx_vector_array_free(in_vec);
@@ -1440,7 +1440,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
     }
 
-    if (self.cost_trace_active) self.cost_moe |= cost_arm;
+    if (self.cost_trace.active) self.cost_trace.moe |= cost_arm;
 
     if (moe_prof) {
         try mlx.check(mlx.mlx_array_eval(down_out));

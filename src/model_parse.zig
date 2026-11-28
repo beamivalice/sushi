@@ -36,7 +36,7 @@ pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
     config.gdn_state_f32 = model.qwen_gdn_f32;
     config.drop_expert = model.drop_expert;
     config.ssd_prefetch = model.ssd_prefetch;
-    config.cooler_flag = if (arch_config.tagOf(&config)) |t| (if (model.cooler_off.contains(t)) false else null) else null;
+    config.cooler.flag = if (arch_config.tagOf(&config)) |t| (if (model.cooler_off.contains(t)) false else null) else null;
     try arch_config.parseDir(&config, allocator, model_dir);
     if (config.supportsExpertStreaming()) {
         const layers: u16 = std.math.cast(u16, config.num_hidden_layers) orelse return error.InvalidQwen4ConfigField;
@@ -598,7 +598,7 @@ pub fn parseConfigFromJsonFor(allocator: std.mem.Allocator, content: []const u8,
         } else "unsupported";
     }
 
-    config.yarn_factor_override = applied;
+    config.overrides.yarn_factor = applied;
     return config;
 }
 

@@ -90,7 +90,7 @@ pub fn kvCacheFor(config: *const model_mod.ModelConfig) trunk.KvCacheChoice {
 /// `kvCacheFor` under a given launch choice. deepseek_v41 keeps its own compressed state; `--kv-quant` has nothing to quantize.
 pub fn kvCacheForLaunch(config: *const model_mod.ModelConfig, flag: ?trunk.KVQuantConfig) trunk.KvCacheChoice {
     if (arch_config.fact(config, "own_kv_state")) return .{ .config = .dense, .source = .default };
-    return trunk.KvCacheChoice.resolve(flag, config.kv_quant_override);
+    return trunk.KvCacheChoice.resolve(flag, config.overrides.kv_quant);
 }
 
 pub fn configuredKvQuantFor(config: *const model_mod.ModelConfig) trunk.KVQuantConfig {
@@ -100,7 +100,7 @@ pub fn configuredKvQuantFor(config: *const model_mod.ModelConfig) trunk.KVQuantC
 /// The explicit context for THIS model: `--ctx-size`, else its `model-settings.json` `ctx_size`.
 /// 0 = auto. Every reader of the manual context goes through here, never `server_config.max_context_size`.
 pub fn manualContext(config: *const model_mod.ModelConfig) u32 {
-    return model_settings.contextPick(launch_state.server_config.max_context_size, config.ctx_override).value;
+    return model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx).value;
 }
 
 /// The context a load plans its forwards to: a manual context, which caps every request, else the model's cap (auto
@@ -1542,7 +1542,7 @@ pub const LedgerContext = struct { tokens: u32, source: ContextSource };
 /// model bill leaves, computed once by the caller): `--ctx-size`, else the model's `ctx_size` setting, else the context a
 /// session pinned, else `fits`.
 pub fn ledgerContext(config: *const model_mod.ModelConfig, fits: u32) LedgerContext {
-    const manual = model_settings.contextPick(launch_state.server_config.max_context_size, config.ctx_override);
+    const manual = model_settings.contextPick(launch_state.server_config.max_context_size, config.overrides.ctx);
     if (manual.value > 0) return .{ .tokens = manual.value, .source = if (manual.source == .flag) .flag else .setting };
     if (config.pinned_context > 0) return .{ .tokens = config.pinned_context, .source = .pinned };
     return .{ .tokens = fits, .source = .auto };
@@ -4454,8 +4454,8 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     const mimo_bill = loadServingBill(&mimo, mimo_budget).?;
     try std.testing.expectEqual(@as(u32, 64000), mimo_bill.max_context);
     launch_state.server_config.max_context_size = 0;
-    cfg.ctx_override = 4096;
-    cfg.kv_quant_override = trunk.KVQuantConfig.affine(4);
+    cfg.overrides.ctx = 4096;
+    cfg.overrides.kv_quant = trunk.KVQuantConfig.affine(4);
     const settings = loadServingBill(&cfg, budget).?;
     try std.testing.expectEqual(@as(u32, 4096), settings.requested_context);
     try std.testing.expectEqual(@as(u64, 4), settings.kv_bits);
@@ -4534,7 +4534,7 @@ test "oneSessionFor: a full MiMo cache leaves a cold full-context prompt its bil
     launch_state.server_config.default_force_mtp = false;
     // Off, then the served default: the heads on for every request that leaves MTP out.
     for ([_]?bool{ false, null }) |mtp| {
-        cfg.mtp_override = mtp;
+        cfg.overrides.mtp = mtp;
         const ask = defaultPrefixCacheAsk(launch_state.PREFIX_CACHE_MEM_DEFAULT, false, oneSessionFor(&cfg, 8, ceiling, weights, 0, ctx, chunk).ask());
         try t.expect(ask > launch_state.PREFIX_CACHE_MEM_DEFAULT);
         // The ungated arch refuses rather than evicts to admit, so the cache must not take that bill.
@@ -4839,12 +4839,12 @@ test "manualContext: an explicit --ctx-size outranks the model's ctx_size, which
     const original = launch_state.server_config.max_context_size;
     defer launch_state.server_config.max_context_size = original;
     var cfg = model_mod.ModelConfig{};
-    cfg.ctx_override = 4096;
+    cfg.overrides.ctx = 4096;
     launch_state.server_config.max_context_size = 16384;
     try t.expectEqual(@as(u32, 16384), manualContext(&cfg));
     launch_state.server_config.max_context_size = 0;
     try t.expectEqual(@as(u32, 4096), manualContext(&cfg));
-    cfg.ctx_override = 0;
+    cfg.overrides.ctx = 0;
     try t.expectEqual(@as(u32, 0), manualContext(&cfg));
 }
 
@@ -5911,12 +5911,12 @@ test "the load-time bill prices the MTP head a served pack runs by default" {
     defer launch_state.server_config.default_force_mtp = saved_force;
     launch_state.server_config.default_force_mtp = false;
     var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.mtp_override = null;
+    cfg.overrides.mtp = null;
     const head = mtpHeadKvBytesPerToken(&cfg) + mtpHeadStateBytesPerToken(&cfg);
     try t.expect(head > 0);
     try t.expect(mtpHeadDefaultOn(&cfg));
     var off = cfg;
-    off.mtp_override = false;
+    off.overrides.mtp = false;
     try t.expect(!mtpHeadDefaultOn(&off));
     try t.expectEqual(sessionBytesPerToken(&off, 8) + head, sessionBytesPerToken(&cfg, 8));
     var streamed = cfg;
@@ -5935,7 +5935,7 @@ test "the load-time bill drops the MTP head when Qwen's default round is DFlash2
     defer launch_state.server_config.default_force_mtp = saved_force;
     launch_state.server_config.default_force_mtp = false;
     var cfg = fixtures.qwen4ExpOomConfig();
-    cfg.mtp_override = null;
+    cfg.overrides.mtp = null;
     const head = mtpHeadKvBytesPerToken(&cfg) + mtpHeadStateBytesPerToken(&cfg);
     const with_head = sessionBytesPerToken(&cfg, 8);
     var dflash = cfg;
@@ -6713,7 +6713,7 @@ test "MiMo MTP state bill is constant and follows retained storage" {
     var cfg = fixtures.mimoV2BillConfig();
     cfg.hidden_size = 4096;
     cfg.num_key_value_heads = 8;
-    cfg.mtp_override = false;
+    cfg.overrides.mtp = false;
     const kv_row: u64 = 8 * (192 + 128) * 2;
     const kv: u64 = 3 * (2 * 128 - 1) * kv_row;
     const hiddens: u64 = 256 * 4096 * 2;
@@ -6728,7 +6728,7 @@ test "MiMo MTP state bill is constant and follows retained storage" {
     }
     const off_reserve = prefillTransientReserve(&cfg, 8, 512);
     const off_per_token = sessionBytesPerToken(&cfg, 8);
-    cfg.mtp_override = true;
+    cfg.overrides.mtp = true;
     try t.expectEqual(expected * 5 / 4, prefillTransientReserve(&cfg, 8, 512) - off_reserve);
     try t.expectEqual(off_per_token, sessionBytesPerToken(&cfg, 8));
     cfg.hidden_size = 2048;
@@ -9526,19 +9526,19 @@ test "prefill chunk bounds: every served model takes both flags and both keys, a
         try testing.expect(flagged.max_given and flagged.min_given);
         // The model's own keys as well, the flag outranking them.
         settings_resolve.launch = .{};
-        config.prefill_chunk_max_override = 2048;
-        config.prefill_chunk_min_override = 512;
+        config.overrides.prefill_chunk_max = 2048;
+        config.overrides.prefill_chunk_min = 512;
         try testing.expectEqual(@as(u32, 2048), chunkBoundsOf(&config).max);
         try testing.expect(chunkBoundsOf(&config).max_given);
         // A value that is not a rung, from either source, is refused by name.
         settings_resolve.launch = .{ .prefill_chunk_max = 3000 };
         try testing.expectEqualStrings("--prefill-chunk-max 3000 is not a prefill chunk this model runs: " ++ settings_resolve.static_chunk_rungs_text, try refusedPick(prefillChunkBounds(&buf, &config)));
         settings_resolve.launch = .{};
-        config.prefill_chunk_min_override = 1000;
+        config.overrides.prefill_chunk_min = 1000;
         try testing.expectEqualStrings("model-settings.json prefill_chunk_min 1000 is not a prefill chunk this model runs: " ++ settings_resolve.static_chunk_rungs_text, try refusedPick(prefillChunkBounds(&buf, &config)));
         // A min above the max is refused by name.
-        config.prefill_chunk_min_override = 4096;
-        config.prefill_chunk_max_override = 1024;
+        config.overrides.prefill_chunk_min = 4096;
+        config.overrides.prefill_chunk_max = 1024;
         try testing.expectEqualStrings("model-settings.json prefill_chunk_min 4096 is above model-settings.json prefill_chunk_max 1024", try refusedPick(prefillChunkBounds(&buf, &config)));
     }
     try testing.expect(seen > 0);
@@ -9555,10 +9555,10 @@ test "prefill chunk bounds: a named min above the arch's widest width is refused
     try t.expectEqualStrings("--prefill-chunk-min 8192 is above the 4096 rows this model's prefill width can reach; lower --prefill-chunk-min", try refusedPick(prefillChunkBounds(&buf, &cfg)));
     // The same min from the model key names its source.
     settings_resolve.launch = .{};
-    cfg.prefill_chunk_min_override = 8192;
+    cfg.overrides.prefill_chunk_min = 8192;
     try t.expectEqualStrings("model-settings.json prefill_chunk_min 8192 is above the 4096 rows this model's prefill width can reach; lower model-settings.json prefill_chunk_min", try refusedPick(prefillChunkBounds(&buf, &cfg)));
     // A min at the ceiling still runs.
-    cfg.prefill_chunk_min_override = 4096;
+    cfg.overrides.prefill_chunk_min = 4096;
     try t.expectEqual(@as(u32, 4096), chunkBoundsOf(&cfg).min);
 }
 

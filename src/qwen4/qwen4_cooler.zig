@@ -31,15 +31,15 @@ pub fn coolerGap(config: *const ModelConfig) ?[]const u8 {
 
 test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no other format, and the opt-out outranks it" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler_for_test = true };
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }};
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
     c.trunk_quant = .{ .codebook = .spec1 };
     try std.testing.expect(cooler_side.sideOf(&c) == .engine);
-    c.cooler_ask = .flag;
+    c.cooler.ask = .flag;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_by_flag);
-    c.cooler_ask = .setting;
+    c.cooler.ask = .setting;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_by_setting);
-    c.cooler_ask = .none;
+    c.cooler.ask = .none;
     c.trunk_quant = .{ .codebook = .mcg };
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
     c.trunk_quant = null;
@@ -54,13 +54,13 @@ test "qwen4 cooler: an STQ pack and the BF16 checkpoint take the engine, no othe
     c.expert_layout = .mxfp4_split;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
     c.expert_layout = .exl3_k4;
-    c.cooler_for_test = null;
+    c.cooler.for_test = null;
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_in_test);
 }
 
 test "qwen4 cooler: DFlash2 (--drafter) routes off Sushi Cooler cleanly via coolerGap" {
     const cooler_side = @import("../cooler_side.zig");
-    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler_for_test = true, .dflash = .{ .loaded = true } };
+    var c: ModelConfig = .{ .model_type = "qwen4_exp", .expert_layout = .exl3_k4, .expert_quant_codebook = .spec1, .cooler = .{ .for_test = true }, .dflash = .{ .loaded = true } };
     try std.testing.expect(cooler_side.sideOf(&c) == .mlx_gap);
 }
 

@@ -708,7 +708,7 @@ test "hy4 prefix: a cache-biased load's SSD tier is its own namespace, apart fro
     settings.expert_cache_bias_flag = null;
     const fingerprint = struct {
         fn of(al: std.mem.Allocator, i: std.Io, d: []const u8, bias: ?f32) ![]u8 {
-            const config = model.ModelConfig{ .model_type = "hy_v4_flash", .expert_cache_bias_override = bias };
+            const config = model.ModelConfig{ .model_type = "hy_v4_flash", .overrides = .{ .expert_cache_bias = bias }};
             const key = try diskLayoutKey(al, &config, d, undefined);
             defer if (key) |k| al.free(k);
             return @import("../disk_placement.zig").modelFingerprintFor(al, i, d, key orelse config.cacheLayoutNamespace(), null);
@@ -753,7 +753,7 @@ test "hy4 prefix: setDiskGrownSpec sets row_bytes from the configured KV width (
         const base = buf[0..try tmp.dir.realPath(io, &buf)];
         var disk = try kv_disk_cache.DiskTier.init(a, io, base, "hy4-kv-width", 0, 128);
         defer disk.deinit();
-        var mc = model.ModelConfig{ .model_type = "hy_v4_flash", .hy4flash = c, .kv_quant_override = case.kv };
+        var mc = model.ModelConfig{ .model_type = "hy_v4_flash", .hy4flash = c, .overrides = .{ .kv_quant = case.kv }};
         try setDiskGrownSpec(a, &mc, &disk);
         try std.testing.expectEqual(B.stateBytesPerToken(&c, case.bits), disk.grown.?.row_bytes);
     }
