@@ -2994,7 +2994,7 @@ test "the bill prices the MTP head only for a request that runs it: a DFlash2 re
     try t.expect(!requestBillsMtpHead(true, false, false, true, plain));
     var cfg = fixtures.qwen4ExpOomConfig();
     cfg.mtp_override = null;
-    cfg.dflash_loaded = true;
+    cfg.dflash.loaded = true;
     const seq: u64 = 100_000;
     const dflash = prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = requestBillsMtpHead(true, true, true, true, plain) });
     const head = prefillRequestTerms(&cfg, seq, 4096, 8, 4096, .{ .mtp_on = requestBillsMtpHead(false, true, true, true, plain) });

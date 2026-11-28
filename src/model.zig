@@ -91,6 +91,15 @@ pub const ServeDefaults = struct {
     ram_budget: bool = false,
 };
 
+/// DFlash2 request terms (GLM, Qwen3.8-Flash-Next), stamped from the selected
+/// assistant's config before load. Its stored weights are in the resident load bill.
+pub const DFlashLoad = struct {
+    loaded: bool = false,
+    window_bytes: u64 = 0,
+    load_transient_bytes: u64 = 0,
+    capture_bytes_per_token: u64 = 0,
+};
+
 pub const ModelConfig = struct {
     // Architecture identity
     model_type: []const u8 = "",
@@ -437,10 +446,7 @@ pub const ModelConfig = struct {
 
     /// DFlash2 request terms (GLM, Qwen3.8-Flash-Next), stamped from the selected
     /// assistant's config before load. Its stored weights are in the resident load bill.
-    dflash_loaded: bool = false,
-    dflash_window_bytes: u64 = 0,
-    dflash_load_transient_bytes: u64 = 0,
-    dflash_capture_bytes_per_token: u64 = 0,
+    dflash: DFlashLoad = .{},
 
     /// Set at load when this model's SSD prefix tier was wanted and did not come up (no room on the
     /// volume, an unreadable fingerprint, a failed init): every bill and budget then runs as without a disk.

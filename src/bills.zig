@@ -68,7 +68,7 @@ pub fn forceMtpFor(config: *const model_mod.ModelConfig) bool {
 pub fn mtpHeadDefaultOn(config: *const model_mod.ModelConfig) bool {
     if (arch_config.fact(config, "no_mtp_head")) return false;
     // A loaded DFlash2 drafter outranks the head: the default round never builds its cache.
-    if (config.dflash_loaded) return false;
+    if (config.dflash.loaded) return false;
     const choice = mtpChoiceFor(config);
     if (choice.forced()) return true;
     return choice.on and model_mod.isServedArch(config.model_type) and (!config.expert_streaming or config.stream_mtp_head);
@@ -2939,13 +2939,13 @@ fn pooledCacheBytes(config: *const model_mod.ModelConfig, bytes: u64) u64 {
 /// a block drafter's block less its anchor. The trunk's cache, its history and the head's grow to them.
 pub fn speculativeRowsPastEnd(config: *const model_mod.ModelConfig, warm: WarmPrefix) u64 {
     if (headBilled(config, warm)) return mtp_mod.MAX_DEPTH;
-    if (config.dflash_loaded and !arch_config.fact(config, "own_dflash_bill")) return @import("sampler_draw.zig").max_rows - 1;
+    if (config.dflash.loaded and !arch_config.fact(config, "own_dflash_bill")) return @import("sampler_draw.zig").max_rows - 1;
     return 0;
 }
 
 /// Whether a request's bill holds the MTP head's cache: it runs MTP, or MTP is forced and no DFlash2 drafter outranks it.
 fn headBilled(config: *const model_mod.ModelConfig, warm: WarmPrefix) bool {
-    return warm.mtp_on or (forceMtpFor(config) and !config.dflash_loaded);
+    return warm.mtp_on or (forceMtpFor(config) and !config.dflash.loaded);
 }
 
 /// The per-token storage of a request's cache at the rows it holds by its last (`cacheCapacityTokens`), each buffer at
@@ -3069,8 +3069,8 @@ pub fn sessionBytesPerToken(config: *const model_mod.ModelConfig, kv_bits: u64) 
 /// The sliding DFlash2 assistant's per-request bytes on a non-GLM target: the physical window and
 /// its trim copies, plus the tap and encoder rows of one prefill chunk.
 pub fn dflashRequestBytes(config: *const model_mod.ModelConfig, chunk: u64) u64 {
-    if (!config.dflash_loaded or arch_config.fact(config, "own_dflash_bill")) return 0;
-    return config.dflash_window_bytes *| 4 +| config.dflash_capture_bytes_per_token *| chunk +| 64 * 1024 * 1024;
+    if (!config.dflash.loaded or arch_config.fact(config, "own_dflash_bill")) return 0;
+    return config.dflash.window_bytes *| 4 +| config.dflash.capture_bytes_per_token *| chunk +| 64 * 1024 * 1024;
 }
 
 /// The per-request terms of the admission bill, in one place.
@@ -5939,7 +5939,7 @@ test "the load-time bill drops the MTP head when Qwen's default round is DFlash2
     const head = mtpHeadKvBytesPerToken(&cfg) + mtpHeadStateBytesPerToken(&cfg);
     const with_head = sessionBytesPerToken(&cfg, 8);
     var dflash = cfg;
-    dflash.dflash_loaded = true;
+    dflash.dflash.loaded = true;
     try t.expect(!mtpHeadDefaultOn(&dflash));
     try t.expectEqual(with_head - head, sessionBytesPerToken(&dflash, 8));
     // The auto-context bill reads the same default: no head terms at the rung it prices.
@@ -6110,13 +6110,13 @@ test "prefillRequestTerms: a loaded DFlash2 assistant bills its window and chunk
     const chunk: u64 = 2048;
     const before = prefillRequestTerms(&cfg, seq, 8192, 8, chunk, .{});
     try t.expectEqual(@as(u64, 0), before.dflash_bytes);
-    cfg.dflash_loaded = true;
-    cfg.dflash_window_bytes = 5 * 8 * 128 * 4 * 2304;
-    cfg.dflash_capture_bytes_per_token = (5 * 2560 + 2 * 2560) * 2 + 5 * 8 * 128 * 4;
+    cfg.dflash.loaded = true;
+    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
+    cfg.dflash.capture_bytes_per_token = (5 * 2560 + 2 * 2560) * 2 + 5 * 8 * 128 * 4;
     const on = prefillRequestTerms(&cfg, seq, 8192, 8, chunk, .{});
-    try t.expectEqual(cfg.dflash_window_bytes * 4 + cfg.dflash_capture_bytes_per_token * requestForwardRows(&cfg, seq, chunk, 0) + 64 * 1024 * 1024, on.dflash_bytes);
+    try t.expectEqual(cfg.dflash.window_bytes * 4 + cfg.dflash.capture_bytes_per_token * requestForwardRows(&cfg, seq, chunk, 0) + 64 * 1024 * 1024, on.dflash_bytes);
     const short = prefillRequestTerms(&cfg, 100, 8192, 8, chunk, .{});
-    try t.expectEqual(cfg.dflash_window_bytes * 4 + cfg.dflash_capture_bytes_per_token * 100 + 64 * 1024 * 1024, short.dflash_bytes);
+    try t.expectEqual(cfg.dflash.window_bytes * 4 + cfg.dflash.capture_bytes_per_token * 100 + 64 * 1024 * 1024, short.dflash_bytes);
     var other = cfg;
     other.model_type = "not_a_served_arch";
     try t.expectEqual(@as(u64, 0), prefillRequestTerms(&other, seq, 8192, 8, chunk, .{}).dflash_bytes);
@@ -6846,7 +6846,7 @@ test "GLM prefill chunk never widens past the width its numerics are built for" 
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
     const roomy: u64 = 1 << 40;
     for ([_]bool{ false, true }) |assistant| {
-        cfg.dflash_loaded = assistant;
+        cfg.dflash.loaded = assistant;
         for ([_]u64{ 16, 8 }) |kv_bits| try std.testing.expectEqual(@as(u32, 2048), resolvePrefillChunk(&cfg, kv_bits, roomy, 0, 0, 0));
     }
 }
@@ -8438,7 +8438,7 @@ pub fn loadWarmupBytes(config: *const model_mod.ModelConfig, mtp_on: bool) u64 {
     if (archHook("loadWarmup", u64, config, .{mtp_on})) |bytes| return bytes;
     // Flash-Next: reading the MTP head peaks about a GiB above its resident bytes, and quantizing the
     // drafter holds its dense linears beside the quantized ones until the load ends.
-    return gib / 8 +| (if (mtp_on) gib * 9 / 8 else 0) +| config.dflash_load_transient_bytes;
+    return gib / 8 +| (if (mtp_on) gib * 9 / 8 else 0) +| config.dflash.load_transient_bytes;
 }
 
 /// What a load's served warm needs free past what the load holds: its dearest forward as it runs, lending no pool

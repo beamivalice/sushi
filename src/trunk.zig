@@ -365,7 +365,6 @@ pub const Trunk = struct {
     /// `[hidden, vocab]` view of a dense bf16 head, built at load; null-ctx for a head stored quantized.
     lm_head_wt: mlx.mlx_array = .{ .ctx = null },
 
-    owns_lm_head: bool = false,
     owns_norms: bool = false,
 
     /// Layer stride for the decode async-eval ladder (0 = off). Resolved once
@@ -553,7 +552,6 @@ pub const Trunk = struct {
         var lm_head_w: mlx.mlx_array = undefined;
         var lm_head_s: mlx.mlx_array = undefined;
         var lm_head_b: mlx.mlx_array = undefined;
-        var owns_lm_head = false;
         // The views of a trellis head; they join `moe_owned_bf16` once the layers have loaded.
         var head_views: std.ArrayList(mlx.mlx_array) = .empty;
         defer head_views.deinit(allocator);
@@ -588,14 +586,12 @@ pub const Trunk = struct {
                     try getWeightFmt(weights, &name_buf, "{s}.lm_head.biases", lm_prefix)
                 else
                     getWeightFmtOpt(weights, &name_buf, "{s}.lm_head.biases", lm_prefix) orelse mlx.mlx_array_new();
-                owns_lm_head = !config.tie_word_embeddings;
             } else if (weights.get("lm_head.weight")) |w| {
                 lm_head_w = w;
                 // A float head is dense even beside a packed embedding.
                 const head_dense = floatDtypeTable(mlx.mlx_array_dtype(w));
                 lm_head_s = if (head_dense) mlx.mlx_array_new() else weights.get("lm_head.scales") orelse emb_s_arr;
                 lm_head_b = if (head_dense) mlx.mlx_array_new() else weights.get("lm_head.biases") orelse emb_b_arr;
-                owns_lm_head = !config.tie_word_embeddings;
             } else if (config.tie_word_embeddings) {
                 lm_head_w = emb_w;
                 lm_head_s = emb_s_arr;
@@ -778,7 +774,6 @@ pub const Trunk = struct {
             .lm_head_s = lm_head_s,
             .lm_head_b = lm_head_b,
             .lm_head = lm_head,
-            .owns_lm_head = owns_lm_head,
             .owns_norms = config.norm_has_offset,
             .decode_async_ladder = decodeAsyncLadderStride(
                 if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,

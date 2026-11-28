@@ -156,9 +156,9 @@ pub fn mimoV2FlashBillConfig() model_mod.ModelConfig {
 
 pub fn glmAssistantFixture() !model_mod.ModelConfig {
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
-    cfg.dflash_loaded = true;
-    cfg.dflash_window_bytes = 5 * 8 * 128 * 4 * 2304;
-    cfg.dflash_capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
+    cfg.dflash.loaded = true;
+    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
+    cfg.dflash.capture_bytes_per_token = (5 * 4096 + 2 * 4096) * 2 + 5 * 8 * 128 * 4;
     return cfg;
 }
 

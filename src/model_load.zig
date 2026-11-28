@@ -1978,12 +1978,12 @@ pub fn stampDflashRequestTerms(io: std.Io, allocator: std.mem.Allocator, config:
     defer cfg.deinit(allocator);
     if (!cfg.isDflash2() or cfg.hidden_size != config.hidden_size or cfg.sliding_window < 2) return error.DflashTargetMismatch;
     for (cfg.layer_types) |kind| if (kind != .sliding_attention) return error.DflashWindowUnsupported;
-    config.dflash_loaded = true;
-    if (arch_config.fact(config, "dflash_by_flag")) config.dflash_load_transient_bytes = (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).transient;
+    config.dflash.loaded = true;
+    if (arch_config.fact(config, "dflash_by_flag")) config.dflash.load_transient_bytes = (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).transient;
     const per_token = @as(u64, cfg.num_hidden_layers) * cfg.num_key_value_heads * cfg.head_dim * 4;
     // A draft block grows a 2047-row window to the next 256-row allocation, where its cache is bound (`DflashCtx.init`).
-    config.dflash_window_bytes = per_token * ((dflash_mod.contextRows(&cfg) + 255) / 256 * 256);
-    config.dflash_capture_bytes_per_token = (@as(u64, cfg.target_layer_ids.len) * cfg.hidden_size + @as(u64, cfg.hidden_size) * 2) * 2 + per_token;
+    config.dflash.window_bytes = per_token * ((dflash_mod.contextRows(&cfg) + 255) / 256 * 256);
+    config.dflash.capture_bytes_per_token = (@as(u64, cfg.target_layer_ids.len) * cfg.hidden_size + @as(u64, cfg.hidden_size) * 2) * 2 + per_token;
 }
 
 test "Sushi quant memory production pack CPU header audit" {
@@ -2032,7 +2032,7 @@ test "the drafter is billed at its quantized resident bytes and its load transie
     var f = try @import("bills_fixtures_test.zig").LoadBillFixtures.init();
     defer f.deinit();
     const bare = loadRequirementBytes(&f.qwen, 44 * gib, false, 0);
-    f.qwen.dflash_load_transient_bytes = gib / 2;
+    f.qwen.dflash.load_transient_bytes = gib / 2;
     try testing.expectEqual(bare + gib / 2, loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
     // An MTP-on load pays both peaks, and a context bill still replaces them.
     try testing.expectEqual(44 * gib + gib * 5 / 4 + gib / 2, loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
@@ -2050,7 +2050,7 @@ test "a cold load reads the serving bill on the config the load stamps with the 
     defer f.deinit();
     const Hook = struct {
         fn bill(config: *const ModelConfig, _: u64) ?LoadServingBill {
-            return .{ .requested_context = 0, .needed = if (config.dflash_loaded) 9 * (1 << 30) else 8 * (1 << 30), .max_context = 0, .kv_bits = 8, .chunk = 0 };
+            return .{ .requested_context = 0, .needed = if (config.dflash.loaded) 9 * (1 << 30) else 8 * (1 << 30), .max_context = 0, .kv_bits = 8, .chunk = 0 };
         }
     };
     const saved = scheduler_mod.load_serving_bill;
@@ -2073,7 +2073,7 @@ test "a cold load reads the serving bill on the config the load stamps with the 
     defer a.free(sliding);
     try dd.writeFile(io, .{ .sub_path = "config.json", .data = sliding });
     try testing.expectEqual(9 * gib, coldServingBillBytes(io, a, &cfg, drafter));
-    try testing.expect(!cfg.dflash_loaded);
+    try testing.expect(!cfg.dflash.loaded);
 }
 
 /// Sizes the SSD budget for a model under a cache directory, null when the tier is off. `quiet` keeps the sizing

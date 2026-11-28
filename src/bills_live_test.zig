@@ -96,8 +96,8 @@ test "GLM requests prefill at 2048 and step down a rung only where a chunk stops
 test "GLM near the top of its context keeps fewer checkpoints at the start width instead of being refused" {
     try test_note.needArchs(&.{"glm5"});
     var cfg = try model_mod.parseConfigFromJson(std.testing.allocator, @embedFile("fixtures/glm5_config.json"));
-    cfg.dflash_loaded = true;
-    cfg.dflash_window_bytes = 5 * 8 * 128 * 4 * 2304;
+    cfg.dflash.loaded = true;
+    cfg.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     const saved = .{ launch_state.prefix_cache_capacity, launch_state.ssm_checkpoint_stride, launch_state.ssm_checkpoint_max };
     defer {
         launch_state.prefix_cache_capacity = saved[0];

@@ -55,7 +55,7 @@ fn dflashLoadBytes(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfi
 
 pub fn stageDrafter(io: std.Io, allocator: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, drafter_dir: []const u8, no_drafter: bool) !u64 {
     const assistant_bytes = try dflashLoadBytes(io, allocator, config, model_dir, drafter_dir);
-    if (assistant_bytes > 0) log.info("[glm-dflash] resident assistant {d:.3} GiB; window {d} MiB; BF16 context; verification scratch billed per request\n", .{ @as(f64, @floatFromInt(assistant_bytes)) / (1024 * 1024 * 1024), config.dflash_window_bytes >> 20 });
+    if (assistant_bytes > 0) log.info("[glm-dflash] resident assistant {d:.3} GiB; window {d} MiB; BF16 context; verification scratch billed per request\n", .{ @as(f64, @floatFromInt(assistant_bytes)) / (1024 * 1024 * 1024), config.dflash.window_bytes >> 20 });
     if (drafter_dir.len == 0 and !no_drafter and !config.expert_streaming)
         log.warn("[glm-dflash] off: no assistant found (expected {s}/{s}, or an intact {s}/{s} cache); re-run `sushi pull` to fetch it\n", .{ model_dir, dflash_cache.shipped_subdir, model_dir, dflash_mod.DFLASH2_IN_DIR_SUBDIR });
     return assistant_bytes;

@@ -139,14 +139,14 @@ test "diskBytesPerToken: the serialized geometry, whatever the QSA execution swi
 
     // GLM: the latent rows (6,688 at kv8, 11,968 BF16) and the pooled index; DFlash2's window is fixed per entry.
     var glm = try model_mod.parseConfigFromJson(t.allocator, @embedFile("../fixtures/glm5_config.json"));
-    glm.dflash_loaded = false;
+    glm.dflash.loaded = false;
     const glm_points = (glm.ssmCheckpointBytes() + kv_disk_cache.POINT_GRID - 1) / kv_disk_cache.POINT_GRID;
     try t.expect(glm_points > 0);
     try t.expectEqual(@as(u64, 6_688) + glm_points, diskBytesPerToken(&glm, 8));
     try t.expectEqual(@as(u64, 5_280) + glm_points, diskBytesPerToken(&glm, 6));
     try t.expectEqual(@as(u64, 11_968) + glm_points, diskBytesPerToken(&glm, 16));
-    glm.dflash_loaded = true;
-    glm.dflash_window_bytes = 5 * 8 * 128 * 4 * 2304;
+    glm.dflash.loaded = true;
+    glm.dflash.window_bytes = 5 * 8 * 128 * 4 * 2304;
     try t.expectEqual(@as(u64, 6_688) + glm_points, diskBytesPerToken(&glm, 8));
 }
 
