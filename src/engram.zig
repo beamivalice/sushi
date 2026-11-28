@@ -473,7 +473,7 @@ pub const Table = struct {
         while (j < n) : (j += stride) {
             const r: u64 = ids[if (only) |o| o[j] else j];
             if (r >= self.rows) continue;
-            if (self.advised) |c| _ = c.fetchAdd(2, .monotonic);
+            if (self.advised) |c| _ = c.fetchAdd(if (self.sdim > 0) 2 else 1, .monotonic);
             rdadvise(self.fd, self.w_off + r * self.w_row, self.w_row);
             if (self.sdim > 0) rdadvise(self.fd, self.s_off + r * self.sdim, self.sdim);
         }
@@ -639,6 +639,7 @@ pub const RowCache = struct {
     }
 
     fn find(self: *const RowCache, id: u32) ?usize {
+        if (id == EMPTY) return null;
         const base = self.set(id);
         for (self.keys[base..][0..WAYS], base..) |k, slot| if (k == id) return slot;
         return null;
@@ -704,7 +705,7 @@ pub const RowCache = struct {
         defer self.mu.unlock(io);
         for (missed) |i| {
             const id = ids[i];
-            if (self.find(id) != null) continue;
+            if (id == EMPTY or self.find(id) != null) continue;
             const base = self.set(id);
             var slot = base;
             // Ages wrap with the tick: the oldest is the one furthest behind it.
@@ -772,6 +773,7 @@ pub const ReadPool = struct {
         self.part_mu.lockUncancelable(io);
         self.part_stop = true;
         self.part_cv.broadcast(io);
+        self.part_done_cv.broadcast(io);
         self.part_mu.unlock(io);
         for (self.workers[0..self.n_workers]) |w| if (w) |t| t.join();
         self.gpa.destroy(self);
@@ -784,7 +786,7 @@ pub const ReadPool = struct {
         self.pf_mu.lockUncancelable(io);
         defer self.pf_mu.unlock(io);
         if (self.pf_stop) {
-            pf.ended.store(true, .release);
+            pf.markEnded();
             return;
         }
         if (self.pf_tail) |t| t.next = pf else self.pf_head = pf;
@@ -807,7 +809,7 @@ pub const ReadPool = struct {
                 if (prev) |p| p.next = node.next else self.pf_head = node.next;
                 if (self.pf_tail == node) self.pf_tail = prev;
                 node.next = null;
-                pf.ended.store(true, .release);
+                pf.markEnded();
                 return;
             }
         }
@@ -832,13 +834,14 @@ pub const ReadPool = struct {
             pf.runBody();
 
             self.pf_mu.lockUncancelable(io);
-            pf.ended.store(true, .release);
+            pf.markEnded();
             self.pf_done_cv.broadcast(io);
             self.pf_mu.unlock(io);
         }
     }
 
     fn runRange(self: *ReadPool, job: *Table.Job, start: usize, end: usize, parts: usize) bool {
+        if (parts == 0) return true;
         const io = std.Io.Threaded.global_single_threaded.io();
         var batch: PartBatch = .{ .job = job, .start = start, .end = end, .parts = parts };
         var fallback_inline = false;
@@ -849,7 +852,8 @@ pub const ReadPool = struct {
             if (self.part_stop) {
                 fallback_inline = true;
             } else {
-                while (self.n_workers < parts - 1) : (self.n_workers += 1) {
+                const want_workers = @min(parts - 1, self.workers.len);
+                while (self.n_workers < want_workers) : (self.n_workers += 1) {
                     self.workers[self.n_workers] = std.Thread.spawn(.{}, partWorkerMain, .{self}) catch break;
                 }
                 self.batch = &batch;
@@ -951,6 +955,15 @@ pub const Prefetch = struct {
 
     /// Reads `specs` in order on `pool`'s persistent worker thread when non-null, else spawns a dedicated thread.
     pub fn startWithPool(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
+        if (tables.len == 0 or span == 0) return error.EngramRead;
+        for (specs) |sp| {
+            const toks_layers = @mulWithOverflow(sp.len, tables.len);
+            if (toks_layers[1] != 0) return error.EngramRead;
+            const need_ids = @mulWithOverflow(toks_layers[0], nc);
+            if (need_ids[1] != 0 or sp.ids.len < need_ids[0]) return error.EngramRead;
+            const n_spans = std.math.divCeil(usize, sp.len, span) catch return error.EngramRead;
+            if (@mulWithOverflow(tables.len, n_spans)[1] != 0) return error.EngramRead;
+        }
         const self = try gpa.create(Prefetch);
         errdefer gpa.destroy(self);
         const own_tables = try gpa.dupe(*const Table, tables);
@@ -964,7 +977,8 @@ pub const Prefetch = struct {
         for (specs, grids) |sp, *g| {
             const ids = try gpa.dupe(u32, sp.ids);
             errdefer gpa.free(ids);
-            const items = try gpa.alloc(Item, tables.len * ((sp.len + span - 1) / span));
+            const n_spans = std.math.divCeil(usize, sp.len, span) catch unreachable;
+            const items = try gpa.alloc(Item, tables.len * n_spans);
             @memset(items, .{});
             g.* = .{ .at = sp.at, .len = sp.len, .ids = ids, .items = items };
             made += 1;
@@ -984,8 +998,16 @@ pub const Prefetch = struct {
         gpa.free(g.ids);
     }
 
+    fn markEnded(self: *Prefetch) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.item_mu.lockUncancelable(io);
+        self.ended.store(true, .release);
+        self.item_cv.broadcast(io);
+        self.item_mu.unlock(io);
+    }
+
     fn run(self: *Prefetch) void {
-        defer self.ended.store(true, .release);
+        defer self.markEnded();
         self.runBody();
     }
 
@@ -1036,13 +1058,18 @@ pub const Prefetch = struct {
     /// The rows of `layer`'s span `k` of the grid at `at`, once read (the caller frees them).
     pub fn take(self: *Prefetch, at: usize, layer: usize, k: usize) !Table.Raw {
         for (self.grids) |*g| if (g.at == at) {
-            const item = &g.items[layer * (g.items.len / self.tables.len) + k];
-            if (item.state.load(.acquire) == pending) {
+            const n_spans = g.items.len / self.tables.len;
+            if (layer >= self.tables.len or k >= n_spans) return error.EngramRead;
+            const item = &g.items[layer * n_spans + k];
+            if (item.state.load(.acquire) == pending and !self.ended.load(.acquire)) {
                 const io = std.Io.Threaded.global_single_threaded.io();
                 self.item_mu.lockUncancelable(io);
-                while (item.state.load(.acquire) == pending) self.item_cv.wait(io, &self.item_mu) catch {};
+                while (item.state.load(.acquire) == pending and !self.ended.load(.acquire)) {
+                    self.item_cv.wait(io, &self.item_mu) catch {};
+                }
                 self.item_mu.unlock(io);
             }
+            if (item.state.load(.acquire) != done) return error.EngramRead;
             const raw = item.raw orelse return error.EngramRead;
             item.raw = null;
             return raw;
@@ -1581,4 +1608,146 @@ test "engram ReadPool and inline RowCache tryReadCached match Table.read without
         try expectPatternRows(raw, &want);
     };
     try testing.expectEqual(@as(u64, rows), reads.load(.monotonic));
+}
+
+test "engram: RowCache ignores the EMPTY sentinel so tryReadCached and read reject maxInt(u32)" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+    const cache = try RowCache.create(testing.allocator, rows, table.w_row, table.sdim);
+    defer cache.destroy();
+    table.cache = cache;
+
+    const sentinel = [_]u32{std.math.maxInt(u32)};
+    try testing.expect(!cache.hasAll(&sentinel));
+    try testing.expect((try table.tryReadCached(testing.allocator, &sentinel)) == null);
+    try testing.expectEqual(@as(u64, 0), cache.hits);
+    try testing.expectEqual(@as(u64, 0), cache.misses);
+    try testing.expectError(error.EngramRead, table.read(testing.allocator, &sentinel));
+
+    var w: [64]u8 = @splat(0xaa);
+    var sc: [2]u8 = @splat(0xbb);
+    cache.insert(&sentinel, &.{0}, &w, &sc);
+    try testing.expect(!cache.hasAll(&sentinel));
+}
+
+test "engram: Prefetch refuses invalid specs and out-of-range take indices without crossing layers" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+
+    var pf_ids: [4 * 2 * 2]u32 = undefined;
+    for (&pf_ids, 0..) |*id, i| id.* = @intCast((i * 7 + 5) % rows);
+    const tables = [_]*const Table{ &table, &table };
+
+    try testing.expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &.{}, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2));
+    try testing.expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 0));
+    try testing.expectError(error.EngramRead, Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = pf_ids[0..4] }}, 2, 2));
+
+    const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2);
+    defer pf.finish();
+    // Out-of-range span k must refuse instead of stealing layer 1's span 0.
+    try testing.expectError(error.EngramRead, pf.take(0, 0, 2));
+    try testing.expectError(error.EngramRead, pf.take(0, 2, 0));
+    // Layer 1's span 0 must still be intact.
+    const raw = try pf.take(0, 1, 0);
+    defer raw.deinit(testing.allocator);
+    var want: [4]u32 = undefined;
+    for (0..2) |t| @memcpy(want[t * 2 ..][0..2], pf_ids[(t * 2 + 1) * 2 ..][0..2]);
+    try expectPatternRows(raw, &want);
+}
+
+test "engram: a BF16 table counts one advise per row" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const hdr = "{\"layers.1.engram.weight\":{\"dtype\":\"BF16\",\"shape\":[4,64],\"data_offsets\":[0,512]}}";
+    var shard: [8 + hdr.len + 512]u8 = undefined;
+    std.mem.writeInt(u64, shard[0..8], hdr.len, .little);
+    @memcpy(shard[8..][0..hdr.len], hdr);
+    @memset(shard[8 + hdr.len ..], 0x3f);
+    try td.dir.writeFile(io, .{ .sub_path = "model-00001-of-00001.safetensors", .data = &shard });
+
+    var buf: [512]u8 = undefined;
+    var table = try Table.openBf16(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], "layers.1.engram.weight", 4, 64);
+    defer table.close();
+    var advised: std.atomic.Value(u64) = .init(0);
+    table.advised = &advised;
+
+    const raw = try table.read(testing.allocator, &.{ 0, 2, 3 });
+    defer raw.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 3), advised.load(.monotonic));
+}
+
+test "engram: Prefetch.take wakes and returns EngramRead when stopped or submitted to a stopped pool" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const rows = 64;
+    try writePatternShard(io, td.dir, rows);
+    var buf: [512]u8 = undefined;
+    var table = try Table.open(testing.allocator, buf[0..try td.dir.realPath(io, &buf)], layer1, rows, 64);
+    defer table.close();
+
+    // 1. Submitting a Prefetch to a stopping ReadPool marks it ended so take returns EngramRead instead of hanging.
+    const pool = try ReadPool.create(testing.allocator);
+    defer pool.destroy();
+    pool.pf_mu.lockUncancelable(io);
+    pool.pf_stop = true;
+    pool.pf_cv.broadcast(io);
+    pool.pf_mu.unlock(io);
+
+    var pf_ids: [4 * 2]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const tables = [_]*const Table{&table};
+    const pf = try Prefetch.startWithPool(pool, testing.allocator, &tables, &.{.{ .at = 0, .len = 4, .ids = &pf_ids }}, 2, 2);
+    defer pf.finish();
+    try testing.expect(pf.finished());
+    try testing.expectError(error.EngramRead, pf.take(0, 0, 0));
+
+    // 2. A waiter already asleep in Prefetch.take wakes when markEnded fires on a pending item.
+    var items = [_]Prefetch.Item{.{}};
+    var grids = [_]Prefetch.Grid{.{ .at = 0, .len = 2, .ids = pf_ids[0..4], .items = &items }};
+    var manual: Prefetch = .{ .gpa = testing.allocator, .tables = &tables, .grids = &grids, .span = 2, .nc = 2 };
+    const Waiter = struct {
+        pf: *Prefetch,
+        entered: std.atomic.Value(bool) = .init(false),
+        got_err: bool = false,
+        fn run(self: *@This()) void {
+            self.entered.store(true, .release);
+            _ = self.pf.take(0, 0, 0) catch |e| {
+                self.got_err = (e == error.EngramRead);
+                return;
+            };
+        }
+    };
+    var waiter: Waiter = .{ .pf = &manual };
+    const th = try std.Thread.spawn(.{}, Waiter.run, .{&waiter});
+    while (!waiter.entered.load(.acquire)) std.Thread.yield() catch {};
+    manual.markEnded();
+    th.join();
+    try testing.expect(waiter.got_err);
+
+    // 3. ReadPool.runRange handles parts == 0 and parts > PAR_THREADS without underflow or worker-table OOB.
+    const active_pool = try ReadPool.create(testing.allocator);
+    defer active_pool.destroy();
+    var w: [4 * 64]u8 align(4) = undefined;
+    var sc: [4 * 2]u8 align(4) = undefined;
+    const ids = [_]u32{ 0, 1, 2, 3 };
+    var job: Table.Job = .{ .t = &table, .ids = &ids, .w = &w, .s = &sc };
+    try testing.expect(active_pool.runRange(&job, 0, 4, 0));
+    try testing.expect(active_pool.runRange(&job, 0, 4, PAR_THREADS + 4));
+    try expectPatternRows(.{ .w = &w, .s = &sc }, &ids);
 }

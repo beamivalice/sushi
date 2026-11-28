@@ -77,9 +77,9 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
 - **Engram tables** (the shared `src/engram.zig`: hash, table reader, row cache, read-ahead; DeepSeek's table names and
   token map in `src/dsv41/dsv41_engram.zig`): never resident. Each lookup `pread`s its rows from the shard that holds the
   table (page cache on, read-ahead off, `F_RDADVISE` first so a batch costs about one SSD latency) and dequantizes them
-  as `mxfp8`. A row cache per table (`RowCache`, 8-way set-associative, least recent out) keeps 1M rows; on 1M
+  as `mxfp8`. A row cache per table (`RowCache`, 8-way set-associative, least recent out; `EMPTY = maxInt(u32)` is never matched or inserted) keeps 1M rows; on 1M
   tokens of documents in turn it serves 31% of reads at 64k rows, 42% at 1M and 47% at 4M
-  (`SUSHI_DSV41_ENGRAM_REUSE=<tokens>` replays a u32 token file). Every pass, decode included, reads its rows on a thread from
+  (`SUSHI_DSV41_ENGRAM_REUSE=<tokens>` replays a u32 token file). Every pass, decode included, reads its rows on a persistent `ReadPool` worker (`Prefetch.startWithPool`, which validates non-empty tables/span/id length and wakes waiters under `item_mu` on stop or pool shutdown so `Prefetch.take` never hangs or crosses layer boundaries) from
   `beginPass` (`prefetchEngram`): a decode token's layer-1 rows hide behind layer 0, its layer-14 rows behind layers 0-13. A batch reads each
   distinct row id once and copies it to every place it sits (`Table.read`). A prefill chunk's pass is told the prompt tokens after it
   (`ForwardCtx.ahead_ids`) and reads the next chunk's rows while it runs (`aheadEngram`, one chunk of host rows, ~13 KB a token, unbilled);
