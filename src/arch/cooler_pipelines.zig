@@ -176,12 +176,16 @@ pub const Plan = struct {
                 p.async_archive = null;
             };
             const report = cache.finish(job);
+            // What the archive holds is what it served, never the manifest's count: a manifest a request wrote again
+            // (`requestEnded`) names a recipe the archive was not written with, and `store` writes the archive whole.
+            if (report.archive_missed > 0) p.archive_loaded = false;
             const wall = load_clock.now() - p.async_t0;
             p.made_ns = wall;
             p.made_count = report.made;
             const wall_ms = wall / std.time.ns_per_ms;
             if (report.failed > 0) {
                 log.warn("[pipelines] manifest {s}: {d} of {d} recipes did not make ({s}); not trusted, the warm forwards run and rebuild it\n", .{ dir, report.failed, recipes.len, report.firstError() });
+                p.archive_loaded = false;
                 p.case = .unreadable;
                 return false;
             }
@@ -191,7 +195,9 @@ pub const Plan = struct {
                 // after a late warm keeps the ones this load never launched.
                 for (recipes) |r| registry.record(r);
                 remember(p);
-                log.info("[pipelines] made {d} pipelines from the manifest {s}{s} on {d} threads in {d} ms; an arch may skip its warm forwards (key {d} ms)\n", .{ report.made, dir, if (archive_used) " (binary archive)" else "", p.threads, wall_ms, p.key_ms });
+                var missed_buf: [64]u8 = undefined;
+                const from: []const u8 = if (!archive_used) "" else if (report.archive_missed == 0) " (binary archive)" else std.fmt.bufPrint(&missed_buf, " (binary archive, {d} not in it)", .{report.archive_missed}) catch " (binary archive)";
+                log.info("[pipelines] made {d} pipelines from the manifest {s}{s} on {d} threads in {d} ms; an arch may skip its warm forwards (key {d} ms)\n", .{ report.made, dir, from, p.threads, wall_ms, p.key_ms });
                 return true;
             }
             log.info("[pipelines] manifest of another build, recompiled {d} on {d} threads in {d} ms; the warm forwards run and the manifest {s} is rewritten (key {d} ms)\n", .{ report.made, p.threads, wall_ms, dir, p.key_ms });
@@ -266,6 +272,9 @@ fn writeArchiveForKey(io: std.Io, key: manifest.Key, dir: []const u8) ?usize {
     const t0 = load_clock.now();
     if (cache.writeArchive(io, registry.recipes(), apath)) |n| {
         log.info("[pipelines] binary archive {s} written: {d} pipelines in {d} ms\n", .{ dir, n, (load_clock.now() - t0) / std.time.ns_per_ms });
+        var want: usize = 0;
+        for (registry.recipes()) |r| want += @intFromBool(r.kind == .stock or r.kind == .stock_flags);
+        if (n < want) log.warn("[pipelines] binary archive {s}: {d} pipelines were not added; every load makes them from sushi.metallib and writes the archive again\n", .{ dir, want - n });
         return n;
     } else |e| {
         log.warn("[pipelines] binary archive {s} not written ({s}: {s})\n", .{ dir, @errorName(e), cache.lastMetalError() });
@@ -466,4 +475,57 @@ test "pipelines: a load that leaves its manifest as it found it still removes th
     var buf: [manifest.Key.dir_len]u8 = undefined;
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, older.dirName(&buf), .{}));
     for ([_]manifest.Key{ old, mine }) |k| try tmp.dir.access(io, k.dirName(&buf), .{});
+}
+
+test "pipelines: a recipe a request compiled late and wrote into the manifest is in archive.bin once the next load has made it" {
+    const t = std.testing;
+    const metal = @import("../metal.zig");
+    const stock = mlx.engine.stock_kernels;
+    try mlx.requireGpu();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try manifest.setRootFromHome(home_buf[0..try tmp.dir.realPath(t.io, &home_buf)]);
+    defer manifest.clearRootForTest();
+    defer forget();
+    const scope: [16]u8 = @splat('b');
+    const early: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    const late: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedfloat16", .key = "rms_loopedfloat16" };
+
+    // A cold load stores its warm's recipe; a request that compiles one late writes it into the manifest.
+    registry.resetForTest();
+    var key: manifest.Key = undefined;
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(!p.settle());
+        registry.record(early);
+        p.store();
+        key = writtenKey() orelse return error.NoManifestWritten;
+        registry.record(late);
+        rewriteLate();
+    }
+
+    // The next process's load: the manifest names both, and it leaves an archive that holds both.
+    registry.resetForTest();
+    for ([_]manifest.Recipe{ early, late }) |r| stock.forget(r.key);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expectEqual(Case.same, p.case);
+        try t.expect(p.settle());
+        p.store();
+    }
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const arch = try cache.openArchive(try manifest.archivePath(&path_buf, manifest.configuredRoot().?, key));
+    defer arch.release();
+    const dev = try metal.device();
+    const lib = try stock.lib(dev);
+    for ([_][:0]const u8{ "rms_loopedbfloat16", "rms_loopedfloat16" }) |function| {
+        const held = dev.pipelineFromArchive(arch, lib, function, &.{}, &.{}, true) catch |e| {
+            std.debug.print("archive.bin does not hold {s}\n", .{function});
+            return e;
+        };
+        held.release();
+    }
 }
