@@ -71,6 +71,7 @@ test {
     _ = @import("request_policy.zig");
     _ = @import("models_api.zig");
     _ = @import("model.zig");
+    _ = @import("model_test.zig");
     _ = @import("owned_weights.zig");
     _ = @import("cooler_contract_test.zig");
     _ = @import("cooler_late_test.zig");
