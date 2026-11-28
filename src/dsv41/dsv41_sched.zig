@@ -302,9 +302,6 @@ fn groupForward(
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
     const n = ctxs.len;
     const cap = m.servedJoinedRows();
-    const wide_opt: ?@import("../tensor/core.zig").Wide = if (m.plans != null) @import("../tensor/core.zig").widePhase() else null;
-    defer if (wide_opt) |w| w.end();
-    if (m.plans) |p| try p.releaseAliasLease();
 
     // When a new set of requests enters concurrency `n`, clear any stale `.plain` cooldown inherited from an earlier
     // low-acceptance batch while keeping the calibrated `serial_ms` baseline.
@@ -382,6 +379,11 @@ fn groupForward(
     }
     n_drafting = di;
     if (n_drafting == 0) return plainBatchedForward(sch, allocator, xfm, next_tokens, ctxs, false);
+
+    // Only enter `widePhase()` once grouped DSpark actually runs; never disable `PoolGate.refuse` over `plainBatchedForward`.
+    const wide_opt: ?@import("../tensor/core.zig").Wide = if (m.plans != null) @import("../tensor/core.zig").widePhase() else null;
+    defer if (wide_opt) |w| w.end();
+    if (m.plans) |p| try p.releaseAliasLease();
 
     var draft_timer = io_util.Stopwatch.init(sch.io);
     try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_drafting], draft_t1s[0..n_drafting], draft_widths[0..n_drafting], draft_blocks[0..n_drafting]);

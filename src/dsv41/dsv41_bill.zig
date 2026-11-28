@@ -210,14 +210,36 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const joined = coolerJoinedMax(config);
     const logits_rows: u64 = @max(@as(u64, dsv41_config.verify_rows), joined);
     const logits_fixed: u64 = 2 *| pool_class.poolBytes(@intCast(logits_rows * @as(u64, c.vocab) * 4));
-    const points = (1 + @as(u64, dsv41_prefix.live_point_cap)) *| rings_fixed;
+    // `dsv41_store.ensureFixedOwners` pre-allocates `exclusive_point_slots` (12) or `joined_point_slots` (4) fixed
+    // point slots, plus per-layer `pend_*_buf`, `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
+    const dsv41_store = @import("dsv41_store.zig");
+    const point_slots: u64 = if (joined > 1) @as(u64, dsv41_store.joined_point_slots) else @as(u64, dsv41_store.exclusive_point_slots);
+    const points = point_slots *| rings_fixed;
+    var owners_fixed: u64 = 0;
+    var max_r: u64 = 1;
+    for (0..c.layers) |l| {
+        const r: u64 = @max(c.ratios[l], 1);
+        max_r = @max(max_r, r);
+        if (r > 1) {
+            owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((r - 1) * @as(u64, c.head_dim) * 4));
+            if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
+        }
+    }
+    if (drafts) {
+        owners_fixed +|= pool_class.poolBytes(@intCast(@as(u64, dsv41_config.ring_slack) * @as(u64, c.dspark.n_targets) * @as(u64, c.dim) * dsv41_config.act_bytes));
+    }
+    owners_fixed +|= pool_class.poolBytes(@intCast((@as(u64, c.window) + dsv41_config.ring_slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    if (max_r > 1) {
+        owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
+        if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
+    }
     const base = bills.launchCheckpointStride(config);
     const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
     const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
     const copy_cap: u64 = if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) 0 else bills.launch_state.disk_writer_permit_bytes;
     return .{
         .per_token = rate,
-        .fixed = rings_fixed +| floors +| logits_fixed,
+        .fixed = rings_fixed +| floors +| logits_fixed +| owners_fixed,
         .points = points,
         .copy_cap = copy_cap,
     };

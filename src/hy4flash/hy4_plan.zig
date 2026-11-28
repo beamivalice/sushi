@@ -491,23 +491,14 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                 try measureProbe(m, p, draftProbe(d, c, kv, 1));
                 probes += 1;
             }
-            if (p.joined > 1) {
-                const max_slots = @min(p.joined, Drafter.max_batch_slots);
-                for ([_]usize{ 2, max_slots }) |slots| {
+            if (p.joined > 2) {
+                var probe_slots: [joined_rows_max]usize = undefined;
+                for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
                     const n_use = groupDraftWidth(@as(usize, c.dfly.draft), p.joined, slots);
                     if (n_use == 0 or slots * (n_use + 1) > 64) continue;
                     var widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(n_use));
                     try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = widths[0..slots] });
                     probes += 1;
-                    if (slots == 2) break;
-                }
-                if (max_slots > 2) {
-                    const n_use = groupDraftWidth(@as(usize, c.dfly.draft), p.joined, max_slots);
-                    if (n_use > 0 and max_slots * (n_use + 1) <= 64) {
-                        var widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(n_use));
-                        try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = widths[0..max_slots] });
-                        probes += 1;
-                    }
                 }
             }
         };
@@ -518,24 +509,26 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
         const deep = reach -| 1;
         try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
         probes += 1;
-        if (drafter != null) {
-            const slots = @min(p.joined, Drafter.max_batch_slots);
-            var templates: [20][joined_rows_max]u16 = undefined;
-            const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
-            if (n_tpl > 0) {
-                var best_sum: usize = 0;
-                var best_ti: usize = 0;
-                for (0..n_tpl) |ti| {
-                    var sum: usize = 0;
-                    for (templates[ti][0..slots]) |w| sum += w;
-                    if (sum >= best_sum) {
-                        best_sum = sum;
-                        best_ti = ti;
+        if (drafter != null and p.joined > 2) {
+            var probe_slots: [joined_rows_max]usize = undefined;
+            for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
+                var templates: [20][joined_rows_max]u16 = undefined;
+                const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
+                if (n_tpl > 0) {
+                    var best_sum: usize = 0;
+                    var best_ti: usize = 0;
+                    for (0..n_tpl) |ti| {
+                        var sum: usize = 0;
+                        for (templates[ti][0..slots]) |w| sum += w;
+                        if (sum >= best_sum) {
+                            best_sum = sum;
+                            best_ti = ti;
+                        }
                     }
+                    const max_w = templates[best_ti][0];
+                    try measureProbe(m, p, .{ .rows = best_sum, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[best_ti][0..slots] });
+                    probes += 1;
                 }
-                const max_w = templates[best_ti][0];
-                try measureProbe(m, p, .{ .rows = best_sum, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[best_ti][0..slots] });
-                probes += 1;
             }
         }
     }
@@ -822,9 +815,48 @@ pub fn beginJoinedGroups(_: *Model) !void {
     try core.beginNarrow();
 }
 
+/// Distinct valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
+/// `groupRows >= 2`) covering widest-per-slot (`2`), balanced mid, and widest multi-row concurrency (`joined / 2`).
+pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
+    if (joined < 4) return out[0..0];
+    const max_sl = @min(joined / 2, Drafter.max_batch_slots);
+    const cands = [_]usize{ 2, @max(@as(usize, 2), max_sl / 2), max_sl };
+    var n: usize = 0;
+    for (cands) |sl| {
+        if (sl < 2 or sl > max_sl) continue;
+        if (std.mem.indexOfScalar(usize, out[0..n], sl) != null) continue;
+        out[n] = sl;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 pub fn endJoinedGroups(_: *Model, groups: []const Model.Group) !void {
     core.endNarrow() catch |e| {
         for (groups) |g| g.request.reset();
         return e;
     };
+}
+
+test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty for every joined >= 4" {
+    const t = std.testing;
+    const drafts: usize = 5;
+    // Document the bug: slots == joined always returns 0 from groupWidthTemplates and groupDraftWidth.
+    for (4..joined_rows_max + 1) |joined| {
+        const slots = @min(joined, Drafter.max_batch_slots);
+        var templates: [20][joined_rows_max]u16 = undefined;
+        try t.expectEqual(@as(usize, 0), groupWidthTemplates(drafts, joined, slots, &templates));
+        try t.expectEqual(@as(usize, 0), groupDraftWidth(drafts, joined, slots));
+    }
+    // Verify joinedGroupProbeSlots covers valid templates AND batched draft widths for every joined in 4..16.
+    var probe_slots_buf: [joined_rows_max]usize = undefined;
+    for (4..joined_rows_max + 1) |joined| {
+        const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
+        try t.expect(valid.len > 0);
+        for (valid) |sl| {
+            var templates: [20][joined_rows_max]u16 = undefined;
+            try t.expect(groupWidthTemplates(drafts, joined, sl, &templates) > 0);
+            try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
+        }
+    }
 }

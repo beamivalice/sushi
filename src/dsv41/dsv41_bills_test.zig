@@ -1050,3 +1050,24 @@ test "DeepSeek static bill: ledgerArch on Cooler vs MLX, ledgerTerms covers stat
     try t.expectEqual(@as(u32, 512), (try bills.chooseLedgerPrefillChunk(&config, bounds, .{ .room = room_512, .arena = arena_struct.iface })).chunk);
     try t.expect((try bills.chooseLedgerPrefillChunk(&config, bounds, .{ .room = room_512 - 1, .arena = arena_struct.iface })) == .refused);
 }
+
+test "DeepSeek static bill: ledgerTerms covers all exclusive_point_slots plus verify and spec_undo fixed owners" {
+    const t = std.testing;
+    const store = @import("dsv41_store.zig");
+    var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
+    config.dsv41 = try dsv41_config.parseText(dsv41_config.release_config);
+    config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    config.max_position_embeddings = 1_048_576;
+    @import("../cooler_side.zig").forTest(&config, true);
+    defer @import("../cooler_side.zig").forTest(&config, false);
+
+    const c = &config.dsv41.?;
+    const kv = bills.defaultKvBits(&config);
+    const terms = dsv41_bill.ledgerTerms(&config, kv, 2048).?;
+
+    // `dsv41_store.ensureFixedOwners` pre-allocates `exclusive_point_slots` (12) full copies of the fixed rings
+    // (window + slack, pend_kv, pend_gate, ds) on exclusive Cooler loads, plus verify_* and spec_undo buffers.
+    const raw_fixed = c.stateFixedBytes(true);
+    const min_points_raw = @as(u64, store.exclusive_point_slots) * raw_fixed;
+    try t.expect(terms.points >= min_points_raw);
+}

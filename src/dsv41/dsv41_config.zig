@@ -358,7 +358,7 @@ pub const Config = struct {
     }
 };
 
-const act_bytes: u64 = 2;
+pub const act_bytes: u64 = 2;
 
 /// A compressed KV row: FP4 codes and one E4M3 scale per 16.
 fn compRowBytes(width: u64) u64 {

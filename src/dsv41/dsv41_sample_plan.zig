@@ -58,6 +58,7 @@ pub fn begin(m: *Model, mix: Mix) !bool {
         st.wide = core.widePhase();
         return true;
     }
+    try p.releaseAliasLease();
     try core.beginNarrow();
     st.open = true;
     st.draws += 1;

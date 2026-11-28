@@ -128,6 +128,7 @@ pub fn dsv41StateBytes(s: *const Slot) u64 {
 /// `dsv41StateBytes` of the model alone, with no request on it: what it keeps for the next one.
 pub fn dsv41ModelStateBytes(entry: *model_registry_mod.LoadedModel) u64 {
     const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
+    if (dsv.serves_rows) return 0;
     var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_model.zig").stateBytes(st) else 0;
     if (entry.prefix_cache) |*hc| bytes += dsv41_prefix.liveBytes(hc);
     return bytes;
