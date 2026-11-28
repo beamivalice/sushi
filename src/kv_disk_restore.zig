@@ -109,6 +109,7 @@ pub fn bestRingMatch(
         const cap = media.at(e) orelse continue;
         const usable: u32 = @intCast(@min(@min(commonPrefixLen(e.tokens, prompt_ids), e.kv_len), @min(@as(usize, limit), @as(usize, cap))));
         for (e.rings) |r| {
+            if (r.rows == 0 or r.rows > r.pos) continue;
             const at = @min(usable, r.pos);
             const clamp: u32 = if (at == prompt_ids.len and at > 1) at - 1 else at;
             const low = r.pos - r.rows;
@@ -454,8 +455,14 @@ pub const PointRead = struct {
         const grows = div > 0 and r.span % div == 0 and t.shape.len == 2 and t.shape[0] > 0;
         const row: usize = if (r.segment > 0) blk: {
             if (!grows) return error.DiskCacheCorruptSsm;
-            break :blk (@as(usize, r.segment) - 1) * r.span / div;
-        } else if (grows and r.grown.? > 0) @as(usize, r.grown.?) * r.span / div else 0;
+            const span_off = std.math.mul(usize, @as(usize, r.segment) - 1, r.span) catch return error.DiskCacheCorruptSsm;
+            break :blk span_off / div;
+        } else if (grows) blk: {
+            const grown = r.grown orelse return error.DiskCacheCorruptSsm;
+            if (grown == 0) break :blk 0;
+            const span_off = std.math.mul(usize, @as(usize, grown), r.span) catch return error.DiskCacheCorruptSsm;
+            break :blk span_off / div;
+        } else 0;
         return r.sink.dest(r.sink.ctx, li, field, row, t);
     }
 };
@@ -520,7 +527,7 @@ pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u3
     defer if (owned_wide) |w| w.end();
     const quant = e.quant;
     if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
-    if (limit == 0 or limit > e.kv_len) return error.DiskCacheEmptyEntry;
+    if (limit == 0 or limit > e.kv_len or self.chunk_tokens == 0) return error.DiskCacheEmptyEntry;
     if (!try self.tokenRecordMatches(e, limit)) {
         self.poisonEntry(e, "token record differs from the index");
         return error.DiskCacheTokenMismatch;
@@ -588,7 +595,7 @@ pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u3
                 // than meta.json committed to (rewrite raced a crash).
                 // Slice down to the committed range; never trust the file.
                 const shape = mlx.getShape(arr);
-                if (shape.len != 4) return error.DiskCacheCorruptChunk;
+                if (shape.len != 4 or shape[0] <= 0 or shape[1] <= 0 or shape[2] <= 0 or shape[3] <= 0) return error.DiskCacheCorruptChunk;
                 const have: u64 = @intCast(shape[2]);
                 if (have < need) return error.DiskCacheCorruptChunk;
                 if (have > need) {
@@ -663,8 +670,9 @@ pub fn restoredRows(_: *DiskTier, chunk0: *const safetensors.Loaded, li: usize, 
         const key = try std.fmt.bufPrint(&key_buf, "l{d}.{s}", .{ li, kind });
         const arr = chunk0.get(key) orelse return limit;
         const sh = mlx.getShape(arr);
-        if (sh.len != 4) return error.DiskCacheCorruptChunk;
-        parts[ki] = @as(u64, @intCast(sh[0] * sh[1] * sh[3])) * mlx.mlx_array_itemsize(arr);
+        if (sh.len != 4 or sh[0] <= 0 or sh[1] <= 0 or sh[3] <= 0) return error.DiskCacheCorruptChunk;
+        const elems = std.math.mul(u64, @as(u64, @intCast(sh[0])) * @as(u64, @intCast(sh[1])), @as(u64, @intCast(sh[3]))) catch return error.DiskCacheCorruptChunk;
+        parts[ki] = std.math.mul(u64, elems, mlx.mlx_array_itemsize(arr)) catch return error.DiskCacheCorruptChunk;
     }
     return trunk.KVCache.heldRows(0, limit, .{ .end = limit }, parts[0..kinds.len]);
 }
@@ -780,10 +788,12 @@ pub fn loadSsmFile(self: *DiskTier, id: u64, pos: u32, n_layers: usize) !trunk.S
     }
     if (loaded.getMeta("qsa_ratio")) |ratio_s| {
         const ratio = std.fmt.parseInt(c_int, ratio_s, 10) catch return error.DiskCacheCorruptSsm;
+        if (ratio <= 0) return error.DiskCacheCorruptSsm;
         for (layers) |*l| l.qsa_ratio = ratio;
     }
     if (loaded.getMeta("qsa_rows")) |rows_s| {
         const rows = std.fmt.parseInt(c_int, rows_s, 10) catch return error.DiskCacheCorruptSsm;
+        if (rows < 0) return error.DiskCacheCorruptSsm;
         for (layers) |*l| l.qsa_rows = rows;
     } else {
         for (layers) |*l| {

@@ -1213,3 +1213,36 @@ test "an SSD restore fills its KV in place when MLX's pool holds buffers a page 
     try testing.expect(seeded <= clean + 6 * 16384);
 }
 
+test "kv_disk_restore: bestRingMatch skips corrupt rings with rows > pos without underflow" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ring-corrupt", 0, 1024);
+    defer tier.deinit();
+
+    const toks = try testing.allocator.alloc(u32, 64);
+    for (toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const rings = try testing.allocator.alloc(disk.RingFile, 2);
+    rings[0] = .{ .pos = 64, .rows = 128, .bytes = 64 }; // corrupt: rows > pos
+    rings[1] = .{ .pos = 64, .rows = 33, .bytes = 64 }; // valid (covers clamp=63 with window=32)
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = toks,
+        .kv_len = 64,
+        .bytes = 128,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .rings = rings,
+        .has_tools = false,
+        .quant = .dense,
+        .last_used = 1,
+    });
+    const m = tier.bestRingMatch(toks, false, .dense, 64, 32, .{}) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 0), m.idx);
+    try testing.expectEqual(@as(u32, 64), m.pos);
+    try testing.expectEqual(@as(u32, 64), m.at);
+}
+

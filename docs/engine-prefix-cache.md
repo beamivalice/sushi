@@ -20,7 +20,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 | `src/prefix_policy.zig` | The cache's rules on positions, lengths and byte counts, host tier: the checkpoint drop index and `ThinPolicy`, `specAdoptPlan`, the ring mark positions, the shed simulation, the lookup's `BestMatch`, the eviction victim (`lruIndexExcluding`), the shared-return stop and the restore lien. [Policy and format](#policy-format) |
 | `src/disk_format.zig` | The SSD record's wire format, host tier: the safetensors header, `IndexEntry` and the `meta.json` manifest (render, version stamp, parse). [Policy and format](#policy-format) |
 | `src/disk_placement.zig` | The SSD tier's default budget (`resolveDiskBudget`), cache roots and model fingerprint, and the startup/usage lines |
-| `src/kv_disk_writer.zig` | Background CAS op writer thread (FIFO queue, byte permit, path fencing) |
+| `src/kv_disk_writer.zig` | Background CAS op writer thread (FIFO queue, byte permit, path fencing, allocation-free broken multi-part ticket tracking) |
 | `src/kv_disk_fs.zig` | Every file operation of the SSD tier on the content-addressed CAS layer ([file layer](#file-layer)) |
 | `src/prefix_vfs.zig`, `src/prefix_vfs_tensors.zig` | The content-addressed layer: blocks, packs, journal, snapshot; tensor files as row-group blocks decoded directly through `safetensors.zig` ([file layer](#file-layer)) |
 | `src/arch/prefix.zig` | The seam: dispatch over the arch's `prefix` module (restore target `State`, per-entry `Rows`, per-cache `CacheState`, the hooks below, the QSA-history `disk` section, the SSM-entry `aux` accelerators). The three files above name no arch. [Arch seam](#arch-seam) |

@@ -73,6 +73,8 @@ pub const FailAt = enum { write, submit };
 
 /// Failed paths kept for attribution; past this `unattributed_failure` is raised.
 pub const MAX_RECORDED_FAILURES: usize = 256;
+/// Multi-part tickets tracked as broken without heap allocation, so OOM cannot drop a failure mark.
+const MAX_BROKEN_TICKETS: usize = 64;
 
 pub const Writer = struct {
     allocator: std.mem.Allocator,
@@ -110,8 +112,11 @@ pub const Writer = struct {
     waited_ns: u64 = 0,
     /// Most host bytes staged and in flight at once.
     peak_bytes: u64 = 0,
-    /// A file whose earlier part failed or was dropped: its later parts are dropped too. Owned.
-    broken_path: ?[]u8 = null,
+    /// Multi-part tickets whose earlier or submit-failed part dropped: remaining parts of the same ticket
+    /// are dropped without publishing. Fixed-size table (zero allocation, so OOM cannot clear a mark).
+    broken_tickets: [MAX_BROKEN_TICKETS]u64 = @splat(0),
+    broken_used: [MAX_BROKEN_TICKETS]bool = @splat(false),
+    broken_next: usize = 0,
     /// Serializes the pack and journal appends of the writer thread with `landNow` and synchronous VFS mutations.
     land_mutex: std.Io.Mutex = .init,
     /// Landed bytes per op since `takeLanding` read them; the oldest go past `MAX_LANDINGS`.
@@ -164,8 +169,7 @@ pub const Writer = struct {
         self.landings.deinit(self.allocator);
         if (self.fail_substr) |fs| self.allocator.free(fs);
         self.fail_substr = null;
-        if (self.broken_path) |bp| self.allocator.free(bp);
-        self.broken_path = null;
+        self.broken_used = @splat(false);
         self.mutex.unlock(self.io);
     }
 
@@ -223,17 +227,24 @@ pub const Writer = struct {
         if (self.injectedLocked(blob.path, .submit)) {
             log.warn("  [disk-cache] background write failed: {s} ({s})\n", .{ "InjectedSubmitFailure", blob.path });
             self.noteFailureLocked(blob.path, "InjectedSubmitFailure");
-            if (part != .whole) self.markBrokenLocked(blob.path);
+            if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
             self.noteFailed(cost);
             self.freeBlob(&blob);
             self.files_dropped += 1;
             return;
         }
         self.waitForRoomLocked(cost);
+        if (!self.running) {
+            if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
+            self.noteFailed(cost);
+            self.freeBlob(&blob);
+            self.files_dropped += 1;
+            return;
+        }
         blob.epoch = self.epoch;
         self.queue.append(self.allocator, blob) catch |err| {
             self.noteFailureLocked(blob.path, @errorName(err));
-            if (part != .whole) self.markBrokenLocked(blob.path);
+            if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
             self.noteFailed(cost);
             self.freeBlob(&blob);
             self.files_dropped += 1;
@@ -244,25 +255,34 @@ pub const Writer = struct {
         self.work.signal(self.io);
     }
 
-    /// Caller holds the mutex. The later parts of `path` are dropped until its last.
-    fn markBrokenLocked(self: *Writer, path: []const u8) void {
-        if (self.broken_path) |bp| {
-            if (std.mem.eql(u8, bp, path)) return;
-            self.allocator.free(bp);
+    /// Caller holds the mutex. Any remaining part of multi-part `ticket` is dropped without publishing.
+    fn markBrokenTicketLocked(self: *Writer, ticket: u64) void {
+        if (self.isBrokenTicketLocked(ticket)) return;
+        for (&self.broken_used, 0..) |*used, i| {
+            if (!used.*) {
+                self.broken_tickets[i] = ticket;
+                used.* = true;
+                return;
+            }
         }
-        self.broken_path = self.allocator.dupe(u8, path) catch null;
+        const slot = self.broken_next % MAX_BROKEN_TICKETS;
+        self.broken_tickets[slot] = ticket;
+        self.broken_used[slot] = true;
+        self.broken_next +%= 1;
     }
 
-    fn isBrokenLocked(self: *const Writer, path: []const u8) bool {
-        const bp = self.broken_path orelse return false;
-        return std.mem.eql(u8, bp, path);
+    fn isBrokenTicketLocked(self: *const Writer, ticket: u64) bool {
+        for (self.broken_used, self.broken_tickets) |used, t| {
+            if (used and t == ticket) return true;
+        }
+        return false;
     }
 
-    /// Caller holds the mutex: forget a broken file once its last part is gone.
-    fn clearBrokenLocked(self: *Writer, path: []const u8) void {
-        if (!self.isBrokenLocked(path)) return;
-        self.allocator.free(self.broken_path.?);
-        self.broken_path = null;
+    /// Caller holds the mutex: forget a broken multi-part ticket once its last part is gone.
+    fn clearBrokenTicketLocked(self: *Writer, ticket: u64) void {
+        for (&self.broken_used, self.broken_tickets) |*used, t| {
+            if (used.* and t == ticket) used.* = false;
+        }
     }
 
     /// Block until `n` more staged bytes fit under the permit. Called before an op's host bytes
@@ -283,13 +303,13 @@ pub const Writer = struct {
         defer if (comptime @import("builtin").is_test) {
             _ = self.room_waiting_for_test.fetchSub(1, .acq_rel);
         };
-        while (self.overPermitLocked(n)) self.done.waitUncancelable(self.io, &self.mutex);
+        while (self.running and self.overPermitLocked(n)) self.done.waitUncancelable(self.io, &self.mutex);
         self.waited_ns += sw.read();
     }
 
     fn overPermitLocked(self: *const Writer, n: usize) bool {
-        return self.pending_bytes + self.inflight_bytes + n > self.permit_bytes and
-            (self.queue.items.len > 0 or self.inflight_bytes > 0);
+        return (self.pending_bytes +| self.inflight_bytes +| n) > self.permit_bytes and
+            (self.queue.items.len > 0 or self.inflight_path != null);
     }
 
     pub fn waitedNs(self: *Writer) u64 {
@@ -359,7 +379,7 @@ pub const Writer = struct {
     pub fn drain(self: *Writer) void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (self.running and (self.queue.items.len > 0 or self.inflight_bytes > 0)) {
+        while (self.running and (self.queue.items.len > 0 or self.inflight_path != null)) {
             self.done.waitUncancelable(self.io, &self.mutex);
         }
     }
@@ -380,13 +400,19 @@ pub const Writer = struct {
             }
             self.pending_bytes -|= b.host_bytes;
             var owned = self.queue.orderedRemove(i);
-            if (owned.part == .whole or owned.part == .last) self.clearBrokenLocked(owned.path);
+            if (owned.op) |o| {
+                if (owned.part == .first or owned.part == .middle) {
+                    self.markBrokenTicketLocked(o.ticket);
+                } else if (owned.part == .last) {
+                    self.clearBrokenTicketLocked(o.ticket);
+                }
+            }
             self.noteFailed(owned.host_bytes);
             self.freeBlob(&owned);
             self.files_dropped += 1;
         }
         self.done.broadcast(self.io);
-        while (self.running and self.inflight_bytes > 0 and self.inflightUnder(path_prefix)) self.done.waitUncancelable(self.io, &self.mutex);
+        while (self.running and self.inflight_path != null and self.inflightUnder(path_prefix)) self.done.waitUncancelable(self.io, &self.mutex);
         self.mutex.unlock(self.io);
     }
 
@@ -568,18 +594,17 @@ pub const Writer = struct {
             self.mutex.unlock(self.io);
 
             // Re-read the epoch under the lock, immediately before the write.
+            const op = blob.op.?;
             self.mutex.lockUncancelable(self.io);
             const live_epoch = self.epoch;
             const inject = self.injectedLocked(blob.path, .write);
-            if (blob.part == .first) self.clearBrokenLocked(blob.path);
-            const broken = (blob.part == .middle or blob.part == .last) and self.isBrokenLocked(blob.path);
+            const broken = blob.part != .whole and self.isBrokenTicketLocked(op.ticket);
             self.mutex.unlock(self.io);
 
             var dropped = false;
             var landed: u64 = 0;
             var landed_ticket: ?u64 = null;
             const finish = blob.part == .whole or blob.part == .last;
-            const op = blob.op.?;
             if (broken or blob.epoch != live_epoch) {
                 dropped = true;
             } else if (inject) {
@@ -599,8 +624,10 @@ pub const Writer = struct {
 
             self.mutex.lockUncancelable(self.io);
             if (blob.part == .first or blob.part == .middle) {
-                if (dropped) self.markBrokenLocked(blob.path);
-            } else self.clearBrokenLocked(blob.path);
+                if (dropped) self.markBrokenTicketLocked(op.ticket);
+            } else if (blob.part == .last) {
+                self.clearBrokenTicketLocked(op.ticket);
+            }
             if (dropped) {
                 self.files_dropped += 1;
                 self.noteFailed(cost);
@@ -1181,4 +1208,106 @@ test "parseCrashAfter: a positive count arms the seam, anything else leaves it o
     try testing.expectEqual(@as(?u64, null), parseCrashAfter("0"));
     try testing.expectEqual(@as(?u64, null), parseCrashAfter("x3"));
     try testing.expectEqual(@as(?u64, 17), parseCrashAfter("17"));
+}
+
+test "kv_disk_writer op: drain and fence wait for zero-host-byte ops in flight" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+
+    // 1) drain() must wait for a 0-host-byte op currently in flight.
+    fake.hold.store(true, .release);
+    w.submitOp(try opPath("zero0"), fake.sink(), .{ .ticket = 1, .host_bytes = 0, .logical_bytes = 0 }, .meta);
+    {
+        var waiting: @import("test_wait.zig").Bounded = .{ .what = "zero-byte op 1 to enter fillBlocks" };
+        while (!fake.filling.load(.acquire)) try waiting.tick();
+    }
+    var drained = std.atomic.Value(bool).init(false);
+    const drainer = try std.Thread.spawn(.{}, struct {
+        fn run(wr: *Writer, flag: *std.atomic.Value(bool)) void {
+            wr.drain();
+            flag.store(true, .release);
+        }
+    }.run, .{ &w, &drained });
+    std.Io.sleep(testing.io, .fromMilliseconds(10), .real) catch {};
+    const escaped_drain = drained.load(.acquire);
+    fake.hold.store(false, .release);
+    drainer.join();
+    try testing.expect(!escaped_drain);
+    try testing.expect(fake.isVisible(1));
+
+    // 2) fence() on the same prefix must also wait for a 0-host-byte op in flight.
+    fake.hold.store(true, .release);
+    w.submitOp(try opPath("zero1"), fake.sink(), .{ .ticket = 2, .host_bytes = 0, .logical_bytes = 0 }, .meta);
+    {
+        var waiting: @import("test_wait.zig").Bounded = .{ .what = "zero-byte op 2 to enter fillBlocks" };
+        while (!fake.filling.load(.acquire)) try waiting.tick();
+    }
+    var fenced = std.atomic.Value(bool).init(false);
+    const fencer = try std.Thread.spawn(.{}, struct {
+        fn run(wr: *Writer, flag: *std.atomic.Value(bool)) void {
+            wr.fence("v/e1/");
+            flag.store(true, .release);
+        }
+    }.run, .{ &w, &fenced });
+    std.Io.sleep(testing.io, .fromMilliseconds(10), .real) catch {};
+    const escaped_fence = fenced.load(.acquire);
+    fake.hold.store(false, .release);
+    fencer.join();
+    try testing.expect(!escaped_fence);
+    try testing.expect(fake.isVisible(2));
+}
+
+test "kv_disk_writer op: a submit-failed middle part prevents .first and .last of the same ticket from publishing" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+
+    w.setPaused(true);
+    w.submitOpPart(try opPath("big.safetensors"), fake.sink(), .{ .ticket = 7, .host_bytes = 64, .logical_bytes = 64 }, .first, .ssm);
+    w.injectFailure("big.safetensors", .submit);
+    w.submitOpPart(try opPath("big.safetensors"), fake.sink(), .{ .ticket = 7, .host_bytes = 64, .logical_bytes = 64 }, .middle, .ssm);
+    w.injectFailure(null, .submit);
+    w.submitOpPart(try opPath("big.safetensors"), fake.sink(), .{ .ticket = 7, .host_bytes = 64, .logical_bytes = 64 }, .last, .ssm);
+    w.setPaused(false);
+    w.drain();
+
+    try testing.expect(!fake.isVisible(7));
+    try testing.expect(std.mem.indexOfScalar(u64, fake.aborted.items, 7) != null);
+}
+
+test "kv_disk_writer: overPermitLocked saturates large n and waitForRoom exits when deinit stops the writer" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    w.permit_bytes = 1024;
+    try w.start();
+
+    w.setPaused(true);
+    try submitFakeOp(&w, &fake, "hold", 1, 1024, .kv);
+    // Must not overflow u64 in overPermitLocked.
+    w.mutex.lockUncancelable(testing.io);
+    const over = w.overPermitLocked(std.math.maxInt(usize));
+    w.mutex.unlock(testing.io);
+    try testing.expect(over);
+
+    // A thread waiting on room must wake and exit when deinit stops the writer.
+    var exited = std.atomic.Value(bool).init(false);
+    const waiter = try std.Thread.spawn(.{}, struct {
+        fn run(wr: *Writer, done: *std.atomic.Value(bool)) void {
+            wr.waitForRoom(1024);
+            done.store(true, .release);
+        }
+    }.run, .{ &w, &exited });
+    {
+        var waiting: @import("test_wait.zig").Bounded = .{ .what = "waitForRoom to block" };
+        while (w.room_waiting_for_test.load(.acquire) == 0) try waiting.tick();
+    }
+    w.deinit();
+    waiter.join();
+    try testing.expect(exited.load(.acquire));
 }
