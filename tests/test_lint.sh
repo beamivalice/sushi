@@ -1002,13 +1002,14 @@ expect_green "a usage object in a test"
 
 # rule min-narrowed-arith
 tree
-printf '%s\n' 'const KEYS_MAX: u64 = 4095;' 'fn rebuild(keys: u64, heads: u64) u64 {' '    return 2 * @min(keys, KEYS_MAX) * heads;' '}' 'fn tail(n: u64) u64 {' '    return @min(n, 1024) + 31;' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'const KEYS_MAX: u64 = 4095;' 'fn rebuild(keys: u64, heads: u64) u64 {' '    return 2 * @min(keys, KEYS_MAX) * heads;' '}' 'fn tail(n: u64) u64 {' '    return @min(n, 1024) + 31;' '}' 'fn shift(n: u64) u64 {' '    return @min(n, 63) << 1;' '}' > "$TMP/t/src/p.zig"
 expect_red "a literal times a @min of a const bound" "src/p.zig:3:14 \[min-narrowed-arith\] rebuild: '\*' between a literal and a comptime-bounded @min"
 expect_red "a @min of a literal bound plus a literal" "src/p.zig:6:26 \[min-narrowed-arith\] tail: '+'"
+expect_red "a @min shifted left by a literal" "src/p.zig:9:24 \[min-narrowed-arith\] shift: '<<'"
 
 tree
-printf '%s\n' 'const KEYS_MAX: u64 = 4095;' 'fn rebuild(keys: u64, heads: u64, cap: u64, x: f32) u64 {' '    _ = 2.0 * @min(x, 1.0);' '    return 2 * @as(u64, @min(keys, KEYS_MAX)) * heads + heads * @min(keys, KEYS_MAX) + 2 * @min(keys, cap);' '}' > "$TMP/t/src/p.zig"
-expect_green "a widened @min, a runtime factor beside it, a runtime bound, and floats"
+printf '%s\n' 'const KEYS_MAX: u64 = 4095;' 'fn rebuild(keys: u64, heads: u64, cap: u64, x: f32) u64 {' '    _ = 2.0 * @min(x, 1.0);' '    const mask: u64 = 1 << @min(keys, 63);' '    return mask + 2 * @as(u64, @min(keys, KEYS_MAX)) * heads + heads * @min(keys, KEYS_MAX) + 2 * @min(keys, cap);' '}' > "$TMP/t/src/p.zig"
+expect_green "a widened @min, a literal shifted by @min, a runtime factor beside it, a runtime bound, and floats"
 
 # the allowlist
 tree

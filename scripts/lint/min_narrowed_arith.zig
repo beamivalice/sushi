@@ -55,12 +55,15 @@ pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !v
     var owners: ?std.ArrayList(rule.Owner) = null;
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
-        switch (tree.nodeTag(node)) {
+        const tag = tree.nodeTag(node);
+        switch (tag) {
             .mul, .add, .shl => {},
             else => continue,
         }
         const lhs, const rhs = tree.nodeData(node).node_and_node;
-        const narrowed = (boundedMin(tree, &consts, lhs) and isIntLiteral(tree, rhs)) or (isIntLiteral(tree, lhs) and boundedMin(tree, &consts, rhs));
+        // `<<` takes the LHS type only: `1 << @min(n, 63)` does not narrow to the RHS bound, while `@min(n, 63) << 1` does.
+        const narrowed = (boundedMin(tree, &consts, lhs) and isIntLiteral(tree, rhs)) or
+            (tag != .shl and isIntLiteral(tree, lhs) and boundedMin(tree, &consts, rhs));
         if (!narrowed) continue;
         if (owners == null) owners = try rule.owners(arena, tree);
         const at = tree.nodeMainToken(node);
