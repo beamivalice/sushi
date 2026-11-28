@@ -87,6 +87,9 @@ pub const Writer = struct {
     inflight_bytes: u64 = 0,
     /// Valid while `inflight_path != null`; the blob owns the memory.
     inflight_path: ?[]const u8 = null,
+    /// Ticket currently running in `landOp`, and a ticket whose queued tail was fenced while its head ran.
+    inflight_ticket: ?u64 = null,
+    abort_inflight_ticket: ?u64 = null,
     permit_bytes: u64 = DEFAULT_PERMIT_BYTES,
     epoch: u64 = 1,
     running: bool = false,
@@ -170,6 +173,8 @@ pub const Writer = struct {
         if (self.fail_substr) |fs| self.allocator.free(fs);
         self.fail_substr = null;
         self.broken_used = @splat(false);
+        self.inflight_ticket = null;
+        self.abort_inflight_ticket = null;
         self.mutex.unlock(self.io);
     }
 
@@ -210,6 +215,17 @@ pub const Writer = struct {
         });
     }
 
+    /// Caller holds the mutex. If `b`'s ticket is currently running in `landOp`, defer its abort until `loop`
+    /// finishes so `fillBlocks` does not fail with `UnknownTicket` mid-write.
+    fn deferAbortIfInflightLocked(self: *Writer, b: *Blob) void {
+        if (b.op) |o| {
+            if (self.inflight_ticket != null and o.ticket == self.inflight_ticket.?) {
+                self.abort_inflight_ticket = o.ticket;
+                b.op = null;
+            }
+        }
+    }
+
     fn stage(self: *Writer, staged: Blob) void {
         var blob = staged;
         const part = blob.part;
@@ -219,6 +235,8 @@ pub const Writer = struct {
         defer self.mutex.unlock(self.io);
         if (!self.running) {
             // No writer: dropping is correct, the index file rides the same queue.
+            if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
+            self.deferAbortIfInflightLocked(&blob);
             self.noteFailed(cost);
             self.freeBlob(&blob);
             self.files_dropped += 1;
@@ -228,6 +246,7 @@ pub const Writer = struct {
             log.warn("  [disk-cache] background write failed: {s} ({s})\n", .{ "InjectedSubmitFailure", blob.path });
             self.noteFailureLocked(blob.path, "InjectedSubmitFailure");
             if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
+            self.deferAbortIfInflightLocked(&blob);
             self.noteFailed(cost);
             self.freeBlob(&blob);
             self.files_dropped += 1;
@@ -236,6 +255,7 @@ pub const Writer = struct {
         self.waitForRoomLocked(cost);
         if (!self.running) {
             if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
+            self.deferAbortIfInflightLocked(&blob);
             self.noteFailed(cost);
             self.freeBlob(&blob);
             self.files_dropped += 1;
@@ -245,6 +265,7 @@ pub const Writer = struct {
         self.queue.append(self.allocator, blob) catch |err| {
             self.noteFailureLocked(blob.path, @errorName(err));
             if (part != .whole) if (blob.op) |o| self.markBrokenTicketLocked(o.ticket);
+            self.deferAbortIfInflightLocked(&blob);
             self.noteFailed(cost);
             self.freeBlob(&blob);
             self.files_dropped += 1;
@@ -390,6 +411,8 @@ pub const Writer = struct {
     pub fn fence(self: *Writer, path_prefix: ?[]const u8) void {
         self.mutex.lockUncancelable(self.io);
         if (path_prefix == null) self.epoch += 1;
+        var last_aborted_ticket: ?u64 = null;
+        var deferred_ticket: ?u64 = null;
         var i: usize = 0;
         while (i < self.queue.items.len) {
             const b = &self.queue.items[i];
@@ -400,19 +423,29 @@ pub const Writer = struct {
             }
             self.pending_bytes -|= b.host_bytes;
             var owned = self.queue.orderedRemove(i);
+            self.noteFailed(owned.host_bytes);
             if (owned.op) |o| {
                 if (owned.part == .first or owned.part == .middle) {
                     self.markBrokenTicketLocked(o.ticket);
                 } else if (owned.part == .last) {
                     self.clearBrokenTicketLocked(o.ticket);
                 }
+                // Defer aborting a ticket whose earlier part is in flight so `landOp` does not fail with UnknownTicket.
+                if (self.inflight_ticket != null and o.ticket == self.inflight_ticket.?) {
+                    self.abort_inflight_ticket = o.ticket;
+                    deferred_ticket = o.ticket;
+                    owned.op = null;
+                } else if (last_aborted_ticket == o.ticket) {
+                    owned.op = null;
+                } else {
+                    last_aborted_ticket = o.ticket;
+                }
             }
-            self.noteFailed(owned.host_bytes);
             self.freeBlob(&owned);
             self.files_dropped += 1;
         }
         self.done.broadcast(self.io);
-        while (self.running and self.inflight_path != null and self.inflightUnder(path_prefix)) self.done.waitUncancelable(self.io, &self.mutex);
+        while (self.running and self.inflight_path != null and (self.inflightUnder(path_prefix) or (deferred_ticket != null and self.inflight_ticket == deferred_ticket))) self.done.waitUncancelable(self.io, &self.mutex);
         self.mutex.unlock(self.io);
     }
 
@@ -591,6 +624,7 @@ pub const Writer = struct {
             self.pending_bytes -|= cost;
             self.inflight_bytes = cost;
             self.inflight_path = blob.path;
+            self.inflight_ticket = if (blob.op) |o| o.ticket else null;
             self.mutex.unlock(self.io);
 
             // Re-read the epoch under the lock, immediately before the write.
@@ -640,8 +674,13 @@ pub const Writer = struct {
                     self.recordLandingLocked(t, landed);
                 }
             }
+            if (self.inflight_ticket != null and self.abort_inflight_ticket == self.inflight_ticket) {
+                self.abort_inflight_ticket = null;
+                if (blob.op == null) blob.op = op;
+            }
             self.inflight_bytes = 0;
             self.inflight_path = null;
+            self.inflight_ticket = null;
             self.freeBlob(&blob);
             self.done.broadcast(self.io);
             self.mutex.unlock(self.io);
@@ -712,6 +751,7 @@ const FakeSink = struct {
     filling: std.atomic.Value(bool) = .init(false),
     /// While set, fillBlocks holds its op in flight until a test clears it.
     hold: std.atomic.Value(bool) = .init(false),
+    aborted_while_filling: std.atomic.Value(bool) = .init(false),
     in_land: std.atomic.Value(bool) = .init(false),
     overlapped: std.atomic.Value(bool) = .init(false),
 
@@ -734,13 +774,17 @@ const FakeSink = struct {
     }
 
     fn hashBlocks(_: *anyopaque, _: u64) anyerror!void {}
-    fn fillBlocks(ctx: *anyopaque, _: u64) anyerror!void {
+    fn fillBlocks(ctx: *anyopaque, ticket: u64) anyerror!void {
         const self: *FakeSink = @ptrCast(@alignCast(ctx));
         if (self.fill_ns == 0 and !self.hold.load(.acquire)) return;
         self.filling.store(true, .release);
         while (self.hold.load(.acquire)) std.Io.sleep(self.io, .fromMilliseconds(1), .real) catch {};
         if (self.fill_ns > 0) std.Io.sleep(self.io, .fromNanoseconds(@intCast(self.fill_ns)), .real) catch {};
         self.filling.store(false, .release);
+        // Mirror `prefix_vfs.Vfs.fillBlocks`: aborting a ticket while its earlier part fills fails with UnknownTicket.
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        if (std.mem.indexOfScalar(u64, self.aborted.items, ticket) != null) return error.UnknownTicket;
     }
 
     fn appendBlocks(ctx: *anyopaque, ticket: u64) anyerror!u64 {
@@ -776,6 +820,7 @@ const FakeSink = struct {
 
     fn abort(ctx: *anyopaque, ticket: u64) void {
         const self: *FakeSink = @ptrCast(@alignCast(ctx));
+        if (self.filling.load(.acquire)) self.aborted_while_filling.store(true, .release);
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         self.aborted.append(testing.allocator, ticket) catch unreachable;
@@ -1318,4 +1363,121 @@ test "kv_disk_writer: overPermitLocked saturates large n and waitForRoom exits w
     waiter.join();
     waiter_joined = true;
     try testing.expect(exited.load(.acquire));
+}
+
+test "kv_disk_writer op: fencing a multi-part file while its first part fills waits before aborting the ticket" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+    defer fake.hold.store(false, .release);
+
+    // Hold part 1 in fillBlocks while part 2 is still queued for the same ticket.
+    fake.hold.store(true, .release);
+    w.submitOpPart(try opPath("c000000"), fake.sink(), .{ .ticket = 1, .host_bytes = 64, .logical_bytes = 64 }, .first, .kv);
+    w.submitOpPart(try opPath("c000000"), fake.sink(), .{ .ticket = 1, .host_bytes = 64, .logical_bytes = 64 }, .last, .kv);
+    var filling: @import("test_wait.zig").Bounded = .{ .what = "part 1 to enter fillBlocks" };
+    while (!fake.filling.load(.acquire)) try filling.tick();
+
+    const Releaser = struct {
+        fn run(f: *FakeSink) void {
+            std.Io.sleep(f.io, .fromMilliseconds(10), .real) catch {};
+            f.hold.store(false, .release);
+        }
+    };
+    const rel = try std.Thread.spawn(.{}, Releaser.run, .{&fake});
+    w.fence("v/e1/");
+    rel.join();
+
+    try testing.expect(!fake.aborted_while_filling.load(.acquire));
+    try testing.expectEqual(@as(u64, 0), w.writeErrorCount());
+    const fails = w.takeFailures();
+    defer {
+        for (fails) |f| testing.allocator.free(f.path);
+        testing.allocator.free(fails);
+    }
+    try testing.expectEqual(@as(usize, 0), fails.len);
+    try testing.expectEqual(@as(usize, 0), fake.published.items.len);
+    try testing.expectEqualSlices(u64, &.{1}, fake.aborted.items);
+}
+
+test "kv_disk_writer op: stopping the writer wakes a producer parked on the permit and drops its op" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    defer w.deinit();
+    w.permit_bytes = 64;
+    w.running = true;
+    // Queue one blob filling the permit with no writer thread draining it.
+    try submitFakeOp(&w, &fake, "c000000", 1, 64, .kv);
+
+    var done_flag = std.atomic.Value(bool).init(false);
+    const Producer = struct {
+        fn run(wr: *Writer, f: *FakeSink, flag: *std.atomic.Value(bool)) void {
+            wr.submitOp(opPath("c000001") catch unreachable, f.sink(), .{ .ticket = 2, .host_bytes = 64, .logical_bytes = 64 }, .kv);
+            flag.store(true, .release);
+        }
+    };
+    const prod = try std.Thread.spawn(.{}, Producer.run, .{ &w, &fake, &done_flag });
+    var prod_joined = false;
+    defer if (!prod_joined) {
+        w.fence(null);
+        w.mutex.lockUncancelable(testing.io);
+        w.running = false;
+        w.done.broadcast(testing.io);
+        w.mutex.unlock(testing.io);
+        prod.join();
+    };
+    var parked: @import("test_wait.zig").Bounded = .{ .what = "producer to park on the permit" };
+    while (w.room_waiting_for_test.load(.acquire) == 0) try parked.tick();
+
+    // Signal stop while the queue still holds ticket 1 (over permit).
+    w.mutex.lockUncancelable(testing.io);
+    w.running = false;
+    w.done.broadcast(testing.io);
+    w.mutex.unlock(testing.io);
+
+    var woke: @import("test_wait.zig").Bounded = .{ .what = "producer to wake after stop", .limit_ms = 500 };
+    while (!done_flag.load(.acquire)) try woke.tick();
+    prod.join();
+    prod_joined = true;
+    try testing.expectEqualSlices(u64, &.{2}, fake.aborted.items);
+    w.deinit();
+    try testing.expectEqualSlices(u64, &.{ 2, 1 }, fake.aborted.items);
+}
+
+test "kv_disk_writer op: a submit-failed middle part while .first is in flight defers abort past fillBlocks" {
+    var fake = FakeSink.init(testing.io);
+    defer fake.deinit();
+    var w = Writer.init(testing.allocator, testing.io);
+    try w.start();
+    defer w.deinit();
+    defer fake.hold.store(false, .release);
+
+    fake.hold.store(true, .release);
+    w.submitOpPart(try opPath("big.safetensors"), fake.sink(), .{ .ticket = 9, .host_bytes = 64, .logical_bytes = 64 }, .first, .ssm);
+    var filling: @import("test_wait.zig").Bounded = .{ .what = "part 1 of ticket 9 to enter fillBlocks" };
+    while (!fake.filling.load(.acquire)) try filling.tick();
+
+    // While .first is in fillBlocks, .middle fails submit and .last is queued: abort must wait for .first.
+    w.injectFailure("big.safetensors", .submit);
+    w.submitOpPart(try opPath("big.safetensors"), fake.sink(), .{ .ticket = 9, .host_bytes = 64, .logical_bytes = 64 }, .middle, .ssm);
+    w.injectFailure(null, .submit);
+    w.submitOpPart(try opPath("big.safetensors"), fake.sink(), .{ .ticket = 9, .host_bytes = 64, .logical_bytes = 64 }, .last, .ssm);
+
+    fake.hold.store(false, .release);
+    w.drain();
+
+    try testing.expect(!fake.aborted_while_filling.load(.acquire));
+    try testing.expect(!fake.isVisible(9));
+    // Only the injected submit failure should be recorded — no spurious UnknownTicket write failure.
+    const fails = w.takeFailures();
+    defer {
+        for (fails) |f| testing.allocator.free(f.path);
+        testing.allocator.free(fails);
+    }
+    try testing.expectEqual(@as(usize, 1), fails.len);
+    try testing.expectEqualStrings("InjectedSubmitFailure", fails[0].err_name);
+    try testing.expect(std.mem.indexOfScalar(u64, fake.aborted.items, 9) != null);
 }

@@ -650,9 +650,12 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   `appendBlocks` (places the new blocks at the pack end, under `land_mutex` and the Vfs lock), `fillBlocks` (writes
   them, no lock; a block indexed meanwhile by another file is shared and the placed copy is dead bytes), then the journal
   record and publish. A synchronous call waits only for a placing or a journal record. `Writer.fence(path)` waits for a
-  write in flight on `path` only, never another file's. Guards: `the inference thread reads and writes the layer
+  write in flight on `path` only, never another file's; when a multi-part file's tail is fenced while an earlier part is
+  in flight, its ticket is aborted only once that part finishes (avoiding spurious `UnknownTicket` write failures), and
+  permit waits exit cleanly if the writer stops. Guards: `the inference thread reads and writes the layer
   without waiting` (`kv_disk_fs.zig`, the writer held at each step), `a fence waits out only the op in flight on its own
-  path` (`kv_disk_writer.zig`).
+  path`, `fencing a multi-part file while its first part fills waits before aborting the ticket`, and `stopping the
+  writer wakes a producer parked on the permit and drops its op` (`kv_disk_writer.zig`).
 - **A block's address is XXH3-64 plus Wyhash of its bytes, and the XXH3 is `src/xxh3.zig`.** The standard library's
   `std.hash.XxHash3` gives the same values at 1.3 GB/s on an M5 Max (its long-input loop compiles to byte shuffles
   through general registers on arm64); `xxh3.zig` runs at about 30 GB/s, so a block's two hashes cost 16 GB/s, not
