@@ -190,7 +190,16 @@ pub const cancelled_entry_label = "a DeepSeek entry";
 pub fn prepareCommit(slot: *Slot) !void {
     const xfm = arch_handle.trunk(slot.model.handle orelse return);
     const dsv = xfm.arch_state.dsv41.model orelse return;
+    if (cdApart(slot)) return error.Dsv41LoopCdDirectRequest;
     try dsv41_prefix.markRows(&slot.cache, @import("dsv41_model.zig").stateStream(dsv));
+}
+
+/// Under `--loopcd-omega` only a thinking request's rows take LoopCD, which changes the coda's window rings: a direct
+/// request's state is not the stored ones' (all a thinking request's), so it neither restores nor stores one.
+fn cdApart(slot: *const Slot) bool {
+    const xfm = arch_handle.trunk(slot.model.handle orelse return false);
+    const lp = (xfm.arch_state.dsv41.model orelse return false).loop orelse return false;
+    return lp.cdArmed() and !slot.enable_thinking;
 }
 
 pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache.HotPrefixCache, tokens: []const u32) void {
@@ -205,6 +214,7 @@ pub fn cancelledNeedsCheckpoints() bool {
 /// With joined rows the restore installs into the slot's own request, lent until `restoreEnd`.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
+    if (cdApart(slot)) slot.skip_prefix_cache = true;
     if (dsv.serves_rows) {
         // Nothing is lent at a lookup, so `restoreEnd` ends this lend by clearing it.
         std.debug.assert(dsv.bound == null);
@@ -243,6 +253,10 @@ pub fn writeThrough(
 ) bool {
     _ = entry_id;
     const dsv = arch_handle.trunk(slot.model.handle orelse return false).arch_state.dsv41.model orelse return false;
+    if (cdApart(slot)) {
+        for (cps) |*cp| cp.release();
+        return true;
+    }
     const lent = lendSlot(slot);
     defer if (lent) |l| l.end();
     dsv41_prefix.writeThroughDsv41(hc, dsv, &slot.cache, prompt, slot.has_tools, media, cps, "prefill");
@@ -284,6 +298,35 @@ test "an arch whose request state lives in the model restores into it under its 
     xfm.arch_state.dsv41.model = null;
     try std.testing.expect(sched.restoreTarget(&slot, &xfm) == null);
     try std.testing.expect(!sched.commitsAtCull(&slot));
+}
+
+test "under --loopcd-omega a direct request skips the prefix cache and a thinking one uses it" {
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
+    // A model the hooks only name, and read only as a one-row load with a loop.
+    const m = try std.testing.allocator.create(dsv41_model.Model);
+    defer std.testing.allocator.destroy(m);
+    m.serves_rows = false;
+    var lp: dsv41_model.Loop = .{ .meta = undefined, .depth = 2, .entries = &.{}, .core = &.{}, .coda = &.{}, .digest = 1, .cd_omega = 0.25 };
+    m.loop = &lp;
+    xfm.arch_state.dsv41.model = m;
+    defer xfm.arch_state.dsv41.model = null;
+    slot.enable_thinking = true;
+    _ = sched.restoreTarget(&slot, &xfm).?;
+    try std.testing.expect(!slot.skip_prefix_cache);
+    slot.enable_thinking = false;
+    _ = sched.restoreTarget(&slot, &xfm).?;
+    try std.testing.expect(slot.skip_prefix_cache);
+    try std.testing.expectError(error.Dsv41LoopCdDirectRequest, sched.prepareCommit(&slot));
+    // w 0, or one pass: every request runs the plain loop and shares the cache.
+    for ([_]struct { f32, usize }{ .{ 0, 2 }, .{ 0.25, 1 } }) |c| {
+        lp.cd_omega = c[0];
+        lp.depth = c[1];
+        slot.skip_prefix_cache = false;
+        _ = sched.restoreTarget(&slot, &xfm).?;
+        try std.testing.expect(!slot.skip_prefix_cache);
+    }
 }
 
 test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and a drafting one needs three of its model's slots for company" {

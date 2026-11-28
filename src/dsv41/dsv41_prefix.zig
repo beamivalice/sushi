@@ -451,6 +451,8 @@ pub fn diskLayoutKey(allocator: std.mem.Allocator, config: *const @import("../mo
     // A looped boot's states hold other streams past the core and rings of its own: their namespace names the loop.
     const key = if (m.loop) |lp| blk: {
         defer allocator.free(base_key);
+        // Under LoopCD every stored state is a thinking request's (`dsv41_sched.cdApart`), its coda rings LoopCD's.
+        if (lp.cdArmed()) break :blk try std.fmt.allocPrint(allocator, "{s}-loop{x:0>16}-T{d}-cd{x:0>8}{s}", .{ base_key, lp.digest, lp.depth, @as(u32, @bitCast(lp.cd_omega)), @tagName(lp.cd_ref) });
         break :blk try std.fmt.allocPrint(allocator, "{s}-loop{x:0>16}-T{d}", .{ base_key, lp.digest, lp.depth });
     } else base_key;
     if (m.token_map.len == 0) return key;

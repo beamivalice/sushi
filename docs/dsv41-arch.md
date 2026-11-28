@@ -1519,3 +1519,15 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   = 2 and 3 is the stock model bit for bit through a CED prefill and decode steps; open gates with every site bound
   give the same rows in one wide prefill as in a prefill followed by a five-row and one-row steps (a shared ring fails
   it by 2.5).
+- LoopCD-Hidden (`--loopcd-omega w`, `--loopcd-ref first|prev`, inference only; looped-Qwen `_apply_loop_cd`, kforge
+  `loop.loop_cd`): `runLayers` keeps the reference pass's output (pass 0, or pass T-2) for the pass's rows and hands
+  the coda `loopCd(m, r)` = `rms_match(m + w (m - r), m)` in f32, rounded once, the RMS per (row, stream) over `dim`;
+  the collapse weights stay the last pass's. A forward takes it when its request thinks (`ForwardCtx.thinking`) or
+  when no request carries it (`sushi kld`, a warm), never at w 0, so a direct request and w 0 are the plain loop's
+  bits. It changes the coda's window rings, so under it a direct request skips the prefix cache (`dsv41_sched.cdApart`:
+  no restore, no commit, no write-through) and the SSD namespace takes `-cd<w bits><ref>`. It holds one more stream
+  `[L, hc, dim]` per forward until the coda, as the anchor does, inside the MLX forward's per-row rate.
+- LoopCD proofs (`DSV41_TINY`, CPU stream): `loopCd` is the f64 reference (`dsv41_loop.cdReference`) in f32 and
+  rounds once to bf16; w 0 or LoopCD off for a forward give the plain loop's logits bit for bit at T = 2 and 3, and w
+  0.25 moves them from either reference; with it on, a prefill and five-row and one-row steps give the rows of one wide
+  prefill at T = 2 (prev) and 3 (first, prev).

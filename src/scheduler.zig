@@ -657,6 +657,7 @@ pub const Slot = struct {
             .arch_ctx = arch_state.ctxForSlot(if (slot.request) |*request| request else null),
             .vision_embeddings = slot.vision_embeddings,
             .capture_hidden = null,
+            .thinking = slot.enable_thinking,
         };
         arch_state.setMrope(&slot.ctx.arch_ctx, slot.mrope_pos, slot.mrope_total, slot.mrope_delta);
 

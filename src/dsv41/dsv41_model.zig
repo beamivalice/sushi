@@ -4820,7 +4820,41 @@ pub const Loop = struct {
     coda: []LayerLora,
     /// What a stored state computed under this loop is keyed by (`dsv41_prefix.layoutKey`).
     digest: u64,
+    /// LoopCD-Hidden (`--loopcd-omega`, `--loopcd-ref`); w 0 runs the plain loop.
+    cd_omega: f32 = 0,
+    cd_ref: loop_mod.CdRef = .prev,
+    /// This forward's rows take LoopCD (`dsv41_loop.cdApplies`); each forward sets it.
+    cd_on: bool = false,
+
+    /// The pass whose output this forward's LoopCD reads; null where it runs the plain loop.
+    fn cdPass(self: *const Loop) ?usize {
+        return if (self.cd_on) loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) else null;
+    }
+
+    /// Whether some forward of this load takes LoopCD, so a direct request's state is not a thinking one's.
+    pub fn cdArmed(self: *const Loop) bool {
+        return loop_mod.cdRefPass(self.cd_omega, self.cd_ref, self.depth) != null;
+    }
 };
+
+/// LoopCD-Hidden over the streams `[L, hc, dim]` (kforge `loop.loop_cd`, op for op): f32 inside, rounded once to
+/// `final`'s dtype. `h = final + omega (final - ref)`, its RMS over dim matched per (row, stream) to `final`'s. On an
+/// exact forward (`perRow`) each row runs alone, so a DSpark verify row is its one-row step's bytes.
+pub fn loopCd(sc: *Scope, final: A, ref: A, omega: f32) !A {
+    const L = dim(final, 0);
+    if (!sc.rows.exact or L == 1) return loopCdRows(sc, final, ref, omega);
+    const parts = try sc.a.alloc(A, L);
+    defer sc.a.free(parts);
+    for (parts, 0..) |*o, r| o.* = try loopCdRows(sc, try sc.slice(final, 0, r, r + 1), try sc.slice(ref, 0, r, r + 1), omega);
+    return sc.concat(parts, 0);
+}
+
+fn loopCdRows(sc: *Scope, final: A, ref: A, omega: f32) !A {
+    const ff = try sc.astype(final, .float32);
+    const h = try sc.add(ff, try sc.mul(try sc.f(omega), try sc.sub(ff, try sc.astype(ref, .float32))));
+    const matched = try sc.mul(h, try sc.op2(mlx.mlx_divide, try entryRms(sc, ff), try entryRms(sc, h)));
+    return sc.astype(matched, mlx.mlx_array_dtype(final));
+}
 
 /// kforge `loop.entry_apply` over the streams `[L, hc, dim]`, op for op: f32 inside, rounded once to the anchor's dtype.
 /// `x = a + tanh(gs) (rms_match(norm s, a) - a) + gm (concat[norm s, norm a] @ A @ B)`. On an exact forward
@@ -5014,6 +5048,12 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     defer _ = mlx.mlx_array_free(anchor_pre);
     var sel = try Selection.take(m.gpa, &p.sh);
     defer sel.deinit(m.gpa);
+    // LoopCD: the reference pass's output, held for the pass's rows until the coda's input is made from it.
+    const cd_at = lp.cdPass();
+    var cd_ref: A = none;
+    defer if (cd_ref.ctx != null) {
+        _ = mlx.mlx_array_free(cd_ref);
+    };
     for (0..lp.depth) |q| {
         if (q > 0) {
             _ = try settleLast(m, p);
@@ -5035,6 +5075,16 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
         for (cs..ce) |li| try passLayer(m, p, li);
         // The rings swap back once this pass's last layer is settled: a rebuild after a miss writes the pass's own.
         _ = try settleLast(m, p);
+        if (cd_at) |at| if (at == q) {
+            cd_ref = handle(p.x);
+        };
+    }
+    if (cd_ref.ctx != null) {
+        var sc = m.scope();
+        defer sc.deinit();
+        const x = sc.out(try loopCd(&sc, p.x, cd_ref, lp.cd_omega));
+        _ = mlx.mlx_array_free(p.x);
+        p.x = x;
     }
     setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
     for (ce..to) |li| try passLayer(m, p, li);
@@ -9063,9 +9113,22 @@ fn loopTestExport(m: *const Model, passes: u32, gate: f32, adapters: bool, zero_
 /// Tests: the last-row logits of a prefill of `ids[0..n]` and of each one-token step after it, on the tiny model with
 /// `ex` bound at `depth` (null: stock), as one host row list.
 fn loopLogits(dir: []const u8, s: S, opts: Opts, ids: []const u32, n: usize, ex: ?*const loop_mod.Export, depth: usize, ced: bool) ![]f32 {
+    return loopLogitsCd(dir, s, opts, ids, n, ex, depth, ced, .{});
+}
+
+/// Tests: a loop's LoopCD settings (`Loop.cd_omega`, `cd_ref`, `cd_on`).
+const CdTest = struct { omega: f32 = 0, ref: loop_mod.CdRef = .prev, on: bool = false };
+
+/// `loopLogits` with LoopCD set as `cd` says.
+fn loopLogitsCd(dir: []const u8, s: S, opts: Opts, ids: []const u32, n: usize, ex: ?*const loop_mod.Export, depth: usize, ced: bool, cd: CdTest) ![]f32 {
     const m = try tinyModel(dir, opts, s);
     defer m.deinit();
-    if (ex) |e| try attachLoop(m, e, depth);
+    if (ex) |e| {
+        try attachLoop(m, e, depth);
+        m.loop.?.cd_omega = cd.omega;
+        m.loop.?.cd_ref = cd.ref;
+        m.loop.?.cd_on = cd.on;
+    }
     if (!ced) m.ced_split = null;
     var sc = Scope.plain(testing.allocator, s);
     defer sc.deinit();
@@ -9222,6 +9285,121 @@ test "dsv41 loop: with DSpark, a verify round's rows are its one-row steps' thro
                 defer _ = mlx.mlx_array_free(lg);
                 try compare("a step after the rollback", try sc_mod.hostF32(lg), chain_logits[i], 1e-3);
             }
+        }
+    }
+}
+
+test "dsv41 loop: LoopCD-Hidden is the f64 reference per (row, stream) in f32, and rounds once to bf16 streams" {
+    try mlx.requireGpu();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const L = 3;
+    const hc = 4;
+    const D = 16;
+    var fv: [L * hc * D]f32 = undefined;
+    var rv: [L * hc * D]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(11);
+    // Each (row, stream) at its own scale, so a norm over the wrong axis cannot pass.
+    for (&fv, &rv, 0..) |*a, *b, j| {
+        a.* = rng.random().floatNorm(f32) * @as(f32, @floatFromInt(1 + (j / D) % 5));
+        b.* = a.* + 0.5 * rng.random().floatNorm(f32);
+    }
+    const shape = [_]c_int{ L, hc, D };
+    const fa = try sc.keep(try mlx.newData(&fv, &shape, .float32));
+    const ra = try sc.keep(try mlx.newData(&rv, &shape, .float32));
+    var want: [L * hc * D]f32 = undefined;
+    for (0..L * hc) |v| loop_mod.cdReference(want[v * D ..][0..D], fv[v * D ..][0..D], rv[v * D ..][0..D], 0.25);
+    const got = try sc_mod.hostF32(try loopCd(&sc, fa, ra, 0.25));
+    for (got, want) |g, w| try testing.expectApproxEqAbs(w, g, 1e-5 * @max(1, @abs(w)));
+    const fb = try sc.astype(fa, .bfloat16);
+    const rb = try sc.astype(ra, .bfloat16);
+    const out = try loopCd(&sc, fb, rb, 0.25);
+    try testing.expectEqual(mlx.mlx_array_dtype(fb), mlx.mlx_array_dtype(out));
+    const fbh = try testing.allocator.dupe(f32, try sc_mod.hostF32(try sc.astype(fb, .float32)));
+    defer testing.allocator.free(fbh);
+    const rbh = try sc_mod.hostF32(try sc.astype(rb, .float32));
+    for (0..L * hc) |v| loop_mod.cdReference(want[v * D ..][0..D], fbh[v * D ..][0..D], rbh[v * D ..][0..D], 0.25);
+    const gb = try sc_mod.hostF32(try sc.astype(out, .float32));
+    for (gb, want) |g, w| try testing.expectApproxEqAbs(w, g, @abs(w) / 128 + 1e-6);
+}
+
+test "dsv41 loop: LoopCD at w 0 or off for a forward is the plain loop bit for bit, and on it moves the logits (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const probe = try tinyModel(dir, .{}, cpu);
+    defer probe.deinit();
+    for ([_]usize{ 2, 3 }) |depth| {
+        var ex = try loopTestExport(probe, 3, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        const plain = try loopLogits(dir, cpu, .{}, ids, TINY_S, &ex, depth, true);
+        defer testing.allocator.free(plain);
+        for ([_]CdTest{ .{ .omega = 0.25, .ref = .first, .on = false }, .{ .omega = 0, .ref = .first, .on = true }, .{ .omega = 0, .on = true } }) |cd| {
+            const got = try loopLogitsCd(dir, cpu, .{}, ids, TINY_S, &ex, depth, true, cd);
+            defer testing.allocator.free(got);
+            try testing.expectEqualSlices(u32, @ptrCast(plain), @ptrCast(got));
+        }
+        for ([_]loop_mod.CdRef{ .first, .prev }) |ref| {
+            const moved = try loopLogitsCd(dir, cpu, .{}, ids, TINY_S, &ex, depth, true, .{ .omega = 0.25, .ref = ref, .on = true });
+            defer testing.allocator.free(moved);
+            try testing.expect(!std.mem.eql(u32, @ptrCast(plain), @ptrCast(moved)));
+        }
+    }
+}
+
+test "dsv41 loop: with LoopCD on, one-row and five-row steps after a prefill give the rows of one wide prefill (the reference pass is kept per row, DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    exact_matmul = true;
+    defer exact_matmul = false;
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const n = 24;
+    const end = 32;
+    const opts: Opts = .{ .act = .float32, .qat = false };
+    for ([_]struct { usize, loop_mod.CdRef }{ .{ 2, .prev }, .{ 3, .first }, .{ 3, .prev } }) |arm| {
+        const m = try tinyModel(dir, opts, cpu);
+        defer m.deinit();
+        var ex = try loopTestExport(m, 3, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        try attachLoop(m, &ex, arm[0]);
+        m.loop.?.cd_omega = 0.25;
+        m.loop.?.cd_ref = arm[1];
+        m.loop.?.cd_on = true;
+        m.ced_split = null;
+        const whole = try extend(m, ids[0..end], .all);
+        defer _ = mlx.mlx_array_free(whole);
+        const want = try hostRows(&sc, whole);
+        defer testing.allocator.free(want);
+        resetState(m);
+        const vocab = m.head.outDim();
+        _ = mlx.mlx_array_free(try extend(m, ids[0..n], .last));
+        const five = try extend(m, ids[n .. n + 5], .all);
+        defer _ = mlx.mlx_array_free(five);
+        const got5 = try hostRows(&sc, five);
+        defer testing.allocator.free(got5);
+        try compare("five rows", got5, want[n * vocab .. (n + 5) * vocab], 1e-4);
+        for (ids[n + 5 .. end], n + 5..) |t, row| {
+            const one = try extend(m, &.{t}, .last);
+            defer _ = mlx.mlx_array_free(one);
+            const got = try hostRows(&sc, one);
+            defer testing.allocator.free(got);
+            try compare("one row", got, want[row * vocab ..][0..vocab], 1e-4);
         }
     }
 }

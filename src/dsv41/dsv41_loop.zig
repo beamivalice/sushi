@@ -107,10 +107,69 @@ pub fn applyDepth(value: []const u8) bool {
 
 /// A loop flag that cannot run on a model of `layers` backbone layers, worded for the launch; null when it can.
 pub fn refusal(layers: usize) ?[]const u8 {
-    const mt = meta orelse return if (depth_flag != 0) "--loop-depth needs --loop <dir>" else null;
+    const mt = meta orelse return if (depth_flag != 0)
+        "--loop-depth needs --loop <dir>"
+    else if (cd_omega != 0 or cd_ref_given)
+        "--loopcd-omega and --loopcd-ref need --loop <dir>"
+    else
+        null;
     if (mt.core_end > layers) return "--loop: the export's core runs past this model's layers";
     if (mt.control and depth() > 1) return "--loop: a control export runs at --loop-depth 1 only (its adapters are the T = 1 arm)";
+    if (cd_omega != 0 and depth() < 2) return "--loopcd-omega acts between passes: it needs --loop-depth 2 or more";
     return null;
+}
+
+/// LoopCD-Hidden (`--loopcd-omega w`, `--loopcd-ref first|prev`), inference only: the coda reads
+/// `rms_match(m + w (m - r), m)` in place of the last pass's output `m`, with `r` the first pass's output or the one
+/// before the last, the RMS matched per (row, stream) over `dim` (looped-Qwen `_apply_loop_cd`, kforge `loop.loop_cd`).
+pub const CdRef = enum { first, prev };
+pub const max_cd_omega = 4;
+pub var cd_omega: f32 = 0;
+pub var cd_ref: CdRef = .prev;
+pub var cd_ref_given = false;
+
+/// `--loopcd-omega w`: 0..max_cd_omega, read as f64 and rounded once, as the trainer's Python float reaches MLX.
+pub fn applyCdOmega(value: []const u8) bool {
+    const x = std.fmt.parseFloat(f64, value) catch return false;
+    if (!std.math.isFinite(x) or x < 0 or x > max_cd_omega) return false;
+    cd_omega = @floatCast(x);
+    return true;
+}
+
+pub fn applyCdRef(value: []const u8) bool {
+    cd_ref = std.meta.stringToEnum(CdRef, value) orelse return false;
+    cd_ref_given = true;
+    return true;
+}
+
+/// The pass (from 0) whose output LoopCD extrapolates from at `depth_t` passes; null where it is off (w 0, one pass).
+pub fn cdRefPass(omega: f32, ref: CdRef, depth_t: usize) ?usize {
+    if (omega == 0 or depth_t < 2) return null;
+    return switch (ref) {
+        .first => 0,
+        .prev => depth_t - 2,
+    };
+}
+
+/// Whether a forward's rows take LoopCD: a request's when it runs in thinking mode; a forward no request carries
+/// (`sushi kld`, a warm) always, as it scores rows rather than serving a request.
+pub fn cdApplies(thinking: bool, carries_request: bool) bool {
+    return thinking or !carries_request;
+}
+
+/// Tests: LoopCD of one (row, stream) vector in f64, the reference the model's op is held to; `rms(x)` is
+/// `sqrt(mean(x * x) + 1e-6)`.
+pub fn cdReference(out: []f32, final: []const f32, ref: []const f32, omega: f32) void {
+    const n: f64 = @floatFromInt(final.len);
+    var sf: f64 = 0;
+    var sh: f64 = 0;
+    for (final, ref) |f, r| {
+        const h = @as(f64, f) + @as(f64, omega) * (@as(f64, f) - @as(f64, r));
+        sf += @as(f64, f) * f;
+        sh += h * h;
+    }
+    const scale = @sqrt(sf / n + 1e-6) / @sqrt(sh / n + 1e-6);
+    for (out, final, ref) |*o, f, r| o.* = @floatCast((@as(f64, f) + @as(f64, omega) * (@as(f64, f) - @as(f64, r))) * scale);
 }
 
 pub const Error = error{
@@ -585,4 +644,76 @@ test "dsv41 loop: DSpark rounds that give rows back leave every pass's window ri
         try testing.expect(at >= c.layers and at < rings);
         for (0..q) |q0| for (0..mt.coreLen()) |j0| try testing.expect(passRing(mt, c.layers, q0, j0) != at);
     };
+}
+
+test "dsv41 loop: LoopCD's flags take w in 0..4 and first or prev, need --loop and two passes, and pick the reference pass" {
+    const was = .{ dir, meta, depth_flag, cd_omega, cd_ref, cd_ref_given };
+    defer {
+        dir = was[0];
+        meta = was[1];
+        depth_flag = was[2];
+        cd_omega = was[3];
+        cd_ref = was[4];
+        cd_ref_given = was[5];
+    }
+    dir = null;
+    meta = null;
+    depth_flag = 0;
+    cd_omega = 0;
+    cd_ref = .prev;
+    cd_ref_given = false;
+    try testing.expect(refusal(40) == null);
+    for ([_][]const u8{ "-0.1", "4.5", "nan", "inf", "x", "" }) |bad| try testing.expect(!applyCdOmega(bad));
+    try testing.expect(!applyCdRef("last") and !applyCdRef("") and cd_omega == 0 and refusal(40) == null);
+    try testing.expect(applyCdOmega("0.1"));
+    try testing.expectEqual(@as(f32, @floatCast(@as(f64, 0.1))), cd_omega);
+    try testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop <dir>", refusal(40).?);
+    cd_omega = 0;
+    try testing.expect(applyCdRef("first") and cd_ref == .first);
+    try testing.expect(refusal(40) != null);
+    const f = try fakeLoop(testing.allocator, .{ 24, 32 }, 3, 4, 8, 2, 0.5, "");
+    defer f.deinit(testing.allocator);
+    meta = try parseMeta(testing.allocator, f.json);
+    try testing.expect(applyCdOmega("0.25") and cd_omega == 0.25 and refusal(40) == null);
+    depth_flag = 1;
+    try testing.expectEqualStrings("--loopcd-omega acts between passes: it needs --loop-depth 2 or more", refusal(40).?);
+    try testing.expect(applyCdOmega("0") and refusal(40) == null);
+    // The reference pass: the first, or the one before the last; none at w 0 or one pass.
+    try testing.expectEqual(@as(?usize, 0), cdRefPass(0.25, .first, 3));
+    for ([_]usize{ 2, 3, 4 }) |t| try testing.expectEqual(@as(?usize, t - 2), cdRefPass(0.15, .prev, t));
+    try testing.expect(cdRefPass(0, .prev, 3) == null and cdRefPass(0.25, .first, 1) == null);
+    // A direct request runs the plain loop; a thinking one and a forward no request carries take LoopCD.
+    try testing.expect(cdApplies(true, true) and !cdApplies(false, true) and cdApplies(false, false));
+}
+
+test "dsv41 loop: the LoopCD reference extrapolates past the last pass and keeps its RMS, and is the last pass at w 0" {
+    const final = [_]f32{ 3, 4 };
+    const ref = [_]f32{ 1, 2 };
+    var out: [2]f32 = undefined;
+    cdReference(&out, &final, &ref, 0.5);
+    // h = [4, 5], scaled by rms(final) / rms(h) = sqrt(12.5 + 1e-6) / sqrt(20.5 + 1e-6).
+    const s = @sqrt(12.5 + 1e-6) / @sqrt(20.5 + 1e-6);
+    try testing.expectApproxEqRel(@as(f32, @floatCast(4 * s)), out[0], 1e-6);
+    try testing.expectApproxEqRel(@as(f32, @floatCast(5 * s)), out[1], 1e-6);
+    var rng = std.Random.DefaultPrng.init(7);
+    var fv: [64]f32 = undefined;
+    var rv: [64]f32 = undefined;
+    for (&fv, &rv) |*a, *b| {
+        a.* = rng.random().floatNorm(f32) * 3;
+        b.* = a.* + rng.random().floatNorm(f32);
+    }
+    var o: [64]f32 = undefined;
+    cdReference(&o, &fv, &rv, 0);
+    try testing.expectEqualSlices(f32, &fv, &o);
+    cdReference(&o, &fv, &rv, 0.25);
+    var so: f64 = 0;
+    var sf: f64 = 0;
+    for (o, fv) |a, b| {
+        so += @as(f64, a) * a;
+        sf += @as(f64, b) * b;
+    }
+    try testing.expectApproxEqRel(sf, so, 1e-5);
+    // Along h = final + w (final - ref): every element's ratio to h is the one scale.
+    const k = o[0] / (fv[0] + 0.25 * (fv[0] - rv[0]));
+    for (o, fv, rv) |a, b, c| try testing.expectApproxEqRel(k * (b + 0.25 * (b - c)), a, 1e-4);
 }

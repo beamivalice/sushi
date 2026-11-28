@@ -213,6 +213,14 @@ Options:
   --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
                       passes; 1 is the stock model unless the export is a
                       control run).
+  --loopcd-omega <w>  With --loop past one pass: LoopCD-Hidden, 0..4 (default
+                      0, off). The coda reads the last pass's output pushed w
+                      further from the --loopcd-ref pass's, at its own RMS, on
+                      a thinking request's rows; a direct request runs the
+                      plain loop and skips the prefix cache. sushi kld takes
+                      it on every row.
+  --loopcd-ref <r>    LoopCD's reference pass: first, or prev (the pass before
+                      the last; the default).
   --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
                       the engine of our own (the default on an STQ pack
                       with a matrix-unit GPU). An opt-out if Sushi Cooler

@@ -23,6 +23,14 @@ pub const help = [_]flags.HelpChunk{
         \\  --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
         \\                      passes; 1 is the stock model unless the export is a
         \\                      control run).
+        \\  --loopcd-omega <w>  With --loop past one pass: LoopCD-Hidden, 0..4 (default
+        \\                      0, off). The coda reads the last pass's output pushed w
+        \\                      further from the --loopcd-ref pass's, at its own RMS, on
+        \\                      a thinking request's rows; a direct request runs the
+        \\                      plain loop and skips the prefix cache. sushi kld takes
+        \\                      it on every row.
+        \\  --loopcd-ref <r>    LoopCD's reference pass: first, or prev (the pass before
+        \\                      the last; the default).
         \\  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
         \\                      the engine of our own (the default on an STQ pack
         \\                      with a matrix-unit GPU). An opt-out if Sushi Cooler
@@ -33,10 +41,12 @@ pub const help = [_]flags.HelpChunk{
     },
 };
 
-/// `--loop <dir>` and `--loop-depth T` (`dsv41_loop`).
+/// `--loop <dir>`, `--loop-depth T`, `--loopcd-omega w` and `--loopcd-ref r` (`dsv41_loop`).
 pub const options = [_]flags.Option{
     .{ .name = "--loop", .takes_value = true, .apply = dsv41_loop.applyDir, .expected = "expected a loop export directory (kforge tools/loop_export_sushi.py); the export was refused", .boot_line = loopLine },
     .{ .name = "--loop-depth", .takes_value = true, .apply = dsv41_loop.applyDepth, .expected = "expected a pass count in 1.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_depth}) },
+    .{ .name = "--loopcd-omega", .takes_value = true, .apply = dsv41_loop.applyCdOmega, .expected = "expected a LoopCD weight in 0.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_cd_omega}), .boot_line = cdLine },
+    .{ .name = "--loopcd-ref", .takes_value = true, .apply = dsv41_loop.applyCdRef, .expected = "expected first or prev" },
 };
 
 var loop_line_buf: [256]u8 = undefined;
@@ -44,6 +54,13 @@ var loop_line_buf: [256]u8 = undefined;
 fn loopLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
     const mt = dsv41_loop.meta orelse return null;
     return std.fmt.bufPrint(&loop_line_buf, "[dsv41] loop: layers {d}..{d} run {d} pass(es) ({d} trained, LoRA rounding {s}{s}); route speculation and the expert prefetch are off past one pass", .{ mt.core_start, mt.core_end - 1, dsv41_loop.depth(), mt.passes, @tagName(mt.round), if (mt.control) ", control export" else "" }) catch null;
+}
+
+var cd_line_buf: [256]u8 = undefined;
+
+fn cdLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+    if (dsv41_loop.cd_omega == 0) return null;
+    return std.fmt.bufPrint(&cd_line_buf, "[dsv41] LoopCD-Hidden: w {d} from the {s} pass's output, on a thinking request's rows; a direct request runs the plain loop and neither restores nor stores a prefix-cache state", .{ dsv41_loop.cd_omega, @tagName(dsv41_loop.cd_ref) }) catch null;
 }
 
 pub const settings_kv_quant_ignored = "model-settings.json kv_quant is ignored on deepseek_v41 (no KV cache to quantize)";

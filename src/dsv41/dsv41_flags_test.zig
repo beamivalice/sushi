@@ -43,3 +43,31 @@ test "dsv41 flags: a Cooler load refuses DFlash2 by the rule every Cooler load t
     try std.testing.expectEqualStrings("--drafter is not served on Sushi Cooler: DFlash2 runs on MLX only; drop the flag, or pass --ds41-mlx-engine", flags.archFlagRefusal(&c, .{ .drafter = true }).?);
     try std.testing.expect(std.mem.startsWith(u8, flags.archFlagRefusal(&c, .{ .kv_quant = true, .drafter = true }).?, "--kv-quant has no effect on deepseek_v41"));
 }
+
+test "dsv41 flags: --loopcd-omega and --loopcd-ref parse as arch options, name what they expect, and need --loop" {
+    const loop = @import("dsv41_loop.zig");
+    const was = .{ loop.meta, loop.depth_flag, loop.cd_omega, loop.cd_ref, loop.cd_ref_given };
+    defer {
+        loop.meta = was[0];
+        loop.depth_flag = was[1];
+        loop.cd_omega = was[2];
+        loop.cd_ref = was[3];
+        loop.cd_ref_given = was[4];
+    }
+    loop.meta = null;
+    loop.depth_flag = 0;
+    var i: usize = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--loopcd-omega", "0.25" }, &i).?);
+    try std.testing.expect(i == 1 and loop.cd_omega == 0.25);
+    i = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--loopcd-ref", "first" }, &i).?);
+    try std.testing.expect(i == 1 and loop.cd_ref == .first);
+    i = 0;
+    const bad = flags.parseOption(&.{ "--loopcd-omega", "-1" }, &i).?.refused;
+    try std.testing.expectEqualStrings("expected a LoopCD weight in 0..4", bad.expected);
+    i = 0;
+    try std.testing.expectEqualStrings("expected first or prev", flags.parseOption(&.{ "--loopcd-ref", "last" }, &i).?.refused.expected);
+    var dsv41 = model.ModelConfig{ .model_type = "deepseek_v41" };
+    dsv41.dsv41 = .{ .layers = 43 };
+    try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop <dir>", flags.archFlagRefusal(&dsv41, .{}).?);
+}
