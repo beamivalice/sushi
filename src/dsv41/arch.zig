@@ -240,9 +240,10 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     try dsv41_sample_plan.record(m, p, masks);
     if (m.cfg.vision != null and xfm.config.keeps_tower) {
         const max_patches = @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config));
-        if (loaded_tower) |t| switch (t.arch) {
-            .dsv41 => |*dv| try dsv41_plan.recordEncode(p, .{ .tower = dv, .max_patches = max_patches }),
-            else => {},
+        if (loaded_tower) |t| {
+            if (std.meta.activeTag(t.arch) == .dsv41) {
+                try dsv41_plan.recordEncode(p, .{ .tower = &t.arch.dsv41, .max_patches = max_patches });
+            }
         } else if (xfm.arch_state.dsv41.loader_weights) |w| if (w.get("vision.patch_embed.proj.weight") != null) {
             var tower = try dsv41_vision.Dsv41Vision.initForPlan(xfm.allocator, xfm.config, w);
             defer tower.deinit();

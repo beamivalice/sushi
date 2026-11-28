@@ -268,10 +268,10 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const hy4_plan = @import("hy4_plan.zig");
     const dfly: ?*const @import("hy4_dfly.zig").Drafter = if (xfm.arch_state.hy4flash.drafter) |*d| d else null;
     const v = m.config.vision;
-    const tower_ptr: ?*const @import("hy4_vision.zig").Tower = if (loaded_tower) |lt| switch (lt.arch) {
-        .hy4flash => |*ht| &ht.tower,
-        else => null,
-    } else null;
+    const tower_ptr: ?*const @import("hy4_vision.zig").Tower = if (loaded_tower) |lt|
+        (if (std.meta.activeTag(lt.arch) == .hy4flash) &lt.arch.hy4flash.tower else null)
+    else
+        null;
     const has_tower_weight = tower_ptr != null or (v != null and if (xfm.arch_state.hy4flash.loader_weights) |w| w.get("vit.embeddings.patch_embedding.weight") != null else false);
     // The ledger holds the encode where the load recorded that it keeps the tower (`ModelConfig.keeps_tower`).
     if (has_tower_weight != xfm.config.keeps_tower) return error.Hy4TowerUnbilled;

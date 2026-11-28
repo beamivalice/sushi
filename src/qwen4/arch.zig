@@ -202,12 +202,9 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     }
     try qwen4_sample_plan.record(xfm, p, .{ .suppress = xfm.suppress_mask });
     if (xfm.config.qwen_vision and xfm.config.keeps_tower) {
-        if (loaded_tower) |t| switch (t.arch) {
-            .qwen4 => |*qv| {
-                const max_patches = @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config));
-                try qwen4_plan.recordEncode(p, .{ .tower = qv, .max_patches = max_patches });
-            },
-            else => {},
+        if (loaded_tower) |t| if (std.meta.activeTag(t.arch) == .qwen4) {
+            const max_patches = @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config));
+            try qwen4_plan.recordEncode(p, .{ .tower = &t.arch.qwen4, .max_patches = max_patches });
         };
     }
     qs.recorded = p;
