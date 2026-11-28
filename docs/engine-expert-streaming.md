@@ -254,6 +254,9 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 - A rate-grouped route (`prepareGrouped`) must be able to undo its cache moves when it fails before writing a slab: a group whose
   experts all sit ready logs the ages its resolve will touch (`CacheUndo.touched`, `Engine.age_log`), any group with a miss copies
   the pool first (`CacheUndo.full`, counted in `Engine.cache_snapshots`). A hit-only route copies nothing.
+- **A fill that has written into a pool never puts the old map back.** Once a slot it took holds a new byte (a read
+  begun, or a kept scale copied in), a failure empties the slots it took (`invalidateUnready`); only a failure before
+  the first write restores the map. The route, the bulk warm (`bulkFillGrouped`) and a prefetch job all hold to it.
 - At decode widths each layer's experts are queued from a GPU copy of the cache map (`Engine.specRoute`: expert →
   slot, -1 where not ready) before the host reads the router ids. The host keeps that result only when every routed
   id resolved to the slot the GPU gathered (`specMatches`), else rebuilds it; a union workspace always rebuilds. The

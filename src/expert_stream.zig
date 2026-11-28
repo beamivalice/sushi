@@ -3381,7 +3381,8 @@ pub const Engine = struct {
         return bytes;
     }
 
-    /// Reads the job's uncached experts into their pools. Where anything fails the pool is left as it was.
+    /// Reads the job's uncached experts into their pools. Where anything fails before the read the pool is left as it
+    /// was; a read that fails has written into the slots it took, which are then left empty.
     fn prefetchFill(self: *Engine, pf: *Prefetcher, job: *const Prefetcher.Job) !void {
         var reserved = job.reserved;
         defer if (reserved != 0) {
@@ -3415,7 +3416,10 @@ pub const Engine = struct {
         defer for (snapshots[0..snapshotted]) |*snapshot| snapshot.deinit(self.allocator);
         while (snapshotted < count) : (snapshotted += 1) snapshots[snapshotted] = try self.snapshotCache(&gl.caches[snapshotted]);
         var committed = false;
-        errdefer if (!committed) for (0..count) |g| snapshots[g].restore(&gl.caches[g]);
+        var wrote_cache = false;
+        errdefer if (!committed) for (0..count) |g| {
+            if (wrote_cache) gl.caches[g].invalidateUnready() else snapshots[g].restore(&gl.caches[g]);
+        };
 
         var resolutions: [quant.rate_group_limit]GroupResolution = undefined;
         var resolved: usize = 0;
@@ -3454,6 +3458,7 @@ pub const Engine = struct {
         {
             var plan = try io_mod.FillPlan.init(self.allocator, spans.items, COALESCE_MAX, pf.pool.opts.workers, false);
             defer plan.deinit();
+            wrote_cache = true;
             try pf.pool.run(self.fds, &plan);
         }
         for (resolutions[0..count], 0..) |resolution, g| {
@@ -3713,7 +3718,10 @@ pub const Engine = struct {
                         const dst = gl.cacheRegion(&layer.slabs[ci], g, ci, slot);
                         const slen: usize = @intCast(source.len);
                         if (ci % 3 != 0) {
-                            if (self.scaleFromKept(w.layer_index, global, ci, dst[0..slen])) continue;
+                            if (self.scaleFromKept(w.layer_index, global, ci, dst[0..slen])) {
+                                wrote_cache = true;
+                                continue;
+                            }
                             scale_read.dst[ci] = dst[0..slen];
                         }
                         try raw_reads.append(self.allocator, .{
@@ -4566,7 +4574,10 @@ pub const Engine = struct {
                     else
                         gl.cacheRegion(&layer.slabs[ci], g, ci, binding.slot orelse return error.ExpertBindingMissing);
                     if (ci % 3 != 0) {
-                        if (self.scaleFromKept(layer_index, global, ci, dst[0..source.len])) continue;
+                        if (self.scaleFromKept(layer_index, global, ci, dst[0..source.len])) {
+                            wrote_cache = wrote_cache or !use_union;
+                            continue;
+                        }
                         read.dst[ci] = dst[0..source.len];
                     }
                     try spans.append(self.allocator, gl.fillSpan(source, dst, g, ci));
@@ -7366,6 +7377,143 @@ test "expert stream bulkFillGrouped: resident and async warm fill byte-identical
     try t.expect(streamed.fill_experts_total > 0);
     try t.expect(streamed.kept.?.read > 0);
     try t.expectEqual(@as(u64, 0), streamed.fillStats().bytes_bounced);
+}
+
+/// Every slot a rate-grouped pool's map calls ready holds the file's bytes of the expert the map names there.
+fn expectReadySlotsHoldTheirExperts(eng: *Engine, source_file: []const u8) !void {
+    for (eng.layers, 0..) |*layer, li| {
+        if (!layer.active) continue;
+        const gl = layer.grouped orelse continue;
+        for (0..gl.groups.count) |g| for (gl.caches[g].slot_to_expert, 0..) |local, slot| {
+            if (local == std.math.maxInt(u16) or !gl.caches[g].ready[slot]) continue;
+            for (0..quant.component_count) |ci| {
+                const span = eng.store.spanAt(@intCast(li), gl.groups.base[g] + local, ci);
+                const want = source_file[@intCast(span.offset)..][0..@intCast(span.len)];
+                try std.testing.expectEqualSlices(u8, want, gl.cacheRegion(&layer.slabs[ci], g, ci, slot)[0..want.len]);
+            }
+        };
+    }
+}
+
+/// The grouped fixture streamed with one slot a pool, each pool of both layers holding its group's second expert.
+const OneSlotPools = struct {
+    tmp: std.testing.TmpDir,
+    source_file: []u8,
+    s: mlx.mlx_stream,
+    eng: Engine,
+
+    fn open(self: *OneSlotPools, allocator: std.mem.Allocator) !void {
+        const t = std.testing;
+        self.tmp = t.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        try writeGroupedExl3Fixture(self.tmp.dir);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try self.tmp.dir.realPath(t.io, &buf)];
+        self.source_file = try self.tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(1 << 20));
+        errdefer t.allocator.free(self.source_file);
+        const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+        self.s = mlx.mlx_default_cpu_stream_new();
+        errdefer _ = mlx.mlx_stream_free(self.s);
+        const whole = blk: {
+            var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, self.s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+            defer resident.deinit();
+            break :blk resident.plan.cache_bytes;
+        };
+        self.eng = try Engine.initWithOptions(allocator, path, geometry, whole / 2, self.s, .{ .layout = .exl3_k4 });
+        errdefer self.eng.deinit();
+        for ([_]u16{ 1, 2 }) |li| {
+            const gl = self.eng.layers[li].grouped.?;
+            for (gl.slots[0..gl.groups.count]) |slots| try t.expectEqual(@as(u32, 1), slots);
+            var p = try self.eng.prepareHost(li, &.{ 1, 3 });
+            p.deinit();
+        }
+        self.eng.drainPendingReaders();
+    }
+
+    fn close(self: *OneSlotPools) void {
+        self.eng.deinit();
+        _ = mlx.mlx_stream_free(self.s);
+        std.testing.allocator.free(self.source_file);
+        self.tmp.cleanup();
+    }
+};
+
+test "expert stream a warm that fails before its read leaves each ready slot the bytes of its expert, kept scales included" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    // The scales of the experts the next warm picks are kept, so that warm copies them into the slots it takes.
+    try eng.keepScales();
+    for ([_]u16{ 1, 2 }) |li| {
+        var p = try eng.prepareHost(li, &.{ 0, 2 });
+        p.deinit();
+        p = try eng.prepareHost(li, &.{ 1, 3 });
+        p.deinit();
+    }
+    eng.drainPendingReaders();
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+
+    // Layer 2 cannot begin its fill: the warm ends after layer 1's slots are taken and before anything is read.
+    _ = try eng.layers[2].slabs[0].slab.?.tryBeginFill();
+    try t.expectError(error.SlabFilling, eng.warmCache());
+    abortFill(&eng.layers[2].slabs[0]);
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+test "expert stream a route that runs out of memory at any allocation leaves each ready slot the bytes of its expert" {
+    const t = std.testing;
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+    var fx: OneSlotPools = undefined;
+    try fx.open(failing.allocator());
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.keepScales();
+    var k: usize = 0;
+    while (true) : (k += 1) {
+        // Each pool holds its group's second expert and both experts' scales are kept, so the route to the first
+        // ones copies their scales into the slots it takes.
+        for ([_][]const u16{ &.{ 0, 2 }, &.{ 1, 3 } }) |held| {
+            var p = try eng.prepareHost(1, held);
+            p.deinit();
+        }
+        eng.drainPendingReaders();
+        // No list grows in place, so each growth is one of the allocations that fail.
+        failing.has_induced_failure = false;
+        failing.resize_fail_index = failing.resize_index;
+        failing.fail_index = failing.alloc_index + k;
+        var route = eng.prepareHost(1, &.{ 0, 2 });
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+        if (route) |*p| p.deinit() else |_| {}
+        eng.drainPendingReaders();
+        try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+        if (!failing.has_induced_failure) break;
+    }
+    try t.expect(k > 0);
+}
+
+test "expert stream a prefetch whose read fails leaves each ready slot the bytes of its expert" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    try eng.startPrefetch(PrefetchCredit.unmetered);
+    const layer: u16 = 1;
+    // The rows want experts 0 and 2: each takes its pool's one slot. Expert 0 is read, and expert 2's read fails.
+    const bad_index = (@as(usize, layer) * 4 + 2) * quant.component_count;
+    const spans = eng.store.quantized.?.spans;
+    const good = spans[bad_index];
+    spans[bad_index] = .{ .file = good.file, .offset = 1 << 40, .len = good.len };
+    eng.prefetch(layer, &.{ 0, 2 }, &.{ 2, 1 }, 1, 2, 2);
+    eng.prefetchWait(layer);
+    spans[bad_index] = good;
+    const pf = eng.prefetcher.?;
+    try t.expectEqual(@as(u64, 1), pf.jobs_queued.load(.monotonic));
+    try t.expectEqual(@as(u64, 0), pf.jobs_run.load(.monotonic));
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
 test "expert stream prepareDry: quantized uniform MXFP4 supports cache and workspace slabs with zero fills" {
