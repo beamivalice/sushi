@@ -20,6 +20,7 @@ pub const tests = .{
     @import("dsv41_close_test.zig"),
     @import("dsv41_stream.zig"),
     @import("dsv41_state.zig"),
+    @import("dsv41_store.zig"),
     @import("dsv41_borrow.zig"),
     @import("dsv41_prefix.zig"),
     @import("dsv41_prefix_cache_test.zig"),
