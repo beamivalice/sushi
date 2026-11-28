@@ -244,6 +244,23 @@ fn quietOn(prof: hy4_held.Profile) !bool {
 
 const hy4_plan = @import("hy4_plan.zig");
 
+fn resetGroupCache(c: *@import("../expert_stream.zig").GroupCache) void {
+    @memset(c.expert_to_slot, -1);
+    @memset(c.slot_to_expert, std.math.maxInt(u16));
+    @memset(c.ages, 0);
+    @memset(c.ready, false);
+    @memset(c.swap_starved, 0);
+    c.tick = 0;
+}
+
+fn resetExpertCaches(engine: *@import("../expert_stream.zig").Engine) void {
+    engine.drainPendingReaders();
+    for (engine.layers) |*layer| {
+        resetGroupCache(&layer.cache);
+        if (layer.grouped) |gl| for (gl.caches[0..gl.caches_made]) |*c| resetGroupCache(c);
+    }
+}
+
 /// The logits of a one-row forward at `p` after a real prefill of the rows before it, on the arena when `planned`, else
 /// on the pool; the pool's asks and the executions it took.
 fn oneRow(m: anytype, ids: []const u32, p: usize, planned: bool, out: []f32) !struct { asks: u64, executions: u64, barriers: u64 } {
@@ -251,6 +268,7 @@ fn oneRow(m: anytype, ids: []const u32, p: usize, planned: bool, out: []f32) !st
     if (!planned) m.plans = null;
     defer m.plans = saved;
     m.reset();
+    if (m.experts) |e| if (e.cache_bias > 0) resetExpertCaches(e);
     try m.reserveFor(ids.len);
     if (p > 0) _ = mlx.mlx_array_free(try m.forwardReadout(ids[0..p], .none));
     mlx.engine.close();

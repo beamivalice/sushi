@@ -452,7 +452,8 @@ test "hy4 stq served: a one-group streamed decode row waits for the GPU at each 
     _ = try hostRows(&o, try o.own(try t.xfm.forward(try o.own(mlx.mlx_array_new_data(&ids[40], &[_]c_int{ 1, 1 }, 2, .uint32)))));
     const waits = mlx.engine.stats().waits - before;
     errdefer std.debug.print("a streamed decode row waited {d} times over {d} streamed layers\n", .{ waits, streamed });
-    try testing.expectEqual(2 * streamed + 1, waits);
+    // Single-group deferred release waits once per streamed layer for router picks plus once at readout.
+    try testing.expectEqual(streamed + 1, waits);
 }
 
 test "hy4 stq served: a streamed prefill chunk read out as nothing, whose last layer nothing waits for, leaves the next chunk's logits a chunk read out whole leaves (HY4_STQ_TINY)" {
