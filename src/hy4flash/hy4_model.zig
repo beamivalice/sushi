@@ -4310,6 +4310,11 @@ fn cachePenalty(self: *Model, o: *Ops, engine: *expert_stream.Engine, l: usize, 
     return try o.own(try mlx.newData(host.ptr, &[_]c_int{@intCast(experts)}, .float32));
 }
 
+fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: bool, has_drop: bool) bool {
+    // `Engine.startPrefillSplit` declines dropped-expert geometries (`error.ExpertDropped`); fall back to `prepareHostWide`.
+    return use_split and rows >= 512 and on_engine and !dry and !has_drop;
+}
+
 fn rankHy4Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
     if (out.len == 0) return;
     var filled: usize = 0;
@@ -4326,6 +4331,11 @@ fn rankHy4Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, o
         best[at_i] = score;
         out[at_i] = @intCast(e);
         if (filled < out.len) filled += 1;
+    }
+    // Sentinel out-of-range expert IDs are skipped as held by `Engine.rankedWanted`.
+    for (filled..out.len) |i| {
+        out[i] = std.math.maxInt(u16);
+        best[i] = -std.math.inf(f32);
     }
 }
 
@@ -4390,7 +4400,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     // Start the independent shared expert before blocking on `hostPicksAsync` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
     if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
-    const pre_async = use_split and shape[0] >= 512 and mlx.engine.isStream(o.s) and !mlx.engine.dryOn();
+    const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null);
     if (pre_async) {
         if (self.last_moe_acc) |prev| {
             self.last_moe_acc = null;
@@ -4434,7 +4444,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
         defer ko.deinit();
         const pk = try ko.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
         const acc = try o.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, r.weights));
-        if (!dry and shape[0] >= 512 and l + 1 < self.config.layers and mlx.engine.isStream(o.s)) {
+        if (pre_async and l + 1 < self.config.layers) {
             var keep_acc = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(keep_acc);
             try mlx.check(mlx.mlx_array_set(&keep_acc, acc));
@@ -4777,4 +4787,29 @@ test "hy4 expert groups: a chunk's picks through a cache of fewer slots than its
         // The picks of an expert are one group's, however far apart they fall.
         for (picks, groups) |p, g| try std.testing.expectEqual(@as(u32, p / c.slots), g);
     }
+}
+
+test "hy4 prefetch ranking: NaN logits leave no uninitialized candidate or score in the unfilled tail" {
+    const nan = std.math.nan(f32);
+    const logits = [_]f32{ nan, 1.0, nan, nan };
+    const bias = [_]f32{ 0.0, 0.0, 0.0, 0.0 };
+    // Poison output buffers as uninitialized stack memory would look (valid expert ID + NaN score).
+    var out = [_]u16{ 2, 3, 0 };
+    var best = [_]f32{ nan, nan, nan };
+    rankHy4Picks(&logits, &bias, null, &out, &best);
+    try std.testing.expectEqual(@as(u16, 1), out[0]);
+    try std.testing.expect(std.math.isFinite(best[0]));
+    // Unfilled slots must hold sentinel expert IDs (skipped as out-of-range by rankedWanted) and -inf scores.
+    try std.testing.expectEqual(std.math.maxInt(u16), out[1]);
+    try std.testing.expectEqual(std.math.maxInt(u16), out[2]);
+    try std.testing.expectEqual(-std.math.inf(f32), best[1]);
+    try std.testing.expectEqual(-std.math.inf(f32), best[2]);
+}
+
+test "hy4 streamed prefill split: async overlap declines when an expert is dropped" {
+    try std.testing.expect(prefillSplitAsync(true, 512, true, false, false));
+    try std.testing.expect(!prefillSplitAsync(true, 512, true, false, true));
+    try std.testing.expect(!prefillSplitAsync(true, 511, true, false, false));
+    try std.testing.expect(!prefillSplitAsync(true, 512, true, true, false));
+    try std.testing.expect(!prefillSplitAsync(false, 512, true, false, false));
 }

@@ -83,7 +83,7 @@ pub fn rankWanted(cand: []const u16, score: []const f32, held: []const bool, row
         var taken: usize = 0;
         for (0..n) |k| {
             const at = r * n + k;
-            if (held[at]) continue;
+            if (held[at] or std.math.isNan(score[at])) continue;
             taken += 1;
             const seen = for (entries[0..len]) |*e| {
                 if (e.expert == cand[at]) break e;
@@ -228,6 +228,16 @@ test "rank wanted: rows that want an expert, then its predicted score, then the 
     // m = 2 offers a row's second uncached candidate too.
     got = rankWanted(&cand, &score, &held, 3, 3, 2, &out);
     try testing.expectEqualSlices(u16, &.{ 2, 5, 7, 9 }, out[0..got]);
+}
+
+test "rank wanted: NaN scores are skipped instead of poisoning ordering" {
+    const nan = std.math.nan(f32);
+    const cand = [_]u16{ 1, 2, 3, 4, 5, 6 };
+    const score = [_]f32{ nan, 2.0, nan, 3.0, nan, 1.0 };
+    const held = [_]bool{ false, false, false, false, false, false };
+    var out: [6]u16 = undefined;
+    const got = rankWanted(&cand, &score, &held, 2, 3, 2, &out);
+    try testing.expectEqualSlices(u16, &.{ 4, 2, 6 }, out[0..got]);
 }
 
 test "probe max is the fastest reading and 0 for none" {
