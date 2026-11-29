@@ -112,16 +112,16 @@ pub fn ringTrimLen(budget: u64, limit: usize, row_bytes: u64, end: usize, ring_b
     var below: u64 = 0;
     for (cps) |*c| below += snapshotBytes(c);
     if (end <= limit and end >= MIN_CANCELLED_COMMIT_TOKENS and
-        @as(u64, end) * row_bytes + ring_bytes + below <= budget) return .{ .len = end };
+        (@as(u64, end) *| row_bytes) +| ring_bytes +| below <= budget) return .{ .len = end };
     var k = cps.len;
     while (k > 0) {
         k -= 1;
         const cp_bytes = snapshotBytes(&cps[k]);
-        below -= cp_bytes;
+        below -|= cp_bytes;
         const p = cps[k].step;
         if (p > limit or p >= end) continue;
         if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
-        if (@as(u64, p) * row_bytes + cp_bytes + below <= budget) return .{ .len = p, .cp = k };
+        if ((@as(u64, p) *| row_bytes) +| cp_bytes +| below <= budget) return .{ .len = p, .cp = k };
     }
     return null;
 }
@@ -217,12 +217,12 @@ pub fn trimmedCheckpointBytes(list: []const SSMCheckpoint, index: usize) u64 {
         if (d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
         if (from.qsa_pooled.ctx == null) continue;
         if (d.qsa_pooled.ctx != null)
-            bytes -= @as(u64, mlx.mlx_array_size(d.qsa_pooled)) * @as(u64, mlx.mlx_array_itemsize(d.qsa_pooled));
+            bytes -|= @as(u64, mlx.mlx_array_size(d.qsa_pooled)) * @as(u64, mlx.mlx_array_itemsize(d.qsa_pooled));
         const shape = mlx.getShape(from.qsa_pooled);
+        if (shape.len < 2 or shape[1] <= 0) continue;
         const blocks: u64 = @intCast(shape[1]);
-        if (blocks == 0) continue;
         const retained = @min(blocks, dst.pos / @as(usize, @intCast(@max(from.qsa_ratio, 1))));
-        bytes += (@as(u64, mlx.mlx_array_size(from.qsa_pooled)) / blocks) *
+        bytes +|= (@as(u64, mlx.mlx_array_size(from.qsa_pooled)) / blocks) *
             @as(u64, mlx.mlx_array_itemsize(from.qsa_pooled)) * retained;
     }
     return bytes;
@@ -240,6 +240,8 @@ pub fn trimLenForBudgetPure(
     policy: trunk_mod.ThinPolicy,
     cps: ?[]const SSMCheckpoint,
 ) ?usize {
+    if (positions.len != cp_bytes.len or positions.len > SHED_SIM_MAX) return null;
+    if (cps) |list| if (list.len != positions.len) return null;
     var byte_buf: [SHED_SIM_MAX]u64 = undefined;
     var k = positions.len;
     while (k > 0) {
@@ -249,7 +251,7 @@ pub fn trimLenForBudgetPure(
         // A released state restores from the SSD, not from this entry.
         if (cps) |list| if (list[k].isReleased()) continue;
         if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
-        const rows = @as(u64, p) * row_bytes;
+        const rows = @as(u64, p) *| row_bytes;
         if (rows > budget) continue;
         const candidate_bytes = if (cps) |list| blk: {
             // Only the final survivor inherits the bank; lower checkpoints
@@ -275,12 +277,11 @@ pub fn trimLenBillingAllLower(budget: u64, limit: usize, row_bytes: u64, list: [
     while (k > 0) {
         k -= 1;
         const p = list[k].pos;
-        if (p > limit) continue;
+        if (p > limit or list[k].isReleased()) continue;
         if (p < MIN_CANCELLED_COMMIT_TOKENS) return null;
-        var cps_cost: u64 = 0;
-        for (list[0 .. k + 1]) |*cp| cps_cost += ssmCheckpointBytes(cp);
-        cps_cost = cps_cost - ssmCheckpointBytes(&list[k]) + trimmedCheckpointBytes(list, k);
-        if (@as(u64, p) * row_bytes + cps_cost <= budget) return p;
+        var cps_cost: u64 = trimmedCheckpointBytes(list, k);
+        for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
+        if ((@as(u64, p) *| row_bytes) +| cps_cost <= budget) return p;
     }
     return null;
 }
@@ -496,8 +497,8 @@ pub fn checkpointListBytes(cps: []const SSMCheckpoint) u64 {
 
 /// Bills `e`'s checkpoints at `bytes`, moving its bill and the cache's by the change.
 pub fn rebillCheckpoints(self: *HotPrefixCache, e: *Entry, bytes: u64) void {
-    e.kv_bytes = e.kv_bytes - e.ssm_bytes + bytes;
-    self.current_kv_bytes = self.current_kv_bytes - e.ssm_bytes + bytes;
+    e.kv_bytes = (e.kv_bytes -| e.ssm_bytes) + bytes;
+    self.current_kv_bytes = (self.current_kv_bytes -| e.ssm_bytes) + bytes;
     e.ssm_bytes = bytes;
 }
 
@@ -640,7 +641,13 @@ pub fn evictOneLru(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64
 /// small enough, else evicted whole. False when nothing was evictable (the budget loops' exit).
 pub fn reclaimFromLru(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64, need: u64) bool {
     const idx = self.lruIndexExcluding(null, incoming_key) orelse return false;
-    const why = self.trimVictim(idx, reason, need) orelse return true;
+    const before = self.current_kv_bytes;
+    const why = self.trimVictim(idx, reason, need) orelse {
+        if (self.current_kv_bytes < before) return true;
+        var buf: [160]u8 = undefined;
+        self.evictForSpace(idx, std.fmt.bufPrint(&buf, "{s}; trim freed no bytes", .{reason}) catch reason);
+        return true;
+    };
     var buf: [160]u8 = undefined;
     self.evictForSpace(idx, std.fmt.bufPrint(&buf, "{s}; not trimmed: {s}", .{ reason, why }) catch reason);
     return true;
@@ -656,8 +663,8 @@ pub fn victimTrimLen(allow: u64, limit: usize, row_bytes: u64, list: []const SSM
         if (p > limit or list[k].isReleased()) continue;
         if (p < MIN_TRIMMED_VICTIM_TOKENS) return null;
         var cps_cost: u64 = trimmedCheckpointBytes(list, k);
-        for (list[0..k]) |*cp| cps_cost += ssmCheckpointBytes(cp);
-        if (@as(u64, p) * row_bytes + cps_cost <= allow) return p;
+        for (list[0..k]) |*cp| cps_cost +|= ssmCheckpointBytes(cp);
+        if ((@as(u64, p) *| row_bytes) +| cps_cost <= allow) return p;
     }
     return null;
 }
@@ -680,6 +687,7 @@ pub fn trimVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, need: u
     const limit = @min(e.tokens.len -| 1, e.media_start orelse e.tokens.len);
     var tl: usize = undefined;
     if (e.ssm_checkpoints) |list| {
+        if (list.len == 0) return "no restore point fits";
         if (self.qsa_history_required and !checkpointHasQsaPooled(&list[list.len - 1])) return "no QSA bank on the newest checkpoint";
         tl = victimTrimLen(allow, limit, row_bytes, list) orelse return "no restore point fits";
     } else {
@@ -726,9 +734,9 @@ pub fn trimVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, need: u
         e.vision_key = 0;
     }
     e.kv_bytes = new_bytes;
-    self.current_kv_bytes = self.current_kv_bytes - old_bytes + new_bytes;
+    self.current_kv_bytes = (self.current_kv_bytes -| old_bytes) + new_bytes;
     log.info("  [hot-cache] trimmed idle entry ({s}; key={x}): {d} -> {d} tokens, freed {d:.2} MB\n", .{
-        reason, e.cache_key, old_len, tl, @as(f64, @floatFromInt(old_bytes - new_bytes)) / (1024.0 * 1024.0),
+        reason, e.cache_key, old_len, tl, @as(f64, @floatFromInt(old_bytes -| new_bytes)) / (1024.0 * 1024.0),
     });
     return null;
 }
