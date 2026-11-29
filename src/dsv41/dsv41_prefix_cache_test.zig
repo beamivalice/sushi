@@ -1098,15 +1098,16 @@ test "DeepSeek live flush: a point inside generated tokens a later turn overwrot
     const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, next, false, 0, null, &.{}, 9, false);
     try testing.expectEqual(@as(usize, flush_prompt_end), res.matched);
     try testing.expect(hc.last_restored_live);
+    // Rolling back below unflushed `flush_thought` flushed turn 1's tip to SSD before dropping it from `live.points`.
+    for (dsv41_prefix.liveOf(&hc).points.items) |pt| try testing.expect(pt.pos <= flush_prompt_end);
     // The turn ends having generated over the old rows.
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, next[flush_prompt_end..], .last));
     _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, next, false, .{}, target.config);
     dsv41_prefix.flushLiveDsv41(&hc, net.m, "shutdown");
     hc.disk.?.drainWriter();
-    for (hc.disk.?.entries.items) |*e| try testing.expect(std.mem.indexOfScalar(u32, e.ssm_positions, flush_thought) == null);
-    var found = false;
-    for (hc.disk.?.entries.items) |*e| found = found or std.mem.indexOfScalar(u32, e.ssm_positions, flush_prompt_end) != null;
-    try testing.expect(found);
+    // Turn 1's `flush_thought` was preserved on SSD before the overwrite, intact bit-for-bit, and never re-written with turn 2's rows.
+    try expectPointOnDisk(&hc, &net, &want_thought);
+    try expectPointOnDisk(&hc, &net, &want_end);
 
     // The state another conversation replaced has nothing to flush.
     const before = hc.disk.?.point_bytes_written;
@@ -2455,4 +2456,123 @@ test "DeepSeek write-through and decode point: one that stops before writing lea
     hc.commit_media_chain = &chain;
     try testing.expectError(error.Dsv41CachePositionMismatch, dsv41_prefix.writeDecodePointDsv41(&hc, &cache, net.m, net.ids[0..16], false, .{}));
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+}
+
+test "DeepSeek seats: a short turn restored from a shared SSD system prompt does not let another conversation steal its seat over an empty seat, and rolling back below an unflushed tip flushes it to SSD first (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SplitCache(io, base, "dsv41-seat-shared-sys", &net, 128);
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 2);
+
+    // Shared system prompt S (540 tokens) with SSD checkpoint at 512; Conv B and Conv C diverge at 540.
+    const sys_len: usize = 540;
+    const turn_len: usize = 560;
+    var prompt_b: [turn_len]u32 = undefined;
+    var prompt_c: [turn_len]u32 = undefined;
+    for (0..sys_len) |i| {
+        const tok = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+        prompt_b[i] = tok;
+        prompt_c[i] = tok;
+    }
+    for (sys_len..turn_len) |i| {
+        prompt_b[i] = (net.ids[(i * 5 + 2) % net.ids.len] + 5) % 90;
+        prompt_c[i] = (net.ids[(i * 7 + 3) % net.ids.len] + 11) % 90;
+    }
+    if (prompt_b[sys_len] == prompt_c[sys_len]) prompt_c[sys_len] = (prompt_c[sys_len] + 1) % 90;
+
+    // Seed SSD with checkpoint at 512 over S.
+    {
+        var req_seed: dsv41_model.Request = .{};
+        defer req_seed.deinit();
+        const l = dsv41_model.lend(net.m, &req_seed);
+        defer l.end();
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt_b[0..512], .last));
+        var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, 512)};
+        defer cps[0].deinit(a);
+        var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer cache.deinit();
+        cache.step = 512;
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, prompt_b[0..512], false, .{}, &cps, "prefill");
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    }
+
+    // Conversation B takes empty seat 0, restores S at 512 from SSD (live.base == 512), prefills 512..560 with NO
+    // prompt-added checkpoint past 512, generates 12 reply tokens, keeps its unflushed reply tip at 572, and parks.
+    var b_full: [turn_len + 12]u32 = undefined;
+    @memcpy(b_full[0..turn_len], &prompt_b);
+    for (b_full[turn_len..], 0..) |*t, i| t.* = (net.ids[(i * 11 + 4) % net.ids.len] + 13) % 90;
+    var want_tip: SSMCheckpoint = undefined;
+    {
+        var rb: dsv41_model.Request = .{};
+        defer rb.deinit();
+        dsv41_prefix.seatRequest(&hc, net.m, &rb, &prompt_b, false, .{}, 0);
+        try testing.expectEqual(@as(?u8, 0), rb.seat);
+        {
+            const l = dsv41_model.lend(net.m, &rb);
+            defer l.end();
+            var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+            defer target.deinit();
+            var off: usize = 0;
+            const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, s, &prompt_b, false, 0, null, &.{}, 9, false);
+            try testing.expectEqual(@as(usize, 512), res.matched);
+            try testing.expectEqual(@as(usize, 512), hc.arch.dsv41.recs[0].base);
+            _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, b_full[512..], .last));
+            want_tip = try dsv41_prefix.capture(a, net.m, b_full.len);
+            try testing.expect(try dsv41_prefix.keepEndPointDsv41(&hc, net.m, b_full.len));
+            _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, &b_full, false, .{}, target.config);
+        }
+        rb.reset();
+    }
+    defer want_tip.deinit(a);
+    const rec0 = &hc.arch.dsv41.recs[0];
+    try testing.expectEqual(@as(usize, 512), rec0.base);
+    try testing.expectEqual(@as(?usize, null), rec0.pointBelow(turn_len));
+    try testing.expect(rec0.unflushed(&hc.disk.?));
+
+    // Unrelated Conversation C shares S[0..540] (matching 512): must take EMPTY seat 1, NOT steal seat 0.
+    {
+        var rc: dsv41_model.Request = .{};
+        defer rc.deinit();
+        dsv41_prefix.seatRequest(&hc, net.m, &rc, &prompt_c, false, .{}, 0);
+        try testing.expectEqual(@as(?u8, 1), rc.seat);
+        rc.reset();
+    }
+    try testing.expectEqual(b_full.len, net.m.seats[0].req.state.?.n);
+    try testing.expectEqual(b_full.len, rec0.tokens.len);
+
+    // Part B: rolling back seat 0 strictly below its unflushed reply tip (572 -> 512) must flush 572 to SSD first.
+    {
+        var r_fork: dsv41_model.Request = .{};
+        defer r_fork.deinit();
+        dsv41_model.takeSeat(net.m, &r_fork, 0);
+        defer r_fork.reset();
+        const l = dsv41_model.lend(net.m, &r_fork);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var off: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &off, net.m, s, &prompt_c, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, 512), res.matched);
+    }
+    hc.disk.?.drainWriter();
+    var saved_tip = false;
+    for (hc.disk.?.entries.items) |*e| {
+        if (std.mem.indexOfScalar(u32, e.ssm_positions, @intCast(b_full.len)) != null) saved_tip = true;
+    }
+    try testing.expect(saved_tip);
+    try expectPointOnDisk(&hc, &net, &want_tip);
 }

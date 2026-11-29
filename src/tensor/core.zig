@@ -1283,14 +1283,20 @@ fn setShape(t: *Tensor, shape: []const c_int) Error!void {
 
 /// A row-contiguous tensor over a pool buffer whose bytes are whatever the buffer last held.
 pub fn fresh(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    return freshFor(dtype, shape, false);
+    const t = try freshFor(dtype, shape, false);
+    t.store.known_zero = false;
+    return t;
 }
 
 /// `fresh` for a launch's output (`kernel.launchWith`), as against its scratch: the tensor `into` named when one is
 /// armed, else a new ask. An elementwise op asks `fresh`: it is as often an input's copy or a cast inside another op.
 /// The ask an `into` takes is state-owned: the packer places none, so its levels are the owner store's.
 pub fn freshOut(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    const dst = into_next orelse return freshFor(dtype, shape, false);
+    const dst = into_next orelse {
+        const t = try freshFor(dtype, shape, false);
+        t.store.known_zero = false;
+        return t;
+    };
     into_next = null;
     if (dst.dtype != dtype or !std.mem.eql(c_int, dst.dims(), shape) or !dst.rowContiguous() or dst.pending != null or dst.offset != 0)
         return refusing("an op's output unlike the tensor `into` named for it", error.TensorShape);
@@ -1998,7 +2004,9 @@ fn dropArenaStore(store: *Store, at: u64, len: u64, host: bool) void {
 
 /// `fresh` over a buffer no pass has yet to run over: the host may write it at once.
 pub fn freshHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
-    return freshFor(dtype, shape, true);
+    const t = try freshFor(dtype, shape, true);
+    t.store.known_zero = false;
+    return t;
 }
 
 /// MLX's `array(value, dtype)` for a float dtype: the value through float, rounded to the dtype on the host.
@@ -2045,6 +2053,7 @@ pub fn counterPage() Error!*Tensor {
 pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Tensor {
     const t = try freshFor(dtype, shape, true);
     errdefer release(t);
+    t.store.known_zero = false;
     if (t.nbytes() != bytes.len) return error.TensorShape;
     @memcpy(t.store.ptr[0..bytes.len], bytes);
     return t;
@@ -3013,6 +3022,7 @@ pub fn hostBytes(t: *const Tensor) Error![]u8 {
     if (t.store.escaped) return refusing("a host write into an arena store its execution left alive", error.PlanEscape);
     const s = try st();
     if (t.store.seq > s.done) try waitFor(s, t.store.seq);
+    t.store.known_zero = false;
     return (t.store.ptr + t.offset)[0..t.nbytes()];
 }
 
@@ -3048,6 +3058,16 @@ test "zeros over a buffer new from the device writes nothing, and one over a reu
     const after_plain = try ops.zeros(&shape, .uint8);
     defer release(after_plain);
     try t.expect(std.mem.allEqual(u8, try hostBytes(after_plain), 0));
+    // `fresh` and `ops.reserve` clear `known_zero` defensively so callers cannot misuse `takeZero` on them.
+    trim();
+    {
+        const f = try fresh(.uint8, &.{ 4, 1 << 20 });
+        defer release(f);
+        try t.expect(!f.store.known_zero);
+        const r = try ops.reserve(&.{ 6, 1 << 20 }, .uint8);
+        defer release(r);
+        try t.expect(!r.store.known_zero);
+    }
     // With poison on, a new buffer is poisoned, so it is filled like any other.
     poison.byte = 0x7f;
     defer poison.byte = null;

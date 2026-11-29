@@ -470,16 +470,222 @@ test "hy4 ledger: admission short of a few bytes cuts a parked seat's reserve an
     const parked = l.of(.parked);
     const pos = m.seats[0].req.pos;
     try testing.expect(pos > 0 and parked == sched.parkedStateBytes(sv.entry));
+    const pool_before = mlx.engine.poolTotal();
     sched.releaseParked(sv.entry, .{ .bytes = 1, .prompt = turn.items });
     static_bill.syncParked(sv.entry);
-    errdefer std.debug.print("hy4 ledger: parked {d} B before the cut, {d} B after, the seat at {d} of {d}\n", .{ parked, l.of(.parked), m.seats[0].req.pos, pos });
+    errdefer std.debug.print("hy4 ledger: parked {d} B before the cut, {d} B after, pool {d} -> {d} B, the seat at {d} of {d}\n", .{ parked, l.of(.parked), pool_before, mlx.engine.poolTotal(), m.seats[0].req.pos, pos });
     try testing.expectEqual(pos, m.seats[0].req.pos);
     try testing.expect(l.of(.parked) < parked);
+    try testing.expect(mlx.engine.poolTotal() < pool_before);
     try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
     var reply = try sv.request(turn.items, 4, &ssd);
     defer reply.deinit(a);
     try testing.expectEqual(@as(u32, 0), ssd);
     try testing.expect(sv.reused > 0);
+}
+
+test "hy4 ledger: cold miss on a taken larger LRU seat resets the evicted state at restoreEnd and shorter SSD hit does not keep evicted reach (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const hy4_prefix = @import("hy4_prefix.zig");
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const l = h.ld.config.static_ledger.?;
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(1);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+
+    // Prompt A: 600 tokens with a large 2048-token reply reserve; Prompt C: 540 tokens persisted on SSD.
+    const prompt_a = try a.alloc(u32, 600);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    const prompt_b = try a.alloc(u32, 20);
+    defer a.free(prompt_b);
+    for (prompt_b, 0..) |*t, i| t.* = ids[(i * 7 + 5) % ids.len];
+    const prompt_c = try a.alloc(u32, 540);
+    defer a.free(prompt_c);
+    for (prompt_c, 0..) |*t, i| t.* = ids[(i * 11 + 2) % ids.len];
+
+    // Part A: park conversation A with a large reserve on seat 0, then short unrelated prompt B takes seat 0 and
+    // cold-misses (slot.cache.step == 0) before cancelling prior to first forward.
+    {
+        const slot_a = try pendingSlot(&sv, prompt_a, 2048, null);
+        defer ended(&sv, slot_a);
+        try Served.scheduler.runPrefill(&sv.sch, slot_a);
+        const gen = &slot_a.legacy_gen.?;
+        const tot = try a.alloc(u32, prompt_a.len + gen.generated_ids.items.len);
+        defer a.free(tot);
+        @memcpy(tot[0..prompt_a.len], prompt_a);
+        @memcpy(tot[prompt_a.len..], gen.generated_ids.items);
+        sched.publishLive(&sv.sch, slot_a, &sv.entry.prefix_cache.?, tot);
+    }
+    try testing.expect(m.seats[0].req.pos >= prompt_a.len);
+    try testing.expect(l.of(.parked) > 0);
+
+    {
+        const slot_b = try pendingSlot(&sv, prompt_b, 4, null);
+        defer ended(&sv, slot_b);
+        try static_bill.admit(slot_b);
+        try testing.expect(sched.restoreTarget(slot_b, xfm) != null);
+        const r_b = slot_b.request.?.as(.hy4flash).?;
+        try testing.expect(r_b.pos >= prompt_a.len);
+        // Cold miss (slot_b.cache.step == 0): restoreEnd must reset the evicted seat's state before syncParked.
+        sched.restoreEnd(slot_b, xfm);
+        try testing.expectEqual(@as(usize, 0), r_b.pos);
+        try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(r_b));
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    }
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expect(l.committed() <= l.budget());
+
+    // Part B: persist a 520-token conversation C on SSD, park huge conversation A (reach >= 2600) on seat 0,
+    // then run restoreTarget + SSD lookup for shorter continuation C': evicted reach must NOT leak into restoreBegin.
+    var prompt_c_next: std.ArrayList(u32) = .empty;
+    defer prompt_c_next.deinit(a);
+    var ssd: u32 = 0;
+    {
+        var reply = try sv.request(prompt_c[0..520], 4, &ssd);
+        defer reply.deinit(a);
+        try prompt_c_next.appendSlice(a, prompt_c[0..520]);
+        try prompt_c_next.appendSlice(a, reply.items);
+        try prompt_c_next.appendSlice(a, prompt_c[520..]);
+    }
+    sv.releaseParked();
+    sv.entry.prefix_cache.?.disk.?.drainWriter();
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    {
+        const slot_a = try pendingSlot(&sv, prompt_a, 2048, null);
+        defer ended(&sv, slot_a);
+        try Served.scheduler.runPrefill(&sv.sch, slot_a);
+        const gen = &slot_a.legacy_gen.?;
+        const tot = try a.alloc(u32, prompt_a.len + gen.generated_ids.items.len);
+        defer a.free(tot);
+        @memcpy(tot[0..prompt_a.len], prompt_a);
+        @memcpy(tot[prompt_a.len..], gen.generated_ids.items);
+        sched.publishLive(&sv.sch, slot_a, &sv.entry.prefix_cache.?, tot);
+    }
+    const big_reach = m.seats[0].req.reach;
+    try testing.expect(big_reach >= prompt_a.len + 2048);
+
+    {
+        const slot_c = try pendingSlot(&sv, prompt_c_next.items, 4, null);
+        defer ended(&sv, slot_c);
+        try static_bill.admit(slot_c);
+        const target = sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
+        const r_c = slot_c.request.?.as(.hy4flash).?;
+        // Stale reach from evicted seat A must already be cleared/clamped before lookup runs restoreBegin.
+        try testing.expect(r_c.reach < big_reach);
+        const hc = &sv.entry.prefix_cache.?;
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false);
+        try testing.expect(res.matched >= @import("../kv_disk_cache.zig").MIN_PERSIST_TOKENS);
+        // restoreBegin must NOT have re-reserved the evicted seat's 2648-token reach.
+        try testing.expect(r_c.reach < big_reach);
+        sched.restoreEnd(slot_c, xfm);
+        try testing.expect(hy4_prefix.requestHeldBytes(r_c) <= slot_c.ledger.?.state());
+    }
+}
+
+test "hy4 ledger: a pool fault inside trimSeat and restoreEnd clears any latched MLX error and drops an unshrinkable oversized reserve (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const hy4_prefix = @import("hy4_prefix.zig");
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const l = h.ld.config.static_ledger.?;
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+
+    var turn: std.ArrayList(u32) = .empty;
+    defer turn.deinit(a);
+    try turn.appendSlice(a, ids[0..@min(ids.len, 40)]);
+    var ssd: u32 = 0;
+    {
+        var reply = try sv.request(turn.items, 8, &ssd);
+        defer reply.deinit(a);
+        try turn.appendSlice(a, reply.items);
+    }
+    // Park an oversized 2048-row reserve on seat 0.
+    try turn.append(a, ids[5]);
+    {
+        const slot = try pendingSlot(&sv, turn.items, 2048, null);
+        defer ended(&sv, slot);
+        try Served.scheduler.runPrefill(&sv.sch, slot);
+    }
+    try testing.expect(!mlx.errorPending());
+    // Sub-part A: fault inside trimSeat must not leave mlx.errorPending() latched.
+    mlx.fault.arm(1);
+    defer mlx.fault.disarm();
+    sched.releaseParked(sv.entry, .{ .bytes = 1, .prompt = turn.items });
+    const fired_trim = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expect(fired_trim);
+    try testing.expect(!mlx.errorPending());
+
+    // Sub-part B: faults inside restoreTarget and restoreEnd while shrinking an oversized reserve that exceeds the
+    // request's bill must clear any latched error, and restoreEnd must drop the unshrinkable oversized state (reset
+    // request, clear live record, zero slot.cache.step) instead of letting it escape `.parked` unbilled.
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    sv.releaseParked();
+    try m.setSeats(1);
+    defer {
+        sv.releaseParked();
+        m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    }
+    {
+        // Park at turn.items with a 32768-row reserve intact and a valid published live record.
+        const slot = try pendingSlot(&sv, turn.items, 32768, null);
+        defer ended(&sv, slot);
+        try Served.scheduler.runPrefill(&sv.sch, slot);
+        const gen = &slot.legacy_gen.?;
+        const tot = try a.alloc(u32, turn.items.len + gen.generated_ids.items.len);
+        defer a.free(tot);
+        @memcpy(tot[0..turn.items.len], turn.items);
+        @memcpy(tot[turn.items.len..], gen.generated_ids.items);
+        sched.publishLive(&sv.sch, slot, &sv.entry.prefix_cache.?, tot);
+    }
+    const oversized = l.of(.parked);
+    try testing.expect(oversized > 0);
+    try turn.append(a, ids[6]);
+    {
+        const slot = try pendingSlot(&sv, turn.items, 4, null);
+        defer ended(&sv, slot);
+        try static_bill.admit(slot);
+        try testing.expect(oversized > slot.ledger.?.state());
+        // Fault restoreTarget's pre-lookup shrink: error latch must be cleared and in-place continuation keeps the
+        // oversized reserve into restoreEnd.
+        mlx.fault.arm(1);
+        const target = sched.restoreTarget(slot, xfm) orelse return error.TestUnexpectedResult;
+        const fired_target = mlx.fault.didFire();
+        mlx.fault.disarm();
+        try testing.expect(fired_target);
+        try testing.expect(!mlx.errorPending());
+        const hc = &sv.entry.prefix_cache.?;
+        const res = try hc.lookupImpl(&slot.cache, &slot.moe_seq_offset, target.rec, xfm.s, slot.full_prompt, slot.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot), false);
+        try testing.expect(res.matched > 0 and slot.cache.step == res.matched);
+        const r = slot.request.?.as(.hy4flash).?;
+        try testing.expect(hy4_prefix.requestHeldBytes(r) > slot.ledger.?.state());
+        // Fault restoreEnd's shrink: latch must be cleared and the unshrinkable oversized reserve must be dropped.
+        mlx.fault.arm(1);
+        sched.restoreEnd(slot, xfm);
+        const fired_end = mlx.fault.didFire();
+        mlx.fault.disarm();
+        try testing.expect(fired_end);
+        try testing.expect(!mlx.errorPending());
+        try testing.expectEqual(@as(usize, 0), r.pos);
+        try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(r));
+        try testing.expectEqual(@as(usize, 0), slot.cache.step);
+        try testing.expectEqual(@as(usize, 0), hc.arch.hy4flash.recs[0].tokens.items.len);
+    }
 }
 
 test "hy4 ledger: the arena a load's chunk is chosen on is the arena it then holds, in whole pages (HY4_BF16_TINY, HY4_STQ_TINY)" {

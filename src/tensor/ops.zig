@@ -1024,7 +1024,9 @@ pub fn zeros(shape: []const c_int, dtype: Dtype) Error!*Tensor {
 /// A buffer of `shape` nothing has written: for rows a holder writes before it reads them (a row store's reserve), so
 /// no fill is paid for them. Under test the pool's poison shows a read of one.
 pub fn reserve(shape: []const c_int, dtype: Dtype) Error!*Tensor {
-    return core.freshForHost(dtype, shape);
+    const out = try core.freshForHost(dtype, shape);
+    out.store.known_zero = false;
+    return out;
 }
 
 /// `zeros` written by a GPU pass: arena bytes, none of the host ring's.

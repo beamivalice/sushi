@@ -849,8 +849,10 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
         _ = dsv41_model.lendFor(dsv, slotRequest(slot));
     }
     if (dsv.onEngine()) {
+        const had = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had);
         const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
-        dsv41_prefix.reserveRequest(dsv, slot.prompt_ids.len, slot.max_tokens, past_end) catch |e|
+        dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, past_end) catch |e|
             log.warn("[dsv41-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
     }
     return .{ .rec = prefix_arch.recurrent("dsv41", dsv), .log_tag = "[dsv41-prefix]" };
@@ -863,22 +865,56 @@ pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
     return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
 }
 
-/// A joined request's end, before its state parks on its seat (`Request.reset`): a record the state no longer backs
-/// goes first (`dsv41_prefix.dropOrphanRecord`).
+/// A joined request's end, before its state parks on its seat (`Request.reset`): empty, unpublished, errored, or
+/// orphan states park nothing (freeing `r.state` and clearing `live`, including any orphan prefill points).
 pub fn parkState(slot: *Slot) void {
     const r = slotRequest(slot) orelse return;
     // Only a joined request is seated.
     const seat = r.seat orelse return;
-    const hc = if (slot.model.prefix_cache) |*p| p else return;
-    dsv41_prefix.dropOrphanRecord(hc, seat, if (r.state) |*st| st else null);
+    const hc = if (slot.model.prefix_cache) |*p| p else {
+        r.dropState();
+        return;
+    };
+    const live = &hc.arch.dsv41.recs[seat];
+    const reusable = blk: {
+        if (slot.error_code != null) break :blk false;
+        const st = &(r.state orelse break :blk false);
+        if (st.n == 0 or !live.ready or live.state_id != st.id or live.tokens.len == 0) break :blk false;
+        const bound = @min(live.tokens.len, st.n);
+        for (live.points.items) |p| if (p.pos <= bound) break :blk true;
+        break :blk false;
+    };
+    if (!reusable) {
+        live.clear(hc.allocator);
+        const on_engine = if (r.model) |m| m.onEngine() else false;
+        const had_state = r.state != null;
+        r.dropState();
+        if (had_state and on_engine and mlx.engine.poolFree() > 0) mlx.engine.trim();
+        return;
+    }
+    if (live.open) {
+        live.dropPointsPast(hc.allocator, @min(live.tokens.len, r.state.?.n));
+        live.open = false;
+    }
 }
 
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
-/// The seat the request took is its own now, so the ledger's parked line lets go of it.
+/// On a cold miss (`slot.cache.step == 0`), any evicted seat state (or pre-lookup reserve) is reset and trimmed before
+/// `syncParked` lets `.parked` drop it.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const dsv = xfm.arch_state.dsv41.model orelse return;
     if (!dsv.serves_rows) return;
     std.debug.assert(dsv.bound == slotRequest(slot));
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
+    if (slot.cache.step == 0) {
+        if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+        dsv41_model.resetState(dsv);
+    }
+    if (dsv.onEngine() and mlx.engine.poolFree() > 0) {
+        mlx.engine.sync() catch {};
+        mlx.engine.trim();
+    }
     dsv41_model.unbindRows(dsv, null);
     @import("../static_bill.zig").syncParked(slot.model);
 }
@@ -1177,4 +1213,39 @@ test "dsv41 cleanupSlot parks exclusive request state before billing static ledg
     try testing.expect(m.dec_state != null);
     try testing.expectEqual(@as(u64, 0), l.of(.state));
     try testing.expectEqual(want_bytes, l.of(.parked));
+}
+
+test "dsv41 Request.deinit on a leased seated request clears m.lessee and seat.req.deinit never re-parks onto itself" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4 },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+    try dsv41_model.setSeats(m, 1);
+
+    var req: dsv41_model.Request = .{};
+    dsv41_model.takeSeat(m, &req, 0);
+    m.lessee = &req;
+    // Deinit directly (without reset) on a leased seated request must clear m.lessee and release seat.holder.
+    req.deinit();
+    try testing.expectEqual(@as(?*const dsv41_model.Request, null), m.lessee);
+    try testing.expectEqual(@as(?*dsv41_model.Request, null), m.seats[0].holder);
+    // Lending seat.req can leave seat.req.model set; m.deinit() -> seat.req.deinit() must not trip seat.holder == self.
+    m.seats[0].req.model = m;
 }

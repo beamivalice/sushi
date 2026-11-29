@@ -1026,6 +1026,11 @@ pub fn submit() !void {
     if (enabled) try core.submit();
 }
 
+/// Waits for every submitted and open engine pass to finish on the GPU.
+pub fn sync() !void {
+    if (enabled) try core.sync();
+}
+
 /// Waits only until the submitted pass that last wrote `a` completes, leaving later submitted passes running.
 pub fn waitWritten(a: A) !void {
     if (!enabled) return;

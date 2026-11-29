@@ -351,6 +351,8 @@ pub const Model = struct {
         seat.req.seat = r.seat;
         seat.req.model = null;
         r.model = self;
+        // Never carry the evicted conversation's `reach` into the new request's lookup (`restoreBegin` / `rollbackFrom`).
+        r.reach = 0;
     }
 
     /// `r`'s request ended: what it holds parks on its seat for the conversation's next turn, reserve included (the
@@ -360,12 +362,29 @@ pub const Model = struct {
     pub fn parkSeat(self: *Model, r: *Request) void {
         const seat = &self.seats[r.seat orelse return];
         std.debug.assert(seat.holder == r);
-        // One that never ran parks nothing.
-        if (r.pos == 0) r.reset();
+        // Open verify/mark holds unaccepted draft state; a request that never ran parks nothing.
+        if (r.verify != null or r.marked) {
+            if (r.verify) |*v| {
+                if (v.mark) |*mk| {
+                    const lent = self.lend(r);
+                    defer lent.end();
+                    self.dropMark(mk);
+                }
+                r.verify = null;
+            }
+            r.marked = false;
+            r.reset();
+        } else if (r.pos == 0) {
+            r.reset();
+        }
         if (self.bound == r) self.bound = null;
         seat.holder = null;
-        self.seat_clock += 1;
-        seat.used = self.seat_clock;
+        if (r.pos > 0) {
+            self.seat_clock += 1;
+            seat.used = self.seat_clock;
+        } else {
+            seat.turn = .{};
+        }
         std.mem.swap(Request, r, &seat.req);
         seat.req.model = null;
         r.seat = null;
@@ -2329,6 +2348,22 @@ pub const Model = struct {
                 req_.last_picks[l] = .{ .rows = kept[0].?, .keep = kept[1].? };
             };
         }
+    }
+
+    /// Whether any sparse layer's row/pooled store holds more capacity than a request of `reach` tokens bills.
+    pub fn storesExceed(self: *const Model, reach: usize) bool {
+        const req_ = self.reqConst();
+        const g: usize = self.config.indexer.group;
+        for (req_.state[0..self.config.layers], 0..) |*st, l| {
+            if (self.layers[l].indexer == null) continue;
+            if (st.rows) |r| {
+                if (!r.fitsBill(row_store.capBound(reach, rows_grow_div), self.s)) return true;
+            }
+            if (st.pooled) |p| {
+                if (reach / g == 0 or !p.fitsBill(row_store.capBound(reach / g, rows_grow_div), self.s)) return true;
+            }
+        }
+        return false;
     }
 
     /// Room for a request whose rows reach `reach`, made between its forwards: each sparse layer's rows and pooled keys
