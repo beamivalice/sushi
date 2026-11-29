@@ -98,6 +98,9 @@ const constTableAs = trunk_mod.constTableAs;
 const decodeProfileEnabled = trunk_mod.decodeProfileEnabled;
 const decodeRowsProjection = trunk_mod.decodeRowsProjection;
 const verify_moe = @import("../verify_moe.zig");
+
+/// Maximum summed verify tokens eligible for a single joined lm_head projection.
+pub const JOIN_LMHEAD_MAX_ROWS: c_int = 12;
 const diagEnvOn = trunk_mod.diagEnvOn;
 const diagEnvOnCached = trunk_mod.diagEnvOnCached;
 const fusedSdpa256Masked = qwen4_qsa_gather.fusedSdpa256Masked;
@@ -1284,32 +1287,36 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         if (live.seq_offset.* == 0) live.pos_base.* = pos_offset;
         if (pos_offset != live.pos_base.* + @as(c_int, @intCast(live.seq_offset.*))) return error.MtpPositionGap;
 
-        var token_ids = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(token_ids);
-        try mlx.check(mlx.mlx_reshape(&token_ids, token_ids_in, &[_]c_int{ batch, seq_len }, 2, self.s));
-        const e = try self.embedding(token_ids);
-        defer _ = mlx.mlx_array_free(e);
-        const en = try self.rmsNorm(e, m.pre_norm_emb);
-        defer _ = mlx.mlx_array_free(en);
-        const ep = try self.qmatmul(en, &m.fc_emb);
-        defer _ = mlx.mlx_array_free(ep);
-        const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden); // ONE rms over all hc*H
-        defer _ = mlx.mlx_array_free(hn);
-        const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
-        var hn4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(hn4);
-        try mlx.check(mlx.mlx_reshape(&hn4, hn, &shape4, 4, self.s));
-        const hp = try self.qmatmul(hn4, &m.fc_hid);
-        defer _ = mlx.mlx_array_free(hp);
-        var ep4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ep4);
-        try mlx.check(mlx.mlx_reshape(&ep4, ep, &[_]c_int{ batch, seq_len, 1, hidden }, 4, self.s));
-        var x4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(x4);
-        try mlx.check(mlx.mlx_add(&x4, hp, ep4, self.s));
-        var h = mlx.mlx_array_new();
+        var h = blk_in: {
+            var token_ids = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(token_ids);
+            try mlx.check(mlx.mlx_reshape(&token_ids, token_ids_in, &[_]c_int{ batch, seq_len }, 2, self.s));
+            const e = try self.embedding(token_ids);
+            defer _ = mlx.mlx_array_free(e);
+            const en = try self.rmsNorm(e, m.pre_norm_emb);
+            defer _ = mlx.mlx_array_free(en);
+            const ep = try self.qmatmul(en, &m.fc_emb);
+            defer _ = mlx.mlx_array_free(ep);
+            const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden); // ONE rms over all hc*H
+            defer _ = mlx.mlx_array_free(hn);
+            const shape4 = [_]c_int{ batch, seq_len, hc, hidden };
+            var hn4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(hn4);
+            try mlx.check(mlx.mlx_reshape(&hn4, hn, &shape4, 4, self.s));
+            const hp = try self.qmatmul(hn4, &m.fc_hid);
+            defer _ = mlx.mlx_array_free(hp);
+            var ep4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ep4);
+            try mlx.check(mlx.mlx_reshape(&ep4, ep, &[_]c_int{ batch, seq_len, 1, hidden }, 4, self.s));
+            var x4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x4);
+            try mlx.check(mlx.mlx_add(&x4, hp, ep4, self.s));
+            var reshaped = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(reshaped);
+            try mlx.check(mlx.mlx_reshape(&reshaped, x4, &[_]c_int{ batch, seq_len, hc * hidden }, 3, self.s));
+            break :blk_in reshaped;
+        };
         errdefer _ = mlx.mlx_array_free(h);
-        try mlx.check(mlx.mlx_reshape(&h, x4, &[_]c_int{ batch, seq_len, hc * hidden }, 3, self.s));
 
         var ctx: ForwardCtx = .{ .cache = live.cache, .moe_seq_offset = live.seq_offset, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
         if (mrope_ctx) |mc| {
@@ -1321,30 +1328,35 @@ fn qwen4MtpForwardSlot(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_p
         defer endMropeChunk(&ctx);
         const li: u32 = cfg.num_hidden_layers;
         const lw = &m.layer;
-        var pre = try qwen4_hc.hcRead(self, h, &lw.hc_attn.?, batch, seq_len);
-        defer pre.deinit();
-        const attn_out = switch (lw.attn) {
-            .full => |*fa| try qwen4AttnWith(self, &ctx, pre.mixed, fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill),
-            .linear => return error.MtpLayerNotAttention,
-        };
-        defer _ = mlx.mlx_array_free(attn_out);
-        h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, batch, seq_len);
-        var pre2 = try qwen4_hc.hcRead(self, h, &lw.hc_mlp.?, batch, seq_len);
-        defer pre2.deinit();
-        const mlp_out = switch (lw.mlp) {
-            .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
-            .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
-        };
-        defer _ = mlx.mlx_array_free(mlp_out);
-        h = try qwen4_hc.hcWrite(self, h, mlp_out, pre2.inj, batch, seq_len);
+        {
+            var pre = try qwen4_hc.hcRead(self, h, &lw.hc_attn.?, batch, seq_len);
+            defer pre.deinit();
+            const attn_out = switch (lw.attn) {
+                .full => |*fa| try qwen4AttnWith(self, &ctx, pre.mixed, fa, live.entry, li, @intCast(live.seq_offset.*), live.pos_base.*, batch, seq_len, is_prefill),
+                .linear => return error.MtpLayerNotAttention,
+            };
+            defer _ = mlx.mlx_array_free(attn_out);
+            h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, batch, seq_len);
+        }
+        {
+            var pre2 = try qwen4_hc.hcRead(self, h, &lw.hc_mlp.?, batch, seq_len);
+            defer pre2.deinit();
+            const mlp_out = switch (lw.mlp) {
+                .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
+                .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+            };
+            defer _ = mlx.mlx_array_free(mlp_out);
+            h = try qwen4_hc.hcWrite(self, h, mlp_out, pre2.inj, batch, seq_len);
+        }
         qwen4MtpAdvance(live.cache, live.seq_offset, seq_len);
 
-        // History append wants the stream and nothing else: the mixer read and
-        // the vocab-wide projection are pure, so skipping them is free.
+        // History append wants the KV/QSA update and nothing else: at wide widths (`appendHistory`)
+        // the caller immediately discards `stream`, so drop `h` inside the wide scope without a fixed copy.
         if (project == .none) {
             if (ex.plans) |p| {
-                if (seq_len > verify_max and p.wide_mtp_stream_fixed != null) {
-                    try qwen4_plan.keepInFixedOne(&p.wide_mtp_stream_fixed, &h, 1, self.s);
+                if (seq_len > verify_max) {
+                    _ = mlx.mlx_array_free(h);
+                    h = .{ .ctx = null };
                 } else {
                     try qwen4_plan.keepInFixedSlice(&p.mtp_stream_fixed[slot_idx], &p.mtp_stream_turn[slot_idx], &h, 1, self.s);
                 }
@@ -1425,6 +1437,11 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
     const t0 = std.Io.Timestamp.now(io, .awake);
     // The ONE env read: the built head carries its width from here on.
     const rc = (try mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.rerankCoarseBits())) orelse return false;
+    if (mlx.engine.isStream(self.s)) {
+        try model_mod.ownInPlace(rc.q.w);
+        try model_mod.ownInPlace(rc.q.s);
+        try model_mod.ownInPlace(rc.q.b);
+    }
     m.rerank = rc;
     const bytes = mtp_mod.rerankCoarseBytes(rc.rows, @intCast(self.config.hidden_size), rc.bits);
     const ms: u64 = @intCast(@divTrunc(t0.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms));
@@ -1761,7 +1778,7 @@ pub fn forwardQwen4VerifyRows(
                 lmhead_widths[i] = row.seq;
                 total += row.seq;
             }
-            join_lmhead = join_lmhead and total <= 12;
+            join_lmhead = join_lmhead and total <= JOIN_LMHEAD_MAX_ROWS;
         }
         var lmhead_inputs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
         defer for (lmhead_inputs[0..initialized]) |value| {
@@ -1827,12 +1844,12 @@ pub fn forwardQwen4VerifyRows(
             } else {
                 for (rows[0..initialized], 0..) |row, i| {
                     out_logits[i] = try self.lmHeadProject(lmhead_inputs[i], row.ctx.argmax_only);
-                    if (ex.plans) |p| try qwen4_plan.keepInFixed(&p.group_logits_fixed[i], &p.group_logits_turn[i], &out_logits[i], 1, self.s);
+                    if (ex.plans) |p| try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
                 }
             }
         } else if (ex.plans) |p| {
             for (0..initialized) |i| {
-                try qwen4_plan.keepInFixed(&p.group_logits_fixed[i], &p.group_logits_turn[i], &out_logits[i], 1, self.s);
+                try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
             }
         }
         if (ex.plans) |p| {
@@ -2057,7 +2074,7 @@ pub fn forwardQwen4DecodeRows(
         try qwen4_hc.flushDeferredPleGroup(self, ctxs);
         if (ex.plans) |p| {
             for (0..n) |i| {
-                try qwen4_plan.keepInFixed(&p.group_logits_fixed[i], &p.group_logits_turn[i], &lgs[i], 1, self.s);
+                try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &lgs[i], 1, self.s);
                 if (hidden_out) |hs| try qwen4_plan.keepInFixedSlice(&p.group_hidden_fixed[i], &p.group_hidden_turn[i], &hs[i], 1, self.s);
             }
         }
@@ -2105,22 +2122,26 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
 
         // Vision rows splice into the `hidden`-wide embeddings BEFORE the
         // hyper-connection tile (the reference masked_scatters, then repeats).
-        var emb = if (ctx.arch_ctx.qwen4.stream_in == null) try self.embedding(token_ids) else mlx.mlx_array_new();
-        if (ctx.arch_ctx.qwen4.stream_in == null) emb = try self.applyVisionEmbeddingsWith(ctx, emb, token_ids);
-        defer _ = mlx.mlx_array_free(emb);
-        const x_shape = if (ctx.arch_ctx.qwen4.stream_in == null) mlx.getShape(emb) else mlx.getShape(token_ids);
-        const batch: c_int = x_shape[0];
-        const seq_len: c_int = x_shape[1];
+        const x_dims = blk_h: {
+            var emb = if (ctx.arch_ctx.qwen4.stream_in == null) try self.embedding(token_ids) else mlx.mlx_array_new();
+            if (ctx.arch_ctx.qwen4.stream_in == null) emb = try self.applyVisionEmbeddingsWith(ctx, emb, token_ids);
+            defer _ = mlx.mlx_array_free(emb);
+            const x_shape = if (ctx.arch_ctx.qwen4.stream_in == null) mlx.getShape(emb) else mlx.getShape(token_ids);
+            const reps = [_]c_int{ 1, 1, hc };
+            var h_init = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h_init);
+            if (ctx.arch_ctx.qwen4.stream_in) |stream| {
+                try mlx.check(mlx.mlx_array_set(&h_init, stream));
+            } else {
+                try mlx.check(mlx.mlx_tile(&h_init, emb, &reps, 3, self.s));
+            }
+            break :blk_h .{ .batch = x_shape[0], .seq_len = x_shape[1], .h = h_init };
+        };
+        const batch: c_int = x_dims.batch;
+        const seq_len: c_int = x_dims.seq_len;
         const is_prefill = seq_len > 1;
-
-        const reps = [_]c_int{ 1, 1, hc };
-        var h = mlx.mlx_array_new();
+        var h = x_dims.h;
         errdefer _ = mlx.mlx_array_free(h);
-        if (ctx.arch_ctx.qwen4.stream_in) |stream| {
-            try mlx.check(mlx.mlx_array_set(&h, stream));
-        } else {
-            try mlx.check(mlx.mlx_tile(&h, emb, &reps, 3, self.s));
-        }
         if (self.arch_state.qwen4.stream_f32 or diagEnvOnCached(&qwen4_stream_f32_env, "QWEN4_STREAM_F32")) {
             var h32 = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_astype(&h32, h, .float32, self.s));
@@ -2191,27 +2212,29 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             }
 
             const si = qwen4Standin();
-            var pre: qwen4_hc.HcRead = if (si.hc) try qwen4_hc.hcReadStandin(self, h, batch, seq_len) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, batch, seq_len, &pending);
-            defer pre.deinit();
-            try prof.lap(pre.mixed, .hc_read);
-            const attn_out = switch (lw.attn) {
-                .linear => |*la| if (si.gdn) try standinRef(pre.mixed) else try gatedDeltaNet(self, pre.mixed, la, entry, layer_idx, batch, seq_len, is_prefill),
-                .full => |*fa| if (si.attn) try standinRef(pre.mixed) else try qwen4AttnWith(self, ctx, pre.mixed, fa, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill),
-            };
-            defer _ = mlx.mlx_array_free(attn_out);
-            try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
-            if (layer_idx == 3) if (qwen4_trace) |tr| {
-                Qwen4Trace.set(&tr.attn3_input, pre.mixed);
-                Qwen4Trace.set(&tr.attn3_out, attn_out);
-            };
-            if (layer_idx == 0) if (qwen4_trace) |tr| {
-                Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
-                Qwen4Trace.set(&tr.inj_attn, pre.inj);
-                Qwen4Trace.set(&tr.attn_out, attn_out);
-            };
-            if (si.hc) h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, batch, seq_len) else try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
-            if (prof.timing) try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
-            try prof.lap(h, .hc_write);
+            {
+                var pre: qwen4_hc.HcRead = if (si.hc) try qwen4_hc.hcReadStandin(self, h, batch, seq_len) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_attn.?, batch, seq_len, &pending);
+                defer pre.deinit();
+                try prof.lap(pre.mixed, .hc_read);
+                const attn_out = switch (lw.attn) {
+                    .linear => |*la| if (si.gdn) try standinRef(pre.mixed) else try gatedDeltaNet(self, pre.mixed, la, entry, layer_idx, batch, seq_len, is_prefill),
+                    .full => |*fa| if (si.attn) try standinRef(pre.mixed) else try qwen4AttnWith(self, ctx, pre.mixed, fa, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill),
+                };
+                defer _ = mlx.mlx_array_free(attn_out);
+                try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
+                if (layer_idx == 3) if (qwen4_trace) |tr| {
+                    Qwen4Trace.set(&tr.attn3_input, pre.mixed);
+                    Qwen4Trace.set(&tr.attn3_out, attn_out);
+                };
+                if (layer_idx == 0) if (qwen4_trace) |tr| {
+                    Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
+                    Qwen4Trace.set(&tr.inj_attn, pre.inj);
+                    Qwen4Trace.set(&tr.attn_out, attn_out);
+                };
+                if (si.hc) h = try qwen4_hc.hcWrite(self, h, attn_out, pre.inj, batch, seq_len) else try qwen4_hc.hcWriteOrDefer(self, &h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
+                if (prof.timing) try qwen4_hc.hcFlush(self, &h, batch, seq_len, &pending);
+                try prof.lap(h, .hc_write);
+            }
 
             var pre2: qwen4_hc.HcRead = if (si.hc) try qwen4_hc.hcReadStandin(self, h, batch, seq_len) else try qwen4_hc.hcReadPending(self, &h, &lw.hc_mlp.?, batch, seq_len, &pending);
             defer pre2.deinit();
@@ -2338,11 +2361,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                     }
                 }
                 if (ctx.arch_ctx.qwen4.capture_stream_all) |t| {
-                    if (seq_len > verify_max and p.wide_stream_fixed != null) {
-                        try qwen4_plan.keepInFixedOne(&p.wide_stream_fixed, t, 1, self.s);
-                    } else {
-                        try qwen4_plan.keepInFixedSlice(&p.stream_fixed, &p.stream_turn, t, 1, self.s);
-                    }
+                    try qwen4_plan.keepInFixedSlice(&p.stream_fixed, &p.stream_turn, t, 1, self.s);
                 }
             }
             break :blk final;
@@ -2359,6 +2378,8 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 try qwen4_plan.keepGlue(self, &logits);
             } else if (mlx.mlx_array_size(logits) <= self.config.vocab_size) {
                 try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &logits, 1, self.s);
+            } else if (seq_len > verify_max and p.final_span_logits_fixed != null) {
+                try qwen4_plan.keepInFixedOne(&p.final_span_logits_fixed, &logits, 1, self.s);
             } else {
                 try qwen4_plan.keepInFixedSlice(&p.verify_logits_fixed, &p.verify_logits_turn, &logits, 1, self.s);
             }
@@ -2371,11 +2392,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 }
             }
             if (ctx.arch_ctx.qwen4.capture_stream_all) |t| {
-                if (seq_len > verify_max and p.wide_stream_fixed != null) {
-                    try qwen4_plan.keepInFixedOne(&p.wide_stream_fixed, t, 1, self.s);
-                } else {
-                    try qwen4_plan.keepInFixedSlice(&p.stream_fixed, &p.stream_turn, t, 1, self.s);
-                }
+                try qwen4_plan.keepInFixedSlice(&p.stream_fixed, &p.stream_turn, t, 1, self.s);
             }
         }
         break :blk logits;
@@ -2437,15 +2454,17 @@ pub fn gatedFullAttnProjected(
     const given: ?*const AttnVerifyInputs = if (stacked) |*values| values else projected;
 
     // Q projection
-    const q_proj = if (given) |values| values.q else try self.qmatmul(x, &fa.q);
-    defer if (given == null) {
-        _ = mlx.mlx_array_free(q_proj);
+    var q_proj: ?mlx.mlx_array = if (given) |values| values.q else try self.qmatmul(x, &fa.q);
+    defer if (given == null) if (q_proj) |a| {
+        _ = mlx.mlx_array_free(a);
     };
 
     // With output gate: q_proj outputs [B, S, 2*H*D], split into queries + gate
     // Without: q_proj outputs [B, S, H*D], used directly as queries
-    var queries: mlx.mlx_array = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(queries);
+    var queries: ?mlx.mlx_array = mlx.mlx_array_new();
+    defer if (queries) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     var gate: mlx.mlx_array = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gate);
 
@@ -2457,14 +2476,14 @@ pub fn gatedFullAttnProjected(
         const q_gate_shape = [_]c_int{ batch, seq_len, h_count, hd * 2 };
         var q_gate_r = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_gate_r);
-        try mlx.check(mlx.mlx_reshape(&q_gate_r, q_proj, &q_gate_shape, 4, self.s));
+        try mlx.check(mlx.mlx_reshape(&q_gate_r, q_proj.?, &q_gate_shape, 4, self.s));
 
         var split_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(split_vec);
         try mlx.check(mlx.mlx_split(&split_vec, q_gate_r, 2, -1, self.s));
         if (mlx.mlx_vector_array_size(split_vec) != 2) return error.UnexpectedSplitCount;
 
-        try mlx.check(mlx.mlx_vector_array_get(&queries, split_vec, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&queries.?, split_vec, 0));
 
         // The gate STAYS 4-D: flattening the split view here merges the
         // head axis across the packed q/gate interleave — a REAL Copy
@@ -2474,38 +2493,54 @@ pub fn gatedFullAttnProjected(
         try mlx.check(mlx.mlx_vector_array_get(&gate, split_vec, 1));
     } else {
         const q_shape = [_]c_int{ batch, seq_len, h_count, hd };
-        try mlx.check(mlx.mlx_reshape(&queries, q_proj, &q_shape, 4, self.s));
+        try mlx.check(mlx.mlx_reshape(&queries.?, q_proj.?, &q_shape, 4, self.s));
     }
 
     // K, V projections
-    const k_proj = if (given) |values| values.k else try self.qmatmul(x, &fa.k);
-    defer if (given == null) {
-        _ = mlx.mlx_array_free(k_proj);
+    var k_proj: ?mlx.mlx_array = if (given) |values| values.k else try self.qmatmul(x, &fa.k);
+    defer if (given == null) if (k_proj) |a| {
+        _ = mlx.mlx_array_free(a);
     };
-    const v_proj = if (given) |values| values.v else try self.qmatmul(x, &fa.v);
-    defer if (given == null) {
-        _ = mlx.mlx_array_free(v_proj);
+    var v_proj: ?mlx.mlx_array = if (given) |values| values.v else try self.qmatmul(x, &fa.v);
+    defer if (given == null) if (v_proj) |a| {
+        _ = mlx.mlx_array_free(a);
     };
 
     if (layer == 3) if (qwen4_trace) |tr| {
-        Qwen4Trace.set(&tr.q3_raw, q_proj);
-        Qwen4Trace.set(&tr.k3_raw, k_proj);
-        Qwen4Trace.set(&tr.v3_raw, v_proj);
+        Qwen4Trace.set(&tr.q3_raw, q_proj.?);
+        Qwen4Trace.set(&tr.k3_raw, k_proj.?);
+        Qwen4Trace.set(&tr.v3_raw, v_proj.?);
         Qwen4Trace.set(&tr.gate3, gate);
     };
+    if (given == null and cfg.attn_output_gate) {
+        _ = mlx.mlx_array_free(q_proj.?);
+        q_proj = null;
+    }
     const kv_shape = [_]c_int{ batch, seq_len, kv_h, hd };
-    var k_r = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_r);
-    var v_r = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v_r);
-    try mlx.check(mlx.mlx_reshape(&k_r, k_proj, &kv_shape, 4, self.s));
-    try mlx.check(mlx.mlx_reshape(&v_r, v_proj, &kv_shape, 4, self.s));
+    var k_r: ?mlx.mlx_array = mlx.mlx_array_new();
+    defer if (k_r) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var v_r: ?mlx.mlx_array = mlx.mlx_array_new();
+    defer if (v_r) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try mlx.check(mlx.mlx_reshape(&k_r.?, k_proj.?, &kv_shape, 4, self.s));
+    try mlx.check(mlx.mlx_reshape(&v_r.?, v_proj.?, &kv_shape, 4, self.s));
 
     // V transpose (independent of the q/k chain).
     const perm = [_]c_int{ 0, 2, 1, 3 };
-    var v_t = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(v_t);
-    try mlx.check(mlx.mlx_transpose_axes(&v_t, v_r, &perm, 4, self.s));
+    var v_t: ?mlx.mlx_array = mlx.mlx_array_new();
+    defer if (v_t) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try mlx.check(mlx.mlx_transpose_axes(&v_t.?, v_r.?, &perm, 4, self.s));
+    _ = mlx.mlx_array_free(v_r.?);
+    v_r = null;
+    if (given == null) {
+        _ = mlx.mlx_array_free(v_proj.?);
+        v_proj = null;
+    }
 
     // Fused decode QK-norm+RoPE (hd-128 partial-rotary):
     // one dispatch replaces per-head RMSNorm → transpose → partial RoPE for
@@ -2533,8 +2568,10 @@ pub fn gatedFullAttnProjected(
     const rope_mscale: f32 = if (use_yarn) self.config.yarn_attention_factor else 1.0;
     var q_rope = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q_rope);
-    var k_rope = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k_rope);
+    var k_rope: ?mlx.mlx_array = mlx.mlx_array_new();
+    defer if (k_rope) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     var fused_qk = false;
     if (batch == 1 and seq_len == 1 and hd == 128 and ctx.arch_ctx.qwen4.mrope_cos_cur == null and
         fa.q_norm.ctx != null and fa.k_norm.ctx != null and
@@ -2543,12 +2580,12 @@ pub fn gatedFullAttnProjected(
         const eff_off: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
         const angles = qkAngleFor(self, rope_family, rope_dims, rope_base, rope_freqs, eff_off, 1.0) catch break :blk;
         const ms: ?mlx.mlx_array = if (use_yarn)
-            try constTableAs(self.yarn_mscale.?, mlx.mlx_array_dtype(queries), &self.yarn_mscale_cast, self.s)
+            try constTableAs(self.yarn_mscale.?, mlx.mlx_array_dtype(queries.?), &self.yarn_mscale_cast, self.s)
         else
             null;
-        const pair = (try fusedQkNormRope(self.s, queries, k_r, fa.q_norm, fa.k_norm, angles, ms, self.rms_eps_arr, h_count, kv_h, rope_dims)) orelse break :blk;
+        const pair = (try fusedQkNormRope(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, ms, self.rms_eps_arr, h_count, kv_h, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
-        _ = mlx.mlx_array_free(k_rope);
+        _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
         k_rope = pair[1];
         fused_qk = true;
@@ -2564,18 +2601,18 @@ pub fn gatedFullAttnProjected(
         // rotated slice, so folding it into the angle rows scales exactly the
         // rotation and nothing else (the pass-through dims never appear).
         const angles = try self.qkAngleRowsFor(rope_family, rope_dims, rope_base, rope_freqs, eff_off, seq_len, rope_mscale);
-        const pair = (try fusedQkNormRope256(self.s, queries, k_r, fa.q_norm, fa.k_norm, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
+        const pair = (try fusedQkNormRope256(self.s, queries.?, k_r.?, fa.q_norm, fa.k_norm, angles, self.rms_eps_arr, h_count, kv_h, seq_len, rope_dims)) orelse break :blk;
         _ = mlx.mlx_array_free(q_rope);
-        _ = mlx.mlx_array_free(k_rope);
+        _ = mlx.mlx_array_free(k_rope.?);
         q_rope = pair[0];
         k_rope = pair[1];
         fused_qk = true;
     }
     if (!fused_qk) {
         // Q/K norms
-        const q_normed = try self.rmsNorm(queries, fa.q_norm);
+        const q_normed = try self.rmsNorm(queries.?, fa.q_norm);
         defer _ = mlx.mlx_array_free(q_normed);
-        const k_normed = try self.rmsNorm(k_r, fa.k_norm);
+        const k_normed = try self.rmsNorm(k_r.?, fa.k_norm);
         defer _ = mlx.mlx_array_free(k_normed);
 
         // Transpose to [B, H, S, D]
@@ -2596,7 +2633,7 @@ pub fn gatedFullAttnProjected(
         if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
             const sin = ctx.arch_ctx.qwen4.mrope_sin_cur.?;
             _ = mlx.mlx_array_free(q_rope);
-            _ = mlx.mlx_array_free(k_rope);
+            _ = mlx.mlx_array_free(k_rope.?);
             q_rope = try self.applyMrope(q_t, cos, sin, rope_dims);
             k_rope = try self.applyMrope(k_t, cos, sin, rope_dims);
         } else if (ctx.batch_rope_offsets) |off_arr| {
@@ -2604,15 +2641,30 @@ pub fn gatedFullAttnProjected(
             // offset is an [N] array, not a scalar. The driver already
             // folded each slot's M-RoPE delta into it.
             try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope, q_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
-            try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope, k_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
-            if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope);
+            try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope.?, k_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
+            if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope.?);
         } else {
             const eff_offset: c_int = offset + (if (ctx.arch_ctx.qwen4.mrope_pos != null) ctx.arch_ctx.qwen4.mrope_delta else 0);
             try mlx.check(mlx.mlx_fast_rope(&q_rope, q_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
-            try mlx.check(mlx.mlx_fast_rope(&k_rope, k_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
-            if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope);
+            try mlx.check(mlx.mlx_fast_rope(&k_rope.?, k_t, rope_dims, false, rope_base, 1.0, eff_offset, rope_freqs, self.s));
+            if (use_yarn) try yarnScaleQK(self, &q_rope, &k_rope.?);
         }
     }
+    // Release pre-RoPE Q/K intermediates before KV update and dense/sparse attention.
+    _ = mlx.mlx_array_free(queries.?);
+    queries = null;
+    if (given == null) {
+        if (q_proj) |a| {
+            _ = mlx.mlx_array_free(a);
+            q_proj = null;
+        }
+        if (k_proj) |a| {
+            _ = mlx.mlx_array_free(a);
+            k_proj = null;
+        }
+    }
+    _ = mlx.mlx_array_free(k_r.?);
+    k_r = null;
 
     // Batched decode: each slot owns its own KV cache and its own kv_len,
     // so the update happens per slot at B=1 (a slice of the stacked k/v)
@@ -2626,14 +2678,18 @@ pub fn gatedFullAttnProjected(
             var cache_buf: [MAX_BATCH_ROWS]*KVCache = undefined;
             for (slots, 0..) |slot_ctx, i| cache_buf[i] = slot_ctx.cache;
             try KVCache.appendFromStacked(
-                k_rope,
-                v_t,
+                k_rope.?,
+                v_t.?,
                 cache_buf[0..slots.len],
                 layer,
                 self.s,
                 0,
                 self.batched_kv_append_override orelse true,
             );
+            _ = mlx.mlx_array_free(k_rope.?);
+            k_rope = null;
+            _ = mlx.mlx_array_free(v_t.?);
+            v_t = null;
 
             if (try qwen4_qsa.qsaBatchedAttn(self, ctx, slots, q_rope, layer, seq_len, attn_scale)) |gathered| {
                 _ = mlx.mlx_array_free(attn_out_b);
@@ -2683,17 +2739,21 @@ pub fn gatedFullAttnProjected(
     }
 
     // Each arm that reads the dense pair builds it (`dense`): the packed gathers read only the quant triples.
-    var kv_view = try cache.updatePacked(layer, k_rope, v_t, self.s, 0);
+    var kv_view = try cache.updatePacked(layer, k_rope.?, v_t.?, self.s, 0);
     defer kv_view.deinit();
     const kv_len = kv_view.kShape()[2];
     if (layer == 3) if (qwen4_trace) |tr| {
         try kv_view.dense(self.s);
         Qwen4Trace.set(&tr.q3_rope, q_rope);
-        Qwen4Trace.set(&tr.k3_rope, k_rope);
-        Qwen4Trace.set(&tr.v3_t, v_t);
+        Qwen4Trace.set(&tr.k3_rope, k_rope.?);
+        Qwen4Trace.set(&tr.v3_t, v_t.?);
         Qwen4Trace.set(&tr.kv3_k, kv_view.k);
         Qwen4Trace.set(&tr.kv3_v, kv_view.v);
     };
+    _ = mlx.mlx_array_free(k_rope.?);
+    k_rope = null;
+    _ = mlx.mlx_array_free(v_t.?);
+    v_t = null;
 
     // Attention
     var attn_out = mlx.mlx_array_new();
@@ -4480,7 +4540,7 @@ pub fn forwardMoeBatchedDecode(
             for (out_lgs) |a| _ = mlx.mlx_array_free(a);
             self.allocator.free(out_lgs);
         }
-        if (ex.plans) |p| for (out_lgs, 0..) |*a, i| try qwen4_plan.keepInFixed(&p.group_logits_fixed[i], &p.group_logits_turn[i], a, 1, self.s);
+        if (ex.plans) |p| for (out_lgs) |*a| try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, a, 1, self.s);
         break :blk out_lgs;
     };
     errdefer {

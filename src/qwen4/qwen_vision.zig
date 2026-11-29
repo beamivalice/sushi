@@ -166,6 +166,14 @@ const Load = struct {
             return;
         }
         q.* = try common.requantize(w.*, group, self.s);
+        if (mlx.engine.isStream(self.s)) {
+            if (q.*) |*lin| {
+                const model = @import("../model.zig");
+                try model.ownInPlace(lin.w);
+                try model.ownInPlace(lin.scales);
+                try model.ownInPlace(lin.biases);
+            }
+        }
         _ = mlx.mlx_array_free(weights.take(key).?);
         w.* = .{ .ctx = null };
         self.linears += 1;
@@ -275,6 +283,7 @@ pub const QwenVision = struct {
                     try mlx.check(mlx.mlx_reshape(&patch_w, transposed, &flat_shape, 2, s));
                     // The flattened copy replaces the stored weight, which the resident bill names once.
                     try mlx.check(mlx.mlx_array_eval(patch_w));
+                    if (mlx.engine.isStream(s)) try @import("../model.zig").ownInPlace(patch_w);
                     if (weights.take(fmtKey(&kbuf, prefix, "patch_embed.proj.weight"))) |stored| _ = mlx.mlx_array_free(stored);
                 },
                 // Already [out, C, kT, ps, ps] — flatten as-is.

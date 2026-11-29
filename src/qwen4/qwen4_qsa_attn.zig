@@ -125,6 +125,10 @@ pub var qsa_attn_packed_max_s_override: ?c_int = null;
 /// dense gather is cheaper (measured crossover, 4k-256k keys).
 pub const QSA_PACKED_GATHER_MAX_REUSE: u64 = 4;
 
+/// Maximum KV length a full-attention layer may dequantize dense before gathering in place from the packed cache:
+/// caps per-layer BF16 KV rebuild scratch at 128 MiB (64k tokens on Qwen4) instead of 2 GiB at 1M context.
+pub const QSA_DENSE_REBUILD_MAX_KV: c_int = 65_536;
+
 /// Rows a QSA forward of width `fwd` on a packed cache can rebuild: the dense span below the
 /// indexer budget (plus a verify block's cut rows), and past the split-K widths every cache the
 /// packed gather declines. Null = the packed arms are switched off: the whole cache rebuilds.

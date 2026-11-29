@@ -145,6 +145,11 @@ pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
         layer_weights.appendStructArrays(vec, h);
         layer_weights.appendStructArrays(vec, &h.mixer);
         layer_weights.appendLayerWeights(vec, &h.layer);
+        if (h.rerank) |*rc| {
+            for ([_]mlx.mlx_array{ rc.q.w, rc.q.s, rc.q.b }) |arr| if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+            };
+        }
         for (h.owned) |arr| if (arr.ctx != null) {
             _ = mlx.mlx_vector_array_append_value(vec, arr);
         };

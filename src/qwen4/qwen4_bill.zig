@@ -11,7 +11,8 @@ const qwen4_qsa_gather = @import("qwen4_qsa_gather.zig");
 const qwen4_gdn = @import("qwen4_gdn.zig");
 const ledger = @import("../ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
-const round_cost = @import("../round_cost.zig");
+const kv_disk_cache = @import("../kv_disk_cache.zig");
+const mtp_mod = @import("../mtp.zig");
 const prefill_plan = @import("../prefill_plan.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 
@@ -48,8 +49,9 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const linear_layers: u64 = @as(u64, config.num_hidden_layers) -| attn_layers;
     const trunk_kv = bills.kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits);
     const has_qsa = config.indexer_budget > 0 and config.indexer_head_dim > 0;
-    // `qwen4_store.ensureQsaLayerFixed` allocates primary + alt QSA pooled banks and raw key rings per layer.
-    const trunk_qsa = 2 *| config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
+    // `qwen4_store.ensureQsaLayerFixed` allocates one sole `qsa_pooled_buf` per layer (no `qsa_pooled_alt`)
+    // plus primary and alt raw key rings (`qsa_key_buf` + `qsa_key_alt`).
+    const trunk_qsa = config.qsaHistoryBytesPerToken() +| config.qsaScoreBankBytesPerToken();
     const has_mtp = bills.mtpHeadDefaultOn(config);
     const head_bits: u64 = if (has_mtp and qwen4_forward.mtpHeadKvQuantEnabled()) kv_bits else 16;
     const head_kv = if (has_mtp and attn_layers > 0) bills.kvBytesPerTokenAtBits(config.kvBytesPerToken() / attn_layers, head_bits) else 0;
@@ -60,7 +62,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 
     const kv_floor = kv_cache.KVCache.chunk_step *| (trunk_kv +| head_kv);
     const has_score = config.qsaScoreBankBytesPerToken() > 0;
-    const qsa_blk_row = if (has_qsa) 2 *| config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) * 4 else 0) else 0;
+    const qsa_blk_row = if (has_qsa) config.qsaPooledRowBytes() +| (if (has_score) @as(u64, config.indexer_head_dim) * 4 else 0) else 0;
     const qsa_layers = attn_layers + @as(u64, if (has_mtp) 1 else 0);
     const qsa_floor = kv_cache.KVCache.chunk_step *| qsa_layers *| qsa_blk_row;
     const qsa_rings = 2 *| (config.qsaRingBytes() +| (if (has_mtp) headQsaRing(config) orelse 0 else 0));
@@ -78,17 +80,18 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const ple_width: u64 = @as(u64, config.hc_count) *| config.hidden_size;
     const ple_bytes: u64 = if (config.ple_layer_idx >= 0) ple_state_len *| ple_width *| 2 else 0;
     const ple_pairs: u64 = 2 *| ple_bytes;
-    const max_verify: u64 = @intCast(round_cost.MAX_WIDTH);
-    const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (max_verify *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 2 *| max_verify *| hv *| 2) +|
+    const max_verify: u64 = @intCast(mtp_mod.MAX_DEPTH + 1);
+    const spec_state_slots: u64 = if (has_mtp) qwen4_gdn.specStateSlotsFor(config) else 0;
+    const spec_bytes: u64 = if (!has_mtp) 0 else linear_layers *| (spec_state_slots *| state_bytes +| (kernel - 1 + max_verify) *| conv_dim *| 2 +| 2 *| max_verify *| hv *| 2) +|
         (if (config.ple_layer_idx >= 0) (ple_state_len + max_verify) *| ple_width *| 2 else 0);
 
     const kv_bufs: u64 = @as(u64, if (kv_bits >= 16) 2 else 6) * attn_layers +
         (if (has_mtp) @as(u64, if (head_bits >= 16) 2 else 6) else 0);
     const qsa_bufs: u64 = if (has_qsa)
-        qsa_layers * (4 + @as(u64, if (has_score) 1 else 0))
+        qsa_layers * (3 + @as(u64, if (has_score) 1 else 0))
     else
         0;
-    const ssm_bufs: u64 = linear_layers * (4 + @as(u64, if (has_mtp) 4 else 0)) +
+    const ssm_bufs: u64 = linear_layers * (4 + (if (has_mtp) @as(u64, 3) + @intFromBool(spec_state_slots > 0) else @as(u64, 0))) +
         (if (config.ple_layer_idx >= 0) @as(u64, if (has_mtp) 3 else 2) else 0);
 
     const fixed_raw = kv_floor +| qsa_floor +| qsa_rings +| ssm_pairs +| ple_pairs +| spec_bytes +| max_verify *| raw_rate;
@@ -101,14 +104,18 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
     const disk_on = stride > 0 and bills.diskTierOn(config) and !bills.launch_state.prefix_cache_ram_enabled;
     const copy_cap: u64 = if (disk_on) bills.launch_state.disk_writer_permit_bytes else 0;
-    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap + 1 else if (bills.launch_state.ssm_checkpoint_max > 0) @as(u64, bills.launch_state.ssm_checkpoint_max) + 1 else 0;
+    // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous
+    // checkpoints (pre-thin or with 1 thought point during decode) is `SSM_RESIDENT_MAX`, never `SSM_RESIDENT_MAX + 1`.
+    const cp_max: u64 = if (per_cp == 0 or stride == 0) 0 else if (residentCheckpointCap(config)) |cap| cap else if (bills.launch_state.ssm_checkpoint_max > 0) @as(u64, bills.launch_state.ssm_checkpoint_max) + 1 else 0;
     const points = cp_max *| per_cp +| (if (per_cp > 0 and stride > 0) config.qsaRingBytes() else 0);
+    const persist_from: u64 = if (disk_on) kv_disk_cache.MIN_PERSIST_TOKENS else 0;
 
     return .{
         .per_token = rate,
         .fixed = fixed,
         .points = points,
         .copy_cap = copy_cap,
+        .persist_from = persist_from,
     };
 }
 

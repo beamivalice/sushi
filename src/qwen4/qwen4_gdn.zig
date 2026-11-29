@@ -503,6 +503,25 @@ pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
     return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse (seq_len == 2));
 }
 
+/// Exact number of recurrent states `spec_state_fixed` must hold per linear layer for speculative verify.
+/// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), both solo and joined
+/// verify run `gdn_decode.stepFold` (emitting `seq - 1` states) at folded widths and `gdn_decode.step` +
+/// `Replay` (0 extra state slots) at wider widths up to `mtp.MAX_DEPTH + 1`.
+pub fn specStateSlotsFor(cfg: *const @import("../model.zig").ModelConfig) u64 {
+    const verify_max: c_int = @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
+    const fused_ok = cfg.linear_conv_kernel_dim == 4 and !cfg.kda_vector_gate and
+        cfg.linear_key_head_dim == 128 and cfg.linear_value_head_dim == 128 and
+        cfg.linear_num_key_heads >= 1 and cfg.linear_num_value_heads % cfg.linear_num_key_heads == 0 and
+        verify_max <= gdn_decode.MAX_SEQ and gdnDecodeRecurEnabled();
+    if (!fused_ok) return @intCast(verify_max);
+    var slots: u64 = 0;
+    var rows: c_int = 2;
+    while (rows <= verify_max) : (rows += 1) {
+        if (gdnVerifyFoldFor(rows)) slots = @max(slots, @as(u64, @intCast(rows - 1)));
+    }
+    return slots;
+}
+
 pub var gdn_check_env: ?bool = null;
 
 /// `gdn_decode.step` + the norm-gate in place of prework -> recurrence -> norm-gate, so it
@@ -2807,8 +2826,8 @@ pub fn gatedDeltaNetProjected(
     }
 
     // Port of mlx-serve #517: prework + recurrence in one dispatch, then the norm-gate,
-    // at decode (S=1) and capturing verify widths (S 2..8); the chain below otherwise.
-    if (batch == 1 and (projected == null or !self.spec_capture_ssm) and kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
+    // at decode (S=1) and capturing verify widths (solo and joined, S 2..MAX_SEQ); the chain below otherwise.
+    if (batch == 1 and kernel == 4 and ssm.initialized and ssm.conv_state.ctx != null and
         ssm.ssm_state.ctx != null and (if (self.spec_capture_ssm) seq_len >= 2 else seq_len == 1) and
         !cfg.kda_vector_gate and !qwen4Standin().gdn_recur and
         !diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK") and gdnDecodeRecurEnabled())

@@ -852,10 +852,12 @@ pub fn warmPackedGather(xfm: *Trunk) !void {
     try mlx.check(mlx.mlx_array_eval(out));
 }
 
-/// Past the split-K widths: gather the packed cache in place, or from its rebuild when the
-/// chunk's rows would re-dequantize each row more often than a rebuild does once.
+/// Past the split-K widths: gather the packed cache in place when the cache exceeds the dense
+/// rebuild cap (`QSA_DENSE_REBUILD_MAX_KV`) or when each packed row is staged at most
+/// `QSA_PACKED_GATHER_MAX_REUSE` times.
 pub fn qsaPackedGatherServes(seq_len: c_int, kv: c_int, kb: c_int, ratio: c_int) bool {
     if (seq_len <= 0 or kv <= 0 or kb <= 0 or ratio <= 0) return false;
+    if (kv > qwen4_qsa_attn.QSA_DENSE_REBUILD_MAX_KV) return true;
     const staged: u64 = @as(u64, @intCast(seq_len)) * @as(u64, @intCast(kb)) * @as(u64, @intCast(ratio));
     return staged <= QSA_PACKED_GATHER_MAX_REUSE * @as(u64, @intCast(kv));
 }

@@ -1937,6 +1937,9 @@ test "qsa packed gather: serves while each packed row is staged at most 4 times 
     try std.testing.expect(!qsaPackedGatherServes(128, 32768, 512, 4));
     try std.testing.expect(!qsaPackedGatherServes(64, 8192, 512, 4));
     try std.testing.expect(!qsaPackedGatherServes(8192, 65536, 512, 4));
+    // Above QSA_DENSE_REBUILD_MAX_KV, packed gather always serves so prefill never dequantizes long KV dense.
+    try std.testing.expect(qsaPackedGatherServes(4096, 131_072, 512, 4));
+    try std.testing.expect(qsaPackedGatherServes(4096, 1_048_576, 512, 4));
 }
 
 /// A unit test's cache stands for one request whose end lies past every row the test writes: the +25% policy alone

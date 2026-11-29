@@ -4422,6 +4422,13 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
 
     interleave_ctx.chunk_sw = io_util.Stopwatch.init(sch.io);
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
+    // In SSD-only mode (RAM prefix cache off), a request whose entire reach (prompt + max_tokens) sits below
+    // `MIN_PERSIST_TOKENS` can never be persisted to SSD nor retained in RAM, so skip taking throwaway checkpoints.
+    if (slot.model.prefix_cache) |*hc| {
+        if (!hc.ram_enabled and hc.disk != null and slot.full_prompt.len +| slot.max_tokens < kv_disk_cache.MIN_PERSIST_TOKENS) {
+            cp_stride = 0;
+        }
+    }
     const write_through_on = writeThroughArmed(slot, prefill_tokens.len);
     cp_max = ssmCheckpointCap(slot, cp_max, write_through_on);
     // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.

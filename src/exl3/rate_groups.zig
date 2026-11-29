@@ -2405,28 +2405,49 @@ const PlaneSource = union(enum) {
         };
     }
 
-    /// The gate and up planes of every pool, uncombined.
-    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: mlx.mlx_array, xu: mlx.mlx_array, w: *const GroupWindows, win: c_int) !GateUp {
+    /// The gate and up planes of every pool, uncombined. Frees `xg`/`xu` as soon as each GEMM finishes.
+    fn gateUp(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?mlx.mlx_array, xu: *?mlx.mlx_array, w: *const GroupWindows, win: c_int) !GateUp {
         switch (self) {
             .filled => |f| {
-                var gate = try gemmPlanes(s, xg, rb, 0, w, win, if (f.early) |e| &e.gate else null);
+                var gate = try gemmPlanes(s, xg.*.?, rb, 0, w, win, if (f.early) |e| &e.gate else null);
                 errdefer gate.deinit();
-                return .{ .gate = gate, .up = try gemmPlanes(s, xu, rb, 1, w, win, if (f.early) |e| &e.up else null) };
+                _ = mlx.mlx_array_free(xg.*.?);
+                xg.* = null;
+                const up = try gemmPlanes(s, xu.*.?, rb, 1, w, win, if (f.early) |e| &e.up else null);
+                _ = mlx.mlx_array_free(xu.*.?);
+                xu.* = null;
+                return .{ .gate = gate, .up = up };
             },
-            .staged => |st| return gateUpStaged(s, xg, xu, rb, w, win, st),
+            .staged => |st| {
+                const res = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
+                _ = mlx.mlx_array_free(xg.*.?);
+                xg.* = null;
+                _ = mlx.mlx_array_free(xu.*.?);
+                xu.* = null;
+                return res;
+            },
         }
     }
 
-    /// The gate and up planes, each combined into one.
-    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: mlx.mlx_array, xu: mlx.mlx_array, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
+    /// The gate and up planes, each combined into one. Frees `xg`/`xu` as soon as each GEMM finishes.
+    fn gateUpCombined(self: PlaneSource, s: mlx.mlx_stream, rb: *const Ragged, xg: *?mlx.mlx_array, xu: *?mlx.mlx_array, sorted: mlx.mlx_array, w: *const GroupWindows, win: c_int) !struct { gate: mlx.mlx_array, up: mlx.mlx_array } {
         switch (self) {
             .filled => |f| {
-                const g = try groupedGemm(s, xg, rb, 0, sorted, w, win, if (f.early) |e| &e.gate else null);
+                const g = try groupedGemm(s, xg.*.?, rb, 0, sorted, w, win, if (f.early) |e| &e.gate else null);
                 errdefer _ = mlx.mlx_array_free(g);
-                return .{ .gate = g, .up = try groupedGemm(s, xu, rb, 1, sorted, w, win, if (f.early) |e| &e.up else null) };
+                _ = mlx.mlx_array_free(xg.*.?);
+                xg.* = null;
+                const u = try groupedGemm(s, xu.*.?, rb, 1, sorted, w, win, if (f.early) |e| &e.up else null);
+                _ = mlx.mlx_array_free(xu.*.?);
+                xu.* = null;
+                return .{ .gate = g, .up = u };
             },
             .staged => |st| {
-                var planes = try gateUpStaged(s, xg, xu, rb, w, win, st);
+                var planes = try gateUpStaged(s, xg.*.?, xu.*.?, rb, w, win, st);
+                _ = mlx.mlx_array_free(xg.*.?);
+                xg.* = null;
+                _ = mlx.mlx_array_free(xu.*.?);
+                xu.* = null;
                 defer planes.gate.deinit();
                 defer planes.up.deinit();
                 const g = try combinedPlane(s, &planes.gate, sorted, rb);
@@ -2476,14 +2497,34 @@ fn moePrefillFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSource, slots: 
     var sw = try sortAndWindows(s, rb, slots, n, win);
     defer sw.deinit();
     const prep = try kernels.pairPrepareFromTokens(s, x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i, rb.hidden, n, topk);
-    defer _ = mlx.mlx_array_free(prep[0]);
-    defer _ = mlx.mlx_array_free(prep[1]);
-    const gu = try src.gateUpCombined(s, rb, prep[0], prep[1], sw.sorted, &sw.w, win);
-    defer _ = mlx.mlx_array_free(gu.gate);
-    defer _ = mlx.mlx_array_free(gu.up);
-    const mid = try kernels.midSwigluPrepWithLimit(s, gu.gate, gu.up, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit);
-    defer _ = mlx.mlx_array_free(mid);
-    const d = try groupedGemm(s, mid, rb, 2, sw.sorted, &sw.w, win, null);
+    var prep0: ?mlx.mlx_array = prep[0];
+    var prep1: ?mlx.mlx_array = prep[1];
+    defer if (prep0) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    defer if (prep1) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const gu = try src.gateUpCombined(s, rb, &prep0, &prep1, sw.sorted, &sw.w, win);
+    var gu_gate: ?mlx.mlx_array = gu.gate;
+    var gu_up: ?mlx.mlx_array = gu.up;
+    defer if (gu_gate) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    defer if (gu_up) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var mid: ?mlx.mlx_array = try kernels.midSwigluPrepWithLimit(s, gu_gate.?, gu_up.?, rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.inter, n, limit);
+    _ = mlx.mlx_array_free(gu_gate.?);
+    gu_gate = null;
+    _ = mlx.mlx_array_free(gu_up.?);
+    gu_up = null;
+    defer if (mid) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    const d = try groupedGemm(s, mid.?, rb, 2, sw.sorted, &sw.w, win, null);
+    _ = mlx.mlx_array_free(mid.?);
+    mid = null;
     defer _ = mlx.mlx_array_free(d);
     return sorted_windows.finishSortedInverse(s, d, sw.w.inverse, rb.svh[2], slots, scores, rb.hidden, rows, topk, out_dtype orelse mlx.mlx_array_dtype(x));
 }
@@ -3004,38 +3045,80 @@ fn moePrefillSharedFusedFrom(s: mlx.mlx_stream, x: mlx.mlx_array, src: PlaneSour
     defer _ = mlx.mlx_array_free(zeros);
     const geo: PrefillGeo = .{ .hidden = rb.hidden, .inter = rb.inter, .n = n, .rows = rows, .topk = topk, .limit = limit };
 
-    const prep_ov = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, 4);
-    defer _ = mlx.mlx_vector_array_free(prep_ov);
-    const prep_g = try getOut(prep_ov, 0);
-    defer _ = mlx.mlx_array_free(prep_g);
-    const prep_u = try getOut(prep_ov, 1);
-    defer _ = mlx.mlx_array_free(prep_u);
-    const sprep_g = try getOut(prep_ov, 2);
-    defer _ = mlx.mlx_array_free(sprep_g);
-    const sprep_u = try getOut(prep_ov, 3);
-    defer _ = mlx.mlx_array_free(sprep_u);
+    var prep_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(.prep, geo), &.{ x, rb.suh[0], rb.suh[1], sw.sorted, sw.order_i }, &.{ x, se.bank.gate.suh, se.bank.up.suh, zeros }, 4);
+    defer if (prep_ov) |v| {
+        _ = mlx.mlx_vector_array_free(v);
+    };
+    var prep_g: ?mlx.mlx_array = try getOut(prep_ov.?, 0);
+    defer if (prep_g) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var prep_u: ?mlx.mlx_array = try getOut(prep_ov.?, 1);
+    defer if (prep_u) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var sprep_g: ?mlx.mlx_array = try getOut(prep_ov.?, 2);
+    defer if (sprep_g) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var sprep_u: ?mlx.mlx_array = try getOut(prep_ov.?, 3);
+    defer if (sprep_u) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    _ = mlx.mlx_vector_array_free(prep_ov.?);
+    prep_ov = null;
 
-    const sg = try sharedGemm(s, sprep_g, se.bank.gate, se.dec, routed_dec, zeros, rows);
-    defer _ = mlx.mlx_array_free(sg);
-    const su = try sharedGemm(s, sprep_u, se.bank.up, se.dec, routed_dec, zeros, rows);
-    defer _ = mlx.mlx_array_free(su);
+    var sg: ?mlx.mlx_array = try sharedGemm(s, sprep_g.?, se.bank.gate, se.dec, routed_dec, zeros, rows);
+    _ = mlx.mlx_array_free(sprep_g.?);
+    sprep_g = null;
+    defer if (sg) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var su: ?mlx.mlx_array = try sharedGemm(s, sprep_u.?, se.bank.up, se.dec, routed_dec, zeros, rows);
+    _ = mlx.mlx_array_free(sprep_u.?);
+    sprep_u = null;
+    defer if (su) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
 
-    var planes = try src.gateUp(s, rb, prep_g, prep_u, &sw.w, win);
-    defer planes.gate.deinit();
-    defer planes.up.deinit();
+    var planes = try src.gateUp(s, rb, &prep_g, &prep_u, &sw.w, win);
+    var planes_live = true;
+    defer if (planes_live) {
+        planes.gate.deinit();
+        planes.up.deinit();
+    };
 
     const gb = planes.gate.bound();
     const ub = planes.up.bound();
-    const mid_ov = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.meta }), &.{ sg, su, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, 2);
-    defer _ = mlx.mlx_vector_array_free(mid_ov);
-    const mid = try getOut(mid_ov, 0);
-    defer _ = mlx.mlx_array_free(mid);
-    const smid = try getOut(mid_ov, 1);
-    defer _ = mlx.mlx_array_free(smid);
+    var mid_ov: ?mlx.mlx_vector_array = try applyPrefillFused(s, try prefillFused(.mid, geo), &(gb ++ ub ++ [_]mlx.mlx_array{ rb.svh[0], rb.svh[1], rb.suh[2], sw.sorted, rb.meta }), &.{ sg.?, su.?, se.bank.gate.svh, se.bank.up.svh, se.bank.down.suh }, 2);
+    planes.gate.deinit();
+    planes.up.deinit();
+    planes_live = false;
+    _ = mlx.mlx_array_free(sg.?);
+    sg = null;
+    _ = mlx.mlx_array_free(su.?);
+    su = null;
+    defer if (mid_ov) |v| {
+        _ = mlx.mlx_vector_array_free(v);
+    };
+    var mid: ?mlx.mlx_array = try getOut(mid_ov.?, 0);
+    defer if (mid) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var smid: ?mlx.mlx_array = try getOut(mid_ov.?, 1);
+    defer if (smid) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    _ = mlx.mlx_vector_array_free(mid_ov.?);
+    mid_ov = null;
 
-    const sd = try sharedGemm(s, smid, se.bank.down, se.dec, routed_dec, zeros, rows);
+    const sd = try sharedGemm(s, smid.?, se.bank.down, se.dec, routed_dec, zeros, rows);
+    _ = mlx.mlx_array_free(smid.?);
+    smid = null;
     defer _ = mlx.mlx_array_free(sd);
-    var dp = try gemmPlanes(s, mid, rb, 2, &sw.w, win, null);
+    var dp = try gemmPlanes(s, mid.?, rb, 2, &sw.w, win, null);
+    _ = mlx.mlx_array_free(mid.?);
+    mid = null;
     defer dp.deinit();
     const out = try prefillReduce(s, dp.bound(), sw.w.inverse, rb, slots, scores, sd, se, rows, topk);
     prefill_folded += 1;

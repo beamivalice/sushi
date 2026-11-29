@@ -511,97 +511,133 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     const cfg = &self.config;
     const hc: c_int = @intCast(cfg.hc_count);
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
-    defer _ = mlx.mlx_array_free(emb);
-    if (qwen4_forward.qwen4_trace) |tr| qwen4_forward.Qwen4Trace.set(&tr.ple_emb, emb);
-
-    const key_raw = try self.qmatmul(emb, &pw.key);
-    defer _ = mlx.mlx_array_free(key_raw);
-    const key4 = try hcGroupNorm(self, key_raw, pw.norm_key, batch, seq_len);
-    defer _ = mlx.mlx_array_free(key4);
-    const value = try self.qmatmul(emb, &pw.value);
-    defer _ = mlx.mlx_array_free(value);
-    const query4 = try hcGroupNorm(self, stream, pw.norm_query, batch, seq_len);
-    defer _ = mlx.mlx_array_free(query4);
-
-    var kq = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(kq);
-    try mlx.check(mlx.mlx_multiply(&kq, key4, query4, self.s));
-    var gate = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gate);
-    try mlx.check(mlx.mlx_sum_axis(&gate, kq, -1, true, self.s)); // [B,S,hc,1]
-    const g_sig = try pleGate(self, gate, hidden);
-    defer _ = mlx.mlx_array_free(g_sig);
-
-    const v_shape = [_]c_int{ batch, seq_len, 1, hidden };
-    var value4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(value4);
-    try mlx.check(mlx.mlx_reshape(&value4, value, &v_shape, 4, self.s));
-    var gv4 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv4);
-    try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
-    var gv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gv);
-    try mlx.check(mlx.mlx_reshape(&gv, gv4, &flat_shape, 3, self.s));
-    const gvn4 = try hcGroupNorm(self, gv, pw.norm_conv, batch, seq_len);
-    defer _ = mlx.mlx_array_free(gvn4);
-    var gvn = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(gvn);
-    try mlx.check(mlx.mlx_reshape(&gvn, gvn4, &flat_shape, 3, self.s));
 
-    // Dilated depthwise causal conv over [state | gvn].
-    const dilation: c_int = @intCast(cfg.ngram_size);
-    const state_len: c_int = (@as(c_int, @intCast(cfg.ple_conv_kernel)) - 1) * dilation;
-    var prev_state = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(prev_state);
-    if (entry.aux_state.ctx != null) {
-        try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
-    } else {
-        const zshape = [_]c_int{ batch, state_len, hc * hidden };
-        try mlx.check(mlx.mlx_zeros(&prev_state, &zshape, 3, .bfloat16, self.s));
-    }
-    const parts = [_]mlx.mlx_array{ prev_state, gvn };
-    const vec = mlx.mlx_vector_array_new_data(&parts, 2);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var cat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(cat);
-    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, self.s));
-    var conv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(conv);
-    try mlx.check(mlx.mlx_conv1d(&conv, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
-    const conv_act = try self.silu(conv);
+    // Scope each wide `[B, S, hc*H]` stage tightly so dead 80 MB intermediates release before the next stage allocates.
+    const gv = blk_gv: {
+        const value = blk_val: {
+            const emb = try pleEmbedding(self, ctx, token_ids, entry, layer, seq_len);
+            defer _ = mlx.mlx_array_free(emb);
+            if (qwen4_forward.qwen4_trace) |tr| qwen4_forward.Qwen4Trace.set(&tr.ple_emb, emb);
+
+            const key_raw = try self.qmatmul(emb, &pw.key);
+            errdefer _ = mlx.mlx_array_free(key_raw);
+            const v = try self.qmatmul(emb, &pw.value);
+            errdefer _ = mlx.mlx_array_free(v);
+            break :blk_val .{ .key_raw = key_raw, .value = v };
+        };
+        defer _ = mlx.mlx_array_free(value.value);
+
+        const g_sig = blk_gate: {
+            var key_raw = value.key_raw;
+            defer if (key_raw.ctx != null) {
+                _ = mlx.mlx_array_free(key_raw);
+            };
+            const gate = blk_kq: {
+                const key4 = try hcGroupNorm(self, key_raw, pw.norm_key, batch, seq_len);
+                _ = mlx.mlx_array_free(key_raw);
+                key_raw = .{ .ctx = null };
+                defer _ = mlx.mlx_array_free(key4);
+                const query4 = try hcGroupNorm(self, stream, pw.norm_query, batch, seq_len);
+                defer _ = mlx.mlx_array_free(query4);
+                var kq = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(kq);
+                try mlx.check(mlx.mlx_multiply(&kq, key4, query4, self.s));
+                var g = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(g);
+                try mlx.check(mlx.mlx_sum_axis(&g, kq, -1, true, self.s)); // [B,S,hc,1]
+                break :blk_kq g;
+            };
+            defer _ = mlx.mlx_array_free(gate);
+            break :blk_gate try pleGate(self, gate, hidden);
+        };
+        defer _ = mlx.mlx_array_free(g_sig);
+
+        const v_shape = [_]c_int{ batch, seq_len, 1, hidden };
+        var value4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(value4);
+        try mlx.check(mlx.mlx_reshape(&value4, value.value, &v_shape, 4, self.s));
+        var gv4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(gv4);
+        try mlx.check(mlx.mlx_multiply(&gv4, g_sig, value4, self.s)); // [B,S,hc,hidden]
+        var flat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, gv4, &flat_shape, 3, self.s));
+        break :blk_gv flat;
+    };
+    defer _ = mlx.mlx_array_free(gv);
+
+    const conv_act = blk_act: {
+        const conv = blk_conv: {
+            // Dilated depthwise causal conv over [state | gvn].
+            const dilation: c_int = @intCast(cfg.ngram_size);
+            const state_len: c_int = (@as(c_int, @intCast(cfg.ple_conv_kernel)) - 1) * dilation;
+            const cat = blk_cat: {
+                const gvn = blk_gvn: {
+                    const gvn4 = try hcGroupNorm(self, gv, pw.norm_conv, batch, seq_len);
+                    defer _ = mlx.mlx_array_free(gvn4);
+                    var g = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(g);
+                    try mlx.check(mlx.mlx_reshape(&g, gvn4, &flat_shape, 3, self.s));
+                    break :blk_gvn g;
+                };
+                defer _ = mlx.mlx_array_free(gvn);
+                var prev_state = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(prev_state);
+                if (entry.aux_state.ctx != null) {
+                    try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
+                } else {
+                    const zshape = [_]c_int{ batch, state_len, hc * hidden };
+                    try mlx.check(mlx.mlx_zeros(&prev_state, &zshape, 3, .bfloat16, self.s));
+                }
+                const parts = [_]mlx.mlx_array{ prev_state, gvn };
+                const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+                defer _ = mlx.mlx_vector_array_free(vec);
+                var c = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(c);
+                try mlx.check(mlx.mlx_concatenate_axis(&c, vec, 1, self.s));
+                break :blk_cat c;
+            };
+            defer _ = mlx.mlx_array_free(cat);
+            var c_out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(c_out);
+            try mlx.check(mlx.mlx_conv1d(&c_out, cat, pw.conv_w, 1, 0, dilation, hc * hidden, self.s));
+            // New state = the last state_len rows of the concat (materialized —
+            // a view outliving `cat` pins the whole buffer).
+            {
+                const total: c_int = state_len + seq_len;
+                const start = [_]c_int{ 0, total - state_len, 0 };
+                const stop = [_]c_int{ batch, total, hc * hidden };
+                const strides = [_]c_int{ 1, 1, 1 };
+                var view = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(view);
+                try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
+                if (entry.ple_fixed[0] != null) {
+                    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+                    entry.aux_state = .{ .ctx = null };
+                    entry.aux_state = try trunk.ssm_cache.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
+                } else {
+                    const owned = try materializedOwnedCopy(self.s, view);
+                    ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
+                    entry.aux_state = owned;
+                }
+            }
+            if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
+                if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
+                entry.spec_ple_input = .{ .ctx = null };
+                if (entry.spec_ple_fixed != null) {
+                    entry.spec_ple_input = try trunk.ssm_cache.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
+                } else {
+                    entry.spec_ple_input = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+                }
+            }
+            break :blk_conv c_out;
+        };
+        defer _ = mlx.mlx_array_free(conv);
+        break :blk_act try self.silu(conv);
+    };
     defer _ = mlx.mlx_array_free(conv_act);
-    // New state = the last state_len rows of the concat (materialized —
-    // a view outliving `cat` pins the whole buffer).
-    {
-        const total: c_int = state_len + seq_len;
-        const start = [_]c_int{ 0, total - state_len, 0 };
-        const stop = [_]c_int{ batch, total, hc * hidden };
-        const strides = [_]c_int{ 1, 1, 1 };
-        var view = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(view);
-        try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
-        if (entry.ple_fixed[0] != null) {
-            if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-            entry.aux_state = .{ .ctx = null };
-            entry.aux_state = try trunk.ssm_cache.storeFixedPair(&entry.ple_fixed, &entry.ple_turn, view, @intCast(mlx.mlx_array_size(view)), self.s);
-        } else {
-            const owned = try materializedOwnedCopy(self.s, view);
-            ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
-            entry.aux_state = owned;
-        }
-    }
-    if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
-        if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
-        entry.spec_ple_input = .{ .ctx = null };
-        if (entry.spec_ple_fixed != null) {
-            entry.spec_ple_input = try trunk.ssm_cache.storeFixed(&entry.spec_ple_fixed, cat, @intCast(mlx.mlx_array_size(cat)), self.s);
-        } else {
-            entry.spec_ple_input = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
-        }
-    }
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_add(&out, gv, conv_act, self.s));

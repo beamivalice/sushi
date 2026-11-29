@@ -7,8 +7,9 @@ const kv_cache = @import("../kv_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const trunk_mod = @import("../trunk.zig");
 const model_mod = @import("../model.zig");
-const round_cost = @import("../round_cost.zig");
+const mtp_mod = @import("../mtp.zig");
 const qwen4_forward = @import("qwen4_forward.zig");
+const qwen4_gdn = @import("qwen4_gdn.zig");
 const qwen4_qsa_state = @import("qwen4_qsa_state.zig");
 const qwen4_qsa_select = @import("qwen4_qsa_select.zig");
 
@@ -135,7 +136,23 @@ fn ensureQsaLayerFixed(
         if (mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
         break :blk sh[1];
     } else 0;
-    const need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or entry.qsa_pooled_blocks != ci(nb_cur)));
+    var need_pooled_sync = cur_pooled_cap < blocks_cap or (entry.qsa_pooled.ctx != null and nb_cur > 0 and (!mlx.engine.isOurs(entry.qsa_pooled) or entry.qsa_pooled_blocks != ci(nb_cur)));
+    // Detach externally-shared `qsa_pooled_buf` (e.g. from a RAM prefix-cache snapshot) upfront under `widePhase()`,
+    // so in-place appends always own a sole buffer without pre-allocating a second full-reach `qsa_pooled_alt`.
+    if (!need_pooled_sync and entry.qsa_pooled_buf.array.ctx != null and mlx.engine.isStream(s) and mlx.engine.isOurs(entry.qsa_pooled_buf.array)) {
+        if (entry.qsa_pooled.ctx != null and nb_cur > 0) {
+            _ = mlx.mlx_array_free(entry.qsa_pooled);
+            entry.qsa_pooled = .{ .ctx = null };
+            const is_sole = try mlx.engine.sole(entry.qsa_pooled_buf.array);
+            var restored = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(restored);
+            try mlx.check(mlx.mlx_slice(&restored, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, ci(nb_cur), idx_hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            entry.qsa_pooled = restored;
+            if (!is_sole) need_pooled_sync = true;
+        } else if (!(try mlx.engine.sole(entry.qsa_pooled_buf.array))) {
+            need_pooled_sync = true;
+        }
+    }
     if (need_pooled_sync) {
         const target_pooled_cap = @max(cur_pooled_cap, blocks_cap);
         var new_pooled = try mlx_pages.inPlaceBuffer(&.{ batch, target_pooled_cap, idx_hd }, .bfloat16, s);
@@ -167,22 +184,7 @@ fn ensureQsaLayerFixed(
     } else if (entry.qsa_pooled.ctx == null) {
         entry.qsa_pooled_blocks = 0;
     }
-    {
-        const cur_alt_cap: c_int = if (entry.qsa_pooled_alt.array.ctx != null) blk: {
-            const arr = entry.qsa_pooled_alt.array;
-            const sh = mlx.getShape(arr);
-            if (mlx.mlx_array_dtype(arr) != .bfloat16 or sh.len != 3 or sh[0] != batch or sh[2] != idx_hd) break :blk 0;
-            break :blk sh[1];
-        } else 0;
-        if (cur_alt_cap < blocks_cap) {
-            var alt = try mlx_pages.inPlaceBuffer(&.{ batch, blocks_cap, idx_hd }, .bfloat16, s);
-            errdefer alt.deinit();
-            try mlx.check(mlx.mlx_array_eval(alt.array));
-            entry.qsa_pooled_alt.deinit();
-            entry.qsa_pooled_alt = alt;
-            alt = .none;
-        }
-    }
+    if (entry.qsa_pooled_alt.array.ctx != null) entry.qsa_pooled_alt.deinit();
 
     // 3. Score bank [batch, 1, idx_hd, blocks_cap] float32 (only when composed score arm runs)
     _ = cfg;
@@ -252,7 +254,8 @@ pub fn reserveFor(
     const conv_elems: c_int = ci((kernel - 1) * conv_dim);
     const ssm_elems: c_int = ci(hv * dv * dk);
     const state_dtype = cfg.gdnStateDtype();
-    const max_verify: usize = @intCast(round_cost.MAX_WIDTH);
+    const max_verify: usize = @intCast(mtp_mod.MAX_DEPTH + 1);
+    const spec_state_slots: usize = @intCast(qwen4_gdn.specStateSlotsFor(cfg));
     const has_mtp = xfm.arch_state.qwen4.mtp != null;
 
     const idx_hd: c_int = @intCast(cfg.indexer_head_dim);
@@ -281,7 +284,12 @@ pub fn reserveFor(
                     try ensureRingPair(&e.conv_fixed, &e.conv_turn, conv_elems, .bfloat16, s);
                     try ensureRingPair(&e.ssm_fixed, &e.ssm_turn, ssm_elems, state_dtype, s);
                     if (has_mtp) {
-                        try ensureRingSlot(&e.spec_state_fixed, ci(max_verify) * ssm_elems, state_dtype, s);
+                        if (spec_state_slots > 0) {
+                            try ensureRingSlot(&e.spec_state_fixed, ci(spec_state_slots) * ssm_elems, state_dtype, s);
+                        } else if (e.spec_state_fixed) |old| {
+                            _ = mlx.mlx_array_free(old);
+                            e.spec_state_fixed = null;
+                        }
                         try ensureRingSlot(&e.spec_conv_fixed, ci((kernel - 1 + max_verify) * conv_dim), .bfloat16, s);
                         try ensureRingSlot(&e.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
                         try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);

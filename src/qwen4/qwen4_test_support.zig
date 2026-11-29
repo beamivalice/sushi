@@ -235,6 +235,11 @@ pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.ml
     var final = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(final);
     try mlx.check(mlx.mlx_expand_dims(&final, entry.ssm_state, 0, s));
+    // `stepFold` trims the unwritten tail row (`shape[0] == rows - 1`); legacy `getGdnKernelSeq` keeps `[rows, ...]`.
+    const tail_trimmed = entry.spec_conv_input.ctx != null and shape[0] < mlx.getShape(entry.spec_conv_input)[1] - 3;
+    if (tail_trimmed) {
+        return Trunk.concatAxis0(s, &.{ entry.spec_state_seq, final });
+    }
     if (shape[0] == 1) {
         const whole = final;
         final = mlx.mlx_array_new();

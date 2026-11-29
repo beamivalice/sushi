@@ -47,7 +47,7 @@ pub const glue_f32_small_slots = 64;
 pub const glue_f32_vocab_slots = 64;
 pub const glue_f32_verify_slots = MAX_BATCH_ROWS + 4;
 pub const glue_bf16_small_slots = 48;
-pub const glue_bf16_slots = 24;
+pub const glue_bf16_slots = 12;
 
 pub const BorrowMode = enum { all_from_borrow, within_wide };
 
@@ -82,17 +82,16 @@ pub const Plans = struct {
 
     // Persistent fixed output & glue owners keeping all live values outside the scratch arena.
     wide_final_fixed: ?Arr = null,
+    final_span_logits_fixed: ?Arr = null,
     decode_logits_fixed: [MAX_BATCH_ROWS + 4]?Arr = @splat(null),
     decode_logits_turn: usize = 0,
-    verify_logits_fixed: [MAX_BATCH_ROWS + 4]?Arr = @splat(null),
+    verify_logits_fixed: [2]?Arr = @splat(null),
     verify_logits_turn: usize = 0,
     hidden_fixed: [hidden_slots]?Arr = @splat(null),
     hidden_turn: usize = 0,
     hidden_all_fixed: [hidden_all_slots]?Arr = @splat(null),
     hidden_all_turn: usize = 0,
     wide_hidden_all_fixed: ?Arr = null,
-    wide_mtp_stream_fixed: ?Arr = null,
-    wide_stream_fixed: ?Arr = null,
     stream_fixed: [4]?Arr = @splat(null),
     stream_turn: usize = 0,
     verify_joined_fixed: [2]?Arr = @splat(null),
@@ -100,8 +99,7 @@ pub const Plans = struct {
     ids_fixed: [ids_slots]?Arr = @splat(null),
     ids_turn: usize = 0,
 
-    group_logits_fixed: [MAX_BATCH_ROWS][2]?Arr = @splat(@splat(null)),
-    group_logits_turn: [MAX_BATCH_ROWS]u1 = @splat(0),
+    group_logits_fixed: [MAX_BATCH_ROWS]?Arr = @splat(null),
     group_hidden_fixed: [MAX_BATCH_ROWS][group_hidden_slots]?Arr = @splat(@splat(null)),
     group_hidden_turn: [MAX_BATCH_ROWS]usize = @splat(0),
     group_all_fixed: [MAX_BATCH_ROWS][group_all_slots]?Arr = @splat(@splat(null)),
@@ -157,6 +155,10 @@ pub const Plans = struct {
             _ = mlx.mlx_array_free(a);
             p.wide_final_fixed = null;
         }
+        if (p.final_span_logits_fixed) |a| {
+            _ = mlx.mlx_array_free(a);
+            p.final_span_logits_fixed = null;
+        }
         freeArrSlice(&p.decode_logits_fixed);
         freeArrSlice(&p.verify_logits_fixed);
         freeArrSlice(&p.hidden_fixed);
@@ -165,18 +167,10 @@ pub const Plans = struct {
             _ = mlx.mlx_array_free(a);
             p.wide_hidden_all_fixed = null;
         }
-        if (p.wide_mtp_stream_fixed) |a| {
-            _ = mlx.mlx_array_free(a);
-            p.wide_mtp_stream_fixed = null;
-        }
-        if (p.wide_stream_fixed) |a| {
-            _ = mlx.mlx_array_free(a);
-            p.wide_stream_fixed = null;
-        }
         freeArrSlice(&p.stream_fixed);
         freeArrSlice(&p.verify_joined_fixed);
         freeArrSlice(&p.ids_fixed);
-        for (&p.group_logits_fixed) |*row| freeArrSlice(row);
+        freeArrSlice(&p.group_logits_fixed);
         for (&p.group_hidden_fixed) |*row| freeArrSlice(row);
         for (&p.group_all_fixed) |*row| freeArrSlice(row);
         for (&p.mtp_logits_fixed) |*row| freeArrSlice(row);
@@ -199,25 +193,23 @@ pub const Plans = struct {
         logits_rows: c_int,
         wide_rows_cap: c_int,
         wide_final_fixed: ?Arr,
+        final_span_logits_fixed: ?Arr,
         decode_logits_fixed: [MAX_BATCH_ROWS + 4]?Arr,
         decode_logits_turn: usize,
-        verify_logits_fixed: [MAX_BATCH_ROWS + 4]?Arr,
+        verify_logits_fixed: [2]?Arr,
         verify_logits_turn: usize,
         hidden_fixed: [hidden_slots]?Arr,
         hidden_turn: usize,
         hidden_all_fixed: [hidden_all_slots]?Arr,
         hidden_all_turn: usize,
         wide_hidden_all_fixed: ?Arr,
-        wide_mtp_stream_fixed: ?Arr,
-        wide_stream_fixed: ?Arr,
         stream_fixed: [4]?Arr,
         stream_turn: usize,
         verify_joined_fixed: [2]?Arr,
         verify_joined_turn: u1,
         ids_fixed: [ids_slots]?Arr,
         ids_turn: usize,
-        group_logits_fixed: [MAX_BATCH_ROWS][2]?Arr,
-        group_logits_turn: [MAX_BATCH_ROWS]u1,
+        group_logits_fixed: [MAX_BATCH_ROWS]?Arr,
         group_hidden_fixed: [MAX_BATCH_ROWS][group_hidden_slots]?Arr,
         group_hidden_turn: [MAX_BATCH_ROWS]usize,
         group_all_fixed: [MAX_BATCH_ROWS][group_all_slots]?Arr,
@@ -256,6 +248,7 @@ pub const Plans = struct {
             .logits_rows = p.logits_rows,
             .wide_rows_cap = p.wide_rows_cap,
             .wide_final_fixed = p.wide_final_fixed,
+            .final_span_logits_fixed = p.final_span_logits_fixed,
             .decode_logits_fixed = p.decode_logits_fixed,
             .decode_logits_turn = p.decode_logits_turn,
             .verify_logits_fixed = p.verify_logits_fixed,
@@ -265,8 +258,6 @@ pub const Plans = struct {
             .hidden_all_fixed = p.hidden_all_fixed,
             .hidden_all_turn = p.hidden_all_turn,
             .wide_hidden_all_fixed = p.wide_hidden_all_fixed,
-            .wide_mtp_stream_fixed = p.wide_mtp_stream_fixed,
-            .wide_stream_fixed = p.wide_stream_fixed,
             .stream_fixed = p.stream_fixed,
             .stream_turn = p.stream_turn,
             .verify_joined_fixed = p.verify_joined_fixed,
@@ -274,7 +265,6 @@ pub const Plans = struct {
             .ids_fixed = p.ids_fixed,
             .ids_turn = p.ids_turn,
             .group_logits_fixed = p.group_logits_fixed,
-            .group_logits_turn = p.group_logits_turn,
             .group_hidden_fixed = p.group_hidden_fixed,
             .group_hidden_turn = p.group_hidden_turn,
             .group_all_fixed = p.group_all_fixed,
@@ -308,6 +298,7 @@ pub const Plans = struct {
             .glue_bf16_turn = p.glue_bf16_turn,
         };
         p.wide_final_fixed = null;
+        p.final_span_logits_fixed = null;
         p.decode_logits_fixed = @splat(null);
         p.decode_logits_turn = 0;
         p.verify_logits_fixed = @splat(null);
@@ -317,16 +308,13 @@ pub const Plans = struct {
         p.hidden_all_fixed = @splat(null);
         p.hidden_all_turn = 0;
         p.wide_hidden_all_fixed = null;
-        p.wide_mtp_stream_fixed = null;
-        p.wide_stream_fixed = null;
         p.stream_fixed = @splat(null);
         p.stream_turn = 0;
         p.verify_joined_fixed = @splat(null);
         p.verify_joined_turn = 0;
         p.ids_fixed = @splat(null);
         p.ids_turn = 0;
-        p.group_logits_fixed = @splat(@splat(null));
-        p.group_logits_turn = @splat(0);
+        p.group_logits_fixed = @splat(null);
         p.group_hidden_fixed = @splat(@splat(null));
         p.group_hidden_turn = @splat(0);
         p.group_all_fixed = @splat(@splat(null));
@@ -365,6 +353,7 @@ pub const Plans = struct {
         p.logits_rows = snap.logits_rows;
         p.wide_rows_cap = snap.wide_rows_cap;
         p.wide_final_fixed = snap.wide_final_fixed;
+        p.final_span_logits_fixed = snap.final_span_logits_fixed;
         p.decode_logits_fixed = snap.decode_logits_fixed;
         p.decode_logits_turn = snap.decode_logits_turn;
         p.verify_logits_fixed = snap.verify_logits_fixed;
@@ -374,8 +363,6 @@ pub const Plans = struct {
         p.hidden_all_fixed = snap.hidden_all_fixed;
         p.hidden_all_turn = snap.hidden_all_turn;
         p.wide_hidden_all_fixed = snap.wide_hidden_all_fixed;
-        p.wide_mtp_stream_fixed = snap.wide_mtp_stream_fixed;
-        p.wide_stream_fixed = snap.wide_stream_fixed;
         p.stream_fixed = snap.stream_fixed;
         p.stream_turn = snap.stream_turn;
         p.verify_joined_fixed = snap.verify_joined_fixed;
@@ -383,7 +370,6 @@ pub const Plans = struct {
         p.ids_fixed = snap.ids_fixed;
         p.ids_turn = snap.ids_turn;
         p.group_logits_fixed = snap.group_logits_fixed;
-        p.group_logits_turn = snap.group_logits_turn;
         p.group_hidden_fixed = snap.group_hidden_fixed;
         p.group_hidden_turn = snap.group_hidden_turn;
         p.group_all_fixed = snap.group_all_fixed;
@@ -462,11 +448,15 @@ pub const Plans = struct {
         defer wide.end();
         const vocab: c_int = @intCast(xfm.config.vocab_size);
         const hidden: c_int = @intCast(xfm.config.hidden_size);
+        const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
         const wide_rows: c_int = @max(p.wide_rows_cap, @as(c_int, @intCast(p.region_rows)));
         try ensureRingCap(&p.wide_final_fixed, wide_rows * hidden, .bfloat16, xfm.s);
-        for (&p.decode_logits_fixed) |*b| try ensureRingCap(b, vocab, .bfloat16, xfm.s);
-        const v_slots: usize = if (p.has_mtp) @min(p.verify_logits_fixed.len, @max(p.joined + 4, 12)) else 2;
-        for (p.verify_logits_fixed[0..v_slots]) |*b| try ensureRingCap(b, p.logits_rows * vocab, .bfloat16, xfm.s);
+        const d_slots: usize = @min(p.decode_logits_fixed.len, @max(@max(p.joined, @as(usize, xfm.config.max_concurrent)) * 2, 16));
+        for (p.decode_logits_fixed[0..d_slots]) |*b| try ensureRingCap(b, vocab, .bfloat16, xfm.s);
+        if (p.logits_rows > verify_max) {
+            try ensureRingCap(&p.final_span_logits_fixed, p.logits_rows * vocab, .bfloat16, xfm.s);
+        }
+        for (&p.verify_logits_fixed) |*b| try ensureRingCap(b, verify_max * vocab, .bfloat16, xfm.s);
     }
 
     pub fn makeIdsBlock(p: *Plans, xfm: *Trunk) !void {
@@ -482,43 +472,40 @@ pub const Plans = struct {
         const s = xfm.s;
         const vocab: c_int = @intCast(cfg.vocab_size);
         const hc_hidden: c_int = @intCast(cfg.hc_count * cfg.hidden_size);
-        const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 2, 18));
+        const verify_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17));
         const stream_rows: c_int = @max(@as(c_int, 64), verify_max);
         const wide_cap: c_int = @max(p.wide_rows_cap, @max(@as(c_int, @intCast(p.region_rows)), @as(c_int, 64)));
 
         for (&p.hidden_fixed) |*b| try ensureRingCap(b, hc_hidden, .bfloat16, s);
-        const ha_slots: usize = if (p.has_mtp) p.hidden_all_fixed.len else 4;
+        const ha_slots: usize = if (p.has_mtp) @min(p.hidden_all_fixed.len, @max(p.joined + 4, 8)) else 4;
         for (p.hidden_all_fixed[0..ha_slots]) |*b| try ensureRingCap(b, verify_max * hc_hidden, .bfloat16, s);
         for (&p.stream_fixed) |*b| try ensureRingCap(b, stream_rows * hc_hidden, .bfloat16, s);
         if (p.has_mtp) {
             try ensureRingCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
-            try ensureRingCap(&p.wide_mtp_stream_fixed, wide_cap * hc_hidden, .bfloat16, s);
-            try ensureRingCap(&p.wide_stream_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
             const group_cap: c_int = @intCast(@min(p.joined, MAX_BATCH_ROWS));
-            const joined_verify_rows: c_int = @intCast(@max(p.joined * @as(usize, @intCast(verify_max)), 16));
+            const joined_verify_rows: c_int = @max(qwen4_forward.JOIN_LMHEAD_MAX_ROWS, verify_max);
             for (&p.verify_joined_fixed) |*b| try ensureRingCap(b, joined_verify_rows * vocab, .bfloat16, s);
             for (0..@intCast(group_cap)) |ri| {
-                for (&p.group_logits_fixed[ri]) |*b| try ensureRingCap(b, verify_max * vocab, .bfloat16, s);
+                try ensureRingCap(&p.group_logits_fixed[ri], verify_max * vocab, .bfloat16, s);
                 for (&p.group_hidden_fixed[ri]) |*b| try ensureRingCap(b, hc_hidden, .bfloat16, s);
                 for (&p.group_all_fixed[ri]) |*b| try ensureRingCap(b, verify_max * hc_hidden, .bfloat16, s);
             }
         } else if (@import("qwen4_sched.zig").batches(cfg)) {
             const pad_cap: usize = @min(@max(@as(usize, cfg.max_concurrent), 8), MAX_BATCH_ROWS);
             for (0..pad_cap) |ri| {
-                for (&p.group_logits_fixed[ri]) |*b| try ensureRingCap(b, vocab, .bfloat16, s);
                 for (&p.group_hidden_fixed[ri]) |*b| try ensureRingCap(b, hc_hidden, .bfloat16, s);
             }
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
         for (&p.glue_u32) |*b| try ensureRingCap(b, small_cap, .uint32, s);
         if (p.has_mtp) {
+            const mtp_head_max: c_int = @intCast(@min(mtp_mod.MAX_DEPTH + 2, 18));
             const mtp_rows: usize = @max(@min(p.joined, MAX_BATCH_ROWS), 8);
             for (0..mtp_rows) |ri| {
-                const logits_cap = if (ri == 0) verify_max * vocab else vocab;
-                for (&p.mtp_logits_fixed[ri]) |*b| try ensureRingCap(b, logits_cap, .bfloat16, s);
-                for (&p.mtp_stream_fixed[ri]) |*b| try ensureRingCap(b, verify_max * hc_hidden, .bfloat16, s);
+                for (&p.mtp_logits_fixed[ri]) |*b| try ensureRingCap(b, vocab, .bfloat16, s);
+                for (&p.mtp_stream_fixed[ri]) |*b| try ensureRingCap(b, mtp_head_max * hc_hidden, .bfloat16, s);
                 for (&p.mtp_mixed_fixed[ri]) |*b| try ensureRingCap(b, @intCast(cfg.hidden_size), .bfloat16, s);
             }
             for (&p.draft_tok_fixed) |*b| try ensureRingCap(b, @intCast(MAX_BATCH_ROWS), .int32, s);
@@ -528,11 +515,12 @@ pub const Plans = struct {
             for (&p.glue_i32) |*b| try ensureRingCap(b, small_cap, .int32, s);
             for (&p.glue_i64) |*b| try ensureRingCap(b, small_cap, .int64, s);
             for (&p.glue_f32_small) |*b| try ensureRingCap(b, small_cap, .float32, s);
-            for (&p.glue_f32_vocab) |*b| try ensureRingCap(b, vocab, .float32, s);
-            const f32_v_slots: usize = @min(glue_f32_verify_slots, @max(p.joined + 2, 4));
+            const f32_vocab_slots: usize = @min(glue_f32_vocab_slots, @max(p.joined, 1) * mtp_mod.MAX_DEPTH);
+            for (p.glue_f32_vocab[0..f32_vocab_slots]) |*b| try ensureRingCap(b, vocab, .float32, s);
+            const f32_v_slots: usize = @min(glue_f32_verify_slots, @max(p.joined, 2));
             for (p.glue_f32_verify[0..f32_v_slots]) |*b| try ensureRingCap(b, verify_max * vocab, .float32, s);
             for (&p.glue_bf16_small) |*b| try ensureRingCap(b, small_cap, .bfloat16, s);
-            for (&p.glue_bf16) |*b| try ensureRingCap(b, verify_max * hc_hidden, .bfloat16, s);
+            for (&p.glue_bf16) |*b| try ensureRingCap(b, mtp_head_max * hc_hidden, .bfloat16, s);
         }
     }
 };
@@ -1312,7 +1300,8 @@ fn measureProbe(xfm: *Trunk, p: *Plans, target: *plan.region.Need, probe: Probe)
     var passes = try recordChecked(xfm, p, p.gpa, probe);
     defer passes.deinit();
     for (passes.traces) |*tr| {
-        target.* = target.*.max(try plan.region.needWithGuard(p.gpa, tr, p.alignment, p.guard));
+        const need = try plan.region.needWithGuard(p.gpa, tr, p.alignment, p.guard);
+        target.* = target.*.max(need);
     }
 }
 
@@ -1728,16 +1717,16 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             break;
         };
         if (dup) continue;
-        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = p.reach -| r, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp, .capture_stream = p.has_mtp });
-        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = 0, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp, .capture_stream = p.has_mtp });
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = p.reach -| r, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r, .n = 0, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     // Final prompt span (`SSM_SNAPSHOT_BACKOFF + 1` or `cooler_warm.narrow_max`) runs with lm_head enabled.
     const lm_spans = [_]usize{ span_lm, no_cadence };
     for (lm_spans, 0..) |sr, idx| {
         if (sr == 0) continue;
         if (idx > 0 and sr == lm_spans[0]) continue;
-        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = p.reach -| sr, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp, .capture_stream = p.has_mtp });
-        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = 0, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp, .capture_stream = p.has_mtp });
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = p.reach -| sr, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = sr, .n = 0, .skip_lm_head = false, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     if (p.has_mtp) {
         try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = p.reach -| r_use });
@@ -1750,8 +1739,9 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         const qsa_ceilings = [_]usize{
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_DEFAULT)),
             @as(usize, @intCast(qwen4_qsa_gather.QSA_GATHER_MIN_KV_NAX)),
+            @as(usize, @intCast(@import("qwen4_qsa_attn.zig").QSA_DENSE_REBUILD_MAX_KV)),
         };
-        var seen_mask_n: [2]usize = .{ 0, 0 };
+        var seen_mask_n: [3]usize = .{ 0, 0, 0 };
         var seen_mask_count: usize = 0;
         for (qsa_ceilings) |cap| {
             const eff = @min(p.reach, cap);
@@ -1766,12 +1756,12 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
             if (dup) continue;
             seen_mask_n[seen_mask_count] = n_mask;
             seen_mask_count += 1;
-            try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = n_mask, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp, .capture_stream = p.has_mtp });
+            try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = n_mask, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
             if (p.has_mtp) try measureProbe(xfm, p, &most, .{ .kind = .mtp_history, .rows = r_use, .n = n_mask });
         }
     }
     if (cfg.qwen_vision and cfg.image_token_id != 0 and p.reach >= r_use and r_use > 4) {
-        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .has_img = true, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp, .capture_stream = p.has_mtp });
+        try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .has_img = true, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     try p.wide_cache.put(p.gpa, rows, most);
     p.region = most;

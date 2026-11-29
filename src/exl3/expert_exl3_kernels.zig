@@ -3444,10 +3444,16 @@ pub fn moePrefill(
     try mlx.check(mlx.mlx_take_axis(&sorted_slots, slots, order, 0, s));
     try stageEval(sorted_slots, "sort");
     const prep = try pairPrepareFromTokens(s, x, gate_suh, up_suh, sorted_slots, order_i, hidden, nslots, topk);
-    defer _ = mlx.mlx_array_free(prep[0]);
-    defer _ = mlx.mlx_array_free(prep[1]);
-    try stageEval(prep[0], "token_prepare");
-    if (stageProfileOn()) try mlx.check(mlx.mlx_array_eval(prep[1]));
+    var prep0: ?mlx.mlx_array = prep[0];
+    var prep1: ?mlx.mlx_array = prep[1];
+    defer if (prep0) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    defer if (prep1) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try stageEval(prep0.?, "token_prepare");
+    if (stageProfileOn()) try mlx.check(mlx.mlx_array_eval(prep1.?));
     const win = gemmWindowRows();
     const aligned = gemmWindowAligned();
     const gt = mlx.getShape(gate_t);
@@ -3462,16 +3468,32 @@ pub fn moePrefill(
     const tab = if (metadata) |m| m.table else try gemmWindowTable(s, sorted_slots, nslots, win, aligned);
     defer _ = mlx.mlx_array_free(tab.starts);
     defer _ = mlx.mlx_array_free(tab.nlives);
-    const g_inner = try innerGemmSortedTable(s, prep[0], gate_t, sorted_slots, win, aligned, tab);
-    defer _ = mlx.mlx_array_free(g_inner);
-    try stageEval(g_inner, "gemm_gate");
-    const u_inner = try innerGemmSortedTable(s, prep[1], up_t, sorted_slots, win, aligned, tab);
-    defer _ = mlx.mlx_array_free(u_inner);
-    try stageEval(u_inner, "gemm_up");
-    const down_x = try midSwigluPrep(s, g_inner, u_inner, gate_svh, up_svh, down_suh, sorted_slots, mlx.getShape(g_inner)[1], nslots);
-    defer _ = mlx.mlx_array_free(down_x);
-    try stageEval(down_x, "mid");
-    const d_inner = try innerGemmSortedTable(s, down_x, down_t, sorted_slots, win, aligned, tab);
+    var g_inner: ?mlx.mlx_array = try innerGemmSortedTable(s, prep0.?, gate_t, sorted_slots, win, aligned, tab);
+    _ = mlx.mlx_array_free(prep0.?);
+    prep0 = null;
+    defer if (g_inner) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try stageEval(g_inner.?, "gemm_gate");
+    var u_inner: ?mlx.mlx_array = try innerGemmSortedTable(s, prep1.?, up_t, sorted_slots, win, aligned, tab);
+    _ = mlx.mlx_array_free(prep1.?);
+    prep1 = null;
+    defer if (u_inner) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try stageEval(u_inner.?, "gemm_up");
+    var down_x: ?mlx.mlx_array = try midSwigluPrep(s, g_inner.?, u_inner.?, gate_svh, up_svh, down_suh, sorted_slots, mlx.getShape(g_inner.?)[1], nslots);
+    _ = mlx.mlx_array_free(g_inner.?);
+    g_inner = null;
+    _ = mlx.mlx_array_free(u_inner.?);
+    u_inner = null;
+    defer if (down_x) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try stageEval(down_x.?, "mid");
+    const d_inner = try innerGemmSortedTable(s, down_x.?, down_t, sorted_slots, win, aligned, tab);
+    _ = mlx.mlx_array_free(down_x.?);
+    down_x = null;
     defer _ = mlx.mlx_array_free(d_inner);
     try stageEval(d_inner, "gemm_down");
     if (metadata) |m| {

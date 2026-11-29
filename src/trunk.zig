@@ -2421,7 +2421,16 @@ pub const Trunk = struct {
             for (ctx.cache.entries, marks) |entry, *mark| mark.* = .{ .offset = entry.offset, .initialized = entry.initialized };
             const entries = ctx.ssm_entries orelse &.{};
             const states = try xfm.allocator.alloc(SSMCacheEntrySnapshot, entries.len);
-            for (entries, states) |*entry, *state| state.* = ssmSnapshot(entry, xfm.s);
+            for (entries, states) |*entry, *state| {
+                state.* = ssmSnapshot(entry, xfm.s);
+                // Pre-allocated `qsa_pooled_buf` is append-only across a verify forward (like KV):
+                // drop the snapshot's handle so the forward retains sole ownership for in-place appends,
+                // and let `restore` re-slice `qsa_pooled_buf` back to `state.qsa_rows`.
+                if (entry.qsa_pooled_buf.array.ctx != null and state.qsa_pooled.ctx != null) {
+                    _ = mlx.mlx_array_free(state.qsa_pooled);
+                    state.qsa_pooled = .{ .ctx = null };
+                }
+            }
             return .{ .allocator = xfm.allocator, .xfm = xfm, .ctx = ctx, .kv_marks = marks, .cache_step = ctx.cache.step, .ssm = states, .offset = ctx.moe_seq_offset.* };
         }
 
@@ -2446,22 +2455,50 @@ pub const Trunk = struct {
                     _ = mlx.mlx_array_free(entry.conv_state);
                     _ = mlx.mlx_array_free(entry.ssm_state);
                     ssmFreeSpecCapture(entry);
-                    prefix_arch.aux.ssmFreeQsaState(entry);
                     entry.conv_state = saved.conv_state;
                     entry.ssm_state = saved.ssm_state;
-                    entry.aux_state = saved.aux_state;
-                    entry.qsa_pooled = saved.qsa_pooled;
                     saved.conv_state = .{ .ctx = null };
                     saved.ssm_state = .{ .ctx = null };
-                    saved.aux_state = .{ .ctx = null };
-                    saved.qsa_pooled = .{ .ctx = null };
                     entry.initialized = saved.initialized;
-                    entry.qsa_ratio = saved.qsa_ratio;
-                    entry.qsa_hist_rows = saved.qsa_rows;
                     entry.ple_prev = saved.ple_prev;
                     entry.ple_prev_valid = saved.ple_prev_valid;
-                    if (entry.aux_state.ctx != null) entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
-                    if (entry.qsa_pooled.ctx != null) entry.qsa_pooled_blocks = mlx.getShape(entry.qsa_pooled)[1];
+                    if (entry.qsa_pooled_buf.array.ctx != null and saved.qsa_pooled.ctx == null) {
+                        if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+                        entry.aux_state = saved.aux_state;
+                        saved.aux_state = .{ .ctx = null };
+                        entry.qsa_ratio = saved.qsa_ratio;
+                        entry.qsa_hist_rows = saved.qsa_rows;
+                        entry.qsa_key_rows = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
+                        const keep_blocks: c_int = if (saved.qsa_ratio > 0) @divTrunc(saved.qsa_rows, saved.qsa_ratio) else 0;
+                        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
+                        entry.qsa_pooled = .{ .ctx = null };
+                        entry.qsa_pooled_blocks = 0;
+                        if (keep_blocks > 0 and mlx.getShape(entry.qsa_pooled_buf.array)[1] >= keep_blocks) {
+                            const owned = if (mlx.engine.isStream(self.xfm.s)) mlx.engine.widePhase() else null;
+                            defer if (owned) |w| w.end();
+                            const sh = mlx.getShape(entry.qsa_pooled_buf.array);
+                            var view = mlx.mlx_array_new();
+                            if (mlx.mlx_slice(&view, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ sh[0], keep_blocks, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.xfm.s) == 0) {
+                                entry.qsa_pooled = view;
+                                entry.qsa_pooled_blocks = keep_blocks;
+                            } else {
+                                _ = mlx.mlx_array_free(view);
+                            }
+                        }
+                        if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
+                        entry.qsa_score_bank = .{ .ctx = null };
+                        entry.qsa_score_blocks = 0;
+                    } else {
+                        prefix_arch.aux.ssmFreeQsaState(entry);
+                        entry.aux_state = saved.aux_state;
+                        entry.qsa_pooled = saved.qsa_pooled;
+                        saved.aux_state = .{ .ctx = null };
+                        saved.qsa_pooled = .{ .ctx = null };
+                        entry.qsa_ratio = saved.qsa_ratio;
+                        entry.qsa_hist_rows = saved.qsa_rows;
+                        if (entry.aux_state.ctx != null) entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
+                        if (entry.qsa_pooled.ctx != null) entry.qsa_pooled_blocks = mlx.getShape(entry.qsa_pooled)[1];
+                    }
                 }
             }
             self.ctx.ssm_member_gen = ssm_cache.nextSsmMemberGen();

@@ -2935,11 +2935,63 @@ test "on Sushi Cooler a request's bill never falls as its prompt grows a row at 
     try std.testing.expectEqual(@as(u32, 0), falls);
 }
 
+test "Flash-Next static ledgerTerms: tight spec capture, capped checkpoints, and persist_from gate keep short requests and 64 GB budgets lean" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const ledger = @import("../ledger.zig");
+    const qwen4_bill = @import("qwen4_bill.zig");
+    const qwen4_gdn = @import("qwen4_gdn.zig");
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+
+    // SSD-only disk tier (default production layout): no RAM prefix cache, disk tier on.
+    const tier = TierGuard.pin(false, 20 * GiB);
+    defer tier.restore();
+    const saved_mtp = launch_state.configured_mtp;
+    defer launch_state.configured_mtp = saved_mtp;
+    launch_state.configured_mtp = true;
+
+    const cfg = coolerFlashNext();
+    // Standard Flash-Next geometry uses fused 1-slot capture on S=2 and replay above S=2 (never 16-state MAX_WIDTH).
+    try t.expectEqual(@as(u64, 1), qwen4_gdn.specStateSlotsFor(&cfg));
+
+    const terms = qwen4_bill.ledgerTerms(&cfg, 8, 4096) orelse return error.MissingLedgerTerms;
+    // Fixed floor stays tightly bounded (no ~1.8 GiB 16-state spec capture bloat).
+    try t.expect(terms.fixed > 0);
+    try t.expect(terms.fixed < 450 * MiB);
+    // Points cap at SSM_RESIDENT_MAX (3) checkpoints + QSA ring (never SSM_RESIDENT_MAX + 1).
+    try t.expectEqual(
+        @as(u64, trunk.SSM_RESIDENT_MAX) * cfg.ssmCheckpointBytes() + cfg.qsaRingBytes(),
+        terms.points,
+    );
+    try t.expectEqual(@as(u64, kv_disk_cache.MIN_PERSIST_TOKENS), terms.persist_from);
+    try t.expectEqual(launch_state.disk_writer_permit_bytes, terms.copy_cap);
+
+    // Short request (70+64 = 134 tokens < MIN_PERSIST_TOKENS): omits points and copy_cap.
+    const short_bill = terms.at(70 + 64);
+    try t.expect(short_bill < 450 * MiB);
+    try t.expectEqual(terms.per_token * 134 + terms.fixed, short_bill);
+
+    // Medium & long requests engage points + min(s, copy_cap) cleanly without multi-GB bloat.
+    try t.expect(terms.at(4096 + 64) < 1300 * MiB);
+    try t.expect(terms.at(16384 + 64) < 1700 * MiB);
+
+    // 64 GB Mac budget (56 GiB working budget - 47.6 GiB loaded model = 8.4 GiB room):
+    // single-slot auto-context exceeds 400k tokens and 8 concurrent short slots easily fit.
+    const room_64gb: u64 = 56 * GiB - 47_600 * MiB;
+    const ctx_64gb = ledger.contextFor(room_64gb, terms, 1 << 20);
+    try t.expect(ctx_64gb >= 400_000);
+    try t.expect(terms.at(ctx_64gb) <= room_64gb);
+    try t.expect(8 * short_bill < 3600 * MiB);
+    try t.expect(8 * short_bill <= room_64gb);
+}
+
 /// Exact pool bytes `qwen4_store.reserveFor` allocates for one request up to `reach` tokens on Cooler.
 fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach: u64, has_mtp: bool, has_score: bool) u64 {
     const pool_class = @import("../tensor/pool_class.zig");
-    const round_cost = @import("../round_cost.zig");
     const kv_quant = @import("../kv_quant.zig");
+    const mtp_mod = @import("../mtp.zig");
+    const qwen4_gdn = @import("qwen4_gdn.zig");
     const attn_layers: u64 = cfg.attnCacheLayerCount();
     const linear_layers: u64 = @as(u64, cfg.num_hidden_layers) -| attn_layers;
     const target_reach = @max(reach, 1);
@@ -2969,8 +3021,8 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
         const idx_hd: u64 = cfg.indexer_head_dim;
         const ring_bytes = @as(u64, @intCast(trunk.QSA_RING_ROWS)) * idx_hd * 2;
         const pooled_bytes = blocks_cap * idx_hd * 2;
-        // `ensureQsaLayerFixed` allocates both primary and alt rings + pooled banks.
-        total += qsa_layers * (2 * pool_class.poolBytes(ring_bytes) + 2 * pool_class.poolBytes(pooled_bytes));
+        // `ensureQsaLayerFixed` allocates primary + alt raw key rings and one sole pooled bank.
+        total += qsa_layers * (2 * pool_class.poolBytes(ring_bytes) + pool_class.poolBytes(pooled_bytes));
         if (has_score) total += qsa_layers * pool_class.poolBytes(blocks_cap * idx_hd * 4);
     }
 
@@ -2982,10 +3034,11 @@ fn qwen4ReservePoolBytes(cfg: *const model_mod.ModelConfig, kv_bits: u64, reach:
     const conv_dim: u64 = dk * hk * 2 + dv * hv;
     const conv_bytes = (kernel - 1) * conv_dim * 2;
     const state_bytes = hv * dv * dk * (if (cfg.gdn_state_f32) @as(u64, 4) else 2);
-    const max_verify: u64 = @intCast(round_cost.MAX_WIDTH);
+    const max_verify: u64 = @intCast(mtp_mod.MAX_DEPTH + 1);
+    const spec_state_slots: u64 = if (has_mtp) qwen4_gdn.specStateSlotsFor(cfg) else 0;
     total += linear_layers * (2 * pool_class.poolBytes(conv_bytes) + 2 * pool_class.poolBytes(state_bytes));
     if (has_mtp) {
-        total += linear_layers * (pool_class.poolBytes(max_verify * state_bytes) +
+        total += linear_layers * ((if (spec_state_slots > 0) pool_class.poolBytes(spec_state_slots * state_bytes) else 0) +
             pool_class.poolBytes((kernel - 1 + max_verify) * conv_dim * 2) +
             2 * pool_class.poolBytes(max_verify * hv * 2));
     }

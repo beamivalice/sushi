@@ -220,29 +220,38 @@ pub const ModelBill = struct {
 
 /// A request's bill in closed form over its reach (prompt, reply and speculative rows): its state `s` at `per_token` a
 /// token plus a block whatever the reach (`fixed`), the restore points it keeps (`points`), and a copy of that state it
-/// may keep beside it, at most `copy_cap` (the restore point a writer stages). The arch states each term as an upper
-/// bound of what its storage holds at that reach; its forwards run on the load's arena (D97).
+/// may keep beside it, at most `copy_cap` (the restore point a writer stages). When `persist_from > 0`, requests shorter
+/// than `persist_from` tokens neither keep checkpoints nor stage disk-writer copies, so they pay `s` alone. The arch
+/// states each term as an upper bound of what its storage holds at that reach; its forwards run on the load's arena (D97).
 pub const RequestTerms = struct {
     per_token: u64,
     fixed: u64 = 0,
     points: u64 = 0,
     copy_cap: u64 = 0,
+    persist_from: u64 = 0,
 
     pub fn at(t: RequestTerms, reach: u64) u64 {
         const s = t.per_token *| reach +| t.fixed;
+        if (reach < t.persist_from) return s;
         return s +| t.points +| @min(s, t.copy_cap);
     }
 };
 
 /// The context a load serves: the most tokens whose `RequestTerms.at` fits `room`, capped by the model's window; 0 when
 /// not one token fits. `room` is the budget less the model bill. With `free = room - points`, the state `s` and its copy
-/// take `s + min(s, copy_cap)`: `s` reaches `free - copy_cap` once `free` holds two caps, else `free / 2`.
+/// take `s + min(s, copy_cap)`: `s` reaches `free - copy_cap` once `free` holds two caps, else `free / 2`. Below
+/// `persist_from`, neither `points` nor `copy_cap` applies, so `s` alone fits `(room - fixed) / per_token`.
 pub fn contextFor(room: u64, t: RequestTerms, window: u32) u32 {
     std.debug.assert(t.per_token > 0);
     if (room < t.at(0)) return 0;
-    const free = room -| t.points;
-    const state = if (free / 2 >= t.copy_cap) free - t.copy_cap else free / 2;
-    return @intCast(@min((state - t.fixed) / t.per_token, window));
+    const full: u64 = if (room < t.points) 0 else blk: {
+        const free = room - t.points;
+        const state = if (free / 2 >= t.copy_cap) free - t.copy_cap else free / 2;
+        break :blk if (state < t.fixed) 0 else (state - t.fixed) / t.per_token;
+    };
+    if (full >= t.persist_from) return @intCast(@min(full, window));
+    const below = @min((room - t.fixed) / t.per_token, t.persist_from - 1);
+    return @intCast(@min(below, window));
 }
 
 /// What admission does with a request whose bill is `need`, decided on the ledger's lines alone.
@@ -462,9 +471,16 @@ test "a request at the context its room gives fits the room, and one token more 
     const fixeds = [_]u64{ 0, 3, 14_810_838 };
     const pointss = [_]u64{ 0, 5, 1_000_000 };
     const caps = [_]u64{ 0, 1, 4096, 1_073_741_824 };
+    const persists = [_]u64{ 0, 1, 512, 4096 };
     const window: u32 = 1 << 30;
-    for (per_tokens) |per_token| for (fixeds) |fixed| for (pointss) |points| for (caps) |cap| {
-        const terms: RequestTerms = .{ .per_token = per_token, .fixed = fixed, .points = points, .copy_cap = cap };
+    for (per_tokens) |per_token| for (fixeds) |fixed| for (pointss) |points| for (caps) |cap| for (persists) |persist_from| {
+        const terms: RequestTerms = .{
+            .per_token = per_token,
+            .fixed = fixed,
+            .points = points,
+            .copy_cap = cap,
+            .persist_from = persist_from,
+        };
         var room: u64 = 0;
         while (room < 1 << 36) : (room += room / 3 + 1) {
             const ctx = contextFor(room, terms, window);
@@ -483,4 +499,11 @@ test "a request at the context its room gives fits the room, and one token more 
     // Short of two caps the copy is the state itself: 2 * 2,000 beside no points.
     try t.expectEqual(@as(u32, 20), contextFor(4_000, .{ .per_token = 100, .copy_cap = 3000 }, window));
     try t.expectEqual(@as(u32, 0), contextFor(capped.at(0) - 1, capped, window));
+    // Below persist_from, points and copy_cap are omitted; at persist_from they engage cleanly.
+    const gated: RequestTerms = .{ .per_token = 100, .fixed = 3500, .points = 500, .copy_cap = 3000, .persist_from = 512 };
+    try t.expectEqual(@as(u64, 3500 + 100 * 134), gated.at(134));
+    try t.expectEqual(@as(u64, 3500 + 100 * 511), gated.at(511));
+    try t.expectEqual(@as(u64, 3500 + 100 * 512 + 500 + 3000), gated.at(512));
+    try t.expectEqual(@as(u32, 511), contextFor(gated.at(512) - 1, gated, window));
+    try t.expectEqual(@as(u32, 512), contextFor(gated.at(512), gated, window));
 }
