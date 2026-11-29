@@ -16,6 +16,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
         return error.ExpertLayoutUnsupported;
     }
     pipelines_before = mlx.engine.pipelinesMade().count;
+    errdefer pipelines_before = null;
     return try source.loadResident(io, allocator, model_dir, .{ .dspark = arch.drafterOn(config), .vision = load_vision and config.has_vision });
 }
 

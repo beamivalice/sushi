@@ -295,9 +295,8 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
             // The chunk's token ids, on the side the forward runs on as a request's are.
             const arr = if (m.plans != null) try m.idsInput(ids[0..w]) else blk: {
                 const host = mlx.engine.enter(self.outStream());
-                const raw = try mlx.newData(ids.ptr, &[_]c_int{ 1, @intCast(w) }, .int32);
-                host.end();
-                break :blk raw;
+                defer host.end();
+                break :blk try mlx.newData(ids.ptr, &[_]c_int{ 1, @intCast(w) }, .int32);
             };
             defer _ = mlx.mlx_array_free(arr);
             const out = try forwardDsv41With(self, &ctx, arr, m);
@@ -320,7 +319,7 @@ fn planFits(plan: []const usize, width: usize) bool {
 pub fn sampledDraws(sampling: sampler.SamplingParams, logits: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_array {
     const host = mlx.engine.enter(s);
     defer host.end();
-    if (rows > dsv41_config.ring_slack) return error.SpecDecodeUnsupported;
+    if (rows == 0 or rows > dsv41_config.ring_slack) return error.SpecDecodeUnsupported;
     if (host.own) {
         var masked = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(masked);
@@ -541,7 +540,10 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
                     heap_ids = h;
                     break :blk_alloc h;
                 };
-                for (src, dst) |v, *d| d.* = @intCast(v);
+                for (src, dst) |v, *d| {
+                    if (v < 0) return error.InvalidDsv41Input;
+                    d.* = @intCast(v);
+                }
                 break :blk dst;
             },
             else => return error.InvalidDsv41Input,
@@ -551,7 +553,10 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
         const vision: ?dsv41_model.VisionRows = if (ctx.vision_embeddings) |ve| .{ .rows = ve, .offset = ctx.vision_splice_offset } else null;
         const ahead = try m.gpa.alloc(u32, ctx.ahead_ids.len);
         defer m.gpa.free(ahead);
-        for (ctx.ahead_ids, ahead) |t, *o| o.* = @intCast(t);
+        for (ctx.ahead_ids, ahead) |t, *o| {
+            if (t < 0) return error.InvalidDsv41Input;
+            o.* = @intCast(t);
+        }
         const armed = m.arm(if (n == 1) .step else .prefill);
         defer armed.end();
         if (m.ced_split != null and tailUnread(m.cfg.window, n, ctx.ahead_min_rows, ctx.holds_point) and st.verify == null) {
@@ -740,10 +745,17 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
     try dsv41_model.beginVerifyReq(m, req, rows);
 }
 
-/// Aborts an open group verify snapshot on `ctx`'s request.
-pub fn dsv41DropGroupVerify(ctx: *ForwardCtx) void {
+/// Aborts an open group verify snapshot on `ctx`'s request, rolling back any mutations from a failed verify pass.
+pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
     const req = dsv41_state.requestOf(ctx) orelse return;
-    dsv41_model.dropVerifyReq(req);
+    const m = dsv41_state.modelOf(self) orelse {
+        dsv41_model.dropVerifyReq(req);
+        return;
+    };
+    m.s = self.s;
+    if (m.onEngine()) _ = dsv41_model.ownBegin(m);
+    defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
+    dsv41_model.abortVerifyReq(m, req);
 }
 
 /// Cuts back all grouped verify requests to `accepteds[i] + 1` rows and commits their kept main rows in ONE joined pass.

@@ -138,3 +138,11 @@ pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
         draw,
     );
 }
+
+test "dsv41 sample plan: State.deinit clears planned flag and sampledDraws rejects zero rows" {
+    var st: State = .{ .planned = true };
+    st.deinit();
+    try std.testing.expect(!st.planned);
+    const dsv41_serving = @import("dsv41_serving.zig");
+    try std.testing.expectError(error.SpecDecodeUnsupported, dsv41_serving.sampledDraws(.{}, mlx.mlx_array_new(), 0, mlx.engine.stream()));
+}
