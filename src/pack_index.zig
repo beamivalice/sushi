@@ -1,6 +1,7 @@
 //! A pack's safetensors index read from its shard headers (every tensor's dtype, shape and byte range, and each
 //! shard's converter stamp), and the checks an EXL3 pack's routed banks take at load, before anything is read.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const model = @import("model.zig");
 const arch_config = @import("arch/config.zig");
 
@@ -64,21 +65,10 @@ pub fn readFileAlloc(
 }
 
 pub fn preadExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
-    var done: usize = 0;
-    while (done < dst.len) {
-        const got = std.c.pread(
-            fd,
-            dst[done..].ptr,
-            dst.len - done,
-            @intCast(offset + done),
-        );
-        if (got < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-            return error.PackSourceRead;
-        }
-        if (got == 0) return error.SafetensorsUnexpectedEof;
-        done += @intCast(got);
-    }
+    io_util.readExact(fd, dst, offset) catch |err| return switch (err) {
+        error.FillReadFailed => error.PackSourceRead,
+        error.FillShortRead => error.SafetensorsUnexpectedEof,
+    };
 }
 
 pub fn shardPath(allocator: Allocator, model_dir: []const u8, file: []const u8) ![:0]u8 {
@@ -474,6 +464,31 @@ test "EXL3 shard stamp rejects invalid and nonfinite rates" {
         try source.stamps.put("expert.safetensors", .{ .k = k });
         try validateShardStamps(&source, &config);
     }
+}
+
+test "pack_index preadExact rejects off_t overflows and maps short reads" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "shard.bin", .data = "01234567" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const path = try shardPath(t.allocator, root, "shard.bin");
+    defer t.allocator.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+
+    var ok: [4]u8 = undefined;
+    try preadExact(fd, &ok, 2);
+    try t.expectEqualStrings("2345", &ok);
+
+    var dst: [16]u8 = undefined;
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, max_off));
+    try t.expectError(error.PackSourceRead, preadExact(fd, &dst, max_off - 4));
+    try t.expectError(error.SafetensorsUnexpectedEof, preadExact(fd, &dst, 0));
 }
 
 /// Refuses a pack whose routed trellis tensors disagree with the config's tile order: mixed orders, a grid off its

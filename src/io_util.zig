@@ -86,12 +86,19 @@ pub fn diagEnvOnCached(cache: *?bool, name: [*:0]const u8) bool {
     return v;
 }
 
+/// Computes `base + delta` as a POSIX `off_t`, returning null on `u64` or `off_t` overflow.
+pub fn checkedOffT(base: u64, delta: u64) ?std.c.off_t {
+    const sum = std.math.add(u64, base, delta) catch return null;
+    return std.math.cast(std.c.off_t, sum);
+}
+
 /// Reads exactly `dst.len` bytes at `offset`, retrying an interrupted read.
 pub fn readExact(fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+    if (dst.len == 0) return;
+    _ = checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
     var done: usize = 0;
     while (done < dst.len) {
-        const off_u64 = std.math.add(u64, offset, done) catch return error.FillReadFailed;
-        const off = std.math.cast(std.c.off_t, off_u64) orelse return error.FillReadFailed;
+        const off = checkedOffT(offset, done) orelse return error.FillReadFailed;
         const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
@@ -167,4 +174,30 @@ test "makeDirPath takes a path whose last component links to a directory as made
     made.close(io);
     try std.testing.expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/dangling", .{root})));
     try std.testing.expectError(error.NotDir, makeDirPath(io, try std.fmt.bufPrint(&p, "{s}/file", .{root})));
+}
+
+test "checkedOffT and readExact reject u64 and off_t overflows without panicking" {
+    const t = std.testing;
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    try t.expectEqual(@as(?std.c.off_t, 12), checkedOffT(4, 8));
+    try t.expectEqual(@as(?std.c.off_t, std.math.maxInt(std.c.off_t)), checkedOffT(max_off, 0));
+    try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(max_off, 1));
+    try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(std.math.maxInt(u64) - 4, 8));
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "small.bin", .data = "abcdefgh" });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(t.io, &pbuf)];
+    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/small.bin", .{root}, 0);
+    defer t.allocator.free(path);
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    try t.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+
+    var dst: [16]u8 = undefined;
+    try t.expectError(error.FillReadFailed, readExact(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off));
+    try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off - 4));
+    try t.expectError(error.FillShortRead, readExact(fd, &dst, 0));
 }

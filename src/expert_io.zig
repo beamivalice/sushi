@@ -248,7 +248,8 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
         while (i < spans.len) : (i += 1) {
             const next = spans[i];
             if (next.len == 0) return error.InvalidFillSpan;
-            if (next.file != file or next.offset != offset + len) break;
+            const span_end = std.math.add(u64, offset, len) catch null;
+            if (next.file != file or span_end == null or next.offset != span_end.?) break;
             if (next.tile != null or spans[first].tile != null) break;
             // A page-aligned span whose neighbour in the file lands elsewhere reads alone, straight into its slot,
             // instead of inside a bounced run.
@@ -588,9 +589,14 @@ pub const FillPool = struct {
     const ReadResult = struct { done: usize, reason: ?FailureReason };
 
     fn preadInto(fd: std.c.fd_t, dst: []u8, offset: u64, required: usize) ReadResult {
+        if (required > 0 and io_util.checkedOffT(offset, required) == null) {
+            return .{ .done = 0, .reason = .read_failed };
+        }
         var done: usize = 0;
         while (done < dst.len) {
-            const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, @intCast(offset + done));
+            const off = io_util.checkedOffT(offset, done) orelse
+                return .{ .done = done, .reason = if (done < required) .read_failed else null };
+            const got = std.c.pread(fd, dst[done..].ptr, dst.len - done, off);
             if (got < 0) {
                 if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
                 return .{ .done = done, .reason = if (done < required) .read_failed else null };
@@ -1512,9 +1518,13 @@ pub fn metadataString(header: std.json.ObjectMap, key: []const u8) ?[]const u8 {
 /// Fills `window` (page-aligned, starting at the page-aligned file offset `start`) until file
 /// offset `end` is covered; the read may stop short of the last page at end of file.
 pub fn fillWindow(fd: std.c.fd_t, window: []u8, start: u64, end: u64) !void {
+    if (end <= start) return;
+    _ = io_util.checkedOffT(end, 0) orelse return error.FillReadFailed;
+    const want = end - start;
     var done: usize = 0;
-    while (start + done < end) {
-        const got = std.c.pread(fd, window[done..].ptr, window.len - done, @intCast(start + done));
+    while (done < want) {
+        const off = io_util.checkedOffT(start, done) orelse return error.FillReadFailed;
+        const got = std.c.pread(fd, window[done..].ptr, window.len - done, off);
         if (got < 0) {
             if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.FillReadFailed;
@@ -1558,7 +1568,8 @@ pub const ParallelReader = struct {
     /// `dst.len` bytes of `fd` at `offset` into `dst`.
     pub fn fill(self: *ParallelReader, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
         if (dst.len == 0) return;
-        var job: Job = .{ .reader = self, .fd = fd, .dst = dst, .offset = offset, .start = pageRoundDown(offset), .end = offset + dst.len };
+        const end = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
+        var job: Job = .{ .reader = self, .fd = fd, .dst = dst, .offset = offset, .start = pageRoundDown(offset), .end = @intCast(end) };
         job.aligned_end = pageRoundUp(job.end);
         job.chunks = std.math.divCeil(u64, job.aligned_end - job.start, self.chunk) catch unreachable;
         const workers: usize = @intCast(@min(self.workers, job.chunks));
@@ -1630,8 +1641,7 @@ pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, worker
     try chunks.ensureTotalCapacity(allocator, reads.len);
     for (reads) |r| {
         if (r.dst.len == 0) continue;
-        const end = std.math.add(u64, r.offset, r.dst.len) catch return error.FillReadFailed;
-        if (std.math.cast(std.c.off_t, end) == null) return error.FillReadFailed;
+        _ = io_util.checkedOffT(r.offset, r.dst.len) orelse return error.FillReadFailed;
         var pos: usize = 0;
         while (pos < r.dst.len) {
             const take = @min(r.dst.len - pos, chunk_bytes);
@@ -2154,4 +2164,49 @@ test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {
     slab.destroy();
     try std.testing.expectEqual(before, slab_bytes.load(.monotonic));
     try std.testing.expectEqual(@as(u8, 0xA5), backing[0]);
+}
+
+test "expert io preadInto, FillPool, fillWindow, and ParallelReader reject off_t overflows" {
+    const t = std.testing;
+    var file = try TestFile.make(t.allocator, "bounds.bin", 4096, 0x42);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+
+    const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+    var dst: [64]u8 = @splat(0);
+
+    // 1. FillPool.preadInto direct bounds checks.
+    for ([_]u64{ std.math.maxInt(u64) - 4, max_off, max_off - 4 }) |bad_off| {
+        const res = FillPool.preadInto(fd, &dst, bad_off, dst.len);
+        try t.expectEqual(@as(?FailureReason, .read_failed), res.reason);
+        try t.expectEqual(@as(usize, 0), res.done);
+    }
+
+    // 2. FillPool.run rejects overflowing offsets via FillReadFailed (and coalesceSpans does not overflow).
+    const pool = try FillPool.create(t.allocator, .{ .workers = 1 });
+    defer pool.destroy();
+    for ([_]u64{ std.math.maxInt(u64) - 4, max_off, max_off - 4 }) |bad_off| {
+        const spans = [_]FillSpan{
+            .{ .file = 0, .offset = bad_off, .len = dst.len, .dst = &dst },
+            .{ .file = 0, .offset = 0, .len = 8, .dst = &dst },
+        };
+        var plan = try FillPlan.init(t.allocator, &spans, 64 * 1024 * 1024, 1, false);
+        defer plan.deinit();
+        try t.expectError(error.FillReadFailed, pool.run(&.{fd}, &plan));
+    }
+
+    // 3. fillWindow rejects overflowing start/end without panicking.
+    const page = pageSize();
+    const win = try alignedDest(t.allocator, page);
+    defer t.allocator.free(win);
+    try t.expectError(error.FillReadFailed, fillWindow(fd, win, max_off - 4, max_off + 16));
+    try t.expectError(error.FillReadFailed, fillWindow(fd, win, std.math.maxInt(u64) - 8, std.math.maxInt(u64)));
+
+    // 4. ParallelReader.fill rejects u64 and off_t overflows cleanly.
+    var reader = ParallelReader.init(t.allocator, page, 2);
+    defer reader.deinit();
+    try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, max_off));
+    try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, max_off - 4));
 }
