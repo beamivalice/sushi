@@ -844,14 +844,14 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
         std.debug.assert(dsv.bound == null);
         if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
             const rule: prefix_cache.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
-            dsv41_prefix.seatRequest(hc, dsv, r, slot.full_prompt, slot.has_tools, rule.limits());
+            dsv41_prefix.seatRequest(hc, dsv, r, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
         };
         _ = dsv41_model.lendFor(dsv, slotRequest(slot));
     }
     if (dsv.onEngine()) {
         const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
         dsv41_prefix.reserveRequest(dsv, slot.prompt_ids.len, slot.max_tokens, past_end) catch |e|
-            log.warn("[dsv41-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it\n", .{e});
+            log.warn("[dsv41-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
     }
     return .{ .rec = prefix_arch.recurrent("dsv41", dsv), .log_tag = "[dsv41-prefix]" };
 }

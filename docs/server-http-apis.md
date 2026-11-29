@@ -571,7 +571,8 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
   drafter, `dflash` for a loaded DFlash drafter, else `none` (an MTP head is `settings.mtp`'s). A request's
   `<drafter>=enabled (streaming, depth=N)` line and the load's `[mtp] on (source), drafting with DSpark` say the same.
 - A live `sessions` row carries its restored tokens (`cached_tokens`) from the moment the restore lands, before the
-  prefill's first chunk.
+  prefill's first chunk; every settled reader (usage, timings, metrics, request log) reads `slot_outcome.settledCachedTokens`,
+  which is 0 until prefill completes (`prompt_tokens > 0`).
 - `/props` `memory.total_bytes` = the machine's physical RAM (`hw.memsize`), the ceiling the Compact view's Memory tile and chart measure against.
 - `/props` with no model loaded (a cold boot, an unload) carries the same `memory` keys as one with a model, from one builder (`renderMemoryObject`), `max_safe_context` 0.
 - `/props` `memory.kv_cache_bytes` = the current model's hot-cache residency + every live slot's state + the state the

@@ -442,7 +442,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
         error.OutOfMemory => return err,
         error.ContinuationDropsThought => return keptThought(slot, .template_drops_thought),
         else => {
-            log.warn("  [thought] request {d}: the continuation did not render ({s})\n", .{ slot.request_id, @errorName(err) });
+            log.warn("  [thought] the continuation did not render ({s}) req={d}\n", .{ @errorName(err), slot.request_id });
             return keptThought(slot, .render_failed);
         },
     };
@@ -452,6 +452,8 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     const left = @min(params.max_tokens -| slot.completion_tokens, billed -| prompt.len);
     if (left == 0) return keptThought(slot, .max_tokens);
     var next = params;
+    // Keep the head's request id so every log line and cancelSlotById stay correlated to one request.
+    next.request_id = slot.request_id;
     next.may_continue = false;
     next.continuation_of = slot_outcome.Head.of(slot, @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds));
     next.prompt_ids = prompt;
@@ -463,7 +465,7 @@ fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Schedu
     errdefer allocator.free(bridge);
     const cont = try sch.submit(next);
     slot_outcome.handOver(slot);
-    log.info("  [thought] request {d} ended its turn inside its thought: continued once after its closed think block as request {d} ({d} prompt tokens, {d} max_tokens left)\n", .{ slot.request_id, cont.request_id, prompt.len, left });
+    log.info("  [thought] ended its turn inside its thought: continued once after its closed think block ({d} prompt tokens, {d} max_tokens left) req={d}\n", .{ prompt.len, left, cont.request_id });
     return .{ .continued = .{ .slot = cont, .bridge = bridge } };
 }
 
@@ -478,13 +480,13 @@ fn continuationSampling(allocator: std.mem.Allocator, tok: *const Tokenizer, r: 
 }
 
 fn keptThought(slot: *const scheduler_mod.Slot, k: reply_mod.ThoughtKept) ThoughtStep {
-    log.info("  [thought] request {d} ended its turn inside its thought: not continued ({s})\n", .{ slot.request_id, @tagName(k) });
+    log.info("  [thought] ended its turn inside its thought: not continued ({s}) req={d}\n", .{ @tagName(k), slot.request_id });
     return .{ .kept = k.details() };
 }
 
 /// What the continuation reused: its prompt's tokens the prefix cache restored, and its prefill time.
 fn logContinuation(cont: *const scheduler_mod.Slot) void {
-    log.debug("  [thought] request {d}: {d} of {d} prompt tokens restored, prefill {d} us\n", .{ cont.request_id, cont.cached_tokens, cont.prompt_tokens, cont.prefill_ns / std.time.ns_per_us });
+    log.debug("  [thought] {d} of {d} prompt tokens restored, prefill {d} us req={d}\n", .{ slot_outcome.settledCachedTokens(cont), cont.prompt_tokens, cont.prefill_ns / std.time.ns_per_us, cont.request_id });
 }
 
 /// The `finish_details` of a reply its continuation ended: the continuation's own loop stop, or that it ran.
@@ -495,8 +497,14 @@ fn continuedDetails(last: ?[]const u8) []const u8 {
 
 const DrainEnd = enum { done, client_gone, stopped, cancelled, failed };
 
+/// Client-disconnect cancellation line across every HTTP surface, carrying the request id.
+pub fn logClientCancel(reason: []const u8, request_id: u64) void {
+    log.info("  [cancel] {s} — cancelling slot req={d}\n", .{ reason, request_id });
+}
+
 /// Connection thread: collect the slot's tokens until it ends, the client leaves or `early` sees a stop complete.
 fn drainSlotTokens(slot: anytype, conn: ?*Conn, allocator: std.mem.Allocator, output_ids: *std.ArrayList(u32), early: ?*EarlyStop) !DrainEnd {
+    const req_id: u64 = if (@hasField(@TypeOf(slot.*), "request_id")) slot.request_id else 0;
     while (true) {
         const nr = slot.waitNextTimeout(Conn.STREAM_KEEPALIVE_MS) orelse {
             // Idle (long prefill). If the client is gone, cancel and serve
@@ -504,7 +512,7 @@ fn drainSlotTokens(slot: anytype, conn: ?*Conn, allocator: std.mem.Allocator, ou
             // which is fine; the win is freeing the GPU.
             if (conn) |c| {
                 if (c.peerClosed()) {
-                    log.info("  [cancel] client disconnected while waiting (non-stream) — cancelling slot\n", .{});
+                    logClientCancel("client disconnected while waiting (non-stream)", req_id);
                     slot.cancel();
                     return .client_gone;
                 }
@@ -519,7 +527,7 @@ fn drainSlotTokens(slot: anytype, conn: ?*Conn, allocator: std.mem.Allocator, ou
         }
         if (conn) |c| {
             if (c.peerClosed()) {
-                log.info("  [cancel] client disconnected while decoding (non-stream) — cancelling slot\n", .{});
+                logClientCancel("client disconnected while decoding (non-stream)", req_id);
                 slot.cancel();
                 return .client_gone;
             }
@@ -658,7 +666,8 @@ pub fn nonStreamingViaScheduler(
     // The scheduler measures prefill_ns / decode_ns per-slot directly. Pull
     // those instead of the old single-wall-clock approximation, which
     // double-counted total time into both phases.
-    const prefill_tps = generate_mod.prefillTokensPerSec(slot.prompt_tokens, slot.cached_tokens, prefill_ns);
+    const settled_cached = slot_outcome.settledCachedTokens(slot);
+    const prefill_tps = generate_mod.prefillTokensPerSec(slot.prompt_tokens, settled_cached, prefill_ns);
     const decode_tps = generate_mod.tokensPerSec(generated, decode_ns);
 
     // A loop cut is a truncation, and the degenerate span is the part the
@@ -703,7 +712,7 @@ pub fn nonStreamingViaScheduler(
         .decode_tps = decode_tps,
         .prefill_ns = prefill_ns,
         .decode_ns = decode_ns,
-        .cached_tokens = slot.cached_tokens,
+        .cached_tokens = settled_cached,
         .finish_details = details,
         .constraint_payload_byte = constraint_payload_byte,
         .restore_ns = slot.restore_ns,
@@ -1145,7 +1154,7 @@ pub const StreamingTokenStream = struct {
             if (first != null) logContinuation(s);
             const head = first orelse s;
             self.prompt_tokens = head.prompt_tokens;
-            self.cached_tokens = if (head.prompt_tokens > 0) head.cached_tokens else 0;
+            self.cached_tokens = slot_outcome.settledCachedTokens(head);
             // A cancel ends the stream on what it handed out; no finish set the slot's reason.
             self.completion_tokens = if (self.cancelled) self.delivered else s.completion_tokens + if (first) |f| f.completion_tokens else 0;
             self.finish_reason = if (self.cancelled) "cancelled" else s.finish_reason;
@@ -1648,7 +1657,7 @@ pub fn handleStreamingGeneration(
                 // (Claude Code retries pile up serially otherwise), and the
                 // keepalive stops clients timing out on stream silence.
                 if (stream.peerClosed()) {
-                    log.info("  [cancel] client disconnected while waiting for tokens — cancelling slot\n", .{});
+                    logClientCancel("client disconnected while waiting for tokens", request_id);
                     ts.slot.?.cancel();
                     client_gone = true;
                     break;
@@ -1664,7 +1673,7 @@ pub fn handleStreamingGeneration(
                         const now = nowMsMonotonic(stream.io);
                         if (!progress_window or now - progress_sent_at >= PROGRESS_INTERVAL_MS) {
                             sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_total, n.cache, n.processed, n.time_ms) catch {
-                                log.info("  [cancel] progress write failed (client disconnected) — cancelling slot\n", .{});
+                                logClientCancel("progress write failed (client disconnected)", request_id);
                                 ts.slot.?.cancel();
                                 client_gone = true;
                                 break;
@@ -1677,7 +1686,7 @@ pub fn handleStreamingGeneration(
                     }
                 }
                 sendStreamIdle(stream, slot_admission.queueWait(server_state.global_scheduler.?, ts.slot.?)) catch {
-                    log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                    logClientCancel("keepalive write failed (client disconnected)", request_id);
                     ts.slot.?.cancel();
                     client_gone = true;
                     break;
@@ -1690,7 +1699,7 @@ pub fn handleStreamingGeneration(
             if (progress_sent.?.processed != progress_total) {
                 const n = PrefillNumbers.of(ts.slot.?);
                 sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_total, n.cache, progress_total, n.time_ms) catch {
-                    log.info("  [cancel] progress write failed (client disconnected) — cancelling slot\n", .{});
+                    logClientCancel("progress write failed (client disconnected)", request_id);
                     ts.slot.?.cancel();
                     client_gone = true;
                     break;
@@ -1996,7 +2005,7 @@ pub fn handleStreamingGeneration(
         else
             beatStreamKeepalive(stream, .sse_comment);
         beaten catch {
-            log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+            logClientCancel("keepalive write failed (client disconnected)", request_id);
             ts.slot.?.cancel();
             client_gone = true;
             break;
@@ -3304,6 +3313,105 @@ test "StreamingTokenStream.finalize clears cached_tokens when a request ends mid
     try std.testing.expectEqual(@as(u32, 0), ts.cached_tokens);
 }
 
+test "nonStreamingViaScheduler clears cached_tokens when cancelled mid-prefill before prompt_tokens is set" {
+    const a = std.testing.allocator;
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        prompt_tokens: u32,
+        cached_tokens: u32,
+        stop: std.atomic.Value(bool) = .init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0 and !self.stop.load(.acquire)) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot: ?*scheduler_mod.Slot = if (self.sch.pending.items.len > 0) self.sch.pending.items[0] else null;
+            self.sch.queue_mu.unlock(self.sch.io);
+            if (slot) |s| {
+                // Mirror publishRestoredPrefill followed by cancel before or after prompt_tokens settles.
+                s.cached_tokens = self.cached_tokens;
+                s.prompt_tokens = self.prompt_tokens;
+                s.finish_reason = "cancelled";
+                s.cancel();
+            }
+        }
+    };
+
+    const cases = [_]struct { prompt: u32, cached: u32, want_cached: u32 }{
+        .{ .prompt = 0, .cached = 900, .want_cached = 0 },
+        .{ .prompt = 1000, .cached = 900, .want_cached = 900 },
+    };
+    const prompt = [_]u32{ 1, 2, 3 };
+    for (cases) |c| {
+        var sch = scheduler_mod.submitTestScheduler(a, 2);
+        defer {
+            for (sch.cleanup_queue.items) |s| s.deinit();
+            sch.cleanup_queue.deinit(a);
+            sch.pending.deinit(a);
+            sch.prefilling.deinit(a);
+            sch.decoding.deinit(a);
+        }
+
+        var driver = Driver{ .sch = &sch, .prompt_tokens = c.prompt, .cached_tokens = c.cached };
+        const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        errdefer {
+            driver.stop.store(true, .release);
+            sch.queue_mu.lockUncancelable(sch.io);
+            sch.queue_cond.broadcast(sch.io);
+            sch.queue_mu.unlock(sch.io);
+            t.join();
+        }
+
+        const res = try nonStreamingViaScheduler(
+            a,
+            &sch,
+            &lm,
+            &tok,
+            &prompt,
+            &prompt,
+            16,
+            .{},
+            &.{},
+            0,
+            false,
+            false,
+            false,
+            false,
+            false,
+            0,
+            null,
+            &.{},
+            0,
+            .{},
+            null,
+            null,
+            .{},
+            null,
+            null,
+        );
+        defer res.deinit(a);
+        t.join();
+
+        try std.testing.expectEqualStrings("cancelled", res.finish_reason);
+        try std.testing.expectEqual(c.prompt, res.prompt_tokens);
+        try std.testing.expectEqual(c.want_cached, res.cached_tokens);
+    }
+}
+
 test "a non-stream early stop inside a speculative block settles the whole block's accounting" {
     try expectSettledAfterEarlyStop(4);
 }
@@ -3583,4 +3691,158 @@ test "a max_kv_tokens refusal answers 400 with the cap and the request's reserva
     try t.expectEqualStrings("invalid_request_error", w.openai_type);
     try t.expect(std.mem.indexOf(u8, w.message, "max_kv_tokens 4096") != null);
     try t.expect(std.mem.indexOf(u8, w.message, "9000 tokens") != null);
+}
+
+test "drainSlotTokens tags client-disconnect cancel lines with req=N" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/cancel.log", .{dir});
+
+    const saved_level = log.getLevel();
+    log.setLevel(.info);
+    defer log.setLevel(saved_level);
+    try log.openFile(path, 0);
+    defer log.closeFile();
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[0]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    _ = std.c.close(sv[1]); // peer disconnects after accept
+
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, scheduler_mod.testSlotModel());
+    defer slot.out_buf.deinit(a);
+    slot.request_id = 42;
+    slot.pushToken(7);
+
+    var out = std.ArrayList(u32).empty;
+    defer out.deinit(a);
+    const end = try drainSlotTokens(&slot, &conn, a, &out, null);
+    log.closeFile();
+
+    try std.testing.expectEqual(DrainEnd.client_gone, end);
+    const text = try tmp.dir.readFileAlloc(std.testing.io, "cancel.log", a, .limited(4096));
+    defer a.free(text);
+    errdefer std.debug.print("cancel log: {s}\n", .{text});
+    try std.testing.expect(std.mem.indexOf(u8, text, "  [cancel] client disconnected while decoding (non-stream) — cancelling slot req=42\n") != null);
+}
+
+test "continueAfterThought inherits the head request_id and logs [thought] lines with trailing req=N" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.cleanup_queue.deinit(a);
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    // `params.request_id` is null: `submit` assigns the head's id, and the continuation must inherit `slot.request_id`.
+    const params: scheduler_mod.SubmitParams = .{
+        .request_id = null,
+        .model = &lm,
+        .prompt_ids = head_prompt,
+        .full_prompt = head_prompt,
+        .sampling = .{},
+        .eos_token_ids = &eos,
+        .max_tokens = 64,
+    };
+    const slot = try sch.submit(params);
+    defer sch.complete(slot);
+    slot.finish_reason = "stop";
+    slot.stop_token = eos_id;
+    slot.prompt_tokens = @intCast(head_prompt.len);
+    slot.completion_tokens = 4;
+
+    const generated = try tok.encode(a, "<think>hmm</think>");
+    defer a.free(generated);
+    const r: ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/thought.log", .{dir});
+
+    const saved_level = log.getLevel();
+    log.setLevel(.debug);
+    defer log.setLevel(saved_level);
+    try log.openFile(path, 0);
+    defer log.closeFile();
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    var force: ?generate_mod.CallForce = null;
+    defer if (force) |*f| f.deinit(a);
+    const step = try continueAfterThought(a, &sch, &tok, &r, slot, generated, params, &force);
+    switch (step) {
+        .continued => |c| {
+            defer a.free(c.bridge);
+            defer sch.complete(c.slot);
+            try std.testing.expectEqual(slot.request_id, c.slot.request_id);
+            logContinuation(c.slot);
+        },
+        else => return error.TestExpectedContinued,
+    }
+    _ = keptThought(slot, .max_tokens);
+    log.closeFile();
+
+    const text = try tmp.dir.readFileAlloc(std.testing.io, "thought.log", a, .limited(4096));
+    defer a.free(text);
+    errdefer std.debug.print("thought log:\n{s}\n", .{text});
+
+    var want_req_buf: [32]u8 = undefined;
+    const want_req = try std.fmt.bufPrint(&want_req_buf, " req={d}\n", .{slot.request_id});
+    try std.testing.expect(std.mem.indexOf(u8, text, "as request ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] ended its turn inside its thought: continued once after its closed think block (") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] ended its turn inside its thought: not continued (max_tokens)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "  [thought] 0 of 0 prompt tokens restored, prefill 0 us") != null);
+    try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, text, want_req));
 }

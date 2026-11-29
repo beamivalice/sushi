@@ -540,7 +540,7 @@ fn handleStreamingCompletion(
                 // (Claude Code retries pile up serially otherwise), and the
                 // keepalive stops clients timing out on stream silence.
                 if (stream.peerClosed()) {
-                    log.info("  [cancel] client disconnected while waiting for tokens — cancelling slot\n", .{});
+                    generation_stream.logClientCancel("client disconnected while waiting for tokens", req_id);
                     slot_handle.?.cancel();
                     client_gone = true;
                     break;
@@ -556,7 +556,7 @@ fn handleStreamingCompletion(
                         const now = nowMsMonotonic(stream.io);
                         if (!progress_window or now - progress_sent_at >= PROGRESS_INTERVAL_MS) {
                             sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, progress_total, n.cache, n.processed, n.time_ms) catch {
-                                log.info("  [cancel] progress write failed (client disconnected) — cancelling slot\n", .{});
+                                generation_stream.logClientCancel("progress write failed (client disconnected)", req_id);
                                 slot_handle.?.cancel();
                                 client_gone = true;
                                 break;
@@ -569,7 +569,7 @@ fn handleStreamingCompletion(
                     }
                 }
                 sendStreamIdle(stream, slot_admission.queueWait(server_state.global_scheduler.?, slot_handle.?)) catch {
-                    log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                    generation_stream.logClientCancel("keepalive write failed (client disconnected)", req_id);
                     slot_handle.?.cancel();
                     client_gone = true;
                     break;
@@ -582,7 +582,7 @@ fn handleStreamingCompletion(
             if (progress_sent.?.processed != progress_total) {
                 const n = PrefillNumbers.of(slot_handle.?);
                 sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, progress_total, n.cache, progress_total, n.time_ms) catch {
-                    log.info("  [cancel] progress write failed (client disconnected) — cancelling slot\n", .{});
+                    generation_stream.logClientCancel("progress write failed (client disconnected)", req_id);
                     slot_handle.?.cancel();
                     client_gone = true;
                     break;

@@ -94,7 +94,7 @@ pub fn noteSerial(sch: *Scheduler, slot: *Slot, why: sched_policy.BatchVerdict) 
     if (sch.metrics) |m| m.decode_serial_total[@backingInt(why)].inc();
     if (slot.serial_reason_logged) return;
     slot.serial_reason_logged = true;
-    log.info("[batched] slot serial: {s} (model={s})\n", .{ @tagName(why), slot.model.id });
+    log.info("[batched] slot serial: {s} (model={s}) req={d}\n", .{ @tagName(why), slot.model.id, slot.request_id });
 }
 
 pub fn padWasteKeepCount(group: []*Slot, gate_batch_kv_len: bool, kv_lens: *[32]u32) usize {
@@ -421,7 +421,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
                 text.len = line.len;
                 forward_refusal_mod.record(line);
                 s.markError("PrefillDoesNotFit");
-                log.info("[admission] refused: {s}\n", .{line});
+                log.info("[admission] refused: {s} req={d}\n", .{ line, s.request_id });
                 if (tick.refused < refused.len) {
                     refused[tick.refused] = s;
                     tick.refused += 1;
@@ -680,8 +680,8 @@ pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
                 siblings += 1;
                 promised +|= b.needed;
             };
-            log.info("[admission] held: {d} tokens need ~{d}MB, ~{d}MB available beside live requests (~{d}MB of their growth outstanding, ~{d}MB to the {d} admitted with it); waiting for one to finish\n", .{
-                held.full_prompt.len, bills[admitted].?.needed >> 20, bills[admitted].?.available >> 20, outstanding[admitted] >> 20, promised >> 20, siblings,
+            log.info("[admission] held: {d} tokens need ~{d}MB, ~{d}MB available beside live requests (~{d}MB of their growth outstanding, ~{d}MB to the {d} admitted with it); waiting for one to finish req={d}\n", .{
+                held.full_prompt.len, bills[admitted].?.needed >> 20, bills[admitted].?.available >> 20, outstanding[admitted] >> 20, promised >> 20, siblings, held.request_id,
             });
         }
     }
@@ -982,6 +982,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
+    model.id = "m";
     model.config = &cfg;
     model.handle = arch_handle.fixtureHandle(&xfm);
     var a = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
@@ -1000,6 +1001,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
     a.growth_commit = 0;
     var b = a;
     var c = a;
+    c.request_id = 42;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
     sch.pending = .empty;
     sch.decoding = .empty;
@@ -1009,6 +1011,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
     for ([_]*Slot{ &a, &b, &c }) |s| try sch.pending.append(testing.allocator, s);
     // Each fits the free memory alone; the third does not fit beside the two before it.
     try testing.expectEqual(@as(usize, 2), memoryAdmitCount(&sch, &.{ 0, 1, 2 }));
+    noteSerial(&sch, &c, .penalty);
 
     var buf: [2048]u8 = undefined;
     const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -1017,7 +1020,8 @@ test "a request held beside the siblings admitted in its tick says what they wer
     const n = std.c.read(fd, &buf, buf.len);
     const text = buf[0..if (n > 0) @intCast(n) else 0];
     errdefer std.debug.print("the held line: {s}\n", .{text});
-    try testing.expect(std.mem.indexOf(u8, text, "[admission] held: 0 tokens need ~4096MB, ~10240MB available beside live requests (~0MB of their growth outstanding, ~8192MB to the 2 admitted with it); waiting for one to finish") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "[admission] held: 0 tokens need ~4096MB, ~10240MB available beside live requests (~0MB of their growth outstanding, ~8192MB to the 2 admitted with it); waiting for one to finish req=42\n") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "[batched] slot serial: penalty (model=m) req=42\n") != null);
 }
 
 test "a commitment is released as the cache allocates it" {

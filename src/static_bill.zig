@@ -359,7 +359,7 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
     const free_ram = metrics.getAvailableMemBytes();
     if (ledger.freeRamRefuses(free_ram, r.total())) {
         r.give(l);
-        log.warn("[admission] free RAM {d} MB is below the {d} MB this request allocates: memory the budget counted is held outside this server; refused\n", .{ free_ram / mb, r.total() / mb });
+        log.warn("[admission] free RAM {d} MB is below the {d} MB this request allocates: memory the budget counted is held outside this server; refused req={d}\n", .{ free_ram / mb, r.total() / mb, slot.request_id });
         return refuse("This request fits this model's memory budget, but free RAM is below what it allocates: memory is held outside this server. Nothing ran.\nTo serve it:\n- Quit other apps, then retry.");
     }
     slot.ledger = r;

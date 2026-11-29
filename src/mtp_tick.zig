@@ -78,11 +78,11 @@ fn plannerInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) 
     return std.meta.eql(aa, bb);
 }
 
-/// The level of a planner tick's line, null for none. A probe's widths last one tick: it and the tick that returns
-/// from it are debug, so the default log holds the choices that stood and the primes.
+/// The level of a planner tick's line, null for none. A probe (its prime tick included) and the tick that returns
+/// from it are debug, so the default log holds only choices that stood and their primes.
 fn plannerLineLevel(prime: bool, probe: bool, choice_changed: bool, moved: bool) ?log.Level {
-    if (prime) return .info;
     if (probe) return .debug;
+    if (prime) return .info;
     if (choice_changed) return .info;
     return if (moved) .debug else null;
 }
@@ -795,7 +795,12 @@ test "a planner tick's line is info when the choice it logged last changed or a 
     // prime, probe, the chosen widths differ from the last info line's, any width moved since the last tick.
     try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(false, false, true, true));
     try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(false, false, true, false));
+    // A standing-choice prime (probe=false) stays info; a probe-triggered prime from plain decode stays debug
+    // so it neither logs info nor overwrites planner_logged_width.
     try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(true, false, false, false));
+    try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(true, false, true, true));
+    try t.expectEqual(@as(?log.Level, .debug), plannerLineLevel(true, true, true, true));
+    try t.expectEqual(@as(?log.Level, .debug), plannerLineLevel(true, true, false, true));
     try t.expectEqual(@as(?log.Level, .debug), plannerLineLevel(false, true, true, true));
     // The tick after a probe goes back to the widths the last info line named.
     try t.expectEqual(@as(?log.Level, .debug), plannerLineLevel(false, false, false, true));

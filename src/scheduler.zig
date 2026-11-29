@@ -1281,8 +1281,8 @@ pub const Scheduler = struct {
     live_session_count: usize = 0,
     /// A DeepSeek live record holds restore points not yet on SSD: the idle park flushes them (`flushLiveStates`).
     live_unflushed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    /// Submit sequence the session rows carry as `request_id`: taken under
-    /// `queue_mu` in `submit`, immutable on the slot, never reused.
+    /// Monotonic request-id sequence stamped on log lines and session rows: taken atomically via
+    /// `takeRequestId` outside `queue_mu` (immutable on the slot; a thought continuation inherits its head's id).
     req_seq: std.atomic.Value(u64) = .init(first_request_id),
     /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
     submitted_for_test: u64 = 0,
@@ -3351,7 +3351,7 @@ fn decodeTick(sch: *Scheduler, active: *std.ArrayList(*Slot), share: *sched_poli
 /// A request whose prefill failed fails alone, by its settled error's name.
 pub fn failPrefill(slot: *Slot, err: anyerror) void {
     const name = mlx.settledErrorName(err);
-    log.err("[scheduler] prefill failed for slot: {s}\n", .{name});
+    log.err("[scheduler] prefill failed for slot: {s} req={d}\n", .{ name, slot.request_id });
     slot.markError(name);
     releaseNativeState(slot);
 }
@@ -5296,7 +5296,7 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
                     slot.completion_tokens += 1;
                     std.debug.assert(slot.completion_tokens == gen.completion_tokens);
                     if (boundary != 0) slot.was_pad_only = false;
-                    log.warn("[grammar] reasoning boundary forced after repetition loop at {d} generated tokens\n", .{gen.generated_ids.items.len - 1});
+                    log.warn("[grammar] reasoning boundary forced after repetition loop at {d} generated tokens req={d}\n", .{ gen.generated_ids.items.len - 1, slot.request_id });
                     return true;
                 },
                 .activated => return true,
@@ -5349,7 +5349,7 @@ fn closeThoughtOnLoop(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
         break :blk &lazy.?;
     };
     if (loopRecoveryAction(tb, gen.generated_ids.items, gen.completion_tokens, gen.max_tokens, gen.think_closed_by_loop) == .cut) return false;
-    log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; closing it\n", .{gen.generated_ids.items.len});
+    log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; closing it req={d}\n", .{ gen.generated_ids.items.len, slot.request_id });
     tb.fired = true;
     gen.think_closed_by_loop = true;
     _ = try commitThoughtClose(sch, slot, gen, tb.forced);
@@ -5365,11 +5365,11 @@ fn thinkBoundTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     if (!tb.due()) return false;
     tb.fired = true;
     if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, tb.forced.len + 1)) {
-        log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d})\n", .{ tb.budget, gen.max_tokens });
+        log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d}) req={d}\n", .{ tb.budget, gen.max_tokens, slot.request_id });
         return false;
     }
     if (!try commitThoughtClose(sch, slot, gen, tb.forced)) {
-        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed\n", .{ tb.budget, gen.generated_ids.items.len });
+        log.info("[think-bound] reasoning budget {d} reached at {d} generated tokens; thought closed req={d}\n", .{ tb.budget, gen.generated_ids.items.len, slot.request_id });
     }
     return true;
 }
@@ -5538,13 +5538,13 @@ fn runSingleTick(sch: *Scheduler, slot: *Slot, guards: Guards) !void {
         // A reasoning-protocol dead end is this request's failure; the tick
         // error path would fail every active slot.
         error.NoValidProtocolToken, error.InvalidProtocolTransition, error.InvalidProtocolPayload => {
-            log.err("[grammar] reasoning protocol failed ({s}); failing this request only\n", .{@errorName(e)});
+            log.err("[grammar] reasoning protocol failed ({s}); failing this request only req={d}\n", .{ @errorName(e), slot.request_id });
             slot.markError(@errorName(e));
         },
         else => inner_err = e,
     };
     mlx.checkErrorDecode() catch |mlx_err| {
-        log.err("[scheduler] decode aborted: MLX failure mid-generation ({s}) — failing this request, the server keeps serving\n", .{@errorName(mlx_err)});
+        log.err("[scheduler] decode aborted: MLX failure mid-generation ({s}) — failing this request, the server keeps serving req={d}\n", .{ @errorName(mlx_err), slot.request_id });
         slot.markError(@errorName(mlx_err));
         return;
     };
@@ -8815,4 +8815,30 @@ test "beginShutdown wakes orphanVision when the orphan queue is full" {
         std.debug.print("beginShutdown left orphanVision waiting past 10000 ms\n", .{});
         return error.OrphanVisionOutlivedShutdown;
     }
+}
+
+test "failPrefill tags the prefill failure line with req=N" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/fail_prefill.log", .{dir});
+
+    const saved_level = log.getLevel();
+    log.setLevel(.info);
+    defer log.setLevel(saved_level);
+    try log.openFile(path, 0);
+    defer log.closeFile();
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, testSlotModel());
+    slot.request_id = 42;
+    failPrefill(&slot, error.OutOfMemory);
+    defer if (slot.error_code) |ec| if (ec.ptr != static_error_name.ptr) testing.allocator.free(ec);
+    log.closeFile();
+
+    const text = try tmp.dir.readFileAlloc(testing.io, "fail_prefill.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(text);
+    errdefer std.debug.print("failPrefill log: {s}\n", .{text});
+    try testing.expect(std.mem.indexOf(u8, text, "[scheduler] prefill failed for slot: OutOfMemory req=42\n") != null);
 }

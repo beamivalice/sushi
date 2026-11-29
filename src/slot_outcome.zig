@@ -238,6 +238,12 @@ fn cleanupOutcome(slot: anytype) metrics_mod.Outcome {
     return .cancelled;
 }
 
+/// Restored prompt tokens of a settled slot: `slot.cached_tokens` is published at restore before chunk 0, while
+/// `slot.prompt_tokens` is set only once prefill completes, so a slot ending mid-prefill reports zero cached tokens.
+pub fn settledCachedTokens(slot: anytype) u32 {
+    return if (slot.prompt_tokens > 0) slot.cached_tokens else 0;
+}
+
 /// What the first part of a reply reports once a continuation (`generation_stream.continueAfterThought`) carries it
 /// on: that part is not a request of its own, so the continuation's slot counts and logs for both.
 pub const Head = struct {
@@ -260,7 +266,7 @@ pub const Head = struct {
             .prefill_ns = slot.prefill_ns,
             .decode_ns = slot.decode_ns,
             .prompt_tokens = slot.prompt_tokens,
-            .cached_tokens = slot.cached_tokens,
+            .cached_tokens = settledCachedTokens(slot),
             .completion_tokens = slot.completion_tokens,
             .age_ns = age_ns,
             .spec_mode = slot.spec_mode,
@@ -278,12 +284,12 @@ fn clampU32(n: u64) u32 {
 fn logFinished(m: *metrics_mod.Metrics, slot: anytype, end: request_log.End) void {
     // `prompt_tokens` is set when the prefill completes. A request that ended inside it forwarded
     // `prefill_computed` tokens and kept no restore.
-    const prefilled = slot.prompt_tokens > 0;
+    const cached = settledCachedTokens(slot);
     var e: request_log.Entry = .{
         .request_id = slot.request_id,
         .t_ms = io_util.nowMs(slot.io),
-        .prompt_tokens = if (prefilled) slot.prompt_tokens -| slot.cached_tokens else slot.prefill_computed,
-        .cached_tokens = if (prefilled) slot.cached_tokens else 0,
+        .prompt_tokens = if (slot.prompt_tokens > 0) slot.prompt_tokens -| cached else slot.prefill_computed,
+        .cached_tokens = cached,
         .generated_tokens = slot.completion_tokens,
         .prefill_ns = slot.prefill_ns,
         .decode_ns = slot.decode_ns,
@@ -327,7 +333,7 @@ fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: anytype, outcome: metrics
         slot.decode_ns + if (h) |x| x.decode_ns else 0,
         if (h) |x| x.prompt_tokens else slot.prompt_tokens,
         slot.completion_tokens + if (h) |x| x.completion_tokens else 0,
-        if (h) |x| x.cached_tokens else if (slot.prompt_tokens > 0) slot.cached_tokens else 0,
+        if (h) |x| x.cached_tokens else settledCachedTokens(slot),
     );
 }
 
@@ -409,7 +415,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     }
     const latched: ?[]const u8 = mlx.peekErrorName();
     if (latched) |name| {
-        log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote\n", .{ name, reason });
+        log.err("[scheduler] finish suppressed: the last forward failed ({s}) but produced a \"{s}\" — failing this request rather than answering 200 with what Metal never wrote req={d}\n", .{ name, reason, slot.request_id });
     }
     if (slot.completion_tokens <= 2) logShortGen(slot, reason);
     if (latched == null) logStop(slot, reason);

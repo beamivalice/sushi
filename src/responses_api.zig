@@ -1057,13 +1057,13 @@ fn handleResponsesInner(
                     // (Claude Code retries pile up serially otherwise), and the
                     // keepalive stops clients timing out on stream silence.
                     if (stream.peerClosed()) {
-                        log.info("  [cancel] client disconnected while waiting for tokens — cancelling slot\n", .{});
+                        generation_stream.logClientCancel("client disconnected while waiting for tokens", req_id);
                         ts.slot.?.cancel();
                         client_gone = true;
                         break;
                     }
                     sendStreamIdle(stream, slot_admission.queueWait(server_state.global_scheduler.?, ts.slot.?)) catch {
-                        log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                        generation_stream.logClientCancel("keepalive write failed (client disconnected)", req_id);
                         ts.slot.?.cancel();
                         client_gone = true;
                         break;
@@ -1115,7 +1115,7 @@ fn handleResponsesInner(
             else
                 beatStreamKeepalive(stream, .sse_comment);
             beaten catch {
-                log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
+                generation_stream.logClientCancel("keepalive write failed (client disconnected)", req_id);
                 ts.slot.?.cancel();
                 client_gone = true;
                 break;
