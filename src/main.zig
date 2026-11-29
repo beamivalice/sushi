@@ -236,9 +236,14 @@ fn runCli(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             var run_hf_cache = false;
-            for (args[3..]) |a| if (std.mem.eql(u8, a, "--hf-cache")) {
-                run_hf_cache = true;
-            };
+            var ri: usize = 3;
+            while (ri < args.len) : (ri += 1) {
+                if (std.mem.eql(u8, args[ri], "--prompt") or std.mem.eql(u8, args[ri], "-p")) {
+                    ri += 1;
+                } else if (std.mem.eql(u8, args[ri], "--hf-cache")) {
+                    run_hf_cache = true;
+                }
+            }
             run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, args[2], .{
                 .use_hf_cache = if (run_hf_cache) true else null,
             });
@@ -903,7 +908,7 @@ fn runCli(init: std.process.Init) !void {
     // discovered. v2 (plan 05 phases 2-5) adds on-demand load and LRU.
     var discovery_storage: ?model_discovery.DiscoveryResult = null;
     defer if (discovery_storage) |*d| d.deinit();
-    if (models_root != null or hf_cache) {
+    if (models_root != null or (hf_cache and serve_mode)) {
         // Every `--model-dir`, first-wins on a repeated id (see
         // `discoverModelsWithHf` for why de-dup is not optional here).
         var roots_buf: [8][]const u8 = undefined;
@@ -920,20 +925,27 @@ fn runCli(init: std.process.Init) !void {
         if (hf_cache_on) {
             hf_root_storage = model_discovery.hfHubCacheRoot(allocator) catch null;
         }
-        discovery_storage = model_discovery.discoverModelsWithHf(io, allocator, roots, hf_root_storage) catch |err| blk: {
+        const hf_extra_root: ?[]const u8 = if (hf_root_storage) |hf| blk: {
+            const hf_trim = std.mem.trimEnd(u8, hf, "/");
+            for (roots) |r| {
+                if (std.mem.eql(u8, std.mem.trimEnd(u8, r, "/"), hf_trim)) break :blk null;
+            }
+            break :blk hf;
+        } else null;
+        discovery_storage = model_discovery.discoverModelsWithHf(io, allocator, roots, hf_extra_root) catch |err| blk: {
             log.warn("--model-dir scan failed: {s}\n", .{@errorName(err)});
             break :blk null;
         };
         if (discovery_storage) |*d| {
             if (d.models.len > 0) {
-                const hf_extra: usize = if (hf_root_storage != null) 1 else 0;
+                const hf_extra: usize = if (hf_extra_root != null) 1 else 0;
                 if (roots.len + hf_extra == 1) {
-                    const only = if (roots.len == 1) roots[0] else hf_root_storage.?;
+                    const only = if (roots.len == 1) roots[0] else hf_extra_root.?;
                     log.info("Discovered {d} model(s) under {s}:\n", .{ d.models.len, only });
                 } else {
                     log.info("Discovered {d} model(s) under {d} folders:\n", .{ d.models.len, roots.len + hf_extra });
                     for (roots) |r| log.info("  (scanning {s})\n", .{r});
-                    if (hf_root_storage) |hf| log.info("  (scanning {s})\n", .{hf});
+                    if (hf_extra_root) |hf| log.info("  (scanning {s})\n", .{hf});
                 }
                 for (d.models) |m| {
                     if (m.bytes_on_disk) |b| {

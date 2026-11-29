@@ -1308,7 +1308,8 @@ pub const ModelRegistry = struct {
         var added: u32 = 0;
         for (found) |m| {
             if (self.peekByPathLocked(&m.folder)) |e| {
-                e.from_hf_cache = m.from_hf_cache;
+                // Only promote (HF-cache stub -> explicit models_dir); never demote an explicit --model/registerByPath entry.
+                if (!m.from_hf_cache) e.from_hf_cache = false;
                 try self.refreshFactsLocked(e, read, m.model_type, m.bytes_on_disk, m.bytes_linked, m.bytes_total, m.streaming_index_complete);
                 continue;
             }
@@ -4425,34 +4426,47 @@ test "ModelRegistry: server.hf_cache toggles HF Hub cache discovery live without
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
     try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/model.safetensors", .data = "0123" });
 
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3");
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Explicit-Model/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/refs/main", .data = "rev3\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3/model.safetensors", .data = "0123" });
+
     const models_dir = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
     defer testing.allocator.free(models_dir);
     const hf_hub = try std.fmt.allocPrint(testing.allocator, "{s}/hf_hub", .{base});
     defer testing.allocator.free(hf_hub);
+    const explicit_snap = try std.fmt.allocPrint(testing.allocator, "{s}/hf_hub/models--mlx-community--Explicit-Model/snapshots/rev3", .{base});
+    defer testing.allocator.free(explicit_snap);
     const settings_path = try std.fmt.allocPrint(testing.allocator, "{s}/model-settings.json", .{base});
     defer testing.allocator.free(settings_path);
 
     const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{models_dir});
     var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
     defer reg.deinit();
+    // An explicit `--model` inside the HF cache must never be demoted or retired when hf_cache toggles.
+    const explicit = try reg.registerLaunchFolder(explicit_snap);
+    try testing.expect(!explicit.from_hf_cache);
 
     // Default (no setting): HF cache is NOT scanned.
     try testing.expectEqual(ModelRegistry.Rescanned{ .added = 0, .removed = 0 }, try reg.rescanWithSettingsAndHf(no_settings, hf_hub));
     try testing.expect(reg.peek("org/regular") != null);
     try testing.expect(reg.peek("mlx-community/Cached-A") == null);
 
-    // Enable server.hf_cache: both HF models appear immediately.
+    // Enable server.hf_cache: both HF models appear immediately; explicit entry keeps from_hf_cache = false.
     try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"server\":{\"hf_cache\":true}}" });
     try testing.expectEqual(ModelRegistry.Rescanned{ .added = 2, .removed = 0 }, try reg.rescanWithSettingsAndHf(settings_path, hf_hub));
     try testing.expect(reg.peek("mlx-community/Cached-A") != null);
+    try testing.expect(!explicit.from_hf_cache);
     const held = reg.peek("mlx-community/Cached-Held") orelse return error.TestExpectedResult;
     _ = held.refcount.fetchAdd(1, .seq_cst);
     defer _ = held.refcount.fetchSub(1, .seq_cst);
 
-    // Disable server.hf_cache: unheld HF stub is retired immediately, held HF entry and regular model stay.
+    // Disable server.hf_cache: unheld HF stub is retired immediately, held HF entry, explicit --model, and regular model stay.
     try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"server\":{\"hf_cache\":false}}" });
     try testing.expectEqual(ModelRegistry.Rescanned{ .added = 0, .removed = 1 }, try reg.rescanWithSettingsAndHf(settings_path, hf_hub));
     try testing.expect(reg.peek("mlx-community/Cached-A") == null);
     try testing.expect(reg.peek("mlx-community/Cached-Held") != null);
+    try testing.expect(reg.peekByPath(explicit_snap) != null);
     try testing.expect(reg.peek("org/regular") != null);
 }

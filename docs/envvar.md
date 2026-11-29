@@ -148,7 +148,7 @@ Inputs and hooks that real-pack tests and scripts use.
 | `SUSHI_HF_ENDPOINT` | `hf_pull.zig` (`endpoint`), read by `pack_update.zig` too | replaces `https://huggingface.co` for `sushi pull`, `sushi list` sizes, the web page's Available list (its catalog and downloads) and the pack-revision lookups, so a stub repo is served offline (`tests/test_pull_integrity.sh`, `tests/test_pack_update.sh`, `tests/test_downloads.sh`) | per call | yes: usage, server-lifecycle, tests/CLAUDE |
 | `SUSHI_UPDATE_API` | `update.zig:28` | replaces `https://api.github.com` for the update check (`tests/test_self_update.sh`) | per update check | yes: server-lifecycle, tests/CLAUDE |
 
-## Paths and config (8)
+## Paths and config (10)
 
 A path, a credential or an output location.
 

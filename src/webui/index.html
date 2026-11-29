@@ -424,7 +424,7 @@ body[data-mode="advanced"] .cmp { display: none !important; }
 .empty { color: var(--text-2); padding: var(--s3) var(--s1); }
 .skel { height: 56px; border-radius: var(--r-md); background: var(--surface-2); margin: var(--s3) var(--s4); }
 .btn[aria-busy="true"]::before { content: ""; width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 1s linear infinite; }
-.btn[disabled] { opacity: .55; cursor: default; }
+.btn[disabled], .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
 .btn.danger-fill { background: var(--err); border-color: var(--err); color: light-dark(#fff, #1a0b0a); }
 dialog.confirm { width: min(440px, calc(100vw - 32px)); padding: var(--s5); border: 1px solid var(--border); border-radius: var(--r-xl); background: var(--surface); color: var(--text); box-shadow: var(--shadow-pop); }
 dialog.confirm::backdrop { background: rgb(0 0 0 / 50%); }
@@ -4152,10 +4152,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   }
   q("modelsDirChange").addEventListener("click", pickModelsDir);
   q("modelsHfCache").addEventListener("click", () => {
-    const hf = A.settings?.server.hf_cache;
-    if (!hf || hf.locked) return;
+    const hf = A.settings?.server.hf_cache, btn = q("modelsHfCache");
+    if (!hf || hf.locked || btn.getAttribute("aria-busy") === "true") return;
     const on = !!(hf.file ?? hf.default);
-    saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", q("modelsHfCache"), on ? "Turning off…" : "Scanning…");
+    saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
   });
 
   function renderModels() {
@@ -4170,8 +4170,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     setHidden(hfBtn, !hf);
     if (hf) {
       const hfOn = hf.locked ? !isOff(hf.flag ?? "") : !!(hf.file ?? hf.default);
-      if (hfBtn.getAttribute("aria-busy") !== "true") setText(hfBtn, hfOn ? "HF cache: On" : "+ HF cache");
-      hfBtn.disabled = !!hf.locked || hfBtn.getAttribute("aria-busy") === "true";
+      const busy = hfBtn.getAttribute("aria-busy") === "true";
+      if (!busy) setText(hfBtn, hfOn ? "HF cache: On" : "+ HF cache");
+      hfBtn.setAttribute("aria-pressed", String(hfOn));
+      // Use aria-disabled when locked by --hf-cache so hover and keyboard focus still open the lock tooltip.
+      hfBtn.disabled = busy;
+      if (hf.locked) hfBtn.setAttribute("aria-disabled", "true"); else hfBtn.removeAttribute("aria-disabled");
       hfBtn.dataset.tip = hf.locked ? flagHelp("hf_cache", hf.flag)
         : hfOn ? `Discovering models from ${hf.path || "the Hugging Face Hub cache"} (read-only). Click to turn off.`
         : `Also discover models already downloaded into ${hf.path || "the Hugging Face Hub cache"} (read-only). Rescans at once.`;
@@ -4799,7 +4803,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         toast(typeof r.applied?.[key] === "string" && r.applied[key] ? sentence(r.applied[key]) : text);
         if (key === "port") A.portText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
         saved = true;
-      } catch (e) { A.serr[key] = adminErrorText(e); }
+      } catch (e) {
+        A.serr[key] = adminErrorText(e);
+        if (A.view !== "settings") failToast(key === "hf_cache" ? "Hugging Face cache" : key, e);
+      }
     });
     await invalidate({ models: true, settings: true, cache: saved && key === "prefix_cache_disk_gb", failures: saved });
   }

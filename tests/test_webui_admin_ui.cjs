@@ -1155,8 +1155,10 @@ async function main() {
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { hf_cache: true } });
       await page.click('#navModels');
       await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === 'HF cache: On');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-pressed'), 'true');
       await page.click('#modelsHfCache');
       await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === '+ HF cache');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-pressed'), 'false');
       assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings')[1].body, { server: { hf_cache: false } });
     });
     await scenario('--hf-cache locks the Hugging Face cache switch on in Settings and Models', { path: '/settings', setup: (s) => {
@@ -1169,7 +1171,8 @@ async function main() {
       assert.match(await row.textContent(), /Set by --hf-cache at launch/);
       await page.click('#navModels');
       await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === 'HF cache: On');
-      assert.equal(await page.isDisabled('#modelsHfCache'), true);
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-disabled'), 'true');
+      assert.equal(await page.getAttribute('#modelsHfCache', 'aria-pressed'), 'true');
       assert.match(await page.getAttribute('#modelsHfCache', 'data-tip'), /--hf-cache/);
     });
     await scenario('the default port shows its ghost text, refuses a bad number and saves a good one', { path: '/settings' }, async ({ page, server }) => {

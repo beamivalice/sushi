@@ -501,9 +501,11 @@ pub fn resolveHfHubCacheRoot(allocator: std.mem.Allocator, env: HfCacheEnv) !?[]
         return try std.fmt.allocPrint(allocator, "{s}/hub", .{base});
     };
     if (env.xdg_cache_home) |v| if (v.len > 0) {
-        const base = (try expandEnvDir(allocator, v, env.home)) orelse return null;
-        defer allocator.free(base);
-        return try std.fmt.allocPrint(allocator, "{s}/huggingface/hub", .{base});
+        // Per the XDG Base Directory Specification, a relative XDG_CACHE_HOME is ignored in favor of $HOME/.cache.
+        if (try expandEnvDir(allocator, v, env.home)) |base| {
+            defer allocator.free(base);
+            return try std.fmt.allocPrint(allocator, "{s}/huggingface/hub", .{base});
+        }
     };
     if (env.home) |h| if (h.len > 0 and std.fs.path.isAbsolute(h)) {
         return try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/hub", .{trimTrailingSlash(h)});
@@ -705,6 +707,11 @@ fn mergeRoot(io: std.Io, allocator: std.mem.Allocator, merged: *std.ArrayList(Di
     // Transfer ownership per model, freeing only the ones we drop — the
     // whole result's `deinit` would free the strings we just handed over.
     defer allocator.free(one.models);
+    var idx: usize = 0;
+    errdefer for (one.models[idx..]) |rem| {
+        allocator.free(rem.id);
+        allocator.free(rem.path);
+    };
     for (one.models) |entry| {
         var m = entry;
         if (mark_hf_cache) m.from_hf_cache = true;
@@ -719,9 +726,11 @@ fn mergeRoot(io: std.Io, allocator: std.mem.Allocator, merged: *std.ArrayList(Di
             log.warn("[discovery] {s}: already found (same id or folder) in an earlier --model-dir, skipping {s}\n", .{ m.id, m.path });
             allocator.free(m.id);
             allocator.free(m.path);
+            idx += 1;
             continue;
         }
         try merged.append(allocator, m);
+        idx += 1;
     }
 }
 
@@ -956,7 +965,8 @@ fn tryAddModel(
 }
 
 /// Inspect `<root>/models--<org>--<repo>/snapshots/<rev>` (the Hugging Face Hub cache layout).
-/// Returns true whenever `entry_name` is a `models--*` repo dir so the caller never descends into `blobs/` or `refs/`.
+/// Returns true whenever `entry_name` is a Hugging Face cache dir (`models--*`, `datasets--*`, `spaces--*`) so the
+/// caller never wastes syscalls descending into `blobs/`, `refs/`, or non-model HF caches.
 fn tryAddHfCacheModel(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -965,6 +975,7 @@ fn tryAddHfCacheModel(
     model_dir: []const u8,
     found: *std.ArrayList(DiscoveredModel),
 ) !bool {
+    if (std.mem.startsWith(u8, entry_name, "datasets--") or std.mem.startsWith(u8, entry_name, "spaces--")) return true;
     var id_buf: [512]u8 = undefined;
     const id_text = parseHfCacheRepoName(&id_buf, entry_name) orelse return false;
     var repo_dir = root_dir.openDir(io, entry_name, .{}) catch return true;
@@ -2303,6 +2314,7 @@ test "hf cache root: HF_HUB_CACHE > HF_HOME/hub > XDG_CACHE_HOME/huggingface/hub
         .{ .env = .{ .hf_hub_cache = "", .hf_home = "/hf/", .xdg_cache_home = "/xdg", .home = "/home" }, .want = "/hf/hub" },
         .{ .env = .{ .hf_home = "~/my-hf", .home = "/home" }, .want = "/home/my-hf/hub" },
         .{ .env = .{ .xdg_cache_home = "/xdg/", .home = "/home" }, .want = "/xdg/huggingface/hub" },
+        .{ .env = .{ .xdg_cache_home = "relative/xdg", .home = "/home" }, .want = "/home/.cache/huggingface/hub" },
         .{ .env = .{ .home = "/home/" }, .want = "/home/.cache/huggingface/hub" },
         .{ .env = .{ .hf_hub_cache = "relative/path", .home = "/home" }, .want = null },
         .{ .env = .{}, .want = null },

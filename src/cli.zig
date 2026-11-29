@@ -1237,6 +1237,10 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !voi
     } else |_| {}
 
     if (hf_root) |hr| if (!std.mem.eql(u8, hr, root)) {
+        // Quiet `[discovery] skip ...` info lines so non-MLX / partial repos in the HF cache don't spam stderr.
+        const prev_level = log.getLevel();
+        if (@intFromEnum(prev_level) > @intFromEnum(log.Level.warn)) log.setLevel(.warn);
+        defer log.setLevel(prev_level);
         if (model_discovery.discoverModels(io, allocator, hr)) |found_val| {
             var found = found_val;
             defer found.deinit();
