@@ -1678,8 +1678,9 @@ pub fn qsaBatchedAttn(
     if (!any_blocks) return null;
     const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
     var views = try self.allocator.alloc(DenseKVView, slots.len);
+    var views_inited: usize = 0;
     defer {
-        for (views) |*dv| dv.deinit();
+        for (views[0..views_inited]) |*dv| dv.deinit();
         self.allocator.free(views);
     }
     var blks = try self.allocator.alloc(mlx.mlx_array, slots.len);
@@ -1690,6 +1691,7 @@ pub fn qsaBatchedAttn(
     defer self.allocator.free(arms);
     for (slots, 0..) |slot_ctx, i| {
         views[i] = try slot_ctx.cache.denseViewPacked(layer, self.s);
+        views_inited += 1;
         blks[i] = slot_ctx.arch_ctx.qwen4.qsa_blocks;
         slot_masks[i] = slot_ctx.arch_ctx.qwen4.qsa_mask;
     }
@@ -1782,11 +1784,11 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         // The ring's own fixed rows, shared with `src`: a ring keeps its size off the page grid.
         entry.qsa_key_buf = if (fresh and n == rows and rows == QSA_RING_ROWS) blk: {
             var kept = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(kept);
             try mlx.check(mlx.mlx_array_set(&kept, src));
             break :blk mlx_pages.InPlace.adopt(kept, .ring);
         } else try seedCapBuf(s, view, 1, @intCast(QSA_RING_ROWS));
     }
-    entry.qsa_key_rows = n;
     var start = [_]c_int{ 0, 0, 0 };
     var stop = [_]c_int{ sh[0], n, sh[2] };
     entry.aux_state = mlx.mlx_array_new();
@@ -1795,6 +1797,7 @@ pub fn qsaInstallRing(_: *Trunk, entry: *SSMCacheEntry, src: mlx.mlx_array, s: m
         entry.aux_state = .{ .ctx = null };
     }
     try mlx.check(mlx.mlx_slice(&entry.aux_state, entry.qsa_key_buf.array, &start, 3, &stop, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    entry.qsa_key_rows = n;
 }
 
 /// Append this forward's raw indexer keys `[B, S, hd]` to the layer's QSA ring and
@@ -1924,7 +1927,11 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 try entry.qsa_pooled_buf.landed(s);
                 _ = mlx.mlx_array_free(entry.qsa_pooled);
                 entry.qsa_pooled = mlx.mlx_array_new();
-                errdefer entry.qsa_pooled = .{ .ctx = null };
+                errdefer {
+                    _ = mlx.mlx_array_free(entry.qsa_pooled);
+                    entry.qsa_pooled = .{ .ctx = null };
+                    entry.qsa_pooled_blocks = 0;
+                }
                 try mlx.check(mlx.mlx_slice(&entry.qsa_pooled, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ nsh[0], nb_cached, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
                 entry.qsa_pooled_blocks = nb_cached;
             } else {
@@ -1975,13 +1982,14 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 entry.qsa_pooled_buf = next;
                 updated = .{ .ctx = null };
                 try entry.qsa_pooled_buf.landed(s);
-                entry.qsa_pooled_blocks = total;
                 entry.qsa_pooled = mlx.mlx_array_new();
                 errdefer {
                     _ = mlx.mlx_array_free(entry.qsa_pooled);
                     entry.qsa_pooled = .{ .ctx = null };
+                    entry.qsa_pooled_blocks = 0;
                 }
                 try mlx.check(mlx.mlx_slice(&entry.qsa_pooled, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &.{ nsh[0], total, nsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                entry.qsa_pooled_blocks = total;
                 return;
             }
         }
@@ -2152,4 +2160,60 @@ test "the warm's packed tail is the narrowest past the aligned kernel, over the 
         try t.expect(tail[0] > geo[0]);
     }
     try t.expectEqual(@as(?[2]usize, null), packedGatherTail(0, 4));
+}
+
+test "qsaBatchedAttn: allocation failure after views does not deinit uninitialized DenseKVView entries" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const prev_b = qwen4_qsa_gather.qsa_batched_gather_override;
+    defer qwen4_qsa_gather.qsa_batched_gather_override = prev_b;
+    qwen4_qsa_gather.qsa_batched_gather_override = true;
+
+    // Simulate reused non-zero heap memory for `views` (alloc 1) and OOM on `blks` (alloc 2).
+    const PoisonFailAlloc = struct {
+        backing: std.mem.Allocator,
+        count: usize = 0,
+        fn alloc(ctx_ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.count += 1;
+            if (self.count == 2) return null;
+            const ptr = self.backing.rawAlloc(len, alignment, ret_addr) orelse return null;
+            @memset(ptr[0..len], 0x01);
+            return ptr;
+        }
+        fn resize(ctx_ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx_ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx_ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+            self.backing.rawFree(memory, alignment, ret_addr);
+        }
+        const vtable: std.mem.Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+    };
+    var pf: PoisonFailAlloc = .{ .backing = testing.allocator };
+
+    var xfm_bytes: [@sizeOf(Trunk)]u8 align(@alignOf(Trunk)) = @splat(0);
+    const xfm: *Trunk = @ptrCast(&xfm_bytes);
+    xfm.s = s;
+    xfm.config.indexer_compress_ratio = 4;
+    xfm.allocator = .{ .ptr = &pf, .vtable = &PoisonFailAlloc.vtable };
+    var q4_bytes: [@sizeOf(@import("qwen4_exp.zig").Qwen4State)]u8 align(@alignOf(@import("qwen4_exp.zig").Qwen4State)) = @splat(0);
+    xfm.arch_state.qwen4.model = @ptrCast(&q4_bytes);
+    var cache_bytes: [@sizeOf(KVCache)]u8 align(@alignOf(KVCache)) = @splat(0);
+    const cache: *KVCache = @ptrCast(&cache_bytes);
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var slot: ForwardCtx = .{ .cache = cache, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var dummy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dummy);
+    try mlx.check(mlx.mlx_zeros(&dummy, &[_]c_int{1}, 1, .int32, s));
+    slot.arch_ctx.qwen4.qsa_blocks = dummy;
+    const slots = [_]*ForwardCtx{&slot};
+
+    try testing.expectError(error.OutOfMemory, qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
 }

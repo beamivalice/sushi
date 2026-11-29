@@ -250,6 +250,7 @@ pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !
         }
     } else {
         try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, false);
+        entry.qsa_pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
     }
     if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
     entry.qsa_score_bank = .{ .ctx = null };
@@ -691,10 +692,12 @@ pub fn applyQsaHistoryAt(entries: []SSMCacheEntry, src_cp: *const SSMCheckpoint,
         errdefer dst.aux_state = own;
         dst.qsa_key_buf.deinit();
         dst.qsa_key_buf = .none;
+        dst.qsa_key_rows = 0;
         dst.qsa_pooled_buf.deinit();
         dst.qsa_pooled_buf = .none;
         if (dst.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(dst.qsa_pooled);
         dst.qsa_pooled = .{ .ctx = null };
+        dst.qsa_pooled_blocks = 0;
         const ratio = @max(src.qsa_ratio, 1);
         if (src.qsa_pooled.ctx != null) {
             const ps = mlx.getShape(src.qsa_pooled);
@@ -2679,4 +2682,79 @@ test "commitQsaHistoryToLatest takes the slot's buffer as a view where it holds 
         try testing.expectEqual(blocks - 1, mlx.getShape(cps[0].layers[0].qsa_pooled)[1]);
         try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(cps[0].layers[0].qsa_pooled, ref[0].layers[0].qsa_pooled, s));
     }
+}
+
+test "applyQsaHistoryAt and qsaResliceToKeep: truncating pooled bank updates qsa_pooled_blocks" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const hd: c_int = 8;
+
+    // Source checkpoint at pos = 8 (2 pooled blocks for ratio = 4).
+    var src_live = [_]SSMCacheEntry{.{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = true,
+        .qsa_ratio = 4,
+        .qsa_hist_rows = 8,
+        .qsa_key_rows = 8,
+        .qsa_pooled_blocks = 2,
+    }};
+    defer {
+        _ = mlx.mlx_array_free(src_live[0].conv_state);
+        _ = mlx.mlx_array_free(src_live[0].ssm_state);
+        ssmFreeQsaState(&src_live[0]);
+    }
+    var keys = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&keys, &[_]c_int{ 1, 8, hd }, 3, .bfloat16, s));
+    src_live[0].aux_state = keys;
+    var pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&pooled, &[_]c_int{ 1, 2, hd }, 3, .bfloat16, s));
+    src_live[0].qsa_pooled = pooled;
+
+    var cps = [_]SSMCheckpoint{try captureSsmCheckpoint(testing.allocator, &src_live, 8, s)};
+    defer cps[0].deinit(testing.allocator);
+    try attachQsaHistoryToLatest(&cps, &src_live, s);
+
+    // 1. applyQsaHistoryAt with pos < ratio truncates pooled to null and must zero stale qsa_pooled_blocks.
+    var dst = [_]SSMCacheEntry{.{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = true,
+        .qsa_pooled_blocks = 5,
+    }};
+    defer {
+        _ = mlx.mlx_array_free(dst[0].conv_state);
+        _ = mlx.mlx_array_free(dst[0].ssm_state);
+        ssmFreeQsaState(&dst[0]);
+    }
+    try applyQsaHistoryAt(&dst, &cps[0], 2, s, false);
+    try testing.expect(dst[0].qsa_pooled.ctx == null);
+    try testing.expectEqual(@as(c_int, 0), dst[0].qsa_pooled_blocks);
+
+    // 2. qsaResliceToKeep without a pooled cap buffer must keep qsa_pooled_blocks in sync with truncatePooled.
+    var t: Trunk = undefined;
+    t.s = s;
+    t.allocator = testing.allocator;
+    var e: SSMCacheEntry = .{
+        .conv_state = mlx.mlx_array_new(),
+        .ssm_state = mlx.mlx_array_new(),
+        .initialized = true,
+        .qsa_ratio = 4,
+    };
+    defer {
+        _ = mlx.mlx_array_free(e.conv_state);
+        _ = mlx.mlx_array_free(e.ssm_state);
+        ssmFreeQsaState(&e);
+    }
+    try qwen4_qsa.qsaInstallRing(&t, &e, keys, s, false);
+    e.qsa_hist_rows = 8;
+    e.qsa_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&e.qsa_pooled, &[_]c_int{ 1, 2, hd }, 3, .bfloat16, s));
+    e.qsa_pooled_blocks = 2;
+
+    try testing.expect(try qsaResliceToKeep(&e, 4, s));
+    try testing.expectEqual(@as(c_int, 1), e.qsa_pooled_blocks);
+    try testing.expect(try qsaResliceToKeep(&e, 2, s));
+    try testing.expect(e.qsa_pooled.ctx == null);
+    try testing.expectEqual(@as(c_int, 0), e.qsa_pooled_blocks);
 }
