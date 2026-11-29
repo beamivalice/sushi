@@ -10519,3 +10519,61 @@ test "dsv41 initDspark: head layout mismatch unwinds without double-freeing bank
     try testing.expectError(error.Dsv41WeightLayout, initDspark(m, &w));
     try testing.expect(m.dspark == null);
 }
+
+test "dsv41 InitBatch: O(1) disown and unstage preserve swap-remove index integrity across interleaved removals" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{},
+        .on_engine = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer m.deinit();
+    var batch: Model.InitBatch = .{};
+    m.init_batch = &batch;
+    defer {
+        m.init_batch = null;
+        batch.deinit(testing.allocator);
+    }
+
+    var arrs: [5]A = undefined;
+    for (&arrs, 0..) |*slot, i| {
+        const vals = [_]f32{ @floatFromInt(i + 1), @floatFromInt(i + 2) };
+        const raw = try mlx.newData(&vals, &[_]c_int{2}, .float32);
+        slot.* = try m.own(raw);
+        try m.stageEval(slot.*);
+    }
+    try testing.expectEqual(@as(usize, 5), m.owned.items.len);
+    try testing.expectEqual(@as(usize, 5), batch.pending.items.len);
+
+    // Disown index 1 (swaps in index 4), then disown the swapped-in element (was index 4, now index 1), then index 0.
+    m.disown(arrs[1]);
+    try testing.expectEqual(@as(usize, 4), m.owned.items.len);
+    try testing.expectEqual(@as(usize, 4), batch.pending.items.len);
+    try testing.expectEqual(@as(?usize, 1), batch.owned_idx.get(@intFromPtr(arrs[4].ctx)));
+    try testing.expectEqual(@as(?usize, 1), batch.pending_idx.get(@intFromPtr(arrs[4].ctx)));
+
+    m.disown(arrs[4]);
+    try testing.expectEqual(@as(usize, 3), m.owned.items.len);
+    try testing.expectEqual(@as(usize, 3), batch.pending.items.len);
+    try testing.expectEqual(@as(?usize, 1), batch.owned_idx.get(@intFromPtr(arrs[3].ctx)));
+    try testing.expectEqual(@as(?usize, 1), batch.pending_idx.get(@intFromPtr(arrs[3].ctx)));
+
+    m.disown(arrs[0]);
+    try testing.expectEqual(@as(usize, 2), m.owned.items.len);
+    try testing.expectEqual(@as(usize, 2), batch.pending.items.len);
+
+    try batch.flush();
+    try testing.expectEqual(@as(usize, 0), batch.pending.items.len);
+    try testing.expectEqual(@as(u64, 0), batch.pending_bytes);
+}

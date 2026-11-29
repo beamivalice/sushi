@@ -157,8 +157,8 @@ pub const Tokenizer = struct {
     /// candidate set for reserved-output suppression. NOT the same as
     /// `special_tokens`, which deliberately holds ALL added tokens
     /// (`special: false` entries like `<think>` are atomic-encode units but
-    /// perfectly legitimate output). Content slices borrow `parsed_json`'s
-    /// arena; the slice itself is owned and freed in deinit.
+    /// perfectly legitimate output). Content slices borrow `string_pool` or
+    /// `parsed_json`'s arena; the slice itself is owned and freed in deinit.
     flagged_specials: []const FlaggedSpecial = &.{},
 
     /// The special-token matcher, built once at load (`indexSpecials`). A tokenizer whose specials changed after
@@ -211,6 +211,7 @@ pub const Tokenizer = struct {
         // per-entry free needed) or were duped explicitly when constructed by
         // hand (e.g., the test-only constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
+        self.flagged_specials = &.{};
         self.freeLoadIndexes();
         if (self.borrowed_strings or self.parsed_json != null) {
             self.vocab.deinit();
@@ -1027,11 +1028,14 @@ pub fn loadTokenizerSlow(io: std.Io, allocator: std.mem.Allocator, model_dir: []
     defer allocator.free(merges_txt);
 
     // Read as one JSON value and written back, so its text cannot add keys of its own to the document built here.
-    // Back the short-lived JSON AST with `page_allocator` so macOS unmaps its pages immediately on `vocab.deinit()`.
-    const vocab = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, vocab_json, .{}) catch return badKey("vocab.json", "one JSON object");
-    defer vocab.deinit();
-    if (vocab.value != .object) return badKey("vocab.json", "one JSON object");
-    const vocab_text = try std.json.Stringify.valueAlloc(allocator, vocab.value, .{});
+    // Back the short-lived JSON AST with `page_allocator` and unmap it before `parseTokenizerContent` parses the
+    // synthesized document so the two page-backed ASTs never overlap in RSS.
+    const vocab_text = blk: {
+        const vocab = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, vocab_json, .{}) catch return badKey("vocab.json", "one JSON object");
+        defer vocab.deinit();
+        if (vocab.value != .object) return badKey("vocab.json", "one JSON object");
+        break :blk try std.json.Stringify.valueAlloc(allocator, vocab.value, .{});
+    };
     defer allocator.free(vocab_text);
 
     var buf: std.ArrayList(u8) = .empty;
@@ -1140,13 +1144,13 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
         var vit = vocab_obj.iterator();
         while (vit.next()) |entry| {
             _ = try idAt(entry.value_ptr.*, "a model.vocab value");
-            pool_bytes += entry.key_ptr.len;
+            pool_bytes = std.math.add(usize, pool_bytes, entry.key_ptr.len) catch return error.OutOfMemory;
         }
     }
     for (merges_items) |merge_val| {
         const pair = parseMergePair(merge_val) orelse continue;
-        if (!vocab_obj.contains(pair.left)) pool_bytes += pair.left.len;
-        if (!vocab_obj.contains(pair.right)) pool_bytes += pair.right.len;
+        if (!vocab_obj.contains(pair.left)) pool_bytes = std.math.add(usize, pool_bytes, pair.left.len) catch return error.OutOfMemory;
+        if (!vocab_obj.contains(pair.right)) pool_bytes = std.math.add(usize, pool_bytes, pair.right.len) catch return error.OutOfMemory;
     }
     for (added_items) |token_val| {
         const obj = try objectAt(token_val, "an added_tokens item");
@@ -1155,7 +1159,7 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
         // An empty special matches everywhere and nowhere: a pack that has one is malformed.
         if (content_v.string.len == 0) return badKey("an added_tokens content", "a non-empty string");
         _ = try idAt(obj.get("id"), "an added_tokens id");
-        pool_bytes += content_v.string.len;
+        pool_bytes = std.math.add(usize, pool_bytes, content_v.string.len) catch return error.OutOfMemory;
     }
 
     tok.borrowed_strings = true;
@@ -2539,6 +2543,41 @@ test "tokenizer: parseTokenizerContent releases its page_allocator JSON AST and 
     const text = try tok.decode(a, ids);
     defer a.free(text);
     try testing.expectEqualStrings("ab<s>", text);
+}
+
+test "tokenizer: empty pool, empty-key vocab, duplicate non-vocab merges, and loadTokenizerSlow clean up with zero leaks" {
+    const a = testing.allocator;
+    // Empty vocab/merges/added_tokens -> 0-byte pool.
+    {
+        var empty_tok = try parseTokenizerContent(testing.io, a, "{\"model\": {\"type\": \"BPE\", \"vocab\": {}}}");
+        defer empty_tok.deinit();
+        try testing.expect(empty_tok.parsed_json == null);
+        try testing.expectEqual(@as(usize, 0), empty_tok.string_pool.len);
+    }
+    // Empty-string vocab key + duplicate non-vocab merge halves.
+    {
+        var tok = try parseTokenizerContent(testing.io, a, "{\"model\": {\"type\": \"BPE\", \"vocab\": {\"\": 0}, \"merges\": [\"u v\", \"u v\"]}}");
+        defer tok.deinit();
+        try testing.expectEqual(@as(usize, 4), tok.string_pool.len);
+        try testing.expectEqual(@as(?u32, 0), tok.vocab.get(""));
+    }
+    // Slow loader (`vocab.json` + `merges.txt`): unmaps page_allocator ASTs and encodes/decodes cleanly.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "vocab.json", .data = "{\"a\": 0, \"b\": 1, \"ab\": 2}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "merges.txt", .data = "#version: 0.2\na b\n" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+    var slow = try loadTokenizerSlow(testing.io, a, dir_path);
+    defer slow.deinit();
+    try testing.expect(slow.parsed_json == null);
+    try testing.expect(slow.borrowed_strings);
+    const ids = try slow.encode(a, "ab");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{2}, ids);
+    const decoded = try slow.decode(a, ids);
+    defer a.free(decoded);
+    try testing.expectEqualStrings("ab", decoded);
 }
 
 test "encode: a lead byte cut off at the end of a segment is read as one byte, whatever follows" {

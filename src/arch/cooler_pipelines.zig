@@ -84,9 +84,11 @@ pub const Plan = struct {
     /// Whether `archive.bin` beside this key's manifest loaded cleanly and how many recipes it covered.
     archive_loaded: bool = false,
     archive_recipes: usize = 0,
+    /// `pipeline_registry.recipes().len` captured at `begin` so non-marker recipes compiled before `await` are caught.
+    begin_len: usize = 0,
     /// `pipeline_registry.generation` captured right after `await` settled, so warm loads with 0 new recipes skip disk rewrite.
     settled_gen: u64 = 0,
-    /// True when `await` accepted an early marker (recorded before `await`) not already present in the manifest on disk.
+    /// True when `await` accepted an early marker or pre-await recipe not already present in the manifest on disk.
     manifest_dirty: bool = false,
     /// In-flight async preload state between `startAsync` and `await`.
     async_job: ?*cache.Job = null,
@@ -160,13 +162,30 @@ pub const Plan = struct {
             .same, .other => |l| l.recipes,
             else => &.{},
         };
+        if (p.case == .same) {
+            const pre_await = registry.recipes();
+            if (p.begin_len < pre_await.len) {
+                for (pre_await[p.begin_len..]) |r| {
+                    if (r.kind == .marker) continue;
+                    var in_file = false;
+                    for (recipes) |f| if (f.eql(r)) {
+                        in_file = true;
+                        break;
+                    };
+                    if (!in_file) {
+                        p.manifest_dirty = true;
+                        break;
+                    }
+                }
+            }
+        }
         defer {
             registry.settleMarkers(trusted);
             p.settled_gen = registry.generation;
             if (trusted) {
                 for (registry.recipes()) |r| if (r.kind == .marker) {
                     var in_file = false;
-                    for (recipes) |f| if (f.kind == .marker and std.mem.eql(u8, f.key, r.key)) {
+                    for (recipes) |f| if (f.eql(r)) {
                         in_file = true;
                         break;
                     };
@@ -175,9 +194,11 @@ pub const Plan = struct {
                         break;
                     }
                 };
+            } else if (p.case == .same and recipes.len == 0 and registry.recipes().len > 0) {
+                p.manifest_dirty = true;
             }
             if (last) |*l| {
-                l.written_gen = if (p.manifest_dirty) 0 else registry.generation;
+                l.written_gen = if (p.manifest_dirty) null else registry.generation;
             }
         }
         settled_scope = if (p.root != null) p.key.scope else null;
@@ -241,18 +262,23 @@ pub const Plan = struct {
         const total = registry.recipes().len;
         const manifest_needed = p.case != .same or registry.generation != p.settled_gen or p.manifest_dirty;
         const archive_needed = p.from_path and (!p.archive_loaded or total > p.archive_recipes);
-        remember(p);
         // A manifest found whole and left as it was still has the older builds of its scope removed.
-        if (!manifest_needed and !archive_needed) return pruneOlder(p, root);
+        if (!manifest_needed and !archive_needed) {
+            remember(p);
+            return pruneOlder(p, root);
+        }
         var dir_buf: [manifest.Key.dir_len]u8 = undefined;
         const dir = p.key.dirName(&dir_buf);
         if (manifest_needed) {
-            if (!write(p.a, p.io, root, p.key)) return;
+            if (!write(p.a, p.io, root, p.key)) {
+                if (last) |*l| l.written_gen = null;
+                return;
+            }
             p.manifest_dirty = false;
             p.settled_gen = registry.generation;
-            if (last) |*l| l.written_gen = registry.generation;
             log.info("[pipelines] manifest {s} written: {d} recipes\n", .{ dir, total });
         }
+        remember(p);
         pruneOlder(p, root);
         if (archive_needed) {
             if (writeArchiveForKey(p.io, p.key, dir)) |n| {
@@ -309,7 +335,7 @@ var last: ?struct {
     root: std.Io.Dir,
     from_path: bool,
     key: manifest.Key,
-    written_gen: u64 = 0,
+    written_gen: ?u64 = null,
     archive_loaded: bool = false,
     archive_recipes: usize = 0,
 } = null;
@@ -381,7 +407,7 @@ fn rewriteLateImpl(with_archive: bool) void {
     const l = &(last orelse return);
     const total = registry.recipes().len;
     const archive_needed = with_archive and l.from_path and (!l.archive_loaded or total > l.archive_recipes);
-    const manifest_needed = registry.generation != l.written_gen;
+    const manifest_needed = l.written_gen == null or registry.generation != l.written_gen.?;
     if (with_archive and !manifest_needed and !archive_needed) return;
     const opened: ?OpenedRoot = if (l.from_path) reopenRoot(l.io) else .{ .dir = l.root, .owned = false };
     const root = opened orelse {
@@ -407,7 +433,7 @@ fn rewriteLateImpl(with_archive: bool) void {
 /// Looks up this key's manifest. A problem with the directory or the
 /// file is a case, never an error.
 pub fn begin(a: std.mem.Allocator, io: std.Io, root: ?std.Io.Dir, why_no_root: []const u8, key: manifest.Key, key_ms: u64) Plan {
-    var plan: Plan = .{ .a = a, .io = io, .root = root, .key = key, .key_ms = key_ms, .found = .none, .case = .off, .why = why_no_root, .threads = threadCount() };
+    var plan: Plan = .{ .a = a, .io = io, .root = root, .key = key, .key_ms = key_ms, .found = .none, .case = .off, .why = why_no_root, .threads = threadCount(), .begin_len = registry.recipes().len };
     const dir = root orelse return plan;
     plan.found = manifest.lookup(a, io, dir, key) catch |e| {
         plan.why = @errorName(e);
@@ -647,4 +673,74 @@ test "pipelines: unchanged warm reload skips manifest rewrite, while new recipes
         };
         try t.expect(has_m3);
     }
+
+    // 6. A non-marker recipe recorded between `beginScope` and `await` (unseen on disk) DOES rewrite manifest.bin.
+    const r3: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedfloat32", .key = "rms_loopedfloat32" };
+    try manifest.setWrittenForTest(t.io, root_dir, key, @intCast(sentinel_sec));
+    registry.resetForTest();
+    for ([_]manifest.Recipe{ r1, r2, r3 }) |r| stock.forget(r.key);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        p.startAsync();
+        registry.record(r3);
+        try t.expect(p.await());
+        try t.expect(p.manifest_dirty);
+        p.store();
+    }
+    try t.expect((try root_dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds() != sentinel_sec);
+    {
+        var found = try manifest.lookup(t.allocator, t.io, root_dir, key);
+        defer found.deinit();
+        try t.expect(found == .same);
+        var has_r3 = false;
+        for (found.same.recipes) |r| if (r.eql(r3)) {
+            has_r3 = true;
+        };
+        try t.expect(has_r3);
+    }
+}
+
+test "pipelines: failed store write does not publish writtenKey, and empty same manifest with early marker marks dirty" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer forget();
+    defer registry.resetForTest();
+    const key: manifest.Key = .{ .scope = @splat('e'), .build = @splat('1') };
+
+    // 1. Cold load whose `write` fails (`registry.lost > 0`) must NOT remember `last` / publish `writtenKey()`.
+    registry.resetForTest();
+    registry.lost = 1;
+    {
+        var p = begin(t.allocator, t.io, tmp.dir, "", key, 0);
+        defer p.deinit();
+        try t.expect(!p.settle());
+        p.store();
+        try t.expect(writtenKey() == null);
+    }
+    var missing = try manifest.lookup(t.allocator, t.io, tmp.dir, key);
+    defer missing.deinit();
+    try t.expect(missing == .none);
+
+    // 2. Empty `.same` manifest on disk: an early marker recorded before `await` marks `manifest_dirty` and writes.
+    registry.resetForTest();
+    try manifest.write(t.allocator, t.io, tmp.dir, key, &.{});
+    registry.recordMarker("vision tower", "early-empty");
+    {
+        var p = begin(t.allocator, t.io, tmp.dir, "", key, 0);
+        defer p.deinit();
+        try t.expectEqual(Case.same, p.case);
+        try t.expect(!p.settle());
+        try t.expect(p.manifest_dirty);
+        p.store();
+    }
+    var written = try manifest.lookup(t.allocator, t.io, tmp.dir, key);
+    defer written.deinit();
+    try t.expect(written == .same);
+    var has_early = false;
+    for (written.same.recipes) |r| if (r.kind == .marker and std.mem.eql(u8, r.key, "early-empty")) {
+        has_early = true;
+    };
+    try t.expect(has_early);
 }

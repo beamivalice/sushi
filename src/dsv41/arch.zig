@@ -202,17 +202,66 @@ pub fn coolerPipelineScope(config: *const Config) [16]u8 {
     return @import("dsv41_pipelines.zig").scopeKey(config);
 }
 
+fn linRateTag(l: @import("dsv41_model.zig").Lin) u64 {
+    if (l.stq) |q| {
+        const sh = mlx.getShape(q.p.trellis);
+        return if (sh.len > 0) 2 + @as(u64, @intCast(sh[sh.len - 1])) else 2;
+    }
+    if (l.s.ctx != null) return 1;
+    return 0;
+}
+
 /// What the arch warm's kernels follow beside the scope: the wide prefill width, joined row count, DSpark, vision
-/// tower, spill pools, lent routes, wide arms, and expert cache sizing.
-fn archWarmMarker(scope: [16]u8, config: *const Config, m: *const @import("dsv41_model.zig").Model, stq: ?*const @import("dsv41_stream.zig").StqStream, width: usize) [16]u8 {
+/// tower, spill pools, lent routes, wide arms, activation dtype, embed/trunk quant rates, engine plan, and expert cache sizing.
+fn archWarmMarker(
+    scope: [16]u8,
+    config: *const Config,
+    m: *const @import("dsv41_model.zig").Model,
+    engine: ?*const @import("../expert_stream.zig").Engine,
+    stq: ?*const @import("dsv41_stream.zig").StqStream,
+    width: usize,
+) [16]u8 {
     const manifest = @import("../pipeline_manifest.zig");
     var d: manifest.Digest = .{};
     d.add("dsv41 arch warm", &scope);
     d.addInt("width", width);
     d.addInt("joined", if (m.serves_rows) m.servedJoinedRows() else 1);
+    d.addInt("act", @as(u32, @bitCast(@intFromEnum(m.act))));
+    d.addInt("embed affine", @intFromBool(m.embed.scales.ctx != null));
+    d.addInt("embed bits", @intCast(@max(m.embed.bits, 0)));
+    d.addInt("embed group", @intCast(@max(m.embed.group, 0)));
+    d.addInt("head lin", linRateTag(m.head));
+    for (m.layers) |*ly| {
+        for ([_]@import("dsv41_model.zig").Lin{
+            ly.wq_a,      ly.wq_b,      ly.wkv,       ly.wo_a,      ly.wo_b,
+            ly.shared[0], ly.shared[1], ly.shared[2],
+        }) |l| d.addInt("trunk lin", linRateTag(l));
+        if (ly.comp) |cw| {
+            d.addInt("comp wkv", linRateTag(cw.wkv));
+            if (cw.wgate) |wg| d.addInt("comp wgate", linRateTag(wg));
+        }
+        if (ly.idx) |iw| {
+            d.addInt("idx wq_b", linRateTag(iw.wq_b));
+            d.addInt("idx weights_proj", linRateTag(iw.weights_proj));
+            if (iw.wk) |wk| d.addInt("idx wk", linRateTag(wk));
+        }
+    }
+    for (m.engrams) |*eg| d.addInt("engram wkv", linRateTag(eg.wkv));
     d.addInt("dspark", @intFromBool(m.dspark != null));
+    if (m.dspark) |ds_w| {
+        d.addInt("dspark main_proj", linRateTag(ds_w.main_proj));
+        d.addInt("dspark stq", ds_w.stq.len);
+        for (ds_w.stq) |rb| {
+            d.addInt("dspark stq tile_major", @intFromBool(rb.tile_major));
+            for (rb.rates[0..rb.count]) |grp| {
+                for (grp) |r| d.addInt("dspark stq rate", r);
+            }
+        }
+    }
     d.addInt("vision", @intFromBool(config.keeps_tower));
     d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
+    d.addInt("engine resident", @intFromBool(if (engine) |e| e.plan.resident else config.expert_resident));
+    d.addInt("engine drop_n", if (engine) |e| e.geometry.drop_n else config.drop_expert);
     d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
     d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
         (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
@@ -227,17 +276,21 @@ pub fn warmup(xfm: Model) !void {
     if (!cooler_side.onEngine(&xfm.config)) return xfm.warmupTrunk();
     const ds = &xfm.arch_state.dsv41;
     const m = ds.model orelse return xfm.warmupTrunk();
+    const load_clock = @import("../load_clock.zig");
     const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
     const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
-        archWarmMarker(scope, &xfm.config, m, ds.stq_experts, w)
+        archWarmMarker(scope, &xfm.config, m, xfm.expert_stream, ds.stq_experts, w)
     else
         null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+        if (ds.init_pipelines) |count_before| {
+            const made = mlx.engine.pipelinesMade();
+            if (made.count > count_before) load_clock.warmDone(load_clock.now(), 0, made.count - count_before);
+        }
         ds.init_pipelines = null;
         log.info("[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n", .{});
         return;
     };
-    const load_clock = @import("../load_clock.zig");
     const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
     try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
@@ -246,7 +299,7 @@ pub fn warmup(xfm: Model) !void {
     const made = mlx.engine.pipelinesMade();
     const count_before = ds.init_pipelines orelse made_before.count;
     ds.init_pipelines = null;
-    load_clock.warmDone(warm_t0, made.ns - made_before.ns, made.count - count_before);
+    load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| count_before);
     mlx.engine.trim();
 }
 
@@ -358,26 +411,39 @@ test "a model stamped as dsv41 is dispatched to dsv41" {
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
 }
 
-test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools and wide arms" {
+test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools, wide arms, embed quant and dtype" {
     const own = try config_file.parseText(config_file.release_config);
+    const none: mlx.mlx_array = .{ .ctx = null };
     var m: @import("dsv41_model.zig").Model = undefined;
     m.cfg = own;
     m.cfg.spill_pools = false;
     m.cfg.wide_arms = config_file.WideArms.kernels;
+    m.act = .bfloat16;
+    m.embed = .{ .w = none };
+    m.head = .{ .w = none };
+    m.layers = &.{};
+    m.engrams = &.{};
     m.serves_rows = false;
     m.joined_rows_cap = 0;
     m.dspark = null;
     const cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own, .keeps_tower = false, .expert_cache_bytes = 64 << 20 };
     const scope: [16]u8 = @splat('d');
-    const base = archWarmMarker(scope, &cfg, &m, null, 2048);
-    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m, null, 1024)));
+    const base = archWarmMarker(scope, &cfg, &m, null, null, 2048);
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m, null, null, 1024)));
     var cfg_v = cfg;
     cfg_v.keeps_tower = true;
-    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg_v, &m, null, 2048)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg_v, &m, null, null, 2048)));
     var m_spill = m;
     m_spill.cfg.spill_pools = true;
-    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_spill, null, 2048)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_spill, null, null, 2048)));
     var m_arms = m;
     m_arms.cfg.wide_arms = .{ .expand_fused = false, .engram_fused = true, .grouped_heads = true };
-    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_arms, null, 2048)));
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_arms, null, null, 2048)));
+    var m_embed = m;
+    m_embed.embed.bits = 4;
+    m_embed.embed.group = 64;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_embed, null, null, 2048)));
+    var m_act = m;
+    m_act.act = .float16;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_act, null, null, 2048)));
 }

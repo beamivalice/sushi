@@ -45,6 +45,7 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         .{ "top k", c.top_k },
         .{ "moe inter", c.moe_inter },
         .{ "swiglu limit", @as(u32, @bitCast(c.swiglu_limit)) },
+        .{ "norm topk", @intFromBool(c.norm_topk) },
         .{ "kv sources", c.kv_sources },
         .{ "index sources", c.index_sources },
         .{ "index heads", c.index_heads },
@@ -61,30 +62,34 @@ pub fn scopeKey(config: *const ModelConfig) [16]u8 {
         .{ "engram heads", c.engram.heads },
         .{ "n mtp", c.n_mtp },
         .{ "dspark block", c.dspark.block },
+        .{ "dspark n targets", c.dspark.n_targets },
         .{ "dspark experts", c.dspark.experts },
         .{ "dspark top k", c.dspark.top_k },
         .{ "dspark rank", c.dspark.rank },
         .{ "dspark", @intFromBool(config.drafterOn()) },
         .{ "expert layout", @intFromEnum(config.expert_layout) },
         .{ "tile order", @intFromEnum(config.expert_tile_order) },
-        .{ "expert codebook", if (c.expert_dec) |dec| @intFromEnum(dec.codebook) else 0xff },
-        .{ "expert window", if (c.expert_dec) |dec| @intFromEnum(dec.window) else 0xff },
-        .{ "expert table", if (c.expert_dec) |dec| (dec.table orelse 0xff) else 0xff },
+        .{ "expert codebook", if (c.expert_dec) |dec| @intFromEnum(dec.codebook) else 0x100 },
+        .{ "expert window", if (c.expert_dec) |dec| @intFromEnum(dec.window) else 0x100 },
+        .{ "expert table", if (c.expert_dec) |dec| (dec.table orelse 0x100) else 0x100 },
         .{ "expert rate", config.expert_quant_rate.n },
         .{ "expert rates lo", @truncate(config.expert_quant_rates orelse 0) },
         .{ "expert rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
-        .{ "trunk codebook", if (c.trunk_dec) |dec| @intFromEnum(dec.codebook) else 0xff },
-        .{ "trunk window", if (c.trunk_dec) |dec| @intFromEnum(dec.window) else 0xff },
-        .{ "trunk table", if (c.trunk_dec) |dec| (dec.table orelse 0xff) else 0xff },
+        .{ "trunk codebook", if (c.trunk_dec) |dec| @intFromEnum(dec.codebook) else 0x100 },
+        .{ "trunk window", if (c.trunk_dec) |dec| @intFromEnum(dec.window) else 0x100 },
+        .{ "trunk table", if (c.trunk_dec) |dec| (dec.table orelse 0x100) else 0x100 },
         .{ "trunk rate", if (config.trunk_quant_rate) |r| r.n else 0 },
         .{ "rate groups", @max(c.rate_groups, config.expert_rate_groups) },
         .{ "streamed", @intFromBool(config.expert_streaming) },
         .{ "resident", @intFromBool(config.expert_resident) },
         .{ "dropped experts", config.drop_expert },
         .{ "start width", config.prefillStartWidth() },
+        .{ "has vision", @intFromBool(c.vision != null) },
     }) |f| d.addInt(f[0], f[1]);
     d.add("ratios", c.ratios[0..@min(c.layers, c.ratios.len)]);
+    for (c.dspark.targets[0..@min(c.dspark.n_targets, c.dspark.targets.len)]) |tl| d.addInt("dspark target", tl);
     for (c.engram.layers[0..@min(c.engram.n, c.engram.layers.len)]) |el| d.addInt("engram layer", el);
+    for (c.engram.rows[0..@min(c.engram.n, c.engram.rows.len)]) |er| d.addInt("engram rows", er);
     if (c.vision) |v| {
         for ([_]struct { []const u8, u64 }{
             .{ "vision layers", v.layers },
@@ -438,4 +443,12 @@ test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expe
     var other_rates = base;
     other_rates.expert_quant_rates = (@as(u128, 1) << 70) | 3;
     try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_rates)));
+
+    var other_norm = base;
+    other_norm.dsv41.?.norm_topk = !base.dsv41.?.norm_topk;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_norm)));
+
+    var other_targets = base;
+    other_targets.dsv41.?.dspark.targets[0] ^= 1;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_targets)));
 }

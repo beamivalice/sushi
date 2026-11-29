@@ -3932,11 +3932,14 @@ pub const Engine = struct {
         if (self.plan.resident) return out;
         const Held = struct { layer: u16, caches: [quant.rate_group_limit]CacheSnapshot, count: usize, stats: LayerStats };
         var held: std.ArrayList(Held) = .empty;
+        var h0_empty = true;
         defer {
-            for (held.items) |*h| {
+            for (held.items, 0..) |*h, hi| {
                 const gl = self.layers[h.layer].grouped.?;
                 for (h.caches[0..h.count], gl.caches[0..h.count]) |*snapshot, *cache| {
-                    snapshot.restore(cache);
+                    // Never restore stale cache metadata onto `h0` if it already held warmed/cached experts
+                    // whose slab bytes `prepareHost` may have evicted and overwritten.
+                    if (h0_empty or hi != 0) snapshot.restore(cache);
                     snapshot.deinit(self.allocator);
                 }
                 self.layers[h.layer].stats = h.stats;
@@ -3950,6 +3953,16 @@ pub const Engine = struct {
             errdefer for (entry.caches[0..entry.count]) |*snapshot| snapshot.deinit(self.allocator);
             while (entry.count < gl.groups.count) : (entry.count += 1) entry.caches[entry.count] = try self.snapshotCache(&gl.caches[entry.count]);
             try held.append(self.allocator, entry);
+        }
+        if (held.items.len != 0) {
+            const h0 = &held.items[0];
+            outer: for (h0.caches[0..h0.count]) |*snap| {
+                for (snap.ready) |r| if (r) {
+                    h0_empty = false;
+                    break :outer;
+                };
+            }
+            if (!h0_empty) self.warm_done_async = false;
         }
         const totals = .{ self.fill_experts_total, self.fill_bytes_total, self.fill_ns_total, self.cache_snapshots, self.copy_ns_total, self.copy_bytes_total };
         defer {
@@ -3981,7 +3994,7 @@ pub const Engine = struct {
             if (wgot != 0) {
                 var prepared = try self.prepareHost(h0.layer, picks[0..wgot]);
                 prepared.deinit();
-                for (h0.caches[0..h0.count], gl0.caches[0..h0.count]) |*snapshot, *cache| snapshot.restore(cache);
+                if (h0_empty) for (h0.caches[0..h0.count], gl0.caches[0..h0.count]) |*snapshot, *cache| snapshot.restore(cache);
             }
         }
         for (probe_widths, &out.bps) |k, *bps| {
@@ -3997,7 +4010,7 @@ pub const Engine = struct {
                 if (got != 0) {
                     var prepared = try self.prepareHost(h.layer, picks[0..got]);
                     prepared.deinit();
-                    for (h.caches[0..h.count], gl.caches[0..h.count]) |*snapshot, *cache| snapshot.restore(cache);
+                    if (h0_empty) for (h.caches[0..h.count], gl.caches[0..h.count]) |*snapshot, *cache| snapshot.restore(cache);
                 }
                 elapsed += clock.lap();
             }
@@ -8366,4 +8379,20 @@ test "expert stream acquireAliasLease leaves zero layers borrowed or wiped on ar
         if (!failing.has_induced_failure) break;
     }
     try t.expect(k > 0);
+}
+
+test "expert stream probeReadRate on a warmed cache never restores stale metadata over overwritten slabs" {
+    const t = std.testing;
+    var fx: OneSlotPools = undefined;
+    try fx.open(t.allocator);
+    defer fx.close();
+    const eng = &fx.eng;
+    eng.warm_done_async = true;
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+    const probe = try eng.probeReadRate();
+    try t.expect(probe.max_bps > 0);
+    try t.expect(!eng.warm_done_async);
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+    try eng.warmCache();
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
