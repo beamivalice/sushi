@@ -88,7 +88,9 @@ separate M-RoPE guard.
   256-row step.
 - Per-request state outside conv/ssm rides `SSMCacheEntry.aux_state` + `ple_prev`, freed only through
   `ssmFreeQsaState`. Never hand a null `mlx_array` to the spec tensor-map insert (a pooled-only head arrives with
-  `aux_state.ctx == null`).
+  `aux_state.ctx == null`). `applyQsaHistoryAt`, `qsaResliceToKeep`, `qsaInstallRing`, and `qsaAppendPooled` keep
+  `qsa_key_rows` / `qsa_pooled_blocks` synced with the published view (zeroing them when truncated to null or on slice
+  failure), and `qsaBatchedAttn` only deinits the initialized prefix of its `DenseKVView` slice on error.
 - A cache keyed on a POINTER is invalidated by an ATOMIC MARK (`markQsaPooledRopeStale`), never an off-thread free.
 
 ## Admission and load-time bills
