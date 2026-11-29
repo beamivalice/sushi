@@ -915,6 +915,106 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     try testing.expect(held <= bill);
 }
 
+test "cooler contract: a prefill its caller steps forwards one chunk a step, and its Generator says the tokens a whole prefill's does" {
+    try eachArch(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(C, dir);
+            const a = testing.allocator;
+            const prefill_plan = @import("prefill_plan.zig");
+            const options: Generator.InitOptions = .{ .pinned_prefill_chunk = 512 };
+            // Two full chunks plus a remainder past TAIL_MERGE_MAX, so no tail merge can collapse the third chunk
+            // even on loads without a fixed static_prefill_chunk.
+            const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, options.pinned_prefill_chunk);
+            const long = try a.alloc(u32, 2 * width + prefill_plan.TAIL_MERGE_MAX + 1);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[i % ids.len];
+            var whole = try contract.serialWith(ld, long, 6, .{ .temperature = 0.0 }, options);
+            defer whole.deinit(a);
+
+            // Multi-chunk stepped prefill: one chunk per step, idempotent .done, matching a whole prefill.
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
+                defer job.deinit();
+                var more: usize = 0;
+                var at: usize = 0;
+                errdefer std.debug.print("cooler contract: a {d}-token prefill at {d}-row chunks stood at {d} of {d} after {d} steps\n", .{ long.len, job.prefill_chunk, job.pos, job.loop_end, more });
+                while (try job.step() == .more) : (more += 1) {
+                    try testing.expect(job.pos > at and job.pos - at <= job.prefill_chunk and job.pos < job.loop_end);
+                    at = job.pos;
+                }
+                try testing.expectEqual(job.loop_end, job.pos);
+                try testing.expect(more >= 2);
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step());
+                var gen = try job.finish();
+                defer gen.deinit(a);
+                var got: std.ArrayList(u32) = .empty;
+                defer got.deinit(a);
+                while (try gen.next(a)) |t| try got.append(a, t);
+                try testing.expectEqualSlices(u32, whole.items, got.items);
+            }
+
+            // Mid-prefill abort: abandon after one chunk with SSM checkpoints active, verify idempotent deinit()
+            // without calling finish(), then confirm a follow-up request still matches `whole`.
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var req = try arch_sched.initRequest(a, &ld.config);
+                defer if (req) |*r| r.deinit();
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var ctx = ld.xfm.defaultCtx();
+                ctx.arch_ctx = @import("arch/arch_state.zig").ctxForSlot(if (req) |*r| r else null);
+                var abort_opts = options;
+                abort_opts.ctx = ctx;
+                abort_opts.ssm_checkpoint_stride = @intCast(width);
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, abort_opts);
+                defer job.deinit();
+                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step());
+                job.deinit();
+                job.deinit();
+                try ld.xfm.resetCache();
+            }
+            {
+                var after = try contract.serialWith(ld, long, 6, .{ .temperature = 0.0 }, options);
+                defer after.deinit(a);
+                try testing.expectEqualSlices(u32, whole.items, after.items);
+            }
+
+            // One-token prompt path: first step() is .done, repeating step() stays .done without re-running
+            // closePrefix(), and finish() matches a whole prefill.
+            {
+                var whole_one = try contract.serialWith(ld, long[0..1], 6, .{ .temperature = 0.0 }, options);
+                defer whole_one.deinit(a);
+
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long[0..1], 6, .{ .temperature = 0.0 }, &.{}, options);
+                defer job.deinit();
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step());
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step());
+                var gen = try job.finish();
+                defer gen.deinit(a);
+                var got: std.ArrayList(u32) = .empty;
+                defer got.deinit(a);
+                while (try gen.next(a)) |t| try got.append(a, t);
+                try testing.expectEqualSlices(u32, whole_one.items, got.items);
+            }
+        }
+    }.run);
+}
+
 test "cooler contract held loads: the read after each test passes a held load between requests and names one whose config changed or beside which a dispatch stayed open" {
     try servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
