@@ -118,7 +118,7 @@ test "tool traffic replay: captured agent traffic survives parse + schema coerci
 
         // Mirror the server exactly: normalize → parse → (bare-JSON inference is
         // schema-dependent and skipped here) → coerce.
-        const normalized = try think_tags.normalizeEmbeddedThinkBlocks(.text, testing.allocator, raw);
+        const normalized = try think_tags.normalizeEmbeddedThinkBlocks(.text, testing.allocator, raw, false);
         defer if (normalized) |n| testing.allocator.free(n);
         const text: []const u8 = normalized orelse raw;
 

@@ -1917,7 +1917,7 @@ test "format corpus: recorded model outputs across families" {
     for (corpus) |entry| {
         // ── Normalize first (mirrors the server: re-opened mid-text thought
         // channels merge into one leading block before any parse/split). ──
-        const normalized = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, entry.raw);
+        const normalized = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, entry.raw, entry.opened_by_template);
         defer if (normalized) |n| allocator.free(n);
         const raw: []const u8 = normalized orelse entry.raw;
 
@@ -2238,7 +2238,7 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
                 var i: usize = at + 1;
                 while (i < at + marker.len) : (i += 1) {
                     checked += 1;
-                    if (!think_tags.streamShouldBufferForTools(entry.raw[0..i])) {
+                    if (!think_tags.streamShouldBufferForTools(.text, entry.raw[0..i])) {
                         try fail(entry, "flush boundary inside a tool-call opener", entry.raw[0..i]);
                     }
                 }
@@ -3482,7 +3482,7 @@ test "format corpus: streamed reasoning adds up to the non-stream reasoning, on 
     for (corpus) |e| {
         if (std.mem.count(u8, e.raw, "</think>") != 1) continue;
         // Tool markup inside a thought is cut as a leak, a class of its own.
-        if (think_tags.streamShouldBufferForTools(e.raw[0..std.mem.indexOf(u8, e.raw, "</think>").?])) continue;
+        if (think_tags.streamShouldBufferForTools(.text, e.raw[0..std.mem.indexOf(u8, e.raw, "</think>").?])) continue;
         const opens = std.mem.startsWith(u8, e.raw, "<think>");
         if (!opens and !e.opened_by_template) continue;
         try cases.append(allocator, .{ .raw = e.raw, .opened = e.opened_by_template and !opens });
@@ -3567,7 +3567,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
         if (!skipped and (think_buf.items.len >= reading.open().len or !think_tags.thinkOpenerPossible(reading, think_buf.items))) {
             skipped = true;
             const opener_len = think_tags.thinkOpenLenAt(reading, think_buf.items) orelse
-                (if (std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) "<|channel>thought".len else null);
+                (if (reading.readsChannel() and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) "<|channel>thought".len else null);
             if (opener_len) |l| {
                 var skip = l;
                 while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
@@ -3579,7 +3579,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
         if (!skipped) continue;
         if (thought_mark.thoughtClose(reading, think_buf.items, over)) |close| {
             const closed = think_tags.closedThoughtDelta(think_buf.items[0..close.pos], shipped);
-            try appendReasoning(allocator, &reasoning, &join, closed[0..thought_mark.final(closed)]);
+            try appendReasoning(allocator, &reasoning, &join, closed[0..thought_mark.closedThought(reading, closed)]);
             join.close();
             shipped = false;
             in_think = false;
@@ -3592,7 +3592,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
             continue;
         }
         const flush = think_tags.openThoughtFlush(think_buf.items, shipped);
-        const ship = thought_mark.sendable(think_buf.items[flush.skip..][0..flush.ship]);
+        const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
         const delta = think_buf.items[flush.skip..][0..ship];
         try appendReasoning(allocator, &reasoning, &join, delta);
         if (delta.len > 0) shipped = true;
@@ -3602,7 +3602,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
     }
     if (in_think) {
         const rest = join.cutTail(think_tags.cutThoughtDelta(reading, think_buf.items, skipped, shipped));
-        try appendReasoning(allocator, &reasoning, &join, rest[0..thought_mark.final(rest)]);
+        try appendReasoning(allocator, &reasoning, &join, rest[0..thought_mark.final(reading, rest)]);
     } else {
         try out.appendSlice(allocator, try content.finish(allocator, join.closed));
     }
@@ -3614,7 +3614,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
 /// The non-stream (reasoning, content) of `raw` must equal the stream's for `tokens`; a stream may still
 /// ship exactly the same bytes.
 fn expectStreamMatchesReply(reading: think_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, tokens: []const []const u8, opened: bool) !void {
-    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, raw);
+    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, raw, opened);
     defer if (norm) |n| allocator.free(n);
     const split = think_tags.splitThinkBlock(reading, norm orelse raw, true, opened);
     const got = try streamedReply(reading, allocator, tokens, opened);
@@ -3707,7 +3707,7 @@ test "format corpus: a closer in content after the thought is dropped on the str
         .{ .raw = "<think>t</think>Use `</think>", .tokens = &.{ "<think>", "t", "</think>", "Use `", "</think>" }, .opened = false, .content = "Use `" },
     };
     for (cases) |c| {
-        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, c.raw);
+        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, c.raw, c.opened);
         defer if (norm) |n| allocator.free(n);
         const split = think_tags.splitThinkBlock(.text, norm orelse c.raw, true, c.opened);
         try testing.expectEqualStrings("t", split.reasoning_content.?);
@@ -3728,7 +3728,7 @@ test "format corpus: a thought re-opened after content is reasoning on the strea
         .{ .raw = "<think></think>A<think>u</think>B", .tokens = &.{ "<think>", "</think>", "A", "<think>", "u", "</think>", "B" }, .opened = false, .reasoning = "u", .content = "A\nB" },
     };
     for (cases) |c| {
-        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, c.raw);
+        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, c.raw, c.opened);
         defer if (norm) |n| allocator.free(n);
         const split = think_tags.splitThinkBlock(.text, norm orelse c.raw, true, c.opened);
         try testing.expectEqualStrings(c.reasoning, split.reasoning_content.?);
@@ -3800,7 +3800,7 @@ test "r173-f-stray-backtick: a backtick no later backtick pairs with hides no th
         .{ .raw = "<think>t</think>Use ` then <think>u", .opened = false, .reasoning = "t\n\nu", .content = "Use ` then", .in_content = true },
     };
     for (cases) |c| {
-        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, c.raw);
+        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, c.raw, c.opened);
         defer if (norm) |n| allocator.free(n);
         const split = think_tags.splitThinkBlock(.text, norm orelse c.raw, true, c.opened);
         errdefer std.debug.print("\nraw: {f}\nnon-stream: {?s} | {s}\n", .{ std.zig.fmtString(c.raw), split.reasoning_content, split.content });
@@ -3832,7 +3832,7 @@ test "r174-f-stream-channel-midreply: a Gemma thought opened after content is re
         var raw = std.ArrayList(u8).empty;
         defer raw.deinit(allocator);
         for (c.tokens) |t| try raw.appendSlice(allocator, t);
-        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, raw.items);
+        const norm = try think_tags.normalizeEmbeddedThinkBlocks(.text, allocator, raw.items, c.opened);
         defer if (norm) |n| allocator.free(n);
         const split = think_tags.splitThinkBlock(.text, norm orelse raw.items, true, c.opened);
         errdefer std.debug.print("\nraw: {f}\nnon-stream: {?s} | {s}\n", .{ std.zig.fmtString(raw.items), split.reasoning_content, split.content });
@@ -3898,7 +3898,7 @@ test "format corpus: a thought cut by the length limit streams the non-stream re
     defer cases.deinit(allocator);
     for (corpus) |e| {
         if (std.mem.count(u8, e.raw, "</think>") != 1) continue;
-        if (think_tags.streamShouldBufferForTools(e.raw[0..std.mem.indexOf(u8, e.raw, "</think>").?])) continue;
+        if (think_tags.streamShouldBufferForTools(.text, e.raw[0..std.mem.indexOf(u8, e.raw, "</think>").?])) continue;
         const opens = std.mem.startsWith(u8, e.raw, "<think>");
         if (!opens and !e.opened_by_template) continue;
         try cases.append(allocator, .{ .raw = e.raw, .opened = !opens });
@@ -4505,7 +4505,7 @@ test "format corpus: no call markup reaches content, finished, declined or read 
             if (!c.call) try testing.expect(got.declined == null and got.reply == null);
         }
         // The stream holds from the opener on: no prefix that holds its first byte is released.
-        var hold: think_tags.ToolHoldScan = .{};
+        var hold: think_tags.ToolHoldScan = .{ .reading = .text };
         const lead = "Let me check.\n".len;
         for (lead + 1..text.len + 1) |end| {
             if (!think_tags.streamShouldBufferForToolsScan(text[0..end], &hold) and text[end - 1] != '\n') {
@@ -4795,7 +4795,7 @@ fn toolsArmDeltas(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     var delivered: usize = 0;
     var streamed: usize = 0;
     var closed = false;
-    var hold: think_tags.ToolHoldScan = .{};
+    var hold: think_tags.ToolHoldScan = .{ .reading = .text };
     var gate: think_tags.ThinkScan = .{ .reading = .text };
     var thought: think_tags.ThoughtScan = .{ .think = .{ .reading = .text } };
     for (tokens, 0..) |tok, i| {
@@ -4817,7 +4817,7 @@ fn toolsArmDeltas(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
                 delivered = 0;
                 streamed = 0;
                 gate.reset();
-                hold = .{};
+                hold.reset();
                 thought.reset();
                 closed = true;
             },
@@ -4926,7 +4926,7 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
     var delivered: usize = 0;
     var think_scan = think_tags.ThinkScan{ .reading = reading };
     var thought_scan = think_tags.ThoughtScan{ .think = .{ .reading = reading } };
-    var tool_scan = think_tags.ToolHoldScan{};
+    var tool_scan = think_tags.ToolHoldScan{ .reading = reading };
     var think_closed = false;
     var streamed: usize = 0;
     for (tokens) |tt| {
@@ -4948,7 +4948,7 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
                 text_buf.clearRetainingCapacity();
                 delivered = 0;
                 think_scan.reset();
-                tool_scan = .{};
+                tool_scan.reset();
                 thought_scan.reset();
                 think_closed = true;
                 if (split.reasoning_content) |rc| if (think_tags.unstreamedReasoning(rc, streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
@@ -4978,7 +4978,7 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
     var rest = std.ArrayList(u8).empty;
     defer rest.deinit(allocator);
     for (pending.items) |t| try rest.appendSlice(allocator, t);
-    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, rest.items);
+    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, rest.items, opens_think and !think_closed);
     defer if (norm) |n| allocator.free(n);
     const split = think_tags.splitThinkBlock(reading, norm orelse rest.items, true, opens_think and !think_closed);
     try out.appendSlice(allocator, try content.finish(allocator, join.closed and split.content.len == 0));
@@ -5018,7 +5018,7 @@ const token_cells = [_]TokenCell{
 };
 
 fn wholeReply(reading: think_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![2][]u8 {
-    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, raw);
+    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, raw, opened);
     defer if (norm) |n| allocator.free(n);
     const split = think_tags.splitThinkBlock(reading, norm orelse raw, true, opened);
     const r = try allocator.dupe(u8, split.reasoning_content orelse "");
@@ -5049,6 +5049,278 @@ test "format corpus: a think tag is a special token the model wrote, never plain
                 try testing.expectEqualStrings(want, got);
             }
         };
+    }
+}
+
+/// The lead a reply's text carries before a token of the model's structure, and a call opener written as that token.
+const tk_lead = tk_open[0 .. tk_open.len - "<think>".len];
+const tk_call = tk_lead ++ "<tool_call>";
+
+/// A reply in a reading where think tags are tokens: what its thought and its answer deliver, on every arm.
+const StructureCell = struct {
+    name: []const u8,
+    readings: []const think_tags.Reading,
+    tokens: []const []const u8,
+    reasoning: []const u8,
+    content: []const u8,
+};
+
+const token_readings = [_]think_tags.Reading{ .token, .call_token, .dsml };
+
+const structure_cells = [_]StructureCell{
+    // DeepSeek-V4.1 (#156 L1): a thought that quotes an opener in a string, in a code span, or with no quote at all.
+    .{ .name = "an opener quoted in a string of the thought", .readings = &token_readings, .reasoning = "Suppose the model emits \"Let me check the weather.<tool_call>\" and stops. Then the hold starts.", .content = "answer", .tokens = &.{ "Suppose the model emits \"Let me check the weather.", "<", "tool", "_call", ">", "\" and stops. Then the hold starts.", tk_close, "answer" } },
+    .{ .name = "Gemma's opener quoted in a code span of the thought", .readings = &token_readings, .reasoning = "`gemmaReadsAsCall`: `text[at + \"<|tool_call\".len ..]` is the rest", .content = "answer", .tokens = &.{ "`gemmaReadsAsCall`: `text[at + \"", "<|", "tool", "_call", "\".len ..]` is the rest", tk_close, "answer" } },
+    .{ .name = "a DSML opener the thought mentions and never finishes", .readings = &token_readings, .reasoning = "Next tokens start `<｜DSML｜tool_calls>` and then the invoke", .content = "answer", .tokens = &.{ "Next tokens start `", "<", "｜DSML｜", "tool_calls", ">", "` and then the invoke", tk_close, "answer" } },
+    // Hy4-Flash (#156 L4): the bare text `<tool_call` after a backtick, in a thought.
+    .{ .name = "a bare opener prefix after a backtick in the thought", .readings = &token_readings, .reasoning = "always true for `<tool_call` opener. Hmm. Potential bug `Next.findBefore`", .content = "answer", .tokens = &.{ "always true for `", "<", "tool", "_call", "` opener. Hmm. Potential bug `Next.findBefore`", tk_close, "answer" } },
+    // Qwen3.8 (#156 Q1): Gemma's channel tags are prose on a model whose think tags are tokens.
+    .{ .name = "a channel close quoted in the thought", .readings = &token_readings, .reasoning = "That's for close: `</think>` (8), `<channel|>` (10), this function only holds back a partial", .content = "answer", .tokens = &.{ "That's for close: `", "</", "think", ">", "` (8), `", "<", "channel", "|>", "` (10), this function only holds back a partial", tk_close, "answer" } },
+    .{ .name = "a channel close with no quote in the thought", .readings = &token_readings, .reasoning = "the tag <channel|> closes Gemma's thought", .content = "answer", .tokens = &.{ "the tag ", "<channel|>", " closes Gemma's thought", tk_close, "answer" } },
+    .{ .name = "a channel thought opener in the thought and in the answer", .readings = &token_readings, .reasoning = "Gemma opens with <|channel>thought and we do not", .content = "It opens with <|channel>thought\nand closes with <channel|>", .tokens = &.{ "Gemma opens with ", "<|channel>", "thought", " and we do not", tk_close, "It opens with ", "<|channel>", "thought", "\nand closes with ", "<channel|>" } },
+    // The opener is the model's token: plain pieces that spell it are text wherever they stand.
+    .{ .name = "a whole call spelled by plain pieces in the thought", .readings = &.{.call_token}, .reasoning = "an example: <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call> and more", .content = "answer", .tokens = &.{ "an example: ", "<", "tool_call", ">", "{\"name\": \"x\", \"arguments\": {}}", "</tool_call>", " and more", tk_close, "answer" } },
+    .{ .name = "an opener spelled by plain pieces in the answer", .readings = &.{.call_token}, .reasoning = "t", .content = "The <tool_call> tag opens a call.", .tokens = &.{ "t", tk_close, "The ", "<", "tool", "_call", ">", " tag opens a call." } },
+    .{ .name = "an opener prefix spelled by plain pieces ends the answer", .readings = &.{.call_token}, .reasoning = "t", .content = "It starts with <tool_call", .tokens = &.{ "t", tk_close, "It starts with ", "<", "tool", "_call" } },
+    // The parse decides inside a thought that closed: a whole call of the model's own is markup, an opener token alone is not.
+    .{ .name = "a whole call the model wrote inside its thought is cut from it", .readings = &.{.call_token}, .reasoning = "plan", .content = "answer", .tokens = &.{ "plan ", tk_call, "{\"name\": \"x\", \"arguments\": {}}", "</tool_call>", " more", tk_close, "answer" } },
+    .{ .name = "a whole call preceded by a tab inside its thought trims identically on stream and non-stream", .readings = &.{.call_token}, .reasoning = "plan", .content = "answer", .tokens = &.{ "plan\t", tk_call, "{\"name\": \"x\", \"arguments\": {}}", "</tool_call>", " more", tk_close, "answer" } },
+    .{ .name = "an opener token the thought never finishes is its text", .readings = &.{.call_token}, .reasoning = "plan <tool_call> is the token, and more", .content = "answer", .tokens = &.{ "plan ", tk_call, " is the token, and more", tk_close, "answer" } },
+    .{ .name = "a whole DSML call inside the thought is cut from it", .readings = &.{.dsml}, .reasoning = "plan", .content = "answer", .tokens = &.{ "plan ", "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\">\n<｜DSML｜parameter name=\"a\" string=\"true\">b</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", " more", tk_close, "answer" } },
+    .{ .name = "another dialect's whole example call in the thought is its text", .readings = &.{ .call_token, .dsml }, .reasoning = "Gemma writes <|tool_call>call:x{}<tool_call|> for it", .content = "answer", .tokens = &.{ "Gemma writes ", "<|tool_call>", "call:x{}", "<tool_call|>", " for it", tk_close, "answer" } },
+    // Closed thought quoting an opener followed by a second think block or trailing closer: closes live without leaking tags.
+    .{ .name = "closed thought quoting channel-tool opener followed by a second think block", .readings = &token_readings, .reasoning = "quote <|tool_call> here\n\nsecond thought", .content = "A\nB", .tokens = &.{ "quote ", "<|tool_call>", " here", tk_close, "A", tk_open, "second thought", tk_close, "B" } },
+    .{ .name = "closed thought quoting DSML marker followed by trailing closer in answer", .readings = &token_readings, .reasoning = "quote <｜DSML｜ here", .content = "AB", .tokens = &.{ "quote ", "<｜DSML｜", " here", tk_close, "A", tk_close, "B" } },
+    // Spaced DSML container (`<｜DSML｜ calls>`) and function_calls container inside a closed thought cut cleanly without leaking the wrapper.
+    .{ .name = "spaced DSML calls container with a complete invoke inside the thought is cut cleanly", .readings = &.{ .dsml, .token }, .reasoning = "plan", .content = "answer", .tokens = &.{ "plan ", "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"x\">\n<｜DSML｜ parameter name=\"a\" string=\"true\">b</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>", " more", tk_close, "answer" } },
+    .{ .name = "DSML function_calls container with a complete invoke inside the thought is cut cleanly", .readings = &.{.dsml}, .reasoning = "plan", .content = "answer", .tokens = &.{ "plan ", "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"x\">\n<｜DSML｜parameter name=\"a\" string=\"true\">b</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>", " more", tk_close, "answer" } },
+    // Empty, unfinished, or foreign-only DSML containers quoted in a closed thought stay intact as reasoning.
+    .{ .name = "quoted empty DSML tool_calls container pair stays reasoning", .readings = &token_readings, .reasoning = "format is `<｜DSML｜tool_calls>...</｜DSML｜tool_calls>` here", .content = "answer", .tokens = &.{ "format is `", "<｜DSML｜tool_calls>", "...", "</｜DSML｜tool_calls>", "` here", tk_close, "answer" } },
+    .{ .name = "quoted empty spaced DSML calls container pair stays reasoning", .readings = &token_readings, .reasoning = "format is `<｜DSML｜ calls>...</｜DSML｜ calls>` here", .content = "answer", .tokens = &.{ "format is `", "<｜DSML｜ calls>", "...", "</｜DSML｜ calls>", "` here", tk_close, "answer" } },
+    .{ .name = "closed DSML container holding an unfinished invoke stays reasoning", .readings = &token_readings, .reasoning = "example <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"x\">\n</｜DSML｜ calls> done", .content = "answer", .tokens = &.{ "example ", "<｜DSML｜ calls>\n", "<｜DSML｜ invoke name=\"x\">\n", "</｜DSML｜ calls>", " done", tk_close, "answer" } },
+    .{ .name = "closed DSML container holding only a foreign call stays reasoning", .readings = &.{.dsml}, .reasoning = "example <｜DSML｜tool_calls><|tool_call>call:x{}<tool_call|></｜DSML｜tool_calls> done", .content = "answer", .tokens = &.{ "example ", "<｜DSML｜tool_calls>", "<|tool_call>call:x{}<tool_call|>", "</｜DSML｜tool_calls>", " done", tk_close, "answer" } },
+};
+
+test "format corpus: a thought keeps what it quotes of call and channel markup, and only the model's own whole call is cut, on every stream arm and the whole reply" {
+    const allocator = testing.allocator;
+    for (structure_cells) |c| for (c.readings) |reading| {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (c.tokens) |t| try raw.appendSlice(allocator, t);
+        const arms = [_]struct { name: []const u8, got: [2][]u8 }{
+            .{ .name = "whole", .got = try wholeReply(reading, allocator, raw.items, true) },
+            .{ .name = "stream", .got = try streamedReply(reading, allocator, c.tokens, true) },
+            .{ .name = "tools stream", .got = try streamedToolsReply(reading, allocator, c.tokens, true) },
+        };
+        defer for (arms) |a| for (a.got) |g| allocator.free(g);
+        for (arms) |a| {
+            errdefer std.debug.print("\ncell: {s}\nreading: {s}\narm: {s}\nwant: {s} | {s}\ngot:  {s} | {s}\n", .{ c.name, @tagName(reading), a.name, c.reasoning, c.content, a.got[0], a.got[1] });
+            for ([_][2][]const u8{ .{ c.reasoning, a.got[0] }, .{ c.content, a.got[1] } }) |pair| {
+                const want = try http.jsonEscape(allocator, pair[0]);
+                defer allocator.free(want);
+                const got = try http.jsonEscape(allocator, pair[1]);
+                defer allocator.free(got);
+                try testing.expectEqualStrings(want, got);
+            }
+        }
+    };
+}
+
+const read_tools =
+    \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}},{"type":"function","function":{"name":"write_file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}}}}}]
+;
+
+/// A reply of a model whose call opener is its token, settled whole and as a stream's text: the calls it ships.
+const CallTokenCell = struct {
+    name: []const u8,
+    dialect: tool_calls_mod.Dialect,
+    text: []const u8,
+    calls: []const []const u8,
+    /// Text every shipped call's arguments hold, and the content the reply keeps.
+    argument: ?[]const u8 = null,
+    content: []const u8 = "",
+    reasoning: ?[]const u8 = null,
+};
+
+const fn_read = "\n<function=read_file>\n<parameter=path>\na.txt\n</parameter>\n</function>\n</tool_call>";
+
+const call_token_cells = [_]CallTokenCell{
+    .{ .name = "an opener the thought quotes, then the call", .dialect = .function_tag, .calls = &.{"read_file"}, .reasoning = "the `<tool_call>` opener is quoted here. <tool_call>{\"name\": \"read_file\"", .text = "the `<tool_call>` opener is quoted here. <tool_call>{\"name\": \"read_file\"" ++ tk_close ++ "\n\n" ++ tk_call ++ fn_read },
+    .{ .name = "a whole example call in the answer, then the call", .dialect = .function_tag, .calls = &.{"read_file"}, .content = "Write <tool_call>{\"name\": \"write_file\", \"arguments\": {}}</tool_call> to call it.", .text = "t" ++ tk_close ++ "Write <tool_call>{\"name\": \"write_file\", \"arguments\": {}}</tool_call> to call it.\n\n" ++ tk_call ++ fn_read },
+    .{ .name = "a whole example call in the answer and no call", .dialect = .function_tag, .calls = &.{}, .content = "Write <tool_call>{\"name\": \"some_tool\", \"arguments\": {}}</tool_call> to call it.", .text = "t" ++ tk_close ++ "Write <tool_call>{\"name\": \"some_tool\", \"arguments\": {}}</tool_call> to call it." },
+    .{ .name = "a value that spells the opener and a whole call", .dialect = .function_tag, .calls = &.{"write_file"}, .argument = "see <tool_call>\\n<function=read_file>\\n</function>\\n</tool_call> here", .text = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\nsee <tool_call>\n<function=read_file>\n</function>\n</tool_call> here\n</parameter>\n</function>\n</tool_call>" },
+    .{ .name = "two calls back to back", .dialect = .function_tag, .calls = &.{ "read_file", "read_file" }, .text = "t" ++ tk_close ++ tk_call ++ fn_read ++ "\n" ++ tk_call ++ fn_read },
+    .{ .name = "two arg_key calls with nothing between them", .dialect = .arg_key, .calls = &.{ "read_file", "write_file" }, .text = "t" ++ tk_close ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
+    .{ .name = "an arg_key call that lost its close before the next", .dialect = .arg_key, .calls = &.{"write_file"}, .text = "t" ++ tk_close ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt\n" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
+    .{ .name = "Hy4's wrapper around two calls", .dialect = .arg_key, .calls = &.{ "read_file", "write_file" }, .text = "t" ++ tk_close ++ tk_lead ++ "<tool_calls:opensource>\n" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>\n" ++ tk_call ++ "write_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>\n</tool_calls:opensource>" },
+    .{ .name = "a call the generation left open is declined, never shipped", .dialect = .function_tag, .calls = &.{}, .text = "t" ++ tk_close ++ "Reading." ++ tk_call ++ "\n<function=read_file>\n<parameter=path>\na.t", .content = "Reading." },
+    .{ .name = "function-tag value containing literal close and bare tool_call plus function tag round-trips", .dialect = .function_tag, .calls = &.{"write_file"}, .argument = "</parameter><tool_call>x</tool_call>\\n<function=other><parameter=a>1", .text = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n</parameter><tool_call>x</tool_call>\n<function=other><parameter=a>1\n</parameter>\n</function>\n</tool_call>" },
+    .{ .name = "arg_key value containing literal close and bare tool_call before a real second call token round-trips", .dialect = .arg_key, .calls = &.{ "write_file", "read_file" }, .text = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value></arg_value><tool_call>x</tool_call></arg_value></tool_call>" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
+};
+
+test "format corpus: a call opens only at the model's opener token: what plain pieces spell is text, in a thought, an answer and a value, stream and non-stream alike" {
+    const allocator = testing.allocator;
+    for (call_token_cells) |c| {
+        errdefer std.debug.print("\ncell: {s}\n", .{c.name});
+        const ask: reply_mod.Ask = .{ .reading = .call_token, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = read_tools, .allow_parallel = true, .dialect = c.dialect, .opens_think = true };
+        for ([_]@import("stop_sequences.zig").Source{ .whole, .{ .gated = null } }) |source| {
+            const settled = try reply_mod.settle(allocator, .{ .text = c.text, .source = source, .finish_reason = "stop", .finish_details = null }, ask);
+            defer settled.deinit(allocator);
+            const calls = if (settled.reply) |r| r.calls else &.{};
+            try testing.expectEqual(c.calls.len, calls.len);
+            for (c.calls, calls) |want, got| {
+                try testing.expectEqualStrings(want, got.name);
+                try testing.expect(std.mem.indexOf(u8, got.arguments, tk_lead) == null);
+                if (c.argument) |arg| try testing.expect(std.mem.indexOf(u8, got.arguments, arg) != null);
+            }
+            const split = think_tags.splitThinkBlock(.call_token, settled.text, true, true);
+            const content = try http.jsonEscape(allocator, if (settled.reply) |r| r.preamble else split.content);
+            defer allocator.free(content);
+            const want_content = try http.jsonEscape(allocator, c.content);
+            defer allocator.free(want_content);
+            try testing.expectEqualStrings(want_content, content);
+            if (c.reasoning) |want| {
+                const got = try http.jsonEscape(allocator, split.reasoning_content orelse "");
+                defer allocator.free(got);
+                const want_json = try http.jsonEscape(allocator, want);
+                defer allocator.free(want_json);
+                try testing.expectEqualStrings(want_json, got);
+            }
+        }
+    }
+    // The cut call is named, and a stream's pending read names it while it is written.
+    const open = "t" ++ tk_close ++ "Reading." ++ tk_call ++ "\n<function=read_file>\n<parameter=path>\na.t";
+    const origin: reply_mod.Origin = .{ .reading = .call_token, .dialect = .function_tag, .opens_think = true };
+    const pending = (try reply_mod.pendingCall(allocator, open, origin, read_tools)) orelse return error.NoPendingCall;
+    defer pending.deinit(allocator);
+    try testing.expectEqualStrings("read_file", pending.name);
+    try testing.expectEqualStrings("t" ++ tk_close ++ "Reading.", open[0..pending.start]);
+    // Plain pieces that spell an open call are no call at all. (A function-tag body is still read without its wrapper,
+    // as the parser reads `<function=NAME>` alone, so the cell is an arg_key call.)
+    const spelled = "t" ++ tk_close ++ "Reading.<tool_call>read_file<arg_key>path</arg_key><arg_value>a.t";
+    const spelled_origin: reply_mod.Origin = .{ .reading = .call_token, .dialect = .arg_key, .opens_think = true };
+    if (try reply_mod.pendingCall(allocator, spelled, spelled_origin, read_tools)) |p| {
+        p.deinit(allocator);
+        return error.SpelledOpenerReadAsCall;
+    }
+    const written = "t" ++ tk_close ++ "Reading." ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.t";
+    const named = (try reply_mod.pendingCall(allocator, written, spelled_origin, read_tools)) orelse return error.NoPendingCall;
+    defer named.deinit(allocator);
+    try testing.expectEqualStrings("read_file", named.name);
+
+    // Value-end parity in `.call_token`: Reader must treat bare `<tool_call>` inside a value as payload (not a value
+    // terminator) so the call spans to its real closer and never triggers false defect splicing or premature split.
+    {
+        const fn_payload = "</parameter><tool_call>x</tool_call>\n<function=other><parameter=a>1";
+        const fn_raw = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n" ++ fn_payload ++ "\n</parameter>\n</function>\n</tool_call>";
+        var fn_reader = tool_reading.Reader.initIn(.call_token, true, fn_raw, false);
+        const c1 = fn_reader.next() orelse return error.MissingCall;
+        try testing.expectEqual(fn_raw.len, c1.end orelse return error.UnclosedCall);
+        try testing.expect(!c1.lost);
+        try testing.expect(fn_reader.next() == null);
+        var fn_reader_ended = tool_reading.Reader.initIn(.call_token, true, fn_raw, true);
+        const c1_ended = fn_reader_ended.next() orelse return error.MissingCall;
+        try testing.expectEqual(std.mem.lastIndexOf(u8, fn_raw, "</function>").? + "</function>".len, c1_ended.end orelse return error.UnclosedCall);
+        try testing.expect(!c1_ended.lost);
+        try testing.expect(fn_reader_ended.next() == null);
+
+        // Exact byte-for-byte content round-trip even with an unclosed foreign opener after the literal `</tool_call>`.
+        const fn_foreign_payload = "</parameter><tool_call>x</tool_call>\n<|tool_call>call:other{a:1";
+        const fn_foreign_raw = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n" ++ fn_foreign_payload ++ "\n</parameter>\n</function>\n</tool_call>";
+        const fn_settled = try reply_mod.settle(allocator, .{ .text = fn_foreign_raw, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+            .reading = .call_token,
+            .stops = &.{},
+            .normalize = true,
+            .has_tools = true,
+            .tools_json = read_tools,
+            .allow_parallel = true,
+            .dialect = .function_tag,
+            .opens_think = true,
+        });
+        defer fn_settled.deinit(allocator);
+        try testing.expect(fn_settled.declined == null);
+        const fn_calls = (fn_settled.reply orelse return error.MissingCall).calls;
+        try testing.expectEqual(@as(usize, 1), fn_calls.len);
+        const fn_parsed = try std.json.parseFromSlice(std.json.Value, allocator, fn_calls[0].arguments, .{});
+        defer fn_parsed.deinit();
+        try testing.expectEqualStrings(fn_foreign_payload, fn_parsed.value.object.get("content").?.string);
+
+        // Same value-end parity for arg_key: Reader spans to the real `</tool_call>` before the real second call token,
+        // and the value round-trips byte-for-byte alongside the second call.
+        const ak_payload = "</arg_value><tool_call>x</tool_call>";
+        const ak_call1 = tk_call ++ "write_file<arg_key>content</arg_key><arg_value>" ++ ak_payload ++ "</arg_value></tool_call>";
+        const ak_call2 = tk_call ++ "read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>";
+        const ak_raw = "t" ++ tk_close ++ ak_call1 ++ ak_call2;
+        var ak_reader = tool_reading.Reader.initIn(.call_token, true, ak_raw, true);
+        const ak1 = ak_reader.next() orelse return error.MissingCall;
+        try testing.expectEqual(("t" ++ tk_close ++ ak_call1).len, ak1.end orelse return error.UnclosedCall);
+        try testing.expect(!ak1.lost);
+        const ak2 = ak_reader.next() orelse return error.MissingCall;
+        try testing.expectEqual(ak_raw.len, ak2.end orelse return error.UnclosedCall);
+        try testing.expect(ak_reader.next() == null);
+
+        const ak_settled = try reply_mod.settle(allocator, .{ .text = ak_raw, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+            .reading = .call_token,
+            .stops = &.{},
+            .normalize = true,
+            .has_tools = true,
+            .tools_json = read_tools,
+            .allow_parallel = true,
+            .dialect = .arg_key,
+            .opens_think = true,
+        });
+        defer ak_settled.deinit(allocator);
+        try testing.expect(ak_settled.declined == null);
+        const ak_calls = (ak_settled.reply orelse return error.MissingCall).calls;
+        try testing.expectEqual(@as(usize, 2), ak_calls.len);
+        const ak_p1 = try std.json.parseFromSlice(std.json.Value, allocator, ak_calls[0].arguments, .{});
+        defer ak_p1.deinit();
+        try testing.expectEqualStrings(ak_payload, ak_p1.value.object.get("content").?.string);
+        const ak_p2 = try std.json.parseFromSlice(std.json.Value, allocator, ak_calls[1].arguments, .{});
+        defer ak_p2.deinit();
+        try testing.expectEqualStrings("b.txt", ak_p2.value.object.get("path").?.string);
+
+        // And when an arg_key value contains an unclosed foreign opener after literal `</arg_value><tool_call>x</tool_call>`,
+        // neither the value nor the real second call token is spliced as a defect.
+        const ak_foreign_payload = "</arg_value><tool_call>x</tool_call>\n<|tool_call>call:z{";
+        const ak_foreign_raw = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value>" ++ ak_foreign_payload ++ "</arg_value></tool_call>" ++ ak_call2;
+        const ak_fs = try reply_mod.settle(allocator, .{ .text = ak_foreign_raw, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+            .reading = .call_token,
+            .stops = &.{},
+            .normalize = true,
+            .has_tools = true,
+            .tools_json = read_tools,
+            .allow_parallel = true,
+            .dialect = .arg_key,
+            .opens_think = true,
+        });
+        defer ak_fs.deinit(allocator);
+        try testing.expect(ak_fs.declined == null);
+        const ak_fcalls = (ak_fs.reply orelse return error.MissingCall).calls;
+        try testing.expectEqual(@as(usize, 2), ak_fcalls.len);
+        const ak_fp1 = try std.json.parseFromSlice(std.json.Value, allocator, ak_fcalls[0].arguments, .{});
+        defer ak_fp1.deinit();
+        try testing.expectEqualStrings(ak_foreign_payload, ak_fp1.value.object.get("content").?.string);
+        try testing.expectEqualStrings("read_file", ak_fcalls[1].name);
+
+        // An arg_key call containing literal `</arg_value><tool_call>x</tool_call>` that drops its own `</tool_call>`
+        // before a real second call token is still declined, while the second call ships.
+        const ak_lost_raw = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value>v1</arg_value><tool_call>x</tool_call>v2</arg_value>" ++ ak_call2;
+        const ak_ls = try reply_mod.settle(allocator, .{ .text = ak_lost_raw, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+            .reading = .call_token,
+            .stops = &.{},
+            .normalize = true,
+            .has_tools = true,
+            .tools_json = read_tools,
+            .allow_parallel = true,
+            .dialect = .arg_key,
+            .opens_think = true,
+        });
+        defer ak_ls.deinit(allocator);
+        try testing.expectEqualStrings("write_file", (ak_ls.declined orelse return error.MissingDeclined).name orelse return error.MissingDeclinedName);
+        const ak_lcalls = (ak_ls.reply orelse return error.MissingCall).calls;
+        try testing.expectEqual(@as(usize, 1), ak_lcalls.len);
+        try testing.expectEqualStrings("read_file", ak_lcalls[0].name);
     }
 }
 

@@ -38,6 +38,9 @@ pub const Family = struct {
     /// A wrapper whose body is `<function=…>` is whole at the function's own close once the model ended the
     /// generation itself: the wrapper's close is optional then.
     body_closers: []const []const u8 = &.{},
+    /// The opener is one added token on the models that teach it (`think_tags.call_opener_tokens`): in the
+    /// `.call_token` reading it opens a call only behind the lead `think_tags.decodeReply` gives that token.
+    token_opener: bool = false,
 };
 
 const hermes_closers = [_][]const u8{ "</tool_call>", "</tool_calls>", "</tool>", "</tool_request>", "</tool_requests>" };
@@ -45,17 +48,30 @@ const hermes_closers = [_][]const u8{ "</tool_call>", "</tool_calls>", "</tool>"
 /// Every dialect `parseToolCallsAs` reads.
 pub const families = [_]Family{
     .{ .openers = &.{"<|tool_call"}, .closers = &.{"<tool_call|>"}, .body_reads = gemmaReadsAsCall, .values = .gemma },
-    .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_call|>", "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"} },
+    .{ .openers = &.{"<tool_call"}, .closers = &hermes_closers, .not_openers = &.{ "<tool_call|>", "<tool_calls:opensource>", "<tool_call:opensource>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"}, .token_opener = true },
     .{ .openers = &.{ "<tool>", "<tool ", "<tool\t", "<tool\n", "<tool_request" }, .closers = &hermes_closers, .reads_as_call = genericToolTagReadsAsCall, .values = .wrapper, .body_closers = &.{"</function>"} },
-    .{ .openers = &.{"<｜DSML｜tool_calls"}, .closers = &.{"</｜DSML｜tool_calls>"}, .values = .dsml, .container = true },
+    .{
+        .openers = &.{ "<｜DSML｜tool_calls", "<｜DSML｜ tool_calls", "<｜DSML｜calls", "<｜DSML｜ calls", "<｜DSML｜function_calls", "<｜DSML｜ function_calls" },
+        .closers = &.{ "</｜DSML｜tool_calls>", "</｜DSML｜ tool_calls>", "</｜DSML｜calls>", "</｜DSML｜ calls>", "</｜DSML｜function_calls>", "</｜DSML｜ function_calls>" },
+        .values = .dsml,
+        .container = true,
+    },
     .{ .openers = &.{ "<｜DSML｜invoke", "<｜DSML｜ invoke" }, .closers = &.{ "</｜DSML｜invoke>", "</｜DSML｜ invoke>" }, .body_reads = dsmlInvokeReadsAsCall, .values = .dsml },
     .{ .openers = &.{FUNCTION_CALLS_TAG}, .closers = &.{"</function_calls>"}, .values = .invoke, .container = true },
     .{ .openers = &.{BARE_INVOKE.invoke}, .closers = &.{BARE_INVOKE.invoke_close}, .reads_as_call = invokeReadsAsCall, .values = .invoke },
     .{ .openers = &.{"<function"}, .closers = &.{"</function>"}, .reads_as_call = functionReadsAsCall, .cut_reads = functionCutReads, .values = .function_tag },
     // Hy4-Flash: GLM's calls in a `<tool_calls:opensource>` wrapper, a tag spelled `<tool_call:opensource>` where its pack
     // decodes no plain one. Hermes' `<tool_call` opener gives these up (`not_openers`).
-    .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper },
+    .{ .openers = &.{ "<tool_calls:opensource>", "<tool_call:opensource>" }, .closers = &.{ "</tool_call:opensource>", "</tool_call>" }, .body_reads = wrapperReadsAsCall, .values = .wrapper, .token_opener = true },
 };
+
+/// How many bytes of a tag's lead stand before the opener of `f` at `at`, or null when the reading takes that opener
+/// only as the model's token and plain pieces spell this one.
+fn leadBefore(reading: think_tags.Reading, f: *const Family, text: []const u8, at: usize) ?usize {
+    if (reading != .call_token or !f.token_opener) return 0;
+    const lead = think_tags.leadLenBefore(text, at);
+    return if (lead > 0) lead else null;
+}
 
 /// `<|tool_call>call:name{…`: the body starts with `call:`, or has not got that far.
 fn gemmaReadsAsCall(text: []const u8, at: usize, _: *Scan) bool {
@@ -153,7 +169,14 @@ fn opensCall(f: *const Family, text: []const u8, at: usize, scan: *Scan) bool {
 }
 
 /// A call opener found in a text.
-pub const Opener = struct { at: usize, len: usize, family: *const Family };
+pub const Opener = struct {
+    /// Where the opener's `<` stands, and the spelling's length.
+    at: usize,
+    len: usize,
+    family: *const Family,
+    /// Bytes of the token's lead before `at`: the markup starts there.
+    lead: usize = 0,
+};
 
 /// The first place a needle stands at or after a byte, asked for rising bytes: an answer stays valid for every byte
 /// between the one asked and the place found (or, with none found, for every later byte up to where the search looked),
@@ -244,9 +267,11 @@ pub const Scan = struct {
     /// Reading a text for calls (the default) or looking for leaked markup to cut: the cut takes an opener alone as
     /// markup, quoted in a code span or not, whatever follows it.
     strict: bool = true,
+    /// Which openers the text's reading takes (`leadBefore`).
+    reading: think_tags.Reading,
 
-    pub fn init() Scan {
-        var scan: Scan = .{ .closers = undefined };
+    pub fn init(reading: think_tags.Reading) Scan {
+        var scan: Scan = .{ .closers = undefined, .reading = reading };
         for (closer_spellings, 0..) |c, i| scan.closers[i] = .{ .needle = c };
         return scan;
     }
@@ -351,7 +376,9 @@ pub fn nextOpener(text: []const u8, from: usize, scan: *Scan) ?Opener {
     var p = from;
     while (scan.lt.find(text, p)) |at| : (p = at + 1) {
         for (opener_table) |o| {
-            if (std.mem.startsWith(u8, text[at..], o.spelling) and opensCall(o.family, text, at, scan)) return .{ .at = at, .len = o.spelling.len, .family = o.family };
+            if (!std.mem.startsWith(u8, text[at..], o.spelling)) continue;
+            const lead = leadBefore(scan.reading, o.family, text, at) orelse continue;
+            if (opensCall(o.family, text, at, scan)) return .{ .at = at, .len = o.spelling.len, .family = o.family, .lead = lead };
         }
     }
     return null;
@@ -386,7 +413,8 @@ fn nextArgCallOpener(text: []const u8, at: usize, limit: usize, scan: *Scan) ?us
     var p = at + 1;
     while (scan.call_tag.findBefore(text, p, limit)) |q| : (p = q + 1) {
         if (q >= limit) return null;
-        if (q != body and opensArgKeyCall(text, q)) return q;
+        const start = q - (leadBefore(scan.reading, &families[1], text, q) orelse continue);
+        if (start != body and opensArgKeyCall(text, q)) return start;
     }
     return null;
 }
@@ -435,7 +463,7 @@ fn firstEnd(f: *const Family, text: []const u8, at: usize, closer: []const u8, b
         p = c + 1;
         if (c >= inside_until) {
             charge(c - at);
-            inside_until = tool_calls.closerValueEnd(f.values, text, at, c) orelse return .{ .at = c + closer.len };
+            inside_until = tool_calls.closerValueEnd(scan.reading, f.values, text, at, c) orelse return .{ .at = c + closer.len };
             charge(@min(inside_until, text.len) -| c);
         }
         if (exact) {
@@ -465,9 +493,16 @@ fn valueQuotesAreExact(f: *const Family, text: []const u8, at: usize) bool {
 fn nextCallAfterClosers(f: *const Family, text: []const u8, from: usize, scan: *Scan) ?usize {
     var p = skipSpace(text, from);
     while (closerAt(f, text, p)) |c| p = skipSpace(text, p + c.len);
-    for (&families) |*g| for (g.openers) |o| {
-        if (std.mem.startsWith(u8, text[p..], o) and opensCall(g, text, p, scan)) return p;
-    };
+    const at = p + think_tags.leadLenAt(text, p);
+    for (&families) |*g| {
+        if (g.values != f.values) continue;
+        if (scan.reading == .call_token and f.token_opener and !g.token_opener) continue;
+        for (g.openers) |o| {
+            if (!std.mem.startsWith(u8, text[at..], o)) continue;
+            if ((leadBefore(scan.reading, g, text, at) orelse continue) != at - p) continue;
+            if (opensCall(g, text, at, scan)) return p;
+        }
+    }
     return null;
 }
 
@@ -492,7 +527,14 @@ fn bodyIsFunction(text: []const u8, at: usize) bool {
 
 /// A call of the text and where it ends (null: the text stops inside it).
 /// `lost`: the call lost the close of its last value, so it ends where the next call opens.
-pub const Call = struct { start: usize, open_len: usize, end: ?usize, lost: bool = false, family: *const Family };
+pub const Call = struct {
+    /// Where the call's markup starts (the lead of a token opener included) and how long its opener runs from there.
+    start: usize,
+    open_len: usize,
+    end: ?usize,
+    lost: bool = false,
+    family: *const Family,
+};
 
 /// The calls of a text, in order, outside every thought that closed. A thought still open at the end of the text
 /// holds calls as the rest of the text does; the one the prompt opened ends at its first close.
@@ -501,7 +543,7 @@ pub const Reader = struct {
     pos: usize = 0,
     started: bool = false,
     model_ended: bool,
-    scan: Scan = Scan.init(),
+    scan: Scan,
     tags: think_tags.Tags,
     /// The first thought opener at or after `think_from`, asked once and kept while the reading stands between the two.
     think: ?think_tags.ThinkOpen = null,
@@ -509,7 +551,23 @@ pub const Reader = struct {
     think_known: bool = false,
 
     pub fn init(reading: think_tags.Reading, text: []const u8, model_ended: bool) Reader {
-        return .{ .text = text, .model_ended = model_ended, .tags = .{ .reading = reading } };
+        return .{ .text = text, .model_ended = model_ended, .scan = Scan.init(reading), .tags = .{ .reading = reading } };
+    }
+
+    /// `init` for a text that starts inside a thought the prompt opened when `opened`.
+    pub fn initIn(reading: think_tags.Reading, opened: bool, text: []const u8, model_ended: bool) Reader {
+        var r = init(reading, text, model_ended);
+        r.tags.opened = opened;
+        return r;
+    }
+
+    /// Where the thought the text starts with ends, or 0: the calls of the text stand after it.
+    pub fn leadingThought(self: *Reader) usize {
+        if (!self.started) {
+            self.started = true;
+            if (leadingThoughtEnd(self.text, self.model_ended, &self.tags)) |end| self.pos = end;
+        }
+        return self.pos;
     }
 
     /// The first thought opener at or after the reading's place that no call spans. A thought is found once for the calls
@@ -569,7 +627,7 @@ fn readAt(text: []const u8, o: Opener, model_ended: bool, scan: *Scan) Step {
         if (inner != null and whole and (end == null or inner.?.at < end.?.at)) return .enter;
     }
     if (end == null and scan.strict and scan.quoted(text, o.at)) return .mention;
-    return .{ .call = .{ .start = o.at, .open_len = o.len, .end = if (end) |e| e.at else null, .lost = if (end) |e| e.lost else false, .family = o.family } };
+    return .{ .call = .{ .start = o.at - o.lead, .open_len = o.len + o.lead, .end = if (end) |e| e.at else null, .lost = if (end) |e| e.lost else false, .family = o.family } };
 }
 
 /// The first call of the text at or after `from`, read as `Reader` reads it but with no thought skipped.
@@ -593,10 +651,10 @@ pub fn openCallStart(reading: think_tags.Reading, text: []const u8, model_ended:
 pub const Defect = struct { start: usize, end: usize };
 
 /// The unfinished calls of the text, in order: the parser reads the text without them and the reply names the first.
-pub fn defects(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, model_ended: bool) ![]Defect {
+pub fn defects(reading: think_tags.Reading, opened: bool, allocator: std.mem.Allocator, text: []const u8, model_ended: bool) ![]Defect {
     var out = std.ArrayList(Defect).empty;
     errdefer out.deinit(allocator);
-    var reader = Reader.init(reading, text, model_ended);
+    var reader = Reader.initIn(reading, opened, text, model_ended);
     while (reader.next()) |c| {
         if (c.end == null) try out.append(allocator, .{ .start = c.start, .end = text.len });
         if (c.lost) try out.append(allocator, .{ .start = c.start, .end = c.end.? });
@@ -608,8 +666,8 @@ const Style = enum { any, think, channel };
 
 /// The first `tag` at or after `from` that no call's value holds: a think or channel tag inside a call is the call's
 /// payload, wherever its closer stands.
-pub fn outsideCalls(reading: think_tags.Reading, text: []const u8, from: usize, tag: think_tags.Tag) ?think_tags.TagAt {
-    var tags: think_tags.Tags = .{ .reading = reading };
+pub fn outsideCalls(reading: think_tags.Reading, opened: bool, text: []const u8, from: usize, tag: think_tags.Tag) ?think_tags.TagAt {
+    var tags: think_tags.Tags = .{ .reading = reading, .opened = opened };
     return firstOutsideCalls(text, from, true, &tags, tag);
 }
 
@@ -629,29 +687,36 @@ fn thoughtClose(text: []const u8, from: usize, model_ended: bool, style: Style, 
 pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags: *think_tags.Tags, tag: think_tags.Tag) ?think_tags.TagAt {
     var i = from;
     var q = from;
-    var scan = Scan.init();
+    var scan = Scan.init(tags.reading);
     while (tags.find(tag, text, i)) |m| {
         while (true) {
             const c = nextCall(text, q, model_ended, &scan) orelse return m;
             if (c.start >= m.pos) return m;
             const end = c.end orelse {
                 // A thought's own text may mention an opener; a call cut outside any thought holds every tag after it.
-                if (!thoughtOpenAt(tags.reading, text, c.start)) return null;
+                if (!thoughtOpenAt(tags.reading, tags.opened, text, c.start)) return null;
                 q = c.start + c.open_len;
                 continue;
             };
-            q = end;
             if (end > m.pos) {
+                // Where think tags are tokens the parse decides inside a thought: a call that opens in one ends before
+                // its close or is the thought's text, so an opener the thought mentions never takes the close.
+                if (tags.reading != .text and thoughtOpenAt(tags.reading, tags.opened, text, c.start)) {
+                    q = c.start + c.open_len;
+                    continue;
+                }
+                q = end;
                 i = end;
                 break;
             }
+            q = end;
         }
     }
     return null;
 }
 
-/// Whether a thought has opened and not closed by `at`, by the tags alone.
-fn thoughtOpenAt(reading: think_tags.Reading, text: []const u8, at: usize) bool {
+/// Whether a thought has opened and not closed by `at`, by the tags alone; `opened`: the text starts inside one.
+fn thoughtOpenAt(reading: think_tags.Reading, opened: bool, text: []const u8, at: usize) bool {
     const head = text[0..at];
     var tags: think_tags.Tags = .{ .reading = reading };
     var open: ?usize = null;
@@ -662,7 +727,8 @@ fn thoughtOpenAt(reading: think_tags.Reading, text: []const u8, at: usize) bool 
         p = 0;
         while (tags.find(kind[1], head, p)) |t| : (p = t.pos + t.len) close = @max(close orelse 0, t.pos);
     }
-    const o = open orelse return false;
+    // Only where think tags are tokens: as text, a close a call's value spells could not be told from the thought's.
+    const o = open orelse return opened and reading != .text and close == null;
     return close == null or close.? < o;
 }
 
@@ -706,16 +772,86 @@ pub fn isArgKeyCall(text: []const u8, call: Call) bool {
 /// Markup no call dialect owns that is never prose: DeepSeek's DSML tags and a closer of theirs with no opener.
 pub const lone_markup = [_][]const u8{ "<｜DSML｜", "</｜DSML｜" };
 
-/// Where unparsed call markup starts in `text`: the first call opener of any family (one whose opener alone is prose
-/// counts where its own reading holds, a wrapper's opener always) or DSML markup; null with none.
-pub fn markupStart(text: []const u8) ?usize {
-    var scan = Scan.init();
+/// Where unparsed call markup starts in `text`: the first call opener of any family the reading takes (one whose opener
+/// alone is prose counts where its own reading holds, a wrapper's opener always) or DSML markup; null with none.
+pub fn markupStart(reading: think_tags.Reading, text: []const u8) ?usize {
+    var scan = Scan.init(reading);
     scan.strict = false;
-    var cut: ?usize = if (nextOpener(text, 0, &scan)) |o| o.at else null;
+    var cut: ?usize = if (nextOpener(text, 0, &scan)) |o| o.at - o.lead else null;
     for (lone_markup) |m| if (std.mem.indexOf(u8, text, m)) |p| {
         if (cut == null or p < cut.?) cut = p;
     };
     return cut;
+}
+
+fn isOwnOpener(reading: think_tags.Reading, o: Opener) bool {
+    return switch (reading) {
+        .text, .token => true,
+        .call_token => o.lead > 0,
+        .dsml => o.family.values == .dsml,
+    };
+}
+
+const ContainerScan = enum { found, none, nested };
+
+/// Whether `slice`, the body of a closed `own` container of `container`, holds at least one complete non-container call
+/// of the model's own dialect; returns `.nested` if another opener of `container` appears first (an earlier mention
+/// matched a later container's closer).
+fn scanContainerForOwnCall(reading: think_tags.Reading, container: *const Family, slice: []const u8) ContainerScan {
+    var scan = Scan.init(reading);
+    var pos: usize = 0;
+    while (nextOpener(slice, pos, &scan)) |o| {
+        if (o.family.container) {
+            if (o.family == container) return .nested;
+            pos = o.at + o.len;
+            continue;
+        }
+        switch (readAt(slice, o, false, &scan)) {
+            .call => |c| {
+                const own = isOwnOpener(reading, o);
+                if (own and c.end != null) return .found;
+                pos = if (own) o.at + o.len else c.end orelse o.at + o.len;
+            },
+            .enter, .mention => pos = o.at + o.len,
+        }
+    }
+    return .none;
+}
+
+/// Where call markup starts in the text of a thought that closed, or null. In `.text` every opener is markup, as
+/// `markupStart` reads it. Where think tags are tokens the parse decides: only a whole call of the model's own dialect
+/// is markup (behind its lead in `.call_token`, a DSML call in `.dsml`; a container cuts only when it closes around at
+/// least one complete non-container own call), so an opener the thought quotes, an empty/unfinished container, an
+/// example call of another dialect and a call the thought never finished are its text.
+pub fn closedThoughtMarkupStart(reading: think_tags.Reading, thought: []const u8) ?usize {
+    if (reading == .text) return markupStart(reading, thought);
+    var scan = Scan.init(reading);
+    var pos: usize = 0;
+    while (nextOpener(thought, pos, &scan)) |o| {
+        if (o.family.container) {
+            if (isOwnOpener(reading, o)) if (callEnd(o.family, thought, o.at, false, &scan)) |e| {
+                switch (scanContainerForOwnCall(reading, o.family, thought[o.at + o.len .. e.at])) {
+                    .found => return o.at - o.lead,
+                    .none => {
+                        pos = e.at;
+                        continue;
+                    },
+                    .nested => {},
+                }
+            };
+            pos = o.at + o.len;
+            continue;
+        }
+        switch (readAt(thought, o, false, &scan)) {
+            .call => |c| {
+                const own = isOwnOpener(reading, o);
+                if (own and c.end != null) return c.start;
+                pos = if (own) o.at + o.len else c.end orelse o.at + o.len;
+            },
+            .enter, .mention => pos = o.at + o.len,
+        }
+    }
+    return null;
 }
 
 /// Whether `tail` is the start of an opener (or DSML markup) that more bytes may complete.

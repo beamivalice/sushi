@@ -1545,7 +1545,7 @@ pub fn handleStreamingGeneration(
     // Gate through streamThinkGateScan only, and reset the scan wherever the buffer is cleared.
     // The tool gate and the held thought are memoized the same way; the thought scan also resets
     // whenever `text_delivered` moves, for it reads only the undelivered rest.
-    var tool_scan: think_tags.ToolHoldScan = .{};
+    var tool_scan: think_tags.ToolHoldScan = .{ .reading = reading };
     var thought_scan: think_tags.ThoughtScan = .{ .think = .{ .reading = reading } };
     // When tools are present, buffer individual token texts for deferred streaming
     var token_texts = std.ArrayList([]const u8).empty;
@@ -1794,7 +1794,7 @@ pub fn handleStreamingGeneration(
                         text_buf.clearRetainingCapacity();
                         text_delivered = 0;
                         think_scan.reset();
-                        tool_scan = .{};
+                        tool_scan.reset();
                         thought_scan.reset();
                         think_closed = true;
                         // Past the cap the tail is exactly what the budget
@@ -1897,7 +1897,7 @@ pub fn handleStreamingGeneration(
                     try think_buf.appendSlice(allocator, remaining);
                     allocator.free(remaining);
                     skipped_think_open = true;
-                } else if (think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
+                } else if (reading.readsChannel() and think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
                     // Gemma 4 think format — switch close tag
                     saw_think_open = true;
                     think_close_tag = "<channel|>";
@@ -1908,7 +1908,7 @@ pub fn handleStreamingGeneration(
                     try think_buf.appendSlice(allocator, remaining);
                     allocator.free(remaining);
                     skipped_think_open = true;
-                } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
+                } else if (reading.readsChannel() and think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                     // Buffer is still a partial prefix of `<|channel>thought` —
                     // wait for more tokens before deciding.
                 } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(think_buf.items)) {
@@ -1935,16 +1935,16 @@ pub fn handleStreamingGeneration(
             // A think close that waits on a backtick's partner is no close yet; the reply's end settles it.
             if (thought_mark.thoughtClose(reading, think_buf.items, reply_over)) |m| {
                 const closed = think_tags.closedThoughtDelta(think_buf.items[0..m.pos], thought_shipped);
-                const last = closed[0..thought_mark.final(closed)];
+                const last = closed[0..thought_mark.closedThought(reading, closed)];
                 thought_shipped = false;
                 if (!budget_exhausted) try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, last);
                 join.close();
                 const after = m.pos + m.len;
                 var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
                 // Strip Gemma 4 content channel tag: <|channel>\n or <|channel>
-                if (std.mem.startsWith(u8, content_after, "<|channel>\n")) {
+                if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>\n")) {
                     content_after = content_after[11..];
-                } else if (std.mem.startsWith(u8, content_after, "<|channel>")) {
+                } else if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>")) {
                     content_after = content_after[10..];
                 }
                 content_after = std.mem.trimStart(u8, content_after, "\n ");
@@ -1961,7 +1961,7 @@ pub fn handleStreamingGeneration(
                 // Flush what the closed thought will certainly deliver: a partial
                 // close tag, a trailing "\n " run and a split code point wait.
                 const flush = think_tags.openThoughtFlush(think_buf.items, thought_shipped);
-                const ship = thought_mark.sendable(think_buf.items[flush.skip..][0..flush.ship]);
+                const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
                 const safe_len = flush.skip + ship;
                 if (safe_len > 0) {
                     if (!budget_exhausted) try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, think_buf.items[flush.skip..safe_len]);
@@ -2022,11 +2022,11 @@ pub fn handleStreamingGeneration(
         // non-streaming returned it correctly (live 2026-08-04).
         if (think_tags.streamTailIsReasoning(in_think_block, prompt_opened_think, saw_think_open)) {
             const rest = join.cutTail(think_tags.cutThoughtDelta(reading, think_buf.items, skipped_think_open, thought_shipped));
-            const tail = rest[0..thought_mark.final(rest)];
+            const tail = rest[0..thought_mark.final(reading, rest)];
             if (!budget_exhausted) try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, tail);
         } else {
             const lead = think_tags.streamContentLead(think_buf.items, content.started);
-            const vis_tail = lead[0..content.mark.final(lead)];
+            const vis_tail = lead[0..content.mark.final(reading, lead)];
             if (vis_tail.len > 0) {
                 content.started = true;
                 try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis_tail }, null, null, null);
@@ -2115,7 +2115,7 @@ pub fn handleStreamingGeneration(
                 for (token_texts.items) |t| {
                     try full_text.appendSlice(allocator, t);
                 }
-                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, full_text.items);
+                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, full_text.items, opens_think and !think_closed);
                 defer if (flush_norm) |n| allocator.free(n);
                 const flush_text: []const u8 = flush_norm orelse full_text.items;
                 const think_split = think_tags.splitThinkBlock(reading, flush_text, true, opens_think and !think_closed);

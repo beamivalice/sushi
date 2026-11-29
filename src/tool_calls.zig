@@ -27,9 +27,13 @@ pub const PartialRead = struct {
     }
 };
 
+/// `[tool-parse]` lines this thread has written: a test holds a reply to the lines its one final read writes.
+pub threadlocal var notes_written: usize = 0;
+
 /// A `[tool-parse]` line: what the parse chain did to the text it read.
 pub fn note(level: log.Level, comptime fmt: []const u8, args: anytype) void {
     if (partial_read_depth > 0) return;
+    notes_written += 1;
     log.atLevel(level, fmt, args);
 }
 
@@ -80,7 +84,7 @@ fn opensourceTagRepair(think_reading: think_tags.Reading, allocator: std.mem.All
         if (text[i] == '<') {
             if (key_closed) if (tagLenAt(text[i..], "<arg_value")) |len| {
                 const start = i + len;
-                const end = argValueClose(text, start) orelse text.len;
+                const end = argValueClose(think_reading, text, start) orelse text.len;
                 try out.appendSlice(allocator, "<arg_value>");
                 try out.appendSlice(allocator, text[start..end]);
                 i = end;
@@ -197,16 +201,27 @@ pub fn parseToolCallsAs(reading: think_tags.Reading, allocator: std.mem.Allocato
 /// name is whole, the object or its array element never closed), owned by the caller. Bare JSON is read only when no
 /// marked call is, so a marked call's text never sets it.
 pub fn parseToolCallsOpen(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
-    const calls = try parseToolCallsLead(reading, allocator, text, dialect, open_bare) orelse return null;
+    const calls = try parseToolCallsLead(reading, allocator, text, dialect, open_bare);
     errdefer {
-        for (calls) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
+        if (calls) |cs| {
+            for (cs) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(cs);
         }
-        allocator.free(calls);
+        if (open_bare.*) |name| {
+            allocator.free(name);
+            open_bare.* = null;
+        }
     }
-    try dropLeads(allocator, calls);
-    return calls;
+    if (open_bare.*) |name| if (try think_tags.withoutLead(allocator, name)) |bare| {
+        allocator.free(name);
+        open_bare.* = bare;
+    };
+    const cs = calls orelse return null;
+    try dropLeads(allocator, cs);
+    return cs;
 }
 
 /// A think tag token a call's value holds is the tag the model wrote: no call carries a tag's lead (`think_tags.withoutLead`).
@@ -223,7 +238,12 @@ pub fn dropLeads(allocator: std.mem.Allocator, calls: []ParsedToolCall) !void {
     }
 }
 
-fn parseToolCallsLead(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
+fn parseToolCallsLead(reply_reading: think_tags.Reading, allocator: std.mem.Allocator, reply_text: []const u8, dialect: ?Dialect, open_bare: *?[]u8) !?[]ParsedToolCall {
+    // The parsers know no lead: a token opener is read bare, and one plain pieces spell is hidden from them.
+    const bare = if (reply_reading == .call_token) try think_tags.tokenOpenersAsText(allocator, reply_text) else null;
+    defer if (bare) |b| allocator.free(b);
+    const text = bare orelse reply_text;
+    const reading: think_tags.Reading = if (reply_reading == .call_token) .token else reply_reading;
     // Strip thinking blocks if present
     var effective_text = text;
     var tags: think_tags.Tags = .{ .reading = reading };
@@ -1106,6 +1126,7 @@ const DSML_PARAM_TAG: DsmlTag = .{ .open = "<｜DSML｜", .name = "parameter" };
 const DSML_PARAM_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "parameter>" };
 const DSML_CALLS_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "calls>" };
 const DSML_TOOL_CALLS_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "tool_calls>" };
+const DSML_FUNCTION_CALLS_CLOSE: DsmlTag = .{ .open = "</｜DSML｜", .name = "function_calls>" };
 
 const DsmlHit = struct { at: usize, end: usize };
 
@@ -1143,7 +1164,7 @@ fn dsmlParamEndsAt(text: []const u8, p: usize) bool {
     if (dsmlAt(text, i, DSML_PARAM_TAG) != null or dsmlAt(text, i, DSML_INVOKE_TAG) != null) return true;
     var closed = false;
     while (true) {
-        const end = dsmlAt(text, i, DSML_INVOKE_CLOSE) orelse dsmlAt(text, i, DSML_CALLS_CLOSE) orelse dsmlAt(text, i, DSML_TOOL_CALLS_CLOSE) orelse break;
+        const end = dsmlAt(text, i, DSML_INVOKE_CLOSE) orelse dsmlAt(text, i, DSML_CALLS_CLOSE) orelse dsmlAt(text, i, DSML_TOOL_CALLS_CLOSE) orelse dsmlAt(text, i, DSML_FUNCTION_CALLS_CLOSE) orelse break;
         closed = true;
         i = skipSpace(text, end);
     }
@@ -1523,7 +1544,7 @@ fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *
             while (i < text.len and std.ascii.isWhitespace(text[i])) i += 1;
             const av_len = tagLenAt(text[i..], "<arg_value") orelse break;
             const val_start = i + av_len;
-            const av_close = argValueClose(text, val_start) orelse break;
+            const av_close = argValueClose(.text, text, val_start) orelse break;
             const av_close_len = tagLenAt(text[av_close..], "</arg_value") orelse break;
             const value = text[val_start..av_close];
             i = av_close + av_close_len;
@@ -1549,22 +1570,23 @@ fn parseArgKeyToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *
 
 /// The `</arg_value>` that ends the value starting at `val_start`: the first the next key or the call's close
 /// follows (a value may spell any tag, its own close included); with none, the first close.
-fn argValueClose(text: []const u8, val_start: usize) ?usize {
+fn argValueClose(reading: think_tags.Reading, text: []const u8, val_start: usize) ?usize {
     var from = val_start;
     while (std.mem.indexOfPos(u8, text, from, "</arg_value")) |at| : (from = at + 1) {
         const len = tagLenAt(text[at..], "</arg_value") orelse continue;
-        if (argValueEndsAt(text, at + len)) return at;
+        if (argValueEndsAt(reading, text, at + len)) return at;
     }
     return std.mem.indexOfPos(u8, text, val_start, "</arg_value");
 }
 
-fn argValueEndsAt(text: []const u8, p: usize) bool {
+fn argValueEndsAt(reading: think_tags.Reading, text: []const u8, p: usize) bool {
     const i = skipSpace(text, p);
     if (i == text.len) return true;
     inline for (.{ "<arg_key", "<|", "</tool_calls:opensource>" }) |opener| {
         if (std.mem.startsWith(u8, text[i..], opener)) return true;
     }
-    if (tagLenAt(text[i..], "<tool_call") != null) return true;
+    const lead = think_tags.leadLenAt(text, i);
+    if (if (reading == .call_token) lead > 0 and tagLenAt(text[i + lead ..], "<tool_call") != null else tagLenAt(text[i..], "<tool_call") != null) return true;
     const close = tagLenAt(text[i..], "</tool_call") orelse return false;
     return !std.mem.startsWith(u8, text[skipSpace(text, i + close)..], "</arg_");
 }
@@ -2734,10 +2756,10 @@ fn convertGemma4Value(
 
 /// End of a `<parameter=…>` value: the first `</parameter>` that the next parameter or the call's close follows (a
 /// value may spell any tag, its own close included); with none, the LAST close before the next opener.
-fn hermesValueEnd(body: []const u8, val_start: usize) ?usize {
+fn hermesValueEnd(reading: think_tags.Reading, body: []const u8, val_start: usize) ?usize {
     var from = val_start;
     while (std.mem.indexOfPos(u8, body, from, "</parameter>")) |at| : (from = at + 1) {
-        if (hermesParamEndsAt(body, at + "</parameter>".len)) return at;
+        if (hermesParamEndsAt(reading, body, at + "</parameter>".len)) return at;
     }
     const bound = std.mem.indexOfPos(u8, body, val_start, "<parameter=") orelse body.len;
     var best: ?usize = null;
@@ -2752,12 +2774,14 @@ fn hermesValueEnd(body: []const u8, val_start: usize) ?usize {
 
 /// Whether a parameter may end at `p`, just past a `</parameter>`: the next parameter, or the call's close that no
 /// further `</parameter>` follows, or the end of the text.
-fn hermesParamEndsAt(body: []const u8, p: usize) bool {
+fn hermesParamEndsAt(reading: think_tags.Reading, body: []const u8, p: usize) bool {
     var i = skipSpace(body, p);
     if (i == body.len) return true;
-    inline for (.{ "<parameter=", "<function=", "<tool_call>" }) |opener| {
+    inline for (.{ "<parameter=", "<function=" }) |opener| {
         if (std.mem.startsWith(u8, body[i..], opener)) return true;
     }
+    const lead = think_tags.leadLenAt(body, i);
+    if (if (reading == .call_token) lead > 0 and std.mem.startsWith(u8, body[i + lead ..], "<tool_call>") else std.mem.startsWith(u8, body[i..], "<tool_call>")) return true;
     var closed = false;
     while (true) {
         const close = inline for (.{ "</function>", "</tool_call>" }) |c| {
@@ -2780,7 +2804,7 @@ fn hermesParamSpanEnclosing(body: []const u8, at: usize) ?usize {
     const open = std.mem.lastIndexOf(u8, body[0..at], "<parameter=") orelse return null;
     const gt = std.mem.indexOfScalarPos(u8, body, open, '>') orelse return null;
     if (gt >= at) return null;
-    const end = hermesValueEnd(body, gt + 1) orelse return null;
+    const end = hermesValueEnd(.text, body, gt + 1) orelse return null;
     if (end <= at) return null;
     return end + "</parameter>".len;
 }
@@ -2801,20 +2825,20 @@ pub const never = std.math.maxInt(usize);
 
 /// Where the value the closer at `at` stands inside ends (`never` when the text stops inside it), or null when the closer
 /// is outside every value. Every closer before that end stands inside the same value, so a reader asks once per value.
-pub fn closerValueEnd(spans: ValueSpans, text: []const u8, from: usize, at: usize) ?usize {
+pub fn closerValueEnd(reading: think_tags.Reading, spans: ValueSpans, text: []const u8, from: usize, at: usize) ?usize {
     return switch (spans) {
         .wrapper => blk: {
             const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse break :blk null;
             if (gt >= at) break :blk null;
             const body = std.mem.trimStart(u8, text[gt + 1 .. at], " \t\r\n");
             if (std.mem.startsWith(u8, body, "{")) break :blk if (jsonBodyStringEnd(text[gt + 1 ..], at - (gt + 1))) |e| gt + 1 +| e else null;
-            if (std.mem.startsWith(u8, body, "<function=")) break :blk hermesValueEndAt(text, from, at);
-            break :blk argValueEndAt(text, from, at);
+            if (std.mem.startsWith(u8, body, "<function=")) break :blk hermesValueEndAt(reading, text, from, at);
+            break :blk argValueEndAt(reading, text, from, at);
         },
         .gemma => gemmaStringEnd(text, from, at),
         .dsml => dsmlValueEndAt(text, from, at),
         .invoke => invokeValueEndAt(text, from, at),
-        .function_tag => if (std.mem.startsWith(u8, text[from..], "<function=")) hermesValueEndAt(text, from, at) else miniCpm5ValueEndAt(text, from, at),
+        .function_tag => if (std.mem.startsWith(u8, text[from..], "<function=")) hermesValueEndAt(reading, text, from, at) else miniCpm5ValueEndAt(text, from, at),
     };
 }
 
@@ -2833,7 +2857,7 @@ fn gemmaStringEnd(text: []const u8, from: usize, at: usize) ?usize {
 fn gemmaCloserOutsideValue(text: []const u8, from: usize) ?usize {
     var p = from;
     while (std.mem.indexOfPos(u8, text, p, "<tool_call|>")) |at| {
-        p = @min(closerValueEnd(.gemma, text, from, at) orelse return at - from, text.len);
+        p = @min(closerValueEnd(.text, .gemma, text, from, at) orelse return at - from, text.len);
     }
     return null;
 }
@@ -2890,18 +2914,18 @@ fn jsonStringEnd(text: []const u8, start: usize, at: usize) ?usize {
     return never;
 }
 
-fn hermesValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
+fn hermesValueEndAt(reading: think_tags.Reading, text: []const u8, from: usize, at: usize) ?usize {
     const open = std.mem.lastIndexOf(u8, text[from..at], "<parameter=") orelse return null;
     const gt = std.mem.indexOfScalarPos(u8, text, from + open, '>') orelse return at + 1;
     if (gt >= at) return at + 1;
-    const end = hermesValueEnd(text, gt + 1) orelse return never;
+    const end = hermesValueEnd(reading, text, gt + 1) orelse return never;
     return if (end >= at) end else null;
 }
 
-fn argValueEndAt(text: []const u8, from: usize, at: usize) ?usize {
+fn argValueEndAt(reading: think_tags.Reading, text: []const u8, from: usize, at: usize) ?usize {
     const open = std.mem.lastIndexOf(u8, text[from..at], "<arg_value") orelse return null;
     const len = tagLenAt(text[from + open ..], "<arg_value") orelse return at + 1;
-    const end = argValueClose(text, from + open + len) orelse return never;
+    const end = argValueClose(reading, text, from + open + len) orelse return never;
     return if (end >= at) end else null;
 }
 
@@ -3018,7 +3042,7 @@ fn parseHermesToolCall(allocator: std.mem.Allocator, block: []const u8) ?ParsedT
         }
 
         const p_val_start = p_name_start + p_name_end + 1;
-        const p_val_end = (hermesValueEnd(fn_body, p_val_start) orelse break) - p_val_start;
+        const p_val_end = (hermesValueEnd(.text, fn_body, p_val_start) orelse break) - p_val_start;
         const raw_val = fn_body[p_val_start .. p_val_start + p_val_end];
         const p_val = if (framed) stripHermesValueFraming(raw_val) else raw_val;
 
@@ -5709,7 +5733,7 @@ test "streamShouldBufferForTools: the gate is a strict SUPERSET of parseMiniCpm5
         const start = std.mem.indexOf(u8, text, "<function").?;
         var end = start + 2; // shortest rung the ladder covers
         while (end <= text.len) : (end += 1) {
-            testing.expect(streamShouldBufferForTools(text[start..end])) catch |e| {
+            testing.expect(streamShouldBufferForTools(.text, text[start..end])) catch |e| {
                 std.debug.print("gate flushed a prefix of an ACCEPTED call: '{s}'\n", .{text[start..end]});
                 return e;
             };
@@ -5959,7 +5983,7 @@ test "r174-f-closer-monotone: a closer judged outside every value stays outside 
             var outside_at: ?usize = null;
             var flipped = false;
             for (at + c.len..p.text.len + 1) |n| {
-                const outside = closerValueEnd(p.spans, p.text[0..n], p.from, at) == null;
+                const outside = closerValueEnd(.text, p.spans, p.text[0..n], p.from, at) == null;
                 if (outside and outside_at == null) outside_at = n;
                 if (outside_at) |first| if (!outside and !flipped) {
                     flipped = true;
@@ -6061,7 +6085,7 @@ test "a Hy4 wrapper around plain tags, and the call after a spelling value, read
 test "closerValueEnd returns never without overflow for an unclosed JSON string in a wrapper" {
     const raw = "<tool_call>{\"k\":\"unterminated </tool_call> tail";
     const at = std.mem.indexOf(u8, raw, "</tool_call>").?;
-    try testing.expectEqual(@as(?usize, never), closerValueEnd(.wrapper, raw, 0, at));
+    try testing.expectEqual(@as(?usize, never), closerValueEnd(.text, .wrapper, raw, 0, at));
 }
 
 test "two Hermes calls that spell a special-token opener are both read as calls" {
@@ -6078,4 +6102,15 @@ test "two Hermes calls that spell a special-token opener are both read as calls"
     try testing.expectEqual(@as(usize, 2), calls.len);
     try testing.expectEqualStrings("f", calls[0].name);
     try testing.expectEqualStrings("g", calls[1].name);
+}
+
+test "parseToolCallsOpen: open_bare never carries an injected tag lead" {
+    const a = testing.allocator;
+    var open: ?[]u8 = null;
+    defer if (open) |n| a.free(n);
+    const raw = "{\"name\":\"<tool_call>read_file\",\"arguments\":{\"path\":\"a";
+    const calls = try parseToolCallsOpen(.call_token, a, raw, null, &open);
+    try testing.expect(calls == null);
+    const name = open orelse return error.MissingOpenBare;
+    try testing.expectEqualStrings("<tool_call>read_file", name);
 }

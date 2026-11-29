@@ -276,6 +276,7 @@ pub const ChatConfig = struct {
         self.compiled = c;
         c.turns_arena = std.heap.ArenaAllocator.init(self.allocator);
         c.turns = try assistantTurnRenders(c.turns_arena.?.allocator(), self);
+        c.dialect = try probeCallDialect(self.allocator, self);
     }
 
     /// What the compiled template says about itself (`template/facts.zig`); a config with no template has none.
@@ -430,12 +431,15 @@ pub const Compiled = struct {
     /// `assistantTurnRenders` of a load's compile, in `turns_arena`; empty for a compile no config keeps.
     turns: TurnRenders = .{ .turns = &.{}, .outside = &.{} },
     turns_arena: ?std.heap.ArenaAllocator = null,
+    /// The call dialect the template teaches (`callDialect`), read once by a load's compile; null inside until then.
+    dialect: ??tool_calls_mod.Dialect = null,
 
     fn init(allocator: std.mem.Allocator, text: []const u8, at_load: bool, model_type: ?[]const u8) !*Compiled {
         const c = try allocator.create(Compiled);
         errdefer allocator.destroy(c);
         c.turns = .{ .turns = &.{}, .outside = &.{} };
         c.turns_arena = null;
+        c.dialect = null;
         c.main = try Tpl.init(allocator, text, at_load);
         errdefer c.main.deinit();
         c.late_text = if (model_type) |m| try arch_chat.lateSystemTemplate(m, allocator, text) else null;
@@ -1399,9 +1403,15 @@ pub fn callOpener(allocator: std.mem.Allocator, chat_config: *const ChatConfig) 
     return try allocator.dupe(u8, head[0 .. end + 1]);
 }
 
-/// The call dialect the template teaches, read from its own rendering of a call; null when it is none of the
-/// parser's families.
+/// The call dialect the template teaches; null when it is none of the parser's families. A config a load compiled
+/// answers from that compile: no request renders the template to ask.
 pub fn callDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_calls_mod.Dialect {
+    if (chat_config.compiled) |c| if (c.compiledFrom(chat_config.chat_template)) if (c.dialect) |known| return known;
+    return probeCallDialect(allocator, chat_config);
+}
+
+/// The dialect read from the template's own rendering of a call.
+fn probeCallDialect(allocator: std.mem.Allocator, chat_config: *const ChatConfig) !?tool_calls_mod.Dialect {
     const rendered = (try renderProbeCall(allocator, chat_config, .call)) orelse return null;
     defer allocator.free(rendered);
     const name_at = std.mem.indexOf(u8, rendered, probe_name) orelse return null;
@@ -2732,6 +2742,26 @@ test "answerSeparator reads what each family's template writes between a closed 
         const got = try answerSeparator(allocator, &config);
         defer if (got) |g| allocator.free(g);
         if (c.sep) |want| try testing.expectEqualStrings(want, got.?) else try testing.expect(got == null);
+    }
+}
+
+test "callDialect: a config a load compiled answers from the compile, with no render and no allocation" {
+    const allocator = testing.allocator;
+    const Case = struct { tpl: []const u8, dialect: ?tool_calls_mod.Dialect };
+    const cases = [_]Case{
+        .{ .tpl = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"), .dialect = .function_tag },
+        .{ .tpl = @embedFile("fixtures/glm53_chat_template.jinja"), .dialect = .arg_key },
+        .{ .tpl = @embedFile("fixtures/dsv41_chat_template.jinja"), .dialect = .dsml },
+        .{ .tpl = "{% for message in messages %}{{ message.content }}{% endfor %}", .dialect = null },
+    };
+    for (cases) |c| {
+        var config = ChatConfig{ .chat_template = c.tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator };
+        defer config.dropCompiled();
+        // A config no load compiled renders the probe for each ask.
+        try testing.expectEqual(c.dialect, try callDialect(allocator, &config));
+        try testing.expectError(error.OutOfMemory, callDialect(testing.failing_allocator, &config));
+        try config.compile();
+        try testing.expectEqual(c.dialect, try callDialect(testing.failing_allocator, &config));
     }
 }
 

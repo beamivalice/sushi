@@ -271,10 +271,10 @@ fn shouldInjectResponsesJsonInstruction(wants_json: bool, tools_active: bool, to
 
 /// The text of the message item, or null when the reply has none: beside a call it is the text before the call,
 /// and a call that survives the two drops of the output loop (an undeclared name, non-object arguments) is one.
-fn responsesMessageText(allocator: std.mem.Allocator, tools_val: ?std.json.Value, calls: ?[]const tool_schema.ParsedToolCall, text: []const u8, content: []const u8) ?[]const u8 {
+fn responsesMessageText(reading: think_tags.Reading, opens_think: bool, allocator: std.mem.Allocator, tools_val: ?std.json.Value, calls: ?[]const tool_schema.ParsedToolCall, text: []const u8, content: []const u8) ?[]const u8 {
     for (calls orelse return content) |tc| {
         if (!responsesToolExists(tools_val, tc.name) or !isJsonObjectString(allocator, tc.arguments)) continue;
-        const preamble = reply_mod.preambleOf(text, content, calls.?);
+        const preamble = reply_mod.preambleOf(.{ .reading = reading, .dialect = null, .opens_think = opens_think }, text, content, calls.?);
         return if (preamble.len > 0) preamble else null;
     }
     return content;
@@ -1166,7 +1166,7 @@ fn handleResponsesInner(
                         try think_buf.appendSlice(allocator, remaining);
                         allocator.free(remaining);
                         skipped_think_open = true;
-                    } else if (think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
+                    } else if (reading.readsChannel() and think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
                         var skip: usize = 17;
                         while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
                         const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
@@ -1174,7 +1174,7 @@ fn handleResponsesInner(
                         try think_buf.appendSlice(allocator, remaining);
                         allocator.free(remaining);
                         skipped_think_open = true;
-                    } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
+                    } else if (reading.readsChannel() and think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                         // partial prefix of channel-thought tag; wait for more
                     } else {
                         skipped_think_open = true;
@@ -1185,7 +1185,7 @@ fn handleResponsesInner(
                 // A think close that waits on a backtick's partner is no close yet; the reply's end settles it.
                 if (thought_mark.thoughtClose(reading, think_buf.items, reply_over)) |m| {
                     const closed = think_tags.closedThoughtDelta(think_buf.items[0..m.pos], thought_shipped);
-                    const before = closed[0..thought_mark.final(closed)];
+                    const before = closed[0..thought_mark.closedThought(reading, closed)];
                     thought_shipped = false;
                     try emitResponsesReasoning(allocator, stream, seq_num, &streamed_reasoning_id, &streamed_reasoning_index, &streamed_reasoning_started, reasoningItemIndex(live_output_index, streamed_message_started, streamed_message_index), &join, before);
                     join.close();
@@ -1193,9 +1193,9 @@ fn handleResponsesInner(
 
                     const after = m.pos + m.len;
                     var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
-                    if (std.mem.startsWith(u8, content_after, "<|channel>\n")) {
+                    if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>\n")) {
                         content_after = content_after[11..];
-                    } else if (std.mem.startsWith(u8, content_after, "<|channel>")) {
+                    } else if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>")) {
                         content_after = content_after[10..];
                     }
                     content_after = std.mem.trimStart(u8, content_after, "\n ");
@@ -1209,7 +1209,7 @@ fn handleResponsesInner(
                     // Flush what the closed thought will certainly deliver: a partial
                     // close tag, a trailing "\n " run and a split code point wait.
                     const flush = think_tags.openThoughtFlush(think_buf.items, thought_shipped);
-                    const ship = thought_mark.sendable(think_buf.items[flush.skip..][0..flush.ship]);
+                    const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
                     const safe_len = flush.skip + ship;
                     if (safe_len > 0) {
                         if (ship > 0) {
@@ -1241,7 +1241,7 @@ fn handleResponsesInner(
 
         // Flush any remaining think buffer (no close tag found) as reasoning.
         const think_rest = join.cutTail(think_tags.cutThoughtDelta(reading, think_buf.items, skipped_think_open, thought_shipped));
-        const think_tail = think_rest[0..thought_mark.final(think_rest)];
+        const think_tail = think_rest[0..thought_mark.final(reading, think_rest)];
         if (!client_gone and in_think_block and !active_has_tools) {
             try emitResponsesReasoning(allocator, stream, seq_num, &streamed_reasoning_id, &streamed_reasoning_index, &streamed_reasoning_started, reasoningItemIndex(live_output_index, streamed_message_started, streamed_message_index), &join, think_tail);
         }
@@ -1328,7 +1328,7 @@ fn handleResponsesInner(
     }
 
     // The message item carries the text before the markup beside any call, as chat does.
-    const message_item = responsesMessageText(allocator, root.get("tools"), tool_calls, final_text, visible_text);
+    const message_item = responsesMessageText(reading, opens_think, allocator, root.get("tools"), tool_calls, final_text, visible_text);
     const message_text = message_item orelse "";
 
     const reasoning_first = responsesReasoningFirst(
@@ -2099,7 +2099,7 @@ fn beatFunctionCall(
     if (stream.ws_mode == null) {
         if (try progress.beat(allocator, stream.io, buffered, origin, tools_json, .{ .closed_thought_first = true })) |beat| {
             if (beat == .open) {
-                const norm = try think_tags.normalizeEmbeddedThinkBlocks(origin.reading, allocator, buffered);
+                const norm = try think_tags.normalizeEmbeddedThinkBlocks(origin.reading, allocator, buffered, origin.opens_think);
                 defer if (norm) |n| allocator.free(n);
                 const split = think_tags.splitThinkBlock(origin.reading, norm orelse buffered, true, origin.opens_think);
                 if (split.reasoning_content) |reasoning| {
@@ -2614,14 +2614,14 @@ test "a Responses reply with a call carries the text before it as a message item
     const declared = [_]tool_schema.ParsedToolCall{.{ .name = "lookup", .arguments = "{\"id\":1}" }};
     const undeclared = [_]tool_schema.ParsedToolCall{.{ .name = "other", .arguments = "{}" }};
     const not_object = [_]tool_schema.ParsedToolCall{.{ .name = "lookup", .arguments = "[1]" }};
-    try testing.expectEqualStrings("I will look it up.", responsesMessageText(a, tools.value, &declared, "I will look it up.", "I will look it up.").?);
-    try testing.expect(responsesMessageText(a, tools.value, &declared, " \n", " \n") == null);
-    try testing.expect(responsesMessageText(a, tools.value, &declared, "", "") == null);
+    try testing.expectEqualStrings("I will look it up.", responsesMessageText(.text, false, a, tools.value, &declared, "I will look it up.", "I will look it up.").?);
+    try testing.expect(responsesMessageText(.text, false, a, tools.value, &declared, " \n", " \n") == null);
+    try testing.expect(responsesMessageText(.text, false, a, tools.value, &declared, "", "") == null);
     // Without a surviving call the item is the reply, empty or not.
-    try testing.expectEqualStrings("", responsesMessageText(a, tools.value, null, "", "").?);
-    try testing.expectEqualStrings("Done.", responsesMessageText(a, tools.value, null, "Done.", "Done.").?);
-    try testing.expectEqualStrings("Done.", responsesMessageText(a, tools.value, &undeclared, "Done.", "Done.").?);
-    try testing.expectEqualStrings("Done.", responsesMessageText(a, tools.value, &not_object, "Done.", "Done.").?);
+    try testing.expectEqualStrings("", responsesMessageText(.text, false, a, tools.value, null, "", "").?);
+    try testing.expectEqualStrings("Done.", responsesMessageText(.text, false, a, tools.value, null, "Done.", "Done.").?);
+    try testing.expectEqualStrings("Done.", responsesMessageText(.text, false, a, tools.value, &undeclared, "Done.", "Done.").?);
+    try testing.expectEqualStrings("Done.", responsesMessageText(.text, false, a, tools.value, &not_object, "Done.", "Done.").?);
 }
 
 test "a Responses output replayed as input renders the prompt its stored chain does, a call's preamble included" {
@@ -2633,7 +2633,7 @@ test "a Responses output replayed as input renders the prompt its stored chain d
     , .{});
     defer tools.deinit();
     const parsed = [_]tool_schema.ParsedToolCall{.{ .name = "lookup", .arguments = "{\"id\":1}" }};
-    const text = responsesMessageText(a, tools.value, &parsed, "I will look it up.", "I will look it up.").?;
+    const text = responsesMessageText(.text, false, a, tools.value, &parsed, "I will look it up.", "I will look it up.").?;
     const calls = [_]chat_mod.ToolCall{.{ .id = "c1", .name = "lookup", .arguments = "{\"id\":1}" }};
     const first = [_]chat_mod.Message{.{ .role = "user", .content = "compare" }};
     try storeResponse(testing.io, a, .{ .store = &store }, "r1", "model", "completed", "{}", &first, text, "inspect it", &calls, null);
