@@ -82,7 +82,7 @@ pub const PublishedManifest = struct {
 /// In-flight settled manifest context scoped strictly to its `Plan` (`Plan.deinit` clears it).
 /// `trusted_warm` is true ONLY when `await()` succeeded on a `.same` manifest with zero failed pipelines.
 /// While `in_flight` is true (between `await()` and `store()`/`deinit()`), `rewriteLate()` marks `dirty = true`
-/// instead of writing `manifest.bin` mid-load so `store()` writes once at load completion.
+/// when `registry.generation != settled_gen` instead of writing `manifest.bin` mid-load so `store()` writes once.
 pub const ActivePlan = struct {
     seq: u64,
     io: std.Io,
@@ -90,6 +90,7 @@ pub const ActivePlan = struct {
     from_path: bool,
     key: manifest.Key,
     trusted_warm: bool,
+    settled_gen: u64 = 0,
     in_flight: bool = true,
     dirty: bool = false,
 };
@@ -148,7 +149,11 @@ pub const Plan = struct {
         }
         p.found.deinit();
         // A path-made root is opened again by every later write and shape: this handle is the load's own.
-        if (p.owns_root) p.root.?.close(p.io);
+        if (p.owns_root) {
+            p.root.?.close(p.io);
+            p.owns_root = false;
+            p.root = null;
+        }
     }
 
     /// Launches pipeline creation on worker threads without blocking, so weight I/O can overlap with Metal pipeline loading.
@@ -186,6 +191,8 @@ pub const Plan = struct {
                 a.release();
                 p.async_archive = null;
             }
+            p.archive_loaded = false;
+            p.archive_recipes = 0;
             p.case = .unreadable;
             return;
         };
@@ -280,10 +287,14 @@ pub const LoadPipelines = struct {
     }
 
     /// Waits for `p`'s async workers (starting them if needed), installs preloaded pipelines, settles markers,
-    /// and marks `p` active in flight. Leaves `self.published` untouched until `store()` commits a completed warm.
+    /// clears any prior load's `published` manifest handle (since `pipeline_registry` and `settled_scope` now
+    /// belong to this load), and marks `p` active in flight until `store()` commits a completed warm.
     pub fn await(self: *LoadPipelines, p: *Plan) bool {
         p.owner = self;
         if (!p.async_started) p.startAsync();
+        // A later warm adds to a manifest only where a complete one stands: once this load settles `pipeline_registry`
+        // and `settled_scope`, any prior model's `published` handle must not receive this load's recipes or markers.
+        self.published = null;
         self.active = null;
         p.active_seq = 0;
         // Every way out settles the markers: this manifest's if it is trusted, and none of an earlier load's.
@@ -338,6 +349,7 @@ pub const LoadPipelines = struct {
                 .from_path = p.from_path,
                 .key = p.key,
                 .trusted_warm = trusted and p.root != null,
+                .settled_gen = p.settled_gen,
                 .in_flight = true,
                 .dirty = false,
             };
@@ -409,7 +421,10 @@ pub const LoadPipelines = struct {
         if (self.active) |*act| if (p.active_seq != 0 and act.seq == p.active_seq) {
             if (act.dirty) p.manifest_dirty = true;
         };
-        const root = p.root orelse return;
+        const root = p.root orelse {
+            self.published = null;
+            return;
+        };
         const total = registry.recipes().len;
         const manifest_needed = p.case != .same or registry.generation != p.settled_gen or p.manifest_dirty;
         const archive_needed = p.from_path and (!p.archive_loaded or total > p.archive_recipes);
@@ -538,10 +553,11 @@ pub const LoadPipelines = struct {
 
     /// Pipelines made after a load's manifest was published (`requestEnded` or a lazy post-load vision warm):
     /// rewrites the published manifest. While a `Plan` is still in flight (`isLoadInFlight()`), marks the active
-    /// plan dirty and defers disk I/O to `store()` so `manifest.bin` + `archive.bin` are written at most once per load.
+    /// plan dirty only if `registry.generation` changed since `await()` and defers disk I/O to `store()` so
+    /// `manifest.bin` + `archive.bin` are written at most once per load (and skipped on unchanged warm loads).
     pub fn rewriteLate(self: *LoadPipelines) void {
         if (self.active) |*act| if (act.in_flight) {
-            act.dirty = true;
+            if (registry.generation != act.settled_gen) act.dirty = true;
             return;
         };
         self.rewriteLateImpl(false);
@@ -1093,6 +1109,7 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
         const rel = try std.fmt.bufPrint(&rel_buf, "{s}/{s}", .{ key.dirName(&dir_buf), manifest.planEnvelopeFileName(&file_buf, env_key) });
         try root_dir.writeFile(t.io, .{ .sub_path = rel, .data = "truncated" });
         try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+        p.store();
     }
 
     // 3. Once `Plan.deinit()` runs (even without `modelUnloaded()`/`forget()`, while `writtenKey()` stays live for
@@ -1212,7 +1229,24 @@ test "pipelines: mid-load rewriteLate on warm same load defers disk write until 
     try manifest.setWrittenForTest(t.io, tmp.dir, key, @intCast(sentinel_sec));
     try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds());
 
-    // 2. Warm .same load: vision tower warms mid-load and calls rewriteLate() before store().
+    // 2a. Warm .same load: mid-load rewriteLate() with 0 new recipes must NOT mark dirty or rewrite manifest.bin.
+    registry.resetForTest();
+    stock.forget(r1.key);
+    {
+        var p = lp.begin(t.allocator, t.io, tmp.dir, "", key, 0);
+        defer p.deinit();
+        try t.expectEqual(Case.same, p.case);
+        try t.expect(lp.settle(&p));
+        try t.expect(lp.isLoadInFlight());
+
+        lp.rewriteLate();
+        try t.expect(!lp.active.?.dirty);
+        lp.store(&p);
+        try t.expect(!lp.isLoadInFlight());
+    }
+    try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds());
+
+    // 2b. Warm .same load: vision tower warms mid-load and calls rewriteLate() before store().
     // Disk mtime must remain untouched until store() writes the complete manifest once.
     registry.resetForTest();
     stock.forget(r1.key);
@@ -1244,7 +1278,7 @@ test "pipelines: mid-load rewriteLate on warm same load defers disk write until 
     try t.expect(has_r1 and has_tower);
 }
 
-test "pipelines: Plan.deinit on failed load clears active without corrupting previously published manifest" {
+test "pipelines: failed, off-root, or write-error second load never contaminates prior published manifest" {
     const t = std.testing;
     var tmp = t.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1271,26 +1305,77 @@ test "pipelines: Plan.deinit on failed load clears active without corrupting pre
     const rel_a = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ key_a.dirName(&dir_buf), manifest.file_name });
     try manifest.setWrittenForTest(t.io, tmp.dir, key_a, @intCast(sentinel_sec));
 
-    // 2. Second load B enters settle(), triggers mid-load rewriteLate(), then fails before store().
+    // 2a. Second load B fails BEFORE settle()/await(): resident A's published manifest and settledScope stay intact.
+    {
+        var plan_early = lp.begin(t.allocator, t.io, tmp.dir, "", key_b, 0);
+        defer plan_early.deinit();
+    }
+    try t.expectEqual(key_a, lp.writtenKey().?);
+    try t.expectEqualSlices(u8, &key_a.scope, &lp.settledScope().?);
+
+    // 2b. Second load B enters settle() (mutating pipeline_registry and settled_scope), triggers mid-load
+    //     rewriteLate(), then fails before store(). Prior published key_a is cleared so a subsequent rewriteLate()
+    //     cannot write B's marker into A's manifest on disk.
     {
         var plan_b = lp.begin(t.allocator, t.io, tmp.dir, "", key_b, 0);
         defer plan_b.deinit();
         try t.expect(!lp.settle(&plan_b));
         try t.expect(lp.isLoadInFlight());
         try t.expectEqual(key_b, lp.activeManifestKey().?);
+        try t.expect(lp.writtenKey() == null);
         registry.recordMarker("vision tower", "tower/failed-b");
         lp.rewriteLate();
         try t.expect(lp.active.?.dirty);
-        // Neither key_b nor resident key_a was written during the in-flight load.
         try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_a, .{})).mtime.toSeconds());
         var b_missing = try manifest.lookup(t.allocator, t.io, tmp.dir, key_b);
         defer b_missing.deinit();
         try t.expect(b_missing == .none);
     }
-
-    // 3. After plan_b.deinit(), active is cleared while resident model A's published manifest stays intact.
     try t.expect(lp.activeManifestKey() == null);
     try t.expect(!lp.isLoadInFlight());
+    try t.expect(lp.writtenKey() == null);
+    lp.rewriteLate();
+    try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_a, .{})).mtime.toSeconds());
+
+    // 3. Re-publish key_a, then run a Case.off (root == null) load B: store() must NOT leave key_a published.
+    registry.resetForTest();
+    {
+        var plan_a2 = lp.begin(t.allocator, t.io, tmp.dir, "", key_a, 0);
+        defer plan_a2.deinit();
+        _ = lp.settle(&plan_a2);
+        lp.store(&plan_a2);
+    }
     try t.expectEqual(key_a, lp.writtenKey().?);
+    try manifest.setWrittenForTest(t.io, tmp.dir, key_a, @intCast(sentinel_sec));
+    {
+        var plan_off = lp.begin(t.allocator, t.io, null, "off", key_b, 0);
+        defer plan_off.deinit();
+        try t.expect(!lp.settle(&plan_off));
+        registry.recordMarker("vision tower", "tower/off-b");
+        lp.store(&plan_off);
+    }
+    try t.expect(lp.writtenKey() == null);
+    lp.rewriteLate();
+    try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_a, .{})).mtime.toSeconds());
+
+    // 4. Re-publish key_a, then run a load B whose store() write fails (registry.lost > 0): must NOT leave key_a published.
+    registry.resetForTest();
+    {
+        var plan_a3 = lp.begin(t.allocator, t.io, tmp.dir, "", key_a, 0);
+        defer plan_a3.deinit();
+        _ = lp.settle(&plan_a3);
+        lp.store(&plan_a3);
+    }
+    try t.expectEqual(key_a, lp.writtenKey().?);
+    try manifest.setWrittenForTest(t.io, tmp.dir, key_a, @intCast(sentinel_sec));
+    registry.lost = 1;
+    {
+        var plan_fail = lp.begin(t.allocator, t.io, tmp.dir, "", key_b, 0);
+        defer plan_fail.deinit();
+        _ = lp.settle(&plan_fail);
+        lp.store(&plan_fail);
+    }
+    try t.expect(lp.writtenKey() == null);
+    lp.rewriteLate();
     try t.expectEqual(sentinel_sec, (try tmp.dir.statFile(t.io, rel_a, .{})).mtime.toSeconds());
 }

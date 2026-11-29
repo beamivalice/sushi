@@ -3016,7 +3016,8 @@ pub const LoadProfile = enum {
 
     pub fn publishesEngine(self: LoadProfile) bool {
         return switch (self) {
-            .serve, .offline, .kld, .contract_test => true,
+            .serve, .contract_test => true,
+            .offline, .kld => false,
         };
     }
 
@@ -3369,6 +3370,7 @@ pub const LoadTransaction = struct {
     pool_capped: bool = false,
     expert_source_assigned: bool = false,
     drafter_path_owned: []u8 = &[_]u8{},
+    cooler_load_entered: bool = false,
     cooler_manifest_settled: bool = false,
     pipelines: ?@import("arch/cooler_pipelines.zig").Plan = null,
     weights_ptr: ?*Weights = null,
@@ -3429,7 +3431,14 @@ pub const LoadTransaction = struct {
         };
     }
 
+    /// Arms Cooler pool/manifest abort on rollback once the load enters GPU/pipeline bring-up,
+    /// so early CPU-side refusals (launch flags, budget, preflight) never touch Metal pool state.
+    pub fn armCoolerAbort(self: *LoadTransaction) void {
+        self.cooler_load_entered = true;
+    }
+
     pub fn settlePipelines(self: *LoadTransaction) void {
+        self.cooler_load_entered = true;
         self.cooler_manifest_settled = true;
         if (self.pipelines) |*p| _ = p.await();
     }
@@ -3456,6 +3465,7 @@ pub const LoadTransaction = struct {
         load_vision: bool,
         mtp_override: ?bool,
     ) !void {
+        self.cooler_load_entered = true;
         const w = try self.allocator.create(Weights);
         errdefer if (self.weights_ptr == null) self.allocator.destroy(w);
         const x = try self.allocator.create(Trunk);
@@ -3513,10 +3523,11 @@ pub const LoadTransaction = struct {
             if (self.rollback_trace) |tr| tr.record(.pipelines);
             self.deinitPipelines();
         }
-        if (self.own_load) {
+        if (self.own_load and self.cooler_load_entered) {
             if (self.rollback_trace) |tr| tr.record(.cooler_abort);
             @import("arch/cooler.zig").abortFailedLoad(self.config, self.cooler_manifest_settled);
             self.own_load = false;
+            self.cooler_load_entered = false;
             self.cooler_manifest_settled = false;
         } else if (self.pool_capped) {
             if (self.rollback_trace) |tr| tr.record(.pool_cap);
@@ -3594,6 +3605,9 @@ pub const LoadTransaction = struct {
         self.drafter_path_owned = &[_]u8{};
         self.expert_source_assigned = false;
         self.pool_capped = false;
+        self.own_load = false;
+        self.cooler_load_entered = false;
+        self.cooler_manifest_settled = false;
         self.static_bill_open = false;
         self.committed = true;
     }
@@ -3874,6 +3888,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // Launch pipeline preload worker threads BEFORE reading weight shards from SSD so Metal pipeline creation
     // overlaps with disk I/O, then join right before `initTrunk` / first Metal dispatch.
+    txn.armCoolerAbort();
     const skip_warm = comptime @import("builtin").is_test;
     txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
 
@@ -6088,7 +6103,33 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
     try testing.expectEqual(key_a, cooler_pipelines.writtenKey().?);
     try testing.expect(cooler_pipelines.settledScope() != null);
 
-    // 1a. Failed Cooler load BEFORE settlePipelines (own_load == true, cooler_manifest_settled == false):
+    // 1a0. Early CPU-side refusal BEFORE armCoolerAbort (own_load == true, cooler_load_entered == false):
+    //      - must NOT touch Cooler pool/manifest via abortFailedLoad
+    //      - still frees expert_source_dir, drafter_path_owned, and closes static_bill.
+    {
+        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        defer cfg.deinit(a);
+        var trace: LoadTransaction.RollbackTrace = .{};
+        var txn = LoadTransaction.init(a, &cfg, true);
+        txn.rollback_trace = &trace;
+        cfg.expert_source_dir = try a.dupe(u8, "/tmp/test-early-src");
+        txn.expert_source_assigned = true;
+        txn.drafter_path_owned = try a.dupe(u8, "/tmp/test-early-drafter");
+
+        txn.rollback();
+
+        try testing.expectEqualSlices(LoadTransaction.RollbackStep, &.{
+            .expert_source_dir,
+            .drafter_path,
+            .static_bill,
+        }, trace.slice());
+        try testing.expect(cfg.expert_source_dir == null);
+        try testing.expectEqual(@as(usize, 0), txn.drafter_path_owned.len);
+        try testing.expectEqual(key_a, cooler_pipelines.writtenKey().?);
+        try testing.expect(cooler_pipelines.settledScope() != null);
+    }
+
+    // 1a. Failed Cooler load AFTER armCoolerAbort and BEFORE settlePipelines (own_load == true, cooler_manifest_settled == false):
     //     - runs deterministic reverse rollback order
     //     - frees expert_source_dir and drafter_path_owned cleanly
     //     - preserves resident model A's writtenKey() and settledScope()!
@@ -6098,6 +6139,7 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         var trace: LoadTransaction.RollbackTrace = .{};
         var txn = LoadTransaction.init(a, &cfg, true);
         txn.rollback_trace = &trace;
+        txn.armCoolerAbort();
         txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = @splat('b'), .build = @splat('2') }, 0);
         cfg.expert_source_dir = try a.dupe(u8, "/tmp/test-src");
         txn.expert_source_assigned = true;
@@ -6201,6 +6243,9 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         });
 
         try testing.expect(txn.committed);
+        try testing.expect(!txn.own_load);
+        try testing.expect(!txn.cooler_load_entered);
+        try testing.expect(!txn.cooler_manifest_settled);
         try testing.expect(txn.pipelines == null);
         try testing.expect(cooler_pipelines.activeManifestKey() == null);
         try testing.expectEqual(key_c, cooler_pipelines.writtenKey().?);
@@ -6214,6 +6259,12 @@ test "LoadTransaction: deterministic rollback order, manifest preservation befor
         try testing.expectEqualStrings("/tmp/committed-src", entry.config.?.expert_source_dir.?);
         try testing.expectEqual(key_c, cooler_pipelines.writtenKey().?);
     }
+
+    // 4. LoadProfile contract: only serving and contract_test publish expert-stream borrow pointers onto config.
+    try testing.expect(LoadProfile.serve.publishesEngine());
+    try testing.expect(LoadProfile.contract_test.publishesEngine());
+    try testing.expect(!LoadProfile.offline.publishesEngine());
+    try testing.expect(!LoadProfile.kld.publishesEngine());
 }
 
 test "ScopedMtpOverride: restores original overrides.mtp on normal exit and on early error" {
