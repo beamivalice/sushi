@@ -30,6 +30,11 @@ pub const help = [_]flags.HelpChunk{
         \\                      it on every row.
         \\  --loopcd-ref <r>    LoopCD's reference pass: first, or prev (the pass before
         \\                      the last; the default).
+        \\  --dspark-join <n>   DeepSeek-V4.1, a load that joins requests as rows: a
+        \\                      DSpark request decodes as a plain row of the joined
+        \\                      forward while n of the model's requests decode (itself
+        \\                      included), 2..16 (default 3); fewer, it drafts alone.
+        \\                      The same bytes either way.
         \\  --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
         \\                      the engine of our own (the default on an STQ pack
         \\                      with a matrix-unit GPU). An opt-out if Sushi Cooler
@@ -40,13 +45,33 @@ pub const help = [_]flags.HelpChunk{
     },
 };
 
-/// `--loop <dir>`, `--loop-depth T`, `--loopcd-omega w` and `--loopcd-ref r` (`dsv41_loop`).
+/// `--loop <dir>`, `--loop-depth T`, `--loopcd-omega w` and `--loopcd-ref r` (`dsv41_loop`), and `--dspark-join n`.
 pub const options = [_]flags.Option{
     .{ .name = "--loop", .takes_value = true, .apply = dsv41_loop.applyDir, .expected = "expected a loop export directory (kforge tools/loop_export_sushi.py); the export was refused", .boot_line = loopLine },
     .{ .name = "--loop-depth", .takes_value = true, .apply = dsv41_loop.applyDepth, .expected = "expected a pass count in 1.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_depth}) },
     .{ .name = "--loopcd-omega", .takes_value = true, .apply = dsv41_loop.applyCdOmega, .expected = "expected a LoopCD weight in 0.." ++ std.fmt.comptimePrint("{d}", .{dsv41_loop.max_cd_omega}), .boot_line = cdLine },
     .{ .name = "--loopcd-ref", .takes_value = true, .apply = dsv41_loop.applyCdRef, .expected = "expected first or prev" },
+    .{ .name = "--dspark-join", .takes_value = true, .apply = applyDsparkJoin, .expected = "expected a request count in 2..16", .boot_line = joinLine },
 };
+
+pub var dspark_join_given = false;
+
+/// `--dspark-join n`: 2..16, the most rows a joined forward carries (`dsv41_sched.rows_company_min`).
+fn applyDsparkJoin(value: []const u8) bool {
+    const n = std.fmt.parseInt(u8, value, 10) catch return false;
+    if (n < 2 or n > 16) return false;
+    @import("dsv41_sched.zig").rows_company_min = n;
+    dspark_join_given = true;
+    return true;
+}
+
+var join_line_buf: [192]u8 = undefined;
+
+fn joinLine(_: *const model.ModelConfig, _: flags.LaunchFlagUse) ?[]const u8 {
+    if (!dspark_join_given) return null;
+    const n = @import("dsv41_sched.zig").rows_company_min;
+    return std.fmt.bufPrint(&join_line_buf, "[dsv41] --dspark-join {d}: on a load that joins rows, a DSpark request decodes as a plain row while {d} of the model's requests decode", .{ n, n }) catch null;
+}
 
 var loop_line_buf: [256]u8 = undefined;
 

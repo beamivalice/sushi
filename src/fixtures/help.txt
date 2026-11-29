@@ -220,6 +220,11 @@ Options:
                       it on every row.
   --loopcd-ref <r>    LoopCD's reference pass: first, or prev (the pass before
                       the last; the default).
+  --dspark-join <n>   DeepSeek-V4.1, a load that joins requests as rows: a
+                      DSpark request decodes as a plain row of the joined
+                      forward while n of the model's requests decode (itself
+                      included), 2..16 (default 3); fewer, it drafts alone.
+                      The same bytes either way.
   --ds41-mlx-engine   DeepSeek-V4.1 only: decode on MLX instead of Sushi Cooler,
                       the engine of our own (the default on an STQ pack
                       with a matrix-unit GPU). An opt-out if Sushi Cooler

@@ -1221,10 +1221,12 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   request at a time (`ownsModuleDecodeState`), and the scheduler's plain decode tick joins the slots
   (`dsv41_sched.batchedForward` over `forwardRows`, each slot's position moved as its solo step would). A slot joins
   once its prefill made its state (`readyToBatch`), an image prompt's too (its decode rows carry no image rows); a
-  DSpark slot drafts alone, and with `rows_company_min` (3) of its model's slots decoding rides the joined tick as a plain
-  row (`dsv41_sched.tickClass` `.rows_company`, as GLM's DFlash2 slots do): measured on the M5 Ultra (STQ 1.75bpw, d35144e3,
-  aggregate tok/s, DSpark against joined plain) 2 slots 95.3 / 92.2 greedy, 3 slots 94.0 / 107.5, 4 slots 87.1 / 116.7;
-  each request keeps its solo DSpark text, greedy and seeded (`three DeepSeek DSpark requests decoding at once`). Admission bills each request's state as growth
+  DSpark slot drafts alone, and with `rows_company_min` (3; `--dspark-join n`, 2..16) of its model's slots decoding
+  rides the joined tick as a plain row (`dsv41_sched.tickClass` `.rows_company`, as GLM's DFlash2 slots do): measured on
+  the M5 Ultra (STQ 1.75bpw, d35144e3, aggregate tok/s, DSpark against joined plain) 2 slots 95.3 / 92.2 greedy, 3 slots
+  94.0 / 107.5, 4 slots 87.1 / 116.7; each request keeps its solo DSpark text, greedy and seeded (`three DeepSeek DSpark
+  requests decoding at once`). The crossover is the box's and the load's, never the bytes': a looped load's DSpark
+  round is its plain steps' bytes, so `--dspark-join 2` changes only who drafts. Admission bills each request's state as growth
   after admission (`dsv41_bill.commitBytes`). Decode rows take no lazy first layer, layer pipelining or CED, none of
   which runs at a resident load's decode anyway. A forward with no slot request (a warm, a test) runs the state lent
   around it, else the model's own (`lendOwn`). Load line: `[cooler] one forward carries N rows; steps run the exact

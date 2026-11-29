@@ -71,3 +71,21 @@ test "dsv41 flags: --loopcd-omega and --loopcd-ref parse as arch options, name w
     dsv41.dsv41 = .{ .layers = 43 };
     try std.testing.expectEqualStrings("--loopcd-omega and --loopcd-ref need --loop <dir>", flags.archFlagRefusal(&dsv41, .{}).?);
 }
+
+test "dsv41 flags: --dspark-join takes a request count in 2..16 as an arch option and names what it expects" {
+    const dsv41_flags = @import("dsv41_flags.zig");
+    const sched = @import("dsv41_sched.zig");
+    const was = .{ sched.rows_company_min, dsv41_flags.dspark_join_given };
+    defer {
+        sched.rows_company_min = was[0];
+        dsv41_flags.dspark_join_given = was[1];
+    }
+    for ([_][]const u8{ "1", "17", "0", "-2", "2.5", "x", "" }) |bad| {
+        var i: usize = 0;
+        try std.testing.expectEqualStrings("expected a request count in 2..16", flags.parseOption(&.{ "--dspark-join", bad }, &i).?.refused.expected);
+    }
+    try std.testing.expectEqual(@as(usize, 3), sched.rows_company_min);
+    var i: usize = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--dspark-join", "2" }, &i).?);
+    try std.testing.expect(i == 1 and sched.rows_company_min == 2 and dsv41_flags.dspark_join_given);
+}

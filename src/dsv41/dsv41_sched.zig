@@ -83,8 +83,9 @@ pub fn padsBatch(config: *const ModelConfig) bool {
 }
 
 /// A DSpark slot with this many of its model's slots decoding (itself included) rides the joined tick as a plain row:
-/// from three, joined plain rows out-run DSpark rounds taken one slot at a time (dsv41-arch#concurrency).
-pub const rows_company_min: usize = 3;
+/// from three, joined plain rows out-run DSpark rounds taken one slot at a time (dsv41-arch#concurrency). The launch's
+/// `--dspark-join n` moves it (`dsv41_flags`); a looped load's rounds are its steps' bytes either way.
+pub var rows_company_min: usize = 3;
 
 /// A DSpark slot on a load that joins rows decodes as a plain row of the joined tick when in company; alone it drafts.
 pub fn tickClass(slot: *const Slot) sched.TickClass {
@@ -370,4 +371,28 @@ test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and a 
     try std.testing.expect(!sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[1]}));
     try std.testing.expect(!sched.rowsInCompany(&slots[0], &.{ &slots[0], &slots[1] }, &.{&slots[3]}));
     try std.testing.expect(sched.rowsInCompany(&slots[0], &.{ &slots[0], &slots[1] }, &.{&slots[2]}));
+}
+
+test "with --dspark-join 2 a drafting DeepSeek slot rides the joined tick beside one other of its model's slots, and with 4 needs three others" {
+    const flags = @import("../arch/flags.zig");
+    var xfm = testTrunk("deepseek_v41");
+    var lm: model_registry.LoadedModel = undefined;
+    var other: model_registry.LoadedModel = undefined;
+    var slots = [_]Slot{ sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" }), sched.testSlot(&xfm, &other, .{ .model_type = "deepseek_v41" }) };
+    const dsv41_flags = @import("dsv41_flags.zig");
+    const was = .{ rows_company_min, dsv41_flags.dspark_join_given };
+    defer {
+        rows_company_min = was[0];
+        dsv41_flags.dspark_join_given = was[1];
+    }
+    var i: usize = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--dspark-join", "2" }, &i).?);
+    // Two drafting slots of the model, or one beside a plain one, are company; a slot of another model is none.
+    try std.testing.expect(sched.rowsInCompany(&slots[0], &.{ &slots[0], &slots[1] }, &.{}));
+    try std.testing.expect(sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[1]}));
+    try std.testing.expect(!sched.rowsInCompany(&slots[0], &.{&slots[0]}, &.{&slots[4]}));
+    i = 0;
+    try std.testing.expectEqual(flags.Parsed.applied, flags.parseOption(&.{ "--dspark-join", "4" }, &i).?);
+    try std.testing.expect(!sched.rowsInCompany(&slots[0], &.{ &slots[0], &slots[1] }, &.{&slots[2]}));
+    try std.testing.expect(sched.rowsInCompany(&slots[0], &.{ &slots[0], &slots[1] }, &.{ &slots[2], &slots[3] }));
 }
