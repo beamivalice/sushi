@@ -2594,6 +2594,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             hc.ssd_idle_mem = ssd_idle_mem;
             hc.qsa_history_required = traits.qsa_history_required;
             hc.cp_thin = traits.ram_cp_thin;
+            @import("static_bill.zig").syncParked(entry);
         }
         if (ram_prefix_cache) entry.prefix_cache.?.setMaxEntries(config.max_concurrent);
         if (disk_tier) |tier| {
