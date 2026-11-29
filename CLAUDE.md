@@ -97,7 +97,7 @@ link to or quote them from a committed file.
 | `docs/private/hf-upload.md` | publishing a pack to Hugging Face: staging, card, upload, verification |
 
 Skills: `/release` (release order, gates, CHANGELOG, contributor credit), `/bench` (methodology, claim etiquette),
-`/hunt-fix` (a hunt and fix cycle: hunter, fixer and issue-fixer agents in `.claude/agents/`, briefs, review, landing).
+`/splithunt` (split hunter -> stash -> fresh fixer cycle using `.claude/agents/`), `/deephunt` (parallel file-disjoint hunter-fixer PRs with gated static-first refactor license and independent review-fixer/merger).
 
 ## Stack and building
 

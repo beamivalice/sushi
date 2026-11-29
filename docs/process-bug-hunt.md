@@ -20,7 +20,7 @@ Rules: [CLAUDE.md](../CLAUDE.md#team-process). Tests and tiers: [testsuite](test
    state (pool, caps, bills against storage, caches, leaks), what is computed (kernels against a reference at edge
    shapes, determinism, rollback, sampling).
 3. **Hunters.** Three unless the owner sets otherwise, launched together. The agents are in `.claude/agents/` (model
-   and effort in each file's frontmatter); the coordinator's procedure is the `/hunt-fix` skill. Each gets its own git worktree at the head (toolchain and `lib/mlx` linked from the
+   and effort in each file's frontmatter); the coordinator's procedure is `/splithunt` (split read-only hunters and fresh fixers) or `/deephunt` (parallel file-disjoint hunter-fixer PRs with an independent review-fixer/merger). Each gets its own git worktree at the head (toolchain and `lib/mlx` linked from the
    main checkout) and its own temp directory. One wave per agent: a hunter that finishes its round, or a fixer its
    batch of findings, retires, and a fresh agent with a self-contained brief takes the next surface or batch. The one
    exception: a fixer chasing LOW or MED findings in one area may take further LOW or MED tickets in that area; the
