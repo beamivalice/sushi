@@ -248,19 +248,26 @@ fn fp8GemvFcFilter(targs: []const custom.RuntimeTarg) bool {
         p0 >= 0 and p1 >= 0 and p2 >= 0 and (@as(i64, p0) + @as(i64, p1) + @as(i64, p2)) > 0;
 }
 
-fn mtpQmvTileFilter(vals: []const CtVal) bool {
-    // vals: [T, FAST, RPS]
-    const fast = vals[1].int;
-    const rps = vals[2].int;
-    return (fast == 1 and rps == 2) or (fast == 0 and rps == 4);
+fn samplerDrawFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const v = findIntTarg(targs, "V") orelse return false;
+    return v >= 1;
 }
 
 fn mtpQmvTileFcFilter(targs: []const custom.RuntimeTarg) bool {
     const m = findIntTarg(targs, "M") orelse return false;
     const gs = findIntTarg(targs, "GS") orelse return false;
     const fast = findIntTarg(targs, "FAST") orelse return false;
+    const rps = findIntTarg(targs, "RPS") orelse return false;
+    const pair_ok = (fast == 1 and rps == 2) or (fast == 0 and rps == 4);
     const vpt: i32 = if (fast != 0) 8 else 4;
-    return m >= 1 and gs >= vpt and @rem(gs, vpt) == 0;
+    return pair_ok and m >= 1 and gs >= vpt and @rem(gs, vpt) == 0;
+}
+
+fn dflashGateUpActFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const m = findIntTarg(targs, "M") orelse return false;
+    const n = findIntTarg(targs, "N") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    return m >= 1 and n >= 1 and k >= 64 and @rem(k, 64) == 0;
 }
 
 fn mtpQmvStreamFcFilter(targs: []const custom.RuntimeTarg) bool {
@@ -906,9 +913,10 @@ const static_specs = [_]KernelSpec{
         },
         .params = &.{
             .{ .name = "V", .kind = .fc_int },
-            .{ .name = "TG", .kind = .ct_int, .ints = &.{ 256, 512, 1024 } },
+            .{ .name = "TG", .kind = .fc_int, .ints = &.{ 256, 512, 1024 } },
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats },
         },
+        .fc_filter = samplerDrawFcFilter,
     },
 
     // ── src/trunk.zig (5 kernels) ──
@@ -1018,7 +1026,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
             .{ .name = "NSG", .kind = .fc_int },
             .{ .name = "NSGT", .kind = .fc_int },
-            .{ .name = "BK", .kind = .ct_int, .ints = &.{ 16, 32 } },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
             .{ .name = "RATIO", .kind = .fc_int },
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int },
@@ -1053,7 +1061,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &f16s },
             .{ .name = "NSG", .kind = .fc_int },
             .{ .name = "NSGT", .kind = .fc_int },
-            .{ .name = "BK", .kind = .ct_int, .ints = &.{ 16, 32 } },
+            .{ .name = "BK", .kind = .fc_int, .ints = &.{ 16, 32 } },
             .{ .name = "RATIO", .kind = .fc_int },
             .{ .name = "BITS", .kind = .fc_int, .ints = &.{ 2, 3, 4, 6, 8 } },
             .{ .name = "GS", .kind = .fc_int },
@@ -1402,7 +1410,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "LPR", .kind = .fc_int },
             .{ .name = "NPT", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
             .{ .name = "SSG", .kind = .fc_int },
-            .{ .name = "STAGE", .kind = .ct_int, .ints = &.{ 0, 1 } },
+            .{ .name = "STAGE", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
         .fc_filter = expertBf16DownRedFcFilter,
     },
@@ -1578,10 +1586,9 @@ const static_specs = [_]KernelSpec{
             .{ .name = "M", .kind = .fc_int },
             .{ .name = "GS", .kind = .fc_int },
             .{ .name = "NV", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4 } },
-            .{ .name = "FAST", .kind = .ct_int, .ints = &.{ 0, 1 } },
-            .{ .name = "RPS", .kind = .ct_int, .ints = &.{ 2, 4 } },
+            .{ .name = "FAST", .kind = .fc_int, .ints = &.{ 0, 1 } },
+            .{ .name = "RPS", .kind = .fc_int, .ints = &.{ 2, 4 } },
         },
-        .filter = mtpQmvTileFilter,
         .fc_filter = mtpQmvTileFcFilter,
     },
     .{
@@ -1765,8 +1772,9 @@ const static_specs = [_]KernelSpec{
             .{ .name = "M", .kind = .fc_int },
             .{ .name = "N", .kind = .fc_int },
             .{ .name = "K", .kind = .fc_int },
-            .{ .name = "NV", .kind = .ct_int, .ints = &.{ 3, 8 } },
+            .{ .name = "NV", .kind = .fc_int, .ints = &.{ 3, 8 } },
         },
+        .fc_filter = dflashGateUpActFcFilter,
     },
 
     // ── Engine / Metal / Route contract self-test kernels (precompiled so tests compile 0 Metal source) ──

@@ -12,36 +12,48 @@ pub const SOURCE =
     \\const uint out_row = threadgroup_position_in_grid.y * (2u * RPS) + sg * RPS;
     \\const int K = int(K_size);
     \\const int N = int(N_size);
-    \\constexpr int VPT = FAST ? 8 : 4;
-    \\constexpr int BLOCK = VPT * 32;
+    \\const int VPT = FAST ? 8 : 4;
+    \\const int BLOCK = VPT * 32;
     \\const int groups = K / GS;
     \\const device uchar* ws = (const device uchar*)w + size_t(out_row) * K + lane * VPT;
     \\const device T* sp = sc + size_t(out_row) * groups + lane / (GS / VPT);
     \\const device T* bp = bi + size_t(out_row) * groups + lane / (GS / VPT);
     \\#ifdef SUSHI_METALLIB
     \\constexpr int NV_CAP = 4;
+    \\constexpr int RPS_CAP = 4;
+    \\constexpr int VPT_CAP = 8;
     \\#else
     \\constexpr int NV_CAP = NV;
+    \\constexpr int RPS_CAP = RPS;
+    \\constexpr int VPT_CAP = VPT;
     \\#endif
     \\const device T* xp[NV_CAP];
     \\#pragma clang loop unroll(full)
     \\for (int v = 0; v < NV_CAP; ++v) { if (v >= NV) break; xp[v] = x + size_t(min(vec0 + uint(v), uint(M - 1))) * K + lane * VPT; }
-    \\float result[NV_CAP][RPS] = {};
+    \\float result[NV_CAP][RPS_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (int v = 0; v < NV_CAP; ++v) {
+    \\  if (v >= NV) break;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int row = 0; row < RPS_CAP; ++row) { if (row >= RPS) break; result[v][row] = 0.0f; }
+    \\}
     \\int k = 0;
     \\for (; k < (FAST ? K : K - BLOCK); k += BLOCK) {
-    \\  float xt[NV_CAP][VPT];
-    \\  float sums[NV_CAP] = {};
+    \\  float xt[NV_CAP][VPT_CAP];
+    \\  float sums[NV_CAP];
     \\  #pragma clang loop unroll(full)
     \\  for (int v = 0; v < NV_CAP; ++v) {
     \\    if (v >= NV) break;
+    \\    sums[v] = 0.0f;
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < VPT; ++i) { sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
+    \\    for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
     \\  }
     \\  #pragma clang loop unroll(full)
-    \\  for (int row = 0; row < RPS; ++row) {
-    \\    uchar codes[VPT];
+    \\  for (int row = 0; row < RPS_CAP; ++row) {
+    \\    if (row >= RPS) break;
+    \\    uchar codes[VPT_CAP];
     \\    #pragma clang loop unroll(full)
-    \\    for (int i = 0; i < VPT; ++i) codes[i] = ws[row * K + i];
+    \\    for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; codes[i] = ws[row * K + i]; }
     \\    const float scale = sp[row * groups];
     \\    const float bias = bp[row * groups];
     \\    #pragma clang loop unroll(full)
@@ -49,7 +61,7 @@ pub const SOURCE =
     \\      if (v >= NV) break;
     \\      float accum = 0.0f;
     \\      #pragma clang loop unroll(full)
-    \\      for (int i = 0; i < VPT; ++i) accum += xt[v][i] * codes[i];
+    \\      for (int i = 0; i < VPT_CAP; ++i) { if (i >= VPT) break; accum += xt[v][i] * codes[i]; }
     \\      result[v][row] += scale * accum + sums[v] * bias;
     \\    }
     \\  }
@@ -62,16 +74,18 @@ pub const SOURCE =
     \\if (!FAST) {
     \\  const int remaining = clamp(K - k - int(lane) * VPT, 0, VPT);
     \\  if (remaining > 0) {
-    \\    float xt[NV_CAP][VPT];
-    \\    float sums[NV_CAP] = {};
+    \\    float xt[NV_CAP][VPT_CAP];
+    \\    float sums[NV_CAP];
     \\    #pragma clang loop unroll(full)
     \\    for (int v = 0; v < NV_CAP; ++v) {
     \\      if (v >= NV) break;
+    \\      sums[v] = 0.0f;
     \\      for (int i = 0; i < remaining; ++i) { sums[v] += xp[v][i]; xt[v][i] = xp[v][i]; }
     \\    }
     \\    #pragma clang loop unroll(full)
-    \\    for (int row = 0; row < RPS; ++row) {
-    \\      uchar codes[VPT];
+    \\    for (int row = 0; row < RPS_CAP; ++row) {
+    \\      if (row >= RPS) break;
+    \\      uchar codes[VPT_CAP];
     \\      for (int i = 0; i < remaining; ++i) codes[i] = ws[row * K + i];
     \\      const float scale = sp[row * groups];
     \\      const float bias = bp[row * groups];
@@ -89,7 +103,8 @@ pub const SOURCE =
     \\for (int v = 0; v < NV_CAP; ++v) {
     \\  if (v >= NV) break;
     \\  #pragma clang loop unroll(full)
-    \\  for (int row = 0; row < RPS; ++row) {
+    \\  for (int row = 0; row < RPS_CAP; ++row) {
+    \\    if (row >= RPS) break;
     \\    const float value = simd_sum(result[v][row]);
     \\    if (lane == 0 && vec0 + uint(v) < uint(M)) y[size_t(vec0 + uint(v)) * N + out_row + row] = T(value);
     \\  }

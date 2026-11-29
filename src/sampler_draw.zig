@@ -102,7 +102,7 @@ pub const SOURCE =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint row = threadgroup_position_in_grid.x;
-    \\constexpr uint NSG = uint(TG) / 32u;
+    \\const uint NSG = uint(TG) / 32u;
     \\const uint STRIPE = (uint(V) + uint(TG) - 1u) / uint(TG);
     \\const uint i0 = (sg * 32u + lane) * STRIPE;
     \\const uint n = i0 < uint(V) ? metal::min(STRIPE, uint(V) - i0) : 0u;
@@ -118,9 +118,18 @@ pub const SOURCE =
     \\threadgroup uint su[3];
     \\threadgroup float sf[2];
     \\threadgroup uint pi[32];
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup uint ck256[256], ck512[512], ck1024[1024];
+    \\threadgroup float ce256[256], ce512[512], ce1024[1024];
+    \\threadgroup uint ci256[256], ci512[512], ci1024[1024];
+    \\threadgroup uint* ck = (TG <= 256) ? ck256 : ((TG <= 512) ? ck512 : ck1024);
+    \\threadgroup float* ce = (TG <= 256) ? ce256 : ((TG <= 512) ? ce512 : ce1024);
+    \\threadgroup uint* ci = (TG <= 256) ? ci256 : ((TG <= 512) ? ci512 : ci1024);
+    \\#else
     \\threadgroup uint ck[SD_CAP];
     \\threadgroup float ce[SD_CAP];
     \\threadgroup uint ci[SD_CAP];
+    \\#endif
     \\const bool do_k = top_k > 0u && top_k < uint(V);
     \\const bool do_p = top_p < 1.0f;
     \\
@@ -360,7 +369,8 @@ pub fn routed(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32,
 fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, keys: []const [2]u32, s: mlx.mlx_stream, tg: u32) !Routed {
     const shape = mlx.getShape(logits);
     const dtype = mlx.mlx_array_dtype(logits);
-    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or !fits(keys.len, dtype) or !(temperature > 0)) return error.SamplerDrawUnsupported;
+    if (shape.len != 2 or shape[0] != @as(c_int, @intCast(keys.len)) or shape[1] < 1 or !fits(keys.len, dtype) or !(temperature > 0)) return error.SamplerDrawUnsupported;
+    if (tg != 256 and tg != 512 and tg != 1024) return error.SamplerDrawUnsupported;
     if (tg > grant_for_test) return error.SamplerDrawGroupRefused;
     const scope = mlx.engine.enter(s);
     defer scope.end();

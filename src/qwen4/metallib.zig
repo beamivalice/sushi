@@ -18,7 +18,6 @@ const KernelSpec = custom.KernelSpec;
 const ParamSpec = custom.ParamSpec;
 const InputSlot = custom.InputSlot;
 const OutputSlot = custom.OutputSlot;
-const CtVal = custom.CtVal;
 const Dtype = custom.Dtype;
 
 const floats = [_]Dtype{ .bfloat16, .float16, .float32 };
@@ -30,9 +29,6 @@ fn fix(d: Dtype) custom.TypeRef {
 }
 fn par(n: []const u8) custom.TypeRef {
     return .{ .param = n };
-}
-fn ci(v: i32) CtVal {
-    return .{ .int = v };
 }
 
 fn findIntTarg(targs: []const custom.RuntimeTarg, name: []const u8) ?i32 {
@@ -64,6 +60,18 @@ fn gdnDecodeSeqFilter(targs: []const custom.RuntimeTarg) bool {
 fn qsaRatioFilter(targs: []const custom.RuntimeTarg) bool {
     const ratio = findIntTarg(targs, "RATIO") orelse return false;
     return ratio >= 1;
+}
+
+fn qsaSelectFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const tgs = findIntTarg(targs, "TGS") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    return tgs >= 32 and tgs <= 1024 and @rem(tgs, 32) == 0 and k >= 1;
+}
+
+fn qsaScoreFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const nsg = findIntTarg(targs, "NSGVAL") orelse return false;
+    const useh4 = findIntTarg(targs, "USEH4VAL") orelse return false;
+    return (nsg == 4 and useh4 == 0) or (nsg == 8 and useh4 == 1);
 }
 
 fn hcReadNFilter(targs: []const custom.RuntimeTarg) bool {
@@ -152,7 +160,7 @@ const gdn_dec_ins = [_]InputSlot{
 const qsa_select_params = [_]ParamSpec{
     .{ .name = "TGS", .kind = .fc_int },
     .{ .name = "K", .kind = .fc_int },
-    .{ .name = "DIGITS", .kind = .ct_int, .ints = &.{ 8, 11 } },
+    .{ .name = "DIGITS", .kind = .fc_int, .ints = &.{ 8, 11 } },
 };
 
 const hc_du_params = [_]ParamSpec{
@@ -273,7 +281,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "C", .kind = .fc_int },
             .{ .name = "NT", .kind = .fc_int, .ints = &.{ 1024, 2048 } },
             .{ .name = "SPLIT", .kind = .ct_int, .ints = &.{1} },
-            .{ .name = "CAP", .kind = .ct_int, .ints = &.{ 2, 4, 9 } },
+            .{ .name = "CAP", .kind = .fc_int, .ints = &.{ 2, 4, 9 } },
             .{ .name = "TL", .kind = .fc_int },
             .{ .name = "SWISH", .kind = .fc_int, .ints = &.{ 0, 1 } },
             .{ .name = "AL", .kind = .io_dtype, .dtypes = &bf_f32 },
@@ -388,13 +396,10 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "OUT", .ty = fix(.float32) }},
         .params = &.{
-            .{ .name = "NSGVAL", .kind = .ct_int },
-            .{ .name = "USEH4VAL", .kind = .ct_int },
+            .{ .name = "NSGVAL", .kind = .fc_int, .ints = &.{ 4, 8 } },
+            .{ .name = "USEH4VAL", .kind = .fc_int, .ints = &.{ 0, 1 } },
         },
-        .ct_tuples = &.{
-            &.{ ci(4), ci(0) },
-            &.{ ci(8), ci(1) },
-        },
+        .fc_filter = qsaScoreFcFilter,
     },
     .{
         .name = "sushi_qsa_pool_rope",
@@ -523,6 +528,7 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "ids", .ty = fix(.int32) }},
         .params = &qsa_select_params,
+        .fc_filter = qsaSelectFcFilter,
     },
     .{
         .name = "sushi_qsa_select_split_local",
@@ -534,6 +540,7 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "ids", .ty = fix(.int32) }},
         .params = &qsa_select_params,
+        .fc_filter = qsaSelectFcFilter,
     },
     .{
         .name = "sushi_qsa_select_split_merge",
@@ -545,6 +552,7 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "ids", .ty = fix(.int32) }},
         .params = &qsa_select_params,
+        .fc_filter = qsaSelectFcFilter,
     },
 
     // ── qwen4_hc.zig (3 SIMD kernels) ──

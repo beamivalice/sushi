@@ -35,6 +35,40 @@ fn idxSlot(n: []const u8) InputSlot {
     return .{ .name = n, .ty = .{ .fixed = .uint32 }, .allow_i32_as_u32 = true };
 }
 
+fn findIntTarg(targs: []const custom.RuntimeTarg, name: []const u8) ?i32 {
+    for (targs) |ta| {
+        if (std.mem.eql(u8, ta.name, name)) {
+            return switch (ta.value) {
+                .int => |v| v,
+                .boolean => |b| @intFromBool(b),
+                .dtype => null,
+            };
+        }
+    }
+    return null;
+}
+
+fn hy4IndexWideFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const ihd = findIntTarg(targs, "IHD") orelse return false;
+    return ihd >= 16 and @rem(ihd, 16) == 0;
+}
+
+fn hy4IndexWideSgFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const ihd = findIntTarg(targs, "IHD") orelse return false;
+    return ihd >= 32 and @rem(ihd, 32) == 0;
+}
+
+fn hy4RouteFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const fast = findIntTarg(targs, "FAST") orelse return false;
+    const e = findIntTarg(targs, "E") orelse return false;
+    const n = findIntTarg(targs, "N") orelse return false;
+    const k = findIntTarg(targs, "K") orelse return false;
+    if (e < 1 or e > 1024 or k < 1 or k > 32 or k > e) return false;
+    if (n < 32 or n > 1024 or (n & (n - 1)) != 0 or n < e) return false;
+    if (fast != 0) return e > 256 and e <= 512 and n == 512 and k <= 16;
+    return true;
+}
+
 fn hcSpec(comptime f: hy4_hc.Form, comptime wide: bool) KernelSpec {
     const name = switch (f) {
         .plain => "sushi_hy4_hc_mix_norm",
@@ -1234,9 +1268,10 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "scores", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "IH", .kind = .ct_int, .ints = &.{ 4, 8, 12, 16, 20, 24, 28, 32 } },
+            .{ .name = "IH", .kind = .fc_int, .ints = &.{ 4, 8, 12, 16, 20, 24, 28, 32 } },
             .{ .name = "IHD", .kind = .fc_int },
         },
+        .fc_filter = hy4IndexWideFcFilter,
     },
     .{
         .name = "sushi_hy4_index_wide_sg",
@@ -1250,9 +1285,10 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "scores", .ty = .{ .fixed = .float32 } }},
         .params = &.{
-            .{ .name = "IH", .kind = .ct_int, .ints = &.{ 8, 16 } },
+            .{ .name = "IH", .kind = .fc_int, .ints = &.{ 8, 16 } },
             .{ .name = "IHD", .kind = .fc_int },
         },
+        .fc_filter = hy4IndexWideSgFcFilter,
     },
     .{
         .name = "sushi_hy4_index_wide_nax",
@@ -1386,7 +1422,7 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "slots", .ty = .{ .fixed = .uint32 } },
         },
         .params = &.{
-            .{ .name = "FAST", .kind = .ct_bool },
+            .{ .name = "FAST", .kind = .fc_bool },
             .{ .name = "TB", .kind = .io_dtype, .dtypes = f32_bf16 },
             .{ .name = "TM", .kind = .io_dtype, .dtypes = map_dts },
             .{ .name = "E", .kind = .fc_int },
@@ -1395,5 +1431,6 @@ pub const specs: []const KernelSpec = &.{
             .{ .name = "SCALE", .kind = .fc_int },
             .{ .name = "MAP", .kind = .fc_bool },
         },
+        .fc_filter = hy4RouteFcFilter,
     },
 };

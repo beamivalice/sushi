@@ -69,10 +69,10 @@ const head =
     \\uint lane = i & 31;
     \\#ifdef SUSHI_METALLIB
     \\threadgroup float sc[1024];
-    \\threadgroup ulong keys[FAST ? 1 : 1024];
-    \\threadgroup ulong cand[FAST ? 256 : 1];
-    \\threadgroup ulong cand2[FAST ? 64 : 1];
-    \\threadgroup uint picked_id[FAST ? 1 : 32];
+    \\threadgroup ulong keys[1024];
+    \\threadgroup ulong cand[256];
+    \\threadgroup ulong cand2[64];
+    \\threadgroup uint picked_id[32];
     \\#else
     \\threadgroup float sc[E];
     \\threadgroup ulong keys[(N > 32 && !FAST) ? N : 1];
@@ -252,6 +252,8 @@ fn pickWith(s: mlx.mlx_stream, logits: Arr, bias: Arr, k: c_int, scale: f32, map
     const sh = mlx.getShape(logits);
     const t = sh[0];
     const e = sh[1];
+    if (t < 1 or e < 1 or e > max_experts or k < 1 or k > max_k or k > e) return error.Hy4RouteBounds;
+    if (fast and (e <= 256 or e > 512 or k > 16)) return error.Hy4RouteBounds;
     const kern = try getKernel();
     const cfg = try cfgs.get(.{ .t = t, .e = e, .k = k, .map = map != null, .scale = kcfg.bits(scale), .fast = fast }, build);
     const ins = [_]Arr{ logits, bias, map orelse bias };

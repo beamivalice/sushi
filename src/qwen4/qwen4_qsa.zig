@@ -114,18 +114,21 @@ pub const QSA_SELECT_SHARED =
     \\const uint TGN   = (uint)TGS;
     \\constexpr uint SIMDW = 32u;
     \\const uint NSIMD = TGN / SIMDW;
-    \\constexpr uint BINS  = (DIGITS == 8) ? 256u : 2048u;
-    \\constexpr uint NLEV  = (DIGITS == 8) ? 4u : 3u;
+    \\const uint NLEV  = (DIGITS == 8) ? 4u : 3u;
     \\const uint KTOP  = (uint)K;
     \\constexpr int  SENTINEL = 2147483647;
     \\#ifndef SUSHI_METALLIB
     \\static_assert(NSIMD <= SIMDW);
     \\#endif
     \\
-    \\threadgroup metal::atomic_uint hist[BINS];
     \\#ifdef SUSHI_METALLIB
+    \\threadgroup metal::atomic_uint hist8[256];
+    \\threadgroup metal::atomic_uint hist11[2048];
+    \\threadgroup metal::atomic_uint* hist = (DIGITS == 8) ? hist8 : hist11;
     \\threadgroup uint sgs[64];
     \\#else
+    \\constexpr uint BINS = (DIGITS == 8) ? 256u : 2048u;
+    \\threadgroup metal::atomic_uint hist[BINS];
     \\threadgroup uint sgs[2u * NSIMD];
     \\#endif
     \\threadgroup uint sh[4];
@@ -494,7 +497,9 @@ pub const QSA_SELECT_SPLIT_G: c_int = 16;
 pub var qsa_select_digits_override: ?c_int = null;
 
 pub fn qsaSelectDigitBits(rows: c_int) c_int {
-    if (qsa_select_digits_override) |v| return v;
+    if (qsa_select_digits_override) |v| {
+        if (v == 8 or v == 11) return v;
+    }
     if (rows <= QSA_SELECT_SPLIT_MAX_ROWS) return 8;
     return 11;
 }

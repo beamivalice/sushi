@@ -298,7 +298,8 @@ pub fn pick(s: mlx.mlx_stream, scores_: Arr, k: c_int, p0: c_int, n: c_int, rati
 // time: each head's dot sums its channels in order, as `sparse.indexScores` does, so the bytes are its. A tile past
 // every row's seen groups writes -inf and reads nothing.
 pub const wide_score_source: [:0]const u8 =
-    \\constexpr int QL = 8, KN = 32, BK = 16, TG = 256, BK4 = BK / 4, IH4 = IH / 4;
+    \\constexpr int QL = 8, KN = 32, BK = 16, TG = 256, BK4 = BK / 4;
+    \\const int IH4 = IH / 4;
     \\const int l0 = int(threadgroup_position_in_grid.y) * QL;
     \\const int n0 = int(threadgroup_position_in_grid.x) * KN;
     \\const uint tid = thread_index_in_threadgroup;
@@ -313,11 +314,20 @@ pub const wide_score_source: [:0]const u8 =
     \\  if (l < L && n < nb) scores[size_t(l) * nb + n] = -INFINITY;
     \\  return;
     \\}
-    \\threadgroup float qs[QL * BK * IH];
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int IH_CAP = 32, IH4_CAP = 8;
+    \\alignas(16) threadgroup float qs8[QL * BK * 8];
+    \\alignas(16) threadgroup float qs16[QL * BK * 16];
+    \\alignas(16) threadgroup float qs32[QL * BK * 32];
+    \\threadgroup float* qs = (IH <= 8) ? qs8 : ((IH <= 16) ? qs16 : qs32);
+    \\#else
+    \\constexpr int IH_CAP = IH, IH4_CAP = IH / 4;
+    \\alignas(16) threadgroup float qs[QL * BK * IH];
+    \\#endif
     \\threadgroup float ks[BK * KN];
-    \\float dots[IH];
+    \\float dots[IH_CAP];
     \\#pragma clang loop unroll(full)
-    \\for (int h = 0; h < IH; ++h) dots[h] = 0.0f;
+    \\for (int h = 0; h < IH_CAP; ++h) { if (h >= IH) break; dots[h] = 0.0f; }
     \\for (int k0 = 0; k0 < IHD; k0 += BK) {
     \\  for (int e = int(tid); e < QL * IH * BK4; e += TG) {
     \\    const int d4 = e % BK4;
@@ -355,7 +365,8 @@ pub const wide_score_source: [:0]const u8 =
     \\  for (int j = 0; j < BK; ++j) {
     \\    const float kv = ks[j * KN + lane];
     \\    #pragma clang loop unroll(full)
-    \\    for (int h4 = 0; h4 < IH4; ++h4) {
+    \\    for (int h4 = 0; h4 < IH4_CAP; ++h4) {
+    \\      if (h4 >= IH4) break;
     \\      const float4 qv = qrow4[j * IH4 + h4];
     \\      dots[h4 * 4 + 0] += qv.x * kv;
     \\      dots[h4 * 4 + 1] += qv.y * kv;
@@ -369,7 +380,11 @@ pub const wide_score_source: [:0]const u8 =
     \\  const int seen = (meta[0] + l + 1) / meta[1];
     \\  if (n < seen) {
     \\    float s = 0.0f;
-    \\    for (int h = 0; h < IH; ++h) s += (float(w[size_t(l) * IH + h]) * wsc[0]) * metal::max(dots[h], 0.0f);
+    \\    #pragma clang loop unroll(full)
+    \\    for (int h = 0; h < IH_CAP; ++h) {
+    \\      if (h >= IH) break;
+    \\      s += (float(w[size_t(l) * IH + h]) * wsc[0]) * metal::max(dots[h], 0.0f);
+    \\    }
     \\    scores[size_t(l) * nb + n] = s;
     \\  } else {
     \\    scores[size_t(l) * nb + n] = -INFINITY;
@@ -425,6 +440,7 @@ pub fn wideScoresApply(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr) bool {
 pub fn wideScores(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(keys);
+    if (qs.len != 3 or ks.len != 2 or qs[1] <= 0 or qs[1] > 32 or @rem(qs[1], 4) != 0 or qs[2] <= 0 or @rem(qs[2], 16) != 0) return error.Hy4IndexScratch;
     const cfg = try wide_cfgs.get(.{ .l = qs[0], .nb = ks[0], .ih = qs[1], .ihd = qs[2] }, buildWide);
     const mv = [_]i32{ p0, @intCast(ratio) };
     const meta = try mlx.newData(&mv, &.{2}, .int32);
@@ -447,7 +463,8 @@ pub fn wideScores(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0:
 /// Strict f32 `simdgroup_float8x8` prefill indexer scores: 8 query rows × 32 keys per threadgroup (1 simdgroup/row),
 /// keeping every dot product and head sum in f32 while accelerating `Q @ K^T` on the FP32 matrix unit.
 pub const wide_score_sg_source: [:0]const u8 =
-    \\constexpr int QL = 8, KN = 32, BK = 32, HH = IH / 8;
+    \\constexpr int QL = 8, KN = 32, BK = 32;
+    \\const int HH = IH / 8;
     \\const int l0 = int(threadgroup_position_in_grid.y) * QL;
     \\const int n0 = int(threadgroup_position_in_grid.x) * KN;
     \\const uint tid = thread_index_in_threadgroup;
@@ -462,11 +479,22 @@ pub const wide_score_sg_source: [:0]const u8 =
     \\  if (l < L && n < nb) scores[size_t(l) * nb + n] = -INFINITY;
     \\  return;
     \\}
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int HH_CAP = 2, IH_CAP = 16;
+    \\threadgroup float sm8[QL * 8 * KN];
+    \\threadgroup float sm16[QL * 16 * KN];
+    \\threadgroup float* sm = (IH <= 8) ? sm8 : sm16;
+    \\threadgroup float* ks = sm;
+    \\threadgroup float* ds = sm;
+    \\#else
+    \\constexpr int HH_CAP = HH, IH_CAP = IH;
     \\threadgroup float ks[KN * BK];
     \\threadgroup float ds[QL * IH * KN];
-    \\simdgroup_float8x8 acc[HH][4];
+    \\#endif
+    \\simdgroup_float8x8 acc[HH_CAP][4];
     \\#pragma clang loop unroll(full)
-    \\for (int hh = 0; hh < HH; ++hh) {
+    \\for (int hh = 0; hh < HH_CAP; ++hh) {
+    \\  if (hh >= HH) break;
     \\  #pragma clang loop unroll(full)
     \\  for (int nn = 0; nn < 4; ++nn) {
     \\    acc[hh][nn] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -488,9 +516,10 @@ pub const wide_score_sg_source: [:0]const u8 =
     \\    const device float* qrow = q + size_t(l) * size_t(IH) * size_t(IHD) + k0;
     \\    #pragma clang loop unroll(full)
     \\    for (int kk = 0; kk < BK; kk += 8) {
-    \\      simdgroup_float8x8 qa[HH];
+    \\      simdgroup_float8x8 qa[HH_CAP];
     \\      #pragma clang loop unroll(full)
-    \\      for (int hh = 0; hh < HH; ++hh) {
+    \\      for (int hh = 0; hh < HH_CAP; ++hh) {
+    \\        if (hh >= HH) break;
     \\        simdgroup_load(qa[hh], qrow + size_t(hh * 8) * IHD + kk, IHD);
     \\      }
     \\      #pragma clang loop unroll(full)
@@ -498,7 +527,8 @@ pub const wide_score_sg_source: [:0]const u8 =
     \\        simdgroup_float8x8 kb;
     \\        simdgroup_load(kb, ks + (nn * 8) * BK + kk, BK, ulong2(0, 0), true);
     \\        #pragma clang loop unroll(full)
-    \\        for (int hh = 0; hh < HH; ++hh) {
+    \\        for (int hh = 0; hh < HH_CAP; ++hh) {
+    \\          if (hh >= HH) break;
     \\          simdgroup_multiply_accumulate(acc[hh][nn], qa[hh], kb, acc[hh][nn]);
     \\        }
     \\      }
@@ -509,7 +539,8 @@ pub const wide_score_sg_source: [:0]const u8 =
     \\if (l < L) {
     \\  threadgroup float* dsg = ds + int(sg) * (IH * KN);
     \\  #pragma clang loop unroll(full)
-    \\  for (int hh = 0; hh < HH; ++hh) {
+    \\  for (int hh = 0; hh < HH_CAP; ++hh) {
+    \\    if (hh >= HH) break;
     \\    #pragma clang loop unroll(full)
     \\    for (int nn = 0; nn < 4; ++nn) {
     \\      simdgroup_store(acc[hh][nn], dsg + (hh * 8) * KN + nn * 8, KN);
@@ -523,7 +554,8 @@ pub const wide_score_sg_source: [:0]const u8 =
     \\      const float sc = wsc[0];
     \\      const device float* wl = w + size_t(l) * IH;
     \\      #pragma clang loop unroll(full)
-    \\      for (int h = 0; h < IH; ++h) {
+    \\      for (int h = 0; h < IH_CAP; ++h) {
+    \\        if (h >= IH) break;
     \\        s += (wl[h] * sc) * metal::max(dsg[h * KN + int(lane)], 0.0f);
     \\      }
     \\      scores[size_t(l) * nb + n] = s;
@@ -559,6 +591,7 @@ pub fn wideScoresSgApply(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr) bool {
 pub fn wideScoresSg(s: mlx.mlx_stream, q: Arr, keys: Arr, w: Arr, wscale: f32, p0: i32, ratio: usize) !Arr {
     const qs = mlx.getShape(q);
     const ks = mlx.getShape(keys);
+    if (qs.len != 3 or ks.len != 2 or (qs[1] != 8 and qs[1] != 16) or qs[2] <= 0 or @rem(qs[2], 32) != 0) return error.Hy4IndexScratch;
     const cfg = try wide_cfgs.get(.{ .l = qs[0], .nb = ks[0], .ih = qs[1], .ihd = qs[2] }, buildWide);
     const mv = [_]i32{ p0, @intCast(ratio) };
     const meta = try mlx.newData(&mv, &.{2}, .int32);
@@ -945,6 +978,7 @@ test "hy4 index: wide prefill scores match sparse.indexScores byte for byte acro
         .{ .h = 16, .d = 128, .g = 1024, .t = 256 },
         .{ .h = 16, .d = 128, .g = 1001, .t = 37 },
         .{ .h = 4, .d = 32, .g = 150, .t = 19 },
+        .{ .h = 32, .d = 32, .g = 70, .t = 11 },
     };
     const ratio: c_int = 4;
     for (cases, 0..) |c, ci| {

@@ -107,7 +107,7 @@ pub const K1_SOURCE =
 // carries the stored value on, as gated_delta_step_seq does, so state_seq[t]
 // is the state serial decode holds after token t. state_seq[TL-1] is never
 // written (the capture-tail trim).
-const K1S_SETUP =
+const K1S_SETUP_PRE =
     \\const int NSG = NT / 32;
     \\constexpr int RB = DV / SPLIT;
     \\const int R = RB / NSG;
@@ -124,8 +124,14 @@ const K1S_SETUP =
     \\constexpr int R_CAP = R;
     \\float st[R][4];
     \\#endif
+;
+
+const K1S_SETUP_TG =
     \\threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
     \\threadgroup float gb[K1S_CAP][2];
+;
+
+const K1S_SETUP_POST =
     \\uint row0 = part * RB + sg * R;
     \\#pragma clang loop unroll(full)
     \\for (int j = 0; j < R_CAP; ++j) if (j < R) {
@@ -133,6 +139,8 @@ const K1S_SETUP =
     \\  for (int i = 0; i < 4; ++i) st[j][i] = float(state_in[base + i]);
     \\}
 ;
+
+const K1S_SETUP = K1S_SETUP_PRE ++ "\n" ++ K1S_SETUP_TG ++ "\n" ++ K1S_SETUP_POST;
 
 const K1S_STEP_BODY =
     \\  // q, k and v of every token in this chunk are independent work items: spread them over the simdgroups.
@@ -299,12 +307,42 @@ const K1S_FOLD_GATE =
 
 // One threadgroup owns a head. Its stored-precision y stays in shared memory
 // for the norm-gate reduction; rollback also receives the convolution inputs.
-// CAP sizes the threadgroup buffers ({2, 4, 9}) so TL=2 keeps 4 KiB TG SRAM (no wave-overlap loss)
-// while TL stays an fc_int; TL <= CAP runs single-shot, TL > CAP chunks cleanly with zero JIT.
-pub const K1S_FOLD_SOURCE =
+// CAP ({2, 4, 9}) selects one of three disjoint threadgroup buffers (4/8/18 KiB,
+// total 30.8 KiB <= 32 KiB) so Metal PSO specialization DCEs the unused buckets
+// and preserves exact 4/8 KiB wave overlap while CAP and TL stay fc_int.
+const K1S_FOLD_TG =
+    \\#ifdef SUSHI_METALLIB
+    \\const int K1S_CAP = CAP;
+    \\typedef float TgRowK[DK];
+    \\typedef float TgRowV[DV];
+    \\typedef float TgRow2[2];
+    \\threadgroup TgRowV tg2_ys[2];
+    \\threadgroup TgRowK tg2_qs[2], tg2_ks[2];
+    \\threadgroup TgRowV tg2_vs[2];
+    \\threadgroup TgRow2 tg2_gb[2];
+    \\threadgroup TgRowV tg4_ys[4];
+    \\threadgroup TgRowK tg4_qs[4], tg4_ks[4];
+    \\threadgroup TgRowV tg4_vs[4];
+    \\threadgroup TgRow2 tg4_gb[4];
+    \\threadgroup TgRowV tg9_ys[9];
+    \\threadgroup TgRowK tg9_qs[9], tg9_ks[9];
+    \\threadgroup TgRowV tg9_vs[9];
+    \\threadgroup TgRow2 tg9_gb[9];
+    \\threadgroup TgRowV* ys = (CAP <= 2) ? tg2_ys : ((CAP <= 4) ? tg4_ys : tg9_ys);
+    \\threadgroup TgRowK* qs = (CAP <= 2) ? tg2_qs : ((CAP <= 4) ? tg4_qs : tg9_qs);
+    \\threadgroup TgRowK* ks = (CAP <= 2) ? tg2_ks : ((CAP <= 4) ? tg4_ks : tg9_ks);
+    \\threadgroup TgRowV* vs = (CAP <= 2) ? tg2_vs : ((CAP <= 4) ? tg4_vs : tg9_vs);
+    \\threadgroup TgRow2* gb = (CAP <= 2) ? tg2_gb : ((CAP <= 4) ? tg4_gb : tg9_gb);
+    \\#else
     \\constexpr int K1S_CAP = CAP;
     \\threadgroup float ys[K1S_CAP][DV];
-++ "\n" ++ K1S_SETUP ++ "\n" ++
+    \\threadgroup float qs[K1S_CAP][DK], ks[K1S_CAP][DK], vs[K1S_CAP][DV];
+    \\threadgroup float gb[K1S_CAP][2];
+    \\#endif
+;
+
+pub const K1S_FOLD_SOURCE =
+    K1S_SETUP_PRE ++ "\n" ++ K1S_FOLD_TG ++ "\n" ++ K1S_SETUP_POST ++ "\n" ++
     \\if (TL <= K1S_CAP) {
     \\  const int t0 = 0;
     \\  const int tc = TL;

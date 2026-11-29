@@ -98,8 +98,8 @@ pub fn matmul(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx
 
 // The per-matrix body of SOURCE for one weight row; both projections keep its exact order.
 pub const ACT_HEADER =
-    \\template <int NV>
-    \\METAL_FUNC void sushi_a4_rows(const device uint32_t* w, const device bfloat16_t* sc, const device bfloat16_t* bi, const device bfloat16_t* x, uint row, uint kl, uint v0, int M, int K, thread float* result) {
+    \\template <int NV_CAP>
+    \\METAL_FUNC void sushi_a4_rows(const device uint32_t* w, const device bfloat16_t* sc, const device bfloat16_t* bi, const device bfloat16_t* x, uint row, uint kl, uint v0, int M, int K, int nv, thread float* result) {
     \\    device const uchar* wr = reinterpret_cast<device const uchar*>(w) + size_t(row) * (K / 2);
     \\    for (uint g = kl; g < uint(K / 64); g += 8) {
     \\        float scale = float(sc[size_t(row) * (K / 64) + g]);
@@ -114,8 +114,9 @@ pub const ACT_HEADER =
     \\                dq[2*i] = scale * float(packed & 15) + bias;
     \\                dq[2*i+1] = (scale / 16.0f) * float(packed & 240) + bias;
     \\            }
-    \\            #pragma unroll
-    \\            for (uint v = 0; v < NV; ++v) {
+    \\            #pragma clang loop unroll(full)
+    \\            for (uint v = 0; v < uint(NV_CAP); ++v) {
+    \\                if (v >= uint(nv)) break;
     \\                uint input_row = min(v0 + v, uint(M - 1));
     \\                float acc = 0;
     \\                #pragma unroll
@@ -133,11 +134,20 @@ pub const ACT_SOURCE =
     \\uint kl = lane % 8, r = threadgroup_position_in_grid.y * 8 + sg * 4 + lane / 8;
     \\uint v0 = threadgroup_position_in_grid.x * NV;
     \\uint row = min(r, uint(N - 1));
-    \\float rg[NV] = {0};
-    \\float ru[NV] = {0};
-    \\sushi_a4_rows<NV>(gw, gsc, gbi, x, row, kl, v0, M, K, rg);
-    \\sushi_a4_rows<NV>(uw, usc, ubi, x, row, kl, v0, M, K, ru);
-    \\for (uint v = 0; v < NV; ++v) {
+    \\#ifdef SUSHI_METALLIB
+    \\constexpr int NV_CAP = 8;
+    \\#else
+    \\constexpr int NV_CAP = NV;
+    \\#endif
+    \\float rg[NV_CAP];
+    \\float ru[NV_CAP];
+    \\#pragma clang loop unroll(full)
+    \\for (uint v = 0; v < uint(NV_CAP); ++v) { if (v >= uint(NV)) break; rg[v] = 0.0f; ru[v] = 0.0f; }
+    \\sushi_a4_rows<NV_CAP>(gw, gsc, gbi, x, row, kl, v0, M, K, NV, rg);
+    \\sushi_a4_rows<NV_CAP>(uw, usc, ubi, x, row, kl, v0, M, K, NV, ru);
+    \\#pragma clang loop unroll(full)
+    \\for (uint v = 0; v < uint(NV_CAP); ++v) {
+    \\    if (v >= uint(NV)) break;
     \\    rg[v] += simd_shuffle_down(rg[v], 4);
     \\    rg[v] += simd_shuffle_down(rg[v], 2);
     \\    rg[v] += simd_shuffle_down(rg[v], 1);
@@ -146,7 +156,9 @@ pub const ACT_SOURCE =
     \\    ru[v] += simd_shuffle_down(ru[v], 1);
     \\}
     \\if (kl == 0 && r < N) {
-    \\    for (uint v = 0; v < NV; ++v) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint v = 0; v < uint(NV_CAP); ++v) {
+    \\        if (v >= uint(NV)) break;
     \\        if (v0 + v >= M) continue;
     \\        bfloat16_t g = bfloat16_t(rg[v]);
     \\        bfloat16_t mid = bfloat16_t(float(g) * float(sigmoid[as_type<ushort>(g)]));

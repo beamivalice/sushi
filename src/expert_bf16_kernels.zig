@@ -92,7 +92,11 @@ pub const GATEUP_SOURCE: [:0]const u8 =
 
 pub const DOWNRED_SOURCE: [:0]const u8 =
     \\threadgroup float partial[1024];
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup uint4 hstage[512];
+    \\#else
     \\threadgroup uint4 hstage[STAGE ? 512 : 1];
+    \\#endif
     \\#ifdef SUSHI_METALLIB
     \\constexpr int NPT_CAP = 8;
     \\#else
@@ -114,7 +118,6 @@ pub const DOWNRED_SOURCE: [:0]const u8 =
     \\uint rl = lane / uint(LPR);
     \\uint n0 = tile * BLK + rl * uint(NPT);
     \\const device uint4* hbase = (const device uint4*)(h + (size_t)r * (size_t)TOPK * (size_t)KDIM);
-    \\threadgroup uint4* hs = hstage + (STAGE ? sg * KV : 0u);
     \\
     \\for (uint c = 0; c < SPS; ++c) {
     \\  uint slot = sg * SPS + c;
@@ -122,6 +125,7 @@ pub const DOWNRED_SOURCE: [:0]const u8 =
     \\  const device uint4* dp = (const device uint4*)(down + (size_t)eid * (size_t)NDIM * (size_t)KDIM + (size_t)n0 * (size_t)KDIM);
     \\  const device uint4* hp = hbase + (size_t)slot * (size_t)RSTRIDE;
     \\  if (STAGE) {
+    \\    threadgroup uint4* hs = hstage + sg * KV;
     \\    for (uint v = lane; v < KV; v += 32u) hs[v] = hp[v];
     \\    simdgroup_barrier(mem_flags::mem_threadgroup);
     \\  }
@@ -132,7 +136,7 @@ pub const DOWNRED_SOURCE: [:0]const u8 =
     \\    uint vi = sub + uint(LPR) * uint(i);
     \\    bool ok = vi < KV;
     \\    uint vs = ok ? vi : 0u;
-    \\    uint4 hw = ok ? (STAGE ? hs[vs] : hp[vs]) : uint4(0u);
+    \\    uint4 hw = ok ? (STAGE ? hstage[sg * KV + vs] : hp[vs]) : uint4(0u);
     \\    float4 hlo = as_type<float4>(hw << 16);
     \\    float4 hhi = as_type<float4>(hw & 0xffff0000u);
     \\    #pragma clang loop unroll(full)

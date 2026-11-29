@@ -859,18 +859,19 @@ pub const QSA_SCORE_KERNEL_HEADER =
 pub const QSA_ATTN_Q_SOURCE =
     \\const int KC = DK / 8;
     \\const int VC = DV / 8;
-    \\constexpr int LDK = BK + 8;
+    \\const int LDK = BK + 8;
     \\const int LDV = DV + 8;
     \\// Simdgroups past NSG only stage tiles: who loads an element never changes its value.
     \\const int NT = 32 * NSGT;
-    \\constexpr int KT = BK / 8;
+    \\const int KT = BK / 8;
     \\#ifdef SUSHI_METALLIB
     \\constexpr int KC_CAP = 32;
     \\constexpr int VC_CAP = 32;
-    \\constexpr int KV_ELEMS = (256 * LDK > BK * (256 + 8)) ? 256 * LDK : BK * (256 + 8);
+    \\constexpr int KT_CAP = 4;
     \\#else
     \\constexpr int KC_CAP = DK / 8;
     \\constexpr int VC_CAP = DV / 8;
+    \\constexpr int KT_CAP = BK / 8;
     \\constexpr int KV_ELEMS = (DK * LDK > BK * (DV + 8)) ? DK * LDK : BK * (DV + 8);
     \\#endif
     \\// Per-length split counts ride the grid, never a template.
@@ -925,7 +926,13 @@ pub const QSA_ATTN_Q_SOURCE =
     \\const long vsc_base = (long)bb * vsc_strides[0] + (long)hk * vsc_strides[1];
     \\const long vbi_base = (long)bb * vbi_strides[0] + (long)hk * vbi_strides[1];
     \\
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup T KVs16[256 * 24];
+    \\threadgroup T KVs32[256 * 40];
+    \\threadgroup T* KVs = (BK <= 16) ? KVs16 : KVs32;
+    \\#else
     \\threadgroup T KVs[KV_ELEMS];
+    \\#endif
     \\threadgroup T* Ks = KVs;
     \\threadgroup T* Vs = KVs;
     \\
@@ -991,22 +998,28 @@ pub const QSA_ATTN_Q_SOURCE =
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\
-    \\  float2 Sfrag[KT];
-    \\  for (int i = 0; i < KT; ++i) Sfrag[i] = float2(0.0f);
+    \\  float2 Sfrag[KT_CAP];
+    \\  #pragma clang loop unroll(full)
+    \\  for (int i = 0; i < KT_CAP; ++i) { if (i >= KT) break; Sfrag[i] = float2(0.0f); }
     \\  if (mma_sg) {
     \\  #pragma clang loop unroll(full)
     \\  for (int dd = 0; dd < KC_CAP; ++dd) {
     \\    if (dd >= KC) break;
     \\    const float2 qf = Qfrag[dd];
     \\    const int kbase = Ks_off + dd * 8 * LDK;
-    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
     \\      const float2 kf = float2(float(Ks[kbase + kt * 8]), float(Ks[kbase + kt * 8 + 1]));
     \\      sushi_mma(Sfrag[kt], qf, kf);
     \\    }
     \\  }
-    \\  for (int kt = 0; kt < KT; ++kt) Sfrag[kt] *= scale_log2e;
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; Sfrag[kt] *= scale_log2e; }
     \\  if (rows_k < BK) {
-    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
     \\      if (kt * 8 + sn >= rows_k) Sfrag[kt].x = -INFINITY;
     \\      if (kt * 8 + sn + 1 >= rows_k) Sfrag[kt].y = -INFINITY;
     \\    }
@@ -1041,9 +1054,12 @@ pub const QSA_ATTN_Q_SOURCE =
     \\
     \\  if (mma_sg) {
     \\  float new_max = max_score;
-    \\  for (int kt = 0; kt < KT; ++kt) new_max = metal::max(new_max, sushi_row_max(Sfrag[kt]));
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) { if (kt >= KT) break; new_max = metal::max(new_max, sushi_row_max(Sfrag[kt])); }
     \\  float rowsum = 0.0f;
-    \\  for (int kt = 0; kt < KT; ++kt) {
+    \\  #pragma clang loop unroll(full)
+    \\  for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\    if (kt >= KT) break;
     \\    Sfrag[kt] = metal::exp2(Sfrag[kt] - new_max);
     \\    rowsum += sushi_row_sum(Sfrag[kt]);
     \\  }
@@ -1060,7 +1076,9 @@ pub const QSA_ATTN_Q_SOURCE =
     \\  for (int id = 0; id < VC_CAP; ++id) {
     \\    if (id >= VC) break;
     \\    const int vbase = Vs_off + id * 8;
-    \\    for (int kt = 0; kt < KT; ++kt) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (int kt = 0; kt < KT_CAP; ++kt) {
+    \\      if (kt >= KT) break;
     \\      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
     \\      sushi_mma(Ofrag[id], Sfrag[kt], vf);
     \\    }

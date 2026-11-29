@@ -196,10 +196,12 @@ fn qsaScoreNsh(nslab: u32, ngrp: u32, layout: QsaScoreLayout) u32 {
 }
 
 pub const QSA_SCORE_KERNEL_SOURCE =
-    \\constexpr uint NSG = (uint)NSGVAL;
-    \\constexpr uint TGN = NSG * 32u;
+    \\const uint NSG = (uint)NSGVAL;
+    \\const uint TGN = NSG * 32u;
+    \\#ifndef SUSHI_METALLIB
     \\static_assert(4096u % TGN == 0);
-    \\constexpr uint USEH4 = (uint)USEH4VAL;
+    \\#endif
+    \\const uint USEH4 = (uint)USEH4VAL;
     \\constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
     \\    16, 32, 16, false, false, true,
     \\    mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -243,8 +245,9 @@ pub const QSA_SCORE_KERNEL_SOURCE =
     \\  for (uint sl = gsh; sl < nslab; sl += NSH) {
     \\    const uint n0 = sl * 32u;
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma unroll
-    \\    for (uint i = 0; i < 4096u/TGN; i++) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0; i < 32u; i++) {
+    \\      if (i >= 4096u / TGN) break;
     \\      const uint idx = tid + i*TGN;
     \\      const uint n = idx / 128u, k = idx % 128u;
     \\      tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*128ul + k] : (bfloat)0;
@@ -298,8 +301,9 @@ pub const QSA_SCORE_KERNEL_SOURCE =
     \\  for (uint sl = gsh; sl < nslab; sl += NSH) {
     \\    const uint n0 = sl * 32u;
     \\    threadgroup_barrier(mem_flags::mem_threadgroup);
-    \\    #pragma unroll
-    \\    for (uint i = 0; i < 4096u/TGN; i++) {
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint i = 0; i < 32u; i++) {
+    \\      if (i >= 4096u / TGN) break;
     \\      const uint idx = tid + i*TGN;
     \\      const uint n = idx / 128u, k = idx % 128u;
     \\      tile[k*32u + n] = ((n0 + n) < nb) ? POOL[(ulong)(n0 + n)*128ul + k] : (bfloat)0;
