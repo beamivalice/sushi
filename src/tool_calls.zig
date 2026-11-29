@@ -2807,7 +2807,7 @@ pub fn closerValueEnd(spans: ValueSpans, text: []const u8, from: usize, at: usiz
             const gt = std.mem.indexOfScalarPos(u8, text, from, '>') orelse break :blk null;
             if (gt >= at) break :blk null;
             const body = std.mem.trimStart(u8, text[gt + 1 .. at], " \t\r\n");
-            if (std.mem.startsWith(u8, body, "{")) break :blk if (jsonBodyStringEnd(text[gt + 1 ..], at - (gt + 1))) |e| gt + 1 + e else null;
+            if (std.mem.startsWith(u8, body, "{")) break :blk if (jsonBodyStringEnd(text[gt + 1 ..], at - (gt + 1))) |e| gt + 1 +| e else null;
             if (std.mem.startsWith(u8, body, "<function=")) break :blk hermesValueEndAt(text, from, at);
             break :blk argValueEndAt(text, from, at);
         },
@@ -6056,6 +6056,12 @@ test "a Hy4 wrapper around plain tags, and the call after a spelling value, read
     try testing.expectEqualStrings("{\"k\":\"</tool_calls:opensource>\"}", calls[0].arguments);
     try testing.expectEqualStrings("g", calls[1].name);
     try testing.expectEqualStrings("{\"k\":\"v\"}", calls[1].arguments);
+}
+
+test "closerValueEnd returns never without overflow for an unclosed JSON string in a wrapper" {
+    const raw = "<tool_call>{\"k\":\"unterminated </tool_call> tail";
+    const at = std.mem.indexOf(u8, raw, "</tool_call>").?;
+    try testing.expectEqual(@as(?usize, never), closerValueEnd(.wrapper, raw, 0, at));
 }
 
 test "two Hermes calls that spell a special-token opener are both read as calls" {
