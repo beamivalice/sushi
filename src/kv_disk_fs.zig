@@ -133,6 +133,19 @@ pub const Fs = struct {
         self.vfs.unlink(r) catch {};
     }
 
+    /// Updates `path`'s mtime in the VFS via a tiny `.touch` journal record (no payload rewrite).
+    pub fn touch(self: *const Fs, path: []const u8) void {
+        self.touchAt(path, self.vfs.nowNs());
+    }
+
+    /// Updates `path`'s mtime in the VFS to an explicit nanosecond timestamp `mtime_ns`.
+    pub fn touchAt(self: *const Fs, path: []const u8, mtime_ns: i128) void {
+        const r = self.rel(path) orelse return;
+        const before = self.begin();
+        defer self.counted(before, .meta);
+        self.vfs.touch(r, mtime_ns) catch {};
+    }
+
     pub fn hardLink(self: *const Fs, old: []const u8, new: []const u8) !void {
         const old_sub = self.rel(old) orelse return error.BadPathName;
         const new_sub = self.rel(new) orelse return error.BadPathName;
@@ -222,6 +235,15 @@ pub const Fs = struct {
         return (try self.vfs.publish(t)).size;
     }
 
+    /// Writes an already-serialized safetensors byte image in place on the calling thread as tagged VFS blocks.
+    pub fn saveSafetensorsBytesNow(self: *const Fs, path: []const u8, bytes: []const u8, kind: write_stats.Kind) !u64 {
+        const r = self.rel(path) orelse return error.BadPathName;
+        const t = try vt.stageSafetensorsBytes(self.vfs, r, .overwrite, bytes, kind);
+        const before = self.begin();
+        defer self.counted(before, kind);
+        return (try self.vfs.publish(t)).size;
+    }
+
     /// Stages a tensor file behind the writer's queue; it lands as a replace. A file past the writer's part size goes
     /// as parts of one ticket, each waiting for room, and only the last publishes; the caller writes no block. Takes
     /// `path`. `maps` is empty or parallel to `tensors`.
@@ -232,11 +254,26 @@ pub const Fs = struct {
         // The readback stays here (arrays are inference-thread-owned); the writer gets parts of bytes.
         var parts = try vt.Parts.init(self.allocator, tensors, meta, maps, s);
         defer parts.deinit();
+        return self.stageParts(w, r, &path_owned, &parts, kind);
+    }
+
+    /// Stages an already-serialized safetensors byte image behind the writer's queue as tagged VFS blocks without
+    /// touching MLX/Metal arrays. Takes `path`.
+    pub fn stageSafetensorsBytes(self: *const Fs, w: *disk_writer.Writer, path: []u8, bytes: []const u8, kind: write_stats.Kind) !u64 {
+        var path_owned: ?[]u8 = path;
+        defer if (path_owned) |p| self.allocator.free(p);
+        const r = self.rel(path) orelse return error.BadPathName;
+        var parts = try vt.Parts.initFromBytes(self.allocator, bytes);
+        defer parts.deinit();
+        return self.stageParts(w, r, &path_owned, &parts, kind);
+    }
+
+    fn stageParts(self: *const Fs, w: *disk_writer.Writer, r: []const u8, path_owned: *?[]u8, parts: *vt.Parts, kind: write_stats.Kind) !u64 {
+        const path = path_owned.*.?;
         const part_max = w.partBytes();
         var ticket: ?u64 = null;
         errdefer if (ticket) |t| {
-            w.fence(path);
-            self.vfs.abortTicket(t);
+            if (!w.fenceTicket(t)) self.vfs.abortTicket(t);
         };
         while (!parts.done()) {
             const n = parts.nextLen(part_max);
@@ -247,7 +284,7 @@ pub const Fs = struct {
             const last = parts.done();
             const part: disk_writer.Part = if (first and last) .whole else if (first) .first else if (last) .last else .middle;
             const op_path = if (last) path else try self.allocator.dupe(u8, path);
-            if (last) path_owned = null;
+            if (last) path_owned.* = null;
             w.submitOpPart(op_path, self.sink(), .{ .ticket = ticket.?, .host_bytes = n, .logical_bytes = n }, part, kind);
         }
         return parts.size;
@@ -278,9 +315,19 @@ pub const Fs = struct {
     // ── accounting ──
 
     /// The volume's free bytes expressed in logical file bytes: the layer holds `physical` bytes where the files hold
-    /// `logical`.
+    /// `logical`. Both are read under a single VFS lock so concurrent writes cannot skew them.
     pub fn freeAsFiles(self: *const Fs, free: u64) u64 {
-        return (free +| self.vfs.physicalBytes()) -| self.vfs.logicalBytes();
+        return self.freeAsFilesWith(free, 0);
+    }
+
+    /// Same as `freeAsFiles`, adding `held_logical` (e.g. the tier's own `total_bytes`) BEFORE subtracting `logical`
+    /// so deduplicated layers where `logical > free + physical` do not clamp `freeAsFiles` to 0 and over-report space.
+    pub fn freeAsFilesWith(self: *const Fs, free: u64, held_logical: u64) u64 {
+        const sp = self.vfs.spaceBytes();
+        const total: u128 = @as(u128, free) + @as(u128, sp.physical) + @as(u128, held_logical);
+        const logical: u128 = @as(u128, sp.logical);
+        if (total <= logical) return 0;
+        return @intCast(@min(total - logical, std.math.maxInt(u64)));
     }
 
     /// Gives the volume back the layer's dead bytes.
