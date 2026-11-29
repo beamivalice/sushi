@@ -2467,7 +2467,6 @@ test "an image turn persists its WHOLE turn to the SSD tier, image rows included
         {
             var hc = HotPrefixCache.initWithMem(testing.allocator, 4, arm.mem);
             hc.ssd_first = arm.ssd_first;
-            hc.hybrid = arm.cps != null;
             hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "fp-media", 0, 1024);
             defer hc.deinit();
             var cache = try KVCache.init(testing.allocator, 3);
@@ -2495,7 +2494,6 @@ test "an image turn persists its WHOLE turn to the SSD tier, image rows included
         }) |ask| {
             var hc2 = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
             hc2.ssd_first = arm.ssd_first;
-            hc2.hybrid = arm.cps != null;
             hc2.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "fp-media", 0, 1024);
             defer hc2.deinit();
             try testing.expectEqual(@as(usize, 1), hc2.disk.?.entryCount());
@@ -2964,4 +2962,103 @@ test "live_points: flush returns empty when disk is null and guards covered > to
     try testing.expectEqual(@as(usize, 1), f1.points);
     try testing.expectEqual(@as(usize, 520), f1.top);
     try testing.expect(f1.id != null);
+}
+
+test "prefix_cache_commit: concurrent slot commit never hijacks another slot's checked-out entry" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    var p1: [32]u32 = undefined;
+    for (&p1, 0..) |*t, i| t.* = @intCast(10 + i);
+    var c1 = try KVCache.init(testing.allocator, 1);
+    defer c1.deinit();
+    try testFillCache(&c1, s, 1, 32);
+    _ = try hc.commit(&c1, &p1, false);
+
+    // Slot A holds entry 0 checked out.
+    HotPrefixCache.beginCheckout(&hc.entries.items[0], 0xAAAA, .whole);
+
+    // Slot B commits an extension of p1 while Slot A still holds entry 0 checked out:
+    // commitImpl must NOT replace/hijack Slot A's checked-out entry.
+    var p2: [40]u32 = undefined;
+    @memcpy(p2[0..32], &p1);
+    for (p2[32..], 0..) |*t, i| t.* = @intCast(500 + i);
+    var c2 = try KVCache.init(testing.allocator, 1);
+    defer c2.deinit();
+    try testFillCache(&c2, s, 1, 40);
+    hc.commit_slot = 0xBBBB;
+    _ = try hc.commit(&c2, &p2, false);
+
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expect(hc.entries.items[0].checkout != null);
+    try testing.expectEqual(@as(usize, 0xAAAA), hc.entries.items[0].checkout.?.slot);
+    try testing.expect(hc.entries.items[1].checkout == null);
+    try testing.expectEqual(@as(usize, 40), hc.entries.items[1].tokens.len);
+
+    hc.releaseCheckout(0xAAAA, "test");
+}
+
+test "prefix_cache_commit: mergeCheckpointLists filters zero-byte released checkpoints" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var src = pcBuildHybrid(s, 3.0, 4.0);
+    defer pcFreeHybrid(&src);
+
+    // Build old list with one live checkpoint (pos 128) and one 0-byte released checkpoint (pos 256).
+    const old_cps = try testing.allocator.alloc(SSMCheckpoint, 2);
+    old_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 128, s);
+    old_cps[1] = .{ .pos = 256, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+    old_cps[1].release();
+    try testing.expect(old_cps[1].isReleased());
+    try testing.expectEqual(@as(u64, 0), old_cps[1].released_bytes);
+
+    // New list with one live checkpoint (pos 512).
+    const new_cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+    new_cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &src, 512, s);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.ssm_checkpoint_max = 8;
+    const merged = (try hc.mergeCheckpointLists(old_cps, new_cps)) orelse return error.TestUnexpectedResult;
+    defer {
+        for (merged) |*cp| cp.deinit(testing.allocator);
+        testing.allocator.free(merged);
+    }
+    try testing.expectEqual(@as(usize, 2), merged.len);
+    try testing.expectEqual(@as(usize, 128), merged[0].pos);
+    try testing.expectEqual(@as(usize, 512), merged[1].pos);
+}
+
+test "prefix_cache_commit: spillIdleEntries excludes vision entries from idle budget calculation" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.ssd_first = true;
+
+    // Commit one vision entry (vision_key != 0) and one text entry (vision_key == 0).
+    var p_vis: [32]u32 = undefined;
+    var p_txt: [32]u32 = undefined;
+    for (&p_vis, &p_txt, 0..) |*v, *t, i| {
+        v.* = @intCast(100 + i);
+        t.* = @intCast(200 + i);
+    }
+    var cv = try KVCache.init(testing.allocator, 1);
+    defer cv.deinit();
+    try testFillCache(&cv, s, 1, 32);
+    _ = try hc.commitWithMediaState(&cv, &p_vis, false, 0xDEAD_BEEF, 0, 8, null, null, null, 32);
+
+    var ct = try KVCache.init(testing.allocator, 1);
+    defer ct.deinit();
+    try testFillCache(&ct, s, 1, 32);
+    _ = try hc.commit(&ct, &p_txt, false);
+
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    const txt_bytes = hc.entries.items[1].kv_bytes;
+    // Allow exactly `txt_bytes` of idle text RAM: the vision entry must NOT inflate `idle_bytes` and evict the text entry!
+    hc.ssd_idle_mem = txt_bytes;
+    hc.spillIdleEntries(s);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
 }

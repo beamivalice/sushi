@@ -6,6 +6,7 @@ const trunk_mod = @import("trunk.zig");
 const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
+const disk_format = @import("disk_format.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
 
@@ -208,6 +209,7 @@ pub const SHED_SIM_MAX = prefix_policy.SHED_SIM_MAX;
 /// Price its sliced shape before allocating/copying any multi-GB KV prefix.
 /// Captured aux state already contains the destination's pos % ratio leftover.
 pub fn trimmedCheckpointBytes(list: []const SSMCheckpoint, index: usize) u64 {
+    if (list.len == 0 or index >= list.len) return 0;
     const dst = &list[index];
     const src = &list[list.len - 1];
     var bytes = ssmCheckpointBytes(dst);
@@ -422,13 +424,14 @@ pub fn keepTakenPrefix(self: *HotPrefixCache, e: *Entry, keep: usize) void {
     if (keep >= e.tokens.len) return;
     const tokens = self.allocator.dupe(u32, e.tokens[0..keep]) catch return;
     if (e.ssm_checkpoints) |cps| {
-        const kept = truncateCheckpoints(self.allocator, cps, keep, self.arraysStream()) catch {
+        const kept = truncateCheckpointsCap(self.allocator, cps, e.ssm_checkpoints_cap, keep, self.arraysStream()) catch {
             self.allocator.free(tokens);
             // The slice may already have moved the QSA bank onto a kept checkpoint.
             self.rebillCheckpoints(e, checkpointListBytes(cps));
             return;
         };
         e.ssm_checkpoints = kept;
+        e.ssm_checkpoints_cap = 0;
         self.rebillCheckpoints(e, checkpointListBytes(kept));
     }
     self.allocator.free(e.tokens);
@@ -472,20 +475,27 @@ pub const TruncateCheckpointsError = error{ QsaHistorySliceFailed, CheckpointLis
 
 /// The checkpoints at or below `tl`, the rest freed. The pooled indexer bank lives only on the latest
 /// checkpoint, so it is sliced onto the last KEPT one first; a history-less hybrid entry would make
-/// every later restore a silent miss. On error `cps` stays owned by the caller.
+/// every later restore a silent miss. On error `cps` stays owned by the caller (and unmutated on OOM).
 pub fn truncateCheckpoints(allocator: std.mem.Allocator, cps: []SSMCheckpoint, tl: usize, s: mlx.mlx_stream) TruncateCheckpointsError![]SSMCheckpoint {
+    return truncateCheckpointsCap(allocator, cps, 0, tl, s);
+}
+
+pub fn truncateCheckpointsCap(allocator: std.mem.Allocator, cps: []SSMCheckpoint, cps_cap: usize, tl: usize, s: mlx.mlx_stream) TruncateCheckpointsError![]SSMCheckpoint {
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
     var kept: usize = 0;
     while (kept < cps.len and cps[kept].pos <= tl) kept += 1;
-    if (kept == cps.len) return cps;
+    if (kept == cps.len and cps_cap == 0) return cps;
+    // Allocate the replacement slice BEFORE slicing QSA history so OOM leaves caller's `cps` completely unmutated.
+    const shrunk = allocator.dupe(SSMCheckpoint, cps[0..kept]) catch return error.CheckpointListCopyFailed;
+    errdefer allocator.free(shrunk);
     if (kept > 0 and checkpointHasQsaPooled(&cps[cps.len - 1])) {
-        sliceQsaHistoryOntoCheckpoint(&cps[kept - 1], &cps[cps.len - 1], cps[kept - 1].pos, s) catch
+        sliceQsaHistoryOntoCheckpoint(&shrunk[kept - 1], &cps[cps.len - 1], shrunk[kept - 1].pos, s) catch
             return error.QsaHistorySliceFailed;
     }
-    const shrunk = allocator.dupe(SSMCheckpoint, cps[0..kept]) catch return error.CheckpointListCopyFailed;
     for (cps[kept..]) |*cp| cp.deinit(allocator);
-    allocator.free(cps);
+    const full = disk_format.fullSlice(SSMCheckpoint, cps, cps_cap);
+    if (full.len > 0) allocator.free(full);
     return shrunk;
 }
 
@@ -516,12 +526,13 @@ pub fn retainNewEntry(self: *HotPrefixCache, entry: Entry) !bool {
     }
     if (self.max_entries != unlimited_entries and self.entries.items.len >= self.max_entries) return self.declineIncoming(&incoming, "count cap");
     if (incoming.ssm_checkpoints) |cps| {
-        if (self.takeCpsIfQsaBank(cps)) |kept| {
+        if (self.takeCpsIfQsaBankCap(cps, incoming.ssm_checkpoints_cap)) |kept| {
             incoming.ssm_checkpoints = kept;
         } else {
             incoming.kv_bytes -= incoming.ssm_bytes;
             incoming.ssm_bytes = 0;
             incoming.ssm_checkpoints = null;
+            incoming.ssm_checkpoints_cap = 0;
         }
     }
     try self.entries.append(self.allocator, incoming);
@@ -546,10 +557,19 @@ pub fn declineIncoming(self: *HotPrefixCache, incoming: *Entry, cap: []const u8)
 
 pub fn shedCheckpointsToFit(self: *HotPrefixCache) void {
     if (self.max_kv_bytes == 0 or self.current_kv_bytes <= self.max_kv_bytes) return;
-    if (self.entries.items.len == 0) return;
-    const newest = &self.entries.items[prefix_policy.newestIndex(Entry, self.entries.items, .first).?];
+    // Never mutate a checked-out entry (its slot owns its buffers/checkpoints); pick the newest idle entry.
+    var newest_idx: ?usize = null;
+    var newest_used: u64 = 0;
+    for (self.entries.items, 0..) |*e, i| {
+        if (e.checkout != null) continue;
+        if (newest_idx == null or e.last_used > newest_used) {
+            newest_used = e.last_used;
+            newest_idx = i;
+        }
+    }
+    const newest = &self.entries.items[newest_idx orelse return];
     self.shedRingCheckpoints(newest);
-    const cps = newest.ssm_checkpoints orelse return;
+    var cps = newest.ssm_checkpoints orelse return;
     var n = cps.len;
     var shed: usize = 0;
     while (n > 1 and self.current_kv_bytes > self.max_kv_bytes) {
@@ -564,27 +584,29 @@ pub fn shedCheckpointsToFit(self: *HotPrefixCache) void {
         cps[drop].deinit(self.allocator);
         var k = drop;
         while (k + 1 < n) : (k += 1) cps[k] = cps[k + 1];
+        // Zero the vacated slot so no live checkpoint alias can survive past `n - 1`.
+        cps[n - 1] = .{ .pos = 0, .layers = &.{} };
         n -= 1;
         shed += 1;
         // What the kept checkpoints hold, the bank a slice moved onto the one below included.
         self.rebillCheckpoints(newest, checkpointListBytes(cps[0..n]));
     }
     if (shed == 0) return;
-    // Shrink-in-place realloc cannot practically fail; if it somehow
-    // does, the deinit'd tail stubs (pos 0, zero layers) stay in the
-    // slice — `highestCheckpointAtOrBelow` skips empty checkpoints and a
-    // re-deinit of a stub is a no-op, so they are inert.
-    newest.ssm_checkpoints = self.allocator.realloc(cps, n) catch cps;
-    if (self.takeCpsIfQsaBank(newest.ssm_checkpoints.?)) |kept| {
-        newest.ssm_checkpoints = kept;
-        n = kept.len;
-    } else {
-        const leftover = newest.ssm_bytes;
-        newest.ssm_checkpoints = null;
-        newest.ssm_bytes = 0;
-        newest.kv_bytes -|= leftover;
-        self.current_kv_bytes -|= leftover;
-        n = 0;
+    disk_format.shrinkOwned(SSMCheckpoint, self.allocator, &cps, &newest.ssm_checkpoints_cap, n);
+    newest.ssm_checkpoints = if (cps.len > 0) cps else null;
+    if (newest.ssm_checkpoints) |kept_in| {
+        if (self.takeCpsIfQsaBankCap(kept_in, newest.ssm_checkpoints_cap)) |kept| {
+            newest.ssm_checkpoints = kept;
+            n = kept.len;
+        } else {
+            const leftover = newest.ssm_bytes;
+            newest.ssm_checkpoints = null;
+            newest.ssm_checkpoints_cap = 0;
+            newest.ssm_bytes = 0;
+            newest.kv_bytes -|= leftover;
+            self.current_kv_bytes -|= leftover;
+            n = 0;
+        }
     }
     log.info("  [hot-cache] shed {d} checkpoints to fit the byte budget ({d} kept)\n", .{ shed, n });
 }
@@ -640,7 +662,12 @@ pub fn evictOneLru(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64
 /// Frees at least `need` bytes from the LRU victim: trimmed to the last restore point that leaves it
 /// small enough, else evicted whole. False when nothing was evictable (the budget loops' exit).
 pub fn reclaimFromLru(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64, need: u64) bool {
-    const idx = self.lruIndexExcluding(null, incoming_key) orelse return false;
+    return self.reclaimFromLruProtecting(reason, incoming_key, null, need);
+}
+
+/// `reclaimFromLru`, skipping the entry whose `last_used` equals `protect` (e.g. a just-replaced entry).
+pub fn reclaimFromLruProtecting(self: *HotPrefixCache, reason: []const u8, incoming_key: ?u64, protect: ?u64, need: u64) bool {
+    const idx = self.lruIndexExcluding(protect, incoming_key) orelse return false;
     const before = self.current_kv_bytes;
     const why = self.trimVictim(idx, reason, need) orelse {
         if (self.current_kv_bytes < before) return true;
@@ -702,7 +729,7 @@ pub fn trimVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, need: u
     };
     var new_cps: ?[]SSMCheckpoint = null;
     if (e.ssm_checkpoints) |cps| {
-        new_cps = truncateCheckpoints(self.allocator, cps, tl, self.arraysStream()) catch |err| {
+        new_cps = truncateCheckpointsCap(self.allocator, cps, e.ssm_checkpoints_cap, tl, self.arraysStream()) catch |err| {
             self.allocator.free(tokens);
             snap.deinit();
             // The slice may already have moved the QSA bank onto a kept checkpoint.
@@ -722,6 +749,7 @@ pub fn trimVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, need: u
     e.snapshot.deinit();
     e.snapshot = snap;
     e.ssm_checkpoints = new_cps;
+    e.ssm_checkpoints_cap = 0;
     e.ssm_bytes = ssm;
     if (e.dflash) |*d| d.deinit();
     e.dflash = null;

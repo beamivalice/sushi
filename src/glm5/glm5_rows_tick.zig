@@ -10,6 +10,7 @@ const generate_mod = @import("../generate.zig");
 const glm5_generate = @import("glm5_generate.zig");
 const model_mod = @import("../model.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
+const prefix_policy = @import("../prefix_policy.zig");
 const glm5_prefix = @import("glm5_prefix.zig");
 const metrics_mod = @import("../metrics.zig");
 const model_registry_mod = @import("../model_registry.zig");
@@ -58,6 +59,8 @@ test "a streamed GLM load leaves a found assistant unloaded and refuses an asked
 /// SSD tier shares every row through the newest checkpoint, read by the flush after the response.
 /// Ownership of `cps` passes to the cache.
 pub fn commitGlmSlot(hc: *prefix_cache_mod.HotPrefixCache, slot: *Slot, request: *const glm5_forward_mod.Request, tokens: []const u32, cps_opt: ?[]trunk_mod.SSMCheckpoint, dflash: ?prefix_cache_mod.DflashCommit, prompt_len: usize) void {
+    // Always consume any pre-staged commit metadata up front so early returns never leak it to a later commit.
+    const staged_meta = hc.takeCommitMeta();
     const cps_all = cps_opt orelse return;
     const s = arch_handle.trunk(slot.model.handle.?).s;
     // The rows are chosen before the copy: only what the RAM tier keeps, never a full copy followed by a trim.
@@ -87,7 +90,14 @@ pub fn commitGlmSlot(hc: *prefix_cache_mod.HotPrefixCache, slot: *Slot, request:
         return;
     }
     const n_cps = cps.len;
-    const st = glm5_prefix.commitGlmTiers(hc, &slot.cache, tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, cps, ram_rows, disk_rows, dflash, prompt_len) catch |err| {
+    const media = prefix_policy.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, tokens.len);
+    const media_start: ?usize = if (media.start) |ms| @as(usize, ms) else null;
+    hc.commit_end_note = staged_meta.end_note;
+    hc.commit_restored = slot.restored_disk;
+    hc.commit_media_chain = slot.media_chain;
+    hc.commit_slot = @intFromPtr(slot);
+    const st = glm5_prefix.commitGlmTiers(hc, &slot.cache, tokens, slot.has_tools, media.key, slot.cache_key, media_start, cps, ram_rows, disk_rows, dflash, prompt_len) catch |err| {
+        _ = hc.takeCommitMeta();
         log.warn("[hot-cache] commit failed: {s}\n", .{@errorName(err)});
         return;
     };

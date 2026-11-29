@@ -2395,3 +2395,133 @@ test "prefix_cache_evict: trimVictim handles empty ssm_checkpoints slice without
     const why = hc.trimVictim(0, "test", snap_bytes / 2);
     try testing.expect(why != null);
 }
+
+test "prefix_cache_evict: shedCheckpointsToFit survives shrink failure without double-free and skips checked-out entries" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    // Custom allocator whose shrink/remap/alloc fail when armed, while GPA verifies exact backing size on free.
+    const NoShrink = struct {
+        backing: std.mem.Allocator,
+        fail: bool = false,
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{
+                .alloc = allocFn,
+                .resize = resizeFn,
+                .remap = remapFn,
+                .free = freeFn,
+            } };
+        }
+        fn allocFn(ctx: *anyopaque, n: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return null;
+            return self.backing.rawAlloc(n, alignment, ra);
+        }
+        fn resizeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return false;
+            return self.backing.rawResize(buf, alignment, new_len, ra);
+        }
+        fn remapFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail) return null;
+            return self.backing.rawRemap(buf, alignment, new_len, ra);
+        }
+        fn freeFn(ctx: *anyopaque, buf: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(buf, alignment, ra);
+        }
+    };
+    var ns: NoShrink = .{ .backing = testing.allocator };
+    const a = ns.allocator();
+
+    var hc = HotPrefixCache.initWithMem(a, 4, 0);
+    defer {
+        ns.fail = false;
+        hc.deinit();
+    }
+
+    var src = pcBuildHybrid(s, 1.0, 2.0);
+    defer pcFreeHybrid(&src);
+
+    // Entry 0 (unchecked out, 3 checkpoints): shedding under shrink OOM must zero vacated slots and track cap cleanly.
+    const cps0 = try a.alloc(SSMCheckpoint, 3);
+    for (cps0, 0..) |*cp, i| cp.* = try trunk_mod.captureSsmCheckpoint(a, &src, (i + 1) * 128, s);
+    const cp_bytes = ssmCheckpointBytes(&cps0[0]);
+    try hc.entries.append(a, .{
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = kv_quant.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 3 * cp_bytes,
+        .ssm_checkpoints = cps0,
+        .ssm_bytes = 3 * cp_bytes,
+    });
+
+    // Entry 1 (checked out, 3 checkpoints): shedCheckpointsToFit must NEVER mutate a checked-out entry.
+    const cps1 = try a.alloc(SSMCheckpoint, 3);
+    for (cps1, 0..) |*cp, i| cp.* = try trunk_mod.captureSsmCheckpoint(a, &src, (i + 1) * 128, s);
+    try hc.entries.append(a, .{
+        .tokens = try a.dupe(u32, &.{ 9, 8, 7, 6 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = kv_quant.KVQuantConfig.dense },
+        .last_used = 2,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 3 * cp_bytes,
+        .ssm_checkpoints = cps1,
+        .ssm_bytes = 3 * cp_bytes,
+    });
+    HotPrefixCache.beginCheckout(&hc.entries.items[1], 0x5107, .whole);
+    hc.current_kv_bytes = 6 * cp_bytes;
+    hc.max_kv_bytes = 4 * cp_bytes;
+
+    // Arm allocator failure and shed all checkpoints we can: entry 0 drops 2 (down to newest 1), entry 1 untouched (3).
+    ns.fail = true;
+    hc.shedCheckpointsToFit();
+    ns.fail = false;
+
+    try testing.expectEqual(4 * cp_bytes, hc.current_kv_bytes);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items[0].ssm_checkpoints.?.len);
+    try testing.expectEqual(@as(usize, 384), hc.entries.items[0].ssm_checkpoints.?[0].pos);
+    try testing.expectEqual(@as(usize, 3), hc.entries.items[0].ssm_checkpoints_cap);
+    try testing.expectEqual(@as(usize, 3), hc.entries.items[1].ssm_checkpoints.?.len);
+}
+
+test "prefix_cache_evict: HotCacheGauge excludes checked-out entries from reclaimable bytes" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    var c1 = try KVCache.init(testing.allocator, 1);
+    defer c1.deinit();
+    try testFillCache(&c1, s, 1, 300);
+    var p1: [300]u32 = undefined;
+    for (&p1, 0..) |*t, i| t.* = @intCast(100 + i);
+    _ = try hc.commit(&c1, &p1, false);
+
+    var c2 = try KVCache.init(testing.allocator, 1);
+    defer c2.deinit();
+    try testFillCache(&c2, s, 1, 300);
+    var p2: [300]u32 = undefined;
+    for (&p2, 0..) |*t, i| t.* = @intCast(2000 + i);
+    _ = try hc.commit(&c2, &p2, false);
+
+    const b0 = hc.entries.items[0].kv_bytes;
+    const b1 = hc.entries.items[1].kv_bytes;
+    try testing.expect(b0 > 0 and b1 > 0);
+    try testing.expectEqual(b0 + b1, hc.evictableBytes());
+
+    // Check out entry 0: it is pinned by a live slot, so admission must only count entry 1 as reclaimable.
+    HotPrefixCache.beginCheckout(&hc.entries.items[0], 0xCAFE, .whole);
+    try testing.expectEqual(b1, hc.evictableBytes());
+
+    var gauge: pc.HotCacheGauge = .{};
+    defer gauge.reset(testing.allocator);
+    gauge.publish(testing.allocator, testing.io, &hc);
+    const unrelated: [300]u32 = @splat(999_999);
+    try testing.expectEqual(b1, gauge.reclaimableFor(testing.io, &unrelated));
+    // Prompt matching entry 1 leaves 0 reclaimable (entry 0 is checked out, entry 1 is matched by this prompt).
+    try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &p2));
+}
