@@ -307,10 +307,8 @@ fn releaseParked(entry: *model_registry.LoadedModel) void {
 pub fn syncParked(entry: *model_registry.LoadedModel) void {
     const config = entry.config orelse return;
     const l = config.static_ledger orelse return;
-    const was = l.of(.parked);
     const now = parkedBytes(entry);
-    if (was == now) return;
-    l.replace(&.{.{ .parked, was }}, .parked, now);
+    if (!l.setLine(.parked, now)) return;
     l.publish();
 }
 
@@ -363,11 +361,10 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     const l = config.static_ledger orelse return;
     const r = slot.ledger orelse return;
     slot.ledger = null;
-    l.release(.media, r.media);
     const was = l.of(.parked);
     const held = parkedBytes(slot.model);
     if (held > r.state() +| was) log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
-    l.replace(&.{ .{ .state, r.state() }, .{ .parked, was } }, .parked, held);
+    l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
     const committed = l.snapshot().committed;
     l.publish();
     log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb() });

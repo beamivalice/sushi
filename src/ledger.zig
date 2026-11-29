@@ -182,18 +182,62 @@ pub const Ledger = struct {
         l.total.store(tot, .seq_cst);
     }
 
+    /// Replaces `line`'s value with `bytes` atomically under the seqlock, adjusting `total` by the delta.
+    /// Returns true if the line changed.
+    pub fn setLine(l: *Ledger, line: Line, bytes: u64) bool {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        const idx = @intFromEnum(line);
+        const prev = l.by_line[idx].load(.monotonic);
+        if (prev == bytes) return false;
+        const prev_total = l.total.load(.monotonic);
+        std.debug.assert(prev_total >= prev);
+        l.by_line[idx].store(bytes, .seq_cst);
+        l.total.store(prev_total - prev + bytes, .seq_cst);
+        return true;
+    }
+
+    /// Drops every `(line, bytes)` in `from` and sets `to` to `bytes` atomically in one step.
+    /// Unlike `replace`, `to`'s previous value is read under the lock so concurrent `.parked` updates cannot race.
+    pub fn replaceLine(l: *Ledger, from: []const struct { Line, u64 }, to: Line, bytes: u64) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        var vals: [lines]u64 = undefined;
+        for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
+        var tot = l.total.load(.monotonic);
+        for (from) |f| {
+            const idx = @intFromEnum(f[0]);
+            std.debug.assert(vals[idx] >= f[1]);
+            vals[idx] -= f[1];
+            std.debug.assert(tot >= f[1]);
+            tot -= f[1];
+        }
+        const to_idx = @intFromEnum(to);
+        std.debug.assert(tot >= vals[to_idx]);
+        tot = tot - vals[to_idx] + bytes;
+        vals[to_idx] = bytes;
+        for (vals, &l.by_line) |v, *line| {
+            if (line.load(.monotonic) != v) line.store(v, .seq_cst);
+        }
+        l.total.store(tot, .seq_cst);
+    }
+
     /// The load holds its budget whole from its seal (D90): `seen` is what the engine's active count holds of its
     /// model bill there. Every reading outside it then counts the rest (`unseenBeside`).
     pub fn holdWhole(l: *Ledger, seen: u64) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
         l.seen = seen;
-        l.publish();
+        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
     }
 
     /// What of the budget the engine's active count does not show now: the budget less the model bill it counts and
     /// the parked state, which its pool holds. A running request's state is counted beside it (D91). Call after
-    /// `parked` moves; one writer, the inference thread.
+    /// `parked` moves; safe from any thread.
     pub fn publish(l: *Ledger) void {
-        l.setUnseen(l.budget() -| l.seen -| l.of(.parked));
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
     }
 
     /// What this load adds to a reading outside it (`unseenBeside`).
@@ -203,16 +247,20 @@ pub const Ledger = struct {
 
     /// The load ends: readings count it no more.
     pub fn letGo(l: *Ledger) void {
-        l.setUnseen(0);
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        l.setUnseenLocked(0);
     }
 
-    // The sum moves first on a rise and last on a fall, so `unseenBeside` errs high between the two.
-    fn setUnseen(l: *Ledger, bytes: u64) void {
-        const was = l.unseen.load(.acquire);
+    // Caller holds `writeLock`, serializing `l.unseen` against concurrent `publish`/`letGo` so `unseen_total`
+    // can never double-add or double-subtract. The sum moves first on a rise and last on a fall, so `unseenBeside`
+    // errs high between the two.
+    fn setUnseenLocked(l: *Ledger, bytes: u64) void {
+        const was = l.unseen.load(.monotonic);
         if (bytes > was) {
             _ = unseen_total.fetchAdd(bytes - was, .acq_rel);
             l.unseen.store(bytes, .release);
-        } else {
+        } else if (bytes < was) {
             l.unseen.store(bytes, .release);
             _ = unseen_total.fetchSub(was - bytes, .acq_rel);
         }
@@ -612,4 +660,75 @@ test "snapshot never observes a torn line sum or a mid-replace dip under concurr
     try t.expectEqual(@as(u64, 0), dipped.load(.acquire));
     try t.expectEqual(@as(u64, 8_000), l.committed());
     try t.expectEqual(@as(u64, 2_000), l.of(.parked));
+}
+
+test "concurrent setLine, replaceLine and publish never underflow total or global unseen_total" {
+    const t = std.testing;
+    const base_unseen = unseenBeside(null);
+    var l: Ledger = .{};
+    l.setBudget(20_000);
+    try l.reserve(.weights, 6_000, null);
+    l.holdWhole(6_000);
+    defer l.letGo();
+
+    var stop = std.atomic.Value(bool).init(false);
+    var torn = std.atomic.Value(u64).init(0);
+
+    const Syncer = struct {
+        fn run(ledger: *Ledger, done: *const std.atomic.Value(bool)) void {
+            var i: u64 = 0;
+            while (!done.load(.acquire)) : (i += 1) {
+                const parked: u64 = (i % 5) * 500;
+                _ = ledger.setLine(.parked, parked);
+                ledger.publish();
+            }
+        }
+    };
+    const Requester = struct {
+        fn run(ledger: *Ledger, done: *std.atomic.Value(bool)) void {
+            defer done.store(true, .release);
+            var i: u64 = 0;
+            while (i < 25_000) : (i += 1) {
+                ledger.reserveMany(&.{ .{ .state, 1_500 }, .{ .media, 500 } }, null) catch continue;
+                ledger.replaceLine(&.{ .{ .state, 1_500 }, .{ .media, 500 } }, .parked, (i % 4) * 500);
+                ledger.publish();
+            }
+        }
+    };
+    const Reader = struct {
+        fn run(ledger: *const Ledger, done: *const std.atomic.Value(bool), torn_out: *std.atomic.Value(u64)) void {
+            while (!done.load(.acquire)) {
+                const s = ledger.snapshot();
+                var sum: u64 = 0;
+                for (s.by_line) |b| sum += b;
+                if (sum != s.committed) _ = torn_out.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    const req = try std.Thread.spawn(.{}, Requester.run, .{ &l, &stop });
+    var syncer: ?std.Thread = null;
+    var reader: ?std.Thread = null;
+    errdefer {
+        stop.store(true, .release);
+        if (reader) |r| r.join();
+        if (syncer) |s| s.join();
+        req.join();
+    }
+    syncer = try std.Thread.spawn(.{}, Syncer.run, .{ &l, &stop });
+    reader = try std.Thread.spawn(.{}, Reader.run, .{ &l, &stop, &torn });
+    req.join();
+    syncer.?.join();
+    reader.?.join();
+
+    try t.expectEqual(@as(u64, 0), torn.load(.acquire));
+    const s = l.snapshot();
+    var sum: u64 = 0;
+    for (s.by_line) |b| sum += b;
+    try t.expectEqual(s.committed, sum);
+    try t.expectEqual(@as(u64, 6_000), s.of(.weights));
+    try t.expectEqual(@as(u64, 0), s.of(.state));
+    try t.expectEqual(@as(u64, 0), s.of(.media));
+    l.letGo();
+    try t.expectEqual(base_unseen, unseenBeside(null));
 }
