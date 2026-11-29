@@ -61,13 +61,13 @@ pub fn write(
     base: usize,
     s: mlx.mlx_stream,
 ) Written {
-    const d = &hc.disk.?;
+    const d = if (hc.disk) |*dd| dd else return .{ .bytes = 0, .id = null };
     const before = d.point_bytes_written;
     d.rows_base = @intCast(@min(base, std.math.maxInt(u32)));
     defer d.rows_base = std.math.maxInt(u32);
     hc.commit_media_chain = media_chain;
     hc.writeThroughHybrid(kv_entries, config, tokens, has_tools, media, restored, cps, &.{}, std.math.maxInt(u64), s);
-    return .{ .bytes = d.point_bytes_written - before, .id = d.last_store_id };
+    return .{ .bytes = d.point_bytes_written -| before, .id = d.last_store_id };
 }
 
 /// A live record's text and media, as a flush labels the points it writes.
@@ -92,14 +92,16 @@ pub const Flushed = struct { points: usize = 0, top: usize = 0, bytes: u64 = 0, 
 /// with a line.
 pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record, covered: usize, layers: u32, quant: kv_quant.KVQuantConfig, s: mlx.mlx_stream, comptime tag: []const u8) Flushed {
     const log = @import("log.zig");
+    const d = if (hc.disk) |*dd| dd else return .{};
     const allocator = hc.allocator;
+    const cap = @min(covered, rec.tokens.len);
     var cps: std.ArrayList(trunk.SSMCheckpoint) = .empty;
     defer {
         for (cps.items) |*cp| cp.deinit(allocator);
         cps.deinit(allocator);
     }
     for (points) |*p| {
-        if (onDisk(p.disk_id, p.pos, &hc.disk.?) or p.pos < kv_disk_cache.MIN_PERSIST_TOKENS or p.pos > covered) continue;
+        if (onDisk(p.disk_id, p.pos, d) or p.pos < kv_disk_cache.MIN_PERSIST_TOKENS or p.pos > cap) continue;
         var cp = ctx.capture(allocator, p) catch |err| {
             log.warn("  " ++ tag ++ " live point at {d} not flushed: {s}\n", .{ p.pos, @errorName(err) });
             continue;
@@ -110,6 +112,22 @@ pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record,
         };
     }
     if (cps.items.len == 0) return .{};
+    std.sort.insertion(trunk.SSMCheckpoint, cps.items, {}, struct {
+        fn lt(_: void, a: trunk.SSMCheckpoint, b: trunk.SSMCheckpoint) bool {
+            return a.pos < b.pos;
+        }
+    }.lt);
+    var kept: usize = 0;
+    for (cps.items) |cp| {
+        if (kept > 0 and cps.items[kept - 1].pos == cp.pos) {
+            cps.items[kept - 1].deinit(allocator);
+            cps.items[kept - 1] = cp;
+        } else {
+            cps.items[kept] = cp;
+            kept += 1;
+        }
+    }
+    cps.items.len = kept;
     const top = cps.items[cps.items.len - 1].pos;
     var cache = trunk.KVCache.initWithConfig(allocator, layers, quant) catch return .{};
     defer cache.deinit();
@@ -120,6 +138,6 @@ pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record,
     };
     const media = pc.truncatedMediaKey(rec.media_chain, rec.vision_key, rec.media_start, top);
     const w = write(hc, cache.entries, cache.config, rec.tokens[0..top], rec.has_tools, media, rec.media_chain, rec.restored, cps.items, rec.base, s);
-    if (w.id) |id| markOnDisk(points, &hc.disk.?, id);
+    if (w.id) |id| markOnDisk(points, d, id);
     return .{ .points = cps.items.len, .top = top, .bytes = w.bytes, .id = w.id };
 }
