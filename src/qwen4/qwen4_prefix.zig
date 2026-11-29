@@ -70,7 +70,9 @@ pub fn adoptSpecHead(xfm: *trunk_mod.Trunk, plan: pc.SpecAdopt, snap: *const pc.
         },
         .skip, .kv_only => return null,
     };
+    const had_error = mlx.errorPending();
     qwen4_forward.qwen4MtpAdopt(xfm, &snap.snapshot, &snap.head_aux.?, snap.head_marks.slice(), snap.head_pos_base, want) catch |err| {
+        mlx.dropLatchedErrorUnless(had_error);
         log.warn("  [qwen4] MTP head restore declined ({s}) — head starts blind\n", .{@errorName(err)});
         return null;
     };
