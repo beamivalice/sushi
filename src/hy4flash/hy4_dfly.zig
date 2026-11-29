@@ -81,8 +81,7 @@ pub const Drafter = struct {
             };
         }
         const hc = p ++ "hidden_correction.";
-        m.keep_hidden = true;
-        return .{
+        const out: Drafter = .{
             .gpa = gpa,
             .layers = layers,
             .enorm = try get(w, p ++ "mtp_fusion.enorm.weight", .{}),
@@ -96,6 +95,8 @@ pub const Drafter = struct {
             .conf_b = try get(w, p ++ "confidence_head.proj.bias", .{}),
             .final_norm = try get(w, p ++ "final_norm.weight", .{}),
         };
+        m.keep_hidden = true;
+        return out;
     }
 
     pub fn deinit(self: *Drafter) void {
@@ -240,7 +241,7 @@ pub const Drafter = struct {
         if (n == 1) {
             const lent = m.lend(reqs[0]);
             defer lent.end();
-            out_drafts[0] = try self.draft(m, t1s[0]);
+            out_drafts[0] = try self.draftLimit(m, t1s[0], n_use);
             return;
         }
         // `blockMask` is causal within each slot's block (`dflash_causal_attn`), so rows `0..n_use` never attend to
@@ -477,8 +478,8 @@ fn greedy(m: *Model, ids: []const u32) !u32 {
     var o: Ops = .{ .s = m.s };
     defer o.deinit();
     if (m.experts) |e| e.beginForward();
+    defer if (m.experts) |e| e.finishForward(ids.len);
     const logits = try o.own(try m.forwardReadout(ids, .last));
-    if (m.experts) |e| e.finishForward(ids.len);
     const am = try o.slot();
     try mlx.check(mlx.mlx_argmax_axis(am, logits, 1, false, o.s));
     const best = try o.contiguous(try o.cast(am.*, .uint32));

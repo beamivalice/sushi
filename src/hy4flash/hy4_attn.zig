@@ -217,7 +217,7 @@ const tile_close: [:0]const u8 =
     \\    }
     \\  }
     \\}
-    \\if (soft && sub == 0) rl[hh] = 1.0f / lsum;
+    \\if (soft && sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\if (work && !rsg) {
     \\  #pragma clang loop unroll(full)
@@ -482,8 +482,8 @@ const simd_body: [:0]const u8 =
     \\    #pragma clang loop unroll(full)
     \\    for (int off = 8; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
     \\    const float mn = metal::max(m, tmax);
-    \\    const float corr = metal::exp2(m - mn);
-    \\    const float p = metal::exp2(v - mn);
+    \\    const float corr = (m > -INFINITY) ? metal::exp2(m - mn) : 0.0f;
+    \\    const float p = (v > -INFINITY) ? metal::exp2(v - mn) : 0.0f;
     \\    pf[hh * PF_STR + sub] = p;
     \\    float psum = p;
     \\    #pragma clang loop unroll(full)
@@ -515,7 +515,7 @@ const simd_body: [:0]const u8 =
     \\    }
     \\  }
     \\}
-    \\if (soft && sub == 0) rl[hh] = 1.0f / lsum;
+    \\if (soft && sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\if (work) {
     \\  #pragma clang loop unroll(full)
@@ -1072,5 +1072,62 @@ test "hy4 attn outliers: release shapes with large query outliers, constant-sign
         const simd = device.withProfile(device.simdOnly());
         defer simd.end();
         try outlierCells(es);
+    }
+}
+
+test "hy4 attn: non-NAX SIMD and NAX picks stay finite when sink is -inf and tile 0 is fully masked" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = mlx.engine.stream();
+    const scope = mlx.engine.enter(es);
+    defer scope.end();
+    const exact = mlx.engine.exactF32();
+    defer exact.end();
+    const runCheck = struct {
+        fn check(s: mlx.mlx_stream) !void {
+            var prng = std.Random.DefaultPrng.init(0x51ad_0001);
+            const rnd = prng.random();
+            var o: Ops = .{ .s = s };
+            defer o.deinit();
+            // 32 pick slots: tile 0 (0..15) all masked, tile 1 (16..31) valid; plus a second case with all 32 masked.
+            const h: c_int = 16;
+            const lat: c_int = 512;
+            const rope_d: c_int = 64;
+            const t: c_int = 2;
+            const n: c_int = 32;
+            const x = try Host.init(rnd, h, lat, rope_d, t, n, 1.0, false);
+            defer x.deinit();
+            for (x.sinks) |*sv| sv.* = -std.math.inf(f32);
+            const arr = try x.arrays(&o, true);
+            var rows_data: [64]u32 = undefined;
+            var keep_data: [64]bool = undefined;
+            for (0..32) |j| {
+                // Row 0: tile 0 (0..15) masked, tile 1 (16..31) kept. Row 1: all masked.
+                rows_data[j] = @intCast(j);
+                keep_data[j] = j >= 16;
+                rows_data[32 + j] = @intCast(j);
+                keep_data[32 + j] = false;
+            }
+            const rows_arr = try o.own(try mlx.newData(rows_data[0..].ptr, &.{ t, 32 }, .uint32));
+            const keep_arr = try o.own(try mlx.newData(keep_data[0..].ptr, &.{ t, 32 }, .bool_));
+            const got = try hostF32(&o, try o.own(try picks(s, arr.q, arr.keys, rows_arr, keep_arr, arr.sinks, 1.0 / 16.0, 0)));
+            for (got) |v| try testing.expect(!std.math.isNan(v) and !std.math.isInf(v));
+            // Row 1 (all masked with -inf sink) must be exactly zero.
+            const hl: usize = @intCast(h);
+            const lu: usize = @intCast(lat);
+            for (0..hl) |hi| {
+                const off = (hi * 2 + 1) * lu;
+                for (got[off .. off + lu]) |v| try testing.expectEqual(@as(f32, 0.0), v);
+            }
+        }
+    }.check;
+    try runCheck(es);
+    if (nax_gate.verifyQmmNaxAvailable()) {
+        const device = @import("sushi_exl3").device;
+        const simd = device.withProfile(device.simdOnly());
+        defer simd.end();
+        try runCheck(es);
     }
 }

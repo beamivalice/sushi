@@ -254,10 +254,19 @@ test "hy4 ledger: an image request re-sent at the max_tokens its refusal named i
         try testing.expectEqual(named, refused.fitting_max_tokens);
         // The re-send is admitted, or held for the running request to end and then admitted.
         try testing.expect(static_bill.check(&ld.config, seq, named, probe) == .proceed);
-        const resend = try pendingSlot(&sv, &img.prompt, named, try img.media(ld));
-        defer ended(&sv, resend);
+        const resend = if (beside)
+            try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = &img.prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = named, .deferred_media = try img.media(ld) })
+        else
+            try pendingSlot(&sv, &img.prompt, named, try img.media(ld));
+        var resend_queued = beside;
+        defer {
+            if (resend_queued and sv.sch.pending.items.len > 0) _ = sv.sch.pending.orderedRemove(0);
+            ended(&sv, resend);
+        }
         if (beside) {
             try testing.expectEqual(@as(usize, 0), @import("../slot_admission.zig").memoryAdmitCount(&sv.sch, &.{0}));
+            _ = sv.sch.pending.orderedRemove(0);
+            resend_queued = false;
             ended(&sv, runner.?);
             runner = null;
             sv.sch.live_hold = .{};
@@ -516,6 +525,7 @@ fn sealedTight(ld: *Load, comptime C: type, dir: []const u8, ctx: u32) !Tight {
     l.setBudget(l.budget() - (room - tight));
     ld.config.overrides.ctx = ctx;
     const chunk = try bills.fixStaticPrefillChunk(&ld.config, .{ .room = tight, .arena = measured.arena() });
+    l.terms = bills.ledgerTermsAt(&ld.config, bills.defaultKvBits(&ld.config), chunk).?;
     ld.xfm.config.static_prefill_chunk = chunk;
     ld.xfm.config.pinned_prefill_chunk = chunk;
     try cooler.planLoad(ld.xfm);

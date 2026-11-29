@@ -779,10 +779,11 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
     if (mlx.mlx_array_dtype(gate_up_bank) != .bfloat16 or !mlx.streamIsGpu(s)) return error.Hy4BatchedNeedsBf16BanksOnGpu;
     const round: mlx.mlx_dtype = if (products == .bf16) .bfloat16 else .float32;
     const k: usize = @intCast(g.top_k);
+    if (lat.len == 0 or weights.len != lat.len or sums.len != lat.len) return error.Hy4PicksNotRows;
     var total_rows: usize = 0;
     for (lat) |a| total_rows += @intCast(mlx.getShape(a)[0]);
     const picks = total_rows * k;
-    if (bank_rows.len != picks or experts.len != picks) return error.Hy4PicksNotRows;
+    if (picks == 0 or bank_rows.len != picks or experts.len != picks) return error.Hy4PicksNotRows;
     var o: Ops = .{ .s = s };
     defer o.deinit();
     const l = mlx.getShape(lat[0])[1];
@@ -849,6 +850,10 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
     const out = try o.own(try expert_mv.product(s, down, act_all, planned, @intCast(picks)));
     try mlx.check(mlx.mlx_array_eval(out));
     var q0: c_int = 0;
+    var made: usize = 0;
+    errdefer for (sums[0..made]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
     for (lat, sums) |piece, *sum| {
         const t = mlx.getShape(piece)[0];
         var ob: Ops = .{ .s = s };
@@ -856,6 +861,7 @@ pub fn routedBatched(gpa: std.mem.Allocator, s: mlx.mlx_stream, lat: []const Arr
         const rows = try ob.slice(out, 0, q0 * g.top_k, (q0 + t) * g.top_k);
         const weighted = try ob.binary(.mul, try ob.cast(rows, .float32), try ob.slice(w_all, 0, q0 * g.top_k, (q0 + t) * g.top_k));
         sum.* = try ob.result(try ob.reduce(try ob.reshape(weighted, &.{ t, g.top_k, mlx.getShape(piece)[1] }), 1, false, false));
+        made += 1;
         q0 += t;
     }
 }
@@ -1660,8 +1666,7 @@ fn stackRows(gpa: std.mem.Allocator, o: *Ops, rows: []const Arr) !Arr {
     defer gpa.free(parts);
     for (rows, 0..) |r, i| {
         const sh = mlx.getShape(r);
-        var shape: [3]c_int = .{ 1, sh[0], sh[2] };
-        if (sh.len == 2) shape = .{ 1, sh[0], sh[1] };
+        const shape: [3]c_int = if (sh.len == 2) .{ 1, sh[0], sh[1] } else .{ 1, sh[0], sh[2] };
         parts[i] = try scratch.reshape(try scratch.contiguous(r), &shape);
     }
     return o.own(try Ops.share(try scratch.concat(parts, 0)));
@@ -2029,6 +2034,7 @@ pub fn output(o: *Ops, gated: Arr, w: Attn, g: AttnGeometry, span: ?c_int) !Arr 
 /// the row reads: at or before its own position, and from an earlier group or the own group's own column. A row with
 /// fewer earlier groups than picks picks later ones too, its own among them: read once, not twice.
 pub fn recalledRows(o: *Ops, t: c_int, n: c_int, p0: c_int, recalled: Arr, ratio: c_int) !struct { rows: Arr, keep: Arr } {
+    if (n <= 0 or ratio <= 0) return error.Hy4RowsWidth;
     if (chain_kernels_on and mlx.streamIsGpu(o.s) and mlx.mlx_array_dtype(recalled) == .float32) {
         const r = try hy4_chain.recalledRows(o.s, recalled, p0, n, ratio);
         return .{ .rows = try o.own(r.rows), .keep = try o.own(r.keep) };
@@ -2156,6 +2162,7 @@ pub fn recallAt(o: *Ops, x: Arr, q_resid: Arr, pooled: Arr, w: Indexer, g: Index
     try mlx.check(mlx.mlx_greater_equal(later, try o.reshape(try arange(o, groups), &.{ 1, groups }), own, o.s));
     const masked = try o.slot();
     try mlx.check(mlx.mlx_where(masked, later.*, try o.scalar(-std.math.inf(f32), .float32), logits, o.s));
+    if (take <= 0) return .{ .groups = own, .logits = masked.* };
     const order = try o.slot();
     try mlx.check(mlx.mlx_argpartition_axis(order, try o.unary(.negative, masked.*), take - 1, -1, o.s));
     return .{ .groups = try o.concat(&.{ try o.cast(try o.slice(order.*, 1, 0, take), .float32), own }, 1), .logits = masked.* };
@@ -2211,6 +2218,10 @@ pub fn recalledFromProjected(o: *Ops, q_rows: Arr, hw: Arr, pooled: Arr, g: Inde
     const hw_s = try o.binary(.mul, hw, try o.scalar(scale, .float32));
     const logits = try o.reduce(try o.binary(.mul, relu, try o.reshape(try o.transpose(hw_s, &.{ 1, 0 }), &.{ g.heads, t, 1 })), 0, false, false);
     const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
+    if (take <= 0) {
+        const sel = try recalledRows(o, t, n, p0, own, g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
     const later = try o.slot();
     try mlx.check(mlx.mlx_greater_equal(later, try o.reshape(try arange(o, groups), &.{ 1, groups }), own, o.s));
     const masked = try o.slot();
@@ -2280,6 +2291,11 @@ pub fn recalledPrepared(o: *Ops, idx: IndexIn, r0: c_int, r1: c_int, pooled_grou
     const s0 = r0 - idx.r0;
     const s1 = r1 - idx.r0;
     const take = @min(g.group_topk - 1, pooled_groups);
+    if (take <= 0) {
+        const own = try o.reshape(try o.binary(.floor_div, try arangeFrom(o, p0, t), try o.scalar(@floatFromInt(g.ratio), .float32)), &.{ t, 1 });
+        const sel = try recalledRows(o, t, n, p0, own, g.ratio);
+        return .{ .rows = sel.rows, .keep = sel.keep };
+    }
     const scale = std.math.pow(f32, @floatFromInt(g.heads * g.dim), -0.5);
     const qt = try o.slice(idx.qt, 0, s0, s1);
     const hw = try o.slice(idx.hw, 0, s0, s1);
@@ -3590,4 +3606,24 @@ test "hy4 attention: a grouped product leaves its operands' reference counts whe
     try mlx.check(mlx.engine.matmulGrouped(&res, a_l, b_l, true));
     try testing.expectEqual(before, core.of(a_l).store.refs);
     _ = mlx.mlx_array_free(res);
+}
+
+test "hy4 forward: stackRows handles 2D slices without OOB, recalledRows rejects n<=0, and routedBatched rejects empty inputs" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var o: Ops = .{ .s = s };
+    defer o.deinit();
+    const r0 = try ihcValues(&o, &.{ 4, 8 }, 11, 1.0);
+    const r1 = try ihcValues(&o, &.{ 4, 8 }, 12, 1.0);
+    const stacked = try stackRows(testing.allocator, &o, &.{ r0, r1 });
+    try testing.expectEqualSlices(c_int, &.{ 2, 4, 8 }, mlx.getShape(stacked));
+
+    const rec = try o.own(try mlx.newData(&[_]f32{0.0}, &.{ 1, 1 }, .float32));
+    try testing.expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 0, 0, rec, 4));
+    try testing.expectError(error.Hy4RowsWidth, recalledRows(&o, 1, 4, 0, rec, 0));
+
+    const empty_bank = try o.cast(try ihcValues(&o, &.{ 1, 4, 4 }, 13, 1.0), .bfloat16);
+    var sums: [0]Arr = .{};
+    const g: MoeGeometry = .{ .top_k = 1, .inter = 2, .scale = 1.0, .swiglu_limit = 7.0, .eps = 1e-6 };
+    try testing.expectError(error.Hy4PicksNotRows, routedBatched(testing.allocator, s, &.{}, &.{}, &.{}, &.{}, g, empty_bank, empty_bank, null, &sums));
 }

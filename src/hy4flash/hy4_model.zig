@@ -862,11 +862,12 @@ pub const Model = struct {
             if (i == 0) {
                 self.token_map = try self.gpa.alloc(u32, raw.len);
                 for (raw, self.token_map) |v, *dst| {
+                    if (v < 0) return error.Hy4EngramMapsDiffer;
                     dst.* = @intCast(v);
                     c_max = @max(c_max, dst.*);
                 }
             } else if (raw.len != self.token_map.len or !for (raw, self.token_map) |v, m| {
-                if (@as(u32, @intCast(v)) != m) break false;
+                if (v < 0 or @as(u32, @intCast(v)) != m) break false;
             } else true) {
                 std.log.err("hy_v4_flash: the Engram module at layer {d} maps tokens unlike the one at layer {d}", .{ layer, e.layers[0] });
                 return error.Hy4EngramMapsDiffer;
@@ -1029,7 +1030,9 @@ pub const Model = struct {
         const engram_pf = if (pf_ids) |p| self.startEngramPrefetch(p, ids.len) else null;
         defer if (engram_pf) |pf| pf.finish();
         var hs = try self.embedStreamsWith(ids, image);
-        errdefer _ = mlx.mlx_array_free(hs);
+        errdefer if (hs.ctx != null) {
+            _ = mlx.mlx_array_free(hs);
+        };
         // A layer's rows are appended as it runs, so a forward that fails past its first layer leaves rows no position names.
         errdefer self.reset();
         defer self.dropLastMoeAcc();
@@ -1057,6 +1060,7 @@ pub const Model = struct {
             _ = mlx.mlx_array_free(logits);
         };
         _ = mlx.mlx_array_free(hs);
+        hs = mlx.mlx_array_new();
         try self.submitState(if (readout == .none) null else logits);
         try self.appendHistory(ids);
         req_.pos += ids.len;
@@ -1374,8 +1378,8 @@ pub const Model = struct {
                             .gated = &gated[i],
                         };
                         const lent = self.lend(sg.request);
+                        defer lent.end();
                         front[i] = try self.layerFrontWith(l, fi.h, null, null, 1, p0[i] + 1, p0[i], fi, null);
-                        lent.end();
                         front_made += 1;
                     }
                     gated_joined = try o.concat(gated[0..n], 0);
@@ -1752,8 +1756,8 @@ pub const Model = struct {
                             .gated = &gated[i],
                         };
                         const lent = self.lend(g.request);
+                        defer lent.end();
                         front[i] = try self.layerFrontWith(l, fi.h, null, null, t, p0[i] + t, p0[i], fi, null);
-                        lent.end();
                         front_made += 1;
                     }
                     gated_joined = try o.concat(gated[0..n], 0);
@@ -2521,6 +2525,7 @@ pub const Model = struct {
         }
         req_.history.shrinkRetainingCapacity(p.pos);
         req_.pos = p.pos;
+        self.dropPicks();
         if (req_.last_hidden) |h| _ = mlx.mlx_array_free(h);
         req_.last_hidden = null;
         if (p.hidden) |h| {
@@ -2689,12 +2694,14 @@ pub const Model = struct {
         };
         const b = block orelse return error.Hy4PointMismatch;
         const bs = mlx.getShape(b);
+        if (shape[0] < 0 or bs.len != 2 or bs[0] <= 0 or bs[1] != shape[1] or mlx.mlx_array_dtype(b) != dtype) return error.Hy4PointMismatch;
         const n: usize = @intCast(shape[0]);
+        const cap: usize = @intCast(bs[0]);
         const whole = !sparse or field == 5;
-        if (mlx.mlx_array_dtype(b) != dtype or bs.len != 2 or bs[1] != shape[1]) return error.Hy4PointMismatch;
-        if ((whole and row != 0) or (!sparse and n != @as(usize, @intCast(bs[0]))) or row + n > @as(usize, @intCast(bs[0]))) return error.Hy4PointMismatch;
+        const end = std.math.add(usize, row, n) catch return error.Hy4PointMismatch;
+        if ((whole and row != 0) or (!sparse and n != cap) or end > cap) return error.Hy4PointMismatch;
         const bytes = try mlx.engine.hostWritable(b);
-        const row_bytes = bytes.len / @as(usize, @intCast(bs[0]));
+        const row_bytes = bytes.len / cap;
         return bytes[row * row_bytes ..][0 .. n * row_bytes];
     }
 
@@ -2711,9 +2718,13 @@ pub const Model = struct {
             if (self.layers[l].indexer != null) {
                 const want = [point_arrays]usize{ pos, pos, if (scaled) pos else 0, if (scaled) pos else 0, pos / g, pos % g };
                 if (!std.mem.eql(usize, &want, &got)) return error.Hy4PointMismatch;
+                if (st.rows == null or pos > st.rows.?.cap) return error.Hy4PointMismatch;
                 st.rows.?.used = pos;
-                if (st.pooled) |*p| p.used = pos / g;
-                if (pos % g > 0) st.open = try headRows(st.open_buf.?, pos % g, self.s);
+                if (pos / g > 0) {
+                    if (st.pooled == null or pos / g > st.pooled.?.cap) return error.Hy4PointMismatch;
+                    st.pooled.?.used = pos / g;
+                } else if (st.pooled) |*p| p.used = 0;
+                if (pos % g > 0) st.open = try headRows(st.open_buf orelse return error.Hy4PointMismatch, pos % g, self.s);
                 continue;
             }
             const w = self.config.window;
@@ -3518,7 +3529,7 @@ pub const Model = struct {
         std.hash.autoHash(&h, t);
         std.hash.autoHash(&h, readout);
         var kinds: [2]bool = .{ false, false };
-        for (self.layers, 0..) |L, l| {
+        for (self.layers[0..self.config.layers], 0..) |L, l| {
             const kind = @intFromBool(L.indexer != null);
             if (kinds[kind]) continue;
             kinds[kind] = true;
@@ -3769,22 +3780,18 @@ pub const Model = struct {
                             if (st.k_pe == null) st.k_pe = (try mlx_pages.ringBuffer(&.{ w_len, L.geometry.rope }, .bfloat16, self.s)).array;
                             into_dst = .{ .c_dst = st.c.?, .s_dst = st.c_scales.?, .b_dst = st.c_biases.?, .k_dst = st.k_pe.?, .start_row = p0, .ring_len = w_len };
                         } else if (t <= hy4_latent.append_rows_max) {
-                            var fc = mlx.mlx_array_new();
-                            errdefer _ = mlx.mlx_array_free(fc);
-                            var fs = mlx.mlx_array_new();
-                            errdefer _ = mlx.mlx_array_free(fs);
-                            var fb = mlx.mlx_array_new();
-                            errdefer _ = mlx.mlx_array_free(fb);
-                            var fk = mlx.mlx_array_new();
-                            errdefer _ = mlx.mlx_array_free(fk);
-                            try mlx.check(mlx.engine.freshArray(&fc, &.{ t, words }, .uint32));
-                            try mlx.check(mlx.engine.freshArray(&fs, &.{ t, groups }, .bfloat16));
-                            try mlx.check(mlx.engine.freshArray(&fb, &.{ t, groups }, .bfloat16));
-                            try mlx.check(mlx.engine.freshArray(&fk, &.{ t, L.geometry.rope }, .bfloat16));
-                            fresh.c = try attn_held.own(fc);
-                            fresh.c_scales = try attn_held.own(fs);
-                            fresh.c_biases = try attn_held.own(fb);
-                            fresh.k_pe = try attn_held.own(fk);
+                            const fc = try attn_held.slot();
+                            const fs = try attn_held.slot();
+                            const fb = try attn_held.slot();
+                            const fk = try attn_held.slot();
+                            try mlx.check(mlx.engine.freshArray(fc, &.{ t, words }, .uint32));
+                            try mlx.check(mlx.engine.freshArray(fs, &.{ t, groups }, .bfloat16));
+                            try mlx.check(mlx.engine.freshArray(fb, &.{ t, groups }, .bfloat16));
+                            try mlx.check(mlx.engine.freshArray(fk, &.{ t, L.geometry.rope }, .bfloat16));
+                            fresh.c = fc.*;
+                            fresh.c_scales = fs.*;
+                            fresh.c_biases = fb.*;
+                            fresh.k_pe = fk.*;
                             into_dst = .{ .c_dst = fresh.c.?, .s_dst = fresh.c_scales.?, .b_dst = fresh.c_biases.?, .k_dst = fresh.k_pe.?, .start_row = 0, .ring_len = 0 };
                         }
                     }
@@ -3846,10 +3853,10 @@ pub const Model = struct {
         // keeping single-row sparse on the zero-barrier SLC-resident `hy4_latent.gather + steelScores/steelValues`
         // path. Every dynamic guard matches `layerKey` (`full`, `ring`, `arm == .selected`, `rows`), so plans never miss.
         const win_w: c_int = @intCast(c.window);
-        const direct_sliding = L.indexer == null and (if (t == 1) n > win_w else p0 >= win_w) and
+        const direct_sliding = L.indexer == null and t <= self.span_rows and (if (t == 1) n > win_w else p0 >= win_w) and
             fwd.directAttnFits(self.s, L.attn, L.geometry, win_w, t, kv.scheme == .off, kv.bits, kv.group_size);
         const direct_sparse = blk_ds: {
-            if (L.indexer == null or t < 2) break :blk_ds false;
+            if (L.indexer == null or t < 2 or t > self.span_rows) break :blk_ds false;
             const ig_d = self.indexerGeometry();
             const thr_d = ig_d.group_topk * ig_d.ratio;
             break :blk_ds p0 >= thr_d and fwd.directAttnFits(self.s, L.attn, L.geometry, thr_d, t, kv.scheme == .off, kv.bits, kv.group_size);
@@ -3946,6 +3953,7 @@ pub const Model = struct {
             var so: Ops = .{ .s = self.s };
             defer so.deinit();
             const rows_out = try self.attendSpan(&so, l, x, p, in, pooled, &win, &fresh, direct_layer, core_keys, r0, r1, n, p0, at);
+            const span_r0 = r0;
             r0 = r1;
             count += 1;
             if (rows_out.ctx == null) continue;
@@ -3956,10 +3964,11 @@ pub const Model = struct {
             const next = blk: {
                 var up = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(up);
-                break :blk try mlx_pages.InPlace.adopt(b, .ring).write(&up, rows_out, &.{ r0, 0 }, &.{ r1, L.geometry.heads * L.geometry.v }, self.s);
+                break :blk try mlx_pages.InPlace.adopt(b, .ring).write(&up, rows_out, &.{ span_r0, 0 }, &.{ r1, L.geometry.heads * L.geometry.v }, self.s);
             };
             _ = mlx.mlx_array_free(b);
             rows_block = next.array;
+            if (in.dst) |*dst| dst.block = next.array;
             try next.landed(self.s);
         }
         if (L.indexer == null and t > 1) {
@@ -4140,10 +4149,15 @@ pub const Model = struct {
         defer for (sums) |a| {
             _ = mlx.mlx_array_free(a);
         };
+        var fy_made: usize = 0;
+        errdefer for (fy[0..fy_made]) |a| {
+            _ = mlx.mlx_array_free(a);
+        };
         for (x, sums, fy) |xi, sum, *out| {
             var o: Ops = .{ .s = self.s };
             defer o.deinit();
             out.* = try o.result(try o.contiguous(try fwd.moeFinish(&o, xi, m, g, sum, at)));
+            fy_made += 1;
         }
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -4811,4 +4825,40 @@ test "hy4 streamed prefill split: async overlap declines when an expert is dropp
     try std.testing.expect(!prefillSplitAsync(true, 511, true, false, false));
     try std.testing.expect(!prefillSplitAsync(true, 512, true, true, false));
     try std.testing.expect(!prefillSplitAsync(false, 512, true, false, false));
+}
+
+test "hy4 model: wideClass ignores inactive layers beyond config.layers and rollbackFrom drops stale last_picks" {
+    var m: Model = undefined;
+    m.config = .{};
+    m.config.layers = 2;
+    m.config.window = 8;
+    m.config.indexer = .{ .heads = 2, .head_dim = 64, .group = 2, .group_topk = 2 };
+    m.span_rows = 64;
+    m.layers[0].indexer = null;
+    m.layers[1].indexer = null;
+    m.layers[2].indexer = null;
+    const h_clean = m.wideClass(4, 2, Model.Readout.last);
+    // Setting an unused layer slot past `config.layers` to non-null must not affect `wideClass`.
+    m.layers[2].indexer = std.mem.zeroes(fwd.Indexer);
+    try std.testing.expectEqual(h_clean, m.wideClass(4, 2, Model.Readout.last));
+
+    // Verify `rollbackFrom` clears stale DFly2 `last_picks` on rollback.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    m.s = cpu;
+    m.gpa = std.testing.allocator;
+    m.bound = null;
+    m.own = .{ .gpa = std.testing.allocator };
+    defer m.own.deinit();
+    m.own.pos = 2;
+    try m.own.history.appendSlice(std.testing.allocator, &.{ 1, 2 });
+    const dummy = [_]u32{ 0, 1 };
+    m.own.last_picks[0] = .{
+        .rows = mlx.mlx_array_new_data(&dummy, &[_]c_int{ 1, 2 }, 2, .uint32),
+        .keep = mlx.mlx_array_new_data(&[_]bool{ true, true }, &[_]c_int{ 1, 2 }, 2, .bool_),
+    };
+    const empty_arrays = [_][Model.point_arrays]?Arr{ @splat(null), @splat(null) };
+    try m.rollbackFrom(.{ .pos = 1, .arrays = &empty_arrays, .hidden = null }, 1);
+    try std.testing.expectEqual(@as(usize, 1), m.own.pos);
+    try std.testing.expectEqual(@as(?Picks, null), m.own.last_picks[0]);
 }
