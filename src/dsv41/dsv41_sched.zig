@@ -441,7 +441,21 @@ fn groupForward(
 
     var opened_ctxs: [max_rows]*ForwardCtx = undefined;
     var opened: usize = 0;
-    errdefer for (opened_ctxs[0..opened]) |ctx| dsv41_serving.dsv41DropGroupVerify(ctx);
+    var forwarded = false;
+    errdefer {
+        for (opened_ctxs[0..opened]) |ctx| dsv41_serving.dsv41DropGroupVerify(xfm, ctx);
+        if (forwarded) {
+            for (ctxs, segs[0..n], 0..) |ctx, sg, i| {
+                if (slot_verify_idx[i] != null) continue;
+                if (sg.request.state) |st| if (st.n != ctx.cache.step) {
+                    const lent = dsv41_model.lend(m, sg.request);
+                    defer lent.end();
+                    dsv41_model.resetState(m);
+                    ctx.cache.step = 0;
+                };
+            }
+        }
+    }
     for (ctxs, 0..) |ctx, i| {
         const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
         if (slot_draft_idx[i]) |d| if (chosen_rows[i] >= 2) {
@@ -471,6 +485,7 @@ fn groupForward(
     var verify_timer = io_util.Stopwatch.init(sch.io);
     const joined = try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
     defer _ = mlx.mlx_array_free(joined);
+    forwarded = true;
 
     const vs = dsv41_serving.verdictStream(xfm, xfm.s);
     const vocab: c_int = mlx.getShape(joined)[1];
@@ -531,11 +546,14 @@ fn groupForward(
     var accepteds: [max_rows]usize = undefined;
     for (0..n_verifying) |vi| {
         const si = verify_slot_idx[vi];
-        const gen = &batch.*[si].legacy_gen.?;
         verdicts[vi] = try lvs[vi].read(segs[si].ids[1..]);
-        if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verdicts[vi].accepted + 1;
         accepteds[vi] = verdicts[vi].accepted;
     }
+
+    // Allocate the exact output slice before committing verify state so OOM rolls back cleanly while snapshots are open.
+    const plain_n = n - n_verifying;
+    const out = try allocator.alloc(mlx.mlx_array, plain_n);
+    errdefer allocator.free(out);
 
     // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
     try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs[0..n_verifying], accepteds[0..n_verifying]);
@@ -544,31 +562,38 @@ fn groupForward(
         const finish_ms: f64 = @as(f64, @floatFromInt(verify_timer.read())) / 1e6;
         group_cost.observeVerify(n, total_verify_rows, finish_ms, draft_ms);
         if (!any_forced) {
-            var total_tokens: u32 = @intCast(n - n_verifying);
+            var total_tokens: u32 = @intCast(plain_n);
             for (accepteds[0..n_verifying]) |acc| total_tokens += @intCast(1 + acc);
             group_gates[n].observeRound(draft_ms + finish_ms, total_tokens);
         }
     }
 
-    const out = try allocator.alloc(mlx.mlx_array, n);
-    var kept: usize = 0;
-    errdefer {
-        for (out[0..kept]) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(out);
+    // Complete all fallible verdict commits before any irreversible publish or `batch.*` compaction.
+    var results: [max_rows]Generator.DrafterStepResult = undefined;
+    var committed: usize = 0;
+    errdefer for (results[0..committed]) |r| allocator.free(r.tokens);
+    for (0..n_verifying) |vi| {
+        const si = verify_slot_idx[vi];
+        const slot = batch.*[si];
+        const gen = &slot.legacy_gen.?;
+        const d = verify_draft_idx[vi];
+        const cut = segs[si].ids.len;
+        const conf_slice = draft_blocks[d].conf[0..@min(cut -| 1, draft_blocks[d].conf.len)];
+        results[vi] = try dspark.commitVerdict(gen, allocator, segs[si].ids, conf_slice, verdicts[vi], draft_ns, verify_ns);
+        committed = vi + 1;
     }
+
+    var kept: usize = 0;
     for (batch.*, ctxs, 0..) |slot, ctx, i| {
         const req = segs[i].request;
         ctx.cache.step = req.state.?.n;
         if (slot_verify_idx[i]) |vi| {
             const gen = &slot.legacy_gen.?;
-            const d = verify_draft_idx[vi];
+            if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verdicts[vi].accepted + 1;
             slot.moe_seq_offset = req.state.?.n;
-            const cut = segs[i].ids.len;
-            const conf_slice = draft_blocks[d].conf[0..@min(cut -| 1, draft_blocks[d].conf.len)];
-            const result = try dspark.commitVerdict(gen, allocator, segs[i].ids, conf_slice, verdicts[vi], draft_ns, verify_ns);
-            defer allocator.free(result.tokens);
-            @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, result.tokens);
-            afterSpecBlock(slot, gen, result.tokens);
+            defer allocator.free(results[vi].tokens);
+            @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, results[vi].tokens);
+            afterSpecBlock(slot, gen, results[vi].tokens);
         } else {
             out[kept] = views[i];
             views[i] = mlx.mlx_array_new();
@@ -577,7 +602,7 @@ fn groupForward(
         }
     }
     batch.* = batch.*[0..kept];
-    return try allocator.realloc(out, kept);
+    return out;
 }
 
 fn plainBatchedForward(

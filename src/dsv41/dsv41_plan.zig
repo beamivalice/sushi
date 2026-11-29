@@ -195,8 +195,11 @@ pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usiz
         traces.deinit(gpa);
     }
     while (true) {
-        const tr = try recordOnePass(m, gpa, probe, reach, fill, ids_kind, &driver);
-        try traces.append(gpa, tr);
+        var tr = try recordOnePass(m, gpa, probe, reach, fill, ids_kind, &driver);
+        traces.append(gpa, tr) catch |e| {
+            tr.deinit();
+            return e;
+        };
         if (!try driver.next()) break;
     }
     return .{ .gpa = gpa, .traces = try traces.toOwnedSlice(gpa) };

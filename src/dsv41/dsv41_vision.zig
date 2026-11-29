@@ -64,7 +64,8 @@ pub fn spanTokens(llm_h: u32, llm_w: u32) usize {
 
 /// The aligner grid of a ViT grid: `ceil(n / downsample)` per axis.
 pub fn llmCells(vit: u32, downsample: u32) u32 {
-    return (vit + downsample - 1) / downsample;
+    if (downsample == 0) return 0;
+    return @intCast((@as(u64, vit) + downsample - 1) / downsample);
 }
 
 /// Tokens an image with ViT grid `grid_h x grid_w` occupies in the prompt.
@@ -78,6 +79,10 @@ fn ceilDiv(a: u64, b: u64) u64 {
 
 fn llmGrid(best_h: u64, best_w: u64, patch: u64, ds: u64) [2]u64 {
     return .{ ceilDiv(best_h / patch, ds), ceilDiv(best_w / patch, ds) };
+}
+
+fn spanTokensU64(llm_h: u64, llm_w: u64) u64 {
+    return llm_h *| (llm_w +| 1) +| 2;
 }
 
 /// `plan_image_grid` for an image of `width` x `height` pixels. Null only for a degenerate config.
@@ -97,30 +102,31 @@ pub fn planGrid(width: u32, height: u32, v: Processor) ?Plan {
         h = @intFromFloat(@trunc(@as(f64, @floatFromInt(h)) * ratio));
         if (w == 0 or h == 0) return null;
     }
-    var best_w = ceilDiv(w, p) * p;
-    var best_h = ceilDiv(h, p) * p;
+    var best_w = ceilDiv(w, p) *| p;
+    var best_h = ceilDiv(h, p) *| p;
     var grid = llmGrid(best_h, best_w, p, ds);
-    if (spanTokens(@intCast(grid[0]), @intCast(grid[1])) > max_tokens) {
+    if (spanTokensU64(grid[0], grid[1]) > max_tokens) {
         // `solve_resize_ratio`: the largest aspect-preserving size whose grid fits the budget.
         const r = @as(f64, @floatFromInt(h)) / @as(f64, @floatFromInt(w));
         const max_w_f = @sqrt(@as(f64, @floatFromInt(max_tokens - 2)) / r + 0.25) - 0.5;
         const max_h_f = max_w_f * r;
         const cell = p * ds;
         if (max_w_f < 1.0) {
-            best_h = (@as(u64, max_tokens) - 2) / 2 * cell;
+            best_h = (@as(u64, max_tokens) - 2) / 2 *| cell;
             best_w = cell;
         } else if (max_h_f < 1.0) {
             best_h = cell;
-            best_w = (@as(u64, max_tokens) - 3) * cell;
+            best_w = (@as(u64, max_tokens) - 3) *| cell;
         } else {
             const cf: f64 = @floatFromInt(cell);
             const beta = @min(@floor(max_w_f) * cf / @as(f64, @floatFromInt(w)), @floor(max_h_f) * cf / @as(f64, @floatFromInt(h)));
-            best_h = @as(u64, @intFromFloat(@floor(@as(f64, @floatFromInt(h)) * beta / @as(f64, @floatFromInt(p))))) * p;
-            best_w = @as(u64, @intFromFloat(@floor(@as(f64, @floatFromInt(w)) * beta / @as(f64, @floatFromInt(p))))) * p;
+            best_h = @as(u64, @intFromFloat(@floor(@as(f64, @floatFromInt(h)) * beta / @as(f64, @floatFromInt(p))))) *| p;
+            best_w = @as(u64, @intFromFloat(@floor(@as(f64, @floatFromInt(w)) * beta / @as(f64, @floatFromInt(p))))) *| p;
         }
         grid = llmGrid(best_h, best_w, p, ds);
-        if (best_h == 0 or best_w == 0 or spanTokens(@intCast(grid[0]), @intCast(grid[1])) > max_tokens) return null;
+        if (best_h == 0 or best_w == 0 or spanTokensU64(grid[0], grid[1]) > max_tokens) return null;
     }
+    if (best_h > std.math.maxInt(u32) or best_w > std.math.maxInt(u32) or grid[0] > std.math.maxInt(u32) or grid[1] > std.math.maxInt(u32)) return null;
     return .{
         .h = @intCast(best_h),
         .w = @intCast(best_w),
@@ -188,19 +194,23 @@ pub fn preprocess(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src
     defer if (resized) |r| allocator.free(r);
     const content = resized orelse rgb;
 
-    const n: usize = @as(usize, plan.vit_h) * plan.vit_w;
-    const feat: usize = 3 * @as(usize, patch) * patch;
-    const bytes = try allocator.alloc(u8, n * feat * 4);
+    const n: usize = std.math.mul(usize, plan.vit_h, plan.vit_w) catch return error.InvalidImageDimensions;
+    const pp = std.math.mul(usize, patch, patch) catch return error.InvalidImageDimensions;
+    const feat: usize = std.math.mul(usize, 3, pp) catch return error.InvalidImageDimensions;
+    const elems = std.math.mul(usize, n, feat) catch return error.InvalidImageDimensions;
+    const byte_len = std.math.mul(usize, elems, @sizeOf(f32)) catch return error.InvalidImageDimensions;
+    const bytes = try allocator.alloc(u8, byte_len);
     errdefer allocator.free(bytes);
-    const out = @as([*]f32, @ptrCast(@alignCast(bytes.ptr)))[0 .. n * feat];
     const fill = normalizePixel(127);
     for (0..plan.vit_h) |vh| for (0..plan.vit_w) |vw| {
-        const row = out[(vh * plan.vit_w + vw) * feat ..][0..feat];
+        const row_base = (vh * plan.vit_w + vw) * feat;
         for (0..3) |c| for (0..patch) |py| for (0..patch) |px| {
             const y = vh * patch + py;
             const x = vw * patch + px;
             const inside = y >= box.y and y < box.y + box.rh and x >= box.x and x < box.x + box.rw;
-            row[(c * patch + py) * patch + px] = if (inside) normalizePixel(content[((y - box.y) * box.rw + (x - box.x)) * 3 + c]) else fill;
+            const val: f32 = if (inside) normalizePixel(content[((y - box.y) * box.rw + (x - box.x)) * 3 + c]) else fill;
+            const off = (row_base + (c * patch + py) * patch + px) * @sizeOf(f32);
+            bytes[off..][0..@sizeOf(f32)].* = @bitCast(val);
         };
     };
     return .{ .bytes = bytes, .h = plan.h, .w = plan.w, .grid_h = plan.vit_h, .grid_w = plan.vit_w };
@@ -454,8 +464,10 @@ pub const Dsv41Vision = struct {
         const c = config.dsv41 orelse return error.MissingVisionWeights;
         const v = c.vision orelse return error.MissingVisionWeights;
         const d = v.hidden;
-        const feat = 3 * v.patch * v.patch;
-        const fold = d * v.downsample * v.downsample;
+        const feat = std.math.mul(u32, 3, std.math.mul(u32, v.patch, v.patch) catch return error.TensorShape) catch return error.TensorShape;
+        const fold = std.math.mul(u32, d, std.math.mul(u32, v.downsample, v.downsample) catch return error.TensorShape) catch return error.TensorShape;
+        const qkv_dim = std.math.mul(u32, 3, d) catch return error.TensorShape;
+        const gate_up_dim = std.math.mul(u32, 2, v.inter) catch return error.TensorShape;
         const blocks = try allocator.alloc(Block, v.layers);
         errdefer allocator.free(blocks);
         for (blocks) |*b| b.* = .{};
@@ -483,9 +495,9 @@ pub const Dsv41Vision = struct {
         for (blocks, 0..) |*b, i| {
             b.norm1 = try tensor(weights, "vision.blocks.{d}.norm1.weight", .{i});
             b.norm2 = try tensor(weights, "vision.blocks.{d}.norm2.weight", .{i});
-            b.wqkv = try lin(&ld, "vision.blocks.{d}.attn.wqkv", .{i}, 3 * d, d, true);
+            b.wqkv = try lin(&ld, "vision.blocks.{d}.attn.wqkv", .{i}, qkv_dim, d, true);
             b.wo = try lin(&ld, "vision.blocks.{d}.attn.wo", .{i}, d, d, true);
-            b.w1 = try lin(&ld, "vision.blocks.{d}.mlp.w1", .{i}, 2 * v.inter, d, false);
+            b.w1 = try lin(&ld, "vision.blocks.{d}.mlp.w1", .{i}, gate_up_dim, d, false);
             b.w2 = try lin(&ld, "vision.blocks.{d}.mlp.w2", .{i}, d, v.inter, false);
         }
         self.norm = try tensor(weights, "vision.norm.weight", .{});
@@ -531,7 +543,7 @@ pub const Dsv41Vision = struct {
 
     pub fn encode(self: *Dsv41Vision, patches: A, grid_h: u32, grid_w: u32) !A {
         transient_peak.begin();
-        defer transient_peak.end(.vision_encode, grid_h * grid_w, null);
+        defer transient_peak.end(.vision_encode, @as(usize, grid_h) * grid_w, null);
         const run = try self.engage(@as(usize, grid_h) * grid_w);
         defer run.end();
         const hidden = try self.towerHidden(patches, grid_h, grid_w);
@@ -580,9 +592,11 @@ pub const Dsv41Vision = struct {
             @memset(zeros, 0);
             // The engine's own array, made between forwards: the pool's cap rises by it until the pass's cap replaces it.
             mlx.engine.room(&.{zeros.len * @sizeOf(f32)});
-            const scope = mlx.engine.enter(self.stream());
-            const patches = try mlx.newData(zeros.ptr, &[_]c_int{ ci(n), ci(feat) }, .float32);
-            scope.end();
+            const patches = blk: {
+                const scope = mlx.engine.enter(self.stream());
+                defer scope.end();
+                break :blk try mlx.newData(zeros.ptr, &[_]c_int{ ci(n), ci(feat) }, .float32);
+            };
             defer _ = mlx.mlx_array_free(patches);
             const run = try self.engage(n);
             defer run.end();
@@ -652,7 +666,8 @@ pub const Dsv41Vision = struct {
     fn ropeTables(sc: *Scope, v: cfg_mod.Vision, grid_h: u32, grid_w: u32) !Rope {
         const half: usize = v.headDim() / 2;
         const axis = half / 2;
-        var inv: [64]f32 = undefined;
+        const inv = try sc.a.alloc(f32, axis);
+        defer sc.a.free(inv);
         for (0..axis) |i| {
             const e = @as(f64, @floatFromInt(2 * i)) / @as(f64, @floatFromInt(half));
             inv[i] = @floatCast(1.0 / std.math.pow(f64, v.rope_theta, e));
@@ -708,9 +723,9 @@ pub const Dsv41Vision = struct {
         var lo: usize = 0;
         while (lo < n) : (lo += QUERY_CHUNK) {
             const hi = @min(n, lo + QUERY_CHUNK);
+            const q_chunk = try sc.slice(q, 2, lo, hi);
             var o = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, try sc.slice(q, 2, lo, hi), k, val, scale, "", none, none, false, sc.s));
-            const piece = try sc.keep(o);
+            const piece = try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&o, q_chunk, k, val, scale, "", none, none, false, sc.s), &o);
             try mlx.check(mlx.mlx_array_eval(piece));
             try pieces.append(self.allocator, piece);
         }
@@ -1720,4 +1735,23 @@ test "dsv41 vision: letterbox clamps extreme aspect ratios to >= 1 px and prepro
     // Exact canvas size with truncated RGB buffer must return an error, never panic on OOB indexing.
     const small: Processor = .{ .patch = 14, .downsample = 3, .max_tokens = 16, .min_pixels = 0, .max_wh_ratio = 0 };
     try testing.expectError(error.InvalidImageBuffer, preprocess(testing.allocator, &.{ 1, 2, 3 }, 42, 42, small));
+}
+
+test "dsv41 vision: llmCells and planGrid avoid u32 overflow and preprocess works with 1-byte-aligned allocators" {
+    try testing.expectEqual(@as(u32, 0), llmCells(10, 0));
+    try testing.expectEqual(@as(u32, 1_431_655_765), llmCells(std.math.maxInt(u32), 3));
+
+    // Extreme dimensions with huge max_tokens exceed u32 canvas height/width -> must return null, never @intCast panic.
+    const huge: Processor = .{ .patch = 14, .downsample = 3, .max_tokens = std.math.maxInt(u32), .min_pixels = 0, .max_wh_ratio = 0 };
+    try testing.expectEqual(@as(?Plan, null), planGrid(std.math.maxInt(u32), 14, huge));
+
+    // Unaligned u8 allocator: offset FixedBufferAllocator by 1 byte so bytes.ptr is 1-byte aligned.
+    var raw_buf: [65536]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(raw_buf[1..]);
+    const small: Processor = .{ .patch = 2, .downsample = 1, .max_tokens = 16, .min_pixels = 0, .max_wh_ratio = 0 };
+    const rgb: [2 * 2 * 3]u8 = @splat(127);
+    const px = try preprocess(fba.allocator(), &rgb, 2, 2, small);
+    try testing.expectEqual(@as(usize, 1 * 3 * 2 * 2 * 4), px.bytes.len);
+    const first_f32: f32 = @bitCast(px.bytes[0..4].*);
+    try testing.expectApproxEqAbs(normalizePixel(127), first_f32, 1e-6);
 }
