@@ -56,7 +56,7 @@ for T in $DEPTHS; do
         [ "$D" = on ] || cd_flags+=(--no-mtp)
         port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
         echo "== $tag: boot (port $port)"
-        "$GPU_LOCK" acquire "$OWNER" --max-min 30 || exit 1
+        "$GPU_LOCK" acquire "$OWNER" --pid $$ --max-min 30 || exit 1
         t0=$(date +%s)
         HOME="$dir/home" SUSHI_PREFIX_CACHE_DIR="$dir/kv" taskpolicy -a "$SUSHI_BIN" --serve --model "$PACK" \
             --host 127.0.0.1 --port "$port" --log-file off --ssd-budget-gb "$SSD" --ctx-size "$CTX" \
@@ -137,8 +137,8 @@ Example output:
 Describe a data structure that handles every operation in O(log q) or amortized O(1), then write the full program.""",
 ]
 
-def body(i, mode, mtp):
-    b = {"model": "sushi", "messages": [{"role": "user", "content": PROMPTS[i]}], "max_tokens": maxtok, "stream": False}
+def body(i, mode, mtp, n=None):
+    b = {"model": "sushi", "messages": [{"role": "user", "content": PROMPTS[i]}], "max_tokens": n or maxtok, "stream": False}
     if mode == "greedy":
         b["temperature"] = 0.0
     else:
@@ -148,9 +148,9 @@ def body(i, mode, mtp):
         b["enable_thinking"] = False
     return json.dumps(b).encode()
 
-def post(i, mode, mtp, res):
+def post(i, mode, mtp, res, n=None):
     t0 = time.time()
-    req = urllib.request.Request(url + "/v1/chat/completions", data=body(i, mode, mtp), headers={"Content-Type": "application/json"})
+    req = urllib.request.Request(url + "/v1/chat/completions", data=body(i, mode, mtp, n), headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=3600) as r:
         j = json.load(r)
     t1 = time.time()
@@ -158,9 +158,9 @@ def post(i, mode, mtp, res):
     res[i] = {"text": (m.get("reasoning_content") or "") + "\x00" + (m.get("content") or ""), "finish": j["choices"][0].get("finish_reason"),
               "n": j["usage"]["completion_tokens"], "t0": t0, "t1": t1, "tps": (j.get("timings") or {}).get("predicted_per_second")}
 
-def wave(ids, mode, mtp):
+def wave(ids, mode, mtp, n=None):
     res = {}
-    ths = [threading.Thread(target=post, args=(i, mode, mtp, res)) for i in ids]
+    ths = [threading.Thread(target=post, args=(i, mode, mtp, res, n)) for i in ids]
     for t in ths: t.start()
     for t in ths: t.join()
     if len(res) != len(ids): raise SystemExit("a request failed")
@@ -168,6 +168,8 @@ def wave(ids, mode, mtp):
 
 ok = True
 rows = []
+# A short wave of all three first: the joined widths' kernels compile and the expert cache fills outside the timings.
+wave([0, 1, 2], modes[0], mtps[0], 24)
 for mtp in mtps:
     for mode in modes:
         ref = {}
