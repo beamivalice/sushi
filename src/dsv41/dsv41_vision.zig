@@ -150,10 +150,11 @@ pub fn letterbox(src_w: u32, src_h: u32, w: u32, h: u32) Letterbox {
     var rw = w;
     var rh = h;
     if (im_ratio != dest_ratio) {
+        // Clamp to [1, dim] like Pillow's ImageOps.contain so extreme aspect ratios never round to 0 or overflow.
         if (im_ratio > dest_ratio) {
-            rh = pyRound(@as(f64, @floatFromInt(src_h)) / @as(f64, @floatFromInt(src_w)) * @as(f64, @floatFromInt(w)));
+            rh = std.math.clamp(pyRound(@as(f64, @floatFromInt(src_h)) / @as(f64, @floatFromInt(src_w)) * @as(f64, @floatFromInt(w))), 1, h);
         } else {
-            rw = pyRound(@as(f64, @floatFromInt(src_w)) / @as(f64, @floatFromInt(src_h)) * @as(f64, @floatFromInt(h)));
+            rw = std.math.clamp(pyRound(@as(f64, @floatFromInt(src_w)) / @as(f64, @floatFromInt(src_h)) * @as(f64, @floatFromInt(h))), 1, w);
         }
     }
     return .{
@@ -177,6 +178,8 @@ pub const Pixels = struct { bytes: []u8, h: u32, w: u32, grid_h: u32, grid_w: u3
 pub fn preprocess(allocator: std.mem.Allocator, rgb: []const u8, src_h: u32, src_w: u32, v: Processor) !Pixels {
     const patch = v.patch;
     const plan = planGrid(src_w, src_h, v) orelse return error.InvalidImageDimensions;
+    const expected_rgb = std.math.mul(usize, @as(usize, src_h) * @as(usize, src_w), 3) catch return error.InvalidImageBuffer;
+    if (rgb.len != expected_rgb) return error.InvalidImageBuffer;
     const box: Letterbox = if (plan.stretch) .{ .rw = plan.w, .rh = plan.h, .x = 0, .y = 0 } else letterbox(src_w, src_h, plan.w, plan.h);
     const resized: ?[]u8 = if (box.rw == src_w and box.rh == src_h)
         null
@@ -1689,4 +1692,32 @@ fn expectOnlyImportReads(named_before: []const mlx.NameCount) !void {
             if (std.mem.eql(u8, name, n.name)) break;
         } else return error.AnMlxCallThatIsNotAnImportRead;
     }
+}
+
+test "dsv41 vision: letterbox clamps extreme aspect ratios to >= 1 px and preprocess rejects short buffers" {
+    const p = Processor.of(try releaseVision());
+    // Tall thin image admitted by release planGrid: 1 x 100_000 -> 42 x 21462 canvas (rw would round to 0 without clamp).
+    const tall_plan = planGrid(1, 100_000, p) orelse return error.TestUnexpectedResult;
+    const tall_box = letterbox(1, 100_000, tall_plan.w, tall_plan.h);
+    try testing.expect(tall_box.rw >= 1 and tall_box.rw <= tall_plan.w);
+    try testing.expect(tall_box.rh >= 1 and tall_box.rh <= tall_plan.h);
+    const tall_rgb = try testing.allocator.alloc(u8, 100_000 * 3);
+    defer testing.allocator.free(tall_rgb);
+    @memset(tall_rgb, 64);
+    const tall_px = try preprocess(testing.allocator, tall_rgb, 100_000, 1, p);
+    defer testing.allocator.free(tall_px.bytes);
+    try testing.expectEqual(tall_plan.vit_h, tall_px.grid_h);
+    try testing.expectEqual(tall_plan.vit_w, tall_px.grid_w);
+
+    // Wide thin image with max_wh_ratio = 0: rh would round to 0 without clamp.
+    var no_cap = p;
+    no_cap.max_wh_ratio = 0;
+    const wide_plan = planGrid(100_000, 1, no_cap) orelse return error.TestUnexpectedResult;
+    const wide_box = letterbox(100_000, 1, wide_plan.w, wide_plan.h);
+    try testing.expect(wide_box.rw >= 1 and wide_box.rw <= wide_plan.w);
+    try testing.expect(wide_box.rh >= 1 and wide_box.rh <= wide_plan.h);
+
+    // Exact canvas size with truncated RGB buffer must return an error, never panic on OOB indexing.
+    const small: Processor = .{ .patch = 14, .downsample = 3, .max_tokens = 16, .min_pixels = 0, .max_wh_ratio = 0 };
+    try testing.expectError(error.InvalidImageBuffer, preprocess(testing.allocator, &.{ 1, 2, 3 }, 42, 42, small));
 }
