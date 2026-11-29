@@ -9182,6 +9182,244 @@ test "engine affine FC SIMD non-NAX kernels (qmm_t and gather_qmm_rhs) match f32
     }
 }
 
+test "engine affine FC edge cases: qmv_quad D=128 sequential associativity, extreme odd N/M/K tails, and M1-M2 multi-row qmv" {
+    try mlx.requireGpu();
+    const testing = std.testing;
+    const matmul = @import("matmul.zig");
+    const a = testing.allocator;
+    named_failures = 0;
+    var name: [128]u8 = undefined;
+
+    // (a) qmv_quad D=128 sequential f32 summation order (under -fno-fast-math, splitting 0..15 + 16..31
+    //     deviates from MLX's sequential left-to-right loop when lane 0 carries 4096.0 + 16 * 2^-14 and
+    //     lane 1 cancels -4096.0) AND unaligned N in {1, 3, 5, 7, 17, 63, 65}.
+    {
+        var x_assoc: [128]f32 = @splat(0.0);
+        x_assoc[0] = 4096.0;
+        for (16..32) |i| x_assoc[i] = 1.0 / 16384.0; // 2^-14: exact normal f16 & bf16, 4*2^-14 = half-ULP of 4096.0f
+        x_assoc[32] = -4096.0;
+        const x_assoc_f32 = hostArray(f32, &x_assoc, &.{ 1, 128 }, .float32);
+        defer _ = mlx.mlx_array_free(x_assoc_f32);
+
+        for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+            const x_dt = try castByMlx(x_assoc_f32, dt);
+            defer _ = mlx.mlx_array_free(x_dt);
+            inline for (.{ 32, 64, 128 }) |group| inline for (.{ 2, 4, 8 }) |bits| {
+                // Test both bias-sum cancellation (scales=0, biases=1) and qdot-accum cancellation (scales=1, biases=0, q=1).
+                const n_quad: usize = 7;
+                const w_words = n_quad * 128 * bits / 32;
+                const w_ones = try a.alloc(u32, w_words);
+                defer a.free(w_ones);
+                const code_word: u32 = switch (bits) {
+                    2 => 0x5555_5555,
+                    4 => 0x1111_1111,
+                    8 => 0x0101_0101,
+                    else => unreachable,
+                };
+                @memset(w_ones, code_word);
+                const w_arr = hostArray(u32, w_ones, &.{ @intCast(n_quad), @intCast(128 * bits / 32) }, .uint32);
+                defer _ = mlx.mlx_array_free(w_arr);
+
+                const ng = n_quad * (128 / group);
+                const zeros_f = try a.alloc(f32, ng);
+                defer a.free(zeros_f);
+                @memset(zeros_f, 0.0);
+                const ones_f = try a.alloc(f32, ng);
+                defer a.free(ones_f);
+                @memset(ones_f, 1.0);
+                const z_f32 = hostArray(f32, zeros_f, &.{ @intCast(n_quad), @intCast(128 / group) }, .float32);
+                defer _ = mlx.mlx_array_free(z_f32);
+                const o_f32 = hostArray(f32, ones_f, &.{ @intCast(n_quad), @intCast(128 / group) }, .float32);
+                defer _ = mlx.mlx_array_free(o_f32);
+                const z_dt = try castByMlx(z_f32, dt);
+                defer _ = mlx.mlx_array_free(z_dt);
+                const o_dt = try castByMlx(o_f32, dt);
+                defer _ = mlx.mlx_array_free(o_dt);
+
+                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad128_sum_assoc {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_dt, w_arr, z_dt, o_dt });
+                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad128_acc_assoc {s} g{d} b{d}", .{ @tagName(dt), group, bits }) catch "case", affineProduct(group, bits).product, &.{ x_dt, w_arr, o_dt, z_dt });
+            };
+        }
+    }
+
+    // (b) Extreme unaligned N in {1, 3, 5, 7, 17, 63, 65} and odd M in {1, 2, 3, 5, 17, 31, 33, 63, 65}
+    //     + K=32 sub-block qmv in 3/5/6-bit.
+    for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+        const x1_128 = try floatArray(128, &.{ 1, 128 }, 4, -2, dt);
+        defer _ = mlx.mlx_array_free(x1_128);
+        const x1_64 = try floatArray(64, &.{ 1, 64 }, 4, -2, dt);
+        defer _ = mlx.mlx_array_free(x1_64);
+        const x1_32 = try floatArray(32, &.{ 1, 32 }, 4, -2, dt);
+        defer _ = mlx.mlx_array_free(x1_32);
+
+        // Unaligned N across qmv_quad (D=64/128) and qmv_slow (K=32, 3/5/6-bit).
+        for ([_]usize{ 1, 3, 5, 7, 17, 63, 65 }) |n_odd| {
+            inline for (.{ 2, 4, 8 }) |bits| {
+                const wt128 = try AffineWeight.make(1, n_odd, 128, bits, 64, dt);
+                defer wt128.free();
+                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad128_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(64, bits).product, &.{ x1_128, wt128.w, wt128.scales, wt128.biases });
+                const wt64 = try AffineWeight.make(1, n_odd, 64, bits, 32, dt);
+                defer wt64.free();
+                try expectNamed(std.fmt.bufPrint(&name, "qmv_quad64_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(32, bits).product, &.{ x1_64, wt64.w, wt64.scales, wt64.biases });
+            }
+            inline for (.{ 3, 5, 6 }) |bits| {
+                const wt32 = try AffineWeight.make(1, n_odd, 32, bits, 32, dt);
+                defer wt32.free();
+                try expectNamed(std.fmt.bufPrint(&name, "qmv_k32_odd {s} b{d} n{d}", .{ @tagName(dt), bits, n_odd }) catch "case", affineProduct(32, bits).product, &.{ x1_32, wt32.w, wt32.scales, wt32.biases });
+            }
+        }
+
+        // Odd M in {1, 2, 3, 5, 17, 31, 33, 63, 65} with odd N in {1, 7, 63, 65} across qmv / qmv_wide / splitk / qmm_t{_nax}.
+        for ([_]usize{ 1, 7, 63, 65 }) |n_odd| {
+            inline for (.{ 3, 4, 5, 6 }) |bits| {
+                const wt = try AffineWeight.make(1, n_odd, 128, bits, 64, dt);
+                defer wt.free();
+                for ([_]usize{ 1, 2, 3, 5, 17, 31, 33, 63, 65 }) |m_odd| {
+                    const xm = try floatArray(m_odd * 128, &.{ @intCast(m_odd), 128 }, 4, -2, dt);
+                    defer _ = mlx.mlx_array_free(xm);
+                    try expectNamed(std.fmt.bufPrint(&name, "odd_mn {s} b{d} m{d} n{d}", .{ @tagName(dt), bits, m_odd, n_odd }) catch "case", affineProduct(64, bits).product, &.{ xm, wt.w, wt.scales, wt.biases });
+                }
+            }
+        }
+        // Also verify 4-way split-K (group=32, k=128, m=33, n=65, bits=6) bit-for-bit against MLX.
+        {
+            const wt = try AffineWeight.make(1, 65, 128, 6, 32, dt);
+            defer wt.free();
+            const xm = try floatArray(33 * 128, &.{ 33, 128 }, 4, -2, dt);
+            defer _ = mlx.mlx_array_free(xm);
+            try expectNamed(std.fmt.bufPrint(&name, "splitk_g32_b6 {s} m33 n65", .{@tagName(dt)}) catch "case", affineProduct(32, 6).product, &.{ xm, wt.w, wt.scales, wt.biases });
+        }
+    }
+    try t_std.expectEqual(@as(usize, 0), named_failures);
+
+    // (c) K=32 (!align_K, K_it=0, k_remain=32) gather_qmm_rhs{_nax} with odd N in {1, 7, 63, 65} across all
+    //     bits {2, 3, 4, 5, 6, 8} on both native (NAX) and forced SIMD GPUs, verified against exact f32 reference
+    //     (upstream MLX's QuantizedBlockLoader::load_safe omits the bj >= src_tile_dim.x guard and reads 1 element
+    //     past scales/biases on the last row of the last expert, whereas QuantizedBlockLoaderFC guards both axes).
+    {
+        const m_k32: usize = 32;
+        const e_k32: usize = 4;
+        const k_32: usize = 32;
+        var x32_f32: [m_k32 * k_32]f32 = undefined;
+        for (&x32_f32, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 5) % 17)) - 8)) * 0.25;
+        const x32_host = try core.fromHost(std.mem.sliceAsBytes(&x32_f32), .float32, &.{ @intCast(m_k32), @intCast(k_32) });
+        defer core.release(x32_host);
+        var ids32_host: [m_k32]u32 = undefined;
+        for (&ids32_host, 0..) |*v, i| v.* = @intCast(i * e_k32 / m_k32);
+        const idx32_t = try core.fromHost(std.mem.sliceAsBytes(&ids32_host), .uint32, &.{@intCast(m_k32)});
+        defer core.release(idx32_t);
+        const native_gpu = try matmul.gpu();
+        const simd_gpu: matmul.Gpu = .{ .class = .d, .gen = 15, .nax = false, .tf32 = false };
+
+        for ([_]core.Dtype{ .float16, .bfloat16 }) |dt| {
+            const rtol: f32 = if (dt == .bfloat16) 0.015 else 0.003;
+            const x2d = try ops.astype(x32_host, dt);
+            defer core.release(x2d);
+            const x3d = try ops.reshape(x2d, &.{ @intCast(m_k32), 1, @intCast(k_32) });
+            defer core.release(x3d);
+            const xr = try ops.astype(x2d, .float32);
+            defer core.release(xr);
+            const xf: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(xr)));
+
+            for ([_]usize{ 1, 7, 63, 65 }) |n_odd| {
+                const w_src = try testing.allocator.alloc(f32, e_k32 * n_odd * k_32);
+                defer testing.allocator.free(w_src);
+                for (w_src, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 29 + 7) % 31)) - 15)) * 0.125;
+                const wf32 = try core.fromHost(std.mem.sliceAsBytes(w_src), .float32, &.{ @intCast(e_k32), @intCast(n_odd), @intCast(k_32) });
+                defer core.release(wf32);
+                const wdt = try ops.astype(wf32, dt);
+                defer core.release(wdt);
+
+                for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
+                    const q3 = try stock.quantize(wdt, 32, bits);
+                    defer for (q3) |t| core.release(t);
+                    const deq3 = try stock.dequantize(q3[0], q3[1], q3[2], 32, bits, .affine, null, .float32);
+                    defer core.release(deq3);
+                    const wf: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(deq3)));
+
+                    for ([_]matmul.Gpu{ native_gpu, simd_gpu }) |gpu_cfg| {
+                        const got_t = try quantized.gatherQmmForGpu(x3d, q3[0], q3[1], q3[2], null, idx32_t, .affine, 32, bits, true, gpu_cfg);
+                        defer core.release(got_t);
+                        const got_f32 = try ops.astype(got_t, .float32);
+                        defer core.release(got_f32);
+                        const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(got_f32)));
+                        for (0..m_k32) |row| {
+                            const exp = ids32_host[row];
+                            for (0..n_odd) |col| {
+                                var acc: f32 = 0;
+                                for (0..k_32) |kk| acc += xf[row * k_32 + kk] * wf[(exp * n_odd + col) * k_32 + kk];
+                                const g = got[row * n_odd + col];
+                                try testing.expect(!std.math.isNan(g));
+                                const limit = 1e-2 + rtol * @abs(acc);
+                                errdefer std.debug.print("gather_rhs_k32 nax={} dt={s} b={d} n={d} ({d},{d}): got={d} want={d}\n", .{ gpu_cfg.nax, @tagName(dt), bits, n_odd, row, col, g, acc });
+                                try testing.expect(@abs(g - acc) <= limit);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // (d) Forced M1/M2 non-NAX GPU (gen=13, nax=false): multi-row qmv_fast & qmv (m=5) + odd-tail SIMD qmm_t (split=1 via k=32).
+    const m1_gpu: matmul.Gpu = .{ .class = .g, .gen = 13, .nax = false, .tf32 = false };
+    for ([_]core.Dtype{ .float16, .bfloat16 }) |dt| {
+        const rtol: f32 = if (dt == .bfloat16) 0.015 else 0.003;
+        // Multi-row qmv_fast (n=64, k=512, m=5), qmv_slow (n=1/7, k=96, m=5), and SIMD qmm_t (m=33/65, n=1/7/65, k=32 => split=1).
+        for ([_]struct { m: usize, n: usize, k: usize }{
+            .{ .m = 5, .n = 64, .k = 512 },
+            .{ .m = 5, .n = 1, .k = 96 },
+            .{ .m = 5, .n = 7, .k = 96 },
+            .{ .m = 33, .n = 65, .k = 32 },
+            .{ .m = 65, .n = 1, .k = 32 },
+            .{ .m = 65, .n = 7, .k = 32 },
+        }) |sh| {
+            const x_src = try testing.allocator.alloc(f32, sh.m * sh.k);
+            defer testing.allocator.free(x_src);
+            for (x_src, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 13 + 5) % 17)) - 8)) * 0.25;
+            const xf32 = try core.fromHost(std.mem.sliceAsBytes(x_src), .float32, &.{ @intCast(sh.m), @intCast(sh.k) });
+            defer core.release(xf32);
+            const xdt = try ops.astype(xf32, dt);
+            defer core.release(xdt);
+            const xr = try ops.astype(xdt, .float32);
+            defer core.release(xr);
+
+            const w_src = try testing.allocator.alloc(f32, sh.n * sh.k);
+            defer testing.allocator.free(w_src);
+            for (w_src, 0..) |*v, i| v.* = @as(f32, @floatFromInt(@as(i32, @intCast((i * 29 + 7) % 31)) - 15)) * 0.125;
+            const wf32 = try core.fromHost(std.mem.sliceAsBytes(w_src), .float32, &.{ @intCast(sh.n), @intCast(sh.k) });
+            defer core.release(wf32);
+            const wdt = try ops.astype(wf32, dt);
+            defer core.release(wdt);
+
+            for ([_]usize{ 3, 5, 6 }) |bits| {
+                const q = try stock.quantize(wdt, 32, bits);
+                defer for (q) |t| core.release(t);
+                const got_t = try quantized.quantizedMatmulForGpu(xdt, q[0], q[1], q[2], .affine, 32, bits, m1_gpu);
+                defer core.release(got_t);
+                const got_f32 = try ops.astype(got_t, .float32);
+                defer core.release(got_f32);
+                const deq = try stock.dequantize(q[0], q[1], q[2], 32, bits, .affine, null, .float32);
+                defer core.release(deq);
+                const deq_t = try ops.transpose(deq, &.{ 1, 0 });
+                defer core.release(deq_t);
+                const exact = matmul.exactF32();
+                defer exact.end();
+                const ref_t = try matmul.matmul(xr, deq_t);
+                defer core.release(ref_t);
+                const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(got_f32)));
+                const want: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(ref_t)));
+                try testing.expectEqual(want.len, got.len);
+                for (want, got, 0..) |w, g, idx| {
+                    const limit = 1e-2 + rtol * @abs(w);
+                    errdefer std.debug.print("M1 SIMD dt={s} b={d} m={d} n={d} k={d} idx={d}: got={d} want={d}\n", .{ @tagName(dt), bits, sh.m, sh.n, sh.k, idx, g, w });
+                    try testing.expect(@abs(g - w) <= limit);
+                }
+            }
+        }
+    }
+}
+
 test "matmul: the TF32 reading takes no armed fault, which the call under test is owed" {
     try mlx.requireGpu();
     const matmul = @import("matmul.zig");

@@ -92,9 +92,10 @@ AFFINE_FC_INLINE U load_vector_fc(const device T* x, thread U* x_thread) {
 }
 
 template <typename T, typename U>
-AFFINE_FC_INLINE U load_vector_pow2_16_fc(const device T* x, thread U* x_thread) {
-  U sum = 0;
-
+AFFINE_FC_INLINE U load_vector_pow2_16_fc(
+    const device T* x,
+    thread U* x_thread,
+    U sum = 0) {
   if (FC_BITS == 2) {
 #pragma clang loop unroll(full)
     for (int i = 0; i < 16; i += 4) {
@@ -269,9 +270,8 @@ AFFINE_FC_INLINE U qdot_fc(
 template <typename U>
 AFFINE_FC_INLINE U qdot_pow2_accum16_fc(
     const device uint8_t* w,
-    const thread U* x_thread) {
-  U accum = 0;
-
+    const thread U* x_thread,
+    U accum = 0) {
   if (FC_BITS == 2) {
 #pragma clang loop unroll(full)
     for (int i = 0; i < 4; i++) {
@@ -397,7 +397,7 @@ METAL_FUNC void adjust_matrix_offsets_gather(
     const device uint32_t* lhs_indices,
     const device uint32_t* rhs_indices,
     device T*& y,
-    int output_stride,
+    size_t output_stride,
     const constant int& batch_ndims,
     const constant int* batch_shape,
     const constant int64_t* lhs_strides,
@@ -438,7 +438,7 @@ METAL_FUNC void adjust_matrix_offsets_gather(
     scales += idx.y;
     biases += idx.z;
   }
-  y += tid.z * output_stride;
+  y += size_t(tid.z) * output_stride;
 }
 
 template <typename T>
@@ -469,30 +469,33 @@ METAL_FUNC void qmv_quad_impl_fc(
   const int in_vec_size_g = in_vec_size / FC_GROUP_SIZE;
   const int out_row = tid.y * quads_per_simd * results_per_quadgroup + quad_gid;
 
-  w += out_row * in_vec_size_w + quad_lid * packs_per_thread;
-  scales += out_row * in_vec_size_g + quad_lid / uint(scale_step_per_thread);
-  biases += out_row * in_vec_size_g + quad_lid / uint(scale_step_per_thread);
-  x += tid.x * in_vec_size + quad_lid * values_per_thread;
-  y += tid.x * out_vec_size + out_row;
+  w += int64_t(out_row) * in_vec_size_w + quad_lid * packs_per_thread;
+  scales +=
+      int64_t(out_row) * in_vec_size_g + quad_lid / uint(scale_step_per_thread);
+  biases +=
+      int64_t(out_row) * in_vec_size_g + quad_lid / uint(scale_step_per_thread);
+  x += int64_t(tid.x) * in_vec_size + quad_lid * values_per_thread;
+  y += int64_t(tid.x) * out_vec_size + out_row;
 
-  U sum = load_vector_pow2_16_fc<T, U>(x, x_thread);
+  U sum = load_vector_pow2_16_fc<T, U>(x, x_thread, U(0));
   if (FC_D == 128) {
-    sum += load_vector_pow2_16_fc<T, U>(x + 16, x_thread + 16);
+    sum = load_vector_pow2_16_fc<T, U>(x + 16, x_thread + 16, sum);
   }
 
   const int w_half_bytes = 2 * FC_BITS; // 16 elements = 2 * bits bytes
 #pragma clang loop unroll(full)
   for (int row = 0; row < results_per_quadgroup; row++) {
-    auto wl = (const device uint8_t*)(w + row * in_vec_size_w * quads_per_simd);
-    const device T* sl = scales + row * in_vec_size_g * quads_per_simd;
-    const device T* bl = biases + row * in_vec_size_g * quads_per_simd;
-
-    U s = sl[0];
-    U b = bl[0];
     if (row * quads_per_simd + out_row < out_vec_size) {
-      U acc = qdot_pow2_accum16_fc<U>(wl, x_thread);
+      auto wl =
+          (const device uint8_t*)(w + row * in_vec_size_w * quads_per_simd);
+      const device T* sl = scales + row * in_vec_size_g * quads_per_simd;
+      const device T* bl = biases + row * in_vec_size_g * quads_per_simd;
+
+      U s = sl[0];
+      U b = bl[0];
+      U acc = qdot_pow2_accum16_fc<U>(wl, x_thread, U(0));
       if (FC_D == 128) {
-        acc += qdot_pow2_accum16_fc<U>(wl + w_half_bytes, x_thread + 16);
+        acc = qdot_pow2_accum16_fc<U>(wl + w_half_bytes, x_thread + 16, acc);
       }
       result[row] += s * acc + sum * b;
     }
@@ -687,11 +690,12 @@ METAL_FUNC void qmv_fast_impl_fc(
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
 
-  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
-  scales += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
-  biases += out_row * in_vec_size_g + simd_lid / scale_step_per_thread;
-  x += tid.x * K + simd_lid * values_per_thread;
-  y += tid.x * out_vec_size + out_row;
+  ws += int64_t(out_row) * in_vec_size_w +
+      simd_lid * packs_per_thread * bytes_per_pack;
+  scales += int64_t(out_row) * in_vec_size_g + simd_lid / scale_step_per_thread;
+  biases += int64_t(out_row) * in_vec_size_g + simd_lid / scale_step_per_thread;
+  x += int64_t(tid.x) * K + simd_lid * values_per_thread;
+  y += int64_t(tid.x) * out_vec_size + out_row;
 
   const int block_w_stride = (block_size >> 3) * FC_BITS;
   const int block_g_stride = block_size / FC_GROUP_SIZE;
@@ -773,11 +777,13 @@ METAL_FUNC void qmv_impl_fc(
   const int block_g_stride = block_size / FC_GROUP_SIZE;
 
   if (out_vec_size < (num_simdgroups * results_per_simdgroup)) {
-    ws += out_row * in_vec_size_w + simd_lid * bytes_per_pack;
-    scales += out_row * in_vec_size_g + simd_lid / uint(scale_step_per_thread);
-    biases += out_row * in_vec_size_g + simd_lid / uint(scale_step_per_thread);
-    x += tid.x * in_vec_size + simd_lid * values_per_thread;
-    y += tid.x * out_vec_size + out_row;
+    ws += int64_t(out_row) * in_vec_size_w + simd_lid * bytes_per_pack;
+    scales += int64_t(out_row) * in_vec_size_g +
+        simd_lid / uint(scale_step_per_thread);
+    biases += int64_t(out_row) * in_vec_size_g +
+        simd_lid / uint(scale_step_per_thread);
+    x += int64_t(tid.x) * in_vec_size + simd_lid * values_per_thread;
+    y += int64_t(tid.x) * out_vec_size + out_row;
 
     int k = 0;
     for (; k < in_vec_size - block_size; k += block_size) {
@@ -830,13 +836,13 @@ METAL_FUNC void qmv_impl_fc(
       }
     }
   } else {
-    ws += used_out_row * in_vec_size_w + simd_lid * bytes_per_pack;
-    scales +=
-        used_out_row * in_vec_size_g + simd_lid / uint(scale_step_per_thread);
-    biases +=
-        used_out_row * in_vec_size_g + simd_lid / uint(scale_step_per_thread);
-    x += tid.x * in_vec_size + simd_lid * values_per_thread;
-    y += tid.x * out_vec_size + used_out_row;
+    ws += int64_t(used_out_row) * in_vec_size_w + simd_lid * bytes_per_pack;
+    scales += int64_t(used_out_row) * in_vec_size_g +
+        simd_lid / uint(scale_step_per_thread);
+    biases += int64_t(used_out_row) * in_vec_size_g +
+        simd_lid / uint(scale_step_per_thread);
+    x += int64_t(tid.x) * in_vec_size + simd_lid * values_per_thread;
+    y += int64_t(tid.x) * out_vec_size + used_out_row;
 
     int k = 0;
     for (; k < in_vec_size - block_size; k += block_size) {
@@ -981,18 +987,19 @@ template <typename T>
 
   const int in_vec_size_w = (in_vec_size >> 3) * FC_BITS;
   const int in_vec_size_g = in_vec_size / FC_GROUP_SIZE;
-  const device uint8_t* wrow = (const device uint8_t*)w + row * in_vec_size_w;
-  const device T* srow = scales + row * in_vec_size_g;
-  const device T* brow = biases + row * in_vec_size_g;
+  const device uint8_t* wrow =
+      (const device uint8_t*)w + int64_t(row) * in_vec_size_w;
+  const device T* srow = scales + int64_t(row) * in_vec_size_g;
+  const device T* brow = biases + int64_t(row) * in_vec_size_g;
 
-  const device T* xv0 = x + min(vec0 + 0, M - 1) * in_vec_size;
-  const device T* xv1 = x + min(vec0 + 1, M - 1) * in_vec_size;
+  const device T* xv0 = x + int64_t(min(vec0 + 0, M - 1)) * in_vec_size;
+  const device T* xv1 = x + int64_t(min(vec0 + 1, M - 1)) * in_vec_size;
   const device T* xv2 =
-      (FC_NV > 2) ? (x + min(vec0 + 2, M - 1) * in_vec_size) : xv0;
+      (FC_NV > 2) ? (x + int64_t(min(vec0 + 2, M - 1)) * in_vec_size) : xv0;
   const device T* xv3 =
-      (FC_NV > 3) ? (x + min(vec0 + 3, M - 1) * in_vec_size) : xv0;
+      (FC_NV > 3) ? (x + int64_t(min(vec0 + 3, M - 1)) * in_vec_size) : xv0;
   const device T* xv4 =
-      (FC_NV > 4) ? (x + min(vec0 + 4, M - 1) * in_vec_size) : xv0;
+      (FC_NV > 4) ? (x + int64_t(min(vec0 + 4, M - 1)) * in_vec_size) : xv0;
 
   U r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0;
 
@@ -1022,11 +1029,16 @@ template <typename T>
   if (FC_NV > 4) r4 = affine_reduce_k8(r4);
 
   if (k_lane == 0 && out_row < out_vec_size) {
-    if (vec0 + 0 < M) y[(vec0 + 0) * out_vec_size + out_row] = static_cast<T>(r0);
-    if (vec0 + 1 < M) y[(vec0 + 1) * out_vec_size + out_row] = static_cast<T>(r1);
-    if (FC_NV > 2 && vec0 + 2 < M) y[(vec0 + 2) * out_vec_size + out_row] = static_cast<T>(r2);
-    if (FC_NV > 3 && vec0 + 3 < M) y[(vec0 + 3) * out_vec_size + out_row] = static_cast<T>(r3);
-    if (FC_NV > 4 && vec0 + 4 < M) y[(vec0 + 4) * out_vec_size + out_row] = static_cast<T>(r4);
+    if (vec0 + 0 < M)
+      y[int64_t(vec0 + 0) * out_vec_size + out_row] = static_cast<T>(r0);
+    if (vec0 + 1 < M)
+      y[int64_t(vec0 + 1) * out_vec_size + out_row] = static_cast<T>(r1);
+    if (FC_NV > 2 && vec0 + 2 < M)
+      y[int64_t(vec0 + 2) * out_vec_size + out_row] = static_cast<T>(r2);
+    if (FC_NV > 3 && vec0 + 3 < M)
+      y[int64_t(vec0 + 3) * out_vec_size + out_row] = static_cast<T>(r3);
+    if (FC_NV > 4 && vec0 + 4 < M)
+      y[int64_t(vec0 + 4) * out_vec_size + out_row] = static_cast<T>(r4);
   }
 }
 
@@ -1235,7 +1247,7 @@ template <typename T>
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size * M,
+      size_t(out_vec_size) * size_t(M),
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -1288,7 +1300,7 @@ template <typename T>
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size * M,
+      size_t(out_vec_size) * size_t(M),
       batch_ndims,
       batch_shape,
       lhs_strides,

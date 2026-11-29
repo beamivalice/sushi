@@ -584,9 +584,9 @@ pub fn cType(d: Dtype) Error![]const u8 {
 pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group: usize, bits: usize, mode: QuantMode, global: ?*Tensor, out_type: Dtype) Error!*Tensor {
     if (global != null) return core.refusing("dequantize with global_scale (nvfp4) is not ported", error.TensorUnsupported);
     if (w_in.dtype != .uint32 or w_in.ndim < 2 or scales_in.ndim != w_in.ndim or group == 0) return error.TensorShape;
-    if (!(bits >= 2 and bits <= 6 or bits == 8)) return core.refusing("dequantize bits other than 2 to 6 and 8", error.TensorUnsupported);
     if (mode == .affine and !validAffineParams(group, bits))
         return core.refusing("affine dequantize takes group 32, 64 or 128 and bits 2 to 6 or 8", error.TensorUnsupported);
+    if (!(bits >= 2 and bits <= 6 or bits == 8)) return core.refusing("dequantize bits other than 2 to 6 and 8", error.TensorUnsupported);
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..w_in.ndim], w_in.dims());
     const last = w_in.ndim - 1;
@@ -4844,8 +4844,10 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         try testing.expectEqual(@as(usize, 0), ctx.failed.load(.acquire));
     }
 
-    // (b) archive.bin round-trip with distinct (FC_GROUP_SIZE, FC_BITS, FC_ALIGNED) sharing the same Metal functions.
+    // (b) archive.bin round-trip covering all 7 affine FC slots (0:group, 1:bits, 2:aligned, 3:nv, 4:d, 201:align_N, 202:align_K).
     {
+        const gpu = try matmul.gpu();
+        const has_wide = gpu.gen >= 15;
         const nax_keys = [_][]const u8{
             "affine_quantize_bfloat16_t_gs_64_b_4",
             "affine_quantize_bfloat16_t_gs_128_b_8",
@@ -4853,10 +4855,15 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             "affine_dequantize_bfloat16_t_gs_128_b_8",
             "affine_qmv_fast_bfloat16_t_gs_64_b_4_batch_0",
             "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
+            "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_0",
+            "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_128_batch_0",
             "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
             "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
             "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0",
             "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_bm32_bn64_bk64_wm2_wn2_alN_false_batch_0",
+            "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_4_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_t_align_K_t",
+            "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_32_b_4_bm_32_bn_64_bk_64_wm_2_wn_2_align_N_n_align_K_n",
+            "affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_3_kl_8_batch_0",
         };
         const simd_keys = [_][]const u8{
             "affine_quantize_bfloat16_t_gs_64_b_4",
@@ -4865,12 +4872,18 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             "affine_dequantize_bfloat16_t_gs_128_b_8",
             "affine_qmv_fast_bfloat16_t_gs_64_b_4_batch_0",
             "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
+            "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_64_batch_0",
+            "affine_qmv_quad_bfloat16_t_gs_64_b_4_d_128_batch_0",
             "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
             "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
             "affine_qmm_t_bfloat16_t_gs_64_b_4_alN_true_batch_0",
             "affine_qmm_t_bfloat16_t_gs_128_b_8_alN_false_batch_0",
+            "affine_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_4_bm_16_bn_32_bk_32_wm_1_wn_2_align_N_t_align_K_t",
+            "affine_gather_qmm_rhs_nt_bfloat16_t_gs_32_b_4_bm_16_bn_32_bk_32_wm_1_wn_2_align_N_n_align_K_t",
+            "affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_3_kl_8_batch_0",
         };
-        const target_keys: []const []const u8 = if (has_nax) &nax_keys else &simd_keys;
+        const full_keys: []const []const u8 = if (has_nax) &nax_keys else &simd_keys;
+        const target_keys: []const []const u8 = if (has_wide) full_keys else full_keys[0 .. full_keys.len - 1];
         for (target_keys) |tk| forget(tk);
 
         // Build deterministic bf16 weights & activations to run each target specialization once.
@@ -4884,6 +4897,14 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer core.release(w_in);
         const w_un = try core.fromHost(std.mem.sliceAsBytes(w_host[0 .. 50 * 512]), .bfloat16, &.{ 50, 512 });
         defer core.release(w_un);
+        const w_q64 = try core.fromHost(std.mem.sliceAsBytes(w_host[0 .. 64 * 64]), .bfloat16, &.{ 64, 64 });
+        defer core.release(w_q64);
+        const w_q128 = try core.fromHost(std.mem.sliceAsBytes(w_host[0 .. 64 * 128]), .bfloat16, &.{ 64, 128 });
+        defer core.release(w_q128);
+        const wg_al = try core.fromHost(std.mem.sliceAsBytes(w_host[0 .. 4 * 64 * 128]), .bfloat16, &.{ 4, 64, 128 });
+        defer core.release(wg_al);
+        const wg_un = try core.fromHost(std.mem.sliceAsBytes(w_host[0 .. 4 * 50 * 96]), .bfloat16, &.{ 4, 50, 96 });
+        defer core.release(wg_un);
 
         // Wide weight [8256, 128] / [8220, 128] with m=20 hits bm32 split=1 (NAX on M5, SIMD on M1-M4).
         const ww_host = try testing.allocator.alloc(u16, 8256 * 128);
@@ -4904,10 +4925,24 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         }
         const x1 = try core.fromHost(std.mem.sliceAsBytes(x_host[0..512]), .bfloat16, &.{ 1, 512 });
         defer core.release(x1);
+        const x1_64 = try core.fromHost(std.mem.sliceAsBytes(x_host[0..64]), .bfloat16, &.{ 1, 64 });
+        defer core.release(x1_64);
+        const x1_128 = try core.fromHost(std.mem.sliceAsBytes(x_host[0..128]), .bfloat16, &.{ 1, 128 });
+        defer core.release(x1_128);
+        const x3 = try core.fromHost(std.mem.sliceAsBytes(x_host[0 .. 3 * 512]), .bfloat16, &.{ 3, 512 });
+        defer core.release(x3);
         const x33 = try core.fromHost(std.mem.sliceAsBytes(&x_host), .bfloat16, &.{ 33, 512 });
         defer core.release(x33);
         const x20 = try core.fromHost(std.mem.sliceAsBytes(x_host[0 .. 20 * 128]), .bfloat16, &.{ 20, 128 });
         defer core.release(x20);
+        const xg_128 = try core.fromHost(std.mem.sliceAsBytes(x_host[0 .. 32 * 128]), .bfloat16, &.{ 32, 1, 128 });
+        defer core.release(xg_128);
+        const xg_96 = try core.fromHost(std.mem.sliceAsBytes(x_host[0 .. 32 * 96]), .bfloat16, &.{ 32, 1, 96 });
+        defer core.release(xg_96);
+        var ids_host: [32]u32 = undefined;
+        for (&ids_host, 0..) |*v, i| v.* = @intCast(i / 8);
+        const idx_t = try core.fromHost(std.mem.sliceAsBytes(&ids_host), .uint32, &.{32});
+        defer core.release(idx_t);
 
         const q4 = try quantize(w_in, 64, 4);
         defer for (q4) |t| core.release(t);
@@ -4915,10 +4950,18 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer for (q8) |t| core.release(t);
         const q4_un = try quantize(w_un, 64, 4);
         defer for (q4_un) |t| core.release(t);
+        const qq64 = try quantize(w_q64, 64, 4);
+        defer for (qq64) |t| core.release(t);
+        const qq128 = try quantize(w_q128, 64, 4);
+        defer for (qq128) |t| core.release(t);
         const qw4 = try quantize(ww_al, 64, 4);
         defer for (qw4) |t| core.release(t);
         const qw8 = try quantize(ww_un, 128, 8);
         defer for (qw8) |t| core.release(t);
+        const qg_al = try quantize(wg_al, 32, 4);
+        defer for (qg_al) |t| core.release(t);
+        const qg_un = try quantize(wg_un, 32, 4);
+        defer for (qg_un) |t| core.release(t);
 
         const d4_ref = try dequantize(q4[0], q4[1], q4[2], 64, 4, .affine, null, .bfloat16);
         defer core.release(d4_ref);
@@ -4928,6 +4971,10 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer core.release(mv4_ref);
         const mv8_ref = try quantized.quantizedMatmul(x1, q8[0], q8[1], q8[2], .affine, 128, 8);
         defer core.release(mv8_ref);
+        const qd64_ref = try quantized.quantizedMatmul(x1_64, qq64[0], qq64[1], qq64[2], .affine, 64, 4);
+        defer core.release(qd64_ref);
+        const qd128_ref = try quantized.quantizedMatmul(x1_128, qq128[0], qq128[1], qq128[2], .affine, 64, 4);
+        defer core.release(qd128_ref);
         const sk_al_ref = try quantized.quantizedMatmul(x33, q4[0], q4[1], q4[2], .affine, 64, 4);
         defer core.release(sk_al_ref);
         const sk_un_ref = try quantized.quantizedMatmul(x33, q4_un[0], q4_un[1], q4_un[2], .affine, 64, 4);
@@ -4936,6 +4983,12 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer core.release(mm4_ref);
         const mm8_ref = try quantized.quantizedMatmul(x20, qw8[0], qw8[1], qw8[2], .affine, 128, 8);
         defer core.release(mm8_ref);
+        const gr_al_ref = try quantized.gatherQmm(xg_128, qg_al[0], qg_al[1], qg_al[2], null, idx_t, .affine, 32, 4, true);
+        defer core.release(gr_al_ref);
+        const gr_un_ref = try quantized.gatherQmm(xg_96, qg_un[0], qg_un[1], qg_un[2], null, idx_t, .affine, 32, 4, true);
+        defer core.release(gr_un_ref);
+        const wide_ref: ?*Tensor = if (has_wide) try quantized.quantizedMatmul(x3, q4[0], q4[1], q4[2], .affine, 64, 4) else null;
+        defer if (wide_ref) |t| core.release(t);
 
         const ref_d4 = try testing.allocator.dupe(u8, try core.hostBytes(d4_ref));
         defer testing.allocator.free(ref_d4);
@@ -4945,6 +4998,10 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer testing.allocator.free(ref_mv4);
         const ref_mv8 = try testing.allocator.dupe(u8, try core.hostBytes(mv8_ref));
         defer testing.allocator.free(ref_mv8);
+        const ref_qd64 = try testing.allocator.dupe(u8, try core.hostBytes(qd64_ref));
+        defer testing.allocator.free(ref_qd64);
+        const ref_qd128 = try testing.allocator.dupe(u8, try core.hostBytes(qd128_ref));
+        defer testing.allocator.free(ref_qd128);
         const ref_sk_al = try testing.allocator.dupe(u8, try core.hostBytes(sk_al_ref));
         defer testing.allocator.free(ref_sk_al);
         const ref_sk_un = try testing.allocator.dupe(u8, try core.hostBytes(sk_un_ref));
@@ -4953,8 +5010,15 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer testing.allocator.free(ref_mm4);
         const ref_mm8 = try testing.allocator.dupe(u8, try core.hostBytes(mm8_ref));
         defer testing.allocator.free(ref_mm8);
+        const ref_gr_al = try testing.allocator.dupe(u8, try core.hostBytes(gr_al_ref));
+        defer testing.allocator.free(ref_gr_al);
+        const ref_gr_un = try testing.allocator.dupe(u8, try core.hostBytes(gr_un_ref));
+        defer testing.allocator.free(ref_gr_un);
+        const ref_wide: ?[]u8 = if (wide_ref) |t| try testing.allocator.dupe(u8, try core.hostBytes(t)) else null;
+        defer if (ref_wide) |s| testing.allocator.free(s);
 
-        var picked: [10]manifest.Recipe = undefined;
+        var picked_buf: [nax_keys.len]manifest.Recipe = undefined;
+        const picked = picked_buf[0..target_keys.len];
         for (target_keys, 0..) |tk, idx| {
             var found: ?manifest.Recipe = null;
             for (registry.recipes()) |r| {
@@ -4965,7 +5029,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
             }
             picked[idx] = found orelse return error.RecipeNotRecorded;
         }
-        const enc = try manifest.encode(testing.allocator, "affine-fc-roundtrip", &picked);
+        const enc = try manifest.encode(testing.allocator, "affine-fc-roundtrip", picked);
         defer testing.allocator.free(enc);
         var loaded = try manifest.decode(testing.allocator, enc);
         defer loaded.deinit();
@@ -4988,7 +5052,7 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         try testing.expectEqual(@as(usize, 0), report.failed);
         try testing.expectEqual(@as(usize, 0), report.archive_missed);
 
-        // Re-execute all 10 specialized affine FC pipelines under seal: zero late compiles, bit-exact results.
+        // Re-execute all specialized affine FC pipelines under seal: zero late compiles, bit-exact results.
         const made_before = core.pipelines;
         const late_before = core.pipelines_late;
         const preloaded_before = core.pipelines_preloaded;
@@ -5008,6 +5072,10 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer core.release(mv4_2);
         const mv8_2 = try quantized.quantizedMatmul(x1, q8_2[0], q8_2[1], q8_2[2], .affine, 128, 8);
         defer core.release(mv8_2);
+        const qd64_2 = try quantized.quantizedMatmul(x1_64, qq64[0], qq64[1], qq64[2], .affine, 64, 4);
+        defer core.release(qd64_2);
+        const qd128_2 = try quantized.quantizedMatmul(x1_128, qq128[0], qq128[1], qq128[2], .affine, 64, 4);
+        defer core.release(qd128_2);
         const sk_al_2 = try quantized.quantizedMatmul(x33, q4_2[0], q4_2[1], q4_2[2], .affine, 64, 4);
         defer core.release(sk_al_2);
         const sk_un_2 = try quantized.quantizedMatmul(x33, q4_un[0], q4_un[1], q4_un[2], .affine, 64, 4);
@@ -5016,15 +5084,26 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         defer core.release(mm4_2);
         const mm8_2 = try quantized.quantizedMatmul(x20, qw8[0], qw8[1], qw8[2], .affine, 128, 8);
         defer core.release(mm8_2);
+        const gr_al_2 = try quantized.gatherQmm(xg_128, qg_al[0], qg_al[1], qg_al[2], null, idx_t, .affine, 32, 4, true);
+        defer core.release(gr_al_2);
+        const gr_un_2 = try quantized.gatherQmm(xg_96, qg_un[0], qg_un[1], qg_un[2], null, idx_t, .affine, 32, 4, true);
+        defer core.release(gr_un_2);
+        const wide_2: ?*Tensor = if (has_wide) try quantized.quantizedMatmul(x3, q4_2[0], q4_2[1], q4_2[2], .affine, 64, 4) else null;
+        defer if (wide_2) |t| core.release(t);
 
         try testing.expectEqualSlices(u8, ref_d4, try core.hostBytes(d4_2));
         try testing.expectEqualSlices(u8, ref_d8, try core.hostBytes(d8_2));
         try testing.expectEqualSlices(u8, ref_mv4, try core.hostBytes(mv4_2));
         try testing.expectEqualSlices(u8, ref_mv8, try core.hostBytes(mv8_2));
+        try testing.expectEqualSlices(u8, ref_qd64, try core.hostBytes(qd64_2));
+        try testing.expectEqualSlices(u8, ref_qd128, try core.hostBytes(qd128_2));
         try testing.expectEqualSlices(u8, ref_sk_al, try core.hostBytes(sk_al_2));
         try testing.expectEqualSlices(u8, ref_sk_un, try core.hostBytes(sk_un_2));
         try testing.expectEqualSlices(u8, ref_mm4, try core.hostBytes(mm4_2));
         try testing.expectEqualSlices(u8, ref_mm8, try core.hostBytes(mm8_2));
+        try testing.expectEqualSlices(u8, ref_gr_al, try core.hostBytes(gr_al_2));
+        try testing.expectEqualSlices(u8, ref_gr_un, try core.hostBytes(gr_un_2));
+        if (ref_wide) |rw| try testing.expectEqualSlices(u8, rw, try core.hostBytes(wide_2.?));
         try testing.expectEqual(made_before, core.pipelines);
         try testing.expectEqual(late_before, core.pipelines_late);
         try testing.expectEqual(preloaded_before + target_keys.len, core.pipelines_preloaded);
