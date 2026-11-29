@@ -133,6 +133,7 @@ const StopLine = struct {
     after_text: []const u8,
     completion: u32,
     path: []const u8,
+    request: u64,
 };
 
 /// Which token ended a turn that finished "stop": the logs otherwise cannot tell an EOS from a pad run or a stop sequence.
@@ -146,7 +147,7 @@ fn formatStop(out: []u8, line: StopLine) []const u8 {
         n += (std.fmt.bufPrint(out[n..], " after=none ", .{}) catch return out[0..n]).len;
     }
     n = log.appendQuoted(out, n, line.after_text, STOP_TEXT_CAP);
-    n += (std.fmt.bufPrint(out[n..], " completion={d} path={s}", .{ line.completion, line.path }) catch return out[0..n]).len;
+    n += (std.fmt.bufPrint(out[n..], " completion={d} path={s} req={d}", .{ line.completion, line.path, line.request }) catch return out[0..n]).len;
     return out[0..n];
 }
 
@@ -190,6 +191,7 @@ fn logStop(slot: *Slot, reason: []const u8) void {
         .after_text = after_text,
         .completion = slot.completion_tokens,
         .path = path,
+        .request = slot.request_id,
     })});
 }
 
@@ -209,14 +211,14 @@ fn logShortGen(slot: *Slot, reason: []const u8) void {
         null;
     defer if (decoded) |d| slot.allocator.free(d);
     var buf: [1024]u8 = undefined;
-    log.info("{s}\n", .{formatShortGen(
+    log.info("{s} req={d}\n", .{ formatShortGen(
         &buf,
         reason,
         slot.completion_tokens,
         ids,
         decoded orelse "",
         if (mode == .regular) "serial" else @tagName(mode),
-    )});
+    ), slot.request_id });
 }
 
 /// Outcome of a slot that reached `finishSlot`. A latched MLX failure turns the finish into an error.
@@ -325,7 +327,7 @@ fn recordSlotEnd(metrics: ?*metrics_mod.Metrics, slot: anytype, outcome: metrics
         slot.decode_ns + if (h) |x| x.decode_ns else 0,
         if (h) |x| x.prompt_tokens else slot.prompt_tokens,
         slot.completion_tokens + if (h) |x| x.completion_tokens else 0,
-        if (h) |x| x.cached_tokens else slot.cached_tokens,
+        if (h) |x| x.cached_tokens else if (slot.prompt_tokens > 0) slot.cached_tokens else 0,
     );
 }
 
@@ -373,7 +375,7 @@ pub fn finishSpec(slot: anytype, g: anytype) void {
     slot.spec_recorded = true;
     slot.spec_mode = g.specMode();
     slot.spec_totals = g.specTotals();
-    g.logSpecStats();
+    g.logSpecStats(slot.request_id);
     spec_stats.process.record(slot.spec_mode, slot.spec_totals, g.specRows());
 }
 
@@ -504,7 +506,7 @@ const SpecGenStub = struct {
     fn specRows(_: *const SpecGenStub) []const u32 {
         return &.{};
     }
-    fn logSpecStats(self: *SpecGenStub) void {
+    fn logSpecStats(self: *SpecGenStub, _: u64) void {
         self.logged += 1;
     }
 };
@@ -956,6 +958,7 @@ test "request log: a request that ends during prefill logs the tokens it forward
         try testing.expectEqual(want[0], row.object.get("prompt_tokens").?.integer);
         try testing.expectEqual(want[1], row.object.get("cached_tokens").?.integer);
     }
+    try testing.expectEqual(@as(u64, 0), m.prefix_cache_hits_total.load());
 }
 
 test "request log: a finished request carries what speculation did for it" {
@@ -1133,19 +1136,19 @@ test "[stop] names the token that ended the turn" {
     // Bar: the line names the token and the one before it, escapes both, and has an honest "none".
     var buf: [256]u8 = undefined;
     try testing.expectEqualStrings(
-        "[stop] reason=eos token=248046 \"<|im_end|>\" after=1510 \"Ġ`\" completion=2784 path=serial",
-        formatStop(&buf, .{ .kind = "eos", .token = 248046, .token_text = "<|im_end|>", .after = 1510, .after_text = "Ġ`", .completion = 2784, .path = "serial" }),
+        "[stop] reason=eos token=248046 \"<|im_end|>\" after=1510 \"Ġ`\" completion=2784 path=serial req=7",
+        formatStop(&buf, .{ .kind = "eos", .token = 248046, .token_text = "<|im_end|>", .after = 1510, .after_text = "Ġ`", .completion = 2784, .path = "serial", .request = 7 }),
     );
     try testing.expectEqualStrings(
-        "[stop] reason=pad-run token=0 \"\" after=none \"\" completion=0 path=batch",
-        formatStop(&buf, .{ .kind = "pad-run", .token = 0, .token_text = "", .after = null, .after_text = "", .completion = 0, .path = "batch" }),
+        "[stop] reason=pad-run token=0 \"\" after=none \"\" completion=0 path=batch req=8",
+        formatStop(&buf, .{ .kind = "pad-run", .token = 0, .token_text = "", .after = null, .after_text = "", .completion = 0, .path = "batch", .request = 8 }),
     );
     try testing.expectEqualStrings(
-        "[stop] reason=tool-choice-none token=151657 \"<tool_call>\" after=1510 \"ok\" completion=12 path=serial",
-        formatStop(&buf, .{ .kind = "tool-choice-none", .token = 151657, .token_text = "<tool_call>", .after = 1510, .after_text = "ok", .completion = 12, .path = "serial" }),
+        "[stop] reason=tool-choice-none token=151657 \"<tool_call>\" after=1510 \"ok\" completion=12 path=serial req=9",
+        formatStop(&buf, .{ .kind = "tool-choice-none", .token = 151657, .token_text = "<tool_call>", .after = 1510, .after_text = "ok", .completion = 12, .path = "serial", .request = 9 }),
     );
-    const esc = formatStop(&buf, .{ .kind = "eos", .token = 2, .token_text = "a\"\nb", .after = 7, .after_text = "x", .completion = 1, .path = "spec" });
-    try testing.expectEqualStrings("[stop] reason=eos token=2 \"a\\\"\\nb\" after=7 \"x\" completion=1 path=spec", esc);
+    const esc = formatStop(&buf, .{ .kind = "eos", .token = 2, .token_text = "a\"\nb", .after = 7, .after_text = "x", .completion = 1, .path = "spec", .request = 1 });
+    try testing.expectEqualStrings("[stop] reason=eos token=2 \"a\\\"\\nb\" after=7 \"x\" completion=1 path=spec req=1", esc);
     try testing.expectEqualStrings("eos", stopKind(248046, &.{ 248046, 248044 }, &.{ 248046, 248044 }));
     try testing.expectEqualStrings("eos", stopKind(248046, &.{ 248046, 248044 }, null));
     try testing.expectEqualStrings("tool-choice-none", stopKind(151657, &.{ 248046, 151657 }, &.{248046}));

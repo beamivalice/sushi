@@ -594,8 +594,10 @@ pub fn handleAnthropicMessages(
     for (messages.items) |msg| {
         if (std.mem.eql(u8, msg.role, "system")) system_chars += msg.content.len;
     }
-    log.info("POST /v1/messages ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, tools={d}b, tool_msgs={d})\n", .{
+    const req_id = server_mod.takeRequestId();
+    log.info("POST /v1/messages ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, tools={d}b, tool_msgs={d}) req={d}\n", .{
         messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, tools_len, tool_msg_count,
+        req_id,
     });
     log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
 
@@ -633,7 +635,7 @@ pub fn handleAnthropicMessages(
     const bill_head = requestBillsMtpHead(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), .{});
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, lm, true, kv_quant_override, prefill_plan.visionPrefillUnchunked(req_media.deferred != null), bill_head, req_media.deferred)) return;
 
-    log.info("  prompt={d} tokens, max_gen={d}, ctx={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx });
+    log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
 
     const none_end = try server_mod.noneEndFor(allocator, lm.handle != null, tok, chat_config, prompt.tool_choice, config.eosTokenSlice());
     defer none_end.deinit(allocator);
@@ -708,12 +710,12 @@ pub fn handleAnthropicMessages(
     const sub_mrope = req_media.mrope;
     req_media.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream) {
-        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought) catch |err| {
+        handleAnthropicStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -1053,6 +1055,7 @@ fn handleAnthropicNonStreaming(
     /// non-streaming response carries `timings.tokenize_ms`.
     tokenize_ns: u64,
     thought: *const generation_stream.ThoughtResume,
+    req_id: u64,
 ) !void {
     // Vision-array ownership: nulled below before scheduler.submit so the
     // early-return defer doesn't double-free.
@@ -1078,7 +1081,7 @@ fn handleAnthropicNonStreaming(
     // wired for /v1/chat/completions; see computeQwenMrope). Qwen image requests
     // still decode correctly — M-RoPE refines spatial grounding only.
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought);
+    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
     defer result.deinit(allocator);
 
     // The stop that ended the generation (Anthropic reports it as stop_reason "stop_sequence" + the echoed
@@ -1152,8 +1155,9 @@ fn handleAnthropicNonStreaming(
         if (settled.reply) |tool_reply| {
             var tu_perf_buf: [160]u8 = undefined;
             const tu_perf = formatPerfBracket(&tu_perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-            log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_use: {d}]\n", .{
+            log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_use: {d}] req={d}\n", .{
                 result.prompt_tokens, result.completion_tokens, elapsed_ms, tu_perf, tool_reply.calls.len,
+                req_id,
             });
             try appendToolReplyBlocks(stream.io, allocator, &content, &block_count, tool_reply);
             finish_reason = toolCallFinishReason(finish_reason);
@@ -1175,8 +1179,9 @@ fn handleAnthropicNonStreaming(
     defer if (echo_stop_seq) allocator.free(stop_seq_json);
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}]\n", .{
+    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}] req={d}\n", .{
         result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, stop_reason,
+        req_id,
     });
 
     // Anthropic spec doesn't standardize a `timings` field; we attach one as
@@ -1272,6 +1277,7 @@ fn handleAnthropicStreaming(
     /// non-streaming and unblocks a future message_delta extension.
     tokenize_ns: u64,
     thought: *const generation_stream.ThoughtResume,
+    req_id: u64,
 ) !void {
     _ = tokenize_ns; // reserved; see doc comment
     // Vision-array ownership: held by this handler on entry, transfers to
@@ -1283,8 +1289,8 @@ fn handleAnthropicStreaming(
     // stream adapter below feeds the per-token Anthropic state machine the
     // same way for all three modes.
     const stream_mode = pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
-    if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d})\n", .{lm.drafter_block_size});
-    if (stream_mode == .mtp) log.info("  mtp=enabled (streaming, depth={d})\n", .{lm.mtp_depth});
+    if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
+    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, req_id });
     noteMtpRefused(enable_mtp, mtpCapable(lm), sampling);
 
     var slot_handle: ?*scheduler_mod.Slot = null;
@@ -1295,6 +1301,7 @@ fn handleAnthropicStreaming(
     ve_local = null;
     const sch = server_state.global_scheduler.?;
     const params: scheduler_mod.SubmitParams = .{
+        .request_id = req_id,
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,
@@ -1855,8 +1862,9 @@ fn handleAnthropicStreaming(
 
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}]\n", .{
+    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}] req={d}\n", .{
         total_prompt, ts.completion_tokens, perf, stop_reason,
+        req_id,
     });
 }
 

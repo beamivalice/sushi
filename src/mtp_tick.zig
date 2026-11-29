@@ -42,7 +42,7 @@ const loopRecoveryAction = scheduler_mod.loopRecoveryAction;
 const loopStopReason = slot_outcome.loopStopReason;
 const publishSpeculativeBlock = scheduler_mod.publishSpeculativeBlock;
 const runBatchedDecodeTick = scheduler_mod.runBatchedDecodeTick;
-const runDecodeTick = scheduler_mod.runDecodeTick;
+const decodeTickRows = scheduler_mod.decodeTickRows;
 const runSingleDecodeTick = scheduler_mod.runSingleDecodeTick;
 const specTickMode = sched_policy.specTickMode;
 const thinkBoundDraftLimit = scheduler_mod.thinkBoundDraftLimit;
@@ -76,6 +76,15 @@ fn plannerInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) 
     bb.moe = 0;
     bb.head_calls = 0;
     return std.meta.eql(aa, bb);
+}
+
+/// The level of a planner tick's line, null for none. A probe's widths last one tick: it and the tick that returns
+/// from it are debug, so the default log holds the choices that stood and the primes.
+fn plannerLineLevel(prime: bool, probe: bool, choice_changed: bool, moved: bool) ?log.Level {
+    if (prime) return .info;
+    if (probe) return .debug;
+    if (choice_changed) return .info;
+    return if (moved) .debug else null;
 }
 
 fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
@@ -437,7 +446,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         count += 1;
     }
     if (count != active.len) {
-        if (count > 0) try runDecodeTick(sch, live[0..count]);
+        if (count > 0) try decodeTickRows(sch, live[0..count]);
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
@@ -486,9 +495,11 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     const pn = execution.speculative_n;
     const zn = execution.plain_n;
     var changed = false;
+    var choice_changed = false;
     for (active, decision.widths[0..active.len]) |slot, width| {
         const row_changed = slot.planner_last_width != width;
         changed = changed or row_changed;
+        choice_changed = choice_changed or slot.planner_logged_width != width;
         slot.planner_price_transition = plannerPriceTransition(slot.planner_last_width, width, slot.planner_price_transition);
         slot.planner_last_width = width;
     }
@@ -512,7 +523,12 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         planner_engaged_logged = true;
         log.info("[mtp-planner] engaged: margin=5% noise=2sigma latency_ms={d:.1} max_rows=8\n", .{Planner.LATENCY_MS});
     }
-    if (changed or prime or probe) log.info("[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
+    if (plannerLineLevel(prime, probe, choice_changed, changed)) |level| {
+        if (level == .info) for (active, decision.widths[0..active.len]) |slot, width| {
+            slot.planner_logged_width = width;
+        };
+        log.atLevel(level, "[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
+    }
     if (pn > 0) {
         try runBatchedMtpHeadTick(sch, positives[0..pn]);
     }
@@ -610,6 +626,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         n_chain = i + 1;
     }
 
+    sch.noteJoinedForward(n);
     const chain_lap = mtp_policy.SubLap.start(generate_mod.Generator.mtpTraceOn(), live[0].io);
     generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| return failRows(live[0..n], e);
     // Dispatched before the verify build so the chain's GPU time covers the build.
@@ -765,6 +782,18 @@ test "loopStopReason: a VARIED-phrasing restatement loop is cut at the near-repe
         try healthy.appendSlice(testing.allocator, &[_]u32{ 13, 14 });
     }
     try testing.expect(loopStopReason(healthy.items) == null);
+}
+
+test "a planner tick's line is info when the choice it logged last changed or a head primes, debug for a probe and the tick that returns from one, and nothing when no width moved" {
+    const t = std.testing;
+    // prime, probe, the chosen widths differ from the last info line's, any width moved since the last tick.
+    try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(false, false, true, true));
+    try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(false, false, true, false));
+    try t.expectEqual(@as(?log.Level, .info), plannerLineLevel(true, false, false, false));
+    try t.expectEqual(@as(?log.Level, .debug), plannerLineLevel(false, true, true, true));
+    // The tick after a probe goes back to the widths the last info line named.
+    try t.expectEqual(@as(?log.Level, .debug), plannerLineLevel(false, false, false, true));
+    try t.expectEqual(@as(?log.Level, null), plannerLineLevel(false, false, false, false));
 }
 
 test "only the models with per-slot head state are admitted to the MTP slot groups, whose rounds run solo" {

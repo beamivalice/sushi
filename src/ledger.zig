@@ -68,6 +68,8 @@ pub const Ledger = struct {
     /// No budget until a load sets one.
     limit: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     total: std.atomic.Value(u64) = .init(0),
+    /// The most `total` has been since the ledger opened.
+    high: std.atomic.Value(u64) = .init(0),
     by_line: [lines]std.atomic.Value(u64) = @splat(.init(0)),
     seen: u64 = 0,
     unseen: std.atomic.Value(u64) = .init(0),
@@ -108,6 +110,17 @@ pub const Ledger = struct {
         return l.total.load(.acquire);
     }
 
+    /// The most the ledger has held committed at once: the peak of the quantity `committed` reads now.
+    pub fn peak(l: *const Ledger) u64 {
+        return l.high.load(.acquire);
+    }
+
+    /// Caller holds `writeLock`.
+    fn storeTotal(l: *Ledger, bytes: u64) void {
+        l.total.store(bytes, .seq_cst);
+        if (bytes > l.high.load(.monotonic)) l.high.store(bytes, .release);
+    }
+
     /// What may still be reserved.
     pub fn room(l: *const Ledger) u64 {
         const s = l.snapshot();
@@ -143,7 +156,7 @@ pub const Ledger = struct {
         for (vals, &l.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
-        l.total.store(have, .seq_cst);
+        l.storeTotal(have);
     }
 
     /// Gives back what a `reserve` committed, once the owner has freed it.
@@ -179,7 +192,7 @@ pub const Ledger = struct {
         for (vals, &l.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
-        l.total.store(tot, .seq_cst);
+        l.storeTotal(tot);
     }
 
     /// Replaces `line`'s value with `bytes` atomically under the seqlock, adjusting `total` by the delta.
@@ -193,7 +206,7 @@ pub const Ledger = struct {
         const prev_total = l.total.load(.monotonic);
         std.debug.assert(prev_total >= prev);
         l.by_line[idx].store(bytes, .seq_cst);
-        l.total.store(prev_total - prev + bytes, .seq_cst);
+        l.storeTotal(prev_total - prev + bytes);
         return true;
     }
 
@@ -219,7 +232,7 @@ pub const Ledger = struct {
         for (vals, &l.by_line) |v, *line| {
             if (line.load(.monotonic) != v) line.store(v, .seq_cst);
         }
-        l.total.store(tot, .seq_cst);
+        l.storeTotal(tot);
     }
 
     /// The load holds its budget whole from its seal (D90): `seen` is what the engine's active count holds of its
@@ -439,6 +452,30 @@ test "reserves racing from several threads never pass the budget, and each one t
     try t.expectEqual(@as(u64, 1000), granted.load(.acquire));
     try t.expectEqual(@as(u64, 7000), l.committed());
     try t.expectEqual(@as(u64, 7000), l.of(.state));
+}
+
+test "the ledger keeps the most it ever committed: a release lowers the sum, never the peak" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    l.setBudget(1000);
+    try l.reserve(.weights, 600, null);
+    try l.reserve(.state, 300, null);
+    l.release(.state, 300);
+    try t.expectEqual(@as(u64, 600), l.committed());
+    try t.expectEqual(@as(u64, 900), l.peak());
+    // Every way the sum rises moves it: a replace, a line set, a line replaced.
+    l.replace(&.{}, .parked, 350);
+    try t.expectEqual(@as(u64, 950), l.peak());
+    try t.expect(l.setLine(.parked, 100));
+    try t.expectEqual(@as(u64, 950), l.peak());
+    try t.expect(l.setLine(.media, 280));
+    try t.expectEqual(@as(u64, 980), l.peak());
+    l.replaceLine(&.{.{ .media, 280 }}, .parked, 400);
+    try t.expectEqual(@as(u64, 1000), l.committed());
+    try t.expectEqual(@as(u64, 1000), l.peak());
+    // A refused reserve commits nothing.
+    try t.expectError(error.OverBudget, l.reserve(.state, 1, null));
+    try t.expectEqual(@as(u64, 1000), l.peak());
 }
 
 test "the model bill is the sum of its lines, committed whole or not at all" {

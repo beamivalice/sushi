@@ -342,7 +342,8 @@ before reading a completed stream and requires clean EOF.
 - Min-p is the one filter that cuts by VALUE (`sampler.applyMinP`, compared in f32): its definition keeps every id
   tied with the threshold, so `min_p` 1 keeps every id tied at the top.
 - A sampler never draws a RESERVED special or PADDING row (`Tokenizer.bindTemplate` derives the set, `sampler.installSuppressMask` applies it).
-- **A non-streaming `/v1/completions` reply carries the chat reply's `timings`** (`prompt_n`, `cached_n`, `prompt_ms`, `predicted_ms`; `prompt_ms` includes the prefix restore); `sushi bench` reads it.
+- **A non-streaming `/v1/completions` reply carries the chat reply's `timings`** (`prompt_n`, `cached_n`, `prompt_ms`, `predicted_ms`); `sushi bench` reads it.
+- **`timings.prompt_ms` is the prefill's compute**: the decode ticks it hosted and its prefix-cache lookup and restore are not in it, so `prompt_per_second` is the new tokens over the time that computed them. The restore is timed apart (`Slot.restore_ns`, the `lookup and restore X ms` of the request's `reused` line).
 - **A text `/v1/completions` prompt is encoded raw, plus the model's own opening id** (`ModelConfig.textPromptBosId`: DeepSeek's BOS, which its chat template writes literally; its base model answers EOS at once without it). Other families add none, and Qwen's config "BOS" is `<|endoftext|>`.
 - **`ignore_eos: true`** (vLLM's field) decodes a `/v1/completions` request past EOS to `max_tokens`
   (`requestEosSlice`); stop sequences and the loop stops still end it, and its text skips `special: true` tokens
@@ -512,8 +513,9 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
   `sushi:expert_stream_{forward,fill}_seconds_total`.
 - <a id="speculative-and-tier-counters"></a>**Speculative and tier counters** (`spec_stats.zig`, `cache_stats.zig`; like the write counters they run from process
   start, and the routes keep the 503-while-off rule). `/metrics.json` carries, after `prefix_cache_writes`:
-  - `"prefix_cache_tiers":{"hits":{"hot":n,"ssd":n},"evictions":{...},"evicted_bytes":{...},"hot_bytes":n}`: requests
-    whose restored prefix came from memory or the SSD tier, entries each tier dropped to stay inside its budget (and their
+  - `"prefix_cache_tiers":{"hits":{"hot":n,"held":n,"ssd":n},"evictions":{...},"evicted_bytes":{...},"hot_bytes":n}`: requests
+    whose restored prefix came from memory (`hot`), from a restore point the SSD tier still held in RAM (`held`) or from
+    the SSD tier's files (`ssd`), entries each tier dropped to stay inside its budget (and their
     bytes), and the RAM tier's resident bytes. `/metrics`: `sushi:prefix_cache_tier_hits_total{tier}`,
     `sushi:prefix_cache_evictions_total{tier}`, `sushi:prefix_cache_evicted_bytes_total{tier}`, `sushi:prefix_cache_hot_bytes`
     ([engine-prefix-cache](engine-prefix-cache.md#tier-counters)).
@@ -554,6 +556,22 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
 - `/props` `template_fallbacks` counts renders where a `<|im_end|>` model's own chat template raised and ChatML
   answered (other models refuse with 500 `chat template unusable`, uncounted) ([server-tool-calling](server-tool-calling.md#templates)); the count is process-wide, and it is zero when
   every prompt is the checkpoint's own.
+- <a id="single-truth-gauges"></a>**The queue gauges are the scheduler's three lists, read in one hold of `queue_mu`**
+  (`Scheduler.phaseCounts` -> `Metrics.setPhases`): `requests_waiting` (pending), `requests_prefilling`,
+  `requests_decoding`, and `requests_running` = prefilling + decoding, so the four always add up and a queued request
+  is never counted as running. `/props` `total_slots` is the answering model's `max_concurrent`.
+- **`batched_group_size` is set where a joined forward is dispatched** (`Scheduler.noteJoinedForward`, published once a
+  decode tick): the rows of the tick's widest joined forward, plain or the MTP planner's grouped round, 0 for a tick
+  that joined none. A new dispatch site calls it; no caller sets the gauge.
+- **Histogram bounds**: latency (TTFT, end to end, prefill, decode) to 300 s, prompt and generation tokens to
+  1,048,576, so a long-context request lands in a bounded bucket.
+- `/props` `memory.peak_bytes` on a ledger load is the most the ledger ever committed (`Ledger.peak`), the same
+  account `active_bytes` reads: it is never below `active_bytes`. Other loads report the allocator's peak.
+- `/props` `settings.drafter` names what drafts: `dspark`, `dfly2` or `dflash2` for an arch whose head is its own
+  drafter, `dflash` for a loaded DFlash drafter, else `none` (an MTP head is `settings.mtp`'s). A request's
+  `<drafter>=enabled (streaming, depth=N)` line and the load's `[mtp] on (source), drafting with DSpark` say the same.
+- A live `sessions` row carries its restored tokens (`cached_tokens`) from the moment the restore lands, before the
+  prefill's first chunk.
 - `/props` `memory.total_bytes` = the machine's physical RAM (`hw.memsize`), the ceiling the Compact view's Memory tile and chart measure against.
 - `/props` with no model loaded (a cold boot, an unload) carries the same `memory` keys as one with a model, from one builder (`renderMemoryObject`), `max_safe_context` 0.
 - `/props` `memory.kv_cache_bytes` = the current model's hot-cache residency + every live slot's state + the state the

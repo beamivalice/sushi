@@ -148,7 +148,9 @@ def response_record(resp):
     return rec
 
 
-NOISE = [(re.compile(r"\d+(\.\d+)?\s*(ms|us|ns|s|MB/s|GB/s|tok/s|t/s)\b"), "#"), (re.compile(r"\b\w*_ms=\S+"), "#"),
+# A line's trailing request id goes first: which request a line is about is the case's, not the line's text.
+NOISE = [(re.compile(r"\s+req=\d+$"), ""),
+         (re.compile(r"\d+(\.\d+)?\s*(ms|us|ns|s|MB/s|GB/s|tok/s|t/s)\b"), "#"), (re.compile(r"\b\w*_ms=\S+"), "#"),
          (re.compile(r"\d+\.\d+"), "#"), (re.compile(r"\b[ep]\d+-\d+\b"), "#"), (re.compile(r"\be\d+\b"), "e#"),
          # Wall-clock counters of the spec controllers, and which of two concurrent rows committed first.
          (re.compile(r"\b(stalls|table|table_drops)=\S+"), r"\1=#"), (re.compile(r"\bentry \d+/"), "entry #/")]

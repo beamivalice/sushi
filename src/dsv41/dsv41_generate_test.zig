@@ -2025,10 +2025,10 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     load_clock.begin();
     var weights = try model_mod.loadWeightsForConfig(io, a, dir, &config, false);
     defer weights.deinit();
-    const build_t0 = load_clock.now();
+    const build_clock = load_clock.outer();
     var xfm = try Trunk.init(io, a, config, &weights);
     defer xfm.deinit();
-    load_clock.buildDone(build_t0);
+    load_clock.buildDone(build_clock);
     try @import("arch.zig").warmup(&xfm);
     const wired_t0 = load_clock.now();
     _ = mlx.applyWiredPolicy();

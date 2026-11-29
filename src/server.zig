@@ -215,6 +215,19 @@ pub fn mtpCapable(lm: *LoadedModel) bool {
     return lm.mtp != null;
 }
 
+/// The id of the request a handler has just read, which its log lines carry from the `POST` line on. 0 (ids start at
+/// `scheduler.first_request_id`) names no request: a handler run with no scheduler can refuse, never generate.
+pub fn takeRequestId() u64 {
+    const sch = server_state.global_scheduler orelse return 0;
+    return sch.takeRequestId();
+}
+
+/// What drafts for a request that speculates through this model's head, as its line names it: `mtp`, or the arch's
+/// own drafter (`dspark`, `dfly2`, `dflash2`).
+pub fn headDrafterName(lm: *const LoadedModel) []const u8 {
+    return if (lm.mtp) |head| @tagName(head.kind()) else "mtp";
+}
+
 /// A block drafter (DSpark, DFly2) verifies each row under that row's grammar mask, so a constrained request may
 /// speculate with it.
 pub fn rowMaskedDrafter(lm: *LoadedModel) bool {
@@ -2734,9 +2747,6 @@ pub fn handleChatCompletions(
     var enable_mtp: bool = req.flag("enable_mtp") orelse
         defaultEnableMtpForStreaming(lm.mtp != null, config.isMoe(), forceMtpFor(config), nativeMeasuredMoeHead(lm), model_mod.isServedArch(config.model_type), config.expert_streaming and !config.stream_mtp_head);
     if (enable_mtp and lm.mtp == null) enable_mtp = false;
-    if (enable_drafter) {
-        log.info("  drafter=enabled (block_size={d})\n", .{lm.drafter_block_size});
-    }
 
     // Log the request
     const last_msg = messages.items[messages.items.len - 1];
@@ -2802,8 +2812,12 @@ pub fn handleChatCompletions(
     const tokenize_ns = tokenize_sw.read();
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
-    log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) \n", .{ messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count });
+    const req_id = takeRequestId();
+    log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) req={d}\n", .{ messages.items.len, request_policy.describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count, req_id });
     log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
+    if (enable_drafter) {
+        log.info("  drafter=enabled (block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
+    }
 
     // Every message's media, placed and encoded; the slot takes the
     // embeddings and M-RoPE table at submit, `deinit` frees what it did not.
@@ -2840,7 +2854,7 @@ pub fn handleChatCompletions(
     const bill_head = requestBillsMtpHead(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), .{ .repeat_penalty = repeat_penalty, .presence_penalty = presence_penalty, .frequency_penalty = frequency_penalty });
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, lm, false, kv_quant_override, prefill_plan.visionPrefillUnchunked(req_media.deferred != null), bill_head, req_media.deferred)) return;
 
-    log.info("  prompt={d} tokens, max_gen={d}, ctx={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx });
+    log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
 
     // Prompt caching: reuse KV cache for shared prefix.
     // Force invalidation when images are present — image tokens have identical IDs
@@ -2926,13 +2940,13 @@ pub fn handleChatCompletions(
     const sub_mrope = req_media.mrope;
     req_media.mrope = .{}; // ownership transferred to the sub-handler → slot
     if (is_stream) {
-        generation_stream.handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_ids, stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought) catch |err| {
+        generation_stream.handleStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_ids, stop_sequences.items, model_name, include_usage, return_progress, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             // One mapping with the non-streaming arm: an HTTP status before the SSE head, an SSE `error` event after.
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
     } else {
-        generation_stream.handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_ids, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought) catch |err| {
+        generation_stream.handleNonStreamingGeneration(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_ids, stop_sequences.items, model_name, has_tools, tools_json, allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             generation_stream.sendGenerationError(allocator, stream, err, .openai) catch {};
         };
@@ -3043,21 +3057,18 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     // qwen4 n-gram table warm (F8) — same lock-free published-atomic pattern.
     ctx.metrics.ngram_warm_bytes.set(arch_serve.warmBytes(.monotonic));
 
-    // Request queue depth — brief lock to read two scheduler counters only.
-    ctx.scheduler.queue_mu.lockUncancelable(ctx.scheduler.io);
-    const waiting = @as(u64, ctx.scheduler.pending.items.len);
-    const running = @as(u64, ctx.scheduler.in_flight) -| waiting;
-    ctx.scheduler.queue_mu.unlock(ctx.scheduler.io);
-    ctx.metrics.requests_running.set(running);
-    ctx.metrics.requests_waiting.set(waiting);
+    // The queue: the scheduler's own three counts, under a brief lock. Running is prefilling plus decoding, never
+    // a count that also holds the queued requests.
+    const phases = ctx.scheduler.phaseCounts();
+    ctx.metrics.setPhases(phases);
+    const running = phases.running();
+    const waiting = phases.pending;
 
-    // The other phase. Prompt-token counters and the prefill-time histogram
-    // only advance at request COMPLETION, so a long prefill was invisible: GPU
-    // pinned, decode reading 0, prefill reading "—". This gauge moves per
-    // prefill chunk and returns to 0 the moment the prefill ends.
+    // Prompt-token counters and the prefill-time histogram only advance at request COMPLETION, so a long prefill
+    // was invisible: GPU pinned, decode reading 0, prefill reading "—". These gauges move per prefill chunk and
+    // return to 0 the moment the prefill ends.
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic));
-    ctx.metrics.requests_prefilling.set(ctx.scheduler.requests_prefilling.load(.monotonic));
 
     metrics_history.process.push(ctx.scheduler.io, .{
         .t_ms = io_util.nowMs(ctx.scheduler.io),
@@ -3070,7 +3081,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
         .gpu_mhz = @intCast(@min(ctx.metrics.gpu_clock_mhz.load(), std.math.maxInt(u16))),
         .running = @intCast(@min(running, std.math.maxInt(u16))),
         .waiting = @intCast(@min(waiting, std.math.maxInt(u16))),
-        .prefilling = @intCast(@min(ctx.metrics.requests_prefilling.load(), std.math.maxInt(u16))),
+        .prefilling = @intCast(@min(phases.prefilling, std.math.maxInt(u16))),
         .batched = @intCast(@min(ctx.metrics.batched_group_size.load(), std.math.maxInt(u16))),
     });
 }
@@ -4591,6 +4602,9 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     const a = std.testing.allocator;
     var sch = scheduler_mod.submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
+    defer sch.prefilling.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
     var m = instr.Metrics.init();
     var lm: LoadedModel = undefined;
     lm.config = null;
@@ -4599,18 +4613,22 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     lm.reserved_tokens = std.atomic.Value(u64).init(0);
     var s0 = scheduler_mod.Slot.initForTest(std.testing.io, a, &lm);
     var s1 = scheduler_mod.Slot.initForTest(std.testing.io, a, &lm);
+    var s2 = scheduler_mod.Slot.initForTest(std.testing.io, a, &lm);
 
-    // 3 in_flight with 2 waiting in pending => 1 running, 2 waiting.
+    // 2 waiting in pending and 1 decoding => 1 running, 2 waiting.
     try sch.pending.append(a, &s0);
     try sch.pending.append(a, &s1);
-    sch.in_flight = 3;
+    try sch.decoding.append(a, &s2);
     sampleGauges(.{ .metrics = &m, .scheduler = &sch });
-    try std.testing.expectEqual(@as(u64, 1), m.requests_running.load());
-    try std.testing.expectEqual(@as(u64, 2), m.requests_waiting.load());
+    const p1 = m.loadPhases();
+    try std.testing.expectEqual(@as(u64, 1), p1.running());
+    try std.testing.expectEqual(@as(u64, 2), p1.pending);
+    try std.testing.expectEqual(@as(u64, 1), p1.decoding);
 
-    // All in_flight requests waiting in pending => 0 running, 2 waiting.
-    sch.in_flight = 2;
+    // All requests waiting in pending => 0 running, 2 waiting.
+    sch.decoding.clearRetainingCapacity();
     sampleGauges(.{ .metrics = &m, .scheduler = &sch });
-    try std.testing.expectEqual(@as(u64, 0), m.requests_running.load());
-    try std.testing.expectEqual(@as(u64, 2), m.requests_waiting.load());
+    const p2 = m.loadPhases();
+    try std.testing.expectEqual(@as(u64, 0), p2.running());
+    try std.testing.expectEqual(@as(u64, 2), p2.pending);
 }

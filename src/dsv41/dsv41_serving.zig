@@ -38,7 +38,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // on MLX's stream would take one as a second buffer over its pages. The engine's hold, budget and seal are the
     // shared load scope's (`arch_cooler.LoadScope`).
     const model_stream = if (own_decode) mlx.engine.stream() else s;
-    const pipelines_at_init = mlx.engine.pipelinesMade().count;
+    const made_at_init = mlx.engine.pipelinesMade();
     const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
     var shell = try Trunk.initHost(allocator, config, model_stream);
     errdefer shell.deinitTrunk();
@@ -87,7 +87,6 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode });
     ds.model = mdl;
     ds.loader_weights = weights;
-    ds.init_pipelines = pipelines_at_init;
     dsv41_model.logMemory(mdl);
     var line_buf: [256]u8 = undefined;
     log.info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[dsv41] decode forwards (one row, DSpark draft and verify rows)", &config)});
@@ -132,6 +131,10 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     if (own_decode) {
         // Commit and synchronously wire Metal residency sets for weights + resident/warmed expert slabs before returning.
         mlx.engine.touchSync();
+        const made = mlx.engine.pipelinesMade();
+        if (made.count > made_at_init.count) {
+            load_clock.pipelinesDone(made.ns -| made_at_init.ns, made.count -| made_at_init.count);
+        }
         if (skip_warm) mlx.engine.trim();
         return shell;
     }
@@ -141,8 +144,11 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     }
     var clock = expert_stream_mod.Clock.init();
     const had_error = mlx.errorPending();
-    const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
+    if (made_before.count > made_at_init.count) {
+        load_clock.pipelinesDone(made_before.ns -| made_at_init.ns, made_before.count -| made_at_init.count);
+    }
+    const warm_t0 = load_clock.now();
     if (warmAll(&shell, mdl, ds.stq_experts, .all)) {
         log.info("[dsv41] kernels warmed for 1..{d} rows{s} in {d} ms\n", .{ expert_exl3_kernels.DECODE_ROWS_MAX, if (mdl.dspark != null) " and the DSpark rounds" else "", clock.lap() / std.time.ns_per_ms });
     } else |e| {
@@ -152,7 +158,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         log.warn("[dsv41] kernel warm failed ({s}); requests compile their own\n", .{@errorName(e)});
     }
     const made = mlx.engine.pipelinesMade();
-    load_clock.warmDone(warm_t0, made.ns - made_before.ns, made.count - pipelines_at_init);
+    load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
     _ = mlx.mlx_clear_cache();
     return shell;
 }

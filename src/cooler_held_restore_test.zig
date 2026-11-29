@@ -222,8 +222,8 @@ test "cooler contract: a served Qwen conversation keeps its newest off-grid rest
                 disk.drainWriter();
                 if (turn > 0) {
                     try testing.expectEqual(last_point, sv.reused);
-                    // A held point is restored from RAM: the hit counts on the RAM tier, never the SSD's.
-                    try testing.expectEqual(@import("cache_stats.zig").Tier.hot, sv.entry.prefix_cache.?.lastRestoredTier());
+                    // A held point is restored from RAM with no read: its hit is its own, neither the RAM tier's nor the SSD's.
+                    try testing.expectEqual(@import("cache_stats.zig").Source.held, sv.entry.prefix_cache.?.lastRestoredTier());
                 }
                 last_point = @intCast(prompt.items.len - 31);
                 try prompt.appendSlice(a, reply.items);

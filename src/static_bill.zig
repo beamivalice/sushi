@@ -336,7 +336,7 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
     const r = reservation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media);
     const s = l.snapshot();
     const verdict = ledger.decide(s, r.total());
-    log.info("[admission] needed={d} MB committed={d} MB budget={d} MB verdict={t}\n", .{ r.total() / mb, s.committed / mb, s.budget / mb, verdict });
+    log.info("[admission] needed={d} MB committed={d} MB budget={d} MB verdict={t} req={d}\n", .{ r.total() / mb, s.committed / mb, s.budget / mb, verdict, slot.request_id });
     switch (verdict) {
         .admit => {},
         .release_parked => {
@@ -379,7 +379,7 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
     const committed = l.snapshot().committed;
     l.publish();
-    log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb() });
+    log.info("[ledger] request end: {d} tokens; it reserved {d} MB and the model parks {d} MB; {d} MB committed at its end of the {d} MB budget; Metal holds {d} MB for the process, its footprint is {d} MB req={d}\n", .{ slot.full_prompt.len +| slot.completion_tokens, r.state() / mb, held / mb, committed / mb, l.budget() / mb, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(), slot.request_id });
 }
 
 /// `/props` `memory.ledger` of a load on the ledger; null for any other.

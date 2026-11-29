@@ -2211,9 +2211,17 @@ pub fn unlistPoint(self: *DiskTier, id: u64, pos: u32) void {
     self.total_bytes -|= sz;
 }
 
-/// Writes held point `i` directly from its serialized safetensors bytes into tagged VFS blocks; it leaves RAM.
-/// Avoids round-tripping through MLX/Metal arrays (`loadBytes` -> `materialize` -> `encodeHeader`).
+/// Writes held point `i` as it leaves RAM, and says so: every byte the tier writes is in one log line.
 pub fn flushHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!void {
+    const h = self.held.items[i];
+    const sz = try writeHeldAt(self, i, s);
+    log.info("  [disk-cache] wrote held restore point e{d}@{d} ({d:.1} MB) as it left RAM\n", .{ h.id, h.pos, mib(sz) });
+}
+
+/// Writes held point `i` directly from its serialized safetensors bytes into tagged VFS blocks; it leaves RAM.
+/// Avoids round-tripping through MLX/Metal arrays (`loadBytes` -> `materialize` -> `encodeHeader`). Returns the
+/// bytes written, which the caller logs.
+fn writeHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!u64 {
     _ = s;
     const h = self.held.orderedRemove(i);
     self.held_bytes -|= h.bytes.len;
@@ -2238,6 +2246,7 @@ pub fn flushHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!void {
     };
     self.point_bytes_written += sz;
     if (sz != h.bytes.len) log.warn("  [disk-cache] held point e{d}@{d} wrote {d} bytes, listed {d}\n", .{ h.id, h.pos, sz, h.bytes.len });
+    return sz;
 }
 
 /// Runs once the index holds a commit: the points that left RAM unwritten during it, and those `fitHeld` drops,
@@ -2267,11 +2276,15 @@ pub fn fitHeld(self: *DiskTier, s: mlx.mlx_stream) void {
 /// Writes every held point: run where the process's RAM copy is about to go (handover, unload, idle, shutdown).
 pub fn flushHeld(self: *DiskTier, why: []const u8, s: mlx.mlx_stream) void {
     if (self.held.items.len == 0) return;
-    const n = self.held.items.len;
-    const bytes = self.held_bytes;
-    while (self.held.items.len > 0) self.flushHeldAt(0, s) catch |err| {
-        log.warn("  [disk-cache] a held restore point could not be written ({s}): {s}; dropped\n", .{ why, @errorName(err) });
-    };
+    var n: usize = 0;
+    var bytes: u64 = 0;
+    while (self.held.items.len > 0) {
+        bytes += writeHeldAt(self, 0, s) catch |err| {
+            log.warn("  [disk-cache] a held restore point could not be written ({s}): {s}; dropped\n", .{ why, @errorName(err) });
+            continue;
+        };
+        n += 1;
+    }
     log.info("  [disk-cache] wrote {d} held restore points ({d:.1} MB) on {s}\n", .{ n, mib(bytes), why });
 }
 

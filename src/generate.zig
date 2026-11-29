@@ -381,7 +381,7 @@ pub const GenerationResult = struct {
     /// (completion cap mid-reasoning), or the boundary fell outside the
     /// emitted (loop-trimmed) tokens.
     constraint_payload_byte: ?usize = null,
-    /// Time the prefix lookup and restore took inside `prefill_ns`; null when no lookup ran.
+    /// Time the prefix lookup and restore took, reported apart from `prefill_ns`; null when no lookup ran.
     restore_ns: ?u64 = null,
     spec_mode: Generator.SpecMode = .none,
     /// Where a stop sequence that ended the generation is read from: a stream's text is cut by its gate (which
@@ -892,11 +892,12 @@ pub const Generator = struct {
         return if (self.specMode().block()) &self.drafter_stats.rows_hist else &.{};
     }
 
-    pub fn logSpecStats(self: *const Generator) void {
+    /// `req`: the request these lines are about, their trailing `req=N`.
+    pub fn logSpecStats(self: *const Generator, req: u64) void {
         var table_buf: [256]u8 = undefined;
         var lookup_buf: [256]u8 = undefined;
         const mode = self.specMode();
-        logEngineStats();
+        logEngineStats(req);
         if (mode.block()) {
             const st = self.drafter_stats;
             const rounds: f64 = @floatFromInt(st.rounds);
@@ -906,7 +907,7 @@ pub const Generator = struct {
             var rows_w = std.Io.Writer.fixed(&rows_buf);
             for (st.rows_hist, 0..) |n, r| if (n > 0) rows_w.print("{s}{d}:{d}", .{ if (rows_w.end > 0) "," else "", r, n }) catch break;
             log.info(
-                "  [spec-stats] mode={s} attempts={d} accepts={d} avg_per_round={d:.2} per_draft_pct={d:.1}% drafted={d} draft_ms={d:.1} verify_ms={d:.1} round_ms={d:.1} tok_s={d:.2} plain={d} rows={s}\n",
+                "  [spec-stats] mode={s} attempts={d} accepts={d} avg_per_round={d:.2} per_draft_pct={d:.1}% drafted={d} draft_ms={d:.1} verify_ms={d:.1} round_ms={d:.1} tok_s={d:.2} plain={d} rows={s} req={d}\n",
                 .{
                     @tagName(mode),
                     st.rounds,
@@ -920,10 +921,11 @@ pub const Generator = struct {
                     (per_round + 1.0) * 1000.0 / round_ms,
                     st.plain,
                     rows_w.buffered(),
+                    req,
                 },
             );
-            if (st.copy_rounds > 0) log.info("  [spec-stats] mode={s} copy_rounds={d} copy_drafted={d} copy_accepted={d}\n", .{ @tagName(mode), st.copy_rounds, st.copy_drafted, st.copy_accepted });
-            if (self.sampling.constraint != null) log.info("  [spec-stats] mode={s} grammar mask_ms={d:.2} per round, serial_ticks={d}\n", .{ @tagName(mode), @as(f64, @floatFromInt(st.mask_ns)) / rounds / 1e6, st.serial });
+            if (st.copy_rounds > 0) log.info("  [spec-stats] mode={s} copy_rounds={d} copy_drafted={d} copy_accepted={d} req={d}\n", .{ @tagName(mode), st.copy_rounds, st.copy_drafted, st.copy_accepted, req });
+            if (self.sampling.constraint != null) log.info("  [spec-stats] mode={s} grammar mask_ms={d:.2} per round, serial_ticks={d} req={d}\n", .{ @tagName(mode), @as(f64, @floatFromInt(st.mask_ns)) / rounds / 1e6, st.serial, req });
             return;
         }
         const table_bucket = self.xfm.spec.round_cost.bucketOf(self.mtpKvLen());
@@ -940,8 +942,9 @@ pub const Generator = struct {
                 0.0;
             const stalls = self.mtp_round_log.stalls();
             // The line is at the formatter's 32-argument limit.
-            var stalls_buf: [32]u8 = undefined;
-            const stalls_txt = std.fmt.bufPrint(&stalls_buf, "{d}/{d:.0}", .{ stalls.count, stalls.max_ms }) catch "?";
+            // The line's last two fields as one argument: a format call takes 32.
+            var tail_buf: [64]u8 = undefined;
+            const tail_txt = std.fmt.bufPrint(&tail_buf, "{d}/{d:.0} req={d}", .{ stalls.count, stalls.max_ms, req }) catch "?";
             log.info(
                 "  [spec-stats] mode=mtp attempts={d} accepts={d} avg_per_round={d:.2} per_draft_pct={d:.1}% depth={d} drafted={d} ext_rounds={d} partial_rounds={d} runtime_disabled={s} reason={s} adaptive={s} serial_cell={d:.2} sync_ms={d:.2} round_ms={d:.2} two_ms_tok={d:.2} one_ms_tok={d:.2} verdict_round={d} trials={d} width_trials={d} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} serial_drops=t{d}/c{d}/b{d} lookup={d}/{d}/{d} stalls={s}\n",
                 .{
@@ -976,12 +979,13 @@ pub const Generator = struct {
                     self.mtp_lookup_rounds,
                     self.mtp_lookup_drafted,
                     self.mtp_lookup_accepted,
-                    stalls_txt,
+                    tail_txt,
                 },
             );
-            if (self.mtp_lookup_rounds > 0) log.info("  [spec-stats] lookup_table={s}:{s}\n", .{
+            if (self.mtp_lookup_rounds > 0) log.info("  [spec-stats] lookup_table={s}:{s} req={d}\n", .{
                 round_cost.bucketName(self.xfm.spec.round_cost.layout, table_bucket),
                 self.xfm.spec.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
+                req,
             });
             return;
         }
@@ -1000,7 +1004,7 @@ pub const Generator = struct {
             const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflashBreakEvenAccepted(self.dflashMeanRows())}) catch "";
             const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
             log.info(
-                "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d}\n",
+                "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d} req={d}\n",
                 .{
                     self.dflash_attempted,
                     self.dflash_accepted_tokens,
@@ -1017,9 +1021,10 @@ pub const Generator = struct {
                     self.xfm.spec.round_cost.dropped_contended,
                     self.xfm.spec.round_cost.dropped_bad,
                     self.xfm.spec.round_cost.dropped_implausible,
+                    req,
                 },
             );
-            if (self.native_dflash) drafter.logNativeRoundStats(self);
+            if (self.native_dflash) drafter.logNativeRoundStats(self, req);
             return;
         }
     }
@@ -4046,11 +4051,12 @@ fn drawRoot(io: std.Io, seed: ?u64) !u64 {
     return std.mem.readInt(u64, &bytes, .little);
 }
 
-/// A request's GPU time on the engine, as Metal timed its command buffers (`took`: busy and idle-between-passes ns);
-/// null when it ran none.
+/// The engine's GPU time since the last request's line, as Metal timed its command buffers (`took`: busy and
+/// idle-between-passes ns): every row's work in that window, so one request's own only when it ran alone. Null when
+/// the window ran none.
 fn gpuShareLine(buf: []u8, took: [2]u64) ?[]const u8 {
     if (took[0] + took[1] == 0) return null;
-    return std.fmt.bufPrint(buf, "GPU busy {d} ms, idle between passes {d} ms ({d}% busy) in this request", .{ took[0] / std.time.ns_per_ms, took[1] / std.time.ns_per_ms, took[0] * 100 / (took[0] + took[1]) }) catch null;
+    return std.fmt.bufPrint(buf, "GPU busy {d} ms, idle between passes {d} ms ({d}% busy) since the last request's line", .{ took[0] / std.time.ns_per_ms, took[1] / std.time.ns_per_ms, took[0] * 100 / (took[0] + took[1]) }) catch null;
 }
 
 /// Returns the buffers a request's forwards freed into MLX's pool. A model that forwards on the engine parks none
@@ -4058,11 +4064,11 @@ fn gpuShareLine(buf: []u8, took: [2]u64) ?[]const u8 {
 /// `SUSHI_MLX_CALLS_TRACE`: every entry point of mlx-c this process has called, with its count.
 /// What the engine of our own has done since the load, where a model runs on it: every request's line, whatever its
 /// speculative mode.
-fn logEngineStats() void {
+fn logEngineStats(req: u64) void {
     if (mlx.engine.enabled) {
         const e = mlx.engine.stats();
-        var gpu_buf: [96]u8 = undefined;
-        if (gpuShareLine(&gpu_buf, mlx.engine.gpuTimeTaken())) |line| log.info("  [engine] {s}\n", .{line});
+        var gpu_buf: [128]u8 = undefined;
+        if (gpuShareLine(&gpu_buf, mlx.engine.gpuTimeTaken())) |line| log.info("  [engine] {s} req={d}\n", .{ line, req });
         log.debug("  [engine] since load: {d} dispatches, {d} command buffers, {d} waits, {d} imports, {d} kernel keys built, {d} lends ({d} of a weight the engine wraps), {d} ops on MLX, {d} calls refused; slice updates {d} in place, {d} copied; pool {d} MB, {d} free, {d} asked by tensors in use, {d} buffers released for the budget; {d} kernels compiled after the load; GPU busy {d} ms, idle between passes {d} ms; pauses under 20 us / 100 us / 1 ms / longer: {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms) / {d} ({d} ms); before other / forward / draft / verify / round end: {d} / {d} / {d} / {d} / {d} ms; {d} MLX calls\n", .{ e.dispatches, e.submits, e.waits, e.imports, mlx.engine.kernelKeyBuilds(), e.lends, e.mapped_lends, mlx.engine.mlx_ops, mlx.engine.refusals, e.updates_in_place, e.updates_copied, e.pool_bytes >> 20, e.pool_free >> 20, e.pool_asked >> 20, e.pool_evictions, mlx.engine.latePipelines(), e.gpu_busy_ns / std.time.ns_per_ms, e.gpu_gap_ns / std.time.ns_per_ms, e.gpu_gap_count[0], e.gpu_gap_sum[0] / std.time.ns_per_ms, e.gpu_gap_count[1], e.gpu_gap_sum[1] / std.time.ns_per_ms, e.gpu_gap_count[2], e.gpu_gap_sum[2] / std.time.ns_per_ms, e.gpu_gap_count[3], e.gpu_gap_sum[3] / std.time.ns_per_ms, e.gpu_gap_phase[0] / std.time.ns_per_ms, e.gpu_gap_phase[1] / std.time.ns_per_ms, e.gpu_gap_phase[2] / std.time.ns_per_ms, e.gpu_gap_phase[3] / std.time.ns_per_ms, e.gpu_gap_phase[4] / std.time.ns_per_ms, mlx.engine.mlxCalls() });
         mlx.engine.logKernelProfile(1);
         mlx.engine.logPoolPeakTrace();
@@ -4584,10 +4590,10 @@ test "a block decoder's entry token stops the round before it drafts" {
     try testing.expectEqual(@as(u32, 0), pad);
 }
 
-test "gpuShareLine: a request's GPU time reads as busy, idle and a share; a request that ran none says nothing" {
-    var buf: [96]u8 = undefined;
-    try std.testing.expectEqualStrings("GPU busy 19000 ms, idle between passes 1000 ms (95% busy) in this request", gpuShareLine(&buf, .{ 19_000_000_000, 1_000_000_000 }).?);
-    try std.testing.expectEqualStrings("GPU busy 0 ms, idle between passes 2 ms (0% busy) in this request", gpuShareLine(&buf, .{ 0, 2_000_000 }).?);
+test "gpuShareLine: the GPU time since the last request's line reads as busy, idle and a share, and names that window; a window that ran none says nothing" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("GPU busy 19000 ms, idle between passes 1000 ms (95% busy) since the last request's line", gpuShareLine(&buf, .{ 19_000_000_000, 1_000_000_000 }).?);
+    try std.testing.expectEqualStrings("GPU busy 0 ms, idle between passes 2 ms (0% busy) since the last request's line", gpuShareLine(&buf, .{ 0, 2_000_000 }).?);
     try std.testing.expect(gpuShareLine(&buf, .{ 0, 0 }) == null);
 }
 

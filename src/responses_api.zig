@@ -728,8 +728,10 @@ fn handleResponsesInner(
         schema_proto_active = true;
     }
     const tokenize_ns = tokenize_sw.read();
-    log.info("POST /v1/responses ({d} msgs, max_out={d}, temp={d:.2}, stream={}, thinking={}, prev={?s})\n", .{
+    const req_id = server_mod.takeRequestId();
+    log.info("POST /v1/responses ({d} msgs, max_out={d}, temp={d:.2}, stream={}, thinking={}, prev={?s}) req={d}\n", .{
         pi.messages.items.len, max_tokens, temperature, is_stream, enable_thinking, prev_id,
+        req_id,
     });
 
     // ── media ──
@@ -779,6 +781,8 @@ fn handleResponsesInner(
     // Check if attention computation would exceed GPU memory.
     const bill_head = requestBillsMtpHead(enable_drafter_resp, enable_mtp_resp, lm.dflash != null, lm.mtp != null, .{ .repeat_penalty = repeat_penalty, .presence_penalty = presence_penalty, .frequency_penalty = frequency_penalty });
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, effective_max_tokens, config, lm, false, kv_quant_override, prefill_plan.visionPrefillUnchunked(req_media.deferred != null), bill_head, req_media.deferred)) return;
+
+    log.info("  prompt={d} tokens, max_gen={d}, ctx={d} req={d}\n", .{ prompt_ids.len, effective_max_tokens, effective_ctx, req_id });
 
     // ── sampling ──
     var sampling = sampler.SamplingParams{
@@ -955,8 +959,8 @@ fn handleResponsesInner(
     if (is_stream) {
         // Pick speculative-decoding mode for the streaming Responses path.
         const stream_mode = pickStreamMode(enable_drafter_resp, enable_mtp_resp, lm.dflash != null, lm.mtp != null, sampling);
-        if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d})\n", .{lm.drafter_block_size});
-        if (stream_mode == .mtp) log.info("  mtp=enabled (streaming responses, depth={d})\n", .{lm.mtp_depth});
+        if (stream_mode == .drafter) log.info("  drafter=enabled (streaming responses, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
+        if (stream_mode == .mtp) log.info("  {s}=enabled (streaming responses, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, req_id });
         noteMtpRefused(enable_mtp_resp, lm.mtp != null, sampling);
 
         var slot_handle: ?*scheduler_mod.Slot = null;
@@ -969,6 +973,7 @@ fn handleResponsesInner(
         req_media.mrope = .{};
         const sch = server_state.global_scheduler.?;
         const params: scheduler_mod.SubmitParams = .{
+            .request_id = req_id,
             .model = lm,
             .prompt_ids = prompt_ids,
             .full_prompt = prompt_ids,
@@ -1252,7 +1257,7 @@ fn handleResponsesInner(
             // Peer disconnected mid-decode. We've already cancelled the slot;
             // tear down without spending more I/O on terminal envelope events
             // (which would just fail or pile into a dead socket buffer).
-            log.info("  <- {d}+{d} tokens streamed [client_disconnect]\n", .{ ts.prompt_tokens, ts.completion_tokens });
+            log.info("  <- {d}+{d} tokens streamed [client_disconnect] req={d}\n", .{ ts.prompt_tokens, ts.completion_tokens, req_id });
             return;
         }
 
@@ -1275,7 +1280,7 @@ fn handleResponsesInner(
         const slot_mrope_ns = req_media.mrope;
         req_media.mrope = .{};
         // Propagates to `handleResponses`' one error arm, shared with the streaming half.
-        result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, req_media.chain, cache_key, slot_mrope_ns, kv_quant_override, stream, .{ .stops = stop_sequences.items }, &thought);
+        result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, effective_max_tokens, sampling, eos_slice, 0, active_has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve_ns, req_media.chain, cache_key, slot_mrope_ns, kv_quant_override, stream, .{ .stops = stop_sequences.items }, &thought, req_id);
     }
     defer result.deinit(allocator);
 
@@ -1297,9 +1302,12 @@ fn handleResponsesInner(
     const finish_reason = ended.finish_reason;
 
     if (!responsesStoresFinish(finish_reason, true)) {
-        log.info("  <- {d}+{d} tokens [client_disconnect]\n", .{ result.prompt_tokens, result.completion_tokens });
+        log.info("  <- {d}+{d} tokens [client_disconnect] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, req_id });
         return;
     }
+    var perf_buf: [160]u8 = undefined;
+    const perf = generation_stream.formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
+    log.info("  <- {d}+{d} tokens{s} [{s}] [{s}] req={d}\n", .{ result.prompt_tokens, result.completion_tokens, if (is_stream) " streamed" else "", perf, finish_reason, req_id });
 
     const status_str: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
 

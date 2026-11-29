@@ -283,11 +283,6 @@ pub fn warmup(xfm: Model) !void {
     else
         null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
-        if (ds.init_pipelines) |count_before| {
-            const made = mlx.engine.pipelinesMade();
-            if (made.count > count_before) load_clock.warmDone(load_clock.now(), 0, made.count - count_before);
-        }
-        ds.init_pipelines = null;
         log.info("[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n", .{});
         return;
     };
@@ -297,9 +292,7 @@ pub fn warmup(xfm: Model) !void {
     try xfm.warmupTrunk();
     if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
     const made = mlx.engine.pipelinesMade();
-    const count_before = ds.init_pipelines orelse made_before.count;
-    ds.init_pipelines = null;
-    load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| count_before);
+    load_clock.warmDone(warm_t0, made.ns -| made_before.ns, made.count -| made_before.count);
     mlx.engine.trim();
 }
 

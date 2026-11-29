@@ -405,9 +405,9 @@ pub const Sample = struct {
         return s.prompt_n -| s.cached_n;
     }
 
-    /// The server's prefill time includes the restore; the restore is logged apart and never counted.
+    /// The server's prefill time is its compute: the restore is timed apart (`restore_ms`) and never in it.
     pub fn prefillMs(s: Sample) f64 {
-        return @max(s.prompt_ms - s.restore_ms, 0);
+        return s.prompt_ms;
     }
 
     pub fn prefillTps(s: Sample) f64 {
@@ -1926,10 +1926,10 @@ test "bench samples: a restore may run past the previous prompt end by the token
     try testing.expectEqual(Problem.restore_missed, check(s).?);
 }
 
-test "bench samples: the restore comes out of the prefill time, and a missed restore is flagged" {
+test "bench samples: the prefill rate is the new tokens over the server's prefill time, which holds no restore, and a missed restore is flagged" {
     var s: Sample = .{
         .prompt_len = 16384, .kind = .ladder, .base = 8192, .max_tokens = 1, .prompt_n = 16384, .cached_n = 8161,
-        .completion_n = 1, .prompt_ms = 5000, .predicted_ms = 50, .wall_ms = 5100, .restore_ms = 1000, .restore_logged = true, .mode = "",
+        .completion_n = 1, .prompt_ms = 4000, .predicted_ms = 50, .wall_ms = 5100, .restore_ms = 1000, .restore_logged = true, .mode = "",
     };
     try testing.expectEqual(@as(u32, 8223), s.newTokens());
     try testing.expectApproxEqAbs(@as(f64, 2055.75), s.prefillTps(), 0.01);

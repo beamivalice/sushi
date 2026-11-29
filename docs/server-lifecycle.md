@@ -459,6 +459,24 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - Test seams: `SUSHIBAR_TEST_POLLS`, `SUSHIBAR_TEST_ACTIONS` ([envvar](envvar.md)); they print only what the menu shows (a hidden item is not printed), the tile labels and the spoken text included; sushibar uses the web page's words (Generation speed, Prompt speed: [server-webui](server-webui.md) copy rule), so `decode`, `prefill`, `prefix cache` and `guess` never reach the menu, and a poll line carrying one fails `tests/test_sushibar.sh`. No sushibar tooltip names a metric, so none carries a technical name.
 - **PROMPT TOK/S** in the card is `(prompt_tokens - cached_tokens) / prefill_seconds` of the newest finished (`ok`) request; a request served wholly from the cache (or with a non-finite/out-of-range rate) shows none. `parseMetrics` skips non-finite or out-of-range `history.samples` floats, `Tracker.observe` re-anchors its baseline on a backward wall-clock jump, and `fitNote` respects `min(max, buf.len)` even below the 3-byte ellipsis width.
 
+## The server log
+
+- **The file's lines are stamped, stderr's are not**: the file sink leads each line with `S.mmm `, the monotonic time
+  since the process's first log file opened (`log.writeToSink`); a write of several lines is stamped line by line, a
+  line written in parts once. stderr, which the tests, the tapes and sushibar's tags anchor on, is as before.
+- **A request's lines end with `req=N`**, its `request_id` in `/metrics.json` and `POST /v1/slots/cancel`. The handler
+  takes the id as it reads the request (`Scheduler.takeRequestId`, atomic) and hands it to `submit`; each line names
+  it explicitly (`POST ...`, `prompt=`, `<drafter>=enabled`, `[queue]`, `[admission]`, the `reused` restore line,
+  `[stop]`, `[short-gen]`, `[loop-stop]`, `[spec-stats]`, `[engine] GPU busy`, `[ledger] request end`, `<-`). There is
+  no ambient current request: one tick serves several slots. A new per-request line takes the id the same way.
+- `/v1/responses` logs the chat surface's lines: `prompt=N tokens, max_gen, ctx` and `<- N+M tokens [streamed]
+  [prefill, decode] [finish]`.
+- The load's `[suppress]` line counts the masked flagged specials against the flagged specials, and apart the ids only
+  the template frames with or a media path places.
+- `[disk-cache] wrote held restore point eN@P (X MB) as it left RAM` and the flush's `wrote N held restore points`
+  sum carry every held point's bytes once, so the lines add up to `prefix_cache_writes`.
+- An empty `Sequence` normalizer in `tokenizer.json` changes no text: the load names no unapplied normalizer for it.
+
 ## Threads
 
 - Detach every per-connection `std.Thread` immediately; on teardown drain conn threads before `scheduler.deinit`.

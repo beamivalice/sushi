@@ -5549,12 +5549,12 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function reuse(c, tc) {
     const comp = c.prefill_tokens_total || 0, rest = c.prefix_cache_tokens_total || 0, tot = comp + rest, f = tot ? rest / tot : 0;
     const hits = c.prefix_cache_hits_total || 0, qs = c.prefix_cache_queries_total || 0;
-    const hot = tc.hits?.hot || 0, ssd = tc.hits?.ssd || 0, byTier = hot + ssd, hero = $('reuse-hero');
+    const hot = tc.hits?.hot || 0, held = tc.hits?.held || 0, ssd = tc.hits?.ssd || 0, byTier = hot + held + ssd, hero = $('reuse-hero');
     setHtml(hero, tot ? `<b>${fmt(100 * f, 0)}%</b><span>of prompt tokens came from the cache since the server started</span>` : '<b>-</b><span>no prompt read since the server started</span>');
     const tip = tot ? `${fmtInt(rest)} of ${fmtInt(tot)} prompt tokens were reused from the prompt cache; the model read ${fmtInt(comp)}.` : 'No prompt read yet.';
     if (hero.dataset.tip !== tip) { hero.dataset.tip = tip; hero.dataset.term = 'prefix_cache_tokens_total / (prefill + prefix cache tokens)'; }
     bars('reuse-bars', [valueRow('Requests that reused', qs ? hits / qs : 0, qs ? `${fmtInt(hits)} of ${fmtInt(qs)}` : '-', '--c3', 'Requests that reused any saved tokens, of all that looked.', 'prefix_cache_hits_total / prefix_cache_queries_total'),
-      ...(tc.hits ? [valueRow('Reused from memory', byTier ? hot / byTier : 0, fmtInt(hot), '--c4', 'Requests that reused a conversation kept in memory.', 'hot tier hits'), valueRow('Reused from SSD', byTier ? ssd / byTier : 0, fmtInt(ssd), '--c2', 'Requests that reused a conversation saved on the SSD.', 'SSD tier hits')] : [])], '', 1);
+      ...(tc.hits ? [valueRow('Reused from memory', byTier ? hot / byTier : 0, fmtInt(hot), '--c4', 'Requests that reused a conversation kept in memory.', 'hot tier hits'), valueRow('Reused from a held point', byTier ? held / byTier : 0, fmtInt(held), '--c1', 'Requests that reused a restore point of a saved conversation that was still in memory, not yet written to the SSD.', 'held restore point hits'), valueRow('Reused from SSD', byTier ? ssd / byTier : 0, fmtInt(ssd), '--c2', 'Requests that reused a conversation saved on the SSD.', 'SSD tier hits')] : [])], '', 1);
   }
   const valueRow = (l, v, text, color, help, term) => [l, v, text, color, { t: l, rows: [['Value', text]], h: help, term }];
 

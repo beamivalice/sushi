@@ -128,6 +128,7 @@ test {
     _ = @import("sushibar/http_local.zig");
     _ = @import("fill_marks.zig");
     _ = @import("ledger.zig");
+    _ = @import("load_clock.zig");
     _ = @import("static_bill.zig");
     _ = @import("tensor/plan/plan_trace.zig");
     _ = @import("tensor/plan/plan_region.zig");

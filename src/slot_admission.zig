@@ -432,7 +432,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
                 var buf: [192]u8 = undefined;
                 const line = capWaitLine(&buf, cand_buf[i], cand_buf[0..n_cands], verdicts[0..n_cands]) orelse continue;
                 s.queue_logged = true;
-                log.info("{s}\n", .{line});
+                log.info("{s} req={d}\n", .{ line, s.request_id });
             },
         }
     }

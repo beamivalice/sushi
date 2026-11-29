@@ -577,8 +577,11 @@ pub fn nonStreamingViaScheduler(
     stop: StopSpec,
     /// Continue a turn that ends inside its thought (`server.continue_after_thought`); null on a surface with none.
     thought: ?*const ThoughtResume,
+    /// The id the handler took for this request; null when no line named it before this call.
+    request_id: ?u64,
 ) !generate_mod.GenerationResult {
     const params: scheduler_mod.SubmitParams = .{
+        .request_id = request_id,
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = full_prompt,
@@ -762,6 +765,7 @@ pub fn handleNonStreamingGeneration(
     /// the non-streaming chat response carries `timings.tokenize_ms`.
     tokenize_ns: u64,
     thought: ?*const ThoughtResume,
+    request_id: u64,
 ) !void {
     // Phase A8: this handler owns the vision array on entry; ownership
     // transfers to the slot on submit (the scheduler's `Slot.deinit` frees
@@ -787,7 +791,7 @@ pub fn handleNonStreamingGeneration(
         break :blk v;
     };
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought);
+    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, request_id);
     defer result.deinit(allocator);
 
     // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
@@ -847,8 +851,9 @@ pub fn handleNonStreamingGeneration(
 
             var tc_perf_buf: [160]u8 = undefined;
             const tc_perf = formatPerfBracket(&tc_perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-            log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_calls: {d}]\n", .{
+            log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [tool_calls: {d}] req={d}\n", .{
                 result.prompt_tokens, result.completion_tokens, elapsed_ms, tc_perf, tool_calls.len,
+                request_id,
             });
 
             // Build tool_calls JSON array
@@ -930,8 +935,9 @@ pub fn handleNonStreamingGeneration(
 
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns);
-    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}]\n", .{
+    log.info("  <- {d}+{d} tokens ({d}ms) [{s}] [{s}] req={d}\n", .{
         result.prompt_tokens, result.completion_tokens, elapsed_ms, perf, finish_reason,
+        request_id,
     });
 
     // Split thinking content from response. Always the think-capable split:
@@ -1139,7 +1145,7 @@ pub const StreamingTokenStream = struct {
             if (first != null) logContinuation(s);
             const head = first orelse s;
             self.prompt_tokens = head.prompt_tokens;
-            self.cached_tokens = head.cached_tokens;
+            self.cached_tokens = if (head.prompt_tokens > 0) head.cached_tokens else 0;
             // A cancel ends the stream on what it handed out; no finish set the slot's reason.
             self.completion_tokens = if (self.cancelled) self.delivered else s.completion_tokens + if (first) |f| f.completion_tokens else 0;
             self.finish_reason = if (self.cancelled) "cancelled" else s.finish_reason;
@@ -1436,6 +1442,7 @@ pub fn handleStreamingGeneration(
     /// non-streaming.
     tokenize_ns: u64,
     thought: ?*const ThoughtResume,
+    request_id: u64,
 ) !void {
     // Vision array ownership: held by this handler on entry, transfers to
     // the slot on submit (slot.deinit frees). Nulled before transfer so
@@ -1463,8 +1470,8 @@ pub fn handleStreamingGeneration(
     // or `nextDrafter` (1..block_size tokens/step) through the same
     // one-token-at-a-time interface.
     const stream_mode = pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
-    if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d})\n", .{lm.drafter_block_size});
-    if (stream_mode == .mtp) log.info("  mtp=enabled (streaming, depth={d})\n", .{lm.mtp_depth});
+    if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, request_id });
+    if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, request_id });
     noteMtpRefused(enable_mtp, mtpCapable(lm), sampling);
 
     // Scheduler's inference thread runs prefill + per-tick decode (regular
@@ -1479,6 +1486,7 @@ pub fn handleStreamingGeneration(
     ve_local = null;
     const sch = server_state.global_scheduler.?;
     const params: scheduler_mod.SubmitParams = .{
+        .request_id = request_id,
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,
@@ -2164,8 +2172,9 @@ pub fn handleStreamingGeneration(
     // populated in finalize); the bracket reports compute + any prefix reuse.
     var perf_buf: [160]u8 = undefined;
     const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
-    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}]\n", .{
+    log.info("  <- {d}+{d} tokens streamed [{s}] [{s}] req={d}\n", .{
         total_prompt, ts.completion_tokens, perf, finish_reason,
+        request_id,
     });
 }
 
@@ -3263,6 +3272,36 @@ test "a reply the cancel API ends mid-decode says cancelled and counts the token
 
 test "a non-stream early stop reads usage and timing only after the tick that published its token settles" {
     try expectSettledAfterEarlyStop(1);
+}
+
+test "StreamingTokenStream.finalize clears cached_tokens when a request ends mid-prefill before prompt_tokens is set" {
+    const a = std.testing.allocator;
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, a);
+    var slot = scheduler_mod.Slot.initForTest(std.testing.io, a, scheduler_mod.testSlotModel());
+    slot.io = std.testing.io;
+    slot.out_mu = .init;
+    slot.out_cond = .init;
+    slot.out_event = .unset;
+    slot.out_buf = .empty;
+    defer slot.out_buf.deinit(a);
+    slot.cancelled = .init(true);
+    slot.stop_hit = .init(false);
+    slot.shutdown_cancelled = .init(false);
+    slot.finished = true;
+    slot.error_code = null;
+    slot.finish_reason = "cancelled";
+    slot.finish_details = null;
+    slot.prompt_tokens = 0;
+    slot.cached_tokens = 900;
+    slot.completion_tokens = 0;
+    slot.prefill_ns = 0;
+    slot.decode_ns = 0;
+    slot.in_pass = .init(0);
+
+    var ts = StreamingTokenStream.initFromSlot(&slot, .regular, &.{});
+    ts.finalize(&sch);
+    try std.testing.expectEqual(@as(u32, 0), ts.prompt_tokens);
+    try std.testing.expectEqual(@as(u32, 0), ts.cached_tokens);
 }
 
 test "a non-stream early stop inside a speculative block settles the whole block's accounting" {

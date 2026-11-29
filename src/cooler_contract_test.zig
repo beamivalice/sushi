@@ -823,7 +823,6 @@ pub const Served = struct {
         self.sch = scheduler.submitTestScheduler(a, 2);
         self.sch.kv_quant = null;
         self.sch.metrics = null;
-        self.sch.requests_prefilling = .init(0);
         self.sch.inflight_prefill_tokens = .init(0);
         self.sch.inflight_prefill_expected = .init(0);
         self.sch.resident_live_kv_bytes = .init(0);

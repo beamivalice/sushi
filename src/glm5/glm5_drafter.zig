@@ -7,11 +7,11 @@ pub const rounds = @import("glm5_generate.zig");
 pub const nextDflash = rounds.nextGlmDflash;
 
 /// The cumulative round phases of a native DFlash2 run, one `[spec-stats]` line.
-pub fn logRoundStats(self: anytype) void {
+pub fn logRoundStats(self: anytype, req: u64) void {
     const attempts: f64 = @floatFromInt(self.dflash_attempted);
     const r = self.native_round;
     const plain_ticks: f64 = @floatFromInt(@max(self.dflash_plain.ticks, 1));
-    log.info("  [spec-stats] glm_round_ms draft={d:.2} verify={d:.2} replay={d:.2} commit={d:.2} lookup={d}/{d} plain={d} serial_ms={d:.2} plain_ms verify={d:.2} replay={d:.2} commit={d:.2}\n", .{
+    log.info("  [spec-stats] glm_round_ms draft={d:.2} verify={d:.2} replay={d:.2} commit={d:.2} lookup={d}/{d} plain={d} serial_ms={d:.2} plain_ms verify={d:.2} replay={d:.2} commit={d:.2} req={d}\n", .{
         @as(f64, @floatFromInt(r.draft_ns)) / attempts / 1e6,
         @as(f64, @floatFromInt(r.verify_ns)) / attempts / 1e6,
         @as(f64, @floatFromInt(r.replay_ns)) / attempts / 1e6,
@@ -23,6 +23,7 @@ pub fn logRoundStats(self: anytype) void {
         @as(f64, @floatFromInt(self.dflash_plain.verify_ns)) / plain_ticks / 1e6,
         @as(f64, @floatFromInt(self.dflash_plain.replay_ns)) / plain_ticks / 1e6,
         @as(f64, @floatFromInt(self.dflash_plain.commit_ns)) / plain_ticks / 1e6,
+        req,
     });
 }
 

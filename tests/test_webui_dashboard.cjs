@@ -163,7 +163,7 @@ function specFixture() {
   const zero = { requests: 0, rounds: 0, drafted: 0, accepted: 0, plain_rounds: 0 };
   return {
     speculative: { mtp: { requests: 4, rounds: 40, drafted: 120, accepted: 84, plain_rounds: 3 }, dflash: zero, dspark: { requests: 2, rounds: 20, drafted: 100, accepted: 60, plain_rounds: 5, rows: { 1: 5, 3: 10, 5: 5 } } },
-    prefix_cache_tiers: { hits: { hot: 3, ssd: 9 }, evictions: { hot: 1, ssd: 2 }, evicted_bytes: { hot: 2 ** 20, ssd: 8 * 2 ** 20 }, hot_bytes: 2 ** 30 },
+    prefix_cache_tiers: { hits: { hot: 3, held: 2, ssd: 9 }, evictions: { hot: 1, ssd: 2 }, evicted_bytes: { hot: 2 ** 20, ssd: 8 * 2 ** 20 }, hot_bytes: 2 ** 30 },
     requests: [{ request_id: 1, model: 'org/test-model', t_ms: Date.now() - 3000, prompt_tokens: 100, cached_tokens: 40, prefill_seconds: 0.1, generated_tokens: 50, decode_seconds: 1, outcome: 'ok', spec: { mode: 'mtp', rounds: 10, drafted: 30, accepted: 21 } }],
   };
 }
@@ -725,6 +725,7 @@ async function chartExtras(browser) {
     assert.ok(axis.includes('100%') && axis.includes('0%'), `the acceptance chart is a percentage (${axis})`);
     const reuse = await textOf(page, 'dashReuse');
     assert.match(reuse, /Reused from memory\s*3/);
+    assert.match(reuse, /Reused from a held point\s*2/);
     assert.match(reuse, /Reused from SSD\s*9/);
     const tiers = await textOf(page, 'dashTiers');
     assert.match(tiers, /Dropped from memory\s*1 \(1\.0 MiB\)/);

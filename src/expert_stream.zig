@@ -2893,6 +2893,9 @@ pub const Engine = struct {
             if (opts.defer_resident_load) {
                 engine.resident_pending = true;
             } else {
+                const load_clock = @import("load_clock.zig");
+                const cache_t0 = load_clock.now();
+                defer load_clock.cacheDone(cache_t0);
                 try engine.loadResident();
             }
         }
@@ -4343,7 +4346,7 @@ pub const Engine = struct {
         self.async_task = task;
     }
 
-    pub fn awaitAsyncWarmCache(self: *Engine) !void {
+    fn awaitAsyncWarmCacheUntimed(self: *Engine) !void {
         const task = self.async_task orelse return;
         if (task.kind != .warm_cache) return;
         task.thread.join();
@@ -4353,6 +4356,15 @@ pub const Engine = struct {
         self.async_task = null;
         if (err) |e| return e;
         if (handled) self.warm_done_async = true;
+    }
+
+    pub fn awaitAsyncWarmCache(self: *Engine) !void {
+        const task = self.async_task orelse return;
+        if (task.kind != .warm_cache) return;
+        const load_clock = @import("load_clock.zig");
+        const cache_t0 = load_clock.now();
+        defer load_clock.cacheDone(cache_t0);
+        try self.awaitAsyncWarmCacheUntimed();
     }
 
     /// Starts `bulkFillGrouped(.resident)` on a background thread when the engine was created with
@@ -4368,6 +4380,12 @@ pub const Engine = struct {
     }
 
     pub fn awaitAsyncResidentLoad(self: *Engine) !void {
+        const has_resident_task = if (self.async_task) |task| task.kind == .resident else false;
+        if (!has_resident_task and !self.resident_pending) return;
+        // What the load waits here for a resident pack's experts is its `[load]` line's expert cache time.
+        const load_clock = @import("load_clock.zig");
+        const cache_t0 = load_clock.now();
+        defer load_clock.cacheDone(cache_t0);
         if (self.async_task) |task| if (task.kind == .resident) {
             task.thread.join();
             const err = task.err;
@@ -4384,13 +4402,12 @@ pub const Engine = struct {
             }
             return self.loadResident();
         };
-        if (!self.resident_pending) return;
         self.resident_pending = false;
         try self.loadResident();
     }
 
     pub fn warmCache(self: *Engine) !void {
-        try self.awaitAsyncWarmCache();
+        try self.awaitAsyncWarmCacheUntimed();
         if (self.warm_done_async) {
             self.warm_done_async = false;
             return;
@@ -7795,6 +7812,52 @@ test "expert stream bulkFillGrouped: resident and async warm fill byte-identical
     try t.expect(streamed.fill_experts_total > 0);
     try t.expect(streamed.kept.?.read > 0);
     try t.expectEqual(@as(u64, 0), streamed.fillStats().bytes_bounced);
+}
+
+test "awaitAsyncWarmCache charges load_clock.cache_ns without double-counting warmCache" {
+    const t = std.testing;
+    const load_clock = @import("load_clock.zig");
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3Fixture(tmp.dir);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+
+    const geometry: Geometry = .{ .layers = 3, .experts = 4, .hidden = 128, .intermediate = 128, .first_moe_layer = 1, .exl3_n = 48 };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var full = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+    const streamed_budget = full.plan.cache_bytes / 2;
+    full.deinit();
+
+    const saved = load_clock.load;
+    defer load_clock.load = saved;
+
+    // 1. awaitAsyncWarmCache charges load_clock.cache_ns when joining an active async warm task.
+    var eng1 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    defer eng1.deinit();
+    load_clock.begin();
+    try eng1.startAsyncWarmCache();
+    try eng1.awaitAsyncWarmCache();
+    load_clock.end();
+    try t.expect(load_clock.load.cache_ns > 0);
+
+    // 2. No-op awaitAsyncWarmCache and no-op awaitAsyncResidentLoad on a streamed engine charge nothing.
+    load_clock.begin();
+    try eng1.awaitAsyncWarmCache();
+    try eng1.awaitAsyncResidentLoad();
+    load_clock.end();
+    try t.expectEqual(@as(u64, 0), load_clock.load.cache_ns);
+
+    // 3. warmCache() itself uses the untimed join so callers wrapping warmCache() in load_clock.cacheDone do not double-count.
+    var eng2 = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+    defer eng2.deinit();
+    load_clock.begin();
+    try eng2.startAsyncWarmCache();
+    try eng2.warmCache();
+    load_clock.end();
+    try t.expectEqual(@as(u64, 0), load_clock.load.cache_ns);
 }
 
 /// Every slot a rate-grouped pool's map calls ready holds the file's bytes of the expert the map names there.

@@ -2245,11 +2245,14 @@ test "HotPrefixCache: entries evicted to admit a prefill are hot-tier evictions"
 test "HotPrefixCache: the tier that served a restore is the disk's only when the disk supplied the rows" {
     var cache = HotPrefixCache.init(testing.allocator, 8);
     defer cache.deinit();
-    try testing.expectEqual(cache_stats.Tier.hot, cache.lastRestoredTier());
+    try testing.expectEqual(cache_stats.Source.hot, cache.lastRestoredTier());
     cache.last_restored_disk_id = 5;
-    try testing.expectEqual(cache_stats.Tier.ssd, cache.lastRestoredTier());
+    try testing.expectEqual(cache_stats.Source.ssd, cache.lastRestoredTier());
+    // A point the SSD tier still held in RAM is neither a read nor the RAM tier's hit.
+    cache.last_restored_held = true;
+    try testing.expectEqual(cache_stats.Source.held, cache.lastRestoredTier());
     cache.last_restored_live = true;
-    try testing.expectEqual(cache_stats.Tier.hot, cache.lastRestoredTier());
+    try testing.expectEqual(cache_stats.Source.hot, cache.lastRestoredTier());
 }
 
 test "HotPrefixCache: checkpoint clone allocation failure releases owned layers" {

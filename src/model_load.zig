@@ -387,6 +387,13 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
             return;
         }
     }
+    // Every step below is the load's warm; an arch's own warm inside it charges itself (`load_clock.warmDone`).
+    const warm_clock = load_clock.outer();
+    const made_before = mlx.engine.pipelinesMade();
+    defer {
+        const made = mlx.engine.pipelinesMade();
+        load_clock.outerWarmDone(warm_clock, made.ns -| made_before.ns, made.count -| made_before.count);
+    }
     const warmup_start = std.Io.Timestamp.now(io, .awake);
     const on_engine = arch_handle.onEngine(null, config);
     const cooler_pipelines = @import("arch/cooler_pipelines.zig");
@@ -427,6 +434,23 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
     };
     @import("arch/cooler.zig").warmEnded(xfm);
     if (plan) |p| p.store() else cooler_pipelines.finalizeLate();
+}
+
+/// The load's `[mtp]` line. The switch is `--mtp` whatever drafts: an arch whose head is its own block drafter
+/// (`block`) is named beside it.
+fn mtpLoadLine(buf: []u8, state: []const u8, why: []const u8, source: []const u8, block: ?@import("spec_types.zig").Kind) []const u8 {
+    const drafting = if (std.mem.eql(u8, state, "on")) block else null;
+    return std.fmt.bufPrint(buf, "[mtp] {s} ({s}{s}){s}{s}", .{ state, why, source, if (drafting != null) ", drafting with " else "", if (drafting) |k| k.label() else "" }) catch buf[0..0];
+}
+
+test "the load's [mtp] line names the arch's own drafter beside the switch, and nothing more for an MTP head or a switch that is off" {
+    var buf: [192]u8 = undefined;
+    try testing.expectEqualStrings("[mtp] on (--mtp), drafting with DFly2", mtpLoadLine(&buf, "on", "", "--mtp", .dfly2));
+    try testing.expectEqualStrings("[mtp] on (default), drafting with DSpark", mtpLoadLine(&buf, "on", "", "default", .dspark));
+    try testing.expectEqualStrings("[mtp] on (default)", mtpLoadLine(&buf, "on", "", "default", null));
+    try testing.expectEqualStrings("[mtp] off (streaming; default)", mtpLoadLine(&buf, "off", "streaming; ", "default", null));
+    try testing.expectEqualStrings("[mtp] off (--no-mtp)", mtpLoadLine(&buf, "off", "", "--no-mtp", .dspark));
+    try testing.expectEqualStrings("[mtp] off (model settings)", mtpLoadLine(&buf, "off", "", "model settings", .dfly2));
 }
 
 /// The SSD tier's hold grid: the checkpoint stride's base, so a point the checkpoint grid made is never off the hold grid
@@ -3075,13 +3099,13 @@ pub fn loadTrunkCore(io: std.Io, allocator: std.mem.Allocator, args: TrunkCoreAr
 
     if (args.on_before_trunk) |cb| cb(args.on_before_trunk_ctx.?);
 
-    const build_t0 = if (args.profile == .serve) load_clock.now() else 0;
+    const build_clock: ?load_clock.Outer = if (args.profile == .serve) load_clock.outer() else null;
     args.out_xfm.* = try initTrunk(io, allocator, args.config, args.out_weights);
     errdefer args.out_xfm.deinit();
     if (args.mtp_override != null) {
         args.out_xfm.config.overrides.mtp = saved_mtp;
     }
-    if (args.profile == .serve) load_clock.buildDone(build_t0);
+    if (build_clock) |bc| load_clock.buildDone(bc);
     if (args.profile.publishesEngine()) publishEngine(args.out_xfm, args.config);
 }
 
@@ -3919,11 +3943,18 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const mtp = mtpChoiceFor(params.mtp, params.config);
     const mtp_streaming_off = mtpDefaultOffUnderStreaming(mtp, params.config.expert_streaming, params.config.stream_mtp_head);
     const mtp_off = mtp_streaming_off or head_missing;
-    // GLM has no MTP head; the server's `MTP: off` line already says so.
-    if (!arch_config.fact(params.config, "no_mtp_head")) log.info("[mtp] {s} ({s}{s})\n", .{
-        if (mtp_off) "off" else mtp.label(), if (head_missing) "the pack ships no drafting head; " else if (mtp_streaming_off) "streaming; " else "", mtp.sourceName(),
-    });
     const mtp_enabled = mtp.on and !mtp_off and !arch_config.fact(params.config, "no_mtp_head");
+    // GLM has no MTP head; the server's `MTP: off` line already says so.
+    if (!arch_config.fact(params.config, "no_mtp_head")) {
+        var mtp_line: [192]u8 = undefined;
+        log.info("{s}\n", .{mtpLoadLine(
+            &mtp_line,
+            if (mtp_off) "off" else mtp.label(),
+            if (head_missing) "the pack ships no drafting head; " else if (mtp_streaming_off) "streaming; " else "",
+            mtp.sourceName(),
+            if (!mtp_enabled) null else generate_mod.MtpHeadRef.blockKindOf(xfm_ptr),
+        )});
+    }
     arch_serve.loadLines(params.config, .{ .io = sch.io, .allocator = sch.allocator, .model_dir = params.model_dir, .mtp_source = mtp.sourceName() });
     arch_load.logLoad(params.config, kv_quant_config, mtp.on, params);
     var rows_buf: [320]u8 = undefined;
