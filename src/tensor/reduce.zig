@@ -161,10 +161,10 @@ pub fn reduce(op: Op, t: *Tensor, axis: usize) Error!*Tensor {
 pub fn all(op: Op, in: *Tensor, out: *Tensor) Error!void {
     const kern = try kernelOf("all_reduce_", op, in);
     const size = in.size();
-    const p = try core.pass();
-    p.pipeline(kern);
     if (size <= n_reads * 1024) {
         const threads = (((size + n_reads - 1) / n_reads + 31) / 32) * 32;
+        const p = try core.pass();
+        p.pipeline(kern);
         core.bind(p, in, 0);
         core.bindOut(p, out, 1);
         p.constant(size, 2);
@@ -179,17 +179,24 @@ pub fn all(op: Op, in: *Tensor, out: *Tensor) Error!void {
     defer core.release(parts);
     const row_size = (size + rows - 1) / rows;
     const threads = ((@min((row_size + n_reads - 1) / n_reads, 1024) + 31) / 32) * 32;
-    core.bind(p, in, 0);
-    core.bindOut(p, parts, 1);
-    p.constant(size, 2);
-    p.constant(row_size, 3);
-    core.dispatch(p, .{ .x = threads, .y = rows }, .{ .x = threads });
-    p.pipeline(kern);
-    core.bind(p, parts, 0);
-    core.bindOut(p, out, 1);
-    p.constant(rows, 2);
-    p.constant(rows, 3);
-    core.dispatch(p, .{ .x = second }, .{ .x = second });
+    {
+        const p = try core.pass();
+        p.pipeline(kern);
+        core.bind(p, in, 0);
+        core.bindOut(p, parts, 1);
+        p.constant(size, 2);
+        p.constant(row_size, 3);
+        core.dispatch(p, .{ .x = threads, .y = rows }, .{ .x = threads });
+    }
+    {
+        const p = try core.pass();
+        p.pipeline(kern);
+        core.bind(p, parts, 0);
+        core.bindOut(p, out, 1);
+        p.constant(rows, 2);
+        p.constant(rows, 3);
+        core.dispatch(p, .{ .x = second }, .{ .x = second });
+    }
 }
 
 /// MLX's `row_reduce_general_dispatch`: the axis is the one memory runs along.
@@ -253,13 +260,25 @@ const Column = struct {
 };
 
 /// The parts of a long column summed into `out`, MLX's second pass over an intermediate of `blocks` rows.
-fn foldParts(op: Op, p: metal.Pass, parts: *Tensor, out: *Tensor, blocks: usize, threads: usize) Error!void {
+fn foldParts(op: Op, parts: *Tensor, out: *Tensor, blocks: usize, threads: usize) Error!void {
     const second: Column = .{ .size = blocks, .stride = @intCast(out.size()), .walk = .{}, .reduce_shape = .{@intCast(blocks)}, .reduce_strides = .{@intCast(out.size())}, .reduce_ndim = 1 };
-    p.pipeline(try kernelOf("col_reduce_looped_1_32_32_reduce_", op, parts));
+    const kern = try kernelOf("col_reduce_looped_1_32_32_reduce_", op, parts);
+    const p = try core.pass();
+    p.pipeline(kern);
     core.bind(p, parts, 0);
     core.bindOut(p, out, 1);
     second.encode(p);
     core.dispatch(p, .{ .x = threads * ((out.size() + 31) / 32) }, .{ .x = threads });
+}
+
+fn partsOf(dtype: core.Dtype, blocks: usize, out: *const Tensor) Error!*Tensor {
+    if (out.ndim < max_dims) {
+        var shape = try core.Dims.of(&.{@intCast(blocks)});
+        try shape.appendSlice(out.dims());
+        return core.fresh(dtype, shape.slice());
+    }
+    const flat = std.math.cast(c_int, out.size()) orelse return error.TensorShape;
+    return core.fresh(dtype, &.{ @intCast(blocks), flat });
 }
 
 /// MLX's `strided_reduce_general_dispatch`: the axis steps over the memory that follows it. `out` is any tensor of the
@@ -282,7 +301,6 @@ pub fn strided(op: Op, in: *Tensor, out: *Tensor, axis: usize) Error!void {
     var out_n: usize = out.ndim;
     while (out_n > 0 and out.strides[out_n - 1] < stride) out_n -= 1;
     const out_grid = try grid2d(out.shape[0..out_n], out.strides[0..out_n]);
-    const p = try core.pass();
     const group = 8 * 32;
     const bn = 32;
 
@@ -291,6 +309,7 @@ pub fn strided(op: Op, in: *Tensor, out: *Tensor, axis: usize) Error!void {
         const blocks = (stride + n_reads - 1) / n_reads;
         const gx = @min(blocks, 32);
         const gy = @min(8, @min(kern.max_threads / gx, size));
+        const p = try core.pass();
         p.pipeline(kern);
         core.bind(p, in, 0);
         core.bindOut(p, out, 1);
@@ -299,39 +318,39 @@ pub fn strided(op: Op, in: *Tensor, out: *Tensor, axis: usize) Error!void {
         return;
     }
 
-    // `[parts, out...]`, its first axis set by the branch that cuts the parts.
-    var parts_shape = try core.Dims.of(&.{0});
-    try parts_shape.appendSlice(out.dims());
-
     if (stride < 32 and size >= 1024) {
         const blocks: usize = if (size >= 32768) 128 else 32;
-        parts_shape.buf[0] = @intCast(blocks);
-        const parts = try core.fresh(in.dtype, parts_shape.slice());
+        const parts = try partsOf(in.dtype, blocks, out);
         defer core.release(parts);
-        p.pipeline(try kernelOf("col_reduce_longcolumn_1_reduce_", op, in));
+        const kern = try kernelOf("col_reduce_longcolumn_1_reduce_", op, in);
+        const p = try core.pass();
+        p.pipeline(kern);
         core.bind(p, in, 0);
         core.bindOut(p, parts, 1);
         col.encode(p);
         p.constant(out.size(), 11);
         core.dispatchGroups(p, .{ .x = out_grid.x, .y = out_grid.y, .z = blocks }, .{ .x = stride, .y = @min(32, (size + blocks - 1) / blocks), .z = 1 });
-        return foldParts(op, p, parts, out, blocks, 256);
+        return foldParts(op, parts, out, blocks, 256);
     }
 
     if (size > 256 and out.size() / 32 < 1024) {
         const blocks = 32;
-        parts_shape.buf[0] = blocks;
-        const parts = try core.fresh(in.dtype, parts_shape.slice());
+        const parts = try partsOf(in.dtype, blocks, out);
         defer core.release(parts);
-        p.pipeline(try kernelOf("col_reduce_2pass_1_32_32_reduce_", op, in));
+        const kern = try kernelOf("col_reduce_2pass_1_32_32_reduce_", op, in);
+        const p = try core.pass();
+        p.pipeline(kern);
         core.bind(p, in, 0);
         core.bindOut(p, parts, 1);
         col.encode(p);
         p.constant(out.size() / stride, 11);
         core.dispatch(p, .{ .x = group * ((stride + bn - 1) / bn), .y = out_grid.x * blocks, .z = out_grid.y }, .{ .x = group });
-        return foldParts(op, p, parts, out, blocks, group);
+        return foldParts(op, parts, out, blocks, group);
     }
 
-    p.pipeline(try kernelOf("col_reduce_looped_1_32_32_reduce_", op, in));
+    const kern = try kernelOf("col_reduce_looped_1_32_32_reduce_", op, in);
+    const p = try core.pass();
+    p.pipeline(kern);
     core.bind(p, in, 0);
     core.bindOut(p, out, 1);
     col.encode(p);

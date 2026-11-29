@@ -274,9 +274,9 @@ pub const Turn = struct {
         depth -= 1;
         const found = frames[depth];
         turn_slot = found.turn;
-        core.gatePool(found.gate);
         // The last hold may have gone inside the turn (the model's unload): nothing is given back then.
         if (holds == 0) return;
+        core.gatePool(found.gate);
         if (depth > 0) installCap(found.found);
         active = self.active;
         if (self.rest == mlx_at_rest.on.load(.acquire)) return;
@@ -376,8 +376,10 @@ pub fn lendsOnce(a: A) bool {
 }
 
 fn lendOf(a: A) core.Error!A {
+    const was_once = core.lendsOnce(core.of(a));
     const t = try core.ready(a);
     if (t.twin.ctx == null and (t.offset != 0 or !t.rowContiguous())) core.adopt(t, try ops.contiguousCopy(t));
+    std.debug.assert(was_once == (t.store.origin == .mapped and t.twin.ctx == null));
     return core.lend(t);
 }
 
@@ -488,10 +490,29 @@ pub fn mlx_array_set(dst: *A, src: A) c_int {
 }
 
 pub fn mlx_array_new_data(host: ?*const anyopaque, dims: [*]const c_int, dim: c_int, dtype: mlx.mlx_dtype) A {
+    if (dim < 0 or dim > core.max_dims) {
+        _ = fail("array_new_data", error.TensorShape);
+        return .{};
+    }
     const n: usize = @intCast(dim);
     var count: usize = core.itemSize(dtype);
-    for (dims[0..n]) |d| count *= @intCast(d);
-    const bytes = @as([*]const u8, @ptrCast(host.?))[0..count];
+    for (dims[0..n]) |d| {
+        if (d < 0) {
+            _ = fail("array_new_data", error.TensorShape);
+            return .{};
+        }
+        count = std.math.mul(usize, count, @intCast(d)) catch {
+            _ = fail("array_new_data", error.TensorShape);
+            return .{};
+        };
+    }
+    const bytes: []const u8 = if (count == 0) &.{} else blk: {
+        const ptr = host orelse {
+            _ = fail("array_new_data", error.TensorNull);
+            return .{};
+        };
+        break :blk @as([*]const u8, @ptrCast(ptr))[0..count];
+    };
     const t = core.fromHost(bytes, dtype, dims[0..n]) catch |e| {
         _ = fail("array_new_data", e);
         return .{};
@@ -586,6 +607,7 @@ pub fn item(comptime T: type, res: *T, a: A) c_int {
     const t = core.ready(a) catch |e| return fail("array_item", e);
     if (t.size() != 1) return fail("array_item", error.TensorShape);
     const bytes = core.readBytes(t) catch |e| return fail("array_item", e);
+    if (bytes.len != @sizeOf(T)) return fail("array_item", core.refusing("array_item byte width does not match tensor dtype", error.TensorDtype));
     res.* = std.mem.bytesToValue(T, bytes[0..@sizeOf(T)]);
     return 0;
 }
@@ -861,6 +883,22 @@ fn newVec() ?*Vec {
 
 fn vecHandle(v: *Vec) V {
     return .{ .ctx = @ptrFromInt(@intFromPtr(v) | 1) };
+}
+
+fn putVec(comptime what: []const u8, res: *V, tensors: []const *Tensor) c_int {
+    const v = newVec() orelse {
+        for (tensors) |t| core.release(t);
+        return fail(what, error.OutOfMemory);
+    };
+    v.items.ensureTotalCapacity(gpa, tensors.len) catch {
+        gpa.destroy(v);
+        for (tensors) |t| core.release(t);
+        return fail(what, error.OutOfMemory);
+    };
+    for (tensors) |t| v.items.appendAssumeCapacity(core.handle(t));
+    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else mlx.raw.mlx_vector_array_free(res.*);
+    res.* = vecHandle(v);
+    return 0;
 }
 
 fn vecAppend(v: *Vec, a: A) bool {
@@ -1332,16 +1370,7 @@ pub fn mlx_split(res: *V, a: A, parts: c_int, axis: c_int, _: S) c_int {
     var pieces: [64]*Tensor = undefined;
     const got = pieces[0..@intCast(parts)];
     ops.split(x, parts, axis, got) catch |e| return fail("split", e);
-    const v = newVec() orelse {
-        for (got) |t| core.release(t);
-        return fail("split", error.OutOfMemory);
-    };
-    for (got) |t| v.items.append(gpa, core.handle(t)) catch {
-        core.release(t);
-    };
-    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else mlx.raw.mlx_vector_array_free(res.*);
-    res.* = vecHandle(v);
-    return 0;
+    return putVec("split", res, got);
 }
 
 pub fn mlx_full(res: *A, dims: [*]const c_int, n: usize, val: A, dtype: mlx.mlx_dtype, _: S) c_int {
@@ -1368,8 +1397,7 @@ fn meanOf(x: *Tensor, axis: c_int, keepdims: bool) core.Error!*Tensor {
         .float32, .float16, .bfloat16 => {},
         else => return core.refusing("a mean over a dtype that is not float", error.TensorUnsupported),
     }
-    const at: usize = @intCast(if (axis < 0) axis + @as(c_int, x.ndim) else axis);
-    if (at >= x.ndim) return error.TensorShape;
+    const at = try core.resolveAxis(axis, x.ndim);
     const sum = try ops.reduce(.sum, x, axis, keepdims);
     defer core.release(sum);
     const scale = try core.scalar(1.0 / @as(f64, @floatFromInt(x.shape[at])), x.dtype);
@@ -1470,7 +1498,22 @@ fn paramOr(t: ?*Tensor, value: f32, d: core.Dtype) core.Error!*Tensor {
 }
 
 pub fn mlx_fast_rms_norm(res: *A, x: A, weight: A, eps: f32, _: S) c_int {
-    return op2("rms_norm", res, x, weight, stock.rmsNorm, .{eps});
+    const tx = core.take(x) catch |e| return fail("rms_norm", e);
+    defer core.release(tx);
+    const tw: ?*Tensor = if (weight.ctx != null) core.take(weight) catch |e| return fail("rms_norm", e) else null;
+    defer if (tw) |t| core.release(t);
+    return put(res, rmsNormOf(tx, tw, eps) catch |e| return fail("rms_norm", e));
+}
+
+fn rmsNormOf(x: *Tensor, w: ?*Tensor, eps: f32) core.Error!*Tensor {
+    var d = x.dtype;
+    if (w) |t| d = ops.promoteTypes(d, t.dtype);
+    if (!dtype_rule.isFloat(d)) return core.refusing("an rms norm in a dtype that is not a float, which MLX refuses", error.TensorDtype);
+    const px = try dtype_rule.as(x, d);
+    defer core.release(px);
+    const pw = try paramOr(w, 1, d);
+    defer core.release(pw);
+    return stock.rmsNorm(px, pw, eps);
 }
 
 pub fn mlx_erf(res: *A, a: A, _: S) c_int {
@@ -1657,6 +1700,7 @@ fn attentionChain(res: *A, qkv: [3]A, dims: [7]c_int, dtype: mlx.mlx_dtype, scal
     };
     const c: Chain = .{ .held = &held, .n = &n_held };
     const out = attentionSteps(c, qkv, dims, dtype, scale, kind, mask_in, mask_type, s) catch return 1;
+    if (res.ctx != null) _ = mlx_array_free(res.*);
     res.* = out;
     n_held -= 1;
     return 0;
@@ -1753,16 +1797,7 @@ pub fn mlx_quantize(res: *V, w: A, group_size: mlx.mlx_optional_int, bits: mlx.m
     const group = widthOf(group_size, 64) orelse return negativeWidth("quantize");
     const width = widthOf(bits, 4) orelse return negativeWidth("quantize");
     const parts = stock.quantize(tw, group, width) catch |e| return fail("quantize", e);
-    const v = newVec() orelse {
-        for (parts) |t| core.release(t);
-        return fail("quantize", error.OutOfMemory);
-    };
-    for (parts) |t| v.items.append(gpa, core.handle(t)) catch {
-        core.release(t);
-    };
-    if (res.ctx != null) _ = if (isVec(res.*)) mlx_vector_array_free(res.*) else mlx.raw.mlx_vector_array_free(res.*);
-    res.* = vecHandle(v);
-    return 0;
+    return putVec("quantize", res, &parts);
 }
 
 pub fn mlx_take_along_axis(res: *A, a: A, indices: A, axis: c_int, _: S) c_int {
@@ -2001,7 +2036,11 @@ pub fn kernelNew(k: mlx.mlx_fast_metal_kernel, name: [*:0]const u8, input_names:
     const n_in = names(input_names, &ins) orelse return;
     const n_out = names(output_names, &outs) orelse return;
     const def = kernel.Def.create(std.mem.span(name), ins[0..n_in], outs[0..n_out], std.mem.span(source), std.mem.span(header), ensure_row_contiguous, atomic_outputs) catch return;
-    defs.put(gpa, @intFromPtr(k.ctx), def) catch {};
+    const prev = defs.fetchPut(gpa, @intFromPtr(k.ctx), def) catch {
+        def.destroy();
+        return;
+    };
+    if (prev) |kv| kv.value.destroy();
 }
 
 fn names(v: mlx.mlx_vector_string, out: [][]const u8) ?usize {
@@ -2022,7 +2061,7 @@ fn names(v: mlx.mlx_vector_string, out: [][]const u8) ?usize {
 }
 
 pub fn kernelFree(k: mlx.mlx_fast_metal_kernel) void {
-    _ = defs.remove(@intFromPtr(k.ctx));
+    if (defs.fetchRemove(@intFromPtr(k.ctx))) |kv| kv.value.destroy();
 }
 
 var spare_configs: std.ArrayList(*kernel.Config) = .empty;
@@ -2110,23 +2149,17 @@ fn applyAs(comptime what: []const u8, outputs: *V, k: mlx.mlx_fast_metal_kernel,
     const outs = out_buf[0..cfg.n_out];
     (switch (how) {
         .fresh => kernel.launch(def, ins, cfg, outs),
-        .into => |t| kernel.launchInto(def, ins, cfg, outs, core.of(t)),
+        .into => |t| blk: {
+            const dst = core.ready(t) catch |e| break :blk e;
+            break :blk kernel.launchInto(def, ins, cfg, outs, dst);
+        },
         .disjoint => kernel.launchDisjoint(def, ins, cfg, outs),
         .counted => kernel.launchCounted(def, ins, cfg, outs),
     }) catch |e| {
         var buf: [96]u8 = undefined;
         return fail(std.fmt.bufPrint(&buf, what ++ " {s}", .{def.name}) catch what, e);
     };
-    const v = newVec() orelse {
-        for (outs) |t| core.release(t);
-        return fail(what, error.OutOfMemory);
-    };
-    for (outs) |t| v.items.append(gpa, core.handle(t)) catch {
-        core.release(t);
-    };
-    if (outputs.ctx != null) _ = if (isVec(outputs.*)) mlx_vector_array_free(outputs.*) else mlx.raw.mlx_vector_array_free(outputs.*);
-    outputs.* = vecHandle(v);
-    return 0;
+    return putVec(what, outputs, outs);
 }
 
 /// A custom kernel's outputs written into the engine tensors `dsts` (`kernel.launchInPlace`).
@@ -2138,9 +2171,7 @@ pub fn kernelApplyInPlace(k: mlx.mlx_fast_metal_kernel, inputs: V, c: mlx.mlx_fa
     var out_buf: [kernel.max_outputs]*Tensor = undefined;
     for (dsts, 0..) |d, i| {
         if (!core.isOurs(d)) return fail("kernel_apply_in_place", core.refusing("the destination to write in place is not the engine's", error.TensorUnsupported));
-        const t = core.of(d);
-        if (!t.live) return fail("kernel_apply_in_place", core.refusing("a tensor used after its release", error.TensorUnsupported));
-        out_buf[i] = t;
+        out_buf[i] = core.ready(d) catch |e| return fail("kernel_apply_in_place", e);
     }
     const ins = takeAll(inputs) catch |e| return fail("kernel_apply_in_place", e);
     defer releaseAll(ins);
@@ -8773,4 +8804,297 @@ test "matmul: matmulInto validates dst shape and aliasing, and matches matmul's 
         const gf = mlx.mlx_array_data_float32(dst.*).?[0..1];
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(wf), std.mem.sliceAsBytes(gf));
     }
+}
+
+test "engine: reduce all and strided survive tight pool budget trim and 8D shapes" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const reduce_mod = @import("reduce.zig");
+
+    // 1. Two-pass reduce.all (> 4096 elems) under tight budget that forces pool trim between passes.
+    const n = 8192;
+    const vals = try t.allocator.alloc(f32, n);
+    defer t.allocator.free(vals);
+    var want_sum: f32 = 0;
+    for (vals, 0..) |*v, i| {
+        v.* = @floatFromInt((i % 7) + 1);
+        want_sum += v.*;
+    }
+    const x = try core.fromHost(std.mem.sliceAsBytes(vals), .float32, &.{n});
+    defer core.release(x);
+    const out_all = try core.fresh(.float32, &.{});
+    defer core.release(out_all);
+
+    const saved = core.uncapped();
+    defer {
+        _ = core.uncapped();
+        core.capped(saved);
+    }
+    try core.budget(64 * 1024);
+    try reduce_mod.all(.sum, x, out_all);
+    const got_all = @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(out_all))))[0];
+    try t.expectApproxEqAbs(want_sum, got_all, 1e-2);
+
+    // 2. 8-D strided reduction (including 2-pass over inner 4096) must not fail TensorShape when allocating parts.
+    const x8 = try core.fromHost(std.mem.sliceAsBytes(vals), .float32, &.{ 1, 1, 1, 1, 1, 1, 4096, 2 });
+    defer core.release(x8);
+    const out8 = try core.fresh(.float32, &.{ 1, 1, 1, 1, 1, 1, 2 });
+    defer core.release(out8);
+    try reduce_mod.strided(.sum, x8, out8, 6);
+    const got8 = @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(out8))));
+    var want_even: f32 = 0;
+    var want_odd: f32 = 0;
+    for (0..4096) |r| {
+        want_even += vals[r * 2];
+        want_odd += vals[r * 2 + 1];
+    }
+    try t.expectApproxEqAbs(want_even, got8[0], 1e-2);
+    try t.expectApproxEqAbs(want_odd, got8[1], 1e-2);
+}
+
+test "engine: non-causal attention handles q_len greater than k_len and causal rejects it" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const vals = ramp(f32, 1 * 4 * 16 * 64, 2, -1);
+    const q32 = hostArray(f32, vals[0 .. 4 * 16 * 64], &.{ 1, 4, 16, 64 }, .float32);
+    defer _ = mlx.mlx_array_free(q32);
+    const k32 = hostArray(f32, vals[13 .. 13 + 4 * 8 * 64], &.{ 1, 4, 8, 64 }, .float32);
+    defer _ = mlx.mlx_array_free(k32);
+    const v32 = hostArray(f32, vals[29 .. 29 + 4 * 8 * 64], &.{ 1, 4, 8, 64 }, .float32);
+    defer _ = mlx.mlx_array_free(v32);
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    var q: A = .{};
+    defer _ = mlx.mlx_array_free(q);
+    var k: A = .{};
+    defer _ = mlx.mlx_array_free(k);
+    var v: A = .{};
+    defer _ = mlx.mlx_array_free(v);
+    try mlx.check(mlx.mlx_astype(&q, q32, .bfloat16, gpu));
+    try mlx.check(mlx.mlx_astype(&k, k32, .bfloat16, gpu));
+    try mlx.check(mlx.mlx_astype(&v, v32, .bfloat16, gpu));
+    for ([_]A{ q, k, v }) |arr| try mlx.check(mlx.mlx_array_eval(arr));
+
+    const Build = struct {
+        fn f(s: S, in: []const A) !A {
+            var o: A = .{};
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, in[0], in[1], in[2], 0.125, "", .{}, .{}, true, s));
+            return o;
+        }
+    };
+    try expectSame(Build.f, &.{ q, k, v });
+
+    // Causal with q_len > k_len must be cleanly rejected instead of underflowing.
+    const qt = try core.fromHost(std.mem.sliceAsBytes(vals[0 .. 4 * 16 * 64]), .float32, &.{ 1, 4, 16, 64 });
+    defer core.release(qt);
+    const kt = try core.fromHost(std.mem.sliceAsBytes(vals[13 .. 13 + 4 * 8 * 64]), .float32, &.{ 1, 4, 8, 64 });
+    defer core.release(kt);
+    const vt = try core.fromHost(std.mem.sliceAsBytes(vals[29 .. 29 + 4 * 8 * 64]), .float32, &.{ 1, 4, 8, 64 });
+    defer core.release(vt);
+    try t.expectError(error.TensorUnsupported, attention.attention(qt, kt, vt, 0.125, true));
+}
+
+test "engine: grouped split-k accum produces exact float32 float16 and bfloat16 outputs" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const mm = @import("matmul.zig");
+    const groups: usize = 2;
+    const parts_n: usize = 4;
+    const m: usize = 3;
+    const n: usize = 5;
+    const mn = m * n;
+
+    var parts_host: [groups * parts_n * mn]f32 = undefined;
+    var want: [groups * mn]f32 = @splat(0);
+    for (0..groups) |g| {
+        for (0..parts_n) |p| {
+            for (0..mn) |idx| {
+                const v: f32 = @floatFromInt(@as(i32, @intCast(g * 100 + p * 7 + idx)) - 20);
+                parts_host[(g * parts_n + p) * mn + idx] = v;
+                want[g * mn + idx] += v;
+            }
+        }
+    }
+    const parts = try core.fromHost(std.mem.sliceAsBytes(&parts_host), .float32, &.{ @intCast(groups * parts_n), @intCast(m), @intCast(n) });
+    defer core.release(parts);
+
+    for ([_]core.Dtype{ .float32, .float16, .bfloat16 }) |dt| {
+        const out = try core.fresh(dt, &.{ @intCast(groups), @intCast(m), @intCast(n) });
+        defer core.release(out);
+        try mm.groupAccum(parts, out, parts_n, m, n);
+        const out_f32 = try ops.astype(out, .float32);
+        defer core.release(out_f32);
+        const got = @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(out_f32))));
+        for (want, got) |w, gv| try t.expectApproxEqAbs(w, gv, 1.0);
+    }
+}
+
+test "engine: axis bounds, empty tensors, slice step overflow, reinterpret alignment, item width, and stock edge guards" {
+    try mlx.requireGpu();
+    const t = std.testing;
+
+    // 0. Null-weight mlx_fast_rms_norm matches MLX (runs expectSame outside engine scope).
+    {
+        const rms_x = hostArray(f32, &.{ 1.0, 2.0, 3.0, 4.0 }, &.{ 1, 4 }, .float32);
+        defer _ = mlx.mlx_array_free(rms_x);
+        const NullRms = struct {
+            fn f(s: S, in: []const A) !A {
+                var o: A = .{};
+                try mlx.check(mlx.mlx_fast_rms_norm(&o, in[0], .{}, 1e-5, s));
+                return o;
+            }
+        };
+        try expectSame(NullRms.f, &.{rms_x});
+    }
+
+    const was = enabled;
+    enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const es = stream();
+    const scope = enter(es);
+    defer scope.end();
+
+    // 1. Negative out-of-range axes across ops/scan/sort/route return errors instead of panicking in ReleaseSafe.
+    const mat_vals = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const mat = try core.fromHost(std.mem.sliceAsBytes(&mat_vals), .float32, &.{ 2, 3 });
+    defer core.release(mat);
+    const idx0 = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{0}), .int32, &.{1});
+    defer core.release(idx0);
+    const idx2 = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ 0, 0 }), .int32, &.{ 2, 1 });
+    defer core.release(idx2);
+    const upd2 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 9, 9 }), .float32, &.{ 2, 1 });
+    defer core.release(upd2);
+
+    try t.expectError(error.TensorShape, ops.take(mat, idx0, -5));
+    try t.expectError(error.TensorShape, ops.takeAlong(mat, idx2, -5));
+    try t.expectError(error.TensorShape, ops.putAlong(mat, idx2, upd2, -5));
+    try t.expectError(error.TensorShape, ops.stack(&.{ mat, mat }, -5));
+    try t.expectError(error.TensorShape, ops.concatenate(&.{ mat, mat }, -5));
+    try t.expectError(error.TensorShape, ops.repeat(mat, 2, -5));
+    try t.expectError(error.TensorShape, ops.expandDims(mat, -5));
+    try t.expectError(error.TensorShape, ops.squeeze(mat, &.{-5}));
+    try t.expectError(error.TensorShape, ops.argmax(mat, -5, false));
+    try t.expectError(error.TensorShape, ops.reduce(.sum, mat, -5, false));
+    try t.expectError(error.TensorShape, scan.cumsum(mat, -5, false, true));
+    try t.expectError(error.TensorShape, sorting.sort(mat, -5, false));
+    try t.expectError(error.TensorShape, sorting.sort(mat, -5, true));
+    try t.expectError(error.TensorShape, ops.transpose(mat, &.{ 0, 0 }));
+    try t.expectError(error.TensorShape, ops.reshape(mat, &.{ -2, 3 }));
+    try t.expectError(error.TensorShape, ops.broadcastTo(mat, &.{ -1, 3 }));
+
+    // 2. Empty axis guards in take/takeAlong/putAlong.
+    const empty_ax = try core.fresh(.float32, &.{ 2, 0 });
+    defer core.release(empty_ax);
+    try t.expectError(error.TensorShape, ops.take(empty_ax, idx0, 1));
+    try t.expectError(error.TensorShape, ops.takeAlong(empty_ax, idx2, 1));
+    try t.expectError(error.TensorShape, ops.putAlong(empty_ax, idx2, upd2, 1));
+
+    // 3. ops.slice with step = maxInt(c_int) must not overflow signed arithmetic.
+    const sl_big = try ops.slice(mat, &.{ 0, 0 }, &.{ 2, 3 }, &.{ std.math.maxInt(c_int), std.math.maxInt(c_int) });
+    defer core.release(sl_big);
+    try t.expectEqualSlices(c_int, &.{ 1, 1 }, sl_big.dims());
+    try t.expectEqual(@as(f32, 1), @as([]const f32, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(sl_big))))[0]);
+
+    // 4. ops.reinterpret: rejects 0-D widening and copies unaligned byte offsets cleanly.
+    const scalar_u8 = try core.fromHost(&[_]u8{42}, .uint8, &.{});
+    defer core.release(scalar_u8);
+    try t.expectError(error.TensorShape, ops.reinterpret(scalar_u8, .float32));
+
+    const u16_vals = [_]u16{ 0x1111, 0x2222, 0x3333, 0x4444 };
+    const u16_t = try core.fromHost(std.mem.sliceAsBytes(&u16_vals), .uint16, &.{4});
+    defer core.release(u16_t);
+    const u16_odd = try ops.slice(u16_t, &.{1}, &.{3}, &.{1});
+    defer core.release(u16_odd);
+    const re_u32 = try ops.reinterpret(u16_odd, .uint32);
+    defer core.release(re_u32);
+    try t.expectEqualSlices(c_int, &.{1}, re_u32.dims());
+    try t.expectEqual(@as(u32, 0x3333_2222), @as([]const u32, @alignCast(std.mem.bytesAsSlice(u32, try core.hostBytes(re_u32))))[0]);
+
+    // 5. route item width check, null host on empty array, and null-weight mlx_fast_rms_norm.
+    const u8_arr = mlx_array_new_data(&[_]u8{7}, &.{}, 0, .uint8);
+    defer _ = mlx.mlx_array_free(u8_arr);
+    var bad_f32: f32 = 0;
+    try t.expectError(error.MlxError, mlx.check(item(f32, &bad_f32, u8_arr)));
+    mlx.checkError() catch {};
+
+    const empty_null = mlx_array_new_data(null, &[_]c_int{ 0, 4 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(empty_null);
+    try t.expect(empty_null.ctx != null);
+    try t.expectEqualSlices(c_int, &.{ 0, 4 }, mlx.getShape(empty_null));
+
+    // 6. Stock/quantized/gather_mm/random edge guards.
+    const empty_64 = try core.fresh(.float32, &.{ 0, 64 });
+    defer core.release(empty_64);
+    const w64 = try core.fresh(.float32, &.{64});
+    defer core.release(w64);
+    const rn_empty = try stock.rmsNorm(empty_64, w64, 1e-5);
+    defer core.release(rn_empty);
+    try t.expectEqualSlices(c_int, &.{ 0, 64 }, rn_empty.dims());
+    const ln_empty = try stock.layerNorm(empty_64, w64, w64, 1e-5);
+    defer core.release(ln_empty);
+    try t.expectEqualSlices(c_int, &.{ 0, 64 }, ln_empty.dims());
+
+    const conv_in = try core.fresh(.float32, &.{ 1, 8, 4 });
+    defer core.release(conv_in);
+    const conv_w0 = try core.fresh(.float32, &.{ 4, 0, 1 });
+    defer core.release(conv_w0);
+    try t.expectError(error.TensorShape, stock.dilatedDepthwiseConv1d(conv_in, conv_w0, 1));
+
+    const q_w = try core.fresh(.uint32, &.{ 4, 8 });
+    defer core.release(q_w);
+    const q_sc = try core.fresh(.float16, &.{ 4, 1 });
+    defer core.release(q_sc);
+    const q_bi = try core.fresh(.float16, &.{ 4, 1 });
+    defer core.release(q_bi);
+    try t.expectError(error.TensorUnsupported, stock.dequantize(q_w, q_sc, q_bi, 64, 7, .affine, null, .float16));
+
+    // Quantized matmul: empty batch returns empty output; mismatched scales batch dims rejected.
+    const qx_empty = try core.fresh(.float16, &.{ 0, 64 });
+    defer core.release(qx_empty);
+    const qmm_empty = try quantized.quantizedMatmul(qx_empty, q_w, q_sc, q_bi, .affine, 64, 4);
+    defer core.release(qmm_empty);
+    try t.expectEqualSlices(c_int, &.{ 0, 4 }, qmm_empty.dims());
+
+    const qx_bad = try core.fresh(.float16, &.{ 2, 1, 64 });
+    defer core.release(qx_bad);
+    const qw_bad = try core.fresh(.uint32, &.{ 2, 4, 8 });
+    defer core.release(qw_bad);
+    const qsc_bad = try core.fresh(.float16, &.{ 3, 4, 1 });
+    defer core.release(qsc_bad);
+    const qbi_bad = try core.fresh(.float16, &.{ 2, 4, 1 });
+    defer core.release(qbi_bad);
+    try t.expectError(error.TensorShape, quantized.quantizedMatmul(qx_bad, qw_bad, qsc_bad, qbi_bad, .affine, 64, 4));
+
+    // gatherQmm with 0 experts returns TensorShape instead of dividing by 0.
+    const gw0 = try core.fresh(.uint32, &.{ 0, 4, 8 });
+    defer core.release(gw0);
+    const gsc0 = try core.fresh(.float16, &.{ 0, 4, 1 });
+    defer core.release(gsc0);
+    const gbi0 = try core.fresh(.float16, &.{ 0, 4, 1 });
+    defer core.release(gbi0);
+    const gx1 = try core.fresh(.float16, &.{ 1, 1, 64 });
+    defer core.release(gx1);
+    try t.expectError(error.TensorShape, quantized.gatherQmm(gx1, gw0, gsc0, gbi0, null, idx0, .affine, 64, 4, false));
+
+    // gatherMm with non-empty operands and empty index tensor returns empty output cleanly.
+    const gma = try core.fresh(.float32, &.{ 1, 1, 4 });
+    defer core.release(gma);
+    const gmb = try core.fresh(.float32, &.{ 2, 4, 3 });
+    defer core.release(gmb);
+    const gmi = try core.fresh(.uint32, &.{0});
+    defer core.release(gmi);
+    const gm_out = try gather_mm.gatherMm(gma, gmb, null, gmi, false);
+    defer core.release(gm_out);
+    try t.expectEqualSlices(c_int, &.{ 0, 1, 3 }, gm_out.dims());
+
+    // random.uniform with [1, 1] low/high keeps requested 1-D output rank.
+    const lo = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{0.0}), .float32, &.{ 1, 1 });
+    defer core.release(lo);
+    const hi = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{1.0}), .float32, &.{ 1, 1 });
+    defer core.release(hi);
+    const rkey = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 1, 2 }), .uint32, &.{2});
+    defer core.release(rkey);
+    const u_out = try random.uniform(lo, hi, &.{4}, .float32, rkey);
+    defer core.release(u_out);
+    try t.expectEqualSlices(c_int, &.{4}, u_out.dims());
 }

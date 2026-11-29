@@ -98,6 +98,10 @@ pub fn uniform(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
     const range = try ops.binary(.subtract, hi, lo);
     defer core.release(range);
     if (!std.mem.eql(c_int, range.dims(), shape) and range.size() != 1) return error.TensorShape;
+    const range_b = if (!std.mem.eql(c_int, range.dims(), shape) and range.ndim > 0) try ops.reshape(range, &.{}) else try core.share(range);
+    defer core.release(range_b);
+    const lo_b = if (!std.mem.eql(c_int, lo.dims(), shape) and lo.size() == 1 and lo.ndim > 0) try ops.reshape(lo, &.{}) else try core.share(lo);
+    defer core.release(lo_b);
     const upper = try upperBound(dtype);
     defer core.release(upper);
     const maxval = try scalar(f32, @floatFromInt(std.math.maxInt(u32)), .float32);
@@ -112,9 +116,9 @@ pub fn uniform(low: *Tensor, high: *Tensor, shape: []const c_int, dtype: Dtype, 
     defer core.release(capped);
     const drawn = try ops.astype(capped, dtype);
     defer core.release(drawn);
-    const scaled = try ops.binary(.multiply, range, drawn);
+    const scaled = try ops.binary(.multiply, range_b, drawn);
     defer core.release(scaled);
-    return ops.binary(.add, scaled, lo);
+    return ops.binary(.add, scaled, lo_b);
 }
 
 fn uniformUnit(shape: []const c_int, dtype: Dtype, key: *Tensor) Error!*Tensor {
@@ -142,8 +146,7 @@ fn gumbel(shape: []const c_int, key: *Tensor) Error!*Tensor {
 /// does; a block of rows by the Gumbel-max trick.
 pub fn categorical(logits: *Tensor, axis_in: c_int, key: *Tensor) Error!*Tensor {
     if (logits.ndim == 0) return error.TensorShape;
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, logits.ndim) else axis_in);
-    if (axis >= logits.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, logits.ndim);
     switch (logits.dtype) {
         .float16, .bfloat16, .float32 => {},
         else => return core.refusing("categorical over logits that are not floats", error.TensorDtype),

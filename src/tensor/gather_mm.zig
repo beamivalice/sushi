@@ -45,6 +45,7 @@ pub fn gatherMm(a_in: *Tensor, b_in: *Tensor, lhs_in: ?*Tensor, rhs_in: ?*Tensor
     try out_shape.appendSlice(&.{ @intCast(m), @intCast(n) });
     const out = try core.fresh(a_in.dtype, out_shape.slice());
     errdefer core.release(out);
+    if (out.size() == 0) return out;
     const g = try matmul.gpu();
     if (m == 1) {
         try gatherMv(b_in, a_in, rhs, lhs, out, n, k, false);
