@@ -742,7 +742,6 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 try wants.append(a, try wideRun(a, &xfm, &prompt, chunks, 12));
                 continue;
             }
-            const want = &wants.items[pi];
             hook.stall_ns = stall_ns;
             hook.stage_on_engine = refused != null;
             const filled = hook.engine.fill_bytes_total;
@@ -766,6 +765,7 @@ fn wideChunkProof(dir: []const u8, plans: []const []const usize, cache_bytes: u6
                 try testing.expect(!@import("sushi_exl3").kernels.gemm_nax_failed);
                 return;
             }
+            const want = &wants.items[pi];
             var got = wideRun(a, &xfm, &prompt, chunks, 12) catch |e| {
                 var buf: [512]u8 = undefined;
                 if (mlx.takeError(&buf)) |said| std.debug.print("{s}\n", .{said});

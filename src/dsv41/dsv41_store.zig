@@ -274,8 +274,8 @@ pub const Ring = struct {
     /// Writes `src` (`[cap, width]`) directly into the ring's buffer in place on Cooler (`landed`).
     pub fn writeAll(self: *Ring, src: A, s: S) !void {
         var arr: ?A = self.buf.array;
+        defer self.buf = mlx_pages.InPlace.adopt(arr orelse none, .ring);
         try writeFixed(&arr, src, &.{ ci(self.cap), ci(self.width) }, s);
-        self.buf = mlx_pages.InPlace.adopt(arr.?, .ring);
     }
 
     /// Rows for positions [lo, hi) in order; `hi - lo <= cap`.
@@ -736,7 +736,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     defer owned.end();
     for (st.layers, 0..) |*ls, li| {
         const r = c.ratios[li];
-        if (r > 1) {
+        if (c.isKvSource(li) and r > 1) {
             if (ls.pend_kv_buf == null) ls.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
             if (ls.pend_gate_buf == null) ls.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
             if (has_dspark) {
@@ -748,19 +748,23 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     if (has_dspark and st.verify_mh == null) {
         st.verify_mh = (try mlx_pages.ringBuffer(&.{ ci(cfg_mod.ring_slack), ci(c.dspark.n_targets * c.dim) }, act, s)).array;
     }
-    if (st.spec_undo.win.cap == 0) {
-        const win_cap = c.window + cfg_mod.ring_slack;
+    const slack: usize = if (has_dspark) cfg_mod.ring_slack else 0;
+    const win_cap = c.window + slack;
+    if (st.spec_undo.win.cap != win_cap) {
+        if (st.spec_undo.win.cap > 0) st.spec_undo.win.deinit();
         st.spec_undo.win = try Ring.init(win_cap, c.head_dim, act, s);
-        var max_r: usize = 1;
-        for (0..c.layers) |li| max_r = @max(max_r, c.ratios[li]);
-        st.spec_undo.max_ratio = max_r;
-        if (max_r > 1) {
-            st.spec_undo.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
-            st.spec_undo.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
-            if (has_dspark) {
-                st.spec_undo.verify_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
-                st.spec_undo.verify_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
-            }
+    }
+    var max_r: usize = 1;
+    for (0..c.layers) |li| if (c.isKvSource(li)) {
+        max_r = @max(max_r, c.ratios[li]);
+    };
+    st.spec_undo.max_ratio = max_r;
+    if (max_r > 1) {
+        if (st.spec_undo.pend_kv_buf == null) st.spec_undo.pend_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
+        if (st.spec_undo.pend_gate_buf == null) st.spec_undo.pend_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1), ci(c.head_dim) }, .float32, s)).array;
+        if (has_dspark) {
+            if (st.spec_undo.verify_kv_buf == null) st.spec_undo.verify_kv_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
+            if (st.spec_undo.verify_gate_buf == null) st.spec_undo.verify_gate_buf = (try mlx_pages.ringBuffer(&.{ ci(max_r - 1 + cfg_mod.ring_slack), ci(c.head_dim) }, .float32, s)).array;
         }
     }
     if (st.points == null) {
@@ -770,12 +774,11 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
             pts.deinit(c.layers, st.ds.len);
             st.gpa.destroy(pts);
         }
-        const slack: usize = if (has_dspark) cfg_mod.ring_slack else 0;
         for (pts.slots[0..pts.cap]) |*slot| {
             for (0..c.layers) |li| {
                 slot.layers[li][0] = (try mlx_pages.ringBuffer(&.{ ci(c.window + slack), ci(c.head_dim) }, act, s)).array;
                 const r = c.ratios[li];
-                if (r > 1) {
+                if (c.isKvSource(li) and r > 1) {
                     slot.layers[li][1] = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
                     slot.layers[li][2] = (try mlx_pages.ringBuffer(&.{ ci(r - 1), ci(c.head_dim) }, .float32, s)).array;
                 }
@@ -804,7 +807,7 @@ pub fn captureFixedSlot(st: *State, c: *const cfg_mod.Config, s: S, out: []Slot)
         try writeFixed(&slot.layers[li][0], ls.win.buf.array, &.{ ci(ls.win.cap), ci(ls.win.width) }, s);
         try shareInto(&dst_a[0], slot.layers[li][0].?);
         const r = c.ratios[li];
-        if (r > 1) {
+        if (c.isKvSource(li) and r > 1) {
             const pend_n = rowsOf(ls.pend_kv);
             if (pend_n > 0) {
                 try writeFixed(&slot.layers[li][1], ls.pend_kv, &.{ ci(r - 1), ci(c.head_dim) }, s);
@@ -842,7 +845,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
         try writeFixed(&slot.layers[li][0], src_a[0], &.{ ci(w), ci(c.head_dim) }, s);
         try shareInto(&dst_a[0], slot.layers[li][0].?);
         const r = c.ratios[li];
-        if (r > 1) {
+        if (c.isKvSource(li) and r > 1) {
             const pend_n = if (present(src_a[1])) rowsOf(src_a[1]) else 0;
             if (pend_n > 0) {
                 try writeFixed(&slot.layers[li][1], src_a[1], &.{ ci(r - 1), ci(c.head_dim) }, s);
@@ -1349,4 +1352,32 @@ test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handl
     var src_slots = [_]Slot{ nil_slot, nil_slot };
     var out_slots = [_]Slot{ nil_slot, nil_slot };
     try testing.expectError(error.Dsv41CheckpointMismatch, copyCheckpointIntoFixedSlot(&st, &c, &src_slots, s, &out_slots));
+}
+
+test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpark and skips pending buffers on non-KV-source layers" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const wide = mlx.engine.widePhase();
+    defer wide.end();
+
+    var c: cfg_mod.Config = .{ .layers = 2, .window = 8, .head_dim = 4, .kv_sources = 1 << 0 };
+    c.ratios[0] = 2;
+    c.ratios[1] = 2; // Layer 1 has r=2 but is NOT a KV source.
+    const layers = try testing.allocator.alloc(LState, 2);
+    layers[0] = .{ .win = try Ring.init(c.window, c.head_dim, .float32, s) };
+    layers[1] = .{ .win = try Ring.init(c.window, c.head_dim, .float32, s) };
+    var st: State = .{ .gpa = testing.allocator, .layers = layers };
+    defer st.deinit();
+
+    try ensureFixedOwners(&st, &c, .float32, false, false, s);
+    try testing.expectEqual(@as(usize, c.window), st.spec_undo.win.cap);
+    try testing.expect(st.layers[0].pend_kv_buf != null);
+    try testing.expect(st.layers[0].pend_gate_buf != null);
+    try testing.expect(st.layers[1].pend_kv_buf == null);
+    try testing.expect(st.layers[1].pend_gate_buf == null);
+    try testing.expect(st.points.?.slots[0].layers[0][1] != null);
+    try testing.expect(st.points.?.slots[0].layers[1][1] == null);
 }

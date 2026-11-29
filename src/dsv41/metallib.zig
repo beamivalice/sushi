@@ -63,7 +63,7 @@ fn attnSplitFilter(vals: []const CtVal) bool {
     // vals: [NSG, KT, QT, ST]
     const kt = vals[1].dtype;
     const qt = vals[2].dtype;
-    return qt == kt;
+    return qt == kt or qt == .float32;
 }
 
 fn rideOk(targs: []const custom.RuntimeTarg) bool {
@@ -125,9 +125,10 @@ fn attnSoftmaxFcFilter(targs: []const custom.RuntimeTarg) bool {
 fn attnFusedFcFilter(targs: []const custom.RuntimeTarg) bool {
     const d = findIntTarg(targs, "D") orelse return false;
     const epi = findIntTarg(targs, "EPI") orelse return false;
+    const qat_on = findIntTarg(targs, "QAT") orelse 0;
     const rd = findIntTarg(targs, "RD") orelse return false;
     const gin = findIntTarg(targs, "GIN") orelse return false;
-    return d >= 64 and d <= 512 and @rem(d, 64) == 0 and rd >= 0 and rd <= d and @rem(rd, 2) == 0 and (epi == 0 or gin >= 1);
+    return d >= 64 and d <= 512 and @rem(d, 64) == 0 and rd >= 0 and rd <= d and @rem(rd, 2) == 0 and (epi == 0 or (gin >= 1 and (qat_on == 0 or @rem(d, 256) == 0)));
 }
 
 fn attnFusedFp4FcFilter(targs: []const custom.RuntimeTarg) bool {
