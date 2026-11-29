@@ -38,11 +38,12 @@ pub fn pairSplitCountFor(in_dim: c_int) u32 {
     const dim: u32 = @intCast(in_dim);
     const blocks: u32 = dim / 128;
     const base: u32 = if (n > 0 and blocks % n == 0) n else 1;
-    if (2 * (dim / base) <= PAIR_PREPARED_CAP) return base;
+    if (2 * @as(u64, dim / base) <= PAIR_PREPARED_CAP) return base;
     // Pick the smallest valid H128-aligned split count that fits `prepared[7680]`.
-    var s: u32 = @max(base, (2 * dim + PAIR_PREPARED_CAP - 1) / PAIR_PREPARED_CAP);
+    const min_s: u32 = @intCast((2 * @as(u64, dim) + PAIR_PREPARED_CAP - 1) / PAIR_PREPARED_CAP);
+    var s: u32 = @max(base, min_s);
     while (s <= blocks) : (s += 1) {
-        if (blocks % s == 0 and 2 * (dim / s) <= PAIR_PREPARED_CAP) return s;
+        if (blocks % s == 0 and 2 * @as(u64, dim / s) <= PAIR_PREPARED_CAP) return s;
     }
     return base;
 }

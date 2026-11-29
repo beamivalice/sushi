@@ -1104,11 +1104,13 @@ fn lockReturned() void {
 
 fn twinGone(payload: ?*anyopaque) callconv(.c) void {
     const store: *Store = @ptrCast(@alignCast(payload.?));
-    _ = store.lent.fetchSub(1, .acq_rel);
     lockReturned();
     defer returned_lock.store(false, .release);
     returned.append(gpa, store) catch @panic("engine: out of memory returning a lent store");
     _ = returned_count.fetchAdd(1, .release);
+    // Decrement `store.lent` AFTER publishing to `returned`/`returned_count` under the lock so a subsequent
+    // `store.lent.load(.acquire) == 0` followed by `takeBack()` is guaranteed to drain this return before mutating `store`.
+    _ = store.lent.fetchSub(1, .release);
 }
 
 fn takeBack() void {
@@ -2005,11 +2007,13 @@ pub fn wrapOwned(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyo
 /// back. For a weight a load built with an op, which would otherwise sit in the pool under every forward's cap.
 pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
     const s = try st();
-    takeBack();
     if (!t.live) return refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
     const store = t.store;
     if (store.origin != .pool) return refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
     if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null) return refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+    // Pairs with `twinGone`'s release store of `returned_count` before `store.lent.fetchSub(1, .release)`:
+    // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
+    takeBack();
     if (len < store.len) return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
     try syncState(s);
     @memcpy(ptr[0..store.len], store.ptr[0..store.len]);

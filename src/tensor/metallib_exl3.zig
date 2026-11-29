@@ -4155,7 +4155,7 @@ fn resolveFoldGatedOrRg(
         if (findIntTarg(targs, "S_GROUPS") != 1 or findIntTarg(targs, "S_FOLD") != 0) return false;
         const s_idim = findIntTarg(targs, "S_IDIM") orelse return false;
         const s_nsplit = findIntTarg(targs, "S_NSPLIT") orelse return false;
-        if (s_idim <= 0 or s_nsplit <= 0 or @rem(s_idim, s_nsplit * 16 * 2) != 0) return false;
+        if (s_idim <= 0 or s_nsplit <= 0 or @rem(@as(i64, s_idim), @as(i64, s_nsplit) * 32) != 0) return false;
         const s_chunk = findIntTarg(targs, "S_CHUNK") orelse return false;
         if (s_chunk <= 0 or @as(i64, s_rows) * @as(i64, s_chunk) > tg_caps.rows_prep_halves) return false;
         if (!admittedSingleRate(b_meta.cb, b_n)) return false;
