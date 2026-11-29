@@ -255,7 +255,7 @@ pub fn coalesceSpans(allocator: std.mem.Allocator, spans: []const FillSpan, max_
             // instead of inside a bounced run.
             const prev = spans[i - 1];
             if (next.dst != prev.dst + @as(usize, @intCast(prev.len)) and (onPages(prev) or onPages(next))) break;
-            if (len + next.len > max_bytes) break;
+            if (next.len > max_bytes - len) break;
             len += next.len;
         }
         try jobs.append(allocator, .{ .file = file, .offset = offset, .len = len, .first = first, .count = i - first });
@@ -2209,4 +2209,21 @@ test "expert io preadInto, FillPool, fillWindow, and ParallelReader reject off_t
     try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, std.math.maxInt(u64) - 4));
     try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, max_off));
     try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, max_off - 4));
+
+    // 5. coalesceSpans directly handles offset+len u64 overflow and next.len overflow without panicking.
+    {
+        const overflow_off = [_]FillSpan{
+            .{ .file = 0, .offset = std.math.maxInt(u64) - 4, .len = 8, .dst = &dst },
+            .{ .file = 0, .offset = std.math.maxInt(u64) - 2, .len = 2, .dst = dst[8..].ptr },
+        };
+        const jobs = try coalesceSpans(t.allocator, &overflow_off, 4096);
+        defer t.allocator.free(jobs);
+        try t.expectEqual(@as(usize, 2), jobs.len);
+
+        const overflow_len = [_]FillSpan{
+            .{ .file = 0, .offset = 0, .len = 8, .dst = &dst },
+            .{ .file = 0, .offset = 8, .len = std.math.maxInt(u64), .dst = dst[8..].ptr },
+        };
+        try t.expectError(error.InvalidFillSpan, coalesceSpans(t.allocator, &overflow_len, 4096));
+    }
 }

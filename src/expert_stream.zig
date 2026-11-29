@@ -1518,6 +1518,7 @@ fn releaseHeld(held: []const ?HeldLease) void {
 const FillTxn = struct {
     const max_sets = 2;
     const BeginMode = enum { all, present_only };
+    const State = enum { active, committed, rolled_back };
 
     const SlabSet = struct {
         slabs: []SlabOperand = &.{},
@@ -1542,17 +1543,26 @@ const FillTxn = struct {
     held_count: usize = 0,
     marks: std.ArrayList(usize) = .empty,
     io_started: bool = false,
-    committed: bool = false,
+    state: State = .active,
 
     fn init(allocator: std.mem.Allocator, age_log: ?*std.ArrayList(AgedSlot)) FillTxn {
         return .{ .allocator = allocator, .age_log = age_log };
     }
 
     fn deinit(self: *FillTxn) void {
-        if (!self.committed) self.rollback();
+        if (self.state == .active) self.rollback();
         for (self.caches[0..self.cache_count]) |*entry| entry.undo.deinit(self.allocator);
         self.marks.deinit(self.allocator);
         self.* = undefined;
+    }
+
+    fn abortSlabSet(slabs: []SlabOperand, skip_absent: bool) void {
+        for (slabs) |*operand| {
+            if (skip_absent and !operand.present) continue;
+            const slab = operand.slab orelse continue;
+            _ = slab.publish() catch {};
+            slab.retire() catch {};
+        }
     }
 
     /// Captures a `CacheUndo` for `cache` before resolving `experts` (uses `age_log` for the hit-only fast path).
@@ -1581,14 +1591,15 @@ const FillTxn = struct {
     fn beginSlabs(self: *FillTxn, slabs: []SlabOperand, mode: BeginMode) !usize {
         std.debug.assert(self.set_count < max_sets);
         const idx = self.set_count;
+        const skip_absent = mode == .present_only;
         var begun: usize = 0;
-        errdefer for (slabs[0..begun]) |*operand| abortFill(operand);
+        errdefer abortSlabSet(slabs[0..begun], skip_absent);
         while (begun < slabs.len) : (begun += 1) {
-            if (mode == .present_only and !slabs[begun].present) continue;
+            if (skip_absent and !slabs[begun].present) continue;
             const slab = slabs[begun].slab orelse return error.MissingExpertSlab;
             _ = try slab.tryBeginFill();
         }
-        self.sets[idx] = .{ .slabs = slabs, .begun = slabs.len, .skip_absent = mode == .present_only };
+        self.sets[idx] = .{ .slabs = slabs, .begun = slabs.len, .skip_absent = skip_absent };
         self.set_count += 1;
         return idx;
     }
@@ -1647,25 +1658,33 @@ const FillTxn = struct {
 
     /// Hands active filling slab ownership to a `Staged` route and disarms rollback.
     fn commitToStaged(self: *FillTxn, st: *Staged) void {
+        std.debug.assert(self.state == .active);
         std.debug.assert(self.set_count == st.sets);
+        std.debug.assert(self.marks.items.len == 0);
         for (0..self.set_count) |k| st.begun[k] = self.sets[k].begun;
-        self.committed = true;
+        self.state = .committed;
     }
 
-    /// Disarms rollback and returns any leases acquired via `publishAndLease`.
+    /// Disarms rollback, removes any fill range marks owned by the transaction, and returns leases from `publishAndLease`.
     fn commit(self: *FillTxn) [HELD_MAX]?HeldLease {
-        self.committed = true;
+        std.debug.assert(self.state == .active);
+        for (self.marks.items) |begin| fill_marks.remove(begin);
+        self.marks.clearRetainingCapacity();
+        self.state = .committed;
         return self.held;
     }
 
     fn rollback(self: *FillTxn) void {
+        if (self.state != .active) return;
+        self.state = .rolled_back;
+
         releaseHeld(self.held[0..self.held_count]);
         self.held = @splat(null);
         self.held_count = 0;
 
         for (self.sets[0..self.set_count]) |*set| {
-            if (set.retired) continue;
-            for (set.slabs[0..set.begun]) |*operand| abortFill(operand);
+            if (set.retired or set.leased) continue;
+            abortSlabSet(set.slabs[0..set.begun], set.skip_absent);
             set.begun = 0;
             set.retired = true;
         }
@@ -2082,9 +2101,9 @@ const AliasTransaction = struct {
             self.* = undefined;
         }
 
-        fn ensureUnion(self: *Install) !void {
+        fn ensureUnion(self: *Install, borrow_from: u16) !void {
             if (self.engine.grouped_union.len != 0) return;
-            try self.engine.ensureUnion();
+            try self.engine.ensureUnionFrom(@min(self.engine.borrow_from, borrow_from));
             self.created_union = true;
         }
 
@@ -2120,7 +2139,9 @@ const AliasTransaction = struct {
         }
 
         /// Infallibly copies warm slab bytes into `tail` and swaps all staged layers into `engine.layers`.
+        /// When zero layers were staged, leaves `committed == false` so `deinit()` tears down any `created_union`.
         fn commit(self: *Install) usize {
+            if (self.entries.items.len == 0) return 0;
             const allocator = self.engine.allocator;
             for (self.entries.items) |entry| {
                 const layer = &self.engine.layers[entry.layer_index];
@@ -2162,22 +2183,25 @@ const AliasTransaction = struct {
         }
 
         fn deinit(self: *Lease) void {
-            const allocator = self.engine.allocator;
-            if (!self.committed) {
-                for (self.entries.items) |entry| {
-                    if (entry.saved.len != 0) allocator.free(entry.saved);
+            if (self.entries.capacity != 0) {
+                const allocator = self.engine.allocator;
+                if (!self.committed) {
+                    for (self.entries.items) |entry| {
+                        if (entry.saved.len != 0) allocator.free(entry.saved);
+                    }
                 }
+                self.entries.deinit(allocator);
             }
-            self.entries.deinit(allocator);
             self.* = undefined;
         }
 
         fn stageLayers(self: *Lease) !void {
-            const allocator = self.engine.allocator;
             var eligible: usize = 0;
             for (self.engine.layers) |*layer| {
                 if (layer.aliased and layer.active and !layer.borrowed and layer.grouped != null) eligible += 1;
             }
+            if (eligible == 0) return;
+            const allocator = self.engine.allocator;
             try self.entries.ensureTotalCapacity(allocator, eligible);
             for (self.engine.layers, 0..) |*layer, li| {
                 if (!layer.aliased or !layer.active or layer.borrowed) continue;
@@ -2206,6 +2230,10 @@ const AliasTransaction = struct {
         /// Acquires the arena tail lease first, then infallibly commits every staged layer's saved list and cache reset.
         fn takeAndCommit(self: *Lease) !void {
             try core.arenaTakeLease();
+            if (self.entries.items.len == 0) {
+                self.committed = true;
+                return;
+            }
             const allocator = self.engine.allocator;
             for (self.entries.items) |entry| {
                 const layer = &self.engine.layers[entry.layer_index];
@@ -4115,10 +4143,11 @@ pub const Engine = struct {
             if (r.dst.len == 0) continue;
             if (coalesced.items.len > 0) {
                 const prev = &coalesced.items[coalesced.items.len - 1];
+                const prev_end = std.math.add(u64, prev.offset, prev.dst.len) catch null;
                 if (prev.fd == r.fd and
-                    prev.offset + prev.dst.len == r.offset and
+                    prev_end != null and prev_end.? == r.offset and
                     @intFromPtr(prev.dst.ptr) + prev.dst.len == @intFromPtr(r.dst.ptr) and
-                    prev.dst.len + r.dst.len <= max_coalesce)
+                    r.dst.len <= max_coalesce - prev.dst.len)
                 {
                     prev.dst = prev.dst.ptr[0 .. prev.dst.len + r.dst.len];
                     continue;
@@ -4339,6 +4368,10 @@ pub const Engine = struct {
 
     /// A resident pack makes the union workspace for its released layers, sized for the widest of all of them.
     fn ensureUnion(self: *Engine) !void {
+        return self.ensureUnionFrom(self.borrow_from);
+    }
+
+    fn ensureUnionFrom(self: *Engine, from: u16) !void {
         if (self.grouped_union.len != 0) return;
         var widest: ?*const GroupedLayer = null;
         for (self.layers) |*layer| if (layer.grouped) |g| {
@@ -4348,7 +4381,8 @@ pub const Engine = struct {
         self.grouped_union = try createGroupedSlabs(self.allocator, shape, null, self.geometry.kept(), self.s, self.union_elems);
         errdefer self.dropUnion();
         var pool_buf: [quant.rate_group_limit]rate_groups_pool = undefined;
-        for (self.layers[self.borrow_from..]) |*layer| if (layer.grouped) |g| {
+        const start: usize = @min(@as(usize, from), self.layers.len);
+        for (self.layers[start..]) |*layer| if (layer.grouped) |g| {
             g.union_ragged = try Ragged.initPoolsAligned(self.s, g.hidden, g.inter, g.pools(true, &pool_buf), g.alignWords(), slabTriple(self.grouped_union, 0), slabTriple(self.grouped_union, 1), slabTriple(self.grouped_union, 2));
             g.union_ragged.tile_major = g.tile_major;
         };
@@ -4651,7 +4685,7 @@ pub const Engine = struct {
     pub fn installAliasedLayers(self: *Engine, borrow_from: u16, tail: []align(io_mod.align_bytes) u8) !usize {
         var txn = AliasTransaction.Install.init(self);
         defer txn.deinit();
-        try txn.ensureUnion();
+        try txn.ensureUnion(borrow_from);
         self.drainPendingReaders();
         _ = mlx.mlx_synchronize(self.s);
         var offset: usize = 0;
@@ -4659,7 +4693,7 @@ pub const Engine = struct {
             if (li < borrow_from or !layer.active or layer.borrowed or layer.aliased) continue;
             const gl = layer.grouped orelse continue;
             const need: usize = @intCast(layerSlabBytes(gl));
-            if (offset + need > tail.len) break;
+            if (need > tail.len - offset) break;
             self.prefetchWait(@intCast(li));
             offset = try txn.stageLayer(@intCast(li), gl, tail, offset);
         }
@@ -5150,21 +5184,23 @@ pub const Engine = struct {
     /// Every stage has landed: the admitted misses are ready, the slabs published and leased for the route.
     pub fn stageEnd(self: *Engine, p: *Prepared) !void {
         const st = p.staged orelse return;
+        if (st.ended) return;
         st.done = st.stages();
-        for (st.admitted.items) |pair| st.gl.caches[pair[0]].markReady(pair[1]);
         const layer = &self.layers[st.layer];
         var held: [HELD_MAX]?HeldLease = @splat(null);
         var leased: usize = 0;
         errdefer {
             releaseHeld(held[0..leased]);
             st.abort(self);
+            st.ended = true;
         }
-        for (st.slabSets(self)[0..st.sets]) |set| for (set) |operand| {
+        for (st.slabSets(self)[0..st.sets], st.begun[0..st.sets]) |set, begun| for (set[0..begun]) |operand| {
             const slab = operand.slab orelse return error.MissingExpertSlab;
             _ = try slab.publish();
             held[leased] = .{ .slab = slab, .lease = try slab.lease() };
             leased += 1;
         };
+        for (st.admitted.items) |pair| st.gl.caches[pair[0]].markReady(pair[1]);
         p.held = held;
         st.ended = true;
         self.fill_experts_total += st.misses;
@@ -7902,6 +7938,125 @@ test "FillTxn: partial beginSlabs failure, pre-barrier restore vs post-barrier i
     }
     try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
     try t.expect(!fill_marks.snapshot().meets(4 << 20, 1));
+
+    // 5. Explicit rollback() + deinit() is strictly idempotent: deinit() does not re-restore caches or double-abort.
+    {
+        var txn = FillTxn.init(t.allocator, &age_log);
+        defer txn.deinit();
+        try txn.captureUndo(&cache, &.{3}, null);
+        var miss = try cache.resolve(t.allocator, &.{3});
+        miss.deinit(t.allocator);
+        _ = try txn.beginSlabs(&slabs, .all);
+        txn.rollback();
+        try t.expectEqual(@as(i32, -1), cache.expert_to_slot[3]);
+        for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+        // Mutate cache after explicit rollback; deinit() must NOT clobber the new state.
+        var after_rb = try cache.resolve(t.allocator, &.{3});
+        defer after_rb.deinit(t.allocator);
+        markResolvedReady(&cache, &after_rb);
+        try t.expect(cache.expert_to_slot[3] >= 0 and cache.ready[@intCast(cache.expert_to_slot[3])]);
+    }
+    try t.expect(cache.expert_to_slot[3] >= 0 and cache.ready[@intCast(cache.expert_to_slot[3])]);
+
+    // 6. commit() removes fill_marks and makes deinit() a strict rollback no-op (leases stay held).
+    var committed_held: [HELD_MAX]?HeldLease = @splat(null);
+    {
+        var txn = FillTxn.init(t.allocator, &age_log);
+        defer txn.deinit();
+        const set_idx = try txn.beginSlabs(&slabs, .all);
+        try txn.markRange(.{ 6 << 20, 7 << 20 });
+        try txn.publishAndLease(set_idx);
+        committed_held = txn.commit();
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.leased, op.slab.?.stateOf());
+    releaseHeld(&committed_held);
+    for (&slabs) |*op| try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+
+    // 7. publishAndLease mid-set OOM releases leased slabs 0..k-1, retires ready slab k, and aborts filling slabs k+1..end.
+    {
+        var lease_fail = std.testing.FailingAllocator.init(t.allocator, .{});
+        var oom_slabs: [4]SlabOperand = undefined;
+        var oom_made: usize = 0;
+        defer for (oom_slabs[0..oom_made]) |*op| op.slab.?.destroy();
+        while (oom_made < oom_slabs.len) : (oom_made += 1) {
+            const s = try io_mod.PageSlab.create(lease_fail.allocator(), io_mod.align_bytes);
+            oom_slabs[oom_made] = .{ .present = true, .slab = s, .stride = io_mod.align_bytes, .count = 1 };
+        }
+        {
+            var txn = FillTxn.init(t.allocator, null);
+            defer txn.deinit();
+            const set_idx = try txn.beginSlabs(&oom_slabs, .all);
+            lease_fail.fail_index = lease_fail.alloc_index + 2;
+            defer lease_fail.fail_index = std.math.maxInt(usize);
+            try t.expectError(error.OutOfMemory, txn.publishAndLease(set_idx));
+            try t.expectEqual(io_mod.SlabState.leased, oom_slabs[0].slab.?.stateOf());
+            try t.expectEqual(io_mod.SlabState.leased, oom_slabs[1].slab.?.stateOf());
+            try t.expectEqual(io_mod.SlabState.ready, oom_slabs[2].slab.?.stateOf());
+            try t.expectEqual(io_mod.SlabState.filling, oom_slabs[3].slab.?.stateOf());
+        }
+        for (&oom_slabs) |*op| {
+            try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+            try t.expectEqual(@as(usize, 0), op.slab.?.readerCount());
+        }
+        try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    }
+}
+
+test "expert stream stageEnd partial lease OOM releases leases, aborts remaining slabs, and does not double-abort on deinit" {
+    const t = std.testing;
+    const base_marks = fill_marks.live.load(.acquire);
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{});
+    var fx: OneSlotPools = undefined;
+    try fx.open(failing.allocator());
+    defer fx.close();
+    const eng = &fx.eng;
+    const layer = &eng.layers[1];
+    const gl = layer.grouped.?;
+
+    // Fresh grouped_union slabs have zero live-lease capacity, so failing the 3rd allocation in stageEnd fails
+    // PageSlab.lease() mid-loop after layer.slabs and the first 2 grouped_union slabs are already leased.
+    try t.expectEqual(@as(usize, 0), eng.grouped_union[0].slab.?.live.capacity);
+
+    // Reset caches so requesting all 4 experts both admits misses into layer.slabs (st.admitted.len == 2)
+    // and spills into grouped_union (st.sets == 2).
+    gl.resetCaches();
+    var p = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3 });
+    defer p.deinit();
+    try t.expectEqual(@as(usize, 2), p.staged.?.sets);
+    try t.expectEqual(@as(usize, 2), p.staged.?.admitted.items.len);
+    try eng.stageScales(&p);
+    for (0..p.staged.?.groups) |g| try eng.stageGroup(&p, g);
+
+    failing.fail_index = failing.alloc_index + 2;
+    const end_res = eng.stageEnd(&p);
+    failing.fail_index = std.math.maxInt(usize);
+    try t.expectError(error.OutOfMemory, end_res);
+
+    // stageEnd must mark Staged as ended so p.deinit() does not double-abort, release all partial leases,
+    // abort remaining filling slabs, and never promote unready slots on error.
+    try t.expect(p.staged.?.ended);
+    for (layer.slabs) |op| {
+        try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+        try t.expectEqual(@as(usize, 0), op.slab.?.readerCount());
+    }
+    for (eng.grouped_union) |op| {
+        try t.expectEqual(io_mod.SlabState.reclaimable, op.slab.?.stateOf());
+        try t.expectEqual(@as(usize, 0), op.slab.?.readerCount());
+    }
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    for (gl.caches[0..gl.groups.count]) |*cache| {
+        for (cache.ready) |flag| try t.expect(!flag);
+    }
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+
+    // Calling stageEnd again is a no-op, and subsequent wide routes work cleanly.
+    try eng.stageEnd(&p);
+    var ok = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3 });
+    ok.deinit();
+    eng.drainPendingReaders();
+    try t.expectEqual(base_marks, fill_marks.live.load(.acquire));
+    try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
 }
 
 test "expert stream prepareSplit hitting SlabLeased mid-acquisition wedges zero slabs and preserves caches" {
@@ -8058,6 +8213,27 @@ test "expert stream installAliasedLayers rolls back cleanly on buildCacheBank fa
             if (!failing.has_induced_failure) break;
         }
         try t.expect(k > 0);
+    }
+
+    // 3. When grouped_union did not exist beforehand, both 0-layer fit and buildCacheBank failure roll back created_union.
+    {
+        var fx: OneSlotPools = undefined;
+        try fx.open(t.allocator);
+        defer fx.close();
+        const eng = &fx.eng;
+        eng.dropUnion();
+        try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
+
+        // Tail smaller than one layer installs 0 layers and tears down the union created by the transaction.
+        try t.expectEqual(@as(usize, 0), try eng.installAliasedLayers(1, tail[0..io_mod.align_bytes]));
+        try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
+
+        // buildCacheBank failure after staging layer 1 tears down both layer 1's staging and created_union.
+        alias_bank_fail_after_for_test = 1;
+        defer alias_bank_fail_after_for_test = null;
+        try t.expectError(error.AliasCacheBankFailed, eng.installAliasedLayers(1, tail));
+        try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
+        for ([_]u16{ 1, 2 }) |li| try t.expect(!eng.layers[li].aliased);
     }
 }
 

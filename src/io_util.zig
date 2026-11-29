@@ -182,6 +182,7 @@ test "checkedOffT and readExact reject u64 and off_t overflows without panicking
     try t.expectEqual(@as(?std.c.off_t, 12), checkedOffT(4, 8));
     try t.expectEqual(@as(?std.c.off_t, std.math.maxInt(std.c.off_t)), checkedOffT(max_off, 0));
     try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(max_off, 1));
+    try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(max_off - 1, 2));
     try t.expectEqual(@as(?std.c.off_t, null), checkedOffT(std.math.maxInt(u64) - 4, 8));
 
     var tmp = t.tmpDir(.{});
@@ -196,6 +197,8 @@ test "checkedOffT and readExact reject u64 and off_t overflows without panicking
     defer _ = std.c.close(fd);
 
     var dst: [16]u8 = undefined;
+    try readExact(fd, dst[0..0], max_off);
+    try t.expectError(error.FillReadFailed, readExact(fd, dst[0..2], max_off - 1));
     try t.expectError(error.FillReadFailed, readExact(fd, &dst, std.math.maxInt(u64) - 4));
     try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off));
     try t.expectError(error.FillReadFailed, readExact(fd, &dst, max_off - 4));
