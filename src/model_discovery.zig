@@ -977,7 +977,7 @@ fn tryAddHfCacheModel(
 ) !bool {
     if (std.mem.startsWith(u8, entry_name, "datasets--") or std.mem.startsWith(u8, entry_name, "spaces--")) return true;
     var id_buf: [512]u8 = undefined;
-    const id_text = parseHfCacheRepoName(&id_buf, entry_name) orelse return false;
+    const id_text = parseHfCacheRepoName(&id_buf, entry_name) orelse return std.mem.startsWith(u8, entry_name, hf_models_prefix);
     var repo_dir = root_dir.openDir(io, entry_name, .{}) catch return true;
     defer repo_dir.close(io);
     const rev = (try resolveHfSnapshot(io, allocator, repo_dir)) orelse return true;
@@ -2442,4 +2442,31 @@ test "discoverModels finds Hugging Face cache snapshots via refs/main, fallback 
     defer a.free(looked);
     try std.testing.expect(std.mem.endsWith(u8, looked, "/models--mlx-community--Qwen4-Cached/snapshots/bbbb2222"));
     try std.testing.expectEqual(@as(?[]u8, null), hfCachePackPath(io, a, hf_abs, "missing/repo"));
+}
+
+test "discoverModels skips malformed models--* HF cache directories instead of scanning them as org folders" {
+    try test_note.needArchs(&.{"qwen4"});
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const hf_rel = "hf-hub";
+    // Malformed HF cache dirs whose parseHfCacheRepoName returns null must NOT be descended into as <org>/<repo>.
+    try tmp.dir.createDirPath(io, hf_rel ++ "/models--..--evil/child");
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--..--evil/child/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--..--evil/child/model.safetensors", .data = "0123" });
+
+    try tmp.dir.createDirPath(io, hf_rel ++ "/models--org--/blobs");
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--org--/blobs/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = hf_rel ++ "/models--org--/blobs/model.safetensors", .data = "0123" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const hf_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, hf_rel });
+    defer a.free(hf_abs);
+
+    var res = try discoverModels(io, a, hf_abs);
+    defer res.deinit();
+    try std.testing.expectEqual(@as(usize, 0), res.models.len);
 }

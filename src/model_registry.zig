@@ -1163,8 +1163,17 @@ pub const ModelRegistry = struct {
     };
 
     /// An unheld entry no walk found. `at` is the entry's own path string when `copy` was taken (the probe reads the
-    /// copy outside the mutex); `verdict` is what that read said.
-    const Candidate = struct { entry: *LoadedModel, at: []const u8, copy: []u8, from_hf_cache: bool = false, verdict: Verdict = .unknown };
+    /// copy outside the mutex); `verdict` is what that read said. `superseded` is true when the walk already found a
+    /// different folder with the same model id (e.g. a `models_dir` copy shadowing an HF cache stub, or an updated HF
+    /// snapshot replacing an older `refs/main` revision).
+    const Candidate = struct {
+        entry: *LoadedModel,
+        at: []const u8,
+        copy: []u8,
+        from_hf_cache: bool = false,
+        superseded: bool = false,
+        verdict: Verdict = .unknown,
+    };
 
     /// Reads the folder at `path`, which the caller owns (never the mutex held: a streaming pack's index opens stores).
     fn probeVerdict(self: *ModelRegistry, path: []const u8) Verdict {
@@ -1265,8 +1274,9 @@ pub const ModelRegistry = struct {
             try self.collectUnlistedLocked(walked, &candidates);
         }
         for (candidates.items) |*c| {
-            // Unheld stubs that came from the opt-in HF cache leave the list as soon as `hf_cache` is turned off.
-            c.verdict = if (c.from_hf_cache and !hf_on) .not_listable else self.probeVerdict(c.copy);
+            // Unheld stubs that came from the opt-in HF cache leave the list when `hf_cache` is turned off or when
+            // the walk already found a superseding copy of the same id (a `models_dir` pack or a newer HF snapshot).
+            c.verdict = if (c.from_hf_cache and (!hf_on or c.superseded)) .not_listable else self.probeVerdict(c.copy);
         }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -1295,7 +1305,14 @@ pub const ModelRegistry = struct {
             } else |_| {}
             const copy = try self.allocator.dupe(u8, e.path);
             errdefer self.allocator.free(copy);
-            try out.append(self.allocator, .{ .entry = e, .at = e.path, .copy = copy, .from_hf_cache = e.from_hf_cache });
+            var superseded = false;
+            for (found) |m| {
+                if (std.mem.eql(u8, m.id, e.id)) {
+                    superseded = true;
+                    break;
+                }
+            }
+            try out.append(self.allocator, .{ .entry = e, .at = e.path, .copy = copy, .from_hf_cache = e.from_hf_cache, .superseded = superseded });
         }
     }
 
@@ -4471,4 +4488,70 @@ test "ModelRegistry: server.hf_cache toggles HF Hub cache discovery live without
     try testing.expect(reg.peek("mlx-community/Cached-Held") != null);
     try testing.expect(reg.peekByPath(explicit_snap) != null);
     try testing.expect(reg.peek("org/regular") != null);
+}
+
+test "ModelRegistry: rescan replaces superseded unheld HF cache stubs when shadowed by models_dir or updated snapshot" {
+    try test_note.needArchs(&.{"glm5"});
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    try tmp.dir.createDirPath(io, "models");
+    try tmp.dir.createDirPath(io, "hf_hub/models--org--Alpha/snapshots/rev1");
+    try tmp.dir.createDirPath(io, "hf_hub/models--org--Alpha/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/refs/main", .data = "rev1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/snapshots/rev1/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Alpha/snapshots/rev1/model.safetensors", .data = "0123" });
+
+    try tmp.dir.createDirPath(io, "hf_hub/models--org--Beta/snapshots/rev1");
+    try tmp.dir.createDirPath(io, "hf_hub/models--org--Beta/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/refs/main", .data = "rev1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev1/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev1/model.safetensors", .data = "0123" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"server\":{\"hf_cache\":true}}" });
+
+    const models_dir = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
+    defer testing.allocator.free(models_dir);
+    const hf_hub = try std.fmt.allocPrint(testing.allocator, "{s}/hf_hub", .{base});
+    defer testing.allocator.free(hf_hub);
+    const settings_path = try std.fmt.allocPrint(testing.allocator, "{s}/model-settings.json", .{base});
+    defer testing.allocator.free(settings_path);
+
+    const discovery = try model_discovery.discoverModelsWithHf(io, testing.allocator, &.{models_dir}, hf_hub);
+    var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
+    defer reg.deinit();
+
+    const alpha0 = reg.peek("org/Alpha") orelse return error.TestExpectedResult;
+    try testing.expect(alpha0.from_hf_cache);
+    const alpha_hf_path = try std.fmt.allocPrint(testing.allocator, "{s}/models--org--Alpha/snapshots/rev1", .{hf_hub});
+    defer testing.allocator.free(alpha_hf_path);
+    try testing.expectEqual(alpha0, reg.peekByPath(alpha_hf_path));
+
+    // 1. User pulls/copies org/Alpha into models_dir while HF cache snapshot remains on disk.
+    try tmp.dir.createDirPath(io, "models/org/Alpha");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/Alpha/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/Alpha/model.safetensors", .data = "01234567" });
+    const alpha_models_path = try std.fmt.allocPrint(testing.allocator, "{s}/org/Alpha", .{models_dir});
+    defer testing.allocator.free(alpha_models_path);
+
+    // 2. HF cache updates refs/main for org/Beta from rev1 -> rev2 while rev1 remains on disk.
+    try tmp.dir.createDirPath(io, "hf_hub/models--org--Beta/snapshots/rev2");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev2/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/snapshots/rev2/model.safetensors", .data = "0123456789" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--org--Beta/refs/main", .data = "rev2\n" });
+    const beta_rev2_path = try std.fmt.allocPrint(testing.allocator, "{s}/models--org--Beta/snapshots/rev2", .{hf_hub});
+    defer testing.allocator.free(beta_rev2_path);
+
+    try testing.expectEqual(ModelRegistry.Rescanned{ .added = 2, .removed = 2 }, try reg.rescanWithSettingsAndHf(settings_path, hf_hub));
+
+    const alpha1 = reg.peek("org/Alpha") orelse return error.TestExpectedResult;
+    try testing.expect(!alpha1.from_hf_cache);
+    try testing.expectEqual(alpha1, reg.peekByPath(alpha_models_path));
+
+    const beta1 = reg.peek("org/Beta") orelse return error.TestExpectedResult;
+    try testing.expect(beta1.from_hf_cache);
+    try testing.expectEqual(beta1, reg.peekByPath(beta_rev2_path));
 }
