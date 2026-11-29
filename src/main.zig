@@ -1305,7 +1305,7 @@ fn runCli(init: std.process.Init) !void {
         var xfm = try model_load.initTrunk(io, allocator, config, &weights);
         defer xfm.deinit();
 
-        xfm.round_cost.layout = round_cost_mod.layoutFor(config);
+        xfm.spec.round_cost.layout = round_cost_mod.layoutFor(config);
 
         // Reserved-token suppression, same derivation as the serve path.
         config.mergeTokenizerStops(tok);

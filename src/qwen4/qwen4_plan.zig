@@ -1516,8 +1516,8 @@ fn warmLayerLinearDims(cfg: *const trunk_mod.ModelConfig, lw: *const @import("..
 
 fn warmLinearDims(xfm: *Trunk) !void {
     const cfg = &xfm.config;
-    try warmLinear(cfg, &xfm.lm_head);
-    try warmTripleDims(cfg, xfm.lm_head_w, xfm.lm_head_s);
+    try warmLinear(cfg, &xfm.head.linear);
+    try warmTripleDims(cfg, xfm.head.w, xfm.head.s);
     if (xfm.arch_state.qwen4.mixer) |*mx| try warmHcDims(cfg, mx);
     if (xfm.arch_state.qwen4.mtp) |*mtp| {
         try warmLinear(cfg, &mtp.fc_emb);

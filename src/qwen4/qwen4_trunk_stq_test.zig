@@ -284,10 +284,12 @@ test "trunk STQ: a trellis lm_head reads through the full head and keeps no coar
     defer free(head);
     const twin = try bank.twin(arena.allocator(), dec, s);
     defer free(twin);
-    xfm.lm_head_w = head.w;
-    xfm.lm_head_s = head.s;
-    xfm.lm_head_b = head.b;
-    xfm.lm_head = try Linear.bind(&xfm.config, head.w, head.s, head.b);
+    xfm.head = .{
+        .w = head.w,
+        .s = head.s,
+        .b = head.b,
+        .linear = try Linear.bind(&xfm.config, head.w, head.s, head.b),
+    };
     const twin_lin = try Linear.bind(&xfm.config, twin.w, twin.s, twin.b);
     try testing.expectEqual(@as(c_int, 1024), xfm.lmHeadRows());
 
@@ -300,7 +302,7 @@ test "trunk STQ: a trellis lm_head reads through the full head and keeps no coar
     try testing.expectEqualSlices(c_int, &.{ 3, 1, 1024 }, mlx.getShape(logits));
     try testing.expect(try relRms(s, logits, want) < STQ_PROJECTION_BAR);
     // The per-row head the MTP block reads, one row at a time through the same bank.
-    const rows = try xfm.mtpProjectionRows(x, &xfm.lm_head, true);
+    const rows = try xfm.mtpProjectionRows(x, &xfm.head.linear, true);
     defer _ = mlx.mlx_array_free(rows);
     try testing.expect(try relRms(s, rows, want) < STQ_PROJECTION_BAR);
 
@@ -623,7 +625,7 @@ test "trunk: a scales key resolved with an input-width hint keeps those paramete
     const cell = try testing.allocator.create(layer_weights.BitsCache);
     defer testing.allocator.destroy(cell);
     cell.* = .{};
-    xfm.bits_cache = cell;
+    xfm.cells.bits_cache = cell;
     var prng = std.Random.DefaultPrng.init(0x7a21);
     const dense = try rand(prng.random(), &.{ 64, 256 }, 1.0, s);
     defer _ = mlx.mlx_array_free(dense);
@@ -661,20 +663,20 @@ test "trunk: a dense head projects through the loaded view and a trunk without o
     const rnd = prng.random();
     const head = try rand(rnd, &.{ 96, 64 }, 1.0, s);
     defer _ = mlx.mlx_array_free(head);
-    xfm.lm_head_w = head;
-    xfm.lm_head_s = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xfm.lm_head_s);
+    xfm.head.w = head;
+    xfm.head.s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xfm.head.s);
     const x = try rand(rnd, &.{ 2, 1, 64 }, 1.0, s);
     defer _ = mlx.mlx_array_free(x);
     const alone = try xfm.lmHeadProject(x, false);
     defer _ = mlx.mlx_array_free(alone);
-    try testing.expect(xfm.lm_head_wt.ctx == null);
-    xfm.lm_head_wt = try mlx_util.transposeBf16Weight(head, s);
-    defer _ = mlx.mlx_array_free(xfm.lm_head_wt);
-    const view = xfm.lm_head_wt;
+    try testing.expect(xfm.head.wt.ctx == null);
+    xfm.head.wt = try mlx_util.transposeBf16Weight(head, s);
+    defer _ = mlx.mlx_array_free(xfm.head.wt);
+    const view = xfm.head.wt;
     const viewed = try xfm.lmHeadProject(x, false);
     defer _ = mlx.mlx_array_free(viewed);
-    try testing.expectEqual(view.ctx, xfm.lm_head_wt.ctx);
+    try testing.expectEqual(view.ctx, xfm.head.wt.ctx);
     try testing.expect(try relRms(s, viewed, alone) < 1e-6);
 }
 
@@ -697,7 +699,7 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
 
     const before = try a.createSlidingWindowMask(6, 6, 3);
     defer _ = mlx.mlx_array_free(before);
-    try testing.expect(a.consts.?.mask_zero != null);
+    try testing.expect(a.cells.consts.?.mask_zero != null);
     const theirs = try b.createSlidingWindowMask(6, 6, 3);
     _ = mlx.mlx_array_free(theirs);
     b.releaseCells();
@@ -713,7 +715,7 @@ test "trunk: loading and unloading a second trunk leaves the first's cached cons
     // The scalar the first trunk cached is still a live array.
     var zero = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(zero);
-    try mlx.check(mlx.mlx_astype(&zero, a.consts.?.mask_zero.?, .float32, s));
+    try mlx.check(mlx.mlx_astype(&zero, a.cells.consts.?.mask_zero.?, .float32, s));
     try mlx.check(mlx.mlx_array_eval(zero));
     try testing.expectEqual(@as(f32, 0), (mlx.mlx_array_data_float32(zero) orelse return error.Unreadable)[0]);
 }

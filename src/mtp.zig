@@ -154,17 +154,17 @@ pub const RerankCoarse = struct {
 /// caller keeps its full-readout path; on the engine's a failed build is the load's error.
 pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankCoarse {
     if (bits == 0) return null;
-    if (target.lm_head_s.ctx == null) return null; // dense bf16 - row-gather rerank unbuilt/unmeasured
-    const w_shape = mlx.getShape(target.lm_head_w);
+    if (target.head.s.ctx == null) return null; // dense bf16 - row-gather rerank unbuilt/unmeasured
+    const w_shape = mlx.getShape(target.head.w);
     if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
-    const head_qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+    const head_qp = headQuantParams(&target.config, target.head.w, target.head.s);
     if (bits >= head_qp.bits) return null; // no byte saving over the head we already read
 
     var rc = requantizeRows(
         s,
-        target.lm_head_w,
-        target.lm_head_s,
-        target.lm_head_b,
+        target.head.w,
+        target.head.s,
+        target.head.b,
         head_qp.group_size,
         head_qp.bits,
         head_qp.mode.cstr(),
@@ -232,27 +232,27 @@ pub fn fullReadoutArgmax(
     x: mlx.mlx_array,
     suppress_mask: ?mlx.mlx_array,
 ) !mlx.mlx_array {
-    if (trunk_stq.isStq(target.lm_head_w)) {
+    if (trunk_stq.isStq(target.head.w)) {
         const head_logits = try target.lmHeadLogits(x);
         defer _ = mlx.mlx_array_free(head_logits);
         return maskAndArgmax(s, head_logits, suppress_mask);
     }
     var logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(logits);
-    if (target.lm_head_s.ctx == null) {
+    if (target.head.s.ctx == null) {
         const axes = [_]c_int{ 1, 0 };
         var wt = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wt);
-        try mlx.check(mlx.mlx_transpose_axes(&wt, target.lm_head_w, &axes, 2, s));
+        try mlx.check(mlx.mlx_transpose_axes(&wt, target.head.w, &axes, 2, s));
         try mlx.check(mlx.mlx_matmul(&logits, x, wt, s));
     } else {
-        const qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+        const qp = headQuantParams(&target.config, target.head.w, target.head.s);
         try mlx.check(mlx.mlx_quantized_matmul(
             &logits,
             x,
-            target.lm_head_w,
-            target.lm_head_s,
-            target.lm_head_b,
+            target.head.w,
+            target.head.s,
+            target.head.b,
             true,
             mlx.mlx_optional_int.some(@intCast(qp.group_size)),
             mlx.mlx_optional_int.some(@intCast(qp.bits)),
@@ -323,17 +323,17 @@ fn rerankShortlistRow(
     // Re-score the shortlist through the trunk head's own rows: gathered
     // packed rows are self-contained (w [V, K*bits/32], scales/biases
     // [V, K/gs]), so a 32-row quantized matmul is exact.
-    const qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+    const qp = headQuantParams(&target.config, target.head.w, target.head.s);
     var w32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w32);
     var s32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(s32);
     var b32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(b32);
-    try mlx.check(mlx.mlx_take_axis(&w32, target.lm_head_w, cands, 0, s));
-    try mlx.check(mlx.mlx_take_axis(&s32, target.lm_head_s, cands, 0, s));
-    if (target.lm_head_b.ctx != null)
-        try mlx.check(mlx.mlx_take_axis(&b32, target.lm_head_b, cands, 0, s));
+    try mlx.check(mlx.mlx_take_axis(&w32, target.head.w, cands, 0, s));
+    try mlx.check(mlx.mlx_take_axis(&s32, target.head.s, cands, 0, s));
+    if (target.head.b.ctx != null)
+        try mlx.check(mlx.mlx_take_axis(&b32, target.head.b, cands, 0, s));
 
     var exact = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(exact);
@@ -1277,21 +1277,23 @@ pub const RerankFixture = struct {
         xfm.config.quant_bits = bits;
         xfm.config.quant_group_size = gs;
         xfm.s = s;
-        xfm.lm_head_w = mlx.mlx_array_new();
-        xfm.lm_head_s = mlx.mlx_array_new();
-        xfm.lm_head_b = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_vector_array_get(&xfm.lm_head_w, qv, 0));
-        try mlx.check(mlx.mlx_vector_array_get(&xfm.lm_head_s, qv, 1));
-        try mlx.check(mlx.mlx_vector_array_get(&xfm.lm_head_b, qv, 2));
-        xfm.lm_head = try Linear.bind(&xfm.config, xfm.lm_head_w, xfm.lm_head_s, xfm.lm_head_b);
+        xfm.head = .{
+            .w = mlx.mlx_array_new(),
+            .s = mlx.mlx_array_new(),
+            .b = mlx.mlx_array_new(),
+        };
+        try mlx.check(mlx.mlx_vector_array_get(&xfm.head.w, qv, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&xfm.head.s, qv, 1));
+        try mlx.check(mlx.mlx_vector_array_get(&xfm.head.b, qv, 2));
+        xfm.head.linear = try Linear.bind(&xfm.config, xfm.head.w, xfm.head.s, xfm.head.b);
         return .{ .xfm = xfm, .dense = dense, .vocab = vocab, .hidden = hidden };
     }
 
     pub fn deinit(self: *RerankFixture) void {
         _ = mlx.mlx_array_free(self.dense);
-        _ = mlx.mlx_array_free(self.xfm.lm_head_w);
-        _ = mlx.mlx_array_free(self.xfm.lm_head_s);
-        _ = mlx.mlx_array_free(self.xfm.lm_head_b);
+        _ = mlx.mlx_array_free(self.xfm.head.w);
+        _ = mlx.mlx_array_free(self.xfm.head.s);
+        _ = mlx.mlx_array_free(self.xfm.head.b);
     }
 
     /// `[1, 1, hidden]` bf16 activation.
@@ -1313,15 +1315,15 @@ pub const RerankFixture = struct {
     /// The full-vocab logits the real head would produce — the exact answer
     /// the rerank is judged against.
     fn exactLogits(self: *const RerankFixture, s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
-        const qp = headQuantParams(&self.xfm.config, self.xfm.lm_head_w, self.xfm.lm_head_s);
+        const qp = headQuantParams(&self.xfm.config, self.xfm.head.w, self.xfm.head.s);
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_quantized_matmul(
             &out,
             x,
-            self.xfm.lm_head_w,
-            self.xfm.lm_head_s,
-            self.xfm.lm_head_b,
+            self.xfm.head.w,
+            self.xfm.head.s,
+            self.xfm.head.b,
             true,
             mlx.mlx_optional_int.some(@intCast(qp.group_size)),
             mlx.mlx_optional_int.some(@intCast(qp.bits)),

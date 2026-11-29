@@ -1360,8 +1360,8 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
 
     if (kv <= budget + ratio - 1) return mlx.mlx_array_new();
     std.debug.assert(batch == 1);
-    if (!Trunk.qsa_engaged_logged) {
-        Trunk.qsa_engaged_logged = true;
+    if (!qsa_engaged_logged) {
+        qsa_engaged_logged = true;
         log.info("[qsa] sparse attention engaged: kv={d} blocks={d} top-{d} (budget {d}, ratio {d})\n", .{ kv, @divTrunc(kv, ratio), block_topk, budget, ratio });
     }
 
@@ -1709,7 +1709,7 @@ pub fn qsaBatchedAttn(
     const stacked = try qsaBatchedGatherAttn(self.allocator, self.s, q_rope, views, blks, slot_masks, ratio, attn_scale, arms, @intCast(self.config.indexer_budget));
     for (slots, arms) |slot_ctx, arm| {
         slot_ctx.arch_ctx.qwen4.qsa_arms.note(arm);
-        if (self.cost_trace.active) self.cost_trace.attention |= switch (arm) {
+        if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= switch (arm) {
             .mask => @as(u8, 16),
             .decode_gather => 2,
             .verify_gather => 4,
@@ -1721,6 +1721,7 @@ pub fn qsaBatchedAttn(
 
 /// Arm seam for the parity tests and the fwd-ubench A/B: false runs the composed chain.
 pub var qsa_pool_rope_fused_override: ?bool = null;
+var qsa_engaged_logged: bool = false;
 
 pub fn qsaPoolRopeFusedEnabled() bool {
     return qsa_pool_rope_fused_override orelse true;
@@ -2046,7 +2047,7 @@ test "qsa pooled rope: one cos/sin build per forward, not one per full-attention
     t.config.mrope_section = .{ 11, 11, 10 };
     t.yarn = .{};
     t.fwd_gen = 0;
-    t.consts = null;
+    t.cells = .{};
     t.arch_state.qwen4.qsa_pooled_rope = .{};
     defer t.arch_state.qwen4.qsa_pooled_rope.deinit();
 
@@ -2119,7 +2120,7 @@ test "qsa pooled rope: a mark from another thread is observed by the next lookup
     t.config.mrope_section = .{ 11, 11, 10 };
     t.yarn = .{};
     t.fwd_gen = 0;
-    t.consts = null;
+    t.cells = .{};
     t.arch_state.qwen4.qsa_pooled_rope = .{};
     defer t.arch_state.qwen4.qsa_pooled_rope.deinit();
 

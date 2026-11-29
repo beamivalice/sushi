@@ -2037,7 +2037,7 @@ test "row kernel declines a CPU stream" {
     defer _ = mlx.mlx_array_free(x);
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
-    const got = try msvQmvRows(cpu, x, fx.xfm.lm_head_w, fx.xfm.lm_head_s, fx.xfm.lm_head_b, 4, 64);
+    const got = try msvQmvRows(cpu, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 4, 64);
     defer if (got) |y| {
         _ = mlx.mlx_array_free(y);
     };
@@ -2055,10 +2055,10 @@ test "row kernel declines scales and biases with another dtype" {
     defer _ = mlx.mlx_array_free(sc32);
     var bi32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(bi32);
-    try mlx.check(mlx.mlx_astype(&sc32, fx.xfm.lm_head_s, .float32, s));
-    try mlx.check(mlx.mlx_astype(&bi32, fx.xfm.lm_head_b, .float32, s));
-    for ([_][2]mlx.mlx_array{ .{ sc32, fx.xfm.lm_head_b }, .{ fx.xfm.lm_head_s, bi32 } }) |pair| {
-        const got = try msvQmvRows(s, x, fx.xfm.lm_head_w, pair[0], pair[1], 4, 64);
+    try mlx.check(mlx.mlx_astype(&sc32, fx.xfm.head.s, .float32, s));
+    try mlx.check(mlx.mlx_astype(&bi32, fx.xfm.head.b, .float32, s));
+    for ([_][2]mlx.mlx_array{ .{ sc32, fx.xfm.head.b }, .{ fx.xfm.head.s, bi32 } }) |pair| {
+        const got = try msvQmvRows(s, x, fx.xfm.head.w, pair[0], pair[1], 4, 64);
         defer if (got) |y| {
             _ = mlx.mlx_array_free(y);
         };
@@ -2076,7 +2076,7 @@ test "row kernel cache reuses alternating full-shape configurations" {
     for ([_]c_int{ 3, 5, 3 }) |rows| {
         const x = try attn256RandBf16(prng.random(), &.{ rows, 2560 }, s);
         defer _ = mlx.mlx_array_free(x);
-        const y = (try msvQmvRows(s, x, fx.xfm.lm_head_w, fx.xfm.lm_head_s, fx.xfm.lm_head_b, 8, 64)) orelse return error.HeadRowsDeclined;
+        const y = (try msvQmvRows(s, x, fx.xfm.head.w, fx.xfm.head.s, fx.xfm.head.b, 8, 64)) orelse return error.HeadRowsDeclined;
         defer _ = mlx.mlx_array_free(y);
         try mlx.check(mlx.mlx_array_eval(y));
     }

@@ -486,7 +486,7 @@ test "Generator rounds preserve acceptance and next-round stashes at N=4" {
     // trunk projection an affine trunk, the prepared hyper-connection read and its kernel every served pack, the
     // sorted routing pack affine (split) experts. A pack without the layout verifies through the general path.
     if (trunk.verifySharedHardware() and config.hidden_size == 2560) {
-        const affine_head = xfm.lm_head_s.ctx != null and mlx.mlx_array_dtype(xfm.lm_head_w) == .uint32;
+        const affine_head = xfm.head.s.ctx != null and mlx.mlx_array_dtype(xfm.head.w) == .uint32;
         const affine_trunk = config.trunk_quant == null;
         const affine_experts = config.expert_layout == .quantized_split;
         try testing.expectEqual(affine_head, trunk.mtp_coarse_pair_dispatches > coarse_before);
@@ -942,12 +942,12 @@ test "a Qwen round below 8192 KV prices widths by the table's realized tokens an
     // The acceptance EMAs promise deep rounds; the table measured that a wider round realizes fewer tokens per ms.
     // The base follows the table at every KV and only a confident round extends past it.
     var xfm = testTrunk("qwen4_exp");
-    xfm.round_cost = .{ .layout = .long, .first_use_logged = true };
+    xfm.spec.round_cost = .{ .layout = .long, .first_use_logged = true };
     for (0..round_cost.MIN_SAMPLES) |_| {
-        _ = xfm.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
-        _ = xfm.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
-        _ = xfm.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
-        _ = xfm.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
+        _ = xfm.spec.round_cost.observe(2, 1000, 29.0, 2.6, true, false);
+        _ = xfm.spec.round_cost.observe(3, 1000, 31.0, 2.9, true, false);
+        _ = xfm.spec.round_cost.observe(4, 1000, 36.0, 3.1, true, false);
+        _ = xfm.spec.round_cost.observe(5, 1000, 42.0, 3.5, true, false);
     }
     var prompt: [1000]u32 = @splat(0);
     var gen = Generator{

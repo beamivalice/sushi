@@ -192,8 +192,8 @@ fn qwen4MixedModelPacksMatch(target: *const Trunk) bool {
     if (cfg.linear_key_head_dim != 128 or cfg.linear_value_head_dim != 128 or cfg.linear_num_key_heads != 16 or
         cfg.linear_num_value_heads != 48 or cfg.linear_conv_kernel_dim != 4 or cfg.ple_embed_dim != 2560) return false;
     const head = if (q4.mtp) |*h| h else return false;
-    if (!qwen4MixedPackMatches(target.emb_w, target.emb_s, target.emb_b, &.{ 248320, 2560 }, 4) or
-        !qwen4MixedPackMatches(target.lm_head_w, target.lm_head_s, target.lm_head_b, &.{ 248320, 2560 }, 8) or
+    if (!qwen4MixedPackMatches(target.emb.w, target.emb.s, target.emb.b, &.{ 248320, 2560 }, 4) or
+        !qwen4MixedPackMatches(target.head.w, target.head.s, target.head.b, &.{ 248320, 2560 }, 8) or
         !qwen4MixedPackMatches(head.fc_emb_w, head.fc_emb_s, head.fc_emb_b, &.{ 2560, 2560 }, 8) or
         !qwen4MixedPackMatches(head.fc_hid_w, head.fc_hid_s, head.fc_hid_b, &.{ 2560, 2560 }, 8)) return false;
     if (!qwen4MixedHcMatches(q4.mixer orelse return false) or !qwen4MixedHcMatches(head.mixer) or

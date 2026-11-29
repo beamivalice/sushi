@@ -571,7 +571,7 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   `arch_handle.turnFor` makes that slot the turn's (`engine.turnToModel`), `engine.budget` records into it, and a
   turn puts it back when another model installed the cap in force. Two Cooler models in one process never run under
   each other's cap; one model alone sees its own cap with what `core.room` added, untouched.
-- **A load decides its side for its life.** The side is its config's (`mlx_ask`, or a test's `cooler_for_test` set
+- **A load decides its side for its life.** The side is its config's (`mlx_ask`, or a test's `cooler.for_test` set
   before the load) and every hook reads it through `Model.onEngine`, so no switch can flip it over a load. A Cooler
   load holds the engine's scope until it is freed, and its seal ends with the last hold: a test that leaves either
   open fails by name after it ends (the test runner's rest check, [testsuite](testsuite.md)).
@@ -777,7 +777,7 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   `float32` tile families once and warm loads never rewrite `archive.bin`.
 - **Direct parallel weight and bulk expert loading with phase overlap**:
   - Resident weights across shards are sorted by `(shard_idx, offset)` and read directly into mapped regions in parallel
-    via `expert_io.preadBatch` (up to 8 workers, 16 MiB chunks, zero bounce copies) in both `model.zig` and
+    via `expert_io.preadBatch` (up to 8 workers, 16 MiB chunks, zero bounce copies) in both `model_weights.zig` and
     `weights_where.zig`, with single-pass `streamedSplit` metadata scans (`hy4_load.zig`, `dsv41_source.zig`).
   - Rate-grouped expert engines load `loadResident()` and `warmCache()` through `expert_stream.bulkFillGrouped`: a
     single cross-layer coalesced `preadBatch` pass (up to 16 MiB contiguous runs, zero bounce copies, one thread-pool

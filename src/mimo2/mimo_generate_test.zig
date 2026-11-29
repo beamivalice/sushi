@@ -190,7 +190,7 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     var xfm = try pldTestTransformer(io, config, &weights, kv);
     defer xfm.deinit();
     head.target = &xfm;
-    xfm.mtp_depth_free = Generator.mtpVerifyDraftsMax(&mimo_config);
+    xfm.spec.mtp_depth_free = Generator.mtpVerifyDraftsMax(&mimo_config);
     var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, want + 16, greedy, &.{}, .{
         .mtp_enabled = true,
         .mtp = MtpHeadRef.of("mimo2", &head),

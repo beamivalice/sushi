@@ -5508,14 +5508,14 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
     if (observe_plain) {
         const zeros: [Planner.MAX_ROWS]u8 = @splat(0);
         price_key = mtp_tick.plannerShape(active, zeros[0..N]);
-        xfm_ptr.cost_trace = .{ .active = true };
+        xfm_ptr.spec.cost_trace = .{ .active = true };
         for (active) |slot| {
             const gen = &slot.legacy_gen.?;
             if (gen.pending != null or slot.planner_plain_transition or slot.mtp_plain_tick) price_clean = false;
         }
     }
     defer if (observe_plain) {
-        xfm_ptr.cost_trace.active = false;
+        xfm_ptr.spec.cost_trace.active = false;
     };
 
     // Legacy→batched transition: a slot arriving from a legacy single-slot
@@ -5678,11 +5678,11 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
             if (slot.state != .decoding or slot.cancelled.load(.acquire)) return null;
             gaps[i] = slot.mtp_publish_gap_ms;
         }
-        price_key.attention = xfm_ptr.cost_trace.attention;
-        price_key.moe = xfm_ptr.cost_trace.moe;
+        price_key.attention = xfm_ptr.spec.cost_trace.attention;
+        price_key.moe = xfm_ptr.spec.cost_trace.moe;
         const emitted: [Planner.MAX_ROWS]u32 = @splat(1);
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
-        _ = xfm_ptr.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
+        _ = xfm_ptr.spec.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
     }
     return null;
 }
@@ -5922,7 +5922,7 @@ test "single MTP slot reaches the round entry through runDecodeTick, and its ref
     const round_cost = @import("round_cost.zig");
     var xfm = testTrunk("qwen4_exp");
     // The slot's model carries the round-cost table a load leaves it: the tick must leave it as it was.
-    xfm.round_cost = .{ .layout = round_cost.layoutFor(xfm.config), .folded = 3 };
+    xfm.spec.round_cost = .{ .layout = round_cost.layoutFor(xfm.config), .folded = 3 };
     var model: model_registry_mod.LoadedModel = undefined;
     model.handle = null;
     var gen: Generator = undefined;
@@ -5971,8 +5971,8 @@ test "single MTP slot reaches the round entry through runDecodeTick, and its ref
     try testing.expect(slot.legacy_gen.?.spec_cost_solo);
     try testing.expectEqual(@as(u32, 0), slot.legacy_gen.?.mtp_group_cap);
     // A refused round feeds nothing to its model's cost table.
-    try testing.expectEqual(@as(u32, 3), round_cost.totalFolded(&xfm.round_cost));
-    try testing.expectEqual(@as(u32, 0), xfm.round_cost.stored_at);
+    try testing.expectEqual(@as(u32, 3), round_cost.totalFolded(&xfm.spec.round_cost));
+    try testing.expectEqual(@as(u32, 0), xfm.spec.round_cost.stored_at);
 }
 
 test "planner and batch entry count each pending punctuation token once" {

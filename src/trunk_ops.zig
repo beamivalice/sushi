@@ -147,19 +147,19 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) 
 /// the arch's shortlist readout (`arch_state.headShortlist`); false = the full head.
 pub inline fn lmHeadProject(self: *const Trunk, x: mlx.mlx_array, argmax_only: bool) !mlx.mlx_array {
     if (comptime @import("builtin").is_test) trunk.head_rows_for_test +%= trunk_kernels.rowsOf(x);
-    if (self.lm_head_s.ctx == null) {
+    if (self.head.s.ctx == null) {
         // Load built the view; a hand-built trunk has none and transposes per call.
         var own: mlx.mlx_array = .{ .ctx = null };
         defer if (own.ctx != null) {
             _ = mlx.mlx_array_free(own);
         };
-        if (self.lm_head_wt.ctx == null) own = try transposeBf16Weight(self.lm_head_w, self.s);
-        return qmatmulBits(x, if (own.ctx != null) own else self.lm_head_wt, .{}, .{}, 0, 64, .affine, self.s);
+        if (self.head.wt.ctx == null) own = try transposeBf16Weight(self.head.w, self.s);
+        return qmatmulBits(x, if (own.ctx != null) own else self.head.wt, .{}, .{}, 0, 64, .affine, self.s);
     }
     if (argmax_only) {
         if (try arch_state_mod.headShortlist(self, x)) |sparse| return sparse;
     }
-    return self.qmatmul(x, &self.lm_head);
+    return self.qmatmul(x, &self.head.linear);
 }
 
 /// The trunk's full vocabulary projection of `x` (an MTP head's draft logits).
@@ -169,7 +169,7 @@ pub fn lmHeadLogits(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
 
 /// The readout's width, whichever way the pack stores the head.
 pub fn lmHeadRows(self: *const Trunk) c_int {
-    return if (trunk_stq.isStq(self.lm_head_w)) @intCast(trunk_stq.outDim(self.lm_head_w)) else mlx.getShape(self.lm_head_w)[0];
+    return if (trunk_stq.isStq(self.head.w)) @intCast(trunk_stq.outDim(self.head.w)) else mlx.getShape(self.head.w)[0];
 }
 
 /// Resolve per-weight quant params without an activation hint — for callers
@@ -191,7 +191,7 @@ pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.ml
         .group_size = self.config.quant_group_size,
         .mode = self.config.quant_mode,
     };
-    const cache = self.bits_cache orelse return computeQuantParams(&self.config, w, sc, in_dim);
+    const cache = self.cells.bits_cache orelse return computeQuantParams(&self.config, w, sc, in_dim);
     const start = BitsCache.slot(key_raw);
     var i: usize = 0;
     while (i < 4) : (i += 1) {
@@ -229,7 +229,7 @@ pub inline fn rmsNorm(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array) !m
 /// `embedding`, which layers the norm/scale on top of this. Returns
 /// `[B, L, hidden]` bf16 (MiMo dense tables retain their dtype), caller frees.
 pub fn rawEmbedding(self: *const Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
-    if (self.emb_w.ctx == null) return error.MissingWeight;
+    if (self.emb.w.ctx == null) return error.MissingWeight;
     const batch, const seq_len = try mlx.shapeOf(token_ids, 2);
 
     const flat_shape = [_]c_int{batch * seq_len};
@@ -239,11 +239,11 @@ pub fn rawEmbedding(self: *const Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array
 
     var taken_w = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(taken_w);
-    try mlx.check(mlx.mlx_take_axis(&taken_w, self.emb_w, flat_ids, 0, self.s));
+    try mlx.check(mlx.mlx_take_axis(&taken_w, self.emb.w, flat_ids, 0, self.s));
 
     var emb = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(emb);
-    if (self.emb_s.ctx == null) {
+    if (self.emb.s.ctx == null) {
         // MiMo's residual dtype follows its dense embedding table.
         const dtype = if (arch_config.fact(&self.config, "residual_from_embedding"))
             mlx.mlx_array_dtype(taken_w)
@@ -253,15 +253,15 @@ pub fn rawEmbedding(self: *const Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array
     } else {
         var taken_s = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(taken_s);
-        try mlx.check(mlx.mlx_take_axis(&taken_s, self.emb_s, flat_ids, 0, self.s));
-        // Bias-less modes (mxfp4/mxfp8) have a null-ctx emb_b —
+        try mlx.check(mlx.mlx_take_axis(&taken_s, self.emb.s, flat_ids, 0, self.s));
+        // Bias-less modes (mxfp4/mxfp8) have a null-ctx emb.b —
         // mlx_take_axis on a null handle aborts, so gather only when present.
         var taken_b = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(taken_b);
-        if (self.emb_b.ctx != null) {
-            try mlx.check(mlx.mlx_take_axis(&taken_b, self.emb_b, flat_ids, 0, self.s));
+        if (self.emb.b.ctx != null) {
+            try mlx.check(mlx.mlx_take_axis(&taken_b, self.emb.b, flat_ids, 0, self.s));
         }
-        const emb_qp = self.quantParamsHinted(self.emb_w, self.emb_s, self.config.hidden_size);
+        const emb_qp = self.quantParamsHinted(self.emb.w, self.emb.s, self.config.hidden_size);
         try mlx.check(mlx.mlx_dequantize(
             &emb,
             taken_w,
@@ -287,7 +287,7 @@ pub fn embedding(self: *const Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
     if (try arch_state_mod.rawEmbedding(&self.arch_state, token_ids)) |e| return e;
     const raw = try self.rawEmbedding(token_ids);
 
-    if (self.emb_scale) |scale| {
+    if (self.emb.scale) |scale| {
         defer _ = mlx.mlx_array_free(raw);
         var scaled = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(scaled);
@@ -525,7 +525,7 @@ fn geluErf(self: *const Trunk, x: mlx.mlx_array) !mlx.mlx_array {
     defer if (scratch.ctx != null) {
         _ = mlx.mlx_array_free(scratch);
     };
-    const kept: ?*trunk.TrunkConsts = if (slot != null) self.consts else null;
+    const kept: ?*trunk.TrunkConsts = if (slot != null) self.cells.consts else null;
     const inv_sqrt2 = if (kept) |c| blk: {
         const i = slot.?;
         if (c.inv_sqrt2[i] == null) c.inv_sqrt2[i] = try scalarOf(0.70710678118654752, dt, self.s);
@@ -1073,7 +1073,7 @@ pub fn forwardRowAxisVerify(
     verify_moe.group_rows = token_rows.len;
     defer verify_moe.group_rows = 1;
     if (row_ns) |ns| @memset(ns[0..token_rows.len], 0);
-    self.verify_laps = .{};
+    self.spec.verify_laps = .{};
     self.releaseJoinedVerifyLogits();
     var rollback: [MAX_BATCH_ROWS]VerifyRollback = undefined;
     var n_rollback: usize = 0;
@@ -1125,7 +1125,7 @@ pub fn forwardRowAxisVerify(
         }
         built = token_rows.len;
         const group_ns = lap.read();
-        self.verify_laps.build_ns += group_ns;
+        self.spec.verify_laps.build_ns += group_ns;
         if (row_ns) |ns| {
             for (ns[0..token_rows.len]) |*value| value.* += group_ns;
         }
@@ -1153,7 +1153,7 @@ pub fn forwardRowAxisVerify(
             out_all[i] = all;
             built = i + 1;
             const row_build_ns = lap.read();
-            self.verify_laps.build_ns += row_build_ns;
+            self.spec.verify_laps.build_ns += row_build_ns;
             lap.reset();
             if (row_ns) |ns| ns[i] += row_build_ns;
         }
@@ -1162,7 +1162,7 @@ pub fn forwardRowAxisVerify(
     // row's build, before the first eval downstream of a leaf and before any rollback.
     try arch_state_mod.flushDeferredGroup(self, ctxs[0..token_rows.len]);
     const ple_ns = lap.read();
-    self.verify_laps.ple_ns = ple_ns;
+    self.spec.verify_laps.ple_ns = ple_ns;
     if (row_ns) |ns| ns[0] += ple_ns;
     if (rollback_out) |out| {
         @memcpy(out[0..n_rollback], rollback[0..n_rollback]);
@@ -1173,16 +1173,16 @@ pub fn forwardRowAxisVerify(
 /// Drop the published joined verify block. Called before every row-axis
 /// verify and at teardown; the accept side takes ownership when it wants it.
 pub fn releaseJoinedVerifyLogits(self: *Trunk) void {
-    if (self.verify_joined_logits.ctx == null) return;
-    _ = mlx.mlx_array_free(self.verify_joined_logits);
-    self.verify_joined_logits = .{ .ctx = null };
+    if (self.spec.verify_joined_logits.ctx == null) return;
+    _ = mlx.mlx_array_free(self.spec.verify_joined_logits);
+    self.spec.verify_joined_logits = .{ .ctx = null };
 }
 
 /// Hand the joined verify block to the caller (null when the projection ran
 /// per row).
 pub fn takeJoinedVerifyLogits(self: *Trunk) mlx.mlx_array {
-    const out = self.verify_joined_logits;
-    self.verify_joined_logits = .{ .ctx = null };
+    const out = self.spec.verify_joined_logits;
+    self.spec.verify_joined_logits = .{ .ctx = null };
     return out;
 }
 
@@ -1333,7 +1333,7 @@ pub fn ropeInvFreq(self: *Trunk, rope_dims: c_int, theta: f32) !mlx.mlx_array {
         const shape = [_]c_int{@intCast(yf.len)};
         return try mlx.newData(f32s.ptr, &shape, .float32);
     }
-    if (self.consts) |c| for (c.rope_inv) |entry| if (entry) |e| {
+    if (self.cells.consts) |c| for (c.rope_inv) |entry| if (entry) |e| {
         if (e.dims == rope_dims and e.theta == theta) {
             var shared = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(shared);
@@ -1354,7 +1354,7 @@ pub fn ropeInvFreq(self: *Trunk, rope_dims: c_int, theta: f32) !mlx.mlx_array {
     errdefer _ = mlx.mlx_array_free(inv_freq);
     try mlx.check(mlx.mlx_exp(&inv_freq, jl, self.s)); // [half]
     if (@import("tensor/plan/plan_api.zig").session.mode == .off) {
-        if (self.consts) |c| for (&c.rope_inv) |*slot| if (slot.* == null) {
+        if (self.cells.consts) |c| for (&c.rope_inv) |*slot| if (slot.* == null) {
             var kept = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_array_set(&kept, inv_freq));
             slot.* = .{ .dims = rope_dims, .theta = theta, .arr = kept };
@@ -1661,7 +1661,7 @@ pub fn clearQkAngleCache(self: *Trunk) void {
 pub fn prepareSharedConsts(self: *Trunk, rope_dims: c_int, theta: f32) !void {
     const ms = try maskScalars(self);
     ms.deinit();
-    if (self.consts) |c| {
+    if (self.cells.consts) |c| {
         const dts = [_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 };
         for (dts, 0..) |dt, i| {
             if (c.inv_sqrt2[i] == null) {
@@ -1729,7 +1729,7 @@ pub const GdnProj = struct { qkv: mlx.mlx_array, z: mlx.mlx_array };
 
 /// The bf16 zero and -inf every mask is built from.
 fn maskScalars(self: *const Trunk) !MaskScalars {
-    const c = self.consts orelse {
+    const c = self.cells.consts orelse {
         const zero = try bf16Scalar(0.0, self.s);
         errdefer _ = mlx.mlx_array_free(zero);
         return .{ .zero = zero, .neg_inf = try bf16Scalar(-std.math.inf(f32), self.s), .owned = true };

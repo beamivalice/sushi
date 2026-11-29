@@ -73,7 +73,7 @@ pub fn observeSerialTick(self: *Generator) void {
     const ms = self.mtpSerialWallMs() orelse return;
     const warm = self.mtp_serial_warm < MTP_ADAPTIVE_PROBE_WARM;
     if (warm) self.mtp_serial_warm += 1;
-    _ = self.xfm.round_cost.observeSerial(self.mtpKvLen(), ms, true, warm);
+    _ = self.xfm.spec.round_cost.observeSerial(self.mtpKvLen(), ms, true, warm);
 }
 
 /// Pure depth-policy step. `rate` is the windowed per-draft acceptance
@@ -184,7 +184,7 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
     self.specObserveRound(m, wall, tok, ev_planned and !two_chunk, shape_changed);
 }
 
-/// Feed the model's round-cost table (`Trunk.round_cost`, shared
+/// Feed the model's round-cost table (`Trunk.spec.round_cost`, shared
 /// by every request and both block decoders). Width = drafts this round
 /// (0 = serial). The previous width is tracked on EVERY round so the
 /// first observed one is not a transition by accident; a rejected
@@ -198,7 +198,7 @@ pub fn specObserveRound(self: *Generator, width: u32, wall_ms: f32, tokens: f32,
     self.spec_round_prev_width = width;
     if (!observe) return;
     const kv = self.mtpKvLen();
-    const v = self.xfm.round_cost.observe(width, kv, wall_ms, tokens, self.spec_cost_solo, transition);
+    const v = self.xfm.spec.round_cost.observe(width, kv, wall_ms, tokens, self.spec_cost_solo, transition);
     if (v == .bad_sample or v == .out_of_range) {
         log.warn("[spec-cost] table rejected sample ({s}): width={d} kv={d} ms={d:.2} tokens={d:.1}\n", .{ @tagName(v), width, kv, wall_ms, tokens });
     }
@@ -207,10 +207,10 @@ pub fn specObserveRound(self: *Generator, width: u32, wall_ms: f32, tokens: f32,
 /// Write the model's round-cost table to disk when this request folded
 /// new samples (request end; inference thread, so no lock).
 pub fn persistRoundCost(self: *Generator) void {
-    const t = &self.xfm.round_cost;
+    const t = &self.xfm.spec.round_cost;
     const folded = round_cost.totalFolded(t);
     if (folded == t.stored_at) return;
-    round_cost.storeCached(self.timer.io, self.xfm.round_cost_key.slice(), t);
+    round_cost.storeCached(self.timer.io, self.xfm.spec.round_cost_key.slice(), t);
     t.stored_at = folded;
 }
 
@@ -735,7 +735,7 @@ pub fn mtpAdaptiveSerialTickFor(a: *MtpAdaptive, t: *const round_cost.Table, kv_
 }
 
 pub fn mtpAdaptiveBucket(self: *const Generator, kv_len: u32) usize {
-    const t = &self.xfm.round_cost;
+    const t = &self.xfm.spec.round_cost;
     return mtpAdaptiveBucketOf(t.bucketToRead(kv_len), kv_len, t.layout);
 }
 
@@ -895,7 +895,7 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
         self.mtpAdaptiveArchEligible() and
         mtpAdaptiveKvEligible(kv_len, mtpAdaptiveMinKvFor(&self.xfm.config)))
     {
-        const t = &self.xfm.round_cost;
+        const t = &self.xfm.spec.round_cost;
         const b = self.mtpAdaptiveBucket(kv_len);
         const table_ms_tok = t.msPerTok(m_lo, b);
         const window_ms_tok = self.mtp_price.msPerTok();
@@ -909,7 +909,7 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
             // The round under construction still runs; the switch takes effect next tick.
             log.info(
                 "  [mtp] adaptive: bucket {s} mtp table {d:.2} / window {d:.2} ms/tok (w{d}) vs serial {d:.2} ms/tok -> serial (from the next round)\n",
-                .{ round_cost.bucketName(self.xfm.round_cost.layout, b), table_ms_tok.?, window_ms_tok.?, m_lo, serial_ms.? },
+                .{ round_cost.bucketName(self.xfm.spec.round_cost.layout, b), table_ms_tok.?, window_ms_tok.?, m_lo, serial_ms.? },
             );
             self.spec_disabled_runtime = true;
             self.spec_disable_reason = .adaptive;
@@ -923,7 +923,7 @@ pub fn mtpAdaptiveSerialStep(self: *Generator, m_lo: u32, kv_len: u32) bool {
             self.mtp_serial_left = MTP_ADAPTIVE_PROBE_TOKENS;
             log.info(
                 "  [mtp] adaptive: bucket {s} has no serial cell -> probing {d} serial tokens\n",
-                .{ round_cost.bucketName(self.xfm.round_cost.layout, own), MTP_ADAPTIVE_PROBE_TOKENS },
+                .{ round_cost.bucketName(self.xfm.spec.round_cost.layout, own), MTP_ADAPTIVE_PROBE_TOKENS },
             );
             return true;
         }
@@ -970,7 +970,7 @@ pub fn mtpRoundPlanTraced(self: *Generator) MtpRoundPlan {
     const serial_left_before = self.mtp_serial_left;
     const plan = self.mtpRoundPlanInner();
     const kv_len = self.mtpKvLen();
-    const t = &self.xfm.round_cost;
+    const t = &self.xfm.spec.round_cost;
     const b = self.mtpAdaptiveBucket(kv_len);
     const src = MtpCostSource.init(self.mtp_ev_costs, kv_len, if (mtpCostTableEnabled()) t else null);
     const serial_step: []const u8 = if (!disabled_before and self.spec_disabled_runtime)
@@ -1061,22 +1061,22 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
         _ = self.mtpAdaptiveSerialStep(d, kv_len);
         return .{ .m_lo = d, .m_hi = d, .tau_ln = 0.0 };
     }
-    const src = MtpCostSource.init(self.mtp_ev_costs, kv_len, if (mtpCostTableEnabled()) &self.xfm.round_cost else null);
-    if (src.fromTable() and !self.xfm.round_cost.first_use_logged) {
-        self.xfm.round_cost.first_use_logged = true;
+    const src = MtpCostSource.init(self.mtp_ev_costs, kv_len, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
+    if (src.fromTable() and !self.xfm.spec.round_cost.first_use_logged) {
+        self.xfm.spec.round_cost.first_use_logged = true;
         var buf: [256]u8 = undefined;
         log.info("[mtp] cost table: bucket {s} measured {s} (ms/tok) replaces the fitted surface (scale {d:.4} at w{d})\n", .{
-            round_cost.bucketName(self.xfm.round_cost.layout, src.bucket),
-            self.xfm.round_cost.formatBucket(src.bucket, &buf),
+            round_cost.bucketName(self.xfm.spec.round_cost.layout, src.bucket),
+            self.xfm.spec.round_cost.formatBucket(src.bucket, &buf),
             src.scale,
-            self.xfm.round_cost.narrowestMeasured(src.bucket) orelse 0,
+            self.xfm.spec.round_cost.narrowestMeasured(src.bucket) orelse 0,
         });
     }
     // The per-silicon row is the COLD-START cap: the plan may exceed it
     // only up to the widest TRUSTED width (never onto the prior's guess
     // above the row — that reopens the regime gate on ties the row had
     // closed), and the width trial may reach one past that to measure.
-    if (src.fromTable()) cap = @min(cap_free, @max(cap_row, self.xfm.round_cost.widestMeasured(src.bucket) orelse cap_row));
+    if (src.fromTable()) cap = @min(cap_free, @max(cap_row, self.xfm.spec.round_cost.widestMeasured(src.bucket) orelse cap_row));
     var plan = mtpPlanInBounds(
         mtpEvPlanSrc(self.mtp_ev_accept[0..cap], cap, src, self.mtp_ev_m_lo_prev + 1),
         depth_bounds.floorFor(depth_bounds.active, cap),
@@ -1113,9 +1113,9 @@ pub fn mtpRoundPlanInner(self: *Generator) MtpRoundPlan {
     // measurement), and only while solo.
     if (mtpCostTableEnabled() and self.spec_cost_solo and self.mtp_ev_rounds >= self.mtp_regime.trial_end) {
         const base_settled = self.mtp_m_lo_streak >= 2;
-        if (mtpWidthTrialTarget(&self.xfm.round_cost, kv_len, plan, cap_free, base_settled)) |target| {
-            const period = mtpWidthTrialPeriod(&self.xfm.round_cost, kv_len, plan.m_lo);
-            const reread = round_cost.schedulePeriodReread(self.xfm.round_cost.layout);
+        if (mtpWidthTrialTarget(&self.xfm.spec.round_cost, kv_len, plan, cap_free, base_settled)) |target| {
+            const period = mtpWidthTrialPeriod(&self.xfm.spec.round_cost, kv_len, plan.m_lo);
+            const reread = round_cost.schedulePeriodReread(self.xfm.spec.round_cost.layout);
             if (mtpWidthTrialForce(&self.mtp_width_trial, self.mtp_ev_rounds, period, reread)) {
                 plan = mtpWidthTrialPlan(target);
             }

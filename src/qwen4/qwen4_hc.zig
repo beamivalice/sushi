@@ -1365,7 +1365,7 @@ pub fn flushDeferredPleGroup(self: *Trunk, ctxs: []const *ForwardCtx) !void {
     if (n == 0) return;
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     try mlx.check(mlx.mlx_eval(vec));
-    self.verify_laps.ple_sync_ns = sync_lap.read();
+    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
     kv_cache.deferred_ple_group_syncs += 1;
     var k: usize = 0;
     for (ctxs) |ctx| {
@@ -1407,7 +1407,7 @@ pub fn pleGatherBf16(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, e
     defer _ = mlx.mlx_array_free(ids_c);
     var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     try mlx.check(mlx.mlx_array_eval(ids_c));
-    self.verify_laps.ple_sync_ns = sync_lap.read();
+    self.spec.verify_laps.ple_sync_ns = sync_lap.read();
     return pleFillFromIds(self, ctx, ids_c, entry, layer, seq_len, pk, capture);
 }
 
@@ -1991,7 +1991,7 @@ test "fused hyper-connection gate: banks solved at load decide as the per-call s
     const rnd = prng.random();
     var xfm: Trunk = undefined;
     xfm.config = .{ .hc_count = 4, .hidden_size = 512, .quant_bits = 4, .quant_group_size = 64 };
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     for ([_][2]u32{ .{ 8, 8 }, .{ 4, 4 }, .{ 8, 4 } }) |b| {
         const down = try quantizedHc(s, rnd, 128, 4 * 512, b[0]);
         const up = try quantizedHc(s, rnd, 4 * 512, 128, b[1]);

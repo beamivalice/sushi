@@ -1103,8 +1103,8 @@ test "initHost names its arch from birth without GPU scalar allocations or cells
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&shell)));
     try std.testing.expect(shell.scalars.half.ctx == null);
     try std.testing.expect(shell.scalars.one.ctx == null);
-    try std.testing.expect(shell.bits_cache == null);
-    try std.testing.expect(shell.consts == null);
+    try std.testing.expect(shell.cells.bits_cache == null);
+    try std.testing.expect(shell.cells.consts == null);
 }
 
 /// [E, out, in] affine-4/g64 expert bank — the stand-in for a streamed MXFP4
@@ -1693,10 +1693,10 @@ test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's glob
         .hidden_act = .silu,
     };
     xfm.scalars = .{ .one = one };
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     xfm.arch_state = .{};
     xfm.closures = .{};
-    xfm.cost_trace = .{};
+    xfm.spec = .{};
     xfm.imatrix = col;
 
     // Slots DESCEND, so the sorted arm's row order is not the routing's: a
@@ -1771,7 +1771,7 @@ test "exl3 shared add releases routed output study3" {
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var xfm: Trunk = undefined;
     xfm.config = .{};
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     xfm.closures = .{};
     xfm.allocator = testing.allocator;
     xfm.s = s;
@@ -2117,13 +2117,13 @@ fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
     const rnd = rng.random();
     var xfm: Trunk = undefined;
     xfm.config = .{ .hidden_size = hidden, .moe_intermediate_size = inter, .quant_bits = 4, .quant_group_size = 64, .hidden_act = .silu, .num_experts = experts, .num_experts_per_tok = 2 };
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     xfm.closures = .{};
     xfm.allocator = testing.allocator;
     xfm.s = s;
     xfm.expert_stream = null;
     xfm.imatrix = null;
-    xfm.cost_trace = .{};
+    xfm.spec = .{};
     const gate = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
     const up = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
     const down = try quantizedExperts(s, rnd, experts, hidden, inter, bits, group);

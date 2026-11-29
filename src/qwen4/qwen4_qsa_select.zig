@@ -832,7 +832,7 @@ const QsaPoolTestTrunk = struct {
         t.config.indexer_budget = 1 << 30; // pool only: never reach the selection
         t.yarn = .{};
         t.fwd_gen = 0;
-        t.consts = null;
+        t.cells = .{};
         t.arch_state.qwen4.qsa_pooled_rope = .{};
         self.freqs = .{ .ctx = null };
         if (!yarn) return;

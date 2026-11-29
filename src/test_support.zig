@@ -138,9 +138,9 @@ pub const Exl3MoeHarness = struct {
             .hidden_act = .silu,
         };
         h.xfm.scalars = .{ .one = one };
-        h.xfm.bits_cache = null;
+        h.xfm.cells = .{};
         h.xfm.closures = .{};
-        h.xfm.cost_trace = .{};
+        h.xfm.spec = .{};
         if (act_dtype != .float16) {
             const dense = [_]*mlx.mlx_array{ &h.owned[3], &h.owned[4], &h.owned[5], &h.owned[6], &h.owned[7], &h.owned[8] };
             for (dense) |slot| {

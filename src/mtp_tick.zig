@@ -53,14 +53,14 @@ pub fn plannerShape(slots: []const *Slot, widths: []const u8) group_cost_mod.Gro
     var shape = group_cost_mod.GroupShape{ .n = @intCast(slots.len), .kv_format = cacheCostFormat(slots[0].cache.config) };
     for (slots, widths, 0..) |slot, width, i| {
         const gen = &slot.legacy_gen.?;
-        const kv: u8 = @intCast(xfm.round_cost.bucketOf(@intCast(slot.moe_seq_offset)));
+        const kv: u8 = @intCast(xfm.spec.round_cost.bucketOf(@intCast(slot.moe_seq_offset)));
         if (width == 0) {
             shape.rows[i] = group_cost_mod.GroupShape.row(0, 0, 0, kv, 0, 0, group_cost_mod.GroupShape.samplingMode(false, false, false, !sampler.isGreedyTemperature(gen.sampling.temperature)));
         } else {
             const off = Generator.mtpRoundOff0(gen.mtp_hist_stash, gen.mtp_cache.?.step());
             const history = 1 + if (gen.mtp_hist_stash) |stash| stash.n else @as(usize, 0);
             shape.head_format = cacheCostFormat(arch_state.headCache(&xfm.arch_state).?.config);
-            shape.rows[i] = group_cost_mod.GroupShape.row(width, width, width, kv, @intCast(xfm.round_cost.bucketOf(@intCast(off))), @intCast(@min(history, round_cost_mod.MAX_WIDTH + 2)), gen.mtpPlannerMode());
+            shape.rows[i] = group_cost_mod.GroupShape.row(width, width, width, kv, @intCast(xfm.spec.round_cost.bucketOf(@intCast(off))), @intCast(@min(history, round_cost_mod.MAX_WIDTH + 2)), gen.mtpPlannerMode());
         }
     }
     return shape;
@@ -134,7 +134,7 @@ const PlannerPrices = struct {
     fn sample(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, trusted: bool) ?Planner.Price {
         if (slots.len == 0) return .{ .ms = 0, .samples = std.math.maxInt(u32) };
         const key = self.keyFor(slots, widths);
-        const table = &arch_handle.trunk(slots[0].model.handle.?).mtp_group_cost;
+        const table = &arch_handle.trunk(slots[0].model.handle.?).spec.mtp_group_cost;
         var selected: ?Planner.Price = null;
         var score: f32 = 0;
         var max_gap: f32 = 0;
@@ -538,9 +538,9 @@ pub fn mtpCrowdThresholdFor(_: *const Slot) usize {
 
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     const cost_xfm = arch_handle.trunk(group[0].model.handle.?);
-    cost_xfm.cost_trace = .{ .active = arch_state.rowVerify(&cost_xfm.arch_state) };
+    cost_xfm.spec.cost_trace = .{ .active = arch_state.rowVerify(&cost_xfm.arch_state) };
     const head_calls_before = moe_gqmv.mtp_head_row_dispatches;
-    defer cost_xfm.cost_trace.active = false;
+    defer cost_xfm.spec.cost_trace.active = false;
     defer for (group) |slot| {
         if (slot.legacy_gen) |*gen| gen.mtp_batch_head = false;
     };
@@ -699,19 +699,19 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
         .n = @intCast(live.len),
         .kv_format = cacheCostFormat(live[0].cache.config),
         .head_format = if (arch_state.headCache(&xfm.arch_state)) |head| cacheCostFormat(head.config) else 0,
-        .attention = xfm.cost_trace.attention,
-        .moe = xfm.cost_trace.moe,
+        .attention = xfm.spec.cost_trace.attention,
+        .moe = xfm.spec.cost_trace.moe,
         .head_calls = @intCast(@min(std.math.maxInt(u16), moe_gqmv.mtp_head_row_dispatches -% head_calls_before)),
     };
     for (live, states, 0..) |slot, st, i| {
         const chain = st.chain;
         if (chain.m > round_cost_mod.MAX_WIDTH or chain.n_drafted > round_cost_mod.MAX_WIDTH or chain.head_input_rows > round_cost_mod.MAX_WIDTH + 2) return;
         const mode = group_cost_mod.GroupShape.samplingMode(slot.legacy_gen.?.mtp.?.canRerankDrafts(), chain.conf_arrs != null, chain.q_probs != null, !sampler.isGreedyTemperature(slot.legacy_gen.?.sampling.temperature));
-        key.rows[i] = group_cost_mod.GroupShape.row(@intCast(chain.m), @intCast(chain.n_drafted), @intCast(@min(chain.plan.m_lo, chain.n_drafted)), @intCast(xfm.round_cost.bucketOf(@intCast(st.moe_seq_offset_snap))), @intCast(xfm.round_cost.bucketOf(@intCast(chain.off0))), @intCast(chain.head_input_rows), mode);
+        key.rows[i] = group_cost_mod.GroupShape.row(@intCast(chain.m), @intCast(chain.n_drafted), @intCast(@min(chain.plan.m_lo, chain.n_drafted)), @intCast(xfm.spec.round_cost.bucketOf(@intCast(st.moe_seq_offset_snap))), @intCast(xfm.spec.round_cost.bucketOf(@intCast(chain.off0))), @intCast(chain.head_input_rows), mode);
         key.padding += @intCast(st.verify_len - (1 + chain.m));
     }
     const ms = @as(f32, @floatFromInt(tick_sw.read())) / @as(f32, std.time.ns_per_ms);
-    _ = xfm.mtp_group_cost.observeShape(key, ms, emitted[0..live.len], gaps[0..live.len], .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(key, ms, emitted[0..live.len], gaps[0..live.len], .round);
 }
 
 /// One verify forward for a whole group: ragged rows ride the row-axis form, equal-lane
@@ -941,8 +941,7 @@ test "group cost geometry rejects partial rounds and keeps complete cache format
 
 test "scheduler prices each shared execution once and preserves row sampling geometry" {
     var xfm: Trunk = undefined;
-    xfm.round_cost = .{ .layout = .long };
-    xfm.mtp_group_cost = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
     var model: LoadedModel = undefined;
     model.handle = arch_handle.fixtureHandle(&xfm);
     var a = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
@@ -959,13 +958,13 @@ test "scheduler prices each shared execution once and preserves row sampling geo
     const speculative = prices.keyFor(&slots, &.{ 2, 4 });
     const swapped = prices.keyFor(&.{ &b, &a }, &.{ 4, 2 });
     try testing.expectEqual(speculative, swapped);
-    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(speculative, 30, &.{ 2, 4 }, &.{ 30, 30 }, .round);
+    for (0..3) |_| _ = xfm.spec.mtp_group_cost.observeShape(speculative, 30, &.{ 2, 4 }, &.{ 30, 30 }, .round);
     try testing.expectEqual(@as(f32, 30), prices.price(&.{ 2, 4 }).?.ms);
     const plain_a = prices.keyFor(&.{&a}, &.{0});
     const spec_b = prices.keyFor(&.{&b}, &.{4});
     for (0..3) |_| {
-        _ = xfm.mtp_group_cost.observeShape(plain_a, 10, &.{1}, &.{10}, .round);
-        _ = xfm.mtp_group_cost.observeShape(spec_b, 25, &.{4}, &.{25}, .round);
+        _ = xfm.spec.mtp_group_cost.observeShape(plain_a, 10, &.{1}, &.{10}, .round);
+        _ = xfm.spec.mtp_group_cost.observeShape(spec_b, 25, &.{4}, &.{25}, .round);
     }
     try testing.expectEqual(@as(f32, 35), prices.price(&.{ 0, 4 }).?.ms);
     try testing.expect(prices.price(&.{ 4, 0 }) == null);
@@ -978,8 +977,7 @@ test "scheduler prices each shared execution once and preserves row sampling geo
 
 test "planner pools recurring head histories without mixing the cold first history" {
     var xfm: Trunk = undefined;
-    xfm.round_cost = .{ .layout = .long };
-    xfm.mtp_group_cost = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
     var model: LoadedModel = undefined;
     model.handle = arch_handle.fixtureHandle(&xfm);
     var slots_storage: [4]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
@@ -995,27 +993,27 @@ test "planner pools recurring head histories without mixing the cold first histo
 
     var cold = geometry;
     cold.rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 1, 1);
-    _ = xfm.mtp_group_cost.observeShape(cold, 180, &.{ 2, 2, 2, 2 }, &.{ 180, 180, 180, 180 }, .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(cold, 180, &.{ 2, 2, 2, 2 }, &.{ 180, 180, 180, 180 }, .round);
     var h2 = geometry;
     h2.rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 2, 1);
-    _ = xfm.mtp_group_cost.observeShape(h2, 74, &.{ 2, 3, 3, 2 }, &.{ 74, 74, 74, 74 }, .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(h2, 74, &.{ 2, 3, 3, 2 }, &.{ 74, 74, 74, 74 }, .round);
     const probe_seed = prices.sample(&slots, &.{ 2, 2, 2, 2 }, false).?;
     try testing.expectEqual(@as(u32, 1), probe_seed.samples);
     try testing.expectEqual(@as(f32, 74), probe_seed.ms);
     var h3 = geometry;
     h3.rows[1] = group_cost_mod.GroupShape.row(2, 2, 2, 1, 1, 3, 1);
-    _ = xfm.mtp_group_cost.observeShape(h3, 76, &.{ 3, 2, 3, 2 }, &.{ 76, 76, 76, 76 }, .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(h3, 76, &.{ 3, 2, 3, 2 }, &.{ 76, 76, 76, 76 }, .round);
     var other_head_kv = geometry;
     other_head_kv.rows[1] = group_cost_mod.GroupShape.row(2, 2, 2, 2, 2, 3, 1);
-    _ = xfm.mtp_group_cost.observeShape(other_head_kv, 20, &.{ 3, 3, 3, 3 }, &.{ 20, 20, 20, 20 }, .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(other_head_kv, 20, &.{ 3, 3, 3, 3 }, &.{ 20, 20, 20, 20 }, .round);
     var other_mode = geometry;
     other_mode.rows[1] = group_cost_mod.GroupShape.row(2, 2, 2, 2, 1, 3, 9);
-    _ = xfm.mtp_group_cost.observeShape(other_mode, 20, &.{ 3, 3, 3, 3 }, &.{ 20, 20, 20, 20 }, .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(other_mode, 20, &.{ 3, 3, 3, 3 }, &.{ 20, 20, 20, 20 }, .round);
     try testing.expect(prices.price(&.{ 2, 2, 2, 2 }) == null);
 
     var h4 = geometry;
     h4.rows[2] = group_cost_mod.GroupShape.row(2, 2, 2, 2, 0, 2, 1);
-    _ = xfm.mtp_group_cost.observeShape(h4, 78, &.{ 3, 3, 2, 2 }, &.{ 78, 78, 78, 78 }, .round);
+    _ = xfm.spec.mtp_group_cost.observeShape(h4, 78, &.{ 3, 3, 2, 2 }, &.{ 78, 78, 78, 78 }, .round);
     const pooled = prices.price(&.{ 2, 2, 2, 2 }).?;
     try testing.expectEqual(@as(u32, 3), pooled.samples);
     try testing.expect(pooled.ms >= 74 and pooled.ms <= 78);
@@ -1023,7 +1021,7 @@ test "planner pools recurring head histories without mixing the cold first histo
     try testing.expect(pooled.max_gap_ms >= 78);
 
     const plain = prices.keyFor(&slots, &.{ 0, 0, 0, 0 });
-    for (0..3) |_| _ = xfm.mtp_group_cost.observeShape(plain, 37, &.{ 1, 1, 1, 1 }, &.{ 37, 37, 37, 37 }, .round);
+    for (0..3) |_| _ = xfm.spec.mtp_group_cost.observeShape(plain, 37, &.{ 1, 1, 1, 1 }, &.{ 37, 37, 37, 37 }, .round);
     var histories: [4]Planner.History = @splat(.{});
     var rows: [4]Planner.Row = undefined;
     for (&histories, 0..) |*history, i| {
@@ -1036,8 +1034,7 @@ test "planner pools recurring head histories without mixing the cold first histo
 
 test "mean cost pooling retains differences between histories and both worst-case bounds" {
     var xfm: Trunk = undefined;
-    xfm.round_cost = .{ .layout = .long };
-    xfm.mtp_group_cost = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
     var model: LoadedModel = undefined;
     model.handle = arch_handle.fixtureHandle(&xfm);
     var storage: [2]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, &model));
@@ -1055,26 +1052,25 @@ test "mean cost pooling retains differences between histories and both worst-cas
     a.rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 2, 1);
     b.rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 3, 1);
     for (0..20) |_| {
-        _ = xfm.mtp_group_cost.observeShape(a, 64, &.{ 3, 3 }, &.{ 64, 64 }, .round);
-        _ = xfm.mtp_group_cost.observeShape(b, 80, &.{ 3, 3 }, &.{ 80, 80 }, .round);
+        _ = xfm.spec.mtp_group_cost.observeShape(a, 64, &.{ 3, 3 }, &.{ 64, 64 }, .round);
+        _ = xfm.spec.mtp_group_cost.observeShape(b, 80, &.{ 3, 3 }, &.{ 80, 80 }, .round);
     }
     const pooled = prices.price(&.{ 2, 2 }).?;
     try testing.expectApproxEqAbs(@as(f32, 88), pooled.mean_upper_ms.?, 0.001);
-    xfm.round_cost = .{ .layout = .long };
-    xfm.mtp_group_cost = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
     a = geometry;
     b = geometry;
     b.head_calls = 2;
-    xfm.mtp_group_cost.shapes[0] = .{ .shape = a, .cell = .{ .ms = 60, .n = 100 }, .variance = 225, .mean_weight_sq = 1.0 / 19.0 };
-    xfm.mtp_group_cost.shapes[1] = .{ .shape = b, .cell = .{ .ms = 75, .n = 3 }, .variance = 9, .mean_weight_sq = 1.0 / 3.0 };
+    xfm.spec.mtp_group_cost.shapes[0] = .{ .shape = a, .cell = .{ .ms = 60, .n = 100 }, .variance = 225, .mean_weight_sq = 1.0 / 19.0 };
+    xfm.spec.mtp_group_cost.shapes[1] = .{ .shape = b, .cell = .{ .ms = 75, .n = 3 }, .variance = 9, .mean_weight_sq = 1.0 / 3.0 };
     const exact = prices.price(&.{ 2, 2 }).?;
     try testing.expectApproxEqAbs(@as(f32, 90), exact.ms + 2 * @sqrt(exact.variance), 0.001);
     try testing.expectApproxEqAbs(@as(f32, 75) + 2 * @sqrt(@as(f32, 3)), exact.mean_upper_ms.?, 0.001);
     a = prices.keyFor(&slots, &.{ 0, 0 });
     b = a;
     b.head_calls = 2;
-    xfm.mtp_group_cost.shapes[0] = .{ .shape = a, .cell = .{ .ms = 40, .n = 100 }, .variance = 25, .mean_weight_sq = 1.0 / 19.0 };
-    xfm.mtp_group_cost.shapes[1] = .{ .shape = b, .cell = .{ .ms = 35, .n = 3 }, .variance = 1, .mean_weight_sq = 1.0 / 3.0 };
+    xfm.spec.mtp_group_cost.shapes[0] = .{ .shape = a, .cell = .{ .ms = 40, .n = 100 }, .variance = 25, .mean_weight_sq = 1.0 / 19.0 };
+    xfm.spec.mtp_group_cost.shapes[1] = .{ .shape = b, .cell = .{ .ms = 35, .n = 3 }, .variance = 1, .mean_weight_sq = 1.0 / 3.0 };
     const plain = prices.price(&.{ 0, 0 }).?;
     try testing.expectApproxEqAbs(@as(f32, 35) - 2 * @sqrt(@as(f32, 1.0 / 3.0)), plain.mean_lower_ms.?, 0.001);
 }

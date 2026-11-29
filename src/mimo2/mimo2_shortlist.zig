@@ -49,7 +49,7 @@ pub fn readout(t: *const Trunk, cell: *Cell, x: mlx.mlx_array) !?mlx.mlx_array {
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_reshape(&out, sparse.logits, &[_]c_int{ xsh[0], xsh[1], vocab }, 3, t.s));
     if (io_util.diagEnvOnCached(&lmhead_shortlist_audit_env, "SUSHI_LMHEAD_SHORTLIST_AUDIT")) {
-        const full = try t.qmatmul(x3, &t.lm_head);
+        const full = try t.qmatmul(x3, &t.head.linear);
         defer _ = mlx.mlx_array_free(full);
         try audit(t.s, full, sparse.logits, sparse.idx, n, vocab);
     }

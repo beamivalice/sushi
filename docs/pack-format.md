@@ -11,7 +11,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related:
 
 Readers in this repo: `src/expert_store.zig` and `src/exl3/pack.zig` (layout), `src/exl3/root.zig`
 (`expert_quant` parse), `src/exl3/codebook_tables.zig` (STQ tables), `src/exl3/expert_exl3.zig` (decode), `src/mimo2/mimo_source.zig` (`validateShardStamps`),
-`src/model.zig` (weight loading).
+`src/model_weights.zig` (weight loading).
 
 ## Routed-expert tensors
 

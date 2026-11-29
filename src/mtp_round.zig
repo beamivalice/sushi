@@ -257,7 +257,7 @@ pub fn mtpRoundUntimed(self: *Generator) void {
 pub fn mtpLookupObserve(self: *Generator, drafts: u32, tokens: u32) void {
     const c = if (self.mtp_regime_clock) |*c| c else return;
     const ms = @as(f32, @floatFromInt(c.read())) / @as(f32, std.time.ns_per_ms);
-    _ = self.xfm.round_cost.observeLookup(drafts, self.mtpKvLen(), ms, @floatFromInt(tokens), self.spec_cost_solo);
+    _ = self.xfm.spec.round_cost.observeLookup(drafts, self.mtpKvLen(), ms, @floatFromInt(tokens), self.spec_cost_solo);
 }
 
 /// Both rounds in the planner's EV cost units: the MTP chain at `width` as the planner
@@ -312,7 +312,7 @@ pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpR
     const lookup_cap = depth_bounds.lookupCap(mtpLookupDraftCap(&self.xfm.config), depth_bounds.active);
     const got = idx.match(t1, lookup_cap);
     const kv = self.mtpKvLen();
-    const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.round_cost else null);
+    const src = MtpCostSource.init(self.mtp_ev_costs, kv, if (mtpCostTableEnabled()) &self.xfm.spec.round_cost else null);
     const k = mtp_lookup.gate(got, remaining, self.mtp_lookup_ema, self.mtp_round_ema, self.mtp_lookup_streak, mtpLookupCostsFor(src, mtpLookupPriceWidth(plan, self.mtp_round_drafted_ema)));
     if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
     const Once = struct {
@@ -1166,7 +1166,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
     {
         const prev_bucket = self.mtp_adaptive.bucket;
         const prev_arm = self.mtp_adaptive.arm;
-        const action = mtpAdaptiveSerialTickFor(&self.mtp_adaptive, &self.xfm.round_cost, self.mtpKvLen());
+        const action = mtpAdaptiveSerialTickFor(&self.mtp_adaptive, &self.xfm.spec.round_cost, self.mtpKvLen());
         self.mtpAdaptiveSyncWindow(prev_bucket, prev_arm);
         // Re-entry only when the head can prove it is in sync (else `qwen4MtpForward` returns
         // `error.MtpPositionGap`). A decline latches: the drift cannot shrink on its own.
@@ -1186,7 +1186,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
         if (may_reenter) {
             log.info(
                 "  [mtp] adaptive: kv {d} crossed into bucket {s} -> mtp\n",
-                .{ self.mtpKvLen(), round_cost.bucketName(self.xfm.round_cost.layout, self.xfm.round_cost.bucketOf(self.mtpKvLen())) },
+                .{ self.mtpKvLen(), round_cost.bucketName(self.xfm.spec.round_cost.layout, self.xfm.spec.round_cost.bucketOf(self.mtpKvLen())) },
             );
             self.spec_disabled_runtime = false;
             self.spec_disable_reason = .none;
@@ -1476,7 +1476,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     errdefer _ = mlx.mlx_array_free(verify_logits);
     self.ctx.lazy_ids = false;
     self.ctx.capture_ssm_seq = false;
-    xfm.verify_laps.ple_sync_ns = 0;
+    xfm.spec.verify_laps.ple_sync_ns = 0;
     if (tracing) {
         const build_ns = st.ph.read();
         self.mtp_trace.add(.verify, build_ns);
@@ -1486,7 +1486,7 @@ pub fn mtpRoundVerify(self: *Generator, st: *MtpRoundState) !void {
     const ple_lap = SubLap.start(tracing, self.timer.io);
     defer if (tracing) {
         ple_lap.stop(&self.mtp_trace, .ple);
-        self.mtp_trace.addSub(.ple_sync, xfm.verify_laps.ple_sync_ns);
+        self.mtp_trace.addSub(.ple_sync, xfm.spec.verify_laps.ple_sync_ns);
     };
     // Fill the deferred PLE leaf: the one host read of the verify ids, and
     // the point at which the entry's n-gram history + `spec_ple_tokens`
@@ -1540,7 +1540,7 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
         if (try gen.penaltyShiftRows(&st.verify_logits, st.verify_input)) shifted_any = true;
         if (st.tracing) {
             gen.mtp_trace.add(.verify, row_ns[i]);
-            const laps = xfm.verify_laps;
+            const laps = xfm.spec.verify_laps;
             gen.mtp_trace.addSub(.build, laps.build_ns);
             gen.mtp_trace.addSub(.ple, laps.ple_ns);
             gen.mtp_trace.addSub(.ple_sync, laps.ple_sync_ns);

@@ -104,7 +104,7 @@ test "MiMo state: a resident load's init makes the shortlist cell and starts no 
 fn mimoFixture(fx: *mtp_mod.RerankFixture, cell: *shortlist_mod.Cell, bits: u32) !void {
     fx.xfm.config.model_type = "mimo_v2";
     fx.xfm.suppress_mask = null;
-    fx.xfm.bits_cache = null;
+    fx.xfm.cells = .{};
     fx.xfm.arch_state = .{};
     fx.xfm.arch_state.mimo2.shortlist = cell;
     if (bits > 0) cell.coarse = (try mtp_mod.buildRerankCoarse(mlx.gpuStream(), &fx.xfm, bits)) orelse return error.CoarseBuildDeclined;

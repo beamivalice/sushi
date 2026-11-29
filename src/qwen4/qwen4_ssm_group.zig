@@ -605,7 +605,7 @@ fn ssmTickStubXfm(alloc: std.mem.Allocator, s: mlx.mlx_stream, persist: bool) Tr
     var xfm: Trunk = undefined;
     xfm.s = s;
     xfm.allocator = alloc;
-    xfm.consts = null;
+    xfm.cells = .{};
     xfm.arch_state = .{};
     xfm.arch_state.qwen4.persistent_group_state_override = persist;
     xfm.arch_state.qwen4.ssm_group = .{ .allocator = alloc };
@@ -1365,7 +1365,7 @@ test "persistent group: a qwen4 forwardWith releases a bound member between batc
     p_xfm.arch_state.qwen4.model = null;
     p_xfm.expert_stream = null;
     p_xfm.moe_layers = &.{};
-    p_xfm.emb_w = .{ .ctx = null };
+    p_xfm.emb = .{};
     p_xfm.config = std.mem.zeroes(ModelConfig);
     const tok_shape = [_]c_int{ 1, 1 };
     var tok_id: i32 = 1;

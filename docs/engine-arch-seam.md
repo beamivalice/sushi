@@ -35,7 +35,7 @@ without it. An arch added later joins the list in the landing that adds it.
   decode-rows and FP8-scratch terms). Bill code never names an arch.
 - **Shared code may name a format, never an arch**: a tool-call grammar, a template dialect, a codebook, a prefix-cache
   kind. The arch picks among them.
-- A model is `Trunk` (`src/trunk.zig`: embeddings, lm head, rope tables, compiled closures, the MoE family, the
+- A model is `Trunk` (`src/trunk.zig` / `src/trunk_ops.zig` / `src/trunk_moe.zig` / `src/trunk_kernels.zig`: embeddings, lm head, rope tables, compiled closures, the MoE family, the
   warmup scaffold) plus the arch's own state, which lives in `src/<arch>/<arch>_state.zig` (load, `deinit`, cache
   reset). `Trunk.deinit`, `resetCache` and `warmup` are `model_handle.zig` operations that dispatch to the arch, which
   frees or resets its own state and then calls the trunk's `deinitTrunk` / `resetTrunk` / `warmupTrunk`.

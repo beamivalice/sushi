@@ -1227,7 +1227,7 @@ pub fn qwen4MtpForwardBatched(
                 _ = mlx.mlx_array_free(logits_all);
             };
             if (project != .mixed_last_row) {
-                logits_all = try self.mtpProjectionRows(mix.mixed, &self.lm_head, true);
+                logits_all = try self.mtpProjectionRows(mix.mixed, &self.head.linear, true);
             }
             const lsh = if (logits_all.ctx != null) mlx.getShape(logits_all) else mlx.getShape(mix.mixed);
             for (0..rows.len) |i| {
@@ -1819,7 +1819,7 @@ pub fn forwardQwen4VerifyRows(
             var joined = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(joined);
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-            if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits_raw| {
+            if (try verifyLmHeadProjection(self.s, joined, self.head.w, self.head.s, self.head.b, lmhead_widths[0..initialized])) |logits_raw| {
                 var logits = logits_raw;
                 if (ex.plans) |p| {
                     errdefer _ = mlx.mlx_array_free(logits);
@@ -1827,7 +1827,7 @@ pub fn forwardQwen4VerifyRows(
                 }
                 // The block stays published for the accept side; `out_logits`
                 // are views of it either way.
-                self.verify_joined_logits = logits;
+                self.spec.verify_joined_logits = logits;
                 var offset: c_int = 0;
                 for (rows[0..initialized], 0..) |row, i| {
                     try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
@@ -2059,7 +2059,7 @@ pub fn forwardQwen4DecodeRows(
             defer _ = mlx.mlx_array_free(joined);
             try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
             const widths: [MAX_BATCH_ROWS]c_int = @splat(1);
-            joined_logits = try decodeRowsProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, widths[0..n]);
+            joined_logits = try decodeRowsProjection(self.s, joined, self.head.w, self.head.s, self.head.b, widths[0..n]);
         }
         for (live, 0..) |row, i| {
             lgs[i] = if (joined_logits) |value| slice_blk: {
@@ -2723,7 +2723,7 @@ pub fn gatedFullAttnProjected(
                     // dense-mask call serves the whole group, so it is billed
                     // to every slot in it — the tally is per REQUEST.
                     noteQsaArmForSlots(slots, .mask);
-                    if (self.cost_trace.active) self.cost_trace.attention |= 16;
+                    if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 16;
                     const neg_inf = try bf16Scalar(-std.math.inf(f32), self.s);
                     defer _ = mlx.mlx_array_free(neg_inf);
                     var narrowed = mlx.mlx_array_new();
@@ -2780,19 +2780,19 @@ pub fn gatedFullAttnProjected(
         if (qsa_ok and qsaSparseAttnServes(kv_view.has_quant_triple, seq_len)) {
             // One fused dispatch per layer: each row indexes its own selection + tail.
             gathered = try qsaAlignedSparseAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale, @intCast(self.config.indexer_budget));
-            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 1;
+            if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 1;
         }
         if (gathered == null and qsa_ok and seq_len == 1) {
             // Decode width: subset triples (or dense rows) → subset
             // dequant -> dense SDPA over K'<<kv. Declines to the mask arm.
             gathered = try qsaDecodeGatherAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
-            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 2;
+            if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 2;
         }
         if (gathered == null and qsa_ok and seq_len >= 2 and seq_len < FUSED256_MIN_Q_LEN) {
             // Verify widths 2..15: the union of the block's rows' selections + tail. The
             // fused kernel's fallback for any width it declines.
             gathered = try qsaVerifyGatherAttn(self.s, q_rope, &kv_view, ctx.arch_ctx.qwen4.qsa_blocks, ratio, attn_scale);
-            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 4;
+            if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 4;
         }
         // The prefill kernel has no q_len floor of its own; a verify-width
         // selection must never fall into it (it walks the WHOLE cache).
@@ -2809,7 +2809,7 @@ pub fn gatedFullAttnProjected(
                 try kv_view.dense(self.s);
                 gathered = try gatherQsa256(self.s, q_rope, kv_view.k, kv_view.v, attn_scale, ctx.arch_ctx.qwen4.qsa_blocks, ratio);
             }
-            if (self.cost_trace.active and gathered != null) self.cost_trace.attention |= 8;
+            if (self.spec.cost_trace.active and gathered != null) self.spec.cost_trace.attention |= 8;
             if (prof) if (gathered) |g| {
                 try mlx.check(mlx.mlx_array_eval(g));
                 log.info("[qsa-prof] gather S={d} kv={d}: {d:.2} ms\n", .{ seq_len, kv_len, @as(f64, @floatFromInt(clk.lap())) / 1e6 });
@@ -2823,7 +2823,7 @@ pub fn gatedFullAttnProjected(
             // The dense [S, kv] mask arm reads the whole dequantized range, per layer per forward.
             ctx.arch_ctx.qwen4.qsa_arms.note(.mask);
             try kv_view.dense(self.s);
-            if (self.cost_trace.active) self.cost_trace.attention |= 16;
+            if (self.spec.cost_trace.active) self.spec.cost_trace.attention |= 16;
             if (ctx.arch_ctx.qwen4.qsa_mask.ctx == null) ctx.arch_ctx.qwen4.qsa_mask = try qsaMaskFromBlocks(self.s, ctx.arch_ctx.qwen4.qsa_blocks, kv_len, ratio);
             if (qwen4Standin().attn_sdpa) {
                 _ = mlx.mlx_array_free(attn_out);
@@ -4121,8 +4121,8 @@ const Qwen4LadderRig = struct {
         x.config = .{ .model_type = "qwen4_exp", .hidden_size = HIDDEN, .hc_count = HC, .num_hidden_layers = LAYERS, .vocab_size = VOCAB };
         var prng = std.Random.DefaultPrng.init(59);
         const r = prng.random();
-        x.emb_w = try self.weight(r, &.{ VOCAB, HIDDEN });
-        x.lm_head_w = try self.weight(r, &.{ VOCAB, HIDDEN });
+        x.emb.w = try self.weight(r, &.{ VOCAB, HIDDEN });
+        x.head.w = try self.weight(r, &.{ VOCAB, HIDDEN });
         var ones = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{HIDDEN}, 1, .bfloat16, x.s));
         self.keep(ones);
@@ -4310,8 +4310,8 @@ const StreamDeferredRig = struct {
         var prng = std.Random.DefaultPrng.init(183);
         const r = prng.random();
         const none: mlx.mlx_array = .{ .ctx = null };
-        x.emb_w = try self.weight(r, &.{ 16, 64 });
-        x.lm_head_w = try self.weight(r, &.{ 16, 64 });
+        x.emb.w = try self.weight(r, &.{ 16, 64 });
+        x.head.w = try self.weight(r, &.{ 16, 64 });
         x.scalars = .{ .one = try mlx.newFloat(1) };
         x.arch_state.qwen4.ones_hidden = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_ones(&x.arch_state.qwen4.ones_hidden.?, &[_]c_int{64}, 1, .bfloat16, x.s));
@@ -4867,9 +4867,9 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     };
     xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     xfm.closures = .{};
-    xfm.cost_trace = .{};
+    xfm.spec = .{};
     var mw: MoeMlpWeights = .{
         .router_w = mlx.mlx_array_new(),
         .router_s = mlx.mlx_array_new(),
@@ -4972,9 +4972,9 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     };
     xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
-    xfm.bits_cache = null;
+    xfm.cells = .{};
     xfm.closures = .{};
-    xfm.cost_trace = .{};
+    xfm.spec = .{};
     const prev_st = qwen4_standin_override;
     qwen4_standin_override = .{ .moe_shared = true };
     defer qwen4_standin_override = prev_st;

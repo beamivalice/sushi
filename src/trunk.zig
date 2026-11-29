@@ -243,7 +243,6 @@ pub var mtp_verify_indexed_input_calls: u64 = 0;
 pub var mtp_verify_expert_reduce_calls: u64 = 0;
 pub var mtp_verify_expert_pairs_calls: u64 = 0;
 pub var mtp_verify_expert_rows_calls: u64 = 0;
-pub const SharedProjKind = trunk_kernels.SharedProjKind;
 pub var mtp_verify_kernel_calls: [3]u64 = @splat(0);
 pub var linear_tap: ?LinearTap = null;
 pub const LinearTap = trunk_kernels.LinearTap;
@@ -294,11 +293,11 @@ pub const YarnTables = struct {
 /// compiler may assume is never written, and a pointee is not const. Per trunk, never a module global: several trunks
 /// live at once (a drafter beside its target, resident models). A hand-built trunk has none (null cells): every call
 /// resolves directly and nothing is cached or retired.
-const TrunkCells = struct {
-    bits_cache: *BitsCache,
-    consts: *TrunkConsts,
+pub const TrunkCells = struct {
+    bits_cache: ?*BitsCache = null,
+    consts: ?*TrunkConsts = null,
 
-    fn create(allocator: std.mem.Allocator) !TrunkCells {
+    pub fn create(allocator: std.mem.Allocator) !TrunkCells {
         const bits_cache = try allocator.create(BitsCache);
         errdefer allocator.destroy(bits_cache);
         const consts = try allocator.create(TrunkConsts);
@@ -307,10 +306,16 @@ const TrunkCells = struct {
         return .{ .bits_cache = bits_cache, .consts = consts };
     }
 
-    fn destroy(self: TrunkCells, allocator: std.mem.Allocator) void {
-        self.consts.deinit();
-        allocator.destroy(self.bits_cache);
-        allocator.destroy(self.consts);
+    pub fn destroy(self: *TrunkCells, allocator: std.mem.Allocator) void {
+        if (self.consts) |c| {
+            c.deinit();
+            allocator.destroy(c);
+            self.consts = null;
+        }
+        if (self.bits_cache) |b| {
+            allocator.destroy(b);
+            self.bits_cache = null;
+        }
     }
 };
 
@@ -318,9 +323,7 @@ const TrunkCells = struct {
 pub var mtp_verify_shared_rows_calls: u64 = 0;
 pub var mtp_verify_shared_gate_rows_calls: u64 = 0;
 pub var head_rows_for_test: u64 = 0;
-pub const sharedGateRowsEligible = trunk_kernels.sharedGateRowsEligible;
 pub const yarnSpec = trunk_kernels.yarnSpec;
-pub const yarnMscale = trunk_kernels.yarnMscale;
 pub const computeYarnFreqs = trunk_kernels.computeYarnFreqs;
 pub const gdnKernelSource = trunk_kernels.gdnKernelSource;
 pub const getGdnKernelFor = trunk_kernels.getGdnKernelFor;
@@ -333,7 +336,6 @@ pub const SWIGLU_SOURCE = trunk_kernels.SWIGLU_SOURCE;
 pub const swigluSigTable = trunk_kernels.swigluSigTable;
 pub var swiglu_fused_override: ?bool = null;
 pub const fusedSwiGLU = trunk_kernels.fusedSwiGLU;
-pub const dispatchProbeCount = trunk_kernels.dispatchProbeCount;
 pub const decodeProfReport = trunk_kernels.decodeProfReport;
 pub const initMoeLayers = trunk_moe.initMoeLayers;
 
@@ -386,6 +388,50 @@ pub const CostTrace = struct {
     moe: u8 = 0,
 };
 
+/// Token embedding weight triple and optional `sqrt(hidden_size)` scale.
+pub const EmbedWeights = struct {
+    w: mlx.mlx_array = .{ .ctx = null },
+    s: mlx.mlx_array = .{ .ctx = null },
+    b: mlx.mlx_array = .{ .ctx = null },
+    scale: ?mlx.mlx_array = null,
+};
+
+/// Language-model head weight triple, bound `Linear` projection, and transposed dense view.
+pub const LmHeadWeights = struct {
+    w: mlx.mlx_array = .{ .ctx = null },
+    s: mlx.mlx_array = .{ .ctx = null },
+    b: mlx.mlx_array = .{ .ctx = null },
+    /// The head as the kind it is stored in; absent for a dense head, which `lmHeadProject` reads through `wt`.
+    linear: Linear = .absent,
+    /// `[hidden, vocab]` view of a dense bf16 head, built at load; null-ctx for a head stored quantized.
+    wt: mlx.mlx_array = .{ .ctx = null },
+};
+
+/// Model-lifetime speculative-decoding cost tables, verify trace/laps, and depth cap.
+pub const SpecState = struct {
+    /// Measured spec round-cost table (`round_cost.Table`): per draft
+    /// width, per KV bucket, fed by every MTP/DFlash round on this model and
+    /// read by the EV plan in place of the fitted surface once a bucket has
+    /// two measured widths. Lives on the model, not the request — a request
+    /// spans only its own max_tokens. Inference thread only.
+    round_cost: round_cost_mod.Table = .{},
+    mtp_group_cost: group_cost_mod.Table = .{},
+    cost_trace: CostTrace = .{},
+    verify_laps: Trunk.VerifyLaps = .{},
+    /// The joined `[1, Σ(1+m_i), V]` logits of the last row-axis verify whose
+    /// lm_head ran once for the whole group, so the accept side can filter the
+    /// block once instead of one slice per row. Null whenever the projection
+    /// ran per row; the next verify releases it.
+    verify_joined_logits: mlx.mlx_array = .{ .ctx = null },
+    /// Persistence key of `round_cost` (empty = not persisted).
+    round_cost_key: RoundCostKey = .{},
+    /// MTP depth cap WITHOUT the per-silicon row (explicit --mtp-max-depth, else
+    /// the adaptive default), set at load. The row-resolved cap travels as
+    /// `mtp_depth` through server -> slot -> Generator and reads there like
+    /// an explicit flag, so the row-less value needs its own carrier.
+    mtp_depth_free: u32 = 0,
+};
+
 pub const Trunk = struct {
     /// The arch this model was loaded as, stamped once by `life.init`; every dispatch reads it.
     arch: arch_registry.Tag = undefined,
@@ -401,18 +447,9 @@ pub const Trunk = struct {
     cooler_budget: mlx.engine.BudgetSlot = .{},
     allocator: std.mem.Allocator,
 
-    emb_w: mlx.mlx_array = .{ .ctx = null },
-    emb_s: mlx.mlx_array = .{ .ctx = null },
-    emb_b: mlx.mlx_array = .{ .ctx = null },
-    emb_scale: ?mlx.mlx_array = null,
+    emb: EmbedWeights = .{},
     final_norm: mlx.mlx_array = .{ .ctx = null },
-    lm_head_w: mlx.mlx_array = .{ .ctx = null },
-    lm_head_s: mlx.mlx_array = .{ .ctx = null },
-    lm_head_b: mlx.mlx_array = .{ .ctx = null },
-    /// The head as the kind it is stored in; absent for a dense head, which `lmHeadProject` reads through a transposed view.
-    lm_head: Linear = .absent,
-    /// `[hidden, vocab]` view of a dense bf16 head, built at load; null-ctx for a head stored quantized.
-    lm_head_wt: mlx.mlx_array = .{ .ctx = null },
+    head: LmHeadWeights = .{},
 
     owns_norms: bool = false,
 
@@ -429,27 +466,7 @@ pub const Trunk = struct {
     /// samplers reference it non-owning via `SamplingParams.suppress_mask`.
     /// Null = suppression off (kill switch, no chat template).
     suppress_mask: ?mlx.mlx_array = null,
-    /// Measured spec round-cost table (`round_cost.Table`): per draft
-    /// width, per KV bucket, fed by every MTP/DFlash round on this model and
-    /// read by the EV plan in place of the fitted surface once a bucket has
-    /// two measured widths. Lives on the model, not the request — a request
-    /// spans only its own max_tokens. Inference thread only.
-    round_cost: round_cost_mod.Table = .{},
-    mtp_group_cost: group_cost_mod.Table = .{},
-    cost_trace: CostTrace = .{},
-    verify_laps: VerifyLaps = .{},
-    /// The joined `[1, Σ(1+m_i), V]` logits of the last row-axis verify whose
-    /// lm_head ran once for the whole group, so the accept side can filter the
-    /// block once instead of one slice per row. Null whenever the projection
-    /// ran per row; the next verify releases it.
-    verify_joined_logits: mlx.mlx_array = .{ .ctx = null },
-    /// Persistence key of `round_cost` (empty = not persisted).
-    round_cost_key: RoundCostKey = .{},
-    /// MTP depth cap WITHOUT the per-silicon row (explicit --mtp-max-depth, else
-    /// the adaptive default), set at load. The row-resolved cap travels as
-    /// `mtp_depth` through server -> slot -> Generator and reads there like
-    /// an explicit flag, so the row-less value needs its own carrier.
-    mtp_depth_free: u32 = 0,
+    spec: SpecState = .{},
     /// Per-token cos|sin rows for the fused QK-norm+RoPE kernel, one slot per
     /// rope family (0 = default/sliding base, 1 = YaRN freqs). Keyed by
     /// offset: every layer of one decode step shares the row, the next token
@@ -484,14 +501,9 @@ pub const Trunk = struct {
     /// can capture per-position state. Set+reset only inside `forwardMoeWith`.
     spec_capture_ssm: bool = false,
 
-    // Per-weight quantization bit cache (see bitsFor). Populated lazily on first use.
-    // Keyed by the scales array's ctx pointer (stable for the lifetime of a weight).
-    // Used instead of config.quant_bits so mixed-precision models
-    // with per-layer overrides work correctly while keeping zero per-call FFI overhead
-    // after the first touch.
-    // Held by pointer because a lookup holds `*const Trunk` and fills it; null (a hand-built trunk) resolves every call.
-    bits_cache: ?*BitsCache = null,
-    consts: ?*TrunkConsts = null,
+    /// Lazily-filled per-trunk caches (`bits_cache`, `consts`) behind heap pointers so `*const Trunk`
+    /// lookups can populate them. Null on hand-built trunks (resolves directly without caching).
+    cells: TrunkCells = .{},
 
     // The loaded-model operations live in model_handle.zig; they keep their method names.
     pub const defaultCtx = model_handle.defaultCtx;
@@ -579,11 +591,16 @@ pub const Trunk = struct {
             try bf16Scalar(@sqrt(@as(f32, @floatFromInt(config.hidden_size))), s)
         else
             null;
+        errdefer if (emb_scale) |es| {
+            _ = mlx.mlx_array_free(es);
+        };
 
-        var final_norm: mlx.mlx_array = undefined;
-        if (!config.has_final_norm) {
-            final_norm = mlx.mlx_array_new(); // placeholder, unused
-        } else {
+        const owns_norms = config.has_final_norm and config.norm_has_offset;
+        var final_norm: mlx.mlx_array = .{ .ctx = null };
+        errdefer if (owns_norms and final_norm.ctx != null) {
+            _ = mlx.mlx_array_free(final_norm);
+        };
+        if (config.has_final_norm) {
             const final_norm_raw = try getWeightFmt(weights, &name_buf, "{s}.norm.weight", prefix);
             if (config.norm_has_offset) {
                 final_norm = try addOne(final_norm_raw, s);
@@ -657,35 +674,11 @@ pub const Trunk = struct {
         const consts = try ScalarConsts.make(s, config.rms_norm_eps, need_gelu, need_silu);
         errdefer consts.free();
 
-        var ssm_entries: ?[]SSMCacheEntry = null;
         const loaded = try initMoeLayers(allocator, config, weights, &name_buf, s);
         const moe_layers: ?[]MoeLayerWeights = loaded.moe_layers;
         var moe_owned_bf16: ?[]mlx.mlx_array = loaded.owned_bf16;
-        if (config.trunk_quant) |dec| {
-            const counts = layer_weights.TrunkCounts.of(loaded.moe_layers);
-            log.info("[trunk-stq] {d} trellis projections ({d} stacked), lm_head {s}; {s} window {d}\n", .{
-                counts.banks, counts.stacks, if (trunk_stq.isStq(lm_head_w)) "trellis" else "affine", @tagName(dec.codebook), dec.window.bits(),
-            });
-        }
-        if (head_views.items.len > 0) {
-            moe_owned_bf16 = try std.mem.concat(allocator, mlx.mlx_array, &.{ head_views.items, loaded.owned_bf16 });
-            allocator.free(loaded.owned_bf16);
-            head_views.clearRetainingCapacity();
-        }
-        // Only a family with linear-attention (GDN) layers carries ssm_entries: a
-        // pure-attention model carrying them makes the hot prefix cache classify
-        // it as hybrid and force a cold prefill on every request.
-        if (config.needsSsmEntries()) {
-            ssm_entries = loaded.ssm_entries;
-        } else {
-            for (loaded.ssm_entries) |*e| {
-                _ = mlx.mlx_array_free(e.conv_state);
-                _ = mlx.mlx_array_free(e.ssm_state);
-                prefix_arch.aux.ssmFreeQsaState(e);
-            }
-            allocator.free(loaded.ssm_entries);
-        }
-        // A failure from here on frees what the layers loaded, as `deinitTrunk` does.
+        var ssm_entries: ?[]SSMCacheEntry = loaded.ssm_entries;
+        // Armed immediately on `loaded`: a failure in `concat` or anything after frees what the layers loaded, as `deinitTrunk` does.
         errdefer {
             if (ssm_entries) |entries| {
                 for (entries) |*e| {
@@ -701,8 +694,32 @@ pub const Trunk = struct {
                 allocator.free(arrs);
             }
         }
+        if (config.trunk_quant) |dec| {
+            const counts = layer_weights.TrunkCounts.of(loaded.moe_layers);
+            log.info("[trunk-stq] {d} trellis projections ({d} stacked), lm_head {s}; {s} window {d}\n", .{
+                counts.banks, counts.stacks, if (trunk_stq.isStq(lm_head_w)) "trellis" else "affine", @tagName(dec.codebook), dec.window.bits(),
+            });
+        }
+        if (head_views.items.len > 0) {
+            const merged = try std.mem.concat(allocator, mlx.mlx_array, &.{ head_views.items, loaded.owned_bf16 });
+            allocator.free(loaded.owned_bf16);
+            moe_owned_bf16 = merged;
+            head_views.clearRetainingCapacity();
+        }
+        // Only a family with linear-attention (GDN) layers carries ssm_entries: a
+        // pure-attention model carrying them makes the hot prefix cache classify
+        // it as hybrid and force a cold prefill on every request.
+        if (!config.needsSsmEntries()) {
+            for (loaded.ssm_entries) |*e| {
+                _ = mlx.mlx_array_free(e.conv_state);
+                _ = mlx.mlx_array_free(e.ssm_state);
+                prefix_arch.aux.ssmFreeQsaState(e);
+            }
+            allocator.free(loaded.ssm_entries);
+            ssm_entries = null;
+        }
 
-        const cells = try TrunkCells.create(allocator);
+        var cells = try TrunkCells.create(allocator);
         errdefer cells.destroy(allocator);
 
         // YaRN (qwen4_exp: the trunk's one rope). Precompute the mlx_fast_rope denominator array, the mscale
@@ -807,18 +824,23 @@ pub const Trunk = struct {
             .cache = cache,
             .s = s,
             .allocator = allocator,
-            .emb_w = emb_w,
-            .emb_s = emb_s_arr,
-            .emb_b = emb_b_arr,
-            .emb_scale = emb_scale,
+            .emb = .{
+                .w = emb_w,
+                .s = emb_s_arr,
+                .b = emb_b_arr,
+                .scale = emb_scale,
+            },
             .final_norm = final_norm,
             .expert_stream = if (stream_parts) |p| p.engine else null,
             .imatrix = if (stream_parts) |p| p.imatrix else null,
-            .lm_head_w = lm_head_w,
-            .lm_head_s = lm_head_s,
-            .lm_head_b = lm_head_b,
-            .lm_head = lm_head,
-            .owns_norms = config.norm_has_offset,
+            .head = .{
+                .w = lm_head_w,
+                .s = lm_head_s,
+                .b = lm_head_b,
+                .linear = lm_head,
+                .wt = lm_head_wt,
+            },
+            .owns_norms = owns_norms,
             .decode_async_ladder = decodeAsyncLadderStride(
                 if (std.c.getenv("SUSHI_DECODE_ASYNC_LADDER")) |v| std.mem.span(v) else null,
             ),
@@ -832,9 +854,7 @@ pub const Trunk = struct {
             .ssm_entries = ssm_entries,
             .moe_seq_offset = 0,
             .moe_owned_bf16 = moe_owned_bf16,
-            .bits_cache = cells.bits_cache,
-            .consts = cells.consts,
-            .lm_head_wt = lm_head_wt,
+            .cells = cells,
         };
     }
 
@@ -876,24 +896,18 @@ pub const Trunk = struct {
 
     /// Gives the trunk its cells, as `initTrunk` does; for a hand-built trunk that needs the lookups cached.
     pub fn attachCells(self: *Trunk) !void {
-        std.debug.assert(self.bits_cache == null);
-        const cells = try TrunkCells.create(self.allocator);
-        self.bits_cache = cells.bits_cache;
-        self.consts = cells.consts;
+        std.debug.assert(self.cells.bits_cache == null and self.cells.consts == null);
+        self.cells = try TrunkCells.create(self.allocator);
     }
 
     pub fn releaseCells(self: *Trunk) void {
-        if (self.bits_cache) |b| if (self.consts) |c| {
-            (TrunkCells{ .bits_cache = b, .consts = c }).destroy(self.allocator);
-        };
-        self.bits_cache = null;
-        self.consts = null;
+        self.cells.destroy(self.allocator);
     }
 
     /// The arch-neutral part of `deinit`; the arch frees its own state first (`life.deinit`).
     /// The weights the load evaluated (`appendWeightArrays`), appended to `vec`.
     pub fn appendWeights(self: *const Trunk, vec: mlx.mlx_vector_array) !void {
-        trunk_moe.appendWeightArrays(vec, .{ self.emb_w, self.emb_s, self.emb_b, self.lm_head_w, self.lm_head_s, self.lm_head_b }, self.moe_layers);
+        trunk_moe.appendWeightArrays(vec, .{ self.emb.w, self.emb.s, self.emb.b, self.head.w, self.head.s, self.head.b }, self.moe_layers);
     }
 
     pub fn deinitTrunk(self: *Trunk) void {
@@ -906,8 +920,8 @@ pub const Trunk = struct {
         self.yarn.deinit(self.allocator);
         if (self.suppress_mask) |m| _ = mlx.mlx_array_free(m);
         self.cache.deinit();
-        if (self.lm_head_wt.ctx != null) _ = mlx.mlx_array_free(self.lm_head_wt);
-        if (self.emb_scale) |es| _ = mlx.mlx_array_free(es);
+        if (self.head.wt.ctx != null) _ = mlx.mlx_array_free(self.head.wt);
+        if (self.emb.scale) |es| _ = mlx.mlx_array_free(es);
         if (self.owns_norms) _ = mlx.mlx_array_free(self.final_norm);
         self.scalars.free();
         for (&self.qk_angle_cache) |*slot| {
@@ -938,8 +952,6 @@ pub const Trunk = struct {
         // The free above is a no-op on the default stream's wrapper but we keep it for symmetry
         // with the Zig copy of the mlx_stream struct that init handed us.
     }
-
-    pub var qsa_engaged_logged: bool = false;
 
     pub const ExpertStreamParts = struct { engine: *expert_stream_mod.Engine, imatrix: ?*imatrix_capture.Collector };
     pub const ExpertEngineOpts = struct { defer_resident_load: bool = false };

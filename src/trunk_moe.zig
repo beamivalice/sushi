@@ -1440,7 +1440,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
     }
 
-    if (self.cost_trace.active) self.cost_trace.moe |= cost_arm;
+    if (self.spec.cost_trace.active) self.spec.cost_trace.moe |= cost_arm;
 
     if (moe_prof) {
         try mlx.check(mlx.mlx_array_eval(down_out));

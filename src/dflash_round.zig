@@ -438,7 +438,7 @@ fn adaptiveRows(self: *const Generator) bool {
 /// fallback.
 fn checkRuntimeGate(self: *Generator) void {
     if (self.spec_disabled_runtime) return;
-    const serial = dflash_policy.dflashSerialPrice(&self.xfm.round_cost, self.xfm.round_cost.bucketOf(self.mtpKvLen()));
+    const serial = dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, self.xfm.spec.round_cost.bucketOf(self.mtpKvLen()));
     if (!self.dflash_gate_window.shouldDisable(self.dflash_attempted, self.dflash_accepted_tokens, self.dflash_wall_ms, self.dflashMeanRows(), serial)) return;
     const w = self.dflash_gate_window;
     const rounds = self.dflash_attempted - w.attempted;

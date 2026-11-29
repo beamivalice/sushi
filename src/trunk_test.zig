@@ -50,7 +50,7 @@ test "batched decode mask at verify width: row j of slot n sees its own causal p
     var xfm: trunk.Trunk = undefined;
     xfm.s = mlx.gpuStream();
     xfm.allocator = t.allocator;
-    xfm.consts = null;
+    xfm.cells = .{};
     // Two slots, three verify rows each; kv_len is the length AFTER the rows were appended.
     const kv_lens = [_]i32{ 5, 8 };
     const mask = try xfm.buildBatchedDecodeMask(&kv_lens, 8, 3);
@@ -72,6 +72,31 @@ test "batched decode mask at verify width: row j of slot n sees its own causal p
 }
 
 const testing = std.testing;
+
+test "TrunkCells.destroy frees partial-null cells independently without leaking" {
+    const alloc = testing.allocator;
+    const layer_weights = @import("layer_weights.zig");
+    {
+        const bc = try alloc.create(layer_weights.BitsCache);
+        bc.* = .{};
+        var cells: trunk.TrunkCells = .{ .bits_cache = bc };
+        cells.destroy(alloc);
+        try testing.expect(cells.bits_cache == null and cells.consts == null);
+    }
+    {
+        const cs = try alloc.create(trunk.TrunkConsts);
+        cs.* = .{};
+        var cells: trunk.TrunkCells = .{ .consts = cs };
+        cells.destroy(alloc);
+        try testing.expect(cells.bits_cache == null and cells.consts == null);
+    }
+    {
+        var cells = try trunk.TrunkCells.create(alloc);
+        cells.destroy(alloc);
+        cells.destroy(alloc); // idempotent
+        try testing.expect(cells.bits_cache == null and cells.consts == null);
+    }
+}
 
 // Bar: after the conv, freeing the chunk input leaves only the tail resident.
 

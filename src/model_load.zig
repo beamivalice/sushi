@@ -2896,12 +2896,12 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // The bucket grid and store version are the arch's (only qwen4_exp gets the long
         // grid); every other arch keeps the `rc1` table 26.9.1 wrote and boots warm.
         const rc_layout: round_cost_mod.Layout = round_cost_mod.layoutFor(params.config);
-        xfm_ptr.round_cost.layout = rc_layout;
+        xfm_ptr.spec.round_cost.layout = rc_layout;
         var rc_key_buf: [64]u8 = undefined;
         const rc_key = round_cost_mod.cacheKey(&rc_key_buf, chip_mod.chipBrand(), params.model_dir, quant, os_build, rc_layout, round_cost_mod.engineBuildId());
-        xfm_ptr.round_cost_key.set(rc_key);
+        xfm_ptr.spec.round_cost_key.set(rc_key);
         if (round_cost_mod.loadCached(sch.allocator, sch.io, rc_key, rc_layout)) |t| {
-            xfm_ptr.round_cost = t;
+            xfm_ptr.spec.round_cost = t;
             log.info("[spec-cost] round-cost table restored ({d} width cells, {d} serial cells)\n", .{ t.restored, t.restored_serial });
             if (t.restored_dropped > 0) log.info("[spec-cost] dropped {d} implausible persisted cell(s)\n", .{t.restored_dropped});
         }
@@ -3049,15 +3049,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Resolve the auto (0) cap here so every downstream reader of
     // `lm.mtp_depth` (server log lines, slot params) sees the real value.
     entry.mtp_depth = generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile);
-    xfm_ptr.mtp_depth_free = generate_mod.Generator.mtpDepthCapFree(params.mtp_depth);
+    xfm_ptr.spec.mtp_depth_free = generate_mod.Generator.mtpDepthCapFree(params.mtp_depth);
     if (aux_head) |h| if (arch_load.headDepthCap(params.config, h)) |cap| {
         entry.mtp_depth = @min(entry.mtp_depth, cap);
-        xfm_ptr.mtp_depth_free = @min(xfm_ptr.mtp_depth_free, cap);
+        xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, cap);
     };
     // A round never drafts past the verify rows that stay byte-identical to serial decode.
     const verify_drafts = generate_mod.Generator.mtpVerifyDraftsMax(params.config);
     entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
-    xfm_ptr.mtp_depth_free = @min(xfm_ptr.mtp_depth_free, verify_drafts);
+    xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
     if (entry.mtp != null and !arch_config.fact(params.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
         depth_bounds.floorFor(depth_bounds.active, entry.mtp_depth),
         entry.mtp_depth,

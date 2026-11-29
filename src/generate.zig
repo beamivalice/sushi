@@ -926,7 +926,7 @@ pub const Generator = struct {
             if (self.sampling.constraint != null) log.info("  [spec-stats] mode={s} grammar mask_ms={d:.2} per round, serial_ticks={d}\n", .{ @tagName(mode), @as(f64, @floatFromInt(st.mask_ns)) / rounds / 1e6, st.serial });
             return;
         }
-        const table_bucket = self.xfm.round_cost.bucketOf(self.mtpKvLen());
+        const table_bucket = self.xfm.spec.round_cost.bucketOf(self.mtpKvLen());
         if (mode == .mtp) {
             const avg_per_round: f64 = @as(f64, @floatFromInt(self.mtp_accepted_tokens)) /
                 @as(f64, @floatFromInt(@max(self.mtp_attempted, 1)));
@@ -956,7 +956,7 @@ pub const Generator = struct {
                     if (self.spec_disabled_runtime) "true" else "false",
                     @tagName(self.spec_disable_reason),
                     @tagName(self.mtp_adaptive.arm),
-                    self.xfm.round_cost.serialMsPerTok(table_bucket) orelse 0.0,
+                    self.xfm.spec.round_cost.serialMsPerTok(table_bucket) orelse 0.0,
                     self.mtp_ev_sync_ms,
                     self.mtp_ev_round_ms,
                     if (self.mtp_regime.two_tok > 0) self.mtp_regime.two_ms / self.mtp_regime.two_tok else 0.0,
@@ -964,15 +964,15 @@ pub const Generator = struct {
                     self.mtp_regime.verdict_round,
                     self.mtp_regime.trials,
                     self.mtp_width_trial.trials,
-                    round_cost.bucketName(self.xfm.round_cost.layout, table_bucket),
-                    self.xfm.round_cost.formatBucket(table_bucket, &table_buf),
-                    self.xfm.round_cost.dropped_transition,
-                    self.xfm.round_cost.dropped_contended,
-                    self.xfm.round_cost.dropped_bad,
-                    self.xfm.round_cost.dropped_implausible,
-                    self.xfm.round_cost.serial_dropped_transition,
-                    self.xfm.round_cost.serial_dropped_contended,
-                    self.xfm.round_cost.serial_dropped_bad,
+                    round_cost.bucketName(self.xfm.spec.round_cost.layout, table_bucket),
+                    self.xfm.spec.round_cost.formatBucket(table_bucket, &table_buf),
+                    self.xfm.spec.round_cost.dropped_transition,
+                    self.xfm.spec.round_cost.dropped_contended,
+                    self.xfm.spec.round_cost.dropped_bad,
+                    self.xfm.spec.round_cost.dropped_implausible,
+                    self.xfm.spec.round_cost.serial_dropped_transition,
+                    self.xfm.spec.round_cost.serial_dropped_contended,
+                    self.xfm.spec.round_cost.serial_dropped_bad,
                     self.mtp_lookup_rounds,
                     self.mtp_lookup_drafted,
                     self.mtp_lookup_accepted,
@@ -980,8 +980,8 @@ pub const Generator = struct {
                 },
             );
             if (self.mtp_lookup_rounds > 0) log.info("  [spec-stats] lookup_table={s}:{s}\n", .{
-                round_cost.bucketName(self.xfm.round_cost.layout, table_bucket),
-                self.xfm.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
+                round_cost.bucketName(self.xfm.spec.round_cost.layout, table_bucket),
+                self.xfm.spec.round_cost.formatLookupBucket(table_bucket, &lookup_buf),
             });
             return;
         }
@@ -998,7 +998,7 @@ pub const Generator = struct {
             var gate_buf: [16]u8 = undefined;
             var serial_buf: [32]u8 = undefined;
             const gate_txt = std.fmt.bufPrint(&gate_buf, "{d:.2}", .{if (self.native_dflash) 1.80 else dflashBreakEvenAccepted(self.dflashMeanRows())}) catch "";
-            const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflashSerialPrice(&self.xfm.round_cost, table_bucket) orelse 0.0}) catch "";
+            const serial_txt = if (self.native_dflash) "" else std.fmt.bufPrint(&serial_buf, " serial_ms={d:.2}", .{dflashSerialPrice(&self.xfm.spec.round_cost, table_bucket) orelse 0.0}) catch "";
             log.info(
                 "  [spec-stats] mode=dflash attempts={d} accepts={d} avg_per_round={d:.2} gate_min={s}{s} per_draft_pct={d:.1}% block_size={d} partial_rounds={d} runtime_disabled={s} table={s}:{s} table_drops=t{d}/c{d}/b{d}/i{d}\n",
                 .{
@@ -1011,12 +1011,12 @@ pub const Generator = struct {
                     self.dflash_block_size,
                     self.partial_rounds,
                     if (self.spec_disabled_runtime) "true" else "false",
-                    round_cost.bucketName(self.xfm.round_cost.layout, table_bucket),
-                    self.xfm.round_cost.formatBucket(table_bucket, &table_buf),
-                    self.xfm.round_cost.dropped_transition,
-                    self.xfm.round_cost.dropped_contended,
-                    self.xfm.round_cost.dropped_bad,
-                    self.xfm.round_cost.dropped_implausible,
+                    round_cost.bucketName(self.xfm.spec.round_cost.layout, table_bucket),
+                    self.xfm.spec.round_cost.formatBucket(table_bucket, &table_buf),
+                    self.xfm.spec.round_cost.dropped_transition,
+                    self.xfm.spec.round_cost.dropped_contended,
+                    self.xfm.spec.round_cost.dropped_bad,
+                    self.xfm.spec.round_cost.dropped_implausible,
                 },
             );
             if (self.native_dflash) drafter.logNativeRoundStats(self);
@@ -2158,7 +2158,7 @@ pub const Generator = struct {
                 .mtp_cache = mtp_cache,
                 .mtp_position_base = mtp_position_base,
                 .mtp_depth = mtp_cap,
-                .mtp_depth_free = if (xfm.mtp_depth_free != 0) xfm.mtp_depth_free else mtpDepthCapFree(options.mtp_depth),
+                .mtp_depth_free = if (xfm.spec.mtp_depth_free != 0) xfm.spec.mtp_depth_free else mtpDepthCapFree(options.mtp_depth),
                 .mtp_ev_costs = mtpEvCostsForProfile(mtp_cost_profile),
                 // Start at the floor (depth 1 by default) and climb with evidence:
                 // the cheap depth is the safe default (1.11x on cold/creative
