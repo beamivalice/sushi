@@ -1751,8 +1751,13 @@ fn hcMixes(sc: *Scope, m: *const Model, x: A, hc: *const Hc) !qat_mod.Split {
     const L = dim(x, 0);
     const flat = try sc.reshape(try sc.astype(x, .float32), &.{ ci(L), ci(dim(x, 1) * dim(x, 2)) });
     const rs = try sc.op1(mlx.mlx_rsqrt, try sc.add(try sc.mean(try sc.op1(mlx.mlx_square, flat), -1, true), try sc.f(m.cfg.eps)));
-    const mixes = try sc.mul(try sc.matmul(flat, try sc.t2(hc.fn_w)), rs);
+    // On an exact forward each row's product is its one-row step's, as the per-row stage kernel sums it.
+    const mixes = try sc.mul(try perRow(sc, flat, 0, hc.fn_w, mixProduct), rs);
     return qat_mod.hcSplit(sc, mixes, hc.scale, hc.base, m.cfg.hc_iters, m.cfg.hc_eps);
+}
+
+fn mixProduct(sc: *Scope, flat: A, fn_w: A) anyerror!A {
+    return sc.matmul(flat, try sc.t2(fn_w));
 }
 
 // ── attention ────────────────────────────────────────────────────────────
@@ -6189,6 +6194,7 @@ const TINY_S = 40;
 test "dsv41 rows: a load that joins requests as rows steps one row on the exact arm, drafter or not, and joins rows only as wide as stay exact" {
     var m: Model = undefined;
     m.dspark = null;
+    m.loop = null;
     m.dspark_exact = true;
     m.serves_rows = false;
     try testing.expect(!m.rowsOf(.step).exact);
@@ -8994,6 +9000,33 @@ test "dsv41 packed prefill attention resumes after a fully masked key tile" {
     const err = maxRelErr(try sc_mod.hostF32(actual), truth);
     errdefer std.debug.print("relative error {e}\n", .{err});
     try testing.expect(err < kernels.attn_nax_bar);
+}
+
+test "dsv41 rows: on an exact forward the op chain's hyper-connection mixes give each row its one-row bits (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const m = try tinyModel(dir, .{}, cpu);
+    defer m.deinit();
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    sc.rows = .{ .exact = true };
+    const L = 5;
+    const vals = try testing.allocator.alloc(f32, L * m.cfg.hc_mult * m.cfg.dim);
+    defer testing.allocator.free(vals);
+    var rng = std.Random.DefaultPrng.init(3);
+    for (vals) |*v| v.* = rng.random().floatNorm(f32);
+    const x = try sc.astype(try sc.keep(try mlx.newData(vals.ptr, &.{ L, ci(m.cfg.hc_mult), ci(m.cfg.dim) }, .float32)), .bfloat16);
+    const all = try hcMixes(&sc, m, x, &m.layers[0].hc_attn);
+    for (0..L) |r| {
+        const one = try hcMixes(&sc, m, try sc.slice(x, 0, r, r + 1), &m.layers[0].hc_attn);
+        for ([_][2]A{ .{ all.pre, one.pre }, .{ all.post, one.post }, .{ all.comb, one.comb } }) |pair| {
+            const got = try testing.allocator.dupe(f32, try sc_mod.hostF32(try sc.slice(pair[0], 0, r, r + 1)));
+            defer testing.allocator.free(got);
+            try testing.expectEqualSlices(u32, @ptrCast(try sc_mod.hostF32(pair[1])), @ptrCast(got));
+        }
+    }
 }
 
 // ── tests: the looped decoder (`--loop`) ──
