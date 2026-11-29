@@ -1843,3 +1843,9 @@ test "DiskTier: a lowered cap drops a sole poisoned entry instead of cutting it"
     try testing.expectEqual(@as(usize, 0), tier.entryCount());
     try testing.expectEqual(@as(u64, 0), tier.total_bytes);
 }
+
+test "volumeSpace: sushi_volume_free_for_use returns 0 on empty or invalid UTF-8 paths without aborting" {
+    try testing.expectEqual(@as(u64, 0), sushi_volume_free_for_use(""));
+    try testing.expectEqual(@as(u64, 0), sushi_volume_free_for_use("\xff"));
+    try testing.expect(sushi_volume_free_for_use("/") > 0);
+}
