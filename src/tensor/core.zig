@@ -126,7 +126,8 @@ pub const Store = struct {
         mlx: mlx.mlx_array,
         /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
         /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
-        mapped: struct { payload: ?*anyopaque, release: MappedRelease, owned: bool = false },
+        /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
+        mapped: struct { payload: ?*anyopaque, release: MappedRelease, owned: bool = false, slab: ?*MappedSlab = null },
         /// A buffer the engine holds for the process (`counterPage`): never released, never written in place.
         held,
         /// A place in the arena's D97 region (`beginNarrow` / `beginWide`): scratch from the scratch region (`len` bytes
@@ -149,6 +150,19 @@ const Range = struct { ptr: usize, len: usize };
 
 /// Gives back a mapping the engine wrapped. Called once, on the inference thread.
 pub const MappedRelease = *const fn (?*anyopaque) callconv(.c) void;
+
+/// A shared page-aligned mapping wrapped ONCE as a single `metal.Buffer`, backing many sub-allocated
+/// weight tensors (`wrapMappedSlice` / `moveToMappedSlice`) without per-tensor `MTLBuffer` creation.
+/// Created with `refs = 1` for the builder; each sub-allocated `Store` retains one reference until
+/// its last GPU pass finishes and `freeAlias` calls `releaseMappedSlab`.
+pub const MappedSlab = struct {
+    buffer: metal.Buffer,
+    ptr: [*]u8,
+    len: usize,
+    payload: ?*anyopaque,
+    release_fn: MappedRelease,
+    refs: std.atomic.Value(usize) = .init(1),
+};
 
 pub const Tensor = struct {
     store: *Store,
@@ -1081,10 +1095,14 @@ fn freeAlias(s: *State, store: *Store) void {
         .pool, .held, .dry, .arena => unreachable,
         .mlx => |kept| _ = mlx.mlx_array_free(kept),
         .mapped => |m| {
-            store.buffer.release();
-            s.stats.mapped_bytes -= store.len;
-            mapped_total.store(s.stats.mapped_bytes, .monotonic);
-            m.release(m.payload);
+            if (m.slab) |slab| {
+                releaseMappedSlab(slab);
+            } else {
+                store.buffer.release();
+                s.stats.mapped_bytes -= store.len;
+                mapped_total.store(s.stats.mapped_bytes, .monotonic);
+                m.release(m.payload);
+            }
         },
     }
     gpa.destroy(store);
@@ -2002,10 +2020,81 @@ pub fn wrapOwned(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyo
     return t;
 }
 
+/// Wraps a page-aligned mapping (`ptr[0..len]`) ONCE as a shared `MappedSlab` holding one `metal.Buffer`.
+/// Caller owns the initial ref (`refs = 1`) and releases it with `releaseMappedSlab` once sub-allocations are done.
+pub fn createMappedSlab(ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!*MappedSlab {
+    if (len == 0) return error.TensorShape;
+    const s = try st();
+    const buffer = try (try metal.device()).wrap(ptr, len);
+    const slab = gpa.create(MappedSlab) catch {
+        buffer.release();
+        return error.OutOfMemory;
+    };
+    slab.* = .{
+        .buffer = buffer,
+        .ptr = ptr,
+        .len = len,
+        .payload = payload,
+        .release_fn = release_fn,
+    };
+    s.stats.mapped_bytes += len;
+    mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    return slab;
+}
+
+/// Drops one reference on `slab`; when the last reference dies (after every GPU pass binding any tensor
+/// in `slab` has completed), releases its single `metal.Buffer`, subtracts `mapped_bytes`, and invokes `release_fn`.
+pub fn releaseMappedSlab(slab: *MappedSlab) void {
+    if (slab.refs.fetchSub(1, .acq_rel) != 1) return;
+    slab.buffer.release();
+    if (state) |*s| {
+        s.stats.mapped_bytes -= slab.len;
+        mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    }
+    const payload = slab.payload;
+    const release_fn = slab.release_fn;
+    gpa.destroy(slab);
+    release_fn(payload);
+}
+
+/// A tensor over `[offset .. offset + nbytes]` inside an existing `MappedSlab`: shares `slab`'s single
+/// `metal.Buffer` via `Store.at = offset` (`Tensor.offset == 0`) and retains one slab ref until freed.
+pub fn wrapMappedSlice(slab: *MappedSlab, offset: usize, dtype: Dtype, shape: []const c_int) Error!*Tensor {
+    _ = try st();
+    const t = try box();
+    errdefer unbox(t);
+    try setShape(t, shape);
+    t.dtype = dtype;
+    t.offset = 0;
+    const len = @max(t.nbytes(), 1);
+    const end = std.math.add(usize, offset, len) catch return error.TensorShape;
+    if (end > slab.len) return error.TensorShape;
+    const store = gpa.create(Store) catch return error.OutOfMemory;
+    _ = slab.refs.fetchAdd(1, .monotonic);
+    store.* = .{
+        .buffer = slab.buffer,
+        .at = offset,
+        .ptr = slab.ptr + offset,
+        .len = len,
+        .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .slab = slab } },
+    };
+    t.store = store;
+    return t;
+}
+
 /// Moves the pool buffer under `t` into the mapping at `ptr` (`len` bytes, at least the store's), which the engine
 /// wraps as `wrapMapped` would: every tensor on the store reads the mapping from here on, and the pool takes its buffer
 /// back. For a weight a load built with an op, which would otherwise sit in the pool under every forward's cap.
 pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
+    return moveToMappedInner(t, ptr, len, payload, release_fn, false);
+}
+
+/// Like `moveToMapped`, assuming the caller already called `core.sync()` after all GPU ops producing `t`.
+pub fn moveToMappedSynced(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
+    return moveToMappedInner(t, ptr, len, payload, release_fn, true);
+}
+
+fn moveToMappedInner(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease, already_synced: bool) Error!void {
     const s = try st();
     if (!t.live) return refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
     const store = t.store;
@@ -2015,7 +2104,7 @@ pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, re
     // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
     takeBack();
     if (len < store.len) return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
-    try syncState(s);
+    if (!already_synced) try syncState(s);
     @memcpy(ptr[0..store.len], store.ptr[0..store.len]);
     const buffer = try (try metal.device()).wrap(ptr, len);
     const old = gpa.create(Store) catch {
@@ -2029,6 +2118,33 @@ pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, re
     store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
     s.stats.mapped_bytes += len;
     mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    dropStore(old);
+}
+
+/// Like `moveToMapped`, moving `t`'s pool store into `[offset .. offset + store.len]` of `slab`
+/// (sharing `slab`'s single `metal.Buffer`). When `already_synced` is true, skips redundant `syncState`.
+pub fn moveToMappedSlice(t: *Tensor, slab: *MappedSlab, offset: usize, already_synced: bool) Error!void {
+    const s = try st();
+    const store = t.store;
+    if (store.origin != .pool) return refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
+    if (t.twin.ctx != null or t.pending != null) return refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+    const end = std.math.add(usize, offset, store.len) catch return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
+    if (end > slab.len) return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
+    if (!already_synced) try syncState(s);
+    const dst = slab.ptr + offset;
+    @memcpy(dst[0..store.len], store.ptr[0..store.len]);
+    const old = gpa.create(Store) catch return error.OutOfMemory;
+    old.* = store.*;
+    old.refs = 1;
+    _ = slab.refs.fetchAdd(1, .monotonic);
+    store.* = .{
+        .buffer = slab.buffer,
+        .at = offset,
+        .ptr = dst,
+        .len = store.len,
+        .refs = store.refs,
+        .origin = .{ .mapped = .{ .payload = slab.payload, .release = slab.release_fn, .slab = slab } },
+    };
     dropStore(old);
 }
 

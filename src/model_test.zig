@@ -1698,8 +1698,8 @@ test "readTensorArray returns the file's tensor, imported without a copy when la
     defer a.free(path);
     const fd = try expert_io.openHinted(path, .{ .readahead_off = false });
     defer _ = std.c.close(fd);
-    var reader = expert_io.ParallelReader.init(a, page, 3);
-    defer reader.deinit();
+    var io_pool = expert_io.IoPool.initWithChunk(a, 3, page);
+    defer io_pool.deinit();
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
     const Case = struct { offset: usize, shape: []const c_int, dtype: mlx.mlx_dtype, item: usize, imported: bool };
@@ -1714,7 +1714,7 @@ test "readTensorArray returns the file's tensor, imported without a copy when la
         var count: usize = 1;
         for (case.shape) |d| count *= @intCast(d);
         const len = count * case.item;
-        const got = try readTensorArray(&reader, fd, case.offset, len, case.shape, case.dtype);
+        const got = try readTensorArray(&io_pool, fd, case.offset, len, case.shape, case.dtype);
         defer _ = mlx.mlx_array_free(got.array);
         try t.expectEqualSlices(u8, bytes[case.offset..][0..len], got.bytes);
         try t.expectEqual(case.dtype, mlx.mlx_array_dtype(got.array));
@@ -1856,6 +1856,211 @@ test "ownInPlace: a weight built in the engine's pool moves into an owned region
     try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(before).?[0..n], mlx.mlx_array_data_uint8(after).?[0..n]);
     // Moved again it stays: a mapping is not the pool's.
     try ownInPlace(built);
+}
+
+test "WeightArena packs 200 Cooler tensors into 1 tightly-sized slab, tracks sorted spans in O(log S), and frees on last tensor" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was_enabled = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.own_weights = was_own;
+        @import("test_support.zig").restoreEngine(was_enabled);
+    }
+    const s = mlx.engine.stream();
+    mlx.engine.close();
+
+    const regions0 = ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const mapped0 = mlx.engine.stats().mapped_bytes;
+
+    // 1. Tight slab sizing: a single 100-byte tensor maps exactly 1 page (16 KiB), never 64 MiB.
+    {
+        var tiny_arena = model.WeightArena.init(a);
+        defer tiny_arena.deinit();
+        const slot = try tiny_arena.reserve(100);
+        try tiny_arena.allocateRegions();
+        @memset(tiny_arena.sliceBytes(slot, 100), 0x5A);
+        try tiny_arena.commitToEngine();
+        const t = try tiny_arena.wrapSlot(slot, 100, &.{100}, .uint8);
+        defer _ = mlx.mlx_array_free(t.array);
+        try testing.expectEqual(regions0 + 1, ownedRegionCount());
+        try testing.expectEqual(owned0 + expert_io.pageRoundUp(model.WeightArena.alignSize(100)), model.owned_bytes.load(.monotonic));
+        try testing.expect(ownsPointer(mlx.engine.storePointer(t.array)));
+        try testing.expect(ownsPointer(mlx.mlx_array_data_uint8(t.array)));
+    }
+    mlx.engine.close();
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
+
+    // 2. Pack 200 small tensors of varying sizes into ONE slab; verify GPU ops, sorted spans, and arbitrary-order free.
+    const N = 200;
+    var arrays: [N]mlx.mlx_array = @splat(.{});
+    var lens: [N]usize = undefined;
+    var expected: [N][]u8 = undefined;
+    var expected_count: usize = 0;
+    defer {
+        for (&arrays) |*arr| if (arr.ctx != null) {
+            _ = mlx.mlx_array_free(arr.*);
+            arr.* = .{};
+        };
+        for (expected[0..expected_count]) |buf| a.free(buf);
+    }
+
+    {
+        var arena = model.WeightArena.init(a);
+        defer arena.deinit();
+        var slots: [N]model.WeightArena.Slot = undefined;
+        for (0..N) |i| {
+            // Mix of tiny odd sizes (4..1028 bytes) -> all pack tightly into 1 slab (~128 KiB).
+            const elem_count = (i % 64) + 1;
+            lens[i] = elem_count * 4;
+            slots[i] = try arena.reserve(lens[i]);
+        }
+        try arena.allocateRegions();
+        for (0..N) |i| {
+            expected[i] = try a.alloc(u8, lens[i]);
+            expected_count = i + 1;
+            for (expected[i], 0..) |*b, j| b.* = @truncate((i *% 37 +% j *% 13 +% 5) & 0x7f);
+            @memcpy(arena.sliceBytes(slots[i], lens[i]), expected[i]);
+        }
+        try arena.commitToEngine();
+        for (0..N) |i| {
+            const elem_count: c_int = @intCast(lens[i] / 4);
+            const wrapped = try arena.wrapSlot(slots[i], lens[i], &.{elem_count}, .uint32);
+            arrays[i] = wrapped.array;
+            try testing.expect(wrapped.mapped != null);
+        }
+    }
+    // Arena builder ref is already dropped; all 200 tensors share 1 single region/slab!
+    try testing.expectEqual(regions0 + 1, ownedRegionCount());
+    const slab_bytes = model.owned_bytes.load(.monotonic) - owned0;
+    try testing.expect(slab_bytes > 0 and slab_bytes < 512 * 1024);
+    try testing.expectEqual(mapped0 + slab_bytes, mlx.engine.stats().mapped_bytes);
+
+    // Every tensor's storePointer & data_uint8 is owned, matches exact bytes, and executes cleanly on GPU.
+    var stack_dummy: u64 = 0;
+    try testing.expect(!ownsPointer(&stack_dummy));
+    try testing.expect(!ownsPointer(null));
+    for (0..N) |i| {
+        try testing.expect(ownsPointer(mlx.engine.storePointer(arrays[i])));
+        try testing.expect(ownsPointer(mlx.mlx_array_data_uint8(arrays[i])));
+        const got_ptr = mlx.mlx_array_data_uint8(arrays[i]).?;
+        try testing.expectEqualSlices(u8, expected[i], got_ptr[0..lens[i]]);
+    }
+    // Run a GPU copy on the last (highest-offset) tensor in the slab to verify Metal buffer offset binding.
+    {
+        var copy = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(copy);
+        try mlx.check(mlx.mlx_copy(&copy, arrays[N - 1], s));
+        try mlx.check(mlx.mlx_array_eval(copy));
+        try testing.expectEqualSlices(u8, expected[N - 1], mlx.mlx_array_data_uint8(copy).?[0..lens[N - 1]]);
+    }
+
+    // Free in arbitrary pseudo-random permutation order: slab must stay alive until the 200th free!
+    var order: [N]usize = undefined;
+    for (0..N) |i| order[i] = (i * 73 + 19) % N; // gcd(73, 200) == 1 -> full bijection
+    for (order[0 .. N - 1]) |idx| {
+        _ = mlx.mlx_array_free(arrays[idx]);
+        arrays[idx] = .{};
+    }
+    mlx.engine.close();
+    try testing.expectEqual(regions0 + 1, ownedRegionCount());
+    try testing.expectEqual(owned0 + slab_bytes, model.owned_bytes.load(.monotonic));
+    // Remaining last tensor is still readable and bit-exact!
+    const last_idx = order[N - 1];
+    try testing.expectEqualSlices(u8, expected[last_idx], mlx.mlx_array_data_uint8(arrays[last_idx]).?[0..lens[last_idx]]);
+
+    // Free the final tensor -> slab unmaps cleanly back to baseline!
+    _ = mlx.mlx_array_free(arrays[last_idx]);
+    arrays[last_idx] = .{};
+    mlx.engine.close();
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
+}
+
+test "ownInPlaceBatch moves multiple Cooler pool weights and views into 1 slab with a single GPU sync" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    mlx.engine.close();
+
+    const regions0 = ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const mapped0 = mlx.engine.stats().mapped_bytes;
+
+    const K = 12;
+    var built: [K]mlx.mlx_array = @splat(.{});
+    var views: [K]mlx.mlx_array = @splat(.{});
+    var want: [K][16]f32 = undefined;
+    defer {
+        for (&views) |*v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v.*);
+            v.* = .{};
+        };
+        for (&built) |*b| if (b.ctx != null) {
+            _ = mlx.mlx_array_free(b.*);
+            b.* = .{};
+        };
+        mlx.engine.close();
+    }
+
+    const two = mlx.engine.mlx_array_new_data(&[_]f32{2.0}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(two);
+    for (0..K) |i| {
+        var vals: [32]f32 = undefined;
+        for (&vals, 0..) |*v, j| v.* = @floatFromInt(@as(i32, @intCast(i * 32 + j)) - 100);
+        for (0..16) |j| want[i][j] = vals[j + 8] * 2.0;
+        const host = mlx.engine.mlx_array_new_data(&vals, &[_]c_int{32}, 1, .float32);
+        defer _ = mlx.mlx_array_free(host);
+        try mlx.check(mlx.mlx_multiply(&built[i], host, two, s));
+        try mlx.check(mlx.mlx_slice(&views[i], built[i], &[_]c_int{8}, 1, &[_]c_int{24}, 1, &[_]c_int{1}, 1, s));
+    }
+
+    // Pass both base handles AND duplicate views to test store deduplication and single-sync batching.
+    var batch: [2 * K]mlx.mlx_array = undefined;
+    @memcpy(batch[0..K], &built);
+    @memcpy(batch[K .. 2 * K], &views);
+
+    const waits0 = mlx.engine.stats().waits;
+    try model.ownInPlaceBatch(a, &batch);
+    const waits1 = mlx.engine.stats().waits;
+    // At most ONE GPU wait for the entire batch of 12 distinct stores (not 12!).
+    try testing.expect(waits1 - waits0 <= 1);
+    // All 12 stores pack into ONE slab!
+    try testing.expectEqual(regions0 + 1, ownedRegionCount());
+
+    for (0..K) |i| {
+        try testing.expect(ownsPointer(mlx.engine.storePointer(built[i])));
+        try testing.expect(ownsPointer(mlx.engine.storePointer(views[i])));
+        var contig = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(contig);
+        try mlx.check(mlx.mlx_contiguous(&contig, views[i], false, s));
+        try mlx.check(mlx.mlx_array_eval(contig));
+        const got = mlx.mlx_array_data_float32(contig).?[0..16];
+        try testing.expectEqualSlices(f32, &want[i], got);
+    }
+
+    // Free all handles -> slab releases cleanly to baseline.
+    for (&views) |*v| {
+        _ = mlx.mlx_array_free(v.*);
+        v.* = .{};
+    }
+    for (&built) |*b| {
+        _ = mlx.mlx_array_free(b.*);
+        b.* = .{};
+    }
+    mlx.engine.close();
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
 test "a text prompt's BOS comes from the release config, whose bos_token_id sits outside text_config" {

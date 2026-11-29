@@ -143,10 +143,10 @@ pub fn fileArray(a: std.mem.Allocator, path: []const u8, rows: usize, cols: usiz
     const fd = std.c.open(z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.CaptureFileMissing;
     defer _ = std.c.close(fd);
-    var reader = host.expert_io.ParallelReader.init(a, host.expert_io.ParallelReader.default_chunk, host.expert_io.ParallelReader.default_workers);
-    defer reader.deinit();
+    var pool = host.expert_io.IoPool.init(a, host.expert_io.IoPool.default_workers);
+    defer pool.deinit();
     const shape = [_]c_int{ @intCast(rows), @intCast(cols) };
-    const t = try host.model.readTensorArray(&reader, fd, 0, rows * cols * itemsize, &shape, dtype);
+    const t = try host.model.readTensorArray(&pool, fd, 0, rows * cols * itemsize, &shape, dtype);
     return t.array;
 }
 

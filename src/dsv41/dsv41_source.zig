@@ -164,6 +164,10 @@ pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const Ch
     }
     if (matched_shards == 0) return error.NoWeightFiles;
 
+    const SlabEntry = struct { shard_idx: usize, file_offset: u64, nbytes: u64 };
+    var trunk_slab_entries: std.ArrayList(SlabEntry) = .empty;
+    defer trunk_slab_entries.deinit(allocator);
+
     var totals: [3]u64 = .{ 0, 0, 0 };
     var ragged: [3][ragged_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
     var banks: [3][bank_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
@@ -196,12 +200,47 @@ pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const Ch
                 banks[si_idx][slot] +|= bytes;
                 continue;
             }
+            if (engine and mine == .trunk) {
+                // On Cooler, `weights_where.loadWhereFromCatalog` packs `< large_threshold` tensors into
+                // 256B-aligned `WeightArena` slabs; rebuilt tensors (`widenF32`/`repeatRows`) get their own
+                // owned regions and `engram.qk` lives in the pool.
+                const in_slab = stored > 0 and stored < model.WeightArena.large_threshold;
+                if (in_slab) {
+                    try trunk_slab_entries.append(allocator, .{
+                        .shard_idx = si,
+                        .file_offset = entry.file_offset,
+                        .nbytes = stored,
+                    });
+                }
+                if (std.mem.endsWith(u8, key, ".engram.k_weight")) continue;
+                if (std.mem.endsWith(u8, key, ".engram.q_weight")) {
+                    totals[si_idx] +|= bytes;
+                    continue;
+                }
+                const built = bytes *| widening(key);
+                if (built != stored or !in_slab) {
+                    totals[si_idx] +|= if (built < floor) built else expert_io.pageRoundUp(built);
+                }
+                continue;
+            }
             if (std.mem.endsWith(u8, key, ".engram.q_weight")) {
                 totals[si_idx] +|= bytes;
                 continue;
             }
             totals[si_idx] +|= builtBytes(key, bytes, floor);
         }
+    }
+    if (engine and trunk_slab_entries.items.len > 0) {
+        std.mem.sort(SlabEntry, trunk_slab_entries.items, {}, struct {
+            fn lt(_: void, a: SlabEntry, b: SlabEntry) bool {
+                if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
+                return a.file_offset < b.file_offset;
+            }
+        }.lt);
+        var sizes = try allocator.alloc(u64, trunk_slab_entries.items.len);
+        defer allocator.free(sizes);
+        for (trunk_slab_entries.items, 0..) |e, i| sizes[i] = e.nbytes;
+        totals[@intFromEnum(Section.trunk)] +|= model.WeightArena.plannedMappedBytes(sizes);
     }
     for (0..3) |si_idx| {
         for (ragged[si_idx]) |b| totals[si_idx] +|= if (b > 0) expert_io.pageRoundUp(b) else 0;

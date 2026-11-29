@@ -51,6 +51,7 @@ pub fn loadWhereFromCatalog(
     const Pending = struct {
         fd_idx: u32,
         entry: *const catalog_mod.TensorEntry,
+        slot: ?model.WeightArena.Slot = null,
         region: ?*model.MappedRegion = null,
         host: ?[]u8 = null,
     };
@@ -100,37 +101,56 @@ pub fn loadWhereFromCatalog(
         }
     }.lt);
 
-    const floor = model.importFloor(mlx.engine.own_weights);
-    var reads: std.ArrayList(expert_io.BatchRead) = .empty;
-    defer reads.deinit(allocator);
-    try reads.ensureTotalCapacity(allocator, pending.items.len);
-    var total_bytes: u64 = 0;
+    const own = mlx.engine.own_weights;
+    const floor = model.importFloor(own);
+    var arena = model.WeightArena.init(allocator);
+    defer arena.deinit();
 
+    var total_bytes: u64 = 0;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
         if (nbytes == 0 or nbytes < floor) {
-            const host = try allocator.alloc(u8, @max(nbytes, 1));
-            p.host = host;
-            if (nbytes > 0) {
-                reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = host[0..nbytes] });
-            }
+            p.host = try allocator.alloc(u8, @max(nbytes, 1));
+        } else if (own and model.WeightArena.packsSize(nbytes)) {
+            p.slot = try arena.reserve(nbytes);
         } else {
-            const region = try model.ownedRegion(nbytes);
-            p.region = region;
-            reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = region.ptr[0..nbytes] });
+            p.region = try model.ownedRegion(nbytes);
         }
         total_bytes += nbytes;
     }
 
+    try arena.allocateRegions();
+
+    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+    defer reads.deinit(allocator);
+    try reads.ensureTotalCapacity(allocator, pending.items.len);
+    for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        if (nbytes == 0) continue;
+        const dst: []u8 = if (p.slot) |slot|
+            arena.sliceBytes(slot, nbytes)
+        else if (p.region) |region|
+            region.ptr[0..nbytes]
+        else
+            p.host.?[0..nbytes];
+        reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = dst });
+    }
+
     const read_t0 = load_clock.now();
-    try expert_io.preadBatch(allocator, reads.items, 8);
+    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+    defer io_pool.deinit();
+    try io_pool.readBatch(reads.items);
     load_clock.readDone(read_t0, total_bytes);
+
+    try arena.commitToEngine();
 
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
         var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
         const shape = p.entry.shapeCInt(&shape_buf);
-        const read = if (p.region) |region| blk: {
+        const read = if (p.slot) |slot|
+            try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
+        else if (p.region) |region| blk: {
             p.region = null;
             break :blk try model.wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
         } else blk: {

@@ -1549,177 +1549,201 @@ pub fn metadataString(header: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (v == .string) v.string else "";
 }
 
-/// Fills `window` (page-aligned, starting at the page-aligned file offset `start`) until file
-/// offset `end` is covered; the read may stop short of the last page at end of file.
-pub fn fillWindow(fd: std.c.fd_t, window: []u8, start: u64, end: u64) !void {
-    if (end <= start) return;
-    _ = io_util.checkedOffT(end, 0) orelse return error.FillReadFailed;
-    const want = end - start;
-    var done: usize = 0;
-    while (done < want) {
-        const off = io_util.checkedOffT(start, done) orelse return error.FillReadFailed;
-        const got = std.c.pread(fd, window[done..].ptr, window.len - done, off);
-        if (got < 0) {
-            if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
-            return error.FillReadFailed;
-        }
-        if (got == 0) return error.FillShortRead;
-        done += @intCast(got);
-    }
-}
-
-/// Reads byte ranges around the file cache (aligned `F_NOCACHE` reads into page-aligned scratch)
-/// and copies them out. A range longer than one chunk is split over `workers` threads, each
-/// reading its next chunk into its own scratch and copying it into place, so the SSD and the
-/// copies run in parallel. One instance per load: scratch is allocated on first use and reused.
-pub const ParallelReader = struct {
-    pub const default_chunk: usize = 16 << 20;
-    pub const default_workers: usize = 4;
-    const max_workers = 8;
-
-    allocator: std.mem.Allocator,
-    /// A multiple of the page size.
-    chunk: usize,
-    workers: usize,
-    scratch: [max_workers][]align(align_bytes) u8 = @splat(&.{}),
-
-    pub fn init(allocator: std.mem.Allocator, chunk: usize, workers: usize) ParallelReader {
-        return .{ .allocator = allocator, .chunk = chunk, .workers = std.math.clamp(workers, 1, max_workers) };
-    }
-
-    pub fn deinit(self: *ParallelReader) void {
-        for (&self.scratch) |*w| if (w.len != 0) {
-            self.allocator.free(w.*);
-            w.* = &.{};
-        };
-    }
-
-    fn window(self: *ParallelReader, slot: usize) ![]align(align_bytes) u8 {
-        if (self.scratch[slot].len == 0) self.scratch[slot] = try self.allocator.alignedAlloc(u8, std.mem.Alignment.fromByteUnits(align_bytes), self.chunk);
-        return self.scratch[slot];
-    }
-
-    /// `dst.len` bytes of `fd` at `offset` into `dst`.
-    pub fn fill(self: *ParallelReader, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
-        if (dst.len == 0) return;
-        const end = io_util.checkedOffT(offset, dst.len) orelse return error.FillReadFailed;
-        var job: Job = .{ .reader = self, .fd = fd, .dst = dst, .offset = offset, .start = pageRoundDown(offset), .end = @intCast(end) };
-        job.aligned_end = pageRoundUp(job.end);
-        job.chunks = std.math.divCeil(u64, job.aligned_end - job.start, self.chunk) catch unreachable;
-        const workers: usize = @intCast(@min(self.workers, job.chunks));
-        for (0..workers) |slot| _ = try self.window(slot);
-        var threads: [max_workers]std.Thread = undefined;
-        var spawned: usize = 0;
-        defer for (threads[0..spawned]) |th| th.join();
-        for (1..workers) |slot| {
-            threads[spawned] = std.Thread.spawn(.{}, Job.run, .{ &job, slot }) catch break;
-            spawned += 1;
-        }
-        job.run(0);
-        for (threads[0..spawned]) |th| th.join();
-        spawned = 0;
-        if (job.failed.load(.acquire)) return job.failure;
-    }
-
-    const Job = struct {
-        reader: *ParallelReader,
-        fd: std.c.fd_t,
-        dst: []u8,
-        offset: u64,
-        start: u64,
-        end: u64,
-        aligned_end: u64 = 0,
-        chunks: u64 = 0,
-        next: std.atomic.Value(u64) = .init(0),
-        failed: std.atomic.Value(bool) = .init(false),
-        failure: anyerror = error.FillReadFailed,
-
-        /// Claims chunks until none are left or a worker failed; `slot` is this worker's scratch.
-        fn run(self: *Job, slot: usize) void {
-            const scratch = self.reader.scratch[slot];
-            while (!self.failed.load(.acquire)) {
-                const k = self.next.fetchAdd(1, .monotonic);
-                if (k >= self.chunks) return;
-                const lo = self.start + k * self.reader.chunk;
-                const hi = @min(lo + self.reader.chunk, self.aligned_end);
-                fillWindow(self.fd, scratch[0..@intCast(hi - lo)], lo, @min(hi, self.end)) catch |err| {
-                    if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.failure = err;
-                    return;
-                };
-                const a = @max(lo, self.offset);
-                const b = @min(hi, self.end);
-                const n: usize = @intCast(b - a);
-                @memcpy(self.dst[@intCast(a - self.offset)..][0..n], scratch[@intCast(a - lo)..][0..n]);
-            }
-        }
-    };
-};
-
-/// One contiguous read target for `preadBatch`.
+/// One contiguous positioned read target for `IoPool` and `preadBatch`.
 pub const BatchRead = struct {
     fd: std.c.fd_t,
     offset: u64,
     dst: []u8,
 };
+pub const ReadOp = BatchRead;
 
-/// Executes a batch of positioned reads directly into their destination slices across up to `workers` threads,
-/// splitting reads larger than `chunk_bytes` so huge tensors parallelize too. Zero bounce buffers, zero per-tensor
-/// thread spawn/join.
-pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, workers_in: usize) !void {
-    if (reads.len == 0) return;
-    const chunk_bytes: usize = 16 << 20;
-    const max_workers: usize = 8;
+fn readOpLess(_: void, a: ReadOp, b: ReadOp) bool {
+    if (a.fd != b.fd) return a.fd < b.fd;
+    return a.offset < b.offset;
+}
 
-    var chunks: std.ArrayList(BatchRead) = .empty;
-    defer chunks.deinit(allocator);
-    try chunks.ensureTotalCapacity(allocator, reads.len);
-    for (reads) |r| {
-        if (r.dst.len == 0) continue;
-        _ = io_util.checkedOffT(r.offset, r.dst.len) orelse return error.FillReadFailed;
-        var pos: usize = 0;
-        while (pos < r.dst.len) {
-            const take = @min(r.dst.len - pos, chunk_bytes);
-            try chunks.append(allocator, .{
-                .fd = r.fd,
-                .offset = r.offset + pos,
-                .dst = r.dst[pos .. pos + take],
-            });
-            pos += take;
-        }
+/// Persistent worker pool for sequential offset-sorted direct `pread` batches (`io_util.readExact`).
+/// Sorts jobs by `(fd, offset)` for NVMe throughput, splits reads larger than `chunk_bytes` so huge
+/// tensors parallelize across workers, and reuses persistent helper threads across repeated batches
+/// with zero bounce copies and zero per-tensor thread spawning.
+/// Must not move in memory once `readBatch` / `readOne` has been called; call `deinit` to join workers.
+pub const IoPool = struct {
+    pub const default_chunk: usize = 16 << 20;
+    pub const default_workers: usize = 8;
+    pub const max_workers: usize = 8;
+
+    allocator: std.mem.Allocator,
+    max_threads: usize,
+    chunk_bytes: usize,
+    mu: std.Io.Mutex = .init,
+    cv: std.Io.Condition = .init,
+    threads: [max_workers - 1]std.Thread = undefined,
+    spawned: usize = 0,
+    quit: bool = false,
+
+    generation: u64 = 0,
+    active_helpers: usize = 0,
+    done_helpers: usize = 0,
+    items: []const ReadOp = &.{},
+    next: std.atomic.Value(usize) = .init(0),
+    failed: std.atomic.Value(bool) = .init(false),
+    err: anyerror = error.FillReadFailed,
+
+    chunks: std.ArrayList(ReadOp) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator, workers_in: usize) IoPool {
+        return initWithChunk(allocator, workers_in, default_chunk);
     }
-    if (chunks.items.len == 0) return;
 
-    const n_workers = @min(std.math.clamp(workers_in, 1, max_workers), chunks.items.len);
-    const State = struct {
-        items: []const BatchRead,
-        next: std.atomic.Value(usize) = .init(0),
-        failed: std.atomic.Value(bool) = .init(false),
-        err: anyerror = error.FillReadFailed,
+    pub fn initWithChunk(allocator: std.mem.Allocator, workers_in: usize, chunk_bytes_in: usize) IoPool {
+        const clamped = std.math.clamp(workers_in, 1, max_workers);
+        return .{
+            .allocator = allocator,
+            .max_threads = clamped - 1,
+            .chunk_bytes = @max(chunk_bytes_in, 1),
+        };
+    }
 
-        fn run(st: *@This()) void {
-            while (!st.failed.load(.acquire)) {
-                const idx = st.next.fetchAdd(1, .monotonic);
-                if (idx >= st.items.len) return;
-                const item = st.items[idx];
-                readExact(item.fd, item.dst, item.offset) catch |e| {
-                    if (st.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) st.err = e;
-                    return;
-                };
+    pub fn deinit(self: *IoPool) void {
+        if (self.spawned > 0) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            self.mu.lockUncancelable(io);
+            self.quit = true;
+            self.cv.broadcast(io);
+            self.mu.unlock(io);
+            for (self.threads[0..self.spawned]) |th| th.join();
+            self.spawned = 0;
+        }
+        self.chunks.deinit(self.allocator);
+    }
+
+    /// Reads `dst.len` bytes from `fd` at `offset` directly into `dst`, splitting huge reads across workers.
+    pub fn readOne(self: *IoPool, fd: std.c.fd_t, dst: []u8, offset: u64) !void {
+        if (dst.len == 0) return;
+        return self.readBatch(&.{.{ .fd = fd, .offset = offset, .dst = dst }});
+    }
+
+    /// Validates all `(offset, dst.len)` via `io_util.checkedOffT`, splits reads > `chunk_bytes`,
+    /// sorts all chunks by `(fd, offset)`, and reads directly into destination buffers across persistent workers.
+    pub fn readBatch(self: *IoPool, reads: []const ReadOp) !void {
+        if (reads.len == 0) return;
+        self.chunks.clearRetainingCapacity();
+        try self.chunks.ensureTotalCapacity(self.allocator, reads.len);
+        for (reads) |r| {
+            if (r.dst.len == 0) continue;
+            _ = io_util.checkedOffT(r.offset, r.dst.len) orelse return error.FillReadFailed;
+            var pos: usize = 0;
+            while (pos < r.dst.len) {
+                const take = @min(r.dst.len - pos, self.chunk_bytes);
+                try self.chunks.append(self.allocator, .{
+                    .fd = r.fd,
+                    .offset = r.offset + pos,
+                    .dst = r.dst[pos .. pos + take],
+                });
+                pos += take;
             }
         }
-    };
-    var st: State = .{ .items = chunks.items };
-    var threads: [max_workers]std.Thread = undefined;
-    var spawned: usize = 0;
-    defer for (threads[0..spawned]) |th| th.join();
-    for (1..n_workers) |_| {
-        threads[spawned] = std.Thread.spawn(.{}, State.run, .{&st}) catch break;
-        spawned += 1;
+        if (self.chunks.items.len == 0) return;
+
+        if (self.chunks.items.len > 1) {
+            std.mem.sort(ReadOp, self.chunks.items, {}, readOpLess);
+        }
+
+        if (self.chunks.items.len == 1 or self.max_threads == 0) {
+            for (self.chunks.items) |item| {
+                try readExact(item.fd, item.dst, item.offset);
+            }
+            return;
+        }
+
+        const want_helpers = @min(self.max_threads, self.chunks.items.len - 1);
+        const start_gen = self.generation;
+        while (self.spawned < want_helpers) {
+            const id = self.spawned;
+            self.threads[id] = std.Thread.spawn(.{ .stack_size = 128 * 1024 }, workerMain, .{ self, id, start_gen }) catch break;
+            self.spawned += 1;
+        }
+
+        const helpers = @min(self.spawned, want_helpers);
+        if (helpers == 0) {
+            for (self.chunks.items) |item| {
+                try readExact(item.fd, item.dst, item.offset);
+            }
+            return;
+        }
+
+        const io = std.Io.Threaded.global_single_threaded.io();
+        self.mu.lockUncancelable(io);
+        self.items = self.chunks.items;
+        self.next.store(0, .monotonic);
+        self.failed.store(false, .monotonic);
+        self.err = error.FillReadFailed;
+        self.active_helpers = helpers;
+        self.done_helpers = 0;
+        self.generation += 1;
+        self.cv.broadcast(io);
+        self.mu.unlock(io);
+
+        self.claimAndRun();
+
+        self.mu.lockUncancelable(io);
+        while (self.done_helpers < helpers) {
+            self.cv.wait(io, &self.mu) catch {};
+        }
+        self.active_helpers = 0;
+        self.items = &.{};
+        const failed = self.failed.load(.acquire);
+        const first_err = self.err;
+        self.mu.unlock(io);
+        if (failed) return first_err;
     }
-    st.run();
-    for (threads[0..spawned]) |th| th.join();
-    spawned = 0;
-    if (st.failed.load(.acquire)) return st.err;
+
+    fn claimAndRun(self: *IoPool) void {
+        const items = self.items;
+        while (!self.failed.load(.acquire)) {
+            const idx = self.next.fetchAdd(1, .monotonic);
+            if (idx >= items.len) return;
+            const item = items[idx];
+            readExact(item.fd, item.dst, item.offset) catch |e| {
+                if (self.failed.cmpxchgStrong(false, true, .acq_rel, .acquire) == null) self.err = e;
+                return;
+            };
+        }
+    }
+
+    fn workerMain(self: *IoPool, id: usize, start_gen: u64) void {
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var seen_gen: u64 = start_gen;
+        while (true) {
+            self.mu.lockUncancelable(io);
+            while (!self.quit and (self.generation == seen_gen or id >= self.active_helpers)) {
+                self.cv.wait(io, &self.mu) catch {};
+            }
+            if (self.quit) {
+                self.mu.unlock(io);
+                return;
+            }
+            seen_gen = self.generation;
+            self.mu.unlock(io);
+
+            self.claimAndRun();
+
+            self.mu.lockUncancelable(io);
+            self.done_helpers += 1;
+            if (self.done_helpers == self.active_helpers) {
+                self.cv.broadcast(io);
+            }
+            self.mu.unlock(io);
+        }
+    }
+};
+
+/// One-shot convenience wrapper over `IoPool` for callers without a long-lived pool instance.
+pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, workers_in: usize) !void {
+    if (reads.len == 0) return;
+    var pool = IoPool.init(allocator, workers_in);
+    defer pool.deinit();
+    return pool.readBatch(reads);
 }
 
 pub fn tensorRegion(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8) !TensorRegion {
@@ -2060,35 +2084,87 @@ test "expert io import active memory counts an aliased slab once" {
     try t.expect(delta < 2 * bytes);
 }
 
-test "parallel reader fills any range, across many chunks and workers and up to a partial last page" {
+test "IoPool reads out-of-order multi-shard jobs, splits large reads across persistent workers, and propagates errors cleanly" {
     const t = std.testing;
     var tmp = t.tmpDir(.{});
     defer tmp.cleanup();
     const page = pageSize();
-    const size = 9 * page + 123;
-    const bytes = try t.allocator.alloc(u8, size);
-    defer t.allocator.free(bytes);
-    for (bytes, 0..) |*byte, i| byte.* = @truncate(i *% 11 +% i / 263);
-    try tmp.dir.writeFile(t.io, .{ .sub_path = "shard.safetensors", .data = bytes });
+    const size_a = 9 * page + 123;
+    const size_b = 5 * page + 77;
+    const bytes_a = try t.allocator.alloc(u8, size_a);
+    defer t.allocator.free(bytes_a);
+    const bytes_b = try t.allocator.alloc(u8, size_b);
+    defer t.allocator.free(bytes_b);
+    for (bytes_a, 0..) |*byte, i| byte.* = @truncate(i *% 11 +% i / 263);
+    for (bytes_b, 0..) |*byte, i| byte.* = @truncate(i *% 29 +% i / 131 +% 7);
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "a.safetensors", .data = bytes_a });
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "b.safetensors", .data = bytes_b });
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(t.io, &path_buf);
-    const path = try std.fmt.allocPrintSentinel(t.allocator, "{s}/shard.safetensors", .{path_buf[0..path_len]}, 0);
-    defer t.allocator.free(path);
-    const fd = try openHinted(path, .{ .readahead_off = false });
-    defer _ = std.c.close(fd);
-    // One-page chunks: a 9-page file splits into up to ten chunks over the workers.
-    for ([_]usize{ 1, 3 }) |workers| {
-        var reader = ParallelReader.init(t.allocator, page, workers);
-        defer reader.deinit();
-        for ([_][2]usize{ .{ 0, 10 }, .{ 5, page }, .{ page - 4, 20 }, .{ 1, size - 1 }, .{ 3 * page + 7, 5 * page }, .{ 9 * page + 50, 73 } }) |case| {
+    const path_a = try std.fmt.allocPrintSentinel(t.allocator, "{s}/a.safetensors", .{path_buf[0..path_len]}, 0);
+    defer t.allocator.free(path_a);
+    const path_b = try std.fmt.allocPrintSentinel(t.allocator, "{s}/b.safetensors", .{path_buf[0..path_len]}, 0);
+    defer t.allocator.free(path_b);
+    const fda = try openHinted(path_a, .{ .readahead_off = false });
+    defer _ = std.c.close(fda);
+    const fdb = try openHinted(path_b, .{ .readahead_off = false });
+    defer _ = std.c.close(fdb);
+
+    // One-page chunks force splitting large reads across persistent workers and test reuse across batches.
+    for ([_]usize{ 1, 4 }) |workers| {
+        var pool = IoPool.initWithChunk(t.allocator, workers, page);
+        defer pool.deinit();
+
+        // Single-range reads of various sizes & alignments (including > chunk split reads).
+        for ([_][2]usize{ .{ 0, 10 }, .{ 5, page }, .{ page - 4, 20 }, .{ 1, size_a - 1 }, .{ 3 * page + 7, 5 * page }, .{ 9 * page + 50, 73 } }) |case| {
             const dst = try t.allocator.alloc(u8, case[1]);
             defer t.allocator.free(dst);
-            try reader.fill(fd, dst, case[0]);
-            try t.expectEqualSlices(u8, bytes[case[0]..][0..case[1]], dst);
+            try pool.readOne(fda, dst, case[0]);
+            try t.expectEqualSlices(u8, bytes_a[case[0]..][0..case[1]], dst);
         }
+
+        // Multi-shard deliberately out-of-order batch (both fds interleaved, descending offsets).
+        const d0 = try t.allocator.alloc(u8, 3 * page + 19);
+        defer t.allocator.free(d0);
+        const d1 = try t.allocator.alloc(u8, 2 * page + 5);
+        defer t.allocator.free(d1);
+        const d2 = try t.allocator.alloc(u8, 517);
+        defer t.allocator.free(d2);
+        const d3 = try t.allocator.alloc(u8, page + 33);
+        defer t.allocator.free(d3);
+        const ops = [_]ReadOp{
+            .{ .fd = fdb, .offset = 2 * page + 9, .dst = d1 },
+            .{ .fd = fda, .offset = 5 * page + 3, .dst = d0 },
+            .{ .fd = fdb, .offset = 17, .dst = d3 },
+            .{ .fd = fda, .offset = 0, .dst = d2 },
+        };
+        try pool.readBatch(&ops);
+        try t.expectEqualSlices(u8, bytes_a[5 * page + 3 ..][0..d0.len], d0);
+        try t.expectEqualSlices(u8, bytes_b[2 * page + 9 ..][0..d1.len], d1);
+        try t.expectEqualSlices(u8, bytes_a[0..d2.len], d2);
+        try t.expectEqualSlices(u8, bytes_b[17..][0..d3.len], d3);
+
+        // Verify sorting was applied internally to `pool.chunks`.
+        for (1..pool.chunks.items.len) |i| {
+            const prev = pool.chunks.items[i - 1];
+            const cur = pool.chunks.items[i];
+            try t.expect(prev.fd < cur.fd or (prev.fd == cur.fd and prev.offset <= cur.offset));
+        }
+
+        // Smaller batch after larger batch (exercises idle persistent workers staying asleep cleanly).
+        var tiny: [16]u8 = undefined;
+        try pool.readBatch(&.{ .{ .fd = fda, .offset = 0, .dst = tiny[0..8] }, .{ .fd = fdb, .offset = 0, .dst = tiny[8..16] } });
+        try t.expectEqualSlices(u8, bytes_a[0..8], tiny[0..8]);
+        try t.expectEqualSlices(u8, bytes_b[0..8], tiny[8..16]);
+
+        // Short read / EOF propagates cleanly without leaving the pool poisoned for subsequent reads.
         const past = try t.allocator.alloc(u8, 3 * page);
         defer t.allocator.free(past);
-        try t.expectError(error.FillShortRead, reader.fill(fd, past, size - page));
+        try t.expectError(error.FillShortRead, pool.readOne(fda, past, size_a - page));
+
+        // Pool remains healthy after an error.
+        try pool.readOne(fdb, tiny[0..16], 10);
+        try t.expectEqualSlices(u8, bytes_b[10..26], &tiny);
     }
 }
 
@@ -2164,7 +2240,7 @@ test "aliased PageSlab does not touch slab_bytes or unmap caller backing" {
     try std.testing.expectEqual(@as(u8, 0xA5), backing[0]);
 }
 
-test "expert io preadInto, FillPool, fillWindow, and ParallelReader reject off_t overflows" {
+test "expert io preadInto, FillPool, and IoPool reject off_t overflows" {
     const t = std.testing;
     var file = try TestFile.make(t.allocator, "bounds.bin", 4096, 0x42);
     defer file.deinit(t.allocator);
@@ -2194,21 +2270,18 @@ test "expert io preadInto, FillPool, fillWindow, and ParallelReader reject off_t
         try t.expectError(error.FillReadFailed, pool.run(&.{fd}, &plan));
     }
 
-    // 3. fillWindow rejects overflowing start/end without panicking.
-    const page = pageSize();
-    const win = try alignedDest(t.allocator, page);
-    defer t.allocator.free(win);
-    try t.expectError(error.FillReadFailed, fillWindow(fd, win, max_off - 4, max_off + 16));
-    try t.expectError(error.FillReadFailed, fillWindow(fd, win, std.math.maxInt(u64) - 8, std.math.maxInt(u64)));
+    // 3. IoPool rejects u64 and off_t overflows cleanly (single and batched).
+    var io_pool = IoPool.initWithChunk(t.allocator, 2, pageSize());
+    defer io_pool.deinit();
+    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, std.math.maxInt(u64) - 4));
+    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off));
+    try t.expectError(error.FillReadFailed, io_pool.readOne(fd, &dst, max_off - 4));
+    try t.expectError(error.FillReadFailed, io_pool.readBatch(&.{
+        .{ .fd = fd, .offset = 0, .dst = dst[0..8] },
+        .{ .fd = fd, .offset = max_off - 4, .dst = &dst },
+    }));
 
-    // 4. ParallelReader.fill rejects u64 and off_t overflows cleanly.
-    var reader = ParallelReader.init(t.allocator, page, 2);
-    defer reader.deinit();
-    try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, std.math.maxInt(u64) - 4));
-    try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, max_off));
-    try t.expectError(error.FillReadFailed, reader.fill(fd, &dst, max_off - 4));
-
-    // 5. coalesceSpans directly handles offset+len u64 overflow and next.len overflow without panicking.
+    // 4. coalesceSpans directly handles offset+len u64 overflow and next.len overflow without panicking.
     {
         const overflow_off = [_]FillSpan{
             .{ .file = 0, .offset = std.math.maxInt(u64) - 4, .len = 8, .dst = &dst },

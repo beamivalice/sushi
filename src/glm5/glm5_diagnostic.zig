@@ -182,20 +182,45 @@ pub fn loadWeightsFromCatalog(
 
     var result = model.Weights.init(allocator);
     errdefer result.deinit();
-    var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
-    defer reader.deinit();
+    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+    defer io_pool.deinit();
+
+    const ShardItem = struct {
+        entry: *const catalog_mod.TensorEntry,
+        shape: [catalog_mod.MAX_DIMS]c_int = @splat(0),
+        slot: ?model.WeightArena.Slot = null,
+        region: ?*model.MappedRegion = null,
+        host: ?[]u8 = null,
+    };
+
+    const own = mlx.engine.own_weights;
+    const floor = model.importFloor(own);
+    var shard_items: std.ArrayList(ShardItem) = .empty;
+    defer shard_items.deinit(allocator);
+    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+    defer reads.deinit(allocator);
 
     var bytes: u64 = 0;
     for (catalog.shards, 0..) |shard, si| {
         const tensors = catalog.shardTensors(@intCast(si));
-        var any_wanted = false;
-        for (tensors) |entry| {
-            if (entry.indexed and keepLoadKey(entry.name, layers, trunk_only, vision)) {
-                any_wanted = true;
-                break;
+        shard_items.clearRetainingCapacity();
+        for (tensors) |*entry| {
+            if (!entry.indexed or !keepLoadKey(entry.name, layers, trunk_only, vision)) continue;
+            switch (entry.wire_dtype) {
+                .f8_e4m3, .bf16, .f32, .f16, .u16, .u32 => {},
+                else => return error.UnsupportedGlmStorage,
             }
+            var shape_buf: [catalog_mod.MAX_DIMS]c_int = @splat(0);
+            for (0..entry.ndim) |i| {
+                if (entry.shape[i] == 0) return error.InvalidSafetensorsTensor;
+                shape_buf[i] = @intCast(entry.shape[i]);
+            }
+            bytes = try std.math.add(u64, bytes, entry.nbytes);
+            if (bytes > max_bytes) return error.GlmResidentBudgetExceeded;
+            if (result.get(entry.name) != null) return error.DuplicateGlmWeight;
+            try shard_items.append(allocator, .{ .entry = entry, .shape = shape_buf });
         }
-        if (!any_wanted) continue;
+        if (shard_items.items.len == 0) continue;
 
         const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
         defer allocator.free(path);
@@ -213,37 +238,102 @@ pub fn loadWeightsFromCatalog(
         defer _ = std.c.close(fd);
         expert_io.applyReadHints(fd, .{ .readahead_off = false });
 
-        for (tensors) |entry| {
-            if (!entry.indexed or !keepLoadKey(entry.name, layers, trunk_only, vision)) continue;
-            switch (entry.wire_dtype) {
-                .f8_e4m3, .bf16, .f32, .f16, .u16, .u32 => {},
-                else => return error.UnsupportedGlmStorage,
+        // Sort this shard's reads by `file_offset` for sequential NVMe throughput.
+        std.mem.sort(ShardItem, shard_items.items, {}, struct {
+            fn lt(_: void, a: ShardItem, b: ShardItem) bool {
+                return a.entry.file_offset < b.entry.file_offset;
             }
-            var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
-            for (0..entry.ndim) |i| {
-                if (entry.shape[i] == 0) return error.InvalidSafetensorsTensor;
-                shape_buf[i] = @intCast(entry.shape[i]);
+        }.lt);
+
+        var arena = model.WeightArena.init(allocator);
+        defer arena.deinit();
+        defer {
+            for (shard_items.items) |*it| {
+                if (it.region) |r| {
+                    model.destroyRegion(r);
+                    it.region = null;
+                }
+                if (it.host) |h| {
+                    allocator.free(h);
+                    it.host = null;
+                }
             }
-            bytes = try std.math.add(u64, bytes, entry.nbytes);
-            if (bytes > max_bytes) return error.GlmResidentBudgetExceeded;
-            const read = try model.readTensorArray(&reader, fd, entry.file_offset, @intCast(entry.nbytes), shape_buf[0..entry.ndim], entry.dtype);
-            const value = read.array;
-            errdefer _ = mlx.mlx_array_free(value);
-            const raw = read.bytes;
-            if (entry.wire_dtype == .f8_e4m3) {
+        }
+
+        for (shard_items.items) |*it| {
+            const nbytes: usize = @intCast(it.entry.nbytes);
+            if (nbytes == 0 or nbytes < floor) {
+                it.host = try allocator.alloc(u8, @max(nbytes, 1));
+            } else if (own and model.WeightArena.packsSize(nbytes)) {
+                it.slot = try arena.reserve(nbytes);
+            } else {
+                it.region = try model.ownedRegion(nbytes);
+            }
+        }
+        try arena.allocateRegions();
+
+        reads.clearRetainingCapacity();
+        try reads.ensureTotalCapacity(allocator, shard_items.items.len);
+        for (shard_items.items) |*it| {
+            const nbytes: usize = @intCast(it.entry.nbytes);
+            if (nbytes == 0) continue;
+            const dst: []u8 = if (it.slot) |slot|
+                arena.sliceBytes(slot, nbytes)
+            else if (it.region) |region|
+                region.ptr[0..nbytes]
+            else
+                it.host.?[0..nbytes];
+            reads.appendAssumeCapacity(.{ .fd = fd, .offset = it.entry.file_offset, .dst = dst });
+        }
+
+        try io_pool.readBatch(reads.items);
+
+        // Validate FP8 payloads directly from filled destination buffers before committing to Metal.
+        for (shard_items.items) |*it| {
+            const nbytes: usize = @intCast(it.entry.nbytes);
+            const raw: []const u8 = if (nbytes == 0)
+                &.{}
+            else if (it.slot) |slot|
+                arena.sliceBytes(slot, nbytes)
+            else if (it.region) |region|
+                region.ptr[0..nbytes]
+            else
+                it.host.?[0..nbytes];
+            if (it.entry.wire_dtype == .f8_e4m3) {
                 for (raw) |code| if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
-            } else if (std.mem.endsWith(u8, entry.name, ".weight_scale_inv")) {
-                if (entry.wire_dtype != .f32) return error.InvalidFp8Scale;
+            } else if (std.mem.endsWith(u8, it.entry.name, ".weight_scale_inv")) {
+                if (it.entry.wire_dtype != .f32) return error.InvalidFp8Scale;
                 const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
                 for (0..raw.len / 4) |i| {
                     const scale: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
                     if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
                 }
             }
-            if (result.get(entry.name) != null) return error.DuplicateGlmWeight;
-            const key = try allocator.dupe(u8, entry.name);
+        }
+
+        try arena.commitToEngine();
+
+        for (shard_items.items) |*it| {
+            const nbytes: usize = @intCast(it.entry.nbytes);
+            const shape = it.shape[0..it.entry.ndim];
+            const read = if (it.slot) |slot|
+                try arena.wrapSlot(slot, nbytes, shape, it.entry.dtype)
+            else if (it.region) |region| blk: {
+                it.region = null;
+                break :blk try model.wrapFilledRegion(region, nbytes, shape, it.entry.dtype);
+            } else blk: {
+                const host = it.host.?;
+                break :blk try model.wrapSmallHostBytes(host, nbytes, shape, it.entry.dtype);
+            };
+            var value = read.array;
+            errdefer if (value.ctx != null) {
+                _ = mlx.mlx_array_free(value);
+            };
+            if (result.get(it.entry.name) != null) return error.DuplicateGlmWeight;
+            const key = try allocator.dupe(u8, it.entry.name);
             errdefer allocator.free(key);
             try result.map.put(key, value);
+            value = .{};
         }
     }
 
@@ -258,10 +348,6 @@ pub fn loadWeightsFromCatalog(
         }
         return error.MissingIndexedGlmWeight;
     }
-    if (storedBytes(&result) > max_bytes) return error.GlmResidentBudgetExceeded;
-    // Filter ownership/vision/MTP before materializing any device allocation.
-    var values = result.map.valueIterator();
-    while (values.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
     return result;
 }
 

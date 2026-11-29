@@ -78,8 +78,9 @@ pub fn loadWeightsAndVisionFromCatalog(
     var weights = model.Weights.init(allocator);
     errdefer weights.deinit();
 
-    var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
-    defer reader.deinit();
+    var batch = BatchLoader.init(allocator, scratch, catalog.dir_path);
+    defer batch.deinit();
+
     var it = source.tensors.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
@@ -93,21 +94,17 @@ pub fn loadWeightsAndVisionFromCatalog(
                     flat = .{ meta.shape[0], try shapeProduct(meta.shape[1..]) };
                     meta.shape = &flat;
                 }
-                const arr = (try readDense(&reader, catalog.dir_path, meta, null)).array;
-                errdefer _ = mlx.mlx_array_free(arr);
-                try putWeight(&weights, allocator, key, arr);
+                try batch.addTensor(key, meta, null, .none);
             },
             .resident, .routed_expert => |kind| {
                 if (kind == .routed_expert and config.expert_streaming) continue;
-                var arr = (try readDense(&reader, catalog.dir_path, meta, null)).array;
-                errdefer _ = mlx.mlx_array_free(arr);
-                try putWeight(&weights, allocator, key, arr);
-                arr = .{};
+                try batch.addTensor(key, meta, null, .none);
             },
-            .fp8_weight => try loadFp8Weight(&reader, &weights, allocator, catalog.dir_path, key, meta, &source),
+            .fp8_weight => try batch.addFp8Pair(key, meta, &source),
         }
     }
 
+    try batch.finish(&weights);
     if (weights.count() == 0) return error.NoResidentMimoWeights;
     return weights;
 }
@@ -148,24 +145,24 @@ pub fn openCatalogMapped(allocator: Allocator, io: std.Io, model_dir: []const u8
 pub fn loadMtpWeightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !model.Weights {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var source = try sourceIndexFromCatalog(arena.allocator(), catalog);
+    const scratch = arena.allocator();
+    var source = try sourceIndexFromCatalog(scratch, catalog);
     var weights = model.Weights.init(allocator);
     errdefer weights.deinit();
-    var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
-    defer reader.deinit();
+    var batch = BatchLoader.init(allocator, scratch, catalog.dir_path);
+    defer batch.deinit();
     var it = source.tensors.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const meta = entry.value_ptr.*;
         if (!isMtpKey(key) or std.mem.endsWith(u8, key, ".weight_scale_inv")) continue;
         if (meta.dtype == .fp8_e4m3) {
-            try loadFp8Weight(&reader, &weights, allocator, catalog.dir_path, key, meta, &source);
+            try batch.addFp8Pair(key, meta, &source);
             continue;
         }
-        const arr = (try readDense(&reader, catalog.dir_path, meta, null)).array;
-        errdefer _ = mlx.mlx_array_free(arr);
-        try putWeight(&weights, allocator, key, arr);
+        try batch.addTensor(key, meta, null, .none);
     }
+    try batch.finish(&weights);
     return weights;
 }
 
@@ -213,9 +210,10 @@ pub fn mtpResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
 pub fn loadVisionWeightsIntoFromCatalog(weights: *model.Weights, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    var source = try sourceIndexFromCatalog(arena.allocator(), catalog);
-    var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
-    defer reader.deinit();
+    const scratch = arena.allocator();
+    var source = try sourceIndexFromCatalog(scratch, catalog);
+    var batch = BatchLoader.init(allocator, scratch, catalog.dir_path);
+    defer batch.deinit();
     var it = source.tensors.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
@@ -226,10 +224,9 @@ pub fn loadVisionWeightsIntoFromCatalog(weights: *model.Weights, allocator: std.
             flat = .{ meta.shape[0], try shapeProduct(meta.shape[1..]) };
             meta.shape = &flat;
         }
-        const arr = (try readDense(&reader, catalog.dir_path, meta, null)).array;
-        errdefer _ = mlx.mlx_array_free(arr);
-        try putWeight(weights, allocator, key, arr);
+        try batch.addTensor(key, meta, null, .none);
     }
+    try batch.finish(weights);
 }
 
 /// Uploads the checkpoint's vision tower (`visual.*`) as stored into `weights`.
@@ -758,32 +755,6 @@ fn countResidentBytes(source: *const SourceIndex, allocator: Allocator, config: 
     return (try countSplitBytes(source, allocator, config, false, false)).trunk;
 }
 
-/// The tensor as an MLX array in its stored dtype (or `as`), read around the file cache
-/// (`model.readTensorArray`). Caller frees `.array`; `.bytes` lives as long.
-fn readDense(reader: *expert_io.ParallelReader, model_dir: []const u8, meta: TensorMeta, as: ?mlx.mlx_dtype) !model.TensorArray {
-    const len_u64 = meta.data_end - meta.data_start;
-    const len = std.math.cast(usize, len_u64) orelse return error.SafetensorsShapeOverflow;
-    var shape: [4]c_int = undefined;
-    const shape_slice = try shapeForUpload(meta, &shape);
-    const dtype: mlx.mlx_dtype = as orelse switch (meta.dtype) {
-        .bf16 => .bfloat16,
-        .f16 => .float16,
-        .f32 => .float32,
-        .u16 => .uint16,
-        .u32 => .uint32,
-        else => return error.MimoTensorDtypeMismatch,
-    };
-    const path = try shardPath(reader.allocator, model_dir, meta.file);
-    defer reader.allocator.free(path);
-    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.MissingMimoShard;
-    defer _ = std.c.close(fd);
-    expert_io.applyReadHints(fd, .{ .readahead_off = false });
-    const absolute = std.math.add(u64, meta.data_base, meta.data_start) catch
-        return error.InvalidSafetensorsHeader;
-    return model.readTensorArray(reader, fd, absolute, len, shape_slice, dtype);
-}
-
 fn shapeForUpload(meta: TensorMeta, shape: *[4]c_int) ![]const c_int {
     if (meta.shape.len == 0 or meta.shape.len > shape.len)
         return error.MimoTensorShapeMismatch;
@@ -793,18 +764,26 @@ fn shapeForUpload(meta: TensorMeta, shape: *[4]c_int) ![]const c_int {
     return shape[0..meta.shape.len];
 }
 
-/// A NaN code, or a scale whose largest product leaves bf16 (the prefill
-/// scratch `fp8_block.dequantize` writes), is a broken checkpoint.
-fn validateFp8Payload(codes: []const u8, scales: []const u8) !void {
+fn validateFp8Codes(codes: []const u8) !void {
     for (codes) |code| {
         if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
     }
+}
+
+fn validateFp8Scales(scales: []const u8) !void {
     if (scales.len % 4 != 0) return error.SafetensorsPayloadMismatch;
     const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
     for (0..scales.len / 4) |i| {
         const scale: f32 = @bitCast(std.mem.readInt(u32, scales[i * 4 ..][0..4], .little));
         if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
     }
+}
+
+/// A NaN code, or a scale whose largest product leaves bf16 (the prefill
+/// scratch `fp8_block.dequantize` writes), is a broken checkpoint.
+fn validateFp8Payload(codes: []const u8, scales: []const u8) !void {
+    try validateFp8Codes(codes);
+    try validateFp8Scales(scales);
 }
 
 fn putWeight(weights: *model.Weights, allocator: Allocator, key: []const u8, arr: mlx.mlx_array) !void {
@@ -814,39 +793,181 @@ fn putWeight(weights: *model.Weights, allocator: Allocator, key: []const u8, arr
     try weights.map.put(owned_key, arr);
 }
 
-/// The codes and their tile scales as stored, under `{base}.weight` and
-/// `{base}.scales`; a QKV keeps its rank-local rows (the forward splits them).
-fn loadFp8Weight(
-    reader: *expert_io.ParallelReader,
-    weights: *model.Weights,
-    allocator: Allocator,
-    model_dir: []const u8,
-    key: []const u8,
-    meta: TensorMeta,
-    source: *const SourceIndex,
-) !void {
-    const scale_name = try scaleKey(allocator, key);
-    defer allocator.free(scale_name);
-    const scale_meta = source.tensors.get(scale_name) orelse return error.MissingFp8Scale;
-    const codes = try readDense(reader, model_dir, meta, .uint8);
-    var w = codes.array;
-    errdefer if (w.ctx != null) {
-        _ = mlx.mlx_array_free(w);
-    };
-    const scales = try readDense(reader, model_dir, scale_meta, null);
-    var sc = scales.array;
-    errdefer if (sc.ctx != null) {
-        _ = mlx.mlx_array_free(sc);
-    };
-    try validateFp8Payload(codes.bytes, scales.bytes);
+/// Opens each referenced MiMo shard ONCE, sorts all tensor reads by `(shard_fd, file_offset)`,
+/// reads directly into target buffers via one `expert_io.IoPool` batch (zero bounce copies),
+/// validates FP8 codes/scales, and installs weights into `model.Weights`.
+const BatchLoader = struct {
+    const ValidateKind = enum { none, fp8_codes, fp8_scales };
 
-    try putWeight(weights, allocator, key, w);
-    w = .{};
-    const sc_key = try std.fmt.allocPrint(allocator, "{s}.scales", .{fp8Base(key)});
-    defer allocator.free(sc_key);
-    try putWeight(weights, allocator, sc_key, sc);
-    sc = .{};
-}
+    const Item = struct {
+        fd_idx: u32,
+        offset: u64,
+        len: usize,
+        out_key: []const u8,
+        shape: [4]c_int,
+        ndim: u8,
+        dtype: mlx.mlx_dtype,
+        validate: ValidateKind,
+        slot: ?model.WeightArena.Slot = null,
+        region: ?*model.MappedRegion = null,
+        host: ?[]u8 = null,
+    };
+
+    allocator: Allocator,
+    scratch: Allocator,
+    model_dir: []const u8,
+    shard_fds: std.StringHashMapUnmanaged(u32) = .empty,
+    open_fds: std.ArrayList(std.c.fd_t) = .empty,
+    items: std.ArrayList(Item) = .empty,
+
+    fn init(allocator: Allocator, scratch: Allocator, model_dir: []const u8) BatchLoader {
+        return .{ .allocator = allocator, .scratch = scratch, .model_dir = model_dir };
+    }
+
+    fn deinit(self: *BatchLoader) void {
+        for (self.items.items) |*it| {
+            if (it.region) |r| model.destroyRegion(r);
+            if (it.host) |h| self.allocator.free(h);
+        }
+        self.items.deinit(self.allocator);
+        for (self.open_fds.items) |fd| _ = std.c.close(fd);
+        self.open_fds.deinit(self.allocator);
+        self.shard_fds.deinit(self.allocator);
+    }
+
+    fn openShardOnce(self: *BatchLoader, shard_name: []const u8) !u32 {
+        if (self.shard_fds.get(shard_name)) |idx| return idx;
+        try self.open_fds.ensureUnusedCapacity(self.allocator, 1);
+        try self.shard_fds.ensureUnusedCapacity(self.allocator, 1);
+        const path = try shardPath(self.allocator, self.model_dir, shard_name);
+        defer self.allocator.free(path);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.MissingMimoShard;
+        expert_io.applyReadHints(fd, .{ .readahead_off = false });
+        const idx: u32 = @intCast(self.open_fds.items.len);
+        self.open_fds.appendAssumeCapacity(fd);
+        self.shard_fds.putAssumeCapacity(shard_name, idx);
+        return idx;
+    }
+
+    fn addTensor(self: *BatchLoader, out_key: []const u8, meta: TensorMeta, as: ?mlx.mlx_dtype, validate: ValidateKind) !void {
+        const len_u64 = meta.data_end - meta.data_start;
+        const len = std.math.cast(usize, len_u64) orelse return error.SafetensorsShapeOverflow;
+        var shape: [4]c_int = @splat(0);
+        const shape_slice = try shapeForUpload(meta, &shape);
+        const dtype: mlx.mlx_dtype = as orelse switch (meta.dtype) {
+            .bf16 => .bfloat16,
+            .f16 => .float16,
+            .f32 => .float32,
+            .u16 => .uint16,
+            .u32 => .uint32,
+            else => return error.MimoTensorDtypeMismatch,
+        };
+        const absolute = std.math.add(u64, meta.data_base, meta.data_start) catch
+            return error.InvalidSafetensorsHeader;
+        const fd_idx = try self.openShardOnce(meta.file);
+        try self.items.append(self.allocator, .{
+            .fd_idx = fd_idx,
+            .offset = absolute,
+            .len = len,
+            .out_key = out_key,
+            .shape = shape,
+            .ndim = @intCast(shape_slice.len),
+            .dtype = dtype,
+            .validate = validate,
+        });
+    }
+
+    fn addFp8Pair(self: *BatchLoader, key: []const u8, meta: TensorMeta, source: *const SourceIndex) !void {
+        const scale_name = try scaleKey(self.scratch, key);
+        const scale_meta = source.tensors.get(scale_name) orelse return error.MissingFp8Scale;
+        const sc_key = try std.fmt.allocPrint(self.scratch, "{s}.scales", .{fp8Base(key)});
+        try self.addTensor(key, meta, .uint8, .fp8_codes);
+        try self.addTensor(sc_key, scale_meta, null, .fp8_scales);
+    }
+
+    fn finish(self: *BatchLoader, weights: *model.Weights) !void {
+        if (self.items.items.len == 0) return;
+
+        std.mem.sort(Item, self.items.items, {}, struct {
+            fn lt(_: void, a: Item, b: Item) bool {
+                if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
+                return a.offset < b.offset;
+            }
+        }.lt);
+
+        const own = mlx.engine.own_weights;
+        const floor = model.importFloor(own);
+        var arena = model.WeightArena.init(self.allocator);
+        defer arena.deinit();
+
+        for (self.items.items) |*it| {
+            if (it.len == 0 or it.len < floor) {
+                it.host = try self.allocator.alloc(u8, @max(it.len, 1));
+            } else if (own and model.WeightArena.packsSize(it.len)) {
+                it.slot = try arena.reserve(it.len);
+            } else {
+                it.region = try model.ownedRegion(it.len);
+            }
+        }
+        try arena.allocateRegions();
+
+        var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+        defer reads.deinit(self.allocator);
+        try reads.ensureTotalCapacity(self.allocator, self.items.items.len);
+        for (self.items.items) |*it| {
+            if (it.len == 0) continue;
+            const dst: []u8 = if (it.slot) |slot|
+                arena.sliceBytes(slot, it.len)
+            else if (it.region) |region|
+                region.ptr[0..it.len]
+            else
+                it.host.?[0..it.len];
+            reads.appendAssumeCapacity(.{ .fd = self.open_fds.items[it.fd_idx], .offset = it.offset, .dst = dst });
+        }
+
+        var io_pool = expert_io.IoPool.init(self.allocator, expert_io.IoPool.default_workers);
+        defer io_pool.deinit();
+        try io_pool.readBatch(reads.items);
+
+        // Validate FP8 payloads directly from filled destination buffers before committing to Metal.
+        for (self.items.items) |*it| {
+            if (it.validate == .none) continue;
+            const raw: []const u8 = if (it.slot) |slot|
+                arena.sliceBytes(slot, it.len)
+            else if (it.region) |region|
+                region.ptr[0..it.len]
+            else
+                it.host.?[0..it.len];
+            switch (it.validate) {
+                .fp8_codes => try validateFp8Codes(raw),
+                .fp8_scales => try validateFp8Scales(raw),
+                .none => {},
+            }
+        }
+
+        try arena.commitToEngine();
+
+        for (self.items.items) |*it| {
+            const shape = it.shape[0..it.ndim];
+            const wrapped = if (it.slot) |slot|
+                try arena.wrapSlot(slot, it.len, shape, it.dtype)
+            else if (it.region) |region| blk: {
+                it.region = null;
+                break :blk try model.wrapFilledRegion(region, it.len, shape, it.dtype);
+            } else blk: {
+                const host = it.host.?;
+                break :blk try model.wrapSmallHostBytes(host, it.len, shape, it.dtype);
+            };
+            var arr = wrapped.array;
+            errdefer if (arr.ctx != null) {
+                _ = mlx.mlx_array_free(arr);
+            };
+            try putWeight(weights, self.allocator, it.out_key, arr);
+            arr = .{};
+        }
+    }
+};
 
 fn testFp8Bytes(allocator: Allocator, count: usize, code: u8) ![]u8 {
     const bytes = try allocator.alloc(u8, count);

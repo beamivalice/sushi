@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const core = @import("tensor/core.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
 const expert_quant = @import("expert_quant.zig");
@@ -489,6 +490,7 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
         fd_idx: u32,
         key: []u8,
         entry: *const catalog_mod.TensorEntry,
+        slot: ?WeightArena.Slot = null,
         region: ?*MappedRegion = null,
         host: ?[]u8 = null,
     };
@@ -540,37 +542,55 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
         }
     }.lt);
 
-    const floor = importFloor(mlx.engine.own_weights);
-    var reads: std.ArrayList(expert_io.BatchRead) = .empty;
-    defer reads.deinit(allocator);
-    try reads.ensureTotalCapacity(allocator, pending.items.len);
-    var total_bytes: u64 = 0;
+    const floor = importFloor(own);
+    var arena = WeightArena.init(allocator);
+    defer arena.deinit();
 
+    var total_bytes: u64 = 0;
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
         if (nbytes == 0 or nbytes < floor) {
-            const host = try allocator.alloc(u8, @max(nbytes, 1));
-            p.host = host;
-            if (nbytes > 0) {
-                reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = host[0..nbytes] });
-            }
+            p.host = try allocator.alloc(u8, @max(nbytes, 1));
+        } else if (own and WeightArena.packsSize(nbytes) and !isTransientLoadedTensor(p.key, p.entry.ndim, p.entry.dtype, fused_streaming)) {
+            p.slot = try arena.reserve(nbytes);
         } else {
-            const region = try ownedRegion(nbytes);
-            p.region = region;
-            reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = region.ptr[0..nbytes] });
+            p.region = try ownedRegion(nbytes);
         }
         total_bytes += nbytes;
     }
 
+    try arena.allocateRegions();
+
+    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+    defer reads.deinit(allocator);
+    try reads.ensureTotalCapacity(allocator, pending.items.len);
+    for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        if (nbytes == 0) continue;
+        const dst: []u8 = if (p.slot) |slot|
+            arena.sliceBytes(slot, nbytes)
+        else if (p.region) |region|
+            region.ptr[0..nbytes]
+        else
+            p.host.?[0..nbytes];
+        reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = dst });
+    }
+
     const read_t0 = load_clock.now();
-    try expert_io.preadBatch(allocator, reads.items, 8);
+    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+    defer io_pool.deinit();
+    try io_pool.readBatch(reads.items);
     load_clock.readDone(read_t0, total_bytes);
+
+    try arena.commitToEngine();
 
     for (pending.items) |*p| {
         const nbytes: usize = @intCast(p.entry.nbytes);
         var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
         const shape = p.entry.shapeCInt(&shape_buf);
-        const wrapped = if (p.region) |region| blk: {
+        const wrapped = if (p.slot) |slot|
+            try arena.wrapSlot(slot, nbytes, shape, p.entry.dtype)
+        else if (p.region) |region| blk: {
             p.region = null;
             break :blk try wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
         } else blk: {
@@ -651,9 +671,18 @@ pub fn loadSafetensorsFile(
     s: mlx.mlx_stream,
     load_vision: bool,
 ) !void {
-    var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
-    defer reader.deinit();
-    return loadSafetensorsFileMode(allocator, &reader, weights, path, s, load_vision, null, false, null);
+    var io_pool = expert_io.IoPool.init(allocator, expert_io.IoPool.default_workers);
+    defer io_pool.deinit();
+    return loadSafetensorsFileMode(allocator, &io_pool, weights, path, s, load_vision, null, false, null);
+}
+
+fn isTransientLoadedTensor(key_str: []const u8, ndim: usize, dtype: mlx.mlx_dtype, fused_streaming: bool) bool {
+    if (narrowsLoadedF16(key_str, ndim, dtype)) return true;
+    if (!fused_streaming) return false;
+    if (std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) return true;
+    if (arch_load.fusedStreamFoldsNorm(key_str)) return true;
+    if (std.mem.endsWith(u8, key_str, "conv1d.weight") and ndim == 3) return true;
+    return false;
 }
 
 fn putLoadedWeight(allocator: std.mem.Allocator, weights: *Weights, key: []const u8, value: mlx.mlx_array) !void {
@@ -686,39 +715,28 @@ pub fn importFloor(engine_weights: bool) usize {
     return if (engine_weights) 1 else model.import_min_bytes;
 }
 
-/// `len` bytes at `offset` as a `shape`/`dtype` array, read around the file cache with the read
-/// and copy of its chunks spread over several threads (`expert_io.ParallelReader`). A large tensor
-/// lands at offset 0 of an anonymous mapping MLX imports as its buffer: a view at an offset
-/// inside a buffer is not safe in this engine. Caller frees `array`.
-pub fn readTensorArray(reader: *expert_io.ParallelReader, fd: std.c.fd_t, offset: u64, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
+/// `len` bytes at `offset` as a `shape`/`dtype` array, read directly around the file cache via `expert_io.IoPool`
+/// (zero bounce copies, splitting huge tensors across persistent workers). Caller frees `array`.
+pub fn readTensorArray(pool: *expert_io.IoPool, fd: std.c.fd_t, offset: u64, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
     if (len == 0 or len < importFloor(mlx.engine.own_weights)) {
-        const host = try reader.allocator.alloc(u8, @max(len, 1));
-        defer reader.allocator.free(host);
-        try reader.fill(fd, host[0..len], offset);
-        // A load whose weights are the engine's makes its small tensors there too: MLX's would be imported at every use.
-        const array = if (mlx.engine.own_weights)
-            mlx.made(mlx.engine.mlx_array_new_data(host.ptr, shape.ptr, @intCast(shape.len), dtype)) catch return error.EngineWeightWrap
-        else
-            mlx.newData(host.ptr, shape, dtype) catch return error.OutOfMemory;
-        errdefer _ = mlx.mlx_array_free(array);
-        try mlx.check(mlx.mlx_array_eval(array));
-        return .{ .array = array, .bytes = if (len == 0) &.{} else mlx.mlx_array_data_uint8(array).?[0..len] };
+        const host = try pool.allocator.alloc(u8, @max(len, 1));
+        defer pool.allocator.free(host);
+        try pool.readOne(fd, host[0..len], offset);
+        return wrapSmallHostBytes(host, len, shape, dtype);
     }
     const region = try ownedRegion(len);
-    reader.fill(fd, region.ptr[0..len], offset) catch |err| {
+    pool.readOne(fd, region.ptr[0..len], offset) catch |err| {
         destroyRegion(region);
         return err;
     };
-    const ptr = region.ptr;
-    const wrapped = try wrapRegion(region, shape, dtype);
-    return .{ .array = wrapped.array, .bytes = mlx.mlx_array_data_uint8(wrapped.array).?[0..len], .mapped = if (wrapped.aliased) ptr else null };
+    return wrapFilledRegion(region, len, shape, dtype);
 }
 
 pub const MappedRegion = struct { ptr: [*]align(std.heap.page_size_min) u8, len: usize };
 
-/// Bytes of the live regions MLX holds as array buffers (`wrapOwned`), the weights sushi owns.
-
-const Span = struct { ptr: usize, len: usize };
+/// Sorted non-overlapping address spans of live owned mappings (`mmap` slabs and dedicated regions).
+/// Kept sorted by `lo` so `ownsPointer` and `unmapRegion` are O(log S) over ~4–64 slabs.
+const Span = struct { lo: usize, hi: usize };
 var span_lock: std.atomic.Value(bool) = .init(false);
 var spans: std.ArrayList(Span) = .empty;
 
@@ -726,11 +744,30 @@ fn lockSpans() void {
     while (span_lock.swap(true, .acquire)) std.atomic.spinLoopHint();
 }
 
-fn trackRegion(region: *const MappedRegion) void {
+fn spanLowerBound(items: []const Span, addr: usize) usize {
+    var lo: usize = 0;
+    var hi: usize = items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (items[mid].lo < addr) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+fn trackRegion(region: *const MappedRegion) !void {
+    const lo = @intFromPtr(region.ptr);
+    const hi = lo + region.len;
+    {
+        lockSpans();
+        defer span_lock.store(false, .release);
+        const idx = spanLowerBound(spans.items, lo);
+        try spans.insert(std.heap.c_allocator, idx, .{ .lo = lo, .hi = hi });
+    }
     _ = model.owned_bytes.fetchAdd(region.len, .monotonic);
-    lockSpans();
-    defer span_lock.store(false, .release);
-    spans.append(std.heap.c_allocator, .{ .ptr = @intFromPtr(region.ptr), .len = region.len }) catch {};
 }
 
 /// Does `ptr` lie inside a live owned region? A test helper and the load log's audit.
@@ -743,8 +780,20 @@ pub fn ownsPointer(ptr: ?*const anyopaque) bool {
     const at = @intFromPtr(ptr orelse return false);
     lockSpans();
     defer span_lock.store(false, .release);
-    for (spans.items) |sp| if (at >= sp.ptr and at < sp.ptr + sp.len) return true;
-    return false;
+    // Upper bound: first span with `lo > at`; candidate containing `at` is immediately before it.
+    var lo: usize = 0;
+    var hi: usize = spans.items.len;
+    while (lo < hi) {
+        const mid = lo + (hi - lo) / 2;
+        if (spans.items[mid].lo <= at) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == 0) return false;
+    const sp = spans.items[lo - 1];
+    return at >= sp.lo and at < sp.hi;
 }
 
 pub fn ownedRegionCount() usize {
@@ -752,6 +801,176 @@ pub fn ownedRegionCount() usize {
     defer span_lock.store(false, .release);
     return spans.items.len;
 }
+
+/// Packs many resident Cooler weight tensors into refcounted, page-aligned `core.MappedSlab`s
+/// (each = ONE `mmap` + ONE `MTLBuffer` + ONE entry in `spans`), with 256-byte aligned sub-allocations.
+/// Supports exact planned sizing (so a tiny test maps only 16 KiB while a multi-GB trunk packs into ~8–48 slabs
+/// with zero tail waste) as well as dynamic slab growth (1 MiB doubling up to `max_slab_bytes`).
+pub const WeightArena = struct {
+    pub const suballoc_align: usize = 256;
+    /// Tensors at or above this size get their own dedicated region so dropping huge load-time
+    /// weights (e.g. widened `head.weight` or decoded `kv_b_proj`) frees 100% of their pages immediately.
+    pub const large_threshold: usize = 16 << 20;
+    pub const max_slab_bytes: usize = 128 << 20;
+    pub const min_dynamic_slab: usize = 1 << 20;
+
+    pub const Slot = struct {
+        slab_idx: u32,
+        offset: usize,
+    };
+
+    const SlabEntry = struct {
+        planned_len: usize,
+        used: usize = 0,
+        region: ?*MappedRegion = null,
+        core_slab: ?*core.MappedSlab = null,
+    };
+
+    allocator: std.mem.Allocator,
+    slabs: std.ArrayList(SlabEntry) = .empty,
+    next_dynamic_cap: usize = min_dynamic_slab,
+
+    pub fn init(allocator: std.mem.Allocator) WeightArena {
+        return .{ .allocator = allocator };
+    }
+
+    pub fn deinit(self: *WeightArena) void {
+        for (self.slabs.items) |*s| {
+            if (s.core_slab) |cs| {
+                core.releaseMappedSlab(cs);
+                s.core_slab = null;
+                s.region = null;
+            } else if (s.region) |r| {
+                destroyRegion(r);
+                s.region = null;
+            }
+        }
+        self.slabs.deinit(self.allocator);
+    }
+
+    pub inline fn alignSize(nbytes: usize) usize {
+        return std.mem.alignForward(usize, @max(nbytes, 1), suballoc_align);
+    }
+
+    pub inline fn packsSize(nbytes: usize) bool {
+        return nbytes > 0 and nbytes < large_threshold;
+    }
+
+    /// Planned mode phase 1: reserve `nbytes` without mapping yet so every slab's exact size is known upfront.
+    pub fn reserve(self: *WeightArena, nbytes: usize) !Slot {
+        const aligned = alignSize(nbytes);
+        if (self.slabs.items.len > 0) {
+            const last_idx: u32 = @intCast(self.slabs.items.len - 1);
+            const last = &self.slabs.items[last_idx];
+            if (last.region == null and last.core_slab == null and last.used + aligned <= max_slab_bytes) {
+                const off = last.used;
+                last.used += aligned;
+                last.planned_len = last.used;
+                return .{ .slab_idx = last_idx, .offset = off };
+            }
+        }
+        const idx: u32 = @intCast(self.slabs.items.len);
+        try self.slabs.append(self.allocator, .{ .planned_len = aligned, .used = aligned });
+        return .{ .slab_idx = idx, .offset = 0 };
+    }
+
+    /// Planned mode phase 2: `mmap` every reserved slab at its exact page-rounded planned length.
+    pub fn allocateRegions(self: *WeightArena) !void {
+        for (self.slabs.items) |*s| {
+            if (s.region != null or s.core_slab != null) continue;
+            s.region = try ownedRegion(s.planned_len);
+        }
+    }
+
+    /// Returns the writable slice for `slot` (`nbytes` long) to fill via `IoPool` or `@memcpy`.
+    pub fn sliceBytes(self: *const WeightArena, slot: Slot, nbytes: usize) []u8 {
+        const s = &self.slabs.items[slot.slab_idx];
+        const base: [*]u8 = if (s.core_slab) |cs| cs.ptr else s.region.?.ptr;
+        return base[slot.offset..][0..nbytes];
+    }
+
+    /// Planned mode phase 3: register each slab ONCE in `spans` and wrap it ONCE as a Metal `MappedSlab`.
+    pub fn commitToEngine(self: *WeightArena) !void {
+        for (self.slabs.items) |*s| {
+            if (s.core_slab != null) continue;
+            const region = s.region orelse continue;
+            try trackRegion(region);
+            const cs = core.createMappedSlab(region.ptr, region.len, region, unmapRegion) catch {
+                unmapRegion(region);
+                s.region = null;
+                return error.EngineWeightWrap;
+            };
+            s.core_slab = cs;
+            s.region = null;
+        }
+    }
+
+    /// Dynamic mode (unknown upfront total): allocates from a live committed slab, growing slabs from 1 MiB up to `max_slab_bytes`.
+    pub fn allocDynamic(self: *WeightArena, nbytes: usize) !Slot {
+        const aligned = alignSize(nbytes);
+        if (self.slabs.items.len > 0) {
+            const last_idx: u32 = @intCast(self.slabs.items.len - 1);
+            const last = &self.slabs.items[last_idx];
+            if (last.core_slab) |cs| {
+                if (last.used + aligned <= cs.len) {
+                    const off = last.used;
+                    last.used += aligned;
+                    return .{ .slab_idx = last_idx, .offset = off };
+                }
+            }
+        }
+        const cap = @max(aligned, self.next_dynamic_cap);
+        const region = try ownedRegion(cap);
+        trackRegion(region) catch |err| {
+            destroyRegion(region);
+            return err;
+        };
+        const cs = core.createMappedSlab(region.ptr, region.len, region, unmapRegion) catch {
+            unmapRegion(region);
+            return error.EngineWeightWrap;
+        };
+        errdefer core.releaseMappedSlab(cs);
+        const idx: u32 = @intCast(self.slabs.items.len);
+        try self.slabs.append(self.allocator, .{ .planned_len = cs.len, .used = aligned, .core_slab = cs });
+        self.next_dynamic_cap = @min(self.next_dynamic_cap * 2, max_slab_bytes);
+        return .{ .slab_idx = idx, .offset = 0 };
+    }
+
+    pub fn slabOf(self: *const WeightArena, slot: Slot) *core.MappedSlab {
+        return self.slabs.items[slot.slab_idx].core_slab.?;
+    }
+
+    /// Wraps a filled `slot` in a committed slab as an evaluated `TensorArray`.
+    pub fn wrapSlot(self: *const WeightArena, slot: Slot, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
+        const cs = self.slabOf(slot);
+        const t = core.wrapMappedSlice(cs, slot.offset, dtype, shape) catch |e| {
+            log.err("[load] the engine could not wrap a slab weight: {s}\n", .{@errorName(e)});
+            return error.EngineWeightWrap;
+        };
+        const array = core.handle(t);
+        errdefer _ = mlx.mlx_array_free(array);
+        try mlx.check(mlx.mlx_array_eval(array));
+        const ptr = cs.ptr + slot.offset;
+        return .{ .array = array, .bytes = ptr[0..len], .mapped = ptr };
+    }
+
+    /// Computes exact total mapped bytes produced by planned slab packing of `sizes` (for byte bills).
+    pub fn plannedMappedBytes(sizes: []const u64) u64 {
+        var total: u64 = 0;
+        var cur: u64 = 0;
+        for (sizes) |nbytes| {
+            if (nbytes == 0) continue;
+            const aligned = std.mem.alignForward(u64, nbytes, suballoc_align);
+            if (cur > 0 and cur + aligned > max_slab_bytes) {
+                total += expert_io.pageRoundUp(cur);
+                cur = 0;
+            }
+            cur += aligned;
+        }
+        if (cur > 0) total += expert_io.pageRoundUp(cur);
+        return total;
+    }
+};
 
 /// A zeroed, page-rounded anonymous mapping of at least `len` bytes (a mapping cannot be empty).
 pub fn ownedRegion(len: usize) !*MappedRegion {
@@ -771,10 +990,67 @@ pub fn ownedRegion(len: usize) !*MappedRegion {
 pub fn ownInPlace(arr: mlx.mlx_array) !void {
     if (arr.ctx == null or !mlx.engine.isOurs(arr) or mlx.engine.isMapped(arr)) return;
     const region = try ownedRegion(mlx.engine.storeLen(arr));
-    trackRegion(region);
+    trackRegion(region) catch |err| {
+        destroyRegion(region);
+        return err;
+    };
     if (!mlx.engine.moveToMapped(arr, region.ptr, region.len, region, unmapRegion)) {
         unmapRegion(region);
         return error.EngineWeightWrap;
+    }
+}
+
+/// Moves a batch of Cooler pool-backed weights into tightly-sized `WeightArena` slab(s) with a single
+/// `core.sync()` upfront (deduplicating handles that share an underlying `core.Store`).
+pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_array) !void {
+    const Item = struct {
+        arr: mlx.mlx_array,
+        store_len: usize,
+        slot: ?WeightArena.Slot = null,
+    };
+    var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer seen.deinit(allocator);
+    var items: std.ArrayList(Item) = .empty;
+    defer items.deinit(allocator);
+
+    for (arrays) |arr| {
+        if (arr.ctx == null or !mlx.engine.isOurs(arr) or mlx.engine.isMapped(arr)) continue;
+        const gop = try seen.getOrPut(allocator, core.storeKey(arr));
+        if (gop.found_existing) continue;
+        try items.append(allocator, .{ .arr = arr, .store_len = core.of(arr).store.len });
+    }
+    if (items.items.len == 0) return;
+
+    // One GPU sync for the entire batch before copying pool bytes to mapped slabs.
+    core.sync() catch return error.EngineWeightWrap;
+
+    var arena = WeightArena.init(allocator);
+    defer arena.deinit();
+    for (items.items) |*it| {
+        if (WeightArena.packsSize(it.store_len)) {
+            it.slot = try arena.reserve(it.store_len);
+        }
+    }
+    try arena.allocateRegions();
+    try arena.commitToEngine();
+
+    for (items.items) |it| {
+        if (it.slot) |slot| {
+            core.moveToMappedSlice(core.of(it.arr), arena.slabOf(slot), slot.offset, true) catch |e| {
+                log.err("[load] the engine could not move a built weight into a slab: {s}\n", .{@errorName(e)});
+                return error.EngineWeightWrap;
+            };
+        } else {
+            const region = try ownedRegion(it.store_len);
+            trackRegion(region) catch |err| {
+                destroyRegion(region);
+                return err;
+            };
+            core.moveToMappedSynced(core.of(it.arr), region.ptr, region.len, region, unmapRegion) catch {
+                unmapRegion(region);
+                return error.EngineWeightWrap;
+            };
+        }
     }
 }
 
@@ -788,7 +1064,10 @@ pub fn destroyRegion(region: *MappedRegion) void {
 /// releases the region.
 fn wrapRegion(region: *MappedRegion, shape: []const c_int, dtype: mlx.mlx_dtype) !struct { array: mlx.mlx_array, aliased: bool } {
     const ptr = region.ptr;
-    trackRegion(region);
+    trackRegion(region) catch |err| {
+        destroyRegion(region);
+        return err;
+    };
     const array = if (mlx.engine.own_weights)
         mlx.engine.wrapMapped(ptr, shape, dtype, region, unmapRegion)
     else
@@ -824,13 +1103,14 @@ pub fn wrapOwned(held: *?*MappedRegion, shape: []const c_int, dtype: mlx.mlx_dty
 pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
     const region: *MappedRegion = @ptrCast(@alignCast(payload.?));
     _ = model.owned_bytes.fetchSub(region.len, .monotonic);
+    const lo = @intFromPtr(region.ptr);
     {
         lockSpans();
         defer span_lock.store(false, .release);
-        for (spans.items, 0..) |sp, i| if (sp.ptr == @intFromPtr(region.ptr)) {
-            _ = spans.swapRemove(i);
-            break;
-        };
+        const idx = spanLowerBound(spans.items, lo);
+        if (idx < spans.items.len and spans.items[idx].lo == lo) {
+            _ = spans.orderedRemove(idx);
+        }
     }
     destroyRegion(region);
 }
@@ -931,7 +1211,7 @@ fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str:
 /// `announce` names the shard in the log once its first tensor loads; a shard that loads nothing stays silent.
 fn loadSafetensorsFileMode(
     allocator: std.mem.Allocator,
-    reader: *expert_io.ParallelReader,
+    io_pool: *expert_io.IoPool,
     weights: *Weights,
     path: [*:0]const u8,
     s: mlx.mlx_stream,
@@ -946,7 +1226,7 @@ fn loadSafetensorsFileMode(
     const fused_streaming = streaming != null and streaming.?.layout == .bf16_fused;
     const drops_mtp = drop_mtp or (streaming != null and !streaming.?.keep_mtp);
     // Read here rather than through MLX's loader, whose descriptor cannot take F_NOCACHE:
-    // filtered tensors are never read, kept ones bypass the file cache (`readTensorArray`).
+    // filtered tensors are never read, kept ones bypass the file cache in offset-sorted order via `IoPool`.
     const fd = try expert_io.openHinted(std.mem.span(path), .{ .readahead_off = false });
     defer _ = std.c.close(fd);
     var header_arena = std.heap.ArenaAllocator.init(allocator);
@@ -954,18 +1234,97 @@ fn loadSafetensorsFileMode(
     const header_t0 = load_clock.now();
     const header = try safetensors.readHeaderFd(header_arena.allocator(), fd);
     load_clock.headersDone(header_t0);
+
+    const Pending = struct {
+        key: []u8,
+        entry: *const safetensors.HeaderEntry,
+        slot: ?WeightArena.Slot = null,
+        region: ?*MappedRegion = null,
+        host: ?[]u8 = null,
+    };
+    var pending: std.ArrayList(Pending) = .empty;
+    defer {
+        for (pending.items) |*p| {
+            allocator.free(p.key);
+            if (p.region) |r| destroyRegion(r);
+            if (p.host) |h| allocator.free(h);
+        }
+        pending.deinit(allocator);
+    }
+
     var pending_announce = announce;
-    for (header.entries) |entry| {
+    for (header.entries) |*entry| {
         var key_buf: [512]u8 = undefined;
         const key_str = loadedKey(entry.key, &key_buf, load_vision, streaming, drops_mtp, null) orelse continue;
         if (pending_announce) |name| {
             log.info("Loading {s}...\n", .{name});
             pending_announce = null;
         }
-        const t0 = load_clock.now();
-        const loaded = try readTensorArray(reader, fd, header.data_start + entry.offset, entry.nbytes, entry.shape, entry.dtype);
-        load_clock.readDone(t0, entry.nbytes);
-        try installLoadedTensor(allocator, weights, key_str, loaded.array, s, fused_streaming);
+        const key_owned = try allocator.dupe(u8, key_str);
+        errdefer allocator.free(key_owned);
+        try pending.append(allocator, .{ .key = key_owned, .entry = entry });
+    }
+    if (pending.items.len == 0) return;
+
+    std.mem.sort(Pending, pending.items, {}, struct {
+        fn lt(_: void, a: Pending, b: Pending) bool {
+            return a.entry.offset < b.entry.offset;
+        }
+    }.lt);
+
+    const own = mlx.engine.own_weights;
+    const floor = importFloor(own);
+    var arena = WeightArena.init(allocator);
+    defer arena.deinit();
+    var total_bytes: u64 = 0;
+
+    for (pending.items) |*p| {
+        const nbytes = p.entry.nbytes;
+        if (nbytes == 0 or nbytes < floor) {
+            p.host = try allocator.alloc(u8, @max(nbytes, 1));
+        } else if (own and WeightArena.packsSize(nbytes) and !isTransientLoadedTensor(p.key, p.entry.shape.len, p.entry.dtype, fused_streaming)) {
+            p.slot = try arena.reserve(nbytes);
+        } else {
+            p.region = try ownedRegion(nbytes);
+        }
+        total_bytes += nbytes;
+    }
+
+    try arena.allocateRegions();
+
+    var reads: std.ArrayList(expert_io.ReadOp) = .empty;
+    defer reads.deinit(allocator);
+    try reads.ensureTotalCapacity(allocator, pending.items.len);
+    for (pending.items) |*p| {
+        const nbytes = p.entry.nbytes;
+        if (nbytes == 0) continue;
+        const dst: []u8 = if (p.slot) |slot|
+            arena.sliceBytes(slot, nbytes)
+        else if (p.region) |region|
+            region.ptr[0..nbytes]
+        else
+            p.host.?[0..nbytes];
+        reads.appendAssumeCapacity(.{ .fd = fd, .offset = header.data_start + p.entry.offset, .dst = dst });
+    }
+
+    const t0 = load_clock.now();
+    try io_pool.readBatch(reads.items);
+    load_clock.readDone(t0, total_bytes);
+
+    try arena.commitToEngine();
+
+    for (pending.items) |*p| {
+        const nbytes = p.entry.nbytes;
+        const loaded = if (p.slot) |slot|
+            try arena.wrapSlot(slot, nbytes, p.entry.shape, p.entry.dtype)
+        else if (p.region) |region| blk: {
+            p.region = null;
+            break :blk try wrapFilledRegion(region, nbytes, p.entry.shape, p.entry.dtype);
+        } else blk: {
+            const host = p.host.?;
+            break :blk try wrapSmallHostBytes(host, nbytes, p.entry.shape, p.entry.dtype);
+        };
+        try installLoadedTensor(allocator, weights, p.key, loaded.array, s, fused_streaming);
     }
 }
 

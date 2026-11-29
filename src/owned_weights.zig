@@ -29,43 +29,55 @@ fn hostBytes(x: A, want: usize) ![]const u8 {
     return p[0..want];
 }
 
-fn parallelMemcpy(dst: []u8, src: []const u8) void {
-    const threshold: usize = 16 << 20;
-    if (dst.len < threshold) {
-        @memcpy(dst, src);
+/// Splits `[0..total)` across up to 8 worker threads when `total >= min_total`, falling back
+/// synchronously for the caller's slice and any unspawned tail if thread creation fails.
+fn parallelFor(
+    total: usize,
+    min_total: usize,
+    min_per_worker: usize,
+    ctx: anytype,
+    comptime runRange: fn (@TypeOf(ctx), usize, usize) void,
+) void {
+    if (total < min_total) {
+        runRange(ctx, 0, total);
         return;
     }
     const max_workers: usize = 8;
     const cpu = std.Thread.getCpuCount() catch 1;
-    const n_workers = @min(cpu, @min(max_workers, dst.len / (4 << 20)));
+    const n_workers = @min(cpu, @min(max_workers, total / min_per_worker));
     if (n_workers <= 1) {
-        @memcpy(dst, src);
+        runRange(ctx, 0, total);
         return;
     }
-    const Ctx = struct {
-        dst: []u8,
-        src: []const u8,
-        n_workers: usize,
-        fn run(c: *const @This(), w: usize) void {
-            const lo = (c.dst.len * w) / c.n_workers;
-            const hi = (c.dst.len * (w + 1)) / c.n_workers;
-            @memcpy(c.dst[lo..hi], c.src[lo..hi]);
+    const Ctx = @TypeOf(ctx);
+    const Runner = struct {
+        fn go(c: Ctx, n: usize, w: usize, total_len: usize) void {
+            const lo = (total_len * w) / n;
+            const hi = (total_len * (w + 1)) / n;
+            runRange(c, lo, hi);
         }
     };
-    const ctx: Ctx = .{ .dst = dst, .src = src, .n_workers = n_workers };
-    var threads: [max_workers]std.Thread = undefined;
+    var threads: [max_workers - 1]std.Thread = undefined;
     var spawned: usize = 0;
     defer for (threads[0..spawned]) |th| th.join();
     for (1..n_workers) |w| {
-        threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, w }) catch {
-            // Fall back synchronously for the unspawned tail.
-            const lo = (dst.len * w) / n_workers;
-            @memcpy(dst[lo..], src[lo..]);
+        threads[spawned] = std.Thread.spawn(.{}, Runner.go, .{ ctx, n_workers, w, total }) catch {
+            const lo = (total * w) / n_workers;
+            runRange(ctx, lo, total);
             break;
         };
         spawned += 1;
     }
-    ctx.run(0);
+    Runner.go(ctx, n_workers, 0, total);
+}
+
+fn parallelMemcpy(dst: []u8, src: []const u8) void {
+    const Ctx = struct { dst: []u8, src: []const u8 };
+    parallelFor(dst.len, 16 << 20, 4 << 20, Ctx{ .dst = dst, .src = src }, struct {
+        fn run(c: Ctx, lo: usize, hi: usize) void {
+            @memcpy(c.dst[lo..hi], c.src[lo..hi]);
+        }
+    }.run);
 }
 
 /// Bf16 `x` as f32 in an owned region, bit-equal to MLX's `astype`: the f32 bits are the bf16 bits shifted up.
@@ -78,36 +90,12 @@ pub fn widenF32(x: A) !?A {
     var region: ?*model.MappedRegion = try model.ownedRegion(n * 4);
     errdefer if (region) |r| model.destroyRegion(r);
     const dst = std.mem.bytesAsSlice(u32, region.?.ptr[0 .. n * 4]);
-    const threshold: usize = 4 << 20;
-    const cpu = std.Thread.getCpuCount() catch 1;
-    const n_workers = if (n < threshold) 1 else @min(cpu, @min(@as(usize, 8), n / (1 << 20)));
-    if (n_workers <= 1) {
-        for (dst, src) |*d, b| d.* = @as(u32, b) << 16;
-    } else {
-        const Ctx = struct {
-            dst: []align(1) u32,
-            src: []align(1) const u16,
-            n_workers: usize,
-            fn run(c: *const @This(), w: usize) void {
-                const lo = (c.dst.len * w) / c.n_workers;
-                const hi = (c.dst.len * (w + 1)) / c.n_workers;
-                for (c.dst[lo..hi], c.src[lo..hi]) |*d, b| d.* = @as(u32, b) << 16;
-            }
-        };
-        const ctx: Ctx = .{ .dst = dst, .src = src, .n_workers = n_workers };
-        var threads: [8]std.Thread = undefined;
-        var spawned: usize = 0;
-        defer for (threads[0..spawned]) |th| th.join();
-        for (1..n_workers) |w| {
-            threads[spawned] = std.Thread.spawn(.{}, Ctx.run, .{ &ctx, w }) catch {
-                const lo = (dst.len * w) / n_workers;
-                for (dst[lo..], src[lo..]) |*d, b| d.* = @as(u32, b) << 16;
-                break;
-            };
-            spawned += 1;
+    const Ctx = struct { dst: []align(1) u32, src: []align(1) const u16 };
+    parallelFor(n, 4 << 20, 1 << 20, Ctx{ .dst = dst, .src = src }, struct {
+        fn run(c: Ctx, lo: usize, hi: usize) void {
+            for (c.dst[lo..hi], c.src[lo..hi]) |*d, b| d.* = @as(u32, b) << 16;
         }
-        ctx.run(0);
-    }
+    }.run);
     return try model.wrapOwned(&region, mlx.getShape(x), .float32);
 }
 
@@ -125,7 +113,20 @@ pub fn repeatRows(scales: A, out: usize) !?A {
     var region: ?*model.MappedRegion = try model.ownedRegion(total);
     errdefer if (region) |r| model.destroyRegion(r);
     const dst = region.?.ptr[0..total];
-    for (0..blocks * 32) |r| @memcpy(dst[r * cols ..][0..cols], src[(r / 32) * cols ..][0..cols]);
+    const Ctx = struct { dst: []u8, src: []const u8, cols: usize };
+    const min_blocks = if (cols == 0) blocks + 1 else @max(@as(usize, 1), (4 << 20) / (32 * cols));
+    const blocks_per_worker = if (cols == 0) 1 else @max(@as(usize, 1), (1 << 20) / (32 * cols));
+    parallelFor(blocks, min_blocks, blocks_per_worker, Ctx{ .dst = dst, .src = src, .cols = cols }, struct {
+        fn run(c: Ctx, lo_block: usize, hi_block: usize) void {
+            for (lo_block..hi_block) |b| {
+                const src_row = c.src[b * c.cols ..][0..c.cols];
+                const base = b * 32;
+                for (0..32) |k| {
+                    @memcpy(c.dst[(base + k) * c.cols ..][0..c.cols], src_row);
+                }
+            }
+        }
+    }.run);
     return try model.wrapOwned(&region, &.{ @intCast(out), @intCast(cols) }, mlx.mlx_array_dtype(scales));
 }
 
@@ -191,34 +192,38 @@ pub fn stack(parts: []const A, kind: StackKind) !?A {
     var at: usize = 0;
     const interleaved = kind == .trellis or (kind == .cols and shape[0] > 1);
     if (interleaved) {
-        // Evaluate and validate each source part ONCE outside the row loop (avoids O(rows * parts) eval calls).
-        const max_stack_parts = 32;
-        var srcs_buf: [max_stack_parts][]const u8 = undefined;
-        var widths_buf: [max_stack_parts]usize = undefined;
-        const heap_srcs = if (parts.len > max_stack_parts) try std.heap.c_allocator.alloc([]const u8, parts.len) else null;
-        defer if (heap_srcs) |h| std.heap.c_allocator.free(h);
-        const heap_widths = if (parts.len > max_stack_parts) try std.heap.c_allocator.alloc(usize, parts.len) else null;
-        defer if (heap_widths) |h| std.heap.c_allocator.free(h);
-        const srcs = heap_srcs orelse srcs_buf[0..parts.len];
-        const widths = heap_widths orelse widths_buf[0..parts.len];
-        for (parts, 0..) |p, pi| {
-            const sh = mlx.getShape(p);
-            var w: usize = 1;
-            for (sh[axis..]) |d| w *= @intCast(d);
-            widths[pi] = w;
-            srcs[pi] = try hostBytes(p, mlx.mlx_array_size(p) * item);
-        }
-        // Each outer slice of the stack holds every part's inner slice of that row, parts in order.
+        // Iterate parts on the outer loop so each source part is evaluated and streamed sequentially ONCE,
+        // with zero temporary heap allocation for any `parts.len`.
         var rows_n: usize = 1;
         for (shape[0..axis]) |d| rows_n *= @intCast(d);
         var row_elems: usize = 1;
         for (shape[axis..ndim]) |d| row_elems *= @intCast(d);
-        for (0..rows_n) |r| {
-            var col: usize = 0;
-            for (srcs, widths) |src, w| {
-                @memcpy(out[(r * row_elems + col) * item ..][0 .. w * item], src[r * w * item ..][0 .. w * item]);
-                col += w;
-            }
+        const row_stride = row_elems * item;
+        var col: usize = 0;
+        for (parts) |p| {
+            const sh = mlx.getShape(p);
+            var w: usize = 1;
+            for (sh[axis..]) |d| w *= @intCast(d);
+            const src = try hostBytes(p, mlx.mlx_array_size(p) * item);
+            const col_bytes = col * item;
+            const w_bytes = w * item;
+            const Ctx = struct { out: []u8, src: []const u8, row_stride: usize, col_bytes: usize, w_bytes: usize };
+            const min_rows = if (w_bytes == 0) rows_n + 1 else @max(@as(usize, 1), (16 << 20) / w_bytes);
+            const rows_per_worker = if (w_bytes == 0) 1 else @max(@as(usize, 1), (4 << 20) / w_bytes);
+            parallelFor(rows_n, min_rows, rows_per_worker, Ctx{
+                .out = out,
+                .src = src,
+                .row_stride = row_stride,
+                .col_bytes = col_bytes,
+                .w_bytes = w_bytes,
+            }, struct {
+                fn run(c: Ctx, lo: usize, hi: usize) void {
+                    for (lo..hi) |r| {
+                        @memcpy(c.out[r * c.row_stride + c.col_bytes ..][0..c.w_bytes], c.src[r * c.w_bytes ..][0..c.w_bytes]);
+                    }
+                }
+            }.run);
+            col += w;
         }
     } else {
         for (parts) |p| {

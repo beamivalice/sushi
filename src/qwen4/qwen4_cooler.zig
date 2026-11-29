@@ -235,15 +235,97 @@ pub fn appendWeights(xfm: *const Trunk, vec: mlx.mlx_vector_array) !void {
     }
 }
 
-/// On a Cooler load, every weight the init built with an op moves from the engine's pool into an owned region.
+/// On a Cooler load, every weight the init built with an op moves from the engine's pool into owned slab(s)
+/// with a single GPU sync upfront.
 pub fn ownBuiltWeights(xfm: *const Trunk) !void {
+    const scope = mlx.engine.enter(xfm.s);
+    defer scope.end();
     const all = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(all);
     try appendWeights(xfm, all);
-    for (0..mlx.mlx_vector_array_size(all)) |i| {
-        var arr: mlx.mlx_array = .{};
-        defer _ = mlx.mlx_array_free(arr);
-        try mlx.check(mlx.mlx_vector_array_get(&arr, all, i));
-        try model.ownInPlace(arr);
+    const n = mlx.mlx_vector_array_size(all);
+    if (n == 0) return;
+    const items = try xfm.allocator.alloc(mlx.mlx_array, n);
+    defer {
+        for (items) |arr| if (arr.ctx != null) {
+            _ = mlx.mlx_array_free(arr);
+        };
+        xfm.allocator.free(items);
     }
+    @memset(items, .{});
+    for (0..n) |i| {
+        try mlx.check(mlx.mlx_vector_array_get(&items[i], all, i));
+    }
+    try model.ownInPlaceBatch(xfm.allocator, items);
+}
+
+test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned slab with bit-exact bytes and zero leaks" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+
+    const regions0 = model.ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const mapped0 = mlx.engine.stats().mapped_bytes;
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.allocator = t.allocator;
+    xfm.s = s;
+    xfm.emb = .{};
+    xfm.head = .{};
+    xfm.moe_layers = null;
+    defer {
+        for ([_]*mlx.mlx_array{ &xfm.emb.w, &xfm.emb.s, &xfm.head.w }) |p| {
+            if (p.ctx != null) {
+                _ = mlx.mlx_array_free(p.*);
+                p.* = .{};
+            }
+        }
+        mlx.engine.close();
+    }
+
+    const scale = mlx.engine.mlx_array_new_data(&[_]f32{3.0}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+    var src0: [64]f32 = undefined;
+    var src1: [32]f32 = undefined;
+    var src2: [48]f32 = undefined;
+    for (&src0, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    for (&src1, 0..) |*v, i| v.* = @floatFromInt(i + 100);
+    for (&src2, 0..) |*v, i| v.* = @floatFromInt(i + 200);
+    const h0 = mlx.engine.mlx_array_new_data(&src0, &[_]c_int{ 8, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h0);
+    const h1 = mlx.engine.mlx_array_new_data(&src1, &[_]c_int{32}, 1, .float32);
+    defer _ = mlx.mlx_array_free(h1);
+    const h2 = mlx.engine.mlx_array_new_data(&src2, &[_]c_int{ 6, 8 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(h2);
+    try mlx.check(mlx.mlx_multiply(&xfm.emb.w, h0, scale, s));
+    try mlx.check(mlx.mlx_multiply(&xfm.emb.s, h1, scale, s));
+    try mlx.check(mlx.mlx_multiply(&xfm.head.w, h2, scale, s));
+
+    try ownBuiltWeights(&xfm);
+    try t.expectEqual(regions0 + 1, model.ownedRegionCount());
+    for ([_]mlx.mlx_array{ xfm.emb.w, xfm.emb.s, xfm.head.w }) |arr| {
+        try t.expect(model.ownsPointer(mlx.engine.storePointer(arr)));
+    }
+    const got0 = mlx.mlx_array_data_float32(xfm.emb.w).?[0..64];
+    const got1 = mlx.mlx_array_data_float32(xfm.emb.s).?[0..32];
+    const got2 = mlx.mlx_array_data_float32(xfm.head.w).?[0..48];
+    for (src0, got0) |v, g| try t.expectEqual(v * 3.0, g);
+    for (src1, got1) |v, g| try t.expectEqual(v * 3.0, g);
+    for (src2, got2) |v, g| try t.expectEqual(v * 3.0, g);
+
+    for ([_]*mlx.mlx_array{ &xfm.emb.w, &xfm.emb.s, &xfm.head.w }) |p| {
+        _ = mlx.mlx_array_free(p.*);
+        p.* = .{};
+    }
+    mlx.engine.close();
+    try t.expectEqual(regions0, model.ownedRegionCount());
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
