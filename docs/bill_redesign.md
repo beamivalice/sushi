@@ -958,7 +958,7 @@ history.
     plans-off arm opens the pool by `widePhase` for that arm; a test that drives a load's internals past its seal
     (forwards off the served path, raw ops) takes `hy4_contract.openTurn`, whose pool stays open and counts what a
     planned forward asks; the gate cell (`hy4_close_test.zig`) runs every served case under `.refuse`.
-  - As built, the SSD tier's read into the state (D65): `DiskTier.restorePointInto` reads a point's tensors straight
+  - As built, the SSD tier's read into the state (D65): `DiskTier.beginPoint` reads a point's tensors straight
     into bytes its caller names (`PointSink`: a snapshot layer's array and the row it starts at), the row segments and
     the point's own file each at their rows, on both readers (`prefix_vfs_tensors.readInto` on the layer,
     `readBytesInto` for a held point); Hy4's sink (`hy4_prefix.restoreDiskInto`) names its `Rows` parts, pooled keys,

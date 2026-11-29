@@ -1024,6 +1024,155 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
     }.run);
 }
 
+test "cooler contract: a turn restored from the SSD tier beside a decoding request says what it says restored alone; where the restore reads in units the request decodes between them, the byte budget leaves its entry, and a turn cancelled between two leaves the tier as it was" {
+    try eachArch(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try heldLoad(C, dir);
+            const scheduler = Served.scheduler;
+            const was = .{ ld.config.max_concurrent, scheduler.prefill_decode_share };
+            ld.config.max_concurrent = 4;
+            scheduler.prefill_decode_share = 0;
+            defer {
+                ld.config.max_concurrent = was[0];
+                scheduler.prefill_decode_share = was[1];
+            }
+            var first: [1500]u32 = undefined;
+            for (&first, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            var other: [300]u32 = undefined;
+            for (&other, 0..) |*t, i| t.* = ids[(i * 3 + 401) % ids.len];
+            var next: std.ArrayList(u32) = .empty;
+            defer next.deinit(a);
+            // Alone: the conversation's first turn, its state sent to the tier, its next turn restored there, and
+            // that turn once more.
+            var reply: std.ArrayList(u32) = .empty;
+            defer reply.deinit(a);
+            var want: [2]std.ArrayList(u32) = .{ .empty, .empty };
+            defer for (&want) |*w| w.deinit(a);
+            // What each of the two takes from the tier or from a point the tier holds in RAM.
+            var reused: [2]u32 = .{ 0, 0 };
+            {
+                var solo: Served = undefined;
+                try solo.init(ld, dir);
+                defer solo.deinit();
+                var f: u32 = 0;
+                reply = try solo.request(&first, 8, &f);
+                try next.appendSlice(a, &first);
+                try next.appendSlice(a, reply.items);
+                try next.appendSlice(a, other[0..40]);
+                for (&want, &reused) |*w, *r| {
+                    solo.releaseParked();
+                    w.* = try solo.request(next.items, 12, &f);
+                    r.* = solo.reused;
+                    try testing.expect(r.* > 0);
+                }
+            }
+
+            var sv: Served = undefined;
+            try sv.init(ld, dir);
+            defer sv.deinit();
+            const sch = &sv.sch;
+            sch.queue_cap = 4;
+            // A unit of a few blocks: the tiny point takes several.
+            sch.restore_unit_bytes = 8 << 10;
+            const hc = &sv.entry.prefix_cache.?;
+            {
+                var f: u32 = 0;
+                var again = try sv.request(&first, 8, &f);
+                defer again.deinit(a);
+                try testing.expectEqualSlices(u32, reply.items, again.items);
+            }
+            var loop: scheduler.LoopState = .{};
+            defer loop.active.deinit(sch.allocator);
+            var slots: [4]?*scheduler.Slot = @splat(null);
+            defer {
+                scheduler.endPrefilling(sch);
+                for (slots) |s| if (s) |x| sch.complete(x);
+                scheduler.drainSlots(sch, sch.cleanup_queue.items);
+                sch.cleanup_queue.clearRetainingCapacity();
+            }
+            var passes: usize = 0;
+            var units: usize = 0;
+            var between: usize = 0;
+            errdefer std.debug.print("cooler contract: after {d} passes, {d} with the restore pending and {d} of them a tick of the other request\n", .{ passes, units, between });
+            for (0..2) |arm| {
+                passes = 0;
+                sv.releaseParked();
+                const beside = try sch.submit(.{ .model = sv.entry, .prompt_ids = &other, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 200 });
+                slots[2 * arm] = beside;
+                try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+                while (beside.state != .decoding and beside.error_code == null and passes < 64) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+                try testing.expect(beside.state == .decoding);
+                const turn = try sch.submit(.{ .model = sv.entry, .prompt_ids = next.items, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 12 });
+                slots[2 * arm + 1] = turn;
+                if (scheduler.admitPending(sch) == 0) {
+                    @import("test_note.zig").notePartSkipped("a load that serves one request at a time: no request decodes beside a restore");
+                    return;
+                }
+                units = 0;
+                between = 0;
+                var cancelled = false;
+                while ((turn.prefill != null or turn.state == .pending_prefill) and turn.error_code == null and passes < 8192) : (passes += 1) {
+                    const pending = hc.pending_restore != null;
+                    const said = beside.completion_tokens;
+                    // The byte budget falls under what the tier holds while the restore reads: its entry stays.
+                    if (pending and units == 0) {
+                        const d = &hc.disk.?;
+                        const cap = d.max_bytes;
+                        d.max_bytes = 1;
+                        d.enforceBudget();
+                        d.max_bytes = cap;
+                    }
+                    // The second arm's client leaves once its restore is planned.
+                    if (arm == 1 and pending and !cancelled) {
+                        turn.cancelled.store(true, .release);
+                        cancelled = true;
+                    }
+                    const asks = @import("tensor/core.zig").stats().asks;
+                    _ = scheduler.loopUnit(sch, &loop);
+                    if (!pending) continue;
+                    // The unit that ends a left restore frees the state it readied and reserves nothing in its place.
+                    if (arm == 1 and hc.pending_restore == null) try testing.expectEqual(asks, @import("tensor/core.zig").stats().asks);
+                    units += 1;
+                    if (beside.completion_tokens > said) between += 1;
+                }
+                // The tier's state points are read in place, in units; any other restore is one unit.
+                const stepped = hc.disk.?.points_hold_state;
+                try testing.expectEqual(stepped, units > 0);
+                try testing.expect(hc.pending_restore == null);
+                const left = arm == 1 and stepped;
+                if (left) {
+                    try testing.expect(turn.state == .finished and turn.legacy_gen == null);
+                } else {
+                    if (stepped) try testing.expect(between >= 2);
+                    while (turn.error_code == null and turn.joinsTick() and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+                    try testing.expect(turn.error_code == null and !turn.joinsTick());
+                    try testing.expectEqual(reused[arm], turn.cached_tokens);
+                    try testing.expectEqualSlices(u32, want[arm].items, turn.legacy_gen.?.generated_ids.items);
+                }
+                beside.cancelled.store(true, .release);
+                while (sch.decoding.items.len > 0 and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+                for (slots[2 * arm ..][0..2]) |*s| {
+                    sch.complete(s.*.?);
+                    s.* = null;
+                }
+                scheduler.drainSlots(sch, sch.cleanup_queue.items);
+                sch.cleanup_queue.clearRetainingCapacity();
+                hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
+                hc.disk.?.drainWriter();
+                if (!left) continue;
+                // The turn again: the tier and the model are as the restore that was left found them.
+                sv.releaseParked();
+                var f: u32 = 0;
+                var got = try sv.request(next.items, 12, &f);
+                defer got.deinit(a);
+                try testing.expectEqual(reused[1], sv.reused);
+                try testing.expectEqualSlices(u32, want[1].items, got.items);
+            }
+        }
+    }.run);
+}
+
 test "cooler contract: a prefill chunk runs the load's interleave width beside a decoding request and its own width with none" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {

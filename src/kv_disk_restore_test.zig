@@ -1250,3 +1250,330 @@ test "kv_disk_restore: bestRingMatch skips corrupt rings with rows > pos without
     try testing.expectEqual(@as(u32, 64), m.at);
 }
 
+test "DiskTier: concurrent commit thinning, ssm_budget, and held-point pruning spare the active PointJob checkpoint so endPoint succeeds" {
+    try mlx.requireGpu();
+    const vt = @import("prefix_vfs_tensors.zig");
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink: DiskTier.PointSink = .{ .ctx = &dummy, .dest = NoopSink.dest };
+
+    // (A) ssm_max_per_entry thinning (.oldest AND .min_span_recency) must spare the restoring checkpoint.
+    for ([_]trunk.ThinPolicy{ .oldest, .min_span_recency }, [_]u32{ 512, 640 }, 0..) |policy, restore_pos, ci| {
+        var name: [32]u8 = undefined;
+        var tier = try DiskTier.init(testing.allocator, io, base, try std.fmt.bufPrint(&name, "fp-keep-thin-{d}", .{ci}), 0, 128);
+        defer tier.deinit();
+        tier.points_hold_state = true;
+        tier.cp_thin = policy;
+        tier.ssm_max_per_entry = 3;
+
+        var cache = try KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        var src = buildHybridEntries(s, 10.0, 20.0);
+        defer freeHybridEntries(&src);
+        var cps1 = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 512, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 640, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 768, s),
+        };
+        defer for (&cps1) |*cp| cp.deinit(testing.allocator);
+        var toks1: [768]u32 = undefined;
+        for (&toks1, 0..) |*t, i| t.* = @intCast(i + 5);
+        cache.step = 768;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks1, false, &cps1, s) != .skipped);
+
+        const job = try tier.beginPoint(0, restore_pos, 3, sink, s);
+        defer job.deinit();
+
+        // Concurrent commit extends the same entry past ssm_max_per_entry = 3.
+        var cps2 = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 512, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 640, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 768, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 896, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 1024, s),
+        };
+        defer for (&cps2) |*cp| cp.deinit(testing.allocator);
+        var toks2: [1024]u32 = undefined;
+        for (&toks2, 0..) |*t, i| t.* = @intCast(i + 5);
+        cache.step = 1024;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks2, false, &cps2, s) != .skipped);
+
+        try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, restore_pos) != null);
+        while (try job.step(std.math.maxInt(u64))) {}
+        var out_cache = try KVCache.init(testing.allocator, 3);
+        defer out_cache.deinit();
+        try tier.endPoint(job, &out_cache, s);
+    }
+
+    // (B) ssm_budget thinning must spare the restoring non-grid, non-newest checkpoint.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-keep-ssm-budget", 0, 128);
+        defer tier.deinit();
+        tier.points_hold_state = true;
+        tier.cp_thin = .min_span_recency;
+        tier.ssm_max_per_entry = 32;
+
+        var cache = try KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        var src = buildHybridEntries(s, 30.0, 40.0);
+        defer freeHybridEntries(&src);
+        const keep_p: u32 = POINT_GRID + 128;
+        const len1: usize = 2 * POINT_GRID;
+        var cps1 = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, POINT_GRID, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, keep_p, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, len1, s),
+        };
+        defer for (&cps1) |*cp| cp.deinit(testing.allocator);
+        const toks1 = try testing.allocator.alloc(u32, len1);
+        defer testing.allocator.free(toks1);
+        for (toks1, 0..) |*t, i| t.* = @intCast(i + 11);
+        cache.step = len1;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, toks1, false, &cps1, s) != .skipped);
+
+        const job = try tier.beginPoint(0, keep_p, 3, sink, s);
+        defer job.deinit();
+
+        // Cap budget so only ~2 points would normally fit (grid_top + newest), forcing ssm_budget to drop extras.
+        const len2: usize = 2 * POINT_GRID + 128;
+        const toks2 = try testing.allocator.alloc(u32, len2);
+        defer testing.allocator.free(toks2);
+        for (toks2, 0..) |*t, i| t.* = @intCast(i + 11);
+        var cps2 = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, POINT_GRID, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, keep_p, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, len1, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, len2, s),
+        };
+        defer for (&cps2) |*cp| cp.deinit(testing.allocator);
+        const unit = tier.pointFileBytes(&cps2[0]);
+        tier.max_bytes = tier.entryBytesAt(cache.entries, len2, null, &.{}, 0) + 2 * unit + unit / 2;
+        cache.step = len2;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, toks2, false, &cps2, s) != .skipped);
+
+        try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, keep_p) != null);
+        while (try job.step(std.math.maxInt(u64))) {}
+        var out_cache = try KVCache.init(testing.allocator, 3);
+        defer out_cache.deinit();
+        try tier.endPoint(job, &out_cache, s);
+    }
+
+    // (C) Held-point pruning must spare the restoring off-grid point on same-entry and cross-entry extensions.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-keep-held", 0, 128);
+        defer tier.deinit();
+        tier.enableBackgroundWriter();
+        tier.points_hold_state = true;
+        tier.hold_stride = POINT_GRID;
+        tier.held_cap_for_test = 16 << 20;
+
+        var cache = try KVCache.init(testing.allocator, 3);
+        defer cache.deinit();
+        var src = buildHybridEntries(s, 50.0, 60.0);
+        defer freeHybridEntries(&src);
+
+        var cp640 = try trunk.captureSsmCheckpoint(testing.allocator, &src, 640, s);
+        defer cp640.deinit(testing.allocator);
+        var toks1: [640]u32 = undefined;
+        for (&toks1, 0..) |*t, i| t.* = @intCast(i + 23);
+        cache.step = 640;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks1, false, &.{cp640}, s) != .skipped);
+        tier.drainWriter();
+        const e1_id = tier.entries.items[0].id;
+        try testing.expect(tier.heldIndex(e1_id, 640) != null);
+
+        const job = try tier.beginPoint(0, 640, 3, sink, s);
+        defer job.deinit();
+
+        // Extend e1 with two newer off-grid checkpoints (768, 896): 768 becomes the spare, and 640 would
+        // normally be pruned as an older extended held point!
+        var cps_ext = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 768, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &src, 896, s),
+        };
+        defer for (&cps_ext) |*cp| cp.deinit(testing.allocator);
+        var toks2: [896]u32 = undefined;
+        for (&toks2, 0..) |*t, i| t.* = @intCast(i + 23);
+        cache.step = 896;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks2, false, &cps_ext, s) != .skipped);
+        tier.drainWriter();
+
+        try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, 640) != null);
+
+        // Also commit a sibling branch e2 sharing tokens[0..640] (diverges at 640): cross-entry held pruning
+        // must NOT call unlistPoint(e1_id, 640) while job is active.
+        var toks3 = toks2;
+        toks3[640] = 999_999;
+        try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks3, false, &cps_ext, s) != .skipped);
+        tier.drainWriter();
+
+        try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, 640) != null);
+        while (try job.step(std.math.maxInt(u64))) {}
+        var out_cache = try KVCache.init(testing.allocator, 3);
+        defer out_cache.deinit();
+        try tier.endPoint(job, &out_cache, s);
+    }
+}
+
+test "DiskTier: PointRead rejects a grown segment whose row count does not match span / div" {
+    try mlx.requireGpu();
+    const disk_format = @import("disk_format.zig");
+    const vt = @import("prefix_vfs_tensors.zig");
+    const helpers = @import("kv_disk_helpers_test.zig");
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-bad-seg-rows", 0, 128);
+    defer tier.deinit();
+    tier.points_hold_state = true;
+    try tier.setGrownSpec(helpers.grow_span, &helpers.grow_divs, helpers.grow_row_bytes);
+
+    var cache = try KVCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    cache.step = 512;
+    var cp = try helpers.growCheckpoint(s, 512);
+    defer cp.deinit(testing.allocator);
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 3);
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks, false, &.{cp}, s) != .skipped);
+
+    // Overwrite g00001.safetensors with a malformed segment whose l1.conv has 4 extra rows (span/div + 4).
+    const bad_rows: c_int = @intCast(helpers.grow_span / 2 + 4);
+    const bad_bytes: usize = @intCast(bad_rows * 4 * 4);
+    const Src = struct {
+        d: disk_format.TensorDesc,
+        pub fn len(_: @This()) usize {
+            return 1;
+        }
+        pub fn desc(self: @This(), _: usize) !disk_format.TensorDesc {
+            return self.d;
+        }
+    };
+    const head = try disk_format.encodeHeader(
+        testing.allocator,
+        Src{ .d = .{ .key = "l1.conv", .dtype = "F32", .shape = &.{ bad_rows, 4 }, .nbytes = bad_bytes } },
+        &.{},
+    );
+    defer testing.allocator.free(head);
+    const img = try testing.allocator.alloc(u8, head.len + bad_bytes);
+    defer testing.allocator.free(img);
+    @memcpy(img[0..head.len], head);
+    @memset(img[head.len..], 0);
+    const g1_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/g00001.safetensors", .{ tier.root, tier.entries.items[0].id });
+    defer testing.allocator.free(g1_path);
+    _ = try tier.fs.saveSafetensorsBytesNow(g1_path, img, .ssm);
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    if (tier.beginPoint(0, 512, 4, .{ .ctx = &dummy, .dest = NoopSink.dest }, s)) |j| {
+        j.deinit();
+        return error.TestExpectedError;
+    } else |err| try testing.expectEqual(error.DiskCacheCorruptSsm, err);
+}
+
+test "DiskTier: dropSuperseded and concurrent commit spare restoring off-grid point below landed so endPoint succeeds" {
+    try mlx.requireGpu();
+    const vt = @import("prefix_vfs_tensors.zig");
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-keep-superseded", 0, 128);
+    defer tier.deinit();
+    tier.points_hold_state = true;
+    tier.hold_stride = 256; // pointGrid() == 256: 512 is on-grid, 600 and 700 are off-grid.
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    var src = buildHybridEntries(s, 70.0, 80.0);
+    defer freeHybridEntries(&src);
+
+    // Initial entry e1 with [512 (grid), 600 (off-grid), 700 (off-grid)].
+    var cps1 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, 512, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, 600, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, 700, s),
+    };
+    defer for (&cps1) |*cp| cp.deinit(testing.allocator);
+    var toks1: [700]u32 = undefined;
+    for (&toks1, 0..) |*t, i| t.* = @intCast(i + 41);
+    cache.step = 700;
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks1, false, &cps1, s) != .skipped);
+    const e1_id = tier.entries.items[0].id;
+    try testing.expectEqualSlices(u32, &.{ 512, 600, 700 }, tier.entries.items[0].ssm_positions);
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const job = try tier.beginPoint(0, 600, 3, .{ .ctx = &dummy, .dest = NoopSink.dest }, s);
+    var job_live = true;
+    defer if (job_live) job.deinit();
+
+    // Concurrent multi-turn commit on e1 that restored at 700 (`landed = 700`) and extends to 896:
+    // without keep_pos protection, dropSuperseded drops off-grid 600 (< tip 700 <= landed 700)!
+    var cp896 = try trunk.captureSsmCheckpoint(testing.allocator, &src, 896, s);
+    defer cp896.deinit(testing.allocator);
+    var toks2: [896]u32 = undefined;
+    for (&toks2, 0..) |*t, i| t.* = @intCast(i + 41);
+    cache.step = 896;
+    try testing.expect(try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = cache.step,
+        .config = cache.config,
+        .tokens = &toks2,
+        .has_tools = false,
+        .ssm_checkpoints = &.{cp896},
+        .restored = .{ .id = e1_id, .rows = 700 },
+    }, s, .{}) != .skipped);
+
+    try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, 600) != null);
+    while (try job.step(std.math.maxInt(u64))) {}
+    var out_cache = try KVCache.init(testing.allocator, 3);
+    defer out_cache.deinit();
+    try tier.endPoint(job, &out_cache, s);
+
+    // Once PointJob finishes, a subsequent commit with landed = 700 drops superseded off-grid 600 cleanly.
+    job.deinit();
+    job_live = false;
+    var cp960 = try trunk.captureSsmCheckpoint(testing.allocator, &src, 960, s);
+    defer cp960.deinit(testing.allocator);
+    var toks3: [960]u32 = undefined;
+    for (&toks3, 0..) |*t, i| t.* = @intCast(i + 41);
+    cache.step = 960;
+    try testing.expect(try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = cache.step,
+        .config = cache.config,
+        .tokens = &toks3,
+        .has_tools = false,
+        .ssm_checkpoints = &.{cp960},
+        .restored = .{ .id = e1_id, .rows = 700 },
+    }, s, .{}) != .skipped);
+    try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, 600) == null);
+}
+

@@ -1887,13 +1887,13 @@ test "DiskTier: the per-entry cap holds the whole 8192 grid to 1M tokens, and pa
     for (positions[0..128], 0..) |*p, i| p.* = @intCast((i + 1) * POINT_GRID);
     positions[128] = 128 * POINT_GRID + 24;
     const L: u32 = positions[128] + 8;
-    const whole = try tier.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L);
+    const whole = try tier.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(whole);
     try testing.expectEqualSlices(u32, &positions, whole);
 
     var more: [200]u32 = undefined;
     for (&more, 0..) |*p, i| p.* = @intCast((i + 1) * 1000);
-    const kept = try tier.ssmTargetPositions(&more, &[_]trunk.SSMCheckpoint{}, 200_000);
+    const kept = try tier.ssmTargetPositions(&more, &[_]trunk.SSMCheckpoint{}, 200_000, null);
     defer testing.allocator.free(kept);
     try testing.expectEqual(SSM_DISK_MAX_PER_ENTRY, kept.len);
     try testing.expectEqual(@as(u32, 1000), kept[0]);
@@ -1903,7 +1903,7 @@ test "DiskTier: the per-entry cap holds the whole 8192 grid to 1M tokens, and pa
     var legacy = try DiskTier.init(testing.allocator, io, base, "fp-spacing-legacy", 0, 128);
     defer legacy.deinit();
     try testing.expectEqual(trunk.ThinPolicy.oldest, legacy.cp_thin);
-    const old_kept = try legacy.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L);
+    const old_kept = try legacy.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(old_kept);
     try testing.expectEqualSlices(u32, positions[positions.len - SSM_DISK_MAX_PER_ENTRY_LEGACY ..], old_kept);
 }

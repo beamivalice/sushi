@@ -550,7 +550,7 @@ pub fn lookupAndRestoreGlm(
     slot_id: ?usize,
     skip: bool,
 ) !pc.LookupResult {
-    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("glm5", request), s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, null, slot_id, skip, &.{});
+    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("glm5", request), s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, null, slot_id, skip, &.{}, .whole);
 }
 
 /// GLM's SSD arm: the entry whose highest persisted KDA checkpoint under the match beats the RAM

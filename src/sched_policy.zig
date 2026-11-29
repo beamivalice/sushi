@@ -587,6 +587,10 @@ pub const EpochClock = struct {
     }
 };
 
+/// What one unit of a request's restore from SSD reads before the loop has the thread back
+/// (`server-lifecycle.md#restore-units`).
+pub const RESTORE_UNIT_BYTES: u64 = 256 << 20;
+
 /// Shorter than the idle time after which the state is gone.
 pub const GPU_WARM_TICK_NS: u64 = 500 * std.time.ns_per_ms;
 

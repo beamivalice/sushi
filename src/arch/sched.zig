@@ -519,6 +519,23 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     }
 }
 
+/// The restore `restoreTarget` named has reads left that touch no state (`pc.PendingRestore`): an arch that lent it a
+/// state takes the lend back until `restoreResume`, and the request keeps what it took.
+pub fn restorePause(slot: *Slot, xfm: *Trunk) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "restorePause")) S(t).restorePause(slot, xfm),
+    }
+}
+
+/// The lend `restorePause` took back, made again: for the restore's end, which `restoreEnd` follows.
+pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
+    const tag = tagOfModel(xfm) orelse return;
+    switch (tag) {
+        inline else => |t| if (comptime has(t, "restoreResume")) S(t).restoreResume(slot, xfm),
+    }
+}
+
 /// A write-through prefill chunk the arch stores its own way (true), or the generic hybrid write (false).
 /// `prompt_end`: the chunk is the prefill's last (`Generator.WriteThroughHook`).
 pub fn writeThrough(
@@ -608,7 +625,7 @@ const known_hooks = [_][]const u8{
     "cancelledNeedsCheckpoints", "handoffHistory",     "mtpHeadCommit",        "restoreTarget",         "restoreEnd",       "writeThrough",
     "nativeDflashArmed",         "thoughtGrid",        "armThoughtPoint",      "afterSpecBlock",        "endRequest",       "resetForRetry",
     "flushResident",             "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min", "joined_rows_min",
-    "parkState",                 "parkedBesideLive",
+    "parkState",                 "parkedBesideLive",   "restorePause",         "restoreResume",
 };
 
 fn isHook(comptime name: []const u8) bool {

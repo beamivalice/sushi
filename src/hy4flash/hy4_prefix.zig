@@ -816,39 +816,82 @@ pub fn rowDivisors(allocator: std.mem.Allocator, c: *const @import("hy4_config.z
     return divs;
 }
 
-/// The point at `pos` of the tier's entry `idx` read straight into the request's state (`Model.restoreBegin`), which
-/// then stands at it over `ids`, with its own live point. No array is made: a restore asks a closed pool nothing.
-pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, ids: []const u32) !void {
+/// Where a point's arrays land in the request's state, and the rows each took.
+const Into = struct {
+    m: State,
+    rows: [@import("hy4_config.zig").max_layers][hy4_model.Model.point_arrays]usize = @splat(@splat(0)),
+    /// What the state refused: the reader's own error may name only the read.
+    failed: ?anyerror = null,
+
+    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
+        const self: *Into = @ptrCast(@alignCast(ctx));
+        // An absent array's placeholder holds nothing of the state.
+        if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
+        const i = snap_slots[li % per_layer][field] orelse return self.fail(error.Hy4PointMismatch);
+        const l = li / per_layer;
+        const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return self.fail(e);
+        self.rows[l][i] += @intCast(t.shape[0]);
+        return out;
+    }
+
+    fn fail(self: *Into, e: anyerror) anyerror {
+        self.failed = e;
+        return e;
+    }
+};
+
+/// The request's state readied for the point at `pos` of the tier's entry `idx` (`Model.restoreBegin`) and the reads
+/// that fill it planned, each into the state's own bytes: no array is made, so a restore asks a closed pool nothing.
+fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
     const Kv = @import("../kv_quant.zig").KVQuantConfig;
     const kv = target_cache.config;
     if (!std.meta.eql(kv, Kv.engine_default) and !std.meta.eql(kv, Kv.dense)) return error.Hy4KvWidthUnsupported;
     try m.restoreBegin(kv, pos);
-    const Into = struct {
-        m: State,
-        rows: [@import("hy4_config.zig").max_layers][hy4_model.Model.point_arrays]usize = @splat(@splat(0)),
-        /// What the state refused: the reader's own error may name only the read.
-        failed: ?anyerror = null,
+    return d.beginPoint(idx, pos, per_layer * m.config.layers, .{ .ctx = into, .dest = Into.dest }, m.s) catch |e| return into.failed orelse e;
+}
 
-        fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            // An absent array's placeholder holds nothing of the state.
-            if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
-            const i = snap_slots[li % per_layer][field] orelse return self.fail(error.Hy4PointMismatch);
-            const l = li / per_layer;
-            const out = self.m.restoreDest(l, i, row, t.dtype, t.shape) catch |e| return self.fail(e);
-            self.rows[l][i] += @intCast(t.shape[0]);
-            return out;
-        }
+/// The state stands at the point `job` read, over `ids`, with its own live point.
+fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
+    try d.endPoint(job, target_cache, m.s);
+    try m.restoreEnd(job.pos, ids, into.rows[0..m.config.layers]);
+    if (m.keepsRecord()) m.keepLivePoint() catch |err| std.log.warn("[hy4-prefix] live point at {d} not kept: {s}", .{ job.pos, @errorName(err) });
+}
 
-        fn fail(self: *@This(), e: anyerror) anyerror {
-            self.failed = e;
-            return e;
-        }
-    };
+/// The point at `pos` of the tier's entry `idx` read whole into the request's state, which then stands at it.
+pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, idx: usize, pos: u32, ids: []const u32) !void {
     var into: Into = .{ .m = m };
-    d.restorePointInto(target_cache, idx, pos, per_layer * m.config.layers, .{ .ctx = &into, .dest = Into.dest }, m.s) catch |e| return into.failed orelse e;
-    try m.restoreEnd(pos, ids, into.rows[0..m.config.layers]);
-    if (m.keepsRecord()) m.keepLivePoint() catch |err| std.log.warn("[hy4-prefix] live point at {d} not kept: {s}", .{ pos, @errorName(err) });
+    const job = try planDiskInto(d, m, target_cache, idx, pos, &into);
+    defer job.deinit();
+    while (try job.step(std.math.maxInt(u64))) {}
+    try installDisk(d, m, target_cache, job, &into, ids);
+}
+
+/// A restore that would not read or install: the state is left empty for the RAM or cold path, and an entry whose
+/// file is unreadable dies. A request that left its restore (`error.Cancelled`) blames no entry.
+fn restoreFailed(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, entry_id: u64, err: anyerror, refusals: u64, had: bool) void {
+    if (err != error.Cancelled) {
+        std.log.warn("  [disk-cache] Hy4 restore failed: {s}; RAM or cold path", .{@errorName(err)});
+        for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
+            pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
+            break;
+        };
+    }
+    target_cache.truncate(0, m.s) catch {};
+    m.reset();
+    mlx.dropLatchedErrorUnless(had);
+}
+
+/// The request stands on rows `[0, cp)` of the tier's entry `entry_id`, read where they are on SSD.
+fn restoredFromDisk(hc: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32) pc.LookupResult {
+    hc.last_restored_disk_id = entry_id;
+    const r = m.req();
+    if (liveFor(hc, m)) |live| {
+        live.base = cp;
+        live.restored_disk = .{ .id = entry_id, .rows = cp };
+    } else r.rows_base = cp;
+    // The point the request restored is on SSD where it was read.
+    if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].disk_id = entry_id;
+    return .{ .matched = cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = cp } };
 }
 
 /// The deepest point the SSD tier holds for the prompt, when it beats the RAM match: its bytes are read into the
@@ -874,24 +917,78 @@ pub fn restoreDisk(
     defer mlx.engine.capped(cap);
     const had = mlx.errorPending();
     const refusals = mlx.memoryRefusals();
+    const entry_id = d.entries.items[hm.idx].id;
     restoreDiskInto(d, m, target_cache, hm.idx, hm.cp, prompt_ids) catch |err| {
-        std.log.warn("  [disk-cache] Hy4 restore failed: {s}; RAM or cold path", .{@errorName(err)});
-        pc.HotPrefixCache.poisonUnreadable(d, hm.idx, err, refusals);
-        target_cache.truncate(0, m.s) catch {};
-        m.reset();
-        mlx.dropLatchedErrorUnless(had);
+        restoreFailed(d, m, target_cache, entry_id, err, refusals, had);
         return null;
     };
+    return restoredFromDisk(hc, m, entry_id, hm.cp);
+}
+
+/// `restoreDisk` in parts (`pc.PendingRestore`): the plan here, the reads in steps that touch no state, the install
+/// at `finish`. The model is lent to the request for the plan and for the finish, not for the steps between.
+const DiskJob = struct {
+    hc: *pc.HotPrefixCache,
+    d: *kv_disk_cache.DiskTier,
+    m: State,
+    target_cache: *trunk.KVCache,
+    ids: []const u32,
+    entry_id: u64,
+    into: Into,
+    point: *kv_disk_cache.DiskTier.PointJob,
+
+    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+        const job: *DiskJob = @ptrCast(@alignCast(ctx));
+        return job.point.step(max_bytes);
+    }
+
+    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+        const job: *DiskJob = @ptrCast(@alignCast(ctx));
+        defer job.hc.allocator.destroy(job);
+        defer job.point.deinit();
+        const cap = mlx.engine.uncapped();
+        defer mlx.engine.capped(cap);
+        const had = mlx.errorPending();
+        // Counted from here: a read's error is no memory refusal, whatever other requests were refused meanwhile.
+        const refusals = mlx.memoryRefusals();
+        const err = failed orelse blk: {
+            installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
+            return restoredFromDisk(job.hc, job.m, job.entry_id, job.point.pos);
+        };
+        restoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, had);
+        return null;
+    }
+};
+
+pub fn planDiskRestore(
+    hc: *pc.HotPrefixCache,
+    d: *kv_disk_cache.DiskTier,
+    m: State,
+    target_cache: *trunk.KVCache,
+    ram_eff: usize,
+    prompt_ids: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+) ?pc.LookupResult {
+    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
+    if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
+    const cap = mlx.engine.uncapped();
+    defer mlx.engine.capped(cap);
+    const had = mlx.errorPending();
+    const refusals = mlx.memoryRefusals();
     const entry_id = d.entries.items[hm.idx].id;
-    hc.last_restored_disk_id = entry_id;
-    const r = m.req();
-    if (liveFor(hc, m)) |live| {
-        live.base = hm.cp;
-        live.restored_disk = .{ .id = entry_id, .rows = hm.cp };
-    } else r.rows_base = hm.cp;
-    // The point the request restored is on SSD where it was read.
-    if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].disk_id = entry_id;
-    return .{ .matched = hm.cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = hm.cp } };
+    const job = hc.allocator.create(DiskJob) catch |err| {
+        restoreFailed(d, m, target_cache, entry_id, err, refusals, had);
+        return null;
+    };
+    job.* = .{ .hc = hc, .d = d, .m = m, .target_cache = target_cache, .ids = prompt_ids, .entry_id = entry_id, .into = .{ .m = m }, .point = undefined };
+    job.point = planDiskInto(d, m, target_cache, hm.idx, hm.cp, &job.into) catch |err| {
+        hc.allocator.destroy(job);
+        restoreFailed(d, m, target_cache, entry_id, err, refusals, had);
+        return null;
+    };
+    hc.pending_restore = .{ .ctx = job, .step = DiskJob.step, .finish = DiskJob.finish };
+    return .{ .matched = 0, .full_match = false, .pending = true };
 }
 
 test "hy4 prefix: a cache-biased load's SSD tier is its own namespace, apart from an exact load's, and the flag off keeps the exact one (HY4_STQ_TINY)" {

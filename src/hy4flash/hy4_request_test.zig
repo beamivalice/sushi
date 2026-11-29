@@ -1782,7 +1782,7 @@ test "hy4 seats: a short turn restored from a shared SSD system prompt does not 
             var target = try @import("../kv_cache.zig").KVCache.initWithConfig(a, m.config.layers, .engine_default);
             defer target.deinit();
             var off: usize = 0;
-            const res = try hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", m), m.s, &prompt_b, false, 0, null, &.{}, null, null, null, false, &.{});
+            const res = try hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", m), m.s, &prompt_b, false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
             try testing.expectEqual(@as(usize, 512), res.matched);
             try testing.expectEqual(@as(usize, 512), recs[0].base);
             _ = mlx.mlx_array_free(try m.forwardReadout(b_full[512..], .none));

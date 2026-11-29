@@ -911,7 +911,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
 }
 
 /// Empties `st` in place for `restoreBegin`: keeps all ring/row/point/fixed allocations so a subsequent
-/// `DiskTier.restorePointInto` writes into `st`'s own buffers with zero pool asks.
+/// `DiskTier.beginPoint` writes into `st`'s own buffers with zero pool asks.
 pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, pos: usize, s: S) !void {
     st.dropVerify();
     st.n = 0;
@@ -948,7 +948,7 @@ pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype,
     }
 }
 
-/// Target slice inside `st` for `DiskTier.restorePointInto` at snapshot layer `snap_li`, `field` (`0` conv / `1` ssm),
+/// Target slice inside `st` for `DiskTier.beginPoint` at snapshot layer `snap_li`, `field` (`0` conv / `1` ssm),
 /// starting at `row`, with element `dtype` and `shape`. Zero pool asks.
 pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: u1, row: usize, dtype: mlx.mlx_dtype, shape: []const c_int) ![]u8 {
     if (shape.len != 2 or shape[0] < 0 or shape[1] < 0 or snap_li >= 2 * (2 * c.layers + st.ds.len)) return error.Dsv41CheckpointMismatch;
@@ -1003,7 +1003,7 @@ pub fn restoreDest(st: *State, c: *const cfg_mod.Config, snap_li: usize, field: 
     return bytes[row * row_bytes ..][0 .. n * row_bytes];
 }
 
-/// Validates every tensor field written by `DiskTier.restorePointInto` and advances `st.n = pos`, populating `st.hist`
+/// Validates every tensor field written by `DiskTier.beginPoint` and advances `st.n = pos`, populating `st.hist`
 /// and setting open pooling group views (`pend_kv`/`pend_gate`) + row store `.used` counts.
 pub fn restoreEnd(st: *State, c: *const cfg_mod.Config, has_hash: bool, compress_id_ctx: anytype, comptime compressFn: fn (@TypeOf(compress_id_ctx), u32) u32, pos: usize, ids: []const u32, counts: []const [2]usize, s: S) !void {
     const n_slots = 2 * c.layers + st.ds.len;

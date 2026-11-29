@@ -226,6 +226,16 @@ pub const Fs = struct {
         return vt.readInto(self.vfs, self.rel(path) orelse return error.MlxError, aa, into);
     }
 
+    /// A planned read of several of the tier's tensor files (`addTensors`), stepped by its caller.
+    pub fn reader(self: *const Fs) vt.Reader {
+        return vt.Reader.init(self.vfs);
+    }
+
+    /// `readTensorsInto` planned on `r` and read by its steps: here only the file's header is read.
+    pub fn addTensors(self: *const Fs, r: *vt.Reader, path: []const u8, aa: Allocator, into: vt.Sink) ![]const vt.MetaPair {
+        return r.add(self.rel(path) orelse return error.MlxError, aa, into);
+    }
+
     /// Writes a tensor file in place on the calling thread. Returns its size. `maps` is empty or parallel to `tensors`.
     pub fn saveTensorsNow(self: *const Fs, path: []const u8, tensors: []const vt.Tensor, meta: []const vt.MetaPair, maps: []const ?vt.RowMap, kind: write_stats.Kind, s: mlx.mlx_stream) !u64 {
         const r = self.rel(path) orelse return error.BadPathName;

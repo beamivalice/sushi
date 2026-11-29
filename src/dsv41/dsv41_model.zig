@@ -4874,7 +4874,7 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
     }
 }
 
-/// Readies the request's state for `DiskTier.restorePointInto` at `pos` tokens (`dsv41_store.emptyForRestore`), zero pool asks.
+/// Readies the request's state for `DiskTier.beginPoint` at `pos` tokens (`dsv41_store.emptyForRestore`), zero pool asks.
 pub fn restoreBegin(m: *Model, pos: usize) !void {
     try pipeDrain(m);
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;

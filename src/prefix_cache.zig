@@ -127,6 +127,29 @@ pub const CommitStatus = union(enum) {
     declined,
 };
 
+/// How a lookup runs a restore from SSD.
+pub const DiskArm = enum {
+    /// Read whole, inside the lookup.
+    whole,
+    /// Planned inside the lookup and left pending (`LookupResult.pending`) where the arch's state is read in place;
+    /// read whole elsewhere.
+    stepped,
+    /// Not consulted: the lookup that follows a pending restore which did not install.
+    off,
+};
+
+/// A restore from SSD planned and not yet read, of the one request whose lookup left it pending. Its steps touch
+/// only the files and the bytes the plan named, so the model's other requests may run between two of them.
+pub const PendingRestore = struct {
+    ctx: *anyopaque,
+    /// Reads the next blocks: one whatever its size, then what fits in `max_bytes`. False once all are read.
+    step: *const fn (ctx: *anyopaque, max_bytes: u64) anyerror!bool,
+    /// Ends the restore and frees `ctx`. `failed` null: the state is installed and its result returned, null when it
+    /// would not install. Otherwise (a step's error, or `error.Cancelled`) nothing installs. A state that did not
+    /// install is left empty, as a restore that failed whole leaves it.
+    finish: *const fn (ctx: *anyopaque, failed: ?anyerror) ?LookupResult,
+};
+
 /// Result of a cache lookup. Tells the caller how many tokens of `prompt_ids`
 /// are already in the live cache after a successful restore — the caller
 /// then prefills only the trailing diverged tokens (`prompt_ids[matched..]`).
@@ -158,6 +181,9 @@ pub const LookupResult = struct {
     entry_id: u64 = 0,
     /// The SSD entry and rows a disk restore read; null for every other source.
     disk_restore: ?kv_disk_cache.RestoredRows = null,
+    /// The lookup planned a restore from SSD and read none of it (`DiskArm.stepped`): nothing is matched yet. The
+    /// caller steps the reads (`stepRestore`) and takes the result from `finishRestore`.
+    pending: bool = false,
 
     /// Are the restored rows the slot's own? Only those the admission bill credits (`WarmPrefix.will_donate`).
     pub fn ownsRestoredRows(self: LookupResult) bool {
@@ -631,6 +657,8 @@ pub const HotPrefixCache = struct {
     arrays_on: ?mlx.mlx_stream = null,
     /// A commit landed since the last `flushPendingDisk`.
     disk_dirty: bool = false,
+    /// The restore a `DiskArm.stepped` lookup left to its caller; one at a time.
+    pending_restore: ?PendingRestore = null,
     /// Immutable `Entry.id` of the entry the current request restored from (0 = none); `evictLruToAdmit` refuses to evict it.
     last_restored_entry_id: u64 = 0,
     /// `Entry.snapshot_gen` at the time of that restore; checkout/drop decline if the entry's snapshot was replaced.
@@ -716,6 +744,8 @@ pub const HotPrefixCache = struct {
     }
 
     pub fn deinit(self: *HotPrefixCache) void {
+        // Its request's prefill ended it (`SlotPrefill.reset`): what it holds is the model's state and the tier's pins.
+        std.debug.assert(self.pending_restore == null);
         for (self.entries.items) |*e| {
             freeEntryOwnedState(self.allocator, e);
         }
@@ -861,6 +891,24 @@ pub const HotPrefixCache = struct {
         }
         self.entries.clearRetainingCapacity();
         self.current_kv_bytes = 0;
+    }
+
+    /// One step of the pending restore's reads (`PendingRestore.step`).
+    pub fn stepRestore(self: *HotPrefixCache, max_bytes: u64) !bool {
+        const p = self.pending_restore.?;
+        return p.step(p.ctx, max_bytes);
+    }
+
+    /// Ends the pending restore (`PendingRestore.finish`): the result a lookup that restored whole would have
+    /// returned, or null, after which the caller looks up again with `DiskArm.off`.
+    pub fn finishRestore(self: *HotPrefixCache, target_moe_seq_offset: *usize, failed: ?anyerror) ?LookupResult {
+        const p = self.pending_restore.?;
+        self.pending_restore = null;
+        // As the lookup that planned it left the record: other requests' commits ran since.
+        self.setLastRestored(.{});
+        const res = p.finish(p.ctx, failed) orelse return null;
+        target_moe_seq_offset.* = res.matched;
+        return res;
     }
 
     /// The `last_restored_*` record of the lookup that just ran. Several requests of one model prefill at once, so a

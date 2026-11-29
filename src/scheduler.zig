@@ -1387,6 +1387,8 @@ pub const Scheduler = struct {
     /// `cap = max_concurrent + queue_depth`. queue_depth = 32 hardcoded
     /// (matches the legacy `max_queue_size`).
     queue_cap: u32,
+    /// What one unit of a request's restore from SSD reads before the loop has the thread back.
+    restore_unit_bytes: u64 = sched_policy.RESTORE_UNIT_BYTES,
     submit_cond: std.Io.Condition,
 
     inference_thread: ?std.Thread,
@@ -3288,7 +3290,8 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
 }
 
 /// The request whose prefill runs the next unit. One its client left runs first, so its connection is not kept
-/// waiting; then one not started yet, the earliest arrival (admission waits until every admitted request has taken
+/// waiting; then one whose restore from SSD is pending, so no other request's lookup runs inside it; then one not
+/// started yet, the earliest arrival (admission waits until every admitted request has taken
 /// its ledger lines and its rows); then `sched_policy.pickPrefill`, every other one waiting passed over once. With
 /// the interleave off a prefill that started runs to its end before another starts.
 fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
@@ -3297,16 +3300,20 @@ fn pickPrefillSlot(sch: *Scheduler) ?*Slot {
     const all = sch.prefilling.items;
     if (all.len == 0) return null;
     var cancelled: ?usize = null;
+    var restoring: ?usize = null;
     var unstarted: ?usize = null;
     var started: ?usize = null;
     for (all, 0..) |slot, i| {
         if (cancelled == null and slot.cancelled.load(.acquire)) cancelled = i;
+        if (slot.prefill) |sp| if (sp.lookup != null) {
+            restoring = i;
+        };
         if (slot.prefill == null) {
             if (unstarted == null or slot.request_id < all[unstarted.?].request_id) unstarted = i;
         } else if (started == null) started = i;
     }
     const whole = !prefillInterleaveEnabled();
-    const at = cancelled orelse (if (whole) started else null) orelse unstarted orelse blk: {
+    const at = cancelled orelse restoring orelse (if (whole) started else null) orelse unstarted orelse blk: {
         const waiting = all[0..@min(all.len, sched_policy.MAX_BATCH_GROUP * 2)];
         var cands: [sched_policy.MAX_BATCH_GROUP * 2]sched_policy.PrefillCand = undefined;
         for (waiting, 0..) |slot, i| {
@@ -4313,6 +4320,22 @@ pub fn walkCheckpointStride(model: *const model_registry_mod.LoadedModel) u32 {
 
 pub const PrefillStep = enum { more, done };
 
+/// A lookup's restore targets and its own time.
+const Lookup = struct {
+    target: ?sched.RestoreTarget,
+    rec: prefix_cache_mod.Recurrent,
+    dfl: ?dflash_mod.DflashCtx = null,
+    dfl_base: usize = 0,
+    mtp: ?generate_mod.MtpCacheRef = null,
+    mtp_base: usize = 0,
+    ns: u64 = 0,
+
+    fn deinit(l: *Lookup) void {
+        if (l.dfl) |*dc| dc.deinit();
+        if (l.mtp) |*mc| mc.deinit();
+    }
+};
+
 /// A request's prefill as the units the loop runs one at a time: its restore, each step of its media encode, and each
 /// chunk of its prefix (the first with the admission pass and the plan, the last with the final span and the
 /// handover). It is the slot's from its first unit to its prefill's end; the job and the write-through point into it.
@@ -4329,6 +4352,9 @@ pub const SlotPrefill = struct {
     hosted_ns: u64 = 0,
     /// What its lookup restored from, put back on the cache before a later unit reads it.
     restored: prefix_cache_mod.HotPrefixCache.Restored = .{},
+    /// What its lookup restores into, from the lookup to the end of the restore: more than one unit when the restore
+    /// reads SSD in steps.
+    lookup: ?Lookup = null,
     qsa_gap_retried: bool = false,
     /// `--metrics` is on, and what the prefill added to the in-flight gauges.
     observed: bool = false,
@@ -4364,6 +4390,16 @@ pub const SlotPrefill = struct {
 
     /// Frees what the prefill holds and puts it back before its first unit (inside a turn of the slot's model).
     fn reset(sp: *SlotPrefill, slot: *Slot) void {
+        if (sp.lookup) |*lk| {
+            // A restore left pending is this request's: it ends with nothing installed and its state empty.
+            if (slot.model.prefix_cache) |*hc| if (hc.pending_restore != null) {
+                const xfm = arch_handle.trunk(slot.model.handle.?);
+                if (lk.target != null) sched.restoreResume(slot, xfm);
+                _ = hc.finishRestore(&slot.moe_seq_offset, error.Cancelled);
+                if (lk.target != null) sched.restoreEnd(slot, xfm);
+            };
+            lk.deinit();
+        }
         if (sp.job) |*j| j.deinit();
         if (sp.media) |*m| m.end();
         if (sp.dflash_restored) |*dc| dc.deinit();
@@ -4484,7 +4520,8 @@ fn prefillPhases(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
     // In every earlier phase no chunks have run yet: abort before evicting cache, donating checkouts, or encoding media.
     if (sp.phase != .chunks and slot.cancelled.load(.acquire)) return error.Cancelled;
     if (sp.phase == .restore) {
-        try prefillRestore(sch, slot, sp);
+        // A restore from SSD reads in units of its own, which touch no state: the streams tick between them.
+        if (try prefillRestore(sch, slot, sp) == .more) return .more;
         const has_media = if (slot.deferred_media) |d| blk: {
             const skip = vision_queue.skippedMedia(d.blocks, sp.vision_consumed);
             if (skip.blocks >= d.blocks.len) {
@@ -4499,9 +4536,9 @@ fn prefillPhases(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
             break :blk true;
         } else false;
         sp.phase = if (has_media) .encode else .plan;
-        // A request restores, is admitted and forwards its first chunk in one unit: nothing of another request (a
-        // lookup, an eviction, a commit) runs between its restore and its first rows, as the prefix cache's
-        // per-model state expects. Only a media request's encode steps come between, as units of their own.
+        // A request's restore is installed, it is admitted and it forwards its first chunk in one unit: nothing of
+        // another request (a lookup, an eviction, a commit) runs between its restored state and its first rows, as the
+        // prefix cache's per-model state expects. Only a media request's encode steps come between, as units of their own.
         sp.looked_up = has_media;
         if (sp.looked_up) return .more;
     }
@@ -4544,8 +4581,8 @@ fn prefillEncode(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill, d: *const visio
     return .more;
 }
 
-/// The prefill's first step: the request is admitted on its ledger, its spec modes are wired and its prefix restored.
-fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
+/// Before a request's lookup: it is admitted on its ledger and its spec modes are wired.
+fn prefillAdmit(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
     // The in-flight gauges are given back on EVERY exit path (`SlotPrefill.reset`); the panel names the phase from
     // `phaseCounts` before a chunk lands. Gated on `--metrics`, per the observability contract.
     const observe = sch.metrics != null;
@@ -4614,171 +4651,153 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
         use_mtp,             use_dflash,
         slot.enable_drafter, slot.dflash != null,
     });
-
-    // Phase A6: prefill source-of-truth is `slot.full_prompt` — the conn
-    // thread's `reuseKVCache` may have trimmed `slot.prompt_ids` based on
-    // `xfm.cache` (the legacy global cache), but the slot has its own cache
-    // which started empty. Using `slot.prompt_ids` would cause the model to
-    // attend to only the trailing portion with empty cache, producing
-    // garbage. Always start from the full prompt and let the hot prefix
-    // cache (if configured) trim it back via the slot's own cache state.
-    //
-    // Vision-bearing slots: skip the hot cache altogether. Image tokens
-    // have identical IDs but the underlying vision embeddings differ
-    // per-request, so prefix matching would reuse stale features.
-    var hot_matched: u32 = 0;
-    // Are the restored rows the slot's own (a checkout, or an SSD restore)? Only then are they credited.
-    var hot_checked_out: bool = false;
-    // The DFlash assistant's context rides the prefix cache: a restore
-    // forwards no trunk layers, so without it the assistant starts every
-    // reused turn blind and drafts against nothing. Adopted by the Generator below.
-    var dflash_restored: ?dflash_mod.DflashCtx = null;
-    errdefer if (dflash_restored) |*dc| dc.deinit();
-    // The MTP head's committed history rides the prefix cache the same way:
-    // it is built from trunk hiddens, a restore forwards nothing, and a
-    // blind start collapses acceptance (measured ~70 -> ~38 tok/s on warm
-    // echo). Adopted by the Generator below.
-    var mtp_restored: ?generate_mod.MtpRestored = null;
-    errdefer if (mtp_restored) |*mr| mr.cache.deinit();
-    // Phase D: per-slot model — pull transformer + prefix cache off the
-    // slot's LoadedModel. Both stay resident for the slot's lifetime
-    // because the conn thread holds a refcount on slot.model.
-    const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
-    // Kept for the units after this one, a lookup that fails too (its retry drops what it restored).
-    defer if (slot.model.prefix_cache) |*hc| {
-        sp.restored = hc.lastRestored();
-    };
-    if (slot.model.prefix_cache) |*hc| {
-        {
-            // Only build a restore target when this request will actually
-            // draft — a non-dflash turn leaves the payload in the entry for
-            // the next one that does.
-            var dfl_target: ?dflash_mod.DflashCtx = if (use_dflash and slot.dflash != null)
-                dflash_mod.DflashCtx.init(slot.allocator, slot.dflash.?, 0) catch null
-            else
-                null;
-            errdefer if (dfl_target) |*dc| dc.deinit();
-            var dfl_base: usize = 0;
-            var mtp_target: ?generate_mod.MtpCacheRef = if (use_head_mtp and slot.mtp != null)
-                slot.mtp.?.makeCache(slot.allocator) catch null
-            else
-                null;
-            errdefer if (mtp_target) |*mc| mc.deinit();
-            var mtp_base: usize = 0;
-            const mtp_kv: ?*KVCache = if (mtp_target) |*mc| mc.kv() else null;
-            // qwen4_exp: the head's QSA half travels with its KV; adoption is all-or-nothing.
-            const mtp_head: ?*Trunk = if (mtp_target) |*mc| mc.head() else null;
-            // Restore by move: the slot names itself, opting into the checkout; `finishSlot`
-            // releases it on every path that ends the slot.
-            const dfl_restore: ?prefix_cache_mod.DflashTarget = if (dfl_target) |*dc| .{ .cache = &dc.cache, .base_pos = &dfl_base } else null;
-            const lookup_sw = io_util.Stopwatch.init(sch.io);
-            const target = sched.restoreTarget(slot, xfm_ptr);
-            const rec: prefix_cache_mod.Recurrent = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none;
-            var live_shared: slot_admission.EntryIdSet = .{};
-            defer live_shared.deinit(sch.allocator);
-            {
-                sch.queue_mu.lockUncancelable(sch.io);
-                defer sch.queue_mu.unlock(sch.io);
-                try live_shared.addLiveShared(sch.allocator, sch, @intFromPtr(slot.model), slot);
-            }
-            const lookup_res = hc.lookupImpl(
-                &slot.cache,
-                &slot.moe_seq_offset,
-                rec,
-                xfm_ptr.s,
-                slot.full_prompt,
-                slot.has_tools,
-                slot.vision_key,
-                slot.media_start,
-                slot.media_chain,
-                if (target == null or target.?.takes_dflash) dfl_restore else null,
-                if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head } else null) else null,
-                @intFromPtr(slot),
-                slot.skip_prefix_cache,
-                live_shared.items(),
-            );
-            const lookup_ns = lookup_sw.read();
-            // A retried prefill looks up twice: accumulate before returning on retryable errors so failed lookup I/O
-            // never leaks into `slot.prefill_ns` / `timings.prompt_ms`.
-            slot.restore_ns = (slot.restore_ns orelse 0) + lookup_ns;
-            if (target != null) sched.restoreEnd(slot, xfm_ptr);
-            var lookup = lookup_res catch |err| blk: {
-                if (err == error.QsaHistoryGap) return err;
-                log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{mlx.settledErrorName(err)});
-                break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
-            };
-            // If `restoreEnd` dropped an unshrinkable restored state, fall back to full cold prefill.
-            if (target != null and slot.cache.step == 0) {
-                if (lookup.checked_out) hc.releaseCheckout(@intFromPtr(slot), "restoreEnd cold fallback");
-                hc.setLastRestored(.{});
-                lookup = .{ .matched = 0, .full_match = false };
-            }
-            var restore_line_buf: [192]u8 = undefined;
-            if (prefix_cache_mod.restoreLogLine(
-                &restore_line_buf,
-                if (target) |t| t.log_tag else "[prefix]",
-                lookup.matched,
-                slot.full_prompt.len,
-                if (lookup.matched == 0) "nothing" else if (hc.last_restored_live) "the live state" else if (hc.last_restored_held) "a held restore point (RAM)" else if (hc.last_restored_disk_id != null) "SSD" else "RAM",
-                lookup_ns / std.time.ns_per_ms,
-            )) |line| log.info("{s} req={d}\n", .{ line, slot.request_id }) else |_| {}
-            if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
-                hot_matched = @intCast(lookup.matched);
-                hot_checked_out = lookup.ownsRestoredRows();
-                slot.restored_entry = lookup.entry_id;
-                slot.restored_disk = lookup.disk_restore;
-            }
-            publishRestoredPrefill(sch, slot, hot_matched, if (hot_matched > 0) hc.lastRestoredTier() else .hot, watch_prefill);
-            // The entry this request restored off may be evicted before it commits, so the fork
-            // keeps its own restore point; a full reuse is covered by the prompt end.
-            if (hot_matched >= prefix_cache_mod.RING_RESTORE_MIN_TOKENS and !lookup.full_match and slot.ring_cps.fork == null) {
-                slot.ring_cps.fork = slot.cache.ringCheckpoint(hot_matched, xfm_ptr.s) catch |err| blk: {
-                    log.warn("[hot-cache] ring checkpoint at the restore failed: {s}\n", .{mlx.settledErrorName(err)});
-                    break :blk null;
-                };
-            }
-            if (dfl_target) |*dc| {
-                // Adopt only a context that lines up EXACTLY with the trunk
-                // cursor — `nextDflash` asserts `absLen() == cache.step`, and
-                // a blind start is always a valid fallback.
-                if (lookup.dflash_base != null and dfl_base + dc.cache.step == hot_matched) {
-                    dc.base_pos = dfl_base;
-                    dflash_restored = dc.*;
-                } else {
-                    dc.deinit();
-                }
-                dfl_target = null;
-            }
-            if (mtp_target) |*mc| {
-                // Same exact-alignment rule (the Generator asserts
-                // `base + step == ssm_cp_offset` on adoption).
-                if (lookup.mtp_base != null and mtp_base + mc.step() == hot_matched) {
-                    mtp_restored = .{ .cache = mc.*, .base = mtp_base };
-                } else {
-                    mc.deinit();
-                }
-                mtp_target = null;
-            }
-            if (restore_dump.tapeOn()) restore_dump.tapeLookup(.{
-                .hc = hc,
-                .request = slot.request_id,
-                .prompt = slot.full_prompt,
-                .matched = hot_matched,
-                .cache = &slot.cache,
-                .rec = rec,
-                .dflash = if (dflash_restored) |*d| d else null,
-                .dflash_base = lookup.dflash_base,
-                .mtp = if (mtp_restored) |*m| &m.cache else null,
-                .mtp_base = lookup.mtp_base,
-                .entry_id = lookup.entry_id,
-                .s = xfm_ptr.s,
-            });
-        }
-    }
-
     sp.use_head_mtp = use_head_mtp;
     sp.use_drafter_rounds = use_drafter_rounds;
     sp.use_dflash = use_dflash;
+}
+
+/// The prefill's first step: the request is admitted, its spec modes are wired and its prefix restored. `.more`: its
+/// restore from SSD is planned and has reads left, one bounded step of them a unit (`restore_unit_bytes`); the model
+/// is the other requests' between two of them. The unit that reads the last installs the state and goes on.
+fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
+    const xfm_ptr: *Trunk = arch_handle.trunk(slot.model.handle.?);
+    const stepping = sp.lookup != null;
+    if (!stepping) try prefillAdmit(sch, slot, sp);
+    const hc = if (slot.model.prefix_cache) |*c| c else {
+        sp.hot_matched = 0;
+        sp.hot_checked_out = false;
+        sp.vision_consumed = 0;
+        return .done;
+    };
+    // Kept for the units after this one, a lookup that fails too (its retry drops what it restored).
+    defer sp.restored = hc.lastRestored();
+    const sw = io_util.Stopwatch.init(sch.io);
+    var lookup_res: anyerror!prefix_cache_mod.LookupResult = undefined;
+    if (!stepping) {
+        // Phase A6: prefill source-of-truth is `slot.full_prompt` — the conn
+        // thread's `reuseKVCache` may have trimmed `slot.prompt_ids` based on
+        // `xfm.cache` (the legacy global cache), but the slot has its own cache
+        // which started empty. Always start from the full prompt and let the hot
+        // prefix cache trim it back via the slot's own cache state.
+        const target = sched.restoreTarget(slot, xfm_ptr);
+        sp.lookup = .{ .target = target, .rec = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none };
+        const lk = &sp.lookup.?;
+        // Only build a restore target when this request will actually draft: a non-dflash turn leaves the payload
+        // in the entry for the next one that does. The DFlash assistant's context and the MTP head's committed
+        // history ride the prefix cache, since a restore forwards no trunk layers to rebuild them from.
+        if (sp.use_dflash and slot.dflash != null) lk.dfl = dflash_mod.DflashCtx.init(slot.allocator, slot.dflash.?, 0) catch null;
+        if (sp.use_head_mtp and slot.mtp != null) lk.mtp = slot.mtp.?.makeCache(slot.allocator) catch null;
+        lookup_res = restoreLookup(sch, slot, hc, lk, xfm_ptr, .stepped);
+        const pending = if (lookup_res) |r| r.pending else |_| false;
+        if (pending) {
+            if (target != null) sched.restorePause(slot, xfm_ptr);
+            lk.ns += sw.read();
+            return .more;
+        }
+    } else {
+        const lk = &sp.lookup.?;
+        const failed: ?anyerror = if (hc.stepRestore(sch.restore_unit_bytes)) |more| blk: {
+            if (more) {
+                lk.ns += sw.read();
+                return .more;
+            }
+            break :blk null;
+        } else |err| err;
+        if (lk.target != null) sched.restoreResume(slot, xfm_ptr);
+        // A restore that would not install left the state empty: the lookup runs again past the SSD tier.
+        lookup_res = hc.finishRestore(&slot.moe_seq_offset, failed) orelse restoreLookup(sch, slot, hc, lk, xfm_ptr, .off);
+    }
+    const lk = &sp.lookup.?;
+    defer {
+        lk.deinit();
+        sp.lookup = null;
+    }
+    lk.ns += sw.read();
+    const lookup_ns = lk.ns;
+    // A retried prefill looks up twice: accumulate before returning on retryable errors so failed lookup I/O
+    // never leaks into `slot.prefill_ns` / `timings.prompt_ms`.
+    slot.restore_ns = (slot.restore_ns orelse 0) + lookup_ns;
+    const target = lk.target;
+    if (target != null) sched.restoreEnd(slot, xfm_ptr);
+    const watch_prefill = slot.return_progress or sp.observed;
+    var hot_matched: u32 = 0;
+    // Are the restored rows the slot's own (a checkout, or an SSD restore)? Only then are they credited.
+    var hot_checked_out: bool = false;
+    var dflash_restored: ?dflash_mod.DflashCtx = null;
+    errdefer if (dflash_restored) |*dc| dc.deinit();
+    var mtp_restored: ?generate_mod.MtpRestored = null;
+    errdefer if (mtp_restored) |*mr| mr.cache.deinit();
+    var lookup = lookup_res catch |err| blk: {
+        if (err == error.QsaHistoryGap) return err;
+        log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{mlx.settledErrorName(err)});
+        break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
+    };
+    // If `restoreEnd` dropped an unshrinkable restored state, fall back to full cold prefill.
+    if (target != null and slot.cache.step == 0) {
+        if (lookup.checked_out) hc.releaseCheckout(@intFromPtr(slot), "restoreEnd cold fallback");
+        hc.setLastRestored(.{});
+        lookup = .{ .matched = 0, .full_match = false };
+    }
+    var restore_line_buf: [192]u8 = undefined;
+    if (prefix_cache_mod.restoreLogLine(
+        &restore_line_buf,
+        if (target) |t| t.log_tag else "[prefix]",
+        lookup.matched,
+        slot.full_prompt.len,
+        if (lookup.matched == 0) "nothing" else if (hc.last_restored_live) "the live state" else if (hc.last_restored_held) "a held restore point (RAM)" else if (hc.last_restored_disk_id != null) "SSD" else "RAM",
+        lookup_ns / std.time.ns_per_ms,
+    )) |line| log.info("{s} req={d}\n", .{ line, slot.request_id }) else |_| {}
+    if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
+        hot_matched = @intCast(lookup.matched);
+        hot_checked_out = lookup.ownsRestoredRows();
+        slot.restored_entry = lookup.entry_id;
+        slot.restored_disk = lookup.disk_restore;
+    }
+    publishRestoredPrefill(sch, slot, hot_matched, if (hot_matched > 0) hc.lastRestoredTier() else .hot, watch_prefill);
+    // The entry this request restored off may be evicted before it commits, so the fork
+    // keeps its own restore point; a full reuse is covered by the prompt end.
+    if (hot_matched >= prefix_cache_mod.RING_RESTORE_MIN_TOKENS and !lookup.full_match and slot.ring_cps.fork == null) {
+        slot.ring_cps.fork = slot.cache.ringCheckpoint(hot_matched, xfm_ptr.s) catch |err| blk: {
+            log.warn("[hot-cache] ring checkpoint at the restore failed: {s}\n", .{mlx.settledErrorName(err)});
+            break :blk null;
+        };
+    }
+    if (lk.dfl) |*dc| {
+        // Adopt only a context that lines up EXACTLY with the trunk
+        // cursor — `nextDflash` asserts `absLen() == cache.step`, and
+        // a blind start is always a valid fallback.
+        if (lookup.dflash_base != null and lk.dfl_base + dc.cache.step == hot_matched) {
+            dc.base_pos = lk.dfl_base;
+            dflash_restored = dc.*;
+        } else {
+            dc.deinit();
+        }
+        lk.dfl = null;
+    }
+    if (lk.mtp) |*mc| {
+        // Same exact-alignment rule (the Generator asserts
+        // `base + step == ssm_cp_offset` on adoption).
+        if (lookup.mtp_base != null and lk.mtp_base + mc.step() == hot_matched) {
+            mtp_restored = .{ .cache = mc.*, .base = lk.mtp_base };
+        } else {
+            mc.deinit();
+        }
+        lk.mtp = null;
+    }
+    if (restore_dump.tapeOn()) restore_dump.tapeLookup(.{
+        .hc = hc,
+        .request = slot.request_id,
+        .prompt = slot.full_prompt,
+        .matched = hot_matched,
+        .cache = &slot.cache,
+        .rec = lk.rec,
+        .dflash = if (dflash_restored) |*d| d else null,
+        .dflash_base = lookup.dflash_base,
+        .mtp = if (mtp_restored) |*m| &m.cache else null,
+        .mtp_base = lookup.mtp_base,
+        .entry_id = lookup.entry_id,
+        .s = xfm_ptr.s,
+    });
     sp.hot_matched = hot_matched;
     sp.hot_checked_out = hot_checked_out;
     sp.dflash_restored = takeOwned(dflash_mod.DflashCtx, &dflash_restored);
@@ -4789,6 +4808,41 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
         prefill_plan.countSpliceRows(@ptrCast(slot.full_prompt[0..hot_matched]), xfm_ptr.config.image_token_id, xfm_ptr.config.video_token_id)
     else
         0;
+    return .done;
+}
+
+/// The request's prefix-cache lookup into its restore targets `lk`. Restore by move: the slot names itself, opting into
+/// the checkout; `finishSlot` releases it on every path that ends the slot.
+fn restoreLookup(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, lk: *Lookup, xfm_ptr: *Trunk, disk_arm: prefix_cache_mod.DiskArm) !prefix_cache_mod.LookupResult {
+    const target = lk.target;
+    const dfl_restore: ?prefix_cache_mod.DflashTarget = if (lk.dfl) |*dc| .{ .cache = &dc.cache, .base_pos = &lk.dfl_base } else null;
+    const mtp_kv: ?*KVCache = if (lk.mtp) |*mc| mc.kv() else null;
+    // qwen4_exp: the head's QSA half travels with its KV; adoption is all-or-nothing.
+    const mtp_head: ?*Trunk = if (lk.mtp) |*mc| mc.head() else null;
+    var live_shared: slot_admission.EntryIdSet = .{};
+    defer live_shared.deinit(sch.allocator);
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        try live_shared.addLiveShared(sch.allocator, sch, @intFromPtr(slot.model), slot);
+    }
+    return hc.lookupImpl(
+        &slot.cache,
+        &slot.moe_seq_offset,
+        lk.rec,
+        xfm_ptr.s,
+        slot.full_prompt,
+        slot.has_tools,
+        slot.vision_key,
+        slot.media_start,
+        slot.media_chain,
+        if (target == null or target.?.takes_dflash) dfl_restore else null,
+        if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &lk.mtp_base, .head = mtp_head } else null) else null,
+        @intFromPtr(slot),
+        slot.skip_prefix_cache,
+        live_shared.items(),
+        disk_arm,
+    );
 }
 
 /// Before the first chunk: the admission pass, the request's width and checkpoints, and the job that forwards it.
@@ -9183,7 +9237,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     // Slot B runs prefillRestore while Slot A still holds shared_view on E:
     // B MUST NOT check out E up front or via checkoutRestored!
     const sp_b = try SlotPrefill.of(&sch, slot_b);
-    try prefillRestore(&sch, slot_b, sp_b);
+    try testing.expectEqual(PrefillStep.done, try prefillRestore(&sch, slot_b, sp_b));
     try testing.expectEqual(@as(u32, toks.len), sp_b.hot_matched);
     try testing.expect(!sp_b.hot_checked_out);
     try testing.expect(model.prefix_cache.?.entries.items[0].checkout == null);
@@ -9225,7 +9279,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     try prefix_cache_mod.testFillCache(&slot_a.cache, s, 1, 1);
     try testing.expect(!slot_a.cache.hasSharedView());
     sp_b.reset(slot_b);
-    try prefillRestore(&sch, slot_b, sp_b);
+    try testing.expectEqual(PrefillStep.done, try prefillRestore(&sch, slot_b, sp_b));
     try testing.expect(sp_b.hot_checked_out);
     try testing.expect(model.prefix_cache.?.entries.items[0].checkout != null);
     model.prefix_cache.?.releaseCheckout(@intFromPtr(slot_b), "test");

@@ -342,6 +342,9 @@ pub const DiskTier = struct {
     hold_stride: u32 = 0,
     /// Whether the last restore point `loadSsmFile` loaded was a held one (RAM), not a file (SSD).
     last_point_held: bool = false,
+    /// The entry and restore point a `PointJob` is reading, from its plan to its end: the byte budget does not evict
+    /// or cut the entry, and a concurrent commit on it does not thin or prune that point.
+    restoring: ?PointKey = null,
     /// The off-grid points held in RAM, oldest first, and their bytes.
     held: std.ArrayList(HeldPoint) = .empty,
     held_bytes: u64 = 0,
@@ -644,6 +647,16 @@ pub const DiskTier = struct {
         return self.entries.items.len;
     }
 
+    pub fn isRestoringEntry(self: *const DiskTier, id: u64) bool {
+        const r = self.restoring orelse return false;
+        return r.id == id;
+    }
+
+    pub fn restoringPos(self: *const DiskTier, id: u64) ?u32 {
+        const r = self.restoring orelse return null;
+        return if (r.id == id) r.pos else null;
+    }
+
 
     // ── Lookup & Restore (kv_disk_restore.zig) ──
     pub const bestMatch = kv_disk_restore.bestMatch;
@@ -658,10 +671,12 @@ pub const DiskTier = struct {
     pub const restoreIntoKda = kv_disk_restore.restoreIntoKda;
     pub const restoreCheckpointInto = kv_disk_restore.restoreCheckpointInto;
     pub const PointSink = kv_disk_restore.PointSink;
-    pub const restorePointInto = kv_disk_restore.restorePointInto;
+    pub const PointJob = kv_disk_restore.PointJob;
+    pub const beginPoint = kv_disk_restore.beginPoint;
+    pub const endPoint = kv_disk_restore.endPoint;
+    pub const planPoint = kv_disk_restore.planPoint;
     pub const PointRead = kv_disk_restore.PointRead;
     pub const metaValue = kv_disk_restore.metaValue;
-    pub const readPointInto = kv_disk_restore.readPointInto;
     pub const highestSsmPosAtOrBelow = kv_disk_restore.highestSsmPosAtOrBelow;
     pub const tokenRecordMatches = kv_disk_restore.tokenRecordMatches;
     pub const restoreKvInto = kv_disk_restore.restoreKvInto;

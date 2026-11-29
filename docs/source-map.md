@@ -71,7 +71,7 @@ a moved or removed one changes its row in the same landing (`tests/test_doc_link
 | `kv_disk_fs.zig` | the SSD tier's CAS file operations (`DiskTier.fs`) on `prefix_vfs`, tensor files with each tensor's row map, and the tests' file helpers | engine-prefix-cache |
 | `safetensors.zig` | native Zig safetensors header/tensor reader and writer directly to/from Cooler Metal buffers and MLX arrays (no MLX safetensors C API) | engine-prefix-cache |
 | `prefix_vfs.zig` | content-addressed virtual files under the SSD tier: block packs, journal, snapshot, POSIX-shaped `stat`/`link`/`rename`; host tier | engine-prefix-cache |
-| `prefix_vfs_tensors.zig` | tensor files on the VFS: arrays staged as row-group and fixed-part blocks, loaded directly from verified CAS blocks into Cooler Metal buffers or MLX arrays via `safetensors.zig` | engine-prefix-cache |
+| `prefix_vfs_tensors.zig` | tensor files on the VFS: arrays staged as row-group and fixed-part blocks, loaded directly from verified CAS blocks into Cooler Metal buffers or MLX arrays via `safetensors.zig`; `Reader`: several files' blocks read in pack order, a run of neighbours per read, in bounded steps | engine-prefix-cache |
 | `sched_policy.zig` | the scheduler's decisions (tick buckets and caps, admission order, slot end states, interleave and idle arithmetic), host tier | server-lifecycle |
 | `prefix_policy.zig` / `disk_format.zig` | the prefix cache's rules (thinning, lookup winner, eviction victim, spec adoption) and the SSD record's wire format (safetensors header, `meta.json`), both host tier | engine-prefix-cache |
 | `mlx_kernel_keys.zig` | custom-kernel library keys for `mlx.zig` wrappers | engine-mlx-gotchas |

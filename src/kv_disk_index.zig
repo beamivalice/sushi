@@ -548,7 +548,7 @@ pub fn evictionVictim(self: *const DiskTier, need: u64) ?usize {
     var most_freed: u64 = 0;
     var oldest: ?usize = null;
     for (items, 0..) |*e, i| {
-        if (i == newest) continue;
+        if (i == newest or self.isRestoringEntry(e.id)) continue;
         if (oldest == null or e.last_used < items[oldest.?].last_used) oldest = i;
         const rep = diskBytesFreedAndLogical(self, e);
         if (rep.freed == 0) continue;
@@ -572,7 +572,8 @@ pub fn enforceBudget(self: *DiskTier) void {
         thinOffGridPointsMode(self, false);
         evictToBudgetMulti(self);
     }
-    // `evictToBudgetMulti` always drains down to at most one entry while over budget; what follows handles a sole resident.
+    // `evictToBudgetMulti` drains down to at most one entry (or two if one is restoring) while over budget;
+    // what follows handles a sole resident.
     if (self.budgetBytes() <= self.max_bytes or self.entries.items.len != 1) return;
     const e = &self.entries.items[0];
     // A poisoned entry cannot be restored; honouring the cap means dropping it, not keeping a cut corpse.
@@ -581,8 +582,9 @@ pub fn enforceBudget(self: *DiskTier) void {
         self.removeAt(0);
         return;
     }
-    // Its own commit is still writing it; the store's pre-flight refresh applies the cap first.
-    if (self.entryWritesPending(e.id)) return;
+    // Its own commit is still writing it; the store's pre-flight refresh applies the cap first. A restore is
+    // reading it (`restoring`): the next commit applies the cap.
+    if (self.entryWritesPending(e.id) or self.isRestoringEntry(e.id)) return;
     // Thin the sole survivor's off-grid points first (including a survivor spared while other entries existed);
     // defer `meta.json` if still over budget so a newly staged `meta.json` never blocks the cut/eviction below.
     thinOffGridPointsMode(self, true);
@@ -815,7 +817,7 @@ fn thinOffGridPointsMode(self: *DiskTier, defer_sole_meta_if_over: bool) void {
         prev_idx = idx;
         // The most recently used record is the conversation being served: its points are the next turn's.
         if (idx == newest_idx and self.entries.items.len > 1) continue;
-        if (e.poisoned or e.ssm_positions.len < 2 or self.entryWritesPending(e.id)) continue;
+        if (e.poisoned or e.ssm_positions.len < 2 or self.entryWritesPending(e.id) or self.isRestoringEntry(e.id)) continue;
         const grid = self.pointGridFor(e);
         const id = e.id;
         const newest = e.ssm_positions[e.ssm_positions.len - 1];

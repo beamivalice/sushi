@@ -216,7 +216,7 @@ test "DiskTier: the per-entry checkpoint cap is gated; a legacy tier keeps 8" {
     for (&positions, 0..) |*p, i| p.* = @intCast((i + 1) * 4096);
     const L: u32 = 40 * 4096;
 
-    const old_kept = try legacy.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L);
+    const old_kept = try legacy.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(old_kept);
     try t.expectEqual(SSM_DISK_MAX_PER_ENTRY_LEGACY, old_kept.len);
 
@@ -224,7 +224,7 @@ test "DiskTier: the per-entry checkpoint cap is gated; a legacy tier keeps 8" {
     defer gated.deinit();
     gated.cp_thin = .min_span_recency;
     gated.ssm_max_per_entry = SSM_DISK_MAX_PER_ENTRY;
-    const new_kept = try gated.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L);
+    const new_kept = try gated.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(new_kept);
     try t.expectEqualSlices(u32, &positions, new_kept);
 }
@@ -1367,7 +1367,7 @@ test "DiskTier points: below where a request restored, an entry keeps its grid p
         var set: std.ArrayList(u32) = .empty;
         defer set.deinit(a);
         try set.appendSlice(a, &all);
-        tier.dropSuperseded(&set, c.landed);
+        tier.dropSuperseded(&set, c.landed, null);
         try testing.expectEqualSlices(u32, c.kept, set.items);
     }
     // A tier that was told no grid has no point off it.
@@ -1375,7 +1375,7 @@ test "DiskTier points: below where a request restored, an entry keeps its grid p
     var set: std.ArrayList(u32) = .empty;
     defer set.deinit(a);
     try set.appendSlice(a, &all);
-    tier.dropSuperseded(&set, 17000);
+    tier.dropSuperseded(&set, 17000, null);
     try testing.expectEqualSlices(u32, &all, set.items);
 }
 
@@ -2349,4 +2349,266 @@ test "DiskTier: evictionVictim ignores RAM-held points and uses logical SSD size
     tier.entries.items[0].ssm_bytes = &.{};
     tier.entries.items[0].bytes = toks.len * 4;
     try testing.expectEqual(@as(?usize, 1), tier.evictionVictim(64 * 1024));
+}
+
+test "DiskTier: enforceBudget spares both restoring and newest entries while evicting older victims" {
+    const disk_format = @import("disk_format.zig");
+    const vt = @import("prefix_vfs_tensors.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-restoring-budget", 0, 128);
+    defer tier.deinit();
+
+    const Src = struct {
+        d: disk_format.TensorDesc,
+        pub fn len(_: @This()) usize {
+            return 1;
+        }
+        pub fn desc(self: @This(), _: usize) !disk_format.TensorDesc {
+            return self.d;
+        }
+    };
+    const payload_sz: usize = 32 * 1024;
+    const head = try disk_format.encodeHeader(
+        testing.allocator,
+        Src{ .d = .{ .key = "l0.ssm", .dtype = "U8", .shape = &.{ 1, payload_sz }, .nbytes = payload_sz } },
+        &.{ .{ .key = "layers", .value = "1" }, .{ .key = "init", .value = "0" } },
+    );
+    defer testing.allocator.free(head);
+    const point_img = try testing.allocator.alloc(u8, head.len + payload_sz);
+    defer testing.allocator.free(point_img);
+    @memcpy(point_img[0..head.len], head);
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink: DiskTier.PointSink = .{ .ctx = &dummy, .dest = NoopSink.dest };
+
+    const addEntry = struct {
+        fn run(t: *DiskTier, id: u64, last_used: u64, img: []u8, hdr_len: usize) !void {
+            const d = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}", .{ t.root, id });
+            defer testing.allocator.free(d);
+            try t.fs.mkdirExclusive(d);
+            var toks: [512]u32 = undefined;
+            for (&toks, 0..) |*tok, i| tok.* = @intCast(id * 1000 + i);
+            const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d});
+            defer testing.allocator.free(tp);
+            try t.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks), toks.len * 4);
+            for ([_]u32{ 128, 256 }, 0..) |pos, k| {
+                @memset(img[hdr_len..], @truncate(id * 17 + k + 1));
+                const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s{d:0>7}.safetensors", .{ d, pos });
+                defer testing.allocator.free(sp);
+                _ = try t.fs.saveSafetensorsBytesNow(sp, img, .ssm);
+            }
+            const entry_bytes: u64 = toks.len * 4 + 2 * img.len;
+            try t.entries.append(testing.allocator, .{
+                .id = id,
+                .tokens = try testing.allocator.dupe(u32, &toks),
+                .kv_len = 512,
+                .has_tools = false,
+                .quant = kv_quant.KVQuantConfig.dense,
+                .bytes = entry_bytes,
+                .chunk_bytes = try testing.allocator.alloc(u64, 0),
+                .ssm_positions = try testing.allocator.dupe(u32, &.{ 128, 256 }),
+                .ssm_bytes = try testing.allocator.dupe(u64, &.{ img.len, img.len }),
+                .last_used = last_used,
+            });
+            t.total_bytes += entry_bytes;
+        }
+    }.run;
+
+    // Case 1: e1 (oldest, restoring), e3 (middle victim), e2 (newest). Cap fits 1 entry (~68 KiB) but NOT 2 (~134 KiB).
+    // enforceBudget must evict e3 and spare BOTH e1 (restoring) and e2 (newest) intact.
+    try addEntry(&tier, 1, 10, point_img, head.len);
+    const one_entry_bytes = tier.budgetBytes();
+    try addEntry(&tier, 3, 50, point_img, head.len);
+    try addEntry(&tier, 2, 100, point_img, head.len);
+    tier.max_bytes = one_entry_bytes + 16 * 1024;
+    try testing.expect(tier.budgetBytes() > tier.max_bytes);
+
+    const job = try tier.beginPoint(0, 128, 1, sink, .{ .ctx = null });
+    var job_live = true;
+    defer if (job_live) job.deinit();
+
+    tier.enforceBudget();
+    try testing.expectEqual(@as(usize, 2), tier.entries.items.len);
+    try testing.expectEqual(@as(?usize, null), tier.evictionVictim(1));
+    try testing.expect(tier.budgetBytes() > tier.max_bytes);
+    var saw_e1 = false;
+    var saw_e2 = false;
+    for (tier.entries.items) |e| {
+        if (e.id == 1) {
+            saw_e1 = true;
+            try testing.expectEqual(@as(u32, 512), e.kv_len);
+        }
+        if (e.id == 2) {
+            saw_e2 = true;
+            try testing.expectEqual(@as(u32, 512), e.kv_len);
+        }
+        try testing.expect(e.id != 3);
+    }
+    try testing.expect(saw_e1 and saw_e2);
+
+    // Case 2: Swap order so newest e2 sits at entries.items[0] and restoring e1 at entries.items[1].
+    // enforceBudget must NOT fall through to cut/evict entries.items[0] (e2)!
+    std.mem.swap(disk.IndexEntry, &tier.entries.items[0], &tier.entries.items[1]);
+    try testing.expectEqual(@as(u64, 2), tier.entries.items[0].id);
+    try testing.expect(tier.budgetBytes() > tier.max_bytes);
+    tier.enforceBudget();
+    try testing.expectEqual(@as(usize, 2), tier.entries.items.len);
+    try testing.expectEqual(@as(u64, 2), tier.entries.items[0].id);
+    try testing.expectEqual(@as(u32, 512), tier.entries.items[0].kv_len);
+    try testing.expectEqual(@as(u64, 1), tier.entries.items[1].id);
+    try testing.expectEqual(@as(u32, 512), tier.entries.items[1].kv_len);
+
+    // Once PointJob finishes, enforceBudget evicts older e1 and leaves newest e2 under max_bytes.
+    job.deinit();
+    job_live = false;
+    tier.enforceBudget();
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+    try testing.expectEqual(@as(u64, 2), tier.entries.items[0].id);
+    try testing.expect(tier.budgetBytes() <= tier.max_bytes);
+}
+
+test "DiskTier: thinOffGridPoints spares restoring entry in both multi-entry and sole-survivor modes" {
+    const disk_format = @import("disk_format.zig");
+    const vt = @import("prefix_vfs_tensors.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-restoring-thin", 0, 128);
+    defer tier.deinit();
+
+    const Src = struct {
+        d: disk_format.TensorDesc,
+        pub fn len(_: @This()) usize {
+            return 1;
+        }
+        pub fn desc(self: @This(), _: usize) !disk_format.TensorDesc {
+            return self.d;
+        }
+    };
+    const makeImg = struct {
+        fn run(fill: u8) ![]u8 {
+            const head = try disk_format.encodeHeader(
+                testing.allocator,
+                Src{ .d = .{ .key = "l0.ssm", .dtype = "U8", .shape = &.{ 1, 64 }, .nbytes = 64 } },
+                &.{ .{ .key = "layers", .value = "1" }, .{ .key = "init", .value = "0" } },
+            );
+            defer testing.allocator.free(head);
+            const img = try testing.allocator.alloc(u8, head.len + 64);
+            @memcpy(img[0..head.len], head);
+            @memset(img[head.len..], fill);
+            return img;
+        }
+    }.run;
+
+    const img256 = try makeImg(0x11);
+    defer testing.allocator.free(img256);
+    const img300 = try makeImg(0x22);
+    defer testing.allocator.free(img300);
+    const img400 = try makeImg(0x33);
+    defer testing.allocator.free(img400);
+
+    // e1 (older): grown_span = 256, ssm = [256 (grid), 300 (off-grid), 400 (newest)].
+    const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(d1);
+    try tier.fs.mkdirExclusive(d1);
+    var toks1: [400]u32 = undefined;
+    for (&toks1, 0..) |*t, i| t.* = @intCast(10 + i);
+    const tp1 = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d1});
+    defer testing.allocator.free(tp1);
+    try tier.fs.writeAt(tp1, true, 0, std.mem.sliceAsBytes(&toks1), toks1.len * 4);
+    const s300_path = try std.fmt.allocPrint(testing.allocator, "{s}/s0000300.safetensors", .{d1});
+    defer testing.allocator.free(s300_path);
+    for ([_]u32{ 256, 300, 400 }, [_][]const u8{ img256, img300, img400 }) |pos, img| {
+        const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s{d:0>7}.safetensors", .{ d1, pos });
+        defer testing.allocator.free(sp);
+        _ = try tier.fs.saveSafetensorsBytesNow(sp, img, .ssm);
+    }
+    const e1_bytes: u64 = toks1.len * 4 + img256.len + img300.len + img400.len;
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &toks1),
+        .kv_len = 400,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = e1_bytes,
+        .chunk_bytes = try testing.allocator.alloc(u64, 0),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{ 256, 300, 400 }),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{ img256.len, img300.len, img400.len }),
+        .grown_span = 256,
+        .last_used = 10,
+    });
+    tier.total_bytes += e1_bytes;
+
+    // e2 (newer): grown_span = 256, ssm = [256].
+    const d2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2", .{tier.root});
+    defer testing.allocator.free(d2);
+    try tier.fs.mkdirExclusive(d2);
+    var toks2: [400]u32 = undefined;
+    for (&toks2, 0..) |*t, i| t.* = @intCast(1000 + i);
+    const tp2 = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d2});
+    defer testing.allocator.free(tp2);
+    try tier.fs.writeAt(tp2, true, 0, std.mem.sliceAsBytes(&toks2), toks2.len * 4);
+    const sp2 = try std.fmt.allocPrint(testing.allocator, "{s}/s0000256.safetensors", .{d2});
+    defer testing.allocator.free(sp2);
+    _ = try tier.fs.saveSafetensorsBytesNow(sp2, img256, .ssm);
+    const e2_bytes: u64 = toks2.len * 4 + img256.len;
+    try tier.entries.append(testing.allocator, .{
+        .id = 2,
+        .tokens = try testing.allocator.dupe(u32, &toks2),
+        .kv_len = 400,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = e2_bytes,
+        .chunk_bytes = try testing.allocator.alloc(u64, 0),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{256}),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{img256.len}),
+        .grown_span = 256,
+        .last_used = 100,
+    });
+    tier.total_bytes += e2_bytes;
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const job = try tier.beginPoint(0, 300, 1, .{ .ctx = &dummy, .dest = NoopSink.dest }, .{ .ctx = null });
+    var job_live = true;
+    defer if (job_live) job.deinit();
+
+    // Multi-entry mode: over budget by 1 byte; thinOffGridPoints must NOT drop e1's off-grid point 300!
+    tier.max_bytes = tier.budgetBytes() - 1;
+    tier.thinOffGridPoints();
+    try testing.expectEqualSlices(u32, &.{ 256, 300, 400 }, tier.entries.items[0].ssm_positions);
+    try testing.expect(tier.fs.stat(s300_path) != null);
+
+    // Sole-survivor mode: remove e2, leaving ONLY restoring e1; both thinOffGridPoints and enforceBudget spare it.
+    tier.removeAt(1);
+    tier.max_bytes = 1;
+    tier.thinOffGridPoints();
+    tier.enforceBudget();
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+    try testing.expectEqualSlices(u32, &.{ 256, 300, 400 }, tier.entries.items[0].ssm_positions);
+    try testing.expect(tier.fs.stat(s300_path) != null);
+
+    // After PointJob ends, thinOffGridPoints drops off-grid point 300 as expected.
+    job.deinit();
+    job_live = false;
+    tier.thinOffGridPoints();
+    try testing.expectEqualSlices(u32, &.{ 256, 400 }, tier.entries.items[0].ssm_positions);
+    try testing.expect(tier.fs.stat(s300_path) == null);
 }
