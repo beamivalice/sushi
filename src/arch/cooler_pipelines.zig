@@ -3,8 +3,10 @@
 //! pipeline the warm did not. An arch names its scope (`coolerPipelineScope`: the pack and what selects its kernels).
 //! Every case is one `[pipelines]` line.
 const std = @import("std");
+const builtin = @import("builtin");
 const mlx = @import("../mlx.zig");
 const log = @import("../log.zig");
+const io_util = @import("../io_util.zig");
 const device = @import("sushi_exl3").device;
 const load_clock = @import("../load_clock.zig");
 const manifest = @import("../pipeline_manifest.zig");
@@ -156,6 +158,7 @@ pub const Plan = struct {
         if (!p.async_started) p.startAsync();
         // A later warm adds to a manifest only where a complete one stands: the one found, or the one `store` writes.
         last = null;
+        active_envelope = null;
         // Every way out settles the markers: this manifest's if it is trusted, and none of an earlier load's.
         var trusted = false;
         const recipes: []const manifest.Recipe = switch (p.found) {
@@ -199,6 +202,15 @@ pub const Plan = struct {
             }
             if (last) |*l| {
                 l.written_gen = if (p.manifest_dirty) null else registry.generation;
+            }
+            if (p.root) |root| {
+                active_envelope = .{
+                    .io = p.io,
+                    .root = root,
+                    .from_path = p.from_path,
+                    .key = p.key,
+                    .trusted_warm = trusted,
+                };
             }
         }
         settled_scope = if (p.root != null) p.key.scope else null;
@@ -344,6 +356,101 @@ var last: ?struct {
 /// can hold them (no root, or no scope).
 var settled_scope: ?[16]u8 = null;
 
+/// Settled manifest context for cached static-bill plan envelopes. `trusted_warm` is true ONLY when `await()`
+/// succeeded on a `.same` manifest with zero failed pipelines.
+var active_envelope: ?struct {
+    io: std.Io,
+    root: std.Io.Dir,
+    from_path: bool,
+    key: manifest.Key,
+    trusted_warm: bool,
+} = null;
+
+/// TEST-ONLY: in `builtin.is_test` builds, cached plan envelopes stay disabled by default so dry-probe and
+/// fault-injection tests never silently skip probes. Tests exercising envelope caching opt in explicitly.
+pub var plan_envelope_for_test: bool = false;
+
+/// TEST-ONLY: forces the `SUSHI_VERIFY_PLAN=1` bypass guard on in unit tests without mutating process env.
+pub var verify_plan_for_test: bool = false;
+
+/// True when `SUSHI_VERIFY_PLAN=1` is set (forces full dry probes, never reading cached envelopes).
+pub fn verifyPlanEnabled() bool {
+    if (comptime builtin.is_test) if (verify_plan_for_test) return true;
+    return io_util.diagEnvOn("SUSHI_VERIFY_PLAN");
+}
+
+/// Active manifest key of the load in progress (on both cold and warm loads), or null when no manifest root is active.
+pub fn activeManifestKey() ?manifest.Key {
+    if (active_envelope) |e| return e.key;
+    if (last) |l| return l.key;
+    return null;
+}
+
+/// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
+/// not set, and outside `builtin.is_test` unless explicitly opted in).
+pub fn planEnvelopeReadAllowed() bool {
+    if (comptime builtin.is_test) if (!plan_envelope_for_test) return false;
+    if (verifyPlanEnabled()) return false;
+    const env = active_envelope orelse return false;
+    return env.trusted_warm;
+}
+
+fn planEnvelopeWriteAllowed() bool {
+    if (comptime builtin.is_test) if (!plan_envelope_for_test) return false;
+    return active_envelope != null;
+}
+
+/// Loads and verifies a cached static-bill plan envelope for `(arch, envelope_key)` beside the active manifest.
+/// Returns null on cold loads, `SUSHI_VERIFY_PLAN=1`, default test builds, missing files, or any corruption/mismatch.
+pub fn loadPlanEnvelope(a: std.mem.Allocator, arch: []const u8, envelope_key: [32]u8) ?manifest.LoadedPlanEnvelope {
+    if (!planEnvelopeReadAllowed()) return null;
+    const env = active_envelope orelse return null;
+    const opened: ?OpenedRoot = if (env.from_path) reopenRoot(env.io) else .{ .dir = env.root, .owned = false };
+    const root = opened orelse return null;
+    defer if (root.owned) root.dir.close(env.io);
+    return manifest.readPlanEnvelope(a, env.io, root.dir, env.key, arch, envelope_key) catch null;
+}
+
+/// Atomically writes `env` beside the active manifest. Failures are warnings, never fatal load errors.
+pub fn savePlanEnvelope(a: std.mem.Allocator, env: manifest.PlanEnvelope) void {
+    if (!planEnvelopeWriteAllowed()) return;
+    const active = active_envelope orelse return;
+    const opened: ?OpenedRoot = if (active.from_path) reopenRoot(active.io) else .{ .dir = active.root, .owned = false };
+    const root = opened orelse return;
+    defer if (root.owned) root.dir.close(active.io);
+    manifest.writePlanEnvelope(a, active.io, root.dir, active.key, env) catch |e| {
+        log.warn("[plan] cached envelope for {s} not written: {s}\n", .{ env.arch, @errorName(e) });
+    };
+}
+
+/// Collects a `wide_cache` map (`usize -> plan_region.Need`) into a deterministically sorted slice for serialization.
+pub fn collectWideEntries(a: std.mem.Allocator, map: anytype) ![]manifest.WideEntry {
+    var list: std.ArrayList(manifest.WideEntry) = .empty;
+    errdefer list.deinit(a);
+    var it = map.iterator();
+    while (it.next()) |e| {
+        if (list.items.len >= manifest.max_envelope_wide_entries) break;
+        try list.append(a, .{
+            .rows = e.key_ptr.*,
+            .need = .{ .scratch = e.value_ptr.scratch, .host = e.value_ptr.host },
+        });
+    }
+    std.mem.sort(manifest.WideEntry, list.items, {}, struct {
+        fn less(_: void, x: manifest.WideEntry, y: manifest.WideEntry) bool {
+            return x.rows < y.rows;
+        }
+    }.less);
+    return list.toOwnedSlice(a);
+}
+
+/// Populates a `wide_cache` map (`usize -> plan_region.Need`) from decoded envelope entries.
+pub fn restoreWideEntries(a: std.mem.Allocator, map: anytype, entries: []const manifest.WideEntry) !void {
+    for (entries) |w| {
+        const rows = std.math.cast(usize, w.rows) orelse continue;
+        try map.put(a, rows, .{ .scratch = w.need.scratch, .host = w.need.host });
+    }
+}
+
 pub fn settledScope() ?[16]u8 {
     return settled_scope;
 }
@@ -383,12 +490,14 @@ fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: manifest.Key) 
 pub fn modelUnloaded() void {
     last = null;
     settled_scope = null;
+    active_envelope = null;
     registry.manifestClosed();
 }
 
 /// A test's directory is gone with the test: nothing is rewritten after it.
 pub fn forget() void {
     last = null;
+    active_envelope = null;
 }
 
 /// Pipelines made after the load's manifest was settled or written: the manifest of the load's key, written again with
@@ -743,4 +852,87 @@ test "pipelines: failed store write does not publish writtenKey, and empty same 
         has_early = true;
     };
     try t.expect(has_early);
+}
+
+test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, verify-plan bypass, and corrupt fallback" {
+    const t = std.testing;
+    const stock = mlx.engine.stock_kernels;
+    try mlx.requireGpu();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try manifest.setRootFromHome(home_buf[0..try tmp.dir.realPath(t.io, &home_buf)]);
+    defer manifest.clearRootForTest();
+    defer forget();
+    defer registry.resetForTest();
+    defer plan_envelope_for_test = false;
+    defer verify_plan_for_test = false;
+
+    const scope: [16]u8 = @splat('f');
+    const r1: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    var env_key: [32]u8 = undefined;
+    for (&env_key, 0..) |*b, i| b.* = @intCast(i + 0x31);
+    const wide = [_]manifest.WideEntry{.{ .rows = 2048, .need = .{ .scratch = 32 << 20, .host = 2 << 20 } }};
+    const env: manifest.PlanEnvelope = .{
+        .arch = "test_arch",
+        .key = env_key,
+        .narrow = .{ .scratch = 8 << 20, .host = 1 << 20 },
+        .encode = .{ .scratch = 4 << 20, .host = 512 << 10 },
+        .wide = &wide,
+    };
+
+    // 1. Cold load: read is disallowed even with opt-in, while write stores the envelope beside manifest.bin.
+    registry.resetForTest();
+    plan_envelope_for_test = true;
+    var key: manifest.Key = undefined;
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(!p.settle());
+        try t.expect(!planEnvelopeReadAllowed());
+        try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+        savePlanEnvelope(t.allocator, env);
+        registry.record(r1);
+        p.store();
+        key = writtenKey() orelse return error.NoManifestWritten;
+    }
+
+    // 2. Trusted warm load: test default-off returns null; opt-in hits; verify_plan bypass returns null; corrupt returns null.
+    registry.resetForTest();
+    stock.forget(r1.key);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expectEqual(Case.same, p.case);
+        try t.expect(p.settle());
+
+        plan_envelope_for_test = false;
+        try t.expect(!planEnvelopeReadAllowed());
+        try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+
+        plan_envelope_for_test = true;
+        try t.expect(planEnvelopeReadAllowed());
+        var loaded = loadPlanEnvelope(t.allocator, "test_arch", env_key) orelse return error.ExpectedEnvelopeHit;
+        defer loaded.deinit(t.allocator);
+        try t.expectEqual(env.narrow, loaded.narrow);
+        try t.expectEqual(env.encode, loaded.encode);
+        try t.expectEqual(@as(usize, 1), loaded.wide.len);
+        try t.expectEqual(wide[0], loaded.wide[0]);
+
+        // SUSHI_VERIFY_PLAN bypass forces a miss.
+        verify_plan_for_test = true;
+        try t.expect(!planEnvelopeReadAllowed());
+        try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+        verify_plan_for_test = false;
+
+        // Corrupt sidecar on disk cleanly returns null (silent fallback).
+        var root_dir = try std.Io.Dir.cwd().openDir(t.io, manifest.configuredRoot().?, .{});
+        defer root_dir.close(t.io);
+        var dir_buf: [manifest.Key.dir_len]u8 = undefined;
+        var file_buf: [manifest.envelope_file_name_len]u8 = undefined;
+        var rel_buf: [manifest.Key.dir_len + 1 + manifest.envelope_file_name_len]u8 = undefined;
+        const rel = try std.fmt.bufPrint(&rel_buf, "{s}/{s}", .{ key.dirName(&dir_buf), manifest.planEnvelopeFileName(&file_buf, env_key) });
+        try root_dir.writeFile(t.io, .{ .sub_path = rel, .data = "truncated" });
+        try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+    }
 }

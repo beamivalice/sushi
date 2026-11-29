@@ -804,6 +804,138 @@ pub fn forgetGrants() void {
     narrow_tgs.clearRetainingCapacity();
 }
 
+const pipe_encoded_len: usize = 1 + 1 + 5 * 4 + max_ins;
+
+fn encodePipe(p: Pipe) [pipe_encoded_len]u8 {
+    var out: [pipe_encoded_len]u8 = undefined;
+    out[0] = @intFromEnum(p.form);
+    out[1] = @intFromBool(p.wide);
+    std.mem.writeInt(i32, out[2..6], p.hc, .little);
+    std.mem.writeInt(i32, out[6..10], p.d, .little);
+    std.mem.writeInt(i32, out[10..14], p.tg, .little);
+    std.mem.writeInt(i32, out[14..18], p.eps, .little);
+    std.mem.writeInt(i32, out[18..22], p.osplit, .little);
+    @memcpy(out[22..][0..max_ins], &p.dts);
+    return out;
+}
+
+fn decodePipe(raw: []const u8) ?Pipe {
+    if (raw.len != pipe_encoded_len) return null;
+    const form = std.enums.fromInt(Form, raw[0]) orelse return null;
+    if (raw[1] > 1) return null;
+    const tg = std.mem.readInt(i32, raw[10..14], .little);
+    if (tg < 32) return null;
+    return .{
+        .form = form,
+        .wide = raw[1] != 0,
+        .hc = std.mem.readInt(i32, raw[2..6], .little),
+        .d = std.mem.readInt(i32, raw[6..10], .little),
+        .tg = tg,
+        .eps = std.mem.readInt(i32, raw[14..18], .little),
+        .osplit = std.mem.readInt(i32, raw[18..22], .little),
+        .dts = raw[22..][0..max_ins].*,
+    };
+}
+
+/// Serializes all latched `grants` and `narrow_tgs` matching `(hc, d)` in deterministic sorted order for plan envelope caching.
+pub fn encodeGrants(a: std.mem.Allocator, hc: c_int, d: c_int) ![]u8 {
+    const GrantRec = struct { key: [pipe_encoded_len]u8, val: u8 };
+    const NarrowRec = struct { key: [pipe_encoded_len]u8, tg: i32 };
+    var g_list: std.ArrayList(GrantRec) = .empty;
+    defer g_list.deinit(a);
+    var n_list: std.ArrayList(NarrowRec) = .empty;
+    defer n_list.deinit(a);
+
+    var git = grants.iterator();
+    while (git.next()) |e| {
+        if (e.key_ptr.hc == hc and e.key_ptr.d == d) {
+            try g_list.append(a, .{ .key = encodePipe(e.key_ptr.*), .val = @intFromBool(e.value_ptr.*) });
+        }
+    }
+    var nit = narrow_tgs.iterator();
+    while (nit.next()) |e| {
+        if (e.key_ptr.hc == hc and e.key_ptr.d == d) {
+            try n_list.append(a, .{ .key = encodePipe(e.key_ptr.*), .tg = e.value_ptr.* });
+        }
+    }
+    std.mem.sort(GrantRec, g_list.items, {}, struct {
+        fn less(_: void, x: GrantRec, y: GrantRec) bool {
+            return std.mem.lessThan(u8, &x.key, &y.key);
+        }
+    }.less);
+    std.mem.sort(NarrowRec, n_list.items, {}, struct {
+        fn less(_: void, x: NarrowRec, y: NarrowRec) bool {
+            return std.mem.lessThan(u8, &x.key, &y.key);
+        }
+    }.less);
+
+    const total = 4 + g_list.items.len * (pipe_encoded_len + 1) + 4 + n_list.items.len * (pipe_encoded_len + 4);
+    const out = try a.alloc(u8, total);
+    var at: usize = 0;
+    std.mem.writeInt(u32, out[at..][0..4], @intCast(g_list.items.len), .little);
+    at += 4;
+    for (g_list.items) |rec| {
+        @memcpy(out[at..][0..pipe_encoded_len], &rec.key);
+        at += pipe_encoded_len;
+        out[at] = rec.val;
+        at += 1;
+    }
+    std.mem.writeInt(u32, out[at..][0..4], @intCast(n_list.items.len), .little);
+    at += 4;
+    for (n_list.items) |rec| {
+        @memcpy(out[at..][0..pipe_encoded_len], &rec.key);
+        at += pipe_encoded_len;
+        std.mem.writeInt(i32, out[at..][0..4], rec.tg, .little);
+        at += 4;
+    }
+    return out;
+}
+
+/// Validates and restores `grants` and `narrow_tgs` from bytes produced by `encodeGrants`.
+/// Returns false without mutating process tables if the payload is truncated or malformed.
+pub fn decodeGrants(bytes: []const u8) !bool {
+    if (bytes.len < 8) return false;
+    const ng: usize = std.mem.readInt(u32, bytes[0..4], .little);
+    const g_bytes = std.math.mul(usize, ng, pipe_encoded_len + 1) catch return false;
+    if (4 + g_bytes + 4 > bytes.len) return false;
+    const nn: usize = std.mem.readInt(u32, bytes[4 + g_bytes ..][0..4], .little);
+    const n_bytes = std.math.mul(usize, nn, pipe_encoded_len + 4) catch return false;
+    if (4 + g_bytes + 4 + n_bytes != bytes.len) return false;
+
+    // Validate all records completely before mutating global maps.
+    var at: usize = 4;
+    for (0..ng) |_| {
+        if (decodePipe(bytes[at..][0..pipe_encoded_len]) == null) return false;
+        at += pipe_encoded_len;
+        if (bytes[at] > 1) return false;
+        at += 1;
+    }
+    at += 4;
+    for (0..nn) |_| {
+        if (decodePipe(bytes[at..][0..pipe_encoded_len]) == null) return false;
+        at += pipe_encoded_len;
+        if (std.mem.readInt(i32, bytes[at..][0..4], .little) < 32) return false;
+        at += 4;
+    }
+
+    at = 4;
+    for (0..ng) |_| {
+        const p = decodePipe(bytes[at..][0..pipe_encoded_len]).?;
+        at += pipe_encoded_len;
+        try grants.put(gpa, p, bytes[at] != 0);
+        at += 1;
+    }
+    at += 4;
+    for (0..nn) |_| {
+        const p = decodePipe(bytes[at..][0..pipe_encoded_len]).?;
+        at += pipe_encoded_len;
+        const tg = std.mem.readInt(i32, bytes[at..][0..4], .little);
+        at += 4;
+        try narrow_tgs.put(gpa, p, tg);
+    }
+    return true;
+}
+
 /// Wide launches made since the process began.
 pub var wide_launches: u64 = 0;
 
@@ -1650,4 +1782,43 @@ test "hy4 hc: expandNormMixNorm norms a single bf16 sublayer output, expands and
     try testing.expectEqualSlices(u8, wm, try bytesOf(&o, gm));
     try testing.expectEqualSlices(u8, wp, try bytesOf(&o, gp));
     try testing.expectEqualSlices(u8, wh, try bytesOf(&o, gh));
+}
+
+test "hy4 hc: encodeGrants and decodeGrants round-trip bit-exact and reject corrupt payloads without mutating maps" {
+    const t = std.testing;
+    const saved = try encodeGrants(t.allocator, 4, 2048);
+    defer t.allocator.free(saved);
+    defer {
+        forgetGrants();
+        _ = decodeGrants(saved) catch {};
+    }
+
+    forgetGrants();
+    const p1: Pipe = .{ .form = .plain, .wide = true, .hc = 4, .d = 2048, .tg = 512, .eps = 0, .osplit = 0, .dts = @splat(0xff) };
+    const p2: Pipe = .{ .form = .back_inner, .wide = false, .hc = 4, .d = 2048, .tg = 256, .eps = 123, .osplit = 64, .dts = .{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 } };
+    const p_other: Pipe = .{ .form = .expand, .wide = true, .hc = 4, .d = 4096, .tg = 512, .eps = 0, .osplit = 0, .dts = @splat(0xff) };
+    try grants.put(gpa, p1, true);
+    try grants.put(gpa, p_other, false);
+    try narrow_tgs.put(gpa, p2, 256);
+
+    const enc = try encodeGrants(t.allocator, 4, 2048);
+    defer t.allocator.free(enc);
+
+    forgetGrants();
+    try t.expect(try decodeGrants(enc));
+    try t.expectEqual(@as(?bool, true), grants.get(p1));
+    try t.expectEqual(@as(?bool, null), grants.get(p_other));
+    try t.expectEqual(@as(?c_int, 256), narrow_tgs.get(p2));
+
+    // Truncated / bad enum / bad tg payloads return false without mutating tables.
+    forgetGrants();
+    try t.expect(!(try decodeGrants(enc[0 .. enc.len - 1])));
+    try t.expectEqual(@as(usize, 0), grants.count());
+    try t.expectEqual(@as(usize, 0), narrow_tgs.count());
+
+    const bad = try t.allocator.dupe(u8, enc);
+    defer t.allocator.free(bad);
+    bad[4] = 0xfe; // invalid Form tag
+    try t.expect(!(try decodeGrants(bad)));
+    try t.expectEqual(@as(usize, 0), grants.count());
 }

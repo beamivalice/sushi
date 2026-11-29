@@ -53,6 +53,12 @@ fn putU32(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u32) !void {
     try list.appendSlice(a, &b);
 }
 
+fn putU64(list: *std.ArrayList(u8), a: std.mem.Allocator, v: u64) !void {
+    var b: [8]u8 = undefined;
+    std.mem.writeInt(u64, &b, v, .little);
+    try list.appendSlice(a, &b);
+}
+
 fn putBytes(list: *std.ArrayList(u8), a: std.mem.Allocator, bytes: []const u8) !void {
     try putU32(list, a, @intCast(bytes.len));
     try list.appendSlice(a, bytes);
@@ -190,10 +196,16 @@ pub const Digest = struct {
         d.add(label, &b);
     }
 
-    /// The first 16 hex digits of the digest; the digest is spent.
-    pub fn hex(d: *Digest) [16]u8 {
+    /// Full 32-byte SHA-256 digest; the digest is spent.
+    pub fn final(d: *Digest) [digest_len]u8 {
         var sum: [digest_len]u8 = undefined;
         d.h.final(&sum);
+        return sum;
+    }
+
+    /// The first 16 hex digits of the digest; the digest is spent.
+    pub fn hex(d: *Digest) [16]u8 {
+        const sum = d.final();
         return std.fmt.bytesToHex(sum[0..8].*, .lower);
     }
 };
@@ -211,17 +223,63 @@ pub const Key = struct {
 
 extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*usize, newp: ?*const anyopaque, newlen: usize) c_int;
 
-/// What turns a recipe into code: the running binary (every recipe its code can emit), the metal library's size and
-/// mtime (its stock kernels), the GPU architecture and the OS build (the compiler).
+const mh_magic_64: u32 = 0xfeedfacf;
+const lc_uuid: u32 = 0x1b;
+const mach_header_64_size: usize = 32;
+
+const dyld = if (@import("builtin").os.tag == .macos) struct {
+    extern "c" fn _dyld_get_image_header(image_index: u32) ?[*]const u8;
+} else struct {};
+
+/// Parses the 16-byte Mach-O `LC_UUID` from a 64-bit Mach-O header and its load commands (`base[0..32 + sizeofcmds]`).
+/// Returns null on non-64-bit magic, any load-command bounds violation, missing `LC_UUID`, or an all-zero UUID.
+fn parseMachoUuid(base: [*]const u8, max_len: ?usize) ?[16]u8 {
+    if (max_len) |m| if (m < mach_header_64_size) return null;
+    if (std.mem.readInt(u32, base[0..4], .little) != mh_magic_64) return null;
+    const ncmds = std.mem.readInt(u32, base[16..20], .little);
+    const sizeofcmds: usize = std.mem.readInt(u32, base[20..24], .little);
+    if (max_len) |m| if (sizeofcmds > m - mach_header_64_size) return null;
+    const cmds = (base + mach_header_64_size)[0..sizeofcmds];
+    var off: usize = 0;
+    for (0..ncmds) |_| {
+        if (sizeofcmds - off < 8) return null;
+        const cmd = std.mem.readInt(u32, cmds[off..][0..4], .little);
+        const cmdsize: usize = std.mem.readInt(u32, cmds[off + 4 ..][0..4], .little);
+        if (cmdsize < 8 or cmdsize > sizeofcmds - off) return null;
+        if (cmd == lc_uuid) {
+            if (cmdsize < 24) return null;
+            const uuid = cmds[off + 8 ..][0..16].*;
+            for (uuid) |b| if (b != 0) return uuid;
+            return null;
+        }
+        off += cmdsize;
+    }
+    return null;
+}
+
+/// The running executable's 16-byte Mach-O `LC_UUID` read directly from memory on macOS (zero file I/O),
+/// or null on non-macOS targets or when the image header lacks a valid `LC_UUID`.
+pub fn binaryUuid() ?[16]u8 {
+    if (comptime @import("builtin").os.tag != .macos) return null;
+    const hdr = dyld._dyld_get_image_header(0) orelse return null;
+    return parseMachoUuid(hdr, null);
+}
+
+/// What turns a recipe into code: the running binary (its in-memory Mach-O `LC_UUID` on macOS, else SHA-256 of the
+/// executable bytes), the metal library's size and mtime (its stock kernels), the GPU architecture and the OS build.
 pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const u8, metallib_path: []const u8) !void {
     d.addInt("manifest version", version);
-    const exe = try std.process.executablePathAlloc(io, a);
-    defer a.free(exe);
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, exe, a, .limited(1 << 30));
-    defer a.free(bytes);
-    var sum: [digest_len]u8 = undefined;
-    Sha256.hash(bytes, &sum, .{});
-    d.add("binary", &sum);
+    if (binaryUuid()) |uuid| {
+        d.add("binary uuid", &uuid);
+    } else {
+        const exe = try std.process.executablePathAlloc(io, a);
+        defer a.free(exe);
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, exe, a, .limited(1 << 30));
+        defer a.free(bytes);
+        var sum: [digest_len]u8 = undefined;
+        Sha256.hash(bytes, &sum, .{});
+        d.add("binary", &sum);
+    }
     const lib = try std.Io.Dir.cwd().statFile(io, metallib_path, .{});
     d.addInt("metallib size", lib.size);
     d.addInt("metallib mtime", @truncate(@as(u96, @bitCast(lib.mtime.toNanoseconds()))));
@@ -464,6 +522,207 @@ pub fn prune(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, remov
         try root.deleteTree(io, &o.name);
         try removed.append(a, o.name);
     }
+}
+
+// ── Cached Static-Bill Plan Envelopes ──
+
+pub const envelope_magic = "SUSHIPLN";
+pub const envelope_version: u32 = 1;
+pub const envelope_suffix = ".plan.bin";
+pub const envelope_file_name_len = 32 + envelope_suffix.len;
+pub const max_envelope_wide_entries: usize = 256;
+pub const max_envelope_extra_bytes: usize = 1 << 20;
+const max_envelope_file_bytes: usize = 4 << 20;
+
+pub const EnvelopeDecodeError = error{
+    EnvelopeTruncated,
+    EnvelopeMagic,
+    EnvelopeVersion,
+    EnvelopeChecksum,
+    EnvelopeCorrupt,
+    EnvelopeKey,
+    EnvelopeArch,
+    OutOfMemory,
+};
+
+pub const EnvelopeNeed = struct {
+    scratch: u64 = 0,
+    host: u64 = 0,
+};
+
+pub const WideEntry = struct {
+    rows: u64,
+    need: EnvelopeNeed,
+};
+
+pub const PlanEnvelope = struct {
+    arch: []const u8,
+    key: [digest_len]u8,
+    narrow: EnvelopeNeed,
+    encode: EnvelopeNeed,
+    wide: []const WideEntry = &.{},
+    /// Optional arch-private payload (e.g. latched GPU kernel grants).
+    extra: []const u8 = &.{},
+};
+
+pub const LoadedPlanEnvelope = struct {
+    key: [digest_len]u8,
+    narrow: EnvelopeNeed,
+    encode: EnvelopeNeed,
+    wide: []WideEntry,
+    extra: []u8,
+
+    pub fn deinit(l: *LoadedPlanEnvelope, a: std.mem.Allocator) void {
+        a.free(l.wide);
+        a.free(l.extra);
+        l.* = undefined;
+    }
+};
+
+/// `<32-hex-chars>.plan.bin`, sitting beside `manifest.bin` inside `<root>/<scope>-<build>/`.
+pub fn planEnvelopeFileName(buf: *[envelope_file_name_len]u8, key: [digest_len]u8) []const u8 {
+    const hex_key = std.fmt.bytesToHex(key[0..16].*, .lower);
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ hex_key, envelope_suffix }) catch unreachable;
+}
+
+fn encodedEnvelopeLen(env: PlanEnvelope) usize {
+    return envelope_magic.len + 4 + digest_len + 4 + env.arch.len + 32 + 4 + env.wide.len * 24 + 4 + env.extra.len + digest_len;
+}
+
+/// Encodes a static-bill plan envelope with its exact 32-byte key and trailing SHA-256 checksum.
+pub fn encodePlanEnvelope(a: std.mem.Allocator, env: PlanEnvelope) ![]u8 {
+    if (env.wide.len > max_envelope_wide_entries or env.extra.len > max_envelope_extra_bytes) return error.EnvelopeCorrupt;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    try out.ensureTotalCapacityPrecise(a, encodedEnvelopeLen(env));
+    try out.appendSlice(a, envelope_magic);
+    try putU32(&out, a, envelope_version);
+    try out.appendSlice(a, &env.key);
+    try putBytes(&out, a, env.arch);
+    try putU64(&out, a, env.narrow.scratch);
+    try putU64(&out, a, env.narrow.host);
+    try putU64(&out, a, env.encode.scratch);
+    try putU64(&out, a, env.encode.host);
+    try putU32(&out, a, @intCast(env.wide.len));
+    for (env.wide) |w| {
+        try putU64(&out, a, w.rows);
+        try putU64(&out, a, w.need.scratch);
+        try putU64(&out, a, w.need.host);
+    }
+    try putBytes(&out, a, env.extra);
+    var sum: [digest_len]u8 = undefined;
+    Sha256.hash(out.items, &sum, .{});
+    try out.appendSlice(a, &sum);
+    return out.toOwnedSlice(a);
+}
+
+const EnvReader = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn take(r: *EnvReader, n: usize) EnvelopeDecodeError![]const u8 {
+        if (n > r.bytes.len - r.at) return error.EnvelopeCorrupt;
+        defer r.at += n;
+        return r.bytes[r.at..][0..n];
+    }
+
+    fn u32_(r: *EnvReader) EnvelopeDecodeError!u32 {
+        return std.mem.readInt(u32, (try r.take(4))[0..4], .little);
+    }
+
+    fn u64_(r: *EnvReader) EnvelopeDecodeError!u64 {
+        return std.mem.readInt(u64, (try r.take(8))[0..8], .little);
+    }
+
+    fn slice(r: *EnvReader) EnvelopeDecodeError![]const u8 {
+        return r.take(try r.u32_());
+    }
+};
+
+/// Decodes and verifies a plan envelope against `expected_arch` and `expected_key`. Any truncation, corruption,
+/// version drift, checksum failure, arch mismatch, or key mismatch is rejected cleanly.
+pub fn decodePlanEnvelope(
+    a: std.mem.Allocator,
+    bytes: []const u8,
+    expected_arch: []const u8,
+    expected_key: [digest_len]u8,
+) EnvelopeDecodeError!LoadedPlanEnvelope {
+    const min_len = envelope_magic.len + 4 + digest_len + 4 + 32 + 4 + 4 + digest_len;
+    if (bytes.len < min_len) return error.EnvelopeTruncated;
+    if (!std.mem.eql(u8, bytes[0..envelope_magic.len], envelope_magic)) return error.EnvelopeMagic;
+    const body = bytes[0 .. bytes.len - digest_len];
+    var sum: [digest_len]u8 = undefined;
+    Sha256.hash(body, &sum, .{});
+    if (!std.mem.eql(u8, &sum, bytes[body.len..])) return error.EnvelopeChecksum;
+
+    var r: EnvReader = .{ .bytes = body, .at = envelope_magic.len };
+    if (try r.u32_() != envelope_version) return error.EnvelopeVersion;
+    const key_bytes = try r.take(digest_len);
+    if (!std.mem.eql(u8, key_bytes, &expected_key)) return error.EnvelopeKey;
+    const arch = try r.slice();
+    if (!std.mem.eql(u8, arch, expected_arch)) return error.EnvelopeArch;
+
+    const narrow: EnvelopeNeed = .{ .scratch = try r.u64_(), .host = try r.u64_() };
+    const encode_need: EnvelopeNeed = .{ .scratch = try r.u64_(), .host = try r.u64_() };
+    const n_wide = try r.u32_();
+    if (n_wide > max_envelope_wide_entries or n_wide > (body.len - r.at) / 24) return error.EnvelopeCorrupt;
+    const wide = try a.alloc(WideEntry, n_wide);
+    errdefer a.free(wide);
+    for (wide) |*w| {
+        w.* = .{
+            .rows = try r.u64_(),
+            .need = .{ .scratch = try r.u64_(), .host = try r.u64_() },
+        };
+    }
+    const extra_raw = try r.slice();
+    if (extra_raw.len > max_envelope_extra_bytes or r.at != body.len) return error.EnvelopeCorrupt;
+    const extra = try a.dupe(u8, extra_raw);
+    return .{
+        .key = expected_key,
+        .narrow = narrow,
+        .encode = encode_need,
+        .wide = wide,
+        .extra = extra,
+    };
+}
+
+/// Atomically writes `env` beside `manifest.bin` inside `<root>/<scope>-<build>/<key_hex32>.plan.bin`.
+pub fn writePlanEnvelope(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, manifest_key: Key, env: PlanEnvelope) !void {
+    var dir_buf: [Key.dir_len]u8 = undefined;
+    const dir_name = manifest_key.dirName(&dir_buf);
+    var file_buf: [envelope_file_name_len]u8 = undefined;
+    const final_name = planEnvelopeFileName(&file_buf, env.key);
+    const bytes = try encodePlanEnvelope(a, env);
+    defer a.free(bytes);
+    var dir = try root.createDirPathOpen(io, dir_name, .{});
+    defer dir.close(io);
+    var temp_buf: [envelope_file_name_len + 32]u8 = undefined;
+    const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ final_name, std.c.getpid(), temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
+    try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
+    errdefer dir.deleteFile(io, temp_name) catch {};
+    try dir.rename(temp_name, dir, final_name, io);
+}
+
+/// Reads and verifies `<root>/<scope>-<build>/<key_hex32>.plan.bin`.
+pub fn readPlanEnvelope(
+    a: std.mem.Allocator,
+    io: std.Io,
+    root: std.Io.Dir,
+    manifest_key: Key,
+    expected_arch: []const u8,
+    envelope_key: [digest_len]u8,
+) (EnvelopeDecodeError || error{EnvelopeMissing})!LoadedPlanEnvelope {
+    var dir_buf: [Key.dir_len]u8 = undefined;
+    var file_buf: [envelope_file_name_len]u8 = undefined;
+    var sub_buf: [Key.dir_len + 1 + envelope_file_name_len]u8 = undefined;
+    const sub = std.fmt.bufPrint(&sub_buf, "{s}/{s}", .{ manifest_key.dirName(&dir_buf), planEnvelopeFileName(&file_buf, envelope_key) }) catch unreachable;
+    const bytes = root.readFileAlloc(io, sub, a, .limited(max_envelope_file_bytes)) catch |e| switch (e) {
+        error.FileNotFound => return error.EnvelopeMissing,
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.EnvelopeCorrupt,
+    };
+    defer a.free(bytes);
+    return decodePlanEnvelope(a, bytes, expected_arch, envelope_key);
 }
 
 // ── Tests ──
@@ -860,4 +1119,159 @@ test "pipeline manifest: addPackFromCatalog and scoped addPack match addPack bit
     try testing.expectEqualSlices(u8, &direct, &scoped);
     try testing.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
     try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+}
+
+test "pipeline manifest: binaryUuid is non-zero and deterministic on macOS and addBuild never reads the executable" {
+    if (comptime @import("builtin").os.tag != .macos) return;
+    const uuid_a = binaryUuid() orelse return error.MissingBinaryUuid;
+    const uuid_b = binaryUuid() orelse return error.MissingBinaryUuid;
+    try testing.expectEqualSlices(u8, &uuid_a, &uuid_b);
+    var any_nonzero = false;
+    for (uuid_a) |b| if (b != 0) {
+        any_nonzero = true;
+    };
+    try testing.expect(any_nonzero);
+
+    // Passing `testing.failing_allocator` proves `addBuild` neither allocates the executable path nor reads the binary.
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "lib" });
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lib = try std.fmt.bufPrint(&path_buf, "{s}/sushi.metallib", .{root_buf[0..n]});
+    var d1: Digest = .{};
+    try addBuild(&d1, testing.failing_allocator, io, "applegpu_g17s", lib);
+    var d2: Digest = .{};
+    try addBuild(&d2, testing.allocator, io, "applegpu_g17s", lib);
+    try testing.expectEqualSlices(u8, &d1.hex(), &d2.hex());
+}
+
+test "pipeline manifest: parseMachoUuid validates header magic, load-command bounds, and non-zero LC_UUID" {
+    // Valid 64-bit Mach-O with one dummy command (16 B) followed by LC_UUID (24 B).
+    var buf: [mach_header_64_size + 40]u8 = @splat(0);
+    std.mem.writeInt(u32, buf[0..4], mh_magic_64, .little);
+    std.mem.writeInt(u32, buf[16..20], 2, .little); // ncmds
+    std.mem.writeInt(u32, buf[20..24], 40, .little); // sizeofcmds
+    // cmd 0: dummy LC_SEGMENT_64 (0x19), size 16
+    std.mem.writeInt(u32, buf[32..36], 0x19, .little);
+    std.mem.writeInt(u32, buf[36..40], 16, .little);
+    // cmd 1: LC_UUID, size 24
+    std.mem.writeInt(u32, buf[48..52], lc_uuid, .little);
+    std.mem.writeInt(u32, buf[52..56], 24, .little);
+    const want = [16]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    @memcpy(buf[56..72], &want);
+
+    try testing.expectEqualSlices(u8, &want, &(parseMachoUuid(&buf, buf.len) orelse return error.ExpectedUuid));
+    // Truncated buffer or wrong magic -> null.
+    try testing.expect(parseMachoUuid(&buf, 16) == null);
+    try testing.expect(parseMachoUuid(&buf, buf.len - 1) == null);
+    var bad = buf;
+    bad[0] = 0;
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    // cmdsize < 8 -> null.
+    bad = buf;
+    std.mem.writeInt(u32, bad[36..40], 4, .little);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    // cmdsize overruns sizeofcmds -> null.
+    bad = buf;
+    std.mem.writeInt(u32, bad[36..40], 100, .little);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    // LC_UUID cmdsize < 24 -> null.
+    bad = buf;
+    std.mem.writeInt(u32, bad[52..56], 16, .little);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    // All-zero UUID -> null (forces full-file fallback).
+    bad = buf;
+    @memset(bad[56..72], 0);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    // No LC_UUID present -> null.
+    bad = buf;
+    std.mem.writeInt(u32, bad[48..52], 0x20, .little);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+}
+
+test "pipeline manifest: plan envelope round-trips bit-exact and rejects corruption, truncation, wrong key or wrong arch" {
+    const a = testing.allocator;
+    var key: [digest_len]u8 = undefined;
+    for (&key, 0..) |*b, i| b.* = @intCast(i + 0x11);
+    const wide = [_]WideEntry{
+        .{ .rows = 1024, .need = .{ .scratch = 128 << 20, .host = 4 << 20 } },
+        .{ .rows = 4096, .need = .{ .scratch = 512 << 20, .host = 16 << 20 } },
+    };
+    const extra = [_]u8{ 0xde, 0xad, 0xbe, 0xef, 0x42 };
+    const env: PlanEnvelope = .{
+        .arch = "test_arch",
+        .key = key,
+        .narrow = .{ .scratch = 64 << 20, .host = 2 << 20 },
+        .encode = .{ .scratch = 96 << 20, .host = 1 << 20 },
+        .wide = &wide,
+        .extra = &extra,
+    };
+
+    const bytes = try encodePlanEnvelope(a, env);
+    defer a.free(bytes);
+
+    var loaded = try decodePlanEnvelope(a, bytes, "test_arch", key);
+    defer loaded.deinit(a);
+    try testing.expectEqualSlices(u8, &key, &loaded.key);
+    try testing.expectEqual(env.narrow, loaded.narrow);
+    try testing.expectEqual(env.encode, loaded.encode);
+    try testing.expectEqual(wide.len, loaded.wide.len);
+    for (wide, loaded.wide) |w, g| try testing.expectEqual(w, g);
+    try testing.expectEqualSlices(u8, &extra, loaded.extra);
+
+    // Every truncation is refused cleanly.
+    for (0..bytes.len) |cut| {
+        const res = decodePlanEnvelope(a, bytes[0..cut], "test_arch", key);
+        if (res) |*ok| {
+            var l = ok.*;
+            l.deinit(a);
+            return error.TruncatedEnvelopeAccepted;
+        } else |e| try testing.expect(e == error.EnvelopeTruncated or e == error.EnvelopeChecksum or e == error.EnvelopeMagic);
+    }
+
+    // Wrong key & wrong arch refused cleanly.
+    var bad_key = key;
+    bad_key[0] ^= 1;
+    try testing.expectError(error.EnvelopeKey, decodePlanEnvelope(a, bytes, "test_arch", bad_key));
+    try testing.expectError(error.EnvelopeArch, decodePlanEnvelope(a, bytes, "other_arch", key));
+
+    // Bit flip -> checksum failure; bad magic -> EnvelopeMagic; bad version -> EnvelopeVersion.
+    const copy = try a.dupe(u8, bytes);
+    defer a.free(copy);
+    copy[copy.len / 2] ^= 0x80;
+    try testing.expectError(error.EnvelopeChecksum, decodePlanEnvelope(a, copy, "test_arch", key));
+    copy[copy.len / 2] ^= 0x80;
+    copy[0] = 'X';
+    try testing.expectError(error.EnvelopeMagic, decodePlanEnvelope(a, copy, "test_arch", key));
+    copy[0] = envelope_magic[0];
+    std.mem.writeInt(u32, copy[envelope_magic.len..][0..4], envelope_version + 1, .little);
+    var sum: [digest_len]u8 = undefined;
+    Sha256.hash(copy[0 .. copy.len - digest_len], &sum, .{});
+    @memcpy(copy[copy.len - digest_len ..], &sum);
+    try testing.expectError(error.EnvelopeVersion, decodePlanEnvelope(a, copy, "test_arch", key));
+
+    // Sidecar write + read + truncation on disk.
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const mk = testKey("aaaaaaaaaaaaaaaa", "1111111111111111");
+    try testing.expectError(error.EnvelopeMissing, readPlanEnvelope(a, io, tmp.dir, mk, "test_arch", key));
+    try writePlanEnvelope(a, io, tmp.dir, mk, env);
+    var disk = try readPlanEnvelope(a, io, tmp.dir, mk, "test_arch", key);
+    defer disk.deinit(a);
+    try testing.expectEqual(env.narrow, disk.narrow);
+    try testing.expectEqual(env.encode, disk.encode);
+    try testing.expectEqualSlices(u8, &extra, disk.extra);
+
+    // No temp files left beside the sidecar.
+    var dir_buf: [Key.dir_len]u8 = undefined;
+    var sub_dir = try tmp.dir.openDir(io, mk.dirName(&dir_buf), .{ .iterate = true });
+    defer sub_dir.close(io);
+    var file_buf: [envelope_file_name_len]u8 = undefined;
+    const expected_name = planEnvelopeFileName(&file_buf, key);
+    var it = sub_dir.iterate();
+    while (try it.next(io)) |entry| try testing.expectEqualStrings(expected_name, entry.name);
 }

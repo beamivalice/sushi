@@ -442,6 +442,23 @@ pub fn recordChecked(
     return zeros;
 }
 
+/// Initializes `st` (settling sampler draw kernels and allocating the fixed token ring) without running dry probes,
+/// used when a verified cached plan envelope supplies `narrow_need`.
+pub fn initState(
+    comptime cfg: TokenConfig,
+    st: *State,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    masks: Masks,
+    rows_max: u8,
+) !void {
+    st.* = .{ .planned = true, .masks = masks, .rows_max = rows_max };
+    errdefer st.deinit();
+    try sampler_draw.settle(vocab_size, .float32, s);
+    if (comptime cfg.settle_bf16) try sampler_draw.settle(vocab_size, .bfloat16, s);
+    try makeTokens(st, s);
+}
+
 /// Settles sampler draw kernels, creates the token ring, dry-probes all worst-case envelopes, and folds demand into
 /// `narrow_need`.
 pub fn recordEnvelopes(
@@ -461,11 +478,8 @@ pub fn recordEnvelopes(
     comptime draw_fn: anytype,
 ) !void {
     const t0 = load_clock.now();
-    st.* = .{ .planned = true, .masks = masks, .rows_max = rows_max };
+    try initState(cfg, st, vocab_size, s, masks, rows_max);
     errdefer st.deinit();
-    try sampler_draw.settle(vocab_size, .float32, s);
-    if (comptime cfg.settle_bf16) try sampler_draw.settle(vocab_size, .bfloat16, s);
-    try makeTokens(st, s);
     const envs = try envelopeMixes(gpa, st, cfg.probe_grammar_off);
     defer gpa.free(envs);
     var sample_need: plan.region.Need = .{};

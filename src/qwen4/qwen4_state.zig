@@ -336,11 +336,9 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     var gpu_bytes: usize = 0;
     _ = mlx.mlx_get_active_memory(&gpu_bytes);
     st.table.calibrateArm();
-    var mtp = try qwen4_forward.loadQwen4Mtp(allocator, config, weights, name_buf, s);
-    errdefer if (mtp) |*m| m.deinit(allocator);
-    if (config.expert_streaming) {
-        if (mtp) |*mtp_head| try qwen4_forward.evalQwen4MtpResident(mtp_head);
-    }
+    // Overlap bulk expert SSD reads with MTP head loading/eval, `ones_hidden`, and `qwen4_cooler.ownBuiltWeights`.
+    // Qwen4 does not run `probeReadRate()` / SSD prefetch, so streamed cache warming is always safe here when not skipped.
+    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
     var stream: ?Trunk.ExpertStreamParts = null;
     errdefer if (stream) |parts| {
         if (parts.imatrix) |c| c.deinit();
@@ -349,7 +347,17 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     };
     if (config.expert_streaming) {
         stream = try Trunk.initExpertStreamWithOptions(allocator, &config, s, .{ .defer_resident_load = true });
-        if (stream.?.engine.plan.resident) try stream.?.engine.startAsyncResidentLoad();
+        const eng = stream.?.engine;
+        if (eng.plan.resident) {
+            try eng.startAsyncResidentLoad();
+        } else if (!skip_warm) {
+            try eng.startAsyncWarmCache();
+        }
+    }
+    var mtp = try qwen4_forward.loadQwen4Mtp(allocator, config, weights, name_buf, s);
+    errdefer if (mtp) |*m| m.deinit(allocator);
+    if (config.expert_streaming) {
+        if (mtp) |*mtp_head| try qwen4_forward.evalQwen4MtpResident(mtp_head);
     }
     // A hyper-connected trunk: ones(hidden_size) for its weight-less RMS norm.
     var ones_hidden: ?mlx.mlx_array = null;

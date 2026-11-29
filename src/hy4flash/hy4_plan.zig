@@ -11,7 +11,10 @@ const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const hy4_model = @import("hy4_model.zig");
 const hy4_config = @import("hy4_config.zig");
+const hy4_hc = @import("hy4_hc.zig");
 const fwd = @import("hy4_forward.zig");
+const manifest = @import("../pipeline_manifest.zig");
+const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const Model = hy4_model.Model;
 const Readout = Model.Readout;
 const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
@@ -76,6 +79,8 @@ pub const Plans = struct {
     region_rows: usize = 0,
     wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
     host: ArenaHost = .{},
+    envelope_key: ?[32]u8 = null,
+    envelope_dirty: bool = false,
 
     /// Combined arena layout across narrow envelopes (with narrow headroom) and wide prefill/encode envelopes (with wide headroom).
     pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
@@ -576,6 +581,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
         }
     }
     try p.wide_cache.put(p.gpa, rows, most);
+    p.envelope_dirty = true;
     const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
     log.info("[plan] {d}-row prefill region: raw scratch {d} KB, host {d} KB; measured in {d} ms\n", .{ rows, most.scratch >> 10, most.host >> 10, ms });
     return most;
@@ -828,6 +834,311 @@ pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const Model.Grou
         for (groups) |g| g.request.reset();
         return e;
     };
+}
+
+pub const envelope_arch = "hy4flash";
+
+/// Exact inputs steering Hy4-Flash's static-bill plan envelopes and latched HC grants.
+pub const EnvelopeKeyInput = struct {
+    manifest_key: manifest.Key,
+    reach: usize,
+    joined: usize,
+    kv: KVQuantConfig,
+    drafts: bool,
+    dfly_draft: u32 = 0,
+    dfly_layers: u32 = 0,
+    keep_hidden: bool = false,
+    has_encode: bool = false,
+    max_patches: u64 = 0,
+    vision_attn_rows: u64 = 0,
+    vision: hy4_config.Vision = .{},
+    has_suppress: bool = false,
+    alignment: u64 = plan.region.default_alignment,
+    guard: u64 = plan.region.test_guard,
+    streamed: bool = false,
+    resident: bool = true,
+    slots_per_layer: u16 = 0,
+    drop_n: u16 = 0,
+    has_engram: bool = false,
+    embed_gpu: bool = false,
+    lm_head_stq: bool = false,
+    trunk_stq: bool = false,
+    expert_stq: bool = false,
+    image_id: u32 = 0,
+    hc_tg: usize = 0,
+    wide_on: bool = true,
+    pick_tg: usize = 0,
+    fwd_flags: u32 = 0,
+    widen_block_bytes: u64 = 0,
+    products: u8 = 0,
+    prefetch_lead_rows: u8 = 0,
+    trunk_rates_hash: [16]u8 = @splat('0'),
+};
+
+fn fwdFlagsMask() u32 {
+    var mask: u32 = 0;
+    const flags = [_]bool{
+        fwd.hc_kernels_on,
+        fwd.select_kernels_on,
+        fwd.mix_norm_on,
+        fwd.o_parts_on,
+        fwd.o_rows_on,
+        fwd.norm_kernel_on,
+        fwd.chain_kernels_on,
+        fwd.back_mix_on,
+        fwd.rope_kernel_on,
+        fwd.joined_attention_on,
+        fwd.core_kernel_on,
+        fwd.front_kernel_on,
+        fwd.index_kernel_on,
+    };
+    for (flags, 0..) |f, i| {
+        if (f) mask |= (@as(u32, 1) << @intCast(i));
+    }
+    return mask;
+}
+
+fn trunkRatesHash(m: *const Model) [16]u8 {
+    var d: manifest.Digest = .{};
+    for (m.layers[0..m.config.layers]) |*layer| {
+        for ([_]@import("hy4_stq.zig").Lin{ layer.attn.gate, layer.attn.o }) |lin| {
+            const sh: []const c_int = if (lin.stq) |bank| mlx.getShape(bank.w) else &.{};
+            d.addInt("bank", if (sh.len > 0) @intCast(sh[sh.len - 1]) else 0);
+        }
+    }
+    return d.hex();
+}
+
+pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
+    var d: manifest.Digest = .{};
+    d.add("plan envelope arch", envelope_arch);
+    d.addInt("plan envelope version", manifest.envelope_version);
+    d.add("manifest scope", &in.manifest_key.scope);
+    d.add("manifest build", &in.manifest_key.build);
+    d.addInt("reach", in.reach);
+    d.addInt("joined", if (in.joined > 1) @min(in.joined, joined_rows_max) else 0);
+    d.addInt("kv scheme", @intFromEnum(in.kv.scheme));
+    d.addInt("kv bits", in.kv.bits);
+    d.addInt("kv group", in.kv.group_size);
+    d.addInt("drafts", @intFromBool(in.drafts));
+    d.addInt("dfly draft", in.dfly_draft);
+    d.addInt("dfly layers", in.dfly_layers);
+    d.addInt("keep hidden", @intFromBool(in.keep_hidden));
+    d.addInt("has encode", @intFromBool(in.has_encode));
+    d.addInt("max patches", in.max_patches);
+    d.addInt("vision attn rows", in.vision_attn_rows);
+    d.addInt("vision layers", in.vision.layers);
+    d.addInt("vision hidden", in.vision.hidden);
+    d.addInt("vision heads", in.vision.heads);
+    d.addInt("vision inter", in.vision.inter);
+    d.addInt("vision patch", in.vision.patch);
+    d.addInt("vision merge", in.vision.merge);
+    d.addInt("vision out", in.vision.out_hidden);
+    d.addInt("vision qbits", if (in.vision.quant) |q| q.bits else 0);
+    d.addInt("vision qgroup", if (in.vision.quant) |q| q.group else 0);
+    d.addInt("has suppress", @intFromBool(in.has_suppress));
+    d.addInt("alignment", in.alignment);
+    d.addInt("guard", in.guard);
+    d.addInt("streamed", @intFromBool(in.streamed));
+    d.addInt("resident", @intFromBool(in.resident));
+    d.addInt("slots per layer", in.slots_per_layer);
+    d.addInt("drop n", in.drop_n);
+    d.addInt("has engram", @intFromBool(in.has_engram));
+    d.addInt("embed gpu", @intFromBool(in.embed_gpu));
+    d.addInt("lm head stq", @intFromBool(in.lm_head_stq));
+    d.addInt("trunk stq", @intFromBool(in.trunk_stq));
+    d.addInt("expert stq", @intFromBool(in.expert_stq));
+    d.addInt("image id", in.image_id);
+    d.addInt("hc tg", in.hc_tg);
+    d.addInt("wide on", @intFromBool(in.wide_on));
+    d.addInt("pick tg", in.pick_tg);
+    d.addInt("fwd flags", in.fwd_flags);
+    d.addInt("widen block bytes", in.widen_block_bytes);
+    d.addInt("products", in.products);
+    d.addInt("prefetch lead", in.prefetch_lead_rows);
+    d.add("trunk rates", &in.trunk_rates_hash);
+    return d.final();
+}
+
+pub fn envelopeKeyFor(
+    manifest_key: manifest.Key,
+    m: *const Model,
+    reach: usize,
+    drafter: ?*const Drafter,
+    kv: KVQuantConfig,
+    has_encode: bool,
+    max_patches: u64,
+    vision_attn_rows: u64,
+    joined: usize,
+    has_suppress: bool,
+) [32]u8 {
+    return envelopeKey(.{
+        .manifest_key = manifest_key,
+        .reach = reach,
+        .joined = joined,
+        .kv = kv,
+        .drafts = drafter != null,
+        .dfly_draft = m.config.dfly.draft,
+        .dfly_layers = m.config.dfly.layers,
+        .keep_hidden = m.keep_hidden,
+        .has_encode = has_encode,
+        .max_patches = max_patches,
+        .vision_attn_rows = vision_attn_rows,
+        .vision = if (has_encode) (m.config.vision orelse .{}) else .{},
+        .has_suppress = has_suppress,
+        .streamed = m.streamed,
+        .resident = if (m.experts) |e| e.plan.resident else true,
+        .slots_per_layer = if (m.experts) |e| e.plan.slots_per_layer else 0,
+        .drop_n = if (m.experts) |e| e.geometry.drop_n else 0,
+        .has_engram = m.hash != null,
+        .embed_gpu = m.embed_gpu != null,
+        .lm_head_stq = m.lm_head_stq != null,
+        .trunk_stq = m.quant.trunk != null,
+        .expert_stq = m.quant.expert != null,
+        .image_id = m.config.image_id,
+        .hc_tg = @import("../hc_kernels.zig").hc_tg,
+        .wide_on = hy4_hc.wide_on,
+        .pick_tg = @import("hy4_index.zig").pick_tg orelse 0,
+        .fwd_flags = fwdFlagsMask(),
+        .widen_block_bytes = fwd.widen_block_bytes,
+        .products = @intFromEnum(fwd.products),
+        .prefetch_lead_rows = m.prefetch_lead_rows,
+        .trunk_rates_hash = trunkRatesHash(m),
+    });
+}
+
+/// Restores `Plans` and `hy4_hc` grants from a verified cached envelope while running all mandatory fixed Metal
+/// allocations and sampler setup. Returns null if the arch-private grants payload is malformed (caller falls back to
+/// full `probeWide()` and dry probes).
+pub fn restoreFromEnvelope(
+    m: *Model,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    drafter: ?*const Drafter,
+    kv: KVQuantConfig,
+    joined: usize,
+    masks: @import("hy4_sample_plan.zig").Masks,
+    env: *const manifest.LoadedPlanEnvelope,
+) !?*Plans {
+    const t0 = @import("../load_clock.zig").now();
+    if (!(try hy4_hc.decodeGrants(env.extra))) return null;
+    const p = try gpa.create(Plans);
+    p.* = .{
+        .gpa = gpa,
+        .reach = reach,
+        .joined = if (joined > 1) @min(joined, joined_rows_max) else 0,
+        .kv = kv,
+        .drafter = drafter,
+        .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
+        .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
+        .envelope_key = env.key,
+        .envelope_dirty = false,
+    };
+    errdefer p.deinit(gpa);
+    try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
+
+    m.logits_rows = @intCast(@max(@as(usize, @intCast(fwd.verify_rows_max)), p.joined));
+    try m.makeLogitsBlocks();
+    try m.makeIdsBlock();
+    try @import("hy4_sample_plan.zig").initCached(m, p, masks);
+
+    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[hy4-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms; skipped probeWide and dry probes\n", .{
+        narrow_layout.scratch >> 10,
+        narrow_layout.host >> 10,
+        env.wide.len,
+        ms,
+    });
+    return p;
+}
+
+/// Persists `p`'s narrow, encode, wide_cache envelopes and latched `hy4_hc` grants beside the active manifest.
+pub fn saveEnvelope(m: *const Model, p: *Plans) void {
+    const key = p.envelope_key orelse return;
+    const wide_entries = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
+    defer p.gpa.free(wide_entries);
+    const grants_bytes = hy4_hc.encodeGrants(p.gpa, @intCast(m.config.hc_mult), @intCast(m.config.dim)) catch return;
+    defer p.gpa.free(grants_bytes);
+    cooler_pipelines.savePlanEnvelope(p.gpa, .{
+        .arch = envelope_arch,
+        .key = key,
+        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
+        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
+        .wide = wide_entries,
+        .extra = grants_bytes,
+    });
+    p.envelope_dirty = false;
+}
+
+test "hy4 plan: envelopeKey invalidates on every key input mutation" {
+    const t = std.testing;
+    const base: EnvelopeKeyInput = .{
+        .manifest_key = .{ .scope = @splat('a'), .build = @splat('1') },
+        .reach = 32768,
+        .joined = 4,
+        .kv = KVQuantConfig.engine_default,
+        .drafts = true,
+        .dfly_draft = 5,
+        .dfly_layers = 1,
+        .keep_hidden = true,
+        .has_encode = true,
+        .max_patches = 4096,
+        .vision_attn_rows = 2048,
+        .vision = .{ .layers = 24, .hidden = 1152, .heads = 16, .inter = 4304, .patch = 14, .merge = 2, .out_hidden = 2048 },
+        .has_suppress = true,
+        .streamed = true,
+        .resident = false,
+        .slots_per_layer = 32,
+        .hc_tg = 512,
+        .wide_on = true,
+    };
+    const k0 = envelopeKey(base);
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
+
+    var m_reach = base;
+    m_reach.reach = 65536;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_reach)));
+
+    var m_joined = base;
+    m_joined.joined = 8;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_joined)));
+
+    var m_kv = base;
+    m_kv.kv = KVQuantConfig.dense;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_kv)));
+
+    var m_drafts = base;
+    m_drafts.drafts = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_drafts)));
+
+    var m_enc = base;
+    m_enc.has_encode = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_enc)));
+
+    var m_patches = base;
+    m_patches.max_patches = 9216;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_patches)));
+
+    var m_slots = base;
+    m_slots.slots_per_layer = 64;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_slots)));
+
+    var m_sup = base;
+    m_sup.has_suppress = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sup)));
+
+    var m_manifest = base;
+    m_manifest.manifest_key.build = @splat('2');
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
+
+    var m_tg = base;
+    m_tg.hc_tg = 256;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_tg)));
+
+    var m_wide = base;
+    m_wide.wide_on = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_wide)));
 }
 
 test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty for every joined >= 4" {

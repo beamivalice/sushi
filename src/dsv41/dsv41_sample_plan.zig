@@ -117,6 +117,14 @@ pub fn makeTokens(m: *Model, st: *State) !void {
     try sample_arena.makeTokens(st, dsv41_model.stateStream(m));
 }
 
+/// Initializes sample state (logits blocks, sampler draw kernels, fixed token ring) without dry probes
+/// when a verified cached plan envelope supplies `p.narrow`.
+pub fn initCached(m: *Model, p: *Plans, masks: Masks) !void {
+    const rows_max: u8 = if (m.dspark != null) @intCast(@min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack)) else 0;
+    if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
+    try sample_arena.initState(token_cfg, &p.sample, m.cfg.vocab, dsv41_model.stateStream(m), masks, rows_max);
+}
+
 /// Measures worst-case D97 sample demand and folds it into `p.narrow`.
 pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
     const rows_max: u8 = if (m.dspark != null) @intCast(@min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack)) else 0;

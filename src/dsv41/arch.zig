@@ -312,6 +312,24 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const reach: usize = @max(@as(usize, bills.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
+    const vision_tower_ready = m.cfg.vision != null and xfm.config.keeps_tower and
+        ((loaded_tower != null and std.meta.activeTag(loaded_tower.?.arch) == .dsv41) or
+            (xfm.arch_state.dsv41.loader_weights != null and xfm.arch_state.dsv41.loader_weights.?.get("vision.patch_embed.proj.weight") != null));
+    const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
+
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+        dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, max_patches, masks.suppress != null)
+    else
+        null;
+    if (env_key) |ek| {
+        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, dsv41_plan.envelope_arch, ek)) |loaded_in| {
+            var loaded = loaded_in;
+            defer loaded.deinit(xfm.allocator);
+            m.recorded = try dsv41_plan.restoreFromEnvelope(m, xfm.allocator, reach, joined, masks, &loaded);
+            return;
+        }
+    }
 
     const p = try dsv41_plan.record(m, xfm.allocator, reach, 0, joined);
     errdefer {
@@ -320,7 +338,6 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     }
     try dsv41_sample_plan.record(m, p, masks);
     if (m.cfg.vision != null and xfm.config.keeps_tower) {
-        const max_patches = @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config));
         if (loaded_tower) |t| {
             if (std.meta.activeTag(t.arch) == .dsv41) {
                 try dsv41_plan.recordEncode(p, .{ .tower = &t.arch.dsv41, .max_patches = max_patches });
@@ -331,6 +348,8 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
             try dsv41_plan.recordEncode(p, .{ .tower = &tower, .max_patches = max_patches });
         };
     }
+    p.envelope_key = env_key;
+    p.envelope_dirty = env_key != null;
     m.recorded = p;
 }
 
@@ -351,6 +370,7 @@ pub fn planBuild(xfm: Model) !void {
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try dsv41_plan.regionAt(m, p, chunk);
     try dsv41_plan.makeArenaWithBorrowBudget(m, p, dsv41_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
+    if (p.envelope_dirty) dsv41_plan.saveEnvelope(p);
     m.recorded = null;
     m.plans = p;
 }

@@ -553,3 +553,128 @@ test "dsv41 plan: mid-wide abort and sample_plan.begin both release the wide-are
     try testing.expect(!engine.layers[4].borrowed);
     try sample_plan.end(m);
 }
+
+test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs forwards with zero PlanMiss (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = testing.io;
+    var pack = try Packed.open("DSV41_TINY", true);
+    defer pack.deinit();
+
+    const dsv41_arch = @import("arch.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const plan_region = @import("../tensor/plan/plan_region.zig");
+    const reg = mlx.engine.pipeline_registry;
+    const stock = mlx.engine.stock_kernels;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    cooler_pipelines.root_hook = tmp.dir;
+    defer cooler_pipelines.root_hook = null;
+    defer cooler_pipelines.forget();
+    defer reg.resetForTest();
+    cooler_pipelines.plan_envelope_for_test = true;
+    defer cooler_pipelines.plan_envelope_for_test = false;
+
+    const m = pack.mdl;
+    const scope = dsv41_arch.coolerPipelineScope(&pack.loaded.config);
+    const seed_recipe: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    const chunk: u32 = @min(32, @as(u32, @intCast(m.cfg.max_pos)));
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    // 1. Cold load: full dry probes + writes .plan.bin + manifest.bin.
+    reg.resetForTest();
+    var cold_narrow: plan_region.Need = undefined;
+    var cold_encode: plan_region.Need = undefined;
+    var cold_region: plan_region.Need = undefined;
+    var cold_region_rows: usize = 0;
+    var cold_layout: plan_region.Layout = undefined;
+    var cold_logits: []f32 = &.{};
+    defer a.free(cold_logits);
+    {
+        var pp = cooler_pipelines.beginScope(a, io, scope);
+        defer pp.deinit();
+        try testing.expect(!pp.settle());
+        try testing.expect(!cooler_pipelines.planEnvelopeReadAllowed());
+
+        try dsv41_arch.planRecord(pack.loaded.xfm, null);
+        _ = try dsv41_arch.planArena(pack.loaded.xfm, chunk);
+        try dsv41_arch.planBuild(pack.loaded.xfm);
+
+        const p = m.plans orelse return error.MissingPlans;
+        cold_narrow = p.narrow;
+        cold_encode = p.encode;
+        cold_region = p.region;
+        cold_region_rows = p.region_rows;
+        cold_layout = p.layout();
+
+        dsv41_model.resetState(m);
+        defer dsv41_model.resetState(m);
+        try dsv41_model.reserveNew(m, chunk);
+        mlx.engine.close();
+        const prompt = [_]u32{ 1, 2, 3, 4, 5, 6 };
+        const pre = try dsv41_plan.wide(m, &prompt, .last, null);
+        _ = mlx.mlx_array_free(pre);
+        const lg = try dsv41_plan.run(m, &.{7}, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        cold_logits = try a.dupe(f32, try evalSlice(lg));
+
+        reg.record(seed_recipe);
+        pp.store();
+    }
+
+    // Tear down plans to simulate a fresh process.
+    if (m.plans) |p| {
+        p.deinit();
+        a.destroy(p);
+        m.plans = null;
+    }
+    reg.resetForTest();
+    stock.forget(seed_recipe.key);
+
+    // 2. Warm load: trusted .same manifest hit -> restores from cached envelope (skipping dry probes).
+    {
+        var pp = cooler_pipelines.beginScope(a, io, scope);
+        defer pp.deinit();
+        try testing.expect(pp.settle());
+        try testing.expect(cooler_pipelines.planEnvelopeReadAllowed());
+
+        try dsv41_arch.planRecord(pack.loaded.xfm, null);
+        const rec_p = m.recorded orelse return error.MissingPlans;
+        try testing.expect(!rec_p.envelope_dirty);
+        _ = try dsv41_arch.planArena(pack.loaded.xfm, chunk);
+        try testing.expect(!rec_p.envelope_dirty);
+        try dsv41_arch.planBuild(pack.loaded.xfm);
+
+        const p = m.plans orelse return error.MissingPlans;
+        try testing.expectEqual(cold_narrow, p.narrow);
+        try testing.expectEqual(cold_encode, p.encode);
+        try testing.expectEqual(cold_region, p.region);
+        try testing.expectEqual(cold_region_rows, p.region_rows);
+        try testing.expectEqual(cold_layout, p.layout());
+
+        dsv41_model.resetState(m);
+        defer dsv41_model.resetState(m);
+        try dsv41_model.reserveNew(m, chunk);
+        mlx.engine.close();
+        mlx.engine.trim();
+
+        const prev_gate = core.poolGate();
+        try core.closePool(.refuse);
+        defer core.closePool(prev_gate) catch {};
+
+        const before = core.stats();
+        const prompt = [_]u32{ 1, 2, 3, 4, 5, 6 };
+        const pre = try dsv41_plan.wide(m, &prompt, .last, null);
+        _ = mlx.mlx_array_free(pre);
+        const lg = try dsv41_plan.run(m, &.{7}, .last, null);
+        defer _ = mlx.mlx_array_free(lg);
+        try testing.expectEqual(@as(u64, 1), core.stats().executions - before.executions);
+        try testing.expectEqualSlices(f32, cold_logits, try evalSlice(lg));
+    }
+}

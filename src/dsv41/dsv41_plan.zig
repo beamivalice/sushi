@@ -14,6 +14,8 @@ const dsv41_model = @import("dsv41_model.zig");
 const store_mod = @import("dsv41_store.zig");
 const dsv41_sched = @import("dsv41_sched.zig");
 const expert_stream = @import("../expert_stream.zig");
+const manifest = @import("../pipeline_manifest.zig");
+const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const exl3 = @import("sushi_exl3");
 const GemmScope = exl3.linear.GemmScope;
 
@@ -70,6 +72,8 @@ pub const Plans = struct {
     wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
     sample: SampleState = .{},
     host: ArenaHost = .{},
+    envelope_key: ?[32]u8 = null,
+    envelope_dirty: bool = false,
 
     pub fn deinit(p: *Plans) void {
         p.host.deinit();
@@ -725,6 +729,7 @@ pub fn regionAt(m: *Model, p: *Plans, rows: usize) !plan.region.Need {
     }
 
     try p.wide_cache.put(gpa, rows, most);
+    p.envelope_dirty = true;
     p.region = most;
     p.region_rows = rows;
     return most;
@@ -917,4 +922,319 @@ pub fn runJoined(m: *Model, segs: []const dsv41_model.Seg, lazy_head: bool, out_
         }
     }
     try narrow.finish();
+}
+
+pub const envelope_arch = "dsv41";
+
+/// Exact inputs steering DeepSeek-V4.1's static-bill plan envelopes.
+pub const EnvelopeKeyInput = struct {
+    manifest_key: manifest.Key,
+    reach: usize,
+    joined: usize,
+    chunk_max: usize = 0,
+    lazy_head: bool = true,
+    route_spec: bool = true,
+    has_dspark: bool = false,
+    dspark_block: u32 = 0,
+    has_vision: bool = false,
+    has_encode: bool = false,
+    max_patches: u64 = 0,
+    vision_layers: u32 = 0,
+    vision_hidden: u32 = 0,
+    vision_heads: u32 = 0,
+    vision_inter: u32 = 0,
+    vision_patch: u32 = 0,
+    vision_downsample: u32 = 0,
+    vision_max_tokens: u32 = 0,
+    has_suppress: bool = false,
+    alignment: u64 = plan.region.default_alignment,
+    guard: u64 = plan.region.test_guard,
+    act_dtype: u32 = 0,
+    qat_on: bool = false,
+    spill_pools: bool = false,
+    wide_arms_mask: u8 = 0xff,
+    ced_split: usize = std.math.maxInt(usize),
+    pipe_depth: usize = 0,
+    window: u32 = 0,
+    max_ratio: usize = 1,
+    serves_rows: bool = false,
+    joined_rows_cap: usize = 0,
+    logits_rows: c_int = cfg_mod.ring_slack,
+    model_flags: u32 = 0,
+    index_nax_keys: usize = 0,
+    index_stream_tile: usize = 0,
+    prefetch_lead_rows: u8 = 0,
+    resident: bool = true,
+    slots_per_layer: u16 = 0,
+    drop_n: u16 = 0,
+    keeps_scales: bool = false,
+    borrow_from: usize = std.math.maxInt(usize),
+    has_engram: bool = false,
+    stq_experts: bool = false,
+};
+
+fn modelFlagsMask(m: *const Model) u32 {
+    var mask: u32 = 0;
+    const flags = [_]bool{
+        m.fused,
+        m.attn_f16,
+        m.attn_nax,
+        m.index_nax,
+        m.hc_mix_nax,
+        m.attn_epilogue,
+        m.shared_fold,
+        m.decode_engram_ahead,
+        m.dspark_exact,
+        m.lazy_start,
+        m.pack_kv,
+        m.sync_layers,
+        m.attn_apart,
+    };
+    for (flags, 0..) |f, i| {
+        if (f) mask |= (@as(u32, 1) << @intCast(i));
+    }
+    return mask;
+}
+
+pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
+    var d: manifest.Digest = .{};
+    d.add("plan envelope arch", envelope_arch);
+    d.addInt("plan envelope version", manifest.envelope_version);
+    d.add("manifest scope", &in.manifest_key.scope);
+    d.add("manifest build", &in.manifest_key.build);
+    d.addInt("reach", in.reach);
+    d.addInt("joined", if (in.joined > 1) @min(in.joined, 16) else 0);
+    d.addInt("chunk max", in.chunk_max);
+    d.addInt("lazy head", @intFromBool(in.lazy_head));
+    d.addInt("route spec", @intFromBool(in.route_spec));
+    d.addInt("has dspark", @intFromBool(in.has_dspark));
+    d.addInt("dspark block", in.dspark_block);
+    d.addInt("has vision", @intFromBool(in.has_vision));
+    d.addInt("has encode", @intFromBool(in.has_encode));
+    d.addInt("max patches", in.max_patches);
+    d.addInt("vision layers", in.vision_layers);
+    d.addInt("vision hidden", in.vision_hidden);
+    d.addInt("vision heads", in.vision_heads);
+    d.addInt("vision inter", in.vision_inter);
+    d.addInt("vision patch", in.vision_patch);
+    d.addInt("vision downsample", in.vision_downsample);
+    d.addInt("vision max tokens", in.vision_max_tokens);
+    d.addInt("has suppress", @intFromBool(in.has_suppress));
+    d.addInt("alignment", in.alignment);
+    d.addInt("guard", in.guard);
+    d.addInt("act dtype", in.act_dtype);
+    d.addInt("qat on", @intFromBool(in.qat_on));
+    d.addInt("spill pools", @intFromBool(in.spill_pools));
+    d.addInt("wide arms", in.wide_arms_mask);
+    d.addInt("ced split", in.ced_split);
+    d.addInt("pipe depth", in.pipe_depth);
+    d.addInt("window", in.window);
+    d.addInt("max ratio", in.max_ratio);
+    d.addInt("serves rows", @intFromBool(in.serves_rows));
+    d.addInt("joined rows cap", in.joined_rows_cap);
+    d.addInt("logits rows", @intCast(@max(in.logits_rows, 0)));
+    d.addInt("model flags", in.model_flags);
+    d.addInt("index nax keys", in.index_nax_keys);
+    d.addInt("index stream tile", in.index_stream_tile);
+    d.addInt("prefetch lead", in.prefetch_lead_rows);
+    d.addInt("resident", @intFromBool(in.resident));
+    d.addInt("slots per layer", in.slots_per_layer);
+    d.addInt("drop n", in.drop_n);
+    d.addInt("keeps scales", @intFromBool(in.keeps_scales));
+    d.addInt("borrow from", in.borrow_from);
+    d.addInt("has engram", @intFromBool(in.has_engram));
+    d.addInt("stq experts", @intFromBool(in.stq_experts));
+    return d.final();
+}
+
+pub fn envelopeKeyFor(
+    manifest_key: manifest.Key,
+    m: *const Model,
+    engine: ?*const expert_stream.Engine,
+    reach: usize,
+    chunk_max: usize,
+    joined: usize,
+    has_encode: bool,
+    max_patches: u64,
+    has_suppress: bool,
+) [32]u8 {
+    const v = if (has_encode) m.cfg.vision else null;
+    const has_vision = m.cfg.image_token_id != 0 and m.layers.len > 0 and m.layers[0].gate_bias_vl.ctx != null;
+    return envelopeKey(.{
+        .manifest_key = manifest_key,
+        .reach = reach,
+        .joined = joined,
+        .chunk_max = chunk_max,
+        .lazy_head = m.lazy_head,
+        .route_spec = m.route_spec,
+        .has_dspark = m.dspark != null,
+        .dspark_block = m.cfg.dspark.block,
+        .has_vision = has_vision,
+        .has_encode = has_encode,
+        .max_patches = max_patches,
+        .vision_layers = if (v) |vis| vis.layers else 0,
+        .vision_hidden = if (v) |vis| vis.hidden else 0,
+        .vision_heads = if (v) |vis| vis.heads else 0,
+        .vision_inter = if (v) |vis| vis.inter else 0,
+        .vision_patch = if (v) |vis| vis.patch else 0,
+        .vision_downsample = if (v) |vis| vis.downsample else 0,
+        .vision_max_tokens = if (v) |vis| vis.max_tokens else 0,
+        .has_suppress = has_suppress,
+        .act_dtype = @bitCast(@intFromEnum(m.act)),
+        .qat_on = m.qat_on,
+        .spill_pools = m.cfg.spill_pools,
+        .wide_arms_mask = if (m.cfg.wide_arms) |wa|
+            (@as(u8, @intFromBool(wa.expand_fused)) | (@as(u8, @intFromBool(wa.engram_fused)) << 1) | (@as(u8, @intFromBool(wa.grouped_heads)) << 2))
+        else
+            0xff,
+        .ced_split = m.ced_split orelse std.math.maxInt(usize),
+        .pipe_depth = m.pipe_depth,
+        .window = m.cfg.window,
+        .max_ratio = maxRatio(&m.cfg),
+        .serves_rows = m.serves_rows,
+        .joined_rows_cap = m.joined_rows_cap,
+        .logits_rows = m.logits_rows,
+        .model_flags = modelFlagsMask(m),
+        .index_nax_keys = m.index_nax_keys,
+        .index_stream_tile = m.index_stream_tile,
+        .prefetch_lead_rows = m.prefetch_lead_rows,
+        .resident = if (engine) |e| e.plan.resident else true,
+        .slots_per_layer = if (engine) |e| e.plan.slots_per_layer else 0,
+        .drop_n = if (engine) |e| e.geometry.drop_n else 0,
+        .keeps_scales = if (engine) |e| e.kept != null else false,
+        .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
+        .has_engram = m.hash != null,
+        .stq_experts = m.cfg.expert_dec != null,
+    });
+}
+
+/// Restores `Plans` from a verified cached envelope while running all mandatory fixed Metal allocations,
+/// `ensureSpecFixed`, and sampler kernel settlement.
+pub fn restoreFromEnvelope(
+    m: *Model,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    joined: usize,
+    masks: @import("dsv41_sample_plan.zig").Masks,
+    env: *const manifest.LoadedPlanEnvelope,
+) !*Plans {
+    const t0 = @import("../load_clock.zig").now();
+    try ensureSpecFixed(m);
+    const p = try gpa.create(Plans);
+    errdefer gpa.destroy(p);
+    p.* = .{
+        .gpa = gpa,
+        .reach = reach,
+        .joined = if (joined > 1) @min(joined, 16) else 0,
+        .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
+        .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
+        .envelope_key = env.key,
+        .envelope_dirty = false,
+    };
+    errdefer p.deinit();
+    try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
+    try @import("dsv41_sample_plan.zig").initCached(m, p, masks);
+
+    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[dsv41-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms; skipped dry probes\n", .{
+        narrow_layout.scratch >> 10,
+        narrow_layout.host >> 10,
+        env.wide.len,
+        ms,
+    });
+    return p;
+}
+
+/// Persists `p`'s narrow, encode, and wide_cache envelopes beside the active manifest.
+pub fn saveEnvelope(p: *Plans) void {
+    const key = p.envelope_key orelse return;
+    const wide_entries = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
+    defer p.gpa.free(wide_entries);
+    cooler_pipelines.savePlanEnvelope(p.gpa, .{
+        .arch = envelope_arch,
+        .key = key,
+        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
+        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
+        .wide = wide_entries,
+    });
+    p.envelope_dirty = false;
+}
+
+test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
+    const t = std.testing;
+    const base: EnvelopeKeyInput = .{
+        .manifest_key = .{ .scope = @splat('d'), .build = @splat('1') },
+        .reach = 32768,
+        .joined = 4,
+        .chunk_max = 2048,
+        .lazy_head = true,
+        .route_spec = true,
+        .has_dspark = true,
+        .dspark_block = 4,
+        .has_vision = true,
+        .has_encode = true,
+        .max_patches = 4096,
+        .vision_layers = 24,
+        .vision_hidden = 1152,
+        .vision_heads = 16,
+        .vision_inter = 4304,
+        .vision_patch = 14,
+        .vision_downsample = 2,
+        .vision_max_tokens = 1120,
+        .has_suppress = true,
+        .spill_pools = true,
+        .ced_split = 20,
+        .slots_per_layer = 32,
+    };
+    const k0 = envelopeKey(base);
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
+
+    var m_reach = base;
+    m_reach.reach = 65536;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_reach)));
+
+    var m_joined = base;
+    m_joined.joined = 8;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_joined)));
+
+    var m_chunk = base;
+    m_chunk.chunk_max = 4096;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_chunk)));
+
+    var m_lazy = base;
+    m_lazy.lazy_head = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_lazy)));
+
+    var m_spec = base;
+    m_spec.route_spec = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_spec)));
+
+    var m_dspark = base;
+    m_dspark.has_dspark = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dspark)));
+
+    var m_vis = base;
+    m_vis.has_vision = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vis)));
+
+    var m_enc = base;
+    m_enc.has_encode = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_enc)));
+
+    var m_patches = base;
+    m_patches.max_patches = 2048;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_patches)));
+
+    var m_sup = base;
+    m_sup.has_suppress = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sup)));
+
+    var m_ced = base;
+    m_ced.ced_split = std.math.maxInt(usize);
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_ced)));
+
+    var m_manifest = base;
+    m_manifest.manifest_key.build = @splat('2');
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
 }

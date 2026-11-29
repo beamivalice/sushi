@@ -100,6 +100,14 @@ pub fn makeTokens(xfm: *Trunk, st: *State) !void {
     try sample_arena.makeTokens(st, xfm.s);
 }
 
+/// Initializes sample state (logits blocks, f32+bf16 sampler draw kernels, fixed token ring) without dry probes
+/// when a verified cached plan envelope supplies `p.narrow`.
+pub fn initCached(xfm: *Trunk, p: *Plans, masks: Masks) !void {
+    const rows_max: u8 = if (xfm.arch_state.qwen4.mtp != null) @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17)) else 0;
+    if (p.verify_logits_fixed[0] == null) try p.makeLogitsBlocks(xfm);
+    try sample_arena.initState(token_cfg, &p.sample, xfm.config.vocab_size, xfm.s, masks, rows_max);
+}
+
 /// Measures worst-case D97 sample demand and folds it into `p.narrow`.
 pub fn record(xfm: *Trunk, p: *Plans, masks: Masks) !void {
     const rows_max: u8 = if (xfm.arch_state.qwen4.mtp != null) @intCast(@min(mtp_mod.MAX_DEPTH + 1, 17)) else 0;

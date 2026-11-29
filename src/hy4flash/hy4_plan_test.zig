@@ -2004,3 +2004,153 @@ test "hy4 plan: Plans.deinit standalone releases its mounted arena without Model
     try testing.expect(core.arenaLayout() == null);
     try testing.expectEqual(@as(u64, 0), core.arenaTotal());
 }
+
+test "hy4 plan: cached plan envelope matches cold probe bit-for-bit and runs forwards with zero PlanMiss (HY4_BF16_TINY)" {
+    hy4_held.releaseHeld();
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = testing.io;
+    const dir = std.mem.span(std.c.getenv("HY4_BF16_TINY") orelse return error.SkipZigTest);
+    const ids = try hy4_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    const hy4_arch = @import("arch.zig");
+    const hy4_hc = @import("hy4_hc.zig");
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const manifest = @import("../pipeline_manifest.zig");
+    const reg = mlx.engine.pipeline_registry;
+    const stock = mlx.engine.stock_kernels;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    cooler_pipelines.root_hook = tmp.dir;
+    defer cooler_pipelines.root_hook = null;
+    defer cooler_pipelines.forget();
+    defer reg.resetForTest();
+    cooler_pipelines.plan_envelope_for_test = true;
+    defer cooler_pipelines.plan_envelope_for_test = false;
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(Resident, dir, true);
+    ld.config.test_skip_warm = true;
+    try ld.load(dir);
+    defer _ = ld.close();
+    const turn = hy4_contract.openTurn(ld.h, &ld.config);
+    defer turn.end();
+    defer @import("../arch/sched.zig").endRequest(&ld.config);
+
+    const m = ld.xfm.arch_state.hy4flash.model.?;
+    const scope = hy4_arch.coolerPipelineScope(&ld.config);
+    const seed_recipe: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    const chunk: u32 = @min(64, @as(u32, @intCast(m.config.max_pos)));
+
+    // 1. Cold load: manifest does not exist -> full probeWide() + dry probes -> writes .plan.bin + manifest.bin.
+    reg.resetForTest();
+    hy4_hc.forgetGrants();
+    var cold_narrow: plan.region.Need = undefined;
+    var cold_encode: plan.region.Need = undefined;
+    var cold_region: plan.region.Need = undefined;
+    var cold_region_rows: usize = 0;
+    var cold_layout: plan.region.Layout = undefined;
+    var cold_grants: []u8 = &.{};
+    defer a.free(cold_grants);
+    var cold_logits: []f32 = &.{};
+    defer a.free(cold_logits);
+    {
+        var pp = cooler_pipelines.beginScope(a, io, scope);
+        defer pp.deinit();
+        try testing.expect(!pp.settle());
+        try testing.expect(!cooler_pipelines.planEnvelopeReadAllowed());
+
+        try hy4_arch.planRecord(ld.xfm, null);
+        _ = try hy4_arch.planArena(ld.xfm, chunk);
+        try hy4_arch.planBuild(ld.xfm);
+
+        const p = m.plans orelse return error.MissingPlans;
+        cold_narrow = p.narrow;
+        cold_encode = p.encode;
+        cold_region = p.region;
+        cold_region_rows = p.region_rows;
+        cold_layout = p.layoutWith(p.region);
+        cold_grants = try hy4_hc.encodeGrants(a, @intCast(m.config.hc_mult), @intCast(m.config.dim));
+
+        const pre_n = @min(ids.len, 12);
+        const own = m.lendOwn();
+        defer own.end();
+        m.reset();
+        defer m.reset();
+        m.own.kv = p.kv;
+        try m.reserveFor(pre_n + 1);
+        mlx.engine.close();
+        const pre = try hy4_plan.run(m, ids[0..pre_n], null, .last);
+        _ = mlx.mlx_array_free(pre);
+        const lg = try hy4_plan.run(m, &.{ids[0]}, null, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try mlx.check(mlx.mlx_array_eval(lg));
+        const raw = (mlx.mlx_array_data_float32(lg) orelse return error.InvalidTestOutput)[0..mlx.mlx_array_size(lg)];
+        cold_logits = try a.dupe(f32, raw);
+
+        reg.record(seed_recipe);
+        pp.store();
+    }
+
+    // Tear down plans and forget HC grants to simulate a fresh process.
+    if (m.plans) |p| {
+        p.deinit(m.gpa);
+        m.plans = null;
+    }
+    hy4_hc.forgetGrants();
+    reg.resetForTest();
+    stock.forget(seed_recipe.key);
+
+    // 2. Warm load: trusted .same manifest hit -> restores from cached envelope (skipping probeWide & dry probes).
+    {
+        var pp = cooler_pipelines.beginScope(a, io, scope);
+        defer pp.deinit();
+        try testing.expect(pp.settle());
+        try testing.expect(cooler_pipelines.planEnvelopeReadAllowed());
+
+        try hy4_arch.planRecord(ld.xfm, null);
+        const rec_p = m.recorded orelse return error.MissingPlans;
+        try testing.expect(!rec_p.envelope_dirty);
+        _ = try hy4_arch.planArena(ld.xfm, chunk);
+        try testing.expect(!rec_p.envelope_dirty);
+        try hy4_arch.planBuild(ld.xfm);
+
+        const p = m.plans orelse return error.MissingPlans;
+        try testing.expectEqual(cold_narrow, p.narrow);
+        try testing.expectEqual(cold_encode, p.encode);
+        try testing.expectEqual(cold_region, p.region);
+        try testing.expectEqual(cold_region_rows, p.region_rows);
+        try testing.expectEqual(cold_layout, p.layoutWith(p.region));
+
+        const warm_grants = try hy4_hc.encodeGrants(a, @intCast(m.config.hc_mult), @intCast(m.config.dim));
+        defer a.free(warm_grants);
+        try testing.expectEqualSlices(u8, cold_grants, warm_grants);
+
+        // Execute prefill + decode under the closed pool with zero PlanMiss / WideFull and bit-identical logits.
+        const pre_n = @min(ids.len, 12);
+        const own = m.lendOwn();
+        defer own.end();
+        m.reset();
+        defer m.reset();
+        m.own.kv = p.kv;
+        try m.reserveFor(pre_n + 1);
+        mlx.engine.close();
+        mlx.engine.trim();
+
+        const prev_gate = core.poolGate();
+        try core.closePool(.refuse);
+        defer core.closePool(prev_gate) catch {};
+
+        const before = core.stats();
+        const pre = try hy4_plan.run(m, ids[0..pre_n], null, .last);
+        _ = mlx.mlx_array_free(pre);
+        const lg = try hy4_plan.run(m, &.{ids[0]}, null, .last);
+        defer _ = mlx.mlx_array_free(lg);
+        try mlx.check(mlx.mlx_array_eval(lg));
+        try testing.expectEqual(@as(u64, 1), core.stats().executions - before.executions);
+        const raw = (mlx.mlx_array_data_float32(lg) orelse return error.InvalidTestOutput)[0..mlx.mlx_array_size(lg)];
+        try testing.expectEqualSlices(f32, cold_logits, raw);
+    }
+}

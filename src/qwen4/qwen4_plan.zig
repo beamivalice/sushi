@@ -24,6 +24,8 @@ const qwen4_store = @import("qwen4_store.zig");
 const qwen4_sample_plan = @import("qwen4_sample_plan.zig");
 const qwen4_encode_plan = @import("qwen4_encode_plan.zig");
 const qwen_vision = @import("qwen_vision.zig");
+const manifest = @import("../pipeline_manifest.zig");
+const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 
 const Trunk = trunk_mod.Trunk;
 const KVCache = kv_cache.KVCache;
@@ -77,6 +79,8 @@ pub const Plans = struct {
     sample: SampleState = .{},
     host: ArenaHost = .{},
     glue_guard: ArenaHost.NarrowGuard = .{},
+    envelope_key: ?[32]u8 = null,
+    envelope_dirty: bool = false,
 
     // Persistent fixed output & glue owners keeping all live values outside the scratch arena.
     wide_final_fixed: ?Arr = null,
@@ -1679,9 +1683,27 @@ pub fn recordEncode(p: *Plans, encode: Encode) !void {
     p.encode = try qwen4_encode_plan.need(encode.tower, p.gpa, encode.max_patches, p.alignment, p.guard);
 }
 
+fn warmWideMlpRows(xfm: *Trunk, rows: usize, reach: usize) !void {
+    if (rows == 0 or reach == 0) return;
+    const cfg = &xfm.config;
+    const r_use = @max(@min(rows, reach), 1);
+    const span_lm = @min(@max(
+        @as(usize, prefill_plan.final_span_rows),
+        @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
+    ), r_use);
+    const no_cadence = @min(@as(usize, trunk_mod.Trunk.PREFILL_EVAL_MIN_SEQ - 1), r_use);
+    const widths = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
+    const wide = core.widePhase();
+    defer wide.end();
+    const scope = mlx.engine.enter(xfm.s);
+    defer scope.end();
+    try warmMlpRows(cfg, &widths);
+}
+
 /// Measures worst-case wide prefill chunk demand at `rows` width (cached by `rows`).
 pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     if (p.wide_cache.get(rows)) |cached| {
+        if (core.poolGate() == .open) try warmWideMlpRows(xfm, rows, p.reach);
         p.region = cached;
         p.region_rows = rows;
         return cached;
@@ -1694,11 +1716,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
     ), r_use);
     const no_cadence = @min(@as(usize, trunk_mod.Trunk.PREFILL_EVAL_MIN_SEQ - 1), r_use);
     const widths = [_]usize{ r_use, span_lm, r_use -| 1, no_cadence };
-    {
-        const scope = mlx.engine.enter(xfm.s);
-        defer scope.end();
-        try warmMlpRows(cfg, &widths);
-    }
+    try warmWideMlpRows(xfm, rows, p.reach);
     var most: plan.region.Need = .{};
     for (widths, 0..) |r, idx| {
         if (r == 0) continue;
@@ -1755,6 +1773,7 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
         try measureProbe(xfm, p, &most, .{ .kind = .wide, .rows = r_use, .n = p.reach -| r_use, .has_img = true, .skip_lm_head = true, .capture_hidden = p.has_mtp, .capture_hidden_all = p.has_mtp });
     }
     try p.wide_cache.put(p.gpa, rows, most);
+    p.envelope_dirty = true;
     p.region = most;
     p.region_rows = rows;
     return most;
@@ -1771,10 +1790,368 @@ pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Eng
 
 pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream.Engine, mode: BorrowMode) !void {
     p.wide_rows_cap = @max(p.wide_rows_cap, @as(c_int, @intCast(@max(p.region_rows, 1))));
+    if (p.region_rows > 0) try warmWideMlpRows(xfm, p.region_rows, p.reach);
     try p.makeLogitsBlocks(xfm);
     try p.makeIdsBlock(xfm);
     try p.makePassFixed(xfm);
     if (engine) |eng| try eng.fixSpecMaps() else if (xfm.expert_stream) |eng| try eng.fixSpecMaps();
     if (p.sample.planned) try qwen4_sample_plan.makeTokens(xfm, &p.sample);
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
+}
+
+pub const envelope_arch = "qwen4";
+
+/// Exact inputs steering Qwen4's static-bill plan envelopes.
+pub const EnvelopeKeyInput = struct {
+    manifest_key: manifest.Key,
+    reach: usize,
+    joined: usize,
+    kv: KVQuantConfig,
+    mtp_head_kv: KVQuantConfig = KVQuantConfig.dense,
+    has_mtp: bool = false,
+    max_concurrent: u32 = 1,
+    sched_batches: bool = false,
+    has_vision: bool = false,
+    has_encode: bool = false,
+    max_patches: u64 = 0,
+    vision_depth: u32 = 0,
+    vision_hidden: u32 = 0,
+    vision_heads: u32 = 0,
+    vision_inter: u32 = 0,
+    vision_merge: u32 = 0,
+    vision_out_hidden: u32 = 0,
+    vision_attn_rows: u32 = 0,
+    vision_feat: u64 = 0,
+    vision_eval_per_block: bool = true,
+    has_suppress: bool = false,
+    alignment: u64 = plan.region.default_alignment,
+    guard: u64 = plan.region.test_guard,
+    ids_cap: c_int = 8192,
+    logits_rows: c_int = 1,
+    gdn_state_dtype: u32 = 0,
+    gdn_gate_dtype: u32 = 0,
+    yarn_active: bool = false,
+    indexer_compress_ratio: u32 = 0,
+    indexer_n_heads: u32 = 0,
+    indexer_head_dim: u32 = 0,
+    hc_count: u32 = 0,
+    hc_lowrank: u32 = 0,
+    ple_embed_dim: u32 = 0,
+    ple_layer_idx: i32 = -1,
+    intermediate_size: u32 = 0,
+    shared_expert_intermediate_size: u32 = 0,
+    num_key_value_heads: u32 = 0,
+    head_dim: u32 = 0,
+    linear_num_key_heads: u32 = 0,
+    linear_num_value_heads: u32 = 0,
+    linear_key_head_dim: u32 = 0,
+    linear_value_head_dim: u32 = 0,
+    linear_conv_kernel_dim: u32 = 0,
+    kda_sigmoid_out_gate: bool = false,
+    ngram_size: u32 = 0,
+    ple_conv_kernel: u32 = 0,
+    image_token_id: u32 = 0,
+    streamed: bool = false,
+    resident: bool = true,
+    slots_per_layer: u16 = 0,
+    drop_n: u16 = 0,
+    stream_f32: bool = false,
+    decode_async_ladder: u32 = 0,
+    qsa_gather_flags: u8 = 0,
+};
+
+pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
+    var d: manifest.Digest = .{};
+    d.add("plan envelope arch", envelope_arch);
+    d.addInt("plan envelope version", manifest.envelope_version);
+    d.add("manifest scope", &in.manifest_key.scope);
+    d.add("manifest build", &in.manifest_key.build);
+    d.addInt("reach", in.reach);
+    d.addInt("joined", if (in.joined > 1) @min(in.joined, MAX_BATCH_ROWS) else 0);
+    d.addInt("kv scheme", @intFromEnum(in.kv.scheme));
+    d.addInt("kv bits", in.kv.bits);
+    d.addInt("kv group", in.kv.group_size);
+    d.addInt("mtp kv scheme", @intFromEnum(in.mtp_head_kv.scheme));
+    d.addInt("mtp kv bits", in.mtp_head_kv.bits);
+    d.addInt("mtp kv group", in.mtp_head_kv.group_size);
+    d.addInt("has mtp", @intFromBool(in.has_mtp));
+    d.addInt("mtp max depth", mtp_mod.MAX_DEPTH);
+    d.addInt("max concurrent", in.max_concurrent);
+    d.addInt("sched batches", @intFromBool(in.sched_batches));
+    d.addInt("has vision", @intFromBool(in.has_vision));
+    d.addInt("has encode", @intFromBool(in.has_encode));
+    d.addInt("max patches", in.max_patches);
+    d.addInt("vision depth", in.vision_depth);
+    d.addInt("vision hidden", in.vision_hidden);
+    d.addInt("vision heads", in.vision_heads);
+    d.addInt("vision inter", in.vision_inter);
+    d.addInt("vision merge", in.vision_merge);
+    d.addInt("vision out", in.vision_out_hidden);
+    d.addInt("vision attn rows", in.vision_attn_rows);
+    d.addInt("vision feat", in.vision_feat);
+    d.addInt("vision eval per block", @intFromBool(in.vision_eval_per_block));
+    d.addInt("has suppress", @intFromBool(in.has_suppress));
+    d.addInt("alignment", in.alignment);
+    d.addInt("guard", in.guard);
+    d.addInt("ids cap", @intCast(@max(in.ids_cap, 0)));
+    d.addInt("logits rows", @intCast(@max(in.logits_rows, 0)));
+    d.addInt("gdn state dtype", in.gdn_state_dtype);
+    d.addInt("gdn gate dtype", in.gdn_gate_dtype);
+    d.addInt("yarn active", @intFromBool(in.yarn_active));
+    d.addInt("indexer ratio", in.indexer_compress_ratio);
+    d.addInt("indexer heads", in.indexer_n_heads);
+    d.addInt("indexer hd", in.indexer_head_dim);
+    d.addInt("hc count", in.hc_count);
+    d.addInt("hc lowrank", in.hc_lowrank);
+    d.addInt("ple dim", in.ple_embed_dim);
+    d.addInt("ple layer", @as(u32, @bitCast(in.ple_layer_idx)));
+    d.addInt("inter", in.intermediate_size);
+    d.addInt("shared inter", in.shared_expert_intermediate_size);
+    d.addInt("kv heads", in.num_key_value_heads);
+    d.addInt("head dim", in.head_dim);
+    d.addInt("lin kh", in.linear_num_key_heads);
+    d.addInt("lin vh", in.linear_num_value_heads);
+    d.addInt("lin kd", in.linear_key_head_dim);
+    d.addInt("lin vd", in.linear_value_head_dim);
+    d.addInt("lin conv", in.linear_conv_kernel_dim);
+    d.addInt("kda sigmoid", @intFromBool(in.kda_sigmoid_out_gate));
+    d.addInt("ngram size", in.ngram_size);
+    d.addInt("ple conv", in.ple_conv_kernel);
+    d.addInt("image id", in.image_token_id);
+    d.addInt("streamed", @intFromBool(in.streamed));
+    d.addInt("resident", @intFromBool(in.resident));
+    d.addInt("slots per layer", in.slots_per_layer);
+    d.addInt("drop n", in.drop_n);
+    d.addInt("stream f32", @intFromBool(in.stream_f32));
+    d.addInt("decode ladder", in.decode_async_ladder);
+    d.addInt("qsa gather flags", in.qsa_gather_flags);
+    return d.final();
+}
+
+pub fn envelopeKeyFor(
+    manifest_key: manifest.Key,
+    xfm: *const Trunk,
+    reach: usize,
+    kv: KVQuantConfig,
+    joined: usize,
+    tower: ?*const qwen_vision.QwenVision,
+    max_patches: u64,
+    has_suppress: bool,
+) [32]u8 {
+    const cfg = &xfm.config;
+    const has_mtp = xfm.arch_state.qwen4.mtp != null;
+    const final_span: usize = @max(
+        @as(usize, prefill_plan.final_span_rows),
+        @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
+    );
+    return envelopeKey(.{
+        .manifest_key = manifest_key,
+        .reach = reach,
+        .joined = joined,
+        .kv = kv,
+        .mtp_head_kv = if (has_mtp) qwen4_forward.qwen4MtpHeadKvConfig(kv) else KVQuantConfig.dense,
+        .has_mtp = has_mtp,
+        .max_concurrent = cfg.max_concurrent,
+        .sched_batches = @import("qwen4_sched.zig").batches(cfg),
+        .has_vision = cfg.qwen_vision,
+        .has_encode = tower != null,
+        .max_patches = max_patches,
+        .vision_depth = if (tower) |t| t.depth else 0,
+        .vision_hidden = if (tower) |t| t.hidden else 0,
+        .vision_heads = if (tower) |t| t.heads else 0,
+        .vision_inter = if (tower) |t| t.intermediate else 0,
+        .vision_merge = if (tower) |t| t.merge else 0,
+        .vision_out_hidden = if (tower) |t| t.out_hidden else 0,
+        .vision_attn_rows = if (tower) |t| t.attn_rows else 0,
+        .vision_feat = if (tower) |t| @intCast(mlx.getShape(t.patch_w)[1]) else 0,
+        .vision_eval_per_block = if (tower) |t| t.eval_per_block else true,
+        .has_suppress = has_suppress,
+        .ids_cap = @intCast(@max(prefill_plan.widestPrefillWidth(cfg), 8192)),
+        .logits_rows = @intCast(@max(if (has_mtp) mtp_mod.MAX_DEPTH + 1 else 1, @max(joined, final_span))),
+        .gdn_state_dtype = @bitCast(@intFromEnum(cfg.gdnStateDtype())),
+        .gdn_gate_dtype = @bitCast(@intFromEnum(cfg.gdnGateDtype())),
+        .yarn_active = xfm.yarnActive(),
+        .indexer_compress_ratio = cfg.indexer_compress_ratio,
+        .indexer_n_heads = cfg.indexer_n_heads,
+        .indexer_head_dim = cfg.indexer_head_dim,
+        .hc_count = cfg.hc_count,
+        .hc_lowrank = cfg.hc_lowrank,
+        .ple_embed_dim = cfg.ple_embed_dim,
+        .ple_layer_idx = cfg.ple_layer_idx,
+        .intermediate_size = cfg.intermediate_size,
+        .shared_expert_intermediate_size = cfg.shared_expert_intermediate_size,
+        .num_key_value_heads = cfg.num_key_value_heads,
+        .head_dim = cfg.head_dim,
+        .linear_num_key_heads = cfg.linear_num_key_heads,
+        .linear_num_value_heads = cfg.linear_num_value_heads,
+        .linear_key_head_dim = cfg.linear_key_head_dim,
+        .linear_value_head_dim = cfg.linear_value_head_dim,
+        .linear_conv_kernel_dim = cfg.linear_conv_kernel_dim,
+        .kda_sigmoid_out_gate = cfg.kda_sigmoid_out_gate,
+        .ngram_size = cfg.ngram_size,
+        .ple_conv_kernel = cfg.ple_conv_kernel,
+        .image_token_id = cfg.image_token_id,
+        .streamed = cfg.expert_streaming,
+        .resident = if (xfm.expert_stream) |e| e.plan.resident else true,
+        .slots_per_layer = if (xfm.expert_stream) |e| e.plan.slots_per_layer else 0,
+        .drop_n = if (xfm.expert_stream) |e| e.geometry.drop_n else 0,
+        .stream_f32 = xfm.arch_state.qwen4.stream_f32,
+        .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
+        .qsa_gather_flags = @as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(1))) |
+            (@as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(2))) << 1),
+    });
+}
+
+/// Restores `Plans` from a verified cached envelope while running all mandatory shared cache preparation,
+/// QSA attention width settlement, fixed Metal allocations, `fixSpecMaps`, and sampler kernel settlement.
+pub fn restoreFromEnvelope(
+    xfm: *Trunk,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    kv: KVQuantConfig,
+    joined: usize,
+    masks: qwen4_sample_plan.Masks,
+    env: *const manifest.LoadedPlanEnvelope,
+) !*Plans {
+    const t0 = @import("../load_clock.zig").now();
+    try prepareSharedCaches(xfm, joined);
+    const cfg = &xfm.config;
+    {
+        const qsa_attn = @import("qwen4_qsa_attn.zig");
+        const scope = mlx.engine.enter(xfm.s);
+        defer scope.end();
+        try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, kv);
+        if (xfm.arch_state.qwen4.mtp != null) try qsa_attn.settleQsaAttnWidth(xfm.s, cfg, qwen4_forward.qwen4MtpHeadKvConfig(kv));
+    }
+    const p = try gpa.create(Plans);
+    errdefer gpa.destroy(p);
+    const final_span: usize = @max(
+        @as(usize, prefill_plan.final_span_rows),
+        @as(usize, @import("../sampler_draw.zig").max_rows) * 2 + 1,
+    );
+    p.* = .{
+        .gpa = gpa,
+        .reach = reach,
+        .joined = if (joined > 1) @min(joined, MAX_BATCH_ROWS) else 0,
+        .kv = kv,
+        .has_mtp = xfm.arch_state.qwen4.mtp != null,
+        .ids_cap = @intCast(@max(prefill_plan.widestPrefillWidth(cfg), 8192)),
+        .logits_rows = @intCast(@max(
+            if (xfm.arch_state.qwen4.mtp != null) mtp_mod.MAX_DEPTH + 1 else 1,
+            @max(joined, final_span),
+        )),
+        .narrow = .{ .scratch = env.narrow.scratch, .host = env.narrow.host },
+        .encode = .{ .scratch = env.encode.scratch, .host = env.encode.host },
+        .envelope_key = env.key,
+        .envelope_dirty = false,
+    };
+    errdefer p.deinit();
+    try cooler_pipelines.restoreWideEntries(gpa, &p.wide_cache, env.wide);
+
+    try p.makeLogitsBlocks(xfm);
+    try p.makeIdsBlock(xfm);
+    try p.makePassFixed(xfm);
+    if (xfm.expert_stream) |eng| try eng.fixSpecMaps();
+    try qwen4_sample_plan.initCached(xfm, p, masks);
+
+    const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[qwen4-plan] loaded cached envelope ({d} KB scratch, {d} KB host ring, {d} wide widths) in {d} ms; skipped dry probes\n", .{
+        narrow_layout.scratch >> 10,
+        narrow_layout.host >> 10,
+        env.wide.len,
+        ms,
+    });
+    return p;
+}
+
+/// Persists `p`'s narrow, encode, and wide_cache envelopes beside the active manifest.
+pub fn saveEnvelope(p: *Plans) void {
+    const key = p.envelope_key orelse return;
+    const wide = cooler_pipelines.collectWideEntries(p.gpa, &p.wide_cache) catch return;
+    defer p.gpa.free(wide);
+    cooler_pipelines.savePlanEnvelope(p.gpa, .{
+        .arch = envelope_arch,
+        .key = key,
+        .narrow = .{ .scratch = p.narrow.scratch, .host = p.narrow.host },
+        .encode = .{ .scratch = p.encode.scratch, .host = p.encode.host },
+        .wide = wide,
+    });
+    p.envelope_dirty = false;
+}
+
+test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
+    const t = std.testing;
+    const base: EnvelopeKeyInput = .{
+        .manifest_key = .{ .scope = @splat('q'), .build = @splat('1') },
+        .reach = 32768,
+        .joined = 4,
+        .kv = KVQuantConfig.engine_default,
+        .mtp_head_kv = KVQuantConfig.engine_default,
+        .has_mtp = true,
+        .max_concurrent = 4,
+        .sched_batches = true,
+        .has_vision = true,
+        .has_encode = true,
+        .max_patches = 4096,
+        .vision_depth = 27,
+        .vision_hidden = 1152,
+        .vision_heads = 16,
+        .vision_inter = 4304,
+        .vision_merge = 2,
+        .vision_out_hidden = 2048,
+        .vision_attn_rows = 2048,
+        .vision_feat = 1176,
+        .has_suppress = true,
+        .gdn_state_dtype = 1,
+        .gdn_gate_dtype = 1,
+        .yarn_active = false,
+        .slots_per_layer = 32,
+    };
+    const k0 = envelopeKey(base);
+    try t.expectEqualSlices(u8, &k0, &envelopeKey(base));
+
+    var m_reach = base;
+    m_reach.reach = 65536;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_reach)));
+
+    var m_joined = base;
+    m_joined.joined = 8;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_joined)));
+
+    var m_kv = base;
+    m_kv.kv = KVQuantConfig.dense;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_kv)));
+
+    var m_mtp_kv = base;
+    m_mtp_kv.mtp_head_kv = KVQuantConfig.dense;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_mtp_kv)));
+
+    var m_mtp = base;
+    m_mtp.has_mtp = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_mtp)));
+
+    var m_enc = base;
+    m_enc.has_encode = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_enc)));
+
+    var m_patches = base;
+    m_patches.max_patches = 8192;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_patches)));
+
+    var m_gdn = base;
+    m_gdn.gdn_state_dtype = 2;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_gdn)));
+
+    var m_yarn = base;
+    m_yarn.yarn_active = true;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_yarn)));
+
+    var m_sup = base;
+    m_sup.has_suppress = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sup)));
+
+    var m_manifest = base;
+    m_manifest.manifest_key.build = @splat('2');
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
 }

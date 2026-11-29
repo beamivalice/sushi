@@ -102,12 +102,21 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     }
     var xfm = try Trunk.initTrunk(io, allocator, config, weights, s);
     errdefer {
+        // Join any in-flight background expert SSD read BEFORE releasing trunk/arch state.
+        if (xfm.expert_stream) |eng| {
+            eng.deinit();
+            allocator.destroy(eng);
+            xfm.expert_stream = null;
+        }
         xfm.arch_state.qwen4.deinit(allocator);
         xfm.deinitTrunk();
     }
     if (held) try qwen4_cooler.ownBuiltWeights(&xfm);
-    if (xfm.expert_stream) |eng| try eng.awaitAsyncResidentLoad();
-    // Commit and synchronously wire Metal residency sets for all weights + resident expert slabs BEFORE the
+    if (xfm.expert_stream) |eng| {
+        try eng.awaitAsyncResidentLoad();
+        try eng.awaitAsyncWarmCache();
+    }
+    // Commit and synchronously wire Metal residency sets for all weights + resident/warmed expert slabs BEFORE the
     // background 29.8 GB n-gram page-cache warm starts so wiring never contends with page-cache faulting on request 1.
     if (held) mlx.engine.touchSync();
     if (xfm.arch_state.qwen4.model) |st| st.table.startWarm();
@@ -195,18 +204,38 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const reach: usize = @max(@as(usize, bills.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
     const kv = bills.configuredKvQuantFor(&xfm.config);
     const joined: usize = qwen4_sched.rowCap(&xfm.config) orelse 1;
+    const masks: qwen4_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
+    const vision_tower: ?*@import("qwen_vision.zig").QwenVision = if (xfm.config.qwen_vision and xfm.config.keeps_tower)
+        (if (loaded_tower) |t| if (std.meta.activeTag(t.arch) == .qwen4) &t.arch.qwen4 else null else null)
+    else
+        null;
+    const max_patches: u64 = if (vision_tower != null) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
+
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+        qwen4_plan.envelopeKeyFor(mk, xfm, reach, kv, joined, vision_tower, max_patches, masks.suppress != null)
+    else
+        null;
+    if (env_key) |ek| {
+        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, qwen4_plan.envelope_arch, ek)) |loaded_in| {
+            var loaded = loaded_in;
+            defer loaded.deinit(xfm.allocator);
+            qs.recorded = try qwen4_plan.restoreFromEnvelope(xfm, xfm.allocator, reach, kv, joined, masks, &loaded);
+            return;
+        }
+    }
+
     const p = try qwen4_plan.record(xfm, xfm.allocator, reach, kv, joined);
     errdefer {
         p.deinit();
         xfm.allocator.destroy(p);
     }
-    try qwen4_sample_plan.record(xfm, p, .{ .suppress = xfm.suppress_mask });
-    if (xfm.config.qwen_vision and xfm.config.keeps_tower) {
-        if (loaded_tower) |t| if (std.meta.activeTag(t.arch) == .qwen4) {
-            const max_patches = @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config));
-            try qwen4_plan.recordEncode(p, .{ .tower = &t.arch.qwen4, .max_patches = max_patches });
-        };
+    try qwen4_sample_plan.record(xfm, p, masks);
+    if (vision_tower) |t| {
+        try qwen4_plan.recordEncode(p, .{ .tower = t, .max_patches = max_patches });
     }
+    p.envelope_key = env_key;
+    p.envelope_dirty = env_key != null;
     qs.recorded = p;
 }
 
@@ -226,6 +255,7 @@ pub fn planBuild(xfm: Model) !void {
     const chunk = @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach);
     _ = try qwen4_plan.regionAt(xfm, p, chunk);
     try qwen4_plan.makeArenaWithBorrowBudget(xfm, p, qwen4_plan.aliasEngineForServing(xfm.expert_stream), .within_wide);
+    if (p.envelope_dirty) qwen4_plan.saveEnvelope(p);
     qs.recorded = null;
     qs.plans = p;
 }

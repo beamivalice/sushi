@@ -112,6 +112,13 @@ pub fn makeTokens(m: *Model, st: *State) !void {
     try sample_arena.makeTokens(st, m.s);
 }
 
+/// Initializes sample state (settling sampler draw kernels and allocating the fixed token ring) without dry probes
+/// when a verified cached plan envelope supplies `p.narrow`.
+pub fn initCached(m: *Model, p: *Plans, masks: Masks) !void {
+    const rows_max: u8 = if (p.drafter != null) @intCast(fwd.verify_rows_max) else 0;
+    try sample_arena.initState(token_cfg, &p.sample, m.config.vocab, m.s, masks, rows_max);
+}
+
 /// Measures worst-case D97 sample demand and folds it into `p.narrow`.
 pub fn record(m: *Model, p: *Plans, masks: Masks) !void {
     const rows_max: u8 = if (p.drafter != null) @intCast(fwd.verify_rows_max) else 0;

@@ -99,10 +99,19 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         shell.expert_stream = null;
     };
     // A streamed load's banks stay on SSD; the shell owns the engine from here and frees it with itself.
-    // On a resident pack, run the bulk SSD read asynchronously while `hy4_model.Model.initWith` and `Drafter.init` build.
+    // Overlap bulk expert SSD reads with `takeWeights`, `prepareGemmNax`, `Model.initWith`, and `Drafter.init`.
+    // When rate-grouped expert prefetch is enabled (`ssdPrefetchPct() > 0`), defer cache warming until after
+    // `probeReadRate()` so the read-rate probe runs on an empty layer-0 cache.
+    const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
     if (config.expert_streaming) {
         shell.expert_stream = try Trunk.newExpertEngineWithOptions(allocator, &config, model_stream, .{ .defer_resident_load = true });
-        if (shell.expert_stream.?.plan.resident) try shell.expert_stream.?.startAsyncResidentLoad();
+        const eng = shell.expert_stream.?;
+        const has_prefetch_targets = eng.prefetchTargets(prefetch_lead_rows) > 0;
+        if (eng.plan.resident) {
+            try eng.startAsyncResidentLoad();
+        } else if (!skip_warm and (!has_prefetch_targets or config.ssdPrefetchPct() == 0)) {
+            try eng.startAsyncWarmCache();
+        }
     }
     st.weights = try @import("hy4_state.zig").takeWeights(allocator, weights, &own);
     st.loader_weights = weights;
@@ -121,6 +130,7 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     if (shell.expert_stream) |eng| {
         try eng.awaitAsyncResidentLoad();
+        try eng.awaitAsyncWarmCache();
         try startExpertPrefetch(eng, st.model.?, config.ssdPrefetchPct());
     }
     if (@import("../cooler_side.zig").onEngine(&config)) mlx.engine.touchSync();
@@ -288,6 +298,23 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const kv = bills.configuredKvQuantFor(&xfm.config);
     const joined = hy4_plan.joinedRows(&xfm.config);
     const masks: @import("hy4_sample_plan.zig").Masks = .{ .suppress = xfm.suppress_mask };
+    const vision_attn_rows: u64 = if (tower_ptr) |tp| tp.attn_rows else if (has_tower_weight) @import("hy4_vision.zig").attn_query_rows else 0;
+
+    const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+    const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
+        hy4_plan.envelopeKeyFor(mk, m, reach, dfly, kv, has_tower_weight, max_patches, vision_attn_rows, joined, masks.suppress != null)
+    else
+        null;
+    if (env_key) |ek| {
+        if (cooler_pipelines.loadPlanEnvelope(xfm.allocator, hy4_plan.envelope_arch, ek)) |loaded_in| {
+            var loaded = loaded_in;
+            defer loaded.deinit(xfm.allocator);
+            if (try hy4_plan.restoreFromEnvelope(m, xfm.allocator, reach, dfly, kv, joined, masks, &loaded)) |restored| {
+                m.recorded = restored;
+                return;
+            }
+        }
+    }
 
     // Use the already-loaded media tower when passed in; fall back to initializing from weights only in standalone tests.
     var temp_tower: ?@import("hy4_vision.zig").Tower = null;
@@ -300,6 +327,8 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const p = try hy4_plan.record(m, xfm.allocator, reach, dfly, kv, encode, joined);
     errdefer p.deinit(xfm.allocator);
     try @import("hy4_sample_plan.zig").record(m, p, masks);
+    p.envelope_key = env_key;
+    p.envelope_dirty = env_key != null;
     m.recorded = p;
 }
 
@@ -320,6 +349,7 @@ pub fn planBuild(xfm: Model) !void {
     try planRecord(xfm, null);
     const p = m.recorded.?;
     try @import("hy4_plan.zig").makeArena(m, p, @min(@import("../prefill_plan.zig").widestPrefillWidth(&xfm.config), p.reach));
+    if (p.envelope_dirty) @import("hy4_plan.zig").saveEnvelope(m, p);
     m.recorded = null;
     m.plans = p;
 }
