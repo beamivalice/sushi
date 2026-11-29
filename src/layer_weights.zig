@@ -407,8 +407,9 @@ pub fn maybeTransposeForBf16(
     if (sc.ctx != null) return; // quantized weight — leave as-is
     if (w.ctx == null) return; // absent weight (e.g. KV-shared layer) — nothing to transpose
     const transposed = try transposeBf16Weight(w.*, s);
-    w.* = transposed;
+    errdefer _ = mlx.mlx_array_free(transposed);
     try owned.append(allocator, transposed);
+    w.* = transposed;
 }
 
 /// One quantized-or-dense projection triple by full tensor base name.
@@ -492,17 +493,21 @@ fn scaleTriple(w: *mlx.mlx_array, sc: *mlx.mlx_array, bi: *mlx.mlx_array, k: mlx
         }
     }.f;
     if (sc.ctx != null) {
+        const need: usize = if (bi.ctx != null) 2 else 1;
+        try owned_bf16.ensureUnusedCapacity(allocator, need);
         const s2 = try Scaled(sc.*, k, s);
-        try owned_bf16.append(allocator, s2);
+        errdefer _ = mlx.mlx_array_free(s2);
+        const b2: ?mlx.mlx_array = if (bi.ctx != null) try Scaled(bi.*, k, s) else null;
+        owned_bf16.appendAssumeCapacity(s2);
         sc.* = s2;
-        if (bi.ctx != null) {
-            const b2 = try Scaled(bi.*, k, s);
-            try owned_bf16.append(allocator, b2);
-            bi.* = b2;
+        if (b2) |b| {
+            owned_bf16.appendAssumeCapacity(b);
+            bi.* = b;
         }
     } else {
+        try owned_bf16.ensureUnusedCapacity(allocator, 1);
         const w2 = try Scaled(w.*, k, s);
-        try owned_bf16.append(allocator, w2);
+        owned_bf16.appendAssumeCapacity(w2);
         w.* = w2;
     }
 }
@@ -1076,12 +1081,12 @@ pub fn splitFusedQkvAsymRows(
         defer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, arr, &start, 2, &stop, 2, &strides, 2, s));
         var part = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(part);
         if (transpose) {
             part = try transposeBf16Weight(view, s);
         } else {
             try mlx.check(mlx.mlx_contiguous(&part, view, false, s));
         }
-        errdefer _ = mlx.mlx_array_free(part);
         try owned.append(allocator, part);
         out[i] = part;
     }
@@ -2194,4 +2199,87 @@ test "a streamed layer holds no routed bank, so it has no routed shape and raise
     try std.testing.expect(routedShapeOf(&mw, &config) == null);
     const raised = mlx.takeError(&buf);
     try std.testing.expect(raised == null);
+}
+
+test "maybeTransposeForBf16 leaves weight untouched and frees transposed array on OOM" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 2, 2 }, 2, .bfloat16, s));
+    const orig_ctx = w.ctx;
+    const sc = mlx.mlx_array_new();
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(std.testing.allocator);
+    }
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, maybeTransposeForBf16(&w, sc, &owned, failing.allocator(), s));
+    try std.testing.expectEqual(orig_ctx, w.ctx);
+    try std.testing.expectEqual(@as(usize, 0), owned.items.len);
+}
+
+test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on success" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const k = try mlx.newFloat(0.25);
+    defer _ = mlx.mlx_array_free(k);
+
+    // Quantized path (scales + biases): OOM before allocation leaves sc/bi untouched and leaks nothing.
+    {
+        var w = mlx.mlx_array_new();
+        var sc = mlx.mlx_array_new();
+        var bi = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        defer _ = mlx.mlx_array_free(sc);
+        defer _ = mlx.mlx_array_free(bi);
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 2, 2 }, 2, .uint32, s));
+        try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ 2, 1 }, 2, .bfloat16, s));
+        try mlx.check(mlx.mlx_zeros(&bi, &[_]c_int{ 2, 1 }, 2, .bfloat16, s));
+        const sc_ctx = sc.ctx;
+        const bi_ctx = bi.ctx;
+        var owned: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (owned.items) |a| _ = mlx.mlx_array_free(a);
+            owned.deinit(std.testing.allocator);
+        }
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, scaleTriple(&w, &sc, &bi, k, &owned, failing.allocator(), s));
+        try std.testing.expectEqual(sc_ctx, sc.ctx);
+        try std.testing.expectEqual(bi_ctx, bi.ctx);
+        try std.testing.expectEqual(@as(usize, 0), owned.items.len);
+
+        // Success path appends both scaled tensors.
+        var sc_mut = sc;
+        var bi_mut = bi;
+        try scaleTriple(&w, &sc_mut, &bi_mut, k, &owned, std.testing.allocator, s);
+        try std.testing.expectEqual(@as(usize, 2), owned.items.len);
+        try std.testing.expect(sc_mut.ctx != sc_ctx);
+        try std.testing.expect(bi_mut.ctx != bi_ctx);
+    }
+
+    // Dense path (null scales): OOM leaves w untouched and leaks nothing.
+    {
+        var w = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(w);
+        try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ 2, 2 }, 2, .bfloat16, s));
+        var sc = mlx.mlx_array_new();
+        var bi = mlx.mlx_array_new();
+        const w_ctx = w.ctx;
+        var owned: std.ArrayList(mlx.mlx_array) = .empty;
+        defer {
+            for (owned.items) |a| _ = mlx.mlx_array_free(a);
+            owned.deinit(std.testing.allocator);
+        }
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+        try std.testing.expectError(error.OutOfMemory, scaleTriple(&w, &sc, &bi, k, &owned, failing.allocator(), s));
+        try std.testing.expectEqual(w_ctx, w.ctx);
+        try std.testing.expectEqual(@as(usize, 0), owned.items.len);
+
+        var w_mut = w;
+        try scaleTriple(&w_mut, &sc, &bi, k, &owned, std.testing.allocator, s);
+        try std.testing.expectEqual(@as(usize, 1), owned.items.len);
+        try std.testing.expect(w_mut.ctx != w_ctx);
+    }
 }

@@ -346,6 +346,7 @@ fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: manifest.Key) 
 /// recorded meanwhile (a vision tower's) is that load's.
 pub fn modelUnloaded() void {
     last = null;
+    settled_scope = null;
     registry.manifestClosed();
 }
 

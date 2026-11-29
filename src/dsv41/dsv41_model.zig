@@ -1458,17 +1458,16 @@ pub fn logMemory(m: *const Model) void {
 fn initEngram(m: *Model, w: *model_mod.Weights, dir_path: []const u8) !void {
     const c = &m.cfg;
     const e = c.engram;
-    m.token_map = try engram.loadTokenMap(m.gpa, dir_path, c.vocab, e.compressed_vocab);
-    if (e.pad_id >= m.token_map.len) return error.EngramTokenMap;
-    m.hash = try engram.Hash.init(e, m.token_map[e.pad_id]);
-    m.engrams = try m.gpa.alloc(EngramLayer, e.n);
-    m.engram_pool = engram.ReadPool.create(m.gpa) catch null;
-    errdefer if (m.engram_pool) |pool| {
-        pool.destroy();
-        m.engram_pool = null;
-    };
+    const token_map = try engram.loadTokenMap(m.gpa, dir_path, c.vocab, e.compressed_vocab);
+    errdefer m.gpa.free(token_map);
+    if (e.pad_id >= token_map.len) return error.EngramTokenMap;
+    const hash = try engram.Hash.init(e, token_map[e.pad_id]);
+    const engram_pool = engram.ReadPool.create(m.gpa) catch null;
+    errdefer if (engram_pool) |pool| pool.destroy();
+    const engrams = try m.gpa.alloc(EngramLayer, e.n);
+    errdefer m.gpa.free(engrams);
     var opened: usize = 0;
-    errdefer for (m.engrams[0..opened]) |*t| closeEngram(t);
+    errdefer for (engrams[0..opened]) |*t| closeEngram(t);
     var b: NameBuf = undefined;
     var base: NameBuf = undefined;
     for (0..e.n) |i| {
@@ -1486,10 +1485,14 @@ fn initEngram(m: *Model, w: *model_mod.Weights, dir_path: []const u8) !void {
         errdefer table.close();
         const rows = @min(engram.cache_rows, e.rows[i]);
         if (engram.RowCache.bytesFor(rows, e.head_dim, e.head_dim / 32) > 0) table.cache = try engram.RowCache.create(m.gpa, rows, e.head_dim, e.head_dim / 32);
-        table.pool = m.engram_pool;
-        m.engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
+        table.pool = engram_pool;
+        engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
+    m.token_map = token_map;
+    m.hash = hash;
+    m.engram_pool = engram_pool;
+    m.engrams = engrams;
 }
 
 fn closeEngram(e: *EngramLayer) void {
@@ -7092,7 +7095,7 @@ fn initDspark(m: *Model, w: *model_mod.Weights) !void {
     const last = stages - 1;
     const rank = c.dspark.rank;
     const conf = try loadDense(m, w, try lkey(&b, "mtp", last, "confidence_head.proj.weight"), .float32);
-    m.dspark = .{
+    const ds: DsparkW = .{
         .main_proj = try loadLin(m, w, try lkey(&base, "mtp", 0, "main_proj"), m.act),
         .main_norm = try loadDense(m, w, try lkey(&b, "mtp", 0, "main_norm.weight"), m.act),
         .norm = try loadDense(m, w, try lkey(&b, "mtp", last, "norm.weight"), m.act),
@@ -7102,10 +7105,11 @@ fn initDspark(m: *Model, w: *model_mod.Weights) !void {
         .banks = banks,
         .stq = stq,
     };
-    if (dim(m.dspark.?.markov_embed, 1) != rank or dim(m.dspark.?.markov_head, 1) != rank or m.dspark.?.main_proj.outDim() != c.dim or dim(conf, 1) != c.dim + rank) {
+    if (dim(ds.markov_embed, 1) != rank or dim(ds.markov_head, 1) != rank or ds.main_proj.outDim() != c.dim or dim(conf, 1) != c.dim + rank) {
         log.err("deepseek_v41: the DSpark heads do not match rank {d} over dim {d}\n", .{ rank, c.dim });
         return error.Dsv41WeightLayout;
     }
+    m.dspark = ds;
 }
 
 // ── tests: DeepSeek's reference on a tiny checkpoint (tests/dsv41/dump_dsv41_fixtures.py) ──
@@ -10173,4 +10177,154 @@ test "dsv41 fused normedRing in-place matches out-of-place bit-for-bit and CoWs 
             try testing.expectEqualSlices(u8, ring_base_bytes, try hostBytes(&sc, snap_alias));
         }
     }
+}
+
+test "dsv41 initEngram: mid-loop failure unwinds without double-free or uninitialized engram cleanup" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(io, .{ .sub_path = "engram_token_map.json", .data = "[0, 1, 2, 3]" });
+
+    // Minimal safetensors file holding only layer 0's Engram table ([5, 32] F8_E4M3 + [5, 1] F8_E8M0).
+    // Layer 0 opens cleanly (advancing `opened = 1`); layer 1's missing weights trigger mid-loop unwind.
+    const hdr = "{\"layers.0.engram.embed.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[5,32],\"data_offsets\":[0,160]},\"layers.0.engram.embed.scale\":{\"dtype\":\"F8_E8M0\",\"shape\":[5,1],\"data_offsets\":[160,165]}}";
+    var file_bytes: [8 + hdr.len + 165]u8 = @splat(0);
+    std.mem.writeInt(u64, file_bytes[0..8], hdr.len, .little);
+    @memcpy(file_bytes[8..][0..hdr.len], hdr);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &file_bytes });
+
+    var dir_buf: [512]u8 = undefined;
+    const dir = dir_buf[0..try td.dir.realPath(io, &dir_buf)];
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var w = model_mod.Weights.init(testing.allocator);
+    defer w.deinit();
+    const putZeros = struct {
+        fn run(map: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try map.map.put(try map.allocator.dupe(u8, name), arr);
+        }
+    }.run;
+    try putZeros(&w, "layers.0.engram.wkv.weight", &.{ 32, 32 }, .bfloat16, s);
+    try putZeros(&w, "layers.0.engram.q_weight", &.{ 1, 32 }, .float32, s);
+    try putZeros(&w, "layers.0.engram.k_weight", &.{ 1, 32 }, .float32, s);
+
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{
+            .vocab = 4,
+            .dim = 32,
+            .engram = .{
+                .n = 2,
+                .layers = .{ 0, 1, 0, 0 },
+                .hash_ids = .{ 0, 1, 0, 0 },
+                .rows = .{ 5, 7, 0, 0 },
+                .max_ngram = 2,
+                .vocab_size = 5,
+                .heads = 1,
+                .head_dim = 32,
+                .pad_id = 0,
+                .compressed_vocab = 4,
+            },
+        },
+        .on_engine = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer m.deinit();
+
+    try testing.expectError(error.MissingWeight, initEngram(m, &w, dir));
+    try testing.expectEqual(@as(usize, 0), m.engrams.len);
+    try testing.expect(m.engram_pool == null);
+    try testing.expectEqual(@as(usize, 0), m.token_map.len);
+}
+
+test "dsv41 initDspark: head layout mismatch unwinds without double-freeing banks" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var w = model_mod.Weights.init(testing.allocator);
+    defer w.deinit();
+    const putZeros = struct {
+        fn run(map: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: S) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_zeros(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try map.map.put(try map.allocator.dupe(u8, name), arr);
+        }
+    }.run;
+
+    for ([_][]const u8{
+        "mtp.0.attn.wo_a.weight",           "mtp.0.attn.wq_a.weight",
+        "mtp.0.attn.wq_b.weight",           "mtp.0.attn.wkv.weight",
+        "mtp.0.attn.wo_b.weight",           "mtp.0.ffn.gate.weight",
+        "mtp.0.ffn.shared_experts.w1.weight", "mtp.0.ffn.shared_experts.w3.weight",
+        "mtp.0.ffn.shared_experts.w2.weight", "mtp.0.main_proj.weight",
+    }) |n| try putZeros(&w, n, &.{ 32, 32 }, .bfloat16, s);
+    for ([_][]const u8{
+        "mtp.0.attn_norm.weight", "mtp.0.ffn_norm.weight",
+        "mtp.0.attn.q_norm.weight", "mtp.0.attn.kv_norm.weight",
+        "mtp.0.main_norm.weight", "mtp.0.norm.weight",
+    }) |n| try putZeros(&w, n, &.{32}, .bfloat16, s);
+    for ([_][]const u8{
+        "mtp.0.hc_attn_fn", "mtp.0.hc_attn_scale", "mtp.0.hc_attn_base",
+        "mtp.0.hc_ffn_fn",  "mtp.0.hc_ffn_scale",  "mtp.0.hc_ffn_base",
+    }) |n| try putZeros(&w, n, &.{1}, .float32, s);
+    try putZeros(&w, "mtp.0.attn.attn_sink", &.{1}, .float32, s);
+    try putZeros(&w, "mtp.0.ffn.gate.bias", &.{2}, .float32, s);
+    for (0..2) |e| {
+        for ([_][]const u8{ "w1", "w3", "w2" }) |p| {
+            var wb: NameBuf = undefined;
+            var sb: NameBuf = undefined;
+            try putZeros(&w, try key(&wb, "mtp.0.ffn.experts.{d}.{s}.weight", .{ e, p }), &.{ 32, 16 }, .int8, s);
+            try putZeros(&w, try key(&sb, "mtp.0.ffn.experts.{d}.{s}.scale", .{ e, p }), &.{ 32, 1 }, .uint8, s);
+        }
+    }
+    try putZeros(&w, "mtp.0.confidence_head.proj.weight", &.{ 1, 48 }, .float32, s);
+    // Deliberate rank mismatch (8 != 16) to trigger Dsv41WeightLayout after banks allocation.
+    try putZeros(&w, "mtp.0.markov_head.embed.weight", &.{ 4, 8 }, .bfloat16, s);
+    try putZeros(&w, "mtp.0.markov_head.head.weight", &.{ 4, 16 }, .bfloat16, s);
+
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{
+            .vocab = 4,
+            .dim = 32,
+            .layers = 0,
+            .heads = 1,
+            .head_dim = 32,
+            .o_groups = 1,
+            .o_lora = 32,
+            .moe_inter = 32,
+            .n_mtp = 1,
+            .dspark = .{ .block = 2, .experts = 2, .top_k = 1, .rank = 16 },
+        },
+        .on_engine = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer m.deinit();
+
+    try testing.expectError(error.Dsv41WeightLayout, initDspark(m, &w));
+    try testing.expect(m.dspark == null);
 }

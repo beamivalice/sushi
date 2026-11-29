@@ -428,6 +428,8 @@ pub fn ssdHoldStride(config: *const model_mod.ModelConfig, stride: u32) u32 {
 /// plans are recorded, its prefill chunk is fixed on the arena they measure (D98), and that arena is made, so its warm
 /// runs what a request runs (D107). The trunk's copy of the config takes the chunk. Any other load is left as it is.
 pub fn openLedger(config: *ModelConfig, xfm: *Trunk, before: static_bill.Before, warms: bool, tower: ?*@import("arch/media.zig").Tower) !void {
+    const plan_t0 = load_clock.now();
+    defer load_clock.planDone(plan_t0);
     const cooler = @import("arch/cooler.zig");
     const room: ?u64 = if (static_bill.onLedger(config, warms)) try static_bill.open(config, before) else null;
     var measured: PlanArena = .{ .xfm = xfm };
@@ -545,6 +547,8 @@ fn headLayoutSupported(config: *const ModelConfig, layout: expert_stream_mod.qua
 }
 
 pub fn streamedHeadSupportedAt(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8) bool {
+    const catalog = load_clock.beginCatalog();
+    defer catalog.end();
     const geometry = config.expertGeometry();
     const layout = expert_stream_mod.quant.streamingLayoutOfDir(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer) catch return false;
     if (!headLayoutSupported(config, layout)) return false;
@@ -861,25 +865,34 @@ pub const budget_required_message = "This checkpoint streams its experts from SS
 /// readings at the load, once memory still being released has come back, and charges the wait to that budget; none
 /// (the registry gate, before its evictions) bills the default without them (never less). It calls no MLX.
 pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, tier: RamTier, load_vision: bool, assistant_bytes: u64, settle: ?*bills.SettleBudget) RamDefault {
-    const unbounded: u64 = 1 << 50;
-    const probe = planExpertStreamingWith(io, allocator, config, model_dir, unbounded, load_vision, assistant_bytes) catch null;
-    var resident_need: u64 = 0;
-    var encode: u64 = 0;
-    if (probe) |p| {
-        encode = if (p.vision.on) p.vision.encode_bytes else 0;
-        if (p.resolved.ledger) |led| if (led.resident) {
-            resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
-        };
-    }
     // A streamed plan's requirement does not read `mtp_on`.
     const plan = BudgetPlanner{ .io = io, .allocator = allocator, .config = config, .model_dir = model_dir, .vision = load_vision, .assistant = assistant_bytes, .beside = 0, .mtp_on = false };
-    const beside = bills.defaultRequestBill(config) +| encode;
     const limits = bills.defaultBudgetLimitsFor(bills.ledgerArch(config));
-    const unbound = ramDefaultBudget(tier, resident_need, beside, limits, plan);
+    var resident_need: u64 = 0;
+    var beside: u64 = 0;
+    const unbound = blk: {
+        const catalog = load_clock.beginCatalog();
+        defer catalog.end();
+        const unbounded: u64 = 1 << 50;
+        const probe = planExpertStreamingWith(io, allocator, config, model_dir, unbounded, load_vision, assistant_bytes) catch null;
+        var encode: u64 = 0;
+        if (probe) |p| {
+            encode = if (p.vision.on) p.vision.encode_bytes else 0;
+            if (p.resolved.ledger) |led| if (led.resident) {
+                resident_need = led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.pool_bytes +| led.cache_bytes;
+            };
+        }
+        beside = bills.defaultRequestBill(config) +| encode;
+        break :blk ramDefaultBudget(tier, resident_need, beside, limits, plan);
+    };
     const budget = settle orelse return unbound;
     var reader = PreflightReader{ .io = io, .config = config };
     const first = reader.read();
-    const needed = plan.needAt(unbound.bytes) orelse 0;
+    const needed = blk: {
+        const catalog = load_clock.beginCatalog();
+        defer catalog.end();
+        break :blk plan.needAt(unbound.bytes) orelse 0;
+    };
     if (first) |f| if (f < needed and reader.freeRamBinds()) log.info("[expert-stream] {d:.2} GB available of {d:.2} GB needed at the default ssd budget; waiting while memory is still being released\n", .{
         @as(f64, @floatFromInt(f)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(needed)) / (1024.0 * 1024.0 * 1024.0),
@@ -888,6 +901,8 @@ pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const Mo
     var give_up_buf: [320]u8 = undefined;
     const gave_up = settled.giveUpLine(&give_up_buf);
     if (gave_up.len > 0) log.info("[expert-stream] {s}\n", .{gave_up});
+    const catalog = load_clock.beginCatalog();
+    defer catalog.end();
     return ramDefaultAtLoad(tier, resident_need, beside, limits, plan, reader.readings);
 }
 
@@ -1035,6 +1050,8 @@ pub fn planExpertStreaming(io: std.Io, allocator: std.mem.Allocator, config: *co
 
 /// `assistant_bytes` is a resident DFlash2 drafter: it comes out of the budget the expert cache is cut from.
 pub fn planExpertStreamingWith(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget_bytes: u64, vision: bool, assistant_bytes: u64) !StreamingPlan {
+    const catalog = load_clock.beginCatalog();
+    defer catalog.end();
     var geometry = config.expertGeometry();
     if (config.drop_expert != 0 and !admission.expertStream(config).drop_expert) return error.LaunchFlagUnsupported;
     var streamed = config.*;
@@ -1413,10 +1430,14 @@ pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, 
 /// The drafter is quantized at load, so it stays resident at its quantized bytes, not its file bytes.
 fn sushiAssistantLoadBytes(io: std.Io, allocator: std.mem.Allocator, directory: []const u8) !u64 {
     if (directory.len == 0) return 0;
+    const catalog = load_clock.beginCatalog();
+    defer catalog.end();
     return (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).resident;
 }
 
 pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
+    const catalog = load_clock.beginCatalog();
+    defer catalog.end();
     const split = try model_mod.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, @import("cooler_side.zig").onEngine(config));
     return split.trunk +| split.mtp +| bills.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
 }
@@ -2297,6 +2318,13 @@ pub fn initTrunk(io: std.Io, allocator: std.mem.Allocator, config: *model_mod.Mo
     return t;
 }
 
+/// Clears `keeps_tower` across the load's live `ModelConfig` copies when `VisionEncoder.init` degrades on
+/// `error.MissingVisionWeights` so ledger planning (`Hy4TowerUnbilled`) and tower billing match `vision_ptr == null`.
+pub fn clearMissingVisionTower(config: *ModelConfig, trunk_config: *ModelConfig) void {
+    config.keeps_tower = false;
+    trunk_config.keeps_tower = false;
+}
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -2315,7 +2343,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     errdefer static_bill.close(params.config);
     if (params.config.unsupported_note) |note| log.warn("{s}\n", .{note});
     // Every refusal of this model, a request's included, offers a smaller pack from this one fact.
-    params.config.smaller_pack = smallerPackOf(params.model_dir) == .exists;
+    params.config.smaller_pack = blk: {
+        const catalog = load_clock.beginCatalog();
+        defer catalog.end();
+        break :blk smallerPackOf(params.model_dir) == .exists;
+    };
     var streaming_resident_bytes: ?u64 = null;
     // The waits for memory to come back, here and in the preflight, share one bound.
     var settle_budget: bills.SettleBudget = .{};
@@ -2348,15 +2380,22 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // A resident load keeps the drafting head only where its arch says the pack ships it (`shipsHead`): the default
     // resolves off, an asked-for head the pack lacks is refused by name.
     var head_missing = false;
-    if (!streamed) if (arch_load.shipsHead(sch.io, sch.allocator, params.config, params.model_dir)) |ships| {
-        const mtp = mtpChoiceFor(params.mtp, params.config);
-        const head = residentHead(mtp, ships) catch |e| {
-            log.err("[mtp] the pack ships no drafting head; MTP is on ({s}), pass --no-mtp\n", .{mtp.sourceName()});
-            return e;
+    if (!streamed) {
+        const ships_opt = blk: {
+            const catalog = load_clock.beginCatalog();
+            defer catalog.end();
+            break :blk arch_load.shipsHead(sch.io, sch.allocator, params.config, params.model_dir);
         };
-        head_missing = head.missing;
-        params.config.stream_mtp_head = head.kept;
-    };
+        if (ships_opt) |ships| {
+            const mtp = mtpChoiceFor(params.mtp, params.config);
+            const head = residentHead(mtp, ships) catch |e| {
+                log.err("[mtp] the pack ships no drafting head; MTP is on ({s}), pass --no-mtp\n", .{mtp.sourceName()});
+                return e;
+            };
+            head_missing = head.missing;
+            params.config.stream_mtp_head = head.kept;
+        }
+    }
     if (streamed) {
         var budget = streaming_budget;
         const tier = ramDefaultTierFor(params.config);
@@ -2434,7 +2473,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
             return refused.err;
         };
-    } else if (try arch_load.residentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, mtpChoiceFor(params.mtp, params.config).on and !head_missing)) |bytes| {
+    } else if (blk: {
+        const catalog = load_clock.beginCatalog();
+        defer catalog.end();
+        break :blk try arch_load.residentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, mtpChoiceFor(params.mtp, params.config).on and !head_missing);
+    }) |bytes| {
         streaming_resident_bytes = bytes;
     } else if (model_mod.usesSushiQuantMemoryBill(params.config)) {
         streaming_resident_bytes = try sushiResidentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, mtpChoiceFor(params.mtp, params.config).on);
@@ -2455,7 +2498,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (model_mod.usesSushiQuantMemoryBill(params.config) and drafter_dir.len > 0 and !streamed)
         streaming_resident_bytes = streaming_resident_bytes.? +| try sushiAssistantLoadBytes(sch.io, sch.allocator, drafter_dir);
     try arch_load.drafterChosen(sch.io, sch.allocator, params.config, drafter_dir, params.no_drafter, mtpChoiceFor(params.mtp, params.config).on);
-    if (try arch_load.stageDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, params.no_drafter)) |assistant_bytes|
+    if (blk: {
+        const catalog = load_clock.beginCatalog();
+        defer catalog.end();
+        break :blk try arch_load.stageDrafter(sch.io, sch.allocator, params.config, params.model_dir, drafter_dir, params.no_drafter);
+    }) |assistant_bytes|
         streaming_resident_bytes = streaming_resident_bytes.? +| assistant_bytes;
 
     params.config.keeps_tower = load_vision and params.config.has_vision;
@@ -2563,6 +2610,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // Launch pipeline preload worker threads BEFORE reading weight shards from SSD so Metal pipeline creation
     // overlaps with disk I/O, then join right before `initTrunk` / first Metal dispatch.
+    // A failed Cooler load runs no unload hook (`failLoadRequest`) and `own_load` leaves `pool_capped` false:
+    // tear down Cooler pipeline/pool state on any error from here on (after `pipelines.deinit()` joins workers
+    // and after `xfm_ptr`/`weights_ptr` release their buffers).
+    errdefer if (own_load) @import("arch/cooler.zig").unloadModel(params.config);
     const skip_warm = comptime @import("builtin").is_test;
     var pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
     defer if (pipelines) |*p| p.deinit();
@@ -2871,6 +2922,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             sch.allocator.destroy(v);
             if (err == error.MissingVisionWeights) {
                 log.warn("Vision weights missing — vision disabled (model may have been quantized without vision tower)\n", .{});
+                clearMissingVisionTower(params.config, &xfm_ptr.config);
             } else {
                 return err;
             }
@@ -4271,4 +4323,115 @@ test "max_concurrent resolves where the streaming plan decides residency: a resi
     try testing.expect(config.expert_resident);
     const rows: u32 = @intCast(arch_sched.rowCap(&config) orelse return error.SkipZigTest);
     try testing.expectEqual(@min(@as(u32, 8), rows), config.max_concurrent);
+}
+
+test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-counting, and formats them" {
+    const ms_ns = std.time.ns_per_ms;
+    const sample: load_clock.Phases = .{
+        .catalog_ns = 12 * ms_ns,
+        .headers_ns = 10 * ms_ns,
+        .read_ns = 200 * ms_ns,
+        .read_bytes = 2_000_000_000,
+        .build_ns = 50 * ms_ns,
+        .plan_ns = 34 * ms_ns,
+        .pipelines_ns = 20 * ms_ns,
+        .compiled = 7,
+        .warm_ns = 100 * ms_ns,
+        .wired_ns = 5 * ms_ns,
+        .cache_ns = 40 * ms_ns,
+        .total_ns = 500 * ms_ns,
+    };
+    // 500 - (12 + 10 + 200 + 50 + 34 + 20 + 100 + 5 + 40) = 29 ms.
+    try testing.expectEqual(29 * ms_ns, sample.otherNs());
+
+    var buf: [512]u8 = undefined;
+    const text = load_clock.line(&buf, &sample);
+    try testing.expect(std.mem.indexOf(u8, text, "catalog 12 ms") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "plan 34 ms") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "other 29 ms") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "total 500 ms") != null);
+
+    // Nested beginCatalog() spans must charge catalog_ns only once (outermost span) and never exceed total_ns.
+    const saved = load_clock.load;
+    defer load_clock.load = saved;
+    load_clock.begin();
+    {
+        const outer = load_clock.beginCatalog();
+        defer outer.end();
+        try testing.expect(outer.active);
+        {
+            const inner = load_clock.beginCatalog();
+            defer inner.end();
+            try testing.expect(!inner.active);
+            std.atomic.spinLoopHint();
+        }
+    }
+    const plan_t0 = load_clock.now();
+    std.atomic.spinLoopHint();
+    load_clock.planDone(plan_t0);
+    load_clock.end();
+    try testing.expectEqual(@as(u32, 0), load_clock.load.catalog_depth);
+    try testing.expect(load_clock.load.catalog_ns <= load_clock.load.total_ns);
+    try testing.expect(load_clock.load.plan_ns <= load_clock.load.total_ns);
+    try testing.expect(load_clock.load.catalog_ns + load_clock.load.plan_ns <= load_clock.load.total_ns);
+}
+
+test "clearMissingVisionTower clears keeps_tower on both load and trunk configs" {
+    var load_cfg: ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true, .keeps_tower = true };
+    var trunk_cfg: ModelConfig = .{ .model_type = "hy_v4_flash", .has_vision = true, .keeps_tower = true };
+    clearMissingVisionTower(&load_cfg, &trunk_cfg);
+    try testing.expect(!load_cfg.keeps_tower);
+    try testing.expect(!trunk_cfg.keeps_tower);
+}
+
+test "cooler unloadModel clears cooler_pipelines last, settled_scope, and pipeline_registry settled state on failed load" {
+    const cooler = @import("arch/cooler.zig");
+    const cooler_pipelines = @import("arch/cooler_pipelines.zig");
+    const manifest = @import("pipeline_manifest.zig");
+    const registry = mlx.engine.pipeline_registry;
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const prev_hook = cooler_pipelines.root_hook;
+    cooler_pipelines.root_hook = tmp.dir;
+    defer cooler_pipelines.root_hook = prev_hook;
+    defer cooler_pipelines.modelUnloaded();
+    registry.resetForTest();
+    defer registry.resetForTest();
+
+    const key: manifest.Key = .{ .scope = @splat('c'), .build = @splat('1') };
+    try manifest.write(testing.allocator, io, tmp.dir, key, &.{});
+
+    // Simulate a Cooler load that settled its pipeline manifest, then failed before completion.
+    var plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
+    _ = plan.settle();
+    plan.store();
+    try testing.expect(cooler_pipelines.writtenKey() != null);
+    try testing.expect(cooler_pipelines.settledScope() != null);
+
+    // Unwind order matches doLoadOnInferenceThread: plan.deinit() then cooler.unloadModel().
+    plan.deinit();
+    const cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+    cooler.unloadModel(&cfg);
+
+    try testing.expect(cooler_pipelines.writtenKey() == null);
+    try testing.expect(cooler_pipelines.settledScope() == null);
+
+    // Verify pipeline_registry.settled was cleared: a marker recorded now is treated as an early marker
+    // and survives the next load's settleMarkers(true).
+    registry.recordMarker("vision tower", "post_failed_load_marker");
+    registry.settleMarkers(true);
+    const survived = for (registry.recipes()) |r| {
+        if (r.kind == .marker and std.mem.eql(u8, r.key, "post_failed_load_marker")) break true;
+    } else false;
+    try testing.expect(survived);
+
+    // Also verify cleanup is safe when a Cooler load fails BEFORE pipelines.await().
+    var early_plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
+    early_plan.deinit();
+    cooler.unloadModel(&cfg);
+    try testing.expect(cooler_pipelines.writtenKey() == null);
+    try testing.expect(cooler_pipelines.settledScope() == null);
 }

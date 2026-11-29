@@ -88,14 +88,22 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
     const model_stream = @import("../cooler_side.zig").stream(&config) orelse s;
     var shell = try trunk.Trunk.initHost(allocator, config, model_stream);
     errdefer shell.deinitTrunk();
+    const st = &shell.arch_state.hy4flash;
+    errdefer st.deinit(allocator);
+    // Join/stop any background expert engine thread (async resident load or prefetch) BEFORE tearing down
+    // `st` (`Model`/`weights`) or the rest of `shell`.
+    errdefer if (shell.expert_stream) |eng| {
+        if (st.model) |m| m.experts = null;
+        eng.deinit();
+        allocator.destroy(eng);
+        shell.expert_stream = null;
+    };
     // A streamed load's banks stay on SSD; the shell owns the engine from here and frees it with itself.
     // On a resident pack, run the bulk SSD read asynchronously while `hy4_model.Model.initWith` and `Drafter.init` build.
     if (config.expert_streaming) {
         shell.expert_stream = try Trunk.newExpertEngineWithOptions(allocator, &config, model_stream, .{ .defer_resident_load = true });
         if (shell.expert_stream.?.plan.resident) try shell.expert_stream.?.startAsyncResidentLoad();
     }
-    const st = &shell.arch_state.hy4flash;
-    errdefer st.deinit(allocator);
     st.weights = try @import("hy4_state.zig").takeWeights(allocator, weights, &own);
     st.loader_weights = weights;
     // Engram's tables are read by row from the checkpoint's shards on every load (`hy4_load.kept`).
@@ -432,4 +440,33 @@ test "hy4 arch: the warm's marker follows the draft count and the trunk banks' r
     try std.testing.expect(!std.mem.eql(u8, &marks[0], &marks[1]));
     const c: Config = .{ .model_type = "hy_v4_flash", .hy4flash = try config_file.parseText(config_file.release_file), .stream_mtp_head = true };
     try std.testing.expect(!std.mem.eql(u8, &marks[0], &archWarmMarker(@splat('0'), &c, 4, kv, &.{ 96, 160 })));
+}
+
+test "hy4 arch: planRecord refuses keeps_tower without vision weights and avoids Hy4TowerUnbilled once degraded" {
+    const own = try config_file.parseText(config_file.release_file);
+    var w = @import("../model.zig").Weights.init(std.testing.allocator);
+    defer w.deinit();
+    var m: @import("hy4_model.zig").Model = undefined;
+    m.config = own;
+    m.plans = null;
+    m.recorded = null;
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "hy_v4_flash", .hy4flash = own, .has_vision = true, .keeps_tower = true };
+    xfm.arch_state = .{};
+    xfm.arch_state.hy4flash.model = &m;
+    xfm.arch_state.hy4flash.loader_weights = &w;
+
+    // Without clearing keeps_tower on MissingVisionWeights, planRecord crashes with Hy4TowerUnbilled.
+    try std.testing.expectError(error.Hy4TowerUnbilled, planRecord(&xfm, null));
+
+    // After degrading keeps_tower to false on both configs, the invariant matches (both false) and
+    // the warm marker reflects vision=false.
+    const kv = @import("../kv_quant.zig").KVQuantConfig.engine_default;
+    const before_mark = archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{});
+    var load_cfg = xfm.config;
+    @import("../model_load.zig").clearMissingVisionTower(&load_cfg, &xfm.config);
+    try std.testing.expect(!load_cfg.keeps_tower);
+    try std.testing.expect(!xfm.config.keeps_tower);
+    try std.testing.expect(!std.mem.eql(u8, &before_mark, &archWarmMarker(@splat('0'), &xfm.config, 1, kv, &.{})));
 }

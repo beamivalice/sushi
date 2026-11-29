@@ -1721,7 +1721,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             // correction bias, no shared expert, and biasless mxfp4 banks.
             const stream_bank = shouldStreamExpertBank(&config, prefix);
             const exl3 = config.expert_layout == .exl3_k4;
-            const switch_bank: SwitchMlpBank = if (stream_bank) .{
+            var switch_bank: SwitchMlpBank = if (stream_bank) .{
                 .gate_w = mlx.mlx_array_new(),
                 .gate_s = mlx.mlx_array_new(),
                 .gate_b = mlx.mlx_array_new(),
@@ -1732,7 +1732,10 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
             } else try loadSwitchMlpBank(weights, name_buf, prefix, li, exl3, &config, s);
-            if (switch_bank.ragged) |*rb| try rb.handOff(allocator, &owned_bf16);
+            if (switch_bank.ragged) |*rb| {
+                errdefer rb.deinit();
+                try rb.handOff(allocator, &owned_bf16);
+            }
             lw.mlp = .{ .moe = .{
                 .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight"),
                 .router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.scales") orelse mlx.mlx_array_new(),
@@ -1790,7 +1793,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             // `mlx_matmul`; they no-op on already-quantized AND on empty handles.
             const stream_bank = shouldStreamExpertBank(&config, prefix);
             const exl3 = config.expert_layout == .exl3_k4;
-            const switch_bank: SwitchMlpBank = if (stream_bank) .{
+            var switch_bank: SwitchMlpBank = if (stream_bank) .{
                 .gate_w = mlx.mlx_array_new(),
                 .gate_s = mlx.mlx_array_new(),
                 .gate_b = mlx.mlx_array_new(),
@@ -1801,7 +1804,10 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .down_s = mlx.mlx_array_new(),
                 .down_b = mlx.mlx_array_new(),
             } else try loadSwitchMlpBank(weights, name_buf, prefix, li, exl3, &config, s);
-            if (switch_bank.ragged) |*rb| try rb.handOff(allocator, &owned_bf16);
+            if (switch_bank.ragged) |*rb| {
+                errdefer rb.deinit();
+                try rb.handOff(allocator, &owned_bf16);
+            }
             var sh_gate = try layerProj(weights, name_buf, &config, li, "mlp.shared_expert.gate_proj", .absent_ok, &owned_bf16, allocator, s);
             var sh_up = try layerProj(weights, name_buf, &config, li, "mlp.shared_expert.up_proj", .absent_ok, &owned_bf16, allocator, s);
             const sh_down = try layerProj(weights, name_buf, &config, li, "mlp.shared_expert.down_proj", .absent_ok, &owned_bf16, allocator, s);
