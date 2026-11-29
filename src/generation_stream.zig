@@ -356,6 +356,7 @@ const EarlyStop = struct {
     tok: *const Tokenizer,
     gate: stop_seq_mod.Gate,
     completion_skip_special: ?bool,
+    decoder: think_tags.ReplyDecoder = .{ .reading = .text },
     spent: bool = false,
 
     /// `ids` holds every token so far; the last one is new. True once the generation can end.
@@ -363,7 +364,7 @@ const EarlyStop = struct {
         if (self.spent) return false;
         const id = ids[ids.len - 1];
         if (self.completion_skip_special) |skip| if (!completionShowsToken(self.tok, id, skip)) return false;
-        const piece = try self.tok.decode(allocator, &[_]u32{id});
+        const piece = try self.decoder.decode(allocator, self.tok, id);
         defer allocator.free(piece);
         allocator.free(try self.gate.push(allocator, piece));
         if (self.gate.matched == null) return false;
@@ -371,7 +372,7 @@ const EarlyStop = struct {
         const text = if (self.completion_skip_special) |skip|
             try completionText(allocator, self.tok, ids, skip)
         else
-            try self.tok.decode(allocator, ids);
+            try think_tags.decodeReply(allocator, self.tok, self.decoder.reading, ids);
         defer allocator.free(text);
         return stop_seq_mod.earliest(text, self.gate.stops) != null;
     }
@@ -623,10 +624,13 @@ pub fn nonStreamingViaScheduler(
     var output_ids = std.ArrayList(u32).empty;
     defer output_ids.deinit(allocator);
 
+    // A completion's text is the model's raw bytes; a chat reply's spells its think tag tokens (`think_tags.decodeReply`).
+    const reading: think_tags.Reading = if (stop.completion_skip_special == null) replyReading(tok, sampling) else .text;
     var early: ?EarlyStop = if (stop.stops.len > 0) .{
         .tok = tok,
         .gate = .{ .stops = stop.stops },
         .completion_skip_special = stop.completion_skip_special,
+        .decoder = .{ .reading = reading },
     } else null;
     defer if (early) |*e| e.gate.deinit(allocator);
     var end = try drainSettled(sch, slot, conn, allocator, &output_ids, if (early) |*e| e else null);
@@ -677,8 +681,6 @@ pub fn nonStreamingViaScheduler(
     // Only reachable non-streaming: a delta cannot be retracted, so a
     // streaming client has already received the tail.
     const emit_ids = loopTrimmedIds(output_ids.items, if (last.loop_trim_start) |t| cont_from + t else null);
-    // A completion's text is the model's raw bytes; a chat reply's spells its think tag tokens (`think_tags.decodeReply`).
-    const reading: think_tags.Reading = if (stop.completion_skip_special == null) replyReading(tok, sampling) else .text;
     const text = try think_tags.decodeReply(allocator, tok, reading, emit_ids);
     const token_ids = try output_ids.toOwnedSlice(allocator);
 
@@ -835,17 +837,13 @@ pub fn handleNonStreamingGeneration(
     if (enable_thinking and reasoning_budget >= 0) {
         const think_split = think_tags.splitThinkBlock(reading, final_text, true, opens_think);
         if (think_split.reasoning_content) |reasoning| {
-            // Count tokens in reasoning by encoding it
-            const reasoning_ids = try tok.encode(allocator, reasoning);
-            defer allocator.free(reasoning_ids);
-            if (reasoning_ids.len > @as(usize, @intCast(reasoning_budget))) {
-                // Truncate: decode only budget-many tokens
-                const budget_usize: usize = @intCast(reasoning_budget);
-                const truncated_ids = reasoning_ids[0..budget_usize];
-                const truncated_text = try tok.decode(allocator, truncated_ids);
-                budget_truncated_reasoning = truncated_text;
-                budget_reasoning_allocated = true;
-                log.info("  reasoning budget truncated ({d}/{d} tokens)\n", .{ budget_usize, reasoning_ids.len });
+            const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+            if (capped.truncated) {
+                budget_truncated_reasoning = capped.text;
+                budget_reasoning_allocated = capped.owned;
+                log.info("  reasoning budget truncated ({d}/{d} tokens)\n", .{ @as(usize, @intCast(reasoning_budget)), capped.total_tokens });
+            } else if (capped.owned) {
+                allocator.free(capped.text);
             }
         }
     }
@@ -1631,6 +1629,7 @@ pub fn handleStreamingGeneration(
     var budget_exhausted = false; // true when reasoning budget hit
     var stop_gate = stop_seq_mod.Gate{ .stops = stop_sequences };
     defer stop_gate.deinit(allocator);
+    var reply_dec: think_tags.ReplyDecoder = .{ .reading = reading };
     var tail_flush = false; // the generation ended: this turn delivers the gate's held tail
     // The reply ended: one more turn, with no token, reads what the arms held for bytes that decide it (`think_tags.ContentStream.ready`).
     var reply_over = false;
@@ -1644,7 +1643,7 @@ pub fn handleStreamingGeneration(
         if (stopped) reply_over = true;
         const token_id: u32 = if (reply_over) 0 else switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
             .token => |t| t,
-            .done => if (stop_gate.hasHeld()) flush: {
+            .done => if (stop_gate.hasHeld() or reply_dec.hasHeld()) flush: {
                 tail_flush = true;
                 break :flush 0;
             } else if (arms_wait) flush: {
@@ -1715,8 +1714,8 @@ pub fn handleStreamingGeneration(
         }
         // The gate delivers the bytes before a match and holds back any tail that could still become
         // one, or a character the token left unfinished.
-        const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finish(allocator) else blk: {
-            const raw_decoded = try think_tags.decodeReply(allocator, tok, reading, &[_]u32{token_id});
+        const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finishWith(allocator, reply_dec.flush()) else blk: {
+            const raw_decoded = try reply_dec.decode(allocator, tok, token_id);
             defer allocator.free(raw_decoded);
             if (delivery) |*d| d.noteToken(raw_decoded.len, ts.slot.?.constraintPayloadStart());
             break :blk try stop_gate.push(allocator, raw_decoded);
@@ -1805,7 +1804,7 @@ pub fn handleStreamingGeneration(
                     },
                     .split_think => {
                         // Complete thinking block — split into reasoning + content
-                        const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think);
+                        const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think and !think_closed);
                         for (token_texts.items) |tt| allocator.free(tt);
                         token_texts.clearRetainingCapacity();
                         text_buf.clearRetainingCapacity();
@@ -1928,7 +1927,7 @@ pub fn handleStreamingGeneration(
                 } else if (reading.readsChannel() and think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                     // Buffer is still a partial prefix of `<|channel>thought` —
                     // wait for more tokens before deciding.
-                } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(think_buf.items)) {
+                } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(reading, think_buf.items)) {
                     // Still a growing opener (`…<thi`) —
                     // wait before deciding, or the raw tag leaks as reasoning.
                 } else {
@@ -1977,7 +1976,7 @@ pub fn handleStreamingGeneration(
             } else if (skipped_think_open) {
                 // Flush what the closed thought will certainly deliver: a partial
                 // close tag, a trailing "\n " run and a split code point wait.
-                const flush = think_tags.openThoughtFlush(think_buf.items, thought_shipped);
+                const flush = think_tags.openThoughtFlush(reading, think_buf.items, thought_shipped);
                 const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
                 const safe_len = flush.skip + ship;
                 if (safe_len > 0) {
@@ -2707,8 +2706,11 @@ pub fn contextOverflowMessage(buf: []u8, prompt_tokens: usize, ctx: usize, kv_ca
 
 /// Delivered reasoning is a subset of completion_tokens, not an additional charge.
 fn formatReasoningDetails(allocator: std.mem.Allocator, tok: *const tokenizer_mod.Tokenizer, text: []const u8) ![]u8 {
-    if (text.len == 0) return reasoningDetailsJson(allocator, 0);
-    const ids = try tok.encode(allocator, text);
+    const bare = try think_tags.withoutLead(allocator, text);
+    defer if (bare) |b| allocator.free(b);
+    const clean = bare orelse text;
+    if (clean.len == 0) return reasoningDetailsJson(allocator, 0);
+    const ids = try tok.encode(allocator, clean);
     defer allocator.free(ids);
     return reasoningDetailsJson(allocator, ids.len);
 }
@@ -3459,6 +3461,43 @@ test "a non-stream generation without a stop in its text runs to the end" {
     try std.testing.expectEqual(@as(usize, 3), out.items.len);
 }
 
+test "EarlyStop and reply.settle agree on a stop spanning a structural token lead" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const ids = [_]u32{ 'p', close_id, 'h', 'i', '\n', call_id, 'x' };
+    var slot = FakeSlot{ .tokens = &ids };
+    const stops = [_][]const u8{"\n<tool_call>"};
+    var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null, .decoder = .{ .reading = .call_token } };
+    defer early.gate.deinit(a);
+    var out = std.ArrayList(u32).empty;
+    defer out.deinit(a);
+    try std.testing.expectEqual(DrainEnd.stopped, try drainSlotTokens(&slot, null, a, &out, &early));
+    try std.testing.expectEqual(@as(usize, 6), out.items.len);
+    const text = try think_tags.decodeReply(a, &tok, .call_token, out.items);
+    defer a.free(text);
+    const settled = try reply_mod.settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+        .reading = .call_token,
+        .stops = &stops,
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = null,
+        .allow_parallel = true,
+        .dialect = .function_tag,
+        .opens_think = true,
+    });
+    defer settled.deinit(a);
+    try std.testing.expectEqualStrings("\n<tool_call>", settled.stop orelse return error.StopMissed);
+    try std.testing.expect(settled.declined == null);
+    const split = think_tags.splitThinkBlock(.call_token, settled.text, true, true);
+    try std.testing.expectEqualStrings("p", split.reasoning_content.?);
+    try std.testing.expectEqualStrings("hi", split.content);
+}
+
 test "reasoning usage preserves totals and reports zero" {
     const a = std.testing.allocator;
     for ([_]usize{ 0, 7 }) |count| {
@@ -3496,6 +3535,23 @@ test "reasoning usage tokenization ignores SSE boundaries" {
     const empty = try formatReasoningDetails(a, &tok, "");
     defer a.free(empty);
     try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":0}", empty);
+}
+
+test "formatReasoningDetails strips structural tag leads before counting tokens" {
+    const a = std.testing.allocator;
+    const lead = think_tags.Reading.call_token.lead();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const with_lead = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
+    defer a.free(with_lead);
+    const details = try formatReasoningDetails(a, &tok, with_lead);
+    defer a.free(details);
+    try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":3}", details);
+    const lone = try formatReasoningDetails(a, &tok, lead);
+    defer a.free(lone);
+    try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":0}", lone);
 }
 
 test "a streamed result carries the prefix reuse and the timings its stream finalized" {

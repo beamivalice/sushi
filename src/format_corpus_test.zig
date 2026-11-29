@@ -3440,7 +3440,7 @@ fn streamThought(allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![
         const split = think_tags.splitThinkBlock(.text, buf, true, opened);
         const rc = split.reasoning_content orelse continue;
         const closed = i == through_close.len;
-        const ready = if (closed) rc else think_tags.settledReasoning(rc);
+        const ready = if (closed) rc else think_tags.settledReasoning(.text, rc);
         if (think_tags.unstreamedReasoning(ready, streamed)) |fresh| {
             try tools.appendSlice(allocator, fresh);
             streamed = ready.len;
@@ -3461,7 +3461,7 @@ fn streamThought(allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![
             try plain.appendSlice(allocator, think_tags.closedThoughtDelta(pending.items[0..close.pos], shipped));
             break;
         }
-        const flush = think_tags.openThoughtFlush(pending.items, shipped);
+        const flush = think_tags.openThoughtFlush(.text, pending.items, shipped);
         const delta = pending.items[flush.skip..][0..flush.ship];
         if (delta.len > 0) shipped = true;
         try plain.appendSlice(allocator, delta);
@@ -3591,7 +3591,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
             think_buf.clearRetainingCapacity();
             continue;
         }
-        const flush = think_tags.openThoughtFlush(think_buf.items, shipped);
+        const flush = think_tags.openThoughtFlush(reading, think_buf.items, shipped);
         const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
         const delta = think_buf.items[flush.skip..][0..ship];
         try appendReasoning(allocator, &reasoning, &join, delta);
@@ -3853,7 +3853,7 @@ fn streamCutThought(allocator: std.mem.Allocator, raw: []const u8, cut: usize, o
     var streamed: usize = 0;
     for (@max(first, 1)..cut + 1) |i| {
         const rc = think_tags.splitThinkBlock(.text, raw[0..i], true, opened).reasoning_content orelse "";
-        const ready = if (i == cut) rc else think_tags.settledReasoning(rc);
+        const ready = if (i == cut) rc else think_tags.settledReasoning(.text, rc);
         if (think_tags.unstreamedReasoning(ready, streamed)) |fresh| {
             try tools.appendSlice(allocator, fresh);
             streamed = ready.len;
@@ -3876,7 +3876,7 @@ fn streamCutThought(allocator: std.mem.Allocator, raw: []const u8, cut: usize, o
             held.shrinkRetainingCapacity(held.items.len - l);
         }
         if (!consumed) continue;
-        const flush = think_tags.openThoughtFlush(held.items, shipped);
+        const flush = think_tags.openThoughtFlush(.text, held.items, shipped);
         try plain.appendSlice(allocator, held.items[flush.skip..][0..flush.ship]);
         if (flush.ship > 0) shipped = true;
         const keep = held.items[flush.skip + flush.ship ..];
@@ -4943,7 +4943,7 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
                 }
             },
             .split_think => {
-                const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think);
+                const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think and !think_closed);
                 pending.clearRetainingCapacity();
                 text_buf.clearRetainingCapacity();
                 delivered = 0;
@@ -5078,6 +5078,7 @@ const structure_cells = [_]StructureCell{
     .{ .name = "a channel close quoted in the thought", .readings = &token_readings, .reasoning = "That's for close: `</think>` (8), `<channel|>` (10), this function only holds back a partial", .content = "answer", .tokens = &.{ "That's for close: `", "</", "think", ">", "` (8), `", "<", "channel", "|>", "` (10), this function only holds back a partial", tk_close, "answer" } },
     .{ .name = "a channel close with no quote in the thought", .readings = &token_readings, .reasoning = "the tag <channel|> closes Gemma's thought", .content = "answer", .tokens = &.{ "the tag ", "<channel|>", " closes Gemma's thought", tk_close, "answer" } },
     .{ .name = "a channel thought opener in the thought and in the answer", .readings = &token_readings, .reasoning = "Gemma opens with <|channel>thought and we do not", .content = "It opens with <|channel>thought\nand closes with <channel|>", .tokens = &.{ "Gemma opens with ", "<|channel>", "thought", " and we do not", tk_close, "It opens with ", "<|channel>", "thought", "\nand closes with ", "<channel|>" } },
+    .{ .name = "Gemma's tool closer in the answer is prose", .readings = &token_readings, .reasoning = "t", .content = "Gemma ends calls with <tool_call|> here.", .tokens = &.{ "t", tk_close, "Gemma ends calls with ", "<tool_call|>", " here." } },
     // The opener is the model's token: plain pieces that spell it are text wherever they stand.
     .{ .name = "a whole call spelled by plain pieces in the thought", .readings = &.{.call_token}, .reasoning = "an example: <tool_call>{\"name\": \"x\", \"arguments\": {}}</tool_call> and more", .content = "answer", .tokens = &.{ "an example: ", "<", "tool_call", ">", "{\"name\": \"x\", \"arguments\": {}}", "</tool_call>", " and more", tk_close, "answer" } },
     .{ .name = "an opener spelled by plain pieces in the answer", .readings = &.{.call_token}, .reasoning = "t", .content = "The <tool_call> tag opens a call.", .tokens = &.{ "t", tk_close, "The ", "<", "tool", "_call", ">", " tag opens a call." } },
@@ -5099,6 +5100,24 @@ const structure_cells = [_]StructureCell{
     .{ .name = "quoted empty spaced DSML calls container pair stays reasoning", .readings = &token_readings, .reasoning = "format is `<｜DSML｜ calls>...</｜DSML｜ calls>` here", .content = "answer", .tokens = &.{ "format is `", "<｜DSML｜ calls>", "...", "</｜DSML｜ calls>", "` here", tk_close, "answer" } },
     .{ .name = "closed DSML container holding an unfinished invoke stays reasoning", .readings = &token_readings, .reasoning = "example <｜DSML｜ calls>\n<｜DSML｜ invoke name=\"x\">\n</｜DSML｜ calls> done", .content = "answer", .tokens = &.{ "example ", "<｜DSML｜ calls>\n", "<｜DSML｜ invoke name=\"x\">\n", "</｜DSML｜ calls>", " done", tk_close, "answer" } },
     .{ .name = "closed DSML container holding only a foreign call stays reasoning", .readings = &.{.dsml}, .reasoning = "example <｜DSML｜tool_calls><|tool_call>call:x{}<tool_call|></｜DSML｜tool_calls> done", .content = "answer", .tokens = &.{ "example ", "<｜DSML｜tool_calls>", "<|tool_call>call:x{}<tool_call|>", "</｜DSML｜tool_calls>", " done", tk_close, "answer" } },
+    // Stray closer in visible content followed by `<|channel>`, plain `<think`, or a genuine second think block.
+    .{ .name = "stray closer in answer followed by channel tag stays visible content", .readings = &token_readings, .reasoning = "plan", .content = "391 Use <|channel> here", .tokens = &.{ "plan", tk_close, "391", tk_close, " Use ", "<|channel>", " here" } },
+    .{ .name = "stray closer in answer followed by plain think prefix stays visible content", .readings = &token_readings, .reasoning = "plan", .content = "391 Use <think here", .tokens = &.{ "plan", tk_close, "391", tk_close, " Use ", "<think", " here" } },
+    .{ .name = "stray closer in answer followed by a second think block splits cleanly", .readings = &token_readings, .reasoning = "plan\n\nsecond", .content = "391 Use\nend", .tokens = &.{ "plan", tk_close, "391", tk_close, " Use ", tk_open, "second", tk_close, " end" } },
+    // Multi-thought replies cut each thought independently on whole, stream, and tools stream.
+    .{ .name = "multi-thought: closed thought then unclosed thought quoting an opener (.call_token)", .readings = &.{.call_token}, .reasoning = "plan1\n\nplan2", .content = "A", .tokens = &.{ "plan1", tk_close, "A", tk_open, "plan2 ", tk_call, " unfinished" } },
+    .{ .name = "multi-thought: closed thought then unclosed thought quoting an opener (.dsml)", .readings = &.{.dsml}, .reasoning = "plan1\n\nplan2", .content = "A", .tokens = &.{ "plan1", tk_close, "A", tk_open, "plan2 ", "<｜DSML｜invoke name=\"x\">", " unfinished" } },
+    .{ .name = "multi-thought: closed thought with complete own call then second closed thought (.call_token)", .readings = &.{.call_token}, .reasoning = "plan1\n\nplan2", .content = "A\nB", .tokens = &.{ "plan1 ", tk_call, "{\"name\":\"x\",\"arguments\":{}}", "</tool_call>", " tail1", tk_close, "A", tk_open, "plan2", tk_close, "B" } },
+    .{ .name = "multi-thought: closed thought with complete own call then second closed thought (.dsml)", .readings = &.{.dsml}, .reasoning = "plan1\n\nplan2", .content = "A\nB", .tokens = &.{ "plan1 ", "<｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\">\n<｜DSML｜parameter name=\"a\" string=\"true\">b</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>", " tail1", tk_close, "A", tk_open, "plan2", tk_close, "B" } },
+    .{ .name = "multi-thought: closed thought with unfinished opener then closed thought with stray closer (.call_token)", .readings = &.{.call_token}, .reasoning = "plan1 <tool_call> intro\n\nplan2 </tool_call> tail2", .content = "A\nB", .tokens = &.{ "plan1 ", tk_call, " intro", tk_close, "A", tk_open, "plan2 ", "</tool_call>", " tail2", tk_close, "B" } },
+    .{ .name = "multi-thought: closed thought with unfinished opener then closed thought with stray closer (.dsml)", .readings = &.{.dsml}, .reasoning = "plan1 <｜DSML｜invoke name=\"x\"> intro\n\nplan2 </｜DSML｜invoke> tail2", .content = "A\nB", .tokens = &.{ "plan1 ", "<｜DSML｜invoke name=\"x\">", " intro", tk_close, "A", tk_open, "plan2 ", "</｜DSML｜invoke>", " tail2", tk_close, "B" } },
+    // Unfinished calls that lost their close (`c.lost == true`) and Hy4 `<tool_calls:opensource>` containers in closed thoughts.
+    .{ .name = "closed thought with two unfinished arg_key calls (first lost at second) stays reasoning", .readings = &.{.call_token}, .reasoning = "plan <tool_call>read<arg_key>path</arg_key><arg_value>a.txt <tool_call>write<arg_key>path</arg_key><arg_value>b.txt", .content = "answer", .tokens = &.{ "plan ", tk_call, "read<arg_key>path</arg_key><arg_value>a.txt ", tk_call, "write<arg_key>path</arg_key><arg_value>b.txt", tk_close, "answer" } },
+    .{ .name = "closed DSML container holding only a lost invoke before an unfinished invoke stays reasoning", .readings = &.{.dsml}, .reasoning = "plan <｜DSML｜tool_calls>\n<｜DSML｜invoke name=\"x\"><｜DSML｜parameter name=\"a\" string=\"true\">unclosed\n</｜DSML｜invoke>\n<｜DSML｜invoke name=\"y\"><｜DSML｜parameter name=\"b\" string=\"true\">unclosed\n</｜DSML｜tool_calls> done", .content = "answer", .tokens = &.{ "plan ", "<｜DSML｜tool_calls>\n", "<｜DSML｜invoke name=\"x\">", "<｜DSML｜parameter name=\"a\" string=\"true\">unclosed\n</｜DSML｜invoke>\n", "<｜DSML｜invoke name=\"y\">", "<｜DSML｜parameter name=\"b\" string=\"true\">unclosed\n", "</｜DSML｜tool_calls>", " done", tk_close, "answer" } },
+    .{ .name = "closed thought quoting opensource wrapper before stray tool_call close stays reasoning", .readings = &.{.call_token}, .reasoning = "plan <tool_calls:opensource> opens a batch and </tool_call> ends one", .content = "answer", .tokens = &.{ "plan ", tk_lead ++ "<tool_calls:opensource>", " opens a batch and ", "</tool_call>", " ends one", tk_close, "answer" } },
+    .{ .name = "closed thought quoting empty opensource wrapper stays reasoning", .readings = &.{.call_token}, .reasoning = "format <tool_calls:opensource>...</tool_calls:opensource> done", .content = "answer", .tokens = &.{ "format ", tk_lead ++ "<tool_calls:opensource>", "...", "</tool_calls:opensource>", " done", tk_close, "answer" } },
+    .{ .name = "closed thought with opensource wrapper around a complete call is cut cleanly", .readings = &.{.call_token}, .reasoning = "plan", .content = "answer", .tokens = &.{ "plan ", tk_lead ++ "<tool_calls:opensource>", "\n", tk_lead ++ "<tool_call:opensource>", "read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource></tool_call:opensource>\n</tool_calls:opensource> more", tk_close, "answer" } },
+    .{ .name = "closed thought with opensource wrapper around an unfinished call stays reasoning", .readings = &.{.call_token}, .reasoning = "plan <tool_calls:opensource>\n<tool_call:opensource>read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt\n</tool_calls:opensource> done", .content = "answer", .tokens = &.{ "plan ", tk_lead ++ "<tool_calls:opensource>", "\n", tk_lead ++ "<tool_call:opensource>", "read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt\n</tool_calls:opensource> done", tk_close, "answer" } },
 };
 
 test "format corpus: a thought keeps what it quotes of call and channel markup, and only the model's own whole call is cut, on every stream arm and the whole reply" {
@@ -5156,6 +5175,9 @@ const call_token_cells = [_]CallTokenCell{
     .{ .name = "a call the generation left open is declined, never shipped", .dialect = .function_tag, .calls = &.{}, .text = "t" ++ tk_close ++ "Reading." ++ tk_call ++ "\n<function=read_file>\n<parameter=path>\na.t", .content = "Reading." },
     .{ .name = "function-tag value containing literal close and bare tool_call plus function tag round-trips", .dialect = .function_tag, .calls = &.{"write_file"}, .argument = "</parameter><tool_call>x</tool_call>\\n<function=other><parameter=a>1", .text = "t" ++ tk_close ++ tk_call ++ "\n<function=write_file>\n<parameter=content>\n</parameter><tool_call>x</tool_call>\n<function=other><parameter=a>1\n</parameter>\n</function>\n</tool_call>" },
     .{ .name = "arg_key value containing literal close and bare tool_call before a real second call token round-trips", .dialect = .arg_key, .calls = &.{ "write_file", "read_file" }, .text = "t" ++ tk_close ++ tk_call ++ "write_file<arg_key>content</arg_key><arg_value></arg_value><tool_call>x</tool_call></arg_value></tool_call>" ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>b.txt</arg_value></tool_call>" },
+    .{ .name = "Gemma example call before a real arg_key call leaves the real call intact", .dialect = .arg_key, .calls = &.{"read_file"}, .content = "Example:", .text = "t" ++ tk_close ++ "Example: <|tool_call>call:x{}<tool_call|> " ++ tk_call ++ "read_file<arg_key>path</arg_key><arg_value>a.txt</arg_value></tool_call>" },
+    .{ .name = "Gemma example call before a real opensource arg_key call leaves the real call intact", .dialect = .arg_key, .calls = &.{"read_file"}, .content = "Example:", .text = "t" ++ tk_close ++ "Example: <|tool_call>call:x{}<tool_call|> " ++ tk_lead ++ "<tool_calls:opensource>\n" ++ tk_lead ++ "<tool_call:opensource>read_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>a.txt</arg_value:opensource></tool_call:opensource>\n</tool_calls:opensource>" },
+    .{ .name = "multi-thought unfinished opener and stray closer before a real call keeps both thoughts and parses the call", .dialect = .function_tag, .calls = &.{"read_file"}, .reasoning = "plan1 <tool_call> intro\n\nplan2 </tool_call> tail2", .content = "A\nB", .text = "plan1 " ++ tk_call ++ " intro" ++ tk_close ++ "A" ++ tk_open ++ "plan2 </tool_call> tail2" ++ tk_close ++ "B" ++ tk_call ++ fn_read },
 };
 
 test "format corpus: a call opens only at the model's opener token: what plain pieces spell is text, in a thought, an answer and a value, stream and non-stream alike" {

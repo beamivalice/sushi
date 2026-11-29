@@ -3,6 +3,7 @@ const json_text = @import("json_text.zig");
 const request_parse = @import("request_parse.zig");
 const request_fields = @import("request_fields.zig");
 const http = @import("http.zig");
+const tokenizer_mod = @import("tokenizer.zig");
 const generate_mod = @import("generate.zig");
 const chat_mod = @import("chat.zig");
 const think_tags = @import("think_tags.zig");
@@ -1021,6 +1022,7 @@ fn handleResponsesInner(
         // Prompt-derived, never flag-derived — see the chat streaming arm.
         const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
         const reading = generation_stream.replyReading(tok, sampling);
+        var reply_dec: think_tags.ReplyDecoder = .{ .reading = reading };
         var in_think_block = promptOpensThink(allocator, tok, prompt_ids) and !constrained_proto;
         var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
         defer if (delivery) |*d| d.deinit(allocator);
@@ -1044,7 +1046,7 @@ fn handleResponsesInner(
             if (stopped) reply_over = true;
             const token_id: u32 = if (reply_over) 0 else switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
                 .token => |t| t,
-                .done => if (stop_gate.hasHeld()) flush: {
+                .done => if (stop_gate.hasHeld() or reply_dec.hasHeld()) flush: {
                     tail_flush = true;
                     break :flush 0;
                 } else if (arms_wait) flush: {
@@ -1076,9 +1078,9 @@ fn handleResponsesInner(
                 client_gone = true;
                 break;
             }
-            const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finish(allocator) else blk: {
+            const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finishWith(allocator, reply_dec.flush()) else blk: {
                 try token_ids_buf.append(allocator, token_id);
-                const raw_decoded = try think_tags.decodeReply(allocator, tok, reading, &[_]u32{token_id});
+                const raw_decoded = try reply_dec.decode(allocator, tok, token_id);
                 defer allocator.free(raw_decoded);
                 if (delivery) |*d| d.noteToken(raw_decoded.len, ts.slot.?.constraintPayloadStart());
                 break :blk try stop_gate.push(allocator, raw_decoded);
@@ -1213,7 +1215,7 @@ fn handleResponsesInner(
                 } else if (skipped_think_open) {
                     // Flush what the closed thought will certainly deliver: a partial
                     // close tag, a trailing "\n " run and a split code point wait.
-                    const flush = think_tags.openThoughtFlush(think_buf.items, thought_shipped);
+                    const flush = think_tags.openThoughtFlush(reading, think_buf.items, thought_shipped);
                     const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
                     const safe_len = flush.skip + ship;
                     if (safe_len > 0) {
@@ -1435,12 +1437,7 @@ fn handleResponsesInner(
     const is_completed_status = std.mem.eql(u8, status_str, "completed") or is_incomplete;
     // reasoning token count for usage.output_tokens_details (re-encode of the
     // split reasoning text — exact modulo merge boundaries).
-    const reasoning_tok_count: u32 = blk: {
-        const rt = reasoning_text orelse break :blk 0;
-        const rids = tok.encode(allocator, rt) catch break :blk 0;
-        defer allocator.free(rids);
-        break :blk @intCast(rids.len);
-    };
+    const reasoning_tok_count: u32 = responsesReasoningTokenCount(allocator, tok, reasoning_text);
     const envelope = try buildResponsesEnvelope(
         stream.io,
         allocator,
@@ -2335,8 +2332,11 @@ fn storeResponse(
         };
     }
     if (keep_assistant) {
-        const assistant_content = try a.dupe(u8, visible_text);
-        const assistant_reasoning: ?[]const u8 = if (reasoning_text) |rt| try a.dupe(u8, rt) else null;
+        const assistant_content = (try think_tags.withoutLead(a, visible_text)) orelse try a.dupe(u8, visible_text);
+        const assistant_reasoning: ?[]const u8 = if (reasoning_text) |rt| blk: {
+            if (try think_tags.withoutLead(a, rt)) |bare| break :blk if (bare.len > 0) bare else null;
+            break :blk try a.dupe(u8, rt);
+        } else null;
 
         var assistant_tool_calls: ?[]chat_mod.ToolCall = null;
         if (tool_calls) |tcs| if (tcs.len > 0) {
@@ -2582,6 +2582,48 @@ test "Responses history keeps reasoning as reasoning_content, as an input replay
     try testing.expectEqualStrings("replayed thought", stored.history[1].reasoning_content.?);
     try testing.expectEqualStrings("answer", stored.history[2].content);
     try testing.expectEqualStrings("fresh thought", stored.history[2].reasoning_content.?);
+}
+
+fn responsesReasoningTokenCount(allocator: std.mem.Allocator, tok: *const tokenizer_mod.Tokenizer, reasoning_text: ?[]const u8) u32 {
+    const rt = reasoning_text orelse return 0;
+    const bare = think_tags.withoutLead(allocator, rt) catch return 0;
+    defer if (bare) |b| allocator.free(b);
+    const clean = bare orelse rt;
+    if (clean.len == 0) return 0;
+    const rids = tok.encode(allocator, clean) catch return 0;
+    defer allocator.free(rids);
+    return @intCast(rids.len);
+}
+
+test "storeResponse strips structural tag leads from stored history" {
+    const a = testing.allocator;
+    const lead = think_tags.Reading.call_token.lead();
+    var store = responses_mod.ResponseStore.init(testing.io, a, 8);
+    defer store.deinit();
+    const messages = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
+    const visible = try std.mem.concat(a, u8, &.{ "answer ", lead, "<think> text" });
+    defer a.free(visible);
+    const reasoning = try std.mem.concat(a, u8, &.{ "plan ", lead, "<tool_call> quote" });
+    defer a.free(reasoning);
+    try storeResponse(testing.io, a, .{ .store = &store }, "r1", "model", "completed", "{}", &messages, visible, reasoning, null, null);
+    const stored = store.acquire("r1").?;
+    defer store.release(stored);
+    try testing.expectEqualStrings("answer <think> text", stored.history[1].content);
+    try testing.expectEqualStrings("plan <tool_call> quote", stored.history[1].reasoning_content.?);
+
+    try storeResponse(testing.io, a, .{ .store = &store }, "r2", "model", "completed", "{}", &messages, "ok", lead, null, null);
+    const stored2 = store.acquire("r2").?;
+    defer store.release(stored2);
+    try testing.expect(stored2.history[1].reasoning_content == null);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const rtext = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
+    defer a.free(rtext);
+    try testing.expectEqual(@as(u32, 3), responsesReasoningTokenCount(a, &tok, rtext));
+    try testing.expectEqual(@as(u32, 0), responsesReasoningTokenCount(a, &tok, lead));
 }
 
 test "deinitGlobalResponseStore frees stored responses" {

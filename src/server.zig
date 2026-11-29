@@ -2953,22 +2953,35 @@ pub fn handleChatCompletions(
     }
 }
 
-const BudgetedReasoning = struct {
+pub const BudgetedReasoning = struct {
     text: []const u8,
     owned: bool,
+    truncated: bool = false,
+    total_tokens: usize = 0,
 };
 
 pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer, reasoning: []const u8, budget: i32) !BudgetedReasoning {
     if (budget < 0) return .{ .text = reasoning, .owned = false };
-    const ids = try tok.encode(allocator, reasoning);
+    const bare = try think_tags.withoutLead(allocator, reasoning);
+    const clean = bare orelse reasoning;
+    const ids = tok.encode(allocator, clean) catch |err| {
+        if (bare) |b| allocator.free(b);
+        return err;
+    };
     defer allocator.free(ids);
     const n: usize = @intCast(budget);
-    if (ids.len <= n) return .{ .text = reasoning, .owned = false };
+    if (ids.len <= n) {
+        return if (bare) |b|
+            .{ .text = b, .owned = true, .truncated = false, .total_tokens = ids.len }
+        else
+            .{ .text = reasoning, .owned = false, .truncated = false, .total_tokens = ids.len };
+    }
+    if (bare) |b| allocator.free(b);
     const cut = try tok.decode(allocator, ids[0..n]);
     const whole = wholeCharsLen(cut);
-    if (whole == cut.len) return .{ .text = cut, .owned = true };
+    if (whole == cut.len) return .{ .text = cut, .owned = true, .truncated = true, .total_tokens = ids.len };
     defer allocator.free(cut);
-    return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true };
+    return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true, .truncated = true, .total_tokens = ids.len };
 }
 
 /// The length of `text` without a trailing character a token cut left half-written.
@@ -3863,6 +3876,32 @@ test "reasoningWithinBudget never cuts inside a character" {
         defer if (cut.owned) a.free(cut.text);
         try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
         try std.testing.expect(std.mem.startsWith(u8, thought, cut.text));
+    }
+}
+
+test "reasoningWithinBudget strips structural tag leads before encoding and never splits them" {
+    const a = std.testing.allocator;
+    const lead = think_tags.Reading.call_token.lead();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const bare = "ab<tool_call>cd";
+    const thought = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>cd" });
+    defer a.free(thought);
+    const bare_ids = try tok.encode(a, bare);
+    defer a.free(bare_ids);
+    try std.testing.expectEqual(@as(usize, 5), bare_ids.len);
+    const full = try reasoningWithinBudget(a, &tok, thought, @intCast(bare_ids.len));
+    defer if (full.owned) a.free(full.text);
+    try std.testing.expectEqualStrings(bare, full.text);
+    for (0..bare_ids.len + 1) |n| {
+        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
+        defer if (cut.owned) a.free(cut.text);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
+        try std.testing.expect(std.mem.indexOf(u8, cut.text, lead) == null);
+        try std.testing.expect(std.mem.indexOf(u8, cut.text, "\u{fffd}") == null);
+        try std.testing.expect(std.mem.startsWith(u8, bare, cut.text));
     }
 }
 
