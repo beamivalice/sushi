@@ -2696,6 +2696,9 @@ pub const Model = struct {
             };
         };
         if (need_trim) {
+            // The stores are the request's own, cut to its bill: the cut passes a closed pool, as `reserveFor` does.
+            const owned = mlx.engine.widePhase();
+            defer owned.end();
             const cap = mlx.engine.uncapped();
             defer mlx.engine.capped(cap);
             for (req_.state[0..n], 0..) |*st, l| if (self.layers[l].indexer != null) {

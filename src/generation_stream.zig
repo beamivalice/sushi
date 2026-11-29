@@ -3838,8 +3838,12 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
     };
     const slot = try sch.submit(params);
     defer sch.complete(slot);
+    // The turn's end-of-turn token is the generator's record (`Slot.stopToken`): nothing else of it is read here.
+    var gen: generate_mod.Generator = undefined;
+    gen.stop_token = eos_id;
+    slot.legacy_gen = gen;
+    defer slot.legacy_gen = null;
     slot.finish_reason = "stop";
-    slot.stop_token = eos_id;
     slot.prompt_tokens = @intCast(head_prompt.len);
     slot.completion_tokens = 4;
 

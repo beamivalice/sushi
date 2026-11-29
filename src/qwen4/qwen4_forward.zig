@@ -781,6 +781,46 @@ pub const Qwen4MtpProject = enum {
     mixed_last_row,
 };
 
+/// Shrink the MTP head's pooled QSA bank to its live rows so committing a short reply
+/// does not pin the full pre-reserved capacity buffer in the prefix cache
+/// (`KVCache.shrinkToRows` is the KV's half, `commitQsaHistoryToLatest` the trunk's).
+pub fn qwen4MtpShrinkToRows(self: *Trunk) !void {
+    const m = &(self.arch_state.qwen4.mtp orelse return);
+    const e = &m.entry;
+    if (e.qsa_pooled.ctx == null) return;
+    const ps = mlx.getShape(e.qsa_pooled);
+    if (ps.len < 2 or ps[1] <= 0) {
+        _ = mlx.mlx_array_free(e.qsa_pooled);
+        e.qsa_pooled = .{ .ctx = null };
+        e.qsa_pooled_buf.deinit();
+        e.qsa_pooled_buf = .none;
+        e.qsa_pooled_blocks = 0;
+        return;
+    }
+    const core = @import("../tensor/core.zig");
+    const has_slack = if (mlx.engine.isOurs(e.qsa_pooled))
+        core.of(e.qsa_pooled).store.len > core.of(e.qsa_pooled).nbytes()
+    else if (e.qsa_pooled_buf.array.ctx != null) blk: {
+        const bs = mlx.getShape(e.qsa_pooled_buf.array);
+        break :blk bs.len >= 2 and bs[1] > ps[1];
+    } else true;
+    if (!has_slack) return;
+    const owned_wide = if (mlx.engine.isStream(self.s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
+    const mlx_pages = @import("../mlx_pages.zig");
+    const own = blk: {
+        var cut = try mlx_pages.cutBuffer(e.qsa_pooled, self.s);
+        errdefer cut.deinit();
+        try mlx.check(mlx.mlx_array_eval(cut.array));
+        break :blk cut.array;
+    };
+    _ = mlx.mlx_array_free(e.qsa_pooled);
+    e.qsa_pooled = own;
+    e.qsa_pooled_buf.deinit();
+    e.qsa_pooled_buf = .none;
+    try mlx_pages.settleGrown(self.s);
+}
+
 /// Truncate the head's committed history to `len` rows.
 pub fn qwen4MtpTruncate(self: *Trunk, len: usize) !void {
     const m = &(self.arch_state.qwen4.mtp orelse return);

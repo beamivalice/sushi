@@ -1246,6 +1246,7 @@ test "hy4 request: a served conversation, plain and drafting, says the same toke
                 if (poison) |b| _ = mlx.engine.poison.free(b);
                 var reply = try sv.requestWith(turn.items, 12, .{ .temperature = 0.0 }, mtp, &f);
                 defer reply.deinit(a);
+                if (k == 2) try testing.expect(sv.reused > 0);
                 try out.appendSlice(a, reply.items);
                 try turn.appendSlice(a, reply.items);
             }

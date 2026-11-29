@@ -2985,7 +2985,8 @@ fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_b
 /// (`KVCache.shrinkToRows`) rebuilds a buffer at a time, its old copy released before the next, so the most alive is the widest
 /// buffer's copy, at most a row short of the request's capacity (a buffer already at its rows is not copied); the trunk's
 /// buffers and then the MTP head's never coexist. The QSA history's handoff (`commitQsaHistoryToLatest`) comes after the cut
-/// and copies the pooled banks of every layer at once, at the most rows a checkpoint can keep (`commitQsaCopyBytes`).
+/// and copies the pooled banks of every layer at once, at the most rows a checkpoint can keep (`commitQsaCopyBytes`),
+/// followed by the MTP head's pooled bank (`qwen4MtpShrinkToRows`) while those copies are still live.
 /// Nothing on MLX, which commits the capacity it holds.
 pub fn commitTrimBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
     if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
@@ -3009,16 +3010,22 @@ fn commitTrimBytesForHold(config: *const model_mod.ModelConfig, kv_bits: u64, ho
             head = false;
         }
     }
-    return @max(pooledCacheBytes(config, rows *| widest), commitQsaCopyBytes(config, hold.end));
+    const qsa_head = head_init and mtpHeadQsaRingBytes(config) > 0;
+    return @max(pooledCacheBytes(config, rows *| widest), commitQsaCopyBytesFor(config, hold.end, qsa_head));
 }
 
 /// The pooled QSA banks a commit copies into its checkpoint for a history of `keep_rows` rows (the blocks
 /// `ssm_cache.truncatePooled` keeps), a bank per layer, each at the pool's size class. Zero where the arch keeps no such history.
 pub fn commitQsaCopyBytes(config: *const model_mod.ModelConfig, keep_rows: u64) u64 {
+    return commitQsaCopyBytesFor(config, keep_rows, false);
+}
+
+fn commitQsaCopyBytesFor(config: *const model_mod.ModelConfig, keep_rows: u64, with_head: bool) u64 {
     if (config.qsaHistoryBytesPerToken() == 0) return 0;
     // `keptPooledBlocks` in u64: the max-context search asks rows past a c_int.
     const blocks: u64 = keep_rows / @max(config.indexer_compress_ratio, 1);
-    return @as(u64, config.attnCacheLayerCount()) *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
+    const banks: u64 = @as(u64, config.attnCacheLayerCount()) + @intFromBool(with_head);
+    return banks *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
 }
 
 /// What a decode step that passes the cap of a ringed arch's sliding layers holds beside their live rings: every layer's ring
@@ -7577,6 +7584,60 @@ test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-c
     }
 }
 
+test "bill: commitTrimBytesForHold bills the MTP head's pooled QSA bank beside the trunk's when the head has QSA" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    var cfg = fixtures.qwen4ExpLive364kConfig();
+    cooler_side.forTest(&cfg, true);
+    cfg.expert_layout = .exl3_k4;
+    cfg.expert_quant_codebook = .spec1;
+    cfg.trunk_quant = null;
+    cfg.quant_bits = 0;
+    try testing.expect(cooler_side.onEngine(&cfg));
+    const ratio: u64 = @max(cfg.indexer_compress_ratio, 1);
+    const hold: trunk.Hold = .{ .reserve = 4096, .end = 4096 };
+    const blocks: u64 = hold.end / ratio;
+    const one_bank = pooledCacheBytes(&cfg, blocks *| cfg.qsaPooledRowBytes());
+    try testing.expect(one_bank > 0);
+    // Under --mtp-head-kv-quant (kv_bits=8, head_bits=8), the widest KV buffer cut (544 B/tok)
+    // is smaller than the QSA pooled-bank copy (816 B/tok trunk, 884 B/tok with the MTP head).
+    const trunk_only = commitTrimBytesForHold(&cfg, 8, hold, false, 8);
+    const with_head = commitTrimBytesForHold(&cfg, 8, hold, true, 8);
+    try testing.expectEqual(@as(u64, cfg.attnCacheLayerCount()) * one_bank, trunk_only);
+    try testing.expectEqual((@as(u64, cfg.attnCacheLayerCount()) + 1) * one_bank, with_head);
+    try testing.expectEqual(trunk_only + one_bank, with_head);
+
+    // Public commitTrimBytes path under --mtp-head-kv-quant + kv8 must also cover all attn+1 banks.
+    const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+    const saved_kv = launch_state.configured_kv_quant;
+    defer {
+        trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+        launch_state.configured_kv_quant = saved_kv;
+    }
+    trunk.Trunk.mtp_head_kv_quant_override = true;
+    launch_state.configured_kv_quant = trunk.KVQuantConfig.affine(8);
+    const mtp_hold = requestHold(&cfg, 4000, 96, cfg.prefillStartWidth(), getEffectiveContextLength(&cfg), speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
+    const mtp_one_bank = pooledCacheBytes(&cfg, (mtp_hold.end / ratio) *| cfg.qsaPooledRowBytes());
+    try testing.expectEqual(
+        (@as(u64, cfg.attnCacheLayerCount()) + 1) * mtp_one_bank,
+        commitTrimBytes(&cfg, 4000, 96, 8, cfg.prefillStartWidth(), .{ .mtp_on = true }),
+    );
+
+    // An arch with trunk QSA history (`qsaHistoryBytesPerToken() > 0`) but no MTP head QSA
+    // must not bill a phantom head QSA bank even when `head_init` is true.
+    if (archBuilt("glm5")) {
+        var fx = try fixtures.PinFx.init();
+        defer fx.deinit();
+        var glm = fx.glm;
+        cooler_side.forTest(&glm, true);
+        try testing.expect(glm.qsaHistoryBytesPerToken() > 0);
+        try testing.expectEqual(@as(u64, 0), mtpHeadQsaRingBytes(&glm));
+        try testing.expectEqual(
+            commitTrimBytesForHold(&glm, 8, hold, false, 8),
+            commitTrimBytesForHold(&glm, 8, hold, true, 8),
+        );
+    }
+}
+
 test "bill pin: chooseRequestPrefillChunk and requestPrefillPick" {
     try pinConfigs("chooseRequestPrefillChunk", &.{
         4096, 4096, 4096, 2048,
@@ -9879,7 +9940,8 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             const hold = requestHold(config, seq, max_tokens, chunk, getEffectiveContextLength(config), speculativeRowsPastEnd(config, warm));
             const rows = trunk.KVCache.heldRows(0, hold.end, hold, &.{}) -| 1;
             const head_bits = archHook("headKvBits", u64, config, .{}) orelse defaultKvBits(config);
-            var head = headBilled(config, warm);
+            const head_init = headBilled(config, warm);
+            var head = head_init;
             var widest: u64 = 0;
             var li: u32 = 0;
             while (li < config.num_hidden_layers) : (li += 1) {
@@ -9890,7 +9952,8 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
                     head = false;
                 }
             }
-            return @max(pooledCacheBytes(config, rows *| widest), commitQsaCopyBytes(config, hold.end));
+            const qsa_head = head_init and mtpHeadQsaRingBytes(config) > 0;
+            return @max(pooledCacheBytes(config, rows *| widest), commitQsaCopyBytesFor(config, hold.end, qsa_head));
         }
 
         fn storage(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) CacheStorage {

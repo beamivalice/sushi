@@ -6642,6 +6642,9 @@ test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid ro
 
     try mlx.requireGpu();
     try testing.expectEqual(nax_gate.verifyQmmNaxAvailable(), attnDecodeNaxFits(32, 256, .bfloat16, .bfloat16, false, 16));
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const host = mlx.engine.enter(s);
     defer host.end();

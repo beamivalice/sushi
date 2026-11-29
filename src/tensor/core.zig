@@ -732,23 +732,36 @@ const classBytes = pool_class.classBytes;
 /// `PoolOverBudget`, so a test walks every error path of a forward without patching it. Compiled only under test.
 pub const fault = struct {
     var remaining: u64 = 0; // 0 = disarmed
+    var every: bool = false;
     var asked: u64 = 0;
 
     pub fn arm(k: u64) void {
         remaining = k;
+        every = false;
+        sites.target = null;
+        sites.armed();
+    }
+    /// Refuses every ask until `disarm`, as a pool with nothing left does: a site that goes on without its buffer
+    /// meets the refusal again at the next one.
+    pub fn armEvery() void {
+        remaining = 0;
+        every = true;
+        sites.target = null;
         sites.armed();
     }
     pub fn disarm() void {
         remaining = 0;
+        every = false;
         sites.disarmed();
     }
     /// Refuses the buffer of the n-th ask at `p.site`, whatever order the asks come in.
     pub fn armAt(p: mlx.FaultSites.SitePoint) void {
         remaining = 0;
+        every = false;
         sites.armAt(p);
     }
     pub fn armed() bool {
-        return remaining != 0 or sites.target != null;
+        return remaining != 0 or every or sites.target != null;
     }
     /// Buffers the pool was asked for since the process began: the difference over a request is its sweep's length.
     pub fn count() u64 {
@@ -763,6 +776,7 @@ pub const fault = struct {
             .fail => return true,
             .count => {},
         }
+        if (every) return true;
         if (remaining == 0) return false;
         remaining -= 1;
         return remaining == 0;
