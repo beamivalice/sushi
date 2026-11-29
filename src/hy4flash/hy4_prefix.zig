@@ -145,10 +145,12 @@ pub const Live = struct {
         self.epoch = r.epoch;
     }
 
-    /// The deepest point short of `end`, a prompt's length: where a request over that prompt alone would land.
+    /// The deepest point left by the turn's own prompt past its restored/rolled-back base (`self.base`) and short of
+    /// `end` (the prompt's length): where a regenerate/edit of that prompt lands, never a shared restored prefix at
+    /// `self.base`.
     pub fn pointBelow(self: *const Live, end: usize) ?usize {
         var best: ?usize = null;
-        for (self.points.items) |*p| if (p.pos < end and (best == null or p.pos > best.?)) {
+        for (self.points.items) |*p| if (p.pos > self.base and p.pos < end and (best == null or p.pos > best.?)) {
             best = p.pos;
         };
         return best;
@@ -244,7 +246,12 @@ pub const Held = struct {
     pub fn addRequest(self: *Held, r: *const hy4_model.Request, layers: usize) !void {
         var arrays: [hy4_model.max_state_arrays]mlx.mlx_array = undefined;
         for (r.state[0..layers]) |*st| for (hy4_model.stateArrays(st, &arrays)) |a| try self.take(a, true);
+        if (r.last_hidden) |h| try self.take(h, true);
         if (r.hidden_fixed) |h| try self.take(h, true);
+        for (r.last_picks[0..layers]) |pk| if (pk) |p| {
+            try self.take(p.rows, true);
+            try self.take(p.keep, true);
+        };
         for (r.picks_fixed[0..layers]) |pf| for (pf) |b| if (b) |a| try self.take(a, true);
         for (r.picks_rows[0..layers]) |pf| for (pf) |b| if (b) |a| try self.take(a, true);
         for (r.key_journal[0..layers]) |b| if (b) |a| try self.take(a, true);
@@ -354,13 +361,15 @@ fn trimSeat(m: State, i: usize) u64 {
     const seat = &m.seats[i];
     const before = seatBytes(m, i);
     {
+        const had = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had);
         const lent = m.lend(&seat.req);
         defer lent.end();
         const cap = mlx.engine.uncapped();
         defer mlx.engine.capped(cap);
         m.reserveFor(seat.req.pos) catch |e| log.warn("[hy4-prefix] a parked seat keeps its reserve: {s}\n", .{@errorName(e)});
-        // No forward follows to hand the copies over.
-        mlx.engine.submit() catch |e| log.warn("[hy4-prefix] a parked seat's cut was not submitted: {s}\n", .{@errorName(e)});
+        // Wait for the shrink pass so freed buffers are idle (`store.seq <= s.done`) when `mlx.engine.trim()` evicts them.
+        mlx.engine.sync() catch |e| log.warn("[hy4-prefix] a parked seat's cut was not synced: {s}\n", .{@errorName(e)});
     }
     return before -| seatBytes(m, i);
 }
@@ -596,11 +605,23 @@ fn rollbackLiveInPlace(
     if (stored > pos) return null;
     // The points a request kept and never published are past the record's: not this request's.
     m.dropLive();
+    // Rolling back strictly below an unflushed tip would discard it permanently: flush to SSD while its rows stand.
+    if (hc.disk) |*d| {
+        const covered = @min(live.tokens.items.len, r.pos);
+        var has_unflushed_above = false;
+        for (live.points.items) |*p| if (p.pos > pos and p.pos <= covered and p.pos >= kv_disk_cache.MIN_PERSIST_TOKENS and !live_points.onDisk(p.disk_id, p.pos, d)) {
+            has_unflushed_above = true;
+            break;
+        };
+        if (has_unflushed_above) flushLive(hc, m, "rollback");
+    }
     if (!in_place) {
+        const had = mlx.errorPending();
         m.rollbackPoint(best.?, prompt_ids.len) catch |err| {
-            std.log.warn("[hy4-prefix] live state not rolled back: {s}", .{@errorName(err)});
+            log.warn("  [hy4-prefix] live state not rolled back: {s}\n", .{@errorName(err)});
             live.clear(m);
             m.reset();
+            mlx.dropLatchedErrorUnless(had);
             return null;
         };
     }
@@ -702,10 +723,12 @@ fn isPlaceholder(a: mlx.mlx_array) bool {
 
 /// The state reserved for a request of `prompt` tokens and `max_tokens`, `past_end` speculative rows past its reply, as
 /// its first forward reserves it (`KVCache.requestEnd`), made before its lookup: a restore into it asks for nothing. A
-/// state deeper than that end is left to the lookup, which rolls it back or starts it over.
+/// state deeper than that end is left to the lookup, which rolls it back or starts it over, with `r.reach` clamped to
+/// `end` so `restoreBegin` never preserves a deeper evicted conversation's reach.
 pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
     const end: usize = @intCast(trunk.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end));
-    if (end >= (try m.liveReqConst()).pos) try m.reserveFor(end);
+    const r = try m.liveReq();
+    if (end >= r.pos) try m.reserveFor(end) else r.reach = end;
 }
 
 /// Makes the request's state the point `cp` over the first `cp.pos` of `ids`; the point's arrays are shared.
@@ -944,6 +967,32 @@ test "hy4 prefix: the held bytes count each store once, two stores a dry recordi
     const row: [hy4_model.Model.point_arrays]?mlx.mlx_array = .{ a, b, shared, null, null, null };
     try held.addPoint(&.{row});
     try std.testing.expectEqual(2 * pool_class.poolBytes(64 * 64 * 4), held.bytes);
+
+    // `addRequest` includes standalone `last_hidden` and `last_picks` and deduplicates when shared with fixed blocks.
+    var r: hy4_model.Request = .{};
+    var h_arr = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(h_arr);
+    var pk_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk_rows);
+    var pk_keep = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pk_keep);
+    try mlx.check(mlx.engine.freshArray(&h_arr, &.{ 1, 64 }, .float32));
+    try mlx.check(mlx.engine.freshArray(&pk_rows, &.{64}, .uint32));
+    try mlx.check(mlx.engine.freshArray(&pk_keep, &.{ 1, 64 }, .bool_));
+    r.last_hidden = h_arr;
+    r.last_picks[0] = .{ .rows = pk_rows, .keep = pk_keep };
+    var req_held: Held = .{ .gpa = std.testing.allocator };
+    defer req_held.deinit();
+    try req_held.addRequest(&r, 1);
+    const want_req = pool_class.poolBytes(64 * 4) + pool_class.poolBytes(64 * 4) + pool_class.poolBytes(64);
+    try std.testing.expectEqual(want_req, req_held.bytes);
+    // Sharing the same stores in hidden_fixed/picks_fixed counts them once.
+    r.hidden_fixed = h_arr;
+    r.picks_fixed[0] = .{ pk_rows, pk_keep };
+    var dedup_held: Held = .{ .gpa = std.testing.allocator };
+    defer dedup_held.deinit();
+    try dedup_held.addRequest(&r, 1);
+    try std.testing.expectEqual(want_req, dedup_held.bytes);
 }
 
 test "hy4 prefix: disk_checkpoint_cap is 160, restoreEntry rejects zero-byte released points, and writeEndPoint consumes commit meta" {

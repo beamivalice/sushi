@@ -3918,7 +3918,7 @@ pub const Request = struct {
 
     /// Parks the state on the model it came from; a request never bound frees its own.
     pub fn deinit(self: *Request) void {
-        if (self.model) |m| self.parkSeat(m);
+        if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) self.parkSeat(m);
         self.park();
         if (self.state) |*st| st.deinit();
         self.state = null;
@@ -3927,6 +3927,13 @@ pub const Request = struct {
             b.* = null;
         };
         self.logits_turn = 0;
+    }
+
+    /// Drops this request's decode state cleanly (draining any in-flight pipelined layers first).
+    pub fn dropState(self: *Request) void {
+        if (self.model) |m| pipeDrain(m) catch {};
+        if (self.state) |*st| st.deinit();
+        self.state = null;
     }
 
     /// The request ended: its state is the model's again, on its seat with joined rows. A joined request that holds no
@@ -3942,18 +3949,31 @@ pub const Request = struct {
     /// Gives the state back to the seat it was taken from, for the conversation's next turn.
     fn parkSeat(self: *Request, m: *Model) void {
         const seat = &m.seats[self.seat orelse return];
+        std.debug.assert(seat.holder == self);
+        self.endLease();
         // A failed wait still empties the ring, so nothing in flight reads the state where it moves from.
         pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as its request ended: {s}\n", .{@errorName(e)});
         if (m.bound == self) m.bound = null;
         self.seat = null;
         self.model = null;
         seat.holder = null;
-        m.seat_clock += 1;
-        seat.used = m.seat_clock;
-        // A verify left open is its request's: the next turn rolls back a state with none.
-        if (self.state) |*st| st.dropVerify();
+        // An empty state (`st.n == 0`) parks nothing; a verify left open is its request's.
+        if (self.state) |*st| {
+            if (st.n == 0) {
+                st.deinit();
+                self.state = null;
+            } else {
+                st.dropVerify();
+            }
+        }
         seat.req.state = self.state;
         self.state = null;
+        if (seat.req.state != null) {
+            m.seat_clock += 1;
+            seat.used = m.seat_clock;
+        } else {
+            seat.turn = .{};
+        }
     }
 
     pub fn residentBytes(self: *const Request) u64 {
@@ -3976,6 +3996,8 @@ pub const Request = struct {
     fn trimReserve(self: *Request) void {
         const m = self.model orelse return;
         const st = &(self.state orelse return);
+        const had = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had);
         pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as its request ended: {s}\n", .{@errorName(e)});
         const cap = mlx.engine.uncapped();
         defer mlx.engine.capped(cap);
@@ -4041,6 +4063,7 @@ pub fn takeSeat(m: *Model, r: *Request, i: usize) void {
     r.rows_base = 0;
     r.state = seat.req.state;
     seat.req.state = null;
+    if (r.state) |*st| st.reach = 0;
 }
 
 /// Frees the state seat `i` parks; a held seat's state is its request's, and stays.

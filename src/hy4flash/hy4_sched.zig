@@ -972,25 +972,56 @@ pub fn restoreTarget(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../
         };
         _ = m.lendFor(slotRequest(slot));
     }
-    reserveSlot(m, slot, xfm) catch |e|
-        @import("../log.zig").warn("[hy4-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
+    {
+        const had = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had);
+        reserveSlot(m, slot, xfm) catch |e|
+            @import("../log.zig").warn("[hy4-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
+    }
     return .{ .rec = @import("../arch/prefix.zig").recurrent("hy4flash", m), .log_tag = "[hy4-prefix]" };
+}
+
+fn slotEnd(slot: *const @import("../scheduler.zig").Slot, xfm: *const @import("../trunk.zig").Trunk) usize {
+    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
+    return @intCast(@import("../trunk.zig").KVCache.requestEnd(slot.full_prompt.len, slot.max_tokens, slot.full_prompt.len +| slot.max_tokens, past_end));
 }
 
 /// The state the model runs reserved to `slot`'s request (`hy4_prefix.reserveRequest`).
 fn reserveSlot(m: *hy4_model.Model, slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) !void {
     const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
-    try hy4_prefix.reserveRequest(m, slot.prompt_ids.len, slot.max_tokens, past_end);
+    try hy4_prefix.reserveRequest(m, slot.full_prompt.len, slot.max_tokens, past_end);
 }
 
 pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
     const m = xfm.arch_state.hy4flash.model orelse return;
     if (!m.serves_requests) return;
     std.debug.assert(m.bound == slotRequest(slot));
-    // A seat's state that stood past this request's end was left to the lookup, which rolled it back: its stores are
-    // cut to the request's bill here, before the parked line lets go of them.
-    reserveSlot(m, slot, xfm) catch |e|
-        @import("../log.zig").warn("[hy4-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it\n", .{e});
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
+    if (slot.cache.step == 0) {
+        // Cold miss: drop any evicted seat state (or pre-lookup reserve) before `syncParked` lets `.parked` drop it,
+        // so evicted multi-GB buffers never survive unbilled into media encode or early cancel.
+        if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+        m.reset();
+    } else {
+        // A seat's state that stood past this request's end was left to the lookup, which rolled it back: its stores are
+        // cut to the request's bill here, before the parked line lets go of them.
+        reserveSlot(m, slot, xfm) catch |e| {
+            @import("../log.zig").warn("[hy4-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it\n", .{e});
+            const bill = if (slot.ledger) |lg| lg.state() else 0;
+            const held = if (slotRequest(slot)) |r| hy4_prefix.requestHeldBytes(r) else 0;
+            if ((bill > 0 and held > bill) or m.storesExceed(slotEnd(slot, xfm))) {
+                if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+                m.reset();
+                slot.cache.step = 0;
+                slot.moe_seq_offset = 0;
+            }
+        };
+    }
+    if (mlx.engine.poolFree() > 0) {
+        mlx.engine.sync() catch {};
+        mlx.engine.trim();
+    }
     m.unbind(null);
     // The seat the request took is its own now, so the ledger's parked line lets go of it.
     @import("../static_bill.zig").syncParked(slot.model);
@@ -1004,10 +1035,37 @@ pub fn parkedBesideLive(entry: *@import("../model_registry.zig").LoadedModel) u6
 }
 
 /// A served request's end parks what it holds on its seat, before the slot's request is reset (`sched.releaseState`).
+/// Unpublished, empty, errored, or open-verify states park nothing and clear any orphan live record.
 pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
     const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return);
     const m = xfm.arch_state.hy4flash.model orelse return;
-    if (slotRequest(slot)) |r| m.parkSeat(r);
+    const r = slotRequest(slot) orelse return;
+    const seat_idx = r.seat orelse return;
+    const hc = if (slot.model.prefix_cache) |*p| p else {
+        r.reset();
+        m.parkSeat(r);
+        return;
+    };
+    const live = &hc.arch.hy4flash.recs[seat_idx];
+    const reusable = blk: {
+        if (slot.error_code != null or r.verify != null or r.marked) break :blk false;
+        if (r.pos == 0 or live.tokens.items.len == 0 or live.epoch != r.epoch) break :blk false;
+        if (live.version == r.version and r.pos <= live.tokens.items.len) break :blk true;
+        const bound = @min(live.tokens.items.len, r.pos);
+        for (live.points.items) |*p| if (p.pos <= bound and r.holdsPoint(p)) break :blk true;
+        break :blk false;
+    };
+    if (!reusable) {
+        const had_bytes = hy4_prefix.requestHeldBytes(r) > 0;
+        {
+            const lent = m.lend(r);
+            defer lent.end();
+            live.clear(m);
+            m.reset();
+        }
+        if (had_bytes) mlx.engine.trim();
+    }
+    m.parkSeat(r);
 }
 
 /// The request over the model's state finished with `tokens`: the live record's tokens and the tools and media they
@@ -1282,4 +1340,59 @@ test "hy4 plainBatchedForward error unwind resets every segment request and zero
     try testing.expectEqual(@as(usize, 0), req1.pos);
     try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
     try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
+}
+
+test "hy4 parkSeat drops open verify and mark and resets the request instead of parking unaccepted draft state" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = mlx.mlx_array_new(),
+        .lm_head = mlx.mlx_array_new(),
+        .final_norm = mlx.mlx_array_new(),
+        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .serves_requests = true,
+    };
+    defer {
+        for (m.seats) |*seat| seat.req.deinit();
+        testing.allocator.free(m.seats);
+    }
+    try m.setSeats(1);
+
+    // Case 1: open r.verify with mark set.
+    var req0: hy4_model.Request = .{ .gpa = testing.allocator };
+    defer req0.deinit();
+    m.takeSeat(&req0, 0);
+    m.seats[0].turn = .{ .asked = 12, .landed = 0 };
+    req0.pos = 12;
+    req0.marked = true;
+    req0.verify = .{
+        .mark = .{ .pos = 10, .epoch = req0.epoch, .hidden = false },
+        .ids = @splat(1),
+        .n = 2,
+    };
+    m.parkSeat(&req0);
+    try testing.expect(m.seats[0].holder == null);
+    try testing.expect(m.seats[0].req.verify == null);
+    try testing.expect(!m.seats[0].req.marked);
+    try testing.expectEqual(@as(usize, 0), m.seats[0].req.pos);
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[0].turn);
+
+    // Case 2: open r.marked without r.verify.
+    var req1: hy4_model.Request = .{ .gpa = testing.allocator };
+    defer req1.deinit();
+    m.takeSeat(&req1, 0);
+    m.seats[0].turn = .{ .asked = 8, .landed = 0 };
+    req1.pos = 8;
+    req1.marked = true;
+    m.parkSeat(&req1);
+    try testing.expect(m.seats[0].holder == null);
+    try testing.expect(m.seats[0].req.verify == null);
+    try testing.expect(!m.seats[0].req.marked);
+    try testing.expectEqual(@as(usize, 0), m.seats[0].req.pos);
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[0].turn);
 }

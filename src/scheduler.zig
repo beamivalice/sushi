@@ -3461,7 +3461,12 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
         }
         releaseNativeState(s);
     }
-    if (dropped.items.len > 0) ranOther(sch);
+    if (dropped.items.len > 0) {
+        sch.queue_mu.lockUncancelable(sch.io);
+        publishLiveKvResidency(sch);
+        sch.queue_mu.unlock(sch.io);
+        ranOther(sch);
+    }
 }
 
 /// A cancelled decode-phase slot commits at the cull when its state is not the slot's own, or is reset right after
@@ -4564,11 +4569,13 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
             // never leaks into `slot.prefill_ns` / `timings.prompt_ms`.
             slot.restore_ns = (slot.restore_ns orelse 0) + lookup_ns;
             if (target != null) sched.restoreEnd(slot, xfm_ptr);
-            const lookup = lookup_res catch |err| blk: {
+            var lookup = lookup_res catch |err| blk: {
                 if (err == error.QsaHistoryGap) return err;
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{mlx.settledErrorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
+            // If `restoreEnd` dropped an unshrinkable restored state, fall back to full cold prefill.
+            if (target != null and slot.cache.step == 0) lookup = .{ .matched = 0, .full_match = false };
             var restore_line_buf: [192]u8 = undefined;
             if (prefix_cache_mod.restoreLogLine(
                 &restore_line_buf,

@@ -411,14 +411,25 @@ pub const Live = struct {
         return self.pickIn((try model.currentState(m)) orelse return null, prompt, has_tools, media_cap);
     }
 
-    /// The deepest point short of `end`, a prompt's length: where a request over that prompt alone would land.
+    /// The deepest point left by the turn's own prompt past its restored/rolled-back base (`self.base`) and short of
+    /// `end` (the prompt's length): where a regenerate/edit of that prompt lands, never a shared restored prefix at
+    /// `self.base`.
     pub fn pointBelow(self: *const Live, end: usize) ?usize {
         var i = self.points.items.len;
         while (i > 0) {
             i -= 1;
-            if (self.points.items[i].pos < end) return self.points.items[i].pos;
+            const pos = self.points.items[i].pos;
+            if (pos > self.base and pos < end) return pos;
         }
         return null;
+    }
+
+    /// Drops any points deeper than `pos` (e.g. unpublished prefill points on a cancelled rolled-back turn).
+    pub fn dropPointsPast(self: *Live, allocator: std.mem.Allocator, pos: usize) void {
+        while (self.points.items.len > 0 and self.points.items[self.points.items.len - 1].pos > pos) {
+            var q = self.points.pop().?;
+            freePoint(allocator, &q);
+        }
     }
 
     /// `pick` over `st`, the state the record would be rolled back in.
@@ -539,11 +550,12 @@ pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const @import("..
 }
 
 /// Reserves `m`'s state for a request of `prompt` tokens and `max_tokens` (`past_end` speculative rows past reply)
-/// before lookup, so a Cooler restore into it asks the pool for nothing.
+/// before lookup, so a Cooler restore into it asks the pool for nothing. A deeper parked state keeps `cur.reach`
+/// clamped to `end` so `restoreBegin` never preserves a deeper evicted conversation's reach.
 pub fn reserveRequest(m: State, prompt: usize, max_tokens: u64, past_end: u64) !void {
     const end: usize = @intCast(transformer.KVCache.requestEnd(prompt, max_tokens, prompt +| max_tokens, past_end));
-    const cur = (try model.currentState(m)) orelse return try model.reserveNew(m, end);
-    if (end >= cur.n) try model.reserveFor(m, end);
+    const cur = if ((try model.liveSlot(m)).*) |*st| st else return try model.reserveNew(m, end);
+    if (end >= cur.n) try model.reserveFor(m, end) else cur.reach = end;
 }
 
 /// SSD bytes one cached token adds to an entry: its rows once, and its share of the fixed arrays of the restore
@@ -665,6 +677,16 @@ fn rollbackLiveInPlace(
     // A prompt that parts from the last turn inside it prefills from an earlier point: the log says where it left.
     const shared = std.mem.indexOfDiff(u32, live.tokens, prompt_ids) orelse live.tokens.len;
     if (shared < @min(live.tokens.len, prompt_ids.len)) log.info("[dsv41-prefix] the prompt leaves the last turn's {d} tokens at {d}\n", .{ live.tokens.len, shared });
+    // Rolling back strictly below an unflushed tip would discard it permanently: flush to SSD while its rows stand.
+    if (self.disk) |*d| if (self.ssd_first and idx + 1 < live.points.items.len) {
+        const covered = if (model.currentState(m) catch null) |st| @min(live.tokens.len, st.n) else 0;
+        var has_unflushed_above = false;
+        for (live.points.items[idx + 1 ..]) |*p| if (p.pos <= covered and p.pos >= kv_disk_cache.MIN_PERSIST_TOKENS and !live_points.onDisk(p.disk_id, p.pos, d)) {
+            has_unflushed_above = true;
+            break;
+        };
+        if (has_unflushed_above) flushLiveDsv41(self, m, "rollback");
+    };
     const handled = Handled.begin();
     live.rollback(self.allocator, m, idx, prompt_ids) catch |err| {
         log.warn("  [dsv41-prefix] live state not rolled back: {s}; a stored point serves\n", .{@errorName(err)});
@@ -942,8 +964,8 @@ pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_mo
 pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const model.State) void {
     const live = &self.arch.dsv41.recs[i];
     if (state) |st| {
-        if (!live.ready or live.state_id == st.id) return;
-    } else if (live.points.items.len == 0 and live.tokens.len == 0) return;
+        if (st.n > 0 and live.ready and live.state_id == st.id) return;
+    } else if (live.points.items.len == 0 and live.tokens.len == 0 and !live.ready) return;
     live.clear(self.allocator);
 }
 

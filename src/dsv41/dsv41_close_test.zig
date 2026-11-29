@@ -182,10 +182,13 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
     const scheduler = contract.Served.scheduler;
-    const prompt = ids[0..@min(ids.len, 24)];
+    const prompt = try a.alloc(u32, 600);
+    defer a.free(prompt);
+    for (prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
     _ = try sv.requestToCleanup(prompt, 8, false);
     const seat = &m.seats[0];
     try testing.expect(seat.holder == null and seat.req.state != null);
+    try testing.expect(hc.arch.dsv41.recs[0].ready and hc.arch.dsv41.recs[0].tokens.len > 0);
     try testing.expect(l.of(.parked) > 0);
     try testing.expectEqual(dsv41_sched.parkedStateBytes(sv.entry), l.of(.parked));
     try testing.expectEqual(@as(u64, 0), l.of(.state));
@@ -229,4 +232,165 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     try testing.expectEqual(parked - ids_bytes, in_use - (mlx.engine.poolTotal() - mlx.engine.poolFree()));
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
     try testing.expect(seat.req.state == null);
+}
+
+test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted state at restoreEnd and cancelling before first forward parks zero bytes (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
+    const xfm = arch_handle.trunk(ld.h);
+    const m = xfm.arch_state.dsv41.model.?;
+    try testing.expect(m.serves_rows and m.seats.len > 0);
+    const orig_seats = m.seats;
+    m.seats = orig_seats[0..1];
+    defer m.seats = orig_seats;
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+    const scheduler = contract.Served.scheduler;
+
+    const prompt_a = try a.alloc(u32, 600);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    const prompt_b = try a.alloc(u32, 20);
+    defer a.free(prompt_b);
+    for (prompt_b, 0..) |*t, i| t.* = ids[(i * 7 + 5) % ids.len];
+
+    // Park a 600-token conversation on seat 0.
+    _ = try sv.requestToCleanup(prompt_a, 8, false);
+    try testing.expect(m.seats[0].req.state != null);
+    try testing.expect(m.seats[0].req.state.?.n >= 600);
+    try testing.expect(l.of(.parked) > 0);
+
+    // Short unrelated prompt B takes seat 0 (LRU) and cold-misses (slot.cache.step == 0).
+    const slot_b = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_b, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+    _ = sv.sch.pending.orderedRemove(0);
+    {
+        defer {
+            sv.sch.complete(slot_b);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try static_bill.admit(slot_b);
+        try testing.expect(arch_sched.restoreTarget(slot_b, xfm) != null);
+        const r_b = slot_b.request.?.as(.dsv41).?;
+        try testing.expect(r_b.state != null and r_b.state.?.n >= 600);
+        // Cold miss at restoreEnd must reset the evicted state immediately before syncParked.
+        arch_sched.restoreEnd(slot_b, xfm);
+        try testing.expect(r_b.state == null);
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    }
+    try testing.expect(m.seats[0].req.state == null);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expect(l.committed() <= l.budget());
+}
+
+test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park zero bytes, clear turn and orphan live, and never evict a healthy parked seat (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.prepare(dsv41_contract, dir, true);
+    ld.config.test_skip_warm = true;
+    ld.config.max_concurrent = 2;
+    try ld.loadServed(dir);
+    defer _ = ld.close();
+    const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
+    const xfm = arch_handle.trunk(ld.h);
+    const m = xfm.arch_state.dsv41.model.?;
+    try testing.expect(m.serves_rows and m.seats.len >= 2);
+    const orig_seats = m.seats;
+    m.seats = orig_seats[0..2];
+    defer m.seats = orig_seats;
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const scheduler = contract.Served.scheduler;
+
+    const prompt_a = try a.alloc(u32, 600);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    const prompt_short = try a.alloc(u32, 24);
+    defer a.free(prompt_short);
+    for (prompt_short, 0..) |*t, i| t.* = ids[(i * 7 + 5) % ids.len];
+    const prompt_c = try a.alloc(u32, 600);
+    defer a.free(prompt_c);
+    for (prompt_c, 0..) |*t, i| t.* = ids[(i * 11 + 2) % ids.len];
+
+    // Healthy 600-token conversation A parks on seat 0.
+    _ = try sv.requestToCleanup(prompt_a, 8, false);
+    const a_parked = l.of(.parked);
+    const a_n = m.seats[0].req.state.?.n;
+    try testing.expect(a_parked > 0 and a_n >= 600 and hc.arch.dsv41.recs[0].ready);
+
+    // Case 1: empty st.n == 0 state (e.g. reserved on seat 1 and cancelled before forward) parks 0 bytes.
+    {
+        const slot = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_short, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sv.sch.pending.orderedRemove(0);
+        defer {
+            sv.sch.complete(slot);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try static_bill.admit(slot);
+        try testing.expect(arch_sched.restoreTarget(slot, xfm) != null);
+        const r = slot.request.?.as(.dsv41).?;
+        try testing.expectEqual(@as(?u8, 1), r.seat);
+        try testing.expect(r.state != null and r.state.?.n == 0);
+        // Simulate leaving restoreEnd without resetting (or reserveNew on an empty seat before cancel).
+        dsv41_model.unbindRows(m, null);
+    }
+    try testing.expect(m.seats[1].req.state == null);
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(a_parked, l.of(.parked));
+
+    // Case 2: <512 SSD-only request (live.ready == false) parks 0 bytes and leaves seat 1 empty.
+    _ = try sv.requestToCleanup(prompt_short, 8, false);
+    try testing.expect(m.seats[1].req.state == null);
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[1].points.items.len);
+    try testing.expectEqual(a_parked, l.of(.parked));
+
+    // Case 3: unpublished seated prefill with an orphan prefill point (!live.ready) clears live and parks 0 bytes.
+    {
+        const slot = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_c, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sv.sch.pending.orderedRemove(0);
+        defer {
+            sv.sch.complete(slot);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try scheduler.runPrefill(&sv.sch, slot);
+        try testing.expectEqual(@as(?u8, 1), slot.request.?.as(.dsv41).?.seat);
+        try testing.expect(!hc.arch.dsv41.recs[1].ready);
+        // Mark finished without commit/publishLive (as on pad-only / skipped commit / latched error): parkState must
+        // drop the unpublished state and clear any orphan prefill points.
+        slot.finished = true;
+    }
+    try testing.expect(m.seats[1].req.state == null);
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[1].points.items.len);
+    try testing.expectEqual(a_parked, l.of(.parked));
+
+    // Next conversation C takes empty seat 1 instead of evicting healthy seat 0.
+    _ = try sv.requestToCleanup(prompt_c, 8, false);
+    try testing.expect(m.seats[0].req.state != null and m.seats[0].req.state.?.n == a_n);
+    try testing.expect(m.seats[1].req.state != null and m.seats[1].req.state.?.n >= 600);
 }

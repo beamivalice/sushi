@@ -1160,7 +1160,7 @@ test "hy4 request: two conversations that share a prompt prefix park on a seat e
     try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > len);
     try testing.expect(sv.reused >= len and ssd == 0);
     // A's record keeps its first prompt's end point, inside the shared prefix: A's state could serve B's prompt that far.
-    try testing.expect(recs[0].pointBelow(shared + 1) != null);
+    try testing.expect(recs[0].serves(&m.seats[0].req, m.seats[0].req.kv, convs[1].turn.items, false, std.math.maxInt(usize)) != null);
     const a_tokens = recs[0].tokens.items.len;
     try convs[1].say(&sv, ids, &ssd);
     // B is another conversation: it took the empty seat, and A's state and record stand as its turn left them.
@@ -1552,4 +1552,252 @@ test "hy4 request: a streamed Cooler load with >= 2 * top_k slots/layer joins co
     const snap = l.snapshot();
     const lines = snap.committed - snap.of(.margin) - snap.of(.host) - snap.of(.media) - snap.of(.pipelines);
     try testing.expectEqual(lines, ld.before.heldSince());
+}
+
+test "hy4 seats: unpublished, errored, or empty seated requests park zero bytes, clear orphan live and turn, and never evict a healthy parked seat (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(2);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const recs = &hc.arch.hy4flash.recs;
+
+    const p_a = ids[0..@min(ids.len, 32)];
+    var p_b_buf: [32]u32 = undefined;
+    var p_c_buf: [32]u32 = undefined;
+    for (0..32) |i| {
+        p_b_buf[i] = ids[(i * 5 + 3) % ids.len];
+        p_c_buf[i] = ids[(i * 7 + 5) % ids.len];
+    }
+
+    // Healthy conversation A parks on seat 0.
+    var ssd: u32 = 0;
+    {
+        var reply = try sv.request(p_a, 4, &ssd);
+        defer reply.deinit(a);
+    }
+    const a_pos = m.seats[0].req.pos;
+    const a_bytes = hy4_prefix.requestHeldBytes(&m.seats[0].req);
+    try testing.expect(a_pos > 0 and a_bytes > 0);
+    const l = h.ld.config.static_ledger.?;
+
+    // Unpublished prefill on seat 1 (finished without publishLive, as on pad-only or latched error): must park 0
+    // bytes, clear seat.turn and orphan live, and leave healthy seat 0 untouched.
+    {
+        const slot = try submitPending(&sv, &p_b_buf, 4, false);
+        defer endSlot(&sv, slot);
+        try scheduler.runPrefill(&sv.sch, slot);
+        const r = slot.request.?.as(.hy4flash).?;
+        try testing.expectEqual(@as(?u8, 1), r.seat);
+        try testing.expect(r.pos > 0);
+        slot.finished = true;
+    }
+    try testing.expectEqual(@as(usize, 0), m.seats[1].req.pos);
+    try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(&m.seats[1].req));
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@as(usize, 0), recs[1].tokens.items.len);
+    try testing.expectEqual(@as(usize, 0), recs[1].points.items.len);
+    try testing.expectEqual(a_bytes, l.of(.parked));
+
+    // Errored seated request on seat 1 (even if live was populated): must park 0 bytes and clear live/turn.
+    {
+        const slot = try submitPending(&sv, &p_b_buf, 4, false);
+        defer endSlot(&sv, slot);
+        try scheduler.runPrefill(&sv.sch, slot);
+        const r = slot.request.?.as(.hy4flash).?;
+        try testing.expectEqual(@as(?u8, 1), r.seat);
+        sched.publishLive(&sv.sch, slot, hc, &p_b_buf);
+        slot.error_code = try slot.allocator.dupe(u8, "internal_error");
+    }
+    try testing.expectEqual(@as(usize, 0), m.seats[1].req.pos);
+    try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(&m.seats[1].req));
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+    try testing.expectEqual(@as(usize, 0), recs[1].tokens.items.len);
+    try testing.expectEqual(a_bytes, l.of(.parked));
+
+    // Empty r.pos == 0 seated request with an orphan Live record: must clear orphan Live and park 0 bytes.
+    {
+        const slot = try submitPending(&sv, &p_b_buf, 4, false);
+        defer endSlot(&sv, slot);
+        try static_bill.admit(slot);
+        try testing.expect(sched.restoreTarget(slot, xfm) != null);
+        const r = slot.request.?.as(.hy4flash).?;
+        try testing.expectEqual(@as(?u8, 1), r.seat);
+        try recs[1].tokens.appendSlice(a, &p_b_buf);
+        recs[1].gpa = m.gpa;
+        sched.restoreEnd(slot, xfm);
+    }
+    try testing.expectEqual(@as(usize, 0), m.seats[1].req.pos);
+    try testing.expectEqual(@as(u64, 0), hy4_prefix.requestHeldBytes(&m.seats[1].req));
+    try testing.expectEqual(@as(usize, 0), recs[1].tokens.items.len);
+    try testing.expectEqual(@import("../arch/seats.zig").Turn{}, m.seats[1].turn);
+
+    // Conversation C must take empty seat 1 rather than evicting healthy seat 0.
+    {
+        var reply = try sv.request(&p_c_buf, 4, &ssd);
+        defer reply.deinit(a);
+    }
+    try testing.expectEqual(a_pos, m.seats[0].req.pos);
+    try testing.expect(m.seats[1].req.pos > 0);
+}
+
+test "hy4 seats: a short turn restored from a shared SSD system prompt does not let another conversation steal its seat over an empty seat, and rolling back below an unflushed tip flushes it to SSD first (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const kv_disk_cache = @import("../kv_disk_cache.zig");
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(2);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const recs = &hc.arch.hy4flash.recs;
+
+    // Shared system prompt S of 540 tokens; persist S's checkpoint (>= 512) to SSD then drop seats so S lives on SSD.
+    const sys_len: usize = 540;
+    const turn_len: usize = 560;
+    var prompt_b: [turn_len]u32 = undefined;
+    var prompt_c: [turn_len]u32 = undefined;
+    for (0..sys_len) |i| {
+        const tok = ids[(i * 3 + 1) % ids.len];
+        prompt_b[i] = tok;
+        prompt_c[i] = tok;
+    }
+    for (sys_len..turn_len) |i| {
+        prompt_b[i] = ids[(i * 5 + 2) % ids.len];
+        prompt_c[i] = ids[(i * 7 + 3) % ids.len];
+    }
+    if (prompt_b[sys_len] == prompt_c[sys_len]) prompt_c[sys_len] = (prompt_c[sys_len] + 1) % @as(u32, @intCast(m.config.vocab));
+
+    // Seed SSD with checkpoint at 512 over S.
+    {
+        var req_seed: hy4_model.Request = .{ .gpa = a };
+        defer req_seed.deinit();
+        const lent = m.lend(&req_seed);
+        defer lent.end();
+        m.req().kv = .engine_default;
+        try m.reserveFor(600);
+        _ = mlx.mlx_array_free(try m.forwardReadout(prompt_b[0..512], .none));
+        var cp = try hy4_prefix.captureKept(a, m, 512);
+        defer cp.deinit(a);
+        var cache = try @import("../kv_cache.zig").KVCache.initWithConfig(a, m.config.layers, .engine_default);
+        defer cache.deinit();
+        cache.step = 512;
+        var cps = [1]@import("../trunk.zig").SSMCheckpoint{cp};
+        hy4_prefix.writeThrough(hc, m, &cache, prompt_b[0..512], false, .{}, null, &cps, m.s);
+        hc.disk.?.drainWriter();
+        try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    }
+
+    // Conversation B takes empty seat 0, restores S at 512 from SSD (live.base == 512), forwards 512..560 + 12 reply
+    // tokens with NO prompt-added checkpoint past 512, publishes its unflushed reply tip at 572, and parks on seat 0.
+    var b_full: [turn_len + 12]u32 = undefined;
+    @memcpy(b_full[0..turn_len], &prompt_b);
+    for (b_full[turn_len..], 0..) |*t, i| t.* = ids[(i * 11 + 4) % ids.len];
+    {
+        var req_b: hy4_model.Request = .{ .gpa = a };
+        defer req_b.deinit();
+        hy4_prefix.seatRequest(hc, m, &req_b, .engine_default, &prompt_b, false, .{}, 0);
+        try testing.expectEqual(@as(?u8, 0), req_b.seat);
+        {
+            const lent = m.lend(&req_b);
+            defer lent.end();
+            try m.reserveFor(600);
+            var target = try @import("../kv_cache.zig").KVCache.initWithConfig(a, m.config.layers, .engine_default);
+            defer target.deinit();
+            var off: usize = 0;
+            const res = try hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", m), m.s, &prompt_b, false, 0, null, &.{}, null, null, null, false);
+            try testing.expectEqual(@as(usize, 512), res.matched);
+            try testing.expectEqual(@as(usize, 512), recs[0].base);
+            _ = mlx.mlx_array_free(try m.forwardReadout(b_full[512..], .none));
+            hy4_prefix.publishLive(hc, m, &b_full, false, .{});
+        }
+        m.parkSeat(&req_b);
+    }
+    try testing.expectEqual(@as(usize, 512), recs[0].base);
+    try testing.expectEqual(@as(?usize, null), recs[0].pointBelow(turn_len));
+    try testing.expect(recs[0].unflushed(&hc.disk.?));
+
+    // Unrelated Conversation C shares S[0..540] (matching SSD base 512): must take EMPTY seat 1, NOT steal seat 0.
+    {
+        var req_c: hy4_model.Request = .{ .gpa = a };
+        defer req_c.deinit();
+        hy4_prefix.seatRequest(hc, m, &req_c, .engine_default, &prompt_c, false, .{}, 0);
+        try testing.expectEqual(@as(?u8, 1), req_c.seat);
+        m.parkSeat(&req_c);
+    }
+    try testing.expectEqual(b_full.len, m.seats[0].req.pos);
+    try testing.expectEqual(b_full.len, recs[0].tokens.items.len);
+
+    // Part B: rolling back seat 0 strictly below its unflushed reply tip (572 -> 512) must flush 572 to SSD first.
+    {
+        var req_fork: hy4_model.Request = .{ .gpa = a };
+        defer req_fork.deinit();
+        m.takeSeat(&req_fork, 0);
+        defer m.parkSeat(&req_fork);
+        const lent = m.lend(&req_fork);
+        defer lent.end();
+        var target = try @import("../kv_cache.zig").KVCache.initWithConfig(a, m.config.layers, .engine_default);
+        defer target.deinit();
+        var off: usize = 0;
+        const res = hy4_prefix.rollbackLive(hc, m, &target, &off, m.s, &prompt_c, false, .{}, null) orelse return error.TestExpectedRollback;
+        try testing.expectEqual(@as(usize, 512), res.matched);
+    }
+    hc.disk.?.drainWriter();
+    try testing.expect(b_full.len >= kv_disk_cache.MIN_PERSIST_TOKENS);
+    var saved_tip = false;
+    for (hc.disk.?.entries.items) |*e| {
+        if (std.mem.indexOfScalar(u32, e.ssm_positions, @intCast(b_full.len)) != null) saved_tip = true;
+    }
+    try testing.expect(saved_tip);
+}
+
+test "hy4 seats: cullDecoding republishes resident_live_kv_bytes after parking a cancelled or finished decode slot while idle (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    sv.releaseParked();
+    const sch = &sv.sch;
+    const prev_model = sch.current_model;
+    sch.current_model = sv.entry;
+    defer sch.current_model = prev_model;
+
+    const slot_a = try submitPending(&sv, ids[0..@min(ids.len, 24)], 8, false);
+    defer endSlot(&sv, slot_a);
+    const slot_b = try submitPending(&sv, ids[2..@min(ids.len, 30)], 8, false);
+    defer endSlot(&sv, slot_b);
+    try scheduler.runPrefill(sch, slot_a);
+    try scheduler.runPrefill(sch, slot_b);
+    try sch.decoding.append(a, slot_a);
+    try sch.decoding.append(a, slot_b);
+    var pair = [_]*scheduler.Slot{ slot_a, slot_b };
+    try scheduler.runDecodeTick(sch, &pair);
+    // Both clients disconnect mid-decode: cullDecoding drops every decoding slot (leaving the server idle),
+    // commits & parks them on their seats, and must republish resident_live_kv_bytes AFTER parking.
+    slot_a.cancelled.store(true, .release);
+    slot_b.cancelled.store(true, .release);
+    scheduler.cullDecoding(sch);
+    const parked = sched.parkedStateBytes(sv.entry);
+    try testing.expect(parked > 0);
+    try testing.expectEqual(parked, sch.resident_live_kv_bytes.load(.monotonic));
 }

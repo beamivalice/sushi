@@ -470,6 +470,7 @@ const Session = struct {
     ids: []u32,
 
     fn begin(s: *Session, ids_len: usize) !void {
+        @import("hy4_held.zig").releaseHeld();
         const a = testing.allocator;
         s.r = .{ .t = try Tiny.open(), .m = undefined, .hc = undefined, .es = undefined, .o = undefined };
         errdefer s.r.t.close();
@@ -599,7 +600,8 @@ test "hy4 points: a rollback before the second image restamps the published reco
     prefix.publishLive(hc, m, s.ids[0..660], false, .{ .key = k_img2, .start = img1_at });
     try testing.expectEqual(k_img2, live.vision_key);
 
-    // The next prompt shares 600 tokens: the state rolls back to its point at 540, before the second image.
+    // The next prompt shares 600 tokens: rolling back to 540 flushes turn 1's unflushed tip at 660 under `k_img2`
+    // first, then restamps `live` to `k_img1` (before the second image).
     var target = try KVCache.initWithConfig(testing.allocator, m.config.layers, .engine_default);
     defer target.deinit();
     var moe: usize = 0;
@@ -607,6 +609,12 @@ test "hy4 points: a rollback before the second image restamps the published reco
     try testing.expectEqual(@as(usize, 540), res.matched);
     try testing.expectEqual(@as(usize, 540), live.tokens.items.len);
     try testing.expectEqual(k_img1, live.vision_key);
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+    try testing.expectEqual(k_img2, hc.disk.?.entries.items[0].vision_key);
+    try testing.expect(std.mem.indexOfScalar(u32, hc.disk.?.entries.items[0].ssm_positions, 660) != null);
+    // Once the pre-rollback SSD entry is evicted, flushing the rolled-back record stores its restamped `k_img1` key.
+    hc.disk.?.removeAt(0);
     prefix.flushLive(hc, m, "handover");
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
