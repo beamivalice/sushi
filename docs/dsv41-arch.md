@@ -1510,6 +1510,15 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   visits. A pass settles its last layer before the entry, the LoopCD reference or the coda reads its output. An adapted
   shared expert runs apart from the queued routed chain, as the waiting schedule runs it, and the settle adds that
   same output (`Unresolved.shared`) under the adapter the layer was built with.
+- A joined forward speculates as a pass does (`passLayerRows`, `JoinedRows.unresolved`, `rollbacks`, `loop_q`): one
+  queued chain over every request's rows, checked one layer late; a miss gives each request's state back (`Undo`, one
+  row each, so no ring copy) and builds the layer again from the exact rows. The rebuild budget counts visits, each
+  pass settles its last layer before its rings swap back, before the entry, the LoopCD reference or the coda reads its
+  rows, and the head is queued before the last layer's check (`extendRows`). Proofs (`DSV41_TINY`, CPU stream, a test
+  hook over the tiny's banks whose cache map holds four of eight experts, `SpecHook`): at T = 2 and 3, LoopCD off and
+  on, a core with an index source and the default budget, every speculating joined row is the joined forward's without
+  speculation and its request's one-row step's bit for bit through rebuilt layers, a DSpark draft, verify round and
+  rollback between joined ticks included; a joined forward builds its layers in visit order.
 - Joined rows run with a loop, on MLX and over a streamed expert plan too (`dsv41_sched.coolerRows`: a looped
   width-exact load answers `maxJoinedRows` whatever its residency or side, from `--max-concurrent 2`; `applyRows`,
   `forwardRows`): `--max-concurrent N` decodes up to N requests as rows of one forward. At 1 it serves as before (a parked

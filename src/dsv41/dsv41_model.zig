@@ -3203,6 +3203,8 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
     const pf = prof(m, dim(h, 0));
     if (pf) |p| try p.mark(.router, &.{ r.idx, r.wts });
     if (expand) |e| if (!foldsExpand(m, sh, li, e.x)) return error.Dsv41ExpandNotFolded;
+    // `specOn` holds a hook with a `Spec` (the STQ stream's, or a test's).
+    if (sh.spec_on) return moeQueued(sc, m, li, h, sh, r, ride, expand);
     if (c.expert_dec) |dec| {
         if (li >= c.layers) {
             return sc.astype(try stqRouted(sc, dec, @intFromFloat(c.swiglu_limit), &m.dspark.?.stq[li - c.layers], h, r.idx, r.wts, .{ .layer = .{ .m = m, .li = li } }), m.act);
@@ -3211,29 +3213,6 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
             .resident => return error.Dsv41StqExpertsStream,
             .hook => |hk| hk,
         };
-        if (sh.spec_on) {
-            const target = prefetchTarget(m, li, sh.visit, dim(h, 0));
-            // Submitted ahead of the chain, with the picks, so the host's read of it waits for nothing but the router.
-            // Without a prediction the host reads the picks only after the next layer is submitted: they leave with this layer's.
-            const pred = if (target) |j| try predictLogits(sc, m, h, j) else none;
-            var rode: [max_ride]A = undefined;
-            @memcpy(rode[0..ride.len], ride);
-            const rode_n = ride.len + @intFromBool(pred.ctx != null);
-            if (pred.ctx != null) rode[ride.len] = pred;
-            // An adapted shared expert has no point in the routed launches: it runs apart, as the waiting schedule runs
-            // it, and the settle adds the same output.
-            const own: A = if (sharedLora(ly)) try sharedExpert(sc, m, li, ly, h) else none;
-            const shared: SharedOp = if (own.ctx != null) .{ .array = own } else .{ .layer = .{ .m = m, .li = li, .expand = expand } };
-            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, shared, if (pred.ctx != null) rode[0..rode_n] else null);
-            errdefer q.kept.deinit();
-            const out = try sc.astype(q.out, m.act);
-            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .kept = q.kept, .lora = ly.lora, .shared = if (own.ctx != null) sc.out(own) else none };
-            if (pred.ctx != null) {
-                sh.spec.?.pred = sc.out(pred);
-                sh.spec.?.pred_layer = target.?;
-            }
-            return out;
-        }
         // At decode widths the GPU runs the shared expert while the host reads the picks and fills the misses, and the
         // layer is only submitted: the next layer's picks depend on it, so their read is the one wait per layer.
         const early = !m.sync_layers and dim(h, 0) <= exl3.kernels.DECODE_ROWS_MAX;
@@ -3264,6 +3243,34 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
     };
     const sy = try sharedExpert(sc, m, li, ly, h);
     return sc.astype(try sc.add(y, try sc.astype(sy, .float32)), m.act);
+}
+
+/// `moe` of a layer whose routed chain is queued from the stream's cache map (`Experts.Spec.queue`): the record it
+/// leaves in `sh.spec` is what the host checks once the next layer is submitted (`settleRecord`).
+fn moeQueued(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Routes, ride: []const A, expand: ?Expand) !A {
+    const ly = &m.layers[li];
+    const hk = m.experts.hook;
+    const target = prefetchTarget(m, li, sh.visit, dim(h, 0));
+    // Submitted ahead of the chain, with the picks, so the host's read of it waits for nothing but the router.
+    // Without a prediction the host reads the picks only after the next layer is submitted: they leave with this layer's.
+    const pred = if (target) |j| try predictLogits(sc, m, h, j) else none;
+    var rode: [max_ride]A = undefined;
+    @memcpy(rode[0..ride.len], ride);
+    const rode_n = ride.len + @intFromBool(pred.ctx != null);
+    if (pred.ctx != null) rode[ride.len] = pred;
+    // An adapted shared expert has no point in the routed launches: it runs apart, as the waiting schedule runs
+    // it, and the settle adds the same output.
+    const own: A = if (sharedLora(ly)) try sharedExpert(sc, m, li, ly, h) else none;
+    const shared: SharedOp = if (own.ctx != null) .{ .array = own } else .{ .layer = .{ .m = m, .li = li, .expand = expand } };
+    var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, shared, if (pred.ctx != null) rode[0..rode_n] else null);
+    errdefer q.kept.deinit();
+    const out = try sc.astype(q.out, m.act);
+    sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .kept = q.kept, .lora = ly.lora, .shared = if (own.ctx != null) sc.out(own) else none };
+    if (pred.ctx != null) {
+        sh.spec.?.pred = sc.out(pred);
+        sh.spec.?.pred_layer = target.?;
+    }
+    return out;
 }
 
 /// The gated write of the n-gram rows into the stream `[L, hc, dim]`: `wkv` turns the rows into one key
@@ -4724,17 +4731,24 @@ const Undo = struct {
     }
 };
 
-/// The visit of layer `li` in the pass's forward (`dsv41_loop.visitOf`): the layer itself without a loop.
-fn visitOf(m: *const Model, p: *const Pass, li: usize) usize {
+/// The visit of layer `li` in pass `q` of the core (`dsv41_loop.visitOf`): the layer itself without a loop.
+fn visitOf(m: *const Model, q: usize, li: usize) usize {
     const lp = m.loop orelse return li;
-    return loop_mod.visitOf(lp.meta, lp.depth, p.loop_q, li);
+    return loop_mod.visitOf(lp.meta, lp.depth, q, li);
 }
 
 /// Whether layer `li` of the pass queues its routed chain from the stream's cache map. A loop's passes settle at their
 /// ends (`runLayers`), so no rebuild crosses a pass.
 fn specOn(m: *const Model, p: *const Pass, li: usize) bool {
-    if (!m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or p.rollbacks >= m.route_spec_rebuilds + visitOf(m, p, li) / 3) return false;
-    if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
+    if (p.tail != null or p.img.ctx != null) return false;
+    return specFits(m, li, p.ids.len, p.rollbacks, visitOf(m, p.loop_q, li));
+}
+
+/// Whether layer `li`, visit `visit` of a forward of `rows` rows that has rebuilt `rollbacks` layers, queues its routed
+/// chain from the stream's cache map; past `route_spec_rebuilds` rebuilds plus one per three visits it waits instead.
+fn specFits(m: *const Model, li: usize, rows: usize, rollbacks: u32, visit: usize) bool {
+    if (!m.route_spec or m.sync_layers or rows > cfg_mod.route_spec_rows or rollbacks >= m.route_spec_rebuilds + visit / 3) return false;
+    if (m.trace != null or m.profile != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
         .hook => |hk| hk,
@@ -4830,14 +4844,19 @@ fn settleRecord(m: *const Model, u: *const Unresolved) !?A {
 
 /// Checks the pass's unresolved layer, if any, and takes its exact output where the queued chain missed.
 fn settleLast(m: *const Model, p: *Pass) !bool {
-    var u = p.unresolved orelse return false;
-    p.unresolved = null;
+    return settleInto(m, &p.unresolved, &p.x);
+}
+
+/// Checks the unresolved layer `un`, if any, and puts its exact output in `x` (the stream it wrote) on a miss.
+fn settleInto(m: *const Model, un: *?Unresolved, x: *A) !bool {
+    var u = un.* orelse return false;
+    un.* = null;
     defer u.deinit();
     settle_site = .settle_last;
     defer settle_site = .settle;
     const exact = try settleRecord(m, &u) orelse return false;
-    _ = mlx.mlx_array_free(p.x);
-    p.x = exact;
+    _ = mlx.mlx_array_free(x.*);
+    x.* = exact;
     return true;
 }
 
@@ -5143,7 +5162,7 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     var undo: ?Undo = if (prior != null) Undo.take(p.st, li, p.ids.len) else null;
     defer if (undo) |*u| u.deinit();
     p.sh.spec_on = on;
-    p.sh.visit = visitOf(m, p, li);
+    p.sh.visit = visitOf(m, p.loop_q, li);
     if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
     try buildLayer(m, p, li);
     if (prior == null) return;
@@ -5380,8 +5399,9 @@ pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = fa
 /// `[segs.len, vocab]` in `segs` order; the caller frees). Each request keeps its own pass, so its embedding, Engram
 /// rows, DSpark targets, head and state's advance are its one-row step's; a layer joins the rows for everything but
 /// the attention, which runs per request over its state. A row is its request's one-row step bit for bit (the
-/// model's `.rows` arm, `serves_rows`). Solo only, by design: the lazy first layer, layer pipelining and the CED
-/// decoder (none runs at one row of a resident load) and route speculation (a streamed load's).
+/// model's `.rows` arm, `serves_rows`). Route speculation runs over the joined rows as over a pass's (`passLayerRows`).
+/// Solo only, by design: the lazy first layer, layer pipelining and the CED decoder (none runs at one row of a
+/// resident load).
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const n = segs.len;
     if (n == 0 or n > m.maxJoinedRows()) return error.Dsv41RowsWidth;
@@ -5412,11 +5432,17 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         var sc = m.scope();
         defer sc.deinit();
         for (passes) |*p| try advancePass(m, p);
-        const out = try projectHead(&sc, m, rows.x, rows.pre);
+        var out = try projectHead(&sc, m, rows.x, rows.pre);
+        // Queued before the host checks the last layer, as a pass's head is (`preparePassHead`); a miss projects again.
+        if (rows.unresolved != null) {
+            try submit(out);
+            if (try settleInto(m, &rows.unresolved, &rows.x)) out = try projectHead(&sc, m, rows.x, rows.pre);
+        }
         try waitHead(m, out, n);
         transient_peak.end(.decode, n, null);
         return sc.out(out);
     }
+    _ = try settleInto(m, &rows.unresolved, &rows.x);
     try rows.split(m, passes);
     const heads = try gpa.alloc(A, n);
     defer gpa.free(heads);
@@ -5453,11 +5479,23 @@ pub fn layerTakesOwnInput(m: *const Model, li: usize) bool {
 const JoinedRows = struct {
     x: A = none,
     pre: A = none,
+    /// Route speculation over the joined rows, as a pass keeps it (`Pass.unresolved`, `rollbacks`, `loop_q`).
+    unresolved: ?Unresolved = null,
+    rollbacks: u32 = 0,
+    loop_q: usize = 0,
 
     fn deinit(self: *JoinedRows) void {
+        self.set(none, none);
+        if (self.unresolved) |*u| u.deinit();
+        self.unresolved = null;
+    }
+
+    /// Takes `x` and `pre` (owned) as the rows, freeing the ones held.
+    fn set(self: *JoinedRows, x: A, pre: A) void {
         if (self.x.ctx != null) _ = mlx.mlx_array_free(self.x);
         if (self.pre.ctx != null) _ = mlx.mlx_array_free(self.pre);
-        self.* = .{};
+        self.x = x;
+        self.pre = pre;
     }
 
     /// Each request's rows back into its pass, owned there.
@@ -5471,7 +5509,7 @@ const JoinedRows = struct {
             p.cpre = sc.out(try sc.contiguous(try sc.slice(self.pre, 0, row, r1)));
             row = r1;
         }
-        self.deinit();
+        self.set(none, none);
     }
 };
 
@@ -5538,8 +5576,10 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         }
     }
     const out = try block(&sc, m, ps[0].st, li, x, pre, 0, joined, SPAN, null, segs);
-    rows.deinit();
-    rows.* = .{ .x = out.x, .pre = out.pre };
+    rows.set(out.x, out.pre);
+    rows.unresolved = joined.spec;
+    joined.spec = null;
+    if (rows.unresolved) |u| try ev.append(gpa, u.idx);
     try ev.append(gpa, rows.x);
     try ev.append(gpa, rows.pre);
     for (ps) |*p| {
@@ -5551,18 +5591,55 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     try asyncEval(vec);
 }
 
+/// `passLayer` over a joined forward's rows: at decode widths the layer's routed chain is queued from the cache map and
+/// the previous layer's is checked once this one is submitted; a miss there gives every request's state back
+/// (`Undo`, each request's one row) and builds this layer again from the exact output.
+fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *JoinedRows) !void {
+    var n: usize = 0;
+    for (ps) |p| n += p.ids.len;
+    const visit = visitOf(m, rows.loop_q, li);
+    const on = specFits(m, li, n, rows.rollbacks, visit);
+    // A layer that cannot queue from the map starts from its predecessor's exact output.
+    if (rows.unresolved != null and !on) _ = try settleInto(m, &rows.unresolved, &rows.x);
+    var prior = rows.unresolved;
+    rows.unresolved = null;
+    defer if (prior) |*u| u.deinit();
+    // The prior layer queued, so the rows fit `route_spec_rows`.
+    var undos: [cfg_mod.route_spec_rows]Undo = undefined;
+    const taken = if (prior != null) ps.len else 0;
+    if (taken > undos.len) return error.Dsv41RowsWidth;
+    for (undos[0..taken], ps[0..taken]) |*u, *p| u.* = Undo.take(p.st, li, p.ids.len);
+    defer for (undos[0..taken]) |*u| u.deinit();
+    joined.spec_on = on;
+    joined.visit = visit;
+    if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, visit);
+    try buildLayerRows(m, ps, joined, li, rows);
+    if (prior == null) return;
+    const u = &prior.?;
+    const exact = try settleRecord(m, u) orelse return;
+    if (rows.unresolved) |*next| next.deinit();
+    rows.unresolved = null;
+    for (undos[0..taken]) |*ud| ud.restore();
+    rows.set(exact, handle(u.pre));
+    rows.rollbacks += 1;
+    try submit(rows.x);
+    return passLayerRows(m, ps, joined, li, rows);
+}
+
 /// `runLayers` of a joined forward: one block a layer over every request's rows. With a loop each pass runs on every
 /// request's own rings and selection, and a row enters a pass and takes LoopCD (`Seg.loop_cd`) as its one-row step
-/// does: the `.rows` arm is exact, so the entry and LoopCD run row by row.
+/// does: the `.rows` arm is exact, so the entry and LoopCD run row by row. As in `runLayers`, a pass settles its last
+/// layer before the entry, the LoopCD reference or the coda reads its rows, and before its rings swap back.
 fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows) !void {
     const lp = m.loop orelse {
-        for (0..m.cfg.layers) |li| try buildLayerRows(m, ps, joined, li, rows);
+        for (0..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows);
         return;
     };
     const cs: usize = lp.meta.core_start;
     const ce: usize = lp.meta.core_end;
     defer setLora(m, cs, null, m.cfg.layers - cs);
-    for (0..cs) |li| try buildLayerRows(m, ps, joined, li, rows);
+    for (0..cs) |li| try passLayerRows(m, ps, joined, li, rows);
+    _ = try settleInto(m, &rows.unresolved, &rows.x);
     const anchor_x = handle(rows.x);
     defer _ = mlx.mlx_array_free(anchor_x);
     const anchor_pre = handle(rows.pre);
@@ -5582,7 +5659,9 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
     defer if (cd_ref.ctx != null) {
         _ = mlx.mlx_array_free(cd_ref);
     };
+    defer rows.loop_q = 0;
     for (0..lp.depth) |q| {
+        rows.loop_q = q;
         if (q > 0) {
             const e = lp.entries[lp.meta.entryOf(q) - 1];
             const x = if (e.zero) handle(anchor_x) else blk: {
@@ -5590,14 +5669,15 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
                 defer sc.deinit();
                 break :blk sc.out(try entryApply(&sc, anchor_x, rows.x, e));
             };
-            rows.deinit();
-            rows.* = .{ .x = x, .pre = handle(anchor_pre) };
+            rows.set(x, handle(anchor_pre));
             for (ps, sels) |*p, *sel| sel.put(&p.sh);
         }
         setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
         if (q > 0) for (ps) |*p| swapRings(m, p.st, lp, q);
         defer if (q > 0) for (ps) |*p| swapRings(m, p.st, lp, q);
-        for (cs..ce) |li| try buildLayerRows(m, ps, joined, li, rows);
+        for (cs..ce) |li| try passLayerRows(m, ps, joined, li, rows);
+        // The rings swap back once this pass's last layer is settled: a rebuild after a miss writes the pass's own.
+        _ = try settleInto(m, &rows.unresolved, &rows.x);
         if (cd_at) |at| if (at == q) {
             cd_ref = handle(rows.x);
         };
@@ -5616,7 +5696,7 @@ fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows
         rows.x = x;
     }
     setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
-    for (ce..m.cfg.layers) |li| try buildLayerRows(m, ps, joined, li, rows);
+    for (ce..m.cfg.layers) |li| try passLayerRows(m, ps, joined, li, rows);
 }
 
 /// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows.
@@ -9633,6 +9713,313 @@ test "dsv41 loop: with DSpark, a request's draft, verify round and rollback betw
         // After the rollback every pass's rings stand where the solo run's do: the next joined rows are its steps'.
         try expectJoinedSolo(m, &solo, &joined, &next, &thinks, &(all ++ all));
     };
+}
+
+/// Tests: route speculation on the CPU stream, over the tiny model's own banks, as `dsv41_stream.StqStream` serves it:
+/// each layer's cache map holds `cap` experts; a queued chain reads a pick the map lacks from the next expert's slot,
+/// and the settle reads the picks, puts the missing ones in the map (the oldest out) and gives the exact sum.
+const SpecHook = struct {
+    banks: []BankSet,
+    cfg: *const Config,
+    act: mlx.mlx_dtype,
+    cap: usize,
+    /// Per layer (`experts` each): the slot an expert sits in (-1: not in the map), and the map a queued chain read,
+    /// kept until its settle (`Experts.Queued.map`).
+    live: []i32,
+    snap: []i32,
+    /// Per layer (`cap` each): the experts in the map, oldest first.
+    order: []u16,
+    held: []usize,
+    misses: u64 = 0,
+
+    fn init(m: *Model, cap: usize) !SpecHook {
+        const a = testing.allocator;
+        const L = m.cfg.layers;
+        const E = m.cfg.experts;
+        var h: SpecHook = .{ .banks = m.experts.resident, .cfg = &m.cfg, .act = m.act, .cap = cap, .live = try a.alloc(i32, L * E), .snap = try a.alloc(i32, L * E), .order = try a.alloc(u16, L * cap), .held = try a.alloc(usize, L) };
+        @memset(h.live, -1);
+        @memset(h.held, 0);
+        for (0..L) |li| for (0..cap) |e| h.fill(li, @intCast(e));
+        return h;
+    }
+
+    fn deinit(self: *SpecHook) void {
+        for ([_][]i32{ self.live, self.snap }) |s| testing.allocator.free(s);
+        testing.allocator.free(self.order);
+        testing.allocator.free(self.held);
+    }
+
+    /// Serves `m`'s routed experts until `unhook`.
+    fn hook(self: *SpecHook, m: *Model) void {
+        m.experts = .{ .hook = .{ .ctx = self, .apply = apply, .lease = lease, .release = release, .spec = .{ .can = can, .queue = queue, .settle = settle } } };
+    }
+
+    fn unhook(self: *SpecHook, m: *Model) void {
+        m.experts = .{ .resident = self.banks };
+    }
+
+    fn fill(self: *SpecHook, li: usize, e: u16) void {
+        const E = self.cfg.experts;
+        const live = self.live[li * E ..][0..E];
+        if (live[e] >= 0) return;
+        const order = self.order[li * self.cap ..][0..self.cap];
+        if (self.held[li] == self.cap) {
+            live[order[0]] = -1;
+            std.mem.copyForwards(u16, order[0 .. self.cap - 1], order[1..]);
+            self.held[li] -= 1;
+        }
+        order[self.held[li]] = e;
+        live[e] = @intCast(self.held[li]);
+        self.held[li] += 1;
+    }
+
+    fn sum(self: *SpecHook, sc: *Scope, li: usize, x: A, idx: A, wts: A, shared: ?SharedOp) !A {
+        const y = try routedSum(sc, self.cfg, self.act, x, self.banks[li], idx, wts);
+        return if (shared) |op| sc.add(y, try sc.astype(try op.value(sc, x), .float32)) else y;
+    }
+
+    fn of(ctx: *anyopaque) *SpecHook {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    fn apply(ctx: *anyopaque, sc: *Scope, li: usize, x: A, idx: A, wts: A, _: A, _: A, shared: ?SharedOp) anyerror!A {
+        return of(ctx).sum(sc, li, x, idx, wts, shared);
+    }
+
+    fn lease(ctx: *anyopaque, _: *Scope, li: usize, idx: A) anyerror!Experts.Lease {
+        return .{ .banks = of(ctx).banks[li], .local = idx };
+    }
+
+    fn release(_: *anyopaque) void {}
+
+    fn can(ctx: *anyopaque, li: usize) bool {
+        return li < of(ctx).cfg.layers;
+    }
+
+    fn queue(ctx: *anyopaque, sc: *Scope, li: usize, x: A, idx: A, _: A, wts: A, shared: SharedOp, ride: ?[]const A) anyerror!Experts.Queued {
+        const self = of(ctx);
+        const E = self.cfg.experts;
+        const idx32 = try sc.astype(idx, .int32);
+        if (ride) |r| try submitWith(idx32, r);
+        const snap = self.snap[li * E ..][0..E];
+        @memcpy(snap, self.live[li * E ..][0..E]);
+        const reads = try sc.a.alloc(i32, E);
+        defer sc.a.free(reads);
+        for (reads, snap, 0..) |*o, slot, e| o.* = @intCast(if (slot >= 0) e else (e + 1) % E);
+        const slots = try sc.take(try sc.ints(reads, &.{ci(E)}), idx32, 0);
+        return .{ .out = try self.sum(sc, li, x, slots, wts, shared), .idx = idx32, .map = snap };
+    }
+
+    fn settle(ctx: *anyopaque, sc: *Scope, li: usize, x: A, idx: A, wts: A, shared: SharedOp, map: []const i32, _: exl3.rate_groups.Kept) anyerror!?A {
+        const self = of(ctx);
+        const picks = try sc_mod.hostI32(idx);
+        var held = true;
+        for (picks) |e| held = held and map[@intCast(e)] >= 0;
+        if (held) return null;
+        for (picks) |e| self.fill(li, @intCast(e));
+        self.misses += 1;
+        return try self.sum(sc, li, x, idx, wts, shared);
+    }
+};
+
+/// Tests: joined forwards over `rounds` with route speculation (`spec`) and without (`plain`), every row the bits of its
+/// request's one-row step without it (`solo`); `next` moves on by each solo step's argmax. Returns the layers the
+/// speculating forwards kept and rebuilt.
+fn expectJoinedSpec(m: *Model, solo: []Request, spec: []Request, plain: []Request, next: []u32, thinks: []const bool, rounds: []const []const usize) ![2]u64 {
+    const a = testing.allocator;
+    const V = m.cfg.vocab;
+    var settled: [2]u64 = .{ 0, 0 };
+    defer m.route_spec = true;
+    for (rounds) |round| {
+        var segs: [2][8]Seg = undefined;
+        for (round, 0..) |i, k| for (&segs, [2][]Request{ spec, plain }) |*s, set| {
+            s[k] = .{ .request = &set[i], .ids = next[i .. i + 1], .loop_cd = thinks[i] };
+        };
+        m.route_spec = true;
+        const kept0 = spec_kept;
+        const rebuilt0 = spec_rebuilt;
+        const got = try loopJoined(m, segs[0][0..round.len]);
+        defer a.free(got);
+        settled[0] += spec_kept - kept0;
+        settled[1] += spec_rebuilt - rebuilt0;
+        m.route_spec = false;
+        const flat = try loopJoined(m, segs[1][0..round.len]);
+        defer a.free(flat);
+        try testing.expectEqualSlices(u32, @ptrCast(flat), @ptrCast(got));
+        for (round, 0..) |i, k| {
+            const want = try loopSolo(m, &solo[i], next[i .. i + 1], thinks[i]);
+            defer a.free(want);
+            try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got[k * V ..][0..V]));
+            try testing.expectEqual(solo[i].position(), spec[i].position());
+            next[i] = argmaxRow(want);
+        }
+    }
+    return settled;
+}
+
+test "dsv41 loop: with route speculation, requests joined as rows at ragged positions each get the bits of their own one-row step and of the joined forward without it at T = 2 and 3, LoopCD off and on, through rebuilt layers (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const n = 3;
+    const prompts = [n][]const u32{ ids[0..9], ids[5..19], ids[11..30] };
+    // Request 1 thinks, so only its rows take LoopCD.
+    const thinks = [n]bool{ false, true, false };
+    const rounds = [_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 0 }, &.{1}, &.{ 1, 2 }, &.{ 2, 1, 0 }, &.{ 0, 1 } };
+    // (depth, w, reference, core, rebuild budget): the plain loop and LoopCD from either reference on core [6, 7) with
+    // every LoRA site bound, a core holding an index source, and the default budget, past which a forward stops
+    // queueing and settles before the next layer.
+    const inf = std.math.maxInt(u32);
+    for ([_]struct { usize, f32, loop_mod.CdRef, [2]u32, u32 }{ .{ 2, 0, .prev, .{ 6, 7 }, inf }, .{ 3, 0, .prev, .{ 6, 7 }, inf }, .{ 2, 0.25, .first, .{ 6, 7 }, inf }, .{ 3, 0.25, .prev, .{ 6, 7 }, inf }, .{ 3, 0.25, .prev, .{ 6, 8 }, inf }, .{ 3, 0.25, .prev, .{ 6, 7 }, 3 } }) |arm| {
+        const m = try tinyModel(dir, .{}, cpu);
+        defer m.deinit();
+        var hk = try SpecHook.init(m, 4);
+        defer hk.deinit();
+        hk.hook(m);
+        defer hk.unhook(m);
+        m.route_spec_rebuilds = arm[4];
+        var ex = if (arm[3][1] == 7) try loopTestExport(m, 3, 0.5, true, false, .trainer) else try loopCoreExport(m, arm[3], 3, 0.5);
+        defer ex.deinit();
+        try attachLoop(m, &ex, arm[0]);
+        m.loop.?.cd_omega = arm[1];
+        m.loop.?.cd_ref = arm[2];
+        m.serves_rows = true;
+        var sets: [3][n]Request = @splat(@splat(.{}));
+        defer for (&sets) |*set| for (set) |*r| r.deinit();
+        var next: [n]u32 = undefined;
+        m.route_spec = false;
+        for (0..n) |i| {
+            const want = try loopSolo(m, &sets[0][i], prompts[i], thinks[i]);
+            defer testing.allocator.free(want);
+            next[i] = argmaxRow(want);
+            for (sets[1..]) |*set| testing.allocator.free(try loopSolo(m, &set[i], prompts[i], thinks[i]));
+        }
+        const settled = try expectJoinedSpec(m, &sets[0], &sets[1], &sets[2], &next, &thinks, &rounds);
+        // The joined forwards queued from the map, kept layers and rebuilt others after a pick missed it.
+        try testing.expect(settled[0] > 0 and settled[1] > 0);
+    }
+}
+
+test "dsv41 loop: with route speculation and DSpark, a request's draft, verify round and rollback between joined ticks are its run's without it, and every request's joined rows stay its own steps' bits (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const a = testing.allocator;
+    const ids = try tokens(&sc, &fx);
+    defer a.free(ids);
+    const n = 3;
+    const prompts = [n][]const u32{ ids[2..13], ids[0..22], ids[7..24] };
+    // Request 0 drafts and thinks (LoopCD on its rows); the others decode plain.
+    const thinks = [n]bool{ true, false, false };
+    const all = [_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 1, 0 } };
+    for ([_]usize{ 2, 3 }) |depth| for ([_]usize{ 0, 1 }) |accepted| {
+        const m = try tinyModel(dir, .{ .dspark = true }, cpu);
+        defer m.deinit();
+        var hk = try SpecHook.init(m, 4);
+        defer hk.deinit();
+        hk.hook(m);
+        defer hk.unhook(m);
+        m.route_spec_rebuilds = std.math.maxInt(u32);
+        var ex = try loopTestExport(m, 2, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        try attachLoop(m, &ex, depth);
+        m.loop.?.cd_omega = 0.25;
+        m.serves_rows = true;
+        // Solo: no speculation anywhere; spec: speculation in its joined ticks, draft and verify round alike.
+        var sets: [3][n]Request = @splat(@splat(.{}));
+        defer for (&sets) |*set| for (set) |*r| r.deinit();
+        const solo = &sets[0];
+        const spec = &sets[1];
+        var next: [n]u32 = undefined;
+        m.route_spec = false;
+        for (0..n) |i| {
+            const want = try loopSolo(m, &solo[i], prompts[i], thinks[i]);
+            defer a.free(want);
+            next[i] = argmaxRow(want);
+            for (sets[1..]) |*set| a.free(try loopSolo(m, &set[i], prompts[i], thinks[i]));
+        }
+        var settled = try expectJoinedSpec(m, solo, spec, &sets[2], &next, &thinks, &all);
+        m.route_spec = false;
+        var want_d = try loopDraft(m, &solo[0], next[0]);
+        defer want_d.deinit();
+        m.route_spec = true;
+        var got_d = try loopDraft(m, &spec[0], next[0]);
+        defer got_d.deinit();
+        try expectDraftsEqual(want_d, got_d);
+        var round: [16]u32 = undefined;
+        round[0] = next[0];
+        const B = want_d.ids.len;
+        @memcpy(round[1 .. B + 1], want_d.ids);
+        m.route_spec = false;
+        const want_v = try loopRound(m, &solo[0], round[0 .. B + 1], accepted, true);
+        defer a.free(want_v);
+        m.route_spec = true;
+        const got_v = try loopRound(m, &spec[0], round[0 .. B + 1], accepted, true);
+        defer a.free(got_v);
+        try testing.expectEqualSlices(u32, @ptrCast(want_v), @ptrCast(got_v));
+        // The plain joined set takes the same draft and round without speculation.
+        m.route_spec = false;
+        var plain_d = try loopDraft(m, &sets[2][0], next[0]);
+        plain_d.deinit();
+        a.free(try loopRound(m, &sets[2][0], round[0 .. B + 1], accepted, true));
+        try testing.expectEqual(solo[0].position(), spec[0].position());
+        const V = m.cfg.vocab;
+        next[0] = argmaxRow(want_v[accepted * V ..][0..V]);
+        // After the rollback every pass's rings stand where the run without speculation left them.
+        const more = try expectJoinedSpec(m, solo, spec, &sets[2], &next, &thinks, &(all ++ all));
+        settled[0] += more[0];
+        settled[1] += more[1];
+        try testing.expect(settled[0] > 0 and settled[1] > 0);
+    };
+}
+
+test "dsv41 loop: a joined forward builds its layers in visit order at T = 1..3, each pass of the core after the last and the coda after them (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    for ([_]usize{ 1, 2, 3 }) |depth| {
+        const m = try tinyModel(dir, .{}, cpu);
+        defer m.deinit();
+        var ex = try loopTestExport(m, 3, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        try attachLoop(m, &ex, depth);
+        m.serves_rows = true;
+        var reqs: [2]Request = @splat(.{});
+        defer for (&reqs) |*r| r.deinit();
+        for (&reqs, [_][]const u32{ ids[0..9], ids[4..17] }) |*r, p| testing.allocator.free(try loopSolo(m, r, p, false));
+        var built: std.ArrayList(usize) = .empty;
+        defer built.deinit(testing.allocator);
+        m.visits_built = &built;
+        defer m.visits_built = null;
+        // The visit names a joined layer's prefetch target and its share of the route-spec rebuild budget.
+        const visits = loop_mod.visits(m.loop.?.meta, depth, m.cfg.layers);
+        for (0..2) |t| {
+            built.clearRetainingCapacity();
+            const segs = [2]Seg{ .{ .request = &reqs[0], .ids = ids[20 + t ..][0..1] }, .{ .request = &reqs[1], .ids = ids[25 + t ..][0..1] } };
+            testing.allocator.free(try loopJoined(m, &segs));
+            try testing.expectEqual(visits, built.items.len);
+            for (built.items, 0..) |v, i| try testing.expectEqual(i, v);
+        }
+    }
 }
 
 test "dsv41 loop: LoopCD-Hidden is the f64 reference per (row, stream) in f32, and rounds once to bf16 streams" {
