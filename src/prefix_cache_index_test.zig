@@ -1886,3 +1886,52 @@ test "restoreLogLine: one shape for every arch, the tag aside" {
         try restoreLogLine(&buf, "[prefix]", 8161, 16384, "SSD", 42),
     );
 }
+
+test "prefix_cache_index: restoreSpecSnap resets target cache when clamp fails and poisonUnreadable guards OOB idx" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    // Build a ringed spec snapshot at step=40 with window=16 (base=24, offset=16); clamping to want=4 fails.
+    var src = try KVCache.init(testing.allocator, 1);
+    defer src.deinit();
+    src.swa_ring_window = 16;
+    src.entries[0].ringed = true;
+    src.entries[0].base = 24;
+    src.entries[0].offset = 16;
+    src.entries[0].initialized = true;
+    var kz = mlx.mlx_array_new();
+    var vz = mlx.mlx_array_new();
+    {
+        errdefer _ = mlx.mlx_array_free(kz);
+        errdefer _ = mlx.mlx_array_free(vz);
+        try mlx.check(mlx.mlx_zeros(&kz, &[_]c_int{ 1, 1, 16, 4 }, 4, .float32, s));
+        try mlx.check(mlx.mlx_zeros(&vz, &[_]c_int{ 1, 1, 16, 4 }, 4, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(kz));
+        try mlx.check(mlx.mlx_array_eval(vz));
+    }
+    src.entries[0].keys = @import("mlx_pages.zig").InPlace.adopt(kz, .ring);
+    src.entries[0].values = @import("mlx_pages.zig").InPlace.adopt(vz, .ring);
+    src.step = 40;
+
+    var snap: pc.DflashSnap = .{ .snapshot = try src.snapshot(), .base_pos = 0 };
+    defer snap.deinit();
+
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    dst.swa_ring_window = 16;
+    var base_pos: usize = 99;
+    const got = HotPrefixCache.restoreSpecSnap(&snap, .{ .cache = &dst, .base_pos = &base_pos }, 4, s, "test spec");
+    try testing.expectEqual(@as(?usize, null), got);
+    // Clamp failed -> must leave target cache empty (blind), NOT half-restored at step=40!
+    try testing.expectEqual(@as(usize, 0), dst.step);
+    try testing.expect(!dst.entries[0].initialized);
+
+    // poisonUnreadable must not panic on OOB idx.
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, testing.io, root, "fp-oob", 0, 128);
+    defer tier.deinit();
+    HotPrefixCache.poisonUnreadable(&tier, 5, error.DiskCacheCorruptChunk, 0);
+}

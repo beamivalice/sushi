@@ -63,6 +63,7 @@ pub fn restoreSpecSnap(snap_opt: ?*const DflashSnap, target: ?DflashTarget, matc
     };
     t.cache.truncate(want, s) catch |err| {
         log.warn("  [hot-cache] {s} clamp failed: {s} — starts blind\n", .{ what, @errorName(err) });
+        t.cache.truncate(0, s) catch {};
         return null;
     };
     t.base_pos.* = snap.base_pos;
@@ -371,6 +372,7 @@ pub fn lookupAndRestoreWithMedia(
 /// a coverage miss (no checkpoint, QSA gap) can still serve a shorter prefix, so it stays, and so does an entry
 /// whose restore was refused for memory (`refusals_before`: `mlx.memoryRefusals()` as the restore began).
 pub fn poisonUnreadable(d: *kv_disk_cache.DiskTier, idx: usize, err: anyerror, refusals_before: u64) void {
+    if (idx >= d.entries.items.len) return;
     switch (err) {
         error.MlxError, error.DiskCacheCorruptChunk, error.DiskCacheCorruptRing, error.DiskCacheCorruptSsm => {
             if (mlx.memoryRefusals() != refusals_before) {
@@ -458,7 +460,7 @@ pub fn lookupImpl(
             }
             break :disk;
         }
-        const disk_limit: u32 = @intCast(prompt_ids.len);
+        const disk_limit: u32 = std.math.lossyCast(u32, prompt_ids.len);
         // A ringed cache restores only at a ring file: the chunks hold its other layers alone.
         if (target_cache.swa_ring_window > 0) {
             const ram_eff: usize = if (match) |m| blk: {
@@ -643,6 +645,9 @@ pub fn lookupImpl(
     };
     if (e.ssm_checkpoints) |cps| {
         if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
+            target_cache.truncate(0, s) catch {};
+            rec.reset();
+            target_moe_seq_offset.* = 0;
             return error.QsaHistoryGap;
         }
     }
@@ -777,7 +782,7 @@ pub fn lookupImpl(
         log.info("  [hot-cache] full reuse {d}/{d}, re-forwarding last token\n", .{ matched, prompt_ids.len });
     } else {
         log.info("  [hot-cache] reused {d}/{d} tokens (matched {d}; entry {d}/{d}; lost {d}{s}{s})\n", .{
-            effective_matched,                              prompt_ids.len,                             m.shared, m.idx + 1, self.entries.items.len, m.shared - effective_matched,
+            effective_matched,                              prompt_ids.len,                             m.shared, m.idx + 1, self.entries.items.len, m.shared -| effective_matched,
             if (m.shared > effective_matched) ": " else "", lostReason(e, m.shared, effective_matched),
         });
     }

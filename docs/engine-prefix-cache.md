@@ -13,7 +13,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 | File | Role |
 |---|---|
 | `src/prefix_cache.zig` | Hot prefix cache struct, public types, lifecycle, and method delegations (`--prefix-cache-mem`, `max_kv_tokens` eviction) |
-| `src/prefix_cache_index.zig`, `src/prefix_cache_evict.zig`, `src/prefix_cache_commit.zig` | Hot prefix cache focused modules: RAM lookup/restore & digests; takeover/checkout, trim math & eviction; commit, SSD spill/flush & checkpoint donors |
+| `src/prefix_cache_index.zig`, `src/prefix_cache_evict.zig`, `src/prefix_cache_commit.zig` | Hot prefix cache focused modules: RAM lookup/restore (resetting target cache on failed spec clamp or `QsaHistoryGap`) & digests; takeover/checkout, trim math (skipping released checkpoints on all arms, strict reclaim progress) & eviction; commit, SSD spill/flush & checkpoint donors |
 | `src/kv_disk_cache.zig` | SSD tier struct, public types, lifecycle, and method delegations (`--prefix-cache-disk`) |
 | `src/kv_disk_restore.zig`, `src/kv_disk_persist.zig`, `src/kv_disk_index.zig` | SSD tier focused modules: lookup & restore; commit/chunk/sidecar/ring/held persistence & donor linking; manifest/scan, poisoning & budget/GC/cut |
 | `src/safetensors.zig` | Native Zig safetensors header/tensor reader and writer directly to/from Cooler Metal buffers or MLX arrays |

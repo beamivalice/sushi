@@ -2355,3 +2355,43 @@ test "a donated checkout names the bytes its slot now holds; a share names none"
     hc.releaseCheckout(0xA11CE, "test");
     try testing.expectEqual(@as(u64, 0), hc.donatedBytes(0xA11CE));
 }
+
+test "prefix_cache_evict: trimLenBillingAllLower skips released checkpoints and trimLenForBudgetPure guards slice bounds" {
+    var l0 = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+    const cps = [_]trunk_mod.SSMCheckpoint{
+        .{ .pos = 512, .layers = &l0 },
+        .{ .pos = 1024, .layers = &.{}, .released_bytes = 4096 },
+    };
+    try testing.expectEqual(@as(?usize, 512), HotPrefixCache.trimLenBillingAllLower(1 << 30, 1024, 1, &cps));
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.trimLenForBudgetPure(1 << 30, 1024, 1, &.{ 512, 1024 }, &.{10}, .min_span_recency, null));
+}
+
+test "prefix_cache_evict: trimVictim handles empty ssm_checkpoints slice without underflow" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.qsa_history_required = true;
+
+    var slot = try KVCache.init(testing.allocator, 1);
+    defer slot.deinit();
+    try testFillCache(&slot, s, 1, 600);
+    var snap = try slot.snapshot();
+    errdefer snap.deinit();
+    const snap_bytes = HotPrefixCache.snapshotBytes(&snap);
+    const toks = try testing.allocator.alloc(u32, 600);
+    for (toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    try hc.entries.append(testing.allocator, .{
+        .tokens = toks,
+        .has_tools = false,
+        .snapshot = snap,
+        .last_used = 1,
+        .quant_config = slot.config,
+        .kv_bytes = snap_bytes,
+        .ssm_checkpoints = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 0),
+        .ssm_bytes = 0,
+    });
+    hc.current_kv_bytes = snap_bytes;
+    const why = hc.trimVictim(0, "test", snap_bytes / 2);
+    try testing.expect(why != null);
+}
