@@ -1,7 +1,8 @@
 // Sushi Cooler SIMD floating-point quantized kernels — instantiates MLX's
 // MIT-licensed fp_quantized.h (Copyright (c) 2025-2026 Apple Inc., see NOTICE)
-// for mxfp4/mxfp8 products and mxfp4/mxfp8/nvfp4 dequantize in
-// src/tensor/{stock,quantized}.zig.
+// for half-precision mxfp4/mxfp8 products (mxfp8 keeps batch_1 for DS41 wo_a;
+// mxfp4 is batch_0 only; no gather_qmm_t; no nvfp4) and f32/f16/bf16
+// mxfp4/mxfp8 dequantize in src/tensor/{stock,quantized}.zig.
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
@@ -49,43 +50,49 @@
       #mode "_dequantize_" #type "_gs_" #group_size "_b_" #bits "_hgs_" #hgs,                            \
       fp_dequantize, type, group_size, bits, hgs)
 
-#define instantiate_fp_wide_wrap(mode, type, nv, group_size, bits) \
-  instantiate_fp_wide(mode, type, nv, 16, group_size, bits, 0)     \
-  instantiate_fp_wide(mode, type, nv, 16, group_size, bits, 1)
-
-#define instantiate_mx_mode(type, mode, group_size, bits)                             \
-  instantiate_fp_dequantize(type, mode, group_size, bits, false)                      \
+#define instantiate_mx_mode_batch0(type, mode, group_size, bits)                      \
   instantiate_fp_single(mode, gather_qmv_fast, type, group_size, bits)                \
   instantiate_fp_single(mode, gather_qmv, type, group_size, bits)                     \
-  instantiate_fp_batched(mode, qmv_fast, type, 1, group_size, bits)                   \
   instantiate_fp_batched(mode, qmv_fast, type, 0, group_size, bits)                   \
-  instantiate_fp_batched(mode, qmv, type, 1, group_size, bits)                        \
   instantiate_fp_batched(mode, qmv, type, 0, group_size, bits)                        \
-  instantiate_fp_quad(mode, type, 64, 1, group_size, bits)                            \
   instantiate_fp_quad(mode, type, 64, 0, group_size, bits)                            \
-  instantiate_fp_quad(mode, type, 128, 1, group_size, bits)                           \
   instantiate_fp_quad(mode, type, 128, 0, group_size, bits)                           \
-  instantiate_fp_wide_wrap(mode, type, 2, group_size, bits)                           \
-  instantiate_fp_wide_wrap(mode, type, 3, group_size, bits)                           \
-  instantiate_fp_wide_wrap(mode, type, 4, group_size, bits)                           \
-  instantiate_fp_wide_wrap(mode, type, 5, group_size, bits)                           \
+  instantiate_fp_wide(mode, type, 2, 16, group_size, bits, 0)                         \
+  instantiate_fp_wide(mode, type, 3, 16, group_size, bits, 0)                         \
+  instantiate_fp_wide(mode, type, 4, 16, group_size, bits, 0)                         \
+  instantiate_fp_wide(mode, type, 5, 16, group_size, bits, 0)                         \
   instantiate_fp_aligned(mode, qmm_t_splitk, type, true, group_size, bits)            \
   instantiate_fp_aligned(mode, qmm_t_splitk, type, false, group_size, bits)           \
-  instantiate_fp_aligned(mode, gather_qmm_t, type, true, group_size, bits)            \
-  instantiate_fp_aligned(mode, gather_qmm_t, type, false, group_size, bits)           \
-  instantiate_fp_aligned_batched(mode, qmm_t, type, true, 1, group_size, bits)        \
   instantiate_fp_aligned_batched(mode, qmm_t, type, true, 0, group_size, bits)        \
-  instantiate_fp_aligned_batched(mode, qmm_t, type, false, 1, group_size, bits)       \
   instantiate_fp_aligned_batched(mode, qmm_t, type, false, 0, group_size, bits)       \
   instantiate_fp_gather_rhs_nt(mode, type, group_size, bits)
 
-#define instantiate_fp_types(type)                          \
-  instantiate_mx_mode(type, mxfp8, 32, 8)                   \
-  instantiate_mx_mode(type, mxfp4, 32, 4)                   \
-  instantiate_fp_dequantize(type, nvfp4, 16, 4, false)      \
-  instantiate_fp_dequantize(type, nvfp4, 16, 4, true)
+// Batched weight (batch_1) kept only for mxfp8 (DeepSeek-V4.1 grouped wo_a).
+#define instantiate_mx_mode_batch1(type, mode, group_size, bits)                      \
+  instantiate_fp_batched(mode, qmv_fast, type, 1, group_size, bits)                   \
+  instantiate_fp_batched(mode, qmv, type, 1, group_size, bits)                        \
+  instantiate_fp_quad(mode, type, 64, 1, group_size, bits)                            \
+  instantiate_fp_quad(mode, type, 128, 1, group_size, bits)                           \
+  instantiate_fp_wide(mode, type, 2, 16, group_size, bits, 1)                         \
+  instantiate_fp_wide(mode, type, 3, 16, group_size, bits, 1)                         \
+  instantiate_fp_wide(mode, type, 4, 16, group_size, bits, 1)                         \
+  instantiate_fp_wide(mode, type, 5, 16, group_size, bits, 1)                         \
+  instantiate_fp_aligned_batched(mode, qmm_t, type, true, 1, group_size, bits)        \
+  instantiate_fp_aligned_batched(mode, qmm_t, type, false, 1, group_size, bits)
 
-instantiate_fp_types(float)
-instantiate_fp_types(bfloat16_t)
-instantiate_fp_types(float16_t)
+#define instantiate_fp_dequant_types(type)                  \
+  instantiate_fp_dequantize(type, mxfp8, 32, 8, false)      \
+  instantiate_fp_dequantize(type, mxfp4, 32, 4, false)
+
+#define instantiate_fp_matmul_types(type)                   \
+  instantiate_mx_mode_batch0(type, mxfp8, 32, 8)            \
+  instantiate_mx_mode_batch1(type, mxfp8, 32, 8)            \
+  instantiate_mx_mode_batch0(type, mxfp4, 32, 4)
+
+instantiate_fp_dequant_types(float)
+instantiate_fp_dequant_types(bfloat16_t)
+instantiate_fp_dequant_types(float16_t)
+
+instantiate_fp_matmul_types(bfloat16_t)
+instantiate_fp_matmul_types(float16_t)
 // clang-format on

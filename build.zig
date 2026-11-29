@@ -1631,18 +1631,12 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "-mmacosx-version-min=26.2",
     };
     const mlx_whole_files = [_][]const u8{
-        "arg_reduce",
-        "conv",
         "dot",
         "gather_mm_offsets",
-        "layer_norm",
         "logsumexp",
-        "random",
-        "rms_norm",
-        "rope",
         "softmax",
     };
-    // Heaviest static stock units first so `quantized` and `quantized_nax` (~13.5s each) start immediately at t=0
+    // Heaviest static stock units first so `quantized` and `quantized_nax` start immediately at t=0
     // in parallel with compiling `gen-metallib`, avoiding tail stragglers on 3–4 core CI runners.
     const sushi_units = [_][]const u8{
         "quantized",
@@ -1662,8 +1656,14 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "sdpa_vector",
         "reduce",
         "unary",
+        "arg_reduce",
+        "rope",
+        "layer_norm",
+        "rms_norm",
         "steel_attention",
         "steel_conv",
+        "conv",
+        "random",
     };
     // Post-FC rebalanced unit layout: heaviest generated shards FIRST so Zig schedules them on P-cores immediately
     // after `gen-metallib`, while collapsing shrunk post-FC units (`exl3_fz_simd` 5->3, `exl3_simd` 3->1,

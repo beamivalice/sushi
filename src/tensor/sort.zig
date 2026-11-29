@@ -180,16 +180,15 @@ fn multiBlock(t: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bo
 }
 
 /// `SearchSorted`: for each of `values`, where it goes in the sorted 1-D `seq`, after (`right`) or before the
-/// elements equal to it.
+/// elements equal to it. Only `float32` with `right == true` (`random.inverseCdf`) is compiled into `sushi.metallib`.
 pub fn searchSorted(seq: *Tensor, values_in: *Tensor, right: bool) Error!*Tensor {
-    if (seq.ndim != 1 or seq.dtype != values_in.dtype or !sortable(seq.dtype) or seq.size() == 0 or seq.size() > std.math.maxInt(u32)) return core.refusing("a search of other than one sorted, non-empty axis of the values' dtype under 2^32 elements", error.TensorUnsupported);
+    if (seq.ndim != 1 or seq.dtype != values_in.dtype or seq.dtype != .float32 or !right or seq.size() == 0 or seq.size() > std.math.maxInt(u32)) return core.refusing("searchSorted is only ported for 1-D non-empty float32 with right=true under 2^32 elements", error.TensorUnsupported);
     const values = try ops.contiguous(values_in);
     defer core.release(values);
     const out = try core.fresh(.uint32, values.dims());
     errdefer core.release(out);
     if (out.size() == 0) return out;
-    var buf: [96]u8 = undefined;
-    const k = try stock.kernel(try stock.named(&buf, "searchsorted_{s}_{s}", .{ try stock.typeName(seq.dtype), if (right) "right" else "left" }));
+    const k = try stock.kernel("searchsorted_float32_right");
     const p = try core.pass();
     p.pipeline(k);
     core.bind(p, seq, 0);

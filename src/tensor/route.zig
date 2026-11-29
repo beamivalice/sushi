@@ -1120,7 +1120,7 @@ fn unaryAsMlx(comptime op: ops.Unary, x: *Tensor) core.Error!*Tensor {
                 return ops.unary(op, t);
             }
         }.g)(x),
-        .abs, .floor => if (!dtype_rule.isFloat(x.dtype)) return stock.unaryOf(if (op == .abs) "Abs" else "Floor", .all, x),
+        .abs, .floor => if (!dtype_rule.isFloat(x.dtype)) return stock.unaryOf(if (op == .abs) "Abs" else "Floor", .non_float, x),
         .negative => if (x.dtype == .bool_) return core.refusing("negative of a bool, which MLX refuses", error.TensorDtype),
         .square => {},
     }
@@ -1726,7 +1726,7 @@ fn lowest(dtype: mlx.mlx_dtype) f32 {
 }
 
 pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: mlx.mlx_optional_int, bits: mlx.mlx_optional_int, mode: [*:0]const u8, global_scale: A, dtype: mlx.mlx_optional_dtype, _: S) c_int {
-    const what = std.meta.stringToEnum(stock.QuantMode, std.mem.span(mode)) orelse return fail("dequantize", core.refusing("a mode MLX does not name", error.TensorUnsupported));
+    const what = std.meta.stringToEnum(stock.QuantMode, std.mem.span(mode)) orelse return fail("dequantize", core.refusing("a mode other than affine, mxfp4 and mxfp8 (nvfp4) is not ported", error.TensorUnsupported));
     const tw = core.take(w) catch |e| return fail("dequantize", e);
     defer core.release(tw);
     const ts = core.take(scales) catch |e| return fail("dequantize", e);
@@ -1737,7 +1737,6 @@ pub fn mlx_dequantize(res: *A, w: A, scales: A, biases: A, group_size: mlx.mlx_o
     defer if (tg) |t| core.release(t);
     const group = widthOf(group_size, switch (what) {
         .affine => 64,
-        .nvfp4 => 16,
         .mxfp4, .mxfp8 => 32,
     }) orelse return negativeWidth("dequantize");
     const width = widthOf(bits, if (what == .mxfp8) 8 else 4) orelse return negativeWidth("dequantize");
@@ -6050,15 +6049,56 @@ fn expectMx(comptime mode: [:0]const u8, comptime bits: c_int, dims: []const c_i
     var elems: usize = 1;
     for (dims) |d| elems *= @intCast(d);
     const k: usize = @intCast(dims[dims.len - 1]);
-    const x = if (dtype == .float32) blk: {
-        const v = try rampBuf(f32, elems, 4, -2);
-        defer std.testing.allocator.free(v);
-        break :blk hostArray(f32, v, dims, .float32);
-    } else try bf16Array(elems, dims, 4, -2);
+    const x = try floatArray(elems, dims, 4, -2, dtype);
     defer _ = mlx.mlx_array_free(x);
     const wt = try MxWeight.make(batch, n, k, bits);
     defer wt.free();
     try expectSameLayout(mxProduct(mode, bits).product, &.{ x, wt.w, wt.scales });
+}
+
+/// Runs `build` on both MLX and the engine, requiring identical shape, `.float32` dtype, and
+/// `|got - want| <= atol + rtol * max(|want|)` for every element (handles FP32 reduction-order
+/// rounding under cancellation on wide dot products).
+fn expectCloseF32(comptime build: anytype, inputs: []const A, atol: f32, rtol: f32) !void {
+    try mlx.requireGpu();
+    const was = enabled;
+    enabled = true;
+    defer enabled = was;
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    var out: [2]A = undefined;
+    for ([_]S{ gpu, core.stream() }, &out) |s, *o| {
+        const built = try build(s, inputs);
+        defer _ = mlx.mlx_array_free(built);
+        o.* = .{};
+        try mlx.check(mlx.mlx_contiguous(o, built, false, s));
+        try mlx.check(mlx.mlx_array_eval(o.*));
+    }
+    defer for (out) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    try t_std.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(out[0]));
+    try t_std.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(out[1]));
+    try t_std.expectEqualSlices(c_int, mlx.getShape(out[0]), mlx.getShape(out[1]));
+    const n = mlx.mlx_array_size(out[0]);
+    const want = mlx.mlx_array_data_float32(out[0]).?[0..n];
+    const got = mlx.mlx_array_data_float32(out[1]).?[0..n];
+    var max_mag: f32 = 0;
+    for (want) |w| max_mag = @max(max_mag, @abs(w));
+    const limit = atol + rtol * max_mag;
+    var worst_diff: f32 = 0;
+    var worst_want: f32 = 0;
+    var ok = true;
+    for (want, got) |w, g| {
+        const d = @abs(w - g);
+        if (!(d <= limit)) ok = false;
+        if (!(d <= worst_diff)) {
+            worst_diff = d;
+            worst_want = w;
+        }
+    }
+    errdefer std.debug.print("expectCloseF32 worst diff {e:.3} at want {e:.3} > limit {e:.3} (max_mag {e:.3})\n", .{ worst_diff, worst_want, limit, max_mag });
+    try t_std.expect(ok);
 }
 
 test "engine quantized matmul takes rows given as any number of axes MLX takes, at split-K's plan and the vector one" {
@@ -6090,13 +6130,138 @@ test "engine quantized matmul in the mx modes gives MLX's bytes at every plan ML
     for (one) |c| try expectMx("mxfp8", 8, &.{ c[0], c[1] }, 1, @intCast(c[2]), .bfloat16);
     for ([_][3]c_int{ .{ 1, 5120, 1280 }, .{ 4, 2304, 5120 }, .{ 13, 5120, 2304 }, .{ 300, 2304, 5120 } }) |c|
         try expectMx("mxfp4", 4, &.{ c[0], c[1] }, 1, @intCast(c[2]), .bfloat16);
-    // Rows given as leading axes against one weight, and f32 rows on TF32 tiles.
+    // Rows given as leading axes against one weight, and f16 rows on vector & NAX tiles.
     try expectMx("mxfp8", 8, &.{ 1, 1, 5120 }, 1, 1280, .bfloat16);
     try expectMx("mxfp8", 8, &.{ 2, 3, 5120 }, 1, 1280, .bfloat16);
-    try expectMx("mxfp8", 8, &.{ 1, 5120 }, 1, 1280, .float32);
-    try expectMx("mxfp8", 8, &.{ 300, 5120 }, 1, 1280, .float32);
-    // The grouped output projection: one weight a group, as qmv_fast, qmv_wide and the NAX tiles.
+    try expectMx("mxfp8", 8, &.{ 1, 5120 }, 1, 1280, .float16);
+    try expectMx("mxfp8", 8, &.{ 300, 5120 }, 1, 1280, .float16);
+    // The grouped output projection: one weight a group, as qmv_fast, qmv_wide and the NAX tiles (bf16 & f16).
     for ([_]c_int{ 1, 4, 40, 300 }) |rows| try expectMx("mxfp8", 8, &.{ 8, rows, 4096 }, 8, 1024, .bfloat16);
+    try expectMx("mxfp8", 8, &.{ 8, 4, 4096 }, 8, 1024, .float16);
+}
+
+test "engine quantized matmul handles 3-D non-contiguous x against 2-D weights via batch_0 and float32 via dequant+matmul" {
+    try mlx.requireGpu();
+    const was = enabled;
+    enabled = true;
+    defer enabled = was;
+
+    // 1. Sliced (strided outer axis) and transposed 3-D x against 2-D affine, mxfp4, and mxfp8 weights:
+    //    must match contiguous x on the engine bit-for-bit and match MLX numerically.
+    const base = try bf16Array(3 * 5 * 256, &.{ 3, 5, 256 }, 4, -2);
+    defer _ = mlx.mlx_array_free(base);
+    const aw = try AffineWeight.make(1, 128, 256, 4, 64, .bfloat16);
+    defer aw.free();
+    const mw4 = try MxWeight.make(1, 128, 256, 4);
+    defer mw4.free();
+    const mw8 = try MxWeight.make(1, 128, 256, 8);
+    defer mw8.free();
+
+    const NonContig = struct {
+        fn makeView(comptime transposed: bool, comptime make_contig: bool, s: S, x: A) !A {
+            var view: A = .{};
+            if (!make_contig) {
+                errdefer _ = mlx.mlx_array_free(view);
+                if (transposed) {
+                    try mlx.check(mlx.mlx_transpose_axes(&view, x, &[_]c_int{ 1, 0, 2 }, 3, s));
+                } else {
+                    try mlx.check(mlx.mlx_slice(&view, x, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 3, 4, 256 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+                }
+                return view;
+            }
+            defer _ = mlx.mlx_array_free(view);
+            if (transposed) {
+                try mlx.check(mlx.mlx_transpose_axes(&view, x, &[_]c_int{ 1, 0, 2 }, 3, s));
+            } else {
+                try mlx.check(mlx.mlx_slice(&view, x, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 3, 4, 256 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            }
+            var contig: A = .{};
+            errdefer _ = mlx.mlx_array_free(contig);
+            try mlx.check(mlx.mlx_contiguous(&contig, view, false, s));
+            return contig;
+        }
+        fn runAffine(comptime transposed: bool, comptime make_contig: bool) fn (S, []const A) anyerror!A {
+            return struct {
+                fn f(s: S, in: []const A) !A {
+                    const view = try makeView(transposed, make_contig, s, in[0]);
+                    defer _ = mlx.mlx_array_free(view);
+                    var o: A = .{};
+                    try mlx.check(mlx.mlx_quantized_matmul(&o, view, in[1], in[2], in[3], true, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", s));
+                    return o;
+                }
+            }.f;
+        }
+        fn runMx(comptime mode: [:0]const u8, comptime bits: c_int, comptime transposed: bool, comptime make_contig: bool) fn (S, []const A) anyerror!A {
+            return struct {
+                fn f(s: S, in: []const A) !A {
+                    const view = try makeView(transposed, make_contig, s, in[0]);
+                    defer _ = mlx.mlx_array_free(view);
+                    var o: A = .{};
+                    try mlx.check(mlx.mlx_quantized_matmul(&o, view, in[1], in[2], .{}, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(bits), mode, s));
+                    return o;
+                }
+            }.f;
+        }
+        fn verify(comptime build_nc: anytype, comptime build_c: anytype, in: []const A) !void {
+            const g_s = mlx.gpuStream();
+            defer _ = mlx.mlx_stream_free(g_s);
+            const raw_mlx = try build_nc(g_s, in);
+            defer _ = mlx.mlx_array_free(raw_mlx);
+            const raw_eng = try build_nc(core.stream(), in);
+            defer _ = mlx.mlx_array_free(raw_eng);
+            const raw_eng_c = try build_c(core.stream(), in);
+            defer _ = mlx.mlx_array_free(raw_eng_c);
+
+            // Bit-exact against contiguous 3-D input on the engine.
+            var eng_b: A = .{};
+            defer _ = mlx.mlx_array_free(eng_b);
+            try mlx.check(mlx.mlx_contiguous(&eng_b, raw_eng, false, core.stream()));
+            try mlx.check(mlx.mlx_array_eval(eng_b));
+            var eng_cb: A = .{};
+            defer _ = mlx.mlx_array_free(eng_cb);
+            try mlx.check(mlx.mlx_contiguous(&eng_cb, raw_eng_c, false, core.stream()));
+            try mlx.check(mlx.mlx_array_eval(eng_cb));
+            try t_std.expectEqualSlices(c_int, mlx.getShape(eng_cb), mlx.getShape(eng_b));
+            const nbytes = mlx.mlx_array_size(eng_b) * mlx.mlx_array_itemsize(eng_b);
+            try t_std.expectEqualSlices(u8, mlx.mlx_array_data_uint8(eng_cb).?[0..nbytes], mlx.mlx_array_data_uint8(eng_b).?[0..nbytes]);
+
+            // Numerical parity against MLX on the same non-contiguous 3-D view.
+            var f_mlx: A = .{};
+            defer _ = mlx.mlx_array_free(f_mlx);
+            try mlx.check(mlx.mlx_astype(&f_mlx, raw_mlx, .float32, g_s));
+            try mlx.check(mlx.mlx_array_eval(f_mlx));
+            var f_eng: A = .{};
+            defer _ = mlx.mlx_array_free(f_eng);
+            try mlx.check(mlx.mlx_astype(&f_eng, raw_eng, .float32, core.stream()));
+            try mlx.check(mlx.mlx_array_eval(f_eng));
+            try t_std.expectEqualSlices(c_int, mlx.getShape(f_mlx), mlx.getShape(f_eng));
+            const n = mlx.mlx_array_size(f_mlx);
+            const want = mlx.mlx_array_data_float32(f_mlx).?[0..n];
+            const got = mlx.mlx_array_data_float32(f_eng).?[0..n];
+            var worst: f32 = 0;
+            for (want, got) |w, g| worst = @max(worst, @abs(w - g));
+            try t_std.expect(worst <= 0.125);
+        }
+    };
+    inline for (.{ false, true }) |tr| {
+        try NonContig.verify(NonContig.runAffine(tr, false), NonContig.runAffine(tr, true), &.{ base, aw.w, aw.scales, aw.biases });
+        try NonContig.verify(NonContig.runMx("mxfp4", 4, tr, false), NonContig.runMx("mxfp4", 4, tr, true), &.{ base, mw4.w, mw4.scales });
+        try NonContig.verify(NonContig.runMx("mxfp8", 8, tr, false), NonContig.runMx("mxfp8", 8, tr, true), &.{ base, mw8.w, mw8.scales });
+    }
+
+    // 2. float32 quantized_matmul (affine, mxfp4, mxfp8 2-D and batched 3-D): served via dequantize(f32)+matmul.
+    const x32 = try floatArray(4 * 256, &.{ 4, 256 }, 4, -2, .float32);
+    defer _ = mlx.mlx_array_free(x32);
+    const aw32 = try AffineWeight.make(1, 128, 256, 8, 64, .float32);
+    defer aw32.free();
+    try expectCloseF32(affineProduct(64, 8).product, &.{ x32, aw32.w, aw32.scales, aw32.biases }, 1e-3, 1e-5);
+    try expectCloseF32(mxProduct("mxfp4", 4).product, &.{ x32, mw4.w, mw4.scales }, 1e-3, 1e-5);
+    try expectCloseF32(mxProduct("mxfp8", 8).product, &.{ x32, mw8.w, mw8.scales }, 1e-3, 1e-5);
+    const x32b = try floatArray(4 * 3 * 256, &.{ 4, 3, 256 }, 4, -2, .float32);
+    defer _ = mlx.mlx_array_free(x32b);
+    const mw8b = try MxWeight.make(4, 128, 256, 8);
+    defer mw8b.free();
+    try expectCloseF32(mxProduct("mxfp8", 8).product, &.{ x32b, mw8b.w, mw8b.scales }, 1e-3, 1e-5);
 }
 
 fn gatherProduct(comptime sorted: bool) type {
@@ -6115,11 +6280,7 @@ fn expectGather(dims: []const c_int, e: usize, n: usize, ids: []const u32, id_di
     var elems: usize = 1;
     for (dims) |d| elems *= @intCast(d);
     const k: usize = @intCast(dims[dims.len - 1]);
-    const x = if (dtype == .float32) blk: {
-        const v = try rampBuf(f32, elems, 4, -2);
-        defer std.testing.allocator.free(v);
-        break :blk hostArray(f32, v, dims, .float32);
-    } else try bf16Array(elems, dims, 4, -2);
+    const x = try floatArray(elems, dims, 4, -2, dtype);
     defer _ = mlx.mlx_array_free(x);
     const wt = try MxWeight.make(e, n, k, 4);
     defer wt.free();
@@ -6197,11 +6358,8 @@ test "engine gather_qmm in mxfp4 gives MLX's bytes at the routed experts' plans:
     const tiny = try expertIds(48, 8, true);
     defer a.free(tiny);
     try expectGather(&.{ 48, 1, 128 }, 8, 128, tiny, &.{48}, true, .bfloat16);
-    try expectGather(&.{ 48, 1, 128 }, 8, 100, tiny, &.{48}, true, .float32);
+    try expectGather(&.{ 48, 1, 128 }, 8, 100, tiny, &.{48}, true, .float16);
     try expectGather(&.{ 20, 1, 128 }, 8, 128, tiny[0..20], &.{20}, true, .bfloat16);
-    // Many rows a pick: the NAX tiles, and the SIMD tiles where K is not whole 64s.
-    try expectGather(&.{ 2, 64, 5120 }, 8, 256, six[0..2], &.{2}, false, .bfloat16);
-    try expectGather(&.{ 2, 40, 160 }, 8, 96, six[0..2], &.{2}, false, .bfloat16);
 }
 
 /// How a test's dense expert bank reaches `gather_mm`: as stored `[e, k, n]`, as the transposed view of a stored
@@ -6318,11 +6476,25 @@ test "engine quantized products refuse by name and reason what MLX takes and the
     defer _ = mlx.mlx_array_free(x);
     const x3 = try bf16Array(8 * 128, &.{ 1, 8, 128 }, 1, 0);
     defer _ = mlx.mlx_array_free(x3);
+    const x4b = try bf16Array(4 * 8 * 128, &.{ 4, 8, 128 }, 1, 0);
+    defer _ = mlx.mlx_array_free(x4b);
+    const x2b = try bf16Array(2 * 8 * 128, &.{ 2, 8, 128 }, 1, 0);
+    defer _ = mlx.mlx_array_free(x2b);
+    const x_g_f32 = try floatArray(2 * 1 * 128, &.{ 2, 1, 128 }, 1, 0, .float32);
+    defer _ = mlx.mlx_array_free(x_g_f32);
+    const x_g_multi = try bf16Array(2 * 4 * 128, &.{ 2, 4, 128 }, 1, 0);
+    defer _ = mlx.mlx_array_free(x_g_multi);
     const wt = try MxWeight.make(1, 64, 128, 8);
     defer wt.free();
+    const wt8b = try MxWeight.make(4, 64, 128, 8);
+    defer wt8b.free();
     const wt4 = try MxWeight.make(4, 64, 128, 4);
     defer wt4.free();
-    const ids64 = try castByMlx(hostArray(u32, &.{ 0, 1 }, &.{2}, .uint32), .int64);
+    const aw2 = try AffineWeight.make(2, 64, 128, 4, 64, .bfloat16);
+    defer aw2.free();
+    const ids32 = hostArray(u32, &.{ 0, 1 }, &.{2}, .uint32);
+    defer _ = mlx.mlx_array_free(ids32);
+    const ids64 = try castByMlx(ids32, .int64);
     defer _ = mlx.mlx_array_free(ids64);
     var o: A = .{};
     defer if (o.ctx != null) {
@@ -6332,11 +6504,28 @@ test "engine quantized products refuse by name and reason what MLX takes and the
     const before = refusals;
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, false, opt(32), opt(8), "mxfp8", s), "quantized_matmul", "not transposed");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, true, opt(16), opt(4), "nvfp4", s), "quantized_matmul", "nvfp4");
+    try expectRefused(mlx.mlx_dequantize(&o, wt4.w, wt4.scales, .{}, opt(16), opt(4), "nvfp4", .{}, .{}, s), "dequantize", "nvfp4");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, true, opt(-32), opt(8), "mxfp8", s), "quantized_matmul", "group size");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, true, opt(32), opt(-8), "mxfp8", s), "quantized_matmul", "group size");
-    try expectRefused(mlx.mlx_quantized_matmul(&o, x3, wt4.w, wt4.scales, .{}, true, opt(32), opt(4), "mxfp4", s), "quantized_matmul", "batch");
+    try expectRefused(mlx.mlx_quantized_matmul(&o, x3, wt8b.w, wt8b.scales, .{}, true, opt(32), opt(8), "mxfp8", s), "quantized_matmul", "batch axes");
+    try expectRefused(mlx.mlx_quantized_matmul(&o, x4b, wt4.w, wt4.scales, .{}, true, opt(32), opt(4), "mxfp4", s), "quantized_matmul", "mxfp8");
+    try expectRefused(mlx.mlx_quantized_matmul(&o, x2b, aw2.w, aw2.scales, aw2.biases, true, opt(64), opt(4), "affine", s), "quantized_matmul", "mxfp8");
     try expectRefused(mlx.mlx_gather_qmm(&o, x, wt4.w, wt4.scales, .{}, .{}, ids64, true, opt(32), opt(4), "mxfp4", false, s), "gather_qmm", "int32 or uint32");
-    try t_std.expectEqual(before + 6, refusals);
+    try expectRefused(mlx.mlx_gather_qmm(&o, x_g_f32, wt4.w, wt4.scales, .{}, .{}, ids32, true, opt(32), opt(4), "mxfp4", false, s), "gather_qmm", "float32");
+    try expectRefused(mlx.mlx_gather_qmm(&o, x_g_multi, wt4.w, wt4.scales, .{}, .{}, ids32, true, opt(32), opt(4), "mxfp4", false, s), "gather_qmm", "multi-row");
+    try t_std.expectEqual(before + 11, refusals);
+
+    // Phase 1 searchSorted: only float32 with right=true is compiled.
+    const seq_f32 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
+    defer core.release(seq_f32);
+    const val_f32 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{2.5}), .float32, &.{1});
+    defer core.release(val_f32);
+    try t_std.expectError(error.TensorUnsupported, sorting.searchSorted(seq_f32, val_f32, false));
+    const seq_i32 = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ 1, 2, 3, 4 }), .int32, &.{4});
+    defer core.release(seq_i32);
+    const val_i32 = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{2}), .int32, &.{1});
+    defer core.release(val_i32);
+    try t_std.expectError(error.TensorUnsupported, sorting.searchSorted(seq_i32, val_i32, true));
 }
 
 /// A call `got` the engine refused: its latched message names `op` and the reason `why`, and the refusal is counted.
@@ -7993,6 +8182,7 @@ test "engine entries apply MLX's dtype rules: every unary op, sum, cumsum, slice
         }
     }
     // The affine product with x and the scales/biases in mixed float dtypes: MLX promotes the pair.
+    // Same-dtype bf16/f16 pairs match MLX byte-for-byte; pairs that promote to f32 run via dequant+matmul.
     const codes = try rampBuf(u32, 64 * 128 * 4 / 32, 4.0e9, 0);
     defer std.testing.allocator.free(codes);
     const w = hostArray(u32, codes, &.{ 64, 128 * 4 / 32 }, .uint32);
@@ -8011,10 +8201,17 @@ test "engine entries apply MLX's dtype rules: every unary op, sum, cumsum, slice
         defer _ = mlx.mlx_array_free(sc);
         const bi = try castByMlx(bi32, sd[1]);
         defer _ = mlx.mlx_array_free(bi);
-        expectAsMlx(B.qmm, &.{ xq, w, sc, bi }) catch |e| {
-            std.debug.print("quantized_matmul x {s} scales {s}: {s}\n", .{ xd[0], sd[0], @errorName(e) });
-            named_failures += 1;
-        };
+        if (xd[1] == sd[1] and xd[1] != .float32) {
+            expectAsMlx(B.qmm, &.{ xq, w, sc, bi }) catch |e| {
+                std.debug.print("quantized_matmul x {s} scales {s}: {s}\n", .{ xd[0], sd[0], @errorName(e) });
+                named_failures += 1;
+            };
+        } else {
+            expectCloseF32(B.qmm, &.{ xq, w, sc, bi }, 1e-3, 1e-5) catch |e| {
+                std.debug.print("quantized_matmul f32-promoted x {s} scales {s}: {s}\n", .{ xd[0], sd[0], @errorName(e) });
+                named_failures += 1;
+            };
+        }
     };
     try t_std.expectEqual(@as(usize, 0), named_failures);
 }
@@ -8114,7 +8311,7 @@ fn affineGather(comptime group: c_int, comptime bits: c_int, comptime sorted: bo
     };
 }
 
-test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 128, f16 and f32 x, gathered, and on both sides of this GPU's vector limit" {
+test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 128, f16 and bf16 x, gathered, and on both sides of this GPU's vector limit" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     named_failures = 0;
@@ -8123,10 +8320,10 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
     const picks = try expertIds(6, 8, false);
     defer a.free(picks);
     inline for (.{ 2, 4, 8 }) |bits| inline for (.{ 32, 128 }) |group| {
-        for ([_]mlx.mlx_dtype{ .float16, .float32 }) |dt| {
+        for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
             var name: [96]u8 = undefined;
             // {k, n}: the small and the large limits; m below, at and past each, then the quad's k, a k off qmv_fast's
-            // alignment, and a batched weight.
+            // alignment, and a tiled 40-row unbatched product.
             for ([_][2]usize{ .{ 1024, 1000 }, .{ 4352, 2560 } }) |kn| {
                 const lim = try quantized.vectorLimitHere(kn[0], kn[1]);
                 for ([_]usize{ 1, 2, lim - 1, lim, lim + 7 }) |m| {
@@ -8137,7 +8334,7 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
                     try expectNamed(std.fmt.bufPrint(&name, "b{d} g{d} {s} {d}x{d}x{d}", .{ bits, group, @tagName(dt), m, kn[0], kn[1] }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
                 }
             }
-            for ([_][4]usize{ .{ 1, 1, 128, 256 }, .{ 1, 1, 640, 500 }, .{ 2, 40, 384, 96 } }) |c| {
+            for ([_][4]usize{ .{ 1, 1, 128, 256 }, .{ 1, 1, 640, 500 }, .{ 1, 40, 384, 96 } }) |c| {
                 const b, const m, const k, const n = c;
                 var xd: [3]c_int = .{ @intCast(b), @intCast(m), @intCast(k) };
                 const x = try floatArray(b * m * k, if (b == 1) xd[1..] else xd[0..], 4, -2, dt);
@@ -8146,7 +8343,7 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
                 defer wt.free();
                 try expectNamed(std.fmt.bufPrint(&name, "b{d} g{d} {s} batch {d} {d}x{d}x{d}", .{ bits, group, @tagName(dt), b, m, k, n }) catch "case", affineProduct(group, bits).product, &.{ x, wt.w, wt.scales, wt.biases });
             }
-            // Gathered: a decode row over six picks, the sorted rows of a wide chunk, and the tiles.
+            // Gathered: a decode row over six picks and the sorted rows of a wide chunk.
             const wt = try AffineWeight.make(8, 256, 384, bits, group, dt);
             defer wt.free();
             const one = try floatArray(384, &.{ 1, 1, 1, 384 }, 4, -2, dt);
@@ -8159,11 +8356,6 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
             const sorted = hostArray(u32, ids, &.{64}, .uint32);
             defer _ = mlx.mlx_array_free(sorted);
             try expectNamed(std.fmt.bufPrint(&name, "gather b{d} g{d} {s} sorted", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, true).product, &.{ rows, wt.w, wt.scales, wt.biases, sorted });
-            const two = try floatArray(2 * 40 * 384, &.{ 2, 40, 384 }, 4, -2, dt);
-            defer _ = mlx.mlx_array_free(two);
-            const pair = hostArray(u32, picks[0..2], &.{2}, .uint32);
-            defer _ = mlx.mlx_array_free(pair);
-            try expectNamed(std.fmt.bufPrint(&name, "gather b{d} g{d} {s} tiles", .{ bits, group, @tagName(dt) }) catch "case", affineGather(group, bits, false).product, &.{ two, wt.w, wt.scales, wt.biases, pair });
         }
     };
     try t_std.expectEqual(@as(usize, 0), named_failures);

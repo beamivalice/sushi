@@ -34,9 +34,7 @@
   instantiate_block_sort_tn(tname, type, 128)                     \
   instantiate_block_sort_tn(tname, type, 256)                     \
   instantiate_block_sort_tn(tname, type, 512)                     \
-  instantiate_multi_block_sort(tname, type)                       \
-  instantiate_kernel("searchsorted_" #tname "_left", searchsorted, type, false) \
-  instantiate_kernel("searchsorted_" #tname "_right", searchsorted, type, true)
+  instantiate_multi_block_sort(tname, type)
 
 instantiate_sushi_sort(uint8, uint8_t)
 instantiate_sushi_sort(uint16, uint16_t)
@@ -47,4 +45,7 @@ instantiate_sushi_sort(int32, int32_t)
 instantiate_sushi_sort(float16, half)
 instantiate_sushi_sort(float32, float)
 instantiate_sushi_sort(bfloat16, bfloat16_t)
+
+// Only src/tensor/random.zig:inverseCdf calls searchSorted (float32, right=true).
+instantiate_kernel("searchsorted_float32_right", searchsorted, float, true)
 // clang-format on

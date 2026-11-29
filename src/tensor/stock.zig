@@ -539,7 +539,7 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
     return out;
 }
 
-pub const QuantMode = enum { affine, mxfp4, mxfp8, nvfp4 };
+pub const QuantMode = enum { affine, mxfp4, mxfp8 };
 
 /// The C type MLX's quantized kernels are instantiated on.
 pub fn cType(d: Dtype) Error![]const u8 {
@@ -656,14 +656,14 @@ pub fn sign(x: *Tensor) Error!*Tensor {
     return unaryOf("Sign", .all, x);
 }
 
-/// The dtypes `kernels/unary.metal` instantiates an op for: `instantiate_unary_float` or `instantiate_unary_types`.
-pub const UnaryTypes = enum { float, all };
+/// The dtypes `src/tensor/metallib/unary.metal` instantiates an op for: float-only, non-float-only, or all.
+pub const UnaryTypes = enum { float, non_float, all };
 
 /// A unary op of `sushi.metallib` over a row-major input, as `unary_op_gpu` launches its contiguous kernels: `v` under
 /// 65536 elements, `vn` (eight bytes a thread) from there. MLX's own kernel, so MLX's bytes.
 pub fn unaryOf(comptime op: []const u8, comptime types: UnaryTypes, x_in: *Tensor) Error!*Tensor {
     switch (x_in.dtype) {
-        .float32, .float16, .bfloat16 => {},
+        .float32, .float16, .bfloat16 => if (types == .non_float) return core.refusing("a non-float stock unary op over a float: floats route through ops_all", error.TensorDtype),
         .bool_, .uint8, .uint16, .uint32, .int8, .int16, .int32 => if (types == .float) return core.refusing("a float-only unary op over an integer or bool: the seam casts it first", error.TensorDtype),
         else => return core.refusing("a unary op over a dtype MLX's kernels do not take", error.TensorDtype),
     }
@@ -826,6 +826,8 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     const check: Check = .{ .map = &have, .missing = &missing, .first_buf = &first_buf, .first_len = &first_len };
     const floats = [_][]const u8{ "float16", "bfloat16", "float32" };
     const c_floats = [_][]const u8{ "float", "float16_t", "bfloat16_t" };
+    const c_halfs = [_][]const u8{ "float16_t", "bfloat16_t" };
+    const non_float_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32" };
     const all_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float16", "bfloat16", "float32" };
     const sortable = [_][]const u8{ "uint8", "uint16", "uint32", "int8", "int16", "int32", "float16", "float32", "bfloat16" };
     const argmax_types = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float16", "float32", "bfloat16" };
@@ -856,7 +858,11 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("v_{s}{s}{s}", .{ op, t, t });
         check.fmt("vn_{s}{s}{s}", .{ op, t, t });
     };
-    for ([_][]const u8{ "Sign", "Abs", "Floor" }) |op| for (all_elem) |t| {
+    for (all_elem) |t| {
+        check.fmt("v_Sign{s}{s}", .{ t, t });
+        check.fmt("vn_Sign{s}{s}", .{ t, t });
+    }
+    for ([_][]const u8{ "Abs", "Floor" }) |op| for (non_float_elem) |t| {
         check.fmt("v_{s}{s}{s}", .{ op, t, t });
         check.fmt("vn_{s}{s}{s}", .{ op, t, t });
     };
@@ -873,6 +879,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("steel_gemm_splitk_accum_{s}_float32", .{t});
     }
     for ([_][]const u8{ "float16", "bfloat16" }) |t| for ([_]usize{ 2, 3, 4, 5 }) |nv| for ([_]usize{ 16, 32 }) |kl| {
+        if (nv == 2 and kl == 16) continue;
         check.fmt("gemv_wide_{s}_nv{d}_kl{d}", .{ t, nv, kl });
         check.fmt("gemv_wide_gather_{s}_nv{d}_kl{d}", .{ t, nv, kl });
     };
@@ -930,48 +937,52 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
 
     // quantized.zig + stock.zig quantize/dequantize
     check.has("gather_mm_offsets");
+    const mx_modes = [_]struct { name: []const u8, bits: usize, batched: bool }{
+        .{ .name = "mxfp4", .bits = 4, .batched = false },
+        .{ .name = "mxfp8", .bits = 8, .batched = true },
+    };
     for (c_floats) |ct| {
         for ([_]usize{ 32, 64, 128 }) |gs| for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
             check.fmt("affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
             check.fmt("affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
+        };
+        for (mx_modes) |mx| {
+            check.fmt("{s}_dequantize_{s}_gs_32_b_{d}_hgs_false", .{ mx.name, ct, mx.bits });
+        }
+    }
+    for (c_halfs) |ct| {
+        for ([_]usize{ 32, 64, 128 }) |gs| for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
             check.fmt("affine_gather_qmv_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
             check.fmt("affine_gather_qmv_fast_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
             check.fmt("affine_gather_qmm_rhs_nt_{s}_gs_{d}_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ ct, gs, bits });
             for ([_]usize{ 32, 64 }) |bm| {
                 check.fmt("affine_gather_qmm_rhs_nax_nt_{s}_gs_{d}_b_{d}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, gs, bits, bm });
             }
-            for ([_]usize{ 0, 1 }) |b| {
-                check.fmt("affine_qmv_{s}_gs_{d}_b_{d}_batch_{d}", .{ ct, gs, bits, b });
-                check.fmt("affine_qmv_fast_{s}_gs_{d}_b_{d}_batch_{d}", .{ ct, gs, bits, b });
-                if (std.math.isPowerOfTwo(bits)) for ([_]usize{ 64, 128 }) |d| {
-                    check.fmt("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_{d}", .{ ct, gs, bits, d, b });
-                };
-                for ([_]usize{ 2, 3, 4, 5 }) |nv| {
-                    check.fmt("affine_qmv_wide_{s}_gs_{d}_b_{d}_nv_{d}_kl_8_batch_{d}", .{ ct, gs, bits, nv, b });
-                }
+            check.fmt("affine_qmv_{s}_gs_{d}_b_{d}_batch_0", .{ ct, gs, bits });
+            check.fmt("affine_qmv_fast_{s}_gs_{d}_b_{d}_batch_0", .{ ct, gs, bits });
+            if (std.math.isPowerOfTwo(bits)) for ([_]usize{ 64, 128 }) |d| {
+                check.fmt("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_0", .{ ct, gs, bits, d });
+            };
+            for ([_]usize{ 2, 3, 4, 5 }) |nv| {
+                check.fmt("affine_qmv_wide_{s}_gs_{d}_b_{d}_nv_{d}_kl_8_batch_0", .{ ct, gs, bits, nv });
             }
             for ([_][]const u8{ "true", "false" }) |al| {
                 check.fmt("affine_qmm_t_splitk_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, al });
-                check.fmt("affine_gather_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, al });
-                check.fmt("affine_gather_qmm_t_nax_{s}_gs_{d}_b_{d}_bm64_bn64_bk64_wm2_wn2_alN_{s}", .{ ct, gs, bits, al });
-                for ([_]usize{ 0, 1 }) |b| {
-                    check.fmt("affine_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}_batch_{d}", .{ ct, gs, bits, al, b });
-                    for ([_]usize{ 32, 64 }) |bm| {
-                        check.fmt("affine_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}_batch_{d}", .{ ct, gs, bits, bm, al, b });
-                    }
+                check.fmt("affine_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}_batch_0", .{ ct, gs, bits, al });
+                for ([_]usize{ 32, 64 }) |bm| {
+                    check.fmt("affine_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}_batch_0", .{ ct, gs, bits, bm, al });
                 }
             }
         };
-        const mx_modes = [_]struct { name: []const u8, bits: usize }{ .{ .name = "mxfp4", .bits = 4 }, .{ .name = "mxfp8", .bits = 8 } };
         for (mx_modes) |mx| {
-            check.fmt("{s}_dequantize_{s}_gs_32_b_{d}_hgs_false", .{ mx.name, ct, mx.bits });
             check.fmt("{s}_gather_qmv_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
             check.fmt("{s}_gather_qmv_fast_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
             check.fmt("{s}_gather_qmm_rhs_nt_{s}_gs_32_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ mx.name, ct, mx.bits });
             for ([_]usize{ 32, 64 }) |bm| {
                 check.fmt("{s}_gather_qmm_rhs_nax_nt_{s}_gs_32_b_{d}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ mx.name, ct, mx.bits, bm });
             }
-            for ([_]usize{ 0, 1 }) |b| {
+            const batches: []const usize = if (mx.batched) &.{ 0, 1 } else &.{0};
+            for (batches) |b| {
                 check.fmt("{s}_qmv_{s}_gs_32_b_{d}_batch_{d}", .{ mx.name, ct, mx.bits, b });
                 check.fmt("{s}_qmv_fast_{s}_gs_32_b_{d}_batch_{d}", .{ mx.name, ct, mx.bits, b });
                 for ([_]usize{ 64, 128 }) |d| {
@@ -983,9 +994,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
             }
             for ([_][]const u8{ "true", "false" }) |al| {
                 check.fmt("{s}_qmm_t_splitk_{s}_gs_32_b_{d}_alN_{s}", .{ mx.name, ct, mx.bits, al });
-                check.fmt("{s}_gather_qmm_t_{s}_gs_32_b_{d}_alN_{s}", .{ mx.name, ct, mx.bits, al });
-                check.fmt("{s}_gather_qmm_t_nax_{s}_gs_32_b_{d}_bm64_bn64_bk64_wm2_wn2_alN_{s}", .{ mx.name, ct, mx.bits, al });
-                for ([_]usize{ 0, 1 }) |b| {
+                for (batches) |b| {
                     check.fmt("{s}_qmm_t_{s}_gs_32_b_{d}_alN_{s}_batch_{d}", .{ mx.name, ct, mx.bits, al, b });
                     for ([_]usize{ 32, 64 }) |bm| {
                         check.fmt("{s}_qmm_t_nax_{s}_gs_32_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}_batch_{d}", .{ mx.name, ct, mx.bits, bm, al, b });
@@ -993,8 +1002,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
                 }
             }
         }
-        check.fmt("nvfp4_dequantize_{s}_gs_16_b_4_hgs_false", .{ct});
-        check.fmt("nvfp4_dequantize_{s}_gs_16_b_4_hgs_true", .{ct});
     }
 
     // attention.zig: SIMD & NAX full attention + vector & 2-pass attention
@@ -1041,9 +1048,8 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         check.fmt("sort_mbsort_{s}_uint32_bn512_tn4", .{t});
         check.fmt("partition_mbsort_{s}_uint32_bn512_tn4", .{t});
         check.fmt("merge_mbsort_{s}_uint32_bn512_tn4", .{t});
-        check.fmt("searchsorted_{s}_left", .{t});
-        check.fmt("searchsorted_{s}_right", .{t});
     }
+    check.has("searchsorted_float32_right");
 
     // random.zig
     check.has("rbitsc");
@@ -1066,7 +1072,29 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
 
     try testing.expectEqualStrings("", first_buf[0..first_len]);
     try testing.expectEqual(@as(usize, 0), missing);
-    try testing.expect(!have.contains("no_such_sushi_kernel"));
+    // Trimmed Phases 1-3 kernels stay absent while retained DS41 mxfp8 batch_1 remains present.
+    for ([_][]const u8{
+        "no_such_sushi_kernel",
+        "steel_gemm_fused_nn_float16_float16_bm64_bn32_bk32_wm2_wn2",
+        "steel_gemm_fused_nt_float32_float32_bm64_bn64_bk16_wm1_wn2",
+        "argmin_float32",
+        "vjp_rmsfloat32",
+        "vjp_layer_normfloat32",
+        "rope_large_float32",
+        "depthwise_conv_2d_float32",
+        "rbits",
+        "searchsorted_float32_left",
+        "v_Absfloat32float32",
+        "v_Floorbfloat16bfloat16",
+        "gemv_wide_float16_nv2_kl16",
+        "gemv_wide_gather_bfloat16_nv2_kl16",
+        "nvfp4_dequantize_float_gs_16_b_4_hgs_false",
+        "affine_qmm_t_nax_float_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0",
+        "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_1",
+        "mxfp4_qmm_t_nax_bfloat16_t_gs_32_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_1",
+        "affine_gather_qmm_t_bfloat16_t_gs_64_b_4_alN_true",
+        "mxfp4_gather_qmm_t_nax_bfloat16_t_gs_32_b_4_bm64_bn64_bk64_wm2_wn2_alN_true",
+    }) |absent| try testing.expect(!have.contains(absent));
     try testing.expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
 
     // An unregistered custom kernel launched on the engine is refused by name, never source-compiled.

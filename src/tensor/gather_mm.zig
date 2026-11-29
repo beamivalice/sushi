@@ -173,8 +173,10 @@ fn wide(a_in: *Tensor, b: *Tensor, vec_idx: *const Tensor, mat_idx: *const Tenso
     const vecs = (m + passes - 1) / passes;
     const lanes: usize = if (full_simd) 32 else 16;
 
-    // Until the load seals the pipelines, a row count makes every kernel the wide plan takes.
+    // Until the load seals the pipelines, a row count makes every reachable kernel the wide plan takes
+    // (nv == 2 only occurs at m == 2, where passes == 1 forces lanes == 32).
     if (!core.sealed) for (2..6) |v| for ([_]usize{ 16, 32 }) |l| {
+        if (v == 2 and l == 16) continue;
         _ = wideKernel(out.dtype, v, l) catch {};
     };
     const kern = try wideKernel(out.dtype, vecs, lanes);

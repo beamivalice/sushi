@@ -16,14 +16,17 @@
   instantiate_sushi_unary(op, float32, float)      \
   instantiate_sushi_unary(op, bfloat16, bfloat16_t)
 
-#define instantiate_sushi_unary_all(op)            \
+#define instantiate_sushi_unary_non_float(op)      \
   instantiate_sushi_unary(op, bool_, bool)         \
   instantiate_sushi_unary(op, uint8, uint8_t)      \
   instantiate_sushi_unary(op, uint16, uint16_t)    \
   instantiate_sushi_unary(op, uint32, uint32_t)    \
   instantiate_sushi_unary(op, int8, int8_t)        \
   instantiate_sushi_unary(op, int16, int16_t)      \
-  instantiate_sushi_unary(op, int32, int32_t)      \
+  instantiate_sushi_unary(op, int32, int32_t)
+
+#define instantiate_sushi_unary_all(op)            \
+  instantiate_sushi_unary_non_float(op)            \
   instantiate_sushi_unary_float(op)
 
 instantiate_sushi_unary_float(Erf)
@@ -32,6 +35,7 @@ instantiate_sushi_unary_float(Cos)
 instantiate_sushi_unary_float(Sin)
 instantiate_sushi_unary_float(Log1p)
 instantiate_sushi_unary_all(Sign)
-instantiate_sushi_unary_all(Abs)
-instantiate_sushi_unary_all(Floor)
+// Float Abs and Floor route to ops_all (UnSameOp.{abs,floor}); stock unary handles non-float only.
+instantiate_sushi_unary_non_float(Abs)
+instantiate_sushi_unary_non_float(Floor)
 // clang-format on

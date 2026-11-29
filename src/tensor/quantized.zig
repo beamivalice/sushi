@@ -1,12 +1,14 @@
 //! MLX's quantized matrix product on the engine: `quantized_matmul` (mlx/ops.cpp) and `QuantizedMatmul::eval_gpu`
 //! with `dispatch_qmv`, `qmv_quad`, `qmv_wide`, `qmv`, `qmm_splitk`, `qmm` and `qmm_nax`
 //! (mlx/backend/metal/quantized.cpp) over the compiled kernels of `sushi.metallib`, so a product here writes the bytes it
-//! writes under MLX; `gather_qmm` and `GatherQMM::eval_gpu` the same way, with `gather_qmv`, `gather_qmm{,_nax}` and
+//! writes under MLX; `gather_qmm` and `GatherQMM::eval_gpu` the same way, with `gather_qmv` and
 //! `gather_qmm_rhs{,_nax}`. Ported from MLX's Metal backend (MIT, see NOTICE). Ported: a transposed weight in the
-//! affine, `mxfp4` or `mxfp8` mode, every plan MLX picks for it, one weight or a batch of them. Refused by name, each
-//! with its reason (`core.refusing`), and reached by no caller: a weight that is not transposed (`qvm`, `qmm_n`,
-//! `gather_qvm`), `nvfp4` (its global scale), x batch axes MLX would broadcast to w's, and
-//! indices of an integer type other than int32 and uint32.
+//! affine, `mxfp4` or `mxfp8` mode, every half-precision (`float16`, `bfloat16`) plan MLX picks for it, one weight
+//! (or a batch of them for `mxfp8`), and `float32` `quantized_matmul` via `dequantize` + dense `matmul`. Refused by
+//! name, each with its reason (`core.refusing`), and reached by no caller: a weight that is not transposed (`qvm`,
+//! `qmm_n`, `gather_qvm`), `nvfp4` (its global scale), batched `affine`/`mxfp4` weights (`w.ndim > 2`), x batch axes
+//! MLX would broadcast to w's, `float32` or multi-row (`m > 1`) `gather_qmm`, and indices of an integer type other
+//! than int32 and uint32.
 
 const std = @import("std");
 const core = @import("core.zig");
@@ -26,6 +28,14 @@ pub const Mode = enum {
 
     fn fp(m: Mode) bool {
         return m != .affine;
+    }
+
+    fn stockMode(m: Mode) stock.QuantMode {
+        return switch (m) {
+            .affine => .affine,
+            .mxfp4 => .mxfp4,
+            .mxfp8 => .mxfp8,
+        };
     }
 };
 
@@ -119,17 +129,37 @@ const Product = struct {
 /// affine mode a bias per group, as `mlx::core::quantized_matmul` gives it.
 pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, mode: Mode, group: usize, bits: usize) Error!*Tensor {
     const k, const n = try validate(x_in, w_in, scales_in, biases_in, mode, group, bits);
-    // `broadcast_arrays` over the batch axes when both carry them: this port takes equal ones only.
+    // `broadcast_arrays` over the batch axes when both carry them: this port takes equal ones only,
+    // and batched weights (`w.ndim > 2`) are only ported for `mxfp8` (DeepSeek-V4.1 grouped `wo_a`).
     const batched_w = w_in.ndim > 2;
     if (batched_w and (x_in.ndim != w_in.ndim or !std.mem.eql(c_int, x_in.shape[0 .. x_in.ndim - 2], w_in.shape[0 .. w_in.ndim - 2])))
         return core.refusing("x's batch axes must equal w's: MLX's broadcast of them is not ported", error.TensorUnsupported);
     if (batched_w and !std.mem.eql(c_int, scales_in.shape[0 .. scales_in.ndim - 2], w_in.shape[0 .. w_in.ndim - 2])) return error.TensorShape;
+    if (batched_w and mode != .mxfp8)
+        return core.refusing("a batched weight (w.ndim > 2) is only ported for mxfp8", error.TensorUnsupported);
 
     var out_shape: [core.max_dims]c_int = undefined;
     @memcpy(out_shape[0..x_in.ndim], x_in.dims());
     out_shape[x_in.ndim - 1] = @intCast(n);
+    if (x_in.size() == 0) return core.fresh(x_in.dtype, out_shape[0..x_in.ndim]);
 
-    const x = try matrixRows(x_in);
+    // float32 quantized matmul kernels are not compiled into sushi.metallib (~12.3 MiB saved);
+    // serve float32 (oracle / mixed-dtype promotion paths such as hy4_vision f32) by dequantizing
+    // the weight to float32 and delegating to dense float32 matmul.
+    if (x_in.dtype == .float32) {
+        const deq = try stock.dequantize(w_in, scales_in, biases_in, group, bits, mode.stockMode(), null, .float32);
+        defer core.release(deq);
+        var axes: [core.max_dims]c_int = undefined;
+        for (0..deq.ndim) |i| axes[i] = @intCast(i);
+        std.mem.swap(c_int, &axes[deq.ndim - 2], &axes[deq.ndim - 1]);
+        const wt = try ops.transpose(deq, axes[0..deq.ndim]);
+        defer core.release(wt);
+        return matmul.matmul(x_in, wt);
+    }
+
+    // For a 2-D weight, make x row-contiguous so non-contiguous 3-D+ x flattens into batch_0
+    // without needing affine/mxfp4 batch_1 kernels.
+    const x = if (!batched_w) try ops.contiguous(x_in) else try matrixRows(x_in);
     defer core.release(x);
     const w = try matrixRows(w_in);
     defer core.release(w);
@@ -165,6 +195,7 @@ pub fn gatherQmm(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*
     if (lhs_in == null and rhs_in == null) return quantizedMatmul(x_in, w_in, scales_in, biases_in, mode, group, bits);
     if (x_in.ndim < 2 or w_in.ndim < 3) return error.TensorShape;
     const k, const n = try validate(x_in, w_in, scales_in, biases_in, mode, group, bits);
+    if (x_in.dtype == .float32) return core.refusing("a float32 gather_qmm is not ported", error.TensorDtype);
 
     const lhs0 = try indicesOrDefault(lhs_in, x_in);
     defer core.release(lhs0);
@@ -174,13 +205,14 @@ pub fn gatherQmm(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*
     const idx_dims = try broadcastShape(lhs0, rhs0, &idx_shape);
     // A 0-d pair sends MLX's kernels an empty vector; no caller gathers without a batch.
     if (idx_dims.len == 0) return core.refusing("indices with no axes are not ported", error.TensorUnsupported);
+    const m: usize = @intCast(x_in.shape[x_in.ndim - 2]);
+    if (m > 1) return core.refusing("a multi-row gather_qmm (m > 1) is not ported", error.TensorUnsupported);
     const lhs = try ops.broadcastTo(lhs0, idx_dims);
     defer core.release(lhs);
     const rhs = try ops.broadcastTo(rhs0, idx_dims);
     defer core.release(rhs);
     const right_sorted = sorted and lhs_in == null;
 
-    const m: usize = @intCast(x_in.shape[x_in.ndim - 2]);
     var out_shape = try core.Dims.of(idx_dims);
     try out_shape.appendSlice(&.{ @intCast(m), @intCast(n) });
     const out = try core.fresh(x_in.dtype, out_shape.slice());
@@ -200,10 +232,8 @@ pub fn gatherQmm(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*
     const e = w.size() / @as(usize, @intCast(w.shape[w.ndim - 1])) / @as(usize, @intCast(w.shape[w.ndim - 2]));
     const pr: Product = .{ .x = x, .w = w, .scales = scales, .biases = biases, .out = out, .mode = mode, .group = group, .bits = bits, .m = m, .n = n, .k = k, .b = b_count };
     const g = try matmul.gpu();
-    if (m == 1 and b_count >= 16 and right_sorted and b_count / e >= 4) {
+    if (b_count >= 16 and right_sorted and b_count / e >= 4) {
         try gatherQmmRhs(&pr, x_in, w_in, scales_in, biases_in, rhs, e, g);
-    } else if (m >= vectorLimit(g, k, n)) {
-        try gatherQmmTiles(&pr, lhs, rhs, g);
     } else {
         try gatherQmv(&pr, lhs, rhs);
     }
@@ -316,31 +346,6 @@ fn gatherQmv(pr: *const Product, lhs: *const Tensor, rhs: *const Tensor) Error!v
     p.constant(@as(c_int, @intCast(pr.n)), 8);
     bindGatherStrides(p, lhs, rhs, pr.bindStrides(p, 9));
     core.dispatchGroups(p, .{ .x = pr.m, .y = (pr.n + bn - 1) / bn, .z = pr.b }, .{ .x = 32, .y = 2, .z = 1 });
-}
-
-/// `gather_qmm`, and `gather_qmm_nax` where it hands over: matrix units, K a whole 64, f32 only with TF32.
-fn gatherQmmTiles(pr: *const Product, lhs: *const Tensor, rhs: *const Tensor, g: matmul.Gpu) Error!void {
-    const nax = g.nax and pr.k % 64 == 0 and (pr.x.dtype != .float32 or g.tf32);
-    const bm: usize = if (nax) 64 else 32;
-    const bn: usize = if (nax) 64 else 32;
-    const aligned = pr.n % bn == 0;
-    var buf: [192]u8 = undefined;
-    const name = if (nax)
-        try stock.named(&buf, "{s}_gather_qmm_t_nax_{s}_gs_{d}_b_{d}_bm64_bn64_bk64_wm2_wn2_alN_{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, if (aligned) "true" else "false" })
-    else
-        try stock.named(&buf, "{s}_gather_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, if (aligned) "true" else "false" });
-    const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
-    _ = pr.bindWeights(p);
-    core.bind(p, pr.x, 3);
-    core.bind(p, lhs, 4);
-    core.bind(p, rhs, 5);
-    core.bindOut(p, pr.out, 6);
-    p.constant(@as(c_int, @intCast(pr.k)), 7);
-    p.constant(@as(c_int, @intCast(pr.n)), 8);
-    p.constant(@as(c_int, @intCast(pr.m)), 9);
-    bindGatherStrides(p, lhs, rhs, pr.bindStrides(p, 10));
-    core.dispatchGroups(p, .{ .x = (pr.n + bn - 1) / bn, .y = (pr.m + bm - 1) / bm, .z = pr.b }, .{ .x = 32, .y = 2, .z = 2 });
 }
 
 /// `gather_qmm_rhs` (and `_nax`): one row a pair with the weights in order, the rows of each weight run together after
