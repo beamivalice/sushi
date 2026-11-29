@@ -98,7 +98,7 @@ test "mimo_v2 EXL3 sliced real scales and outliers match the f32 oracle" {
     defer weights.deinit();
     var h = try MimoExl3MoeHarness.init(alloc, s, .{ .n = 40 }, 1, 313, .{ .codebook = .mcg, .window = .w12 });
     defer h.deinit();
-    h.mw.router_w = weights.get("router") orelse return error.MissingWeight;
+    h.mw.router = .{ .dense = weights.get("router") orelse return error.MissingWeight };
     h.mw.expert_bias = weights.get("bias") orelse return error.MissingWeight;
     h.mw.switch_gate_w = weights.get("gt") orelse return error.MissingWeight;
     h.mw.switch_gate_s = weights.get("gsuh") orelse return error.MissingWeight;
@@ -182,6 +182,9 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     defer weights.deinit();
     try stackMimoFixtureExperts(&weights, config, s);
     model_mod.resolveWeightPrefix(&config, &weights);
+    // Read the unsplit fused QKV source before `Trunk.init` splits and drops it.
+    const source_qkv = try qwen4ReadF32(allocator, weights.get("model.layers.0.self_attn.qkv_proj.weight").?, s);
+    defer allocator.free(source_qkv);
     var xfm = try Trunk.init(io, allocator, config, &weights);
     defer xfm.deinit();
 
@@ -234,20 +237,17 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     try mimoExpectClose("embeddings", ours_embed, ref_embed, 0);
 
     {
-        var component_xfm = try Trunk.init(io, allocator, config, &weights);
-        defer component_xfm.deinit();
-        var component_ctx = component_xfm.defaultCtx();
-        const lw = &component_xfm.moe_layers.?[0];
-        const normed = try component_xfm.rmsNorm(embed, lw.input_norm);
+        try xfm.resetCache();
+        var component_ctx = xfm.defaultCtx();
+        const lw = &xfm.moe_layers.?[0];
+        const normed = try xfm.rmsNorm(embed, lw.input_norm);
         defer _ = mlx.mlx_array_free(normed);
         const norm_host = try qwen4ReadF32(allocator, normed, s);
         defer allocator.free(norm_host);
-        const value_proj = try component_xfm.qmatmul(normed, &lw.attn.full.v);
+        const value_proj = try xfm.qmatmul(normed, &lw.attn.full.v);
         defer _ = mlx.mlx_array_free(value_proj);
         const value_host = try qwen4ReadF32(allocator, value_proj, s);
         defer allocator.free(value_host);
-        const source_qkv = try qwen4ReadF32(allocator, weights.get("model.layers.0.self_attn.qkv_proj.weight").?, s);
-        defer allocator.free(source_qkv);
         const vrows = config.layerKVHeads(0) * config.layerVHeadDim(0);
         const vstart = (config.layerNumHeads(0) + config.layerKVHeads(0)) * config.layerHeadDim(0);
         const truth_v = try allocator.alloc(f32, vrows);
@@ -260,7 +260,7 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
         try mimoExpectClose("layer 0 value projection", value_host[0..vrows], truth_v, 5e-4);
         var local_mask = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(local_mask);
-        const attn = try mimo_forward.mimoAttnWith(&component_xfm, &component_ctx, normed, &lw.attn.full, 0, 0, 1, @intCast(token_count), true, &local_mask, .{ .ctx = null });
+        const attn = try mimo_forward.mimoAttnWith(&xfm, &component_ctx, normed, &lw.attn.full, 0, 0, 1, @intCast(token_count), true, &local_mask, .{ .ctx = null });
         defer _ = mlx.mlx_array_free(attn);
         const ours = try qwen4ReadF32(allocator, attn, s);
         defer allocator.free(ours);
@@ -280,14 +280,13 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
     }
     try mimoExpectClose("full logits", ours_full, ref_full, 5e-3);
 
-    var cache_xfm = try Trunk.init(io, allocator, config, &weights);
-    defer cache_xfm.deinit();
+    try xfm.resetCache();
     const t_prefill: usize = token_count - 6;
     const pre_shape = [_]c_int{ 1, @intCast(t_prefill) };
     const pre_ids = mlx.mlx_array_new_data(@ptrCast(ids_src), &pre_shape, 2, .int32);
     defer _ = mlx.mlx_array_free(pre_ids);
-    var cache_ctx = cache_xfm.defaultCtx();
-    const pre_logits = try cache_xfm.forwardWith(&cache_ctx, pre_ids);
+    var cache_ctx = xfm.defaultCtx();
+    const pre_logits = try xfm.forwardWith(&cache_ctx, pre_ids);
     defer _ = mlx.mlx_array_free(pre_logits);
     const pre_rows = try qwen4ReadF32(allocator, pre_logits, s);
     defer allocator.free(pre_rows);
@@ -299,8 +298,8 @@ test "mimo v2 fixture full and cached forwards track the HF reference (MIMO_V2_M
         const step_shape = [_]c_int{ 1, 1 };
         const step_id = mlx.mlx_array_new_data(@ptrCast(&ids_src[t]), &step_shape, 2, .int32);
         defer _ = mlx.mlx_array_free(step_id);
-        var step_ctx = cache_xfm.defaultCtx();
-        const step_logits = try cache_xfm.forwardWith(&step_ctx, step_id);
+        var step_ctx = xfm.defaultCtx();
+        const step_logits = try xfm.forwardWith(&step_ctx, step_id);
         defer _ = mlx.mlx_array_free(step_logits);
         const step_rows = try qwen4ReadF32(allocator, step_logits, s);
         defer allocator.free(step_rows);

@@ -157,7 +157,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: *Trunk, bits: u32) !?RerankC
     if (target.head.s.ctx == null) return null; // dense bf16 - row-gather rerank unbuilt/unmeasured
     const w_shape = mlx.getShape(target.head.w);
     if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
-    const head_qp = headQuantParams(&target.config, target.head.w, target.head.s);
+    const head_qp = try headQuantParams(&target.config, target.head.w, target.head.s);
     if (bits >= head_qp.bits) return null; // no byte saving over the head we already read
 
     var rc = requantizeRows(
@@ -246,7 +246,7 @@ pub fn fullReadoutArgmax(
         try mlx.check(mlx.mlx_transpose_axes(&wt, target.head.w, &axes, 2, s));
         try mlx.check(mlx.mlx_matmul(&logits, x, wt, s));
     } else {
-        const qp = headQuantParams(&target.config, target.head.w, target.head.s);
+        const qp = try headQuantParams(&target.config, target.head.w, target.head.s);
         try mlx.check(mlx.mlx_quantized_matmul(
             &logits,
             x,
@@ -323,7 +323,7 @@ fn rerankShortlistRow(
     // Re-score the shortlist through the trunk head's own rows: gathered
     // packed rows are self-contained (w [V, K*bits/32], scales/biases
     // [V, K/gs]), so a 32-row quantized matmul is exact.
-    const qp = headQuantParams(&target.config, target.head.w, target.head.s);
+    const qp = try headQuantParams(&target.config, target.head.w, target.head.s);
     var w32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w32);
     var s32 = mlx.mlx_array_new();
@@ -722,7 +722,7 @@ fn sliceRows(out: *mlx.mlx_array, src: mlx.mlx_array, r0: c_int, r1: c_int, s: m
 /// #81, "Biases must be provided" crash on biasless heads); float scales →
 /// exact per-geometry affine solve (the head's bits routinely differ from
 /// the trunk global on mixed checkpoints — an 8-bit head over a 2-bit trunk).
-fn headQuantParams(config: *const model_mod.ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array) transformer_mod.QuantParams {
+fn headQuantParams(config: *const model_mod.ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array) error{InvalidQuantParams}!transformer_mod.QuantParams {
     return transformer_mod.computeQuantParams(config, w, sc, config.hidden_size);
 }
 
@@ -1203,7 +1203,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     cfg.quant_group_size = 32;
     cfg.quant_mode = .mxfp8;
 
-    const qp8 = headQuantParams(&cfg, w8, s8);
+    const qp8 = try headQuantParams(&cfg, w8, s8);
     try testing.expectEqual(model_mod.QuantMode.mxfp8, qp8.mode);
     try testing.expectEqual(@as(u32, 8), qp8.bits);
     try testing.expectEqual(@as(u32, 32), qp8.group_size);
@@ -1213,7 +1213,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     defer _ = mlx.mlx_array_free(w4);
     cfg.quant_bits = 4;
     cfg.quant_mode = .mxfp4;
-    const qp4 = headQuantParams(&cfg, w4, s8);
+    const qp4 = try headQuantParams(&cfg, w4, s8);
     try testing.expectEqual(model_mod.QuantMode.mxfp4, qp4.mode);
 
     // Characterization (green before AND after): the mixed-AFFINE shape this
@@ -1224,7 +1224,7 @@ test "mtp: headQuantParams never mis-resolves a non-affine lm_head as affine (is
     cfg.quant_bits = 2;
     cfg.quant_group_size = 64;
     cfg.quant_mode = .affine;
-    const qpa = headQuantParams(&cfg, w8, sb);
+    const qpa = try headQuantParams(&cfg, w8, sb);
     try testing.expectEqual(model_mod.QuantMode.affine, qpa.mode);
     try testing.expectEqual(@as(u32, 8), qpa.bits);
     try testing.expectEqual(@as(u32, 32), qpa.group_size);
@@ -1318,7 +1318,7 @@ pub const RerankFixture = struct {
     /// The full-vocab logits the real head would produce — the exact answer
     /// the rerank is judged against.
     fn exactLogits(self: *const RerankFixture, s: mlx.mlx_stream, x: mlx.mlx_array) !mlx.mlx_array {
-        const qp = headQuantParams(&self.xfm.config, self.xfm.head.w, self.xfm.head.s);
+        const qp = try headQuantParams(&self.xfm.config, self.xfm.head.w, self.xfm.head.s);
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_quantized_matmul(

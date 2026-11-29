@@ -337,7 +337,7 @@ fn moeVerifyRowsSolo(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
 pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const MoeMlpWeights) ![]mlx.mlx_array {
     if (!arch_state_mod.rowVerify(&self.arch_state) or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
         inputs.len < 2 or inputs.len > 8 or self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32 or
-        mw.shared_expert_gate_w == null or arch_kernels.moeStandin().moe_shared or
+        mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared or
         self.config.num_experts == 0 or self.config.num_experts_per_tok == 0 or
         mw.expert_bias != null)
     {
@@ -376,7 +376,7 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
     defer _ = mlx.mlx_array_free(joined_input);
     try mlx.check(mlx.mlx_concatenate_axis(&joined_input, input_vec, 1, self.s));
     var routed = mw.*;
-    routed.shared_expert_gate_w = null;
+    routed.shared_expert_gate = .absent;
     const joined_sum = try self.moeMLP2WithRouter(joined_input, joined_input, &routed, joined_router, true, null, null);
     defer _ = mlx.mlx_array_free(joined_sum);
     var widths: [MAX_BATCH_ROWS]c_int = undefined;
@@ -517,7 +517,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
     defer if (shared_early) |value| {
         _ = mlx.mlx_array_free(value);
     };
-    const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .exl3_k4 and mw.shared_expert_gate_w != null and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
+    const shared_eligible = streamSharedEarlyApplies(self.config.expert_layout == .exl3_k4 and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared, mlx.getShape(inds));
     const swap_tolerance = expert_stream_mod.pick_tolerance;
     var swap_logits = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(swap_logits);
@@ -756,7 +756,7 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
         _ = mlx.mlx_array_free(expert_sum);
         expert_sum = narrowed;
     }
-    if (mw.shared_expert_gate_w == null or arch_kernels.moeStandin().moe_shared) {
+    if (mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared) {
         if (!dry) engine.noteExpertCompute(stream_ctx.layer, compute_clock.lap());
         try handOffStreamedResult(expert_sum, rows);
         return expert_sum;
@@ -1048,15 +1048,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // Decode MoE-internals profiler (SUSHI_DECODE_PROFILE=<rows>).
     const moe_prof = decodeProfileEnabled() and mlx.getShape(expert_x)[1] <= decodeProfileRows();
     var mclk: ProfClock = if (moe_prof) ProfClock.init() else undefined;
-    // Per-expert-weight params: mixed-precision MoE checkpoints vary bits
-    // (and, with non-affine modes, group size + mode) per weight — resolve
-    // each individually. gate/up consume the hidden dim; down consumes the
-    // expert intermediate dim.
-    const gate_qp, const up_qp, const down_qp = mw.switch_qp orelse .{
-        self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x)),
-        self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x)),
-        self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null),
-    };
 
     var router_logits = if (routing_override != null)
         mlx.mlx_array{ .ctx = null }
@@ -1168,10 +1159,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const fold_shared = shared != null and moeDumpDir() == null;
         // A route handed in alone (a resident streamed layer's) folds as the layer's own does.
         const own_shared = if (routing_override) |given| given.imatrix == null and given.shared_gated == null else true;
-        const tail_shared = own_shared and !skip_shared and mw.shared_expert_gate_w != null and !arch_kernels.moeStandin().moe_shared;
+        const tail_shared = own_shared and !skip_shared and mw.shared_expert_gate != .absent and !arch_kernels.moeStandin().moe_shared;
         if (tail_shared and moeDumpDir() == null) {
             // A dense gate (the packs' bf16 [1, hidden]) has no affine bank for the fold to read: its logit comes in.
-            const dense_gate = mw.shared_expert_gate_s.?.ctx == null;
+            const dense_gate = mw.shared_expert_gate.scales().ctx == null;
             const made_logit = routed.gate_logit.ctx == null and dense_gate;
             const fold_logit = if (made_logit) try self.moeSharedGateLogit(expert_x, mw) else routed.gate_logit;
             defer if (made_logit) {
@@ -1199,10 +1190,19 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try mlx.check(mlx.mlx_add(&summed, y, shared_gated, self.s));
             return summed;
         };
-        if (skip_shared or mw.shared_expert_gate_w == null or arch_kernels.moeStandin().moe_shared) return y;
+        if (skip_shared or mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared) return y;
         defer _ = mlx.mlx_array_free(y);
         return moeAddGatedShared(self, y, expert_x, mw, if (routed.gate_logit.ctx != null) routed.gate_logit else null);
     }
+
+    // Per-expert-weight params (resolved after streamed & EXL3 returns so trellis/unloaded banks
+    // are never validated as MLX affine/fp triples): mixed-precision MoE checkpoints vary bits
+    // (and, with non-affine modes, group size + mode) per weight.
+    const gate_qp, const up_qp, const down_qp = mw.switch_qp orelse .{
+        try self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x)),
+        try self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x)),
+        try self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null),
+    };
 
     // Expert computation. Two paths:
     //
@@ -1484,7 +1484,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     if (skip_shared) return expert_sum;
 
     // No shared-expert gate: the routed sum is the whole output.
-    if (mw.shared_expert_gate_w == null or arch_kernels.moeStandin().moe_shared) return expert_sum;
+    if (mw.shared_expert_gate == .absent or arch_kernels.moeStandin().moe_shared) return expert_sum;
     const combined = try moeAddGatedShared(self, expert_sum, expert_x, mw, if (routed.gate_logit.ctx != null) routed.gate_logit else null);
     _ = mlx.mlx_array_free(expert_sum);
     return combined;
@@ -1541,8 +1541,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
         lw.ple = null;
         if (hyper_connected) {
             var hb: [96]u8 = undefined;
-            lw.hc_attn = try loadHcWeights(weights, std.fmt.bufPrint(&hb, "{s}.layers.{d}.attn_hyper_connection", .{ prefix, li }) catch unreachable, true, config.hc_count, config.hidden_size, &owned_bf16, allocator, s);
-            lw.hc_mlp = try loadHcWeights(weights, std.fmt.bufPrint(&hb, "{s}.layers.{d}.mlp_hyper_connection", .{ prefix, li }) catch unreachable, true, config.hc_count, config.hidden_size, &owned_bf16, allocator, s);
+            lw.hc_attn = try loadHcWeights(weights, &config, std.fmt.bufPrint(&hb, "{s}.layers.{d}.attn_hyper_connection", .{ prefix, li }) catch unreachable, true, config.hc_count, config.hidden_size, &owned_bf16, allocator, s);
+            lw.hc_mlp = try loadHcWeights(weights, &config, std.fmt.bufPrint(&hb, "{s}.layers.{d}.mlp_hyper_connection", .{ prefix, li }) catch unreachable, true, config.hc_count, config.hidden_size, &owned_bf16, allocator, s);
             if (config.ple_layer_idx == @as(i32, @intCast(li))) {
                 lw.ple = try loadPleWeights(weights, name_buf, prefix, li, config.hc_count, config.hidden_size, &owned_bf16, allocator, s);
             }
@@ -1625,6 +1625,24 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 const parts_w = try splitFusedQkvAsymRows(fused_w, q_rows, k_rows, v_rows, fused_transpose, &owned_bf16, allocator, s);
                 const parts_s = try splitFusedQkvAsymRows(fused_s, q_rows, k_rows, v_rows, false, &owned_bf16, allocator, s);
                 const parts_b = try splitFusedQkvAsymRows(fused_b, q_rows, k_rows, v_rows, false, &owned_bf16, allocator, s);
+                // Evaluate the split outputs and immediately drop the consumed fused QKV sources
+                // so weights.map does not keep the original fused buffers pinned alongside them.
+                var ev_arr: [9]mlx.mlx_array = undefined;
+                var ev_n: usize = 0;
+                for ([_][3]mlx.mlx_array{ parts_w, parts_s, parts_b }) |parts| {
+                    for (parts) |p| if (p.ctx != null) {
+                        ev_arr[ev_n] = p;
+                        ev_n += 1;
+                    };
+                }
+                if (ev_n > 0) {
+                    const ev_vec = mlx.mlx_vector_array_new_data(&ev_arr, ev_n);
+                    defer _ = mlx.mlx_vector_array_free(ev_vec);
+                    try mlx.check(mlx.mlx_eval(ev_vec));
+                }
+                weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.weight", .{ prefix, li }) catch unreachable);
+                if (!own_fused_s) weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.scales", .{ prefix, li }) catch unreachable);
+                if (!own_fused_b) weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.biases", .{ prefix, li }) catch unreachable);
                 q_w = parts_w[0];
                 k_w = parts_w[1];
                 v_w = parts_w[2];
@@ -1736,10 +1754,27 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 errdefer rb.deinit();
                 try rb.handOff(allocator, &owned_bf16);
             }
+            var router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight");
+            const router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.scales") orelse mlx.mlx_array_new();
+            const router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.biases") orelse mlx.mlx_array_new();
+            // Routing is f32 (`arch_moe.routerLogits`): widen once here rather than per forward,
+            // transposing locally so we neither pin a dead pre-widen transpose in `owned_bf16`
+            // nor retain the consumed bf16 source in `weights`.
+            if (arch_moe.widensRouter(&config) and router_s.ctx == null and mlx.mlx_array_dtype(router_w) != .float32) {
+                const w_t = try mlx_util.transposeBf16Weight(router_w, s);
+                defer _ = mlx.mlx_array_free(w_t);
+                var w32 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(w32);
+                try mlx.check(mlx.mlx_astype(&w32, w_t, .float32, s));
+                try mlx.check(mlx.mlx_array_eval(w32));
+                try owned_bf16.append(allocator, w32);
+                weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.mlp.gate.weight", .{ prefix, li }) catch unreachable);
+                router_w = w32;
+            } else {
+                try maybeTransposeForBf16(&router_w, router_s, &owned_bf16, allocator, s);
+            }
             lw.mlp = .{ .moe = .{
-                .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight"),
-                .router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.scales") orelse mlx.mlx_array_new(),
-                .router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.biases") orelse mlx.mlx_array_new(),
+                .router = try Linear.bind(&config, router_w, router_s, router_b),
                 .exl3_ragged = switch_bank.ragged,
                 .switch_gate_w = switch_bank.gate_w,
                 .switch_gate_s = switch_bank.gate_s,
@@ -1765,15 +1800,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             } };
             {
                 const mw = &lw.mlp.moe;
-                try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
-                // Routing is f32 (`arch_moe.routerLogits`): widen once here rather than per forward.
-                if (arch_moe.widensRouter(&config) and mw.router_s.ctx == null and mlx.mlx_array_dtype(mw.router_w) != .float32) {
-                    var w32 = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(w32);
-                    try mlx.check(mlx.mlx_astype(&w32, mw.router_w, .float32, s));
-                    try owned_bf16.append(allocator, w32);
-                    mw.router_w = w32;
-                }
                 if (!exl3) {
                     try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
                     try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
@@ -1785,7 +1811,7 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             // (`mlp.gate`) and shared-expert gate (`mlp.shared_expert_gate`) carry
             // no scales/biases. The shared-expert WEIGHTS themselves are also
             // optional: when absent they bind to empty handles and
-            // `shared_expert_gate_w` stays null, which makes moeMLP early-return
+            // `shared_expert_gate` stays `.absent`, which makes moeMLP early-return
             // the routed-expert sum without ever reading them — so no MISSING
             // WEIGHT crash. The
             // `maybeTransposeForBf16` calls below pre-transpose bf16 weights from
@@ -1812,11 +1838,30 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             var sh_up = try layerProj(weights, name_buf, &config, li, "mlp.shared_expert.up_proj", .absent_ok, &owned_bf16, allocator, s);
             const sh_down = try layerProj(weights, name_buf, &config, li, "mlp.shared_expert.down_proj", .absent_ok, &owned_bf16, allocator, s);
             const sh_stack = try stackProjs(weights, &config, li, &.{ "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj" }, &.{ &sh_gate, &sh_up }, &owned_bf16, allocator, s);
+            var router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight");
+            const router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.scales") orelse mlx.mlx_array_new();
+            const router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.biases") orelse mlx.mlx_array_new();
+            try maybeTransposeForBf16(&router_w, router_s, &owned_bf16, allocator, s);
+            var seg_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_expert_gate.weight");
+            const seg_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_expert_gate.scales") orelse mlx.mlx_array_new();
+            const seg_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_expert_gate.biases") orelse mlx.mlx_array_new();
+            var shared_gate_vec = mlx.mlx_array{ .ctx = null };
+            if (seg_w) |*seg_w_ptr| {
+                try maybeTransposeForBf16(seg_w_ptr, seg_s, &owned_bf16, allocator, s);
+                if (seg_s.ctx == null and mlx.mlx_array_size(seg_w_ptr.*) == config.hidden_size) {
+                    var flat = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(flat);
+                    try mlx.check(mlx.mlx_reshape(&flat, seg_w_ptr.*, &[_]c_int{@intCast(config.hidden_size)}, 1, s));
+                    var vec = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(vec);
+                    try mlx.check(mlx.mlx_contiguous(&vec, flat, false, s));
+                    try owned_bf16.append(allocator, vec);
+                    shared_gate_vec = vec;
+                }
+            }
             lw.mlp = .{ .moe = .{
                 .shared_gate_up_stack = sh_stack,
-                .router_w = try getLayerWeight(weights, name_buf, prefix, li, "mlp.gate.weight"),
-                .router_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.scales") orelse mlx.mlx_array_new(),
-                .router_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.gate.biases") orelse mlx.mlx_array_new(),
+                .router = try Linear.bind(&config, router_w, router_s, router_b),
                 .exl3_ragged = switch_bank.ragged,
                 .switch_gate_w = switch_bank.gate_w,
                 .switch_gate_s = switch_bank.gate_s,
@@ -1836,13 +1881,11 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 .shared_down_w = sh_down.w,
                 .shared_down_s = sh_down.s,
                 .shared_down_b = sh_down.b,
-                .shared_expert_gate_w = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_expert_gate.weight"),
-                .shared_expert_gate_s = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_expert_gate.scales") orelse mlx.mlx_array_new(),
-                .shared_expert_gate_b = getLayerWeightOpt(weights, name_buf, prefix, li, "mlp.shared_expert_gate.biases") orelse mlx.mlx_array_new(),
+                .shared_expert_gate = if (seg_w) |w| try Linear.bind(&config, w, seg_s, seg_b) else .absent,
+                .shared_gate_vec = shared_gate_vec,
             } };
             {
                 const mw = &lw.mlp.moe;
-                try maybeTransposeForBf16(&mw.router_w, mw.router_s, &owned_bf16, allocator, s);
                 if (!exl3) {
                     try maybeTransposeForBf16(&mw.switch_gate_w, mw.switch_gate_s, &owned_bf16, allocator, s);
                     try maybeTransposeForBf16(&mw.switch_up_w, mw.switch_up_s, &owned_bf16, allocator, s);
@@ -1851,43 +1894,21 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 try maybeTransposeForBf16(&mw.shared_gate_w, mw.shared_gate_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_up_w, mw.shared_up_s, &owned_bf16, allocator, s);
                 try maybeTransposeForBf16(&mw.shared_down_w, mw.shared_down_s, &owned_bf16, allocator, s);
-                if (mw.shared_expert_gate_w) |*seg_w_ptr| {
-                    try maybeTransposeForBf16(seg_w_ptr, mw.shared_expert_gate_s.?, &owned_bf16, allocator, s);
-                    if (mw.shared_expert_gate_s.?.ctx == null and mlx.mlx_array_size(seg_w_ptr.*) == config.hidden_size) {
-                        var flat = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(flat);
-                        try mlx.check(mlx.mlx_reshape(&flat, seg_w_ptr.*, &[_]c_int{@intCast(config.hidden_size)}, 1, s));
-                        var vec = mlx.mlx_array_new();
-                        errdefer _ = mlx.mlx_array_free(vec);
-                        try mlx.check(mlx.mlx_contiguous(&vec, flat, false, s));
-                        try owned_bf16.append(allocator, vec);
-                        mw.shared_gate_vec = vec;
-                    }
-                }
             }
         } else {
             var gate = try layerProj(weights, name_buf, &config, li, "mlp.gate_proj", .optional, &owned_bf16, allocator, s);
             var up = try layerProj(weights, name_buf, &config, li, "mlp.up_proj", .optional, &owned_bf16, allocator, s);
-            const down = try layerProj(weights, name_buf, &config, li, "mlp.down_proj", .optional, &owned_bf16, allocator, s);
+            var down = try layerProj(weights, name_buf, &config, li, "mlp.down_proj", .optional, &owned_bf16, allocator, s);
             const gate_up_stack = try stackProjs(weights, &config, li, &.{ "mlp.gate_proj", "mlp.up_proj" }, &.{ &gate, &up }, &owned_bf16, allocator, s);
+            try maybeTransposeForBf16(&gate.w, gate.s, &owned_bf16, allocator, s);
+            try maybeTransposeForBf16(&up.w, up.s, &owned_bf16, allocator, s);
+            try maybeTransposeForBf16(&down.w, down.s, &owned_bf16, allocator, s);
             lw.mlp = .{ .dense = .{
                 .gate_up_stack = gate_up_stack,
-                .gate_w = gate.w,
-                .gate_s = gate.s,
-                .gate_b = gate.b,
-                .up_w = up.w,
-                .up_s = up.s,
-                .up_b = up.b,
-                .down_w = down.w,
-                .down_s = down.s,
-                .down_b = down.b,
+                .gate = try Linear.bind(&config, gate.w, gate.s, gate.b),
+                .up = try Linear.bind(&config, up.w, up.s, up.b),
+                .down = try Linear.bind(&config, down.w, down.s, down.b),
             } };
-            {
-                const dw = &lw.mlp.dense;
-                try maybeTransposeForBf16(&dw.gate_w, dw.gate_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&dw.up_w, dw.up_s, &owned_bf16, allocator, s);
-                try maybeTransposeForBf16(&dw.down_w, dw.down_s, &owned_bf16, allocator, s);
-            }
         }
 
         try layer_weights.bindLayer(lw, &config, s);

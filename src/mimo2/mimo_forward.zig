@@ -1121,7 +1121,7 @@ pub fn mimoRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlp
     if (mw.router == .affine) return mw.router.apply(self.linearCtx(), x32);
     var w32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(w32);
-    try mlx.check(mlx.mlx_astype(&w32, mw.router_w, .float32, self.s));
+    try mlx.check(mlx.mlx_astype(&w32, mw.router.weight(), .float32, self.s));
     return qmatmulBits(x32, w32, .{ .ctx = null }, .{ .ctx = null }, 0, 0, .affine, self.s);
 }
 
@@ -2417,7 +2417,13 @@ pub fn stackMimoFixtureExperts(weights: *Weights, config: ModelConfig, s: mlx.ml
             var bank = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(bank);
             try mlx.check(mlx.mlx_stack_axis(&bank, arrays, 0, s));
+            try mlx.check(mlx.mlx_array_eval(bank));
             try weights.map.put(key, bank);
+            for (0..config.num_experts) |ei| {
+                var buf: [256]u8 = undefined;
+                const source = std.fmt.bufPrint(&buf, "model.layers.{d}.mlp.experts.{d}.{s}_proj.weight", .{ li, ei, projection }) catch unreachable;
+                weights.drop(source);
+            }
         }
     }
 }

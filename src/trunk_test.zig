@@ -908,3 +908,146 @@ test "trunk_kernels.computeYarnFreqs matches HF _compute_yarn_parameters (full-a
     // Above the high correction dim (18): pure interpolation → freqs = factor·base^(2i/64).
     try testing.expectApproxEqRel(32.0 * std.math.pow(f64, 500000.0, @as(f64, 2 * 31) / 64.0), freqs[31], 1e-6);
 }
+
+test "Trunk.initTrunk drops transformed offset norm and cleans up cleanly on mid-init error" {
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const putOnes = struct {
+        fn f(weights: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const key = try weights.allocator.dupe(u8, name);
+            errdefer weights.allocator.free(key);
+            try weights.map.put(key, arr);
+        }
+    }.f;
+
+    var weights = model_mod.Weights.init(alloc);
+    defer weights.deinit();
+    try putOnes(&weights, "model.embed_tokens.weight", &.{ 8, 16 }, .bfloat16, s);
+    try putOnes(&weights, "model.norm.weight", &.{16}, .bfloat16, s);
+    try putOnes(&weights, "model.lm_head.weight", &.{ 8, 16 }, .bfloat16, s);
+
+    // Layer 0 weights are intentionally omitted so initTrunk fails after transforming
+    // and dropping `model.norm.weight`. errdefer must free the owned `final_norm`,
+    // weights.deinit() must not double-free, and aliased weights stay intact.
+    const cfg = ModelConfig{
+        .model_type = "mimo_v2",
+        .weight_prefix = "model",
+        .expert_layout = .mxfp4_individual,
+        .num_hidden_layers = 1,
+        .hidden_size = 16,
+        .vocab_size = 8,
+        .quant_bits = 0,
+        .has_final_norm = true,
+        .norm_has_offset = true,
+    };
+    try t.expectError(error.MissingWeight, trunk.Trunk.initTrunk(t.io, alloc, cfg, &weights, s));
+    try t.expect(weights.get("model.norm.weight") == null);
+    try t.expect(weights.get("model.embed_tokens.weight") != null);
+    try t.expect(weights.get("model.lm_head.weight") != null);
+    try t.expectEqual(@as(u32, 2), weights.count());
+}
+
+test "initMoeLayers drops fused QKV split sources and widened router while preserving aliased weights" {
+    try test_note.needArchs(&.{"mimo2"});
+    const t = std.testing;
+    const alloc = t.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const putOnes = struct {
+        fn f(weights: *model_mod.Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const key = try weights.allocator.dupe(u8, name);
+            errdefer weights.allocator.free(key);
+            try weights.map.put(key, arr);
+        }
+    }.f;
+
+    // 1-layer MiMo V2 MoE with quantized fused QKV (splits + drops all 3 source tensors)
+    // and bf16 router (widens to f32 + drops bf16 source), while aliased norms/o_proj/experts stay.
+    const hidden: c_int = 64;
+    const q_rows: c_int = 2 * 16;
+    const k_rows: c_int = 1 * 16;
+    const v_rows: c_int = 1 * 8;
+    const qkv_rows: c_int = q_rows + k_rows + v_rows;
+    const experts: c_int = 2;
+    const inter: c_int = 16;
+
+    var weights = model_mod.Weights.init(alloc);
+    defer weights.deinit();
+    try putOnes(&weights, "model.layers.0.input_layernorm.weight", &.{hidden}, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.post_attention_layernorm.weight", &.{hidden}, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.self_attn.qkv_proj.weight", &.{ qkv_rows, hidden * 4 / 32 }, .uint32, s);
+    try putOnes(&weights, "model.layers.0.self_attn.qkv_proj.scales", &.{ qkv_rows, hidden / 64 }, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.self_attn.qkv_proj.biases", &.{ qkv_rows, hidden / 64 }, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.self_attn.o_proj.weight", &.{ hidden, 2 * 8 }, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.mlp.gate.weight", &.{ experts, hidden }, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.mlp.gate.e_score_correction_bias", &.{experts}, .float32, s);
+    try putOnes(&weights, "model.layers.0.mlp.switch_mlp.gate_proj.weight", &.{ experts, inter, hidden }, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.mlp.switch_mlp.up_proj.weight", &.{ experts, inter, hidden }, .bfloat16, s);
+    try putOnes(&weights, "model.layers.0.mlp.switch_mlp.down_proj.weight", &.{ experts, hidden, inter }, .bfloat16, s);
+    try t.expectEqual(@as(u32, 11), weights.count());
+
+    const cfg = ModelConfig{
+        .model_type = "mimo_v2",
+        .weight_prefix = "model",
+        .expert_layout = .mxfp4_individual,
+        .num_hidden_layers = 1,
+        .hidden_size = @intCast(hidden),
+        .num_attention_heads = 2,
+        .num_key_value_heads = 1,
+        .head_dim = 16,
+        .v_head_dim = 8,
+        .num_experts = @intCast(experts),
+        .num_experts_per_tok = 1,
+        .moe_intermediate_size = @intCast(inter),
+        .first_k_dense_replace = 0,
+        .quant_bits = 4,
+        .quant_group_size = 64,
+        .quant_mode = .affine,
+    };
+    var name_buf: [256]u8 = undefined;
+    const loaded = try trunk.initMoeLayers(alloc, cfg, &weights, &name_buf, s);
+    defer {
+        for (loaded.owned_bf16) |a| _ = mlx.mlx_array_free(a);
+        alloc.free(loaded.owned_bf16);
+        for (loaded.ssm_entries) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+        }
+        alloc.free(loaded.ssm_entries);
+        alloc.free(loaded.moe_layers);
+    }
+
+    // Fused QKV triple (3) + widened router (1) = 4 transformed sources dropped; 7 aliased remain.
+    try t.expect(weights.get("model.layers.0.self_attn.qkv_proj.weight") == null);
+    try t.expect(weights.get("model.layers.0.self_attn.qkv_proj.scales") == null);
+    try t.expect(weights.get("model.layers.0.self_attn.qkv_proj.biases") == null);
+    try t.expect(weights.get("model.layers.0.mlp.gate.weight") == null);
+    try t.expectEqual(@as(u32, 7), weights.count());
+
+    // Aliased weights remain intact.
+    try t.expect(weights.get("model.layers.0.input_layernorm.weight") != null);
+    try t.expect(weights.get("model.layers.0.self_attn.o_proj.weight") != null);
+    try t.expect(weights.get("model.layers.0.mlp.gate.e_score_correction_bias") != null);
+    try t.expect(weights.get("model.layers.0.mlp.switch_mlp.gate_proj.weight") != null);
+
+    // Split QKV outputs and widened f32 router are valid and properly shaped.
+    const fa = loaded.moe_layers[0].attn.full;
+    try t.expectEqualSlices(c_int, &.{ q_rows, hidden * 4 / 32 }, mlx.getShape(fa.q_w));
+    try t.expectEqualSlices(c_int, &.{ k_rows, hidden * 4 / 32 }, mlx.getShape(fa.k_w));
+    try t.expectEqualSlices(c_int, &.{ v_rows, hidden * 4 / 32 }, mlx.getShape(fa.v_w));
+    const mw = loaded.moe_layers[0].mlp.moe;
+    try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(mw.router.weight()));
+    try t.expectEqualSlices(c_int, &.{ hidden, experts }, mlx.getShape(mw.router.weight()));
+}

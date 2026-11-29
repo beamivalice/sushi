@@ -57,6 +57,13 @@ pub const Weights = struct {
         }
     }
 
+    /// Frees `name`'s key and array and removes it from the map; no-op when absent.
+    pub fn drop(self: *Weights, name: []const u8) void {
+        const removed = self.map.fetchRemove(name) orelse return;
+        _ = mlx.mlx_array_free(removed.value);
+        self.allocator.free(removed.key);
+    }
+
     /// Takes `name` out of the map: the caller owns the array, or null when it is absent.
     pub fn take(self: *Weights, name: []const u8) ?mlx.mlx_array {
         const removed = self.map.fetchRemove(name) orelse return null;
@@ -655,13 +662,14 @@ pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool
 
 /// Count of 1-D f16 tables narrowed this load — reported once per model so a
 /// declined normalization is nameable from the log instead of silently
-/// reading as "this checkpoint just isn't f16".
-var narrowed_1d: usize = 0;
+/// reading as "this checkpoint just isn't f16". Atomic so concurrent/parallel
+/// shard loads never race on increments or flush.
+var narrowed_1d: std.atomic.Value(usize) = .init(0);
 
 pub fn reportF16Narrowing() void {
-    if (narrowed_1d == 0) return;
-    log.info("[dtype] narrowed {d} 1-D f16 tables to bf16\n", .{narrowed_1d});
-    narrowed_1d = 0;
+    const count = narrowed_1d.swap(0, .acq_rel);
+    if (count == 0) return;
+    log.info("[dtype] narrowed {d} 1-D f16 tables to bf16\n", .{count});
 }
 
 pub fn loadSafetensorsFile(
@@ -1198,7 +1206,7 @@ fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str:
         try mlx.check(mlx.mlx_astype(&cast, value, .bfloat16, s));
         _ = mlx.mlx_array_free(value);
         final_value = cast;
-        if (ndim == 1) narrowed_1d += 1;
+        if (ndim == 1) _ = narrowed_1d.fetchAdd(1, .monotonic);
     }
 
     if (fused_streaming and std.mem.endsWith(u8, key_str, ".mlp.experts.gate_up_proj")) {

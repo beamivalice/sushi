@@ -125,9 +125,13 @@ test "mimo ring marks leave the prefill's logits, cache and greedy tokens unchan
     for (&prompt, 0..) |*v, i| v.* = @intCast((i * 7) % config.vocab_size);
     const at = [_]usize{ 300, 700, 1100 };
     for ([_]trunk_mod.KVQuantConfig{ trunk_mod.KVQuantConfig.dense, trunk_mod.KVQuantConfig.affine(8) }) |kv| {
-        var plain = try pldTestTransformer(io, config, &weights, kv);
+        var plain_weights = try @import("../test_support.zig").cloneWeightHandles(a, &weights);
+        defer plain_weights.deinit();
+        var plain = try pldTestTransformer(io, config, &plain_weights, kv);
         defer plain.deinit();
-        var marked = try pldTestTransformer(io, config, &weights, kv);
+        var marked_weights = try @import("../test_support.zig").cloneWeightHandles(a, &weights);
+        defer marked_weights.deinit();
+        var marked = try pldTestTransformer(io, config, &marked_weights, kv);
         defer marked.deinit();
         var marks: [at.len]trunk_mod.KVCacheSnapshot = undefined;
         var n: usize = 0;
@@ -180,12 +184,16 @@ test "mimo MTP prompt-lookup rounds decode like serial ticks, a lookup first rou
     for (&prompt, 0..) |*v, i| v.* = @intCast((i * 7) % config.vocab_size);
 
     const greedy = SamplingParams{ .temperature = 0 };
-    var serial_xfm = try pldTestTransformer(io, config, &weights, kv);
-    defer serial_xfm.deinit();
-    var serial_gen = try Generator.initWithOptions(io, a, &serial_xfm, &tok, &prompt, want + 16, greedy, &.{}, .{ .skip_lazy_preforward = true });
-    defer serial_gen.deinit(a);
     var serial: [want]u32 = undefined;
-    for (&serial) |*t| t.* = (try serial_gen.next(a)) orelse return error.ShortSerial;
+    {
+        var serial_weights = try @import("../test_support.zig").cloneWeightHandles(a, &weights);
+        defer serial_weights.deinit();
+        var serial_xfm = try pldTestTransformer(io, config, &serial_weights, kv);
+        defer serial_xfm.deinit();
+        var serial_gen = try Generator.initWithOptions(io, a, &serial_xfm, &tok, &prompt, want + 16, greedy, &.{}, .{ .skip_lazy_preforward = true });
+        defer serial_gen.deinit(a);
+        for (&serial) |*t| t.* = (try serial_gen.next(a)) orelse return error.ShortSerial;
+    }
 
     var xfm = try pldTestTransformer(io, config, &weights, kv);
     defer xfm.deinit();

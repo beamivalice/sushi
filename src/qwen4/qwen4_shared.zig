@@ -445,11 +445,11 @@ const ModelConfig = @import("../model.zig").ModelConfig;
 /// A layer's weights as the loader holds them for the test's shared expert and routed chain; a dense gate keeps no
 /// scales, and its logit is handed to the fold.
 fn layerOf(w: Weights, chain: Chain, dense_gate: bool) MoeMlpWeights {
-    const none: Arr = .{ .ctx = null };
     var mw = std.mem.zeroInit(MoeMlpWeights, .{
-        .shared_expert_gate_w = w.logit.weight,
-        .shared_expert_gate_s = if (dense_gate) none else w.logit.scales,
-        .shared_expert_gate_b = if (dense_gate) none else w.logit.biases,
+        .shared_expert_gate = if (dense_gate)
+            layer_weights.Linear{ .dense = w.logit.weight }
+        else
+            layer_weights.Linear{ .affine = .{ .w = w.logit.weight, .s = w.logit.scales, .b = w.logit.biases, .solved = undefined } },
     });
     if (w.trellis orelse if (w.shared_trellis) |p| p.* else null) |t| {
         mw.shared_gate_up_stack = t.stack;

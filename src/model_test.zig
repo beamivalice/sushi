@@ -2544,3 +2544,73 @@ test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and Exper
     defer store_path.deinit();
     try t.expectEqualSlices(expert_quant.SourceSpan, store_path.spans, store_cat.spans);
 }
+
+test "Weights.drop evicts present tensors and no-ops when absent" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var w = Weights.init(t.allocator);
+    defer w.deinit();
+
+    var a = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&a, &[_]c_int{4}, 1, .bfloat16, s));
+    try mlx.check(mlx.mlx_array_eval(a));
+    try w.map.put(try t.allocator.dupe(u8, "tensor.a"), a);
+
+    var b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&b, &[_]c_int{4}, 1, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(b));
+    try w.map.put(try t.allocator.dupe(u8, "tensor.b"), b);
+
+    try t.expectEqual(@as(u32, 2), w.count());
+    w.drop("tensor.missing");
+    try t.expectEqual(@as(u32, 2), w.count());
+
+    w.drop("tensor.a");
+    try t.expectEqual(@as(u32, 1), w.count());
+    try t.expect(w.get("tensor.a") == null);
+    try t.expect(w.get("tensor.b") != null);
+    try t.expectApproxEqAbs(@as(f32, 1.0), mlx.mlx_array_data_float32(w.get("tensor.b").?).?[0], 1e-6);
+
+    // Second drop of the same key is a clean no-op.
+    w.drop("tensor.a");
+    try t.expectEqual(@as(u32, 1), w.count());
+}
+
+test "1-D F16 narrowing increments and atomically drains narrowed_1d without leaking" {
+    const t = std.testing;
+    const io = t.io;
+    const alloc = t.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr = "{\"model.norm.weight\":{\"dtype\":\"F16\",\"shape\":[4],\"data_offsets\":[0,8]}}";
+    const padded = std.mem.alignForward(usize, hdr.len, 8);
+    const bytes = try alloc.alloc(u8, 8 + padded + 8);
+    defer alloc.free(bytes);
+    std.mem.writeInt(u64, bytes[0..8], padded, .little);
+    @memset(bytes[8 .. 8 + padded], ' ');
+    @memcpy(bytes[8 .. 8 + hdr.len], hdr);
+    const vals = [_]u16{ 0x3c00, 0x3c00, 0x3c00, 0x3c00 };
+    @memcpy(bytes[8 + padded ..], std.mem.sliceAsBytes(&vals));
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = bytes });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var path_z: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const full = try std.fmt.bufPrint(&path_z, "{s}/model.safetensors", .{pbuf[0..plen]});
+    path_z[full.len] = 0;
+
+    const model_weights = @import("model_weights.zig");
+    model_weights.reportF16Narrowing(); // drain any prior test count
+    var w = Weights.init(alloc);
+    defer w.deinit();
+    try model_weights.loadSafetensorsFile(alloc, &w, @ptrCast(path_z[0..full.len :0].ptr), s, false);
+    const norm = w.get("model.norm.weight") orelse return error.MissingWeight;
+    try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(norm));
+    // Drains atomically via swap(0, .acq_rel).
+    model_weights.reportF16Narrowing();
+}

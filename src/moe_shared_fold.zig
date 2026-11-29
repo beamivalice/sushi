@@ -11,8 +11,8 @@ var logged = false;
 /// The stored geometry of the layer for `x`'s row count, or null where none was bound: the gate's logit must be handed
 /// in or computed by the fold as the load assumed.
 fn storedGeo(mw: *const trunk_mod.MoeMlpWeights, x: Arr, own_logit: bool) ?*const api.riders_gated.Geometry {
-    const gate_s = mw.shared_expert_gate_s orelse return null;
-    if (own_logit != (gate_s.ctx != null)) return null;
+    if (mw.shared_expert_gate == .absent) return null;
+    if (own_logit != (mw.shared_expert_gate.scales().ctx != null)) return null;
     const shape = mlx.getShape(x);
     if (shape.len != 3 or shape[1] < 1 or shape[1] > mw.shared_geo.len) return null;
     return if (mw.shared_geo[@intCast(shape[1] - 1)]) |*geo| geo else null;
@@ -22,7 +22,7 @@ fn storedGeo(mw: *const trunk_mod.MoeMlpWeights, x: Arr, own_logit: bool) ?*cons
 /// null where the separate chain runs. `router_logit` is the shared-expert gate logit when the router kernel already
 /// computed it (null ctx otherwise: the fold computes it). `trunk_dec` decodes a trellis shared expert.
 pub fn folded(s: mlx.mlx_stream, x: Arr, mw: *const trunk_mod.MoeMlpWeights, inds: Arr, scores: Arr, dec: api.format.Decode, trunk_dec: ?api.format.Decode, router_logit: Arr) !?Arr {
-    if (mw.shared_expert_gate_w == null) return null;
+    if (mw.shared_expert_gate == .absent) return null;
     const own_logit = router_logit.ctx == null;
     const geo = storedGeo(mw, x, own_logit);
     const shared = mw.foldShared(try trunk_mod.swigluSigTable(s, .bfloat16, std.heap.c_allocator), trunk_dec, own_logit, geo != null) orelse return null;

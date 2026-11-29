@@ -605,6 +605,7 @@ pub const Trunk = struct {
             if (config.norm_has_offset) {
                 final_norm = try addOne(final_norm_raw, s);
                 try mlx.check(mlx.mlx_array_eval(final_norm));
+                weights.drop(std.fmt.bufPrint(&name_buf, "{s}.norm.weight", .{prefix}) catch unreachable);
             } else {
                 final_norm = final_norm_raw;
             }

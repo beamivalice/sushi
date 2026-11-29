@@ -292,7 +292,7 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
         _ = mlx.mlx_array_free(a);
     };
     var mb: [160]u8 = undefined;
-    var mixer = try layer_weights.loadHcWeights(weights, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &extra, allocator, s);
+    var mixer = try layer_weights.loadHcWeights(weights, &config, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &extra, allocator, s);
     try layer_weights.bindHcLinears(&mixer, &config);
     if (extra.items.len > 0) {
         const eval_vec = mlx.mlx_vector_array_new_data(extra.items.ptr, extra.items.len);

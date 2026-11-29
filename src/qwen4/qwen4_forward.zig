@@ -256,12 +256,6 @@ pub const Qwen4Mtp = struct {
     layer: MoeLayerWeights,
     pre_norm_emb: mlx.mlx_array,
     pre_norm_hidden: mlx.mlx_array,
-    fc_emb_w: mlx.mlx_array,
-    fc_emb_s: mlx.mlx_array,
-    fc_emb_b: mlx.mlx_array,
-    fc_hid_w: mlx.mlx_array,
-    fc_hid_s: mlx.mlx_array,
-    fc_hid_b: mlx.mlx_array,
     fc_emb: Linear,
     fc_hid: Linear,
     mixer: HcWeights,
@@ -511,7 +505,7 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
     }
     const fe = try weightTriple(weights, mtp_prefix ++ ".fc_embedding", &owned, allocator, s);
     const fh = try weightTriple(weights, mtp_prefix ++ ".fc_hidden", &owned, allocator, s);
-    var mixer = try loadHcWeights(weights, mtp_prefix ++ ".hyper_connection_mixer", false, config.hc_count, config.hidden_size, &owned, allocator, s);
+    var mixer = try loadHcWeights(weights, &config, mtp_prefix ++ ".hyper_connection_mixer", false, config.hc_count, config.hidden_size, &owned, allocator, s);
     try layer_weights.bindHcLinears(&mixer, &config);
     const pne = weights.get(mtp_prefix ++ ".pre_fc_norm_embedding.weight") orelse return error.MissingWeight;
     const pnh = weights.get(mtp_prefix ++ ".pre_fc_norm_hidden.weight") orelse return error.MissingWeight;
@@ -522,12 +516,6 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
         .layer = layer,
         .pre_norm_emb = pne,
         .pre_norm_hidden = pnh,
-        .fc_emb_w = fe.w,
-        .fc_emb_s = fe.sc,
-        .fc_emb_b = fe.bi,
-        .fc_hid_w = fh.w,
-        .fc_hid_s = fh.sc,
-        .fc_hid_b = fh.bi,
         .fc_emb = try Linear.bind(&config, fe.w, fe.sc, fe.bi),
         .fc_hid = try Linear.bind(&config, fh.w, fh.sc, fh.bi),
         .mixer = mixer,
@@ -982,9 +970,9 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
         if (expert_exl3_kernels.usesPrefillArm(expert_exl3_kernels.rowsOfShape(mlx.getShape(x))))
             return error.Exl3MtpRowsExceedDecode;
     }
-    if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
+    if (mw.shared_expert_gate == .absent or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
     var routed = mw.*;
-    routed.shared_expert_gate_w = null;
+    routed.shared_expert_gate = .absent;
     const expert_sum = try self.moeMLP(x, &routed);
     defer _ = mlx.mlx_array_free(expert_sum);
     const down = (try self.moeSharedDown(.mtp_rows, x, mw, &.{})).?;
@@ -3213,15 +3201,11 @@ pub fn evalQwen4MtpResident(mtp_head: *const Qwen4Mtp) !void {
     inline for (.{
         mtp_head.pre_norm_emb,
         mtp_head.pre_norm_hidden,
-        mtp_head.fc_emb_w,
-        mtp_head.fc_emb_s,
-        mtp_head.fc_emb_b,
-        mtp_head.fc_hid_w,
-        mtp_head.fc_hid_s,
-        mtp_head.fc_hid_b,
     }) |array| {
         if (array.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, array);
     }
+    layer_weights.appendLinearArrays(vec, &mtp_head.fc_emb);
+    layer_weights.appendLinearArrays(vec, &mtp_head.fc_hid);
     appendStructArrays(vec, &mtp_head.mixer);
     try mlx.check(mlx.mlx_eval(vec));
 }
@@ -4344,14 +4328,12 @@ const StreamDeferredRig = struct {
             .up_w = try self.weight(r, &.{ 8, 256 }),
             .up_s = none,
             .up_b = none,
-            .inject_w = try self.weight(r, &.{ 256, 4 }),
-            .inject_s = none,
-            .inject_b = none,
+            .inject = .{ .dense = try self.weight(r, &.{ 256, 4 }) },
         };
         try bindLinears(&hc_weights, &x.config);
         x.arch_state.qwen4.mixer = hc_weights;
         var mw: MoeMlpWeights = std.mem.zeroInit(MoeMlpWeights, .{});
-        mw.router_w = try self.weight(r, &.{ 64, 4 });
+        mw.router = .{ .dense = try self.weight(r, &.{ 64, 4 }) };
         mw.switch_gate_w = try pack.residentBank(4, 0);
         mw.switch_gate_s = try pack.residentBank(4, 1);
         mw.switch_gate_b = try pack.residentBank(4, 2);
@@ -4900,9 +4882,6 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     xfm.spec = .{};
     xfm.spec_capture_ssm = false;
     var mw: MoeMlpWeights = .{
-        .router_w = mlx.mlx_array_new(),
-        .router_s = mlx.mlx_array_new(),
-        .router_b = mlx.mlx_array_new(),
         .switch_gate_w = mlx.mlx_array_new(),
         .switch_gate_s = mlx.mlx_array_new(),
         .switch_gate_b = mlx.mlx_array_new(),
@@ -4925,7 +4904,6 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     try bindLinears(&mw, &xfm.config);
     defer {
         const arrs = [_]mlx.mlx_array{
-            mw.router_w,      mw.router_s,      mw.router_b,
             mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b,
             mw.switch_up_w,   mw.switch_up_s,   mw.switch_up_b,
             mw.switch_down_w, mw.switch_down_s, mw.switch_down_b,
@@ -5032,9 +5010,7 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     const sh_eg = mlx.mlx_array_new_data(gbits.ptr, &[_]c_int{ @intCast(dim), 1 }, 2, .float16);
     defer _ = mlx.mlx_array_free(sh_eg);
     var mw: MoeMlpWeights = .{
-        .router_w = router,
-        .router_s = none,
-        .router_b = none,
+        .router = .{ .dense = router },
         .switch_gate_w = tr,
         .switch_gate_s = suh,
         .switch_gate_b = svh,
@@ -5053,9 +5029,7 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
         .shared_down_w = sh_down,
         .shared_down_s = none,
         .shared_down_b = none,
-        .shared_expert_gate_w = sh_eg,
-        .shared_expert_gate_s = none,
-        .shared_expert_gate_b = none,
+        .shared_expert_gate = .{ .dense = sh_eg },
     };
     try bindLinears(&mw, &xfm.config);
     const x_arr = mlx.mlx_array_new_data(xh.ptr, &[_]c_int{ @intCast(rows), 1, @intCast(dim) }, 3, .float16);
@@ -5228,7 +5202,7 @@ test "exl3 resident decode folds the shared-expert gate tail into the finish red
         var rng = std.Random.DefaultPrng.init(seed);
         const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, s);
         defer _ = mlx.mlx_array_free(seg);
-        h.mw.shared_expert_gate_w = seg;
+        h.mw.shared_expert_gate = .{ .dense = seg };
 
         for ([_]bool{ true, false }) |skip| _ = mlx.mlx_array_free(try h.xfm.moeMLP2WithRouter(h.x, h.x, &h.mw, null, skip, null, null));
         const ops0 = mlx.op_count.load(.monotonic);
@@ -5267,7 +5241,7 @@ test "exl3 MoE given its route folds the shared-expert gate tail as when it rout
         var rng = std.Random.DefaultPrng.init(rows);
         const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, s);
         defer _ = mlx.mlx_array_free(seg);
-        h.mw.shared_expert_gate_w = seg;
+        h.mw.shared_expert_gate = .{ .dense = seg };
         const k: usize = @intCast(h.xfm.config.num_experts_per_tok);
         const ids = try arena.allocator().alloc(u32, rows * k);
         const probs = try arena.allocator().alloc(u16, rows * k);
@@ -5394,7 +5368,7 @@ test "exl3 MoE on the engine past one row adds the shared expert's gated tail as
         var rng = std.Random.DefaultPrng.init(rows);
         const seg = try attn256RandBf16Scaled(rng.random(), &.{ Exl3MoeHarness.dim, 1 }, 8.0, gpu);
         defer _ = mlx.mlx_array_free(seg);
-        h.mw.shared_expert_gate_w = seg;
+        h.mw.shared_expert_gate = .{ .dense = seg };
         const k: usize = @intCast(h.xfm.config.num_experts_per_tok);
         const ids = try arena.allocator().alloc(u32, rows * k);
         const probs = try arena.allocator().alloc(u16, rows * k);

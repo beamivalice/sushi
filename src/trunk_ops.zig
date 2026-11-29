@@ -174,7 +174,7 @@ pub fn lmHeadRows(self: *const Trunk) c_int {
 
 /// Resolve per-weight quant params without an activation hint — for callers
 /// like the embedding gather whose tensors follow the model-wide scheme.
-pub inline fn quantParamsFor(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array) QuantParams {
+pub inline fn quantParamsFor(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array) error{InvalidQuantParams}!QuantParams {
     return self.quantParamsHinted(w, sc, null);
 }
 
@@ -185,13 +185,13 @@ pub inline fn quantParamsFor(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_a
 /// it (activation inner dim) — required to disambiguate (bits, group_size)
 /// for affine-override tensors inside a non-affine model.
 /// Thread-safety: generation is single-threaded.
-pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) QuantParams {
+pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) error{InvalidQuantParams}!QuantParams {
     const key_raw = sc.ctx orelse return .{
         .bits = self.config.quant_bits,
         .group_size = self.config.quant_group_size,
         .mode = self.config.quant_mode,
     };
-    const cache = self.cells.bits_cache orelse return computeQuantParams(&self.config, w, sc, in_dim);
+    const cache = self.cells.bits_cache orelse return try computeQuantParams(&self.config, w, sc, in_dim);
     const start = BitsCache.slot(key_raw);
     var i: usize = 0;
     while (i < 4) : (i += 1) {
@@ -205,13 +205,13 @@ pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.ml
             };
         }
         if (entry == null) {
-            const detected = computeQuantParams(&self.config, w, sc, in_dim);
+            const detected = try computeQuantParams(&self.config, w, sc, in_dim);
             _ = cache.put(key_raw, detected);
             return detected;
         }
     }
     // Probe window saturated — fall through to direct detect, no cache write.
-    return computeQuantParams(&self.config, w, sc, in_dim);
+    return try computeQuantParams(&self.config, w, sc, in_dim);
 }
 
 pub inline fn rmsNorm(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array) !mlx.mlx_array {
@@ -261,7 +261,7 @@ pub fn rawEmbedding(self: *const Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array
         if (self.emb.b.ctx != null) {
             try mlx.check(mlx.mlx_take_axis(&taken_b, self.emb.b, flat_ids, 0, self.s));
         }
-        const emb_qp = self.quantParamsHinted(self.emb.w, self.emb.s, self.config.hidden_size);
+        const emb_qp = try self.quantParamsHinted(self.emb.w, self.emb.s, self.config.hidden_size);
         try mlx.check(mlx.mlx_dequantize(
             &emb,
             taken_w,
@@ -1530,7 +1530,7 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, lin: *const Linear, lm_
     for (sh[1 .. sh.len - 1]) |d| virtual_rows *= d;
     if (virtual_rows == 1) switch (lin.*) {
         .affine => |*a| {
-            const qp = a.params(self.linearCtx(), x);
+            const qp = try a.params(self.linearCtx(), x);
             if (qp.mode == .affine) {
                 if (try msvQmvRows(self.s, x, a.w, a.s, a.b, qp.bits, qp.group_size)) |y| return y;
             }

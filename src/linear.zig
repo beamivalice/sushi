@@ -28,14 +28,14 @@ pub const Affine = struct {
     pub const Solved = struct { bits: u32 = 0, group: u32 = 0, mode: QuantMode = .affine };
 
     /// The bank's (bits, group size, mode), solved on the first call from the activation `x` it is applied to.
-    pub fn params(self: *const Affine, ctx: Ctx, x: mlx.mlx_array) layer_weights.QuantParams {
-        return self.solvedParams() orelse self.solve(ctx.config, mlx_util.lastDim(x));
+    pub fn params(self: *const Affine, ctx: Ctx, x: mlx.mlx_array) !layer_weights.QuantParams {
+        return self.solvedParams() orelse try self.solve(ctx.config, mlx_util.lastDim(x));
     }
 
     /// The parameters for an activation `in_dim` wide, solved now unless a projection already did.
-    pub fn solve(self: *const Affine, config: *const ModelConfig, in_dim: ?u32) layer_weights.QuantParams {
+    pub fn solve(self: *const Affine, config: *const ModelConfig, in_dim: ?u32) !layer_weights.QuantParams {
         if (self.solvedParams()) |qp| return qp;
-        const qp = layer_weights.computeQuantParams(config, self.w, self.s, in_dim);
+        const qp = try layer_weights.computeQuantParams(config, self.w, self.s, in_dim);
         self.solved.* = .{ .bits = qp.bits, .group = qp.group_size, .mode = qp.mode };
         return qp;
     }
@@ -104,6 +104,29 @@ pub const Linear = union(enum) {
         };
     }
 
+    /// The scales handle (`suh` for trellis), or null-ctx when dense or absent.
+    pub fn scales(self: *const Linear) mlx.mlx_array {
+        return switch (self.*) {
+            .absent, .dense => .{ .ctx = null },
+            .fp8_block => |f| f.s,
+            .affine => |a| a.s,
+            .trellis => |t| t.suh,
+        };
+    }
+
+    /// The biases handle (`svh` for trellis), or null-ctx when dense, fp8_block, or absent.
+    pub fn biases(self: *const Linear) mlx.mlx_array {
+        return switch (self.*) {
+            .absent, .dense, .fp8_block => .{ .ctx = null },
+            .affine => |a| a.b,
+            .trellis => |t| t.svh,
+        };
+    }
+
+    pub fn isPresent(self: *const Linear) bool {
+        return self.* != .absent;
+    }
+
     /// `x @ W`, in the numbers the kind's path has always given.
     pub fn apply(self: *const Linear, ctx: Ctx, x: mlx.mlx_array) !mlx.mlx_array {
         switch (self.*) {
@@ -112,7 +135,7 @@ pub const Linear = union(enum) {
             .fp8_block => |f| return fp8_block.linearServing(ctx.s, x, f.w, f.s),
             .trellis => |*t| return exl3_trunk.matmulGeo(ctx.s, x, t.w, t.suh, t.svh, t.geo, t.dec, ctx.wide),
             .affine => |*a| {
-                const qp = a.params(ctx, x);
+                const qp = try a.params(ctx, x);
                 return verify_moe.qmatmulBits(x, a.w, a.s, a.b, qp.bits, qp.group_size, qp.mode, ctx.s);
             },
         }
@@ -125,7 +148,7 @@ pub const Linear = union(enum) {
         return switch (self.*) {
             .trellis => if (exl3_trunk.gemmRows(rows, ctx.wide)) pool(rows * in * 2) + pool(rows * out * 2) else 0,
             .affine => |*a| blk: {
-                const qp = a.solve(ctx.config, @intCast(in));
+                const qp = a.solve(ctx.config, @intCast(in)) catch break :blk 0;
                 const dq = qp.mode == .affine and a.b.ctx != null and verify_moe.prefillDqGemmTakes(rows, qp.bits);
                 break :blk if (dq) pool(in * out * 2) else 0;
             },
@@ -158,7 +181,7 @@ fn tripleOracle(s: mlx.mlx_stream, config: *const ModelConfig, x: mlx.mlx_array,
     if (mlx.mlx_array_dtype(w) == .uint8) return fp8_block.linearServing(s, x, w, sc);
     if (mlx.mlx_array_dtype(w) == .uint16) return exl3_trunk.matmul(s, x, w, sc, bi, config.trunk_quant.?, false);
     if (sc.ctx == null) return verify_moe.qmatmulBits(x, w, sc, bi, config.quant_bits, config.quant_group_size, config.quant_mode, s);
-    const qp = layer_weights.computeQuantParams(config, w, sc, mlx_util.lastDim(x));
+    const qp = try layer_weights.computeQuantParams(config, w, sc, mlx_util.lastDim(x));
     return verify_moe.qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, s);
 }
 
@@ -217,7 +240,7 @@ fn affineCase(bits: u32, group: u32) !void {
     try testing.expect(lin == .affine);
     try expectSameBytes(s, &config, &lin, rnd, q[0], q[1], q[2], 256);
     // Resolved by the first projection, and to what the triple path solves.
-    const qp = layer_weights.computeQuantParams(&config, q[0], q[1], 256);
+    const qp = try layer_weights.computeQuantParams(&config, q[0], q[1], 256);
     try testing.expectEqual(qp.bits, lin.affine.solved.bits);
     try testing.expectEqual(qp.group_size, lin.affine.solved.group);
 }

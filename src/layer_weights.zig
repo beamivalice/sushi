@@ -81,7 +81,7 @@ pub const FullAttnWeights = struct {
 };
 
 /// qwen4_exp gated residual ("hyper connection"). `norm_w` is the grouped
-/// hc_norm weight viewed as [hc, hidden]; `inject_*` is absent on the final
+/// hc_norm weight viewed as [hc, hidden]; `inject` is `.absent` on the final
 /// mixer (`use_combine=False`).
 pub const HcWeights = struct {
     norm_w: mlx.mlx_array,
@@ -91,9 +91,6 @@ pub const HcWeights = struct {
     up_w: mlx.mlx_array,
     up_s: mlx.mlx_array,
     up_b: mlx.mlx_array,
-    inject_w: mlx.mlx_array = .{ .ctx = null },
-    inject_s: mlx.mlx_array = .{ .ctx = null },
-    inject_b: mlx.mlx_array = .{ .ctx = null },
     /// Dense inject weight materialized row-major `[hc*hidden, hc]` for the
     /// fused decode kernel (the qmatmul path reads the lazy transpose view).
     inject_flat: mlx.mlx_array = .{ .ctx = null },
@@ -151,16 +148,7 @@ pub const LinearAttnWeights = struct {
 };
 
 pub const DenseMlpWeights = struct {
-    gate_w: mlx.mlx_array,
-    gate_s: mlx.mlx_array,
-    gate_b: mlx.mlx_array,
-    up_w: mlx.mlx_array,
-    up_s: mlx.mlx_array,
-    up_b: mlx.mlx_array,
-    down_w: mlx.mlx_array,
-    down_s: mlx.mlx_array,
-    down_b: mlx.mlx_array,
-    /// gate and up as one trellis bank, for the decode widths; `gate_w` and `up_w` are then views of it.
+    /// gate and up as one trellis bank, for the decode widths; `gate` and `up` then view it.
     gate_up_stack: ?trunk_stq.Shared = null,
     gate: Linear = .absent,
     up: Linear = .absent,
@@ -171,9 +159,6 @@ pub const DenseMlpWeights = struct {
 pub const MoeMlpWeights = struct {
     /// A rate-grouped EXL3 layer's banks; its handles are the transformer's to free.
     exl3_ragged: ?sushi_exl3.Ragged = null,
-    router_w: mlx.mlx_array,
-    router_s: mlx.mlx_array,
-    router_b: mlx.mlx_array,
     switch_gate_w: mlx.mlx_array,
     switch_gate_s: mlx.mlx_array,
     switch_gate_b: mlx.mlx_array,
@@ -196,10 +181,6 @@ pub const MoeMlpWeights = struct {
     shared_gate_vec: mlx.mlx_array = .{ .ctx = null },
     /// The shared expert's gate and up as one trellis bank, for the decode widths; `shared_gate_w` and `shared_up_w` are then views of it.
     shared_gate_up_stack: ?trunk_stq.Shared = null,
-    // Shared expert gating (qwen4_exp; null for MiMo)
-    shared_expert_gate_w: ?mlx.mlx_array = null,
-    shared_expert_gate_s: ?mlx.mlx_array = null,
-    shared_expert_gate_b: ?mlx.mlx_array = null,
     // MiMo sigmoid routing: f32 [num_experts] bias added to the sigmoid scores for
     // top-k SELECTION only (weights come from the unbiased scores). Non-null
     // expert_bias routes moeMLP2 through the sigmoid chain.
@@ -218,6 +199,7 @@ pub const MoeMlpWeights = struct {
     shared_gate: Linear = .absent,
     shared_up: Linear = .absent,
     shared_down: Linear = .absent,
+    // Shared expert gating (qwen4_exp; .absent for MiMo)
     shared_expert_gate: Linear = .absent,
 
     /// The routed gate, up and down banks as one EXL3 bank.
@@ -233,7 +215,7 @@ pub const MoeMlpWeights = struct {
     /// bank rather than being handed it. `down_known_stq` skips the dtype read of a down weight already bound as trellis.
     /// Null where there is no fold to run: no gate, or a trellis stack with no trunk decode.
     pub fn foldShared(self: *const MoeMlpWeights, sigmoid: mlx.mlx_array, trunk_dec: ?expert_exl3.Decode, own_logit: bool, down_known_stq: bool) ?sushi_exl3.riders_gated.Shared {
-        const gate_w = self.shared_expert_gate_w orelse return null;
+        if (self.shared_expert_gate == .absent) return null;
         const trellis: ?sushi_exl3.shared_trellis.Banks = if (self.shared_gate_up_stack) |stack| blk: {
             if (stack.count != 2 or !(down_known_stq or trunk_stq.isStq(self.shared_down_w))) break :blk null;
             break :blk .{
@@ -248,7 +230,7 @@ pub const MoeMlpWeights = struct {
             .down = foldAffine(self.shared_down_w, self.shared_down_s, self.shared_down_b),
             .trellis = trellis,
             .sigmoid = sigmoid,
-            .logit = if (own_logit) foldAffine(gate_w, self.shared_expert_gate_s, self.shared_expert_gate_b) else null,
+            .logit = if (own_logit) foldAffine(self.shared_expert_gate.weight(), self.shared_expert_gate.scales(), self.shared_expert_gate.biases()) else null,
         };
     }
 };
@@ -275,11 +257,13 @@ fn arrayOf(v: anytype) mlx.mlx_array {
     return if (@TypeOf(v) == ?mlx.mlx_array) v orelse .{ .ctx = null } else v;
 }
 
-/// Binds each `Linear` field `name` of `w` from its `name_w`, `name_s` and `name_b` arrays. Call it once the arrays are
-/// final (transposed, scaled, stacked): the bound kinds do not follow later changes to them.
+/// Binds each `Linear` field `name` of `w` from its `name_w`, `name_s` and `name_b` arrays when those
+/// shadow fields exist on `w`. Call it once the arrays are final (transposed, scaled, stacked):
+/// the bound kinds do not follow later changes to them.
 pub fn bindLinears(w: anytype, config: *const ModelConfig) !void {
-    inline for (comptime structFields(@TypeOf(w.*))) |field| {
-        if (comptime field.type != Linear) continue;
+    const T = @TypeOf(w.*);
+    inline for (comptime structFields(T)) |field| {
+        if (comptime field.type != Linear or !@hasField(T, field.name ++ "_w")) continue;
         @field(w, field.name) = try Linear.bind(config, arrayOf(@field(w, field.name ++ "_w")), arrayOf(@field(w, field.name ++ "_s")), arrayOf(@field(w, field.name ++ "_b")));
     }
 }
@@ -288,8 +272,8 @@ pub fn bindLinears(w: anytype, config: *const ModelConfig) !void {
 /// needs before any projection runs: `down` reads the `hc * hidden` streams, `up` what `down` writes.
 pub fn bindHcLinears(w: *HcWeights, config: *const ModelConfig) !void {
     try bindLinears(w, config);
-    if (w.down == .affine) _ = w.down.affine.solve(config, config.hc_count * config.hidden_size);
-    if (w.up == .affine) _ = w.up.affine.solve(config, @intCast(mlx.getShape(w.down_w)[0]));
+    if (w.down == .affine) _ = try w.down.affine.solve(config, config.hc_count * config.hidden_size);
+    if (w.up == .affine) _ = try w.up.affine.solve(config, @intCast(mlx.getShape(w.down_w)[0]));
 }
 
 pub fn bindLayer(lw: *MoeLayerWeights, config: *const ModelConfig, s: mlx.mlx_stream) !void {
@@ -303,24 +287,26 @@ pub fn bindLayer(lw: *MoeLayerWeights, config: *const ModelConfig, s: mlx.mlx_st
         inline else => |*w| try bindLinears(w, config),
     }
     if (lw.mlp == .moe) {
-        bindSwitchParams(&lw.mlp.moe, config);
+        try bindSwitchParams(&lw.mlp.moe, config);
         try bindSharedGeometry(&lw.mlp.moe, config, s);
     }
 }
 
 /// The parameters `quantParamsHinted` solves for a bank: the model's own for one with no scales.
-fn solveQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) QuantParams {
+fn solveQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) error{InvalidQuantParams}!QuantParams {
     if (sc.ctx == null) return .{ .bits = config.quant_bits, .group_size = config.quant_group_size, .mode = config.quant_mode };
     return computeQuantParams(config, w, sc, in_dim);
 }
 
 /// Solves the routed banks' parameters once: gate and up read the `hidden`-wide rows, down the expert intermediate.
-pub fn bindSwitchParams(mw: *MoeMlpWeights, config: *const ModelConfig) void {
+/// Skips EXL3 trellis banks and streamed (null-handle) layers, neither of which use affine/mxfp quant params.
+pub fn bindSwitchParams(mw: *MoeMlpWeights, config: *const ModelConfig) error{InvalidQuantParams}!void {
+    if (config.expert_layout == .exl3_k4 or mw.switch_gate_w.ctx == null or trunk_stq.isStq(mw.switch_gate_w)) return;
     const inter: ?u32 = if (config.moe_intermediate_size > 0) config.moe_intermediate_size else null;
     mw.switch_qp = .{
-        solveQuantParams(config, mw.switch_gate_w, mw.switch_gate_s, config.hidden_size),
-        solveQuantParams(config, mw.switch_up_w, mw.switch_up_s, config.hidden_size),
-        solveQuantParams(config, mw.switch_down_w, mw.switch_down_s, inter),
+        try solveQuantParams(config, mw.switch_gate_w, mw.switch_gate_s, config.hidden_size),
+        try solveQuantParams(config, mw.switch_up_w, mw.switch_up_s, config.hidden_size),
+        try solveQuantParams(config, mw.switch_down_w, mw.switch_down_s, inter),
     };
 }
 
@@ -331,11 +317,11 @@ fn foldAffine(w: mlx.mlx_array, s: ?mlx.mlx_array, b: ?mlx.mlx_array) sushi_exl3
 /// Reads the folded shared expert's launch geometry for each row count its launches serve, once its arrays are final.
 /// A dense gate's logit is handed to the fold, an affine gate's computed by it, and the geometry follows that.
 pub fn bindSharedGeometry(mw: *MoeMlpWeights, config: *const ModelConfig, s: mlx.mlx_stream) !void {
-    const gate_s = mw.shared_expert_gate_s orelse return;
+    if (mw.shared_expert_gate == .absent) return;
     if (config.expert_layout != .exl3_k4) return;
     if (!mlx.streamIsGpu(s)) return;
     const sigmoid = try trunk.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
-    const sh = mw.foldShared(sigmoid, config.trunk_quant, gate_s.ctx != null, false) orelse return;
+    const sh = mw.foldShared(sigmoid, config.trunk_quant, mw.shared_expert_gate.scales().ctx != null, false) orelse return;
     for (&mw.shared_geo, 1..) |*slot, rows| slot.* = sushi_exl3.riders_gated.geometry(sh, @intCast(config.hidden_size), @intCast(rows));
     mw.routed_shape = routedShapeOf(mw, config);
 }
@@ -440,9 +426,55 @@ fn groupedNormView(weights: *const Weights, name: []const u8, hc: u32, hidden: u
     return view;
 }
 
-pub fn loadHcWeights(weights: *const Weights, base: []const u8, with_inject: bool, hc: u32, hidden: u32, owned_bf16: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !HcWeights {
+/// Load one projection triple and fold scalar `k` into it (scales+biases when quantized, or transposed dense weight).
+/// Evaluates the newly allocated scaled array(s) into `owned_bf16` and drops the consumed source tensor(s) from `weights`
+/// immediately so source buffers are not retained beside their scaled replacements.
+fn loadScaledTriple(
+    weights: *Weights,
+    base: []const u8,
+    k: mlx.mlx_array,
+    owned_bf16: *std.ArrayList(mlx.mlx_array),
+    allocator: std.mem.Allocator,
+    s: mlx.mlx_stream,
+) !struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array } {
     var nb: [160]u8 = undefined;
-    const down = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch unreachable, owned_bf16, allocator, s);
+    const w_raw = weights.get(std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch unreachable) orelse {
+        log.err("MISSING WEIGHT: {s}.weight\n", .{base});
+        return error.MissingWeight;
+    };
+    const sc_raw = weights.get(std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch unreachable) orelse mlx.mlx_array_new();
+    const bi_raw = weights.get(std.fmt.bufPrint(&nb, "{s}.biases", .{base}) catch unreachable) orelse mlx.mlx_array_new();
+    var w = w_raw;
+    var sc = sc_raw;
+    var bi = bi_raw;
+    if (sc.ctx != null) {
+        const had_bi = bi.ctx != null;
+        try scaleTriple(&w, &sc, &bi, k, owned_bf16, allocator, s);
+        var ev_arr = [2]mlx.mlx_array{ sc, bi };
+        const ev_vec = mlx.mlx_vector_array_new_data(&ev_arr, if (had_bi) 2 else 1);
+        defer _ = mlx.mlx_vector_array_free(ev_vec);
+        try mlx.check(mlx.mlx_eval(ev_vec));
+        weights.drop(std.fmt.bufPrint(&nb, "{s}.scales", .{base}) catch unreachable);
+        if (had_bi) weights.drop(std.fmt.bufPrint(&nb, "{s}.biases", .{base}) catch unreachable);
+    } else {
+        // Transpose locally instead of pinning the dead pre-scale transpose view in `owned_bf16`.
+        const transposed = try transposeBf16Weight(w_raw, s);
+        defer _ = mlx.mlx_array_free(transposed);
+        w = transposed;
+        try scaleTriple(&w, &sc, &bi, k, owned_bf16, allocator, s);
+        try mlx.check(mlx.mlx_array_eval(w));
+        weights.drop(std.fmt.bufPrint(&nb, "{s}.weight", .{base}) catch unreachable);
+    }
+    return .{ .w = w, .sc = sc, .bi = bi };
+}
+
+pub fn loadHcWeights(weights: *Weights, config: *const ModelConfig, base: []const u8, with_inject: bool, hc: u32, hidden: u32, owned_bf16: *std.ArrayList(mlx.mlx_array), allocator: std.mem.Allocator, s: mlx.mlx_stream) !HcWeights {
+    var nb: [160]u8 = undefined;
+    // The reference divides the down and inject projections by hc_count;
+    // fold that into the (de)quantization affine or the dense weight.
+    const inv_hc = try mlx.newFloat(1.0 / @as(f32, @floatFromInt(hc)));
+    defer _ = mlx.mlx_array_free(inv_hc);
+    const down = try loadScaledTriple(weights, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base}) catch unreachable, inv_hc, owned_bf16, allocator, s);
     const up = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base}) catch unreachable, owned_bf16, allocator, s);
     var out: HcWeights = .{
         .norm_w = try groupedNormView(weights, std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base}) catch unreachable, hc, hidden, owned_bf16, allocator, s),
@@ -453,21 +485,13 @@ pub fn loadHcWeights(weights: *const Weights, base: []const u8, with_inject: boo
         .up_s = up.sc,
         .up_b = up.bi,
     };
-    // The reference divides the down and inject projections by hc_count;
-    // fold that into the (de)quantization affine or the dense weight.
-    const inv_hc = try mlx.newFloat(1.0 / @as(f32, @floatFromInt(hc)));
-    defer _ = mlx.mlx_array_free(inv_hc);
-    try scaleTriple(&out.down_w, &out.down_s, &out.down_b, inv_hc, owned_bf16, allocator, s);
     if (with_inject) {
-        const inj = try weightTriple(weights, std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}) catch unreachable, owned_bf16, allocator, s);
-        out.inject_w = inj.w;
-        out.inject_s = inj.sc;
-        out.inject_b = inj.bi;
-        try scaleTriple(&out.inject_w, &out.inject_s, &out.inject_b, inv_hc, owned_bf16, allocator, s);
-        if (out.inject_s.ctx == null) {
+        const inj = try loadScaledTriple(weights, std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base}) catch unreachable, inv_hc, owned_bf16, allocator, s);
+        out.inject = try Linear.bind(config, inj.w, inj.sc, inj.bi);
+        if (inj.sc.ctx == null) {
             var flat = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(flat);
-            try mlx.check(mlx.mlx_contiguous(&flat, out.inject_w, false, s));
+            try mlx.check(mlx.mlx_contiguous(&flat, inj.w, false, s));
             try owned_bf16.append(allocator, flat);
             out.inject_flat = flat;
         }
@@ -535,12 +559,44 @@ pub fn shouldStreamExpertBank(config: *const ModelConfig, prefix: []const u8) bo
         std.mem.eql(u8, prefix, config.weight_prefix);
 }
 
-/// Append every non-null mlx_array field of a plain weight struct.
+/// Append every non-null array held by a `Linear` projection.
+pub fn appendLinearArrays(vec: mlx.mlx_vector_array, lin: *const Linear) void {
+    switch (lin.*) {
+        .absent => {},
+        .dense => |w| if (w.ctx != null) {
+            _ = mlx.mlx_vector_array_append_value(vec, w);
+        },
+        .fp8_block => |f| {
+            if (f.w.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, f.w);
+            if (f.s.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, f.s);
+        },
+        .affine => |a| {
+            if (a.w.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a.w);
+            if (a.s.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a.s);
+            if (a.b.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a.b);
+        },
+        .trellis => |t| {
+            if (t.w.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, t.w);
+            if (t.suh.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, t.suh);
+            if (t.svh.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, t.svh);
+        },
+    }
+}
+
+/// Append every non-null mlx_array (and non-shadowed `Linear`) field of a plain weight struct.
 pub fn appendStructArrays(vec: mlx.mlx_vector_array, w: anytype) void {
-    inline for (comptime structFields(@TypeOf(w.*))) |field| {
-        if (comptime field.type != mlx.mlx_array) continue;
-        const arr = @field(w, field.name);
-        if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+    const T = @TypeOf(w.*);
+    inline for (comptime structFields(T)) |field| {
+        if (comptime field.type == mlx.mlx_array) {
+            const arr = @field(w, field.name);
+            if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+        } else if (comptime field.type == ?mlx.mlx_array) {
+            if (@field(w, field.name)) |arr| {
+                if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
+            }
+        } else if (comptime field.type == Linear and !@hasField(T, field.name ++ "_w")) {
+            appendLinearArrays(vec, &@field(w, field.name));
+        }
     }
 }
 
@@ -595,60 +651,90 @@ pub fn appendHybridMlpWeights(vec: mlx.mlx_vector_array, hw: *const HybridMlpWei
                     }
                 }
             }
-            inline for (comptime structFields(MoeMlpWeights)) |field| {
-                if (field.type == ?mlx.mlx_array) {
-                    if (@field(mw, field.name)) |arr| {
-                        if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
-                    }
-                } else if (field.type == mlx.mlx_array) {
-                    const arr = @field(mw, field.name);
-                    if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
-                }
-            }
+            appendStructArrays(vec, mw);
         },
-        .dense => |*dw| {
-            inline for (comptime structFields(DenseMlpWeights)) |field| {
-                if (comptime field.type != mlx.mlx_array) continue;
-                const arr = @field(dw, field.name);
-                if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, arr);
-            }
-        },
+        .dense => |*dw| appendStructArrays(vec, dw),
     }
 }
 
 
-/// Detect quantization bits from weight and scales shapes: bits = w_cols * 32 / (s_cols * group_size)
-fn detectQuantBits(w: mlx.mlx_array, sc: mlx.mlx_array, group_size: u32) u32 {
-    const w_shape = mlx.getShape(w);
-    const s_shape = mlx.getShape(sc);
-    if (w_shape.len < 2 or s_shape.len < 2) return 4;
-    const w_cols: u32 = @intCast(w_shape[w_shape.len - 1]);
-    const s_cols: u32 = @intCast(s_shape[s_shape.len - 1]);
-    if (s_cols == 0) return 4;
-    return (w_cols * 32) / (s_cols * group_size);
+fn isValidAffineBits(bits: u64) bool {
+    return switch (bits) {
+        2, 3, 4, 5, 6, 8 => true,
+        else => false,
+    };
 }
 
-/// Detect a quantized weight's (bits, group_size, mode) from its scales tensor
-/// plus the model config:
-/// - uint8 scales → fp8-family. In an mxfp4/mxfp8 model the config's
-///   mode/bits/group_size apply (the fp8 scheme is uniform within a model).
-///   Under an affine config this is the legacy "mxfp8 tensor inside an affine
-///   checkpoint" case: bits is always 8, group size from the shape ratio.
-/// - float scales → affine. In an affine model, bits via detectQuantBits
-///   against the config group_size (mixed-precision models share one gs). For
-///   affine OVERRIDES inside a non-affine model (a QAT checkpoint keeping its
-///   shared MLP at affine 8-bit/gs64) the config group_size doesn't
-///   apply: w_cols*32/s_cols only pins bits×gs, so solve exactly with the
-///   caller's `in_dim` (activation inner dim); without a hint, assume mlx-lm's
-///   override default group size 64.
-/// Solve an affine weight's exact (bits, group_size) from packed-column
-/// geometry when the input dimension is known:
-///   bits = w_cols * 32 / in_dim,  group_size = in_dim / s_cols
-/// Returns null unless both divide EXACTLY and land on values MLX's affine
-/// packing supports — callers then fall back to config-based detection.
-/// This is what lets a sidecar (e.g. an MTP head quantized 5-bit/gs-128 over
-/// a 4-bit/gs-64 trunk) resolve per-weight instead of inheriting the trunk's
-/// group size.
+fn isValidAffineGroupSize(gs: u64) bool {
+    return switch (gs) {
+        32, 64, 128 => true,
+        else => false,
+    };
+}
+
+fn invalidQuantParams(comptime fmt: []const u8, args: anytype) error{InvalidQuantParams} {
+    log.err("[quant] invalid quantization parameters: " ++ fmt ++ "\n", args);
+    return error.InvalidQuantParams;
+}
+
+/// Detect quantization bits from weight and scales shapes: bits = (w_cols * 32) / (s_cols * group_size).
+/// Refuses non-2D+, zero/negative columns, unsupported group sizes, non-divisible geometry, and unsupported bit widths.
+pub fn detectQuantBits(w: mlx.mlx_array, sc: mlx.mlx_array, group_size: u32) error{InvalidQuantParams}!u32 {
+    if (!isValidAffineGroupSize(group_size)) {
+        return invalidQuantParams("unsupported affine group_size={d} (supported: 32, 64, 128)", .{group_size});
+    }
+    const w_shape = mlx.getShape(w);
+    const s_shape = mlx.getShape(sc);
+    if (w_shape.len < 2 or s_shape.len < 2) {
+        return invalidQuantParams("expected >=2D weight/scales (got w ndim={d}, sc ndim={d})", .{ w_shape.len, s_shape.len });
+    }
+    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return invalidQuantParams("negative weight columns ({d})", .{w_shape[w_shape.len - 1]});
+    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return invalidQuantParams("negative scales columns ({d})", .{s_shape[s_shape.len - 1]});
+    if (w_cols == 0 or s_cols == 0) {
+        return invalidQuantParams("zero columns (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+    }
+    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
+    const denom = std.math.mul(u64, s_cols, group_size) catch return invalidQuantParams("scale denominator overflow (s_cols={d}, gs={d})", .{ s_cols, group_size });
+    if (packed_bits % denom != 0) {
+        return invalidQuantParams("w_cols*32 ({d}) not divisible by s_cols*gs ({d}*{d})", .{ packed_bits, s_cols, group_size });
+    }
+    const bits = packed_bits / denom;
+    if (!isValidAffineBits(bits)) {
+        return invalidQuantParams("unsupported affine bits={d} (w_cols={d}, s_cols={d}, gs={d})", .{ bits, w_cols, s_cols, group_size });
+    }
+    return @intCast(bits);
+}
+
+/// Solve an unhinted affine weight from `ratio = (w_cols * 32) / s_cols = bits * group_size`.
+/// Prefers `preferred_gs` when it yields a valid bit width; otherwise accepts an alternative valid group size in
+/// `{32, 64, 128}` only when `ratio` determines a unique valid `(bits, group_size)` pair.
+fn solveAffineUnhinted(w_cols: u64, s_cols: u64, preferred_gs: u32) error{InvalidQuantParams}!QuantParams {
+    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
+    if (packed_bits % s_cols != 0) {
+        return invalidQuantParams("w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
+    }
+    const ratio = packed_bits / s_cols;
+    if (isValidAffineGroupSize(preferred_gs) and ratio % preferred_gs == 0) {
+        const bits = ratio / preferred_gs;
+        if (isValidAffineBits(bits)) {
+            return .{ .bits = @intCast(bits), .group_size = preferred_gs, .mode = .affine };
+        }
+    }
+    var match: ?QuantParams = null;
+    inline for ([_]u32{ 32, 64, 128 }) |gs| {
+        if (ratio % gs == 0) {
+            const bits = ratio / gs;
+            if (isValidAffineBits(bits)) {
+                if (match != null) {
+                    return invalidQuantParams("ambiguous unhinted affine ratio={d} (w_cols={d}, s_cols={d}, preferred_gs={d})", .{ ratio, w_cols, s_cols, preferred_gs });
+                }
+                match = .{ .bits = @intCast(bits), .group_size = gs, .mode = .affine };
+            }
+        }
+    }
+    return match orelse invalidQuantParams("no valid affine (bits, gs) for ratio={d} (w_cols={d}, s_cols={d}, preferred_gs={d})", .{ ratio, w_cols, s_cols, preferred_gs });
+}
+
 /// True when an embedding/lm_head TABLE is stored dense (float dtype) even
 /// though the config declares global quantization. Mixed checkpoints quantize
 /// per-tensor — a 2-bit pack can ship a bf16 embed_tokens beside 2-bit experts —
@@ -659,98 +745,109 @@ pub fn floatDtypeTable(dtype: mlx.mlx_dtype) bool {
     return dtype == .bfloat16 or dtype == .float16 or dtype == .float32;
 }
 
+/// Solve an affine weight's exact (bits, group_size) from packed-column
+/// geometry when the input dimension is known:
+///   bits = w_cols * 32 / in_dim,  group_size = in_dim / s_cols
+/// Returns null unless both divide EXACTLY and land on values MLX's affine
+/// packing supports.
 pub fn affineParamsFromGeometry(w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: u32) ?QuantParams {
     if (sc.ctx == null) return null;
     const w_shape = mlx.getShape(w);
     const s_shape = mlx.getShape(sc);
     if (w_shape.len < 2 or s_shape.len < 2) return null;
-    const geom = expert_quant_mod.affineGeomFromShapes(
-        @intCast(w_shape[w_shape.len - 1]),
-        @intCast(s_shape[s_shape.len - 1]),
-        in_dim,
-    ) orelse return null;
+    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return null;
+    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return null;
+    const geom = expert_quant_mod.affineGeomFromShapes(w_cols, s_cols, in_dim) orelse return null;
     return .{ .bits = geom.bits, .group_size = geom.group_size, .mode = .affine };
 }
 
 /// The fp mode a solved (bits, group_size) pair belongs to. Each format
 /// DEFINES its block size — MXFP8/MXFP4 are 32 — so the pair
-/// names exactly one of them. Anything else is a layout we don't serve;
-/// returning null keeps a checkpoint's own declaration rather than inventing a
-/// mode for it.
-fn fpQuantModeFor(bits: u32, group_size: u32) ?QuantMode {
+/// names exactly one of them. Anything else is a layout we don't serve.
+fn fpQuantModeFor(bits: u64, group_size: u64) ?QuantMode {
     if (bits == 8 and group_size == 32) return .mxfp8;
     if (bits == 4 and group_size == 32) return .mxfp4;
     return null;
 }
 
-/// Per-weight (bits, group_size, mode) for an fp-quantized tensor, solved from
-/// the packed geometry against the activation's inner dim: a row holds
-/// `w_cols * 32` packed bits over `in_dim` values, and `s_cols` scales cover
-/// them in groups.
+/// Detect and strictly validate a quantized weight's `(bits, group_size, mode)` from its scales tensor,
+/// packed geometry, optional input-dimension hint, and model config.
 ///
-/// Returns null when the geometry AGREES with the model-wide declaration —
-/// the caller then returns the config verbatim, so a consistent checkpoint
-/// resolves exactly as it did before this existed.
-fn fpParamsFromGeometry(config: *const ModelConfig, w_cols: u32, s_cols: u32, in_dim: u32) ?QuantParams {
-    if (w_cols == 0 or s_cols == 0 or in_dim == 0) return null;
-    const packed_bits = w_cols * 32;
-    if (packed_bits % in_dim != 0 or in_dim % s_cols != 0) return null;
-    const bits = packed_bits / in_dim;
-    const group_size = in_dim / s_cols;
-    if (bits == config.quant_bits and group_size == config.quant_group_size) return null;
-    const mode = fpQuantModeFor(bits, group_size) orelse return null;
-    return .{ .bits = bits, .group_size = group_size, .mode = mode };
-}
-
-pub fn computeQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) QuantParams {
+/// - uint8 scales → fp8-family (`mxfp4` / `mxfp8`). With `in_dim`, exact packed geometry resolves per-tensor
+///   fp overrides (e.g. an mxfp8 embed under an mxfp4 config) and rejects non-divisible/unsupported shapes.
+///   Without `in_dim`, validates exact ratio divisibility and valid fp parameters.
+/// - float scales → `affine`. With `in_dim`, solves exact `(bits, group_size)` against `in_dim` (handling
+///   off-config sidecars and affine overrides inside mxfp models) and refuses invalid/corrupt geometry.
+///   Without `in_dim`, resolves via `solveAffineUnhinted` against the config's group size (or 64 for affine
+///   overrides inside non-affine models) and refuses non-divisible or unsupported `(bits, group_size)`.
+pub fn computeQuantParams(config: *const ModelConfig, w: mlx.mlx_array, sc: mlx.mlx_array, in_dim: ?u32) error{InvalidQuantParams}!QuantParams {
     const w_shape = mlx.getShape(w);
     const s_shape = mlx.getShape(sc);
-    const w_cols: u32 = if (w_shape.len >= 2) @intCast(w_shape[w_shape.len - 1]) else 0;
-    const s_cols: u32 = if (s_shape.len >= 2) @intCast(s_shape[s_shape.len - 1]) else 0;
+    if (w_shape.len < 2 or s_shape.len < 2) {
+        return invalidQuantParams("expected >=2D weight/scales (got w ndim={d}, sc ndim={d})", .{ w_shape.len, s_shape.len });
+    }
+    const w_cols = std.math.cast(u64, w_shape[w_shape.len - 1]) orelse return invalidQuantParams("negative weight columns ({d})", .{w_shape[w_shape.len - 1]});
+    const s_cols = std.math.cast(u64, s_shape[s_shape.len - 1]) orelse return invalidQuantParams("negative scales columns ({d})", .{s_shape[s_shape.len - 1]});
+    if (w_cols == 0 or s_cols == 0) {
+        return invalidQuantParams("zero columns (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+    }
+    const packed_bits = std.math.mul(u64, w_cols, 32) catch return invalidQuantParams("packed bit count overflow (w_cols={d})", .{w_cols});
 
     if (mlx.mlx_array_dtype(sc) == .uint8) {
+        if (in_dim) |in| {
+            if (in == 0) return invalidQuantParams("zero in_dim for fp weight (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+            if (packed_bits % in != 0 or in % s_cols != 0) {
+                return invalidQuantParams("fp geometry mismatch (w_cols={d}, s_cols={d}, in_dim={d})", .{ w_cols, s_cols, in });
+            }
+            const bits = packed_bits / in;
+            const gs = in / s_cols;
+            const mode = fpQuantModeFor(bits, gs) orelse {
+                return invalidQuantParams("unsupported fp quant (bits={d}, gs={d}, w_cols={d}, s_cols={d}, in_dim={d})", .{ bits, gs, w_cols, s_cols, in });
+            };
+            if (config.quant_mode != .affine and bits == config.quant_bits and gs == config.quant_group_size) {
+                return .{ .bits = config.quant_bits, .group_size = config.quant_group_size, .mode = config.quant_mode };
+            }
+            return .{ .bits = @intCast(bits), .group_size = @intCast(gs), .mode = mode };
+        }
+        if (packed_bits % s_cols != 0) {
+            return invalidQuantParams("fp w_cols*32 ({d}) not divisible by s_cols ({d})", .{ packed_bits, s_cols });
+        }
+        const ratio = packed_bits / s_cols;
         if (config.quant_mode != .affine) {
-            // A per-tensor override can live INSIDE the fp family: an
-            // mxfp4 build can store `model.embed_tokens` as mxfp8. Every fp mode
-            // carries uint8 (E8M0/E4M3) scales, so the scales-dtype rule above
-            // cannot separate them and the embedding resolved at the model-wide
-            // 4 bits — an `mlx_dequantize` shape rejection, i.e. an MLX error,
-            // i.e. a dead server on the first request. The packed geometry says
-            // it exactly; solve, exactly as the affine arm below does.
-            if (in_dim) |in| {
-                if (fpParamsFromGeometry(config, w_cols, s_cols, in)) |qp| return qp;
+            if (fpQuantModeFor(config.quant_bits, config.quant_group_size) != config.quant_mode) {
+                return invalidQuantParams("invalid config fp quant (mode={s}, bits={d}, gs={d})", .{ @tagName(config.quant_mode), config.quant_bits, config.quant_group_size });
+            }
+            if (ratio != 4 * 32 and ratio != 8 * 32) {
+                return invalidQuantParams("invalid fp ratio={d} (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
             }
             return .{ .bits = config.quant_bits, .group_size = config.quant_group_size, .mode = config.quant_mode };
         }
-        const gs: u32 = if (w_cols > 0 and s_cols > 0) (w_cols * 32) / (s_cols * 8) else 32;
-        return .{ .bits = 8, .group_size = gs, .mode = .mxfp8 };
+        // Legacy mxfp8 tensor inside an affine checkpoint (unhinted): bits=8, gs=ratio/8 must match mxfp8 (32).
+        if (ratio % 8 != 0) {
+            return invalidQuantParams("mxfp8 ratio={d} not divisible by 8 (w_cols={d}, s_cols={d})", .{ ratio, w_cols, s_cols });
+        }
+        const gs = ratio / 8;
+        if (fpQuantModeFor(8, gs) == null) {
+            return invalidQuantParams("unsupported mxfp8 group_size={d} (w_cols={d}, s_cols={d})", .{ gs, w_cols, s_cols });
+        }
+        return .{ .bits = 8, .group_size = @intCast(gs), .mode = .mxfp8 };
+    }
+
+    // Float scales → affine quantization.
+    if (in_dim) |in| {
+        if (in == 0) return invalidQuantParams("zero in_dim for affine weight (w_cols={d}, s_cols={d})", .{ w_cols, s_cols });
+        const geom = expert_quant_mod.affineGeomFromShapes(w_cols, s_cols, in) orelse {
+            return invalidQuantParams("invalid affine geometry (w_cols={d}, s_cols={d}, in_dim={d})", .{ w_cols, s_cols, in });
+        };
+        return .{ .bits = geom.bits, .group_size = geom.group_size, .mode = .affine };
     }
 
     if (config.quant_mode == .affine) {
-        // Exact per-weight solve when the caller knows the input dim — a
-        // hinted tensor whose geometry contradicts the config's group size
-        // (MTP sidecars mix gs 128/64/32 over a gs-64 trunk) resolves to its
-        // TRUE params. Consistent tensors solve to the config values anyway.
-        if (in_dim) |in| {
-            if (affineParamsFromGeometry(w, sc, in)) |qp| return qp;
-        }
-        return .{
-            .bits = detectQuantBits(w, sc, config.quant_group_size),
-            .group_size = config.quant_group_size,
-            .mode = .affine,
-        };
+        return solveAffineUnhinted(w_cols, s_cols, config.quant_group_size);
     }
 
-    if (in_dim) |in| {
-        if (in > 0 and s_cols > 0 and w_cols > 0) {
-            return .{ .bits = (w_cols * 32) / in, .group_size = in / s_cols, .mode = .affine };
-        }
-    }
-    if (w_cols > 0 and s_cols > 0) {
-        const ratio = (w_cols * 32) / s_cols; // = bits × group_size
-        return .{ .bits = @max(ratio / 64, 1), .group_size = 64, .mode = .affine };
-    }
-    return .{ .bits = 8, .group_size = 64, .mode = .affine };
+    // Affine override inside a non-affine (mxfp4/mxfp8) model, unhinted: prefer mlx-lm's override gs=64.
+    return solveAffineUnhinted(w_cols, s_cols, 64);
 }
 
 pub fn getWeightFmt(weights: *const Weights, buf: *[256]u8, comptime fmt: []const u8, prefix: []const u8) error{MissingWeight}!mlx.mlx_array {
@@ -839,9 +936,12 @@ pub const TrunkCounts = struct {
     stacks: usize = 0,
 
     fn add(self: *TrunkCounts, w: anytype) void {
-        inline for (comptime structFields(@TypeOf(w.*))) |field| {
-            // `switch_*_w` are the routed experts' banks, not trunk projections.
-            if (comptime field.type == mlx.mlx_array and std.mem.endsWith(u8, field.name, "_w") and !std.mem.startsWith(u8, field.name, "switch_")) {
+        const T = @TypeOf(w.*);
+        inline for (comptime structFields(T)) |field| {
+            if (comptime field.type == Linear and !@hasField(T, field.name ++ "_w")) {
+                if (trunk_stq.isStq(@field(w, field.name).weight())) self.banks += 1;
+            } else if (comptime field.type == mlx.mlx_array and std.mem.endsWith(u8, field.name, "_w") and !std.mem.startsWith(u8, field.name, "switch_")) {
+                // `switch_*_w` are the routed experts' banks, not trunk projections.
                 if (trunk_stq.isStq(@field(w, field.name))) self.banks += 1;
             } else if (comptime field.type == ?trunk_stq.Shared) {
                 if (@field(w, field.name) != null) self.stacks += 1;
@@ -1295,7 +1395,7 @@ test "affineParamsFromGeometry: exact per-weight solve for off-config sidecar qu
     cfg.quant_bits = 4;
     cfg.quant_group_size = 64;
     cfg.quant_mode = .affine;
-    const qp_via = computeQuantParams(&cfg, wq, sq, H);
+    const qp_via = try computeQuantParams(&cfg, wq, sq, H);
     try testing.expectEqual(@as(u32, 5), qp_via.bits);
     try testing.expectEqual(@as(u32, 128), qp_via.group_size);
 }
@@ -1334,7 +1434,7 @@ test "computeQuantParams resolves an fp override INSIDE the fp family (mxfp8 emb
     defer _ = mlx.mlx_array_free(we);
     const se = try mk.arr(&.{ 1024, 64 }, .uint8, s);
     defer _ = mlx.mlx_array_free(se);
-    const qp_e = computeQuantParams(&cfg, we, se, H);
+    const qp_e = try computeQuantParams(&cfg, we, se, H);
     try testing.expectEqual(QuantMode.mxfp8, qp_e.mode);
     try testing.expectEqual(@as(u32, 8), qp_e.bits);
     try testing.expectEqual(@as(u32, 32), qp_e.group_size);
@@ -1345,23 +1445,18 @@ test "computeQuantParams resolves an fp override INSIDE the fp family (mxfp8 emb
     defer _ = mlx.mlx_array_free(wl);
     const sl = try mk.arr(&.{ 2048, 64 }, .uint8, s);
     defer _ = mlx.mlx_array_free(sl);
-    const qp_l = computeQuantParams(&cfg, wl, sl, H);
+    const qp_l = try computeQuantParams(&cfg, wl, sl, H);
     try testing.expectEqual(QuantMode.mxfp4, qp_l.mode);
     try testing.expectEqual(@as(u32, 4), qp_l.bits);
     try testing.expectEqual(@as(u32, 32), qp_l.group_size);
 
-    // A geometry that maps to no fp format we serve is NOT invented into one:
-    // the config stands, and the load fails honestly if it really disagrees.
+    // A geometry that maps to no fp format we serve is refused loudly instead of silently falling back.
     const s_odd = try mk.arr(&.{ 2048, 21 }, .uint8, s);
     defer _ = mlx.mlx_array_free(s_odd);
-    const qp_odd = computeQuantParams(&cfg, wl, s_odd, H);
-    try testing.expectEqual(QuantMode.mxfp4, qp_odd.mode);
-    try testing.expectEqual(@as(u32, 4), qp_odd.bits);
-    try testing.expectEqual(@as(u32, 32), qp_odd.group_size);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg, wl, s_odd, H));
 
-    // No inner-dim hint ⇒ nothing to solve against; config stands (every
-    // non-hinted fp call site keeps its pre-fix behavior).
-    const qp_nohint = computeQuantParams(&cfg, we, se, null);
+    // No inner-dim hint ⇒ valid fp ratio (w_cols*32/s_cols = 256) keeps config behavior.
+    const qp_nohint = try computeQuantParams(&cfg, we, se, null);
     try testing.expectEqual(QuantMode.mxfp4, qp_nohint.mode);
     try testing.expectEqual(@as(u32, 4), qp_nohint.bits);
 }
@@ -1389,7 +1484,7 @@ test "computeQuantParams resolves mixed mxfp4 + affine-override weights" {
     const sc_nv_sh = [_]c_int{ OUT, IN / 32 };
     try mlx.check(mlx.mlx_zeros(&w_nv, &w_nv_sh, 2, .uint32, s));
     try mlx.check(mlx.mlx_zeros(&sc_nv, &sc_nv_sh, 2, .uint8, s));
-    const qp_nv = computeQuantParams(&cfg, w_nv, sc_nv, null);
+    const qp_nv = try computeQuantParams(&cfg, w_nv, sc_nv, null);
     try testing.expectEqual(QuantMode.mxfp4, qp_nv.mode);
     try testing.expectEqual(@as(u32, 4), qp_nv.bits);
     try testing.expectEqual(@as(u32, 32), qp_nv.group_size);
@@ -1405,13 +1500,13 @@ test "computeQuantParams resolves mixed mxfp4 + affine-override weights" {
     try mlx.check(mlx.mlx_zeros(&sc_af, &sc_af_sh, 2, .bfloat16, s));
 
     // With the activation inner-dim hint: exact.
-    const qp_af = computeQuantParams(&cfg, w_af, sc_af, IN);
+    const qp_af = try computeQuantParams(&cfg, w_af, sc_af, IN);
     try testing.expectEqual(QuantMode.affine, qp_af.mode);
     try testing.expectEqual(@as(u32, 8), qp_af.bits);
     try testing.expectEqual(@as(u32, 64), qp_af.group_size);
 
-    // Without a hint: falls back to mlx-lm's override default gs=64.
-    const qp_af_nohint = computeQuantParams(&cfg, w_af, sc_af, null);
+    // Without a hint: resolves against mlx-lm's override gs=64.
+    const qp_af_nohint = try computeQuantParams(&cfg, w_af, sc_af, null);
     try testing.expectEqual(QuantMode.affine, qp_af_nohint.mode);
     try testing.expectEqual(@as(u32, 8), qp_af_nohint.bits);
     try testing.expectEqual(@as(u32, 64), qp_af_nohint.group_size);
@@ -1422,7 +1517,7 @@ test "computeQuantParams resolves mixed mxfp4 + affine-override weights" {
     cfg_affine.quant_bits = 4;
     cfg_affine.quant_group_size = 64;
     cfg_affine.quant_mode = .affine;
-    const qp_plain = computeQuantParams(&cfg_affine, w_af, sc_af, null);
+    const qp_plain = try computeQuantParams(&cfg_affine, w_af, sc_af, null);
     try testing.expectEqual(QuantMode.affine, qp_plain.mode);
     try testing.expectEqual(@as(u32, 8), qp_plain.bits);
     try testing.expectEqual(@as(u32, 64), qp_plain.group_size);
@@ -1561,12 +1656,10 @@ test "appendHybridMlpWeights skips MoE fields with null ctx (UD MoE bf16 router/
         _ = mlx.mlx_array_free(a);
     };
 
-    // Unsloth-dynamic MoE layout: router + shared_expert_gate are bf16 (null s/b);
+    // Unsloth-dynamic MoE layout: router + shared_expert_gate are bf16 (dense Linear);
     // routed experts (switch_*) and shared_expert (shared_*) stay quantized.
     const mw: MoeMlpWeights = .{
-        .router_w = arrs[0],
-        .router_s = mlx.mlx_array{ .ctx = null }, // UD bf16
-        .router_b = mlx.mlx_array{ .ctx = null }, // UD bf16
+        .router = .{ .dense = arrs[0] },
         .switch_gate_w = arrs[1],
         .switch_gate_s = arrs[2],
         .switch_gate_b = arrs[3],
@@ -1585,18 +1678,13 @@ test "appendHybridMlpWeights skips MoE fields with null ctx (UD MoE bf16 router/
         .shared_down_w = arrs[0], // reuse — only ctx-null check matters here
         .shared_down_s = arrs[1],
         .shared_down_b = arrs[2],
-        .shared_expert_gate_w = arrs[3],
-        .shared_expert_gate_s = mlx.mlx_array{ .ctx = null }, // UD bf16
-        .shared_expert_gate_b = mlx.mlx_array{ .ctx = null }, // UD bf16
+        .shared_expert_gate = .{ .dense = arrs[3] },
     };
     const hw: HybridMlpWeights = .{ .moe = mw };
 
     appendHybridMlpWeights(vec, &hw);
 
-    // Counted by hand: the non-optional `mlx.mlx_array` fields minus the 2 null-ctx
-    // ones (router_s, router_b) → 19 appended. Plus the optional `?mlx.mlx_array`
-    // fields: shared_expert_gate_w is Some(real) → +1; SEG scales/biases are
-    // Some(null-ctx) → +0 each. Total: 19 + 1 = 20.
+    // 18 live switch/shared mlx_array fields + 2 dense Linears (router, shared_expert_gate) = 20.
     try testing.expectEqual(@as(usize, 20), mlx.mlx_vector_array_size(vec));
 }
 
@@ -1615,23 +1703,17 @@ test "appendHybridMlpWeights skips dense fields with null ctx (UD dense bf16)" {
         _ = mlx.mlx_array_free(a);
     };
 
-    // All-bf16 dense MLP: weights set, scales/biases null.
+    // All-bf16 dense MLP: three dense Linears.
     const dw: DenseMlpWeights = .{
-        .gate_w = arrs[0],
-        .gate_s = mlx.mlx_array{ .ctx = null },
-        .gate_b = mlx.mlx_array{ .ctx = null },
-        .up_w = arrs[1],
-        .up_s = mlx.mlx_array{ .ctx = null },
-        .up_b = mlx.mlx_array{ .ctx = null },
-        .down_w = arrs[2],
-        .down_s = mlx.mlx_array{ .ctx = null },
-        .down_b = mlx.mlx_array{ .ctx = null },
+        .gate = .{ .dense = arrs[0] },
+        .up = .{ .dense = arrs[1] },
+        .down = .{ .dense = arrs[2] },
     };
     const hw: HybridMlpWeights = .{ .dense = dw };
 
     appendHybridMlpWeights(vec, &hw);
 
-    // 9 fields, 3 weights non-null + 6 null-ctx scales/biases skipped → 3.
+    // 3 dense Linears → 3 live arrays appended.
     try testing.expectEqual(@as(usize, 3), mlx.mlx_vector_array_size(vec));
 }
 
@@ -1659,9 +1741,6 @@ test "imatrix capture on the streamed QUANTIZED MoE path keys the routing's glob
     const one = mlx.mlx_array_new_float(1.0);
     try owned.append(alloc, one);
     const mw = MoeMlpWeights{
-        .router_w = none,
-        .router_s = none,
-        .router_b = none,
         .switch_gate_w = gate[0],
         .switch_gate_s = gate[1],
         .switch_gate_b = gate[2],
@@ -1822,9 +1901,7 @@ test "exl3 shared add releases routed output study3" {
     mw.shared_gate_w = shared;
     mw.shared_up_w = shared;
     mw.shared_down_w = shared;
-    mw.shared_expert_gate_w = gate;
-    mw.shared_expert_gate_s = .{ .ctx = null };
-    mw.shared_expert_gate_b = .{ .ctx = null };
+    mw.shared_expert_gate = .{ .dense = gate };
     try bindLinears(&mw, &xfm.config);
     var before: usize = 0;
     var after: usize = 0;
@@ -2045,7 +2122,7 @@ test "the eval batch of a hyper-connection and a PLE holds each live array of th
         .norm_w = a[0],
         .down_w = a[1], .down_s = a[2], .down_b = a[3],
         .up_w = a[4], .up_s = none, .up_b = none,
-        .inject_w = a[5], .inject_s = a[6], .inject_b = a[7],
+        .inject = .{ .affine = .{ .w = a[5], .s = a[6], .b = a[7], .solved = undefined } },
         .inject_flat = a[8],
     };
     const vec = mlx.mlx_vector_array_new();
@@ -2089,9 +2166,9 @@ test "the trellis count of a layer set is its banks outside the routed experts a
             .qkv_stack = stack,
         } },
         .mlp = .{ .dense = .{
-            .gate_w = stq.w, .gate_s = stq.s, .gate_b = stq.b,
-            .up_w = dense_triple[0], .up_s = none, .up_b = none,
-            .down_w = dense_triple[0], .down_s = none, .down_b = none,
+            .gate = .{ .trellis = .{ .w = stq.w, .suh = stq.s, .svh = stq.b, .dec = undefined, .geo = undefined } },
+            .up = .{ .dense = dense_triple[0] },
+            .down = .{ .dense = dense_triple[0] },
             .gate_up_stack = stack,
         } },
     };
@@ -2168,7 +2245,7 @@ fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
 
     const probed = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
     defer _ = mlx.mlx_array_free(probed);
-    bindSwitchParams(&mw, &xfm.config);
+    try bindSwitchParams(&mw, &xfm.config);
     const qps = mw.switch_qp.?;
     for (qps) |qp| try testing.expectEqual(QuantParams{ .bits = bits, .group_size = group, .mode = .affine }, qp);
     const bound = try xfm.moeMLP2WithRouter(x, x, &mw, null, false, null, .{ .inds = inds, .norm_scores = scores });
@@ -2315,4 +2392,168 @@ test "splitFusedQkvAsymRows frees current split cleanly on OOM without double-fr
             for (parts, owned.items) |p, o| try std.testing.expectEqual(p.ctx, o.ctx);
         }
     }
+}
+
+test "computeQuantParams and detectQuantBits reject corrupt geometry instead of silently guessing" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const mk = struct {
+        fn arr(shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var a = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(a);
+            try mlx.check(mlx.mlx_zeros(&a, shape.ptr, @intCast(shape.len), dt, st));
+            return a;
+        }
+    };
+
+    var cfg_affine = ModelConfig{ .quant_bits = 4, .quant_group_size = 64, .quant_mode = .affine };
+    var cfg_fp = ModelConfig{ .quant_bits = 4, .quant_group_size = 32, .quant_mode = .mxfp4 };
+
+    // 1D weight or scales: refused.
+    const w1d = try mk.arr(&.{64}, .uint32, s);
+    defer _ = mlx.mlx_array_free(w1d);
+    const s2d = try mk.arr(&.{ 4, 8 }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(s2d);
+    const w2d = try mk.arr(&.{ 4, 64 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w2d);
+    const s1d = try mk.arr(&.{8}, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(s1d);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w1d, s2d, 512));
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s1d, 512));
+    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w1d, s2d, 64));
+
+    // Zero w_cols or zero s_cols: refused.
+    const w0 = try mk.arr(&.{ 4, 0 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w0);
+    const s0 = try mk.arr(&.{ 4, 0 }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(s0);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w0, s2d, 512));
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s0, 512));
+    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w0, s2d, 64));
+    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w2d, s0, 64));
+
+    // Zero in_dim hint: refused.
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 0));
+
+    // Non-divisible w_cols * 32 % in_dim != 0: refused.
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s2d, 500));
+
+    // Unsupported bits (7-bit: w_cols=112, s_cols=8, in_dim=512 -> 112*32/512 = 7): refused.
+    const w7 = try mk.arr(&.{ 4, 112 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w7);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, 512));
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w7, s2d, null));
+    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w7, s2d, 64));
+
+    // Unsupported group size (gs=48: in_dim=384, s_cols=8, w_cols=48 -> bits=4, gs=48): refused.
+    const w_gs48 = try mk.arr(&.{ 4, 48 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w_gs48);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w_gs48, s2d, 384));
+    try testing.expectError(error.InvalidQuantParams, detectQuantBits(w_gs48, s2d, 48));
+
+    // Mismatched in_dim vs s_cols (in_dim=512, s_cols=12 -> 512 % 12 != 0): refused.
+    const s_bad = try mk.arr(&.{ 4, 12 }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(s_bad);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_affine, w2d, s_bad, 512));
+
+    // Corrupt FP scales geometry (uint8 scales with non-divisible or invalid ratio): refused.
+    const sf_bad = try mk.arr(&.{ 4, 7 }, .uint8, s);
+    defer _ = mlx.mlx_array_free(sf_bad);
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_fp, w2d, sf_bad, 512));
+    try testing.expectError(error.InvalidQuantParams, computeQuantParams(&cfg_fp, w2d, sf_bad, null));
+
+    // Unique unhinted affine geometry (8-bit/gs-128: w_cols*32/s_cols = 1024) under a gs-64 config
+    // still resolves uniquely to {8, 128} instead of failing or truncating to bits=16.
+    const w8_g128 = try mk.arr(&.{ 4, 128 }, .uint32, s);
+    defer _ = mlx.mlx_array_free(w8_g128);
+    const s8_g128 = try mk.arr(&.{ 4, 4 }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(s8_g128);
+    const qp_uniq = try computeQuantParams(&cfg_affine, w8_g128, s8_g128, null);
+    try testing.expectEqual(@as(u32, 8), qp_uniq.bits);
+    try testing.expectEqual(@as(u32, 128), qp_uniq.group_size);
+    try testing.expectEqual(QuantMode.affine, qp_uniq.mode);
+}
+
+test "loadHcWeights drops consumed scaled sources from Weights while preserving aliased weights" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const alloc = testing.allocator;
+    const hc: u32 = 4;
+    const hidden: u32 = 32;
+    const base = "language_model.model.layers.0.attn_hyper_connection";
+
+    var w = Weights.init(alloc);
+    defer w.deinit();
+
+    const putOnes = struct {
+        fn f(weights: *Weights, name: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !void {
+            var arr = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_ones(&arr, shape.ptr, @intCast(shape.len), dt, st));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            const key = try weights.allocator.dupe(u8, name);
+            errdefer weights.allocator.free(key);
+            try weights.map.put(key, arr);
+        }
+    }.f;
+
+    // Dense down & inject (transformed via scaleTriple → sources dropped);
+    // dense up & norm (zero-copy views → sources retained in weights.map).
+    try putOnes(&w, base ++ ".hc_norm.weight", &.{@intCast(hc * hidden)}, .bfloat16, s);
+    try putOnes(&w, base ++ ".input_mix_weight_down.weight", &.{ 8, @intCast(hc * hidden) }, .bfloat16, s);
+    try putOnes(&w, base ++ ".input_mix_weight_up.weight", &.{ @intCast(hc * hidden), 8 }, .bfloat16, s);
+    try putOnes(&w, base ++ ".block_inject_weight.weight", &.{ @intCast(hc), @intCast(hc * hidden) }, .bfloat16, s);
+    try testing.expectEqual(@as(usize, 4), w.map.count());
+
+    var owned: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned.items) |a| _ = mlx.mlx_array_free(a);
+        owned.deinit(alloc);
+    }
+    const cfg = ModelConfig{ .quant_bits = 0 };
+    const loaded = try loadHcWeights(&w, &cfg, base, true, hc, hidden, &owned, alloc, s);
+
+    // Consumed dense sources evicted; aliased non-transformed sources remain intact.
+    try testing.expect(w.get(base ++ ".input_mix_weight_down.weight") == null);
+    try testing.expect(w.get(base ++ ".block_inject_weight.weight") == null);
+    try testing.expect(w.get(base ++ ".input_mix_weight_up.weight") != null);
+    try testing.expect(w.get(base ++ ".hc_norm.weight") != null);
+    try testing.expectEqual(@as(usize, 2), w.map.count());
+
+    // Scaled values equal 1 / hc = 0.25 and remain valid after source drop.
+    try mlx.check(mlx.mlx_array_eval(loaded.down_w));
+    try mlx.check(mlx.mlx_array_eval(loaded.inject.weight()));
+    var down_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(down_f32);
+    try mlx.check(mlx.mlx_astype(&down_f32, loaded.down_w, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(down_f32));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), mlx.mlx_array_data_float32(down_f32).?[0], 1e-3);
+    var inj_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(inj_f32);
+    try mlx.check(mlx.mlx_astype(&inj_f32, loaded.inject.weight(), .float32, s));
+    try mlx.check(mlx.mlx_array_eval(inj_f32));
+    try testing.expectApproxEqAbs(@as(f32, 0.25), mlx.mlx_array_data_float32(inj_f32).?[0], 1e-3);
+
+    // Quantized down: scales + biases are scaled & evicted, packed uint32 weight stays aliased!
+    var wq = Weights.init(alloc);
+    defer wq.deinit();
+    try putOnes(&wq, base ++ ".hc_norm.weight", &.{@intCast(hc * hidden)}, .bfloat16, s);
+    try putOnes(&wq, base ++ ".input_mix_weight_down.weight", &.{ 8, 16 }, .uint32, s);
+    try putOnes(&wq, base ++ ".input_mix_weight_down.scales", &.{ 8, 2 }, .bfloat16, s);
+    try putOnes(&wq, base ++ ".input_mix_weight_down.biases", &.{ 8, 2 }, .bfloat16, s);
+    try putOnes(&wq, base ++ ".input_mix_weight_up.weight", &.{ @intCast(hc * hidden), 8 }, .bfloat16, s);
+    try testing.expectEqual(@as(usize, 5), wq.map.count());
+
+    var owned_q: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (owned_q.items) |a| _ = mlx.mlx_array_free(a);
+        owned_q.deinit(alloc);
+    }
+    const cfg_q = ModelConfig{ .quant_bits = 4, .quant_group_size = 64, .quant_mode = .affine };
+    const loaded_q = try loadHcWeights(&wq, &cfg_q, base, false, hc, hidden, &owned_q, alloc, s);
+    try testing.expect(wq.get(base ++ ".input_mix_weight_down.weight") != null);
+    try testing.expect(wq.get(base ++ ".input_mix_weight_down.scales") == null);
+    try testing.expect(wq.get(base ++ ".input_mix_weight_down.biases") == null);
+    try testing.expectEqual(@as(usize, 3), wq.map.count());
+    try testing.expectEqual(wq.get(base ++ ".input_mix_weight_down.weight").?.ctx, loaded_q.down_w.ctx);
 }

@@ -10,6 +10,25 @@ const Trunk = trunk.Trunk;
 const bindLinears = @import("layer_weights.zig").bindLinears;
 
 
+/// Shallow handle clone of a `Weights` map (increments MLX array refcounts without copying buffers).
+/// Used by tests that construct multiple `Trunk` / MTP loads from one loaded checkpoint while each load
+/// drops its own consumed transformed sources. Caller must keep the returned `Weights` alive as long as
+/// any `Trunk` or head borrowing handles from it.
+pub fn cloneWeightHandles(allocator: std.mem.Allocator, src: *const @import("model.zig").Weights) !@import("model.zig").Weights {
+    var out = @import("model.zig").Weights.init(allocator);
+    errdefer out.deinit();
+    var it = src.map.iterator();
+    while (it.next()) |entry| {
+        var ref = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ref);
+        try mlx.check(mlx.mlx_array_set(&ref, entry.value_ptr.*));
+        const key = try allocator.dupe(u8, entry.key_ptr.*);
+        errdefer allocator.free(key);
+        try out.map.put(key, ref);
+    }
+    return out;
+}
+
 /// The turn of a test that makes its own raw ops past a load's seal (a kernel, an input, forwards off the served path): the
 /// pool stays open, so an ask is counted, not refused as it is a served request's (D64).
 pub fn openTurn(h: ?@import("arch/handle.zig").Handle, config: *const @import("model.zig").ModelConfig) mlx.engine.Turn {
@@ -99,9 +118,7 @@ pub const Exl3MoeHarness = struct {
             .x = x,
             .owned = .{ tr, suh, svh, router, sh_gate, sh_up, sh_down, sh_eg, x, one },
             .mw = .{
-                .router_w = router,
-                .router_s = none,
-                .router_b = none,
+                .router = .{ .dense = router },
                 .switch_gate_w = tr,
                 .switch_gate_s = suh,
                 .switch_gate_b = svh,
@@ -120,9 +137,7 @@ pub const Exl3MoeHarness = struct {
                 .shared_down_w = sh_down,
                 .shared_down_s = none,
                 .shared_down_b = none,
-                .shared_expert_gate_w = sh_eg,
-                .shared_expert_gate_s = none,
-                .shared_expert_gate_b = none,
+                .shared_expert_gate = .{ .dense = sh_eg },
             },
         };
         h.xfm.s = s;
@@ -150,11 +165,11 @@ pub const Exl3MoeHarness = struct {
                 slot.* = cast;
             }
             h.x = h.owned[8];
-            h.mw.router_w = h.owned[3];
+            h.mw.router = .{ .dense = h.owned[3] };
             h.mw.shared_gate_w = h.owned[4];
             h.mw.shared_up_w = h.owned[5];
             h.mw.shared_down_w = h.owned[6];
-            h.mw.shared_expert_gate_w = h.owned[7];
+            h.mw.shared_expert_gate = .{ .dense = h.owned[7] };
         }
         try bindLinears(&h.mw, &h.xfm.config);
         for (h.owned) |a| try mlx.check(mlx.mlx_array_eval(a));

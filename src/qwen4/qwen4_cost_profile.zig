@@ -139,9 +139,9 @@ test "Qwen4 mixed MTP profile validates the live checkpoint (QWEN4_TEST_MODEL)" 
     try testing.expectEqual(MtpCostProfile.generic, qwen4G17CostProfileForKv(&xfm, trunk_mod.KVQuantConfig.dense));
     try testing.expectEqual(MtpCostProfile.generic, qwen4G17CostProfileForKv(&xfm, trunk_mod.KVQuantConfig.affine(4)));
     const head = qwen4_state.mtpOf(&xfm).?;
-    const old_bias = head.fc_emb_b;
-    defer head.fc_emb_b = old_bias;
-    head.fc_emb_b = .{};
+    const old_fc = head.fc_emb;
+    defer head.fc_emb = old_fc;
+    if (head.fc_emb == .affine) head.fc_emb.affine.b = .{};
     try testing.expectEqual(MtpCostProfile.generic, qwen4G17CostProfile(&xfm));
 }
 
@@ -165,7 +165,7 @@ fn qwen4MixedLayerMatches(layer: anytype) bool {
         !qwen4MixedPackMatches(mw.shared_gate_w, mw.shared_gate_s, mw.shared_gate_b, &.{ 640, 2560 }, 8) or
         !qwen4MixedPackMatches(mw.shared_up_w, mw.shared_up_s, mw.shared_up_b, &.{ 640, 2560 }, 8) or
         !qwen4MixedPackMatches(mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, &.{ 2560, 640 }, 8) or
-        !qwen4MixedPackMatches(mw.router_w, mw.router_s, mw.router_b, &.{ 512, 2560 }, 8)) return false;
+        !qwen4MixedPackMatches(mw.router.weight(), mw.router.scales(), mw.router.biases(), &.{ 512, 2560 }, 8)) return false;
     if (!qwen4MixedHcMatches(layer.hc_attn orelse return false) or !qwen4MixedHcMatches(layer.hc_mlp orelse return false)) return false;
     if (layer.ple) |ple| {
         if (!qwen4MixedPackMatches(ple.key_w, ple.key_s, ple.key_b, &.{ 10240, 2560 }, 8) or
@@ -194,8 +194,8 @@ fn qwen4MixedModelPacksMatch(target: *const Trunk) bool {
     const head = if (q4.mtp) |*h| h else return false;
     if (!qwen4MixedPackMatches(target.emb.w, target.emb.s, target.emb.b, &.{ 248320, 2560 }, 4) or
         !qwen4MixedPackMatches(target.head.w, target.head.s, target.head.b, &.{ 248320, 2560 }, 8) or
-        !qwen4MixedPackMatches(head.fc_emb_w, head.fc_emb_s, head.fc_emb_b, &.{ 2560, 2560 }, 8) or
-        !qwen4MixedPackMatches(head.fc_hid_w, head.fc_hid_s, head.fc_hid_b, &.{ 2560, 2560 }, 8)) return false;
+        !qwen4MixedPackMatches(head.fc_emb.weight(), head.fc_emb.scales(), head.fc_emb.biases(), &.{ 2560, 2560 }, 8) or
+        !qwen4MixedPackMatches(head.fc_hid.weight(), head.fc_hid.scales(), head.fc_hid.biases(), &.{ 2560, 2560 }, 8)) return false;
     if (!qwen4MixedHcMatches(q4.mixer orelse return false) or !qwen4MixedHcMatches(head.mixer) or
         head.layer.is_linear or !qwen4MixedLayerMatches(&head.layer)) return false;
     const layers = target.moe_layers orelse return false;
@@ -246,8 +246,8 @@ pub fn qwen4G17CostProfileForKv(target: *const Trunk, kv: trunk_mod.KVQuantConfi
     }
     if (cfg.hidden_size == 0 or cfg.hidden_size > std.math.maxInt(c_int)) return .generic;
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const packs = qwen4PackTripleMatches(head.fc_emb_w, head.fc_emb_s, head.fc_emb_b, hidden) and
-        qwen4PackTripleMatches(head.fc_hid_w, head.fc_hid_s, head.fc_hid_b, hidden);
+    const packs = qwen4PackTripleMatches(head.fc_emb.weight(), head.fc_emb.scales(), head.fc_emb.biases(), hidden) and
+        qwen4PackTripleMatches(head.fc_hid.weight(), head.fc_hid.scales(), head.fc_hid.biases(), hidden);
     const profile = qwen4G17CostProfileForFingerprint(
         cfg.quant_mode == .affine,
         cfg.quant_bits,

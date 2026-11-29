@@ -132,9 +132,7 @@ pub const MimoExl3MoeHarness = struct {
             .dec = dec,
             .rows = rows,
             .mw = .{
-                .router_w = router,
-                .router_s = none,
-                .router_b = none,
+                .router = .{ .dense = router },
                 .switch_gate_w = gt,
                 .switch_gate_s = a_suh_h,
                 .switch_gate_b = a_svh_i,
@@ -317,7 +315,7 @@ pub fn mimoExl3DistinctRouting(rows: usize) !void {
     h.mw.switch_gate_w = h.owned[0];
     h.mw.switch_up_w = h.owned[0];
     h.mw.switch_down_w = h.owned[1];
-    h.mw.router_w = h.owned[6];
+    h.mw.router = .{ .dense = h.owned[6] };
     h.mw.expert_bias = h.owned[7];
     var x32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x32);

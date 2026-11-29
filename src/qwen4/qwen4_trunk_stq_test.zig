@@ -254,11 +254,11 @@ test "trunk STQ: a layer loads each projection as the pack stores it, trellis be
     try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(fa.v_w));
     try testing.expectEqual(weights.get("model.layers.0.self_attn.v_proj.scales").?.ctx, fa.v_s.ctx);
     const dense = loaded.moe_layers[0].mlp.dense;
-    try testing.expect(trunk_stq.isStq(dense.gate_w));
-    try testing.expectEqualSlices(c_int, &.{ 1, 8, 16, 48 }, mlx.getShape(dense.gate_w));
-    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dense.up_w));
-    try testing.expectEqualSlices(c_int, &.{ 256, 128 }, mlx.getShape(dense.down_w));
-    try testing.expect(dense.down_s.ctx == null);
+    try testing.expect(trunk_stq.isStq(dense.gate.weight()));
+    try testing.expectEqualSlices(c_int, &.{ 1, 8, 16, 48 }, mlx.getShape(dense.gate.weight()));
+    try testing.expectEqual(mlx.mlx_dtype.uint32, mlx.mlx_array_dtype(dense.up.weight()));
+    try testing.expectEqualSlices(c_int, &.{ 256, 128 }, mlx.getShape(dense.down.weight()));
+    try testing.expect(dense.down.scales().ctx == null);
 
     // A trellis bank with no trunk_quant block is a named refusal.
     config.trunk_quant = null;
@@ -642,13 +642,13 @@ test "trunk: a scales key resolved with an input-width hint keeps those paramete
         _ = mlx.mlx_array_free(a);
     };
     const view: *const Trunk = &xfm;
-    const hinted = view.quantParamsHinted(q[0], q[1], 256);
+    const hinted = try view.quantParamsHinted(q[0], q[1], 256);
     try testing.expectEqual(@as(u32, 8), hinted.bits);
     try testing.expectEqual(@as(u32, 32), hinted.group_size);
     // Without the cached entry the unhinted solve is another pair, which is wrong output on this tensor.
-    const bare = layer_weights.computeQuantParams(&xfm.config, q[0], q[1], null);
+    const bare = try layer_weights.computeQuantParams(&xfm.config, q[0], q[1], null);
     try testing.expect(bare.bits != hinted.bits or bare.group_size != hinted.group_size);
-    const again = view.quantParamsFor(q[0], q[1]);
+    const again = try view.quantParamsFor(q[0], q[1]);
     try testing.expectEqual(hinted.bits, again.bits);
     try testing.expectEqual(hinted.group_size, again.group_size);
 }

@@ -169,8 +169,8 @@ pub fn fusedQuant(self: *const Trunk, w: *const HcWeights) ?trunk.QuantParams {
         // A read built by hand solves its banks per call.
         const hc: u32 = @intCast(self.config.hc_count);
         break :probe .{
-            self.quantParamsHinted(w.down_w, w.down_s, hc * @as(u32, @intCast(self.config.hidden_size))),
-            self.quantParamsFor(w.up_w, w.up_s),
+            self.quantParamsHinted(w.down_w, w.down_s, hc * @as(u32, @intCast(self.config.hidden_size))) catch return null,
+            self.quantParamsFor(w.up_w, w.up_s) catch return null,
         };
     };
     if (dqp.bits != uqp.bits or dqp.group_size != uqp.group_size or dqp.mode != .affine or uqp.mode != .affine) return null;
@@ -194,7 +194,7 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
             return .{ .stream = try standinRef(n.stream), .mixed = read.mixed, .inj = read.inj };
         }
     }
-    if (trunk.linear_tap != null or batch * seq_len > HC_FUSED_MAX_ROWS or w.down_s.ctx == null or w.up_s.ctx == null or (w.inject_w.ctx != null and w.inject_flat.ctx == null)) return null;
+    if (trunk.linear_tap != null or batch * seq_len > HC_FUSED_MAX_ROWS or w.down_s.ctx == null or w.up_s.ctx == null or (w.inject != .absent and w.inject_flat.ctx == null)) return null;
     const dqp = fusedQuant(self, w) orelse return null;
     if (self.verifyFeatureEnabled(.hc_graph, qwen4_forward.mtp_verify_hc_prepared_active, batch, seq_len) and batch == 1 and hc == 4 and hidden == 2560 and dqp.bits == 8 and dqp.group_size == 64) {
         if (try hcReadPrepared(self.s, stream, w.*, seq_len, self.config.rms_norm_eps, pend)) |result| {
@@ -355,7 +355,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
 
     var inj = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(inj);
-    if (w.inject_w.ctx != null) {
+    if (w.inject != .absent) {
         const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, &w.inject);
         defer _ = mlx.mlx_array_free(raw);
         const g = (try qwen4_forward.applyClosure(self.arch_state.qwen4.compiled_hc_inj, &.{raw})) orelse try hcInjChain(self, raw);

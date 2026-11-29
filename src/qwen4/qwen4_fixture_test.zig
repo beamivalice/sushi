@@ -608,8 +608,13 @@ test "qwen4 MTP head: a load that fails at any allocation frees what it took (QW
     var name_buf: [256]u8 = undefined;
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
+        var attempt_weights = try @import("../test_support.zig").cloneWeightHandles(t.allocator, &weights);
+        defer attempt_weights.deinit();
         var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = fail_index });
-        const head = qwen4_forward.loadQwen4Mtp(failing.allocator(), config, &weights, &name_buf, s) catch continue;
+        const head = qwen4_forward.loadQwen4Mtp(failing.allocator(), config, &attempt_weights, &name_buf, s) catch |err| {
+            try t.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
         var h = head orelse return error.SkipZigTest;
         h.deinit(failing.allocator());
         break;

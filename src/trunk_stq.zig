@@ -29,7 +29,7 @@ pub fn drop(weights: *model_mod.Weights, base: []const u8) void {
     inline for (.{ "trellis", "suh", "svh" }) |suffix| {
         var buf: [160]u8 = undefined;
         const name = std.fmt.bufPrint(&buf, "{s}." ++ suffix, .{base}) catch return;
-        if (weights.take(name)) |a| _ = mlx.mlx_array_free(a);
+        weights.drop(name);
     }
 }
 
