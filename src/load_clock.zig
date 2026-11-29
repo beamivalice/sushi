@@ -45,7 +45,7 @@ pub fn begin() void {
 
 pub fn end() void {
     if (!load.running) return;
-    load.total_ns = now() - load.started;
+    load.total_ns = now() -| load.started;
     load.running = false;
     load.catalog_depth = 0;
 }
@@ -57,7 +57,7 @@ pub const CatalogSpan = struct {
     pub fn end(self: CatalogSpan) void {
         if (!load.running or load.catalog_depth == 0) return;
         load.catalog_depth -= 1;
-        if (self.active) load.catalog_ns += now() - self.t0;
+        if (self.active) load.catalog_ns += now() -| self.t0;
     }
 };
 
@@ -70,11 +70,11 @@ pub fn beginCatalog() CatalogSpan {
 }
 
 pub fn catalogDone(t0: u64) void {
-    if (load.running) load.catalog_ns += now() - t0;
+    if (load.running and load.catalog_depth == 0) load.catalog_ns += now() -| t0;
 }
 
 pub fn planDone(t0: u64) void {
-    if (load.running) load.plan_ns += now() - t0;
+    if (load.running) load.plan_ns += now() -| t0;
 }
 
 pub fn headersDone(t0: u64) void {

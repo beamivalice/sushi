@@ -2611,9 +2611,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Launch pipeline preload worker threads BEFORE reading weight shards from SSD so Metal pipeline creation
     // overlaps with disk I/O, then join right before `initTrunk` / first Metal dispatch.
     // A failed Cooler load runs no unload hook (`failLoadRequest`) and `own_load` leaves `pool_capped` false:
-    // tear down Cooler pipeline/pool state on any error from here on (after `pipelines.deinit()` joins workers
-    // and after `xfm_ptr`/`weights_ptr` release their buffers).
-    errdefer if (own_load) @import("arch/cooler.zig").unloadModel(params.config);
+    // tear down Cooler pool state (and manifest state once this load has entered settlement) on any error from here
+    // on, after `pipelines.deinit()` joins workers and after `xfm_ptr`/`weights_ptr` release their buffers.
+    var cooler_manifest_settled = false;
+    errdefer if (own_load) @import("arch/cooler.zig").abortFailedLoad(params.config, cooler_manifest_settled);
     const skip_warm = comptime @import("builtin").is_test;
     var pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
     defer if (pipelines) |*p| p.deinit();
@@ -2631,6 +2632,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // Settle preloaded pipelines before trunk/vision init so setup kernels (`prepareGemmNax`, `sushi_cast`, tower)
     // find them preloaded with zero live compiles.
+    cooler_manifest_settled = true;
     if (pipelines) |*p| _ = p.await();
 
     // Trunk — owns the bulk of the GPU memory.
@@ -4351,7 +4353,11 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
     try testing.expect(std.mem.indexOf(u8, text, "other 29 ms") != null);
     try testing.expect(std.mem.indexOf(u8, text, "total 500 ms") != null);
 
-    // Nested beginCatalog() spans must charge catalog_ns only once (outermost span) and never exceed total_ns.
+    // Nested beginCatalog() spans (and any nested catalogDone) must charge catalog_ns only once (outermost span)
+    // and never exceed total_ns; otherNs() saturates cleanly at 0 if phases exceed total_ns.
+    const overflow_sample: load_clock.Phases = .{ .catalog_ns = 40 * ms_ns, .plan_ns = 30 * ms_ns, .total_ns = 50 * ms_ns };
+    try testing.expectEqual(@as(u64, 0), overflow_sample.otherNs());
+
     const saved = load_clock.load;
     defer load_clock.load = saved;
     load_clock.begin();
@@ -4359,12 +4365,15 @@ test "load_clock accounts plan_ns and catalog_ns, avoids nested catalog double-c
         const outer = load_clock.beginCatalog();
         defer outer.end();
         try testing.expect(outer.active);
+        const nested_t0 = load_clock.now();
         {
             const inner = load_clock.beginCatalog();
             defer inner.end();
             try testing.expect(!inner.active);
             std.atomic.spinLoopHint();
         }
+        load_clock.catalogDone(nested_t0);
+        try testing.expectEqual(@as(u64, 0), load_clock.load.catalog_ns);
     }
     const plan_t0 = load_clock.now();
     std.atomic.spinLoopHint();
@@ -4384,7 +4393,7 @@ test "clearMissingVisionTower clears keeps_tower on both load and trunk configs"
     try testing.expect(!trunk_cfg.keeps_tower);
 }
 
-test "cooler unloadModel clears cooler_pipelines last, settled_scope, and pipeline_registry settled state on failed load" {
+test "cooler abortFailedLoad preserves resident manifest before await and clears settled state after await" {
     const cooler = @import("arch/cooler.zig");
     const cooler_pipelines = @import("arch/cooler_pipelines.zig");
     const manifest = @import("pipeline_manifest.zig");
@@ -4404,17 +4413,30 @@ test "cooler unloadModel clears cooler_pipelines last, settled_scope, and pipeli
     const key: manifest.Key = .{ .scope = @splat('c'), .build = @splat('1') };
     try manifest.write(testing.allocator, io, tmp.dir, key, &.{});
 
-    // Simulate a Cooler load that settled its pipeline manifest, then failed before completion.
-    var plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
-    _ = plan.settle();
-    plan.store();
+    // Simulate an already-resident Cooler model A with a settled and stored pipeline manifest.
+    var plan_a = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
+    _ = plan_a.settle();
+    plan_a.store();
+    plan_a.deinit();
     try testing.expect(cooler_pipelines.writtenKey() != null);
     try testing.expect(cooler_pipelines.settledScope() != null);
 
-    // Unwind order matches doLoadOnInferenceThread: plan.deinit() then cooler.unloadModel().
-    plan.deinit();
+    // Second Cooler load fails BEFORE pipelines.await() (manifest_settled = false):
+    // abortFailedLoad must NOT clobber resident model A's writtenKey/settledScope.
     const cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
-    cooler.unloadModel(&cfg);
+    var early_plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
+    early_plan.deinit();
+    cooler.abortFailedLoad(&cfg, false);
+    try testing.expect(cooler_pipelines.writtenKey() != null);
+    try testing.expect(cooler_pipelines.settledScope() != null);
+
+    // Load fails AFTER pipelines.await() (manifest_settled = true):
+    // unwind order matches doLoadOnInferenceThread: plan.deinit() then abortFailedLoad(&cfg, true).
+    var plan_b = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
+    _ = plan_b.settle();
+    plan_b.store();
+    plan_b.deinit();
+    cooler.abortFailedLoad(&cfg, true);
 
     try testing.expect(cooler_pipelines.writtenKey() == null);
     try testing.expect(cooler_pipelines.settledScope() == null);
@@ -4427,11 +4449,4 @@ test "cooler unloadModel clears cooler_pipelines last, settled_scope, and pipeli
         if (r.kind == .marker and std.mem.eql(u8, r.key, "post_failed_load_marker")) break true;
     } else false;
     try testing.expect(survived);
-
-    // Also verify cleanup is safe when a Cooler load fails BEFORE pipelines.await().
-    var early_plan = cooler_pipelines.begin(testing.allocator, io, tmp.dir, "", key, 0);
-    early_plan.deinit();
-    cooler.unloadModel(&cfg);
-    try testing.expect(cooler_pipelines.writtenKey() == null);
-    try testing.expect(cooler_pipelines.settledScope() == null);
 }

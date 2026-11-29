@@ -2283,3 +2283,36 @@ test "scaleTriple leaves arrays untouched on OOM and transfers cleanly on succes
         try std.testing.expect(w_mut.ctx != w_ctx);
     }
 }
+
+test "splitFusedQkvAsymRows frees current split cleanly on OOM without double-free" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var fused = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(fused);
+    try mlx.check(mlx.mlx_zeros(&fused, &[_]c_int{ 6, 4 }, 2, .bfloat16, s));
+
+    inline for ([_]bool{ false, true }) |transpose| {
+        // OOM on first append (fail_index = 0): zero arrays in owned, part freed by errdefer.
+        {
+            var owned: std.ArrayList(mlx.mlx_array) = .empty;
+            defer {
+                for (owned.items) |a| _ = mlx.mlx_array_free(a);
+                owned.deinit(std.testing.allocator);
+            }
+            var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+            try std.testing.expectError(error.OutOfMemory, splitFusedQkvAsymRows(fused, 2, 2, 2, transpose, &owned, failing.allocator(), s));
+            try std.testing.expectEqual(@as(usize, 0), owned.items.len);
+        }
+        // Success path appends all 3 parts cleanly.
+        {
+            var owned: std.ArrayList(mlx.mlx_array) = .empty;
+            defer {
+                for (owned.items) |a| _ = mlx.mlx_array_free(a);
+                owned.deinit(std.testing.allocator);
+            }
+            const parts = try splitFusedQkvAsymRows(fused, 2, 2, 2, transpose, &owned, std.testing.allocator, s);
+            try std.testing.expectEqual(@as(usize, 3), owned.items.len);
+            for (parts, owned.items) |p, o| try std.testing.expectEqual(p.ctx, o.ctx);
+        }
+    }
+}

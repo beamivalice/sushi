@@ -50,8 +50,15 @@ pub fn rest(config: *const ModelConfig) void {
 /// The model of `config` is unloaded: the pool's free buffers go, then any cap, since a cap is a forward's and the
 /// next load makes tensors before any.
 pub fn unloadModel(config: *const ModelConfig) void {
-    if (onEngine(config)) @import("cooler_pipelines.zig").modelUnloaded();
+    abortFailedLoad(config, true);
+}
+
+/// A Cooler load failed before publishing a model: close its pass and release free pool buffers, and clear the
+/// process-wide pipeline manifest state only when this load had already entered manifest settlement (so an early
+/// weight-load failure on a second model load does not clobber an already-resident Cooler model's manifest).
+pub fn abortFailedLoad(config: *const ModelConfig, manifest_settled: bool) void {
     if (!onEngine(config)) return;
+    if (manifest_settled) @import("cooler_pipelines.zig").modelUnloaded();
     mlx.engine.close();
     trimTo(0);
 }
