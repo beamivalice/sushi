@@ -1208,6 +1208,7 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, abort_opts);
                 defer job.deinit();
                 try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expect(job.ssm_checkpoints.items.len > 0);
                 job.deinit();
                 job.deinit();
                 try ld.xfm.resetCache();
@@ -1240,6 +1241,314 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 defer got.deinit(a);
                 while (try gen.next(a)) |t| try got.append(a, t);
                 try testing.expectEqualSlices(u32, whole_one.items, got.items);
+            }
+        }
+    }.run);
+}
+
+test "cooler contract: PrefillJob transitions to .failed on fault-injected error in step and finish, and deinit unwinds cleanly" {
+    try eachArch(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(C, dir);
+            const a = testing.allocator;
+            const prefill_plan = @import("prefill_plan.zig");
+            const options: Generator.InitOptions = .{ .pinned_prefill_chunk = 512 };
+            const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, options.pinned_prefill_chunk);
+            const long = try a.alloc(u32, 2 * width + prefill_plan.TAIL_MERGE_MAX + 1);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[i % ids.len];
+            var whole = try contract.serialWith(ld, long, 6, .{ .temperature = 0.0 }, options);
+            defer whole.deinit(a);
+
+            // Fault injected inside step(): transitions to .failed, unwinds cleanly on idempotent deinit().
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
+                defer job.deinit();
+                mlx.fault.arm(1);
+                defer mlx.fault.disarm();
+                const step_res = job.step(0);
+                const fired = mlx.fault.didFire();
+                mlx.fault.disarm();
+                try testing.expect(fired);
+                try testing.expect(if (step_res) |_| false else |_| true);
+                try testing.expect(!mlx.errorPending());
+                try testing.expectEqual(.failed, job.phase);
+                job.deinit();
+                try testing.expectEqual(.finished, job.phase);
+                job.deinit();
+                try testing.expectEqual(.finished, job.phase);
+                try ld.xfm.resetCache();
+            }
+            try testing.expectEqual(@as(u32, 0), Sheet.now().open);
+
+            // Fault injected inside finish(): transitions from .prefix_done to .failed, unwinds cleanly on idempotent deinit().
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, options);
+                defer job.deinit();
+                while (try job.step(0) == .more) {}
+                try testing.expectEqual(.prefix_done, job.phase);
+                mlx.fault.arm(1);
+                defer mlx.fault.disarm();
+                const fin_res = job.finish();
+                const fired = mlx.fault.didFire();
+                mlx.fault.disarm();
+                try testing.expect(fired);
+                if (fin_res) |g| {
+                    var gen = g;
+                    gen.deinit(a);
+                    return error.TestUnexpectedResult;
+                } else |_| {}
+                try testing.expect(!mlx.errorPending());
+                try testing.expectEqual(.failed, job.phase);
+                job.deinit();
+                try testing.expectEqual(.finished, job.phase);
+                job.deinit();
+                try testing.expectEqual(.finished, job.phase);
+                try ld.xfm.resetCache();
+            }
+            try testing.expectEqual(@as(u32, 0), Sheet.now().open);
+
+            // Follow-up request still produces exact greedy tokens.
+            {
+                var after = try contract.serialWith(ld, long, 6, .{ .temperature = 0.0 }, options);
+                defer after.deinit(a);
+                try testing.expectEqualSlices(u32, whole.items, after.items);
+            }
+        }
+    }.run);
+}
+
+test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelled_checkpoint_sink and loop_end == 0 backoff tail matches whole prefill" {
+    try eachArch(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(C, dir);
+            const a = testing.allocator;
+            const prefill_plan = @import("prefill_plan.zig");
+            const options: Generator.InitOptions = .{ .pinned_prefill_chunk = 512 };
+            const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, options.pinned_prefill_chunk);
+            const long = try a.alloc(u32, 2 * width + prefill_plan.TAIL_MERGE_MAX + 1);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[i % ids.len];
+
+            // cancel_flag + cancelled_checkpoint_sink: salvage captured checkpoints on mid-prefill cancel without
+            // double-free on subsequent idempotent job.deinit().
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var req = try arch_sched.initRequest(a, &ld.config);
+                defer if (req) |*r| r.deinit();
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var ctx = ld.xfm.defaultCtx();
+                ctx.arch_ctx = @import("arch/arch_state.zig").ctxForSlot(if (req) |*r| r else null);
+                var cancelled = std.atomic.Value(bool).init(false);
+                var sink: Generator.CancelledCheckpointSink = .{};
+                defer sink.deinit();
+                var cancel_opts = options;
+                cancel_opts.ctx = ctx;
+                cancel_opts.ssm_checkpoint_stride = @intCast(width);
+                cancel_opts.cancel_flag = &cancelled;
+                cancel_opts.cancelled_checkpoint_sink = &sink;
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, cancel_opts);
+                defer job.deinit();
+                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expect(job.ssm_checkpoints.items.len > 0);
+                const forwarded = job.pos;
+                const cp_count = job.ssm_checkpoints.items.len;
+                const cp_pos = job.ssm_checkpoints.items[0].pos;
+                cancelled.store(true, .release);
+                try testing.expectError(error.Cancelled, job.step(0));
+                try testing.expectEqual(.failed, job.phase);
+                try testing.expectEqual(forwarded, sink.forwarded);
+                try testing.expectEqual(cp_count, sink.checkpoints.len);
+                try testing.expectEqual(cp_pos, sink.checkpoints[0].pos);
+                try testing.expectEqual(@as(usize, 0), job.ssm_checkpoints.items.len);
+                job.deinit();
+                job.deinit();
+                sink.deinit();
+                try ld.xfm.resetCache();
+            }
+
+            // loop_end == 0 backoff tail: a restored tail shorter than SSM_SNAPSHOT_BACKOFF sets loop_end == 0,
+            // final_start == 0, returns .done on the first step() with n_chunks == 0, and matches initWithOptions.
+            const prefix_n: usize = 16;
+            const tail_n: usize = 8;
+            const tail_opts: Generator.InitOptions = .{
+                .pinned_prefill_chunk = 512,
+                .ssm_checkpoint_stride = @intCast(width),
+                .ssm_checkpoint_pos_offset = prefix_n,
+                .skip_lazy_preforward = true,
+            };
+            var whole_tail: std.ArrayList(u32) = .empty;
+            defer whole_tail.deinit(a);
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var seed = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[0..prefix_n], 1, .{ .temperature = 0.0 }, &.{}, .{
+                    .pinned_prefill_chunk = 512,
+                    .skip_lazy_preforward = true,
+                });
+                seed.deinit(a);
+                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[prefix_n .. prefix_n + tail_n], 6, .{ .temperature = 0.0 }, &.{}, tail_opts);
+                defer gen.deinit(a);
+                while (try gen.next(a)) |t| try whole_tail.append(a, t);
+                try ld.xfm.resetCache();
+            }
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var seed = try Generator.initWithOptions(io, a, ld.xfm, &tok, long[0..prefix_n], 1, .{ .temperature = 0.0 }, &.{}, .{
+                    .pinned_prefill_chunk = 512,
+                    .skip_lazy_preforward = true,
+                });
+                seed.deinit(a);
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long[prefix_n .. prefix_n + tail_n], 6, .{ .temperature = 0.0 }, &.{}, tail_opts);
+                defer job.deinit();
+                try testing.expectEqual(@as(usize, 0), job.loop_end);
+                try testing.expectEqual(@as(usize, 0), job.final_start);
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(@as(usize, 0), job.n_chunks);
+                try testing.expectEqual(.prefix_done, job.phase);
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                var gen = try job.finish();
+                defer gen.deinit(a);
+                var got: std.ArrayList(u32) = .empty;
+                defer got.deinit(a);
+                while (try gen.next(a)) |t| try got.append(a, t);
+                try testing.expectEqualSlices(u32, whole_tail.items, got.items);
+                try ld.xfm.resetCache();
+            }
+        }
+    }.run);
+}
+
+test "cooler contract: PrefillJob MTP head stepping and mid-prefill abort match whole prefill" {
+    try servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(Q, dir);
+            const a = testing.allocator;
+            const prefill_plan = @import("prefill_plan.zig");
+            const drafter = @import("arch/drafter.zig");
+            const mtp_head = drafter.Drafter.fromModel(ld.xfm, true, null) orelse return error.MissingMtpHead;
+            const mtp_opts: Generator.InitOptions = .{
+                .pinned_prefill_chunk = 512,
+                .mtp = mtp_head,
+                .mtp_enabled = true,
+                .model_has_mtp = true,
+                .mtp_depth = 3,
+            };
+            const width = prefill_plan.prefillWidth(&ld.xfm.config, 0, mtp_opts.pinned_prefill_chunk);
+            const long = try a.alloc(u32, 2 * width + prefill_plan.TAIL_MERGE_MAX + 1);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[i % ids.len];
+
+            var whole: std.ArrayList(u32) = .empty;
+            defer whole.deinit(a);
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                defer gen.deinit(a);
+                while (try gen.nextMtp(a)) |r| {
+                    defer a.free(r.tokens);
+                    try whole.appendSlice(a, r.tokens);
+                }
+                try ld.xfm.resetCache();
+            }
+
+            // Full multi-chunk stepped MTP prefill matches whole MTP prefill.
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                defer job.deinit();
+                try testing.expect(job.mtp_active);
+                try testing.expect(job.mtp_cache != null);
+                var more: usize = 0;
+                while (try job.step(0) == .more) : (more += 1) {
+                    try testing.expect(job.mtp_history_started);
+                    try testing.expectEqual(job.pos, job.mtp_cache.?.step());
+                }
+                try testing.expect(more >= 2);
+                try testing.expectEqual(job.loop_end, job.mtp_cache.?.step());
+                var gen = try job.finish();
+                defer gen.deinit(a);
+                try testing.expect(job.mtp_cache == null);
+                var got: std.ArrayList(u32) = .empty;
+                defer got.deinit(a);
+                while (try gen.nextMtp(a)) |r| {
+                    defer a.free(r.tokens);
+                    try got.appendSlice(a, r.tokens);
+                }
+                try testing.expectEqualSlices(u32, whole.items, got.items);
+                try ld.xfm.resetCache();
+            }
+
+            // Mid-prefill MTP abort releases MTP cache cleanly and leaves the model healthy for the next MTP request.
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                defer job.deinit();
+                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
+                try testing.expectEqual(job.pos, job.mtp_cache.?.step());
+                job.deinit();
+                try testing.expect(job.mtp_cache == null);
+                try testing.expectEqual(.finished, job.phase);
+                job.deinit();
+                try ld.xfm.resetCache();
+            }
+            {
+                const turn = arch_handle.turnFor(ld.h, &ld.config);
+                defer turn.end();
+                defer arch_sched.endRequest(&ld.config);
+                var tok = Tokenizer.initEmpty(a);
+                defer tok.deinit();
+                try ld.xfm.resetCache();
+                var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, mtp_opts);
+                defer gen.deinit(a);
+                var after: std.ArrayList(u32) = .empty;
+                defer after.deinit(a);
+                while (try gen.nextMtp(a)) |r| {
+                    defer a.free(r.tokens);
+                    try after.appendSlice(a, r.tokens);
+                }
+                try testing.expectEqualSlices(u32, whole.items, after.items);
+                try ld.xfm.resetCache();
             }
         }
     }.run);

@@ -595,25 +595,14 @@ pub fn qwen4MtpLiveModule(m: *Qwen4Mtp) Qwen4MtpLive {
 /// A fresh, empty per-request head state (what `qwen4MtpReset` leaves behind).
 pub fn qwen4MtpStateNew(self: *Trunk) !Qwen4MtpState {
     const m = &(self.arch_state.qwen4.mtp orelse return error.NoMtpHead);
-    var entry = m.entry;
-    entry.conv_state = .{ .ctx = null };
-    entry.ssm_state = .{ .ctx = null };
-    entry.initialized = false;
-    entry.aux_state = .{ .ctx = null };
-    entry.qsa_key_buf = .none;
-    entry.qsa_key_rows = 0;
-    entry.qsa_hist_rows = 0;
-    entry.qsa_pooled = .{ .ctx = null };
-    entry.qsa_pooled_buf = .none;
-    entry.qsa_pooled_blocks = 0;
-    entry.qsa_score_bank = .{ .ctx = null };
-    entry.qsa_score_buf = .none;
-    entry.qsa_score_blocks = 0;
-    entry.spec_state_seq = .{ .ctx = null };
-    entry.spec_replay = .{};
-    entry.spec_conv_input = .{ .ctx = null };
-    entry.spec_ple_input = .{ .ctx = null };
-    trunk_mod.ssm_cache.ssmZeroFixed(&entry);
+    // Build a clean entry carrying only `qsa_ratio`: `m.entry` holds whichever slot is currently active, so copying
+    // it would leak that slot's `qsa_reserve_rows` / `qsa_end_rows` (and any future per-request fields) into the new one.
+    const entry: SSMCacheEntry = .{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+        .qsa_ratio = m.entry.qsa_ratio,
+    };
     const cache = try KVCache.initWithConfig(self.allocator, self.config.num_hidden_layers + 1, m.cache.config);
     return .{ .cache = cache, .entry = entry };
 }

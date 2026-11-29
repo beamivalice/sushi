@@ -92,6 +92,10 @@ separate M-RoPE guard.
   `qsa_key_rows` / `qsa_pooled_blocks` synced with the published view (zeroing them when truncated to null or on slice
   failure), and `qsaBatchedAttn` only deinits the initialized prefix of its `DenseKVView` slice on error.
 - A cache keyed on a POINTER is invalidated by an ATOMIC MARK (`markQsaPooledRopeStale`), never an off-thread free.
+- The MTP head reserves its own QSA history inside `qwen4_drafter.Cache.reserve` relative to `mtp_position_base`;
+  `PrefillJob.init` reserves only `ctx.ssm_entries`, so a non-MTP slot never clobbers another slot's active head, and
+  `qwen4MtpStateNew` builds a fresh `SSMCacheEntry` carrying only `qsa_ratio` so a new slot never inherits the active
+  slot's `qsa_reserve_rows` or `qsa_end_rows`.
 
 ## Admission and load-time bills
 
