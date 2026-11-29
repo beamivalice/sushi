@@ -91,8 +91,14 @@ pub fn soleThought(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !?[
     defer settled.deinit(allocator);
     if (settled.reply != null) return null;
     const split = think_tags.splitThinkBlock(ask.reading, settled.text, true, ask.opens_think);
-    const thought = std.mem.trim(u8, split.reasoning_content orelse return null, " \t\r\n");
-    if (thought.len == 0 or std.mem.trim(u8, split.content, " \t\r\n").len > 0) return null;
+    const bare_content = try think_tags.withoutLead(allocator, split.content);
+    defer if (bare_content) |b| allocator.free(b);
+    if (std.mem.trim(u8, bare_content orelse split.content, " \t\r\n").len > 0) return null;
+    const raw_thought = split.reasoning_content orelse return null;
+    const bare_thought = try think_tags.withoutLead(allocator, raw_thought);
+    defer if (bare_thought) |b| allocator.free(b);
+    const thought = std.mem.trim(u8, bare_thought orelse raw_thought, " \t\r\n");
+    if (thought.len == 0) return null;
     return try allocator.dupe(u8, thought);
 }
 
@@ -1243,6 +1249,81 @@ test "a reply holds only its thought when it has no visible text and no call, it
     for (std.enums.values(ThoughtKept)) |k| try testing.expect(thoughtDetailsJson(k.details()) != null);
 }
 
+test "soleThought strips structural tag leads and drops a lone lead" {
+    const a = testing.allocator;
+    const lead = think_tags.Reading.call_token.lead();
+    const close = think_tags.Reading.call_token.close();
+    const ask: Ask = .{ .reading = .call_token, .stops = &.{}, .normalize = true, .has_tools = false, .tools_json = null, .allow_parallel = true, .dialect = null, .opens_think = true };
+
+    const with_opener = try std.mem.concat(a, u8, &.{ "plan ", lead, "<tool_call> is text", close });
+    defer a.free(with_opener);
+    const got = (try soleThought(a, with_opener, ask)) orelse return error.ExpectedThought;
+    defer a.free(got);
+    try testing.expectEqualStrings("plan <tool_call> is text", got);
+
+    const lone_lead = try std.mem.concat(a, u8, &.{ lead, close });
+    defer a.free(lone_lead);
+    if (try soleThought(a, lone_lead, ask)) |unexpected| {
+        defer a.free(unexpected);
+        return error.ExpectedNullThought;
+    }
+
+    const lead_content = try std.mem.concat(a, u8, &.{ "plan", close, lead });
+    defer a.free(lead_content);
+    const got2 = (try soleThought(a, lead_content, ask)) orelse return error.ExpectedThought;
+    defer a.free(got2);
+    try testing.expectEqualStrings("plan", got2);
+}
+
+test "settle matches client stop sequences across structural tag leads with no false tool_call_cut or empty thought" {
+    const a = testing.allocator;
+    const lead = think_tags.Reading.call_token.lead();
+    const close = think_tags.Reading.call_token.close();
+
+    const newline_call = try std.mem.concat(a, u8, &.{ "plan", close, "hello\n", lead, "<tool_call>\n<function=read_file>" });
+    defer a.free(newline_call);
+    const stops_call = [_][]const u8{"\n<tool_call>"};
+    const ask_call: Ask = .{
+        .reading = .call_token,
+        .stops = &stops_call,
+        .normalize = true,
+        .has_tools = true,
+        .tools_json = test_tools,
+        .allow_parallel = true,
+        .dialect = .function_tag,
+        .opens_think = true,
+    };
+    const s1 = try settle(a, .{ .text = newline_call, .source = .whole, .finish_reason = "length", .finish_details = null }, ask_call);
+    defer s1.deinit(a);
+    try testing.expectEqualStrings("\n<tool_call>", s1.stop orelse return error.StopMissed);
+    try testing.expectEqualStrings("stop", s1.finish_reason);
+    try testing.expect(s1.declined == null);
+    const split1 = think_tags.splitThinkBlock(.call_token, s1.text, true, true);
+    try testing.expectEqualStrings("plan", split1.reasoning_content.?);
+    try testing.expectEqualStrings("hello", split1.content);
+
+    const bare_close = try std.mem.concat(a, u8, &.{ lead, "</think>answer" });
+    defer a.free(bare_close);
+    const stops_close = [_][]const u8{"</think>"};
+    const ask_close: Ask = .{
+        .reading = .call_token,
+        .stops = &stops_close,
+        .normalize = true,
+        .has_tools = false,
+        .tools_json = null,
+        .allow_parallel = true,
+        .dialect = null,
+        .opens_think = true,
+    };
+    const s2 = try settle(a, .{ .text = bare_close, .source = .whole, .finish_reason = "length", .finish_details = null }, ask_close);
+    defer s2.deinit(a);
+    try testing.expectEqualStrings("</think>", s2.stop orelse return error.StopMissed);
+    try testing.expectEqualStrings("", s2.text);
+    const split2 = think_tags.splitThinkBlock(.call_token, s2.text, true, true);
+    try testing.expect(split2.reasoning_content == null);
+    try testing.expectEqualStrings("", split2.content);
+}
+
 
 
 
@@ -1801,7 +1882,7 @@ test "r173-f-bare-json-preamble: a finished bare-JSON call's own JSON is the cal
         var sent: []const u8 = "";
         for (1..c.text.len + 1) |end| {
             if (think_tags.streamShouldBufferForToolsScan(c.text[0..end], &scan)) break;
-            if (think_tags.endsWithPartialThinkOpen(c.text[0..end])) continue;
+            if (think_tags.endsWithPartialThinkOpen(.text, c.text[0..end])) continue;
             sent = think_tags.splitThinkBlock(.text, c.text[0..end], true, opens).content;
         }
         if (!std.mem.startsWith(u8, c.preamble, std.mem.trim(u8, sent, " \n"))) {

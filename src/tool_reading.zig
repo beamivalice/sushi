@@ -161,7 +161,7 @@ fn functionCutReads(text: []const u8, at: usize, scan: *Scan) bool {
 /// Whether the text at `at`, which starts with an opener of `f`, opens a call there: no other dialect's closer, and the
 /// dialect's own reading accepts it.
 fn opensCall(f: *const Family, text: []const u8, at: usize, scan: *Scan) bool {
-    if (scan.strict) for (f.not_openers) |n| if (std.mem.startsWith(u8, text[at..], n)) return false;
+    if (scan.strict or !scan.reading.readsChannel()) for (f.not_openers) |n| if (std.mem.startsWith(u8, text[at..], n)) return false;
     if (!scan.strict) if (f.cut_reads) |reads| return reads(text, at, scan);
     if (f.reads_as_call) |reads| return reads(text, at, scan);
     if (scan.strict) if (f.body_reads) |reads| return reads(text, at, scan);
@@ -717,15 +717,22 @@ pub fn firstOutsideCalls(text: []const u8, from: usize, model_ended: bool, tags:
 
 /// Whether a thought has opened and not closed by `at`, by the tags alone; `opened`: the text starts inside one.
 fn thoughtOpenAt(reading: think_tags.Reading, opened: bool, text: []const u8, at: usize) bool {
-    const head = text[0..at];
+    // In `.text`, include the rest of `at`'s line so inline code spans closing after `at` still quote earlier tags.
+    const scope = if (reading == .text) text[0 .. std.mem.indexOfScalarPos(u8, text, at, '\n') orelse text.len] else text[0..at];
     var tags: think_tags.Tags = .{ .reading = reading };
     var open: ?usize = null;
     var close: ?usize = null;
     inline for (.{ .{ think_tags.Tag.think_open, think_tags.Tag.think_close }, .{ think_tags.Tag.channel_thought, think_tags.Tag.channel_close } }) |kind| {
         var p: usize = 0;
-        while (tags.find(kind[0], head, p)) |t| : (p = t.pos + t.len) open = @max(open orelse 0, t.pos);
+        while (tags.find(kind[0], scope, p)) |t| : (p = t.pos + t.len) {
+            if (t.pos >= at) break;
+            open = @max(open orelse 0, t.pos);
+        }
         p = 0;
-        while (tags.find(kind[1], head, p)) |t| : (p = t.pos + t.len) close = @max(close orelse 0, t.pos);
+        while (tags.find(kind[1], scope, p)) |t| : (p = t.pos + t.len) {
+            if (t.pos >= at) break;
+            close = @max(close orelse 0, t.pos);
+        }
     }
     // Only where think tags are tokens: as text, a close a call's value spells could not be told from the thought's.
     const o = open orelse return opened and reading != .text and close == null;
@@ -794,6 +801,42 @@ fn isOwnOpener(reading: think_tags.Reading, o: Opener) bool {
 
 const ContainerScan = enum { found, none, nested };
 
+fn isOpensourceContainer(text: []const u8, o: Opener) bool {
+    return std.mem.eql(u8, text[o.at .. o.at + o.len], "<tool_calls:opensource>");
+}
+
+fn isThoughtContainer(text: []const u8, o: Opener) bool {
+    return o.family.container or isOpensourceContainer(text, o);
+}
+
+/// First `</tool_calls:opensource>` outside any argument value after the wrapper at `at`.
+fn opensourceContainerEnd(reading: think_tags.Reading, text: []const u8, at: usize) ?usize {
+    const closer = "</tool_calls:opensource>";
+    var p = at + "<tool_calls:opensource>".len;
+    var inside_until: usize = 0;
+    while (std.mem.indexOfPos(u8, text, p, closer)) |c| {
+        charge(c -| p);
+        p = c + 1;
+        if (c >= inside_until) {
+            inside_until = tool_calls.closerValueEnd(reading, .wrapper, text, at, c) orelse return c + closer.len;
+            charge(@min(inside_until, text.len) -| c);
+        }
+        p = @max(p, @min(inside_until, text.len));
+    }
+    return null;
+}
+
+/// Whether `body` immediately opens a complete (`!c.lost`) non-container own call.
+fn immediateOwnCallComplete(reading: think_tags.Reading, text: []const u8, body: usize) bool {
+    var scan = Scan.init(reading);
+    const inner = nextOpener(text, body, &scan) orelse return false;
+    if (inner.at - inner.lead != body or isThoughtContainer(text, inner) or !isOwnOpener(reading, inner)) return false;
+    return switch (readAt(text, inner, false, &scan)) {
+        .call => |c| c.end != null and !c.lost,
+        .enter, .mention => false,
+    };
+}
+
 /// Whether `slice`, the body of a closed `own` container of `container`, holds at least one complete non-container call
 /// of the model's own dialect; returns `.nested` if another opener of `container` appears first (an earlier mention
 /// matched a later container's closer).
@@ -801,7 +844,7 @@ fn scanContainerForOwnCall(reading: think_tags.Reading, container: *const Family
     var scan = Scan.init(reading);
     var pos: usize = 0;
     while (nextOpener(slice, pos, &scan)) |o| {
-        if (o.family.container) {
+        if (isThoughtContainer(slice, o)) {
             if (o.family == container) return .nested;
             pos = o.at + o.len;
             continue;
@@ -809,7 +852,7 @@ fn scanContainerForOwnCall(reading: think_tags.Reading, container: *const Family
         switch (readAt(slice, o, false, &scan)) {
             .call => |c| {
                 const own = isOwnOpener(reading, o);
-                if (own and c.end != null) return .found;
+                if (own and c.end != null and !c.lost) return .found;
                 pos = if (own) o.at + o.len else c.end orelse o.at + o.len;
             },
             .enter, .mention => pos = o.at + o.len,
@@ -828,24 +871,39 @@ pub fn closedThoughtMarkupStart(reading: think_tags.Reading, thought: []const u8
     var scan = Scan.init(reading);
     var pos: usize = 0;
     while (nextOpener(thought, pos, &scan)) |o| {
-        if (o.family.container) {
-            if (isOwnOpener(reading, o)) if (callEnd(o.family, thought, o.at, false, &scan)) |e| {
-                switch (scanContainerForOwnCall(reading, o.family, thought[o.at + o.len .. e.at])) {
-                    .found => return o.at - o.lead,
-                    .none => {
-                        pos = e.at;
-                        continue;
-                    },
-                    .nested => {},
-                }
-            };
+        if (isThoughtContainer(thought, o)) {
+            if (isOwnOpener(reading, o)) {
+                if (isOpensourceContainer(thought, o)) {
+                    if (opensourceContainerEnd(reading, thought, o.at)) |e_at| {
+                        switch (scanContainerForOwnCall(reading, o.family, thought[o.at + o.len .. e_at])) {
+                            .found => return o.at - o.lead,
+                            .none => {
+                                pos = e_at;
+                                continue;
+                            },
+                            .nested => {},
+                        }
+                    } else if (immediateOwnCallComplete(reading, thought, skipSpace(thought, o.at + o.len))) {
+                        return o.at - o.lead;
+                    }
+                } else if (callEnd(o.family, thought, o.at, false, &scan)) |e| if (!e.lost) {
+                    switch (scanContainerForOwnCall(reading, o.family, thought[o.at + o.len .. e.at])) {
+                        .found => return o.at - o.lead,
+                        .none => {
+                            pos = e.at;
+                            continue;
+                        },
+                        .nested => {},
+                    }
+                };
+            }
             pos = o.at + o.len;
             continue;
         }
         switch (readAt(thought, o, false, &scan)) {
             .call => |c| {
                 const own = isOwnOpener(reading, o);
-                if (own and c.end != null) return c.start;
+                if (own and c.end != null and !c.lost) return c.start;
                 pos = if (own) o.at + o.len else c.end orelse o.at + o.len;
             },
             .enter, .mention => pos = o.at + o.len,

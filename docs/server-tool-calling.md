@@ -421,8 +421,16 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   aliases to them; `think_tags.readingOf`), `decodeReply` writes each such token as `tag_lead` (U+FDD1) before its tag,
   and `Tags.find`, the one scan, takes only that spelling. A quote spelled by plain pieces is text in a thought or an
   answer, in a code span or not, and a token in a code span is still a tag; the stream arms and the whole reply
-  read the same text, so they cannot disagree. A U+FDD1 a plain piece spells decodes as U+FFFD. The lead never reaches a client: every JSON string the server writes
-  (`http.jsonEscape`, `responses.jsonEscape`) and every parsed call (`tool_calls.dropLeads`) takes `think_tags.withoutLead`, and lint
+  read the same text, so they cannot disagree. A U+FDD1 a plain piece spells decodes as U+FFFD (streaming uses
+  `think_tags.ReplyDecoder` to carry partial lead prefixes across plain byte tokens, so split `0xEF`/`0xB7`/`0x91`
+  tokens sanitize to U+FFFD identically to whole `decodeReply` and never reassemble a lead in `stop_sequences.Gate`).
+  The lead never reaches a
+  client, stored history, continuation prompt, budget encoder or token counter: every JSON string the server writes
+  (`http.jsonEscape`, `responses.jsonEscape`), every parsed call (`tool_calls.dropLeads`), and every non-JSON exit
+  (`responses_api.storeResponse`, `reply.soleThought`, `server.reasoningWithinBudget`, `formatReasoningDetails`,
+  `responsesReasoningTokenCount`) takes `think_tags.withoutLead`, `stop_sequences` matches client stops across `tag_lead`
+  and cuts before any immediately preceding lead (`EarlyStop`, `reply.settle` and every streaming `Gate` agree byte for
+  byte), and lint
   `tag-lead-named` keeps `tag_lead` in `think_tags.zig`; a tag no scan consumed (an opener in a thought, a stop cut inside a tag) is the tag as the model wrote it. A tokenizer without the
   pair, a constrained reply (`generation_stream.replyReading`) and a client's own text (a continuation prefill) keep the
   text reading below. Pins: the `token_cells` corpus test and the text-reading cell beside it.
@@ -436,7 +444,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   only behind it; `<tool_call` spelled by plain pieces is text in a thought, an answer or a value, quoted or not, whole
   call or not. A call's markup starts at its lead (`Call.start`). The parsers know no lead: at their one entry
   (`parseToolCallsLead`) the text becomes `think_tags.tokenOpenersAsText` (token openers bare, spelled ones hidden by a
-  lead after their `<`, which `dropLeads`, `parseToolCallsOpen`'s `open_bare` cleanup and the JSON escapers take off
+  lead after their `<` — skipping Gemma's `<tool_call|>` closer so `Reader` closes Gemma examples — which `dropLeads`, `parseToolCallsOpen`'s `open_bare` cleanup and the JSON escapers take off
   again), and `tool_calls.closerValueEnd` (`hermesParamEndsAt`, `argValueEndsAt`) applies the same `.call_token` lead
   rule so `tool_reading` and `tool_calls` end values at the same byte. Only the opener is marked: a closer is
   still read by the call's value rules. Not covered: a function-tag body spelled whole in prose
@@ -444,19 +452,25 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   tell its own `｜DSML｜` token quoted from one written. Pins: `structure_cells`, `call_token_cells`.
 - **Gemma's channel thought is structure only in the text reading** (`Reading.readsChannel`): a model with think tokens
   opens no channel thought, so `<|channel>thought`, `<channel|>` and `<tool_call|>` are its prose in a thought and in
-  an answer (`Tags.find`, `thoughtCloseIn`, `ThinkScan`, `tool_progress.thoughtBefore`, `tool_schema.inferBareJsonToolCalls`,
-  the stream arms' opener and content-tag strips). A `<channel|>`
+  an answer (`Tags.find`, `thoughtCloseIn`, `ThinkScan`, `endsWithPartialThinkOpen`, `partialThinkCloseSuffixLen`, `tool_reading.opensCall`, `tool_progress.thoughtBefore`, `tool_schema.inferBareJsonToolCalls`,
+  the stream arms' opener and content-tag strips); once `think_closed` is set, `ThinkScan` ignores stray closers before
+  any re-opened opener, `.split_think` passes `opens_think and !think_closed`, and `hasCallMarker` ignores a strict
+  prefix of `<tool_call` without `tag_lead` in `.call_token` so split plain spellings never regress `ThinkScan` to O(N²). A `<channel|>`
   a Qwen thought quoted used to close it and ship the rest of the thought as the answer.
 - **Inside a thought the parse decides, where think tags are tokens**: a thought that closed is cut only at a whole
   call of the model's own dialect (`tool_reading.closedThoughtMarkupStart`: behind its lead in `.call_token`, a DSML
-  call in `.dsml`; a container such as `<｜DSML｜ calls>`, `<｜DSML｜tool_calls>` or `<｜DSML｜function_calls>` cuts
-  only when it closes around at least one complete non-container own call); an opener it quotes, an empty or unfinished
+  call in `.dsml`, requiring `!c.lost` so a call that lost its close at the next opener never cuts; a container such as
+  `<｜DSML｜ calls>`, `<｜DSML｜tool_calls>`, `<｜DSML｜function_calls>` or Hy4's `<tool_calls:opensource>` cuts
+  only around at least one complete non-container own call); an opener it quotes, an empty or unfinished
   container, another dialect's example call and a call it never finished are its text. A
   call that opens in a thought ends before the thought's close or is that text, so it never takes the close as payload
   (`firstOutsideCalls`; `Tags.opened` says the text starts inside a thought the prompt opened, from `opens_think`,
   passed to `normalizeEmbeddedThinkBlocks` as well; `reply.leadingThoughtEnd` skips a closed leading thought in
   `parseToolCallsForRequest`, `declinedBareCall`, `unparsedOf` and `preambleOf`). A
-  thought the reply ends inside is still cut at its first opener: that call is the declined one. A stream holds a
+  thought the reply ends inside is still cut at its first opener: that call is the declined one. In a multi-thought
+  reply `normalizeEmbeddedThinkBlocks` cuts each closed thought with `trimThoughtMarkup` and any unclosed trailing
+  thought with `trimLeakedToolMarkup` before joining them (marking cross-boundary opener/closer pairs so
+  `splitThinkBlock` never re-cuts across thought boundaries), matching per-thought streaming cuts. A stream holds a
   thought from an opener to the thought's end (`MarkupCut.thoughtSendable`, keeping the code span the opener stands in)
   and then sends what the whole reply keeps (`closedThought`); the text reading keeps the cut at any opener.
 - **The call dialect is read once, at load** (`chat.callDialect`): a load's template compile keeps it

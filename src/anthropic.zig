@@ -1125,20 +1125,9 @@ fn handleAnthropicNonStreaming(
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning = think_split.reasoningWithoutMarkup(reading);
         if (split_reasoning) |reasoning| {
-            // Apply budget truncation
-            var truncated_reasoning = reasoning;
-            var trunc_allocated = false;
-            defer if (trunc_allocated) allocator.free(truncated_reasoning);
-            if (reasoning_budget >= 0) {
-                const r_ids = try tok.encode(allocator, reasoning);
-                defer allocator.free(r_ids);
-                const budget_usize: usize = @intCast(reasoning_budget);
-                if (r_ids.len > budget_usize) {
-                    truncated_reasoning = try tok.decode(allocator, r_ids[0..budget_usize]);
-                    trunc_allocated = true;
-                }
-            }
-            const esc_r = try jsonEscape(allocator, truncated_reasoning);
+            const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+            defer if (capped.owned) allocator.free(capped.text);
+            const esc_r = try jsonEscape(allocator, capped.text);
             defer allocator.free(esc_r);
             const thinking_block = try std.fmt.allocPrint(allocator,
                 \\{{"type":"thinking","thinking":{s},"signature":"sushi-local"}}
@@ -1423,6 +1412,7 @@ fn handleAnthropicStreaming(
     var stopped = false;
     var stop_gate = stop_seq_mod.Gate{ .stops = stop_sequences };
     defer stop_gate.deinit(allocator);
+    var reply_dec: think_tags.ReplyDecoder = .{ .reading = reading };
     var tail_flush = false; // the generation ended: this turn delivers the gate's held tail
     // The reply ended: one more turn, with no token, reads what the arms held for bytes that decide it (`think_tags.ContentStream.ready`).
     var reply_over = false;
@@ -1435,7 +1425,7 @@ fn handleAnthropicStreaming(
         if (stopped) reply_over = true;
         const token_id: u32 = if (reply_over) 0 else switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
             .token => |t| t,
-            .done => if (stop_gate.hasHeld()) flush: {
+            .done => if (stop_gate.hasHeld() or reply_dec.hasHeld()) flush: {
                 tail_flush = true;
                 break :flush 0;
             } else if (arms_wait) flush: {
@@ -1469,8 +1459,8 @@ fn handleAnthropicStreaming(
         }
         // The gate remembers WHICH stop matched (reported as stop_reason "stop_sequence" + the
         // echoed `stop_sequence` field in message_delta).
-        const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finish(allocator) else blk: {
-            const raw_decoded = try think_tags.decodeReply(allocator, tok, reading, &[_]u32{token_id});
+        const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finishWith(allocator, reply_dec.flush()) else blk: {
+            const raw_decoded = try reply_dec.decode(allocator, tok, token_id);
             defer allocator.free(raw_decoded);
             if (delivery) |*d| d.noteToken(raw_decoded.len, ts.slot.?.constraintPayloadStart());
             break :blk try stop_gate.push(allocator, raw_decoded);
@@ -1534,11 +1524,11 @@ fn handleAnthropicStreaming(
                         // Complete think block — split once: thinking block
                         // first, then the visible remainder as text. Reasoning
                         // ships regardless of the request's thinking flag.
-                        const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think);
+                        const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think and !think_closed);
                         if (!budget_exhausted) if (split.reasoning_content) |rc| {
-                            const capped = try reasoningWithinBudget(allocator, tok, rc, reasoning_budget);
-                            defer if (capped.owned) allocator.free(capped.text);
-                            if (think_tags.unstreamedReasoning(capped.text, reasoning_streamed)) |rest| {
+                            const tail = try unstreamedBudgetedReasoning(allocator, tok, rc, reasoning_streamed, reasoning_budget);
+                            defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                            if (tail.rest) |rest| {
                                 try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
                             }
                         };
@@ -1635,7 +1625,7 @@ fn handleAnthropicStreaming(
                     skipped_think_open = true;
                 } else if (reading.readsChannel() and think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
                     // Partial prefix of `<|channel>thought` — wait for more tokens.
-                } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(think_buf.items)) {
+                } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(reading, think_buf.items)) {
                     // Still a growing opener (`…<thi`) — wait.
                 } else {
                     // No opener in the model's output — template injected one.
@@ -1681,7 +1671,7 @@ fn handleAnthropicStreaming(
             } else if (skipped_think_open) {
                 // Flush what the closed thought will certainly deliver: a partial
                 // close tag, a trailing "\n " run and a split code point wait.
-                const flush = think_tags.openThoughtFlush(think_buf.items, thought_shipped);
+                const flush = think_tags.openThoughtFlush(reading, think_buf.items, thought_shipped);
                 const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
                 const safe_len = flush.skip + ship;
                 if (safe_len > 0) {
@@ -1781,9 +1771,9 @@ fn handleAnthropicStreaming(
             // visible tail as reasoning.
             const think_split = think_tags.splitThinkBlock(reading, gen_text, true, opens_think and !think_closed);
             if (!budget_exhausted) if (think_split.reasoning_content) |reasoning| {
-                const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
-                defer if (capped.owned) allocator.free(capped.text);
-                if (think_tags.unstreamedReasoning(capped.text, reasoning_streamed)) |rest| {
+                const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
+                defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                if (tail.rest) |rest| {
                     try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
                 }
             };
@@ -1811,9 +1801,9 @@ fn handleAnthropicStreaming(
                 const held = try content.finish(allocator, join.closed and think_split.content.len == 0);
                 if (held.len > 0) try emitAnthropicText(allocator, stream, block_index, &text_block_open, held);
                 if (!budget_exhausted) if (think_split.reasoning_content) |reasoning| {
-                    const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
-                    defer if (capped.owned) allocator.free(capped.text);
-                    if (think_tags.unstreamedReasoning(capped.text, reasoning_streamed)) |rest| {
+                    const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
+                    defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                    if (tail.rest) |rest| {
                         try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
                     }
                 };
@@ -2807,4 +2797,44 @@ fn anthropicCallBuffers(call_head: []const u8) !void {
     try std.testing.expect(std.mem.indexOf(u8, rest, "\"index\":2,\"content_block\":{\"type\":\"tool_use\"") != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rest, "\"type\":\"content_block_stop\""));
     try std.testing.expectEqual(@as(u32, 3), block_index);
+}
+
+/// Remainder of `reasoning` past the `already` bytes streamed (in raw `reasoning` coordinates), capped to `budget`.
+/// When `budget >= 0`, `reasoningWithinBudget` drops structural tag leads, so `already` maps to its lead-free byte count.
+fn unstreamedBudgetedReasoning(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    reasoning: []const u8,
+    already: usize,
+    budget: i32,
+) !struct { capped: server_mod.BudgetedReasoning, rest: ?[]const u8 } {
+    const capped = try reasoningWithinBudget(allocator, tok, reasoning, budget);
+    const offset = if (budget >= 0) think_tags.bareLen(reasoning[0..@min(already, reasoning.len)]) else already;
+    return .{ .capped = capped, .rest = think_tags.unstreamedReasoning(capped.text, offset) };
+}
+
+test "unstreamedBudgetedReasoning aligns already-streamed offset across structural tag leads" {
+    const a = std.testing.allocator;
+    const lead = think_tags.Reading.call_token.lead();
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    defer deinitTestTokenizer(&tok);
+    const streamed_prefix = try std.mem.concat(a, u8, &.{ "plan ", lead, "<tool_call> " });
+    defer a.free(streamed_prefix);
+    const full = try std.mem.concat(a, u8, &.{ streamed_prefix, "more" });
+    defer a.free(full);
+
+    const unbounded = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, -1);
+    defer if (unbounded.capped.owned) a.free(unbounded.capped.text);
+    try std.testing.expectEqualStrings("more", unbounded.rest.?);
+
+    const within = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 100);
+    defer if (within.capped.owned) a.free(within.capped.text);
+    try std.testing.expectEqualStrings("more", within.rest.?);
+
+    // Bare text is "plan <tool_call> more": 5 ("plan ") + 1 (<tool_call>) + 1 (" ") + 2 ("mo") = 9 tokens.
+    const cut = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 9);
+    defer if (cut.capped.owned) a.free(cut.capped.text);
+    try std.testing.expectEqualStrings("mo", cut.rest.?);
 }
