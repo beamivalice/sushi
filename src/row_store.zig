@@ -18,11 +18,11 @@ fn ci(x: usize) c_int {
 /// A new buffer of `cap` rows of `cols` holding `buf`'s first `used` rows (one join, `mlx_pages.grownBuffer`); `buf` is
 /// left as it was, so a caller can build every part's buffer before it frees any old one.
 fn grown(buf: mlx_pages.InPlace, used: usize, cap: usize, cols: usize, dt: mlx.mlx_dtype, s: S) !mlx_pages.InPlace {
-    if (used == 0) return mlx_pages.inPlaceBuffer(&.{ ci(cap), ci(cols) }, dt, s);
+    if (used == 0) return mlx_pages.reserveBuffer(&.{ ci(cap), ci(cols) }, dt, s);
     var kept = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(kept);
     try mlx.check(mlx.mlx_slice(&kept, buf.array, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(used), ci(cols) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    return mlx_pages.grownBuffer(kept, &.{ ci(cap), ci(cols) }, 0, dt, false, s);
+    return mlx_pages.grownReserve(kept, &.{ ci(cap), ci(cols) }, dt, s);
 }
 
 /// The rows `x` [n, cols] written into `buf` from row `at` (`InPlace.write`).
@@ -91,6 +91,15 @@ pub const Store = struct {
     /// Part `i`'s buffer: its first `used` rows are the store's, the rest its slack.
     pub fn buf(self: *const Store, i: usize) A {
         return self.bufs[i].array;
+    }
+
+    /// Part `i`'s rows held, a view of its buffer's first `used` rows, which the caller frees. The rows past them are
+    /// reserve: written before they are read, they hold whatever the buffer last did.
+    pub fn held(self: *const Store, i: usize, s: S) !A {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_slice(&out, self.bufs[i].array, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(self.used), ci(self.parts[i].cols) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        return out;
     }
 
     /// A row's bytes in each part.
@@ -407,6 +416,43 @@ test "row store: an append on the engine lands at once: the rows it was handed d
     const asked = rec.asks.items;
     try std.testing.expect(asked.len >= 1);
     try std.testing.expect(asked[0].death != @import("tensor/plan/plan_trace.zig").none);
+}
+
+test "row store: a reserve and a grow on the engine fill no byte, and the rows held read back whole from a poisoned pool" {
+    try mlx.requireGpu();
+    const core = @import("tensor/core.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    // Every buffer handed out holds 0xFF: a row the store hands back unwritten would read as that, never as zeros.
+    mlx.engine.poison.byte = 0xFF;
+    defer mlx.engine.poison.byte = null;
+    var vals: [96 * 4]f32 = undefined;
+    for (&vals, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+    var st = Store.init(&.{.{ .cols = 4, .dtype = .float32 }}, 16);
+    defer st.deinit();
+    const filled = core.stats().zero_fill_bytes;
+    try st.reserveRows(64, s);
+    var at: usize = 0;
+    for ([_]usize{ 40, 24, 32 }) |n| {
+        const rows = try mlx.newData(vals[at * 4 ..].ptr, &[_]c_int{ ci(n), 4 }, .float32);
+        defer _ = mlx.mlx_array_free(rows);
+        // The last chunk is past the reserve: the store grows, keeping the rows held.
+        try st.append(&.{rows}, s);
+        at += n;
+    }
+    try std.testing.expectEqual(filled, core.stats().zero_fill_bytes);
+    var head = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head);
+    try mlx.check(mlx.mlx_slice(&head, st.buf(0), &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 96, 4 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    var c = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(c);
+    try mlx.check(mlx.mlx_contiguous(&c, head, false, s));
+    try mlx.check(mlx.mlx_array_eval(c));
+    try std.testing.expectEqualSlices(f32, &vals, (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..vals.len]);
 }
 
 test "row store: an append whose write fails to land leaves the store its buffer, released once by the store" {

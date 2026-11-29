@@ -120,15 +120,21 @@ test "a streamed DeepSeek load bills its union workspace and MLX pool and no fil
 }
 
 /// DeepSeek's decode state outside the slot request: the state the model parks between requests (a running request's
-/// is billed as its slot request's, `sched.requestBytes`), and the live restore points the record keeps.
+/// is billed as its slot request's, `sched.requestBytes`), and the live restore points the record keeps. With joined
+/// rows, the record of the seat the slot's request holds.
 pub fn dsv41StateBytes(s: *const Slot) u64 {
-    return dsv41ModelStateBytes(s.model);
+    const dsv = arch_handle.trunk(s.model.handle orelse return 0).arch_state.dsv41.model orelse return 0;
+    if (!dsv.serves_rows) return dsv41ModelStateBytes(s.model);
+    const hc = if (s.model.prefix_cache) |*p| p else return 0;
+    const r = if (s.request) |*sr| @constCast(sr).as(.dsv41) orelse return 0 else return 0;
+    return hc.arch.dsv41.recs[r.seat orelse return 0].bytes();
 }
 
-/// `dsv41StateBytes` of the model alone, with no request on it: what it keeps for the next one.
+/// `dsv41StateBytes` of the model alone, with no request on it: what it keeps for the next one, a joined load every
+/// parked seat's state and record (`dsv41_prefix.seatsBytes`).
 pub fn dsv41ModelStateBytes(entry: *model_registry_mod.LoadedModel) u64 {
     const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
-    if (dsv.serves_rows) return 0;
+    if (dsv.serves_rows) return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
     var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_model.zig").stateBytes(st) else 0;
     if (entry.prefix_cache) |*hc| bytes += dsv41_prefix.liveBytes(hc);
     return bytes;
@@ -139,7 +145,10 @@ pub fn dsv41ModelStateBytes(entry: *model_registry_mod.LoadedModel) u64 {
 pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, tokens: []const u32) void {
     const dsv = arch_handle.trunk(slot.model.handle orelse return).arch_state.dsv41.model orelse return;
     const media = prefix_cache_mod.MediaStamp.of(slot.vision_key, slot.media_start);
-    if (dsv.serves_rows) return writeEndPoint(hc, dsv, slot, tokens, media);
+    // With joined rows the commit reads the slot's own state, lent for it.
+    const lent = dsv41_model.lendFor(dsv, if (slot.request) |*r| r.as(.dsv41) else null);
+    defer if (lent) |l| l.end();
+    if (dsv41_prefix.liveFor(hc, dsv) == null) return writeEndPoint(hc, dsv, slot, tokens, media);
     // A commit deferred past another request's forward would label this request's tokens with that request's points.
     const owned = dsv41_model.ownedBy(dsv, &slot.cache) catch |e| return log.err("[dsv41-prefix] the request's record not published: {s}\n", .{@errorName(e)});
     if (!owned) return log.err("[dsv41-prefix] the request's record not published: Dsv41StateNotOwned (another request has moved the state since)\n", .{});
@@ -150,8 +159,8 @@ pub fn publishLive(sch: *Scheduler, slot: *Slot, hc: *prefix_cache_mod.HotPrefix
     if (unflushed) sch.live_unflushed.store(true, .release);
 }
 
-/// Joined rows keep no live record: the restore point behind the reply goes straight to the SSD tier, where the
-/// record's handover would have written it.
+/// A joined request with no seat keeps no live record: the restore point behind the reply goes straight to the SSD
+/// tier, where a record's handover would have written it.
 fn writeEndPoint(hc: *prefix_cache_mod.HotPrefixCache, dsv: *dsv41_model.Model, slot: *Slot, tokens: []const u32, media: prefix_cache_mod.MediaStamp) void {
     if (hc.disk == null or !hc.ssd_first or tokens.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
     const lent = dsv41_model.lendFor(dsv, if (slot.request) |*r| r.as(.dsv41) else null);

@@ -126,6 +126,8 @@ pub fn init(io: std.Io, allocator: std.mem.Allocator, config: Config, weights: *
         if (quant.trunk) |dec| try kernels.prepareGemmNax(dec, .pack, model_stream);
     }
     st.model = try @import("hy4_model.zig").Model.initWith(allocator, own, st.weights.?, model_stream, .{ .experts = shell.expert_stream, .dir = dir, .quant = quant, .served = true });
+    // A conversation's state stays live between its turns, one seat for each request the load runs at once.
+    try st.model.?.setSeats(config.max_concurrent);
     // DFly2, when the load keeps it: the shared drafter rounds over the model's own state (`hy4_drafter`).
     if (drafterOn(&config)) st.drafter = try @import("hy4_dfly.zig").Drafter.init(allocator, st.model.?, st.weights.?);
     if (shell.expert_stream) |eng| {

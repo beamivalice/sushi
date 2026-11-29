@@ -915,6 +915,13 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
   (`Scope.share`), as every other op does.
 - **A read of bytes nothing wrote is caught by poison** (`mlx.engine.poison`): every buffer the pool hands out and
   every free one written over, the forwards and requests must give the clean bytes.
+- **A zero fill is paid only where bytes are read before they are written.** A buffer new from the device is zeros
+  already (`Store.known_zero`, cleared on reuse and under poison), so `ops.zeros` over one writes nothing
+  (`Stats.zero_fill_bytes` counts the fills made). A row store's reserve is rows written before they are read, so it
+  is made with no fill at all (`ops.reserve` through `mlx_pages.reserveBuffer` and `grownReserve`: `row_store`,
+  DeepSeek's `Rows`). A read of a row past the ones held shows under poison: the row store's own test, and a served
+  Hy4 conversation (cold, continued and rolled back on its seat, plain and DFly2) and DeepSeek's served decode say
+  their clean tokens with 0xFF over every buffer. MLX has no such constructor and still gives zeros.
 - **The census counts the engine's work too**: every phase of a Cooler load's life dispatches the same at a later
   load of the process, so a one-time cost that slipped into a request shows as a difference.
 - **Kernels are held to MLX over the edges, in tables**: the special floats and every exponent through each

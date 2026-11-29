@@ -23,9 +23,9 @@ pub var store_grows: u64 = 0;
 pub const Slot = [4]A;
 pub const nil_slot: Slot = @splat(none);
 
-pub const exclusive_point_slots: usize = 12;
-pub const joined_point_slots: usize = 4;
-pub const max_point_slots: usize = exclusive_point_slots;
+/// Point slots a state owns: a live record's points (`dsv41_prefix.live_point_cap`) and a prefill's
+/// (`dsv41_prefix.checkpoint_cap`), at one row and on a seat alike.
+pub const point_slots: usize = 12;
 pub const narrow_cap: usize = cfg_mod.verify_rows;
 
 /// Rows appended one chunk at a time, in a buffer made at the rows its request ends at, or for a store no request has
@@ -55,7 +55,7 @@ pub const Rows = struct {
     /// A new buffer of `cap` rows of `cols` (`cap` from `pagedCap`) holding `buf`'s first `@min(used, cap)` rows; `buf`
     /// is left as it was, so `growTo` builds every part before it frees any old one.
     fn grown(buf: mlx_pages.InPlace, used: usize, cap: usize, cols: usize, dt: mlx.mlx_dtype, s: S) !mlx_pages.InPlace {
-        var z = try mlx_pages.inPlaceBuffer(&.{ ci(cap), ci(cols) }, dt, s);
+        var z = try mlx_pages.reserveBuffer(&.{ ci(cap), ci(cols) }, dt, s);
         errdefer z.deinit();
         const keep = @min(used, cap);
         if (keep > 0) {
@@ -330,11 +330,11 @@ pub const Verify = struct {
     ds_dirty: bool = false,
 };
 
-/// Pre-allocated fixed restore-point slots on `State` (`exclusive_point_slots` or `joined_point_slots`) so live points
-/// and rollbacks copy into pre-owned buffers with zero pool allocations and keep live state buffers `sole`.
+/// Pre-allocated fixed restore-point slots on `State` (`point_slots`) so live points and rollbacks copy into pre-owned
+/// buffers with zero pool allocations and keep live state buffers `sole`.
 pub const Points = struct {
     cap: usize,
-    slots: [max_point_slots]PointSlot = @splat(.{}),
+    slots: [point_slots]PointSlot = @splat(.{}),
 
     pub const PointSlot = struct {
         /// Per layer: `[win, pend_kv, pend_gate]`.
@@ -488,6 +488,47 @@ pub fn stateBytes(st: *const State) u64 {
     }
     for (st.ds) |r| bytes += arrayBytes(r.buf.array);
     return bytes;
+}
+
+/// Every buffer a parked Cooler state holds, each once and as the pool holds it (`pool_class.poolBytes`, as the
+/// request's bill counts them): `stateBytes`' rows and rings, and the fixed owners it leaves out (the open groups'
+/// blocks, the verify and undo scratch, every point slot, in use or not).
+pub fn heldBytes(st: *const State) u64 {
+    var bytes: u64 = 0;
+    for (st.layers) |*l| {
+        bytes += held(l.win.buf.array);
+        if (l.comp) |r| bytes += held(r.buf.array) + held(r.sbuf.array);
+        if (l.idx_k) |r| bytes += held(r.buf.array) + held(r.sbuf.array);
+        // On Cooler the open group's rows are views of its owner blocks.
+        bytes += held(l.pend_kv_buf orelse l.pend_kv);
+        bytes += held(l.pend_gate_buf orelse l.pend_gate);
+    }
+    for (st.ds) |r| bytes += held(r.buf.array);
+    for (st.verify_pend_kv[0..st.layers.len], st.verify_pend_gate[0..st.layers.len]) |kv, gate| {
+        if (kv) |a| bytes += held(a);
+        if (gate) |a| bytes += held(a);
+    }
+    if (st.verify_mh) |a| bytes += held(a);
+    bytes += held(st.spec_undo.win.buf.array);
+    for ([_]?A{ st.spec_undo.pend_kv_buf, st.spec_undo.pend_gate_buf, st.spec_undo.verify_kv_buf, st.spec_undo.verify_gate_buf }) |x| if (x) |a| {
+        bytes += held(a);
+    };
+    if (st.points) |pts| for (pts.slots[0..pts.cap]) |*slot| {
+        for (slot.layers[0..st.layers.len]) |row| for (row) |x| if (x) |a| {
+            bytes += held(a);
+        };
+        for (slot.ds[0..st.ds.len]) |x| if (x) |a| {
+            bytes += held(a);
+        };
+    };
+    return bytes;
+}
+
+/// The bytes the buffer behind `a` takes: a pool buffer's size class on the engine of our own, else its own bytes.
+fn held(a: A) u64 {
+    if (a.ctx == null) return 0;
+    const n = arrayBytes(a);
+    return if (mlx.engine.isOurs(a)) @import("../tensor/pool_class.zig").poolBytes(@intCast(n)) else n;
 }
 
 /// The first `n` rows of `x` as a view.
@@ -718,7 +759,7 @@ pub fn slotCountFor(c: *const cfg_mod.Config, dspark: bool) usize {
 /// Ensures `st` has every fixed owner (`pend_kv_buf`, `pend_gate_buf`, `verify_*`, `Points` slots) and row stores
 /// sized for a request reaching `reach` tokens. Enters `widePhase()` on Cooler so persistent owner allocations pass a
 /// closed pool cleanly.
-pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, joined: bool, reach: usize, s: S) !void {
+pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, reach: usize, s: S) !void {
     st.reach = reach;
     const owned = mlx.engine.widePhase();
     defer owned.end();
@@ -731,10 +772,10 @@ pub fn reserveState(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, ha
             if (on_engine) try rows.reserveFor(goal, s) else try rows.bind(goal, s);
         }
     }
-    if (on_engine) try ensureFixedOwners(st, c, act, has_dspark, joined, s);
+    if (on_engine) try ensureFixedOwners(st, c, act, has_dspark, s);
 }
 
-pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, joined: bool, s: S) !void {
+pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, s: S) !void {
     const owned = mlx.engine.widePhase();
     defer owned.end();
     for (st.layers, 0..) |*ls, li| {
@@ -772,7 +813,7 @@ pub fn ensureFixedOwners(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtyp
     }
     if (st.points == null) {
         const pts = try st.gpa.create(Points);
-        pts.* = .{ .cap = if (joined) joined_point_slots else exclusive_point_slots };
+        pts.* = .{ .cap = point_slots };
         errdefer {
             pts.deinit(c.layers, st.ds.len);
             st.gpa.destroy(pts);
@@ -871,7 +912,7 @@ pub fn copyCheckpointIntoFixedSlot(st: *State, c: *const cfg_mod.Config, src_slo
 
 /// Empties `st` in place for `restoreBegin`: keeps all ring/row/point/fixed allocations so a subsequent
 /// `DiskTier.restorePointInto` writes into `st`'s own buffers with zero pool asks.
-pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, joined: bool, pos: usize, s: S) !void {
+pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype, has_dspark: bool, on_engine: bool, pos: usize, s: S) !void {
     st.dropVerify();
     st.n = 0;
     st.owner = 0;
@@ -887,7 +928,7 @@ pub fn emptyForRestore(st: *State, c: *const cfg_mod.Config, act: mlx.mlx_dtype,
         ls.pend_gate = none;
     }
     const need_reach = @max(pos, st.reach);
-    try reserveState(st, c, act, has_dspark, on_engine, joined, need_reach, s);
+    try reserveState(st, c, act, has_dspark, on_engine, need_reach, s);
     // Replace any shared live rings so hostWritable writes into sole buffers.
     const owned = mlx.engine.widePhase();
     defer owned.end();
@@ -1291,7 +1332,7 @@ test "dsv41 store: restoreDest rejects null-ctx sbuf, negative shapes, and overf
     }
     var st: State = .{ .gpa = testing.allocator, .layers = layers };
     defer st.deinit();
-    try reserveState(&st, &c, .float32, false, true, false, 8, s);
+    try reserveState(&st, &c, .float32, false, true, 8, s);
 
     // Layer 0 comp has pack == null so sbuf.array.ctx == null; restoreDest must return mismatch, not crash.
     try testing.expectError(error.Dsv41CheckpointMismatch, restoreDest(&st, &c, 2, 1, 0, .uint8, &.{ 1, 4 }));
@@ -1351,7 +1392,7 @@ test "dsv41 store: writeFixed and storeFixed reject overflowing shapes and handl
     layers[0] = .{ .win = try Ring.init(c.window, c.head_dim, .float32, s) };
     var st: State = .{ .gpa = testing.allocator, .layers = layers };
     defer st.deinit();
-    try ensureFixedOwners(&st, &c, .float32, false, false, s);
+    try ensureFixedOwners(&st, &c, .float32, false, s);
     var src_slots = [_]Slot{ nil_slot, nil_slot };
     var out_slots = [_]Slot{ nil_slot, nil_slot };
     try testing.expectError(error.Dsv41CheckpointMismatch, copyCheckpointIntoFixedSlot(&st, &c, &src_slots, s, &out_slots));
@@ -1375,7 +1416,7 @@ test "dsv41 store: ensureFixedOwners sizes spec_undo.win to window without DSpar
     var st: State = .{ .gpa = testing.allocator, .layers = layers };
     defer st.deinit();
 
-    try ensureFixedOwners(&st, &c, .float32, false, false, s);
+    try ensureFixedOwners(&st, &c, .float32, false, s);
     try testing.expectEqual(@as(usize, c.window), st.spec_undo.win.cap);
     try testing.expect(st.layers[0].pend_kv_buf != null);
     try testing.expect(st.layers[0].pend_gate_buf != null);

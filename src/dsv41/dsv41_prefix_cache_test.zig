@@ -1986,6 +1986,234 @@ test "DeepSeek joined rows: each request's points reach the SSD tier and none st
     }
 }
 
+/// One conversation's turn as a slot runs it: seated before its lookup, prefilled over a written-through point at each
+/// of `cuts`, decoded, published with a point behind the reply. The caller's `reset` parks it. The state behind the reply.
+const SeatTurn = struct {
+    fn run(net: *Dsv41Net, hc: *pc.HotPrefixCache, r: *dsv41_model.Request, prompt: []const u32, cuts: []const usize, reply: []const u32, tokens: []u32) !SSMCheckpoint {
+        const al = testing.allocator;
+        dsv41_prefix.seatRequest(hc, net.m, r, prompt, false, .{});
+        var cache = try KVCache.initWithConfig(al, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer cache.deinit();
+        const l = dsv41_model.lend(net.m, r);
+        defer l.end();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(hc, &cache, &moe, net.m, mlx.gpuStream(), prompt, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, 0), res.matched);
+        var at: usize = 0;
+        for (cuts) |cut| {
+            _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt[at..cut], .last));
+            var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(al, net.m, cut)};
+            defer cps[0].deinit(al);
+            cache.step = cut;
+            dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, prompt[0..cut], false, .{}, &cps, "prefill");
+            at = cut;
+        }
+        _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt[at..], .last));
+        for (reply) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
+        @memcpy(tokens[0..prompt.len], prompt);
+        @memcpy(tokens[prompt.len..], reply);
+        const want = try dsv41_prefix.capture(al, net.m, tokens.len);
+        try testing.expect(try dsv41_prefix.keepEndPointDsv41(hc, net.m, tokens.len));
+        _ = try dsv41_prefix.publishLiveDsv41(hc, net.m, tokens, false, .{}, cache.config);
+        return want;
+    }
+};
+
+test "DeepSeek seats: a joined request parks its state and record on its seat, its next turn rolls the state back behind the reply with no read beside another conversation, and a third conversation takes the least recently used seat once its points are on SSD (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-seats");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 2);
+
+    const len = 600;
+    var a_buf: [len]u32 = undefined;
+    const turn_a = dsv41LongPrompt(&net, &a_buf, null, 0);
+    var b_buf: [len]u32 = undefined;
+    for (&b_buf, 0..) |*t, i| t.* = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+    var c_buf: [len]u32 = undefined;
+    for (&c_buf, 0..) |*t, i| t.* = (net.ids[(i * 5 + 2) % net.ids.len] + 7) % 90;
+    const turns = [3][]const u32{ turn_a, &b_buf, &c_buf };
+    var reply: [12]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    const point = len + reply.len;
+
+    var reqs: [3]dsv41_model.Request = @splat(.{});
+    defer for (&reqs) |*r| r.deinit();
+    var tokens: [3][point]u32 = undefined;
+    var wants: [2]SSMCheckpoint = undefined;
+    for (0..2) |i| {
+        wants[i] = try SeatTurn.run(&net, &hc, &reqs[i], turns[i], &.{512}, &reply, &tokens[i]);
+        // While it runs it holds a seat of its own; nothing is parked there.
+        try testing.expectEqual(@as(?u8, @intCast(i)), reqs[i].seat);
+        try testing.expect(net.m.seats[i].req.state == null);
+    }
+    defer for (&wants) |*w| w.deinit(a);
+    hc.disk.?.drainWriter();
+    const written = hc.disk.?.point_bytes_written;
+    // Each request's end parks its state on its seat: the request holds none, and the model's parked bytes are the two.
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.seatsBytes(&hc, net.m));
+    for (reqs[0..2]) |*r| r.reset();
+    for (reqs[0..2], net.m.seats) |*r, *seat| {
+        try testing.expect(r.state == null and r.seat == null);
+        try testing.expectEqual(point, seat.req.state.?.n);
+        try testing.expect(seat.holder == null);
+    }
+    const parked = dsv41_prefix.seatsBytes(&hc, net.m);
+    try testing.expect(parked >= 2 * point * @sizeOf(u32));
+
+    // A's next turn repeats its reply: it takes A's seat, though B's was parked last, and the state rolls back behind
+    // the reply where it stands. Nothing is read and nothing is written, and B's seat is not touched.
+    var next_buf: [point + 40]u32 = undefined;
+    @memcpy(next_buf[0..point], &tokens[0]);
+    for (next_buf[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 1) % 90;
+    var rn: dsv41_model.Request = .{};
+    defer rn.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &rn, &next_buf, false, .{});
+    try testing.expectEqual(@as(?u8, 0), rn.seat);
+    {
+        const l = dsv41_model.lend(net.m, &rn);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &next_buf, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, point), res.matched);
+        try testing.expect(hc.last_restored_live and hc.last_restored_disk_id == null);
+        var got = try dsv41_prefix.capture(a, net.m, point);
+        defer got.deinit(a);
+        try expectCheckpointBits(&wants[0], &got);
+    }
+    hc.disk.?.drainWriter();
+    try testing.expectEqual(written, hc.disk.?.point_bytes_written);
+    try testing.expectEqual(point, net.m.seats[1].req.state.?.n);
+    // The seat it holds is its own: only B's is parked.
+    try testing.expect(dsv41_prefix.seatsBytes(&hc, net.m) < parked);
+    rn.reset();
+
+    // A third conversation finds both seats parked: it takes the least recently used (B's), whose record's points reach
+    // the tier before the state starts over, so B's next turn restores them from SSD.
+    wants[1].deinit(a);
+    wants[1] = try SeatTurn.run(&net, &hc, &reqs[2], turns[2], &.{512}, &reply, &tokens[2]);
+    try testing.expectEqual(@as(?u8, 1), reqs[2].seat);
+    hc.disk.?.drainWriter();
+    try testing.expect(hc.disk.?.point_bytes_written > written);
+    reqs[2].reset();
+    var b_next: [point + 8]u32 = undefined;
+    @memcpy(b_next[0..point], &tokens[1]);
+    for (b_next[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 6) % 90;
+    var rb: dsv41_model.Request = .{};
+    defer rb.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_next, false, .{});
+    // Neither seat is B's now: the one used longest ago is A's.
+    try testing.expectEqual(@as(?u8, 0), rb.seat);
+    {
+        const l = dsv41_model.lend(net.m, &rb);
+        defer l.end();
+        var target = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+        defer target.deinit();
+        var moe: usize = 0;
+        const res = try dsv41_prefix.lookupAndRestoreDsv41(&hc, &target, &moe, net.m, s, &b_next, false, 0, null, &.{}, 9, false);
+        try testing.expectEqual(@as(usize, point), res.matched);
+        try testing.expect(!hc.last_restored_live and hc.last_restored_disk_id != null);
+    }
+
+    // With every seat held a request runs with none, as a joined request did before seats: no record, and its state
+    // goes with it.
+    var rx: dsv41_model.Request = .{};
+    defer rx.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &reqs[2], turns[2], false, .{});
+    try testing.expect(reqs[2].seat != null);
+    dsv41_prefix.seatRequest(&hc, net.m, &rx, turns[0], false, .{});
+    try testing.expectEqual(@as(?u8, null), rx.seat);
+    {
+        const l = dsv41_model.lend(net.m, &rx);
+        defer l.end();
+        try testing.expect(dsv41_prefix.liveFor(&hc, net.m) == null);
+    }
+
+    // Admission's release: C's seat parks first, so it is the least recently used, and a prompt that continues C
+    // waits. One byte asked: the other seat goes and C's stays. Asked for everything, C's goes too.
+    reqs[2].reset();
+    rb.reset();
+    var c_next: [point + 8]u32 = undefined;
+    @memcpy(c_next[0..point], &tokens[2]);
+    for (c_next[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 4) % 90;
+    const both = dsv41_prefix.seatsBytes(&hc, net.m);
+    const one = dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false);
+    try testing.expect(one > 0 and one < both);
+    try testing.expect(net.m.seats[0].req.state == null and net.m.seats[1].req.state != null);
+    try testing.expectEqual(both - one, dsv41_prefix.seatsBytes(&hc, net.m));
+    try testing.expectEqual(both - one, dsv41_prefix.releaseSeats(&hc, net.m, std.math.maxInt(u64), &c_next, false));
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.seatsBytes(&hc, net.m));
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false));
+}
+
+test "DeepSeek seats: a conversation that only shares a prefix with a parked one takes an empty seat and leaves that one its state and record; the parked one's own next turn takes its seat (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-seat-fork");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 2);
+
+    // A's prompt leaves points at 512 and 1024, the deepest one short of its end.
+    const len = 1100;
+    var a_buf: [len]u32 = undefined;
+    for (&a_buf, 0..) |*t, i| t.* = (net.ids[(i * 3 + 1) % net.ids.len] + 2) % 90;
+    var reply: [12]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    var tokens: [len + reply.len]u32 = undefined;
+    var ra: dsv41_model.Request = .{};
+    defer ra.deinit();
+    var want = try SeatTurn.run(&net, &hc, &ra, &a_buf, &.{ 512, 1024 }, &reply, &tokens);
+    defer want.deinit(a);
+    ra.reset();
+    const rec = &hc.arch.dsv41.recs[0];
+    try testing.expectEqual(@as(?usize, 1024), rec.pointBelow(len));
+
+    // Another conversation under the same first 600 tokens: A's state could serve it to 512, and it is not A's.
+    var b_buf: [len]u32 = undefined;
+    @memcpy(b_buf[0..600], a_buf[0..600]);
+    for (b_buf[600..], 600..) |*t, i| t.* = (net.ids[(i * 5 + 2) % net.ids.len] + 7) % 90;
+    var rb: dsv41_model.Request = .{};
+    defer rb.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_buf, false, .{});
+    try testing.expectEqual(@as(?u8, 1), rb.seat);
+    try testing.expectEqual(tokens.len, net.m.seats[0].req.state.?.n);
+    try testing.expectEqual(tokens.len, rec.tokens.len);
+
+    // A again, its last message edited past its prompt's last point: its own seat, rolled back there.
+    var edit: [len]u32 = a_buf;
+    for (edit[1060..], 1060..) |*t, i| t.* = (net.ids[i % net.ids.len] + 11) % 90;
+    var re: dsv41_model.Request = .{};
+    defer re.deinit();
+    dsv41_prefix.seatRequest(&hc, net.m, &re, &edit, false, .{});
+    try testing.expectEqual(@as(?u8, 0), re.seat);
+}
+
 test "DeepSeek joined rows: a request that restored from a stored entry links that entry's row segments as it writes through, as at one row (DSV41_TINY)" {
     if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
     try mlx.requireGpu();

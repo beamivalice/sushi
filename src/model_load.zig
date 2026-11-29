@@ -2853,6 +2853,8 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             // see a ModelConfig. The ungated value names the previous behaviour at each site.
             entry.prefix_cache.?.cp_thin = traits.ram_cp_thin;
             entry.prefix_cache.?.ssd_idle_mem = ssd_idle_mem;
+            // On the ledger a session a request stays in RAM for its next turn, as parked bytes admission takes back.
+            if (config.static_ledger != null) entry.prefix_cache.?.session_floor = config.max_concurrent;
         } else if (ram_prefix_cache and mode == .rearm) {
             // The RAM cache was built while the SSD tier was declined (so `ssd_idle_mem` resolved to 0 under
             // non-SSD-first semantics). Re-resolve now that `prefix_cache_disk_declined` is cleared so SSD-first

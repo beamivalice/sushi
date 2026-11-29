@@ -923,6 +923,14 @@ process start whatever turns `--metrics` on.
 - `prefix_cache.ssdFirstActive` = a disk tier AND (capable arch OR RAM retention disabled), mirrored onto `HotPrefixCache.ssd_first` +
   `DiskTier.ssd_first`: with RAM enabled it floors at ONE session, `--prefix-cache-mem` = the IDLE allowance.
   SSD-only storage retains no idle RAM entry.
+  - **On a load on the ledger the floor is one session a request** (`HotPrefixCache.session_floor` =
+    `max_concurrent`, `keptFrom`): `spillIdleEntries` still writes every idle entry, and evicts only those older than
+    the newest `session_floor`, so each conversation's next turn takes its entry by move with no read. They are the
+    ledger's `parked` bytes, which admission takes back in the cache's eviction order (`lruIndexExcluding`: the
+    least recently used of the workload holding the most entries), the session the waiting prompt shares most with
+    last, until its shortfall is covered (`HotPrefixCache.releaseSessions`, from `static_bill.releaseParked`). The byte
+    budget stays `--prefix-cache-mem`'s.
+    RAM retention is still opt-in: with it off a Qwen turn reads its KV back from the tier.
 - Spill and EVICT are two decisions (`PersistOutcome`: only `.persisted` + an agreeing index + landed files license
   discarding RAM); writes ride `kv_disk_writer.zig` (FIFO, `meta.json` last, epoch fence at the ONE removal site);
   per-chunk write-through; a diverging turn hard-links the donor's LANDED chunks; a full-prefix hit CHECKS the entry

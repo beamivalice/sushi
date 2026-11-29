@@ -138,31 +138,54 @@ pub fn inPlaceBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stre
     return .{ .array = try zeros(shape, dtype, s), .capacity_bytes = shapeBytes(shape, dtype), .grid = .paged };
 }
 
+/// `inPlaceBuffer` for a row store, whose rows are written before they are read: on the engine of our own nothing fills
+/// it (`mlx.engine.reserve`). MLX has no such constructor, and gives zeros.
+pub fn reserveBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !InPlace {
+    if (!mlx.engine.isStream(s)) return inPlaceBuffer(shape, dtype, s);
+    mlx.engine.roomFor(shape, dtype);
+    var made = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(made);
+    try mlx.check(mlx.engine.reserve(&made, shape, dtype));
+    return .{ .array = made, .capacity_bytes = shapeBytes(shape, dtype), .grid = .paged };
+}
+
 /// `inPlaceBuffer` for a ring's fixed rows, which keep their size off the grid (MiMo's sliding window).
 pub fn ringBuffer(shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !InPlace {
     return .{ .array = try zeros(shape, dtype, s), .capacity_bytes = shapeBytes(shape, dtype), .grid = .ring };
 }
 
+/// `made`, a new buffer of the engine of our own, with `kept` written at its front. Takes `made`: the buffer that holds
+/// the rows comes back, and a failure frees it.
+fn withKept(made: InPlace, kept: mlx.mlx_array, s: mlx.mlx_stream) !InPlace {
+    var fresh = made;
+    errdefer fresh.deinit();
+    if (mlx.mlx_array_size(kept) > 0) {
+        const ksh = mlx.getShape(kept);
+        var start: [8]c_int = @splat(0);
+        const next = blk: {
+            var up = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(up);
+            break :blk try fresh.write(&up, kept, start[0..ksh.len], ksh, s);
+        };
+        _ = mlx.mlx_array_free(fresh.array);
+        fresh = next;
+        try fresh.landed(s);
+    }
+    return fresh;
+}
+
+/// `grownBuffer` for a row store ([rows, cols], `kept` its first rows): the tail is rows written before they are read,
+/// so on the engine of our own nothing fills it (`reserveBuffer`).
+pub fn grownReserve(kept: mlx.mlx_array, shape: []const c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !InPlace {
+    if (!mlx.engine.isStream(s)) return grownBuffer(kept, shape, 0, dtype, false, s);
+    return withKept(try reserveBuffer(shape, dtype, s), kept, s);
+}
+
 /// A buffer of `shape` grown from `kept`, the rows it keeps at the front of `axis`, with a zero tail: one join, so no
 /// second whole-size buffer is held while the rows copy. On the grid unless `ring`.
 pub fn grownBuffer(kept: mlx.mlx_array, shape: []const c_int, axis: usize, dtype: mlx.mlx_dtype, ring: bool, s: mlx.mlx_stream) !InPlace {
-    if (mlx.engine.isStream(s)) {
-        var fresh = if (ring) try ringBuffer(shape, dtype, s) else try inPlaceBuffer(shape, dtype, s);
-        errdefer fresh.deinit();
-        if (mlx.mlx_array_size(kept) > 0) {
-            const ksh = mlx.getShape(kept);
-            var start: [8]c_int = @splat(0);
-            const next = blk: {
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
-                break :blk try fresh.write(&up, kept, start[0..shape.len], ksh, s);
-            };
-            _ = mlx.mlx_array_free(fresh.array);
-            fresh = next;
-            try fresh.landed(s);
-        }
-        return fresh;
-    }
+    if (mlx.engine.isStream(s))
+        return withKept(if (ring) try ringBuffer(shape, dtype, s) else try inPlaceBuffer(shape, dtype, s), kept, s);
     if (!ring) try requireGrid(shape, dtype, s);
     mlx.engine.roomFor(shape, dtype);
     var tail_shape: [4]c_int = undefined;

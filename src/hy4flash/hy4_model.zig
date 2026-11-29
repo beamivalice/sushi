@@ -13,6 +13,7 @@ const mlx_pages = @import("../mlx_pages.zig");
 const expert_stream = @import("../expert_stream.zig");
 const kv_quant = @import("../kv_quant.zig");
 const row_store = @import("../row_store.zig");
+const arch_seats = @import("../arch/seats.zig");
 const fwd = @import("hy4_forward.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_latent = @import("hy4_latent.zig");
@@ -121,12 +122,18 @@ pub const Request = struct {
     verify: ?Verify = null,
     logits_fixed: [2]?Arr = .{ null, null },
     logits_turn: u1 = 0,
+    /// The seat whose conversation it runs, or parks (`Model.seats`); null for a request no seat was free for and for
+    /// the model's own.
+    seat: ?u8 = null,
 
     pub fn init(gpa: std.mem.Allocator, _: usize) !Request {
         return .{ .gpa = gpa };
     }
 
     pub fn deinit(self: *Request) void {
+        // A request that goes while it holds a seat leaves the conversation there; a seat's own parked request holds
+        // none (a flush lends it, which leaves `model` set).
+        if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) m.parkSeat(self);
         self.reset();
         if (self.gpa) |gpa| {
             self.history.deinit(gpa);
@@ -256,6 +263,12 @@ pub const Model = struct {
     bound: ?*Request = null,
     own_lent: bool = false,
     serves_requests: bool = false,
+    /// The conversations a served load keeps live between their turns, fixed at load (`setSeats`): each the request a
+    /// finished turn left, whole, which the next turn's request takes over (`takeSeat`). The cache keeps each seat's
+    /// record (`hy4_prefix.Lives`).
+    seats: []Seat = &.{},
+    /// Counts each take and park of a seat (`Seat.used`).
+    seat_clock: u64 = 0,
     /// The routed experts' stream when they stay on SSD (a streamed load's): the layer's banks are its slots for the
     /// picks of each forward. Null when every bank is resident in the pack's tensors.
     experts: ?*expert_stream.Engine = null,
@@ -303,6 +316,76 @@ pub const Model = struct {
     decode_eye_dim: usize = 0,
     /// The one-byte array a stored point's absent arrays share (`hy4_prefix.pack`), made at load.
     placeholder: ?Arr = null,
+
+    pub const Seat = struct {
+        /// The parked request: its state, its points' slots and its history. Empty while a slot request holds the seat.
+        req: Request = .{},
+        /// The slot request running the seat's conversation.
+        holder: ?*Request = null,
+        /// `Model.seat_clock` when it was last taken or parked.
+        used: u64 = 0,
+        /// The last request seated here (`hy4_prefix.seatRequest`).
+        turn: arch_seats.Turn = .{},
+    };
+
+    /// Fixes the load's seats: `n` conversations stay live between their turns (a served load: its `max_concurrent`,
+    /// which is never past `arch_seats.max`). Seats fixed before are refitted when none is held or parks anything.
+    pub fn setSeats(self: *Model, n: usize) !void {
+        for (self.seats) |*seat| if (seat.holder != null or seat.req.pos > 0) return error.Hy4SeatsInUse;
+        const seats = try self.gpa.alloc(Seat, @min(n, arch_seats.max));
+        for (self.seats) |*seat| seat.req.deinit();
+        self.gpa.free(self.seats);
+        for (seats, 0..) |*seat, i| seat.* = .{ .req = .{ .gpa = self.gpa, .seat = @intCast(i) } };
+        self.seats = seats;
+    }
+
+    /// `r`, a slot's request before its first forward, runs seat `i`'s conversation from here: it takes what the seat
+    /// parks and gives it back at its end (`parkSeat`).
+    pub fn takeSeat(self: *Model, r: *Request, i: usize) void {
+        const seat = &self.seats[i];
+        std.debug.assert(seat.holder == null and r.seat == null and r.pos == 0 and self.bound != r);
+        self.seat_clock += 1;
+        seat.used = self.seat_clock;
+        seat.holder = r;
+        std.mem.swap(Request, r, &seat.req);
+        seat.req.seat = r.seat;
+        seat.req.model = null;
+        r.model = self;
+    }
+
+    /// `r`'s request ended: what it holds parks on its seat for the conversation's next turn, reserve included (the
+    /// next turn grows or cuts it to its own, and admission cuts it first when it needs room,
+    /// `hy4_prefix.releaseSeats`), and `r` takes back the empty request it left there. A request with no seat keeps
+    /// its state, which its `reset` frees.
+    pub fn parkSeat(self: *Model, r: *Request) void {
+        const seat = &self.seats[r.seat orelse return];
+        std.debug.assert(seat.holder == r);
+        // One that never ran parks nothing.
+        if (r.pos == 0) r.reset();
+        if (self.bound == r) self.bound = null;
+        seat.holder = null;
+        self.seat_clock += 1;
+        seat.used = self.seat_clock;
+        std.mem.swap(Request, r, &seat.req);
+        seat.req.model = null;
+        r.seat = null;
+    }
+
+    /// Frees what seat `i` parks; a held seat's state is its request's, and stays.
+    pub fn dropSeat(self: *Model, i: usize) void {
+        const seat = &self.seats[i];
+        if (seat.holder != null) return;
+        seat.req.reset();
+        seat.turn = .{};
+    }
+
+    /// Whether the state the model runs keeps a live record (`hy4_prefix.Lives`): a load's own always, a served
+    /// request's when it holds a seat.
+    pub fn keepsRecord(self: *const Model) bool {
+        if (!self.serves_requests) return true;
+        const r = self.bound orelse return false;
+        return r.seat != null;
+    }
 
     pub const Lent = struct {
         m: *Model,
@@ -572,6 +655,15 @@ pub const Model = struct {
         self.dropLastMoeAcc();
         self.unpin();
         self.own.deinit();
+        for (self.seats) |*seat| {
+            seat.req.deinit();
+            // A request that outlives the model frees what it holds itself, and parks on nothing.
+            if (seat.holder) |r| {
+                r.seat = null;
+                r.model = null;
+            }
+        }
+        self.gpa.free(self.seats);
         if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
         self.freeEngram();
         self.freeStq();

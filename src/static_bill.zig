@@ -299,19 +299,23 @@ pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
     return sched.parkedStateBytes(entry) +| hotCacheParkedBytes(entry);
 }
 
-/// Releases arch-owned parked state, flushes any SSD-held points out of RAM, and evicts non-checked-out RAM prefix
-/// cache entries so admission can reclaim `.parked` memory.
-fn releaseParked(entry: *model_registry.LoadedModel) void {
-    sched.releaseParked(entry);
-    if (entry.prefix_cache) |*hc| {
-        if (hc.disk) |*d| {
-            if (d.held.items.len > 0) {
-                if (entry.handle) |h| d.flushHeld("admission", @import("arch/handle.zig").stream(h));
-            }
+/// Admission reclaims `.parked` memory until `ask.bytes` went: the SSD-held points leave RAM first (their copy is on
+/// the tier), then what the arch parks and the RAM tier's sessions, each least recently used first with the waiting
+/// prompt's own last. What that covers stays.
+fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
+    const before = parkedBytes(entry);
+    if (entry.prefix_cache) |*hc| if (hc.disk) |*d| {
+        if (d.held.items.len > 0) {
+            if (entry.handle) |h| d.flushHeld("admission", @import("arch/handle.zig").stream(h));
         }
-        var evicted = false;
-        while (hc.evictOneLruProgress("admission", null)) evicted = true;
-        if (evicted) @import("mlx.zig").engine.trim();
+    };
+    var left = ask.bytes -| (before -| parkedBytes(entry));
+    if (left == 0) return;
+    sched.releaseParked(entry, .{ .bytes = left, .prompt = ask.prompt, .has_tools = ask.has_tools });
+    left = ask.bytes -| (before -| parkedBytes(entry));
+    if (left == 0) return;
+    if (entry.prefix_cache) |*hc| {
+        if (hc.releaseSessions(left, ask.prompt, ask.has_tools, "admission") > 0) @import("mlx.zig").engine.trim();
     }
 }
 
@@ -334,17 +338,19 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
     if (slot.ledger) |held| held.give(l);
     slot.ledger = null;
     const r = reservation(config, slot.full_prompt.len, slot.max_tokens, slot.deferred_media);
+    // The parked line as held now: a release is sized from it, so one that lags would leave the request short.
+    syncParked(slot.model);
     const s = l.snapshot();
     const verdict = ledger.decide(s, r.total());
     log.info("[admission] needed={d} MB committed={d} MB budget={d} MB verdict={t} req={d}\n", .{ r.total() / mb, s.committed / mb, s.budget / mb, verdict, slot.request_id });
     switch (verdict) {
         .admit => {},
         .release_parked => {
-            releaseParked(slot.model);
+            releaseParked(slot.model, .{ .bytes = (s.committed +| r.total()) -| s.budget, .prompt = slot.full_prompt, .has_tools = slot.has_tools });
             syncParked(slot.model);
         },
-        // One request runs a load on the ledger at a time and the scheduler holds the next behind it, so a wait here is
-        // a request the ledger cannot cover while another still holds its reservation.
+        // The scheduler holds a request the lines would make wait (`slot_admission.memoryAdmitCount`), so a wait here
+        // is a request the ledger cannot cover while another still holds its reservation.
         .wait => return refuse(must_wait),
         .refuse => return refuse(too_big),
     }

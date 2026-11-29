@@ -631,6 +631,13 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   `ledger.decide`, decides on the lines: `committed + bill <= B` admits; it fits once the parked state goes
   (`release_parked`: the model's live record reaches SSD and its state is released, `sched.releaseParked`); it fits once
   the running request ends (`wait`: it frees its `state` and `media`); else it is refused.
+  - **A load that runs several requests parks one conversation a request** (`arch/seats.zig`: DeepSeek's joined rows
+    and every served Hy4 load keep `max_concurrent` seats, Qwen's RAM tier `session_floor` sessions), all on the
+    `parked` line at the bytes held, which admission reads afresh before it decides (`syncParked`). `release_parked`
+    passes the shortfall and the waiting prompt (`sched.ParkedAsk`): the SSD-held points leave RAM first, then a parked seat's
+    reserve past its rows (Hy4), then whole conversations least recently used first, the one the prompt continues
+    last, and the rest stay once the shortfall is covered. A conversation a request takes over leaves the line when its lookup ends
+    (`sched.restoreEnd` -> `syncParked`), so until then a request is weighed beside the state it continues.
   - **Admission** (`static_bill.admit`, inference thread, before the request allocates, its encode included): a `wait`
     or `refuse` is a 400 by name, the two in different words; then the reservation is taken, and free RAM is read as a
     second gate that only refuses (`ledger.freeRamRefuses`: memory is held outside this server, never by whom). A slot

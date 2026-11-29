@@ -152,7 +152,7 @@ fn dryPend(m: *const Model, st: *dsv41_model.State, n: usize) !void {
 /// Must be called inside a `.dry` recorder scope so fixed Cooler owners live on the dry recorder, never the pool.
 pub fn dryState(m: *Model, n: usize, reach: usize) !void {
     const st = try dsv41_model.ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), m.serves_rows, reach, dsv41_model.stateStream(m));
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, dsv41_model.stateStream(m));
     st.n = n;
     try dryPend(m, st, n);
     if (m.hash != null) {

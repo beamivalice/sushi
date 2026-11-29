@@ -7,6 +7,7 @@ const mlx = @import("../mlx.zig");
 const bills = @import("../bills.zig");
 const ledger = @import("../ledger.zig");
 const static_bill = @import("../static_bill.zig");
+const sched = @import("../arch/sched.zig");
 const contract = @import("../cooler_contract_test.zig");
 const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
@@ -51,8 +52,10 @@ test "hy4 ledger: a request past the room the lines leave is refused before it a
     sv.quiet_failures = true;
     const prompt = ids[0..@min(ids.len, 40)];
     _ = try sv.requestToCleanup(prompt, 8, false);
+    // The conversation's state stays live on its seat, on the parked line.
     const parked = l.of(.parked);
-    try testing.expectEqual(@as(u64, 0), parked);
+    try testing.expect(parked > 0);
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), parked);
     const need = l.terms.?.at(prompt.len + 8);
     const budget = l.budget();
     defer l.setBudget(budget);
@@ -60,7 +63,7 @@ test "hy4 ledger: a request past the room the lines leave is refused before it a
     l.setBudget(l.committed() - parked + need);
     const pool_before = before.heldSince();
     _ = try sv.requestToCleanup(prompt, 8, false);
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
     try testing.expect(before.heldSince() <= pool_before + need);
     try expectLinesHeld(l, before, "after a request that released the parked state");
     // One byte short even with the parked state released: refused, nothing reserved, nothing held more.
@@ -159,8 +162,9 @@ test "hy4 ledger: a request's end parks at the inference thread's finish, and th
     defer if (!a_done) ended(&sv, a);
     // The request finished: its state is parked before its connection thread completes it.
     try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
-    // B, the next turn with a longer reply, runs on the model's state.
+    try testing.expect(l.of(.parked) > 0);
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
+    // B, the next turn with a longer reply, runs on the state A parked.
     const b = try pendingSlot(&sv, prompt, 512, null);
     defer ended(&sv, b);
     try Served.scheduler.runPrefill(&sv.sch, b);
@@ -168,6 +172,8 @@ test "hy4 ledger: a request's end parks at the inference thread's finish, and th
     const state = l.of(.state);
     const committed = l.committed();
     try testing.expect(state > 0);
+    // B took the seat over: its reservation holds the state now, and the parked line let go of it.
+    try testing.expectEqual(@as(u64, 0), parked);
     // A's connection thread completes it while B runs.
     a_done = true;
     ended(&sv, a);
@@ -380,7 +386,7 @@ test "hy4 ledger: a load that plans commits its model bill at the seal, its warm
             for (0..2) |i| {
                 _ = try sv.requestToCleanup(prompt[0 .. prompt.len - i * 7], 8, false);
                 try testing.expectEqual(@as(u64, 0), l.of(.state));
-                try testing.expectEqual(@as(u64, 0), l.of(.parked));
+                try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
                 try expectLinesHeld(l, before, "after a request");
             }
         }
@@ -432,6 +438,48 @@ fn runToFinish(sv: *Served, prompt: []const u32, n: u32) !*Served.scheduler.Slot
     while (slot.joinsTick()) try Served.scheduler.runDecodeTick(&sv.sch, &one);
     Served.scheduler.cullDecoding(&sv.sch);
     return slot;
+}
+
+test "hy4 ledger: admission short of a few bytes cuts a parked seat's reserve and leaves its conversation, whose next turn reads no SSD (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const l = h.ld.config.static_ledger.?;
+    const m = @import("../arch/handle.zig").trunk(h.ld.h).arch_state.hy4flash.model.?;
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    var turn: std.ArrayList(u32) = .empty;
+    defer turn.deinit(a);
+    try turn.appendSlice(a, ids[0..@min(ids.len, 40)]);
+    var ssd: u32 = 0;
+    {
+        var reply = try sv.request(turn.items, 8, &ssd);
+        defer reply.deinit(a);
+        try turn.appendSlice(a, reply.items);
+    }
+    // The next turn reserves 2,048 reply rows and its client leaves after the prompt: the seat parks them all.
+    try turn.append(a, ids[5]);
+    {
+        const slot = try pendingSlot(&sv, turn.items, 2048, null);
+        defer ended(&sv, slot);
+        try Served.scheduler.runPrefill(&sv.sch, slot);
+    }
+    const parked = l.of(.parked);
+    const pos = m.seats[0].req.pos;
+    try testing.expect(pos > 0 and parked == sched.parkedStateBytes(sv.entry));
+    sched.releaseParked(sv.entry, .{ .bytes = 1, .prompt = turn.items });
+    static_bill.syncParked(sv.entry);
+    errdefer std.debug.print("hy4 ledger: parked {d} B before the cut, {d} B after, the seat at {d} of {d}\n", .{ parked, l.of(.parked), m.seats[0].req.pos, pos });
+    try testing.expectEqual(pos, m.seats[0].req.pos);
+    try testing.expect(l.of(.parked) < parked);
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
+    var reply = try sv.request(turn.items, 4, &ssd);
+    defer reply.deinit(a);
+    try testing.expectEqual(@as(u32, 0), ssd);
+    try testing.expect(sv.reused > 0);
 }
 
 test "hy4 ledger: the arena a load's chunk is chosen on is the arena it then holds, in whole pages (HY4_BF16_TINY, HY4_STQ_TINY)" {

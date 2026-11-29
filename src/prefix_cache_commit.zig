@@ -929,9 +929,9 @@ pub fn entrySpecCommits(e: *Entry) EntrySpecs {
 }
 
 /// At the end of a request every idle entry is written to the SSD tier, and RAM is trimmed
-/// back to the active session plus the idle allowance. Writing is unconditional; the
-/// allowance is a hard cap shed in two tiers: entries with a proven durable copy first,
-/// then (naming the reason) the rest, oldest first.
+/// back to the sessions it keeps (`session_floor`, the active one first) plus the idle allowance.
+/// Writing is unconditional; the allowance is a hard cap shed in two tiers: entries with a
+/// proven durable copy first, then (naming the reason) the rest, oldest first.
 pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) void {
     const s = self.arrays_on orelse caller_stream;
     if (!self.ssd_first) return;
@@ -941,6 +941,7 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
     // The active session is the single MRU entry; `last_used` is a strictly increasing counter.
     var newest_used: u64 = 0;
     for (self.entries.items) |*e| newest_used = @max(newest_used, e.last_used);
+    const keep_from = self.keptFrom();
 
     // Pass 1: write, unconditionally. Attribute anything the writer lost since the last pass
     // before sampling the error counter: a failure between two passes is invisible to the delta.
@@ -956,7 +957,7 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
         // Vision entries never spill (`oldestIdleIndex` skips them too): do not charge them into the spillable
         // `idle_bytes` sum or a large vision entry evicts every text entry down to 0.
         if (e.vision_key != 0) continue;
-        idle_bytes +|= e.kv_bytes;
+        if (e.last_used < keep_from) idle_bytes +|= e.kv_bytes;
         const specs = entrySpecCommits(e);
         if (e.rows) |*rows| {
             const media = MediaStamp.of(e.vision_key, e.media_start);
@@ -1027,7 +1028,7 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
     // Pass 2: evict the durable, oldest first, down to the allowance.
     var evicted: usize = 0;
     while (idle_bytes > self.ssd_idle_mem) {
-        const idx = self.oldestIdleIndex(newest_used, true) orelse break;
+        const idx = self.oldestIdleIndex(keep_from, true) orelse break;
         idle_bytes -|= self.entries.items[idx].kv_bytes;
         self.evictAt(idx, "SSD-first idle spill");
         evicted += 1;
@@ -1035,7 +1036,7 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
 
     // Pass 3: still over. Entries with no durable copy go too, oldest first, naming why.
     while (idle_bytes > self.ssd_idle_mem) {
-        const idx = self.oldestIdleIndex(newest_used, false) orelse break;
+        const idx = self.oldestIdleIndex(keep_from, false) orelse break;
         const e = &self.entries.items[idx];
         log.info("  [hot-cache] idle allowance exceeded: dropped unpersistable entry ({s}) {d} tokens, {d:.1} MB\n", .{
             unpersistableReason(d, e),
@@ -1048,18 +1049,31 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
     }
 
     if (spilled > 0 or evicted > 0) {
-        log.info("  [hot-cache] SSD-first: wrote {d} idle entries to disk, evicted {d}; RAM holds the active session + {d} MB idle allowance\n", .{
-            spilled, evicted, self.ssd_idle_mem >> 20,
+        log.info("  [hot-cache] SSD-first: wrote {d} idle entries to disk, evicted {d}; RAM holds the {d} newest session(s) + {d} MB idle allowance\n", .{
+            spilled, evicted, @max(self.session_floor, 1), self.ssd_idle_mem >> 20,
         });
     }
 }
 
-/// Least-recently-used idle entry (never the active session, never a vision entry).
-pub fn oldestIdleIndex(self: *HotPrefixCache, newest_used: u64, durable_only: bool) ?usize {
+/// The `last_used` of the oldest session RAM keeps whatever the allowance: the `session_floor`th most recently used.
+pub fn keptFrom(self: *const HotPrefixCache) u64 {
+    var bound: u64 = std.math.maxInt(u64);
+    for (0..@max(self.session_floor, 1)) |_| {
+        var next: ?u64 = null;
+        for (self.entries.items) |*e| {
+            if (e.last_used < bound and (next == null or e.last_used > next.?)) next = e.last_used;
+        }
+        bound = next orelse break;
+    }
+    return bound;
+}
+
+/// Least-recently-used idle entry (never a session RAM keeps, `keptFrom`; never a vision entry).
+pub fn oldestIdleIndex(self: *HotPrefixCache, keep_from: u64, durable_only: bool) ?usize {
     var best: ?usize = null;
     var best_used: u64 = std.math.maxInt(u64);
     for (self.entries.items, 0..) |*e, i| {
-        if (e.last_used == newest_used) continue;
+        if (e.last_used >= keep_from) continue;
         if (e.vision_key != 0) continue;
         if (e.checkout != null) continue;
         if (durable_only and !e.spill_durable) continue;

@@ -115,6 +115,8 @@ pub const Store = struct {
     lev_whole: u32 = 0,
     live_at: u32 = 0,
     escaped: bool = false,
+    /// Every byte is zero: the buffer is new from the device and nothing has written it (`takeZero`).
+    known_zero: bool = false,
 
     const Origin = union(enum) {
         /// An ask of a dry recording: no buffer. A host ask keeps a host scratch of its bytes, which its filler writes
@@ -336,6 +338,8 @@ pub const Stats = struct {
     pool_asked: u64 = 0,
     /// Free buffers released to keep the pool inside its budget.
     pool_evictions: u64 = 0,
+    /// Bytes `ops.zeros` wrote: a buffer new from the device is zeros already and takes none.
+    zero_fill_bytes: u64 = 0,
     /// Passes handed over early: a burst's first because the GPU had none of ours to run, the rest behind it.
     kicks: u64 = 0,
     /// Passes handed over because they had freed `pass_freed_cap` bytes they still bind, or, in an execution on the
@@ -885,6 +889,7 @@ fn poolStore(len: usize, for_host: bool) Error!*Store {
         _ = list.swapRemove(at);
         store.refs = 1;
         store.len = len;
+        store.known_zero = false;
         s.stats.pool_free -= bytes;
         s.stats.pool_asked += len;
         if (peakTraceOn()) tracePoolAsk(store, s.stats.pool_bytes - s.stats.pool_free);
@@ -902,8 +907,11 @@ fn poolStore(len: usize, for_host: bool) Error!*Store {
     const buffer = try s.dev.alloc(bytes);
     errdefer buffer.release();
     const store = gpa.create(Store) catch return error.OutOfMemory;
-    store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = len, .origin = .{ .pool = @intCast(class) } };
-    if (comptime builtin.is_test) if (poison.byte) |b| @memset(store.ptr[0..bytes], b);
+    store.* = .{ .buffer = buffer, .at = 0, .ptr = buffer.bytes().ptr, .len = len, .origin = .{ .pool = @intCast(class) }, .known_zero = true };
+    if (comptime builtin.is_test) if (poison.byte) |b| {
+        @memset(store.ptr[0..bytes], b);
+        store.known_zero = false;
+    };
     s.stats.pool_bytes += bytes;
     s.stats.pool_asked += len;
     if (peakTraceOn()) tracePoolAsk(store, s.stats.pool_bytes - s.stats.pool_free);
@@ -1408,6 +1416,18 @@ fn freeDryScratch(b: []u8) void {
 /// Whether `t`'s bytes are a dry ask's, zeros until a host writes them (`dryStore`).
 pub fn dryFresh(t: *const Tensor) bool {
     return t.store.origin == .dry;
+}
+
+/// Whether `t`, an ask nothing has written yet, is zeros already (a buffer new from the device). Asked once, by the
+/// fill it saves: whatever writes the store next, it is known zero no longer.
+pub fn takeZero(t: *const Tensor) bool {
+    defer t.store.known_zero = false;
+    return t.store.known_zero;
+}
+
+/// `n` bytes a zero fill wrote (`Stats.zero_fill_bytes`).
+pub fn noteZeroFill(n: usize) void {
+    if (state) |*s| s.stats.zero_fill_bytes += n;
 }
 
 fn dryStore(len: usize, for_host: bool) Error!*Store {
@@ -2994,6 +3014,50 @@ pub fn hostBytes(t: *const Tensor) Error![]u8 {
     const s = try st();
     if (t.store.seq > s.done) try waitFor(s, t.store.seq);
     return (t.store.ptr + t.offset)[0..t.nbytes()];
+}
+
+test "zeros over a buffer new from the device writes nothing, and one over a reused buffer fills it" {
+    const t = std.testing;
+    _ = metal.device() catch return error.SkipZigTest;
+    const ops = @import("ops.zig");
+    try sync();
+    // A size class the pool holds no free buffer of once trimmed: the first ask is the device's.
+    trim();
+    const shape = [_]c_int{ 3, 1 << 20 };
+    const bytes: usize = 3 << 20;
+    const filled0 = stats().zero_fill_bytes;
+    {
+        const fresh_zeros = try ops.zeros(&shape, .uint8);
+        defer release(fresh_zeros);
+        try t.expectEqual(filled0, stats().zero_fill_bytes);
+        try t.expect(std.mem.allEqual(u8, try hostBytes(fresh_zeros), 0));
+        // What its holder writes goes back to the pool with the buffer.
+        @memset(try hostBytes(fresh_zeros), 0xa5);
+    }
+    const reused = try ops.zeros(&shape, .uint8);
+    defer release(reused);
+    try t.expectEqual(filled0 + bytes, stats().zero_fill_bytes);
+    try t.expect(std.mem.allEqual(u8, try hostBytes(reused), 0));
+    // A plain ask of a new buffer that its holder wrote is not zeros to the next `zeros` either.
+    trim();
+    {
+        const plain = try freshForHost(.uint8, &shape);
+        defer release(plain);
+        @memset(try hostBytes(plain), 0x5a);
+    }
+    const after_plain = try ops.zeros(&shape, .uint8);
+    defer release(after_plain);
+    try t.expect(std.mem.allEqual(u8, try hostBytes(after_plain), 0));
+    // With poison on, a new buffer is poisoned, so it is filled like any other.
+    poison.byte = 0x7f;
+    defer poison.byte = null;
+    release(try ops.zeros(&.{ 5, 1 << 20 }, .uint8));
+    trim();
+    const filled1 = stats().zero_fill_bytes;
+    const poisoned = try ops.zeros(&.{ 5, 1 << 20 }, .uint8);
+    defer release(poisoned);
+    try t.expectEqual(filled1 + (5 << 20), stats().zero_fill_bytes);
+    try t.expect(std.mem.allEqual(u8, try hostBytes(poisoned), 0));
 }
 
 test "a long open pass holds no more than it uses plus the bytes it may free before it is handed over" {

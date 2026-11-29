@@ -1899,6 +1899,11 @@ pub fn mlx_zeros(res: *A, dims: [*]const c_int, n: usize, dtype: mlx.mlx_dtype, 
     return put(res, ops.zeros(dims[0..n], dtype) catch |e| return fail("zeros", e));
 }
 
+/// A buffer whose rows the caller writes before it reads them (`ops.reserve`): `mlx_zeros` without the fill.
+pub fn reserve(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
+    return put(res, ops.reserve(dims, dtype) catch |e| return fail("reserve", e));
+}
+
 /// `mlx_zeros` written on the GPU (`ops.zerosOnGpu`), off the host ring.
 pub fn zerosOnGpu(res: *A, dims: []const c_int, dtype: mlx.mlx_dtype) c_int {
     return put(res, ops.zerosOnGpu(dims, dtype) catch |e| return fail("zeros_gpu", e));

@@ -1051,7 +1051,7 @@ test "DeepSeek static bill: ledgerArch on Cooler vs MLX, ledgerTerms covers stat
     try t.expect((try bills.chooseLedgerPrefillChunk(&config, bounds, .{ .room = room_512 - 1, .arena = arena_struct.iface })) == .refused);
 }
 
-test "DeepSeek static bill: ledgerTerms covers all exclusive_point_slots plus verify and spec_undo fixed owners" {
+test "DeepSeek static bill: ledgerTerms covers all point_slots plus verify and spec_undo fixed owners" {
     const t = std.testing;
     const store = @import("dsv41_store.zig");
     var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true };
@@ -1065,10 +1065,10 @@ test "DeepSeek static bill: ledgerTerms covers all exclusive_point_slots plus ve
     const kv = bills.defaultKvBits(&config);
     const terms = dsv41_bill.ledgerTerms(&config, kv, 2048).?;
 
-    // `dsv41_store.ensureFixedOwners` pre-allocates `exclusive_point_slots` (12) full copies of the fixed rings
+    // `dsv41_store.ensureFixedOwners` pre-allocates `point_slots` (12) full copies of the fixed rings
     // (window + slack, pend_kv, pend_gate, ds) on exclusive Cooler loads, plus verify_* and spec_undo buffers.
     const raw_fixed = c.stateFixedBytes(true);
-    const min_points_raw = @as(u64, store.exclusive_point_slots) * raw_fixed;
+    const min_points_raw = @as(u64, store.point_slots) * raw_fixed;
     try t.expect(terms.points >= min_points_raw);
 
     // Without DSpark, spec_undo and point slots drop ring_slack and DSpark stage rings, and non-KV-source r>1 layers
@@ -1078,6 +1078,21 @@ test "DeepSeek static bill: ledgerTerms covers all exclusive_point_slots plus ve
     no_draft.dsv41.?.dspark = .{};
     const terms_no_draft = dsv41_bill.ledgerTerms(&no_draft, kv, 2048).?;
     try t.expect(terms_no_draft.points < terms.points);
-    try t.expect(terms_no_draft.points >= @as(u64, store.exclusive_point_slots) * no_draft.dsv41.?.stateFixedBytes(false));
+    try t.expect(terms_no_draft.points >= @as(u64, store.point_slots) * no_draft.dsv41.?.stateFixedBytes(false));
     try t.expect(terms_no_draft.fixed < terms.fixed);
+}
+
+test "DeepSeek static bill: a load that joins rows bills every point slot a seat's state carries" {
+    const t = std.testing;
+    const store = @import("dsv41_store.zig");
+    var config = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true, .stream_mtp_head = true, .expert_resident = true };
+    config.dsv41 = try dsv41_config.releaseStqForTest();
+    config.serve_defaults = dsv41_config.Config.serveDefaults(model_mod.ServeDefaults);
+    config.max_position_embeddings = 1_048_576;
+    @import("../cooler_side.zig").forTest(&config, true);
+    defer @import("../cooler_side.zig").forTest(&config, false);
+    try t.expect(@import("dsv41_sched.zig").coolerRows(&config).rows > 1);
+    // A seat's record keeps what a one-row load's does, in the same slots of its state (`ensureFixedOwners`).
+    const terms = dsv41_bill.ledgerTerms(&config, bills.defaultKvBits(&config), 2048).?;
+    try t.expect(terms.points >= @as(u64, store.point_slots) * config.dsv41.?.stateFixedBytes(config.drafterOn()));
 }

@@ -24,6 +24,7 @@ const dsv41_state = @import("dsv41_state.zig");
 const store = @import("dsv41_store.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const live_points = @import("../live_points.zig");
+const arch_seats = @import("../arch/seats.zig");
 
 /// Tokens a prompt's chunk loop holds back for its last forward: those after the last assistant opener (`opener`
 /// its id), so the prompt-end snapshot sits before that opener. The pinned template renders everything before it the
@@ -42,15 +43,36 @@ pub fn snapshotBackoff(opener: u32, prompt_ids: []const u32) ?usize {
 /// The model whose request state a lookup restores into.
 pub const State = *dsv41_model.Model;
 
-/// What the hot cache keeps beside its entries: the slot's last request, which its state can be rolled back to.
-pub const CacheState = Live;
+/// What the hot cache keeps beside its entries: the record of each conversation whose state stays live between its
+/// turns, which the next turn's state can be rolled back to.
+pub const CacheState = Lives;
 
+/// A one-row load keeps one record, of the state its model parks; a load that joins rows one per seat
+/// (`dsv41_model.Seat`), by the seat's index.
+pub const Lives = struct {
+    recs: [arch_seats.max]Live = @splat(.{}),
+
+    pub fn deinit(self: *Lives, allocator: std.mem.Allocator) void {
+        for (&self.recs) |*r| r.deinit(allocator);
+    }
+};
+
+/// A one-row load's record (seat 0's on a load that joins rows).
 pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
     if (comptime !prefix_arch.has("dsv41")) unreachable;
-    return &hc.arch.dsv41;
+    return &hc.arch.dsv41.recs[0];
 }
 
-/// Bytes the cache's live record of the slot's last request holds.
+/// The record of the state `m` runs: a one-row load's one, else that of the seat the lent request holds. Null for a
+/// joined request with no seat and for the model's own state, which keep none: their points go to the SSD tier.
+pub fn liveFor(hc: *pc.HotPrefixCache, m: *const dsv41_model.Model) ?*Live {
+    if (comptime !prefix_arch.has("dsv41")) unreachable;
+    if (!m.serves_rows) return &hc.arch.dsv41.recs[0];
+    const r = m.bound orelse return null;
+    return &hc.arch.dsv41.recs[r.seat orelse return null];
+}
+
+/// Bytes the cache's live record of a one-row load's last request holds.
 pub fn liveBytes(hc: *pc.HotPrefixCache) u64 {
     return liveOf(hc).bytes();
 }
@@ -386,7 +408,21 @@ pub const Live = struct {
     /// The deepest point a request over `prompt` may roll the live state back to: at most `media_cap` tokens in, short of
     /// the prompt's end. Rows the reply grew past the request's own bill are trimmed by the rollback (`rollbackState`).
     pub fn pick(self: *const Live, m: *const model.Model, prompt: []const u32, has_tools: bool, media_cap: usize) !?usize {
-        const st = (try model.currentState(m)) orelse return null;
+        return self.pickIn((try model.currentState(m)) orelse return null, prompt, has_tools, media_cap);
+    }
+
+    /// The deepest point short of `end`, a prompt's length: where a request over that prompt alone would land.
+    pub fn pointBelow(self: *const Live, end: usize) ?usize {
+        var i = self.points.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (self.points.items[i].pos < end) return self.points.items[i].pos;
+        }
+        return null;
+    }
+
+    /// `pick` over `st`, the state the record would be rolled back in.
+    pub fn pickIn(self: *const Live, st: *const model.State, prompt: []const u32, has_tools: bool, media_cap: usize) ?usize {
         if (!self.ready or self.state_id != st.id or self.has_tools != has_tools) return null;
         var shared: usize = 0;
         const max_shared = @min(self.tokens.len, prompt.len);
@@ -593,15 +629,16 @@ pub fn rollbackLive(
     media_limits: kv_disk_cache.MediaLimits,
     ram_match: ?pc.RamMatch,
 ) ?pc.LookupResult {
-    // Joined rows keep no record of a finished request: a next turn restores from the SSD tier.
-    if (m.serves_rows) return null;
-    if (rollbackLiveInPlace(self, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match)) |res| return res;
+    // A joined request with no seat keeps no record: its turn restores from the SSD tier.
+    const live = liveFor(self, m) orelse return null;
+    if (rollbackLiveInPlace(self, live, m, target_cache, target_moe_seq_offset, s, prompt_ids, has_tools, media_limits, ram_match)) |res| return res;
     releaseLive(self, m, "handover");
     return null;
 }
 
 fn rollbackLiveInPlace(
     self: *pc.HotPrefixCache,
+    live: *Live,
     m: State,
     target_cache: *KVCache,
     target_moe_seq_offset: *usize,
@@ -611,7 +648,6 @@ fn rollbackLiveInPlace(
     media_limits: kv_disk_cache.MediaLimits,
     ram_match: ?pc.RamMatch,
 ) ?pc.LookupResult {
-    const live = liveOf(self);
     const cap = media_limits.ceilingFor(live.vision_key, live.media_start);
     const idx = (live.pick(m, prompt_ids, has_tools, cap) catch |e| {
         log.err("[dsv41-prefix] no rollback: {s}\n", .{@errorName(e)});
@@ -708,7 +744,7 @@ pub fn restoreDisk(
         };
         self.last_restored_disk_id = entry_id;
         restoredAt(m, hm.cp);
-        if (!m.serves_rows) liveOf(self).keepRestoredFromState(self.allocator, m, hm.cp, entry_id) catch handled.drop();
+        if (liveFor(self, m)) |live| live.keepRestoredFromState(self.allocator, m, hm.cp, entry_id) catch handled.drop();
     } else {
         var cp = d.restoreCheckpointInto(target_cache, hm.idx, hm.cp, snapshotLayers(m), s) catch |err| {
             log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
@@ -727,7 +763,7 @@ pub fn restoreDisk(
         };
         self.last_restored_disk_id = entry_id;
         restoredAt(m, cp.pos);
-        if (!m.serves_rows) liveOf(self).keepRestored(self.allocator, m, &cp, entry_id) catch handled.drop();
+        if (liveFor(self, m)) |live| live.keepRestored(self.allocator, m, &cp, entry_id) catch handled.drop();
     }
     log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ hm.cp, prompt_ids.len, sw.read() / std.time.ns_per_ms, hm.cp });
     return .{ .matched = hm.cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = hm.cp } };
@@ -741,7 +777,7 @@ pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_ca
     try restore(m, cp, prompt_ids);
     const handled = Handled.begin();
     restoredAt(m, cp.pos);
-    if (!m.serves_rows) liveOf(self).keepRestored(self.allocator, m, cp, null) catch handled.drop();
+    if (liveFor(self, m)) |live| live.keepRestored(self.allocator, m, cp, null) catch handled.drop();
     return cp.pos;
 }
 
@@ -776,7 +812,8 @@ fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *tr
     var pending = false;
     for (cps) |*cp| pending = pending or !cp.isReleased();
     if (!pending) return;
-    if (prompt.len < kv_disk_cache.MIN_PERSIST_TOKENS) return if (!m.serves_rows) keepLive(self, m, cps);
+    const live = liveFor(self, m);
+    if (prompt.len < kv_disk_cache.MIN_PERSIST_TOKENS) return if (live) |l| keepLive(self, l, m, cps);
     // The points share the request's rows: one that outlived this call would make the next forward copy the store.
     defer for (cps) |*cp| cp.release();
     if (!self.disk.?.points_hold_state) {
@@ -785,35 +822,35 @@ fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *tr
             return;
         };
     }
-    // Joined rows keep no live record: every point goes to the tier, one off the row-segment grid with the rows past
-    // the last segment in its own file. At one row such a point stays live, and reaches the tier at the handover.
-    if (!m.serves_rows) {
-        keepLive(self, m, cps);
+    // A point off the row-segment grid stays live, and reaches the tier at the handover. A joined request with no seat
+    // keeps no record: every point goes to the tier, one off the grid with the rows past the last segment in its own file.
+    if (live) |l| {
+        keepLive(self, l, m, cps);
         if (!live_points.releaseOffGrid(&self.disk.?, cps)) return;
     }
     var sw = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const w = live_points.write(self, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, restoredBase(self, m), s);
-    if (w.id) |id| live_points.markOnDisk(liveOf(self).points.items, &self.disk.?, id);
+    if (w.id) |id| if (live) |l| live_points.markOnDisk(l.points.items, &self.disk.?, id);
     // The prefill waits here while the writer's bounded buffer is full: the stall a slow SSD costs.
     log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt.len, @as(f64, @floatFromInt(w.bytes)) / 1e9, held, sw.read() / std.time.ns_per_ms });
 }
 
-/// Rows below this position are the running request's restore, taken from a stored entry: the live record's at one
-/// row, the lent request's with joined rows.
+/// Rows below this position are the running request's restore, taken from a stored entry: its live record's, else
+/// (a joined request with no seat) the lent request's own.
 fn restoredBase(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) usize {
-    if (!m.serves_rows) return liveOf(self).base;
+    if (liveFor(self, m)) |live| return live.base;
     return if (m.bound) |r| r.rows_base else 0;
 }
 
-/// A restore at `pos` from a stored entry: with joined rows the lent request keeps where its rows stop being the entry's.
+/// A restore at `pos` from a stored entry: a joined request with no record keeps where its rows stop being the entry's.
 fn restoredAt(m: *dsv41_model.Model, pos: usize) void {
     if (m.serves_rows) if (m.bound) |r| {
         r.rows_base = pos;
     };
 }
 
-fn keepLive(self: *pc.HotPrefixCache, m: *model.Model, cps: []SSMCheckpoint) void {
-    for (cps) |*cp| if (!cp.isReleased()) liveOf(self).keep(self.allocator, m, cp, null) catch |err| {
+fn keepLive(self: *pc.HotPrefixCache, live: *Live, m: *model.Model, cps: []SSMCheckpoint) void {
+    for (cps) |*cp| if (!cp.isReleased()) live.keep(self.allocator, m, cp, null) catch |err| {
         log.warn("  [dsv41-prefix] live point at {d} not kept: {s}\n", .{ cp.pos, @errorName(err) });
     };
 }
@@ -831,7 +868,7 @@ pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCac
 /// request's record, where the next turn's rollback changes nothing and prefills only what is new. A request with no
 /// record (a RAM tier, checkpoints off) keeps none, and neither does a state that stands elsewhere.
 pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: usize) !bool {
-    const live = liveOf(self);
+    const live = liveFor(self, m) orelse return false;
     if ((live.ready and !live.open) or live.points.items.len == 0) return false;
     const st = (try model.currentState(m)) orelse return false;
     if (st.n != pos or live.points.items[live.points.items.len - 1].pos >= pos) return false;
@@ -853,22 +890,114 @@ pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: u
 /// True when the record holds points that are not on SSD.
 pub fn publishLiveDsv41(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, quant: kv_quant.KVQuantConfig) !bool {
     const chain = self.takeCommitMeta().media_chain;
-    try liveOf(self).publishWithChain(self.allocator, m, tokens, has_tools, media.key, media.start, chain);
-    liveOf(self).quant = quant;
-    return liveOf(self).unflushed(if (self.disk) |*d| d else null);
+    const live = liveFor(self, m) orelse return false;
+    try live.publishWithChain(self.allocator, m, tokens, has_tools, media.key, media.start, chain);
+    live.quant = quant;
+    return live.unflushed(if (self.disk) |*d| d else null);
 }
 
 /// The state is about to be replaced: its record reaches SSD (`flushLiveDsv41`), then goes.
 pub fn releaseLive(self: *pc.HotPrefixCache, m: *dsv41_model.Model, why: []const u8) void {
+    const live = liveFor(self, m) orelse return;
     flushLiveDsv41(self, m, why);
-    liveOf(self).clear(self.allocator);
+    live.clear(self.allocator);
 }
 
-/// `flushLiveDsv41` for a resident model, if it is a DeepSeek one. Inference thread.
+/// `flushLiveDsv41` for a resident model, if it is a DeepSeek one: its one record, or every parked seat's. Inference
+/// thread.
 pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: []const u8) void {
     const hc = if (entry.prefix_cache) |*p| p else return;
     const xfm = arch_handle.trunk(entry.handle orelse return);
-    flushLiveDsv41(hc, xfm.arch_state.dsv41.model orelse return, why);
+    const m = xfm.arch_state.dsv41.model orelse return;
+    if (!m.serves_rows) return flushLiveDsv41(hc, m, why);
+    for (m.seats) |*seat| if (seat.holder == null and seat.req.state != null) {
+        const lent = dsv41_model.lend(m, &seat.req);
+        defer lent.end();
+        flushLiveDsv41(hc, m, why);
+    };
+}
+
+/// The seat a joined request over `prompt` runs (`dsv41_model.takeSeat`), chosen before its lookup: the one whose
+/// conversation the prompt continues furthest, else one that parks nothing, else the least recently used. A seat that
+/// parks another conversation gives it up with its record's points on SSD: the request may roll its state back to a
+/// prefix the two share, or start it over. With every seat held the request runs unseated, by name in the log.
+pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_model.Request, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits) void {
+    if (!m.serves_rows or m.seats.len == 0 or r.seat != null or r.state != null) return;
+    var views: [arch_seats.max]arch_seats.View = undefined;
+    const all = seatViews(self, m, prompt, has_tools, media_limits, &views);
+    const i = arch_seats.take(all) orelse
+        return log.info("[dsv41-prefix] every live seat is held ({d}): this request keeps no live record, and its next turn restores from the SSD tier\n", .{m.seats.len});
+    if (all[i].parked and all[i].reach == 0) {
+        const lent = dsv41_model.lend(m, &m.seats[i].req);
+        defer lent.end();
+        flushLiveDsv41(self, m, "another conversation takes the seat");
+    }
+    dsv41_model.takeSeat(m, r, i);
+    m.seats[i].turn = .{ .asked = prompt.len, .landed = all[i].reach };
+}
+
+/// Seat `i`'s record goes when the state it describes is gone (`state`: what the seat's conversation holds now): a
+/// tick that failed freed that state, and the record's points still share its point slots' arrays, which no line
+/// bills. Such a record can serve and flush nothing.
+pub fn dropOrphanRecord(self: *pc.HotPrefixCache, i: usize, state: ?*const model.State) void {
+    const live = &self.arch.dsv41.recs[i];
+    if (state) |st| {
+        if (!live.ready or live.state_id == st.id) return;
+    } else if (live.points.items.len == 0 and live.tokens.len == 0) return;
+    live.clear(self.allocator);
+}
+
+/// The model's seats as `arch_seats` chooses among them for a request over `prompt`.
+fn seatViews(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, views: *[arch_seats.max]arch_seats.View) []const arch_seats.View {
+    for (m.seats, views[0..m.seats.len], 0..) |*st, *v, i| {
+        const live = &self.arch.dsv41.recs[i];
+        v.* = .{ .held = st.holder != null, .parked = st.req.state != null, .used = st.used };
+        if (v.held) continue;
+        dropOrphanRecord(self, i, if (st.req.state) |*state| state else null);
+        const state = &(st.req.state orelse continue);
+        const idx = live.pickIn(state, prompt, has_tools, media_limits.ceilingFor(live.vision_key, live.media_start)) orelse continue;
+        const pos = live.points.items[idx].pos;
+        if (pos >= st.turn.ownFrom(live.pointBelow(st.turn.asked))) v.reach = pos;
+    }
+    return views[0..m.seats.len];
+}
+
+/// Admission takes the room of parked conversations: each one's record reaches SSD and its state is released, the least
+/// recently used first and the one `prompt` continues last, until `want` bytes went or none is parked. The bytes
+/// released.
+pub fn releaseSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64, prompt: []const u32, has_tools: bool) u64 {
+    var views: [arch_seats.max]arch_seats.View = undefined;
+    const spare = arch_seats.take(seatViews(self, m, prompt, has_tools, .{}, &views));
+    const own: ?usize = if (spare) |i| (if (views[i].reach > 0) i else null) else null;
+    var got: u64 = 0;
+    while (got < want) {
+        for (m.seats, views[0..m.seats.len]) |*st, *v| v.* = .{ .held = st.holder != null, .parked = st.req.state != null, .used = st.used };
+        const i = arch_seats.release(views[0..m.seats.len], own) orelse break;
+        const st = &m.seats[i];
+        got += seatBytes(self, m, i);
+        {
+            const lent = dsv41_model.lend(m, &st.req);
+            defer lent.end();
+            releaseLive(self, m, "admission");
+        }
+        dsv41_model.dropSeat(m, i);
+    }
+    return got;
+}
+
+/// What a parked seat holds: its state's buffers and its record's tokens. The record's points are the state's own slots.
+fn seatBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, i: usize) u64 {
+    const st = &m.seats[i];
+    if (st.holder != null) return 0;
+    const state = &(st.req.state orelse return 0);
+    return store.heldBytes(state) + @as(u64, self.arch.dsv41.recs[i].tokens.len) * @sizeOf(u32);
+}
+
+/// Every parked seat's bytes (`seatBytes`): what the model keeps for its conversations' next turns.
+pub fn seatsBytes(self: *pc.HotPrefixCache, m: *const dsv41_model.Model) u64 {
+    var bytes: u64 = 0;
+    for (0..m.seats.len) |i| bytes += seatBytes(self, m, i);
+    return bytes;
 }
 
 /// Writes the live record's points that are not on SSD yet, while the rows they lean on are still the state's own: all
@@ -877,10 +1006,9 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
 /// appends to it; a point a later prefill overwrote is no longer in the record. A record with images is written under
 /// its vision key, which hashes the pixels, so only a prompt with the same images restores past the first image row.
 pub fn flushLiveDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, why: []const u8) void {
-    // Joined rows keep no record: each point went to the tier as it was taken.
-    if (m.serves_rows) return;
+    // A joined request with no seat keeps no record: each point went to the tier as it was taken.
+    const live = liveFor(self, m) orelse return;
     const s = dsv41_model.stateStream(m);
-    const live = liveOf(self);
     const st = (model.currentState(m) catch |e| return log.err("[dsv41-prefix] live record not flushed: {s}\n", .{@errorName(e)})) orelse return;
     if (self.disk == null or !self.ssd_first or !live.ready or live.state_id != st.id) return;
     // A pixel key with no boundary proves nothing about where its rows begin (`diskTextLen`).

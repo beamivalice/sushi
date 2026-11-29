@@ -783,7 +783,30 @@ pub fn evictForSpace(self: *HotPrefixCache, idx: usize, reason: []const u8) void
     self.evictAt(idx, reason);
 }
 
-
+/// Gives up idle sessions until `want` bytes went or none is left: in eviction order (`lruIndexExcluding`), the one
+/// `prompt` shares the most tokens with last. The bytes released.
+pub fn releaseSessions(self: *HotPrefixCache, want: u64, prompt: []const u32, has_tools: bool, reason: []const u8) u64 {
+    var own: ?u64 = null;
+    var reach: usize = 0;
+    for (self.entries.items) |*e| {
+        if (e.checkout != null or e.has_tools != has_tools) continue;
+        const shared = std.mem.indexOfDiff(u32, e.tokens, prompt) orelse @min(e.tokens.len, prompt.len);
+        if (shared > reach) {
+            reach = shared;
+            own = e.last_used;
+        }
+    }
+    var got: u64 = 0;
+    for ([_]?u64{ own, null }) |spare| {
+        while (got < want) {
+            const idx = self.lruIndexExcluding(spare, null) orelse break;
+            got +|= self.entries.items[idx].kv_bytes;
+            self.evictForSpace(idx, reason);
+        }
+        if (spare == null) break;
+    }
+    return got;
+}
 
 /// False when nothing was evictable (every survivor is checked out) — the termination
 /// condition every budget loop needs, since `evictOneLru` is then a no-op.

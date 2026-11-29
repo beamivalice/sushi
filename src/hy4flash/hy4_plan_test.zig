@@ -393,12 +393,15 @@ fn appendHost(a: std.mem.Allocator, arr: mlx.mlx_array, out: *std.ArrayList(u8))
     });
 }
 
-/// The request's state as its next forward reads it, appended to `out`: every layer's blocks and stores, whole, and the
-/// drafter's handover.
+/// The request's state as its next forward reads it, appended to `out`: every layer's blocks whole, its stores' held
+/// rows (`hy4_contract.stateRead`), and the drafter's handover.
 fn appendState(a: std.mem.Allocator, m: anytype, out: *std.ArrayList(u8)) !void {
-    const hy4_model = @import("hy4_model.zig");
-    var arrays: [hy4_model.max_state_arrays]mlx.mlx_array = undefined;
-    for (m.req().state[0..m.config.layers]) |*st| for (hy4_model.stateArrays(st, &arrays)) |arr| try appendHost(a, arr, out);
+    var arrays = try @import("hy4_contract.zig").stateRead(a, m, m.req());
+    defer {
+        for (arrays.items) |x| _ = mlx.mlx_array_free(x);
+        arrays.deinit(a);
+    }
+    for (arrays.items) |arr| try appendHost(a, arr, out);
     if (m.req().last_hidden) |h| try appendHost(a, h, out);
 }
 
