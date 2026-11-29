@@ -922,6 +922,186 @@ test "tensor files on the vfs: a flipped byte in any block of a file, header, fi
     }
 }
 
+/// A sink that takes every tensor into bytes of its own, by key.
+const Taken = struct {
+    arena: std.heap.ArenaAllocator = .init(ta),
+    map: std.StringHashMapUnmanaged([]u8) = .empty,
+
+    fn deinit(self: *Taken) void {
+        self.arena.deinit();
+    }
+
+    fn sink(self: *Taken) vt.Sink {
+        return .{ .ctx = self, .dest = dest };
+    }
+
+    fn dest(ctx: *anyopaque, t: vt.Named) anyerror!?[]u8 {
+        const self: *Taken = @ptrCast(@alignCast(ctx));
+        const aa = self.arena.allocator();
+        var n: usize = itemSize(t.dtype);
+        for (t.shape) |d| n *= @intCast(d);
+        const out = try aa.alloc(u8, n);
+        try self.map.put(aa, try aa.dupe(u8, t.key), out);
+        return out;
+    }
+
+    fn expect(self: *const Taken, key: []const u8, arr: mlx.mlx_array) !void {
+        try mlx.check(mlx.mlx_array_eval(arr));
+        try testing.expectEqualSlices(u8, vt.bytesOf(arr) orelse return error.NoBytes, self.map.get(key) orelse return error.TestExpectedEqual);
+    }
+};
+
+/// Rows `[0, rows)` on axis 2 of a `[1, 2, n, 16]` bfloat16 array, as an array of its own.
+fn firstRows(whole: mlx.mlx_array, n: usize, rows: usize) !mlx.mlx_array {
+    try mlx.check(mlx.mlx_array_eval(whole));
+    const src = vt.bytesOf(whole) orelse return error.NoBytes;
+    const inner = 16 * 2;
+    const buf = try ta.alloc(u8, 2 * rows * inner);
+    defer ta.free(buf);
+    for (0..2) |o| @memcpy(buf[o * rows * inner ..][0 .. rows * inner], src[o * n * inner ..][0 .. rows * inner]);
+    const shape = [_]c_int{ 1, 2, @intCast(rows), 16 };
+    return mlx.mlx_array_new_data(buf.ptr, &shape, shape.len, .bfloat16);
+}
+
+test "tensor files on the vfs: a file's blocks are read in pack order, one read for each run of neighbours, into the bytes the sink names" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    const f = makeArray(&.{ 3, 4000 }, .float32, 5);
+    defer _ = mlx.mlx_array_free(f);
+    const k = makeArray(&.{ 1, 2, 1100, 16 }, .bfloat16, 6);
+    defer _ = mlx.mlx_array_free(k);
+    const k600 = try firstRows(k, 1100, 600);
+    defer _ = mlx.mlx_array_free(k600);
+    const maps = [_]?RowMap{ null, .{ .axis = 2 } };
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        _ = try vt.saveTensors(vfs, "a", &.{ .{ .key = "f", .arr = f }, .{ .key = "k", .arr = k600 } }, &.{}, &maps, .kv, s);
+        try vfs.writeBytes("other", .meta, "between the two files");
+        // The same conversation grown: its first two groups of rows are the blocks `a` wrote, the rest are new.
+        _ = try vt.saveTensors(vfs, "b", &.{ .{ .key = "f", .arr = f }, .{ .key = "k", .arr = k } }, &.{}, &maps, .kv, s);
+    }
+    // A fresh open: every block is hashed on this first read.
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    {
+        // `a`: its header, then three groups of two heads and one fixed block written one after another.
+        var got: Taken = .{};
+        defer got.deinit();
+        const before = vfs.pinned_reads.load(.monotonic);
+        _ = try vt.readInto(vfs, "a", arena.allocator(), got.sink());
+        try testing.expectEqual(@as(u64, 2), vfs.pinned_reads.load(.monotonic) - before);
+        try got.expect("f", f);
+        try got.expect("k", k600);
+    }
+    {
+        // `b`: its header, the two groups and the fixed block it shares with `a` (the group `a` ends on lies between
+        // them), and its own groups past `other`.
+        var got: Taken = .{};
+        defer got.deinit();
+        const before = vfs.pinned_reads.load(.monotonic);
+        _ = try vt.readInto(vfs, "b", arena.allocator(), got.sink());
+        try testing.expectEqual(@as(u64, 4), vfs.pinned_reads.load(.monotonic) - before);
+        try got.expect("f", f);
+        try got.expect("k", k);
+    }
+    // The arrays a load makes are filled the same way, a tensor at a time.
+    const before = vfs.pinned_reads.load(.monotonic);
+    var loaded = try loadMlx(vfs, "b");
+    defer loaded.deinit();
+    try testing.expectEqual(@as(u64, 4), vfs.pinned_reads.load(.monotonic) - before);
+}
+
+test "tensor files on the vfs: a planned read of two files takes its blocks a bounded step at a time, in pack order across both, and a flipped byte fails the step that reads it" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    const f = makeArray(&.{ 3, 4000 }, .float32, 5);
+    defer _ = mlx.mlx_array_free(f);
+    const k = makeArray(&.{ 1, 2, 1100, 16 }, .bfloat16, 6);
+    defer _ = mlx.mlx_array_free(k);
+    const maps = [_]?RowMap{.{ .axis = 2 }};
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        _ = try vt.saveTensors(vfs, "rows", &.{.{ .key = "k", .arr = k }}, &.{}, &maps, .kv, s);
+        _ = try vt.saveTensors(vfs, "fixed", &.{.{ .key = "f", .arr = f }}, &.{}, &.{}, .kv, s);
+    }
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    const group_bytes: u64 = 2 * 256 * 16 * 2;
+    {
+        // A budget under one block: each step is one group, however many sit right behind it.
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        _ = try r.add("rows", arena.allocator(), got.sink());
+        const whole = r.left;
+        for (1..5) |n| {
+            try testing.expect(try r.step(1000));
+            try testing.expectEqual(whole - n * group_bytes, r.left);
+        }
+        try testing.expect(!try r.step(1000));
+        try testing.expectEqual(@as(u64, 5), r.runs);
+        try got.expect("k", k);
+    }
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        var got: Taken = .{};
+        defer got.deinit();
+        var r = vt.Reader.init(vfs);
+        defer r.deinit();
+        // Planned in the other order than written: the read follows the pack.
+        _ = try r.add("fixed", arena.allocator(), got.sink());
+        _ = try r.add("rows", arena.allocator(), got.sink());
+        const whole = r.left;
+        try testing.expectEqual(@as(u64, 3 * 4000 * 4 + 2 * 1100 * 16 * 2), whole);
+        const before = vfs.pinned_reads.load(.monotonic);
+        // A budget of one group and a half: a step takes one group whole, never a part of the next.
+        try testing.expect(try r.step(group_bytes * 3 / 2));
+        try testing.expectEqual(whole - group_bytes, r.left);
+        var steps: usize = 2;
+        while (try r.step(group_bytes * 3 / 2)) steps += 1;
+        try testing.expectEqual(@as(u64, 0), r.left);
+        // Three whole groups, the fourth with the short fifth behind it, then the fixed tensor past the other file's
+        // header.
+        try testing.expectEqual(@as(usize, 5), steps);
+        try testing.expectEqual(@as(u64, 5), vfs.pinned_reads.load(.monotonic) - before);
+        try got.expect("f", f);
+        try got.expect("k", k);
+    }
+    // The third group's block, rotted: the steps before it land, the one that reads it fails as a load does.
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    const pf = try vfs.pinFile(ta, "rows");
+    const pl = pf.placed[2];
+    vfs.unpinFile(ta, pf, &.{});
+    try vfs.testFlipPlacedByte(pl);
+    var got: Taken = .{};
+    defer got.deinit();
+    var r = vt.Reader.init(vfs);
+    defer r.deinit();
+    _ = try r.add("rows", arena.allocator(), got.sink());
+    try testing.expect(try r.step(group_bytes));
+    try testing.expect(try r.step(group_bytes));
+    try testing.expectError(error.MlxError, r.step(group_bytes));
+}
+
 test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and rejects malformed headers/offsets" {
     const disk_format = @import("disk_format.zig");
 
@@ -970,4 +1150,135 @@ test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and 
     var past_end: [16]u8 = @splat(0);
     std.mem.writeInt(u64, past_end[0..8], 100, .little);
     try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &past_end));
+}
+
+test "Vfs.readRun: splits >1024 iovecs, skips middle zero-length slices, rejects off_t overflow and truncated-pack EOF" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    const payload_len: usize = 1500 * 4;
+    const payload = try ta.alloc(u8, payload_len);
+    defer ta.free(payload);
+    for (payload, 0..) |*b, i| b.* = @truncate(i *% 31 +% 7);
+
+    var pl: Vfs.Placed = undefined;
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        try vfs.writeBytes("blob", .kv, payload);
+        const pf = try vfs.pinFile(ta, "blob");
+        defer vfs.unpinFile(ta, pf, &.{});
+        try testing.expectEqual(@as(usize, 1), pf.placed.len);
+        pl = pf.placed[0];
+
+        // 1) >1024 iovecs (1500 slices of 4 bytes) with zero-length slices at start, middle, and end.
+        const out = try ta.alloc(u8, payload_len);
+        defer ta.free(out);
+        @memset(out, 0);
+        var dsts: std.ArrayList([]u8) = .empty;
+        defer dsts.deinit(ta);
+        try dsts.append(ta, out[0..0]);
+        for (0..1500) |i| {
+            if (i == 500 or i == 1024) try dsts.append(ta, out[0..0]);
+            try dsts.append(ta, out[i * 4 ..][0..4]);
+        }
+        try dsts.append(ta, out[0..0]);
+
+        const reads_before = vfs.pinned_reads.load(.monotonic);
+        try vfs.readRun(pl.pack, pl.off, dsts.items);
+        try testing.expect(vfs.pinned_reads.load(.monotonic) - reads_before >= 2);
+        try testing.expectEqualSlices(u8, payload, out);
+
+        // 2) at + bytes overflowing off_t must return error.VfsCorrupt BEFORE issuing preadv (never EINVAL).
+        var ov_buf: [8]u8 = undefined;
+        const max_off: u64 = @intCast(std.math.maxInt(std.c.off_t));
+        const reads_ov = vfs.pinned_reads.load(.monotonic);
+        try testing.expectError(error.VfsCorrupt, vfs.readRun(pl.pack, max_off - 4, &.{ov_buf[0..8]}));
+        try testing.expectEqual(reads_ov, vfs.pinned_reads.load(.monotonic));
+    }
+
+    // 3) Truncated pack EOF (rc == 0) must return error.VfsCorrupt.
+    const pack_path = try env.path("vfs/v/packs/{d}.pack", .{pl.pack});
+    defer ta.free(pack_path);
+    {
+        const f = try std.Io.Dir.openFileAbsolute(tio, pack_path, .{ .mode = .read_write });
+        defer f.close(tio);
+        try f.setLength(tio, pl.off + payload_len / 2);
+    }
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    const trunc_out = try ta.alloc(u8, payload_len);
+    defer ta.free(trunc_out);
+    try testing.expectError(error.VfsCorrupt, vfs.readRun(pl.pack, pl.off, &.{trunc_out}));
+}
+
+test "tensor files on the vfs: Reader handles deduped shared extents into two distinct destinations and cleans up atomically on add failure" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+
+    const a = makeArray(&.{ 3, 256 }, .float32, 17);
+    defer _ = mlx.mlx_array_free(a);
+    const b = makeArray(&.{ 2, 128 }, .float32, 29);
+    defer _ = mlx.mlx_array_free(b);
+    {
+        var vfs = try Vfs.open(ta, tio, vroot, .{});
+        defer vfs.close();
+        _ = try vt.saveTensors(vfs, "dup_a", &.{.{ .key = "t", .arr = a }}, &.{}, &.{}, .kv, s);
+        _ = try vt.saveTensors(vfs, "dup_b", &.{.{ .key = "t", .arr = a }}, &.{}, &.{}, .kv, s);
+        _ = try vt.saveTensors(vfs, "two", &.{ .{ .key = "t0", .arr = a }, .{ .key = "t1", .arr = b } }, &.{}, &.{}, .kv, s);
+    }
+
+    var vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    // Verify dup_a and dup_b actually deduplicated to the same pack extent.
+    {
+        const pfa = try vfs.pinFile(ta, "dup_a");
+        defer vfs.unpinFile(ta, pfa, &.{});
+        const pfb = try vfs.pinFile(ta, "dup_b");
+        defer vfs.unpinFile(ta, pfb, &.{});
+        try testing.expectEqual(pfa.placed[0].pack, pfb.placed[0].pack);
+        try testing.expectEqual(pfa.placed[0].off, pfb.placed[0].off);
+    }
+
+    var arena = std.heap.ArenaAllocator.init(ta);
+    defer arena.deinit();
+    var got_a: Taken = .{};
+    defer got_a.deinit();
+    var got_b: Taken = .{};
+    defer got_b.deinit();
+    var r = vt.Reader.init(vfs);
+    defer r.deinit();
+    _ = try r.add("dup_a", arena.allocator(), got_a.sink());
+    _ = try r.add("dup_b", arena.allocator(), got_b.sink());
+    const items_before_fail = r.items.items.len;
+    const left_before_fail = r.left;
+
+    // A failing sink on `add` must roll back BOTH queued items and pinned sources atomically.
+    const FailOnSecond = struct {
+        calls: usize = 0,
+        buf: [3 * 256 * 4]u8 = undefined,
+        fn dest(ctx: *anyopaque, _: vt.Named) anyerror!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) return &self.buf;
+            return error.InjectedSinkFailure;
+        }
+    };
+    var failing: FailOnSecond = .{};
+    try testing.expectError(error.InjectedSinkFailure, r.add("two", arena.allocator(), .{ .ctx = &failing, .dest = FailOnSecond.dest }));
+    try testing.expectEqual(@as(usize, 2), r.sources.items.len);
+    try testing.expectEqual(items_before_fail, r.items.items.len);
+    try testing.expectEqual(left_before_fail, r.left);
+
+    while (try r.step(std.math.maxInt(u64))) {}
+    try got_a.expect("t", a);
+    try got_b.expect("t", a);
 }

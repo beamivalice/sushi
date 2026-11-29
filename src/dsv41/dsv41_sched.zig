@@ -1023,6 +1023,21 @@ pub fn parkState(slot: *Slot) void {
     }
 }
 
+/// The restore has reads left that call nothing of the model (`sched.restorePause`): the lend goes, the seat stays.
+pub fn restorePause(slot: *Slot, xfm: *Trunk) void {
+    const dsv = xfm.arch_state.dsv41.model orelse return;
+    if (!dsv.serves_rows) return;
+    std.debug.assert(dsv.bound == slotRequest(slot));
+    dsv41_model.unbindRows(dsv, null);
+}
+
+pub fn restoreResume(slot: *Slot, xfm: *Trunk) void {
+    const dsv = xfm.arch_state.dsv41.model orelse return;
+    if (!dsv.serves_rows) return;
+    std.debug.assert(dsv.bound == null);
+    _ = dsv41_model.lendFor(dsv, slotRequest(slot));
+}
+
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
 /// On a cold miss (`slot.cache.step == 0`), any evicted seat state (or pre-lookup reserve) is reset and trimmed before
 /// `syncParked` lets `.parked` drop it; on a hit (`slot.cache.step > 0`) on Cooler, shrinks or resizes the stores to the

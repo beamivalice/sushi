@@ -638,7 +638,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, null, @intFromPtr(slot_c), false, &.{});
+        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
         arch_sched.restoreEnd(slot_c, xfm);
 
         try testing.expectEqual(point1, lookup.matched);
@@ -746,7 +746,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         try static_bill.admit(slot_b);
         const target = arch_sched.restoreTarget(slot_b, xfm) orelse return error.TestUnexpectedResult;
         const r_b = slot_b.request.?.as(.dsv41).?;
-        const res = try hc.lookupImpl(&slot_b.cache, &slot_b.moe_seq_offset, target.rec, xfm.s, slot_b.full_prompt, slot_b.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_b), false, &.{});
+        const res = try hc.lookupImpl(&slot_b.cache, &slot_b.moe_seq_offset, target.rec, xfm.s, slot_b.full_prompt, slot_b.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_b), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_b.cache.step == res.matched);
         arch_sched.restoreEnd(slot_b, xfm);
         try testing.expect(slot_b.cache.step > 0);
@@ -777,7 +777,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
         const r_c = slot_c.request.?.as(.dsv41).?;
-        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{});
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
         try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched and slot_c.moe_seq_offset == res.matched);
 
         mlx.fault.arm(1);

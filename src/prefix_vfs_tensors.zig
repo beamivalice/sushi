@@ -9,7 +9,8 @@
 //! Every segment is tagged `(tensor | axis + 1 << 24, group or part)`, so a load needs no row map: the file says how to
 //! put itself back. `loadTensors` pins the file, releases the VFS lock, checks each block's XXH3 hash, and scatters block
 //! bytes directly into Cooler `metal.Buffer` tensors or MLX arrays via `safetensors.zig` without reconstructing any
-//! safetensors byte stream or calling `mlx_load_safetensors_reader`.
+//! safetensors byte stream or calling `mlx_load_safetensors_reader`. Blocks are read in pack order, each run of
+//! neighbours in one read straight into its destinations (`Reader`).
 
 const std = @import("std");
 const xxh3 = @import("xxh3.zig");
@@ -361,7 +362,7 @@ const Entry = struct {
     }
 };
 
-/// Validated row-tensor geometry shared by `Decoded.tensorBytes` and `fillEntry`.
+/// Validated row-tensor geometry shared by `Decoded.tensorBytes` and `queueEntry`.
 const RowLayout = struct { rows: usize, outer: usize, inner_bytes: usize, run_unit: usize };
 
 fn rowLayout(e: *const Entry) !RowLayout {
@@ -504,7 +505,15 @@ fn loadPinned(src: *Source, s: mlx.mlx_stream) !Loaded {
         src: *Source,
         e: *const Entry,
         fn run(ctx: @This(), dst: []u8) anyerror!void {
-            try fillEntry(ctx.src.vfs, ctx.src.pf, ctx.src.checked, ctx.e, dst);
+            var items: std.ArrayList(Item) = .empty;
+            defer items.deinit(ctx.src.vfs.allocator);
+            var dsts: std.ArrayList([]u8) = .empty;
+            defer dsts.deinit(ctx.src.vfs.allocator);
+            try queueEntry(&items, ctx.src.vfs.allocator, ctx.src, ctx.e, dst);
+            std.mem.sort(Item, items.items, {}, Item.before);
+            var at: usize = 0;
+            var bad: usize = 0;
+            while (at < items.items.len) at = try readRunOf(ctx.src.vfs, &dsts, items.items, at, std.math.maxInt(u64), &bad);
         }
     };
     for (src.entries) |*e| {
@@ -532,14 +541,198 @@ pub fn readInto(vfs: *Vfs, path: []const u8, aa: Allocator, sink: Sink) ![]const
 }
 
 fn readIntoOr(vfs: *Vfs, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
-    const src = try Source.open(vfs, path);
-    defer src.close();
-    try sink.begin(src.meta);
-    for (src.entries) |*e| if (try sink.take(e.named(), e.nbytes)) |out| try fillEntry(src.vfs, src.pf, src.checked, e, out);
-    const meta = try aa.alloc(MetaPair, src.meta.len);
-    for (src.meta, meta) |m, *d| d.* = .{ .key = try aa.dupe(u8, m.key), .value = try aa.dupe(u8, m.value) };
+    var r = Reader.init(vfs);
+    defer r.deinit();
+    const meta = try r.addOr(path, aa, sink);
+    while (try r.stepOr(std.math.maxInt(u64))) {}
     return meta;
 }
+
+/// One block's read: `outer` runs of `run` bytes, one after another in pack `pack` from `off`, each landing `stride`
+/// bytes past the last from `base` (a row block's heads; a fixed block is one run).
+const Item = struct {
+    pack: u32,
+    off: u64,
+    base: [*]u8,
+    run: usize,
+    outer: usize,
+    stride: usize,
+    xxh: u64,
+    /// Where a matched hash is recorded; null for a block this process already read whole or wrote.
+    checked: ?*bool,
+    src: *const Source,
+
+    fn bytes(it: Item) u64 {
+        return @as(u64, it.run) * it.outer;
+    }
+
+    fn before(_: void, a: Item, b: Item) bool {
+        if (a.pack != b.pack) return a.pack < b.pack;
+        if (a.off != b.off) return a.off < b.off;
+        return @intFromPtr(a.base) < @intFromPtr(b.base);
+    }
+};
+
+/// Queues the reads of entry `e`'s blocks, which put its bytes into `out` in file order (a row tensor's runs back at
+/// each outer index).
+fn queueEntry(items: *std.ArrayList(Item), allocator: Allocator, src: *Source, e: *const Entry, out: []u8) !void {
+    if (out.len != e.nbytes) return error.VfsCorrupt;
+    const placed = src.pf.placed;
+    try items.ensureUnusedCapacity(allocator, e.blocks.items.len);
+    var prev: ?u32 = null;
+    if (e.code == 0) {
+        var off: usize = 0;
+        for (e.blocks.items) |bi| {
+            const pl = placed[bi];
+            if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
+            prev = pl.group;
+            if (pl.len > e.nbytes - off) return error.VfsCorrupt;
+            if (pl.len > 0) items.appendAssumeCapacity(.{ .pack = pl.pack, .off = pl.off, .base = out[off..].ptr, .run = pl.len, .outer = 1, .stride = 0, .xxh = pl.xxh, .checked = if (pl.verified) null else &src.checked[bi], .src = src });
+            off += pl.len;
+        }
+        if (off != e.nbytes) return error.VfsCorrupt;
+        return;
+    }
+    const rl = try rowLayout(e);
+    var at: usize = 0;
+    for (e.blocks.items) |bi| {
+        const pl = placed[bi];
+        if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
+        prev = pl.group;
+        if (pl.len == 0 or pl.len % rl.run_unit != 0) return error.VfsCorrupt;
+        const n = pl.len / rl.run_unit;
+        if (n > rl.rows - at) return error.VfsCorrupt;
+        items.appendAssumeCapacity(.{ .pack = pl.pack, .off = pl.off, .base = out[at * rl.inner_bytes ..].ptr, .run = n * rl.inner_bytes, .outer = rl.outer, .stride = rl.rows * rl.inner_bytes, .xxh = pl.xxh, .checked = if (pl.verified) null else &src.checked[bi], .src = src });
+        at += n;
+    }
+    if (at != rl.rows) return error.VfsCorrupt;
+}
+
+/// Reads the blocks of `items` (sorted by `Item.before`) from `at` on that sit one after another in their pack, in one
+/// `Vfs.readRun`, and checks each against its hash: the first block whatever its size, then those that fit in
+/// `max_bytes`. Returns the index after the last block read; on an error `bad` is the block it is about. The blocks'
+/// destinations are disjoint: a block is hashed where it landed, after the whole run is read.
+fn readRunOf(vfs: *Vfs, dsts: *std.ArrayList([]u8), items: []const Item, at: usize, max_bytes: u64, bad: *usize) !usize {
+    dsts.clearRetainingCapacity();
+    bad.* = at;
+    const first = items[at];
+    var end = first.off;
+    var bytes: u64 = 0;
+    var j = at;
+    while (j < items.len) : (j += 1) {
+        const it = items[j];
+        if (it.pack != first.pack or it.off != end) break;
+        if (j > at and it.bytes() > max_bytes -| bytes) break;
+        try dsts.ensureUnusedCapacity(vfs.allocator, it.outer);
+        for (0..it.outer) |o| dsts.appendAssumeCapacity((it.base + o * it.stride)[0..it.run]);
+        end = std.math.add(u64, end, it.bytes()) catch {
+            bad.* = j;
+            return error.VfsCorrupt;
+        };
+        bytes += it.bytes();
+    }
+    try vfs.readRun(first.pack, first.off, dsts.items);
+    for (items[at..j], at..) |it, i| {
+        const checked = it.checked orelse continue;
+        var h: xxh3.Stream = .{};
+        for (0..it.outer) |o| h.update((it.base + o * it.stride)[0..it.run]);
+        if (h.final() != it.xxh) {
+            bad.* = i;
+            return error.VfsCorrupt;
+        }
+        checked.* = true;
+    }
+    return j;
+}
+
+/// Tensor files read into the bytes their sinks name with no array made, every block of every file in pack order: a run
+/// of blocks that sit one after another on the volume is one read, straight into its destinations, which the sinks
+/// keep disjoint. `add` pins a file and reads its header alone; `step` then reads a bounded part, so a caller may leave
+/// between two steps and come back. The files stay pinned until `deinit`.
+pub const Reader = struct {
+    vfs: *Vfs,
+    sources: std.ArrayList(*Source) = .empty,
+    items: std.ArrayList(Item) = .empty,
+    dsts: std.ArrayList([]u8) = .empty,
+    at: usize = 0,
+    sorted: bool = false,
+    /// Bytes still to read.
+    left: u64 = 0,
+    /// Runs read so far: a run is one read call unless it passes what one call takes (`Vfs.readRun`).
+    runs: u64 = 0,
+    /// The file of the block a step failed on.
+    failed: ?[]const u8 = null,
+
+    pub fn init(vfs: *Vfs) Reader {
+        return .{ .vfs = vfs };
+    }
+
+    /// Unpins the files; the blocks whose hash matched are trusted from here on.
+    pub fn deinit(self: *Reader) void {
+        const a = self.vfs.allocator;
+        for (self.sources.items) |src| src.close();
+        self.sources.deinit(a);
+        self.items.deinit(a);
+        self.dsts.deinit(a);
+    }
+
+    /// Pins the file `path` and queues the read of each tensor `sink` takes; its metadata, in `aa`. Before the first
+    /// `step`. A file that does not parse raises `error.MlxError`.
+    pub fn add(self: *Reader, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+        return self.addOr(path, aa, sink) catch |e| loadError(path, e);
+    }
+
+    fn addOr(self: *Reader, path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
+        std.debug.assert(self.at == 0);
+        const a = self.vfs.allocator;
+        try self.sources.ensureUnusedCapacity(a, 1);
+        const src = try Source.open(self.vfs, path);
+        errdefer src.close();
+        const from = self.items.items.len;
+        // A file that fails half queued leaves none of its reads or pins behind.
+        errdefer self.items.shrinkRetainingCapacity(from);
+        try sink.begin(src.meta);
+        for (src.entries) |*e| if (try sink.take(e.named(), e.nbytes)) |out| try queueEntry(&self.items, a, src, e, out);
+        const meta = try aa.alloc(MetaPair, src.meta.len);
+        for (src.meta, meta) |m, *d| d.* = .{ .key = try aa.dupe(u8, m.key), .value = try aa.dupe(u8, m.value) };
+        self.sources.appendAssumeCapacity(src);
+        for (self.items.items[from..]) |it| self.left += it.bytes();
+        self.sorted = false;
+        return meta;
+    }
+
+    /// Reads the next blocks in pack order: one whatever its size, then those that fit in `max_bytes`. False once
+    /// every queued block is read. A block that fails its hash raises `error.MlxError`.
+    pub fn step(self: *Reader, max_bytes: u64) !bool {
+        return self.stepOr(max_bytes) catch |e| loadError(self.failed orelse "a planned read", e);
+    }
+
+    fn stepOr(self: *Reader, max_bytes: u64) !bool {
+        const items = self.items.items;
+        if (!self.sorted) {
+            std.mem.sort(Item, items, {}, Item.before);
+            self.sorted = true;
+        }
+        var budget = max_bytes;
+        var took = false;
+        while (self.at < items.len) {
+            if (took and items[self.at].bytes() > budget) break;
+            var bad: usize = self.at;
+            const end = readRunOf(self.vfs, &self.dsts, items, self.at, budget, &bad) catch |e| {
+                self.failed = items[bad].src.path;
+                return e;
+            };
+            self.runs += 1;
+            var read: u64 = 0;
+            for (items[self.at..end]) |it| read += it.bytes();
+            self.at = end;
+            self.left -= read;
+            budget -|= read;
+            took = true;
+        }
+        return self.at < items.len;
+    }
+};
 
 /// `readInto` for a tensor file held in memory as its safetensors bytes.
 pub fn readBytesInto(bytes: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
@@ -553,6 +746,7 @@ pub fn readBytesInto(bytes: []const u8, aa: Allocator, sink: Sink) ![]const Meta
 const Source = struct {
     vfs: *Vfs,
     arena: std.heap.ArenaAllocator,
+    path: []const u8,
     pf: Vfs.PinnedFile,
     checked: []bool,
     head: []u8,
@@ -566,9 +760,10 @@ const Source = struct {
         errdefer if (pinned) vfs.unpinFile(a, pf, &.{});
         const self = try a.create(Source);
         errdefer a.destroy(self);
-        self.* = .{ .vfs = vfs, .arena = .init(a), .pf = pf, .checked = &.{}, .head = &.{}, .entries = &.{} };
+        self.* = .{ .vfs = vfs, .arena = .init(a), .path = &.{}, .pf = pf, .checked = &.{}, .head = &.{}, .entries = &.{} };
         errdefer self.arena.deinit();
         const aa = self.arena.allocator();
+        self.path = try aa.dupe(u8, path);
         self.checked = try aa.alloc(bool, pf.placed.len);
         @memset(self.checked, false);
         const tags = try aa.alloc(u32, pf.placed.len);
@@ -598,50 +793,6 @@ fn readChecked(vfs: *Vfs, pl: Vfs.Placed, dst: []u8, checked: *bool) !void {
     if (pl.verified) return;
     if (xxh3.hash(dst) != pl.xxh) return error.VfsCorrupt;
     checked.* = true;
-}
-
-/// Entry `e`'s bytes gathered from its blocks into `out` in file order (a row tensor's runs scattered back per outer
-/// index, as `tensorBytes` does).
-fn fillEntry(vfs: *Vfs, pf: Vfs.PinnedFile, checked: []bool, e: *const Entry, out: []u8) !void {
-    if (out.len != e.nbytes) return error.VfsCorrupt;
-    if (e.code == 0) {
-        var off: usize = 0;
-        var prev: ?u32 = null;
-        for (e.blocks.items) |bi| {
-            const pl = pf.placed[bi];
-            if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
-            prev = pl.group;
-            if (pl.len > e.nbytes - off) return error.VfsCorrupt;
-            try readChecked(vfs, pl, out[off..][0..pl.len], &checked[bi]);
-            off += pl.len;
-        }
-        if (off != e.nbytes) return error.VfsCorrupt;
-        return;
-    }
-    const rl = try rowLayout(e);
-    var at: usize = 0;
-    var prev: ?u32 = null;
-    for (e.blocks.items) |bi| {
-        const pl = pf.placed[bi];
-        if (prev != null and pl.group <= prev.?) return error.VfsCorrupt;
-        prev = pl.group;
-        if (pl.len == 0 or pl.len % rl.run_unit != 0) return error.VfsCorrupt;
-        const n = pl.len / rl.run_unit;
-        if (n > rl.rows - at) return error.VfsCorrupt;
-        const run = n * rl.inner_bytes;
-        var h: xxh3.Stream = .{};
-        for (0..rl.outer) |o| {
-            const d = out[(o * rl.rows + at) * rl.inner_bytes ..][0..run];
-            try vfs.readPlaced(pl, o * run, d);
-            if (!pl.verified) h.update(d);
-        }
-        if (!pl.verified) {
-            if (h.final() != pl.xxh) return error.VfsCorrupt;
-            checked[bi] = true;
-        }
-        at += n;
-    }
-    if (at != rl.rows) return error.VfsCorrupt;
 }
 
 fn loadError(path: []const u8, err: anyerror) anyerror {

@@ -260,7 +260,8 @@ pub fn rollbackLive(
 }
 
 /// The SSD arm for the arch's restore target. Null falls back to the cold path: an arch with a state never
-/// restores through the dense chunks.
+/// restores through the dense chunks. `stepped`: an arch that reads a point in place (`planDiskRestore`) plans the
+/// restore and leaves it pending on `hc`; any other restores whole.
 pub fn restoreDisk(
     hc: *pc.HotPrefixCache,
     d: *kv_disk_cache.DiskTier,
@@ -272,10 +273,14 @@ pub fn restoreDisk(
     media_limits: kv_disk_cache.MediaLimits,
     dflash_target: ?pc.DflashTarget,
     st: mlx.mlx_stream,
+    stepped: bool,
 ) ?pc.LookupResult {
     switch (s) {
         inline else => |p, t| {
             if (comptime isVoid(@TypeOf(p))) unreachable;
+            if (comptime @hasDecl(P(t), "planDiskRestore")) {
+                if (stepped) return P(t).planDiskRestore(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits);
+            }
             return P(t).restoreDisk(hc, d, p, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, st);
         },
     }

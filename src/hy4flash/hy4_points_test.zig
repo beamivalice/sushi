@@ -92,7 +92,7 @@ const Rig = struct {
         var target = try KVCache.initWithConfig(testing.allocator, r.m.config.layers, .engine_default);
         defer target.deinit();
         var off: usize = 0;
-        return r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, prompt, false, 0, null, &.{}, null, null, null, false, &.{});
+        return r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, prompt, false, 0, null, &.{}, null, null, null, false, &.{}, .whole);
     }
 };
 
@@ -437,14 +437,44 @@ test "hy4 points: a restore from SSD reads the point's files straight into the r
             const res = prefix.restoreDisk(&rr.hc, &rr.hc.disk.?, rr.m, &target, 0, prompt, false, .{}, null, rr.es) orelse return error.TestNoDiskRestore;
             try testing.expectEqual(want, res.matched);
         }
+
+        /// The same restore planned, read a few blocks a step, and installed; `leave`: its request leaves after the
+        /// first step instead, which empties the state and blames no entry.
+        fn stepped(rr: *Rig, prompt: []const u32, want: usize, leave: bool) !void {
+            const tier = &rr.hc.disk.?;
+            var target = try KVCache.initWithConfig(testing.allocator, rr.m.config.layers, .engine_default);
+            defer target.deinit();
+            const planned = prefix.planDiskRestore(&rr.hc, tier, rr.m, &target, 0, prompt, false, .{}) orelse return error.TestNoDiskRestore;
+            try testing.expect(planned.pending and rr.hc.pending_restore != null);
+            var off: usize = 0;
+            try testing.expect(try rr.hc.stepRestore(4096));
+            if (leave) {
+                try testing.expect(rr.hc.finishRestore(&off, error.Cancelled) == null);
+                try testing.expectEqual(@as(usize, 0), rr.m.req().pos);
+                for (tier.entries.items) |*e| try testing.expect(!e.poisoned);
+                return;
+            }
+            var steps: usize = 2;
+            while (try rr.hc.stepRestore(4096)) steps += 1;
+            try testing.expect(steps > 2);
+            const res = rr.hc.finishRestore(&off, null) orelse return error.TestNoDiskRestore;
+            try testing.expectEqual(want, res.matched);
+            try testing.expectEqual(want, off);
+            try testing.expect(rr.hc.pending_restore == null);
+        }
     };
     var asks: [points.len]u64 = @splat(0);
-    for (points, &cold, &asks) |p, *c, *n| {
+    for ([_]u8{ 0, 1, 2 }) |how| for (points, &cold, &asks) |p, *c, *n| {
         // Over a state run past the point.
         _ = mlx.mlx_array_free(try m.forwardReadout(ids[m.req().pos .. m.req().pos + 30], .none));
+        if (how == 2) {
+            // A restore its request left, then the same restore whole: the tier is as it was.
+            n.* += try closedAsks(Restore.stepped, .{ &r, ids[0 .. p + 41], p, true });
+            try m.reserveFor(reach);
+        }
         // Nothing beside the state, wide phases included: the state was reserved at the reach (D61).
         const made = core.stats().asks;
-        n.* = try closedAsks(Restore.disk, .{ &r, ids[0 .. p + 41], p });
+        n.* += if (how == 1) try closedAsks(Restore.stepped, .{ &r, ids[0 .. p + 41], p, false }) else try closedAsks(Restore.disk, .{ &r, ids[0 .. p + 41], p });
         try testing.expectEqual(made, core.stats().asks);
         try testing.expectEqual(p, m.req().pos);
         var got: std.ArrayList(u8) = .empty;
@@ -457,7 +487,7 @@ test "hy4 points: a restore from SSD reads the point's files straight into the r
         const step = try logitsOf(&r.o, m, ids[p + 40 .. p + 41]);
         defer a.free(step);
         try testing.expectEqualSlices(f32, c.step, step);
-    }
+    };
     errdefer std.debug.print("[hy4-points] a restore from SSD asked the closed pool {d} times at 512, {d} at 602\n", .{ asks[0], asks[1] });
     try testing.expectEqualSlices(u64, &@as([points.len]u64, @splat(0)), &asks);
 }

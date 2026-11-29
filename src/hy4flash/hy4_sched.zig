@@ -1036,6 +1036,21 @@ fn syncAndTrim() void {
     mlx.engine.trim();
 }
 
+/// The restore has reads left that call nothing of the model (`sched.restorePause`): the lend goes, the seat stays.
+pub fn restorePause(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
+    const m = xfm.arch_state.hy4flash.model orelse return;
+    if (!m.serves_requests) return;
+    std.debug.assert(m.bound == slotRequest(slot));
+    m.unbind(null);
+}
+
+pub fn restoreResume(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
+    const m = xfm.arch_state.hy4flash.model orelse return;
+    if (!m.serves_requests) return;
+    std.debug.assert(m.bound == null);
+    _ = m.lendFor(slotRequest(slot));
+}
+
 pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
     const m = xfm.arch_state.hy4flash.model orelse return;
     if (m.serves_requests) std.debug.assert(m.bound == slotRequest(slot));

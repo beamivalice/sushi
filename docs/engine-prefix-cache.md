@@ -208,9 +208,27 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   Its off-grid points (prompt end, thought) are not written through; `flushLiveDsv41` writes them when the state is about to
   be lost (handover, unload, 300 s idle, shutdown). A crash restores from the last grid point. Hy4-Flash's record
   does the same; both write through `live_points` (`write`, `releaseOffGrid`, `flush`), the arch giving only how a point
-  captures and the rows marker it needs. Hy4-Flash reads a point back with no array made (`DiskTier.restorePointInto`):
-  each tensor of the point's file and of its row segments goes straight into the state block its caller names, at the
-  row it starts from, so a restore at any depth stages nothing beside the state.
+  captures and the rows marker it needs. Hy4-Flash, and DeepSeek on Sushi Cooler, read a point back with no array made
+  (`DiskTier.beginPoint`): each tensor of the point's file and of its row segments goes straight into the state
+  block its caller names, at the row it starts from, so a restore at any depth stages nothing beside the state.
+- <a id="restore-in-parts"></a>**That restore is three parts, and a served one pauses between its reads**
+  (`DiskTier.beginPoint`, `PointJob.step`, `endPoint`; `planDiskRestore` and `DiskJob` in `hy4_prefix.zig` and
+  `dsv41_prefix.zig`). The plan readies the state (`restoreBegin`), names every destination (`restoreDest`) and pins
+  the files; a step reads a bounded part in [pack order](#pack-order-reads), writing only the bytes the plan named
+  and calling nothing of the model; the end installs
+  (`restoreEnd`) and records what the request stands on. A lookup asked for `DiskArm.stepped` leaves the planned
+  restore on the cache (`HotPrefixCache.pending_restore`, `LookupResult.pending`), and the scheduler steps it a unit
+  at a time ([server-lifecycle](server-lifecycle.md#restore-units)); `DiskArm.whole` runs the three in the lookup.
+  - The files stay pinned from the plan to the end, so what was planned is read whatever the tier commits
+    between two steps, and the byte budget neither evicts nor cuts the entry while it is read (`DiskTier.restoring`,
+    in `gcToBudget` and `enforceBudget`). The entry is found again by id at the end:
+    one a cap change or an invalidation still took, or one poisoned meanwhile, does not install
+    (`DiskCacheNoCheckpoint`), and the lookup runs again past the SSD tier (`DiskArm.off`).
+  - A restore that does not install leaves the state empty, as a whole one that fails does; one its request left
+    (`error.Cancelled`) blames no entry.
+  - Guards: `a restore from SSD reads the point's files straight into the request's state` (whole, stepped and
+    left, `hy4_points_test.zig`), `a turn restored from the SSD tier beside a decoding request`
+    (`cooler_held_requests_test.zig`).
 - **With both tiers on, a flushed ringed entry keeps only its newest two ring checkpoints in RAM**
   (`RING_CHECKPOINT_RAM_KEEP`, `releaseRingCpsToDisk` at the end of every `flushPendingDisk`): each older one the SSD
   tier holds a ring file for (`DiskTier.ringPointsHeld`: an unpoisoned entry whose tokens agree through the point) leaves
@@ -747,6 +765,17 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   short block fails that load cleanly as `MlxError`. Guards: `a flipped byte in any block of a file ... refuses its load`,
   `a load reads its blocks with no layer lock held` (`prefix_vfs_tensors_test.zig`), `a rotted tensor block of an SSD
   chunk refuses the restore` (`prefix_cache_index_test.zig`).
+- <a id="pack-order-reads"></a>**A file's blocks are read in pack order, one read for each run of neighbours**
+  (`prefix_vfs_tensors.Reader`, `Vfs.readRun`). Each block's read is queued with where its bytes land (a row block's
+  heads each at their rows), the queue is sorted by pack and offset, and the blocks that sit one after another on
+  the volume are one `preadv` straight into their destinations (a run past 1024 destinations or 1 GiB takes a call
+  for each such part): no staging copy, and a block is checked against its hash where it landed, so the sinks keep
+  their destinations disjoint. `loadTensors` plans a tensor at a time. `readInto` and a planned read (`Reader.add`, then
+  `step`) plan every tensor of every file added, so a restore point's own file and its row segments are one pass
+  over the packs (`DiskTier.planPoint`). A read per block and per outer index, in tensor order, was a syscall count
+  that bounded the restore far below the volume: the file of the guard below took 8 reads where it now takes 2.
+  `Vfs.pinned_reads` counts the calls. Guards: `a file's blocks are read in pack order`, `a planned read of two
+  files takes its blocks a bounded step at a time` (`prefix_vfs_tensors_test.zig`).
 - **A file's token rows are stored by absolute position** (`NamedTensor.rows`, 256-token groups): a rewrite stores its
   header and the groups the old file did not hold whole, a rewrite of identical bytes stores nothing. The save sites:
   - a KV chunk (and GLM's latent chunk): axis 2 from `c0`; a ring file: axis 2 from `pos - rows`;

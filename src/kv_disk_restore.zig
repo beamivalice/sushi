@@ -401,7 +401,7 @@ pub fn restoreCheckpointInto(
     return cp;
 }
 
-/// Where a point's arrays are read (`restorePointInto`): for array `field` (0 a snapshot layer's `conv`, 1 its `ssm`)
+/// Where a point's arrays are read (`beginPoint`): for array `field` (0 a snapshot layer's `conv`, 1 its `ssm`)
 /// of snapshot layer `li`, the bytes that `t` fills from the array's row `row` on, exactly its size, or null to pass
 /// it over.
 pub const PointSink = struct {
@@ -409,9 +409,42 @@ pub const PointSink = struct {
     dest: *const fn (ctx: *anyopaque, li: usize, field: u1, row: usize, t: vt.Named) anyerror!?[]u8,
 };
 
-/// `restoreCheckpointInto` with no array made: the point's arrays are read straight into the bytes `sink` names, a
-/// growing array's rows from the entry's row segments and the point's own file each at their rows.
-pub fn restorePointInto(self: *DiskTier, cache: *KVCache, idx: usize, cp_pos: u32, n_layers: usize, sink: PointSink, s: mlx.mlx_stream) !void {
+/// `restoreCheckpointInto` with no array made, in three parts, for a caller that may leave between its reads:
+/// `beginPoint` names every destination (`sink`: a growing array's rows from the entry's row segments and the point's
+/// own file each at their rows) and plans the reads, each `step` reads a bounded part in pack order, and `endPoint`
+/// installs the entry's rows. The point's files stay pinned until `deinit`, so what is planned is read whatever the tier
+/// commits or evicts meanwhile; the entry itself is found again by id at the end.
+pub const PointJob = struct {
+    tier: *DiskTier,
+    id: u64,
+    pos: u32,
+    arena: std.heap.ArenaAllocator,
+    reader: vt.Reader,
+    read: PointRead,
+    /// What the plan queued, for the restore's debug line.
+    bytes: u64 = 0,
+
+    /// Reads the next planned blocks, at least one and then what fits in `max_bytes`; false once all are read.
+    pub fn step(job: *PointJob, max_bytes: u64) !bool {
+        return job.reader.step(max_bytes);
+    }
+
+    pub fn bytesLeft(job: *const PointJob) u64 {
+        return job.reader.left;
+    }
+
+    pub fn deinit(job: *PointJob) void {
+        const a = job.tier.allocator;
+        if (job.tier.restoring) |r| if (r.id == job.id and r.pos == job.pos) {
+            job.tier.restoring = null;
+        };
+        job.reader.deinit();
+        job.arena.deinit();
+        a.destroy(job);
+    }
+};
+
+pub fn beginPoint(self: *DiskTier, idx: usize, cp_pos: u32, n_layers: usize, sink: PointSink, s: mlx.mlx_stream) !*PointJob {
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
     const had_error = mlx.errorPending();
@@ -420,8 +453,32 @@ pub fn restorePointInto(self: *DiskTier, cache: *KVCache, idx: usize, cp_pos: u3
     const e = &self.entries.items[idx];
     if (cp_pos == 0 or cp_pos > e.kv_len) return error.DiskCacheNoCheckpoint;
     if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;
-    try self.readPointInto(e.id, cp_pos, n_layers, sink);
-    try self.restoreKvInto(cache, e, cp_pos, s);
+    const job = try self.allocator.create(PointJob);
+    errdefer self.allocator.destroy(job);
+    job.* = .{ .tier = self, .id = e.id, .pos = cp_pos, .arena = .init(self.allocator), .reader = self.fs.reader(), .read = undefined };
+    errdefer job.arena.deinit();
+    errdefer job.reader.deinit();
+    try self.planPoint(job, n_layers, sink);
+    job.bytes = job.reader.left;
+    std.debug.assert(self.restoring == null);
+    self.restoring = .{ .id = e.id, .pos = cp_pos };
+    return job;
+}
+
+/// The entry's rows under the point `job` read, and its use recorded. An entry that left the tier, was poisoned or
+/// lost the point since `beginPoint` fails here: its rows can no longer be checked against its record.
+pub fn endPoint(self: *DiskTier, job: *PointJob, cache: *KVCache, s: mlx.mlx_stream) !void {
+    std.debug.assert(job.bytesLeft() == 0);
+    const had_error = mlx.errorPending();
+    errdefer mlx.dropLatchedErrorUnless(had_error);
+    log.debug("  [disk-cache] e{d}@{d}: its point and row segments are {d} KB in {d} reads\n", .{ job.id, job.pos, job.bytes >> 10, job.reader.runs });
+    // A commit since the plan may have queued a rewrite of the entry's open chunk.
+    self.drainEntry(job.id);
+    const e = for (self.entries.items) |*en| {
+        if (en.id == job.id) break en;
+    } else return error.DiskCacheNoCheckpoint;
+    if (e.poisoned or job.pos > e.kv_len or std.mem.indexOfScalar(u32, e.ssm_positions, job.pos) == null) return error.DiskCacheNoCheckpoint;
+    try self.restoreKvInto(cache, e, job.pos, s);
     e.last_used = self.bump();
     e.meta_dirty = true;
 }
@@ -459,6 +516,7 @@ pub const PointRead = struct {
         const grows = div > 0 and r.span % div == 0 and t.shape.len == 2 and t.shape[0] > 0;
         const row: usize = if (r.segment > 0) blk: {
             if (!grows) return error.DiskCacheCorruptSsm;
+            if (@as(u32, @intCast(t.shape[0])) != r.span / div) return error.DiskCacheCorruptSsm;
             const span_off = std.math.mul(usize, @as(usize, r.segment) - 1, r.span) catch return error.DiskCacheCorruptSsm;
             break :blk span_off / div;
         } else if (grows) blk: {
@@ -476,24 +534,27 @@ pub fn metaValue(pairs: []const vt.MetaPair, key: []const u8) ?[]const u8 {
     return null;
 }
 
-pub fn readPointInto(self: *DiskTier, id: u64, pos: u32, n_layers: usize, sink: PointSink) !void {
-    var arena = std.heap.ArenaAllocator.init(self.allocator);
-    defer arena.deinit();
-    const aa = arena.allocator();
+/// Plans the read of point `job.pos` of entry `job.id`: its own file (a held point's bytes are copied here, from
+/// RAM) and the row segments it leans on.
+pub fn planPoint(self: *DiskTier, job: *PointJob, n_layers: usize, sink: PointSink) !void {
+    const aa = job.arena.allocator();
+    const id = job.id;
+    const pos = job.pos;
     const g = self.grown;
     // Prefer the entry's own recorded `grown_span` so entries written under a different span still decode cleanly.
     const entry_span: u32 = for (self.entries.items) |*en| {
         if (en.id == id and en.grown_span > 0) break en.grown_span;
     } else if (g) |x| x.span else 0;
-    var r: PointRead = .{ .sink = sink, .divs = if (g) |x| x.divs else &.{}, .span = entry_span, .n_layers = n_layers };
-    const into: vt.Sink = .{ .ctx = &r, .dest = PointRead.dest, .meta = PointRead.meta };
+    job.read = .{ .sink = sink, .divs = if (g) |x| x.divs else &.{}, .span = entry_span, .n_layers = n_layers };
+    const r = &job.read;
+    const into: vt.Sink = .{ .ctx = r, .dest = PointRead.dest, .meta = PointRead.meta };
     self.last_point_held = self.heldIndex(id, pos) != null;
     if (self.heldIndex(id, pos)) |hi| {
         _ = try vt.readBytesInto(self.held.items[hi].bytes, aa, into);
     } else {
         const path = try std.fmt.allocPrint(aa, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, id, pos });
         if (self.fs.size(path) == null) return error.DiskCacheNoCheckpoint;
-        _ = try self.fs.readTensorsInto(path, aa, into);
+        _ = try self.fs.addTensors(&job.reader, path, aa, into);
     }
     const k = r.grown orelse return error.DiskCacheCorruptSsm;
     if (k > 0 and r.span == 0) return error.DiskCacheCorruptSsm;
@@ -501,7 +562,7 @@ pub fn readPointInto(self: *DiskTier, id: u64, pos: u32, n_layers: usize, sink: 
         r.segment = @intCast(j);
         const path = try std.fmt.allocPrint(aa, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, id, j });
         if (self.fs.size(path) == null) return error.DiskCacheNoCheckpoint;
-        _ = try self.fs.readTensorsInto(path, aa, into);
+        _ = try self.fs.addTensors(&job.reader, path, aa, into);
     }
 }
 

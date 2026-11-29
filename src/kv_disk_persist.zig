@@ -1514,12 +1514,32 @@ pub fn findCp(cps: []const trunk.SSMCheckpoint, pos: u32) ?*const trunk.SSMCheck
     return null;
 }
 
+fn u32Pos(p: *const u32) usize {
+    return p.*;
+}
+
+/// Drop candidate for `ssmTargetPositions`: never drops `keep_pos` (the point a live `PointJob` is reading) and
+/// never drops the newest point when another unprotected candidate exists. Returns null when nothing can be dropped.
+fn ssmDropIndex(positions: []const u32, policy: trunk.ThinPolicy, keep_pos: ?u32) ?usize {
+    if (positions.len == 0) return null;
+    const kp = keep_pos orelse return trunk.positionDropIndex(positions, policy);
+    const pi = std.mem.indexOfScalar(u32, positions, kp) orelse return trunk.positionDropIndex(positions, policy);
+    if (positions.len <= 1) return null;
+    if (policy == .oldest) {
+        for (0..positions.len - 1) |i| if (i != pi) return i;
+        return null;
+    }
+    const drop = prefix_policy.spanPreservingDropIndex(u32, positions, u32Pos, policy, pi);
+    return if (drop == pi) null else drop;
+}
+
 /// The set of checkpoint positions that SHOULD be on disk after this
 /// flush: `SSM_DISK_MAX_PER_ENTRY` of (already-persisted ∪ newly-eligible), thinned
 /// span-preservingly. Eligible = a RAM checkpoint at a position within the
 /// KV now on disk (a hybrid restore needs KV covering [0, cp_pos)).
+/// `keep_pos`, when set (the point a live `PointJob` is reading), is never dropped.
 /// Sorted ascending; caller frees.
-pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []const trunk.SSMCheckpoint, kv_len: u32) ![]u32 {
+pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []const trunk.SSMCheckpoint, kv_len: u32, keep_pos: ?u32) ![]u32 {
     var set = std.ArrayList(u32).empty;
     errdefer set.deinit(self.allocator);
     try set.appendSlice(self.allocator, old_positions);
@@ -1530,9 +1550,10 @@ pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []co
         if (std.mem.indexOfScalar(u32, set.items, p) == null) try set.append(self.allocator, p);
     }
     std.mem.sort(u32, set.items, {}, std.sort.asc(u32));
-    self.dropSuperseded(&set, self.landed);
+    self.dropSuperseded(&set, self.landed, keep_pos);
     while (set.items.len > self.ssm_max_per_entry) {
-        _ = set.orderedRemove(trunk.positionDropIndex(set.items, self.cp_thin));
+        const drop = ssmDropIndex(set.items, self.cp_thin, keep_pos) orelse break;
+        _ = set.orderedRemove(drop);
     }
     self.ssm_budget_drops = 0;
     var unit: u64 = 0;
@@ -1545,7 +1566,7 @@ pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []co
         }
         const newest = set.items[set.items.len - 1];
         const drop = for (set.items, 0..) |p, i| {
-            if (p != newest and p != grid_top) break i;
+            if (p != newest and p != grid_top and (keep_pos == null or p != keep_pos.?)) break i;
         } else break;
         _ = set.orderedRemove(drop);
         self.ssm_budget_drops += 1;
@@ -1571,8 +1592,9 @@ pub fn pointGridFor(self: *const DiskTier, e: *const IndexEntry) u32 {
 /// Takes out of `positions` (ascending) the points off the grid a request that restored at `landed` has passed:
 /// below there an entry keeps its grid points and its highest point off the grid, the tip a later turn can still
 /// land on. A turn's prompt-end point so goes once the next turn restored at or past the reply's end, never before:
-/// until then it is the fallback of a reply that renders differently. Points past `landed` are the turn's own.
-pub fn dropSuperseded(self: *const DiskTier, positions: *std.ArrayList(u32), landed: u32) void {
+/// until then it is the fallback of a reply that renders differently. Points past `landed` are the turn's own, and
+/// `keep_pos` (the point a live `PointJob` is reading) is never dropped.
+pub fn dropSuperseded(self: *const DiskTier, positions: *std.ArrayList(u32), landed: u32, keep_pos: ?u32) void {
     const grid = self.pointGrid();
     var tip: u32 = 0;
     for (positions.items) |p| {
@@ -1580,7 +1602,8 @@ pub fn dropSuperseded(self: *const DiskTier, positions: *std.ArrayList(u32), lan
     }
     var i: usize = 0;
     while (i < positions.items.len) {
-        if (positions.items[i] < tip and positions.items[i] % grid != 0) _ = positions.orderedRemove(i) else i += 1;
+        const p = positions.items[i];
+        if (p < tip and p % grid != 0 and (keep_pos == null or p != keep_pos.?)) _ = positions.orderedRemove(i) else i += 1;
     }
 }
 
@@ -1663,7 +1686,7 @@ pub fn selectStoreTarget(
 pub fn ssmWorkPending(self: *DiskTier, e: *const IndexEntry, cps_opt: ?[]const trunk.SSMCheckpoint, kv_limit: u32) bool {
     const cps = cps_opt orelse return false;
     if (cps.len == 0) return false;
-    const target = self.ssmTargetPositions(e.ssm_positions, cps, kv_limit) catch return false;
+    const target = self.ssmTargetPositions(e.ssm_positions, cps, kv_limit, self.restoringPos(e.id)) catch return false;
     defer self.allocator.free(target);
     // A target position missing from disk, OR an on-disk position no
     // longer in target (retention would drop it), is pending work.
@@ -1721,7 +1744,7 @@ pub fn persistSsmCheckpoints(
         const kept = try grown.toOwnedSlice(self.allocator);
         return .{ .positions = positions, .bytes = bytes, .grown = kept, .grown_span = if (kept.len > 0) span else 0, .complete = true };
     }
-    const target = try self.ssmTargetPositions(old_positions, cps, kv_limit);
+    const target = try self.ssmTargetPositions(old_positions, cps, kv_limit, self.restoringPos(id));
     defer self.allocator.free(target);
     if (self.ssm_budget_drops > 0) {
         log.info("  [disk-cache] one conversation outgrows the {d:.1} MB budget: dropped its {d} oldest restore points (raise --prefix-cache-disk to keep them)\n", .{ mib(self.max_bytes), self.ssm_budget_drops });
@@ -1778,6 +1801,7 @@ pub fn persistSsmCheckpoints(
         for (pairs.items) |pr| top = @max(top, pr.pos);
         var spare: ?usize = null;
         for (self.held.items, 0..) |h, j| {
+            if (self.restoringPos(h.id) == h.pos) continue;
             if (h.pos < top and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended and (spare == null or h.pos > self.held.items[spare.?].pos)) spare = j;
         }
         const spare_key: ?struct { id: u64, pos: u32 } = if (spare) |j| .{ .id = self.held.items[j].id, .pos = self.held.items[j].pos } else null;
@@ -1787,6 +1811,10 @@ pub fn persistSsmCheckpoints(
             const match = self.heldMatchFor(h, id, tokens, has_tools, config, media);
             if (match == .orphan) {
                 self.dropHeldAt(i);
+                continue;
+            }
+            if (self.restoringPos(h.id) == h.pos) {
+                i += 1;
                 continue;
             }
             if (spare_key) |k| if (h.id == k.id and h.pos == k.pos) {

@@ -68,6 +68,11 @@ pub const Options = struct {
     compact_min_bytes: u64 = 4 << 20,
 };
 
+/// `readRun` hands the kernel at most this many destinations and this many bytes in one call (`IOV_MAX`; a call's
+/// byte count is an `int`).
+const max_run_iovecs = 1024;
+const max_run_call_bytes: usize = 1 << 30;
+
 pub const Stat = struct { size: u64, nlink: u32, ino: u64, mtime_ns: i128, is_dir: bool };
 pub const DirEntry = struct { name: []u8, is_dir: bool };
 /// A test's hold on the next step `at` of a part's landing: `entered` once one reaches it, which then waits for
@@ -501,6 +506,8 @@ pub const Vfs = struct {
     recovered: Recovery = .{},
     /// Blocks hashed on a first read; a block written by this process is never counted.
     verify_count: u64 = 0,
+    /// Positional read calls on pinned extents (`readPlaced`, `readRun`): what a restore's reads cost in syscalls.
+    pinned_reads: std.atomic.Value(u64) = .init(0),
     /// Dead pages `reclaim` has yet to punch.
     holes: std.ArrayList(Hole) = .empty,
     /// The volume refused a punch: from then on a dead byte goes only with its pack.
@@ -1178,8 +1185,65 @@ pub const Vfs = struct {
         self.passGate(.read);
         const use = try self.usePack(pl.pack);
         defer self.releasePack(use);
+        _ = self.pinned_reads.fetchAdd(1, .monotonic);
         const got = try use.file.readPositionalAll(self.io, dst, file_off);
         if (got != dst.len) return error.VfsCorrupt;
+    }
+
+    /// The bytes of pack `pack` from `off` on, filling `dsts` in order: one run of pinned extents that sit one after
+    /// another on the volume, read with no lock held and no copy.
+    pub fn readRun(self: *Vfs, pack: u32, off: u64, dsts: []const []u8) !void {
+        self.passGate(.read);
+        const use = try self.usePack(pack);
+        defer self.releasePack(use);
+        var iov: [max_run_iovecs]std.posix.iovec = undefined;
+        var at = off;
+        var next: usize = 0;
+        // What is still to fill of `dsts[next]`.
+        var head: []u8 = if (dsts.len > 0) dsts[0] else &.{};
+        while (true) {
+            while (head.len == 0) {
+                next += 1;
+                if (next >= dsts.len) return;
+                head = dsts[next];
+            }
+            iov[0] = .{ .base = head.ptr, .len = @min(head.len, max_run_call_bytes) };
+            var n: usize = 1;
+            var bytes: usize = iov[0].len;
+            // The destinations after a head that goes whole ride the same call.
+            var j = if (bytes == head.len) next + 1 else dsts.len;
+            while (j < dsts.len and n < iov.len) : (j += 1) {
+                const d = dsts[j];
+                if (d.len == 0) continue;
+                if (d.len > max_run_call_bytes - bytes) break;
+                iov[n] = .{ .base = d.ptr, .len = d.len };
+                n += 1;
+                bytes += d.len;
+            }
+            if (io_util.checkedOffT(at, bytes) == null) return error.VfsCorrupt;
+            const file_off: std.c.off_t = @intCast(at);
+            _ = self.pinned_reads.fetchAdd(1, .monotonic);
+            const rc = std.c.preadv(use.file.handle, &iov, @intCast(n), file_off);
+            if (rc < 0) {
+                if (std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
+                return error.InputOutput;
+            }
+            // The pack ends inside an extent the index placed in it.
+            if (rc == 0) return error.VfsCorrupt;
+            var got: usize = @intCast(rc);
+            at += got;
+            while (got > 0) {
+                if (got < head.len) {
+                    head = head[got..];
+                    break;
+                }
+                got -= head.len;
+                next += 1;
+                if (next >= dsts.len) break;
+                head = dsts[next];
+            }
+            if (next >= dsts.len) return;
+        }
     }
 
     /// Test builds: puts `f` in pack `id`'s slot, opening the pack into one first, and returns the descriptor it held.

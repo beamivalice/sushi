@@ -401,7 +401,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - **The inference loop is flat: cleanup, admit, then one unit of work** (`scheduler.loopUnit`), and nothing it calls
   calls back into it. A unit is a tick of the streams decoding, or one unit of one request's prefill
   (`scheduler.SlotPrefill`): one chunk of its prefix (the first with its prefix-cache lookup and restore, the
-  admission pass and the plan; the last with the final span and the handover), or one step of its media encode. So
+  admission pass and the plan; the last with the final span and the handover), one step of its media encode, or
+  one bounded part of its restore's reads from SSD ([below](#restore-units)). So
   a slot that finished or was cancelled is culled, its KV and its hold released and its end point written, and a
   waiting request admitted, between any two chunks of another request's prefill, where they waited for the whole
   of it.
@@ -416,9 +417,23 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
     and the restore are that unit's, so no request is admitted while an admitted one has not started, and the caps
     and the memory sum count a prefilling request with the decoding ones (`slot_admission.memoryAdmitCount`,
     `heldExclusive`): what its bill holds, less what is resident.
-  - **Nothing of another request runs between a request's restore and its first rows**: the prefix cache's record of
-    the last restore is per model. A media request's encode steps do come between, so its `SlotPrefill` keeps the
-    record and puts it back (`HotPrefixCache.setLastRestored`) before the plan or a QSA-gap retry reads it.
+  - **Nothing of another request runs between a request's restored state and its first rows**: the prefix cache's
+    record of the last restore is per model. A media request's encode steps do come between, so its `SlotPrefill`
+    keeps the record and puts it back (`HotPrefixCache.setLastRestored`) before the plan or a QSA-gap retry reads it.
+  - <a id="restore-units"></a>**A restore from SSD that fills the state in place reads in units of its own**
+    (Hy4-Flash, DeepSeek on Sushi Cooler; [engine-prefix-cache](engine-prefix-cache.md#restore-in-parts)). The
+    lookup's unit plans the restore and reads nothing; each unit after it reads `Scheduler.restore_unit_bytes`
+    (`sched_policy.RESTORE_UNIT_BYTES`, 256 MiB) in pack order; the unit that reads the last part installs the state
+    and goes on to the admission pass, the plan and the first chunk. The reads touch only files and the bytes the plan
+    named, so the streams tick between two units as after any prefill unit, where one read held every stream for
+    its whole length.
+    - The model is not lent to the request between two units (`sched.restorePause`, `restoreResume`), so a tick
+      binds its own requests as ever.
+    - The restoring request is the next prefill picked (`pickPrefillSlot`): no other request's lookup runs inside
+      its restore, and one cache holds one pending restore.
+    - The request is on its ledger lines from the lookup's unit (`prefillAdmit`), and its reserved rows are its own
+      seat's: no seat pass (release, trim, flush) touches a held seat.
+    - A request that leaves between two units ends its restore with the state empty (`SlotPrefill.reset`).
   - **A unit that fails leaves the prefill as before its first unit** (`SlotPrefill.reset`, called by name: an
     `errdefer` does not run for an error that leaves a block as a value). The QSA-gap retry depends on it.
   - **A prefill is a resumable job** (`Generator.PrefillJob`): `init` takes ownership of any restored MTP/DFlash cache at

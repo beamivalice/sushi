@@ -30,6 +30,7 @@ const MediaSpan = pc.MediaSpan;
 const MediaRule = pc.MediaRule;
 const MatchProbe = pc.MatchProbe;
 const LookupResult = pc.LookupResult;
+const DiskArm = pc.DiskArm;
 const DflashSnap = pc.DflashSnap;
 const DflashTarget = pc.DflashTarget;
 const specAdoptPlan = pc.specAdoptPlan;
@@ -383,7 +384,7 @@ pub fn lookupAndRestoreWithMedia(
     skip: bool,
 ) !LookupResult {
     const rec: Recurrent = if (target_ssm_entries) |e| .{ .ssm = e } else .none;
-    return self.lookupImpl(target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip, &.{});
+    return self.lookupImpl(target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip, &.{}, .whole);
 }
 
 /// An unreadable or corrupt file fails the same way on every later lookup, so its entry dies;
@@ -425,7 +426,9 @@ pub fn lookupImpl(
     /// Entry ids whose buffers another live sibling slot still shares (`shared_view` / pre-append);
     /// up-front checkout declines for any id in this set so donation never loses sole ownership.
     live_shared_ids: []const u64,
+    disk_arm: DiskArm,
 ) !LookupResult {
+    std.debug.assert(self.pending_restore == null);
     const s = self.arrays_on orelse caller_stream;
     self.last_restored_entry_id = 0;
     self.last_restored_snapshot_gen = 0;
@@ -470,14 +473,15 @@ pub fn lookupImpl(
     // the tier persists per-position SSM checkpoints beside the KV chunks
     // and restores both.
     if (self.disk) |*d| disk: {
+        if (disk_arm == .off) break :disk;
         if (rec == .arch) {
             const ram_eff: usize = if (match) |m| blk: {
                 const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
                 const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
                 break :blk cp.pos;
             } else 0;
-            if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s)) |res| {
-                target_moe_seq_offset.* = res.matched;
+            if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s, disk_arm == .stepped)) |res| {
+                if (!res.pending) target_moe_seq_offset.* = res.matched;
                 return res;
             }
             break :disk;

@@ -638,7 +638,7 @@ pub fn lookupAndRestoreDsv41(
     slot_id: ?usize,
     skip: bool,
 ) !pc.LookupResult {
-    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("dsv41", dsv), s, prompt_ids, has_tools, vision_key, media_start, media_chain, null, null, slot_id, skip, &.{});
+    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("dsv41", dsv), s, prompt_ids, has_tools, vision_key, media_start, media_chain, null, null, slot_id, skip, &.{}, .whole);
 }
 
 /// DeepSeek: the live state rolled back in place to the deepest point of the slot's last request that this prompt
@@ -715,34 +715,147 @@ fn rollbackLiveInPlace(
     return .{ .matched = pos, .full_match = false, .slot_owned = true };
 }
 
-/// Zero-pool Cooler SSD restore: streams entry `idx`'s point at `pos` straight into `m`'s pre-reserved buffers
-/// (`restoreBegin`/`restoreDest`/`restoreEnd`) via `DiskTier.restorePointInto`.
-pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, idx: usize, pos: u32, ids: []const u32) !void {
-    const s = model.stateStream(m);
-    const n_snap = snapshotLayers(m);
+/// Where a point's arrays land in the request's state, and the rows each took.
+const Into = struct {
+    m: State,
+    counts: [2 * (2 * cfg_mod.max_layers + cfg_mod.max_targets)][2]usize = @splat(.{ 0, 0 }),
+    failed: ?anyerror = null,
+
+    fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
+        const self: *Into = @ptrCast(@alignCast(ctx));
+        if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
+        if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
+        const out = model.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
+        self.counts[li][field] += @intCast(t.shape[0]);
+        return out;
+    }
+
+    fn fail(self: *Into, e: anyerror) anyerror {
+        self.failed = e;
+        return e;
+    }
+};
+
+/// Zero-pool Cooler SSD restore, its plan: `m`'s buffers readied for entry `idx`'s point at `pos` (`restoreBegin`)
+/// and the reads that fill them planned, each into the state's own bytes (`restoreDest`).
+fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, idx: usize, pos: u32, into: *Into) !*kv_disk_cache.DiskTier.PointJob {
     try model.restoreBegin(m, pos);
-    const Into = struct {
-        m: State,
-        counts: [2 * (2 * cfg_mod.max_layers + cfg_mod.max_targets)][2]usize = @splat(.{ 0, 0 }),
-        failed: ?anyerror = null,
+    return d.beginPoint(idx, pos, snapshotLayers(m), .{ .ctx = into, .dest = Into.dest }, model.stateStream(m)) catch |e| return into.failed orelse e;
+}
 
-        fn dest(ctx: *anyopaque, li: usize, field: u1, row: usize, t: @import("../prefix_vfs_tensors.zig").Named) anyerror!?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ctx));
-            if (t.dtype == .uint8 and t.shape.len == 1 and t.shape[0] == 1) return null;
-            if (li >= self.counts.len) return self.fail(error.Dsv41CheckpointMismatch);
-            const out = model.restoreDest(self.m, li, field, row, t.dtype, t.shape) catch |e| return self.fail(e);
-            self.counts[li][field] += @intCast(t.shape[0]);
-            return out;
-        }
+/// The state stands at the point `job` read, over `ids` (`restoreEnd`).
+fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
+    try d.endPoint(job, target_cache, model.stateStream(m));
+    try model.restoreEnd(m, job.pos, ids, into.counts[0..snapshotLayers(m)]);
+}
 
-        fn fail(self: *@This(), e: anyerror) anyerror {
-            self.failed = e;
-            return e;
-        }
-    };
+/// Entry `idx`'s point at `pos` read whole into `m`'s state, which then stands at it.
+pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, idx: usize, pos: u32, ids: []const u32) !void {
     var into: Into = .{ .m = m };
-    d.restorePointInto(target_cache, idx, pos, n_snap, .{ .ctx = &into, .dest = Into.dest }, s) catch |e| return into.failed orelse e;
-    try model.restoreEnd(m, pos, ids, into.counts[0..n_snap]);
+    const job = try planDiskInto(d, m, idx, pos, &into);
+    defer job.deinit();
+    while (try job.step(std.math.maxInt(u64))) {}
+    try installDisk(d, m, target_cache, job, &into, ids);
+}
+
+/// A restore into the state that would not read or install: the state is left empty for the RAM or cold path, and an
+/// entry whose file is unreadable dies. A request that left its restore (`error.Cancelled`) blames no entry.
+fn stateRestoreFailed(d: *kv_disk_cache.DiskTier, m: State, target_cache: *KVCache, entry_id: u64, err: anyerror, refusals: u64, handled: Handled) void {
+    if (err != error.Cancelled) {
+        log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
+        for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
+            pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
+            break;
+        };
+    }
+    target_cache.truncate(0, model.stateStream(m)) catch {};
+    reset(m);
+    handled.drop();
+}
+
+/// The request stands on rows `[0, cp)` of the tier's entry `entry_id`, read into its state where they are on SSD.
+fn stateRestoredFromDisk(self: *pc.HotPrefixCache, m: State, entry_id: u64, cp: u32, prompt_len: usize, ns: u64, handled: Handled) pc.LookupResult {
+    self.last_restored_disk_id = entry_id;
+    restoredAt(m, cp);
+    if (liveFor(self, m)) |live| live.keepRestoredFromState(self.allocator, m, cp, entry_id) catch handled.drop();
+    log.info("  [disk-cache] restored {d}/{d} tokens from SSD in {d}ms (dsv41@{d})\n", .{ cp, prompt_len, ns / std.time.ns_per_ms, cp });
+    return .{ .matched = cp, .full_match = false, .slot_owned = true, .disk_restore = .{ .id = entry_id, .rows = cp } };
+}
+
+/// `restoreDisk` on the engine in parts (`pc.PendingRestore`): the plan here, the reads in steps that touch no
+/// state, the install at `finish`. The model is lent to the request for the plan and the finish, not between.
+const DiskJob = struct {
+    hc: *pc.HotPrefixCache,
+    d: *kv_disk_cache.DiskTier,
+    m: State,
+    target_cache: *KVCache,
+    ids: []const u32,
+    entry_id: u64,
+    /// The restore's own time: what ran between its steps is not in it.
+    ns: u64 = 0,
+    into: Into,
+    point: *kv_disk_cache.DiskTier.PointJob,
+
+    fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+        const job: *DiskJob = @ptrCast(@alignCast(ctx));
+        const sw = io_util.Stopwatch.init(job.d.io);
+        defer job.ns += sw.read();
+        return job.point.step(max_bytes);
+    }
+
+    fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+        const job: *DiskJob = @ptrCast(@alignCast(ctx));
+        defer job.hc.allocator.destroy(job);
+        defer job.point.deinit();
+        const sw = io_util.Stopwatch.init(job.d.io);
+        const cap = mlx.engine.uncapped();
+        defer mlx.engine.capped(cap);
+        const handled = Handled.begin();
+        // Counted from here: a read's error is no memory refusal, whatever other requests were refused meanwhile.
+        const refusals = mlx.memoryRefusals();
+        const err = failed orelse blk: {
+            installDisk(job.d, job.m, job.target_cache, job.point, &job.into, job.ids) catch |e| break :blk e;
+            return stateRestoredFromDisk(job.hc, job.m, job.entry_id, job.point.pos, job.ids.len, job.ns + sw.read(), handled);
+        };
+        stateRestoreFailed(job.d, job.m, job.target_cache, job.entry_id, err, refusals, handled);
+        return null;
+    }
+};
+
+/// The SSD arm planned and left pending on `self` where the state is read in place (a load on the engine); the MLX
+/// arm restores whole.
+pub fn planDiskRestore(
+    self: *pc.HotPrefixCache,
+    d: *kv_disk_cache.DiskTier,
+    m: State,
+    target_cache: *KVCache,
+    ram_eff: usize,
+    prompt_ids: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+) ?pc.LookupResult {
+    if (!m.onEngine()) return restoreDisk(self, d, m, target_cache, ram_eff, prompt_ids, has_tools, media_limits, null, model.stateStream(m));
+    const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, @intCast(prompt_ids.len), media_limits) orelse return null;
+    if (@as(usize, hm.cp) < ram_eff + kv_disk_cache.MIN_DISK_ADVANTAGE_TOKENS) return null;
+    const sw = io_util.Stopwatch.init(d.io);
+    const cap = mlx.engine.uncapped();
+    defer mlx.engine.capped(cap);
+    const handled = Handled.begin();
+    const refusals = mlx.memoryRefusals();
+    const entry_id = d.entries.items[hm.idx].id;
+    const job = self.allocator.create(DiskJob) catch |err| {
+        stateRestoreFailed(d, m, target_cache, entry_id, err, refusals, handled);
+        return null;
+    };
+    job.* = .{ .hc = self, .d = d, .m = m, .target_cache = target_cache, .ids = prompt_ids, .entry_id = entry_id, .into = .{ .m = m }, .point = undefined };
+    job.point = planDiskInto(d, m, hm.idx, hm.cp, &job.into) catch |err| {
+        self.allocator.destroy(job);
+        stateRestoreFailed(d, m, target_cache, entry_id, err, refusals, handled);
+        return null;
+    };
+    job.ns = sw.read();
+    self.pending_restore = .{ .ctx = job, .step = DiskJob.step, .finish = DiskJob.finish };
+    return .{ .matched = 0, .full_match = false, .pending = true };
 }
 
 /// DeepSeek's SSD arm: the stored point under the match that beats the RAM match restores into the model.
@@ -771,16 +884,10 @@ pub fn restoreDisk(
     const entry_id = d.entries.items[hm.idx].id;
     if (m.onEngine()) {
         restoreDiskInto(d, m, target_cache, hm.idx, hm.cp, prompt_ids) catch |err| {
-            log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
-            pc.HotPrefixCache.poisonUnreadable(d, hm.idx, err, refusals);
-            target_cache.truncate(0, s) catch {};
-            reset(m);
-            handled.drop();
+            stateRestoreFailed(d, m, target_cache, entry_id, err, refusals, handled);
             return null;
         };
-        self.last_restored_disk_id = entry_id;
-        restoredAt(m, hm.cp);
-        if (liveFor(self, m)) |live| live.keepRestoredFromState(self.allocator, m, hm.cp, entry_id) catch handled.drop();
+        return stateRestoredFromDisk(self, m, entry_id, hm.cp, prompt_ids.len, sw.read(), handled);
     } else {
         var cp = d.restoreCheckpointInto(target_cache, hm.idx, hm.cp, snapshotLayers(m), s) catch |err| {
             log.warn("  [disk-cache] DeepSeek restore failed: {s} — falling back to RAM/cold path\n", .{@errorName(err)});
