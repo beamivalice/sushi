@@ -64,7 +64,7 @@ pub const Cache = struct {
         return if (persistEnabled()) self.t else null;
     }
 
-    /// The head's KV at the request's reserved rows, billed as `bills.mtpHeadKvBytesPerToken` per reserved token.
+    /// The head's KV and QSA history at the request's reserved rows, billed as `bills.mtpHeadKvBytesPerToken` per reserved token.
     pub fn reserve(self: *const Cache, hold: trunk_mod.Hold, s: mlx.mlx_stream) !void {
         self.activate();
         const m = &self.t.arch_state.qwen4.mtp.?;
@@ -77,6 +77,7 @@ pub const Cache = struct {
         kv_cache.reserve(@intCast(hold.reserve));
         kv_cache.bound(@intCast(hold.end));
         try kv_cache.growToReservation(s);
+        @import("qwen4_qsa_state.zig").reserveQsaHistory((&m.entry)[0..1], hold);
     }
 
     pub fn truncate(self: *const Cache, len: usize, _: mlx.mlx_stream) !void {

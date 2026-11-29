@@ -1253,9 +1253,11 @@ pub const Generator = struct {
     /// and `finish` forwards the final span and hands the state to the Generator. `deinit` is idempotent and frees what
     /// the job still holds: everything before `finish` returned a Generator, its scratch after.
     ///
-    /// Borrowed lifetimes: the caller must keep `xfm`, `tok`, `prompt_ids`, `eos_token_ids`, the pointees of `options.ctx`
-    /// (cache/SSM/vision handles), the pointees of `sampling` (`constraint`, `call_force`, `think_bound`), and any
-    /// `options` hook/progress/cancel pointers alive from `init` through `finish`.
+    /// Borrowed lifetimes: the caller must keep `xfm`, `tok`, `prompt_ids`, `eos_token_ids`, `options.mtp`,
+    /// `options.dflash`, the pointees of `options.ctx` (cache/SSM/vision handles), the pointees of `sampling`
+    /// (`constraint`, `call_force`, `think_bound`), and any `options` hook/progress/cancel pointers alive from `init`
+    /// through `finish` (and keep `xfm` alive through `deinit` on an aborted job, since `mtp_cache.deinit()` releases
+    /// its head state from `xfm`).
     pub const PrefillJob = struct {
         io: std.Io,
         allocator: std.mem.Allocator,
@@ -1293,7 +1295,7 @@ pub const Generator = struct {
 
         /// Prompt tokens the chunks so far have forwarded.
         pos: usize = 0,
-        phase: enum { stepping, prefix_done, finished } = .stepping,
+        phase: enum { stepping, prefix_done, finished, failed } = .stepping,
         cur_chunk: usize,
         adapt_state: mtp_plan.AdaptiveWidthState,
         /// The next chunk's width is up for `repriceWidth`: after a wide start and at every boundary.
@@ -1330,12 +1332,12 @@ pub const Generator = struct {
             eos_token_ids: []const u32,
             options_in: InitOptions,
         ) !PrefillJob {
-            // The restored caches are the job's from the call: one it does not adopt (an exit before the adoption, a
-            // mode the request does not run) is freed here.
+            // Ownership of restored spec caches transfers at entry; free any handle left unadopted on error or when
+            // its mode is disabled.
             var mtp_given = options_in.mtp_cache_restored;
-            errdefer if (mtp_given) |*r| r.cache.deinit();
+            defer if (mtp_given) |*r| r.cache.deinit();
             var dflash_given = options_in.dflash_ctx_restored;
-            errdefer if (dflash_given) |*d| d.deinit();
+            defer if (dflash_given) |*dc| dc.deinit();
             // The logits forward starts at the prompt's last token; there is none to index.
             if (prompt_ids.len == 0) return error.EmptyPrompt;
             // The embedding gather reads past its table for an id outside the vocabulary; the server refuses one at parse.
@@ -1350,6 +1352,8 @@ pub const Generator = struct {
             sampling.suppress_mask = xfm.suppress_mask;
             if (mlx.engine.isStream(xfm.outStream())) sampling.draw_root = try drawRoot(io, sampling.seed);
             var options = options_in;
+            options.mtp_cache_restored = null;
+            options.dflash_ctx_restored = null;
             const native_dflash = options.dflash_enabled and options.dflash != null and drafter.nativeDflashEligible(xfm, sampling);
             if (arch_state.runsOwnModel(&xfm.arch_state)) {
                 options.mtp_enabled = false;
@@ -1474,7 +1478,7 @@ pub const Generator = struct {
             var mtp_position_base: usize = ssm_cp_offset;
             var mtp_history_started = false;
             if (mtp_active) {
-                if (options.mtp_cache_restored) |restored| {
+                if (mtp_given) |restored| {
                     // A restored history already covers [base, ssm_cp_offset);
                     // the tail prefill APPENDS to it (RoPE offsets are
                     // cache-relative, so continuation is self-consistent).
@@ -1486,6 +1490,9 @@ pub const Generator = struct {
                 } else {
                     mtp_cache = try options.mtp.?.makeCache(allocator);
                 }
+            } else if (mtp_given) |*r| {
+                r.cache.deinit();
+                mtp_given = null;
             }
             errdefer if (mtp_cache) |*mc| mc.deinit();
 
@@ -1496,9 +1503,13 @@ pub const Generator = struct {
             // freshly forwarded tail (`base_pos = ssm_cp_offset`) — sliding-
             // window semantics, same rule as the MTP history.
             const dflash_active = options.dflash_enabled and options.dflash != null;
-            var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active)
-                null
-            else if (options.dflash_ctx_restored) |restored| blk: {
+            var dflash_ctx: ?dflash_mod.DflashCtx = if (!dflash_active) blk: {
+                if (dflash_given) |*dc| {
+                    dc.deinit();
+                    dflash_given = null;
+                }
+                break :blk null;
+            } else if (dflash_given) |restored| blk: {
                 std.debug.assert(restored.absLen() == ssm_cp_offset);
                 dflash_given = null;
                 break :blk restored;
@@ -1551,11 +1562,12 @@ pub const Generator = struct {
             const past_end = @import("bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = mtp_active });
             const reserved_tokens = try reserveRequestCapacity(ctx.cache, &xfm.config, total_ctx_for_chunk, max_tokens, default_chunk, past_end, s);
             try prefix_arch.bindRows(xfm, &ctx, ctx.cache.end_tokens);
-            // The arch's own per-request buffers reserve at the same length; the head's rows start at its base.
+            // The arch's own per-request buffers reserve at the same length; the head reserves its own KV and QSA
+            // history inside `mc.reserve` relative to its base so a non-MTP slot never touches another slot's active head.
             if (mtp_cache) |*mc| try mc.reserve(.{ .reserve = reserved_tokens -| mtp_position_base, .end = ctx.cache.end_tokens -| mtp_position_base }, s);
             prefix_arch.aux.reserveQsaHistoryWithHead(
                 ctx.ssm_entries,
-                arch_state.headEntry(&xfm.arch_state),
+                null,
                 .{ .reserve = reserved_tokens, .end = ctx.cache.end_tokens },
             );
 
@@ -1599,11 +1611,7 @@ pub const Generator = struct {
                     reprice_due = options.width_priced;
                 }
             }
-            if (mtp_given) |*r| r.cache.deinit();
-            if (dflash_given) |*d| d.deinit();
-            // Clear consumed handles so `self.options` holds no stale moved values.
-            options.mtp_cache_restored = null;
-            options.dflash_ctx_restored = null;
+            // Clear consumed borrows so `self.options` holds no stale inputs.
             options.lookup_prompt = null;
             options.ctx = null;
             return .{
@@ -1657,8 +1665,9 @@ pub const Generator = struct {
         /// a decoding request, `ModelConfig.interleave_prefill_chunk`). `.done` once the prefix is in and its end
         /// point is taken.
         pub fn step(self: *PrefillJob, cap: usize) !Step {
-            std.debug.assert(self.phase != .finished);
+            std.debug.assert(self.phase != .finished and self.phase != .failed);
             if (self.phase == .prefix_done) return .done;
+            errdefer self.phase = .failed;
             try self.checkCancelled();
             if (self.prompt_ids.len == 1) {
                 self.phase = .prefix_done;
@@ -2014,6 +2023,7 @@ pub const Generator = struct {
         /// and the draft state from here.
         pub fn finish(self: *PrefillJob) !Generator {
             std.debug.assert(self.phase == .prefix_done);
+            errdefer self.phase = .failed;
             const allocator = self.allocator;
             const xfm = self.xfm;
             const options = &self.options;
@@ -4686,4 +4696,189 @@ test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == 
     job2.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
     try testing.expectError(error.Cancelled, job2.step(0));
     try testing.expectEqual(@as(usize, 12), sink.forwarded);
+}
+
+test "PrefillJob.init frees unadopted restored DFlash context on early error or disabled mode" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    const tag: registry.Tag = @enumFromInt(0);
+    const model_type = registry.Mod(tag).model_types[0];
+    var xfm = @import("test_support.zig").testTrunk(model_type);
+    xfm.arch = tag;
+    xfm.config.vocab_size = 1024;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.max_position_embeddings = 4096;
+    xfm.s = s;
+    xfm.allocator = a;
+    xfm.suppress_mask = null;
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    var slot_kv = try KVCache.init(a, 1);
+    defer slot_kv.deinit();
+    var slot_off: usize = 0;
+    const ctx: ForwardCtx = .{
+        .cache = &slot_kv,
+        .moe_seq_offset = &slot_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    const makeRestored = struct {
+        fn call(alloc: std.mem.Allocator, stream: mlx.mlx_stream) !dflash_mod.DflashCtx {
+            var kv = try KVCache.init(alloc, 1);
+            errdefer kv.deinit();
+            kv.bound(1024);
+            var rows = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rows);
+            try mlx.check(mlx.mlx_zeros(&rows, &[_]c_int{ 1, 2, 1024, 64 }, 4, .bfloat16, stream));
+            var view = try kv.update(0, rows, rows, stream, 0);
+            defer view.deinit();
+            try mlx.check(mlx.mlx_array_eval(kv.entries[0].keys.array));
+            try mlx.check(mlx.mlx_array_eval(kv.entries[0].values.array));
+            try mlx.check(mlx.mlx_synchronize(stream));
+            return .{ .cache = kv, .base_pos = 0 };
+        }
+    }.call;
+
+    try mlx.check(mlx.mlx_synchronize(s));
+    var base_active: usize = 0;
+    _ = mlx.mlx_get_active_memory(&base_active);
+
+    // (a) EmptyPrompt
+    {
+        const restored = try makeRestored(a, s);
+        var active_with: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_with);
+        try testing.expect(active_with > base_active);
+        try testing.expectError(error.EmptyPrompt, Generator.PrefillJob.init(
+            io,
+            a,
+            &xfm,
+            &tok,
+            &.{},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .dflash_enabled = true, .dflash_ctx_restored = restored },
+        ));
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+
+    // (b) PromptTokenOutOfVocab
+    {
+        const restored = try makeRestored(a, s);
+        try testing.expectError(error.PromptTokenOutOfVocab, Generator.PrefillJob.init(
+            io,
+            a,
+            &xfm,
+            &tok,
+            &.{1024},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .dflash_enabled = true, .dflash_ctx_restored = restored },
+        ));
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+
+    // (c) Disabled mode (dflash_enabled = false) on happy path
+    {
+        const restored = try makeRestored(a, s);
+        var job = try Generator.PrefillJob.init(
+            io,
+            a,
+            &xfm,
+            &tok,
+            &.{1},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .dflash_enabled = false, .dflash_ctx_restored = restored },
+        );
+        job.deinit();
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+
+    // (d) Allocation failure (ids_i32 OOM) after early validation
+    {
+        const restored = try makeRestored(a, s);
+        var failing = testing.FailingAllocator.init(a, .{ .fail_index = 0 });
+        try testing.expectError(error.OutOfMemory, Generator.PrefillJob.init(
+            io,
+            failing.allocator(),
+            &xfm,
+            &tok,
+            &.{1},
+            4,
+            .{ .temperature = 0 },
+            &.{},
+            .{ .ctx = ctx, .dflash_enabled = true, .dflash_ctx_restored = restored },
+        ));
+        try mlx.check(mlx.mlx_synchronize(s));
+        var active_after: usize = 0;
+        _ = mlx.mlx_get_active_memory(&active_after);
+        try testing.expectEqual(base_active, active_after);
+    }
+}
+
+test "PrefillJob transitions to .failed on error in step and allows idempotent deinit" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const s = mlx.gpuStream();
+    const tag: registry.Tag = @enumFromInt(0);
+    const model_type = registry.Mod(tag).model_types[0];
+    var xfm = @import("test_support.zig").testTrunk(model_type);
+    xfm.arch = tag;
+    xfm.config.vocab_size = 1024;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.max_position_embeddings = 4096;
+    xfm.s = s;
+    xfm.allocator = a;
+    xfm.suppress_mask = null;
+    var tok = Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    var slot_kv = try KVCache.init(a, 1);
+    defer slot_kv.deinit();
+    var slot_off: usize = 0;
+    const ctx: ForwardCtx = .{
+        .cache = &slot_kv,
+        .moe_seq_offset = &slot_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    var cancelled = std.atomic.Value(bool).init(true);
+    var job = try Generator.PrefillJob.init(
+        io,
+        a,
+        &xfm,
+        &tok,
+        &.{ 1, 2 },
+        4,
+        .{ .temperature = 0 },
+        &.{},
+        .{ .ctx = ctx, .pinned_prefill_chunk = 1, .cancel_flag = &cancelled },
+    );
+    defer job.deinit();
+    try testing.expectEqual(.stepping, job.phase);
+    try testing.expectError(error.Cancelled, job.step(0));
+    try testing.expectEqual(.failed, job.phase);
+    job.deinit();
+    try testing.expectEqual(.finished, job.phase);
+    job.deinit();
+    try testing.expectEqual(.finished, job.phase);
 }

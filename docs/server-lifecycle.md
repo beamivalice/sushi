@@ -419,9 +419,11 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
     record and puts it back (`HotPrefixCache.setLastRestored`) before the plan or a QSA-gap retry reads it.
   - **A unit that fails leaves the prefill as before its first unit** (`SlotPrefill.reset`, called by name: an
     `errdefer` does not run for an error that leaves a block as a value). The QSA-gap retry depends on it.
-  - **A prefill is a resumable job** (`Generator.PrefillJob`): `init` reserves and plans, each `step(cap)` forwards
+  - **A prefill is a resumable job** (`Generator.PrefillJob`): `init` takes ownership of any restored MTP/DFlash cache at
+    entry (freeing unadopted handles on error or disabled mode), reserves and plans, each `step(cap)` forwards
     one chunk of the prefix and says `.more` or `.done`, `finish` forwards the final span and makes the Generator,
-    and `deinit` frees what the job still holds. A step calls nobody: its owner prices the next chunk's width right
+    any error in `step` or `finish` moves `phase` to `.failed`, and `deinit` is idempotent from any phase and frees
+    what the job still holds. A step calls nobody: its owner prices the next chunk's width right
     before the step (`repriceWidth` then `confirmWiden`), once whatever ran since the last chunk (ticks, other
     prefills' rows) has allocated, and passes the cap. `Generator.initWithOptions` is that loop run to its end at
     the admitted width, and `scheduler.runPrefill` is one request's prefill run whole with the loop's ticks between
