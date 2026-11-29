@@ -1991,7 +1991,7 @@ test "DeepSeek joined rows: each request's points reach the SSD tier and none st
 const SeatTurn = struct {
     fn run(net: *Dsv41Net, hc: *pc.HotPrefixCache, r: *dsv41_model.Request, prompt: []const u32, cuts: []const usize, reply: []const u32, tokens: []u32) !SSMCheckpoint {
         const al = testing.allocator;
-        dsv41_prefix.seatRequest(hc, net.m, r, prompt, false, .{});
+        dsv41_prefix.seatRequest(hc, net.m, r, prompt, false, .{}, 0);
         var cache = try KVCache.initWithConfig(al, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         const l = dsv41_model.lend(net.m, r);
@@ -2081,7 +2081,7 @@ test "DeepSeek seats: a joined request parks its state and record on its seat, i
     for (next_buf[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 1) % 90;
     var rn: dsv41_model.Request = .{};
     defer rn.deinit();
-    dsv41_prefix.seatRequest(&hc, net.m, &rn, &next_buf, false, .{});
+    dsv41_prefix.seatRequest(&hc, net.m, &rn, &next_buf, false, .{}, 0);
     try testing.expectEqual(@as(?u8, 0), rn.seat);
     {
         const l = dsv41_model.lend(net.m, &rn);
@@ -2116,7 +2116,7 @@ test "DeepSeek seats: a joined request parks its state and record on its seat, i
     for (b_next[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 6) % 90;
     var rb: dsv41_model.Request = .{};
     defer rb.deinit();
-    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_next, false, .{});
+    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_next, false, .{}, 0);
     // Neither seat is B's now: the one used longest ago is A's.
     try testing.expectEqual(@as(?u8, 0), rb.seat);
     {
@@ -2134,9 +2134,9 @@ test "DeepSeek seats: a joined request parks its state and record on its seat, i
     // goes with it.
     var rx: dsv41_model.Request = .{};
     defer rx.deinit();
-    dsv41_prefix.seatRequest(&hc, net.m, &reqs[2], turns[2], false, .{});
+    dsv41_prefix.seatRequest(&hc, net.m, &reqs[2], turns[2], false, .{}, 0);
     try testing.expect(reqs[2].seat != null);
-    dsv41_prefix.seatRequest(&hc, net.m, &rx, turns[0], false, .{});
+    dsv41_prefix.seatRequest(&hc, net.m, &rx, turns[0], false, .{}, 0);
     try testing.expectEqual(@as(?u8, null), rx.seat);
     {
         const l = dsv41_model.lend(net.m, &rx);
@@ -2200,7 +2200,7 @@ test "DeepSeek seats: a conversation that only shares a prefix with a parked one
     for (b_buf[600..], 600..) |*t, i| t.* = (net.ids[(i * 5 + 2) % net.ids.len] + 7) % 90;
     var rb: dsv41_model.Request = .{};
     defer rb.deinit();
-    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_buf, false, .{});
+    dsv41_prefix.seatRequest(&hc, net.m, &rb, &b_buf, false, .{}, 0);
     try testing.expectEqual(@as(?u8, 1), rb.seat);
     try testing.expectEqual(tokens.len, net.m.seats[0].req.state.?.n);
     try testing.expectEqual(tokens.len, rec.tokens.len);
@@ -2210,7 +2210,7 @@ test "DeepSeek seats: a conversation that only shares a prefix with a parked one
     for (edit[1060..], 1060..) |*t, i| t.* = (net.ids[i % net.ids.len] + 11) % 90;
     var re: dsv41_model.Request = .{};
     defer re.deinit();
-    dsv41_prefix.seatRequest(&hc, net.m, &re, &edit, false, .{});
+    dsv41_prefix.seatRequest(&hc, net.m, &re, &edit, false, .{}, 0);
     try testing.expectEqual(@as(?u8, 0), re.seat);
 }
 

@@ -921,12 +921,12 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
 /// conversation the prompt continues furthest, else one that parks nothing, else the least recently used. A seat that
 /// parks another conversation gives it up with its record's points on SSD: the request may roll its state back to a
 /// prefix the two share, or start it over. With every seat held the request runs unseated, by name in the log.
-pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_model.Request, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits) void {
+pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_model.Request, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, request_id: u64) void {
     if (!m.serves_rows or m.seats.len == 0 or r.seat != null or r.state != null) return;
     var views: [arch_seats.max]arch_seats.View = undefined;
     const all = seatViews(self, m, prompt, has_tools, media_limits, &views);
     const i = arch_seats.take(all) orelse
-        return log.info("[dsv41-prefix] every live seat is held ({d}): this request keeps no live record, and its next turn restores from the SSD tier\n", .{m.seats.len});
+        return log.info("[dsv41-prefix] every live seat is held ({d}): this request keeps no live record, and its next turn restores from the SSD tier req={d}\n", .{ m.seats.len, request_id });
     if (all[i].parked and all[i].reach == 0) {
         const lent = dsv41_model.lend(m, &m.seats[i].req);
         defer lent.end();

@@ -968,12 +968,12 @@ pub fn restoreTarget(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../
         std.debug.assert(m.bound == null);
         if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
             const rule: @import("../prefix_cache.zig").MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
-            hy4_prefix.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits());
+            hy4_prefix.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits(), slot.request_id);
         };
         _ = m.lendFor(slotRequest(slot));
     }
     reserveSlot(m, slot, xfm) catch |e|
-        @import("../log.zig").warn("[hy4-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it\n", .{e});
+        @import("../log.zig").warn("[hy4-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
     return .{ .rec = @import("../arch/prefix.zig").recurrent("hy4flash", m), .log_tag = "[hy4-prefix]" };
 }
 

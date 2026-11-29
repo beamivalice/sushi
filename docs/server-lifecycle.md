@@ -506,8 +506,10 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   line written in parts once. stderr, which the tests, the tapes and sushibar's tags anchor on, is as before.
 - **A request's lines end with `req=N`**, its `request_id` in `/metrics.json` and `POST /v1/slots/cancel`. The handler
   takes the id as it reads the request (`Scheduler.takeRequestId`, atomic) and hands it to `submit`; each line names
-  it explicitly (`POST ...`, `prompt=`, `<drafter>=enabled`, `[queue]`, `[admission]`, the `reused` restore line,
-  `[stop]`, `[short-gen]`, `[loop-stop]`, `[spec-stats]`, `[engine] GPU busy`, `[ledger] request end`, `<-`). There is
+  it explicitly (`POST ...`, `prompt=`, `<drafter>=enabled`, `[queue]`, `[admission]`, `[batched] slot serial`, the
+  restore and seat lines, `[cancel]` via `generation_stream.logClientCancel`, `[thought]` (continuations inherit
+  their head's id), `[think-bound]`, `[loop-recover]`, `[loop-stop]`, `[stop]`, `[short-gen]`, `[spec-stats]`,
+  `[engine] GPU busy`, `[ledger] request end`, `<-`). There is
   no ambient current request: one tick serves several slots. A new per-request line takes the id the same way.
 - `/v1/responses` logs the chat surface's lines: `prompt=N tokens, max_gen, ctx` and `<- N+M tokens [streamed]
   [prefill, decode] [finish]`.

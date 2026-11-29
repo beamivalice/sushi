@@ -61,6 +61,10 @@ class Tape(unittest.TestCase):
     def test_a_request_id_on_a_line_is_not_a_difference_nor_against_a_tape_without_one(self):
         with_id = lambda n: tape.log_lines(f"[prefix] reused 5 of 9 prompt tokens from SSD, prefilling 4; lookup and restore 3 ms req={n}")
         self.assertEqual(with_id(4), with_id(17))
+        seat = lambda n: tape.log_lines(f"[dsv41-prefix] every live seat is held (2): this request keeps no live record, and its next turn restores from the SSD tier req={n}")
+        self.assertEqual(seat(4), seat(17))
+        serial = lambda n: tape.log_lines(f"[batched] slot serial: penalty (model=m) req={n}")
+        self.assertEqual(serial(4), serial(17))
         old = entry(log=["[spec-stats] mode=mtp attempts=38 stalls=6/852"])
         new = entry(log=["[spec-stats] mode=mtp attempts=38 stalls=12/2359 req=9"])
         self.assertIsNone(tape.compare_case("spec", old, new))
