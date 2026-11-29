@@ -49,12 +49,10 @@ pub fn encodeHeldBytes(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w
     r.make(4, 1);
     const rows = @min(attn_rows, n);
     const chunks = (n + rows - 1) / rows;
-    for (0..chunks) |c| {
-        const rc = @min(rows, n - c * rows);
-        r.make(4 * h * rc * n, 3);
-        r.free(4 * h * rc * n, 3);
-        r.make(4 * h * rc * hd, 1);
-    }
+    const full = n / rows;
+    const rem = n % rows;
+    if (full > 0) r.repeatScratchAndKeep(4 * h * rows * n, 3, 4 * h * rows * hd, @intCast(full));
+    if (rem > 0) r.repeatScratchAndKeep(4 * h * rem * n, 3, 4 * h * rem * hd, 1);
     if (chunks > 1) r.make(4 * n * d, 1);
     r.make(4 * n * d, 1); // the heads joined
     try r.linear(n, d, d);
@@ -90,11 +88,23 @@ const Replay = struct {
     count: usize = 0,
 
     fn make(r: *Replay, bytes: u64, k: u32) void {
+        std.debug.assert(r.count < r.made.len);
         const c = pool.classOf(bytes);
         r.now[c] += k;
         r.most[c] = @max(r.most[c], r.now[c]);
         r.made[r.count] = .{ .bytes = bytes, .k = k };
         r.count += 1;
+    }
+
+    /// Models `count` identical iterations of: make `scratch_k` transient `scratch_bytes` buffers,
+    /// free them, then make `1` kept `keep_bytes` buffer — using one `made` slot regardless of `count`.
+    fn repeatScratchAndKeep(r: *Replay, scratch_bytes: u64, scratch_k: u32, keep_bytes: u64, count: u32) void {
+        if (count == 0) return;
+        const cs = pool.classOf(scratch_bytes);
+        const ck = pool.classOf(keep_bytes);
+        // The last iteration peaks with `count - 1` prior kept buffers live beside the transients.
+        r.most[cs] = @max(r.most[cs], r.now[cs] + scratch_k + if (cs == ck) count - 1 else 0);
+        r.make(keep_bytes, count);
     }
 
     fn free(r: *Replay, bytes: u64, k: u32) void {
@@ -606,4 +616,192 @@ fn get(w: *const model_mod.Weights, comptime fmt: []const u8, args: anytype) !Ar
         std.log.err("hy_v4_flash: the pack has no vision tensor {s}", .{name});
         return error.Hy4TensorMissing;
     };
+}
+
+/// Naive unbounded-scope reference for `encodeHeldBytes` that replays every attention chunk individually.
+fn naiveEncodeHeldBytesForTest(v: hy4_config.Vision, attn_rows: u64, grid_h: u64, grid_w: u64) !u64 {
+    const pool = @import("../tensor/pool_class.zig");
+    const n = grid_h * grid_w;
+    if (n == 0) return 0;
+    const d: u64 = v.hidden;
+    const i: u64 = v.inter;
+    const h: u64 = v.heads;
+    const hd = d / h;
+    const feat: u64 = 3 * @as(u64, v.patch) * v.patch;
+    const cells = n / (@as(u64, v.merge) * v.merge);
+    const dm = d * v.merge * v.merge;
+    const out: u64 = v.out_hidden;
+
+    const Ref = struct {
+        quant: ?hy4_config.VisionQuant,
+        now: [pool.classes]u32 = @splat(0),
+        most: [pool.classes]u32 = @splat(0),
+        made: [256]struct { bytes: u64, k: u32 } = undefined,
+        count: usize = 0,
+
+        fn make(r: *@This(), bytes: u64, k: u32) void {
+            const c = pool.classOf(bytes);
+            r.now[c] += k;
+            r.most[c] = @max(r.most[c], r.now[c]);
+            r.made[r.count] = .{ .bytes = bytes, .k = k };
+            r.count += 1;
+        }
+        fn free(r: *@This(), bytes: u64, k: u32) void {
+            r.now[pool.classOf(bytes)] -= k;
+            r.count -= 1;
+        }
+        fn drop(r: *@This(), bytes: u64) void {
+            r.now[pool.classOf(bytes)] -= 1;
+        }
+        fn release(r: *@This(), at: usize) void {
+            const last = r.made[r.count - 1];
+            while (r.count > at) {
+                const m = r.made[r.count - 1];
+                r.free(m.bytes, m.k);
+            }
+            r.now[pool.classOf(last.bytes)] += last.k;
+            r.made[r.count] = last;
+            r.count += 1;
+        }
+        fn affine(r: *@This(), rows: u64, in: u64, out_w: u64) void {
+            r.make(2 * rows * in, 1);
+            r.make(2 * rows * out_w, 1);
+            r.make(4 * rows * out_w, 1);
+            r.make(4 * out_w, 1);
+            r.make(4 * rows * out_w, 1);
+        }
+        fn linear(r: *@This(), rows: u64, in: u64, out_w: u64) void {
+            const q = r.quant orelse return r.affine(rows, in, out_w);
+            if (in % q.group != 0) return r.affine(rows, in, out_w);
+            r.make(2 * rows * in, 1);
+            r.make(2 * rows * out_w, 1);
+            const parts = @import("../tensor/quantized.zig").partialsBytesMost(@intCast(rows), @intCast(out_w), @intCast(in), q.group, 2);
+            if (parts > 0) r.make(parts, 1);
+            r.make(4 * rows * out_w, 1);
+            r.make(4 * out_w, 1);
+            r.make(4 * rows * out_w, 1);
+        }
+        fn gelu(r: *@This(), len: u64) void {
+            r.make(4 * len, 7);
+            r.make(4, 2);
+        }
+        fn held(r: *const @This()) u64 {
+            var sum: u64 = 0;
+            for (r.most, 0..) |k, c| sum += @as(u64, k) * pool.classBytes(c);
+            return sum;
+        }
+    };
+
+    var r: Ref = .{ .quant = v.quant };
+    const e = r.count;
+    r.affine(n, feat, d);
+    r.make(16 * n, 2);
+    r.make(8 * n * d, 1);
+    r.make(16 * n * d, 2);
+    r.make(4 * n * d, 1);
+    r.make(4 * n * d, 1);
+    r.release(e);
+    const b = r.count;
+    r.make(4 * d, 2);
+    r.make(4 * n * d, 1);
+    for (0..3) |_| r.linear(n, d, d);
+    r.make(4, 1);
+    const rows = @min(attn_rows, n);
+    const chunks = (n + rows - 1) / rows;
+    for (0..chunks) |c| {
+        const rc = @min(rows, n - c * rows);
+        r.make(4 * h * rc * n, 3);
+        r.free(4 * h * rc * n, 3);
+        r.make(4 * h * rc * hd, 1);
+    }
+    if (chunks > 1) r.make(4 * n * d, 1);
+    r.make(4 * n * d, 1);
+    r.linear(n, d, d);
+    r.make(4 * n * d, 1);
+    r.make(4 * d, 2);
+    r.make(4 * n * d, 1);
+    r.linear(n, d, i);
+    r.gelu(n * i);
+    r.linear(n, i, d);
+    r.make(4 * n * d, 1);
+    r.release(b);
+    r.drop(4 * n * d);
+    r.make(4 * d, 1);
+    r.make(4 * n * d, 2);
+    r.linear(cells, 4 * d, dm);
+    r.gelu(cells * dm);
+    r.linear(cells, dm, out);
+    r.make(4 * out, 1);
+    r.make(4 * (grid_h / v.merge) * (grid_w / v.merge + 1) * out, 1);
+    return r.held();
+}
+
+test "hy4 vision: encodeHeldBytes matches per-chunk replay and handles 32+ attention chunks without overflowing Replay.made" {
+    const t = std.testing;
+    const release = (try hy4_config.parseText(hy4_config.release_config)).vision.?;
+    var release_affine = release;
+    release_affine.quant = .{ .bits = 8, .group = 128 };
+    const tiny: hy4_config.Vision = .{ .layers = 2, .hidden = 32, .heads = 2, .inter = 64, .patch = 16, .merge = 2, .out_hidden = 128 };
+    var tiny_affine = tiny;
+    tiny_affine.quant = .{ .bits = 8, .group = 32 };
+
+    const Case = struct { rows: u64, gh: u64, gw: u64 };
+    // Release grids from single chunk through ENGINE_MAX_PIXELS (18 chunks), max_pixels=4194304 (32 chunks), and 65 chunks.
+    const release_cases = [_]Case{
+        .{ .rows = attn_query_rows, .gh = 0, .gw = 0 },
+        .{ .rows = attn_query_rows, .gh = 16, .gw = 16 },
+        .{ .rows = attn_query_rows, .gh = 32, .gw = 32 },
+        .{ .rows = attn_query_rows, .gh = 48, .gw = 48 },
+        .{ .rows = attn_query_rows, .gh = 96, .gw = 96 }, // 1536x1536 -> 18 chunks
+        .{ .rows = attn_query_rows, .gh = 128, .gw = 128 }, // 2048x2048 (4194304 px) -> 32 chunks
+        .{ .rows = attn_query_rows, .gh = 130, .gw = 128 }, // 32 full + 1 trailing short chunk
+        .{ .rows = 256, .gh = 128, .gw = 128 }, // 64 chunks
+        .{ .rows = 256, .gh = 130, .gw = 128 }, // 65 chunks with trailing short chunk
+    };
+    for ([_]hy4_config.Vision{ release, release_affine }) |v| {
+        for (release_cases) |c| {
+            const got = try encodeHeldBytes(v, c.rows, c.gh, c.gw);
+            const want = try naiveEncodeHeldBytesForTest(v, c.rows, c.gh, c.gw);
+            try t.expectEqual(want, got);
+            if (c.gh * c.gw > 0) try t.expect(got > 0);
+        }
+    }
+
+    // Non-class-0 same-class collisions on `release` (n == hd == 72, so scratch_bytes == keep_bytes > 16 KiB):
+    // unlike class-0 collisions, these are unmasked by later bias allocations and directly exercise `count - 1`.
+    const pool = @import("../tensor/pool_class.zig");
+    const release_collision_cases = [_]Case{
+        .{ .rows = 16, .gh = 12, .gw = 6 }, // 4 full + 1 short chunk, cs == ck == 4
+        .{ .rows = 8, .gh = 12, .gw = 6 }, // 9 even chunks, cs == ck == 2
+    };
+    for ([_]hy4_config.Vision{ release, release_affine }) |v| {
+        const h: u64 = v.heads;
+        const hd: u64 = v.hidden / v.heads;
+        for (release_collision_cases) |c| {
+            const n = c.gh * c.gw;
+            const cs = pool.classOf(4 * h * c.rows * n);
+            const ck = pool.classOf(4 * h * c.rows * hd);
+            try t.expectEqual(cs, ck);
+            try t.expect(cs > 0);
+            const got = try encodeHeldBytes(v, c.rows, c.gh, c.gw);
+            const want = try naiveEncodeHeldBytesForTest(v, c.rows, c.gh, c.gw);
+            try t.expectEqual(want, got);
+        }
+    }
+
+    // Small grids where score sheets and chunk outputs share pool class 0, exercising even and trailing-short chunks.
+    const collision_cases = [_]Case{
+        .{ .rows = 4, .gh = 4, .gw = 4 }, // 4 chunks, score == output == 512 B
+        .{ .rows = 5, .gh = 6, .gw = 4 }, // 4 full + 1 short (rem=4), both <= 16 KiB
+        .{ .rows = 5, .gh = 20, .gw = 10 }, // 40 chunks, both <= 16 KiB
+        .{ .rows = 5, .gh = 22, .gw = 10 }, // 44 chunks, both <= 16 KiB
+        .{ .rows = 7, .gh = 22, .gw = 10 }, // 31 full + 1 short (rem=3), both <= 16 KiB
+    };
+    for ([_]hy4_config.Vision{ tiny, tiny_affine }) |v| {
+        for (collision_cases) |c| {
+            const got = try encodeHeldBytes(v, c.rows, c.gh, c.gw);
+            const want = try naiveEncodeHeldBytesForTest(v, c.rows, c.gh, c.gw);
+            try t.expectEqual(want, got);
+        }
+    }
 }

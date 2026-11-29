@@ -846,12 +846,14 @@ pub fn serve(
     responses_api.initGlobalResponseStore(io, allocator);
     defer if (drained) responses_api.deinitGlobalResponseStore();
 
+    // `stopGaugeSampler` closes the gate on exit; a process that serves again (the test binary does) re-arms it here.
+    resetGaugeSampler();
+    // Registered after the scheduler's deinit defer, so it runs first and the sampler never reads a freed scheduler.
+    defer stopGaugeSampler();
     if (instr.current() != null) {
         startGaugeSampler() catch |err| log.err("metrics gauge sampler failed to start: {s}\n", .{@errorName(err)});
         log.info("Prometheus metrics: ENABLED — GET http://{s}:{d}/metrics and /metrics.json\n", .{ host, port });
     }
-    // Registered after the scheduler's deinit defer, so it runs first and the sampler never reads a freed scheduler.
-    defer stopGaugeSampler();
 
     var client_thread: ?std.Thread = null;
     defer if (listener) |*l| http_conn.closeEmbeddedListener(io, l, client_thread) else if (client_thread) |t| t.join();
@@ -3023,11 +3025,6 @@ test "the bill prices the MTP head only for a request that runs it: a DFlash2 re
 const GaugeSamplerCtx = struct {
     metrics: *instr.Metrics,
     scheduler: *scheduler_mod.Scheduler,
-    /// Dedicated stop flag — set before joining the thread (LIFO defers ensure
-    /// this is written before join() blocks). A separate flag (not
-    /// scheduler.shutdown) avoids a LIFO deadlock: scheduler.deinit() (which
-    /// sets shutdown) is the FIRST-registered defer and runs LAST, after join.
-    stop: *std.atomic.Value(bool),
 };
 
 /// Sample instantaneous system/queue state into the gauges. Non-blocking
@@ -3139,40 +3136,28 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
     }
 }
 
-const sampler_idle = 0;
-const sampler_spawning = 1;
-const sampler_running = 2;
-const sampler_closed = 3;
-var sampler_state = std.atomic.Value(u8).init(sampler_idle);
-var sampler_thread: std.Thread = undefined;
-var sampler_stop = std.atomic.Value(bool).init(false);
+var gauge_sampler: server_state.GaugeSampler = .{};
+
+fn resetGaugeSampler() void {
+    gauge_sampler.reset();
+}
 
 /// Starts the gauge sampler once, from `--metrics` at boot or from `POST /metrics/enable`, whichever gets
 /// there first. A no-op while metrics are off, before the scheduler exists, and after shutdown began.
 fn startGaugeSampler() !void {
     const m = instr.current() orelse return;
     const sch = server_state.global_scheduler orelse return;
-    if (sampler_state.cmpxchgStrong(sampler_idle, sampler_spawning, .acquire, .monotonic) != null) return;
-    errdefer sampler_state.store(sampler_idle, .release);
-    sampler_thread = try std.Thread.spawn(.{}, gaugeSamplerLoop, .{GaugeSamplerCtx{ .metrics = m, .scheduler = sch, .stop = &sampler_stop }});
-    sampler_state.store(sampler_running, .release);
+    try gauge_sampler.start(gaugeSamplerLoop, GaugeSamplerCtx{ .metrics = m, .scheduler = sch });
 }
 
 fn stopGaugeSampler() void {
-    sampler_stop.store(true, .monotonic);
-    while (true) switch (sampler_state.load(.acquire)) {
-        sampler_idle => if (sampler_state.cmpxchgStrong(sampler_idle, sampler_closed, .acq_rel, .monotonic) == null) return,
-        sampler_spawning => std.atomic.spinLoopHint(),
-        sampler_running => {
-            sampler_thread.join();
-            sampler_state.store(sampler_closed, .release);
-            return;
-        },
-        else => return,
-    };
+    gauge_sampler.stop();
 }
 
-fn gaugeSamplerLoop(ctx: GaugeSamplerCtx) void {
+/// Dedicated stop flag (`stop`) is set before joining the thread (LIFO defers ensure
+/// this is written before join() blocks). A separate flag (not `scheduler.shutdown`)
+/// avoids a LIFO deadlock: `scheduler.deinit()` runs last, after join.
+fn gaugeSamplerLoop(ctx: GaugeSamplerCtx, stop: *const std.atomic.Value(bool)) void {
     // Wake every 500 ms to check the stop flag; sample system state once per
     // 2-second interval. The 2 s cadence is what makes generation_tokens_live a
     // real-time tok/s source — the panel windows over a few of these samples.
@@ -3184,7 +3169,7 @@ fn gaugeSamplerLoop(ctx: GaugeSamplerCtx) void {
     // first scrape instead of zeros for the first interval.
     sampleGauges(ctx);
     var tick: u64 = 0;
-    while (!ctx.stop.load(.monotonic)) {
+    while (!stop.load(.acquire)) {
         _ = std.c.nanosleep(&poll_ts, null);
         tick += 1;
         if (tick < SAMPLE_INTERVAL_TICKS) continue;

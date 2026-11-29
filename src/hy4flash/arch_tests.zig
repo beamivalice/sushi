@@ -56,4 +56,5 @@ pub const host_tests = .{
     @import("hy4_chat.zig"),
     @import("hy4_census.zig"),
     @import("hy4_flags.zig"),
+    @import("hy4_vision.zig"),
 };

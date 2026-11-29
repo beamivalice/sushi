@@ -199,7 +199,8 @@ pub fn probsAllPositions(logits_3d: mlx.mlx_array, sampling: SamplingParams, s: 
     }
     if (filters(sampling)) {
         var masked = mlx.mlx_array_new();
-        filterRows(&masked, current, sampling, s) catch {};
+        errdefer _ = mlx.mlx_array_free(masked);
+        try filterRows(&masked, current, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = masked;
     }
@@ -288,7 +289,8 @@ fn filteredProbsRows(owned_rows: mlx.mlx_array, sampling: SamplingParams, s: mlx
     }
     if (filters(sampling)) {
         var masked = mlx.mlx_array_new();
-        filterRows(&masked, current, sampling, s) catch {};
+        errdefer _ = mlx.mlx_array_free(masked);
+        try filterRows(&masked, current, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = masked;
     }
@@ -664,7 +666,7 @@ pub fn drawRowsLogProbs(logp2d: mlx.mlx_array, sampling: SamplingParams, s: mlx.
     }
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
-    const key = seedKey(sampling);
+    const key = try seedKey(sampling);
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_categorical(&sampled, logp2d, -1, key, s));
     return sampled;
@@ -834,6 +836,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         errdefer _ = mlx.mlx_array_free(result);
         try mlx.check(mlx.mlx_argmax_axis(&result, current, -1, false, s));
         _ = mlx.mlx_array_free(current);
+        current = .{ .ctx = null };
         return result;
     }
 
@@ -849,7 +852,8 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         const temp_arr = try mlx.newFloat(sampling.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         var next = mlx.mlx_array_new();
-        _ = mlx.mlx_divide(&next, current, temp_arr, s);
+        errdefer _ = mlx.mlx_array_free(next);
+        try mlx.check(mlx.mlx_divide(&next, current, temp_arr, s));
         _ = mlx.mlx_array_free(current);
         current = next;
     }
@@ -857,15 +861,18 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     // Top-k and top-p in one pass, then min-p (lazy)
     if (filters(sampling)) {
         var next = mlx.mlx_array_new();
-        filterRows(&next, current, sampling, s) catch {};
+        errdefer _ = mlx.mlx_array_free(next);
+        try filterRows(&next, current, sampling, s);
         _ = mlx.mlx_array_free(current);
         current = next;
     }
 
     // Sample from categorical distribution (lazy — no eval!)
     var sampled = mlx.mlx_array_new();
-    categorical(&sampled, current, sampling, s) catch {};
+    errdefer _ = mlx.mlx_array_free(sampled);
+    try categorical(&sampled, current, sampling, s);
     _ = mlx.mlx_array_free(current);
+    current = .{ .ctx = null };
 
     return sampled; // Shape [1], lazy
 }
@@ -970,8 +977,10 @@ fn sampleRowsLazyConcat(row_logits: []const mlx.mlx_array, params: []const Sampl
     for (row_logits, params) |logits, p| {
         const raw = try sampleTokenLazy(logits, p, s);
         defer _ = mlx.mlx_array_free(raw);
-        parts[n_parts] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&parts[n_parts], raw, &one, 1, s));
+        var reshaped = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(reshaped);
+        try mlx.check(mlx.mlx_reshape(&reshaped, raw, &one, 1, s));
+        parts[n_parts] = reshaped;
         n_parts += 1;
     }
     return concatLogitRows(parts[0..n_parts], s);
@@ -999,21 +1008,13 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
     };
     const p0 = params[0];
 
-    var suppressed: mlx.mlx_array = .{ .ctx = null };
-    defer if (suppressed.ctx != null) {
-        _ = mlx.mlx_array_free(suppressed);
-    };
     if (p0.suppress_mask) |m| {
-        suppressed = mlx.mlx_array_new();
-        applySuppressMask(&suppressed, current, m, s) catch {
-            _ = mlx.mlx_array_free(suppressed);
-            suppressed = .{ .ctx = null };
-        };
-        if (suppressed.ctx != null) {
-            _ = mlx.mlx_array_free(current);
-            current = suppressed;
-            suppressed = .{ .ctx = null };
-        }
+        var suppressed = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(suppressed);
+        // A mask that could not be applied fails the draw: the unmasked rows would hand out a reserved id.
+        try applySuppressMask(&suppressed, current, m, s);
+        _ = mlx.mlx_array_free(current);
+        current = suppressed;
     }
 
     if (sampleRowsAllGreedy(params)) {
@@ -1035,25 +1036,20 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
         const temp_arr = try mlx.newFloat(p0.temperature);
         defer _ = mlx.mlx_array_free(temp_arr);
         var next = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_divide(&next, current, temp_arr, s)) catch |err| {
-            _ = mlx.mlx_array_free(next);
-            return err;
-        };
+        errdefer _ = mlx.mlx_array_free(next);
+        try mlx.check(mlx.mlx_divide(&next, current, temp_arr, s));
         _ = mlx.mlx_array_free(current);
         current = next;
     }
     if (filters(p0)) {
         var next = mlx.mlx_array_new();
-        filterRows(&next, current, p0, s) catch {
-            _ = mlx.mlx_array_free(next);
-            next = current;
-            current = mlx.mlx_array_new();
-        };
-        if (current.ctx != null) _ = mlx.mlx_array_free(current);
+        errdefer _ = mlx.mlx_array_free(next);
+        try filterRows(&next, current, p0, s);
+        _ = mlx.mlx_array_free(current);
         current = next;
     }
 
-    const key = seedKey(p0);
+    const key = try seedKey(p0);
     defer _ = mlx.mlx_array_free(key);
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
@@ -1065,7 +1061,7 @@ fn sampleRowsLazy(row_logits: []const mlx.mlx_array, params: []const SamplingPar
 
 /// One draw from the filtered logits `row` on MLX, under `seedKey`.
 fn categorical(res: *mlx.mlx_array, row: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !void {
-    const key = seedKey(sampling);
+    const key = try seedKey(sampling);
     defer _ = mlx.mlx_array_free(key);
     return mlx.check(mlx.mlx_random_categorical(res, row, -1, key, s));
 }
@@ -1115,7 +1111,7 @@ fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx
     }
     var sampled = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(sampled);
-    const key = seedKey(draws[0]);
+    const key = try seedKey(draws[0]);
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_categorical(&sampled, logp2d, -1, key, s));
     return sampled;
@@ -1124,10 +1120,11 @@ fn drawRowsEach(logp2d: mlx.mlx_array, draws: []const SamplingParams, s: mlx.mlx
 /// PRNG key for one draw: `seed` mixed with the draw index, so a seeded
 /// request replays byte-for-byte and consecutive draws never share a key.
 /// Null-ctx (MLX global RNG) when the request set no seed.
-pub fn seedKey(sampling: SamplingParams) mlx.mlx_array {
+pub fn seedKey(sampling: SamplingParams) !mlx.mlx_array {
     const seed = sampling.seed orelse return mlx.mlx_array_new();
     var key = mlx.mlx_array_new();
-    _ = mlx.mlx_random_key(&key, seed +% sampling.draw *% 0x9E3779B97F4A7C15);
+    errdefer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, seed +% sampling.draw *% 0x9E3779B97F4A7C15));
     return key;
 }
 
@@ -3273,7 +3270,7 @@ test "shortlist top-p equals the whole row's ranking, ties and 248320-wide rows"
             // Same filtered logits and the same key must draw the same token: the bits above already match, so two
             // keys stand for the rest.
             for (0..2) |d| {
-                const key = seedKey(.{ .seed = 12345, .draw = @intCast(d) });
+                const key = try seedKey(.{ .seed = 12345, .draw = @intCast(d) });
                 defer _ = mlx.mlx_array_free(key);
                 var a = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(a);
@@ -3521,5 +3518,83 @@ test "a lazy penalty allocation failure fails the request instead of sampling un
     for (0..1) |fail_index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
         try testing.expectError(error.OutOfMemory, penalizedSampleLazy(failing.allocator(), logits, .{ .temperature = 0, .presence_penalty = 2 }, &.{0}, s));
+    }
+}
+
+test "sampler: MLX errors in probsAllPositions, probsAtLastPos, sampleTokenLazy, sampleRowsLazy, sampleRowsLazyConcat, and seedKey propagate without clobbering the latched error" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var msg: [256]u8 = undefined;
+    defer mlx.armLatchingFaultForTest(0);
+    defer _ = mlx.takeError(&msg);
+
+    {
+        mlx.armLatchingMemoryFaultForTest(1);
+        const res = seedKey(.{ .seed = 42 });
+        const fired = mlx.latchingFaultFiredForTest();
+        mlx.armLatchingFaultForTest(0);
+        try testing.expect(fired);
+        if (res) |arr| {
+            _ = mlx.mlx_array_free(arr);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try testing.expectEqual(error.MlxError, err);
+        }
+        const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
+        try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);
+    }
+
+    const V: usize = 8;
+    const mask = try buildSuppressMask(&[_]u32{3}, 0, V, s);
+    defer _ = mlx.mlx_array_free(mask);
+    var data = [_]f32{ 0.1, 0.2, 0.3, 10.0, 0.4, 5.0, 0.5, 0.6 };
+    const shape3 = [_]c_int{ 1, 1, V };
+    const row0 = mlx.mlx_array_new_data(&data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(row0);
+    const row1 = mlx.mlx_array_new_data(&data, &shape3, 3, .float32);
+    defer _ = mlx.mlx_array_free(row1);
+    const rows = [_]mlx.mlx_array{ row0, row1 };
+
+    const sp = SamplingParams{
+        .temperature = 0.7,
+        .top_k = 4,
+        .top_p = 0.9,
+        .min_p = 0.05,
+        .suppress_mask = mask,
+    };
+    const row_params = [_]SamplingParams{ sp, sp };
+    var seeded_sp = sp;
+    seeded_sp.seed = 42;
+    const seeded_row_params = [_]SamplingParams{ seeded_sp, seeded_sp };
+
+    const Case = enum { probs_all, probs_last, token_lazy, rows_lazy, rows_lazy_concat };
+    for ([_]Case{ .probs_all, .probs_last, .token_lazy, .rows_lazy, .rows_lazy_concat }) |c| {
+        var k: u64 = 1;
+        while (true) : (k += 1) {
+            mlx.armLatchingMemoryFaultForTest(k);
+            const res = switch (c) {
+                .probs_all => probsAllPositions(row0, sp, s),
+                .probs_last => probsAtLastPos(row0, sp, s),
+                .token_lazy => sampleTokenLazy(row0, seeded_sp, s),
+                .rows_lazy => sampleRowsLazy(&rows, &row_params, s),
+                .rows_lazy_concat => sampleRowsLazy(&rows, &seeded_row_params, s),
+            };
+            const fired = mlx.latchingFaultFiredForTest();
+            mlx.armLatchingFaultForTest(0);
+            if (!fired) {
+                const arr = try res;
+                _ = mlx.mlx_array_free(arr);
+                try testing.expect(k > 5);
+                break;
+            }
+            if (res) |arr| {
+                _ = mlx.mlx_array_free(arr);
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try testing.expectEqual(error.MlxError, err);
+            }
+            const latched = mlx.takeError(&msg) orelse return error.MissingLatchedError;
+            try testing.expect(std.mem.indexOf(u8, latched, "Insufficient Memory") != null);
+        }
     }
 }

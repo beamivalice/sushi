@@ -340,3 +340,132 @@ pub fn staticWiredMarginBytes() u64 {
 pub threadlocal var slot_memory_context_refusal: ?model_registry_mod.MemoryContextRefusal = null;
 pub threadlocal var slot_media_refusal: ?vision_queue.MediaRefusal = null;
 pub threadlocal var slot_forward_refusal: ?@import("forward_refusal.zig").Text = null;
+
+/// Lifecycle gate for the background gauge sampler thread: starts at most once per `serve()` run
+/// (`--metrics` at boot or `POST /metrics/enable`), joins and closes on `stop()`, and re-arms on
+/// `reset()` when a subsequent `serve()` starts in the same process.
+pub const GaugeSampler = struct {
+    pub const idle: u8 = 0;
+    pub const spawning: u8 = 1;
+    pub const running: u8 = 2;
+    pub const stopping: u8 = 3;
+    pub const closed: u8 = 4;
+
+    state: std.atomic.Value(u8) = .init(idle),
+    thread: std.Thread = undefined,
+    stop_flag: std.atomic.Value(bool) = .init(false),
+
+    /// Re-arms the gate for a fresh `serve()` run once any prior run has finished `stop()`.
+    pub fn reset(self: *GaugeSampler) void {
+        const cur = self.state.load(.acquire);
+        std.debug.assert(cur == idle or cur == closed);
+        self.stop_flag.store(false, .monotonic);
+        self.state.store(idle, .release);
+    }
+
+    /// Spawns `comptime run(ctx, &self.stop_flag)` once while in `idle`. A no-op once already
+    /// spawning, running, stopping, or closed.
+    pub fn start(self: *GaugeSampler, comptime run: anytype, ctx: anytype) !void {
+        if (self.state.cmpxchgStrong(idle, spawning, .acq_rel, .monotonic) != null) return;
+        if (self.stop_flag.load(.acquire)) {
+            self.state.store(closed, .release);
+            return;
+        }
+        self.thread = std.Thread.spawn(.{}, run, .{ ctx, &self.stop_flag }) catch |err| {
+            self.state.store(if (self.stop_flag.load(.acquire)) closed else idle, .release);
+            return err;
+        };
+        self.state.store(running, .release);
+    }
+
+    /// Signals any running thread to exit, joins it once, and closes the gate so late `POST /metrics/enable`
+    /// calls during shutdown cannot spawn a thread against a freed scheduler.
+    pub fn stop(self: *GaugeSampler) void {
+        self.stop_flag.store(true, .release);
+        while (true) switch (self.state.load(.acquire)) {
+            idle => if (self.state.cmpxchgStrong(idle, closed, .acq_rel, .monotonic) == null) return,
+            spawning, stopping => std.atomic.spinLoopHint(),
+            running => if (self.state.cmpxchgStrong(running, stopping, .acq_rel, .monotonic) == null) {
+                self.thread.join();
+                self.state.store(closed, .release);
+                return;
+            },
+            else => return,
+        };
+    }
+};
+
+test "gauge sampler: stop closes the gate, and reset re-arms both state and stop flag for a subsequent serve" {
+    const t = std.testing;
+    const Probe = struct {
+        starts: std.atomic.Value(u32) = .init(0),
+        stayed_running: std.atomic.Value(u32) = .init(0),
+        exits: std.atomic.Value(u32) = .init(0),
+
+        fn loop(self: *@This(), stop: *const std.atomic.Value(bool)) void {
+            if (!stop.load(.acquire)) _ = self.stayed_running.fetchAdd(1, .acq_rel);
+            _ = self.starts.fetchAdd(1, .acq_rel);
+            const nap = std.c.timespec{ .sec = 0, .nsec = 1_000_000 };
+            while (!stop.load(.acquire)) _ = std.c.nanosleep(&nap, null);
+            _ = self.exits.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var gate: GaugeSampler = .{};
+    var probe: Probe = .{};
+
+    // Run 1: idle -> stop (e.g. a serve() without --metrics) closes the gate.
+    gate.stop();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expect(gate.stop_flag.load(.acquire));
+    // Starting while closed is a no-op.
+    try gate.start(Probe.loop, &probe);
+    try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
+
+    // Racing stop_flag before spawn transitions idle -> spawning -> closed without spawning.
+    gate.reset();
+    gate.stop_flag.store(true, .release);
+    try gate.start(Probe.loop, &probe);
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
+
+    // Run 2: reset re-arms both state and stop_flag, so start spawns and runs until stop.
+    gate.reset();
+    try t.expectEqual(GaugeSampler.idle, gate.state.load(.acquire));
+    try t.expect(!gate.stop_flag.load(.acquire));
+    try gate.start(Probe.loop, &probe);
+    defer gate.stop();
+    try t.expectEqual(GaugeSampler.running, gate.state.load(.acquire));
+    // Second start while running is idempotent.
+    try gate.start(Probe.loop, &probe);
+    var wait1: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 2" };
+    while (probe.starts.load(.acquire) < 1) try wait1.tick();
+    gate.stop();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.starts.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.stayed_running.load(.acquire));
+    try t.expectEqual(@as(u32, 1), probe.exits.load(.acquire));
+
+    // Run 3: a second running -> concurrent stop -> reset -> start cycle also sees stop_flag == false
+    // and joins the thread exactly once across racing stop() callers.
+    gate.reset();
+    try gate.start(Probe.loop, &probe);
+    var wait2: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 3" };
+    while (probe.starts.load(.acquire) < 2) try wait2.tick();
+    const Stopper = struct {
+        fn run(g: *GaugeSampler, go: *const std.atomic.Value(bool)) void {
+            while (!go.load(.acquire)) std.atomic.spinLoopHint();
+            g.stop();
+        }
+    };
+    var go = std.atomic.Value(bool).init(false);
+    const s1 = try std.Thread.spawn(.{}, Stopper.run, .{ &gate, &go });
+    const s2 = try std.Thread.spawn(.{}, Stopper.run, .{ &gate, &go });
+    go.store(true, .release);
+    s1.join();
+    s2.join();
+    try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.starts.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.stayed_running.load(.acquire));
+    try t.expectEqual(@as(u32, 2), probe.exits.load(.acquire));
+}
