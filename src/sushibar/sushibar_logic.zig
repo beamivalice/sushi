@@ -215,12 +215,17 @@ pub fn parseMetrics(arena: std.mem.Allocator, body: []const u8) !Sample {
         // `prompt_tokens` already excludes the restored ones; a mostly restored prompt says little about speed.
         const computed = r.prompt_tokens;
         if (std.mem.eql(u8, r.outcome, "ok") and r.t_ms >= newest_prefill_ms and computed > 0 and r.cached_tokens <= computed and r.prefill_seconds > 0) {
-            newest_prefill_ms = r.t_ms;
-            out.finished_prefill_tps = @as(f64, @floatFromInt(computed)) / r.prefill_seconds;
+            const tps = @as(f64, @floatFromInt(computed)) / r.prefill_seconds;
+            if (std.math.isFinite(tps)) {
+                newest_prefill_ms = r.t_ms;
+                out.finished_prefill_tps = tps;
+            }
         }
         if (r.generated_tokens == 0 or r.decode_seconds <= 0 or r.t_ms < newest_speed_ms) continue;
+        const tps = @as(f64, @floatFromInt(r.generated_tokens)) / r.decode_seconds;
+        if (!std.math.isFinite(tps)) continue;
         newest_speed_ms = r.t_ms;
-        out.finished_tps = @as(f64, @floatFromInt(r.generated_tokens)) / r.decode_seconds;
+        out.finished_tps = tps;
     }
     if (wire.history) |h| {
         const ti = fieldIndex(h.fields, "t_ms");
@@ -229,7 +234,11 @@ pub fn parseMetrics(arena: std.mem.Allocator, body: []const u8) !Sample {
             var list: std.ArrayList(Hist) = .empty;
             for (h.samples) |row| {
                 if (row.len <= @max(ti.?, gi.?)) continue;
-                try list.append(arena, .{ .t_ms = @intFromFloat(row[ti.?]), .gen = @intFromFloat(@max(0, row[gi.?])) });
+                const t = row[ti.?];
+                const g = row[gi.?];
+                // Skip non-finite or out-of-range floats so @intFromFloat never triggers UB.
+                if (!(t >= -0x1p63 and t < 0x1p63) or !std.math.isFinite(g) or g >= 0x1p64) continue;
+                try list.append(arena, .{ .t_ms = @intFromFloat(t), .gen = @intFromFloat(@max(0.0, g)) });
             }
             out.hist = list.items;
         }
@@ -312,7 +321,8 @@ pub const Tracker = struct {
             if (sample.finished_prefill_tps) |t| self.last_prefill = t;
             const dt_ms = now_ms - self.prev_ms;
             // A poll woken just after the last one spans too few steps to read a speed: keep it and the baseline.
-            if (self.decoding and self.prev_n > 0 and dt_ms < poll_fast_ms / 2) {
+            // A negative dt (backward clock jump) must fall through to re-anchor prev_ms instead of freezing live.
+            if (self.decoding and self.prev_n > 0 and dt_ms >= 0 and dt_ms < poll_fast_ms / 2) {
                 self.live = prev_live;
                 return;
             }
@@ -635,7 +645,13 @@ pub fn fitNote(buf: []u8, text: []const u8, max: usize) []const u8 {
         return buf[0..text.len];
     }
     const ellipsis = "…";
-    var n = if (cap >= ellipsis.len) cap - ellipsis.len else 0;
+    if (cap < ellipsis.len) {
+        var n = cap;
+        while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
+        @memcpy(buf[0..n], text[0..n]);
+        return buf[0..n];
+    }
+    var n = cap - ellipsis.len;
     while (n > 0 and (text[n] & 0xC0) == 0x80) n -= 1;
     @memcpy(buf[0..n], text[0..n]);
     @memcpy(buf[n..][0..ellipsis.len], ellipsis);
@@ -1179,7 +1195,13 @@ pub fn buildHeader(a: std.mem.Allocator, in: HeaderIn) !Header {
         .value = if (speed) |t| try a.dupe(u8, speedText(&tmp, t)) else dash,
         .label = if (!in.decoding and in.last != null) "LAST GEN TOK/S" else "GEN TOK/S",
     };
-    h.stats[1] = .{ .value = if (in.last_prefill) |t| try a.dupe(u8, thousands(&tmp, @intFromFloat(@round(t)))) else dash, .label = "PROMPT TOK/S" };
+    h.stats[1] = .{
+        .value = if (in.last_prefill) |t| blk: {
+            const r = @round(t);
+            break :blk if (r >= 0 and r < 0x1p64) try a.dupe(u8, thousands(&tmp, @intFromFloat(r))) else dash;
+        } else dash,
+        .label = "PROMPT TOK/S",
+    };
     const mhz_ok = (in.gpu_mhz orelse 0) > 0;
     h.stats[2] = if (in.gpu_pct) |p| .{
         .value = fmt(a, "{d}%", .{p}),
@@ -1229,16 +1251,17 @@ pub fn sparkCaption(buf: []u8, pts: []const SparkPoint, window_ms: i64) []const 
 const spark_max_dt_ms: i64 = 5000;
 
 pub fn sparkPoints(out: []SparkPoint, hist: []const Hist, now_ms: i64, window_ms: i64) []SparkPoint {
+    if (window_ms <= 0) return out[0..0];
     var n: usize = 0;
-    const start = now_ms - window_ms;
+    const start = now_ms -| window_ms;
     var prev_emitted = false;
     var i: usize = 1;
     while (i < hist.len and n < out.len) : (i += 1) {
         const a = hist[i - 1];
         const b = hist[i];
         if (b.t_ms < start) continue;
-        const dt = b.t_ms - a.t_ms;
-        const x: f32 = @floatCast(@min(1.0, @as(f64, @floatFromInt(b.t_ms - start)) / @as(f64, @floatFromInt(window_ms))));
+        const dt = b.t_ms -| a.t_ms;
+        const x: f32 = @floatCast(@min(1.0, @as(f64, @floatFromInt(b.t_ms -| start)) / @as(f64, @floatFromInt(window_ms))));
         if (b.gen < a.gen or dt <= 0) {
             out[n] = .{ .x = x, .v = 0, .gap = true };
             prev_emitted = true;
@@ -3589,4 +3612,67 @@ test "metrics: an answer the client cannot read is a server that answers with no
     try std.testing.expectEqual(@as(?Read, null), unreadable(.up).read);
     try std.testing.expect(!unreadable(.up).prefilling);
     try std.testing.expectEqual(Link.up, unreadable(.up).link);
+}
+
+test "metrics and header: out-of-range history floats and non-finite/huge rates are skipped cleanly" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Out-of-range JSON floats in history.samples (outside i64 / u64) must be skipped rather than overflowing @intFromFloat.
+    const hist_body =
+        \\{"history":{"fields":["t_ms","gen_tokens"],"samples":[[1e20,10],[-1e20,10],[1000,1e20],[2000,1e309],[3000,42]]}}
+    ;
+    const s = try parseMetrics(a, hist_body);
+    try std.testing.expectEqual(@as(usize, 1), s.hist.len);
+    try std.testing.expectEqual(@as(i64, 3000), s.hist[0].t_ms);
+    try std.testing.expectEqual(@as(u64, 42), s.hist[0].gen);
+
+    // Subnormal prefill_seconds/decode_seconds that overflow to +inf must not overwrite speeds with inf.
+    const inf_body =
+        \\{"requests":[
+        \\  {"t_ms":100,"prompt_tokens":100,"cached_tokens":0,"outcome":"ok","prefill_seconds":1.0,"generated_tokens":50,"decode_seconds":2.0},
+        \\  {"t_ms":200,"prompt_tokens":100,"cached_tokens":0,"outcome":"ok","prefill_seconds":1e-320,"generated_tokens":50,"decode_seconds":1e-320}
+        \\]}
+    ;
+    const inf_s = try parseMetrics(a, inf_body);
+    try std.testing.expectEqual(@as(?f64, 100.0), inf_s.finished_prefill_tps);
+    try std.testing.expectEqual(@as(?f64, 25.0), inf_s.finished_tps);
+
+    // buildHeader must not crash or emit saturated garbage when last_prefill is non-finite, negative, or >= 2^64.
+    for ([_]f64{ 1e20, std.math.inf(f64), -5.0, std.math.nan(f64) }) |bad| {
+        const h = try buildHeader(a, .{ .link = .up, .port = 12345, .model = "m", .last_prefill = bad });
+        try std.testing.expectEqualStrings(dash, h.stats[1].value);
+    }
+}
+
+test "fitNote: short cap or tight buffer never writes past cap or buf.len" {
+    var big: [16]u8 = undefined;
+    const r2 = fitNote(&big, "abcdef", 2);
+    try std.testing.expectEqualStrings("ab", r2);
+    try std.testing.expectEqualStrings("", fitNote(&big, "abcdef", 0));
+    // Multibyte UTF-8 ("—" is 3 bytes) with cap 2 must back off to empty valid UTF-8.
+    try std.testing.expectEqualStrings("", fitNote(&big, "\u{2014}abc", 2));
+
+    // Tight output slice (len 2) with sentinel byte immediately after must not write OOB.
+    var guarded: [8]u8 = @splat(0xAA);
+    const r_tight = fitNote(guarded[0..2], "abcdef", 46);
+    try std.testing.expectEqualStrings("ab", r_tight);
+    try std.testing.expectEqual(@as(u8, 0xAA), guarded[2]);
+}
+
+test "tracker: a backward wall-clock jump resets the baseline instead of freezing live speed" {
+    var tr: Tracker = .{};
+    const r1 = [_]Row{.{ .request_id = 1, .generated = 10 }};
+    const r2 = [_]Row{.{ .request_id = 1, .generated = 20 }};
+    const r3 = [_]Row{.{ .request_id = 1, .generated = 30 }};
+    const r4 = [_]Row{.{ .request_id = 1, .generated = 50 }};
+    tr.observe(10_000, .{ .link = .up, .decoding = &r1 });
+    tr.observe(11_000, .{ .link = .up, .decoding = &r2 });
+    try std.testing.expectEqual(@as(?f64, 10.0), tr.live);
+    // Wall clock jumps backward by 5 s: baseline must reset to 5_000 instead of staying stuck at 11_000.
+    tr.observe(5_000, .{ .link = .up, .decoding = &r3 });
+    try std.testing.expectEqual(@as(?f64, null), tr.live);
+    tr.observe(6_000, .{ .link = .up, .decoding = &r4 });
+    try std.testing.expectEqual(@as(?f64, 20.0), tr.live);
 }
