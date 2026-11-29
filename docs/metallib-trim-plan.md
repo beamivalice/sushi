@@ -189,9 +189,10 @@ Largest single win, zero production impact:
 | Phase 3 | Drop `affine`/`mxfp4` `batch_1` + quantized `gather_qmm_t*` (`m > 1`) | **~10.55 MiB** | Low (keeps `mxfp8` `batch_1` for DSV4.1 `wo_a`) |
 | *Phases 1–3 measured* | *5,362 → 3,844 funcs (`92,844,301` B → `67,121,975` B, 0 Metal warnings)* | **24.53 MiB (27.7%)** | *Implemented & verified* |
 | Phase 4 | Drop dense `steel_gemm_gather` + `gemv_wide_gather` (`m > 1`) | **~1.13 MiB** | Low |
-| Phase 5 | Trim `sort.metal` (unused dtypes/`nc_`) + `scan.metal` (70/72 unused) | **~1.33 MiB** | Low |
-| Phase 6 | Replace `spec1-test-per-rate` (`tid == 4`) + replaceable `sushi_test_*` | **~0.1–0.2 MiB** | Low (also simplifies mixed-rate EXL3 AIR) |
-| **Total** | **88.54 MiB → ~61.5 MiB** | **~27.0 MiB (~30.5%)** | **Zero impact on shipping models or benches** |
+| Phase 5 | Trim `sort.metal` (unused dtypes/`nc_`) + `scan.metal` (62/72 unused; keep 5 active forward contig dtypes) | **~1.30 MiB** | Low |
+| Phase 6 | Replace `spec1-test-per-rate` (`tid == 4`) + 4 replaceable `sushi_test_*` specs | **~0.10 MiB** | Low (also simplifies mixed-rate EXL3 AIR) |
+| *Phases 4–6 measured* | *3,844 → 3,573 funcs (`67,121,975` B → `64,475,624` B, 0 Metal warnings)* | **2.52 MiB (-271 funcs)** | *Implemented & verified* |
+| **Total (Phases 1–6 measured)** | **5,362 → 3,573 funcs (`92,844,301` B / 88.54 MiB → `64,475,624` B / 61.49 MiB)** | **27.05 MiB (30.6%, -1,789 funcs)** | **Zero impact on shipping models or benches** |
 
 ### Explicitly Kept (Non-Goals)
 

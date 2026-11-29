@@ -24,15 +24,16 @@ fn planOf(n: usize) struct { bn: usize, blocks: usize } {
 
 fn sortable(d: core.Dtype) bool {
     return switch (d) {
-        .uint8, .uint16, .uint32, .int8, .int16, .int32, .float16, .float32, .bfloat16 => true,
+        .uint32, .int32, .float16, .float32, .bfloat16 => true,
         else => false,
     };
 }
 
 /// `t` sorted along `axis_in`, or with `arg` the uint32 indices that sort it. Another axis than the last is sorted as
-/// the last one of a turned view, as MLX does.
+/// the last one of a turned view, as MLX does. Non-contiguous single-block inputs materialize row-major before sorting
+/// so `sushi.metallib` needs only the contiguous `c_block_sort_*` / `carg_block_sort_*` kernels.
 pub fn sort(t: *Tensor, axis_in: c_int, comptime arg: bool) Error!*Tensor {
-    if (t.ndim == 0 or !sortable(t.dtype)) return core.refusing("a sort of a scalar or of a dtype MLX's sort does not take", error.TensorDtype);
+    if (t.ndim == 0 or !sortable(t.dtype)) return core.refusing("a sort of a scalar or of a dtype other than float32, float16, bfloat16, int32 and uint32 is not ported", error.TensorDtype);
     const axis = try core.resolveAxis(axis_in, t.ndim);
     if (axis != t.ndim - 1) {
         var axes: [core.max_dims]c_int = undefined;
@@ -52,18 +53,18 @@ pub fn sort(t: *Tensor, axis_in: c_int, comptime arg: bool) Error!*Tensor {
     const n: usize = @intCast(t.shape[axis]);
     const plan = planOf(n);
     if (plan.blocks > 1) return multiBlock(t, n, plan.bn, plan.blocks, arg);
-    const out = try core.fresh(out_type, t.dims());
+    const src = if (t.rowContiguous()) try core.share(t) else try ops.contiguous(t);
+    defer core.release(src);
+    const out = try core.fresh(out_type, src.dims());
     errdefer core.release(out);
-    try singleBlock(t, out, n, plan.bn, arg);
+    try singleBlock(src, out, n, plan.bn, arg);
     return out;
 }
 
 fn singleBlock(t: *Tensor, out: *Tensor, n: usize, bn: usize, comptime arg: bool) Error!void {
     const n_rows = t.size() / n;
-    const flat = t.rowContiguous();
     var buf: [96]u8 = undefined;
-    const k = try stock.kernel(try stock.named(&buf, "{s}{s}_block_sort_{s}_{s}_bn{d}_tn{d}", .{
-        if (flat) "c" else "nc",
+    const k = try stock.kernel(try stock.named(&buf, "c{s}_block_sort_{s}_{s}_bn{d}_tn{d}", .{
         if (arg) "arg" else "",
         try stock.typeName(t.dtype),
         try stock.typeName(out.dtype),
@@ -79,28 +80,13 @@ fn singleBlock(t: *Tensor, out: *Tensor, n: usize, bn: usize, comptime arg: bool
     p.constant(@as(c_int, @intCast(t.strides[t.ndim - 1])), 3);
     p.constant(@as(c_int, @intCast(out.strides[out.ndim - 1])), 4);
     const lead = t.ndim - 1;
-    if (flat) {
-        // The smallest stride of a leading axis with more than one element: MLX's segment stride.
-        var segment: c_int = std.math.maxInt(i32);
-        for (0..lead) |i| {
-            if (t.shape[i] != 1) segment = @min(segment, @as(c_int, @intCast(t.strides[i])));
-        }
-        p.constant(segment, 5);
-        p.constant(segment, 6);
-    } else {
-        var shape: [max_dims]c_int = @splat(0);
-        var in_str: [max_dims]i64 = @splat(0);
-        var out_str: [max_dims]i64 = @splat(0);
-        for (0..lead) |i| {
-            shape[i] = t.shape[i];
-            in_str[i] = @intCast(t.strides[i]);
-            out_str[i] = @intCast(out.strides[i]);
-        }
-        p.constant(@as(c_int, @intCast(lead)), 5);
-        p.bytes(std.mem.sliceAsBytes(shape[0..@max(lead, 1)]), 6);
-        p.bytes(std.mem.sliceAsBytes(in_str[0..@max(lead, 1)]), 7);
-        p.bytes(std.mem.sliceAsBytes(out_str[0..@max(lead, 1)]), 8);
+    // The smallest stride of a leading axis with more than one element: MLX's segment stride.
+    var segment: c_int = std.math.maxInt(i32);
+    for (0..lead) |i| {
+        if (t.shape[i] != 1) segment = @min(segment, @as(c_int, @intCast(t.strides[i])));
     }
+    p.constant(segment, 5);
+    p.constant(segment, 6);
     core.dispatchGroups(p, .{ .x = 1, .y = n_rows }, .{ .x = bn });
 }
 

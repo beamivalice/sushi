@@ -15,7 +15,6 @@
 //! To add a SPEC1 table: append one entry to `shipped` (name, window, rows, digest) and keep sashimi's list equal; no
 //! kernel changes.
 const std = @import("std");
-const builtin = @import("builtin");
 const format = @import("expert_exl3.zig");
 
 /// The range of the tables from before K8 (n = 24..64), which PAIR1's compiled rows still cover.
@@ -208,19 +207,7 @@ fn tabledRows(pairs: anytype) [pairs.len]Row {
     return out;
 }
 
-/// Test-only SPEC1 table whose pair differs at every rate, so a decoder that read one pair for every bank fails.
-fn syntheticPairs() [57]Pair {
-    const masks = [_]u32{ 0x8FFE8FD0, 0x8FE08FC0, 0x8FF08FE0, 0x8F8E8FD8 };
-    var out: [57]Pair = undefined;
-    for (&out, 0..) |*p, i| p.* = .{ 0x840C1F37 +% (16 + 2 * @as(u32, @intCast(i))) *% 0x2E0B5, masks[i % masks.len] };
-    return out;
-}
-
-const test_only = [_]Table{
-    .{ .name = "spec1-test-per-rate", .codebook = .spec1, .window = .w12, .digest = "a2f2fe40", .fields = 2, .n_lo = 16, .rows = &tabledRows(syntheticPairs()) },
-};
-
-pub const tables = shipped ++ if (builtin.is_test) test_only else [0]Table{};
+pub const tables = shipped;
 
 pub fn indexOf(comptime name: []const u8) u8 {
     return comptime for (tables, 0..) |t, i| {
@@ -335,17 +322,23 @@ test "a PAIR1 table the kernels have not compiled is undecodable, never decoded 
     try t.expect(!other.decodable());
 }
 
-test "a SPEC1 table is data: any rows decode, and the test table's pair differs at every rate" {
+test "a SPEC1 table is data: any rows decode, and the shipping per-rate tables vary across rates" {
     const t = std.testing;
     var other = lookup("spec1-w15").?.*;
     var rows = other.rows[0..k4_count].*;
     rows[3][0] +%= 1;
     other.rows = &rows;
     try t.expect(other.decodable());
-    const synthetic = lookup("spec1-test-per-rate").?;
-    for (synthetic.rows[1..], synthetic.rows[0 .. synthetic.rows.len - 1]) |b, a| try t.expect(a[0] != b[0] and !std.mem.eql(u32, a[0..2], b[0..2]));
-    try t.expect(tabledPair(index(synthetic), .{ .n = 14 }) == null and tabledPair(index(synthetic), .{ .n = 130 }) == null);
-    try t.expectEqual(synthetic.rows[12][0], tabledPair(index(synthetic), .{ .n = 40 }).?.mult);
+    const w15 = lookup("spec1-w15").?;
+    try t.expect(!std.mem.eql(u32, w15.row(.{ .n = 24 }).?[0..2], w15.row(.{ .n = 32 }).?[0..2]));
+    try t.expect(!std.mem.eql(u32, w15.row(.{ .n = 32 }).?[0..2], w15.row(.{ .n = 48 }).?[0..2]));
+    try t.expect(!std.mem.eql(u32, w15.row(.{ .n = 48 }).?[0..2], w15.row(.{ .n = 64 }).?[0..2]));
+    try t.expect(tabledPair(index(w15), .{ .n = 14 }) == null and tabledPair(index(w15), .{ .n = 130 }) == null);
+    try t.expectEqual(w15.rows[12][0], tabledPair(index(w15), .{ .n = 40 }).?.mult);
+    const w16 = lookup("spec1-w16").?;
+    try t.expect(!std.mem.eql(u32, w16.row(.{ .n = 24 }).?[0..2], w16.row(.{ .n = 32 }).?[0..2]));
+    try t.expect(!std.mem.eql(u32, w16.row(.{ .n = 32 }).?[0..2], w16.row(.{ .n = 64 }).?[0..2]));
+    try t.expectEqual(w16.rows[8][0], tabledPair(index(w16), .{ .n = 40 }).?.mult);
 }
 
 fn resolveText(raw: []const u8, codebook: format.Codebook, window: format.Window) Refusal!*const Table {

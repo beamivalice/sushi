@@ -1,6 +1,8 @@
 // Sushi Cooler sort and searchsorted kernels — instantiates MLX's MIT-licensed
 // sort.h and searchsorted.h (Copyright (c) 2023-2026 Apple Inc., see NOTICE)
-// for the nine dtypes src/tensor/sort.zig dispatches.
+// for the five active dtypes src/tensor/sort.zig dispatches (contiguous block
+// sorts + multi-block merge sorts; non-contiguous inputs materialize before
+// single-block sorting).
 
 #include <metal_stdlib>
 
@@ -12,9 +14,7 @@
 #define instantiate_block_sort(                                            \
     name, itname, itype, otname, otype, arg_sort, bn, tn)                  \
   instantiate_kernel("c" #name "_" #itname "_" #otname "_bn" #bn "_tn" #tn, \
-                     block_sort, itype, otype, arg_sort, bn, tn)           \
-  instantiate_kernel("nc" #name "_" #itname "_" #otname "_bn" #bn "_tn" #tn, \
-                     block_sort_nc, itype, otype, arg_sort, bn, tn)
+                     block_sort, itype, otype, arg_sort, bn, tn)
 
 #define instantiate_block_sort_tn(itname, itype, bn)                                        \
   instantiate_block_sort(_block_sort, itname, itype, itname, itype, false, bn, 4)           \
@@ -36,11 +36,7 @@
   instantiate_block_sort_tn(tname, type, 512)                     \
   instantiate_multi_block_sort(tname, type)
 
-instantiate_sushi_sort(uint8, uint8_t)
-instantiate_sushi_sort(uint16, uint16_t)
 instantiate_sushi_sort(uint32, uint32_t)
-instantiate_sushi_sort(int8, int8_t)
-instantiate_sushi_sort(int16, int16_t)
 instantiate_sushi_sort(int32, int32_t)
 instantiate_sushi_sort(float16, half)
 instantiate_sushi_sort(float32, float)

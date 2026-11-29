@@ -573,17 +573,17 @@ fn run(def: *Def, x: *Tensor, cfg: *Config) ![4]f32 {
 
 test "kernel: a repeated launch builds no instance key, whether its config is kept or made anew" {
     try mlx.requireGpu();
-    const def = try Def.create("sushi_test_scale", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
+    const def = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
     defer core.release(x);
     var cfg: Config = .{};
     try oneOutput(&cfg, 4);
-    try cfg.addTemplate("SCALE", .{ .int = 101 });
+    try cfg.addTemplate("K", .{ .int = 101 });
     const before = key_builds;
     const made = core.pipelines;
-    try testing.expectEqual([4]f32{ 101, 202, 303, 404 }, try run(def, x, &cfg));
-    try testing.expectEqual([4]f32{ 101, 202, 303, 404 }, try run(def, x, &cfg));
-    try testing.expectEqual([4]f32{ 101, 202, 303, 404 }, try run(def, x, &cfg));
+    try testing.expectEqual([4]f32{ 102, 103, 104, 105 }, try run(def, x, &cfg));
+    try testing.expectEqual([4]f32{ 102, 103, 104, 105 }, try run(def, x, &cfg));
+    try testing.expectEqual([4]f32{ 102, 103, 104, 105 }, try run(def, x, &cfg));
     try testing.expectEqual(before + 1, key_builds);
     try testing.expectEqual(made + 1, core.pipelines);
 
@@ -592,8 +592,8 @@ test "kernel: a repeated launch builds no instance key, whether its config is ke
     for (0..3) |_| {
         var again: Config = .{};
         try oneOutput(&again, 4);
-        try again.addTemplate("SCALE", .{ .int = 101 });
-        try testing.expectEqual([4]f32{ 101, 202, 303, 404 }, try run(def, x, &again));
+        try again.addTemplate("K", .{ .int = 101 });
+        try testing.expectEqual([4]f32{ 102, 103, 104, 105 }, try run(def, x, &again));
     }
     try testing.expectEqual(fresh_before, key_builds);
     try testing.expectEqual(made + 1, core.pipelines);
@@ -601,37 +601,68 @@ test "kernel: a repeated launch builds no instance key, whether its config is ke
 
 test "kernel: a changed input dtype launches the pipeline of that dtype" {
     try mlx.requireGpu();
-    const def = try Def.create("sushi_test_scale", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
-    const xf = try floats(&.{ 1, 2, 3, 4 });
+    const router = @import("../moe_router.zig");
+    const def = try Def.create("sushi_moe_router_softmax", &.{"logits"}, &.{ "inds", "scores" }, router.ROUTER_SOURCES[0], "", true, false);
+    const vals = [_]f32{ 0.1, 3.0, -1.0, 2.0, 0.5, -0.5, 4.0, 0.2 };
+    const xf = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 8 });
     defer core.release(xf);
-    const xi = try ints(&.{ 10, 20, 30, 40 });
-    defer core.release(xi);
+    const xb = try ops.astype(xf, .bfloat16);
+    defer core.release(xb);
     var cfg: Config = .{};
-    try oneOutput(&cfg, 4);
-    try cfg.addTemplate("SCALE", .{ .int = 103 });
-    try testing.expectEqual([4]f32{ 103, 206, 309, 412 }, try run(def, xf, &cfg));
+    try cfg.addOutput(&.{ 1, 2 }, .uint32);
+    try cfg.addOutput(&.{ 1, 2 }, .bfloat16);
+    try cfg.addTemplate("TOUT", .{ .dtype = .bfloat16 });
+    try cfg.addTemplate("NE", .{ .int = 8 });
+    try cfg.addTemplate("NK", .{ .int = 2 });
+    try cfg.addTemplate("TG", .{ .int = 32 });
+    try cfg.addTemplate("NORM", .{ .int = 1 });
+    cfg.grid = .{ 32, 1, 1 };
+    cfg.group = .{ 32, 1, 1 };
+    const runInds = struct {
+        fn call(d: *Def, x: *Tensor, c: *Config) ![2]u32 {
+            var outs: [2]*Tensor = undefined;
+            try launch(d, &.{x}, c, &outs);
+            defer for (outs) |o| core.release(o);
+            return std.mem.bytesAsSlice(u32, try core.hostBytes(outs[0]))[0..2].*;
+        }
+    }.call;
+    try testing.expectEqual([2]u32{ 6, 1 }, try runInds(def, xf, &cfg));
     const made = core.pipelines;
     const keys = key_builds;
-    try testing.expectEqual([4]f32{ 1030, 2060, 3090, 4120 }, try run(def, xi, &cfg));
+    try testing.expectEqual([2]u32{ 6, 1 }, try runInds(def, xb, &cfg));
     try testing.expectEqual(made + 1, core.pipelines);
     try testing.expectEqual(keys + 1, key_builds);
-    try testing.expectEqual([4]f32{ 103, 206, 309, 412 }, try run(def, xf, &cfg));
+    try testing.expectEqual([2]u32{ 6, 1 }, try runInds(def, xf, &cfg));
     try testing.expectEqual(made + 1, core.pipelines);
     try testing.expectEqual(keys + 1, key_builds);
 }
 
 test "kernel: two kernels launched in turn through one config each take their own pipeline" {
     try mlx.requireGpu();
-    const scaled = try Def.create("sushi_test_scale", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
-    const native = try Def.create("sushi_test_native_probe", &.{"x"}, &.{"out"}, "uint i = thread_position_in_grid.x;\nout[i] = x[i] * float(SCALE) + float(threads_per_threadgroup.x > 0);", "", true, false);
-    const x = try floats(&.{ 1, 2, 3, 4 });
+    const sparse = @import("../sparse_select.zig");
+    const full = try Def.create("dsv41_topk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_SOURCE, sparse.TOPK_HEADER, true, false);
+    const chunk = try Def.create("dsv41_topk_chunk", &.{ "x", "kk" }, &.{"out"}, sparse.TOPK_CHUNK_SOURCE, sparse.TOPK_HEADER, true, false);
+    const vals = [_]f32{ 1, 2, 3, 4, 10, 20, 30, 40 };
+    const x = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 8 });
     defer core.release(x);
+    const kk = try ints(&.{ 2, 2 });
+    defer core.release(kk);
     var cfg: Config = .{};
-    try oneOutput(&cfg, 4);
-    try cfg.addTemplate("SCALE", .{ .int = 2 });
-    try testing.expectEqual([4]f32{ 2, 4, 6, 8 }, try run(scaled, x, &cfg));
-    try testing.expectEqual([4]f32{ 3, 5, 7, 9 }, try run(native, x, &cfg));
-    try testing.expectEqual([4]f32{ 2, 4, 6, 8 }, try run(scaled, x, &cfg));
+    try cfg.addOutput(&.{ 1, 2 }, .int32);
+    try cfg.addTemplate("TG", .{ .int = 32 });
+    cfg.grid = .{ 32, 1, 1 };
+    cfg.group = .{ 32, 1, 1 };
+    const runPick = struct {
+        fn call(d: *Def, ins: []const *Tensor, c: *Config) ![2]i32 {
+            var out: [1]*Tensor = undefined;
+            try launch(d, ins, c, &out);
+            defer core.release(out[0]);
+            return std.mem.bytesAsSlice(i32, try core.hostBytes(out[0]))[0..2].*;
+        }
+    }.call;
+    try testing.expectEqual([2]i32{ 6, 7 }, try runPick(full, &.{ x, kk }, &cfg));
+    try testing.expectEqual([2]i32{ 2, 3 }, try runPick(chunk, &.{ x, kk }, &cfg));
+    try testing.expectEqual([2]i32{ 6, 7 }, try runPick(full, &.{ x, kk }, &cfg));
 }
 
 test "kernel: a template value added to a launched config changes the pipeline the next launch takes" {
@@ -698,7 +729,7 @@ test "kernel: launches into one tensor over disjoint ranges run with no barrier 
     try mlx.requireGpu();
     const n: c_int = 1024;
     const part = try Def.create("sushi_test_range_copy", &.{ "x", "r" }, &.{"out"}, "uint i = thread_position_in_grid.x; if (i >= uint(r[0]) && i < uint(r[1])) out[i] = x[i];", "", true, false);
-    const twice = try Def.create("sushi_test_scale", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
+    const bump = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     var vals: [1024]f32 = undefined;
     for (&vals, 0..) |*v, i| v.* = @floatFromInt(i);
     const x = try floats(&vals);
@@ -707,8 +738,8 @@ test "kernel: launches into one tensor over disjoint ranges run with no barrier 
     try cfg.addOutput(&.{n}, .float32);
     cfg.grid = .{ n, 1, 1 };
     cfg.group = .{ 256, 1, 1 };
-    var scale_cfg = cfg;
-    try scale_cfg.addTemplate("SCALE", .{ .int = 2 });
+    var add_cfg = cfg;
+    try add_cfg.addTemplate("K", .{ .int = 2 });
     var ranges: [4]*Tensor = undefined;
     for (&ranges, 0..) |*r, k| r.* = try ints(&.{ @intCast(k * 256), @intCast(k * 256 + 256) });
     defer for (ranges) |r| core.release(r);
@@ -724,23 +755,23 @@ test "kernel: launches into one tensor over disjoint ranges run with no barrier 
     defer core.release(plane[0]);
     try testing.expectEqual(barriers, core.stats().barriers);
     var out: [1]*Tensor = undefined;
-    try launch(twice, &.{plane[0]}, &scale_cfg, &out);
+    try launch(bump, &.{plane[0]}, &add_cfg, &out);
     defer core.release(out[0]);
     const got = std.mem.bytesAsSlice(f32, try core.hostBytes(out[0]));
-    for (got[0..1024], 0..) |v, i| try testing.expectEqual(@as(f32, @floatFromInt(2 * i)), v);
+    for (got[0..1024], 0..) |v, i| try testing.expectEqual(@as(f32, @floatFromInt(i + 2)), v);
 }
 
 test "kernel: a launch's output is the tensor `core.into` names, recorded state-owned; a launch that reads it, an elementwise op and a recording begun with one armed are refused by name" {
     try mlx.requireGpu();
     const plan = @import("plan/plan_api.zig");
-    const def = try Def.create("sushi_test_scale", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
+    const def = try Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try floats(&.{ 1, 2, 3, 4 });
     defer core.release(x);
     const dst = try core.fresh(.float32, &.{4});
     defer core.release(dst);
     var cfg: Config = .{};
     try oneOutput(&cfg, 4);
-    try cfg.addTemplate("SCALE", .{ .int = 2 });
+    try cfg.addTemplate("K", .{ .int = 2 });
     var rec = plan.Recorder.begin(testing.allocator);
     defer rec.deinit();
     {
@@ -755,7 +786,7 @@ test "kernel: a launch's output is the tensor `core.into` names, recorded state-
         try testing.expect(out[0].store == dst.store);
     }
     try testing.expect(rec.asks.items[0].external);
-    try testing.expectEqualSlices(f32, &.{ 2, 4, 6, 8 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(dst))));
+    try testing.expectEqualSlices(f32, &.{ 3, 4, 5, 6 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(dst))));
     {
         const g = try core.into(dst);
         defer g.end();

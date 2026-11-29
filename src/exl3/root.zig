@@ -376,9 +376,9 @@ test "an STQ spec1 pack decodes its table at every window the engine admits for 
     }
     const absent = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\"" ++ SPEC1_TABLE ++ "}}");
     try t.expectEqual(format.Window.w16, absent.window);
-    const test_table = ",\"codebook_table\":\"spec1-test-per-rate\",\"codebook_digest\":\"a2f2fe40\"";
-    const named = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":3,\"codebook\":\"spec1\",\"window\":8" ++ test_table ++ "}}");
-    try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-test-per-rate")), named.table);
+    const w16_table = ",\"codebook_table\":\"spec1-w16\",\"codebook_digest\":\"753ffa03\"";
+    const named = try specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":3,\"codebook\":\"spec1\",\"window\":8" ++ w16_table ++ "}}");
+    try t.expectEqual(@as(?u8, codebook_tables.indexOf("spec1-w16")), named.table);
     try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":7" ++ SPEC1_TABLE ++ "}}"));
     try t.expectError(error.Exl3WindowUnsupported, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"spec1\",\"window\":17" ++ SPEC1_TABLE ++ "}}"));
     try t.expectError(error.Exl3CodebookTableWindowMismatch, specFromConfigJson(t.allocator, "{\"expert_quant\":{\"format\":\"stq\",\"k\":2,\"codebook\":\"pair1\",\"window\":15" ++ PAIR1_TABLE ++ "}}"));

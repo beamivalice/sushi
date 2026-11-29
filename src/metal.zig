@@ -767,7 +767,7 @@ pub const Committed = struct {
     }
 };
 
-const test_scale_fn = "sushi_k_sushi_test_scale_f32__f32_f32s__f32";
+const test_scale_fn = "sushi_ops_bin_same_v_f32";
 
 fn loadTestLibrary(dev: *const Device) !Library {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -776,8 +776,14 @@ fn loadTestLibrary(dev: *const Device) !Library {
 }
 
 fn loadTestScale(dev: *const Device) !Pipeline {
+    const spec = @import("tensor/metallib_spec.zig");
     const lib = try loadTestLibrary(dev);
-    return dev.pipelineOf(lib, test_scale_fn);
+    return dev.pipelineOfConstants(
+        lib,
+        test_scale_fn,
+        &.{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } },
+        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
+    );
 }
 
 test "buffers are spread over residency sets of a capped size, a buffer over the cap takes a set of its own, and a release gives the bytes back" {
@@ -859,7 +865,8 @@ test "a buffer over mapped memory is the memory itself, and a kernel reads it" {
     pass.buffer(src, 0, 0);
     pass.constant(@as(f32, 2), 1);
     pass.buffer(dst, 0, 2);
-    pass.dispatch(.{ .x = 16 }, .{ .x = 16 });
+    pass.constant(@as(u32, 16), 3);
+    pass.dispatch(.{ .x = 4 }, .{ .x = 4 });
     try pass.commit().wait();
     const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, dst.bytes()[0 .. 16 * 4]));
     for (got, 0..) |v, k| try std.testing.expectEqual(@as(f32, @floatFromInt(2 * k)), v);
@@ -887,7 +894,8 @@ test "a precompiled kernel dispatched from Zig reads one buffer and writes anoth
     pass.buffer(x, 0, 0);
     pass.constant(@as(f32, 1.5), 1);
     pass.buffer(out, 0, 2);
-    pass.dispatch(.{ .x = n }, .{ .x = 64 });
+    pass.constant(@as(u32, n), 3);
+    pass.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 64 });
     try pass.commit().wait();
 
     const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out.bytes()[0 .. n * 4]));
@@ -914,7 +922,8 @@ test "a dispatch reads what the dispatch before it wrote" {
         pass.buffer(if (step % 2 == 0) a else b, 0, 0);
         pass.constant(scale, 1);
         pass.buffer(if (step % 2 == 0) b else a, 0, 2);
-        pass.dispatch(.{ .x = n }, .{ .x = 256 });
+        pass.constant(@as(u32, n), 3);
+        pass.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 256 });
     }
     try pass.commit().wait();
     const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, b.bytes()[0 .. n * 4]));

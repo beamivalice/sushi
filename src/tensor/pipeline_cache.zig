@@ -222,14 +222,14 @@ pub fn abort(job: *Job) void {
 const testing = std.testing;
 const kernel = @import("kernel.zig");
 
-fn launchScaleOnce(scale: c_int) !void {
+fn launchAddOnce(k: c_int) !void {
     try @import("../mlx.zig").requireGpu();
-    const def = try kernel.Def.create("sushi_test_scale", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
+    const def = try kernel.Def.create("sushi_test_add", &.{"x"}, &.{"out"}, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     const x = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
     defer core.release(x);
     var cfg: kernel.Config = .{};
     try cfg.addOutput(&.{4}, .float32);
-    try cfg.addTemplate("SCALE", .{ .int = scale });
+    try cfg.addTemplate("K", .{ .int = k });
     cfg.grid = .{ 4, 1, 1 };
     cfg.group = .{ 4, 1, 1 };
     var out: [1]*core.Tensor = undefined;
@@ -237,17 +237,17 @@ fn launchScaleOnce(scale: c_int) !void {
     defer core.release(out[0]);
     const bytes = try core.hostBytes(out[0]);
     const got = std.mem.bytesAsSlice(f32, bytes);
-    try testing.expectEqual(@as(f32, @floatFromInt(scale)), got[0]);
+    try testing.expectEqual(@as(f32, @floatFromInt(1 + k)), got[0]);
 }
 
 test "pipeline cache: a precompiled custom kernel made from its recipe is what a launch finds, and nothing compiles" {
     const before = core.pipelines;
-    try launchScaleOnce(77);
+    try launchAddOnce(77);
     try testing.expectEqual(before + 1, core.pipelines);
 
     var found: ?Recipe = null;
     for (registry.recipes()) |r| {
-        if (r.kind == .stock_flags and std.mem.indexOf(u8, r.key, "sushi_test_scale") != null and std.mem.indexOf(u8, r.key, "=77") != null) found = r;
+        if (r.kind == .stock_flags and std.mem.indexOf(u8, r.key, "sushi_test_add") != null and std.mem.indexOf(u8, r.key, "=77") != null) found = r;
     }
     const recipe = found orelse return error.RecipeNotRecorded;
     const bytes = try manifest.encode(testing.allocator, "k", &.{recipe});
@@ -268,7 +268,7 @@ test "pipeline cache: a precompiled custom kernel made from its recipe is what a
     const was_sealed = core.sealed;
     core.sealed = true;
     defer core.sealed = was_sealed;
-    try launchScaleOnce(77);
+    try launchAddOnce(77);
     try testing.expectEqual(made, core.pipelines);
     try testing.expectEqual(late, core.pipelines_late);
     try testing.expectEqual(preloaded + 1, core.pipelines_preloaded);
@@ -304,10 +304,10 @@ test "pipeline cache: a source recipe and a missing stock recipe are refused, an
 
 test "pipeline cache: writeArchive persists stock and specialized pipelines and startWithArchive loads them" {
     try @import("../mlx.zig").requireGpu();
-    try launchScaleOnce(88);
+    try launchAddOnce(88);
     var custom_recipe: ?Recipe = null;
     for (registry.recipes()) |r| {
-        if (r.kind == .stock_flags and std.mem.indexOf(u8, r.key, "sushi_test_scale") != null and std.mem.indexOf(u8, r.key, "=88") != null) custom_recipe = r;
+        if (r.kind == .stock_flags and std.mem.indexOf(u8, r.key, "sushi_test_add") != null and std.mem.indexOf(u8, r.key, "=88") != null) custom_recipe = r;
     }
     const r_custom = custom_recipe orelse return error.RecipeNotRecorded;
     const r_stock: Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };

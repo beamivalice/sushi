@@ -56,76 +56,88 @@ fn memoryOrder(t: *const Tensor) ?[core.max_dims]u8 {
     return order;
 }
 
-/// `t` summed cumulatively along `axis_in`, `inclusive` of each element or not, from the end with `reverse`. As MLX
-/// does, a view that fills its memory is scanned where it lies and any other as a row-major copy; a scanned axis whose
-/// stride is one element takes the kernel of contiguous rows, any other stride the strided one.
+/// `t` summed cumulatively along `axis_in`, `inclusive` of each element or not. Reverse scans and narrow integer dtypes
+/// are refused (`core.refusing`). A view whose memory is contiguous with unit stride along `axis_in` is scanned where it
+/// lies via `contig_scan_*`; any strided or non-last-axis input moves `axis_in` to the last axis, materializes a
+/// contiguous copy, runs `contig_scan_*`, and transposes back.
 pub fn cumsum(t_in: *Tensor, axis_in: c_int, reverse: bool, inclusive: bool) Error!*Tensor {
     if (t_in.ndim == 0) return error.TensorShape;
+    if (reverse) return core.refusing("a reverse cumsum is not ported", error.TensorUnsupported);
     switch (t_in.dtype) {
-        .float16, .bfloat16, .float32, .int8, .int16, .int32, .uint8, .uint16, .uint32 => {},
-        else => return core.refusing("a cumsum over a dtype MLX's scan kernels do not take here", error.TensorDtype),
+        .float16, .bfloat16, .float32, .int32, .uint32 => {},
+        else => return core.refusing("a cumsum over a dtype other than float32, float16, bfloat16, int32 and uint32 is not ported", error.TensorDtype),
     }
     const ndim: usize = t_in.ndim;
     const axis = try core.resolveAxis(axis_in, t_in.ndim);
     if (t_in.size() == 0) return core.fresh(t_in.dtype, t_in.dims());
 
-    // One element along the axis has no stride to go by: MLX's own is then that of a row-major array.
-    const lies = if (t_in.shape[axis] == 1) null else memoryOrder(t_in);
-    const t = if (lies == null) try ops.contiguous(t_in) else try core.share(t_in);
-    defer core.release(t);
-    var order: [core.max_dims]u8 = undefined;
-    for (order[0..ndim], 0..) |*o, i| o.* = @intCast(i);
-    if (lies) |found| order = found;
-
-    // The output has the input's layout: row-major over the axes in their order in memory, then turned back.
-    var laid: [core.max_dims]c_int = undefined;
-    var back: [core.max_dims]c_int = undefined;
-    for (order[0..ndim], 0..) |from, i| {
-        laid[i] = t.shape[from];
-        back[from] = @intCast(i);
+    // Zero-copy path when `t_in` fills memory contiguously and `axis` is already unit-stride.
+    if (t_in.shape[axis] > 1) {
+        if (memoryOrder(t_in)) |order| {
+            var laid: [core.max_dims]c_int = undefined;
+            var back: [core.max_dims]c_int = undefined;
+            for (order[0..ndim], 0..) |from, i| {
+                laid[i] = t_in.shape[from];
+                back[from] = @intCast(i);
+            }
+            var stride: usize = 1;
+            for (order[0..ndim], 0..) |from, i| {
+                if (from == axis) for (laid[i + 1 .. ndim]) |d| {
+                    stride *= @intCast(d);
+                };
+            }
+            if (stride == 1) {
+                const out = try core.fresh(t_in.dtype, laid[0..ndim]);
+                defer core.release(out);
+                try dispatchContigScan(t_in, out, @intCast(t_in.shape[axis]), inclusive);
+                return ops.transpose(out, back[0..ndim]);
+            }
+        }
     }
-    const out = try core.fresh(t.dtype, laid[0..ndim]);
-    defer core.release(out);
 
-    const size: usize = @intCast(t.shape[axis]);
-    var stride: usize = 1;
-    for (order[0..ndim], 0..) |from, i| {
-        if (from == axis) for (laid[i + 1 .. ndim]) |d| {
-            stride *= @intCast(d);
-        };
+    // Move non-last axis to the last axis, materialize contiguous, run `contig_scan_*`, and transpose back.
+    if (axis != ndim - 1) {
+        var axes: [core.max_dims]c_int = undefined;
+        for (axes[0..ndim], 0..) |*a, i| a.* = @intCast(i);
+        std.mem.swap(c_int, &axes[axis], &axes[ndim - 1]);
+        const view = try ops.transpose(t_in, axes[0..ndim]);
+        defer core.release(view);
+        const turned = try ops.contiguous(view);
+        defer core.release(turned);
+        const scanned = try cumsumLastContig(turned, inclusive);
+        defer core.release(scanned);
+        return ops.transpose(scanned, axes[0..ndim]);
     }
-    const n_reads: usize = if (core.itemSize(t.dtype) <= 4) 4 else 2;
+    const flat = try ops.contiguous(t_in);
+    defer core.release(flat);
+    return cumsumLastContig(flat, inclusive);
+}
+
+fn cumsumLastContig(t: *Tensor, inclusive: bool) Error!*Tensor {
+    const out = try core.fresh(t.dtype, t.dims());
+    errdefer core.release(out);
+    try dispatchContigScan(t, out, @intCast(t.shape[t.ndim - 1]), inclusive);
+    return out;
+}
+
+fn dispatchContigScan(t: *Tensor, out: *Tensor, size: usize, inclusive: bool) Error!void {
+    const n_reads: usize = 4;
     var buf: [96]u8 = undefined;
     const name = try stock.typeName(t.dtype);
-    const k = try stock.kernel(try stock.named(&buf, "{s}_scan_{s}{s}_sum_{s}_{s}", .{ if (stride == 1) "contig" else "strided", if (reverse) "reverse_" else "", if (inclusive) "inclusive" else "exclusive", name, name }));
-    var group: usize = undefined;
-    var rows: [2]usize = undefined;
-    const blocks = (stride + 31) / 32;
-    if (stride == 1) {
-        const per_simd = n_reads * 32;
-        group = k.max_threads;
-        if (size <= n_reads * 1024) {
-            group = ((size + per_simd - 1) / per_simd) * 32;
-        } else if (size <= n_reads * 2048) {
-            group = ((size / 2 + per_simd - 1) / per_simd) * 32;
-        }
-        group = @min(group, k.max_threads);
-        rows = try rowGrid(t.dims(), size);
-    } else {
-        group = (32 / n_reads) * 32;
-        if (group > k.max_threads) return core.refusing("a strided scan wider than the pipeline's threadgroup", error.TensorUnsupported);
-        rows = try rowGrid(t.dims(), size * stride);
-        if (rows[0] * blocks <= std.math.maxInt(u32)) rows[0] *= blocks else rows[1] *= blocks;
+    const k = try stock.kernel(try stock.named(&buf, "contig_scan_{s}_sum_{s}_{s}", .{ if (inclusive) "inclusive" else "exclusive", name, name }));
+    const per_simd = n_reads * 32;
+    var group: usize = k.max_threads;
+    if (size <= n_reads * 1024) {
+        group = ((size + per_simd - 1) / per_simd) * 32;
+    } else if (size <= n_reads * 2048) {
+        group = ((size / 2 + per_simd - 1) / per_simd) * 32;
     }
+    group = @min(group, k.max_threads);
+    const rows = try rowGrid(t.dims(), size);
     const p = try core.pass();
     p.pipeline(k);
     core.bind(p, t, 0);
     core.bindOut(p, out, 1);
     p.constant(size, 2);
-    if (stride != 1) {
-        p.constant(stride, 3);
-        p.constant(blocks, 4);
-    }
     core.dispatch(p, .{ .x = group, .y = rows[0], .z = rows[1] }, .{ .x = group });
-    return ops.transpose(out, back[0..ndim]);
 }

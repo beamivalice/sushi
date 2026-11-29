@@ -107,25 +107,4 @@ instantiate_gemv_wide_kl16(float16, half);
 instantiate_gemv_wide_kl16(bfloat16, bfloat16_t);
 instantiate_gemv_wide_kl32(float16, half);
 instantiate_gemv_wide_kl32(bfloat16, bfloat16_t);
-
-#define instantiate_gemv_wide_gather_helper(name, itype, nv, kl) \
-  instantiate_kernel(                                            \
-      "gemv_wide_gather_" #name "_nv" #nv "_kl" #kl,             \
-      gemv_wide_gather, itype, nv, kl)
-
-#define instantiate_gemv_wide_gather_kl16(name, itype)    \
-  instantiate_gemv_wide_gather_helper(name, itype, 3, 16) \
-  instantiate_gemv_wide_gather_helper(name, itype, 4, 16) \
-  instantiate_gemv_wide_gather_helper(name, itype, 5, 16)
-
-#define instantiate_gemv_wide_gather_kl32(name, itype)    \
-  instantiate_gemv_wide_gather_helper(name, itype, 2, 32) \
-  instantiate_gemv_wide_gather_helper(name, itype, 3, 32) \
-  instantiate_gemv_wide_gather_helper(name, itype, 4, 32) \
-  instantiate_gemv_wide_gather_helper(name, itype, 5, 32)
-
-instantiate_gemv_wide_gather_kl16(float16, half);
-instantiate_gemv_wide_gather_kl16(bfloat16, bfloat16_t);
-instantiate_gemv_wide_gather_kl32(float16, half);
-instantiate_gemv_wide_gather_kl32(bfloat16, bfloat16_t);
 // clang-format on

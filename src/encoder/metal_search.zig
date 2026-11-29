@@ -1859,7 +1859,7 @@ test "metal_search: every admitted rate and window matches the CPU search code f
     for (tile_len * 3..tile_len * 4) |i| tiles[i] = r.floatNorm(f32) * (if (i % 7 == 0) @as(f32, 3.0) else @as(f32, 0.5));
 
     const std1 = @import("sushi_exl3").codebook_tables.indexOf("std1");
-    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-test-per-rate");
+    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
     const Case = struct { dec: format.Decode, n: u32 };
     const cases = [_]Case{
         // All 5 codebooks and all 5 windows: pairs (w15, n=24), 256-thread (w13/w14), global_costs (w16), and n=128.
@@ -2030,7 +2030,7 @@ test "metal_search: a pipeline limit below the launch size searches the same cod
     const n_tiles = 3;
     var tiles: [n_tiles * tile_len]f32 = undefined;
     for (&tiles) |*v| v.* = r.floatNorm(f32);
-    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-test-per-rate");
+    const spec1 = @import("sushi_exl3").codebook_tables.indexOf("spec1-w15");
     const Case = struct { n: u32, dec: format.Decode, pin_pass: u32 = encode.full_pin_pass };
     const cases = [_]Case{
         .{ .n = 32, .dec = .{ .codebook = .mcg, .window = .w15 } },

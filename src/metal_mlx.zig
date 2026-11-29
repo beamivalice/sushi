@@ -40,13 +40,19 @@ pub fn drain(s: mlx.mlx_stream) Error!void {
     try mlx.check(mlx.mlx_synchronize(s));
 }
 
-const test_scale_fn = "sushi_k_sushi_test_scale_f32__f32_f32s__f32";
+const test_scale_fn = "sushi_ops_bin_same_v_f32";
 
 fn loadTestScale(dev: *const metal.Device) !metal.Pipeline {
+    const spec = @import("tensor/metallib_spec.zig");
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = @import("metallib_path.zig").forThisProcess(&buf) catch return error.MetalUnavailable;
     const lib = try dev.load(path);
-    return dev.pipelineOf(lib, test_scale_fn);
+    return dev.pipelineOfConstants(
+        lib,
+        test_scale_fn,
+        &.{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } },
+        &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
+    );
 }
 
 /// `0, 1, .. n-1` as float32, computed by MLX on the GPU into memory MLX allocates.
@@ -76,12 +82,14 @@ test "a pass of ours reads an array MLX allocated and computed, whatever its siz
         const out = try dev.alloc(n * 4);
         defer out.release();
 
+        const threads = (n + 3) / 4;
         const pass = dev.begin();
         pass.pipeline(state);
         pass.buffer(x.buffer, x.offset, 0);
         pass.constant(@as(f32, 3), 1);
         pass.buffer(out, 0, 2);
-        pass.dispatch(.{ .x = n }, .{ .x = @min(n, 64) });
+        pass.constant(@as(u32, @intCast(n)), 3);
+        pass.dispatch(.{ .x = threads }, .{ .x = @min(threads, 64) });
         try pass.commit().wait();
         const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, out.bytes()[0 .. n * 4]));
         for (got, 0..) |v, i| try t.expectEqual(@as(f32, @floatFromInt(i)) * 3, v);
@@ -109,7 +117,8 @@ test "what a pass of ours writes into an MLX array is what MLX then computes on"
     pass.buffer(x.buffer, x.offset, 0);
     pass.constant(@as(f32, 2), 1);
     pass.buffer(x.buffer, x.offset, 2);
-    pass.dispatch(.{ .x = n }, .{ .x = 64 });
+    pass.constant(@as(u32, n), 3);
+    pass.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 64 });
     try pass.commit().wait();
 
     var total = mlx.mlx_array_new();

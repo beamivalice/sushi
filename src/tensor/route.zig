@@ -3306,25 +3306,22 @@ test "a custom kernel's bfloat math and simd calls compile on the engine to MLX'
     const was = enabled;
     enabled = true;
     defer enabled = was;
-    const source =
-        \\uint i = thread_position_in_grid.x;
-        \\T v = T(x[i]);
-        \\out[i] = metal::abs(v) + metal::precise::exp(v) * T(0.5f) + simd_sum(v) + simd_shuffle_down(v, 1u) + metal::fast::tanh(v);
-    ;
-    const names_in = [_][*:0]const u8{"x"};
-    const names_out = [_][*:0]const u8{"out"};
+    const router = @import("../moe_router.zig");
+    const names_in = [_][*:0]const u8{"logits"};
+    const names_out = [_][*:0]const u8{ "inds", "scores" };
     const iv = mlx.mlx_vector_string_new_data(&names_in, names_in.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&names_out, names_out.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_engine_bfloat_math", iv, ov, source, "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("sushi_moe_router_softmax", iv, ov, router.ROUTER_SOURCES[0], "", true, false);
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
-    const xs = ramp(f32, 64, 0.37, -11);
-    const x = hostArray(f32, &xs, &.{64}, .float32);
+    const xs = ramp(f32, 2 * 8, 4.0, -2.0);
+    const x = hostArray(f32, &xs, &.{ 2, 8 }, .float32);
     defer _ = mlx.mlx_array_free(x);
     const gpu = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(gpu);
-    var bytes: [2][64 * 2]u8 = undefined;
+    var ind_bytes: [2][4 * 4]u8 = undefined;
+    var score_bytes: [2][4 * 2]u8 = undefined;
     for ([_]S{ gpu, core.stream() }, 0..) |s, which| {
         active = which == 1;
         defer active = false;
@@ -3332,20 +3329,31 @@ test "a custom kernel's bfloat math and simd calls compile on the engine to MLX'
         defer _ = mlx.mlx_vector_array_free(inputs);
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{64}, 1, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 64, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 2, 2 }, 2, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 2, 2 }, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TOUT", .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NE", 8));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NK", 2));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", 32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NORM", 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, 1));
         var outs = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(outs);
         try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, k, inputs, cfg, s));
-        var y: A = .{};
-        defer _ = mlx.mlx_array_free(y);
-        try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
-        try mlx.check(mlx.mlx_array_eval(y));
-        @memcpy(&bytes[which], mlx.mlx_array_data_uint8(y).?[0 .. 64 * 2]);
+        var inds: A = .{};
+        defer _ = mlx.mlx_array_free(inds);
+        var scores: A = .{};
+        defer _ = mlx.mlx_array_free(scores);
+        try mlx.check(mlx.mlx_vector_array_get(&inds, outs, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&scores, outs, 1));
+        try mlx.check(mlx.mlx_array_eval(inds));
+        try mlx.check(mlx.mlx_array_eval(scores));
+        @memcpy(&ind_bytes[which], mlx.mlx_array_data_uint8(inds).?[0 .. 4 * 4]);
+        @memcpy(&score_bytes[which], mlx.mlx_array_data_uint8(scores).?[0 .. 4 * 2]);
     }
-    try t_std.expectEqualSlices(u8, &bytes[0], &bytes[1]);
+    try t_std.expectEqualSlices(u8, &ind_bytes[0], &ind_bytes[1]);
+    try t_std.expectEqualSlices(u8, &score_bytes[0], &score_bytes[1]);
 }
 
 test "a custom kernel the engine cannot compile fails by the kernel's own name" {
@@ -3426,24 +3434,21 @@ test "a kernel, its name lists and its config made while the engine is on call n
     const was = enabled;
     enabled = true;
     defer enabled = was;
-    const source =
-        \\uint i = thread_position_in_grid.x;
-        \\out[i] = x[i] * float(SCALE) + float(threads_per_threadgroup.x > 0);
-    ;
+    const source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);";
     const names_in = [_][*:0]const u8{"x"};
     const names_out = [_][*:0]const u8{"out"};
     const before = mlx.calls.load(.monotonic);
     const iv = mlx.mlx_vector_string_new_data(&names_in, 1);
     const ov = mlx.mlx_vector_string_new_data(&names_out, 1);
     try t_std.expectEqual(@as(usize, 1), mlx.mlx_vector_string_size(iv));
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_test_native_probe", iv, ov, source, "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("sushi_test_add", iv, ov, source, "", true, false);
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
     _ = mlx.mlx_vector_string_free(iv);
     _ = mlx.mlx_vector_string_free(ov);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{16}, 1, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCALE", 3));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", 3));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 16, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 16, 1, 1));
     {
@@ -3477,7 +3482,7 @@ test "a kernel, its name lists and its config made while the engine is on call n
         if (round == 0) @memcpy(&want, got) else try t_std.expectEqualSlices(u8, &want, got);
     }
     const first: f32 = @bitCast(want[0..4].*);
-    try t_std.expectEqual(xs[0] * 3 + 1, first);
+    try t_std.expectEqual(xs[0] + 3, first);
 }
 
 test "a config made while the engine is on refuses by name an output it cannot hold" {
@@ -3672,7 +3677,7 @@ test "an op the engine lacks, and a threadgroup past the pipeline's limit, are r
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&names_out, 1);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("sushi_test_scale", iv, ov, "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);", "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("sushi_test_add", iv, ov, "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] + float(K);", "", true, false);
     defer _ = mlx.mlx_fast_metal_kernel_free(k);
     active = true;
     defer active = false;
@@ -3681,7 +3686,7 @@ test "an op the engine lacks, and a threadgroup past the pipeline's limit, are r
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{4096}, 1, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCALE", 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 4096, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 4096, 1, 1));
     var outs = mlx.mlx_vector_array_new();
@@ -4866,9 +4871,59 @@ test "engine sort and argsort give MLX's bytes: ties, one block and many, a bloc
     const x = hostArray(f32, &rows, &.{ 1, 2, 2309 }, .float32);
     defer _ = mlx.mlx_array_free(x);
     try expectSame(Build.sliced, &.{x});
+
+    // Non-contiguous & non-last-axis views across all five active dtypes (materialized contiguous in sort.zig).
+    const ViewSort = struct {
+        fn over(comptime axis: c_int, comptime arg: bool, comptime transposed: bool) fn (S, []const A) anyerror!A {
+            return struct {
+                fn build(s: S, in: []const A) anyerror!A {
+                    var v: A = .{};
+                    defer _ = mlx.mlx_array_free(v);
+                    if (transposed) {
+                        try mlx.check(mlx.mlx_transpose_axes(&v, in[0], &[_]c_int{ 2, 0, 1 }, 3, s));
+                    } else {
+                        try mlx.check(mlx.mlx_slice(&v, in[0], &[_]c_int{ 0, 1, 1 }, 3, &[_]c_int{ 3, 5, 19 }, 3, &[_]c_int{ 1, 1, 2 }, 3, s));
+                    }
+                    var o: A = .{};
+                    try mlx.check(if (arg) mlx.mlx_argsort_axis(&o, v, axis, s) else mlx.mlx_sort_axis(&o, v, axis, s));
+                    return o;
+                }
+            }.build;
+        }
+    };
+    const grid_vals = tied(f32, 3 * 5 * 19);
+    const gx = hostArray(f32, &grid_vals, &.{ 3, 5, 19 }, .float32);
+    defer _ = mlx.mlx_array_free(gx);
+    inline for (.{ mlx.mlx_dtype.float32, mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float16, mlx.mlx_dtype.int32, mlx.mlx_dtype.uint32 }) |dt| {
+        const gt = if (dt == .float32) gx else try castByMlx(gx, dt);
+        defer if (dt != .float32) {
+            _ = mlx.mlx_array_free(gt);
+        };
+        inline for (.{ false, true }) |transposed| inline for (.{ -1, 0, 1 }) |axis| inline for (.{ false, true }) |arg| {
+            try expectSame(ViewSort.over(axis, arg, transposed), &.{gt});
+        };
+    }
+
+    // Dropped narrow integer dtypes are refused by name on both sort and argsort.
+    const was = enabled;
+    enabled = true;
+    defer enabled = was;
+    const s = core.stream();
+    var buf: [512]u8 = undefined;
+    _ = mlx.takeError(&buf);
+    for ([_]mlx.mlx_dtype{ .uint8, .uint16, .int8, .int16 }) |dt| {
+        const narrow = try castByMlx(gx, dt);
+        defer _ = mlx.mlx_array_free(narrow);
+        var o: A = .{};
+        defer if (o.ctx != null) {
+            _ = mlx.mlx_array_free(o);
+        };
+        try expectRefused(mlx.mlx_sort_axis(&o, narrow, -1, s), "sort", "dtype");
+        try expectRefused(mlx.mlx_argsort_axis(&o, narrow, -1, s), "argsort", "dtype");
+    }
 }
 
-test "engine cumsum gives MLX's bytes: exclusive and inclusive, short rows, a vocabulary row, a long row, integers along any axis" {
+test "engine cumsum gives MLX's bytes: forward exclusive and inclusive, short rows, a vocabulary row, a long row, integers along any axis, and refuses reverse or narrow ints" {
     try mlx.requireGpu();
     const Build = struct {
         fn scan(comptime reverse: bool, comptime inclusive: bool) fn (S, []const A) anyerror!A {
@@ -4903,20 +4958,41 @@ test "engine cumsum gives MLX's bytes: exclusive and inclusive, short rows, a vo
         defer _ = mlx.mlx_array_free(x);
         try expectSame(Build.scan(false, false), &.{x});
         try expectSame(Build.scan(false, true), &.{x});
-        try expectSame(Build.scan(true, false), &.{x});
     }
-    // Integers: the last axis, and a middle one, which MLX scans with another kernel.
+    // Integers: the last axis and a middle one (materialized contiguous, bit-identical by associativity).
     var counts: [3 * 5 * 300]i32 = undefined;
     for (&counts, 0..) |*v, i| v.* = @intCast(i * 7919 % 13);
     const n = hostArray(i32, &counts, &.{ 3, 5, 300 }, .int32);
     defer _ = mlx.mlx_array_free(n);
     try expectSame(Build.scan(false, true), &.{n});
-    try expectSame(Build.scan(true, false), &.{n});
+    try expectSame(Build.scan(false, false), &.{n});
     try expectSame(Build.along(1, false, true), &.{n});
-    try expectSame(Build.along(0, true, false), &.{n});
+    try expectSame(Build.along(0, false, false), &.{n});
+
+    // Reverse scans and dropped narrow integer dtypes are refused by name.
+    const was = enabled;
+    enabled = true;
+    defer enabled = was;
+    const s = core.stream();
+    var buf: [512]u8 = undefined;
+    _ = mlx.takeError(&buf);
+    const x_small = hostArray(f32, &a, &.{ 1, 4, 40 }, .float32);
+    defer _ = mlx.mlx_array_free(x_small);
+    var o: A = .{};
+    defer if (o.ctx != null) {
+        _ = mlx.mlx_array_free(o);
+    };
+    try expectRefused(mlx.mlx_cumsum(&o, x_small, -1, true, false, s), "cumsum", "reverse");
+    try expectRefused(mlx.mlx_cumsum(&o, x_small, -1, true, true, s), "cumsum", "reverse");
+    try expectRefused(mlx.mlx_cumsum(&o, n, 0, true, false, s), "cumsum", "reverse");
+    for ([_]mlx.mlx_dtype{ .uint8, .uint16, .int8, .int16 }) |dt| {
+        const narrow = try castByMlx(n, dt);
+        defer _ = mlx.mlx_array_free(narrow);
+        try expectRefused(mlx.mlx_cumsum(&o, narrow, -1, false, true, s), "cumsum", "dtype");
+    }
 }
 
-test "engine cumsum gives MLX's bytes over a view: a turned one whose scanned axis is not unit-stride, an inner axis of floats, a cut of a turned one" {
+test "engine cumsum over views: exact on unit-stride and integers, numerically exact on strided floats, and refuses reverse" {
     try mlx.requireGpu();
     const Build = struct {
         fn turn(s: S, a: A) !A {
@@ -4930,7 +5006,7 @@ test "engine cumsum gives MLX's bytes over a view: a turned one whose scanned ax
             _ = s;
             return o;
         }
-        /// Rows 0..3 of the turned view's middle axis: no gap in memory, so MLX scans it where it lies.
+        /// Rows 0..3 of the turned view's middle axis: no gap in memory, so unit-stride scans run in place.
         fn turnedDense(s: S, a: A) !A {
             const turned = try turn(s, a);
             defer _ = mlx.mlx_array_free(turned);
@@ -4938,7 +5014,7 @@ test "engine cumsum gives MLX's bytes over a view: a turned one whose scanned ax
             try mlx.check(mlx.mlx_slice(&o, turned, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 37, 3, 7 }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             return o;
         }
-        /// Every other element of the turned view's first axis: gaps, so MLX scans a copy.
+        /// Every other element of the turned view's first axis: gaps, so both engines scan a copy.
         fn turnedGaps(s: S, a: A) !A {
             const turned = try turn(s, a);
             defer _ = mlx.mlx_array_free(turned);
@@ -4946,13 +5022,27 @@ test "engine cumsum gives MLX's bytes over a view: a turned one whose scanned ax
             try mlx.check(mlx.mlx_slice(&o, turned, &[_]c_int{ 1, 0, 0 }, 3, &[_]c_int{ 37, 6, 7 }, 3, &[_]c_int{ 2, 1, 1 }, 3, s));
             return o;
         }
-        fn over(comptime view: anytype, comptime axis: c_int, comptime reverse: bool, comptime inclusive: bool) fn (S, []const A) anyerror!A {
+        fn over(comptime view: anytype, comptime axis: c_int, comptime inclusive: bool) fn (S, []const A) anyerror!A {
             return struct {
                 fn build(s: S, in: []const A) anyerror!A {
                     const v = try view(s, in[0]);
                     defer _ = mlx.mlx_array_free(v);
                     var o: A = .{};
-                    try mlx.check(mlx.mlx_cumsum(&o, v, axis, reverse, inclusive, s));
+                    try mlx.check(mlx.mlx_cumsum(&o, v, axis, false, inclusive, s));
+                    return o;
+                }
+            }.build;
+        }
+        fn overAsF32(comptime view: anytype, comptime axis: c_int, comptime inclusive: bool) fn (S, []const A) anyerror!A {
+            return struct {
+                fn build(s: S, in: []const A) anyerror!A {
+                    const v = try view(s, in[0]);
+                    defer _ = mlx.mlx_array_free(v);
+                    var raw: A = .{};
+                    defer _ = mlx.mlx_array_free(raw);
+                    try mlx.check(mlx.mlx_cumsum(&raw, v, axis, false, inclusive, s));
+                    var o: A = .{};
+                    try mlx.check(mlx.mlx_astype(&o, raw, .float32, s));
                     return o;
                 }
             }.build;
@@ -4970,28 +5060,37 @@ test "engine cumsum gives MLX's bytes over a view: a turned one whose scanned ax
     for (&counts, 0..) |*v, i| v.* = @intCast(i * 7919 % 13);
     const n = hostArray(i32, &counts, &.{ 6, 7, 37 }, .int32);
     defer _ = mlx.mlx_array_free(n);
-    inline for (.{ Build.turn, Build.turnedDense, Build.turnedGaps, Build.whole }) |view| {
-        inline for (.{ -1, 0, 1 }) |axis| inline for (.{ false, true }) |reverse| inline for (.{ false, true }) |inclusive| {
-            try expectSame(Build.over(view, axis, reverse, inclusive), &.{x});
+    inline for (.{ .{ Build.turn, 0 }, .{ Build.turnedDense, 0 }, .{ Build.turnedGaps, -1 }, .{ Build.whole, -1 } }) |vp| {
+        const view = vp[0];
+        const unit_axis = vp[1];
+        inline for (.{ -1, 0, 1 }) |axis| inline for (.{ false, true }) |inclusive| {
+            // Integers are strictly associative so contiguous materialization is bit-identical on every axis.
+            try expectSame(Build.over(view, axis, inclusive), &.{n});
+            // Floats are bit-identical whenever MLX also takes contiguous_scan, and within rounding when MLX takes strided_scan.
+            if (axis == unit_axis) {
+                try expectSame(Build.over(view, axis, inclusive), &.{x});
+            } else {
+                try expectCloseF32(Build.over(view, axis, inclusive), &.{x}, 1e-4, 1e-5);
+            }
         };
-        try expectSame(Build.over(view, -1, true, false), &.{x16});
-        try expectSame(Build.over(view, 1, false, true), &.{x16});
-        try expectSame(Build.over(view, -1, true, false), &.{n});
-        try expectSame(Build.over(view, 0, false, true), &.{n});
+        try expectSame(Build.over(view, unit_axis, true), &.{x16});
+        try expectCloseF32(Build.overAsF32(view, 1, true), &.{x16}, 0.25, 2e-2);
     }
-    // A stride wider than one block of the kernel's, and an axis longer than one.
+    // A stride wider than one block and an axis longer than one: materialized contiguous scan matches MLX.
     const wide = ramp(f32, 3 * 70 * 45, 0.5, -0.25);
     const w = hostArray(f32, &wide, &.{ 3, 70, 45 }, .float32);
     defer _ = mlx.mlx_array_free(w);
-    try expectSame(Build.over(Build.whole, 1, false, true), &.{w});
-    try expectSame(Build.over(Build.whole, 1, true, false), &.{w});
-    try expectSame(Build.over(Build.whole, 0, false, false), &.{w});
+    try expectCloseF32(Build.over(Build.whole, 1, true), &.{w}, 1e-4, 1e-5);
+    try expectCloseF32(Build.over(Build.whole, 0, false), &.{w}, 1e-4, 1e-5);
     // One element along the scanned axis, which then has no stride of its own.
     const thin = hostArray(f32, wide[0 .. 6 * 37], &.{ 6, 1, 37 }, .float32);
     defer _ = mlx.mlx_array_free(thin);
-    inline for (.{ Build.turn, Build.whole }) |view| inline for (.{ 0, 1, 2 }) |axis| {
-        try expectSame(Build.over(view, axis, false, true), &.{thin});
-        try expectSame(Build.over(view, axis, true, false), &.{thin});
+    inline for (.{ .{ Build.turn, 0 }, .{ Build.whole, 2 } }) |vp| inline for (.{ 0, 1, 2 }) |axis| {
+        if (axis == vp[1] or (vp[1] == 2 and axis == 1) or (vp[1] == 0 and axis == 2)) {
+            try expectSame(Build.over(vp[0], axis, true), &.{thin});
+        } else {
+            try expectCloseF32(Build.over(vp[0], axis, true), &.{thin}, 1e-4, 1e-5);
+        }
     };
 }
 
@@ -6686,13 +6785,10 @@ fn expectGatherMm(comptime view: BankView, dims: []const c_int, e: usize, n: usi
 }
 
 fn denseArray(n: usize, dims: []const c_int, scale: f32, shift: f32, dtype: mlx.mlx_dtype) !A {
-    if (dtype == .bfloat16) return bf16Array(n, dims, scale, shift);
-    const v = try rampBuf(f32, n, scale, shift);
-    defer std.testing.allocator.free(v);
-    return hostArray(f32, v, dims, .float32);
+    return floatArray(n, dims, scale, shift, dtype);
 }
 
-test "engine gather_mm gives MLX's bytes on every route a dense expert bank takes: the gather vector kernels both ways, the wide gather, the tiles" {
+test "engine gather_mm gives MLX's bytes on every m == 1 route a dense expert bank takes: gemv_gather and gemv_t_gather" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const ids = try expertIds(18, 8, false);
@@ -6701,17 +6797,15 @@ test "engine gather_mm gives MLX's bytes on every route a dense expert bank take
     try expectGatherMm(.half_transposed, &.{ 3, 1, 1, 256 }, 8, 512, ids, &.{ 3, 6 }, .bfloat16);
     try expectGatherMm(.transposed, &.{ 3, 6, 1, 256 }, 8, 512, ids, &.{ 3, 6 }, .bfloat16);
     try expectGatherMm(.transposed, &.{ 1, 1, 1, 256 }, 8, 4096, ids[0..2], &.{ 1, 2 }, .bfloat16);
+    try expectGatherMm(.transposed, &.{ 2, 1, 1, 256 }, 8, 512, ids[0..4], &.{ 2, 2 }, .float16);
     try expectGatherMm(.transposed, &.{ 1, 1, 1, 128 }, 8, 3, ids[0..2], &.{ 1, 2 }, .float32);
     // A bank stored as it multiplies: gemv_t_gather, at each of its column blocks and a tiny output.
     for ([_]usize{ 3, 256, 512, 2048 }) |n| try expectGatherMm(.stored, &.{ 2, 1, 1, 256 }, 8, n, ids[0..4], &.{ 2, 2 }, .bfloat16);
-    // Rows a pick: the wide gather at one and two passes, past it the tiles, both bank layouts, K off the tile.
-    for ([_]c_int{ 2, 4, 7, 15 }) |m| try expectGatherMm(.transposed, &.{ 2, m, 256 }, 8, 512, ids[0..2], &.{2}, .bfloat16);
-    try expectGatherMm(.transposed, &.{ 2, 40, 160 }, 8, 96, ids[0..2], &.{2}, .bfloat16);
-    try expectGatherMm(.stored, &.{ 2, 40, 160 }, 8, 96, ids[0..2], &.{2}, .bfloat16);
-    try expectGatherMm(.stored, &.{ 3, 16, 128 }, 8, 128, ids[0..3], &.{3}, .float32);
+    try expectGatherMm(.stored, &.{ 2, 1, 1, 256 }, 8, 512, ids[0..4], &.{ 2, 2 }, .float16);
+    try expectGatherMm(.stored, &.{ 2, 1, 1, 128 }, 8, 256, ids[0..4], &.{ 2, 2 }, .float32);
 }
 
-test "engine gather_mm refuses by name the sorted kernels of a one-row product" {
+test "engine gather_mm refuses by name sorted one-row products and multi-row (m > 1) products" {
     try mlx.requireGpu();
     const was = enabled;
     enabled = true;
@@ -6730,6 +6824,20 @@ test "engine gather_mm refuses by name the sorted kernels of a one-row product" 
         _ = mlx.mlx_array_free(o);
     };
     try expectRefused(mlx.mlx_gather_mm(&o, x, w, .{}, idx, true, s), "gather_mm", "sorted");
+
+    // Multi-row (m > 1) dense gather_mm (formerly wide gather / steel_gather_mm) is refused cleanly.
+    const idx2 = hostArray(u32, &.{ 0, 3 }, &.{2}, .uint32);
+    defer _ = mlx.mlx_array_free(idx2);
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16, .float32 }) |dt| {
+        const xm = try denseArray(2 * 4 * 128, &.{ 2, 4, 128 }, 1, 0, dt);
+        defer _ = mlx.mlx_array_free(xm);
+        const wm = try denseArray(8 * 128 * 64, &.{ 8, 128, 64 }, 0.5, 0, dt);
+        defer _ = mlx.mlx_array_free(wm);
+        try expectRefused(mlx.mlx_gather_mm(&o, xm, wm, .{}, idx2, false, s), "gather_mm", "m > 1");
+    }
+    const x40 = try bf16Array(2 * 40 * 128, &.{ 2, 40, 128 }, 1, 0);
+    defer _ = mlx.mlx_array_free(x40);
+    try expectRefused(mlx.mlx_gather_mm(&o, x40, w, .{}, idx2, false, s), "gather_mm", "m > 1");
 }
 
 test "engine quantized products refuse by name and reason what MLX takes and the port does not, and a negative group or width" {
@@ -7514,7 +7622,7 @@ test "engine ops give MLX's bytes over a turned view, a strided slice, a slice o
         }
         fn cum(s: S, t: A, _: []const A) !A {
             var o: A = .{};
-            try mlx.check(mlx.mlx_cumsum(&o, t, -1, true, false, s));
+            try mlx.check(mlx.mlx_cumsum(&o, t, -1, false, false, s));
             return o;
         }
         fn cum1(s: S, t: A, _: []const A) !A {
@@ -7596,7 +7704,7 @@ test "engine ops give MLX's bytes over a turned view, a strided slice, a slice o
         }
     };
     const views = .{ .{ "tr", B.tr }, .{ "slice", B.sl }, .{ "slice of slice", B.slsl }, .{ "broadcast", B.bc }, .{ "empty", B.empty } };
-    const opsl = .{ .{ "sum", B.sum }, .{ "sum0", B.sum0 }, .{ "max", B.maxm }, .{ "argmax", B.amax }, .{ "argmax0", B.amax0 }, .{ "softmax", B.smax }, .{ "softmax1", B.smax1 }, .{ "argsort", B.sort }, .{ "sort0", B.sort0 }, .{ "cumsum rev", B.cum }, .{ "cumsum1", B.cum1 }, .{ "exp", B.expf }, .{ "add", B.addself }, .{ "reshape", B.reshape }, .{ "copy", B.copy }, .{ "bf16", B.bf }, .{ "concat", B.cat }, .{ "mean", B.mean }, .{ "pad", B.pad }, .{ "repeat", B.rep }, .{ "rms", B.rms }, .{ "matmul", B.mm } };
+    const opsl = .{ .{ "sum", B.sum }, .{ "sum0", B.sum0 }, .{ "max", B.maxm }, .{ "argmax", B.amax }, .{ "argmax0", B.amax0 }, .{ "softmax", B.smax }, .{ "softmax1", B.smax1 }, .{ "argsort", B.sort }, .{ "sort0", B.sort0 }, .{ "cumsum excl", B.cum }, .{ "exp", B.expf }, .{ "add", B.addself }, .{ "reshape", B.reshape }, .{ "copy", B.copy }, .{ "bf16", B.bf }, .{ "concat", B.cat }, .{ "mean", B.mean }, .{ "pad", B.pad }, .{ "repeat", B.rep }, .{ "rms", B.rms }, .{ "matmul", B.mm } };
     named_failures = 0;
     inline for (views) |v| inline for (opsl) |o| {
         const name = v[0] ++ " -> " ++ o[0];
@@ -7610,9 +7718,19 @@ test "engine ops give MLX's bytes over a turned view, a strided slice, a slice o
         };
         // MLX's own sort along a broadcast axis gives the array's first element everywhere.
         const mlx_is_wrong = comptime std.mem.eql(u8, name, "broadcast -> sort0");
-        if (!no_reference and !mlx_is_wrong) try expectNamed(name, B.view(v[1], o[1]), &.{x});
+        // On a transposed view, axis -1 is strided in MLX (strided_scan) vs contiguous_scan here; checked below with expectCloseF32.
+        const strided_float_scan = comptime std.mem.eql(u8, name, "tr -> cumsum excl");
+        if (!no_reference and !mlx_is_wrong and !strided_float_scan) try expectNamed(name, B.view(v[1], o[1]), &.{x});
     };
     try t_std.expectEqual(@as(usize, 0), named_failures);
+    try expectCloseF32(B.view(B.tr, B.cum), &.{x}, 1e-4, 1e-5);
+    inline for (views) |v| {
+        if (comptime std.mem.eql(u8, v[0], "empty")) {
+            try expectSame(B.view(v[1], B.cum1), &.{x});
+        } else {
+            try expectCloseF32(B.view(v[1], B.cum1), &.{x}, 1e-4, 1e-5);
+        }
+    }
 
     // The engine's sort along a broadcast axis: every element along it is the same, so the rows as they were.
     const was = enabled;
@@ -7783,7 +7901,7 @@ test "engine reductions, softmax, RMS norm, sort and scans give MLX's bytes over
             try expectSameAs(tag, buildAxis(mlx.mlx_argsort_axis, -1), &.{x});
             try expectSameAs(tag, buildAxis(mlx.mlx_sort_axis, -1), &.{x});
             try expectSameAs(tag, Build.scan(false, true), &.{x});
-            try expectSameAs(tag, Build.scan(true, false), &.{x});
+            try expectSameAs(tag, Build.scan(false, false), &.{x});
             if (variant != 2) {
                 const w = if (dt == .float32) w32 else try castByMlx(w32, dt);
                 defer if (dt != .float32) {
@@ -8425,9 +8543,22 @@ test "engine entries apply MLX's dtype rules: every unary op, sum, cumsum, slice
                 named_failures += 1;
             };
         }
-        inline for (.{ .{ "sum", B.sum }, .{ "cumsum", B.cumsum } }) |p| {
-            expectAsMlx(p[1], &.{x}) catch |e| {
-                std.debug.print("{s} {s}: {s}\n", .{ p[0], d[0], @errorName(e) });
+        expectAsMlx(B.sum, &.{x}) catch |e| {
+            std.debug.print("sum {s}: {s}\n", .{ d[0], @errorName(e) });
+            named_failures += 1;
+        };
+        if (d[1] == .int8 or d[1] == .uint8) {
+            const was_en = enabled;
+            enabled = true;
+            defer enabled = was_en;
+            var co: A = .{};
+            defer if (co.ctx != null) {
+                _ = mlx.mlx_array_free(co);
+            };
+            try expectRefused(mlx.mlx_cumsum(&co, x, -1, false, true, core.stream()), "cumsum", "dtype");
+        } else {
+            expectAsMlx(B.cumsum, &.{x}) catch |e| {
+                std.debug.print("cumsum {s}: {s}\n", .{ d[0], @errorName(e) });
                 named_failures += 1;
             };
         }

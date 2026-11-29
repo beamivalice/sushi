@@ -1816,26 +1816,8 @@ const static_specs = [_]KernelSpec{
         .fc_filter = dflashGateUpActFcFilter,
     },
 
-    // ── Engine / Metal / Route contract self-test kernels (precompiled so tests compile 0 Metal source) ──
-    .{
-        .name = "sushi_test_scale_f32",
-        .source = "out[thread_position_in_grid.x] = x[thread_position_in_grid.x] * scale;",
-        .inputs = &.{
-            .{ .name = "x", .ty = fix(.float32) },
-            .{ .name = "scale", .ty = fix(.float32), .scalar = true },
-        },
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-    },
-    .{
-        .name = "sushi_test_scale",
-        .source = "out[thread_position_in_grid.x] = float(x[thread_position_in_grid.x]) * float(SCALE);",
-        .inputs = &.{.{ .name = "x", .ty = par("X") }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-        .params = &.{
-            .{ .name = "X", .kind = .io_dtype, .dtypes = &.{ .float32, .int32 } },
-            .{ .name = "SCALE", .kind = .fc_int },
-        },
-    },
+    // ── Engine / Metal / Route contract self-test kernels (6 tiny contract-specific self-tests; all
+    //    general test call sites reuse shipping ops_all / shared_simd kernels) ──
     .{
         .name = "sushi_test_add",
         .disambig = "k",
@@ -1930,27 +1912,6 @@ const static_specs = [_]KernelSpec{
             .{ .name = "SCALE", .kind = .fc_int },
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
         },
-    },
-    .{
-        .name = "sushi_test_native_probe",
-        .source =
-        \\uint i = thread_position_in_grid.x;
-        \\out[i] = x[i] * float(SCALE) + float(threads_per_threadgroup.x > 0);
-        ,
-        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
-        .params = &.{.{ .name = "SCALE", .kind = .fc_int }},
-    },
-    .{
-        .name = "sushi_engine_bfloat_math",
-        .source =
-        \\uint i = thread_position_in_grid.x;
-        \\T v = T(x[i]);
-        \\out[i] = metal::abs(v) + metal::precise::exp(v) * T(0.5f) + simd_sum(v) + simd_shuffle_down(v, 1u) + metal::fast::tanh(v);
-        ,
-        .inputs = &.{.{ .name = "x", .ty = fix(.float32) }},
-        .outputs = &.{.{ .name = "out", .ty = par("T") }},
-        .params = &.{.{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }},
     },
 };
 

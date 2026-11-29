@@ -121,7 +121,7 @@ const fc_cb_kind: u32 = 36; // 0=mul1, 1=mcg, 2=hash_mask (Part A)
 const fc_win_mask: u32 = 37; // uint bitcast to i32 (Part A)
 const fc_hash_mult: u32 = 38; // uint bitcast to i32 (Part A single-rate scalar)
 const fc_hash_mask: u32 = 39; // uint bitcast to i32 (Part A single-rate scalar)
-const fc_table_id: u32 = 40; // 0=alpha, 1=spec1-w15, 2=spec1-w16, 3=std1, 4=spec1-test-per-rate (Part A mixed)
+const fc_table_id: u32 = 40; // 0=alpha, 1=spec1-w15, 2=spec1-w16, 3=std1 (Part A mixed)
 // Single-rate PAIR1 reuses slots 36, 38, 39, 40 (unused by PAIR1) for its 4 per-rate pair constants.
 const fc_pair1_rot: u32 = fc_cb_kind;
 const fc_pair1_mult: u32 = fc_hash_mult;
@@ -328,16 +328,7 @@ fn emitMixedHashTables(out: *std.ArrayList(u8), a: std.mem.Allocator) !void {
         }
         try out.appendSlice(a, "      default: return {0u, 0u};\n    }\n  }\n");
     }
-    // tid == 4: spec1-test-per-rate (digest a2f2fe40) — matches codebook_tables.syntheticPairs().
-    try out.appendSlice(a, "  if (tid == 4) {\n    switch (n) {\n");
-    const synth_masks = [_]u32{ 0x8FFE8FD0, 0x8FE08FC0, 0x8FF08FE0, 0x8F8E8FD8 };
-    for (0..57) |i| {
-        const n: u32 = @intCast(16 + 2 * i);
-        const mult: u32 = 0x840C1F37 +% n *% 0x2E0B5;
-        const mask: u32 = synth_masks[i % synth_masks.len];
-        try out.print(a, "      case {d}u: return {{0x{X}u, 0x{X}u}};\n", .{ n, mult, mask });
-    }
-    try out.appendSlice(a, "      default: return {0u, 0u};\n    }\n  }\n  return {0u, 0u};\n}\n");
+    try out.appendSlice(a, "  return {0u, 0u};\n}\n");
 }
 
 fn buildCodecHeader(a: std.mem.Allocator, opts: CodecHeaderOpts) ![]u8 {
@@ -3575,11 +3566,6 @@ fn lookupSingleHashMask(meta: CodecMeta, n: u32) ?HashMaskPair {
                     return .{ .mult = row[0], .mask = row[1] };
                 }
             }
-            // Fallback for spec1-test-per-rate (`a2f2fe40`) even in non-test builds if ever queried.
-            if (meta.cb == .spec1 and std.mem.eql(u8, dig, "a2f2fe40") and n >= 16 and n <= 128 and n % 2 == 0) {
-                const synth_masks = [_]u32{ 0x8FFE8FD0, 0x8FE08FC0, 0x8FF08FE0, 0x8F8E8FD8 };
-                return .{ .mult = 0x840C1F37 +% n *% 0x2E0B5, .mask = synth_masks[((n - 16) / 2) % synth_masks.len] };
-            }
             return null;
         },
     }
@@ -3592,7 +3578,6 @@ fn lookupMixedTableId(meta: CodecMeta) ?i32 {
             const dig = meta.digest orelse return null;
             if (std.mem.eql(u8, dig, "37f72431")) return 1; // spec1-w15
             if (std.mem.eql(u8, dig, "753ffa03")) return 2; // spec1-w16
-            if (std.mem.eql(u8, dig, "a2f2fe40")) return 4; // spec1-test-per-rate
             return null;
         },
         .std1 => {

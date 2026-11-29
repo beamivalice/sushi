@@ -846,7 +846,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     const c_halfs = [_][]const u8{ "float16_t", "bfloat16_t" };
     const non_float_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32" };
     const all_elem = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "int8", "int16", "int32", "float16", "bfloat16", "float32" };
-    const sortable = [_][]const u8{ "uint8", "uint16", "uint32", "int8", "int16", "int32", "float16", "float32", "bfloat16" };
+    const sortable = [_][]const u8{ "uint32", "int32", "float16", "float32", "bfloat16" };
     const argmax_types = [_][]const u8{ "bool_", "uint8", "uint16", "uint32", "uint64", "int8", "int16", "int32", "int64", "float16", "float32", "bfloat16" };
 
     // stock.zig: norms, softmax, logsumexp, conv1d, rope
@@ -898,7 +898,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     for ([_][]const u8{ "float16", "bfloat16" }) |t| for ([_]usize{ 2, 3, 4, 5 }) |nv| for ([_]usize{ 16, 32 }) |kl| {
         if (nv == 2 and kl == 16) continue;
         check.fmt("gemv_wide_{s}_nv{d}_kl{d}", .{ t, nv, kl });
-        check.fmt("gemv_wide_gather_{s}_nv{d}_kl{d}", .{ t, nv, kl });
     };
     const gemv_blocks = [_][6]usize{
         .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 }, .{ 1, 1, 8, 4, 1, 4 },
@@ -937,7 +936,6 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
                 for (edge_sizes) |m| for (edge_sizes) |n| for (edge_sizes) |k| {
                     const ft = matmul.gemmTile(g, dt, ta, tb, 1, m, n, k);
                     check.fmt("steel_gemm_fused_{c}{c}_{s}_{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ ca, cb, tn, tn, ft.bm, ft.bn, ft.bk, ft.wm, ft.wn });
-                    check.fmt("steel_gather_mm_{c}{c}_{s}_{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ ca, cb, tn, tn, ft.bm, ft.bn, ft.bk, ft.wm, ft.wn });
                     const nt = matmul.fusedNaxTileFor(class, m, m, n, k).t;
                     check.fmt("steel_gemm_fused_nax_{c}{c}_{s}_{s}_bm{d}_bn{d}_bk{d}_wm{d}_wn{d}", .{ ca, cb, tn, tn, nt.bm, nt.bn, nt.bk, nt.wm, nt.wn });
                     const sk = matmul.splitKNaxTileFor(class, m, n, k).t;
@@ -1052,16 +1050,16 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     for (argmax_types) |t| check.fmt("argmax_{s}", .{t});
 
     // scan.zig
-    for (sortable) |t| for ([_][]const u8{ "contig", "strided" }) |k| for ([_][]const u8{ "", "reverse_" }) |r| for ([_][]const u8{ "inclusive", "exclusive" }) |inc| {
-        check.fmt("{s}_scan_{s}{s}_sum_{s}_{s}", .{ k, r, inc, t, t });
+    for (sortable) |t| for ([_][]const u8{ "inclusive", "exclusive" }) |inc| {
+        check.fmt("contig_scan_{s}_sum_{s}_{s}", .{ inc, t, t });
     };
 
     // sort.zig
     for (sortable) |t| {
-        for ([_][]const u8{ "c", "nc" }) |c| for ([_]usize{ 32, 64, 128, 256, 512 }) |bn| {
-            check.fmt("{s}_block_sort_{s}_{s}_bn{d}_tn4", .{ c, t, t, bn });
-            check.fmt("{s}arg_block_sort_{s}_uint32_bn{d}_tn4", .{ c, t, bn });
-        };
+        for ([_]usize{ 32, 64, 128, 256, 512 }) |bn| {
+            check.fmt("c_block_sort_{s}_{s}_bn{d}_tn4", .{ t, t, bn });
+            check.fmt("carg_block_sort_{s}_uint32_bn{d}_tn4", .{ t, bn });
+        }
         check.fmt("sort_mbsort_{s}_uint32_bn512_tn4", .{t});
         check.fmt("partition_mbsort_{s}_uint32_bn512_tn4", .{t});
         check.fmt("merge_mbsort_{s}_uint32_bn512_tn4", .{t});
@@ -1089,7 +1087,7 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
 
     try testing.expectEqualStrings("", first_buf[0..first_len]);
     try testing.expectEqual(@as(usize, 0), missing);
-    // Trimmed Phases 1-3 kernels stay absent while retained DS41 mxfp8 batch_1 remains present.
+    // Trimmed Phases 1-6 kernels stay absent while retained DS41 mxfp8 batch_1 remains present.
     for ([_][]const u8{
         "no_such_sushi_kernel",
         "steel_gemm_fused_nn_float16_float16_bm64_bn32_bk32_wm2_wn2",
@@ -1105,12 +1103,26 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         "v_Floorbfloat16bfloat16",
         "gemv_wide_float16_nv2_kl16",
         "gemv_wide_gather_bfloat16_nv2_kl16",
+        "gemv_wide_gather_bfloat16_nv4_kl32",
+        "gemv_wide_gather_float16_nv3_kl16",
+        "steel_gather_mm_nt_bfloat16_bfloat16_bm64_bn64_bk16_wm2_wn2",
         "nvfp4_dequantize_float_gs_16_b_4_hgs_false",
         "affine_qmm_t_nax_float_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0",
         "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_1",
         "mxfp4_qmm_t_nax_bfloat16_t_gs_32_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_1",
         "affine_gather_qmm_t_bfloat16_t_gs_64_b_4_alN_true",
         "mxfp4_gather_qmm_t_nax_bfloat16_t_gs_32_b_4_bm64_bn64_bk64_wm2_wn2_alN_true",
+        "c_block_sort_uint8_uint8_bn32_tn4",
+        "c_block_sort_int16_int16_bn512_tn4",
+        "nc_block_sort_float32_float32_bn32_tn4",
+        "ncarg_block_sort_bfloat16_uint32_bn512_tn4",
+        "strided_scan_inclusive_sum_float32_float32",
+        "contig_scan_reverse_exclusive_sum_float32_float32",
+        "contig_scan_inclusive_sum_uint8_uint8",
+        "sushi_k_sushi_test_scale_f32__f32_f32s__f32",
+        "sushi_k_sushi_test_scale__f32__f32",
+        "sushi_k_sushi_test_native_probe__f32__f32",
+        "sushi_k_sushi_engine_bfloat_math__f32__bf16__bf16",
     }) |absent| try testing.expect(!have.contains(absent));
     try testing.expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
 
@@ -1270,6 +1282,15 @@ test "stock metallib: all 57 admitted scalar rates and 21 PAIR1 rates resolve to
         };
         try testing.expect(!catalog.resolve("sushi_exl3_k4_gemm_nax_spec1_w15_t37f72431", &gemm_ins, &.{.float16}, &bad_targs, &res));
     }
+
+    // Removed test-only spec1-test-per-rate (`a2f2fe40`) is never resolved.
+    const removed_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 32 } },
+        .{ .name = "IDIM", .value = .{ .int = 512 } },
+        .{ .name = "ODIM", .value = .{ .int = 512 } },
+        .{ .name = "WIN", .value = .{ .int = 32 } },
+    };
+    try testing.expect(!catalog.resolve("sushi_exl3_k4_gemm_nax_spec1_w12_ta2f2fe40", &gemm_ins, &.{.float16}, &removed_targs, &res));
 
     // `_unfolded` test-seam names resolve to the same precompiled functions with FC_B12 = false.
     const unfold_targs = [_]catalog.RuntimeTarg{

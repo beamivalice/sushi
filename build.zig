@@ -1645,7 +1645,6 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
         "steel_gemm_fused_nax",
         "steel_gemm_fused",
         "steel_gemm_splitk_nax",
-        "steel_gemm_gather",
         "fp_quantized_nax",
         "fp_quantized",
         "sort",
