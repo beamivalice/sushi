@@ -119,6 +119,7 @@ pub const Request = struct {
     point_take: [Model.point_slots]u32 = @splat(0),
     point_takes: u32 = 0,
     rows_base: usize = 0,
+    pending_turn: arch_seats.Turn = .{},
     verify: ?Verify = null,
     logits_fixed: [2]?Arr = .{ null, null },
     logits_turn: u1 = 0,
@@ -351,6 +352,7 @@ pub const Model = struct {
         seat.req.seat = r.seat;
         seat.req.model = null;
         r.model = self;
+        r.pending_turn = .{};
         // Never carry the evicted conversation's `reach` into the new request's lookup (`restoreBegin` / `rollbackFrom`).
         r.reach = 0;
     }
@@ -387,6 +389,8 @@ pub const Model = struct {
         }
         std.mem.swap(Request, r, &seat.req);
         seat.req.model = null;
+        seat.req.pending_turn = .{};
+        r.pending_turn = .{};
         r.seat = null;
     }
 

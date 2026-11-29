@@ -5148,12 +5148,17 @@ test "attachPrefixCache: the RAM cache keeps as many conversations as the model'
     var f: AttachFixture = undefined;
     try f.init();
     defer f.deinit();
+    var l: @import("ledger.zig").Ledger = .{};
+    f.config.static_ledger = &l;
+    defer f.config.static_ledger = null;
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
     try testing.expectEqual(@as(u32, 1), f.entry.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(u32, 1), f.entry.prefix_cache.?.session_floor);
 
     f.config.max_concurrent = 3;
     attachPrefixCache(testing.allocator, testing.io, f.entry, AttachFixture.settings(true), 0, .load);
     try testing.expectEqual(@as(u32, 3), f.entry.prefix_cache.?.max_entries);
+    try testing.expectEqual(@as(u32, 3), f.entry.prefix_cache.?.session_floor);
 }
 
 fn retainAttachConversation(cache: *prefix_cache_mod.HotPrefixCache, id: u32) !bool {

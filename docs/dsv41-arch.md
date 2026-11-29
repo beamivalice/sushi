@@ -1202,7 +1202,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   publishes leaves the last turn's points, which its retry rolls back to again and a handover flushes to SSD.
 - **One decode state is resident, and the slot running holds it** (`dsv41_model.Request`, `bind`, `dsv41_store`): a slot's first
   forward takes the state the model parked, the slot's request bills it (`sched.requestBytes`), and its end parks it
-  again (`Request.reset`), where the model bills it (`dsv41StateBytes`). The rollback above runs on the parked state
+  again (`Request.reset`), where the model bills it (`dsv41StateBytes`); on a one-row Cooler load (`!serves_rows` and `onEngine()`), `dsv41ModelStateBytes` and `Request.residentBytes` bill `dsv41_store.heldBytes` plus record token ids rather than unrounded `stateBytes + liveBytes`. The rollback above runs on the parked state
   before the next slot takes it; a miss resets that same storage. On Cooler, `dsv41_store` validates fixed-owner writes
   (`writeFixed`, `storeFixed`), checkpoint slot copies (`copyCheckpointIntoFixedSlot`), ring reads wider than 512 rows,
   and direct SSD restore targets (`restoreDest`, with `restoreEnd` validating all layer/stage counts before mutating
@@ -1233,8 +1233,8 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   message edited. A conversation that only shares a prefix with it (one system prompt, two chats) is not, and takes
   another seat. A seat given up to another conversation has its record's points written to SSD first, so the request
   may roll the state back to a prefix the two share or start it over, and the conversation restores from the tier. The state is the slot
-  request's for the span of the request and the seat's again at its end (`takeSeat`, `Request.reset` -> `parkSeat`), so
-  the rollback, the points, the write-through and the idle flush are the one-row load's, per seat. A forward runs a
+  request's for the span of the request and the seat's again at its end (`takeSeat`, `Request.reset` / `Request.deinit` -> `trimReserve` then `parkSeat`), so
+  the rollback, the points, the write-through and the idle flush are the one-row load's, per seat; `seatRequest` holds the pending turn on `Request` until `publishLive` commits `seat.turn`, so a failed or cancelled take leaves a surviving parked conversation's `seat.turn` intact. A forward runs a
   state only for its own span (`bind`, `unbindRows`); off a forward a hook reads a state only where it lends one
   (`lend`, `lendFor`: the restore through `restoreTarget`/`restoreEnd`, a write-through, a thought or end point, a
   prefill's checkpoint, a parked seat's flush); an unlent read is `Dsv41StateNotLent` and a lookup refuses before it

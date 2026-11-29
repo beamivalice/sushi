@@ -910,11 +910,15 @@ pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: u
 
 /// The request over `m`'s state finished with `tokens`: the points it kept are what the next prompt may roll back to.
 /// True when the record holds points that are not on SSD.
-pub fn publishLiveDsv41(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, quant: kv_quant.KVQuantConfig) !bool {
+pub fn publishLiveDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, quant: kv_quant.KVQuantConfig) !bool {
     const chain = self.takeCommitMeta().media_chain;
     const live = liveFor(self, m) orelse return false;
     try live.publishWithChain(self.allocator, m, tokens, has_tools, media.key, media.start, chain);
     live.quant = quant;
+    if (live.ready and m.serves_rows) if (m.bound) |r| if (r.seat) |seat| if (r.pending_turn.asked > 0) {
+        m.seats[seat].turn = r.pending_turn;
+        r.pending_turn = .{};
+    };
     return live.unflushed(if (self.disk) |*d| d else null);
 }
 
@@ -955,7 +959,7 @@ pub fn seatRequest(self: *pc.HotPrefixCache, m: *dsv41_model.Model, r: *dsv41_mo
         flushLiveDsv41(self, m, "another conversation takes the seat");
     }
     dsv41_model.takeSeat(m, r, i);
-    m.seats[i].turn = .{ .asked = prompt.len, .landed = all[i].reach };
+    r.pending_turn = .{ .asked = prompt.len, .landed = all[i].reach };
 }
 
 /// Seat `i`'s record goes when the state it describes is gone (`state`: what the seat's conversation holds now): a
@@ -987,9 +991,9 @@ fn seatViews(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, prompt: []co
 /// Admission takes the room of parked conversations: each one's record reaches SSD and its state is released, the least
 /// recently used first and the one `prompt` continues last, until `want` bytes went or none is parked. The bytes
 /// released.
-pub fn releaseSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64, prompt: []const u32, has_tools: bool) u64 {
+pub fn releaseSeats(self: *pc.HotPrefixCache, m: *dsv41_model.Model, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits) u64 {
     var views: [arch_seats.max]arch_seats.View = undefined;
-    const spare = arch_seats.take(seatViews(self, m, prompt, has_tools, .{}, &views));
+    const spare = arch_seats.take(seatViews(self, m, prompt, has_tools, media_limits, &views));
     const own: ?usize = if (spare) |i| (if (views[i].reach > 0) i else null) else null;
     var got: u64 = 0;
     while (got < want) {

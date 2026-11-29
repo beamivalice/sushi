@@ -563,3 +563,42 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         try testing.expect(held_c <= c_bill);
     }
 }
+
+test "dsv41 ledger: a one-row Cooler load bills its parked state at heldBytes (point_slots, fixed owners, and pool size classes) matching engineHeld pool (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
+    const m = arch_handle.trunk(ld.h).arch_state.dsv41.model.?;
+    const rows_was = m.serves_rows;
+    m.serves_rows = false;
+    defer m.serves_rows = rows_was;
+
+    const gpu_mem = @import("../gpu_mem.zig");
+    const dsv41_thought_point = @import("dsv41_thought_point.zig");
+    mlx.engine.close();
+    const model_static_pool = gpu_mem.engineHeld().pool;
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+
+    const prompt = ids[0..@min(ids.len, 24)];
+    _ = try sv.requestToCleanup(prompt, 8, false);
+    mlx.engine.close();
+
+    const pool_delta = gpu_mem.engineHeld().pool -| model_static_pool;
+    const billed = dsv41_thought_point.dsv41ModelStateBytes(sv.entry);
+    errdefer std.debug.print("dsv41 one-row ledger: billed={d} pool_delta={d}\n", .{ billed, pool_delta });
+    try testing.expect(pool_delta > 0);
+    try testing.expect(billed >= pool_delta);
+    try testing.expectEqual(billed, l.of(.parked));
+}

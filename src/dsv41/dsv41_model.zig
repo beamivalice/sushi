@@ -3909,6 +3909,7 @@ pub const Request = struct {
     /// With joined rows and no seat, the position its restore took from a stored entry: the rows below it are that
     /// entry's, so the SSD tier links them (a seat's record and a one-row load's keep it, `dsv41_prefix.Live.base`).
     rows_base: usize = 0,
+    pending_turn: arch_seats.Turn = .{},
     logits_fixed: [2]?A = .{ null, null },
     logits_turn: u1 = 0,
 
@@ -3918,6 +3919,7 @@ pub const Request = struct {
 
     /// Parks the state on the model it came from; a request never bound frees its own.
     pub fn deinit(self: *Request) void {
+        self.trimReserve();
         if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) self.parkSeat(m);
         self.park();
         if (self.state) |*st| st.deinit();
@@ -3943,6 +3945,7 @@ pub const Request = struct {
         self.trimReserve();
         self.logits_turn = 0;
         if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
+        self.pending_turn = .{};
         self.park();
     }
 
@@ -3956,6 +3959,7 @@ pub const Request = struct {
         if (m.bound == self) m.bound = null;
         self.seat = null;
         self.model = null;
+        self.pending_turn = .{};
         seat.holder = null;
         // An empty state (`st.n == 0`) parks nothing; a verify left open is its request's.
         if (self.state) |*st| {
@@ -3977,7 +3981,9 @@ pub const Request = struct {
     }
 
     pub fn residentBytes(self: *const Request) u64 {
-        return if (self.state) |*st| stateBytes(st) else 0;
+        const st = &(self.state orelse return 0);
+        if (st.points != null or (self.model != null and self.model.?.onEngine())) return store_mod.heldBytes(st);
+        return stateBytes(st);
     }
 
     pub fn position(self: *const Request) usize {
@@ -4063,6 +4069,7 @@ pub fn takeSeat(m: *Model, r: *Request, i: usize) void {
     r.seat = @intCast(i);
     r.model = m;
     r.rows_base = 0;
+    r.pending_turn = .{};
     r.state = seat.req.state;
     seat.req.state = null;
     if (r.state) |*st| st.reach = 0;

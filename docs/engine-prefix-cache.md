@@ -936,10 +936,8 @@ process start whatever turns `--metrics` on.
   - **On a load on the ledger the floor is one session a request** (`HotPrefixCache.session_floor` =
     `max_concurrent`, `keptFrom`): `spillIdleEntries` still writes every idle entry, and evicts only those older than
     the newest `session_floor`, so each conversation's next turn takes its entry by move with no read. They are the
-    ledger's `parked` bytes, which admission takes back in the cache's eviction order (`lruIndexExcluding`: the
-    least recently used of the workload holding the most entries), the session the waiting prompt shares most with
-    last, until its shortfall is covered (`HotPrefixCache.releaseSessions`, from `static_bill.releaseParked`). The byte
-    budget stays `--prefix-cache-mem`'s.
+    ledger's `parked` bytes, which admission takes back in the cache's eviction order (`lruIndexExcludingIds`: the
+    least recently used of the workload holding the most entries, skipping live slots' protected `Entry.id`s), the session matching `has_tools`, `kv`, and `media_limits` that the waiting prompt shares most with evicted last by immutable `Entry.id`, until its shortfall is covered (`HotPrefixCache.releaseSessions`, from `static_bill.releaseParked`). The byte budget stays `--prefix-cache-mem`'s.
     RAM retention is still opt-in: with it off a Qwen turn reads its KV back from the tier.
 - Spill and EVICT are two decisions (`PersistOutcome`: only `.persisted` + an agreeing index + landed files license
   discarding RAM); writes ride `kv_disk_writer.zig` (FIFO, `meta.json` last, epoch fence at the ONE removal site);

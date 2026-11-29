@@ -19,6 +19,7 @@ const arch_media = @import("arch/media.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry = @import("model_registry.zig");
 const kv_quant = @import("kv_quant.zig");
+const pc = @import("prefix_cache.zig");
 const arch_flags = @import("arch/flags.zig");
 
 const ModelConfig = model_mod.ModelConfig;
@@ -311,12 +312,28 @@ fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void 
     };
     var left = ask.bytes -| (before -| parkedBytes(entry));
     if (left == 0) return;
-    sched.releaseParked(entry, .{ .bytes = left, .prompt = ask.prompt, .has_tools = ask.has_tools });
+    sched.releaseParked(entry, .{
+        .bytes = left,
+        .prompt = ask.prompt,
+        .has_tools = ask.has_tools,
+        .media_limits = ask.media_limits,
+        .kv = ask.kv,
+        .protect_ids = ask.protect_ids,
+    });
     left = ask.bytes -| (before -| parkedBytes(entry));
     if (left == 0) return;
     if (entry.prefix_cache) |*hc| {
-        if (hc.releaseSessions(left, ask.prompt, ask.has_tools, "admission") > 0) @import("mlx.zig").engine.trim();
+        if (hc.releaseSessions(left, ask.prompt, ask.has_tools, ask.media_limits, ask.kv, ask.protect_ids, "admission") > 0) @import("mlx.zig").engine.trim();
     }
+}
+
+/// Decides after `releaseParked` + `syncParked` have drained every evictable parked item:
+/// an unreleasable `.parked` shortfall while another request is running (`.state > 0`) that fits
+/// once running ends refuses with `must_wait` instead of `too_big`.
+pub fn postReleaseRefusal(after: ledger.Snapshot, need: u64) ?[]const u8 {
+    if (after.committed +| need <= after.budget) return null;
+    if (after.of(.state) > 0 and (after.committed -| after.freeable(.running)) +| need <= after.budget) return must_wait;
+    return too_big;
 }
 
 /// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
@@ -329,9 +346,14 @@ pub fn syncParked(entry: *model_registry.LoadedModel) void {
 }
 
 /// The request in `slot` begins its prefill on a load on the ledger: its reservation is admitted on the ledger's lines
-/// (`ledger.decide`), the parked state released when it must be, the reservation taken, and free RAM read as a gate that
-/// can only refuse. Inference thread, before the request allocates anything, its encode included.
+/// (`ledger.decide`), the parked state released when it must be (protecting `protect_ids` held live by sibling slots),
+/// the reservation taken, and free RAM read as a gate that can only refuse. Inference thread, before the request
+/// allocates anything, its encode included.
 pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
+    return admitProtecting(slot, &.{});
+}
+
+pub fn admitProtecting(slot: *scheduler_mod.Slot, protect_ids: []const u64) error{PrefillDoesNotFit}!void {
     const config = slot.model.config orelse return;
     const l = config.static_ledger orelse return;
     // A slot holds one reservation: a prefill run again (a retry) is admitted again from nothing.
@@ -346,8 +368,21 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
     switch (verdict) {
         .admit => {},
         .release_parked => {
-            releaseParked(slot.model, .{ .bytes = (s.committed +| r.total()) -| s.budget, .prompt = slot.full_prompt, .has_tools = slot.has_tools });
+            const media_rule: pc.MediaRule = .{
+                .vision_key = slot.vision_key,
+                .media_start = slot.media_start,
+                .chain = slot.media_chain,
+            };
+            releaseParked(slot.model, .{
+                .bytes = (s.committed +| r.total()) -| s.budget,
+                .prompt = slot.full_prompt,
+                .has_tools = slot.has_tools,
+                .media_limits = media_rule.limits(),
+                .kv = slot.cache.config,
+                .protect_ids = protect_ids,
+            });
             syncParked(slot.model);
+            if (postReleaseRefusal(l.snapshot(), r.total())) |why_text| return refuse(why_text);
         },
         // The scheduler holds a request the lines would make wait (`slot_admission.memoryAdmitCount`), so a wait here
         // is a request the ledger cannot cover while another still holds its reservation.
@@ -355,7 +390,7 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
         .refuse => return refuse(too_big),
     }
     var why: ledger.Refusal = undefined;
-    r.take(l, &why) catch return refuse(too_big);
+    r.take(l, &why) catch return refuse(postReleaseRefusal(l.snapshot(), r.total()) orelse too_big);
     const free_ram = metrics.getAvailableMemBytes();
     if (ledger.freeRamRefuses(free_ram, r.total())) {
         r.give(l);
@@ -442,4 +477,22 @@ test "static bill: a context one byte short of the room names a need above the r
     const line = contextRefusalLine(&buf, .{ .context = .{ .tokens = 65536, .source = .setting }, .needed = 8000 * mb + 1, .bill = 40000 * mb, .budget = 48000 * mb, .room = 8000 * mb, .fits = 65535, .chunk = 8192, .min = 512, .rung = null });
     try testing.expect(std.mem.indexOf(u8, line, "needs 8001 MB beside the model bill") != null);
     try testing.expect(std.mem.indexOf(u8, line, "leaves 8000 MB") != null);
+}
+
+test "static bill: postReleaseRefusal yields wait when unreleasable .parked short falls while another request runs" {
+    const num_lines = std.enums.values(ledger.Line).len;
+    var by_line: [num_lines]u64 = @splat(0);
+    by_line[@intFromEnum(ledger.Line.weights)] = 40 * mb;
+    by_line[@intFromEnum(ledger.Line.state)] = 10 * mb;
+    by_line[@intFromEnum(ledger.Line.parked)] = 25 * mb;
+    const pinned_running: ledger.Snapshot = .{ .budget = 100 * mb, .committed = 75 * mb, .by_line = by_line };
+    try testing.expect(postReleaseRefusal(pinned_running, 25 * mb) == null);
+    try testing.expectEqualStrings(must_wait, postReleaseRefusal(pinned_running, 40 * mb).?);
+    try testing.expectEqualStrings(too_big, postReleaseRefusal(pinned_running, 61 * mb).?);
+
+    var idle_by_line: [num_lines]u64 = @splat(0);
+    idle_by_line[@intFromEnum(ledger.Line.weights)] = 40 * mb;
+    idle_by_line[@intFromEnum(ledger.Line.parked)] = 25 * mb;
+    const pinned_idle: ledger.Snapshot = .{ .budget = 100 * mb, .committed = 65 * mb, .by_line = idle_by_line };
+    try testing.expectEqualStrings(too_big, postReleaseRefusal(pinned_idle, 40 * mb).?);
 }

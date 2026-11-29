@@ -191,6 +191,10 @@ pub fn publishLive(hc: *pc.HotPrefixCache, m: State, tokens: []const u32, has_to
     };
     const live = liveFor(hc, m) orelse return;
     live.publishWithChain(m, tokens, has_tools, media, chain);
+    if (live.tokens.items.len > 0 and m.serves_requests) if (r.seat) |seat| if (r.pending_turn.asked > 0) {
+        m.seats[seat].turn = r.pending_turn;
+        r.pending_turn = .{};
+    };
 }
 
 /// The record of a load's own state (seat 0's on a served load).
@@ -339,7 +343,7 @@ pub fn seatRequest(hc: *pc.HotPrefixCache, m: State, r: *hy4_model.Request, kv: 
         flushLive(hc, m, "another conversation takes the seat");
     }
     m.takeSeat(r, i);
-    m.seats[i].turn = .{ .asked = prompt.len, .landed = all[i].reach };
+    r.pending_turn = .{ .asked = prompt.len, .landed = all[i].reach };
 }
 
 /// The model's seats as `arch_seats` chooses among them for a request over `prompt` at KV width `kv` (null: each
@@ -378,9 +382,9 @@ fn trimSeat(m: State, i: usize) u64 {
 /// seat's last request left past its rows (`trimSeat`), which costs no conversation; then whole conversations, each
 /// one's record reaching SSD before its state is released, the least recently used first and the one `prompt`
 /// continues last. The bytes released.
-pub fn releaseSeats(hc: *pc.HotPrefixCache, m: State, want: u64, prompt: []const u32, has_tools: bool) u64 {
+pub fn releaseSeats(hc: *pc.HotPrefixCache, m: State, want: u64, prompt: []const u32, has_tools: bool, media_limits: kv_disk_cache.MediaLimits, kv: ?kv_quant.KVQuantConfig) u64 {
     var views: [arch_seats.max]arch_seats.View = undefined;
-    const own: ?usize = if (arch_seats.take(seatViews(hc, m, null, prompt, has_tools, .{}, &views))) |i| (if (views[i].reach > 0) i else null) else null;
+    const own: ?usize = if (arch_seats.take(seatViews(hc, m, kv, prompt, has_tools, media_limits, &views))) |i| (if (views[i].reach > 0) i else null) else null;
     var got: u64 = 0;
     // An ask for everything (unload, a flush of all) releases whole seats: a cut first would copy rows to free them.
     if (want != std.math.maxInt(u64)) for (m.seats, 0..) |*seat, i| {

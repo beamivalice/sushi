@@ -1801,3 +1801,48 @@ test "hy4 seats: cullDecoding republishes resident_live_kv_bytes after parking a
     try testing.expect(parked > 0);
     try testing.expectEqual(parked, sch.resident_live_kv_bytes.load(.monotonic));
 }
+
+test "hy4 seats: a cancelled or failed take before publishLive leaves surviving parked seat.turn unchanged (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(1);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+
+    const prompt_a = try a.alloc(u32, 600);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    var ssd: u32 = 0;
+    var ra = try sv.request(prompt_a, 4, &ssd);
+    ra.deinit(a);
+
+    const turn_before = m.seats[0].turn;
+    const pos_before = m.seats[0].req.pos;
+    try testing.expectEqual(@as(usize, 600), turn_before.asked);
+    try testing.expectEqual(@as(usize, 604), pos_before);
+
+    const prompt_b = try a.alloc(u32, 640);
+    defer a.free(prompt_b);
+    @memcpy(prompt_b[0..600], prompt_a);
+    for (prompt_b[600..], 600..) |*t, i| t.* = ids[(i * 7 + 2) % ids.len];
+
+    const slot = try submitPending(&sv, prompt_b, 4, false);
+    const rb = slot.request.?.as(.hy4flash).?;
+    hy4_prefix.seatRequest(hc, m, rb, slot.cache.config, slot.full_prompt, slot.has_tools, .{}, slot.request_id);
+    try testing.expectEqual(@as(?u8, 0), rb.seat);
+    slot.cancelled.store(true, .release);
+    endSlot(&sv, slot);
+
+    try testing.expectEqual(turn_before, m.seats[0].turn);
+    try testing.expectEqual(pos_before, m.seats[0].req.pos);
+    try testing.expectEqual(pos_before, hc.arch.hy4flash.recs[0].tokens.items.len);
+}

@@ -6239,7 +6239,8 @@ test "dsv41 engine: a slot request holds the one decode state while it runs and 
                 try dsv41_prefix.liveOf(&hc).keep(a, m, &cp, null);
             }
         }
-        const held = dsv41_model.stateBytes((try dsv41_model.currentState(m)).?);
+        const cur_st = (try dsv41_model.currentState(m)).?;
+        const held = if (m.onEngine()) @import("dsv41_store.zig").heldBytes(cur_st) else dsv41_model.stateBytes(cur_st);
         if (slots) {
             // Running, the request holds the state and bills it; the model parks none.
             try testing.expect(m.dec_state == null and first.state != null);

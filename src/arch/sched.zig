@@ -14,6 +14,7 @@ const registry = @import("registry.zig");
 const arch_config = @import("config.zig");
 const arch_state = @import("arch_state.zig");
 const pc = @import("../prefix_cache.zig");
+const kv_disk_cache = @import("../kv_disk_cache.zig");
 const kv_quant = @import("../kv_quant.zig");
 const model_handle = @import("../model_handle.zig");
 const trunk = @import("../trunk.zig");
@@ -380,6 +381,9 @@ pub const ParkedAsk = struct {
     bytes: u64 = std.math.maxInt(u64),
     prompt: []const u32 = &.{},
     has_tools: bool = false,
+    media_limits: kv_disk_cache.MediaLimits = .{},
+    kv: ?kv_quant.KVQuantConfig = null,
+    protect_ids: []const u64 = &.{},
 };
 
 /// Admission takes the room of the state a model parks: it reaches SSD where it keeps restore points, and is released.

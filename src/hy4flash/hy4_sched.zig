@@ -1101,7 +1101,7 @@ pub fn releaseParked(entry: *@import("../model_registry.zig").LoadedModel, ask: 
     const m = xfm.arch_state.hy4flash.model orelse return;
     if (m.serves_requests) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        if (hy4_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools) > 0) @import("../mlx.zig").engine.trim();
+        if (hy4_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) @import("../mlx.zig").engine.trim();
         return;
     }
     if (entry.prefix_cache) |*hc| hy4_prefix.releaseLive(hc, m, "admission");

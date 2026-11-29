@@ -2535,6 +2535,7 @@ test "HotPrefixCache: admission's release takes sessions least recently used fir
     defer hc.deinit();
     for ([_]u32{ 100, 200, 300 }, 1..) |first, used| {
         try hc.entries.append(testing.allocator, .{
+            .id = used,
             .tokens = try testing.allocator.dupe(u32, &.{ first, first + 1, first + 2 }),
             .has_tools = false,
             .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
@@ -2547,14 +2548,87 @@ test "HotPrefixCache: admission's release takes sessions least recently used fir
         hc.current_kv_bytes += each;
     }
     // The prompt continues the oldest session, so the next oldest goes; one covers the ask and the newest stays.
-    try testing.expectEqual(each, hc.releaseSessions(each, &.{ 100, 101, 102, 9 }, false, "test"));
+    try testing.expectEqual(each, hc.releaseSessions(each, &.{ 100, 101, 102, 9 }, false, .{}, null, &.{}, "test"));
     try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
     try testing.expectEqual(@as(u32, 100), hc.entries.items[0].tokens[0]);
     try testing.expectEqual(@as(u32, 300), hc.entries.items[1].tokens[0]);
     // An ask the others cannot cover takes the prompt's own session too, and one past everything takes what there is.
-    try testing.expectEqual(2 * each, hc.releaseSessions(3 * each, &.{ 100, 101, 102, 9 }, false, "test"));
+    try testing.expectEqual(2 * each, hc.releaseSessions(3 * each, &.{ 100, 101, 102, 9 }, false, .{}, null, &.{}, "test"));
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
-    try testing.expectEqual(@as(u64, 0), hc.releaseSessions(each, &.{}, false, "test"));
+    try testing.expectEqual(@as(u64, 0), hc.releaseSessions(each, &.{}, false, .{}, null, &.{}, "test"));
+}
+
+test "HotPrefixCache: releaseSessions tracks own by immutable id (not last_used)" {
+    const each: u64 = 64 * 1024;
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    for ([_]struct { id: u64, tok: u32 }{ .{ .id = 1, .tok = 100 }, .{ .id = 2, .tok = 200 } }) |row| {
+        try hc.entries.append(testing.allocator, .{
+            .id = row.id,
+            .tokens = try testing.allocator.dupe(u32, &.{ row.tok, row.tok + 1, row.tok + 2 }),
+            .has_tools = false,
+            .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
+            .last_used = 10,
+            .quant_config = trunk_mod.KVQuantConfig.dense,
+            .kv_bytes = each,
+            .ssm_checkpoints = null,
+            .ssm_bytes = 0,
+        });
+        hc.current_kv_bytes += each;
+    }
+    try testing.expectEqual(each, hc.releaseSessions(each, &.{ 100, 101, 102, 9 }, false, .{}, null, &.{}, "test"));
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
+}
+
+test "HotPrefixCache: releaseSessions skips live protect_ids and filters own by kv and media_limits" {
+    const each: u64 = 64 * 1024;
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 8, 0);
+    defer hc.deinit();
+    const specs = [_]struct {
+        id: u64,
+        used: u64,
+        toks: []const u32,
+        kv: trunk_mod.KVQuantConfig,
+        vkey: u64,
+        mstart: ?usize,
+    }{
+        // Oldest entry, protected by live slot id=1 (even though it shares 4 tokens with prompt).
+        .{ .id = 1, .used = 1, .toks = &.{ 10, 20, 30, 40 }, .kv = .dense, .vkey = 0, .mstart = null },
+        // Second oldest, wrong KV quant (affine 8-bit) sharing all 4 tokens: must not win `own_id`.
+        .{ .id = 2, .used = 2, .toks = &.{ 10, 20, 30, 40 }, .kv = .affine(8), .vkey = 0, .mstart = null },
+        // Third oldest, foreign media at pos 1 (only 1 text token before media): must not win `own_id` past media boundary.
+        .{ .id = 3, .used = 3, .toks = &.{ 10, 20, 30, 40 }, .kv = .dense, .vkey = 0xDEAD, .mstart = 1 },
+        // Fourth oldest, genuinely serves 3 tokens (10,20,30) under dense + matching text ceiling: should win `own_id` and be spared while 2 & 3 go first.
+        .{ .id = 4, .used = 4, .toks = &.{ 10, 20, 30, 99 }, .kv = .dense, .vkey = 0, .mstart = null },
+    };
+    for (specs) |row| {
+        try hc.entries.append(testing.allocator, .{
+            .id = row.id,
+            .tokens = try testing.allocator.dupe(u32, row.toks),
+            .has_tools = false,
+            .vision_key = row.vkey,
+            .media_start = row.mstart,
+            .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = row.kv },
+            .last_used = row.used,
+            .quant_config = row.kv,
+            .kv_bytes = each,
+            .ssm_checkpoints = null,
+            .ssm_bytes = 0,
+        });
+        hc.current_kv_bytes += each;
+    }
+    const rule: pc.MediaRule = .{ .vision_key = 0, .media_start = null, .chain = &.{} };
+    // Ask 2*each for prompt [10,20,30,40] in dense mode while id=1 is live-protected:
+    // id=1 is skipped (protected), id=2 (wrong kv) and id=3 (media boundary cuts shared=1 < 3) are evicted; id=4 stays!
+    try testing.expectEqual(2 * each, hc.releaseSessions(2 * each, &.{ 10, 20, 30, 40 }, false, rule.limits(), .dense, &.{1}, "test"));
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 4), hc.entries.items[1].id);
+    // Asking past everything releases id=4 (prompt's own), never protected id=1.
+    try testing.expectEqual(each, hc.releaseSessions(10 * each, &.{ 10, 20, 30, 40 }, false, rule.limits(), .dense, &.{1}, "test"));
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
 }
 
 test "interleaved prefills: a second restore bumping last_used does not break evictLruToAdmit, checkoutRestored, or dropLastRestored" {
