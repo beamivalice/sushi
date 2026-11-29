@@ -145,7 +145,8 @@ pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_
 
     // float32 quantized matmul kernels are not compiled into sushi.metallib (~12.3 MiB saved);
     // serve float32 (oracle / mixed-dtype promotion paths such as hy4_vision f32) by dequantizing
-    // the weight to float32 and delegating to dense float32 matmul.
+    // the weight to float32 and delegating to dense exact-FP32 matmul (never TF32, matching MLX's
+    // FP32 vector/split-K precision on NAX GPUs even when MLX_ENABLE_TF32 is unset/1).
     if (x_in.dtype == .float32) {
         const deq = try stock.dequantize(w_in, scales_in, biases_in, group, bits, mode.stockMode(), null, .float32);
         defer core.release(deq);
@@ -154,6 +155,8 @@ pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_
         std.mem.swap(c_int, &axes[deq.ndim - 2], &axes[deq.ndim - 1]);
         const wt = try ops.transpose(deq, axes[0..deq.ndim]);
         defer core.release(wt);
+        const exact = matmul.exactF32();
+        defer exact.end();
         return matmul.matmul(x_in, wt);
     }
 

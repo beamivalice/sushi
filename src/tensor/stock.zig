@@ -554,6 +554,7 @@ pub fn cType(d: Dtype) Error![]const u8 {
 /// `dequantize`: packed codes `w` (uint32) with a scale, and for `affine` a bias, per group of `group` outputs.
 /// Affine computes in the scales' dtype and casts to `out_type`; the float modes write `out_type`.
 pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group: usize, bits: usize, mode: QuantMode, global: ?*Tensor, out_type: Dtype) Error!*Tensor {
+    if (global != null) return core.refusing("dequantize with global_scale (nvfp4) is not ported", error.TensorUnsupported);
     if (w_in.dtype != .uint32 or w_in.ndim < 2 or scales_in.ndim != w_in.ndim or bits == 0 or group == 0) return error.TensorShape;
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..w_in.ndim], w_in.dims());
@@ -570,7 +571,7 @@ pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group:
     const k = if (mode == .affine)
         try kernel(try named(&buf, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ try cType(kernel_type), group, bits }))
     else
-        try kernel(try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_{s}", .{ @tagName(mode), try cType(kernel_type), group, bits, if (global != null) "true" else "false" }));
+        try kernel(try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), try cType(kernel_type), group, bits }));
     const out = try core.fresh(kernel_type, shape[0..w_in.ndim]);
     errdefer core.release(out);
     const packs: usize = if (bits == 3 or bits == 5) 8 else if (bits == 6) 4 else 8 / bits;
@@ -699,7 +700,7 @@ pub fn unaryOf(comptime op: []const u8, comptime types: UnaryTypes, x_in: *Tenso
 pub fn binaryOf(comptime op: []const u8, comptime types: UnaryTypes, a: *Tensor, b: *Tensor) Error!*Tensor {
     if (a.dtype != b.dtype) return core.refusing("a binary op of the metallib over two dtypes: the seam promotes them first", error.TensorDtype);
     switch (a.dtype) {
-        .float16, .bfloat16, .float32 => {},
+        .float16, .bfloat16, .float32 => if (types == .non_float) return core.refusing("a non-float binary op of the metallib over a float", error.TensorDtype),
         .bool_, .uint8, .uint16, .uint32, .int8, .int16, .int32 => if (types == .float) return core.refusing("a float-only binary op of the metallib over an integer or bool", error.TensorDtype),
         else => return core.refusing("a binary op of the metallib over a dtype its kernels do not take", error.TensorDtype),
     }

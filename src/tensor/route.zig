@@ -6238,9 +6238,11 @@ test "engine quantized matmul handles 3-D non-contiguous x against 2-D weights v
             const n = mlx.mlx_array_size(f_mlx);
             const want = mlx.mlx_array_data_float32(f_mlx).?[0..n];
             const got = mlx.mlx_array_data_float32(f_eng).?[0..n];
-            var worst: f32 = 0;
-            for (want, got) |w, g| worst = @max(worst, @abs(w - g));
-            try t_std.expect(worst <= 0.125);
+            var ok = true;
+            for (want, got) |w, g| {
+                if (!(@abs(w - g) <= 0.125)) ok = false;
+            }
+            try t_std.expect(ok);
         }
     };
     inline for (.{ false, true }) |tr| {
@@ -6249,19 +6251,254 @@ test "engine quantized matmul handles 3-D non-contiguous x against 2-D weights v
         try NonContig.verify(NonContig.runMx("mxfp8", 8, tr, false), NonContig.runMx("mxfp8", 8, tr, true), &.{ base, mw8.w, mw8.scales });
     }
 
-    // 2. float32 quantized_matmul (affine, mxfp4, mxfp8 2-D and batched 3-D): served via dequantize(f32)+matmul.
+    // 2. float32 quantized_matmul (all affine bit widths 2/3/4/5/6/8, mxfp4, mxfp8 2-D and batched 3-D,
+    //    plus 1-D and non-contiguous 3-D x): served via dequantize(f32)+exact-FP32 matmul.
     const x32 = try floatArray(4 * 256, &.{ 4, 256 }, 4, -2, .float32);
     defer _ = mlx.mlx_array_free(x32);
-    const aw32 = try AffineWeight.make(1, 128, 256, 8, 64, .float32);
-    defer aw32.free();
-    try expectCloseF32(affineProduct(64, 8).product, &.{ x32, aw32.w, aw32.scales, aw32.biases }, 1e-3, 1e-5);
+    inline for (.{ .{ 32, 2 }, .{ 64, 3 }, .{ 64, 4 }, .{ 32, 5 }, .{ 64, 6 }, .{ 128, 8 } }) |cfg| {
+        const aw32 = try AffineWeight.make(1, 128, 256, cfg[1], cfg[0], .float32);
+        defer aw32.free();
+        try expectCloseF32(affineProduct(cfg[0], cfg[1]).product, &.{ x32, aw32.w, aw32.scales, aw32.biases }, 1e-3, 1e-5);
+    }
     try expectCloseF32(mxProduct("mxfp4", 4).product, &.{ x32, mw4.w, mw4.scales }, 1e-3, 1e-5);
     try expectCloseF32(mxProduct("mxfp8", 8).product, &.{ x32, mw8.w, mw8.scales }, 1e-3, 1e-5);
+    const x32_1d = try floatArray(256, &.{256}, 4, -2, .float32);
+    defer _ = mlx.mlx_array_free(x32_1d);
+    try expectCloseF32(mxProduct("mxfp8", 8).product, &.{ x32_1d, mw8.w, mw8.scales }, 1e-3, 1e-5);
+    const base32 = try floatArray(3 * 5 * 256, &.{ 3, 5, 256 }, 4, -2, .float32);
+    defer _ = mlx.mlx_array_free(base32);
+    try expectCloseF32(NonContig.runMx("mxfp8", 8, true, false), &.{ base32, mw8.w, mw8.scales }, 1e-3, 1e-5);
     const x32b = try floatArray(4 * 3 * 256, &.{ 4, 3, 256 }, 4, -2, .float32);
     defer _ = mlx.mlx_array_free(x32b);
     const mw8b = try MxWeight.make(4, 128, 256, 8);
     defer mw8b.free();
     try expectCloseF32(mxProduct("mxfp8", 8).product, &.{ x32b, mw8b.w, mw8b.scales }, 1e-3, 1e-5);
+}
+
+test "engine quantized matmul handles 1-D through 4-D non-contiguous/broadcast x across all arms and leaks zero tensors on success or OOM" {
+    try mlx.requireGpu();
+    const was = enabled;
+    enabled = true;
+    defer enabled = was;
+
+    const Verify = struct {
+        fn runShape(view_fn: anytype, x_src: A, w: A, sc: A, bi: A, group: c_int, bits: c_int, mode: [:0]const u8, expect_shape: []const c_int) !void {
+            const g_s = mlx.gpuStream();
+            defer _ = mlx.mlx_stream_free(g_s);
+            const nc_eng = try view_fn(core.stream(), x_src);
+            defer _ = mlx.mlx_array_free(nc_eng);
+            var c_eng: A = .{};
+            defer _ = mlx.mlx_array_free(c_eng);
+            try mlx.check(mlx.mlx_contiguous(&c_eng, nc_eng, false, core.stream()));
+            const nc_mlx = try view_fn(g_s, x_src);
+            defer _ = mlx.mlx_array_free(nc_mlx);
+
+            var out_nc: A = .{};
+            defer _ = mlx.mlx_array_free(out_nc);
+            var out_c: A = .{};
+            defer _ = mlx.mlx_array_free(out_c);
+            var out_mlx: A = .{};
+            defer _ = mlx.mlx_array_free(out_mlx);
+            try mlx.check(mlx.mlx_quantized_matmul(&out_nc, nc_eng, w, sc, bi, true, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), mode, core.stream()));
+            try mlx.check(mlx.mlx_quantized_matmul(&out_c, c_eng, w, sc, bi, true, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), mode, core.stream()));
+            try mlx.check(mlx.mlx_quantized_matmul(&out_mlx, nc_mlx, w, sc, bi, true, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), mode, g_s));
+
+            try t_std.expectEqualSlices(c_int, expect_shape, mlx.getShape(out_nc));
+            try t_std.expectEqualSlices(c_int, expect_shape, mlx.getShape(out_c));
+            try t_std.expectEqualSlices(c_int, expect_shape, mlx.getShape(out_mlx));
+
+            // Engine non-contiguous output must be row-contiguous and bit-identical to contiguous input.
+            const t_nc = try core.take(out_nc);
+            defer core.release(t_nc);
+            try t_std.expect(t_nc.rowContiguous());
+            try mlx.check(mlx.mlx_array_eval(out_nc));
+            try mlx.check(mlx.mlx_array_eval(out_c));
+            const nbytes = mlx.mlx_array_size(out_nc) * mlx.mlx_array_itemsize(out_nc);
+            try t_std.expectEqualSlices(u8, mlx.mlx_array_data_uint8(out_c).?[0..nbytes], mlx.mlx_array_data_uint8(out_nc).?[0..nbytes]);
+
+            // Numerical parity against MLX (rejecting NaN/Inf).
+            var f_mlx: A = .{};
+            defer _ = mlx.mlx_array_free(f_mlx);
+            var f_eng: A = .{};
+            defer _ = mlx.mlx_array_free(f_eng);
+            try mlx.check(mlx.mlx_astype(&f_mlx, out_mlx, .float32, g_s));
+            try mlx.check(mlx.mlx_astype(&f_eng, out_nc, .float32, core.stream()));
+            try mlx.check(mlx.mlx_array_eval(f_mlx));
+            try mlx.check(mlx.mlx_array_eval(f_eng));
+            const n = mlx.mlx_array_size(f_mlx);
+            const want = mlx.mlx_array_data_float32(f_mlx).?[0..n];
+            const got = mlx.mlx_array_data_float32(f_eng).?[0..n];
+            var max_mag: f32 = 0;
+            for (want) |wv| max_mag = @max(max_mag, @abs(wv));
+            const lim = 0.25 + 0.02 * max_mag;
+            var ok = true;
+            var worst: f32 = 0;
+            var worst_w: f32 = 0;
+            for (want, got) |wv, gv| {
+                const d = @abs(wv - gv);
+                if (!(d <= lim)) {
+                    ok = false;
+                    if (!(d <= worst)) {
+                        worst = d;
+                        worst_w = wv;
+                    }
+                }
+            }
+            errdefer std.debug.print("runShape worst diff {e:.3} at want {e:.3} > lim {e:.3} (max_mag {e:.3})\n", .{ worst, worst_w, lim, max_mag });
+            try t_std.expect(ok);
+        }
+        fn slice1d(s: S, x: A) !A {
+            var v: A = .{};
+            try mlx.check(mlx.mlx_slice(&v, x, &[_]c_int{0}, 1, &[_]c_int{512}, 1, &[_]c_int{2}, 1, s));
+            return v;
+        }
+        fn slice1dUnaligned(s: S, x: A) !A {
+            var v: A = .{};
+            try mlx.check(mlx.mlx_slice(&v, x, &[_]c_int{0}, 1, &[_]c_int{384}, 1, &[_]c_int{2}, 1, s));
+            return v;
+        }
+        fn trans2d(s: S, x: A) !A {
+            var v: A = .{};
+            try mlx.check(mlx.mlx_transpose_axes(&v, x, &[_]c_int{ 1, 0 }, 2, s));
+            return v;
+        }
+        fn broadcast3d(s: S, x: A) !A {
+            var v: A = .{};
+            try mlx.check(mlx.mlx_broadcast_to(&v, x, &[_]c_int{ 3, 4, 128 }, 3, s));
+            return v;
+        }
+        fn trans4d(s: S, x: A) !A {
+            var v: A = .{};
+            try mlx.check(mlx.mlx_transpose_axes(&v, x, &[_]c_int{ 1, 0, 2, 3 }, 4, s));
+            return v;
+        }
+    };
+
+    // 1-D non-contiguous (qmv_fast at K=256 and qmv at unaligned K=192)
+    const x1_512 = try bf16Array(512, &.{512}, 4, -2);
+    defer _ = mlx.mlx_array_free(x1_512);
+    const aw256 = try AffineWeight.make(1, 128, 256, 4, 64, .bfloat16);
+    defer aw256.free();
+    try Verify.runShape(Verify.slice1d, x1_512, aw256.w, aw256.scales, aw256.biases, 64, 4, "affine", &.{128});
+    const x1_384 = try bf16Array(384, &.{384}, 4, -2);
+    defer _ = mlx.mlx_array_free(x1_384);
+    const aw192 = try AffineWeight.make(1, 100, 192, 4, 64, .bfloat16);
+    defer aw192.free();
+    try Verify.runShape(Verify.slice1dUnaligned, x1_384, aw192.w, aw192.scales, aw192.biases, 64, 4, "affine", &.{100});
+
+    // 2-D transposed (qmv_wide)
+    const x2_src = try bf16Array(256 * 4, &.{ 256, 4 }, 4, -2);
+    defer _ = mlx.mlx_array_free(x2_src);
+    try Verify.runShape(Verify.trans2d, x2_src, aw256.w, aw256.scales, aw256.biases, 64, 4, "affine", &.{ 4, 128 });
+
+    // 3-D broadcast (stride 0 on outer axis -> qmv_quad at K=128)
+    const x3_src = try bf16Array(4 * 128, &.{ 1, 4, 128 }, 4, -2);
+    defer _ = mlx.mlx_array_free(x3_src);
+    const aw128 = try AffineWeight.make(1, 128, 128, 4, 64, .bfloat16);
+    defer aw128.free();
+    try Verify.runShape(Verify.broadcast3d, x3_src, aw128.w, aw128.scales, aw128.biases, 64, 4, "affine", &.{ 3, 4, 128 });
+
+    // 4-D transposed (flattened m = 2*2*10 = 40 >= vectorLimit -> qmm_t_splitk at K=1024/N=128,
+    // qmm_t_nax on NAX and qmm_t on simdOnly at K=256/N=1024).
+    const x4_splitk = try bf16Array(2 * 2 * 10 * 1024, &.{ 2, 2, 10, 1024 }, 4, -2);
+    defer _ = mlx.mlx_array_free(x4_splitk);
+    const aw_sk = try AffineWeight.make(1, 128, 1024, 4, 64, .bfloat16);
+    defer aw_sk.free();
+    try Verify.runShape(Verify.trans4d, x4_splitk, aw_sk.w, aw_sk.scales, aw_sk.biases, 64, 4, "affine", &.{ 2, 2, 10, 128 });
+
+    const x4_qmm = try bf16Array(2 * 2 * 10 * 256, &.{ 2, 2, 10, 256 }, 4, -2);
+    defer _ = mlx.mlx_array_free(x4_qmm);
+    const aw_big = try AffineWeight.make(1, 1024, 256, 4, 64, .bfloat16);
+    defer aw_big.free();
+    try Verify.runShape(Verify.trans4d, x4_qmm, aw_big.w, aw_big.scales, aw_big.biases, 64, 4, "affine", &.{ 2, 2, 10, 1024 });
+    {
+        const simd_scope = device.withProfile(device.simdOnly());
+        defer simd_scope.end();
+        try Verify.runShape(Verify.trans4d, x4_qmm, aw_big.w, aw_big.scales, aw_big.biases, 64, 4, "affine", &.{ 2, 2, 10, 1024 });
+    }
+
+    // Direct tensor lifetime, refcount, and OOM leak audit on quantizedMatmul.
+    try core.sync();
+    const x_c = try core.fresh(.bfloat16, &.{ 2, 3, 256 });
+    defer core.release(x_c);
+    const x_nc = try ops.transpose(x_c, &.{ 1, 0, 2 });
+    defer core.release(x_nc);
+    const x_f32 = try core.fresh(.float32, &.{ 4, 256 });
+    defer core.release(x_f32);
+    const w_q = try core.fresh(.uint32, &.{ 128, 32 });
+    defer core.release(w_q);
+    const sc_bf = try core.fresh(.bfloat16, &.{ 128, 4 });
+    defer core.release(sc_bf);
+    const bi_bf = try core.fresh(.bfloat16, &.{ 128, 4 });
+    defer core.release(bi_bf);
+    const sc_f32 = try core.fresh(.float32, &.{ 128, 4 });
+    defer core.release(sc_f32);
+    const bi_f32 = try core.fresh(.float32, &.{ 128, 4 });
+    defer core.release(bi_f32);
+    try core.sync();
+
+    const base_asked = core.stats().pool_asked;
+    const base_dbl = core.double_releases;
+
+    // 1) Contiguous x_in: caller-owned x_c stays live with refs == 2 (x_c + x_nc); output + intermediates release cleanly.
+    const out1 = try quantized.quantizedMatmul(x_c, w_q, sc_bf, bi_bf, .affine, 64, 4);
+    try t_std.expect(x_c.live);
+    core.release(out1);
+    try core.sync();
+    try t_std.expectEqual(base_asked, core.stats().pool_asked);
+    try t_std.expectEqual(base_dbl, core.double_releases);
+    try t_std.expectEqual(@as(usize, 2), x_c.store.refs);
+
+    // 2) Non-contiguous x_in: freshly materialized contiguous copy is released by defer; x_nc stays live.
+    const out2 = try quantized.quantizedMatmul(x_nc, w_q, sc_bf, bi_bf, .affine, 64, 4);
+    try t_std.expect(x_nc.live);
+    core.release(out2);
+    try core.sync();
+    try t_std.expectEqual(base_asked, core.stats().pool_asked);
+    try t_std.expectEqual(base_dbl, core.double_releases);
+    try t_std.expectEqual(@as(usize, 2), x_nc.store.refs);
+
+    // 3) float32 fallback: deq and wt intermediates release cleanly.
+    const out3 = try quantized.quantizedMatmul(x_f32, w_q, sc_f32, bi_f32, .affine, 64, 4);
+    core.release(out3);
+    try core.sync();
+    try t_std.expectEqual(base_asked, core.stats().pool_asked);
+    try t_std.expectEqual(base_dbl, core.double_releases);
+
+    // 4) OOM error paths via core.budget: fail at 0 bytes (first alloc), at 16 KiB (after contiguousCopy
+    //    for non-contig x_nc, failing on out), and at 128 KiB (after deq for x_f32, failing inside matmul)
+    //    -> every intermediate releases cleanly with zero leaks and zero double-releases.
+    {
+        try core.sync();
+        core.trim();
+        try core.budget(0);
+        defer _ = core.uncapped();
+        try t_std.expectError(error.PoolOverBudget, quantized.quantizedMatmul(x_nc, w_q, sc_bf, bi_bf, .affine, 64, 4));
+        try t_std.expectError(error.PoolOverBudget, quantized.quantizedMatmul(x_f32, w_q, sc_f32, bi_f32, .affine, 64, 4));
+        try core.sync();
+        try t_std.expectEqual(base_asked, core.stats().pool_asked);
+        try t_std.expectEqual(base_dbl, core.double_releases);
+    }
+    {
+        try core.sync();
+        core.trim();
+        try core.budget(16384);
+        defer _ = core.uncapped();
+        try t_std.expectError(error.PoolOverBudget, quantized.quantizedMatmul(x_nc, w_q, sc_bf, bi_bf, .affine, 64, 4));
+        try core.sync();
+        try t_std.expectEqual(base_asked, core.stats().pool_asked);
+        try t_std.expectEqual(base_dbl, core.double_releases);
+    }
+    {
+        try core.sync();
+        core.trim();
+        try core.budget(131072);
+        defer _ = core.uncapped();
+        try t_std.expectError(error.PoolOverBudget, quantized.quantizedMatmul(x_f32, w_q, sc_f32, bi_f32, .affine, 64, 4));
+        try core.sync();
+        try t_std.expectEqual(base_asked, core.stats().pool_asked);
+        try t_std.expectEqual(base_dbl, core.double_releases);
+    }
 }
 
 fn gatherProduct(comptime sorted: bool) type {
@@ -6480,6 +6717,10 @@ test "engine quantized products refuse by name and reason what MLX takes and the
     defer _ = mlx.mlx_array_free(x4b);
     const x2b = try bf16Array(2 * 8 * 128, &.{ 2, 8, 128 }, 1, 0);
     defer _ = mlx.mlx_array_free(x2b);
+    const x4b_f32 = try floatArray(4 * 8 * 128, &.{ 4, 8, 128 }, 1, 0, .float32);
+    defer _ = mlx.mlx_array_free(x4b_f32);
+    const x2b_f32 = try floatArray(2 * 8 * 128, &.{ 2, 8, 128 }, 1, 0, .float32);
+    defer _ = mlx.mlx_array_free(x2b_f32);
     const x_g_f32 = try floatArray(2 * 1 * 128, &.{ 2, 1, 128 }, 1, 0, .float32);
     defer _ = mlx.mlx_array_free(x_g_f32);
     const x_g_multi = try bf16Array(2 * 4 * 128, &.{ 2, 4, 128 }, 1, 0);
@@ -6492,6 +6733,10 @@ test "engine quantized products refuse by name and reason what MLX takes and the
     defer wt4.free();
     const aw2 = try AffineWeight.make(2, 64, 128, 4, 64, .bfloat16);
     defer aw2.free();
+    const aw2_f32 = try AffineWeight.make(2, 64, 128, 4, 64, .float32);
+    defer aw2_f32.free();
+    const gscale = try floatArray(1, &.{1}, 1, 1, .float32);
+    defer _ = mlx.mlx_array_free(gscale);
     const ids32 = hostArray(u32, &.{ 0, 1 }, &.{2}, .uint32);
     defer _ = mlx.mlx_array_free(ids32);
     const ids64 = try castByMlx(ids32, .int64);
@@ -6505,15 +6750,18 @@ test "engine quantized products refuse by name and reason what MLX takes and the
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, false, opt(32), opt(8), "mxfp8", s), "quantized_matmul", "not transposed");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, true, opt(16), opt(4), "nvfp4", s), "quantized_matmul", "nvfp4");
     try expectRefused(mlx.mlx_dequantize(&o, wt4.w, wt4.scales, .{}, opt(16), opt(4), "nvfp4", .{}, .{}, s), "dequantize", "nvfp4");
+    try expectRefused(mlx.mlx_dequantize(&o, wt4.w, wt4.scales, .{}, opt(32), opt(4), "mxfp4", gscale, .{}, s), "dequantize", "global_scale");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, true, opt(-32), opt(8), "mxfp8", s), "quantized_matmul", "group size");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x, wt.w, wt.scales, .{}, true, opt(32), opt(-8), "mxfp8", s), "quantized_matmul", "group size");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x3, wt8b.w, wt8b.scales, .{}, true, opt(32), opt(8), "mxfp8", s), "quantized_matmul", "batch axes");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x4b, wt4.w, wt4.scales, .{}, true, opt(32), opt(4), "mxfp4", s), "quantized_matmul", "mxfp8");
     try expectRefused(mlx.mlx_quantized_matmul(&o, x2b, aw2.w, aw2.scales, aw2.biases, true, opt(64), opt(4), "affine", s), "quantized_matmul", "mxfp8");
+    try expectRefused(mlx.mlx_quantized_matmul(&o, x4b_f32, wt4.w, wt4.scales, .{}, true, opt(32), opt(4), "mxfp4", s), "quantized_matmul", "mxfp8");
+    try expectRefused(mlx.mlx_quantized_matmul(&o, x2b_f32, aw2_f32.w, aw2_f32.scales, aw2_f32.biases, true, opt(64), opt(4), "affine", s), "quantized_matmul", "mxfp8");
     try expectRefused(mlx.mlx_gather_qmm(&o, x, wt4.w, wt4.scales, .{}, .{}, ids64, true, opt(32), opt(4), "mxfp4", false, s), "gather_qmm", "int32 or uint32");
     try expectRefused(mlx.mlx_gather_qmm(&o, x_g_f32, wt4.w, wt4.scales, .{}, .{}, ids32, true, opt(32), opt(4), "mxfp4", false, s), "gather_qmm", "float32");
     try expectRefused(mlx.mlx_gather_qmm(&o, x_g_multi, wt4.w, wt4.scales, .{}, .{}, ids32, true, opt(32), opt(4), "mxfp4", false, s), "gather_qmm", "multi-row");
-    try t_std.expectEqual(before + 11, refusals);
+    try t_std.expectEqual(before + 14, refusals);
 
     // Phase 1 searchSorted: only float32 with right=true is compiled.
     const seq_f32 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{4});
