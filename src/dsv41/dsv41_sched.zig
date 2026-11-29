@@ -39,10 +39,12 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
 /// own, as many as a joined forward carries on this GPU (`joinedRowsMax`); a streamed one serves one row. Every Cooler
 /// load runs its experts through the stream engine (`expert_streaming`), resident ones too: the plan's answer is
 /// `expert_resident`, and the load refuses a config that claims it over a streamed plan (`dsv41_serving.applyRows`).
-/// A looped load joins rows on MLX and over a streamed plan alike (`--max-concurrent` asks for them).
+/// A looped load joins rows on MLX and over a streamed plan alike once `--max-concurrent` is 2 or more; at one request
+/// at a time it keeps the parked state and its live record, as before.
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     // A looped load runs on MLX (`coolerGap`), and its steps already take the exact arm.
-    if (config.dsv41) |c| if (c.loop_on and c.widthExactLayout()) return .{ .rows = joinedRowsMax() };
+    const looped = if (config.dsv41) |c| c.loop_on and c.widthExactLayout() else false;
+    if (looped) return if (config.max_concurrent < 2) .{ .rows = 1, .why = "a looped load joins rows from --max-concurrent 2" } else .{ .rows = joinedRowsMax() };
     if (!config.expert_resident) return .{ .rows = 1, .why = "its routed experts stream from SSD (the expert cache is one request's working set)" };
     // Rows are Sushi Cooler's: the user's opt-out to MLX keeps the one-request decode it had.
     if (!@import("../cooler_side.zig").onEngine(config)) return .{ .rows = 1, .why = "its decode runs on MLX" };
@@ -333,8 +335,8 @@ test "under --loopcd-omega a direct request skips the prefix cache and a thinkin
     }
 }
 
-test "a looped STQ load joins rows over a streamed plan, on MLX or the engine, where a plain one serves one row; the release's layout serves one row looped or not" {
-    var config: ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = try @import("dsv41_config.zig").releaseStqForTest(), .expert_resident = false };
+test "a looped STQ load at --max-concurrent 2 or more joins rows over a streamed plan, on MLX or the engine, where a plain one serves one row; at 1, or on the release's layout, it serves one row" {
+    var config: ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = try @import("dsv41_config.zig").releaseStqForTest(), .expert_resident = false, .max_concurrent = 3 };
     for ([_]bool{ false, true }) |engine| {
         config.cooler_for_test = engine;
         config.dsv41.?.loop_on = false;
@@ -345,6 +347,11 @@ test "a looped STQ load joins rows over a streamed plan, on MLX or the engine, w
         try std.testing.expect(sched.batches(&config));
         try std.testing.expectEqual(joinedRowsMax(), sched.rowCap(&config).?);
     }
+    // One request at a time: the looped load serves as it did, one row over a parked state.
+    config.max_concurrent = 1;
+    try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
+    try std.testing.expect(!sched.batches(&config));
+    config.max_concurrent = 3;
     config.dsv41.?.expert_dec = null;
     try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
 }

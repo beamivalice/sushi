@@ -1505,8 +1505,9 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
 - Off with a loop: Sushi Cooler (`coolerGap`), route speculation (`specOn`), the expert prefetch (`prefetchTarget`)
   and the layer-major capture.
 - Joined rows run with a loop, on MLX and over a streamed expert plan too (`dsv41_sched.coolerRows`: a looped
-  width-exact load answers `maxJoinedRows` whatever its residency or side; `applyRows`, `forwardRows`): `--max-concurrent
-  N` decodes up to N requests as rows of one forward. `runLayersRows` is `runLayers` over the joined rows: the anchor and
+  width-exact load answers `maxJoinedRows` whatever its residency or side, from `--max-concurrent 2`; `applyRows`,
+  `forwardRows`): `--max-concurrent N` decodes up to N requests as rows of one forward. At 1 it serves as before (a parked
+  state, the live record). `runLayersRows` is `runLayers` over the joined rows: the anchor and
   the selection are kept per request, every request's rings are swapped for each pass, and a row takes LoopCD when its
   request's step would (`Seg.loop_cd`, the slot's `thinking`). The `.rows` arm is exact, so the entry and LoopCD run row
   by row, and the op chain's hyper-connection mixes (the CPU stream, the composed diagnostic) sum row by row on an exact
