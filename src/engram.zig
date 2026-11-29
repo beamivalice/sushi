@@ -234,6 +234,11 @@ pub const Table = struct {
     pub fn locateInCatalog(catalog: *const CheckpointCatalog, name: []const u8, dtypes: []const []const u8) !TensorAt {
         const entry = catalog.get(name) orelse return error.EngramTableMissing;
         const shard = catalog.shardOf(entry);
+        if (catalog.has_index) {
+            if (catalog.weight_map.get(name)) |owner| {
+                if (!std.mem.eql(u8, shard.name, owner)) return error.EngramTableMissing;
+            }
+        }
         if (std.mem.indexOfAny(u8, shard.name, "/\\") != null) return error.EngramTableMissing;
         if (entry.ndim != 2) return error.EngramTableHeader;
         const which = matchWireDtype(entry.wire_dtype, dtypes) orelse return error.EngramTableHeader;
@@ -244,7 +249,9 @@ pub const Table = struct {
     /// must be one of `dtypes`.
     pub fn locate(a: std.mem.Allocator, dir_path: []const u8, name: []const u8, dtypes: []const []const u8) !TensorAt {
         if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-            return locateInCatalog(cat, name, dtypes);
+            var at = try locateInCatalog(cat, name, dtypes);
+            at.file = try a.dupe(u8, at.file);
+            return at;
         }
         const io = std.Io.Threaded.global_single_threaded.io();
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
@@ -282,7 +289,8 @@ pub const Table = struct {
         defer _ = std.c.close(fd);
         var header_arena = std.heap.ArenaAllocator.init(a);
         defer header_arena.deinit();
-        const header = safetensors.readHeaderFd(header_arena.allocator(), fd) catch return error.EngramTableHeader;
+        const header = safetensors.readHeaderFd(header_arena.allocator(), fd) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.EngramTableHeader;
         const entry = header.find(name) orelse return null;
         if (entry.shape.len != 2) return error.EngramTableHeader;
         const which = matchWireDtype(entry.wire_dtype, dtypes) orelse return error.EngramTableHeader;

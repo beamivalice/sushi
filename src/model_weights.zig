@@ -248,7 +248,12 @@ pub fn residentWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return residentWeightBytesFromCatalog(cat, vision, mtp_on, engine);
     }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| blk: {
+        if (err == error.SafetensorsTensorOutOfBounds and !mtp_on) {
+            break :blk try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .strict_file_bounds = false });
+        }
+        return err;
+    };
     defer cat.deinit();
     return residentWeightBytesFromCatalog(&cat, vision, mtp_on, engine);
 }
@@ -289,6 +294,9 @@ pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, stream
         const classified = classifyWeightKey(entry.name, &key_buf, stream_mode);
         if (classified.role == .skipped) continue;
         if (classified.role == .mtp and !mtp_on) continue;
+        const shard = catalog.shardOf(&entry);
+        const entry_end = std.math.add(u64, entry.file_offset, entry.nbytes) catch return error.InvalidSafetensorsHeader;
+        if (entry_end > shard.file_size) return error.InvalidSafetensorsHeader;
         var size: u64 = entry.nbytes;
         // A Cooler load reads each tensor into its own page-rounded region (`readTensorArray`, floor 1).
         if (engine) size = expert_io.pageRoundUp(size);

@@ -135,8 +135,8 @@ pub fn loadWeights(
     return loadWeightsFromCatalog(allocator, &cat, config);
 }
 
-fn openCatalogMapped(allocator: Allocator, io: std.Io, model_dir: []const u8) !CheckpointCatalog {
-    return CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+pub fn openCatalogMapped(allocator: Allocator, io: std.Io, model_dir: []const u8) !CheckpointCatalog {
+    return CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
         error.FileNotFound => error.PackSourceFileMissing,
         error.FillOpenFailed => error.MissingPackShard,
         error.FillReadFailed => error.PackSourceRead,

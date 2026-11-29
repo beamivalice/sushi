@@ -75,6 +75,12 @@ pub const OpenOptions = struct {
     /// When true (the default), every tensor in every shard header must satisfy `data_start + hi <= file_size`.
     /// Only callers that enforce per-kept-tensor bounds on skipped-tensor checkpoints (e.g. MTP-off loads) pass false.
     strict_file_bounds: bool = true,
+    /// When true, fail with `error.FileNotFound` immediately if `model.safetensors.index.json` is absent
+    /// (never falling back to directory scan).
+    require_index: bool = false,
+    /// When true, reject any selected `weight_map` shard filename that is empty, `".."`, or contains `/` or `\`
+    /// with `error.InvalidShardName` BEFORE attempting to stat or open it (used by GLM).
+    flat_shard_names: bool = false,
 };
 
 pub const CheckpointCatalog = struct {
@@ -119,7 +125,7 @@ pub const CheckpointCatalog = struct {
 
     pub fn currentFor(dir_path: []const u8) ?*const CheckpointCatalog {
         const cat = active_catalog orelse return null;
-        if (std.mem.eql(u8, cat.dir_path, dir_path)) return cat;
+        if (std.mem.eql(u8, trimTrailingSlashes(cat.dir_path), trimTrailingSlashes(dir_path))) return cat;
         return null;
     }
 
@@ -147,6 +153,17 @@ pub const CheckpointCatalog = struct {
         ctx: anytype,
         comptime wantKey: fn ([]const u8, @TypeOf(ctx)) bool,
     ) !CheckpointCatalog {
+        return openSelectedWithOptions(allocator, io, dir_path, .{}, ctx, wantKey);
+    }
+
+    pub fn openSelectedWithOptions(
+        allocator: Allocator,
+        io: std.Io,
+        dir_path: []const u8,
+        opts: OpenOptions,
+        ctx: anytype,
+        comptime wantKey: fn ([]const u8, @TypeOf(ctx)) bool,
+    ) !CheckpointCatalog {
         if (dir_path.len == 0 or !std.fs.path.isAbsolute(dir_path)) return error.InvalidPackModelPath;
         var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true });
         defer dir.close(io);
@@ -159,7 +176,7 @@ pub const CheckpointCatalog = struct {
             }
         };
         var w = Wrapper{ .inner = ctx };
-        return openFilteredDirImpl(allocator, io, dir, dir_path, .{}, &w, Wrapper.pred);
+        return openFilteredDirImpl(allocator, io, dir, dir_path, opts, &w, Wrapper.pred);
     }
 
     pub fn deinit(self: *CheckpointCatalog) void {
@@ -300,6 +317,16 @@ fn stringLess(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
+fn trimTrailingSlashes(path: []const u8) []const u8 {
+    var end = path.len;
+    while (end > 1 and path[end - 1] == '/') : (end -= 1) {}
+    return path[0..end];
+}
+
+fn isValidFlatShardName(name: []const u8) bool {
+    return name.len > 0 and std.mem.indexOfAny(u8, name, "/\\") == null and !std.mem.eql(u8, name, "..");
+}
+
 fn openFilteredDirImpl(
     allocator: Allocator,
     io: std.Io,
@@ -327,7 +354,7 @@ fn openFilteredDirImpl(
 
     // 1. Read and parse `model.safetensors.index.json` once when present.
     const index_raw: ?[]u8 = dir.readFileAlloc(io, "model.safetensors.index.json", aa, .limited(MAX_INDEX_BYTES)) catch |err| switch (err) {
-        error.FileNotFound => null,
+        error.FileNotFound => if (opts.require_index) return error.FileNotFound else null,
         else => return err,
     };
 
@@ -336,7 +363,8 @@ fn openFilteredDirImpl(
         var parse_scratch = std.heap.ArenaAllocator.init(allocator);
         defer parse_scratch.deinit();
         const root_opt: ?std.json.Value = std.json.parseFromSliceLeaky(std.json.Value, parse_scratch.allocator(), raw, .{}) catch |err| blk: {
-            if (opts.tolerate_bad_index and err != error.OutOfMemory) break :blk null;
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (opts.tolerate_bad_index) break :blk null;
             return error.InvalidSafetensorsIndex;
         };
         const wm_opt: ?std.json.ObjectMap = if (root_opt) |root| blk: {
@@ -356,15 +384,34 @@ fn openFilteredDirImpl(
         } else null;
 
         if (wm_opt) |wm_obj| {
-            cat.has_index = true;
             var seen_shards: std.StringHashMapUnmanaged(void) = .empty;
             try cat.weight_map.ensureTotalCapacity(aa, @intCast(wm_obj.count()));
 
+            var bad_entry = false;
             var it = wm_obj.iterator();
             while (it.next()) |entry| {
+                const selected = if (filter_fn) |pred| pred(entry.key_ptr.*, filter_ctx.?) else true;
+                if (!selected and filter_fn != null) {
+                    // Filtered mode: unselected entries do not fail open or open any shard.
+                    if (entry.value_ptr.* == .string and entry.value_ptr.string.len > 0) {
+                        const k = try aa.dupe(u8, entry.key_ptr.*);
+                        const v = try aa.dupe(u8, entry.value_ptr.string);
+                        const gop = cat.weight_map.getOrPutAssumeCapacity(k);
+                        if (gop.found_existing) return error.AmbiguousSafetensorsIndex;
+                        gop.value_ptr.* = v;
+                    }
+                    continue;
+                }
                 if (entry.value_ptr.* != .string or entry.value_ptr.string.len == 0) {
-                    if (opts.tolerate_bad_index) continue;
+                    if (opts.flat_shard_names) return error.InvalidShardName;
+                    if (opts.tolerate_bad_index) {
+                        bad_entry = true;
+                        break;
+                    }
                     return error.InvalidSafetensorsIndex;
+                }
+                if (opts.flat_shard_names and !isValidFlatShardName(entry.value_ptr.string)) {
+                    return error.InvalidShardName;
                 }
                 const k = try aa.dupe(u8, entry.key_ptr.*);
                 const v = try aa.dupe(u8, entry.value_ptr.string);
@@ -372,9 +419,6 @@ fn openFilteredDirImpl(
                 if (gop.found_existing) return error.AmbiguousSafetensorsIndex;
                 gop.value_ptr.* = v;
 
-                if (filter_fn) |pred| {
-                    if (!pred(k, filter_ctx.?)) continue;
-                }
                 const sgop = try seen_shards.getOrPut(aa, v);
                 if (!sgop.found_existing) {
                     if (filter_fn != null) {
@@ -389,8 +433,17 @@ fn openFilteredDirImpl(
                     }
                 }
             }
-            if (shard_names_list.items.len > 0 or filter_fn != null) {
-                cat.uses_index = true;
+            if (bad_entry) {
+                // Malformed weight_map under `tolerate_bad_index`: discard partial index and fall back to dir scan
+                // so downstream strict index validators see `has_index == false` + `index_raw != null`.
+                cat.weight_map.clearRetainingCapacity();
+                shard_names_list.clearRetainingCapacity();
+                missing_list.clearRetainingCapacity();
+            } else {
+                cat.has_index = true;
+                if (shard_names_list.items.len > 0 or filter_fn != null) {
+                    cat.uses_index = true;
+                }
             }
         }
     }
@@ -501,13 +554,7 @@ fn openFilteredDirImpl(
             for (e.shape, 0..) |d, di| shape[di] = @intCast(d);
 
             const name_copy = try aa.dupe(u8, e.key);
-            const gop = cat.by_name.getOrPutAssumeCapacity(name_copy);
-            if (gop.found_existing) {
-                // Keep first canonical entry when unindexed duplicate appears across shards.
-                continue;
-            }
             const tensor_idx: u32 = @intCast(tensors_list.items.len);
-            gop.value_ptr.* = tensor_idx;
             tensors_list.appendAssumeCapacity(.{
                 .name = name_copy,
                 .shard_idx = @intCast(shard_i),
@@ -520,6 +567,10 @@ fn openFilteredDirImpl(
                 .nbytes = e.nbytes,
                 .indexed = is_indexed,
             });
+            const gop = cat.by_name.getOrPutAssumeCapacity(name_copy);
+            if (!gop.found_existing or (is_indexed and !tensors_list.items[gop.value_ptr.*].indexed)) {
+                gop.value_ptr.* = tensor_idx;
+            }
         }
         const tensor_count: u32 = @intCast(tensors_list.items.len - tensor_start);
         shards_mut[shard_i] = .{
@@ -787,4 +838,214 @@ test "checkpoint catalog: scan_subdirs keeps subdir_shards separate from main te
     try testing.expectError(error.PackRevisionMixed, pack_stamp.verifyCatalog(&cat, rev_bad));
     try testing.expectEqual(opens_before, open_count.load(.monotonic));
     try testing.expectEqual(parses_before, shard_parse_count.load(.monotonic));
+}
+
+test "checkpoint catalog: Scope nests cleanly and currentFor normalizes trailing slashes without false matches" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp1 = testing.tmpDir(.{ .iterate = true });
+    defer tmp1.cleanup();
+    var tmp2 = testing.tmpDir(.{ .iterate = true });
+    defer tmp2.cleanup();
+    try writeRawShard(tmp1.dir, "model.safetensors", "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+    try writeRawShard(tmp2.dir, "model.safetensors", "{\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+    var pbuf1: [std.fs.max_path_bytes]u8 = undefined;
+    var pbuf2: [std.fs.max_path_bytes]u8 = undefined;
+    const root1 = try tmpDirPath(&tmp1, &pbuf1);
+    const root2 = try tmpDirPath(&tmp2, &pbuf2);
+    const root1_slash = try std.fmt.allocPrint(a, "{s}/", .{root1});
+    defer a.free(root1_slash);
+    const root1_slashes = try std.fmt.allocPrint(a, "{s}///", .{root1});
+    defer a.free(root1_slashes);
+    const root1_ext = try std.fmt.allocPrint(a, "{s}2", .{root1});
+    defer a.free(root1_ext);
+
+    var cat1 = try CheckpointCatalog.open(a, io, root1_slash);
+    defer cat1.deinit();
+    var cat2 = try CheckpointCatalog.open(a, io, root2);
+    defer cat2.deinit();
+
+    try testing.expectEqualStrings("/", trimTrailingSlashes("/"));
+    try testing.expectEqualStrings("/", trimTrailingSlashes("///"));
+    try testing.expectEqualStrings("", trimTrailingSlashes(""));
+
+    try testing.expect(CheckpointCatalog.currentFor(root1) == null);
+    {
+        const s1 = cat1.enter();
+        defer s1.end();
+        try testing.expect(CheckpointCatalog.currentFor(root1) == &cat1);
+        try testing.expect(CheckpointCatalog.currentFor(root1_slash) == &cat1);
+        try testing.expect(CheckpointCatalog.currentFor(root1_slashes) == &cat1);
+        try testing.expect(CheckpointCatalog.currentFor(root1_ext) == null);
+        try testing.expect(CheckpointCatalog.currentFor("/") == null);
+        {
+            const s2 = cat2.enter();
+            defer s2.end();
+            try testing.expect(CheckpointCatalog.currentFor(root2) == &cat2);
+            try testing.expect(CheckpointCatalog.currentFor(root1) == null);
+        }
+        // Inner scope must restore outer scope, not null it.
+        try testing.expect(CheckpointCatalog.currentFor(root1) == &cat1);
+    }
+    try testing.expect(CheckpointCatalog.currentFor(root1) == null);
+}
+
+test "checkpoint catalog: FailingAllocator OOM unwind and parallel shard parse error leak zero bytes" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    // 1. Multi-shard indexed checkpoint under FailingAllocator: every OOM failure unwinds cleanly with zero leaks
+    //    and propagates error.OutOfMemory (never masked as InvalidSafetensorsIndex).
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeRawShard(tmp.dir, "s0.safetensors", "{\"__metadata__\":{\"k\":\"4\"},\"w0\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", &@as([8]u8, @splat(0)));
+        try writeRawShard(tmp.dir, "s1.safetensors", "{\"__metadata__\":{\"k\":\"4\"},\"w1\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+        try writeRawShard(tmp.dir, "s2.safetensors", "{\"w2\":{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"w0\":\"s0.safetensors\",\"w1\":\"s1.safetensors\",\"w2\":\"s2.safetensors\"}}",
+        });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+
+        var fail_idx: usize = 0;
+        while (fail_idx < 64) : (fail_idx += 1) {
+            var fa = testing.FailingAllocator.init(a, .{ .fail_index = fail_idx });
+            var res = CheckpointCatalog.open(fa.allocator(), io, root) catch |err| {
+                try testing.expectEqual(error.OutOfMemory, err);
+                continue;
+            };
+            res.deinit();
+            break;
+        }
+        try testing.expect(fail_idx > 0 and fail_idx < 64);
+    }
+
+    // 2. Parallel worker failure: 6 shards where shard 3 is truncated; all workers join cleanly with zero leaks.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        for (0..6) |i| {
+            var nbuf: [32]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nbuf, "model-{d:0>2}.safetensors", .{i});
+            if (i == 3) {
+                try writeRawShard(tmp.dir, name, "{\"bad\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}}", &@as([8]u8, @splat(0)));
+            } else {
+                try writeRawShard(tmp.dir, name, "{\"ok\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}", &@as([8]u8, @splat(0)));
+            }
+        }
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+        try testing.expectError(error.SafetensorsTensorOutOfBounds, CheckpointCatalog.open(a, io, root));
+    }
+}
+
+test "checkpoint catalog: safetensors parser boundary matrix, 0D/0-len tensors, escaped keys, and flat shard validation" {
+    const a = testing.allocator;
+    const io = testing.io;
+
+    // 1. Valid edge shapes: 0D scalar ([] -> elem_size), 0-element ([0, 4] -> 0), JSON-escaped name, null __metadata__.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        const hdr =
+            \\{"__metadata__":null,
+            \\"scalar":{"dtype":"F32","shape":[],"data_offsets":[0,4]},
+            \\"empty":{"dtype":"BF16","shape":[0,4],"data_offsets":[4,4]},
+            \\"a.\"b\"\\c":{"dtype":"U8","shape":[2],"data_offsets":[4,6]}}
+        ;
+        try writeRawShard(tmp.dir, "edge.safetensors", hdr, &@as([6]u8, @splat(0)));
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+        var cat = try CheckpointCatalog.open(a, io, root);
+        defer cat.deinit();
+        const sc = cat.get("scalar").?;
+        try testing.expectEqual(@as(u8, 0), sc.ndim);
+        try testing.expectEqual(@as(u64, 4), sc.nbytes);
+        const em = cat.get("empty").?;
+        try testing.expectEqualSlices(u64, &.{ 0, 4 }, em.shapeSlice());
+        try testing.expectEqual(@as(u64, 0), em.nbytes);
+        const esc = cat.get("a.\"b\"\\c").?;
+        try testing.expectEqual(@as(u64, 2), esc.nbytes);
+    }
+
+    // 2. Rejects header_len == 0, 8 + hlen > file_size, hi < lo, negative dim, non-string __metadata__, duplicate keys.
+    const bad_raw_cases = [_]struct { data: []const u8, err: anyerror }{
+        .{ .data = &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, .err = error.InvalidSafetensorsHeader },
+        .{ .data = &.{ 20, 0, 0, 0, 0, 0, 0, 0, '{', '}' }, .err = error.SafetensorsUnexpectedEof },
+    };
+    for (bad_raw_cases) |c| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "bad.safetensors", .data = c.data });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+        try testing.expectError(c.err, CheckpointCatalog.open(a, io, root));
+    }
+    const bad_hdr_cases = [_][]const u8{
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[8,4]}}",
+        "{\"w\":{\"dtype\":\"F32\",\"shape\":[-1,2],\"data_offsets\":[0,0]}}",
+        "{\"__metadata__\":{\"bad\":123},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+        "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+    };
+    for (bad_hdr_cases) |hdr| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeRawShard(tmp.dir, "bad.safetensors", hdr, &@as([8]u8, @splat(0)));
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+        try testing.expectError(error.InvalidSafetensorsHeader, CheckpointCatalog.open(a, io, root));
+    }
+
+    // 3. Unindexed directory: `a_fixture.safetensors` must not strip `model.safetensors` from shardTensors.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeRawShard(tmp.dir, "a_fixture.safetensors", "{\"shared.w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+        try writeRawShard(tmp.dir, "model.safetensors", "{\"shared.w\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+        var cat = try CheckpointCatalog.open(a, io, root);
+        defer cat.deinit();
+        const model_idx = cat.shardIndex("model.safetensors").?;
+        const model_tensors = cat.shardTensors(model_idx);
+        try testing.expectEqual(@as(usize, 1), model_tensors.len);
+        try testing.expectEqualStrings("shared.w", model_tensors[0].name);
+        try testing.expectEqual(safetensors.WireDtype.bf16, model_tensors[0].wire_dtype);
+    }
+
+    // 4. `flat_shard_names = true` rejects path traversal BEFORE touching the filesystem, and
+    //    `tolerate_bad_index = true` discards partial index when weight_map has a non-string entry.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try writeRawShard(tmp.dir, "model.safetensors", "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}", &@as([4]u8, @splat(0)));
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"keep\":\"../escape.safetensors\",\"skip\":123}}",
+        });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try tmpDirPath(&tmp, &pbuf);
+        const keepFn = struct {
+            fn f(k: []const u8, _: void) bool {
+                return std.mem.eql(u8, k, "keep");
+            }
+        }.f;
+        try testing.expectError(error.InvalidShardName, CheckpointCatalog.openSelectedWithOptions(
+            a,
+            io,
+            root,
+            .{ .require_index = true, .flat_shard_names = true },
+            {},
+            keepFn,
+        ));
+
+        var tolerated = try CheckpointCatalog.openWithOptions(a, io, root, .{ .tolerate_bad_index = true });
+        defer tolerated.deinit();
+        try testing.expect(!tolerated.has_index);
+        try testing.expect(tolerated.index_raw != null);
+        try testing.expectEqual(@as(usize, 1), tolerated.shards.len);
+        try testing.expectEqualStrings("model.safetensors", tolerated.shards[0].name);
+    }
 }

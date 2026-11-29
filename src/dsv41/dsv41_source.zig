@@ -44,10 +44,10 @@ pub fn roleOf(key: []const u8) Role {
     if (std.mem.startsWith(u8, key, "mtp.")) {
         return if (std.mem.endsWith(u8, key, ".bias_vl")) .dspark_vision_bias else .dspark;
     }
+    if (std.mem.endsWith(u8, key, ".bias_vl")) return .vision_bias;
     for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| {
         if (std.mem.startsWith(u8, key, p)) return .vision_tower;
     }
-    if (std.mem.endsWith(u8, key, ".bias_vl")) return .vision_bias;
     if (std.mem.indexOf(u8, key, ".engram.embed.") != null) return .engram_table;
     if (std.mem.indexOf(u8, key, ".ffn.experts.") != null) return .routed_expert;
     // An STQ pack's routed rate groups, which stream.

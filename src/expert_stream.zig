@@ -971,7 +971,7 @@ pub const ExpertStore = struct {
     pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry) !ExpertStore {
         if (geometry.drop_n != 0) return error.ExpertDropUnsupported;
         if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0) return error.InvalidExpertGeometry;
-        if (!catalog.has_index) return error.FileNotFound;
+        if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
         const weight_map = &catalog.weight_map;
 
         var files_list: std.ArrayList(SourceFile) = .empty;
@@ -1039,7 +1039,7 @@ pub const ExpertStore = struct {
             return openFromCatalog(allocator, cat, geometry);
         }
         const io = std.Io.Threaded.global_single_threaded.io();
-        var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+        var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
             error.SafetensorsTensorOutOfBounds => error.ExpertTensorOutOfBounds,
             error.SafetensorsHeaderTooLarge,
             error.InvalidSafetensorsHeader,
@@ -1125,7 +1125,7 @@ pub const Bf16NgramStore = struct {
     dim: u32,
 
     pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !Bf16NgramStore {
-        if (!catalog.has_index) return error.FileNotFound;
+        if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
         const weight_map = &catalog.weight_map;
 
         var table_layer: ?u16 = null;
@@ -1200,7 +1200,7 @@ pub const Bf16NgramStore = struct {
             return openFromCatalog(allocator, cat);
         }
         const io = std.Io.Threaded.global_single_threaded.io();
-        var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+        var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
             error.SafetensorsTensorOutOfBounds => error.NgramTensorOutOfBounds,
             error.SafetensorsHeaderTooLarge,
             error.InvalidSafetensorsHeader,

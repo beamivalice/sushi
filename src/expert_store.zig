@@ -191,7 +191,7 @@ fn rejectExl3RateGroups(map: anytype) !void {
 }
 
 pub fn streamingLayoutOfCatalog(catalog: *const CheckpointCatalog, model_type: []const u8, layers: u16, first_moe_layer: u16) !Layout {
-    if (!catalog.has_index) return error.FileNotFound;
+    if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
     if (!(arch_config.factsOfType(model_type) orelse arch_config.Facts{}).streams_rate_groups)
         try rejectExl3RateGroups(&catalog.weight_map);
     return layoutOfWeightMap(model_type, &catalog.weight_map, layers, first_moe_layer) orelse
@@ -1063,7 +1063,7 @@ pub const QuantStore = struct {
             return openForLayoutFromCatalog(allocator, cat, geometry, chosen);
         }
         const io = std.Io.Threaded.global_single_threaded.io();
-        var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+        var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
             error.SafetensorsTensorOutOfBounds => error.ExpertTensorOutOfBounds,
             error.SafetensorsHeaderTooLarge,
             error.InvalidSafetensorsHeader,
@@ -1095,7 +1095,7 @@ pub const QuantStore = struct {
         open_fds: bool,
     ) !QuantStore {
         try validateStoreGeometry(geometry, chosen);
-        if (!catalog.has_index) return error.FileNotFound;
+        if (!catalog.has_index) return if (catalog.index_raw != null) error.InvalidSafetensorsIndex else error.FileNotFound;
         const weight_map = &catalog.weight_map;
 
         var files_list: std.ArrayList(SourceFile) = .empty;

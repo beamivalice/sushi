@@ -85,14 +85,16 @@ fn validateShardName(name: []const u8) !void {
 }
 
 fn openGlmCatalog(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, layers: usize, trunk_only: bool, vision: bool) !CheckpointCatalog {
-    return CheckpointCatalog.openSelected(
+    return CheckpointCatalog.openSelectedWithOptions(
         allocator,
         io,
         model_dir,
+        .{ .require_index = true, .flat_shard_names = true },
         KeySel{ .layers = layers, .trunk_only = trunk_only, .vision = vision },
         KeySel.want,
     ) catch |err| return switch (err) {
         error.InvalidSafetensorsIndex => error.InvalidGlmWeightIndex,
+        error.InvalidShardName => error.InvalidGlmShardName,
         error.FillOpenFailed => error.MissingIndexedGlmWeight,
         else => err,
     };
@@ -497,4 +499,21 @@ test "GLM sharded loader succeeds with more shards than its descriptor limit" {
     try std.testing.expectEqual(@as(u64, 600), try residentBytes(std.testing.io, a, path, 1));
     var values = weights.map.valueIterator();
     while (values.next()) |v| try std.testing.expectEqual(@as(u16, 0x3f80), mlx.mlx_array_data_bfloat16(v.*).?[0]);
+}
+
+test "GLM loader rejects path-traversal shard names with InvalidGlmShardName before opening" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json", .data = "{\"num_hidden_layers\":1}" });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"lm_head.weight\":\"../escape.safetensors\",\"model.language_model.mtp.x\":123}}",
+    });
+    const path = try tmpPath(tmp);
+    defer a.free(path);
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try std.testing.expectError(error.InvalidGlmShardName, loadWeights(std.testing.io, a, path, cpu));
+    try std.testing.expectError(error.InvalidGlmShardName, residentBytes(std.testing.io, a, path, 1));
 }

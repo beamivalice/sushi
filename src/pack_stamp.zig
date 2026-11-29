@@ -81,7 +81,7 @@ pub fn verify(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, r
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         if (cat.uses_index or cat.scanned_subdirs) return verifyCatalog(cat, rev);
     }
-    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .scan_subdirs = true });
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .scan_subdirs = true, .tolerate_bad_index = true });
     defer cat.deinit();
     return verifyCatalog(&cat, rev);
 }

@@ -142,7 +142,7 @@ pub fn loadSourceIndex(io: std.Io, allocator: Allocator, model_dir: []const u8) 
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return sourceIndexFromCatalog(allocator, cat);
     }
-    var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+    var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .require_index = true }) catch |err| return switch (err) {
         error.FileNotFound => error.PackSourceFileMissing,
         error.FillOpenFailed => error.MissingPackShard,
         error.FillReadFailed => error.PackSourceRead,

@@ -1529,7 +1529,8 @@ pub const SafetensorsHeader = struct {
             else => error.InvalidSafetensorsHeader,
         };
         defer allocator.free(raw.bytes);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw.bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSafetensorsHeader;
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw.bytes, .{ .allocate = .alloc_always }) catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSafetensorsHeader;
         errdefer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSafetensorsHeader;
         return .{ .parsed = parsed, .data_start = raw.data_start };

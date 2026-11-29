@@ -381,8 +381,8 @@ pub fn readHeaderJsonFd(allocator: Allocator, fd: std.c.fd_t) !RawHeaderJson {
 pub fn parseHeaderJson(aa: Allocator, json_bytes: []const u8, data_start: u64, file_size: ?u64) !ParsedHeader {
     const data_start_usize = std.math.cast(usize, data_start) orelse return error.InvalidSafetensorsHeader;
     if (file_size) |fs| if (data_start > fs) return error.SafetensorsUnexpectedEof;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json_bytes, .{ .allocate = .alloc_always }) catch
-        return error.InvalidSafetensorsHeader;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json_bytes, .{ .allocate = .alloc_always }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.InvalidSafetensorsHeader;
     if (root != .object) return error.InvalidSafetensorsHeader;
 
     var entries: std.ArrayList(HeaderEntry) = .empty;

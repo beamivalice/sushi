@@ -232,10 +232,32 @@ pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const 
     d.add("os build", os[0..len]);
 }
 
+const CheckpointCatalog = @import("checkpoint_catalog.zig").CheckpointCatalog;
+
+fn catalogShardSize(catalog: *const CheckpointCatalog, rel_name: []const u8) ?u64 {
+    if (catalog.shardByName(rel_name)) |s| return s.file_size;
+    for (catalog.subdir_shards) |s| if (std.mem.eql(u8, s.name, rel_name)) return s.file_size;
+    return null;
+}
+
 /// Catalog-backed equivalent of `addPack`: reuses `catalog.index_raw` and pre-stat'd shard sizes
-/// instead of re-reading `model.safetensors.index.json` or re-statting every shard on disk.
-pub fn addPackFromCatalog(d: *Digest, a: std.mem.Allocator, io: std.Io, catalog: *const @import("checkpoint_catalog.zig").CheckpointCatalog) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, catalog.dir_path, .{});
+/// instead of re-reading `model.safetensors.index.json` or re-statting indexed shards on disk, while
+/// producing a bit-exact identical digest to `addPack` across root shards, depth-1 subdirs, stray files, and symlinks.
+pub fn addPackFromCatalog(d: *Digest, a: std.mem.Allocator, io: std.Io, catalog: *const CheckpointCatalog) !void {
+    try addPackImpl(d, a, io, catalog.dir_path, catalog);
+}
+
+/// Which pack: its config.json (which carries the pack revision), its index, and the name and size of each shard.
+/// Not the shards' bytes.
+pub fn addPack(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+        return addPackImpl(d, a, io, dir_path, cat);
+    }
+    return addPackImpl(d, a, io, dir_path, null);
+}
+
+fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8, catalog: ?*const CheckpointCatalog) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
     defer dir.close(io);
     const cfg_bytes: ?[]u8 = dir.readFileAlloc(io, "config.json", a, .limited(64 << 20)) catch |e| switch (e) {
         error.FileNotFound => null,
@@ -247,28 +269,19 @@ pub fn addPackFromCatalog(d: *Digest, a: std.mem.Allocator, io: std.Io, catalog:
     } else {
         d.add("config.json", "absent");
     }
-    d.add("model.safetensors.index.json", catalog.index_raw orelse "absent");
-    for (catalog.shards) |s| {
-        d.add("shard", s.name);
-        d.addInt("shard size", s.file_size);
-    }
-}
-
-/// Which pack: its config.json (which carries the pack revision), its index, and the name and size of each shard.
-/// Not the shards' bytes.
-pub fn addPack(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {
-    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
-    defer dir.close(io);
-    for ([_][]const u8{ "config.json", "model.safetensors.index.json" }) |name| {
-        const bytes = dir.readFileAlloc(io, name, a, .limited(64 << 20)) catch |e| switch (e) {
-            error.FileNotFound => {
-                d.add(name, "absent");
-                continue;
-            },
+    if (catalog) |cat| {
+        d.add("model.safetensors.index.json", cat.index_raw orelse "absent");
+    } else {
+        const idx_bytes: ?[]u8 = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 << 20)) catch |e| switch (e) {
+            error.FileNotFound => null,
             else => return e,
         };
-        defer a.free(bytes);
-        d.add(name, bytes);
+        if (idx_bytes) |bytes| {
+            defer a.free(bytes);
+            d.add("model.safetensors.index.json", bytes);
+        } else {
+            d.add("model.safetensors.index.json", "absent");
+        }
     }
     var shards: std.ArrayList(struct { name: []u8, size: u64 }) = .empty;
     defer {
@@ -278,12 +291,12 @@ pub fn addPack(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         switch (entry.kind) {
-            .file => try addShard(a, io, dir, "", entry.name, &shards),
+            .file => try addShard(a, io, dir, "", entry.name, catalog, &shards),
             .directory => {
                 var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
                 defer sub.close(io);
                 var sit = sub.iterate();
-                while (try sit.next(io)) |se| if (se.kind == .file) try addShard(a, io, sub, entry.name, se.name, &shards);
+                while (try sit.next(io)) |se| if (se.kind == .file) try addShard(a, io, sub, entry.name, se.name, catalog, &shards);
             },
             else => {},
         }
@@ -299,12 +312,15 @@ pub fn addPack(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
     }
 }
 
-fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, shards: anytype) !void {
+fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, catalog: ?*const CheckpointCatalog, shards: anytype) !void {
     if (!std.mem.endsWith(u8, name, ".safetensors")) return;
-    const st = try dir.statFile(io, name, .{});
     const shown = if (parent.len == 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ parent, name });
     errdefer a.free(shown);
-    try shards.append(a, .{ .name = shown, .size = st.size });
+    const size = if (catalog) |cat|
+        catalogShardSize(cat, shown) orelse (try dir.statFile(io, name, .{})).size
+    else
+        (try dir.statFile(io, name, .{})).size;
+    try shards.append(a, .{ .name = shown, .size = size });
 }
 
 /// `<home>/.sushi/cache/pipelines`.
@@ -792,4 +808,56 @@ test "pipeline manifest: encoding a large manifest asks for its one buffer, neve
     defer testing.allocator.free(out);
     try testing.expect(out.len > 3 * 1024 * 1024);
     try testing.expectEqual(out.len, Asked.bytes);
+}
+
+test "pipeline manifest: addPackFromCatalog and scoped addPack match addPack bit-for-bit across subdirs, stray shards, and symlinks" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const writeShard = struct {
+        fn w(dir: std.Io.Dir, name: []const u8, payload_len: usize) !void {
+            const hdr = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+            const total = 8 + hdr.len + payload_len;
+            const buf = try a.alloc(u8, total);
+            defer a.free(buf);
+            @memset(buf, 0);
+            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+            @memcpy(buf[8..][0..hdr.len], hdr);
+            try dir.writeFile(io, .{ .sub_path = name, .data = buf });
+        }
+    }.w;
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"dsv41\"}" });
+    try writeShard(tmp.dir, "model-01.safetensors", 16);
+    try writeShard(tmp.dir, "stray.safetensors", 32);
+    try tmp.dir.createDirPath(io, "dflash2");
+    try writeShard(tmp.dir, "dflash2/model.safetensors", 24);
+    try tmp.dir.symLink(io, "model-01.safetensors", "link.safetensors", .{});
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"w\":\"model-01.safetensors\"}}",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    const direct = try packKey(root);
+
+    var cat = try CheckpointCatalog.open(a, io, root);
+    defer cat.deinit();
+    var d_cat: Digest = .{};
+    try addPackFromCatalog(&d_cat, a, io, &cat);
+    try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
+
+    const catalog_mod = @import("checkpoint_catalog.zig");
+    const opens0 = catalog_mod.open_count.load(.monotonic);
+    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+    const sc = cat.enter();
+    defer sc.end();
+    const scoped = try packKey(root);
+    try testing.expectEqualSlices(u8, &direct, &scoped);
+    try testing.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
+    try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
 }

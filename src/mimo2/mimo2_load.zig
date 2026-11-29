@@ -35,7 +35,7 @@ pub fn individualExpertWeights(io: std.Io, allocator: std.mem.Allocator, model_d
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return mimo_source.loadWeightsAndVisionFromCatalog(allocator, cat, &config, vision);
     }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    var cat = try mimo_source.openCatalogMapped(allocator, io, model_dir);
     defer cat.deinit();
     return mimo_source.loadWeightsAndVisionFromCatalog(allocator, &cat, &config, vision);
 }
@@ -53,7 +53,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
     if (CheckpointCatalog.currentFor(model_dir)) |cat| {
         return try mimo_source.loadWeightsAndVisionFromCatalog(allocator, cat, config, vision);
     }
-    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    var cat = try mimo_source.openCatalogMapped(allocator, io, model_dir);
     defer cat.deinit();
     return try mimo_source.loadWeightsAndVisionFromCatalog(allocator, &cat, config, vision);
 }
@@ -66,7 +66,7 @@ pub fn sourceResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     const split = if (CheckpointCatalog.currentFor(model_dir)) |cat|
         try mimo_source.splitBytesFromCatalog(allocator, cat, &config, vision, false)
     else blk: {
-        var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+        var cat = try mimo_source.openCatalogMapped(allocator, io, model_dir);
         defer cat.deinit();
         break :blk try mimo_source.splitBytesFromCatalog(allocator, &cat, &config, vision, false);
     };
@@ -92,7 +92,7 @@ pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
     const split = if (CheckpointCatalog.currentFor(model_dir)) |cat|
         try mimo_source.splitBytesFromCatalog(allocator, cat, config, want_vision, mtp_on)
     else blk: {
-        var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+        var cat = try mimo_source.openCatalogMapped(allocator, io, model_dir);
         defer cat.deinit();
         break :blk try mimo_source.splitBytesFromCatalog(allocator, &cat, config, want_vision, mtp_on);
     };
