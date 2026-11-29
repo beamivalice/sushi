@@ -2294,10 +2294,11 @@ fn storeResponse(
     tool_calls: ?[]const chat_mod.ToolCall,
     finish_details: ?[]const u8,
 ) !void {
+    var committed = false;
     const sr = try gpa.create(responses_mod.StoredResponse);
-    errdefer gpa.destroy(sr);
+    errdefer if (!committed) gpa.destroy(sr);
     var arena = std.heap.ArenaAllocator.init(gpa);
-    errdefer arena.deinit();
+    errdefer if (!committed) arena.deinit();
     const a = arena.allocator();
 
     // Keep the response retrievable, but never replay a loop-cut assistant turn.
@@ -2359,6 +2360,7 @@ fn storeResponse(
         .history = history,
         .arena = arena,
     };
+    committed = true;
     errdefer sr.deinit();
 
     switch (into) {
@@ -2804,4 +2806,61 @@ fn responsesCallBuffers(call_head: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, rest, "response.output_item.added"));
     try std.testing.expect(std.mem.indexOf(u8, rest, "\"output_index\":2,\"delta\":\"{\\\"path\\\":\\\"report.md\\\"}\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, rest, "\"type\":\"response.output_item.done\",\"output_index\":2") != null);
+}
+
+test "storeResponse OOM in store.put and every earlier allocation frees once with zero double-free or leak" {
+    const msgs = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
+    const tcs = [_]chat_mod.ToolCall{.{ .id = "call_1", .name = "fn_a", .arguments = "{}" }};
+
+    // Case 1: sr allocates cleanly on testing.allocator, then store.put OOMs on FailingAllocator -> sr.deinit runs once.
+    {
+        var store_fail = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+        var store = responses_mod.ResponseStore.init(testing.io, store_fail.allocator(), 4);
+        defer store.deinit();
+        try testing.expectError(error.OutOfMemory, storeResponse(
+            testing.io,
+            testing.allocator,
+            .{ .store = &store },
+            "resp_oom_put",
+            "test-model",
+            "completed",
+            "{}",
+            &msgs,
+            "hello",
+            "thought",
+            &tcs,
+            null,
+        ));
+        try testing.expect(store.acquire("resp_oom_put") == null);
+    }
+
+    // Case 2: sweep every allocation index through create, arena dupes, and store.put -> zero leaks or double-frees.
+    var idx: usize = 0;
+    while (idx < 64) : (idx += 1) {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = idx });
+        var store = responses_mod.ResponseStore.init(testing.io, failing.allocator(), 4);
+        defer store.deinit();
+        const res = storeResponse(
+            testing.io,
+            failing.allocator(),
+            .{ .store = &store },
+            "resp_oom_sweep",
+            "test-model",
+            "completed",
+            "{}",
+            &msgs,
+            "hello",
+            "thought",
+            &tcs,
+            null,
+        );
+        if (res) |_| {
+            const held = store.acquire("resp_oom_sweep") orelse return error.MissingStoredResponse;
+            store.release(held);
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    try testing.expect(idx > 1 and idx < 64);
 }

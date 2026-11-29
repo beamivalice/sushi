@@ -9,11 +9,14 @@
 const std = @import("std");
 const log = @import("log.zig");
 
-/// Whether a request's stop field is well formed: a string or an array of strings.
+/// Maximum number of stop sequences accepted in a single request.
+pub const max_stops: usize = 64;
+
+/// Whether a request's stop field is well formed: a string or an array of at most `max_stops` strings.
 pub fn valid(v: std.json.Value) bool {
     return switch (v) {
         .string => true,
-        .array => |a| for (a.items) |item| {
+        .array => |a| a.items.len <= max_stops and for (a.items) |item| {
             if (item != .string) break false;
         } else true,
         else => false,
@@ -333,4 +336,19 @@ test "an incomplete character completed by the next token is delivered whole, ar
     try expectParityAtEverySplit("alphaST\xC3\xA9tail", &.{"STOP"});
     try expectParityAtEverySplit("alpha\xF0\x9F\x8E\x89STO", &.{"STOP"});
     try expectParityAtEverySplit("alpha\xF0\x9F\x8E\x89STOP", &.{"STOP"});
+}
+
+test "valid enforces max_stops cap on stop sequence arrays" {
+    const t = std.testing;
+    var items = try t.allocator.alloc(std.json.Value, max_stops + 1);
+    defer t.allocator.free(items);
+    for (items) |*it| it.* = .{ .string = "x" };
+
+    var at_cap = std.json.Array.init(t.allocator);
+    defer at_cap.deinit();
+    try at_cap.appendSlice(items[0..max_stops]);
+    try t.expect(valid(.{ .array = at_cap }));
+
+    try at_cap.append(.{ .string = "overflow" });
+    try t.expect(!valid(.{ .array = at_cap }));
 }

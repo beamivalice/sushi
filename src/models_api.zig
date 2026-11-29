@@ -750,6 +750,11 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
 /// clients that genuinely need the template can still get it from the
 /// model's `config.json` / `chat_template.jinja` on disk, or by rendering
 /// through `/v1/chat/completions` server-side.
+fn resolvedTotalSlots(config: ?*const model_mod.ModelConfig) u32 {
+    if (config) |c| return @max(c.max_concurrent, 1);
+    return @max(server_state.max_concurrent_flag orelse server_state.maxConcurrentFile() orelse server_state.max_concurrent, 1);
+}
+
 fn renderPropsBody(
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
@@ -770,9 +775,10 @@ fn renderPropsBody(
     const memory = try renderMemoryObject(allocator, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, kv_cache_mem, memory_json);
     defer allocator.free(memory);
     return std.fmt.allocPrint(allocator,
-        \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":1,"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{s}{s}}}
+        \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":{d},"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{s}{s}}}
     , .{
         json_text.Str{ .s = config.model_type }, ctx_str,
+        resolvedTotalSlots(config),
         config.vocab_size,              config.hidden_size,
         config.num_hidden_layers,       config.num_attention_heads,
         config.num_key_value_heads,     config.head_dim,
@@ -1081,8 +1087,8 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const update_json = try update_mod.propsJson(allocator);
     defer allocator.free(update_json);
     const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
-    , .{ memory, sched_policy.MAX_BATCH_GROUP, update_json });
+        \\{{"total_slots":{d},"memory":{s},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}}}
+    , .{ resolvedTotalSlots(null), memory, sched_policy.MAX_BATCH_GROUP, update_json });
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -1345,6 +1351,34 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     try testing.expect(std.mem.indexOf(u8, body, "\"cache_bytes\":4321") != null); // Swift fetchProps
     try testing.expect(std.mem.indexOf(u8, body, "\"kv_cache_bytes\":8888") != null); // llmtop
     try testing.expect(std.mem.indexOf(u8, body, "\"owned_bytes\":") != null);
+
+    // total_slots reflects resolved config.max_concurrent (clamped >= 1), and no-model falls back to server max_concurrent/1.
+    config.max_concurrent = 4;
+    const body4 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, "", "");
+    defer testing.allocator.free(body4);
+    try testing.expect(std.mem.indexOf(u8, body4, "\"total_slots\":4") != null);
+
+    config.max_concurrent = 0;
+    const body0 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, "", "");
+    defer testing.allocator.free(body0);
+    try testing.expect(std.mem.indexOf(u8, body0, "\"total_slots\":1") != null);
+
+    const saved_flag = server_state.max_concurrent_flag;
+    const saved_file = server_state.maxConcurrentFile();
+    const saved_val = server_state.max_concurrent;
+    defer {
+        server_state.max_concurrent_flag = saved_flag;
+        server_state.setMaxConcurrentFile(saved_file);
+        server_state.max_concurrent = saved_val;
+    }
+    server_state.max_concurrent_flag = null;
+    server_state.setMaxConcurrentFile(null);
+    server_state.max_concurrent = 1;
+    try testing.expectEqual(@as(u32, 1), resolvedTotalSlots(null));
+    server_state.setMaxConcurrentFile(3);
+    try testing.expectEqual(@as(u32, 3), resolvedTotalSlots(null));
+    server_state.max_concurrent_flag = 6;
+    try testing.expectEqual(@as(u32, 6), resolvedTotalSlots(null));
 }
 
 test "/v1/models rows, loaded or not, name each model's effort words and the one a silent request runs at" {

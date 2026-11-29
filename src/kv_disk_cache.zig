@@ -374,6 +374,12 @@ pub const DiskTier = struct {
     operator_cap: u64 = 0,
     /// The free-space probe; tests arm a fixed answer with `armTestSpace`.
     space_probe: disk_placement.SpaceProbeFn = disk_placement.volumeSpace,
+    /// Monotonic timestamp (ms) of the last `space_probe` call (null = never probed).
+    budget_probe_ms: ?i64 = null,
+    /// `operator_cap` at the last `space_probe` call, so a cap change bypasses the TTL cache.
+    budget_probe_cap: u64 = 0,
+    /// `space_probe` pointer at the last probe, so swapping probes bypasses the TTL cache.
+    budget_probe_fn: ?disk_placement.SpaceProbeFn = null,
     /// The volume has nothing left after `DISK_FREE_RESERVE`: no new entry persists, existing ones stay restorable.
     store_declined: bool = false,
     /// `<base>` (the parent of `root`), for the root-wide sweep. Null when the dupe failed.
@@ -466,6 +472,7 @@ pub const DiskTier = struct {
     pub fn armTestSpace(self: *DiskTier, free: u64, total: u64) void {
         disk_placement.test_space = .{ .free = free, .total = total };
         self.space_probe = disk_placement.testSpaceProbe;
+        self.budget_probe_ms = null;
     }
 
 
@@ -768,7 +775,10 @@ pub const DiskTier = struct {
     pub const entryPoisoned = kv_disk_index.entryPoisoned;
     pub const drainEntry = kv_disk_index.drainEntry;
     pub const freeIndexEntryOwned = kv_disk_index.freeIndexEntryOwned;
+    pub const BUDGET_PROBE_TTL_MS = kv_disk_index.BUDGET_PROBE_TTL_MS;
+    pub const BUDGET_PROBE_NEAR_CAP_BYTES = kv_disk_index.BUDGET_PROBE_NEAR_CAP_BYTES;
     pub const refreshDiskBudget = kv_disk_index.refreshDiskBudget;
+    pub const refreshDiskBudgetIfDue = kv_disk_index.refreshDiskBudgetIfDue;
     pub const sweepSiblings = kv_disk_index.sweepSiblings;
     pub const claimEntryId = kv_disk_index.claimEntryId;
     pub const scanSegs = kv_disk_index.scanSegs;

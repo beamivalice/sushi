@@ -456,12 +456,11 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     // the extend machinery would pointlessly rewrite the tail chunk).
     var target = self.selectStoreTarget(tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
     if (target.superseded) return .persisted;
-    // Re-derive the budget before every store, and only a store: the probe is slow and the idle
-    // spill reaches this point once per idle entry. It also gates the SSM-only append.
-    if (self.ssd_first) {
-        self.refreshDiskBudget();
+    // Re-derive the budget only before an actual store, using the TTL cache so hot stores avoid both
+    // redundant APFS probes and redundant post-refresh `selectStoreTarget` scans. When a fresh probe runs,
+    // its eviction may swap-remove entries, so re-select the target once to keep indices valid.
+    if (self.ssd_first and self.refreshDiskBudgetIfDue()) {
         self.ssm_budget = self.pointBudget(kv_entries, kv_target, ssm_checkpoints, ring_srcs, spec_bytes);
-        // Its eviction swap-removes: indices picked above may now name other entries.
         target = self.selectStoreTarget(tokens, kv_target, has_tools, config, media, ssm_checkpoints, dflash_snap, mtp_snap, ring_srcs);
         if (target.superseded) return .persisted;
     }

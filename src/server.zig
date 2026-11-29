@@ -3045,8 +3045,8 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
 
     // Request queue depth — brief lock to read two scheduler counters only.
     ctx.scheduler.queue_mu.lockUncancelable(ctx.scheduler.io);
-    const running = @as(u64, ctx.scheduler.in_flight);
     const waiting = @as(u64, ctx.scheduler.pending.items.len);
+    const running = @as(u64, ctx.scheduler.in_flight) -| waiting;
     ctx.scheduler.queue_mu.unlock(ctx.scheduler.io);
     ctx.metrics.requests_running.set(running);
     ctx.metrics.requests_waiting.set(waiting);
@@ -4585,4 +4585,32 @@ test "serve: a launch folder the load gate refuses ends the boot with its reason
     var headless = launch;
     headless.no_initial_load = true;
     try std.testing.expect(launchRefusal(headless, &why) == null);
+}
+
+test "sampleGauges excludes queued waiting requests from requests_running" {
+    const a = std.testing.allocator;
+    var sch = scheduler_mod.submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    var m = instr.Metrics.init();
+    var lm: LoadedModel = undefined;
+    lm.config = null;
+    lm.handle = null;
+    lm.prefix_cache = null;
+    lm.reserved_tokens = std.atomic.Value(u64).init(0);
+    var s0 = scheduler_mod.Slot.initForTest(std.testing.io, a, &lm);
+    var s1 = scheduler_mod.Slot.initForTest(std.testing.io, a, &lm);
+
+    // 3 in_flight with 2 waiting in pending => 1 running, 2 waiting.
+    try sch.pending.append(a, &s0);
+    try sch.pending.append(a, &s1);
+    sch.in_flight = 3;
+    sampleGauges(.{ .metrics = &m, .scheduler = &sch });
+    try std.testing.expectEqual(@as(u64, 1), m.requests_running.load());
+    try std.testing.expectEqual(@as(u64, 2), m.requests_waiting.load());
+
+    // All in_flight requests waiting in pending => 0 running, 2 waiting.
+    sch.in_flight = 2;
+    sampleGauges(.{ .metrics = &m, .scheduler = &sch });
+    try std.testing.expectEqual(@as(u64, 0), m.requests_running.load());
+    try std.testing.expectEqual(@as(u64, 2), m.requests_waiting.load());
 }

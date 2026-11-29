@@ -871,6 +871,7 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
     var buf: [8 * 1024]u8 = undefined;
     var pending = leftover;
     var asked = false;
+    const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     while (true) {
         const used = decoder.feed(allocator, &out, pending, &budget) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -908,7 +909,12 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
                 return .refused;
             }
         }
-        const n = stream.read(&buf, limit_ms) catch |err| {
+        const left = body_deadline -| nowMsMonotonic(stream.io);
+        if (left <= 0) {
+            out.deinit(allocator);
+            return .stalled;
+        }
+        const n = stream.read(&buf, left) catch |err| {
             out.deinit(allocator);
             return switch (err) {
                 error.Shutdown => refuseAtShutdown(allocator, stream, head),
@@ -927,11 +933,11 @@ fn readChunkedRequest(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64
 /// Reads one request: the head (up to `MAX_HEAD_BYTES`), then its `Content-Length` or chunked body, whole. Sets
 /// `Conn.api` from the head before it can send anything, so every error of the request takes its API's envelope.
 pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: i64) !ReadOutcome {
-    const head_deadline = nowMsMonotonic(stream.io) + limit_ms;
+    const head_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     var hdr_buf: [MAX_HEAD_BYTES]u8 = undefined;
     var total_read: usize = 0;
     const header_end_pos = while (total_read < hdr_buf.len) {
-        const n = stream.read(hdr_buf[total_read..], head_deadline - nowMsMonotonic(stream.io)) catch |err| switch (err) {
+        const n = stream.read(hdr_buf[total_read..], head_deadline -| nowMsMonotonic(stream.io)) catch |err| switch (err) {
             error.Shutdown => {
                 total_read += stream.readArrived(hdr_buf[total_read..]);
                 return refuseAtShutdown(allocator, stream, hdr_buf[0..total_read]);
@@ -983,8 +989,11 @@ pub fn readRequestWithin(allocator: std.mem.Allocator, stream: *Conn, limit_ms: 
     defer if (!whole) allocator.free(buf);
     var got = seedRequestBuf(buf, hdr_buf[0..total_read]);
     if (got < total_size and !try answerExpect(allocator, stream, head)) return .refused;
+    const body_deadline = nowMsMonotonic(stream.io) +| limit_ms;
     while (got < total_size) {
-        const n = stream.read(buf[got..total_size], limit_ms) catch |err| switch (err) {
+        const left = body_deadline -| nowMsMonotonic(stream.io);
+        if (left <= 0) return .stalled;
+        const n = stream.read(buf[got..total_size], left) catch |err| switch (err) {
             error.Shutdown => return refuseAtShutdown(allocator, stream, head),
             error.ReadStalled => return .stalled,
             else => return err,
@@ -1508,28 +1517,58 @@ test "routeExists answers endpoint existence without consulting the model" {
 
 const WsConnT = ws_mod.WsConn(Conn);
 
-/// Connection-local cache for `store: false` continuations on a WS session.
+/// Connection-local LRU cache for `store: false` continuations on a WS session.
+/// Bounded by `cap` (default 64) so long sessions cannot grow unboundedly.
 /// Each entry owns its arena (StoredResponse.deinit frees both).
 const WsLocalCache = struct {
+    const default_cap: usize = 64;
+
     map: std.StringHashMapUnmanaged(*responses_mod.StoredResponse) = .{},
+    order: std.DoublyLinkedList = .{},
+    cap: usize = default_cap,
     gpa: std.mem.Allocator,
 
     fn put(self: *WsLocalCache, sr: *responses_mod.StoredResponse) !void {
-        if (self.map.fetchRemove(sr.id)) |kv| kv.value.deinit();
+        if (self.map.fetchRemove(sr.id)) |kv| {
+            self.order.remove(&kv.value.list_node);
+            kv.value.deinit();
+        }
+        if (self.cap == 0) {
+            sr.deinit();
+            return;
+        }
+        while (self.map.count() >= self.cap) {
+            const tail = self.order.last orelse break;
+            const victim: *responses_mod.StoredResponse = @fieldParentPtr("list_node", tail);
+            _ = self.map.remove(victim.id);
+            self.order.remove(tail);
+            victim.deinit();
+        }
         try self.map.put(self.gpa, sr.id, sr);
+        self.order.prepend(&sr.list_node);
     }
 
     fn get(self: *WsLocalCache, id: []const u8) ?*responses_mod.StoredResponse {
-        return self.map.get(id);
+        const sr = self.map.get(id) orelse return null;
+        self.order.remove(&sr.list_node);
+        self.order.prepend(&sr.list_node);
+        return sr;
     }
 
     fn evict(self: *WsLocalCache, id: []const u8) void {
-        if (self.map.fetchRemove(id)) |kv| kv.value.deinit();
+        if (self.map.fetchRemove(id)) |kv| {
+            self.order.remove(&kv.value.list_node);
+            kv.value.deinit();
+        }
     }
 
     fn deinit(self: *WsLocalCache) void {
-        var it = self.map.valueIterator();
-        while (it.next()) |sr_ptr| sr_ptr.*.deinit();
+        while (self.order.first) |n| {
+            const sr: *responses_mod.StoredResponse = @fieldParentPtr("list_node", n);
+            self.order.remove(n);
+            _ = self.map.remove(sr.id);
+            sr.deinit();
+        }
         self.map.deinit(self.gpa);
     }
 };
@@ -3581,4 +3620,65 @@ test "Conn.close does not wait out a second send limit after a write fails" {
         return error.CloseWaitedSecondSendLimit;
     }
     try t.expectEqual(flushes_before, Conn.close_flushes_for_test.load(.acquire));
+}
+
+test "WsLocalCache bounds entries at cap and evicts LRU cleanly without leaks" {
+    const t = std.testing;
+    const makeStored = struct {
+        fn make(gpa: std.mem.Allocator, id: []const u8) !*responses_mod.StoredResponse {
+            const sr = try gpa.create(responses_mod.StoredResponse);
+            errdefer gpa.destroy(sr);
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            errdefer arena.deinit();
+            const a = arena.allocator();
+            sr.* = .{
+                .id = try a.dupe(u8, id),
+                .created_at = 0,
+                .model = try a.dupe(u8, "m"),
+                .status = try a.dupe(u8, "completed"),
+                .body_json = try a.dupe(u8, "{}"),
+                .history = &.{},
+                .arena = arena,
+            };
+            return sr;
+        }
+    }.make;
+
+    var cache: WsLocalCache = .{ .gpa = t.allocator, .cap = 3 };
+    defer cache.deinit();
+
+    try cache.put(try makeStored(t.allocator, "r1"));
+    try cache.put(try makeStored(t.allocator, "r2"));
+    try cache.put(try makeStored(t.allocator, "r3"));
+    try t.expectEqual(@as(usize, 3), cache.map.count());
+
+    // Touch r1 so r2 becomes the LRU victim.
+    try t.expect(cache.get("r1") != null);
+    try cache.put(try makeStored(t.allocator, "r4"));
+    try t.expectEqual(@as(usize, 3), cache.map.count());
+    try t.expect(cache.get("r2") == null);
+    try t.expect(cache.get("r1") != null);
+    try t.expect(cache.get("r3") != null);
+    try t.expect(cache.get("r4") != null);
+
+    // Default cap bounds long chains cleanly.
+    var wide: WsLocalCache = .{ .gpa = t.allocator };
+    defer wide.deinit();
+    var id_buf: [32]u8 = undefined;
+    for (0..WsLocalCache.default_cap + 16) |i| {
+        const id = try std.fmt.bufPrint(&id_buf, "chain_{d}", .{i});
+        try wide.put(try makeStored(t.allocator, id));
+    }
+    try t.expectEqual(WsLocalCache.default_cap, wide.map.count());
+    try t.expect(wide.get("chain_0") == null);
+    try t.expect(wide.get("chain_15") == null);
+    try t.expect(wide.get("chain_16") != null);
+}
+
+test "readRequest: a client that drips a Content-Length or chunked body past the absolute deadline is dropped" {
+    const head = "POST /v1/chat/completions HTTP/1.1\r\n";
+    // Each body needs 500 bytes, dripped at 1 byte per 10 ms under a 60 ms limit: without an absolute
+    // body deadline, every 10 ms drip would reset the 60 ms per-read timeout and hold the socket open.
+    try std.testing.expect(try readerGivesUp(head ++ "Content-Length: 500\r\n\r\n{}", 60, 10));
+    try std.testing.expect(try readerGivesUp(head ++ "Transfer-Encoding: chunked\r\n\r\n1f4\r\n{}", 60, 10));
 }

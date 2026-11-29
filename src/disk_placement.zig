@@ -1384,12 +1384,14 @@ test "DiskTier: the free-space probe runs only before a store, never for a copy 
     tier.drainWriter();
     try testing.expect(test_space_probes > p);
 
-    // Unchanged recommit: the tier already holds it.
+    // Unchanged recommit never probes APFS, even after the TTL expires (copy already on disk).
+    tier.budget_probe_ms = tier.budget_probe_ms.? - kv_disk_cache.DiskTier.BUDGET_PROBE_TTL_MS - 1;
     p = test_space_probes;
     try testing.expectEqual(kv_disk_cache.PersistOutcome.persisted, try tier.appendCommit(cache.entries, 600, cache.config, tokens[0..600], false, null, s));
     try testing.expectEqual(p, test_space_probes);
+    tier.budget_probe_ms = tier.budget_probe_ms.? + kv_disk_cache.DiskTier.BUDGET_PROBE_TTL_MS + 1;
 
-    // Pending spec work is a store.
+    // Pending spec work within TTL reuses the cached probe without re-probing APFS.
     var mtp = try KVCache.init(testing.allocator, 1);
     defer mtp.deinit();
     try kv_disk_cache.fillCache(&mtp, s, 1, 590, 8, 9.5, .float32);
@@ -1397,13 +1399,36 @@ test "DiskTier: the free-space probe runs only before a store, never for a copy 
     p = test_space_probes;
     _ = try tier.appendCommitWithSpec(cache.entries, 600, cache.config, tokens[0..600], false, null, null, snap, s);
     tier.drainWriter();
-    try testing.expect(test_space_probes > p);
+    try testing.expectEqual(p, test_space_probes);
 
-    // An extension is a store.
+    // Once the TTL expires, the next store refreshes the volume probe.
+    tier.budget_probe_ms = tier.budget_probe_ms.? - kv_disk_cache.DiskTier.BUDGET_PROBE_TTL_MS - 1;
     p = test_space_probes;
     _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
     tier.drainWriter();
     try testing.expect(test_space_probes > p);
+
+    // Near cap (within BUDGET_PROBE_NEAR_CAP_BYTES of max_bytes), TTL cache is bypassed immediately.
+    const saved_cap = tier.operator_cap;
+    const saved_max = tier.max_bytes;
+    tier.max_bytes = tier.total_bytes + kv_disk_cache.DiskTier.BUDGET_PROBE_NEAR_CAP_BYTES;
+    p = test_space_probes;
+    try testing.expect(tier.refreshDiskBudgetIfDue());
+    try testing.expect(test_space_probes > p);
+    tier.operator_cap = saved_cap;
+    tier.max_bytes = saved_max;
+
+    // Changing operator_cap bypasses TTL immediately, and explicit refreshDiskBudget always forces a probe.
+    p = test_space_probes;
+    try testing.expect(!tier.refreshDiskBudgetIfDue());
+    try testing.expectEqual(p, test_space_probes);
+    tier.operator_cap = 64 * 1024 * 1024 * 1024;
+    try testing.expect(tier.refreshDiskBudgetIfDue());
+    try testing.expect(test_space_probes > p);
+    p = test_space_probes;
+    tier.refreshDiskBudget();
+    try testing.expect(test_space_probes > p);
+    tier.operator_cap = saved_cap;
 
     // With nothing left after the reserve a copy already on disk still counts; a new entry declines.
     tier.armTestSpace(3 * 1024 * 1024 * 1024, 512 * 1024 * 1024 * 1024);

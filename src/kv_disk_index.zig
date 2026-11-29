@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const cache_stats = @import("cache_stats.zig");
+const io_util = @import("io_util.zig");
 const log = @import("log.zig");
 const disk_placement = @import("disk_placement.zig");
 const disk_format = @import("disk_format.zig");
@@ -201,10 +202,19 @@ pub fn freeIndexEntryOwned(self: *DiskTier, e: *IndexEntry) void {
 }
 
 
-/// Re-derive `max_bytes` from the volume. A failed probe keeps the operator cap; a volume with
-/// nothing left after the reserve declines new stores without touching what is already persisted.
+/// Monotonic TTL for cached volume-space probes on hot store paths (30 s).
+pub const BUDGET_PROBE_TTL_MS: i64 = 30 * 1000;
+/// Headroom below `max_bytes` within which every store probes live volume space.
+pub const BUDGET_PROBE_NEAR_CAP_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Re-derive `max_bytes` from the volume unconditionally (used by `setCap`, `sweepSiblings`, and when the
+/// TTL cache is stale). A failed probe keeps the operator cap; a volume with nothing left after the reserve
+/// declines new stores without touching what is already persisted.
 pub fn refreshDiskBudget(self: *DiskTier) void {
     const vs = self.space_probe(self.root) orelse return;
+    self.budget_probe_ms = io_util.nowMsMonotonic(self.io);
+    self.budget_probe_cap = self.operator_cap;
+    self.budget_probe_fn = self.space_probe;
     // Our own entries are already counted in `used`; add what the tier holds back before subtracting logical bytes.
     const budget = disk_placement.diskBudgetFromFreeSpace(self.operator_cap, self.fs.freeAsFilesWith(vs.free, self.total_bytes));
     if (budget) |b| {
@@ -221,6 +231,26 @@ pub fn refreshDiskBudget(self: *DiskTier) void {
             disk_placement.DISK_FREE_RESERVE >> 20,
         });
     }
+}
+
+/// Re-derive `max_bytes` from the volume if the cached probe is missing/stale (> 30 s), `store_declined`,
+/// unbounded (`max_bytes == 0`), `operator_cap` or `space_probe` changed, or usage is within 2 GiB of `max_bytes`.
+/// Returns true when a fresh probe ran, false when the cached budget was reused.
+pub fn refreshDiskBudgetIfDue(self: *DiskTier) bool {
+    if (self.budget_probe_ms) |last_ms| {
+        const now_ms = io_util.nowMsMonotonic(self.io);
+        if (!self.store_declined and
+            self.max_bytes != 0 and
+            self.operator_cap == self.budget_probe_cap and
+            self.space_probe == self.budget_probe_fn and
+            (self.total_bytes +| BUDGET_PROBE_NEAR_CAP_BYTES) < self.max_bytes and
+            now_ms >= last_ms and (now_ms -| last_ms) < BUDGET_PROBE_TTL_MS)
+        {
+            return false;
+        }
+    }
+    self.refreshDiskBudget();
+    return true;
 }
 
 /// Sweep other models' fingerprints under the same base: strays always, LRU once they

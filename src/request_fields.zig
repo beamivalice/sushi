@@ -213,7 +213,12 @@ fn kindFault(buf: []u8, r: Row, s: Surface, v: std.json.Value) ?[]const u8 {
         },
         .flag => if (v != .bool) return fieldFault(buf, "'{s}' must be true or false", .{r.key}),
         .text => if (v != .string) return fieldFault(buf, "'{s}' must be a string", .{r.key}),
-        .stop => if (!stop_sequences.valid(v)) return fieldFault(buf, "'{s}' must be a string or an array of strings", .{r.key}),
+        .stop => if (!stop_sequences.valid(v)) {
+            if (v == .array and v.array.items.len > stop_sequences.max_stops) {
+                return fieldFault(buf, "'{s}' may have at most {d} stop sequences", .{ r.key, stop_sequences.max_stops });
+            }
+            return fieldFault(buf, "'{s}' must be a string or an array of strings", .{r.key});
+        },
         .budget => {
             const n = wholeNumber(v) orelse return fieldFault(buf, "'{s}' must be an integer", .{r.key});
             if (n < 0 or n > std.math.maxInt(u32)) return fieldFault(buf, "'{s}' must be an integer from 0 (the default) to {d}", .{ r.key, std.math.maxInt(u32) });
@@ -797,6 +802,38 @@ test "one stop field per surface, a string or an array of strings, and no other 
         .{ .surface = .messages, .body = "{\"stop\":[\"a\"]}", .field = "stop" },
         .{ .surface = .chat, .body = "{\"stop_sequences\":[\"a\"]}", .field = "stop_sequences" },
     });
+
+    // Arrays up to stop_sequences.max_stops are accepted; one past the cap is refused by field name.
+    const t = std.testing;
+    var ok_buf: std.ArrayList(u8) = .empty;
+    defer ok_buf.deinit(t.allocator);
+    try ok_buf.appendSlice(t.allocator, "{\"stop\":[");
+    for (0..stop_sequences.max_stops) |i| {
+        if (i > 0) try ok_buf.append(t.allocator, ',');
+        try ok_buf.appendSlice(t.allocator, "\"a\"");
+    }
+    try ok_buf.appendSlice(t.allocator, "]}");
+    try expectCases(&.{.{ .surface = .chat, .body = ok_buf.items, .field = null }});
+
+    var over_buf: std.ArrayList(u8) = .empty;
+    defer over_buf.deinit(t.allocator);
+    try over_buf.appendSlice(t.allocator, "{\"stop\":[");
+    for (0..stop_sequences.max_stops + 1) |i| {
+        if (i > 0) try over_buf.append(t.allocator, ',');
+        try over_buf.appendSlice(t.allocator, "\"a\"");
+    }
+    try over_buf.appendSlice(t.allocator, "]}");
+    try expectCases(&.{.{ .surface = .chat, .body = over_buf.items, .field = "stop" }});
+
+    var msg_over: std.ArrayList(u8) = .empty;
+    defer msg_over.deinit(t.allocator);
+    try msg_over.appendSlice(t.allocator, "{\"stop_sequences\":[");
+    for (0..stop_sequences.max_stops + 1) |i| {
+        if (i > 0) try msg_over.append(t.allocator, ',');
+        try msg_over.appendSlice(t.allocator, "\"a\"");
+    }
+    try msg_over.appendSlice(t.allocator, "]}");
+    try expectCases(&.{.{ .surface = .messages, .body = msg_over.items, .field = "stop_sequences" }});
 }
 
 test "a bool field is true or false, and chat_template_kwargs and stream_options carry their own" {
