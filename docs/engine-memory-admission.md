@@ -33,6 +33,8 @@ bill function's output on the committed fixture configs of all served packs: a b
   It binds only under a declared GPU limit; with none set it only moves the default SSD budget, and the Settings row says so.
 - Every message or doc that tells a user to raise `iogpu.wired_limit_mb` raises `vm.global_user_wire_limit` and
   `vm.user_wire_limit` with it, to the same amount in bytes (N MiB, `server.wireLimitsCommand`): the lower cap binds silently.
+- The RAM default's room under the user-wire cap holds what stands beside the weights, as its room under the ceiling
+  does (`model_load.limitsDefault`: `user_wire` less its margin less `beside`).
 - **A load whose owned bytes plus 1 GiB pass the lower of `vm.global_user_wire_limit` and `vm.user_wire_limit` logs one
   `[mem] warning:` with the `sudo sysctl` fix** (`userWireWarning`, read once after the load): the macOS user-wire cap
   is independent of `iogpu.wired_limit_mb` and default memsize less `vm.global_no_user_wire_amount` (116.82 GB here).
@@ -146,6 +148,10 @@ bill function's output on the committed fixture configs of all served packs: a b
 - **Owner rule: under a declared `iogpu.wired_limit_mb`, if the free RAM is under the limit, every load's preflight uses the free RAM at that instant**, an MLX load's too (`FitReadings.preflightAvailable`, one reading for every engine, the BF16 DFlash2 fallback and the RAM default's at-load reader included: an MLX load once read free RAM under the working set alone, which tracks the sysctl, so it planned the whole limit and none of the active buffers beside it) (`sushiAvailable`: the lesser of the limit's floor, less `--wired-margin-gib` or the GPU floor and the resident buffers, and the free RAM `effectiveAvailableBytes` reads, the streamed preflight's reading; still under the working set). The `[preflight]` line names the bound in words, and its figures as terms that add up to the need: the weights, a streamed load's expert cache, the warmup and context (`bills.preflightLine`). A refusal (`loadMemoryRefusalText`) is one text for the log, the 503 body (`error.message`, which the web UI and Sushibar show whole) and the Models page. It gives a headline, then the need, the bound in words and the shortfall, then that bound's actions, most effective first: for free RAM, quit apps or unload a model (the retry re-reads free RAM); for the GPU limit, the `iogpu.wired_limit_mb` value that holds the load beside what is loaded and the unplanned margin, as the full command Settings builds (`wireLimitsCommand`, the GPU limit and both user wire limits; not offered past RAM less 12 GB). After those come the `--ctx-size` or `--ssd-budget-gb` that fits and a smaller pack. `--skip-mem-preflight` comes last. The `--ssd-budget-gb` that fits is the load's own planner's (`streamedBudgetThatFits` searches the planner, which rounds the cache to whole slots and refuses a budget below its fixed terms and two slots), never a GiB-for-GiB shrink. Every ssd budget a load refusal names (the fit's, the preflight's, a resident load's streaming offer) comes from one planner, `model_load.LoadPlanner`: it is named only when every check the load runs, in its order (the budget and the fit, then the preflight), admits its plan on the readings that refused (`bills.FitReadings`, which the preflight reads too). The RAM default a load picks is held to the same planner on the readings at the load (`ramDefaultAtLoad`). The floor alone passed a load on a box whose RAM other apps held, which then failed its warm; free RAM above the floor still never raises it (a load whose every request would be refused, a 1-token context).
 - A streamed load's two fit checks (the ssd budget with its planned KV against the GPU limit as a whole, and the cache with what serving needs beside it under the ceiling: `bills.expertCacheRefusal`) refuse in the same text (`LoadMemoryRefusal`, `check` `.budget`/`.fit`: no free-RAM action where RAM is not the bound, no `--skip-mem-preflight`, which does not skip them), naming the ssd budget those checks admit on the same readings; every sysctl a refusal or warning suggests comes from `wiredLimitMbThatFits`, never past RAM less 12 GB. The limit it names holds what the refusing check keeps beside the load: the unplanned margin for the budget, the active buffers and that margin for the fit (`LoadMemoryRefusal.wired_beside`, which has no default).
 - A request refused on the connection thread on a bill that is not a Sushi pack's (`memoryRefusalMessage`) names the max_tokens its own bill admits (`fittingMaxTokensBy` over `prefillAdmissionBill`), or says the prompt alone does not fit.
+- `--memory-budget-gb` on a load on the ledger leaves room for what that load commits beside its weights and is known
+  before it loads (`bills.ledgerBesideLoadBytes`: the bill's margin and the arena's lower bound, the narrowest chunk's
+  forward; `TotalMemoryBreakdown.cooler_bytes`). The pool's kept buffers and the pipelines are measured only by the
+  load: the ledger, opened at the same budget, refuses a load whose measured bill is past it (`ModelBillPastBudget`).
 - A `--memory-budget-gb` below what a streamed pack needs (weights + streaming scratch + 2-slot cache floor + serving/KV/arena) is refused naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) and its component breakdown (`model_load.solveMemoryBudgetForPack`, `bills.memoryBudgetBelowText`). Legacy `--ssd-budget-gb` below what a streamed pack holds beside two cache slots per layer (`SsdBudgetBelowResident`) is refused naming the smallest whole-GiB budget (`bills.smallestBudgetGb`, `ssdBudgetBelowText`).
 - A RAM default the GPU memory limit leaves no room for (0 GiB) is that same refusal, never a 500 `ExpertCacheTooSmall`,
   on the registry gate and the load alike (`model_load.ssdBudgetBelowRefusal`, one text naming where the budget came from).
@@ -589,7 +595,10 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
 - **Budget `B`**, read once (`static_bill.open`) with the weights resident, before the chunk is chosen: the planning
   ceiling (`Ceiling.planning`: a declared wired limit's floor, else the working set) less what the process held before
   the load (MLX at rest and its cache, the other resident models with the engine's free buffers, each load on the
-  ledger at its whole budget, lent decoder pools). The load's `Ledger` owns it from there.
+  ledger at its whole budget, lent decoder pools). The load's `Ledger` owns it from there. `--memory-budget-gb` bounds
+  it from above (`static_bill.budgetWithin`): it is the whole of what the user gave the model, so the load's bill and
+  its requests stay under it, where the ledger once opened at the machine's room and a load ran past its budget by
+  its arena, static, pipelines and margin.
 - **Model bill** at the seal (`static_bill.seal`, after the warm and the plans), from the engine's own counts since the
   load began: `weights` (the regions the loader mapped, whole pages), `slots` (the expert slabs), `static` (what the
   pool keeps), `arena` (the plan's `G + D·H`), `pipelines` (what Metal allocated for the load past every buffer the engine and MLX
@@ -605,7 +614,11 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   the model's `ctx_size` or a context a session pinned that the seal's lines no longer hold (the warm's static and pipelines
   were unknown to the chunk's choice) refuses the load there (`ContextDoesNotFit`), naming its source, the numbers, the
   context that fits and the widest narrower chunk that holds it (measured dry from the plans). The auto context is pinned
-  at the seal.
+  at the seal. A fixed context past the model's `serve_defaults.context` (when below its window) is refused before
+  the load reads a weight (`bills.ledgerWindowRefusal` in `model_load.launchRefusal`, `ContextSizeAboveWindow`, checked
+  after `contextWindowRefusal` and `contextKvTokensRefusal` so `max_kv_tokens` keeps `ContextSizeAboveKvTokens`): no
+  memory makes it fit, and the seal could only blame memory for it after the whole load. Offline loads (`sushi kld` and
+  single-prompt mode, `launchRefusalFor(.offline)`) are on no ledger.
 - **Chunk** (D4): the context first at the narrowest candidate's terms, then the widest candidate whose arena bound
   and request at that context fit the room (`bills.chooseLedgerPrefillChunk`, the arena priced in whole pages, as
   Metal allocates it); none refuses the load with the numbers.
@@ -629,12 +642,17 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
     (`ledger.contextFor`) and the max_tokens that follows from it: a re-send at it is admitted or held.
   - The evict-to-admit pass (`slot_admission.admissionPassArmed`) never runs for a load on the ledger, and it unloads no
     idle model: unloading another model frees no ledger room (D90).
-- **A request's end** (`static_bill.requestEnded`, where the inference thread finishes the slot: `releaseNativeState`,
-  on finish, error, cull and cancel; and at slot cleanup for a client that left mid-decode): its reservation and the
-  state it took over become what the model parks (`parked`, `sched.parkedStateBytes`) in one step (`Ledger.replace`);
-  held past the bill is logged by name. A slot that holds no reservation (never admitted, or ended already) changes
-  nothing, so the cleanup of a connection that completes after the next request began moves no line of it. The pool
-  keeps no free buffer past the request (`cooler.restCap` is 0): what it kept would be held outside every line.
+- **A request's end is one sequence** (`scheduler.releaseRequestState`: checkout released, state freed or parked,
+  `static_bill.requestEnded`, and `syncParked` only when a checkout or state moved without a live ledger reservation),
+  run by `releaseNativeState` (finish, error, cull, cancel) and by `cleanupSlot` (before `sched.closeRequest`) for a
+  slot none of them reached (a client that left mid-decode); a no-op second call on an already-ended slot touches no
+  ledger line, so it never zeroes `.parked` while a subsequent request holds the model's state. The order is the
+  bill's: `requestEnded` reads the parked bytes after the state moved, and `trimReserve` runs before
+  `mlx.engine.close()`. The cleanup once billed first and let `Slot.deinit` park DeepSeek's decode state after it, on
+  no line. Its reservation and the state it took over become what the model parks (`parked`, `sched.parkedStateBytes`)
+  in one step (`Ledger.replace`); held past the bill is logged by name. A cancelled slot that flushes pending disk
+  writes at cleanup syncs `.parked` right after the flush, mirroring `finishSlot`. The pool keeps no free buffer past
+  the request (`cooler.restCap` is 0): what it kept would be held outside every line.
 - **C1**: on both Hy4 tinies the device lines equal the engine's own count of what the load holds (pool buffers free
   ones included, arena, mapped regions in whole pages, slabs) after the load and after each request
   (`hy4_ledger_test.zig`).
@@ -655,6 +673,12 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   ledger's, chosen with the chunk.
 
 ## Admission
+
+- **One read says whether a retained entry serves a request** (`prefix_cache_index.servedSpan`: not checked out, the
+  same tools flag and KV layout, and under another media key only the text before the first block the two do not
+  share): the lookup (`findBestRestorableMatch`) and the `max_kv_tokens` credit (`restoreEntry`, asked with the slot's
+  own key, `slot_admission.restoreKey`) both take it. The credit once matched tokens alone, so an entry the lookup
+  then rejected stayed out of the pool's count and out of the eviction.
 
 - The generation bill uses the request's concrete `max_tokens` (the client's, else the filled default, never the
   rest of the window), cut to what the window leaves ([server-http-apis](server-http-apis.md)).

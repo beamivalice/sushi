@@ -345,7 +345,7 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     }
     model_load.applyModelSettings(&self.config, model_settings_mod.overrideFor(allocator, io, opts.model_dir));
     var launch_buf: [384]u8 = undefined;
-    if (model_load.launchRefusal(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size)) |r| {
+    if (model_load.launchRefusalFor(&launch_buf, &self.config, if (opts.kv_quant_given) opts.kv_quant_config else null, opts.ctx_size, .offline)) |r| {
         log.err("{s}\n", .{r.line});
         return r.err;
     }

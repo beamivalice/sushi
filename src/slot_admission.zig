@@ -309,6 +309,11 @@ pub fn capWaitLine(buf: []u8, c: sched_policy.AdmitCand, cands: []const sched_po
     return null;
 }
 
+/// What `s` shares with a retained entry for the lookup to restore from it: the key its own lookup will ask with.
+fn restoreKey(s: *const Slot) @import("prefix_cache_index.zig").RestoreKey {
+    return .{ .has_tools = s.has_tools, .vision_key = s.vision_key, .media_start = s.media_start, .media_chain = s.media_chain, .quant_config = s.cache.config };
+}
+
 /// `queue_mu` held: this tick's admits and refusals from `sch.pending`, under each model's `max_concurrent` and
 /// `max_kv_tokens`. A candidate held only by retained entries first evicts them oldest-first (never one a live slot
 /// holds or has checked out) and is asked again; one over the cap alone is refused with the number it needs. Fills
@@ -334,7 +339,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             var own: u64 = 0;
             var own_id: u64 = 0;
             if (kv_cap) if (s.model.prefix_cache) |*cache| {
-                const match = cache.restoreEntry(s.full_prompt);
+                const match = cache.restoreEntry(s.full_prompt, restoreKey(s));
                 if (match.id != 0 and !hasLiveEntryId(sch, model, match.id)) {
                     own = match.tokens;
                     own_id = match.id;
@@ -364,7 +369,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             var protect: EntryIdSet = .{};
             defer protect.deinit(sch.allocator);
             protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch continue;
-            const match = hc.restoreEntry(s.full_prompt);
+            const match = hc.restoreEntry(s.full_prompt, restoreKey(s));
             const own = if (match.id != 0 and !protect.contains(match.id)) match.tokens else 0;
             protect.add(sch.allocator, match.id) catch continue;
             // A candidate this tick admits is not live yet: its reservation is held and its restore match kept.
@@ -374,7 +379,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             for (sch.pending.items[0..n_cands], verdicts[0..n_cands]) |o, ov| {
                 if (ov != .admit or o.model != s.model) continue;
                 sib_reserved +|= slotReservation(o);
-                const m = hc.restoreEntry(o.full_prompt);
+                const m = hc.restoreEntry(o.full_prompt, restoreKey(o));
                 if (m.id == 0 or protect.contains(m.id)) continue;
                 sib_own +|= m.tokens;
                 protect.add(sch.allocator, m.id) catch {

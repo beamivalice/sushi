@@ -147,6 +147,50 @@ test "cooler contract: a DeepSeek request committed after another took the state
     }.run);
 }
 
+test "cooler contract: a one-row request cancelled in its decode and cleaned up without a cull leaves the ledger billing the state the model parks" {
+    try dsv41OneRowServed(struct {
+        fn run(comptime D: type, dir: []const u8, ids: []const u32) !void {
+            const scheduler = Served.scheduler;
+            const static_bill = @import("static_bill.zig");
+            var ld: Load = undefined;
+            try ld.openLight(D, dir, true);
+            defer _ = ld.close();
+            var long: [1300]u32 = undefined;
+            var other: [600]u32 = undefined;
+            var cont: [1340]u32 = undefined;
+            cancelledPrompts(ids, &long, &other, &cont);
+            var sv: Served = undefined;
+            try sv.init(&ld, dir);
+            defer sv.deinit();
+            const sch = &sv.sch;
+            const l = sv.entry.config.?.static_ledger orelse return error.LoadOffTheLedger;
+            const a = try sch.submit(.{ .model = sv.entry, .prompt_ids = &long, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 12 });
+            _ = sch.pending.orderedRemove(0);
+            var a_owned = true;
+            errdefer if (a_owned) {
+                a.markError("Injected");
+                scheduler.releaseNativeState(a);
+                sch.complete(a);
+                CancelledAtPrefillEnd.drain(&sv);
+            };
+            try scheduler.runPrefill(sch, a);
+            // The client leaves between ticks: `complete` hands the slot to the cleanup drain, and no cull released it.
+            a.cancelled.store(true, .release);
+            a_owned = false;
+            sch.complete(a);
+            for (sch.cleanup_queue.items) |s| {
+                scheduler.cleanupSlot(sch, s);
+                s.deinit();
+            }
+            sch.cleanup_queue.clearRetainingCapacity();
+            const parked = static_bill.parkedBytes(sv.entry);
+            try testing.expect(parked > 0);
+            try testing.expectEqual(parked, l.of(.parked));
+            try testing.expectEqual(@as(u64, 0), l.of(.state));
+        }
+    }.run);
+}
+
 /// Admission that refuses a warm share the request did not take over: a copy of the prefix does not fit.
 pub fn fitsOnlyTaken(_: *const @import("model.zig").ModelConfig, _: usize, _: u32, _: @import("trunk.zig").KVQuantConfig, _: bool, matched: u64, _: u64, will_donate: bool, _: bool, _: @import("scheduler.zig").CheckpointPlan) bool {
     return matched == 0 or will_donate;

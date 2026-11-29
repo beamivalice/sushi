@@ -452,12 +452,19 @@ pub fn donatedBytes(self: *const HotPrefixCache, slot_id: usize) u64 {
 /// unchanged. Donated: the bytes die with the slot, drop the record. Reaching here with a
 /// mark set means the slot ended without committing. Idempotent.
 pub fn releaseCheckout(self: *HotPrefixCache, slot_id: usize, reason: []const u8) void {
+    _ = self.releaseCheckoutMoved(slot_id, reason);
+}
+
+/// Like `releaseCheckout`, returning whether any entry checked out by `slot_id` was returned or dropped.
+pub fn releaseCheckoutMoved(self: *HotPrefixCache, slot_id: usize, reason: []const u8) bool {
+    var moved = false;
     var i: usize = self.entries.items.len;
     while (i > 0) {
         i -= 1;
         const e = &self.entries.items[i];
         const c = e.checkout orelse continue;
         if (c.slot != slot_id) continue;
+        moved = true;
         const tokens_len = e.tokens.len;
         endCheckout(e);
         if (c.donated == null) {
@@ -469,6 +476,7 @@ pub fn releaseCheckout(self: *HotPrefixCache, slot_id: usize, reason: []const u8
         self.evictAt(i, "checked-out entry dropped");
         log.info("  [hot-cache] checked-out entry dropped: {s} ({d} tokens; its KV died with the slot)\n", .{ reason, tokens_len });
     }
+    return moved;
 }
 
 pub const TruncateCheckpointsError = error{ QsaHistorySliceFailed, CheckpointListCopyFailed };

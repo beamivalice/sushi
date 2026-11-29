@@ -1711,6 +1711,8 @@ pub const Scheduler = struct {
     }
 
     fn initSlot(self: *Scheduler, params: SubmitParams) !*Slot {
+        // The table became the slot's with the call (`SubmitParams.mrope_pos`): with no slot made, it is freed here.
+        errdefer if (params.mrope_pos) |table| self.allocator.free(table);
         if ((params.full_prompt orelse params.prompt_ids).len == 0) return error.EmptyPrompt;
         const slot_config: *const ModelConfig = params.model.config orelse return error.ModelNotReady;
         const eff_kv_quant = params.kv_quant_config orelse
@@ -3308,7 +3310,7 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     slot_admission.releaseHoldLocked(sch, freed);
 }
 
-fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
+pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
     const turn = arch_handle.turnFor(s.model.handle, s.model.config);
     defer turn.end();
     // Decode-phase cancel: `complete()` pulled this slot straight
@@ -3330,19 +3332,21 @@ fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
         }
         commitCancelledAtCleanup(sch, s, commitSlotIfApplicable);
         if (s.model.prefix_cache) |*hc| {
-            if (s.model.handle) |h| hc.flushPendingDisk(arch_handle.stream(h));
+            if (s.model.handle) |h| {
+                const flushed = hc.disk_dirty;
+                hc.flushPendingDisk(arch_handle.stream(h));
+                if (flushed) @import("static_bill.zig").syncParked(s.model);
+            }
         }
         mlx.settleHandled("[disk-cache] a cancelled request's flush");
     }
     slot_outcome.finishSpecAtCleanup(s);
-    // Second slot-end path (a decode-phase cancel never reaches finishSlot); the
-    // record must not outlive the bytes `s.deinit()` frees.
-    if (s.model.prefix_cache) |*hc| hc.releaseCheckout(@intFromPtr(s), "slot cleanup");
     if (s.model.handle) |h| arch_state.resetTables(arch_handle.trunk(h));
+    // Second slot-end path: a client that left mid-decode never reaches the inference thread's release, so its
+    // checkout, its state and its reservation end here, before `closeRequest` closes the engine pass and `s.deinit()`
+    // frees or parks what they stand for.
+    releaseRequestState(s, "slot cleanup");
     if (s.model.config) |c| sched.closeRequest(c);
-    // A client that left mid-decode never reaches the inference thread's release: its reservation ends here.
-    @import("static_bill.zig").requestEnded(s);
-    @import("static_bill.zig").syncParked(s.model);
     slot_admission.publishModelReserved(sch, s.model);
 }
 
@@ -3350,16 +3354,28 @@ pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: *const fn (*S
     if (!s.committed_at_cull) commit(sch, s);
 }
 
+/// The end of a request's native state, the one sequence of every path that ends one: its prefix-cache checkout is
+/// released (so an entry it held counts as parked and evictable), its state is freed or parked on the model, and its
+/// reservation gives way to what the model now parks (`requestEnded`, or `syncParked` if a checkout/state moved without
+/// a live ledger reservation). The bill reads the parked bytes after the state moved, never before. A no-op second call
+/// on an already-ended slot changes no ledger line.
+pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
+    const static_bill = @import("static_bill.zig");
+    const released_checkout = if (slot.model.prefix_cache) |*hc| hc.releaseCheckoutMoved(@intFromPtr(slot), why) else false;
+    const state_before = if (slot.request) |*r| r.residentBytes() else 0;
+    sched.releaseState(slot);
+    const state_after = if (slot.request) |*r| r.residentBytes() else 0;
+    const had_ledger = slot.ledger != null;
+    static_bill.requestEnded(slot);
+    if (!had_ledger and (released_checkout or state_before != state_after)) static_bill.syncParked(slot.model);
+}
+
 /// Native GLM has no reusable prefix snapshot: a slot the inference thread stops touching
 /// (finished, errored or cancelled) releases its reserved target state before the next
 /// admission read, not when its connection thread completes it. A request on a load's ledger parks what its state
 /// holds here too: its connection thread completes it after the next request may run.
 pub fn releaseNativeState(slot: *Slot) void {
-    // Release any prefix-cache checkout BEFORE `requestEnded` reads `parkedBytes`, so an entry checked out by this
-    // slot (failed prefill, post-prefill cancel, decode cull) is counted as `.parked` and evictable by admission.
-    if (slot.model.prefix_cache) |*hc| hc.releaseCheckout(@intFromPtr(slot), "slot release");
-    sched.releaseState(slot);
-    @import("static_bill.zig").requestEnded(slot);
+    releaseRequestState(slot, "slot release");
 }
 
 /// Caller holds `queue_mu`; inference thread only (it owns the slots' arrays).
@@ -5348,6 +5364,49 @@ test "a decode-phase cancel that never passed the cull commits at the cleanup dr
     try testing.expectEqual(@as(usize, 1), Hook.commits);
 }
 
+test "releaseRequestState on an already-ended slot leaves the ledger's parked line untouched" {
+    const ledger_mod = @import("ledger.zig");
+    var led: ledger_mod.Ledger = .{};
+    led.setBudget(1 << 30);
+    _ = led.setLine(.parked, 128 * 1024);
+
+    var cfg: ModelConfig = .{};
+    cfg.static_ledger = &led;
+
+    var model: model_registry_mod.LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer model.prefix_cache.?.deinit();
+
+    // Already-ended slot (`ledger == null`, no checkout, no resident request state) cleaned up while another
+    // request owns the model's live state (so `parkedBytes(model) == 0`): must not zero `.parked`.
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.ledger = null;
+    slot.request = null;
+
+    releaseRequestState(&slot, "slot cleanup");
+    try testing.expectEqual(@as(u64, 128 * 1024), led.of(.parked));
+
+    // When a slot with `ledger == null` actually releases a checked-out prefix-cache entry, `.parked` IS updated.
+    const hc = &model.prefix_cache.?;
+    try hc.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2, 3 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try testing.allocator.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = trunk.KVQuantConfig.dense,
+        .kv_bytes = 64 * 1024,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    prefix_cache_mod.HotPrefixCache.beginCheckout(&hc.entries.items[0], @intFromPtr(&slot), .whole);
+    releaseRequestState(&slot, "slot cleanup");
+    try testing.expectEqual(@as(u64, 64 * 1024), led.of(.parked));
+}
+
 test "a cancelled prefill with no Generator commits its forwarded prefix, pad-only flag or not" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
@@ -6301,6 +6360,23 @@ test "an empty prompt is refused at submit, before any slot reaches the inferenc
     const result = sch.submit(.{ .model = &model, .prompt_ids = &.{}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 4 });
     try expectError(error.EmptyPrompt, result);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
+}
+
+test "a submit refused before a slot exists frees the M-RoPE table it was handed" {
+    const allocator = testing.allocator;
+    var sch = submitTestScheduler(allocator, 2);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    // The table is the slot's from the call on: no slot was made, so the refusal frees it (the test allocator sees a leak).
+    const table = try allocator.alloc(i32, 3);
+    try expectError(error.EmptyPrompt, sch.submit(.{ .model = &model, .prompt_ids = &.{}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 4, .mrope_pos = table, .mrope_total = 1 }));
 }
 
 test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {

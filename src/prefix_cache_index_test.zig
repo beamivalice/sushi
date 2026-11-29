@@ -135,6 +135,62 @@ test "HotPrefixCache: an entry holding the request's first images restores up to
     try testing.expectEqual(@as(usize, 3), cache.findBestRestorableMatch(&request, false, chainKey(&chain), 3, &.{}, dense, false, null).?.shared);
 }
 
+test "HotPrefixCache: admission credits a retained entry only where the lookup would restore the whole of it" {
+    // The credit keeps an entry's tokens out of the pool's count and the entry out of an eviction: for an entry the
+    // lookup then rejects, the pool overshoots its cap.
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    const P = 99;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const tokens = [_]u32{ 1, 2, 3, P, P, 5, 6, 7, 4 };
+    try cache.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &tokens),
+        .has_tools = false,
+        .vision_key = 0xA1,
+        .media_start = 3,
+        .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = dense },
+        .last_used = 0,
+        .quant_config = dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    const prompt = tokens ++ [_]u32{ 8, 9 };
+    const own: HotPrefixCache.RestoreKey = .{ .has_tools = false, .vision_key = 0xA1, .media_start = 3, .media_chain = &.{}, .quant_config = dense };
+    try testing.expectEqual(@as(u64, tokens.len), cache.restoreEntry(&prompt, own).tokens);
+    var other = own;
+    other.has_tools = true;
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
+    other = own;
+    other.quant_config = kv_quant.KVQuantConfig.affine(4);
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
+    // Other pixels under the same placeholders: the lookup serves the text before them, never the whole entry.
+    other = own;
+    other.vision_key = 0xA2;
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&prompt, other).tokens);
+    try testing.expectEqual(@as(usize, 3), cache.findBestRestorableMatch(&prompt, false, 0xA2, 3, &.{}, dense, false, null).?.shared);
+    // Every verdict above is the lookup's own.
+    for ([_]HotPrefixCache.RestoreKey{ own, other }) |key| {
+        const m = cache.findBestRestorableMatch(&prompt, key.has_tools, key.vision_key, key.media_start, key.media_chain, key.quant_config, false, null);
+        try testing.expectEqual(cache.restoreEntry(&prompt, key).tokens != 0, m != null and m.?.shared == tokens.len);
+    }
+    // A 1-token prompt is declined by lookupImpl (full reuse re-forwards the last token) and earns no admission credit.
+    const one_tok = [_]u32{42};
+    try cache.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &one_tok),
+        .has_tools = false,
+        .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    const plain: HotPrefixCache.RestoreKey = .{ .has_tools = false, .vision_key = 0, .media_start = null, .media_chain = &.{}, .quant_config = dense };
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&one_tok, plain).tokens);
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&.{}, plain).tokens);
+}
+
 test "HotPrefixCache: restore clamps an inflated snapshot to the matched length (sliding mask crash)" {
     // Root cause of a broadcast_shapes crash (mask 16890 vs KV 16892 at ~16K ctx): a snapshot committed with a KV buffer
     // LONGER than its logical token count — PLD/speculative decode leaves stale

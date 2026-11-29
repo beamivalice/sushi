@@ -92,6 +92,13 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 ## Budget
 
 - **`--memory-budget-gb <n[.d]>` (canonical, total RAM budget)** (`model_load.solveMemoryBudgetForPack`, `memory_budget_gb` in `model-settings.json`): accepts positive integers or 1-decimal-digit GiB values (`0.1..512.0`, stored as exact tenths `1..5120`, exact bytes `(tenths * GiB) / 10`). Given total RAM budget `B`, the solver deducts the exact non-weight load/serving overhead (planned KV/arena/static terms, vision encode, and warmup) and finds the largest whole-slot weights budget `W <= B` such that `planFromPack(W)` succeeds and all three checks (`W + expertStreamingBesideBudgetBytes`, `expertStreamingFitNeed` without `active`, and `loadRequirementBytes`) are `<= B` — eliminating the planner-vs-preflight gap. If the full resident pack + serving fits inside `B`, it stops at the exact resident weights need (`W_resident`, zero workspace/bounce) and leaves leftover room for context. If even the minimum viable plan exceeds `B`, it refuses naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) with weights/scratch, expert cache floor, and serving/KV/arena breakdown.
+- **A union workspace exists only where the served shape bills one** (`expert_stream.makesGroupedUnion`,
+  `servedShape`): an arch that routes within its cache (Hy4, `union_within_cache`) makes none at the load, uniform or
+  rate-grouped, and a route wider than a pool is `RouteWiderThanCache`. A streamed Hy4 STQ load once made the
+  rate-grouped workspace of every kept expert on no bill; its prefill and decode now partition picks against each rate
+  group's actual per-layer pool capacity (`Engine.layerPools`), so every batch fits inside every rate-group pool
+  without a union workspace (including multi-rate packs, profiled cold layers, and page-padded pools). A resident pack
+  still makes it for the layers it releases (`unionPending`).
 - **`--ssd-budget-gb <n>` (deprecated in 1.x; removed in Sushi 2.0)**: preserves weights-only 1.x semantics bit-for-bit (`expert_stream.budgetLedger`: N GiB = trunk + MTP + vision tower + all-experts union workspace + selected slab + bounce + MLX pool + kept scales + expert LRU cache; KV cache, prefill, and static-bill arena sit beside it). Emits a yellow deprecation warning on TTY stderr (plain text on non-TTY and in the log file sink). Passing both `--memory-budget-gb` and `--ssd-budget-gb` (or setting both `memory_budget_gb` and `ssd_budget_gb` in `model-settings.json`) is rejected immediately.
 - **Resident**: a budget that holds every routed expert (`StoreShape.all_bytes`, set when every routed layer is
   rate-grouped) beside the trunk, MTP and tower bills no union workspace, selected slab or bounce. The engine sizes
