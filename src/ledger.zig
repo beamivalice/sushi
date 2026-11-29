@@ -62,6 +62,9 @@ pub const Snapshot = struct {
 };
 
 pub const Ledger = struct {
+    /// Even when quiescent, odd while a writer updates `limit`/`total`/`by_line` so `snapshot()` never observes a torn
+    /// line total or a mid-`replace` dip.
+    seq: std.atomic.Value(u64) = .init(0),
     /// No budget until a load sets one.
     limit: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
     total: std.atomic.Value(u64) = .init(0),
@@ -74,9 +77,27 @@ pub const Ledger = struct {
     /// The context its lines hold (`contextFor` over the room the model bill leaves), fixed once at the seal; 0 before it.
     context: std.atomic.Value(u32) = .init(0),
 
+    fn writeLock(l: *Ledger) u64 {
+        while (true) {
+            const s = l.seq.load(.seq_cst);
+            if (s & 1 != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            if (l.seq.cmpxchgWeak(s, s + 1, .seq_cst, .seq_cst) == null) return s + 1;
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn writeUnlock(l: *Ledger, odd: u64) void {
+        l.seq.store(odd + 1, .seq_cst);
+    }
+
     /// The budget a load fixes when it ends.
     pub fn setBudget(l: *Ledger, bytes: u64) void {
-        l.limit.store(bytes, .release);
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        l.limit.store(bytes, .seq_cst);
     }
 
     pub fn budget(l: *const Ledger) u64 {
@@ -89,7 +110,8 @@ pub const Ledger = struct {
 
     /// What may still be reserved.
     pub fn room(l: *const Ledger) u64 {
-        return l.budget() -| l.committed();
+        const s = l.snapshot();
+        return s.budget -| s.committed;
     }
 
     pub fn of(l: *const Ledger, line: Line) u64 {
@@ -99,35 +121,65 @@ pub const Ledger = struct {
     /// Commits `bytes` to `line`, or refuses with nothing changed when the bill would pass the budget. An owner
     /// reserves before it allocates and allocates exactly what it reserved.
     pub fn reserve(l: *Ledger, line: Line, bytes: u64, refused: ?*Refusal) error{OverBudget}!void {
-        var have = l.total.load(.acquire);
-        while (true) {
-            const limit = l.budget();
-            if (bytes > limit -| have) {
-                if (refused) |out| out.* = .{ .line = line, .asked = bytes, .committed = have, .budget = limit };
+        return l.reserveMany(&.{.{ line, bytes }}, refused);
+    }
+
+    /// Commits every `(line, bytes)` pair in one step, or refuses with nothing changed when any would pass the budget.
+    pub fn reserveMany(l: *Ledger, items: []const struct { Line, u64 }, refused: ?*Refusal) error{OverBudget}!void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        var vals: [lines]u64 = undefined;
+        for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
+        const limit = l.limit.load(.monotonic);
+        var have = l.total.load(.monotonic);
+        for (items) |it| {
+            if (it[1] > limit -| have) {
+                if (refused) |out| out.* = .{ .line = it[0], .asked = it[1], .committed = have, .budget = limit };
                 return error.OverBudget;
             }
-            have = l.total.cmpxchgWeak(have, have + bytes, .acq_rel, .acquire) orelse break;
+            have += it[1];
+            vals[@intFromEnum(it[0])] += it[1];
         }
-        _ = l.by_line[@intFromEnum(line)].fetchAdd(bytes, .acq_rel);
+        for (vals, &l.by_line) |v, *line| {
+            if (line.load(.monotonic) != v) line.store(v, .seq_cst);
+        }
+        l.total.store(have, .seq_cst);
     }
 
     /// Gives back what a `reserve` committed, once the owner has freed it.
     pub fn release(l: *Ledger, line: Line, bytes: u64) void {
-        std.debug.assert(l.of(line) >= bytes);
-        _ = l.by_line[@intFromEnum(line)].fetchSub(bytes, .acq_rel);
-        _ = l.total.fetchSub(bytes, .acq_rel);
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        const idx = @intFromEnum(line);
+        const prev_line = l.by_line[idx].load(.monotonic);
+        std.debug.assert(prev_line >= bytes);
+        const prev_total = l.total.load(.monotonic);
+        std.debug.assert(prev_total >= bytes);
+        l.by_line[idx].store(prev_line - bytes, .seq_cst);
+        l.total.store(prev_total - bytes, .seq_cst);
     }
 
     /// Bytes already held go under `to` as `bytes`, the lines in `from` given back, in one step: a request's end parks
     /// what its state holds. No budget check: the storage exists, so a bill it passes refuses the next reserve.
     pub fn replace(l: *Ledger, from: []const struct { Line, u64 }, to: Line, bytes: u64) void {
+        const odd = l.writeLock();
+        defer l.writeUnlock(odd);
+        var vals: [lines]u64 = undefined;
+        for (&vals, &l.by_line) |*v, *line| v.* = line.load(.monotonic);
+        var tot = l.total.load(.monotonic);
         for (from) |f| {
-            std.debug.assert(l.of(f[0]) >= f[1]);
-            _ = l.by_line[@intFromEnum(f[0])].fetchSub(f[1], .acq_rel);
-            _ = l.total.fetchSub(f[1], .acq_rel);
+            const idx = @intFromEnum(f[0]);
+            std.debug.assert(vals[idx] >= f[1]);
+            vals[idx] -= f[1];
+            std.debug.assert(tot >= f[1]);
+            tot -= f[1];
         }
-        _ = l.by_line[@intFromEnum(to)].fetchAdd(bytes, .acq_rel);
-        _ = l.total.fetchAdd(bytes, .acq_rel);
+        vals[@intFromEnum(to)] += bytes;
+        tot += bytes;
+        for (vals, &l.by_line) |v, *line| {
+            if (line.load(.monotonic) != v) line.store(v, .seq_cst);
+        }
+        l.total.store(tot, .seq_cst);
     }
 
     /// The load holds its budget whole from its seal (D90): `seen` is what the engine's active count holds of its
@@ -167,9 +219,21 @@ pub const Ledger = struct {
     }
 
     pub fn snapshot(l: *const Ledger) Snapshot {
-        var s: Snapshot = .{ .budget = l.budget(), .committed = l.committed(), .by_line = undefined };
-        for (&s.by_line, &l.by_line) |*out, *line| out.* = line.load(.acquire);
-        return s;
+        while (true) {
+            const before = l.seq.load(.seq_cst);
+            if (before & 1 != 0) {
+                std.atomic.spinLoopHint();
+                continue;
+            }
+            var s: Snapshot = .{
+                .budget = l.limit.load(.seq_cst),
+                .committed = l.total.load(.seq_cst),
+                .by_line = undefined,
+            };
+            for (&s.by_line, &l.by_line) |*out, *line| out.* = line.load(.seq_cst);
+            if (l.seq.load(.seq_cst) == before) return s;
+            std.atomic.spinLoopHint();
+        }
     }
 };
 
@@ -207,14 +271,9 @@ pub const ModelBill = struct {
 
     /// Commits every line, or none when the bill passes the budget.
     pub fn reserveOn(m: ModelBill, l: *Ledger, refused: ?*Refusal) error{OverBudget}!void {
-        var done: usize = 0;
-        errdefer {
-            inline for (owners, 0..) |o, i| if (i < done) l.release(o[0], @field(m, o[1]));
-        }
-        inline for (owners) |o| {
-            try l.reserve(o[0], @field(m, o[1]), refused);
-            done += 1;
-        }
+        var items: [owners.len]struct { Line, u64 } = undefined;
+        inline for (owners, 0..) |o, i| items[i] = .{ o[0], @field(m, o[1]) };
+        try l.reserveMany(&items, refused);
     }
 };
 
@@ -506,4 +565,51 @@ test "a request at the context its room gives fits the room, and one token more 
     try t.expectEqual(@as(u64, 3500 + 100 * 512 + 500 + 3000), gated.at(512));
     try t.expectEqual(@as(u32, 511), contextFor(gated.at(512) - 1, gated, window));
     try t.expectEqual(@as(u32, 512), contextFor(gated.at(512), gated, window));
+}
+
+test "snapshot never observes a torn line sum or a mid-replace dip under concurrent replace, reserve and release" {
+    const t = std.testing;
+    var l: Ledger = .{};
+    l.setBudget(10_000);
+    try l.reserve(.weights, 6_000, null);
+    try l.reserve(.parked, 2_000, null);
+
+    var stop = std.atomic.Value(bool).init(false);
+    var torn = std.atomic.Value(u64).init(0);
+    var dipped = std.atomic.Value(u64).init(0);
+
+    const Writer = struct {
+        fn run(ledger: *Ledger, done: *std.atomic.Value(bool)) void {
+            var i: u64 = 0;
+            while (i < 50_000) : (i += 1) {
+                const state_b: u64 = 1_500;
+                ledger.reserve(.state, state_b, null) catch continue;
+                // Swap (state + parked) -> parked of the same total 2_000: committed must NEVER dip below 8_000!
+                ledger.replace(&.{ .{ .state, state_b }, .{ .parked, 2_000 } }, .parked, 2_000);
+            }
+            done.store(true, .release);
+        }
+    };
+    const Reader = struct {
+        fn run(ledger: *const Ledger, done: *const std.atomic.Value(bool), torn_out: *std.atomic.Value(u64), dipped_out: *std.atomic.Value(u64)) void {
+            while (!done.load(.acquire)) {
+                const s = ledger.snapshot();
+                var sum: u64 = 0;
+                for (s.by_line) |b| sum += b;
+                if (sum != s.committed) _ = torn_out.fetchAdd(1, .monotonic);
+                if (s.committed < 8_000) _ = dipped_out.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+
+    const w = try std.Thread.spawn(.{}, Writer.run, .{ &l, &stop });
+    var readers: [3]std.Thread = undefined;
+    for (&readers) |*r| r.* = try std.Thread.spawn(.{}, Reader.run, .{ &l, &stop, &torn, &dipped });
+    w.join();
+    for (readers) |r| r.join();
+
+    try t.expectEqual(@as(u64, 0), torn.load(.acquire));
+    try t.expectEqual(@as(u64, 0), dipped.load(.acquire));
+    try t.expectEqual(@as(u64, 8_000), l.committed());
+    try t.expectEqual(@as(u64, 2_000), l.of(.parked));
 }

@@ -215,6 +215,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
         const entries = d.entryCount();
         d.operator_cap = req.cap_bytes;
         d.refreshDiskBudget();
+        @import("static_bill.zig").syncParked(entry);
         req.entries_removed = @intCast(entries -| d.entryCount());
         req.outcome = .cleared;
         return;
@@ -228,6 +229,7 @@ pub fn runClear(io: std.Io, req: *ClearRequest) void {
     const before = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.entries_removed = @intCast(d.entryCount());
     hc.clearDisk();
+    @import("static_bill.zig").syncParked(entry);
     const after = scanNamespace(entry.allocator, io, base, namespaceOfRoot(d.root, d.private_root));
     req.freed_bytes = before.bytes -| after.bytes;
     req.outcome = .cleared;
@@ -873,4 +875,51 @@ test "a stale clear never deletes the root a tier opens while the clear holds it
     var second = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "00000000000000a1", 0, 128);
     defer second.deinit();
     try testing.expect(second.private_root);
+}
+
+test "prefix_cache_admin: runClear syncs static_bill .parked on clear" {
+    const io = testing.io;
+    const a = testing.allocator;
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &pbuf);
+
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("admin-sync", base, 1);
+    entry.state = .ready;
+    var l: ledger.Ledger = .{};
+    l.setBudget(1 << 30);
+    var cfg: @import("model.zig").ModelConfig = .{};
+    cfg.static_ledger = &l;
+    entry.config = &cfg;
+    defer {
+        if (entry.prefix_cache) |*hc| hc.deinit();
+        entry.prefix_cache = null;
+        entry.config = null;
+        entry.state = .unloaded;
+    }
+
+    entry.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(a, 0, 0);
+    entry.prefix_cache.?.disk = try kv_disk_cache.DiskTier.init(a, io, base, "00000000000000b1", 1 << 30, 128);
+
+    const d = &entry.prefix_cache.?.disk.?;
+    try d.held.append(a, .{
+        .id = 0,
+        .pos = 512,
+        .bytes = try a.dupe(u8, "held-point-payload"),
+    });
+    d.held_bytes = d.held.items[0].bytes.len;
+    static_bill.syncParked(entry);
+    try testing.expectEqual(@as(u64, 18), l.of(.parked));
+
+    var req: ClearRequest = .{ .entry = entry, .action = .clear };
+    runClear(io, &req);
+    try testing.expectEqual(ClearOutcome.cleared, req.outcome);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
 }

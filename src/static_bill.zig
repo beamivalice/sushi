@@ -206,11 +206,7 @@ pub const Reservation = struct {
     }
 
     fn take(r: Reservation, l: *ledger.Ledger, why: *ledger.Refusal) error{OverBudget}!void {
-        try l.reserve(.state, r.state(), why);
-        l.reserve(.media, r.media, why) catch |e| {
-            l.release(.state, r.state());
-            return e;
-        };
+        try l.reserveMany(&.{ .{ .state, r.state() }, .{ .media, r.media } }, why);
     }
 
     fn give(r: Reservation, l: *ledger.Ledger) void {
@@ -335,9 +331,7 @@ pub fn admit(slot: *scheduler_mod.Slot) error{PrefillDoesNotFit}!void {
         .admit => {},
         .release_parked => {
             releaseParked(slot.model);
-            const after = parkedBytes(slot.model);
-            l.replace(&.{.{ .parked, s.of(.parked) }}, .parked, after);
-            l.publish();
+            syncParked(slot.model);
         },
         // One request runs a load on the ledger at a time and the scheduler holds the next behind it, so a wait here is
         // a request the ledger cannot cover while another still holds its reservation.
