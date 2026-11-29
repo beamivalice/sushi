@@ -173,7 +173,12 @@ fn gqmvPlainFilter(vals: []const CtVal) bool {
 fn gqmvAffineBaseOk(targs: []const custom.RuntimeTarg) bool {
     const bits = findIntTarg(targs, "BITS") orelse return false;
     const gs = findIntTarg(targs, "GS") orelse return false;
-    const vpw: i32 = if (bits == 3) 8 else @divExact(32, bits);
+    const vpw: i32 = switch (bits) {
+        2 => 16,
+        3, 4 => 8,
+        8 => 4,
+        else => return false,
+    };
     return gs > 0 and @rem(gs, vpw) == 0;
 }
 
@@ -202,7 +207,12 @@ fn gqmvDownRedFcFilter(targs: []const custom.RuntimeTarg) bool {
 fn qmvRowsFcFilter(targs: []const custom.RuntimeTarg) bool {
     const bits = findIntTarg(targs, "BITS") orelse return false;
     const gs = findIntTarg(targs, "GS") orelse return false;
-    const vpt: i32 = (if (bits == 3) @as(i32, 8) else @divExact(32, bits)) * 2;
+    const vpt: i32 = switch (bits) {
+        2 => 32,
+        3, 4 => 16,
+        8 => 8,
+        else => return false,
+    };
     return gs > 0 and @rem(gs, vpt) == 0;
 }
 
@@ -224,12 +234,37 @@ fn expertBf16DownRedFcFilter(targs: []const custom.RuntimeTarg) bool {
     const npt = findIntTarg(targs, "NPT") orelse return false;
     const ssg = findIntTarg(targs, "SSG") orelse return false;
     const stage = findIntTarg(targs, "STAGE") orelse return false;
-    if (topk < 1 or ndim < 1 or kdim < 8 or @rem(kdim, 8) != 0) return false;
+    if (topk < 1 or ndim < 1 or npt < 1 or kdim < 8 or @rem(kdim, 8) != 0) return false;
     if (!isPow2Range(lpr, 1, 32) or ssg < 1 or ssg > 32 or @rem(topk, ssg) != 0) return false;
     const blk = @divExact(32, lpr) * npt;
     if (@as(i64, topk) * @as(i64, blk) > 1024) return false;
     if (stage != 0 and @as(i64, ssg) * @as(i64, @divExact(kdim, 8)) > 512) return false;
     return true;
+}
+
+fn vqmmBitsOk(bits: i32) bool {
+    return bits == 4 or bits == 5 or bits == 6 or bits == 8;
+}
+
+fn vqmmKsFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const bits = findIntTarg(targs, "BITS") orelse return false;
+    const k_parts = findIntTarg(targs, "K_PARTS") orelse return false;
+    return gs > 0 and vqmmBitsOk(bits) and k_parts >= 1 and k_parts <= 8;
+}
+
+fn vqmmMsgFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const bits = findIntTarg(targs, "BITS") orelse return false;
+    const nsg = findIntTarg(targs, "NSG") orelse return false;
+    return gs > 0 and vqmmBitsOk(bits) and nsg >= 1;
+}
+
+fn vqmmNaxFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const gs = findIntTarg(targs, "GS") orelse return false;
+    const bits = findIntTarg(targs, "BITS") orelse return false;
+    const kconst = findIntTarg(targs, "KCONST") orelse return false;
+    return gs > 0 and vqmmBitsOk(bits) and kconst > 0 and @rem(kconst, gs) == 0;
 }
 
 fn routerGateFilter(vals: []const CtVal) bool {
@@ -441,6 +476,7 @@ const vqmm_ks_specs: [18]KernelSpec = blk: {
                     .{ .name = "BITS", .kind = .fc_int },
                     .{ .name = "K_PARTS", .kind = .fc_int },
                 },
+                .fc_filter = vqmmKsFcFilter,
             };
             idx += 1;
         }
@@ -463,6 +499,7 @@ const vqmm_msg_specs: [6]KernelSpec = blk: {
                 .{ .name = "BITS", .kind = .fc_int },
                 .{ .name = "NSG", .kind = .fc_int },
             },
+            .fc_filter = vqmmMsgFcFilter,
         };
     }
     break :blk out;
@@ -474,10 +511,11 @@ const static_specs = [_]KernelSpec{
         .name = "sushi_group_splitk_accum",
         .source = matmul.group_accum_source,
         .inputs = &.{.{ .name = "parts", .ty = fix(.float32) }},
-        .outputs = &.{.{ .name = "out", .ty = fix(.float32) }},
+        .outputs = &.{.{ .name = "out", .ty = par("OUT_T") }},
         .params = &.{
             .{ .name = "PARTS", .kind = .fc_int },
             .{ .name = "MN", .kind = .fc_int },
+            .{ .name = "OUT_T", .kind = .ct_dtype, .dtypes = &floats },
         },
     },
 
@@ -1699,6 +1737,7 @@ const static_specs = [_]KernelSpec{
             .{ .name = "BITS", .kind = .fc_int },
             .{ .name = "KCONST", .kind = .fc_int },
         },
+        .fc_filter = vqmmNaxFcFilter,
     },
 
     // ── src/dflash_conv.zig (2 kernels) ──

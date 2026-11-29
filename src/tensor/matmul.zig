@@ -402,11 +402,11 @@ pub const group_accum_source =
     \\const device float* part = parts + (size_t)(g * PARTS) * (size_t)mn + (size_t)e;
     \\float v = 0.0f;
     \\for (int i = 0; i < PARTS; ++i) v += part[(size_t)i * (size_t)mn];
-    \\out[at] = v;
+    \\out[at] = OUT_T(v);
 ;
 
 var group_accum: ?*kernel.Def = null;
-const GroupAccumKey = struct { parts: c_int, mn: c_int, total: c_int };
+const GroupAccumKey = struct { parts: c_int, mn: c_int, total: c_int, dtype: core.Dtype };
 var group_accum_cfgs: std.AutoHashMapUnmanaged(GroupAccumKey, *kernel.Config) = .empty;
 
 fn groupAccumDef() Error!*kernel.Def {
@@ -416,12 +416,14 @@ fn groupAccumDef() Error!*kernel.Def {
     return made;
 }
 
-fn groupAccum(parts: *Tensor, out: *Tensor, parts_n: usize, m: usize, n: usize) Error!void {
-    const key: GroupAccumKey = .{ .parts = @intCast(parts_n), .mn = @intCast(m * n), .total = @intCast(out.size()) };
+pub fn groupAccum(parts: *Tensor, out: *Tensor, parts_n: usize, m: usize, n: usize) Error!void {
+    const key: GroupAccumKey = .{ .parts = @intCast(parts_n), .mn = @intCast(m * n), .total = @intCast(out.size()), .dtype = out.dtype };
     const cfg = group_accum_cfgs.get(key) orelse blk: {
         const made = try std.heap.c_allocator.create(kernel.Config);
+        errdefer std.heap.c_allocator.destroy(made);
         made.* = .{};
-        try made.addOutput(out.dims(), .float32);
+        try made.addOutput(out.dims(), out.dtype);
+        try made.addTemplate("OUT_T", .{ .dtype = out.dtype });
         try made.addTemplate("PARTS", .{ .int = key.parts });
         try made.addTemplate("MN", .{ .int = key.mn });
         made.grid = .{ key.total, 1, 1 };
@@ -464,7 +466,7 @@ fn groupedSplitK(a: *Tensor, b: *Tensor, transposed_b: bool, out: *Tensor, one: 
     c.a = .{ .t = a_i, .transposed = false, .ld = ld };
     c.b = if (transposed_b) .{ .t = b_i, .transposed = true, .ld = ld } else .{ .t = b_i, .transposed = false, .ld = @intCast(n) };
     const total_parts = parts_n * groups;
-    const held = if (plan_api.planned()) @max(total_parts, split_k_parts_max) else total_parts;
+    const held = if (plan_api.planned()) @max(total_parts, split_k_parts_max * groups) else total_parts;
     const parts = try core.fresh(.float32, &.{ @intCast(held), @intCast(m), @intCast(n) });
     defer core.release(parts);
     const kern = try splitKKernel(c, t, m % t.bm == 0 and n % t.bn == 0, k % t.bk == 0);
