@@ -948,7 +948,8 @@ process start whatever turns `--metrics` on.
   it. Spec snapshots (DFlash window, MTP history) are not persisted with a cut record. Idle spill still skips media
   entries: the commit already wrote their text.
 - **"Free disk" is what the OS will GRANT** (`sushi_volume_free_for_use`, statfs fallback): purgeable space is released
-  on demand. The `volumeSpace` test must not race the OS's purgeable answer.
+  on demand; `sushi_volume_free_for_use` drains its own `@autoreleasepool` on non-Cocoa threads and returns `0` on
+  empty or non-UTF-8 paths instead of raising an Objective-C exception. The `volumeSpace` test must not race the OS's purgeable answer.
 
 <a id="spec-state"></a>
 ## Spec state rides the cache
