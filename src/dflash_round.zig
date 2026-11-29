@@ -19,7 +19,7 @@ const verifyArgmax = spec_types.verifyArgmax;
 const CommittedArgmax = spec_types.CommittedArgmax;
 
 /// One DFlash2 round of a target without a native round of its own: draft a block, verify it in one forward,
-/// accept, roll recurrent state back from the capture. Cap accepted drafts with capAcceptedForTokenBudget before
+/// accept, roll recurrent state back from the capture. Cap and cut accepted drafts with cutAcceptedForCommit before
 /// committing.
 pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     // The kv term is the same physics for either block decoder (one
@@ -59,10 +59,10 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
     }
 
+    if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
+
     const round_width: u32 = @max(self.dflash_block_size, 2) - 1;
     self.dflash_round_width = round_width;
-
-    if (try self.checkStop()) return null; // t1 is this block's first emit: stop before drafting
 
     const xfm = self.xfm;
     const s = xfm.s;
@@ -311,13 +311,17 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // and assistant-context commit so every representation of the turn —
     // returned tokens, generated_ids, usage, KV and DFlash context — ends
     // at exactly max_tokens.
-    accepted = mtp_plan.capAcceptedForTokenBudget(
+    const commit_cut = cutAcceptedForCommit(
+        drafts,
         accepted,
         self.completion_tokens,
         self.max_tokens,
+        self.eos_token_ids,
     );
+    accepted = commit_cut.accepted;
 
     const next_pending: u32 = blk: {
+        if (commit_cut.stop) |stop| break :blk stop;
         if (stochastic) {
             const correction_logits = per_pos_logits.?[accepted];
             const probs = try sampler.probsAtLastPos(correction_logits, self.sampling, s);
@@ -399,21 +403,9 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         }
     }
 
-    const tokens = try allocator.alloc(u32, n_commit);
-    tokens[0] = t1;
-    for (drafts[0..accepted], 0..) |d, idx| tokens[1 + idx] = d;
-    try self.generated_ids.append(allocator, t1);
-    for (drafts[0..accepted]) |d| try self.generated_ids.append(allocator, d);
+    const tokens = try commitAcceptedBlock(self, allocator, t1, drafts[0..accepted], next_pending);
     allocator.free(drafts);
-
-    self.dflash_accepted_tokens += accepted;
-    self.next_token_id = next_pending;
-    self.advanceStep(@intCast(n_commit));
     checkRuntimeGate(self);
-    if (self.completion_tokens >= self.max_tokens) {
-        self.done = true;
-        self.finish_reason = "length";
-    }
 
     if (tracing) {
         traceRoundEnd(self, accepted);
@@ -477,4 +469,125 @@ fn traceRoundEnd(self: *Generator, accepted: u32) void {
         },
     );
     t.reset();
+}
+
+/// Caps `accepted_in` to the remaining token budget and cuts before any accepted EOS token,
+/// leaving that EOS pending for the next tick's `checkStop`.
+pub fn cutAcceptedForCommit(
+    drafts: []const u32,
+    accepted_in: u32,
+    completion_tokens: u32,
+    max_tokens: u32,
+    eos_token_ids: []const u32,
+) struct { accepted: u32, stop: ?u32 } {
+    const budgeted = mtp_plan.capAcceptedForTokenBudget(accepted_in, completion_tokens, max_tokens);
+    const prefix = Generator.mtpStopPrefix(drafts, budgeted, eos_token_ids);
+    return .{ .accepted = prefix.accepted, .stop = prefix.stop };
+}
+
+fn commitAcceptedBlock(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    t1: u32,
+    accepted_drafts: []const u32,
+    next_pending: u32,
+) ![]u32 {
+    const n_commit: usize = 1 + accepted_drafts.len;
+    const tokens = try allocator.alloc(u32, n_commit);
+    errdefer allocator.free(tokens);
+    tokens[0] = t1;
+    for (accepted_drafts, 0..) |d, idx| tokens[1 + idx] = d;
+    try self.generated_ids.append(allocator, t1);
+    for (accepted_drafts) |d| try self.generated_ids.append(allocator, d);
+
+    self.dflash_accepted_tokens += @intCast(accepted_drafts.len);
+    self.next_token_id = next_pending;
+    self.advanceStep(@intCast(n_commit));
+    if (self.completion_tokens >= self.max_tokens) {
+        self.done = true;
+        self.finish_reason = "length";
+    }
+    return tokens;
+}
+
+const testing = std.testing;
+
+test "dflash commit cuts accepted drafts before EOS and leaves EOS pending" {
+    const eos = [_]u32{ 2, 3 };
+    const drafts = [_]u32{ 11, 2, 12 };
+
+    // EOS at draft index 1 cuts accepted from 3 to 1 and keeps EOS pending.
+    const mid = cutAcceptedForCommit(&drafts, 3, 0, 20, &eos);
+    try testing.expectEqual(@as(u32, 1), mid.accepted);
+    try testing.expectEqual(@as(?u32, 2), mid.stop);
+
+    // EOS at draft index 0 cuts accepted to 0 so only t1 commits.
+    const first_eos = [_]u32{ 3, 11, 12 };
+    const at0 = cutAcceptedForCommit(&first_eos, 3, 0, 20, &eos);
+    try testing.expectEqual(@as(u32, 0), at0.accepted);
+    try testing.expectEqual(@as(?u32, 3), at0.stop);
+
+    // Rejected EOS past `accepted_in` is ignored.
+    const rejected = cutAcceptedForCommit(&drafts, 1, 0, 20, &eos);
+    try testing.expectEqual(@as(u32, 1), rejected.accepted);
+    try testing.expectEqual(@as(?u32, null), rejected.stop);
+
+    // Budget exhausting before EOS stops by length, not EOS.
+    const budget_before = cutAcceptedForCommit(&drafts, 3, 8, 10, &eos);
+    try testing.expectEqual(@as(u32, 1), budget_before.accepted);
+    try testing.expectEqual(@as(?u32, null), budget_before.stop);
+
+    // Budget reaching EOS still stops on EOS with exact pre-EOS count.
+    const budget_at = cutAcceptedForCommit(&drafts, 3, 7, 10, &eos);
+    try testing.expectEqual(@as(u32, 1), budget_at.accepted);
+    try testing.expectEqual(@as(?u32, 2), budget_at.stop);
+
+    // Commit bookkeeping + next tick checkStop: no EOS/post-EOS in generated_ids or counts.
+    var gen: Generator = undefined;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.eos_token_ids = &eos;
+    gen.completion_tokens = 0;
+    gen.dflash_accepted_tokens = 0;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.max_tokens = 20;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+
+    const cut = cutAcceptedForCommit(&drafts, 3, gen.completion_tokens, gen.max_tokens, gen.eos_token_ids);
+    const tokens = try commitAcceptedBlock(&gen, testing.allocator, 10, drafts[0..cut.accepted], cut.stop orelse 99);
+    defer testing.allocator.free(tokens);
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, tokens);
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, gen.generated_ids.items);
+    try testing.expectEqual(@as(u64, 1), gen.dflash_accepted_tokens);
+    try testing.expectEqual(@as(u32, 2), gen.completion_tokens);
+    try testing.expectEqual(@as(u32, 2), gen.next_token_id);
+    try testing.expect(!gen.done);
+
+    // Next tick's nextDflash stops on pending EOS BEFORE setting `dflash_round_width` or billing draft wall time.
+    var dummy_dflash: dflash_mod.DflashModel = undefined;
+    const dummy_ctx: dflash_mod.DflashCtx = undefined;
+    gen.dflash = &dummy_dflash;
+    gen.dflash_ctx = dummy_ctx;
+    gen.spec_disabled_runtime = false;
+    gen.sampling = .{};
+    gen.dflash_block_size = 4;
+    gen.dflash_attempted = 0;
+    gen.dflash_wall_ms = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+
+    try testing.expect((try nextDflash(&gen, testing.allocator)) == null);
+    try testing.expect(gen.done);
+    try testing.expectEqualStrings("stop", gen.finish_reason);
+    try testing.expectEqual(@as(?u32, 2), gen.stop_token);
+    try testing.expectEqual(@as(u32, 0), gen.dflash_round_width);
+    try testing.expectEqual(@as(f64, 0), gen.dflash_wall_ms);
+    try testing.expectEqual(@as(?u32, 0), gen.spec_round_prev_width);
 }

@@ -387,7 +387,42 @@ pub const Stats = struct {
     wide_last_high: u64 = 0,
 };
 
-const gpa = std.heap.c_allocator;
+const gpa = if (builtin.is_test) test_host_alloc.allocator() else std.heap.c_allocator;
+
+const test_host_alloc = struct {
+    /// TEST-ONLY: fail host allocations on the calling thread to exercise OOM fallback paths without racing MLX's completion thread.
+    threadlocal var fail_alloc: bool = false;
+
+    fn allocator() std.mem.Allocator {
+        return .{ .ptr = undefined, .vtable = &vtable };
+    }
+
+    const vtable: std.mem.Allocator.VTable = .{
+        .alloc = alloc,
+        .resize = resize,
+        .remap = remap,
+        .free = free,
+    };
+
+    fn alloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        if (fail_alloc) return null;
+        return std.heap.c_allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        if (fail_alloc and new_len > memory.len) return false;
+        return std.heap.c_allocator.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remap(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        if (fail_alloc and new_len > memory.len) return null;
+        return std.heap.c_allocator.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        std.heap.c_allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
 var state: ?State = null;
 
 fn st() Error!*State {
@@ -928,6 +963,7 @@ fn evict(s: *State, bytes: u64) bool {
             const store = list.items[at];
             if (store.seq > s.done) continue;
             _ = list.swapRemove(at);
+            _ = s.writers.remove(store);
             store.buffer.release();
             gpa.destroy(store);
             s.stats.pool_bytes -= classBytes(class);
@@ -1071,6 +1107,7 @@ fn dropStore(store: *Store) void {
             } else |_| {
                 // No room to keep it: it goes once the passes that bind it have run.
                 if (store.seq > s.done) waitFor(s, store.seq) catch {};
+                _ = s.writers.remove(store);
                 store.buffer.release();
                 s.stats.pool_bytes -= classBytes(class);
                 gpa.destroy(store);
@@ -1082,7 +1119,7 @@ fn dropStore(store: *Store) void {
         // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
         .mlx, .mapped => if (store.seq > s.done) {
             s.retired.append(gpa, store) catch {
-                syncState(s) catch {};
+                waitFor(s, store.seq) catch {};
                 freeAlias(s, store);
             };
         } else freeAlias(s, store),
@@ -1091,6 +1128,7 @@ fn dropStore(store: *Store) void {
 
 /// The end of a store over memory the pool does not own, once no pass binds it.
 fn freeAlias(s: *State, store: *Store) void {
+    _ = s.writers.remove(store);
     switch (store.origin) {
         .pool, .held, .dry, .arena => unreachable,
         .mlx => |kept| _ = mlx.mlx_array_free(kept),
@@ -1932,7 +1970,8 @@ fn dropArenaStore(store: *Store, at: u64, len: u64, host: bool) void {
     }
     ar.spare.append(gpa, store) catch {
         const s = &state.?;
-        if (store.seq > s.done) syncState(s) catch {};
+        if (store.seq > s.done) waitFor(s, store.seq) catch {};
+        _ = s.writers.remove(store);
         gpa.destroy(store);
     };
 }
@@ -2824,16 +2863,24 @@ fn syncState(s: *State) Error!void {
 }
 
 /// Waits until pass `upto` and every pass before it have run; the open pass is submitted first when it is one of
-/// them. Later passes keep running.
+/// them. Later passes keep running. Even if committing the open pass fails (e.g. OOM or `ReadsFillingSlab`, which
+/// discards the open pass), every already-committed pass up to `upto` is still waited on so callers releasing a
+/// buffer on an OOM fallback never free memory still bound by live GPU passes.
 fn waitFor(s: *State, upto_in: u64) Error!void {
+    var commit_err: ?Error = null;
     if (s.pass) |open| {
         if (upto_in >= s.seq) {
             s.pass = null;
-            try commitPass(s, open);
+            commitPass(s, open) catch |e| {
+                commit_err = e;
+            };
         }
     }
     const upto = @min(upto_in, s.seq - 1);
-    if (upto <= s.done) return;
+    if (upto <= s.done) {
+        if (commit_err) |e| return e;
+        return;
+    }
     s.stats.waits += 1;
     s.kick_after = kick_first;
     s.burst = false;
@@ -2889,6 +2936,7 @@ fn waitFor(s: *State, upto_in: u64) Error!void {
     s.retired.shrinkRetainingCapacity(kept);
     metal.commitResident();
     takeBack();
+    if (commit_err) |e| return e;
     if (failed) |e| return e;
 }
 
@@ -4268,4 +4316,91 @@ test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappe
         try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try hostRead(out))));
         try t.expectEqual(mapped0, stats().mapped_bytes);
     }
+}
+
+test "core: dropStore OOM fallback waits on flying passes even when commitPass fails on OOM" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops_mod = @import("ops.zig");
+    try sync();
+    const s = try st();
+
+    // 1. Mapped store OOM fallback: pass 1 is flying, pass 2 is open and binds the store too.
+    // On host OOM, `retired.append` fails and `commitPass` fails; pass 1 MUST still finish before `freeAlias` releases the mapping.
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const map = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+    defer std.posix.munmap(map);
+    const Probe = struct {
+        released: bool = false,
+        done_at_release: u64 = 0,
+        flying_at_release: usize = 0,
+        pass_open_at_release: bool = false,
+        fn rel(payload: ?*anyopaque) callconv(.c) void {
+            const p: *@This() = @ptrCast(@alignCast(payload.?));
+            const cur = &state.?;
+            p.released = true;
+            p.done_at_release = cur.done;
+            p.flying_at_release = cur.flying.items.len;
+            p.pass_open_at_release = cur.pass != null;
+        }
+    };
+    var probe: Probe = .{};
+    const mapped_t = try wrapMapped(map.ptr, .float32, &.{4}, &probe, Probe.rel);
+    var mapped_released = false;
+    errdefer if (!mapped_released) {
+        release(mapped_t);
+        sync() catch {};
+    };
+    const out1 = try ops_mod.unary(.negative, mapped_t);
+    defer release(out1);
+    try submit();
+    const pass1_seq = s.seq - 1;
+    try t.expectEqual(@as(usize, 1), s.flying.items.len);
+    const out2 = try ops_mod.unary(.negative, mapped_t);
+    defer release(out2);
+    try t.expect(s.pass != null);
+    s.retired.shrinkAndFree(gpa, s.retired.items.len);
+    s.flying.shrinkAndFree(gpa, s.flying.items.len);
+    try t.expectEqual(s.retired.items.len, s.retired.capacity);
+    try t.expectEqual(s.flying.items.len, s.flying.capacity);
+    {
+        test_host_alloc.fail_alloc = true;
+        defer test_host_alloc.fail_alloc = false;
+        mapped_released = true;
+        release(mapped_t);
+    }
+    try t.expect(probe.released);
+    try t.expect(probe.done_at_release >= pass1_seq);
+    try t.expectEqual(@as(usize, 0), probe.flying_at_release);
+    try t.expect(!probe.pass_open_at_release);
+    try sync();
+
+    // 2. Pool store OOM fallback: same hazard when `free[class].append` fails while a flying pass and an open pass both bind the store.
+    const vals = [_]f32{ 1, 2, 3, 4 };
+    const pooled = try fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+    var pooled_released = false;
+    errdefer if (!pooled_released) release(pooled);
+    const class = pooled.store.origin.pool;
+    const pout1 = try ops_mod.unary(.negative, pooled);
+    defer release(pout1);
+    try submit();
+    const pool_pass1_seq = s.seq - 1;
+    try t.expectEqual(@as(usize, 1), s.flying.items.len);
+    const pout2 = try ops_mod.unary(.negative, pooled);
+    defer release(pout2);
+    try t.expect(s.pass != null);
+    s.free[class].shrinkAndFree(gpa, s.free[class].items.len);
+    s.flying.shrinkAndFree(gpa, s.flying.items.len);
+    try t.expectEqual(s.free[class].items.len, s.free[class].capacity);
+    try t.expectEqual(s.flying.items.len, s.flying.capacity);
+    {
+        test_host_alloc.fail_alloc = true;
+        defer test_host_alloc.fail_alloc = false;
+        pooled_released = true;
+        release(pooled);
+    }
+    try t.expect(s.done >= pool_pass1_seq);
+    try t.expectEqual(@as(usize, 0), s.flying.items.len);
+    try t.expect(s.pass == null);
+    try sync();
 }

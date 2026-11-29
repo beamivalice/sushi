@@ -372,6 +372,19 @@ pub fn launchDisjoint(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs:
     return launchWith(def, inputs, cfg, outputs, .disjoint);
 }
 
+/// Total Metal buffer slots a launch binds across `inputs` (plus shape/strides/ndim descriptors) and `n_out` outputs.
+pub fn bindingSlots(def: *const Def, inputs: []const *Tensor, n_out: usize) usize {
+    var total: usize = n_out;
+    for (inputs, 0..) |in, i| {
+        total += 1;
+        if (in.ndim == 0) continue;
+        for (def.shape_infos[i]) |want| {
+            if (want) total += 1;
+        }
+    }
+    return total;
+}
+
 /// `launch` writing its outputs into `dsts`, the caller's tensors, instead of new ones: a pending update is settled
 /// first, and a shared or strided destination is copied first so the write never reaches another holder.
 pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*Tensor) LaunchError!void {
@@ -383,6 +396,8 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
     if (inputs.len > bound.len) return error.TensorShape;
+    if (bindingSlots(def, inputs, cfg.n_out) > metal.max_buffer_slots)
+        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
     var n_bound: usize = 0;
     defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
         if (c) core.release(t);
@@ -468,6 +483,8 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
     var bound: [max_inputs]*Tensor = undefined;
     var copied: [max_inputs]bool = @splat(false);
     if (inputs.len > bound.len) return error.TensorShape;
+    if (bindingSlots(def, inputs, cfg.n_out) > metal.max_buffer_slots)
+        return core.refusing("a kernel launch binds more buffer slots than Metal allows", error.TensorUnsupported);
     var n_bound: usize = 0;
     defer for (bound[0..n_bound], copied[0..n_bound]) |t, c| {
         if (c) core.release(t);
@@ -874,4 +891,36 @@ test "kernel: Def.create ignores commented shape tokens and Def.destroy frees cl
     );
     defer def.destroy();
     try testing.expectEqual([3]bool{ false, false, false }, def.shape_infos[0]);
+}
+
+test "kernel: launch and launchInPlace refuse binding counts past Metal buffer slot capacity" {
+    try mlx.requireGpu();
+    // 8 1-D inputs each referencing _shape, _strides, _ndim (4 slots each = 32) + 1 output = 33 slots > 31.
+    const names = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7" };
+    const src =
+        \\out[0] = a0[0] + a1[0] + a2[0] + a3[0] + a4[0] + a5[0] + a6[0] + a7[0]
+        \\  + a0_shape[0] + a0_strides[0] + a0_ndim
+        \\  + a1_shape[0] + a1_strides[0] + a1_ndim
+        \\  + a2_shape[0] + a2_strides[0] + a2_ndim
+        \\  + a3_shape[0] + a3_strides[0] + a3_ndim
+        \\  + a4_shape[0] + a4_strides[0] + a4_ndim
+        \\  + a5_shape[0] + a5_strides[0] + a5_ndim
+        \\  + a6_shape[0] + a6_strides[0] + a6_ndim
+        \\  + a7_shape[0] + a7_strides[0] + a7_ndim;
+    ;
+    const def = try Def.create("sushi_over_slots_probe", &names, &.{"out"}, src, "", true, false);
+    defer def.destroy();
+
+    const x = try floats(&.{1.0});
+    defer core.release(x);
+    const ins = [_]*Tensor{ x, x, x, x, x, x, x, x };
+    var cfg: Config = .{};
+    try oneOutput(&cfg, 1);
+    var out: [1]*Tensor = undefined;
+    try testing.expectError(error.TensorUnsupported, launch(def, &ins, &cfg, &out));
+
+    const dst = try floats(&.{0.0});
+    defer core.release(dst);
+    var dsts = [_]*Tensor{dst};
+    try testing.expectError(error.TensorUnsupported, launchInPlace(def, &ins, &cfg, &dsts));
 }

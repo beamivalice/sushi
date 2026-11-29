@@ -613,6 +613,13 @@ fn headRowsFixed(buf: mlx.mlx_array, rows: usize, s: mlx.mlx_stream) !mlx.mlx_ar
 /// `value` written over the fixed ring block `buf` from element 0 in place. Reallocates only on
 /// shape/dtype mismatch or when null.
 pub fn writeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, full: []const c_int, s: mlx.mlx_stream) !void {
+    if (value.ctx == null) return error.TensorShape;
+    const sh = mlx.getShape(value);
+    const start: [4]c_int = @splat(0);
+    if (sh.len != full.len or sh.len > start.len) return error.TensorShape;
+    for (sh, full) |d, f| {
+        if (d < 0 or f < 0 or d > f) return error.TensorShape;
+    }
     const dt = mlx.mlx_array_dtype(value);
     if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
         _ = mlx.mlx_array_free(b);
@@ -621,8 +628,7 @@ pub fn writeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, full: []const c_in
     if (buf.* == null) {
         buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
     }
-    const sh = mlx.getShape(value);
-    const start: [4]c_int = @splat(0);
+    if (mlx.mlx_array_size(value) == 0) return;
     const next = blk: {
         var up = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(up);
@@ -636,8 +642,12 @@ pub fn writeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, full: []const c_in
 /// Copies `value` into the first `size(value)` elements of `[>= cap_elems, 1]` ring owner `buf`
 /// and returns a zero-copy view reshaped to `value`'s exact shape.
 pub fn storeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, cap_elems: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (value.ctx == null) return error.TensorShape;
+    if (cap_elems < 0) return error.TensorShape;
     const sh = mlx.getShape(value);
-    const n: c_int = @intCast(mlx.mlx_array_size(value));
+    const n_usize = mlx.mlx_array_size(value);
+    if (n_usize > std.math.maxInt(c_int)) return error.TensorShape;
+    const n: c_int = @intCast(n_usize);
     const target_cap = @max(cap_elems, n);
     const dt = mlx.mlx_array_dtype(value);
     if (buf.*) |b| {
@@ -648,6 +658,16 @@ pub fn storeFixed(buf: *?mlx.mlx_array, value: mlx.mlx_array, cap_elems: c_int, 
         }
     }
     const actual_cap = if (buf.*) |b| mlx.getShape(b)[0] else target_cap;
+    if (n == 0) {
+        if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(&.{ actual_cap, 1 }, dt, s)).array;
+        const head = try headRowsFixed(buf.*.?, 0, s);
+        if (sh.len == 2 and sh[1] == 1) return head;
+        defer _ = mlx.mlx_array_free(head);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_reshape(&out, head, sh.ptr, sh.len, s));
+        return out;
+    }
     var cont = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cont);
     try mlx.check(mlx.mlx_contiguous(&cont, value, false, s));
@@ -1915,4 +1935,66 @@ test "SSMCheckpoint.release marks 0-byte checkpoints as released and shareSsmChe
     var shared = try shareSsmCheckpoint(testing.allocator, &cp);
     defer shared.deinit(testing.allocator);
     try testing.expect(shared.isReleased());
+}
+
+test "ssm_cache writeFixed and storeFixed reject null, bad rank/extents, negative cap, and handle zero-size tensors" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var buf: ?mlx.mlx_array = null;
+    defer if (buf) |b| {
+        _ = mlx.mlx_array_free(b);
+    };
+
+    // Null arrays must be refused before any MLX dtype/shape access.
+    try testing.expectError(error.TensorShape, writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
+    try testing.expectError(error.TensorShape, storeFixed(&buf, .{ .ctx = null }, 8, cpu));
+
+    // Rank > 4 must be refused rather than slicing past `start: [4]c_int`.
+    const v5_data = [_]f32{1.0};
+    const v5 = mlx.mlx_array_new_data(&v5_data, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, .float32);
+    defer _ = mlx.mlx_array_free(v5);
+    try testing.expectError(error.TensorShape, writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
+
+    // Rank mismatch (`sh.len != full.len`), extent overflow (`d > f`), and negative extents must be refused.
+    const v2_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const v2 = mlx.mlx_array_new_data(&v2_data, &[_]c_int{ 3, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v2);
+    try testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
+    try testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
+    try testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
+    try testing.expectError(error.TensorShape, storeFixed(&buf, v2, -1, cpu));
+
+    // Zero-size tensor allocates/matches the fixed buffer cleanly without issuing a zero-extent write.
+    var z = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z);
+    try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 0, 2 }, 2, .float32, cpu));
+    try writeFixed(&buf, z, &.{ 3, 2 }, cpu);
+    try testing.expect(buf != null);
+
+    var sbuf: ?mlx.mlx_array = null;
+    defer if (sbuf) |b| {
+        _ = mlx.mlx_array_free(b);
+    };
+    const view = try storeFixed(&sbuf, z, 8, cpu);
+    defer _ = mlx.mlx_array_free(view);
+    try testing.expect(sbuf != null);
+    try testing.expectEqualSlices(c_int, &.{ 8, 1 }, mlx.getShape(sbuf.?));
+    try testing.expectEqualSlices(c_int, &.{ 0, 2 }, mlx.getShape(view));
+
+    var sbuf0: ?mlx.mlx_array = null;
+    defer if (sbuf0) |b| {
+        _ = mlx.mlx_array_free(b);
+    };
+    const view0 = try storeFixed(&sbuf0, z, 0, cpu);
+    defer _ = mlx.mlx_array_free(view0);
+    try testing.expect(sbuf0 != null);
+    try testing.expectEqualSlices(c_int, &.{ 0, 1 }, mlx.getShape(sbuf0.?));
+    try testing.expectEqualSlices(c_int, &.{ 0, 2 }, mlx.getShape(view0));
+
+    var z1 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z1);
+    try mlx.check(mlx.mlx_zeros(&z1, &[_]c_int{ 0, 1 }, 2, .float32, cpu));
+    const view1 = try storeFixed(&sbuf, z1, 8, cpu);
+    defer _ = mlx.mlx_array_free(view1);
+    try testing.expectEqualSlices(c_int, &.{ 0, 1 }, mlx.getShape(view1));
 }

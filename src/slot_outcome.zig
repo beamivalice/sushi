@@ -397,6 +397,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.
     if (slot.legacy_gen) |*g| {
+        if (slot.stop_token == null) slot.stop_token = g.stop_token;
         finishSpec(slot, g);
         // The arch meters ride the same seam: the SERVE path finalizes here, so
         // wiring it only beside generate.zig's own logSpecStats() calls (the
@@ -1149,4 +1150,56 @@ test "[stop] names the token that ended the turn" {
     try testing.expectEqualStrings("eos", stopKind(248046, &.{ 248046, 248044 }, null));
     try testing.expectEqualStrings("tool-choice-none", stopKind(151657, &.{ 248046, 151657 }, &.{248046}));
     try testing.expectEqualStrings("pad-run", stopKind(0, &.{248046}, &.{248046}));
+}
+
+test "finishSlot propagates generator stop_token when slot.stop_token is null and preserves an existing one" {
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    var xfm: @import("trunk.zig").Trunk = undefined;
+    xfm.spec = .{};
+    var model: LoadedModel = undefined;
+    model.id = "test";
+    model.path = "";
+    model.config = null;
+    model.handle = null;
+    model.prefix_cache = null;
+    model.tokenizer = null;
+    var eos = [_]u32{248046};
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
+    gen.drafter_on = false;
+    gen.mtp = null;
+    gen.dflash = null;
+    gen.mtp_attempted = 0;
+    gen.mtp_lookup_rounds = 0;
+    gen.dflash_attempted = 0;
+    gen.stop_token = 248046;
+
+    // 1. Null slot.stop_token adopts g.stop_token (e.g. DFlash / MTP stop on next tick's checkStop).
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.eos_token_ids = &eos;
+    slot.completion_tokens = 4;
+    slot.stop_token = null;
+    gen.ctx = slot.ctx;
+    gen.ctx.arch_ctx = .{};
+    slot.legacy_gen = gen;
+    finishSlot(&sch, &slot, "stop");
+    try testing.expectEqual(@as(?u32, 248046), slot.stop_token);
+    try testing.expect(slot.finished);
+    try testing.expectEqualStrings("stop", slot.finish_reason);
+
+    // 2. Existing non-null slot.stop_token is preserved.
+    var slot2 = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot2.bindCtxForTest();
+    slot2.eos_token_ids = &eos;
+    slot2.completion_tokens = 4;
+    slot2.stop_token = 99;
+    gen.ctx = slot2.ctx;
+    gen.ctx.arch_ctx = .{};
+    slot2.legacy_gen = gen;
+    finishSlot(&sch, &slot2, "stop");
+    try testing.expectEqual(@as(?u32, 99), slot2.stop_token);
 }
