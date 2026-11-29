@@ -1948,13 +1948,16 @@ pub fn qsaAppendPooled(self: *Trunk, entry: *SSMCacheEntry, new3: mlx.mlx_array,
                 entry.qsa_pooled_blocks = 0;
             }
         } else {
-            entry.qsa_pooled_buf.deinit();
-            entry.qsa_pooled_buf = .none;
-            entry.qsa_pooled_blocks = 0;
             if (nb_cached > 0 and entry.qsa_pooled.ctx != null) {
                 const seed_ratio: usize = @max(@as(usize, @intCast(entry.qsa_ratio)), 1);
-                entry.qsa_pooled_buf = try seedCapBuf(s, entry.qsa_pooled, 1, entry.qsa_reserve_rows / seed_ratio);
+                const seeded = try seedCapBuf(s, entry.qsa_pooled, 1, entry.qsa_reserve_rows / seed_ratio);
+                entry.qsa_pooled_buf.deinit();
+                entry.qsa_pooled_buf = seeded;
                 entry.qsa_pooled_blocks = nb_cached;
+            } else {
+                entry.qsa_pooled_buf.deinit();
+                entry.qsa_pooled_buf = .none;
+                entry.qsa_pooled_blocks = 0;
             }
         }
     }
@@ -2222,4 +2225,140 @@ test "qsaBatchedAttn: allocation failure after views does not deinit uninitializ
     const slots = [_]*ForwardCtx{&slot};
 
     try testing.expectError(error.OutOfMemory, qsaBatchedAttn(xfm, &ctx, &slots, dummy, 0, 1, 1.0));
+}
+
+test "VerifyRollback: restoring after a verify ring swap preserves qsa_key_buf contents for qsaResliceToKeep" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const qwen4_store = @import("qwen4_store.zig");
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = testing.allocator;
+    xfm.s = s;
+    xfm.config.num_hidden_layers = 1;
+    xfm.config.indexer_compress_ratio = 32;
+    xfm.config.indexer_head_dim = 8;
+    xfm.config.indexer_n_heads = 2;
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    var entries = [_]SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false }};
+    defer qwen4_qsa_state.ssmFreeQsaState(&entries[0]);
+    entries[0].qsa_ratio = 32;
+    entries[0].qsa_reserve_rows = 512;
+    entries[0].qsa_end_rows = 512;
+
+    // Pre-allocate fixed QSA ring buffers (primary + alt) as a Cooler load does.
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qwen4_store.ensureQsaLayerFixed(&entries[0], 1, 8, 2, 32, 512, &xfm.config, true, s);
+    }
+    try testing.expect(entries[0].qsa_key_buf.array.ctx != null);
+    try testing.expect(entries[0].qsa_key_alt.array.ctx != null);
+
+    // Seed 256 distinct raw key rows: row r filled with f32(r + 1).
+    const hd: usize = 8;
+    const n_init: usize = @intCast(QSA_RING_ROWS);
+    const init_vals = try testing.allocator.alloc(f32, n_init * hd);
+    defer testing.allocator.free(init_vals);
+    for (0..n_init) |r| {
+        const v: f32 = @floatFromInt(r + 1);
+        for (0..hd) |c| init_vals[r * hd + c] = v;
+    }
+    const k_init_f32 = try mlx.newData(init_vals.ptr, &[_]c_int{ 1, @intCast(n_init), @intCast(hd) }, .float32);
+    defer _ = mlx.mlx_array_free(k_init_f32);
+    var k_init = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_init);
+    try mlx.check(mlx.mlx_astype(&k_init, k_init_f32, .bfloat16, s));
+
+    // Seed 8 pooled blocks matching the 256 rows so `VerifyRollback` takes the `reslice_buf` fast path.
+    const n_blks: usize = n_init / 32;
+    var p_vals: [n_blks * hd]f32 = undefined;
+    for (0..n_blks) |b| {
+        const v: f32 = @floatFromInt(b + 10);
+        for (0..hd) |c| p_vals[b * hd + c] = v;
+    }
+    const p_init_f32 = try mlx.newData(&p_vals, &[_]c_int{ 1, @intCast(n_blks), @intCast(hd) }, .float32);
+    defer _ = mlx.mlx_array_free(p_init_f32);
+    var p_init = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(p_init);
+    try mlx.check(mlx.mlx_astype(&p_init, p_init_f32, .bfloat16, s));
+
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qsaAppendKeys(&xfm, &entries[0], k_init, 0);
+        try qsaAppendPooled(&xfm, &entries[0], p_init, 0);
+        entries[0].qsa_hist_rows = @intCast(n_init);
+    }
+
+    var off: usize = n_init;
+    var ctx: ForwardCtx = .{
+        .cache = &cache,
+        .moe_seq_offset = &off,
+        .ssm_entries = &entries,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+
+    // Capture rollback snapshot (holds a view into qsa_key_buf, making it non-sole).
+    var rb = try Trunk.VerifyRollback.capture(&xfm, &ctx);
+    defer rb.deinit();
+
+    // Simulate verify appending 4 rows (triggers ring shift + swap to qsa_key_alt).
+    const n_ver: usize = 4;
+    var ver_vals: [n_ver * hd]f32 = undefined;
+    for (0..n_ver) |r| {
+        const v: f32 = @floatFromInt(1000 + r);
+        for (0..hd) |c| ver_vals[r * hd + c] = v;
+    }
+    const k_ver_f32 = try mlx.newData(&ver_vals, &[_]c_int{ 1, @intCast(n_ver), @intCast(hd) }, .float32);
+    defer _ = mlx.mlx_array_free(k_ver_f32);
+    var k_ver = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(k_ver);
+    try mlx.check(mlx.mlx_astype(&k_ver, k_ver_f32, .bfloat16, s));
+
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try qsaAppendKeys(&xfm, &entries[0], k_ver, @intCast(n_init));
+        entries[0].qsa_hist_rows = @intCast(n_init + n_ver);
+    }
+
+    // Roll back verify completely (0 accepted).
+    rb.restore();
+    try testing.expectEqual(@as(c_int, @intCast(n_blks)), entries[0].qsa_pooled_blocks);
+    try testing.expect(entries[0].qsa_pooled.ctx != null);
+
+    // Downstream qsaResliceToKeep slices entry.qsa_key_buf: must still hold rows [1..256], NOT shifted [5..256, 1000..1003].
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try testing.expect(try qwen4_qsa_state.qsaResliceToKeep(&entries[0], @intCast(n_init), s));
+    }
+    var out_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(out_f32);
+    try mlx.check(mlx.mlx_astype(&out_f32, entries[0].aux_state, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(out_f32));
+    const got = mlx.mlx_array_data_float32(out_f32).?[0 .. n_init * hd];
+    try testing.expectApproxEqAbs(@as(f32, 1.0), got[0], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, @floatFromInt(n_init)), got[(n_init - 1) * hd], 0.01);
+
+    // `ssmFreeQsaState` must also release `qsa_key_alt` and `qsa_pooled_alt` (no VRAM leak on teardown).
+    qwen4_qsa_state.ssmFreeQsaState(&entries[0]);
+    try testing.expect(entries[0].qsa_key_buf.array.ctx == null);
+    try testing.expect(entries[0].qsa_key_alt.array.ctx == null);
+    try testing.expect(entries[0].qsa_pooled_buf.array.ctx == null);
+    try testing.expect(entries[0].qsa_pooled_alt.array.ctx == null);
 }
