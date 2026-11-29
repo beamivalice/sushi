@@ -853,3 +853,83 @@ test "hy4 ledger: a cold prompt that spans chunks reports the whole prompt proce
         }
     }.run);
 }
+
+test "hy4 ledger: restoreEnd resets a taken deep seat on lookup miss before dropping parked and pre-forward cancel leaves parked zero (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const l = h.ld.config.static_ledger.?;
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const budget = l.budget();
+    defer l.setBudget(budget);
+
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const scheduler = Served.scheduler;
+
+    // 1. Park a deep state on every seat (prompt 40 tokens + deep reserve > short request's bill)
+    // so short Request B must take LRU deep Seat 0.
+    const prompt_a = ids[0..@min(ids.len, 40)];
+    for (0..m.seats.len) |si| {
+        var p_buf: [40]u32 = undefined;
+        @memcpy(p_buf[0..prompt_a.len], prompt_a);
+        p_buf[0] = (prompt_a[0] + @as(u32, @intCast(si * 3))) % @as(u32, @intCast(m.config.vocab));
+        const slot_a = try pendingSlot(&sv, p_buf[0..prompt_a.len], 64, null);
+        defer ended(&sv, slot_a);
+        try scheduler.runPrefill(&sv.sch, slot_a);
+    }
+    {
+        const turn = hy4_contract.openTurn(h.ld.h, &h.ld.config);
+        defer turn.end();
+        const lent = m.lend(&m.seats[0].req);
+        defer lent.end();
+        try m.reserveFor(65536);
+    }
+    static_bill.syncParked(sv.entry);
+    const deep_seat0_bytes = m.seats[0].req.residentBytes();
+    const parked_before = l.of(.parked);
+    const parked_other = parked_before -| deep_seat0_bytes;
+    try testing.expect(m.seats[0].req.pos >= prompt_a.len);
+    try testing.expect(deep_seat0_bytes > 0);
+    _ = hc;
+
+    // 2. Submit a short unrelated Request B (guaranteed miss): test restoreEnd on slot.cache.step == 0
+    // leaving stale deep state bound, then pre-forward cancel under a tight budget.
+    var prompt_b: [8]u32 = undefined;
+    for (&prompt_b, 0..) |*t, i| t.* = (prompt_a[0] + 19 + @as(u32, @intCast(i))) % @as(u32, @intCast(m.config.vocab));
+    const slot_b = try pendingSlot(&sv, &prompt_b, 4, null);
+    defer ended(&sv, slot_b);
+
+    try static_bill.admit(slot_b);
+    const b_bill = slot_b.ledger.?.state();
+    errdefer std.debug.print("hy4 setup: deep={d} b_bill={d}\n", .{ deep_seat0_bytes, b_bill });
+    try testing.expect(deep_seat0_bytes > b_bill);
+
+    const turn = hy4_contract.openTurn(h.ld.h, &h.ld.config);
+    defer turn.end();
+    _ = sched.restoreTarget(slot_b, xfm) orelse return error.TestUnexpectedResult;
+    // Simulate a lookup miss/failure that leaves `slot_b.cache.step == 0` without calling `rec.reset()`
+    // (as `rollbackLive` miss before `rec.reset()`, or `target_cache.truncate` error in `lookupImpl`).
+    sched.restoreEnd(slot_b, xfm);
+
+    try testing.expectEqual(@as(usize, 0), slot_b.cache.step);
+    const req_b = slot_b.request.?.as(.hy4flash).?;
+    errdefer std.debug.print("hy4 restoreEnd miss: pos={d} resident={d} bill={d} deep={d} parked={d} other={d}\n", .{ req_b.pos, req_b.residentBytes(), b_bill, deep_seat0_bytes, l.of(.parked), parked_other });
+    try testing.expectEqual(@as(usize, 0), req_b.pos);
+    try testing.expectEqual(@as(u64, 0), req_b.residentBytes());
+    try testing.expect(req_b.residentBytes() <= b_bill);
+    try testing.expectEqual(parked_other, l.of(.parked));
+
+    // 3. Cancel B before its first forward under a tight budget: must park nothing and stay within budget.
+    l.setBudget(l.committed());
+    scheduler.releaseRequestState(slot_b, "cancel before forward");
+    try testing.expectEqual(parked_other, l.of(.parked));
+    try testing.expectEqual(@as(usize, 0), m.seats[0].req.pos);
+    try testing.expectEqual(@as(u64, 0), m.seats[0].req.residentBytes());
+    try testing.expect(l.committed() <= l.budget());
+}

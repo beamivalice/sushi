@@ -1242,7 +1242,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   - **Parked seats are the ledger's `parked` line** at the bytes the pool holds for them (`dsv41_store.heldBytes`,
     each buffer at its size class: the rows as the request's end trimmed them, the rings, every point slot), plus the
     record's tokens. A record whose state a failed tick freed goes at the request's end (`dropOrphanRecord`). A taken seat
-    leaves the line once its lookup ends (`restoreEnd`), and its request's reservation covers it from there.
+    leaves the line once its lookup ends (`restoreEnd`), and its request's reservation covers it from there: on lookup miss (`step == 0`) `restoreEnd` resets stale deep state and drops any orphan seat record before `syncParked`, on hit/rollback it cuts oversized `Rows` to this request's bill via `reserveRequest`, and `Request.parkSeat`/`park` drop unrun `st.n == 0` states rather than parking them.
   - **Admission that needs room releases seats** least recently used first and the waiting prompt's own last, until
     its shortfall is covered (`releaseSeats`): each record reaches SSD, then the state goes. A request weighed beside
     the seat it continues counts both until its lookup, so a prompt near the budget can give up its own seat and

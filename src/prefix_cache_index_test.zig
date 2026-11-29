@@ -156,7 +156,7 @@ test "HotPrefixCache: admission credits a retained entry only where the lookup w
         .ssm_bytes = 0,
     });
     const prompt = tokens ++ [_]u32{ 8, 9 };
-    const own: HotPrefixCache.RestoreKey = .{ .has_tools = false, .vision_key = 0xA1, .media_start = 3, .media_chain = &.{}, .quant_config = dense };
+    const own: HotPrefixCache.RestoreKey = .{ .has_tools = false, .vision_key = 0xA1, .media_start = 3, .media_chain = &.{}, .quant_config = dense, .require_ssm_checkpoint = false };
     try testing.expectEqual(@as(u64, tokens.len), cache.restoreEntry(&prompt, own).tokens);
     var other = own;
     other.has_tools = true;
@@ -186,9 +186,93 @@ test "HotPrefixCache: admission credits a retained entry only where the lookup w
         .ssm_checkpoints = null,
         .ssm_bytes = 0,
     });
-    const plain: HotPrefixCache.RestoreKey = .{ .has_tools = false, .vision_key = 0, .media_start = null, .media_chain = &.{}, .quant_config = dense };
+    const plain: HotPrefixCache.RestoreKey = .{ .has_tools = false, .vision_key = 0, .media_start = null, .media_chain = &.{}, .quant_config = dense, .require_ssm_checkpoint = false };
     try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&one_tok, plain).tokens);
     try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&.{}, plain).tokens);
+}
+
+test "HotPrefixCache: restoreEntry enforces hybrid checkpoint restorability for shed and terminal-only entries" {
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const hybrid_key: HotPrefixCache.RestoreKey = .{
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+        .media_chain = &.{},
+        .quant_config = dense,
+        .require_ssm_checkpoint = true,
+    };
+    const makeCp = struct {
+        fn build(alloc: std.mem.Allocator, positions: []const usize) ![]trunk_mod.SSMCheckpoint {
+            const cps = try alloc.alloc(trunk_mod.SSMCheckpoint, positions.len);
+            errdefer alloc.free(cps);
+            for (positions, 0..) |pos, i| {
+                const layers = try alloc.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+                layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+                cps[i] = .{ .pos = pos, .layers = layers };
+            }
+            return cps;
+        }
+    }.build;
+    const makeEntry = struct {
+        fn build(alloc: std.mem.Allocator, id: u64, toks: []const u32, cps: ?[]trunk_mod.SSMCheckpoint) !pc.Entry {
+            return .{
+                .id = id,
+                .tokens = try alloc.dupe(u32, toks),
+                .has_tools = false,
+                .snapshot = .{ .entries = try alloc.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = alloc, .config = dense },
+                .last_used = id,
+                .quant_config = dense,
+                .kv_bytes = 0,
+                .ssm_checkpoints = cps,
+                .ssm_bytes = 0,
+            };
+        }
+    }.build;
+
+    const base_toks = [_]u32{ 10, 20, 30, 40, 50, 60 };
+    const ext_prompt = base_toks ++ [_]u32{ 70, 80 };
+
+    // (a) Shed checkpoints (`ssm_checkpoints == null`): rejected for hybrid targets even on strict prefix match.
+    {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, try makeEntry(a, 1, &base_toks, null));
+        try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+        try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&base_toks, hybrid_key).tokens);
+    }
+
+    // (b) Full-length match (`e.tokens.len == prompt.len`) whose only checkpoint is terminal (`pos == prompt.len`):
+    // lookupImpl clamps `restore_cap = prompt.len - 1` and rejects it; strict longer prompt still credits it.
+    {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, try makeEntry(a, 2, &base_toks, try makeCp(a, &.{base_toks.len})));
+        try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&base_toks, hybrid_key).tokens);
+        const strict = cache.restoreEntry(&ext_prompt, hybrid_key);
+        try testing.expectEqual(@as(u64, 2), strict.id);
+        try testing.expectEqual(@as(u64, base_toks.len), strict.tokens);
+    }
+
+    // (c) Full-length match WITH an earlier checkpoint (`pos < prompt.len`) IS restorable and credited whole.
+    {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        try cache.entries.append(a, try makeEntry(a, 3, &base_toks, try makeCp(a, &.{ base_toks.len - 2, base_toks.len })));
+        const hit = cache.restoreEntry(&base_toks, hybrid_key);
+        try testing.expectEqual(@as(u64, 3), hit.id);
+        try testing.expectEqual(@as(u64, base_toks.len), hit.tokens);
+    }
+
+    // (d) A longer partial entry that lookupImpl picks over a shorter whole-prefix entry earns no credit for the shorter entry.
+    {
+        var cache = HotPrefixCache.init(a, 4);
+        defer cache.deinit();
+        const longer_partial = base_toks ++ [_]u32{ 70, 999 };
+        try cache.entries.append(a, try makeEntry(a, 4, &base_toks, try makeCp(a, &.{base_toks.len})));
+        try cache.entries.append(a, try makeEntry(a, 5, &longer_partial, try makeCp(a, &.{base_toks.len + 1})));
+        try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+    }
 }
 
 test "HotPrefixCache: restore clamps an inflated snapshot to the matched length (sliding mask crash)" {

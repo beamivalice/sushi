@@ -943,7 +943,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   rolls it back to a live point, with no read.
   - A seat parks its request's reserve as it stands, so a turn's end copies no row. The next turn's request grows or
     cuts it to its own reach before its lookup and again after it (`reserveRequest` in `restoreTarget` and
-    `restoreEnd`: a state that stood past the request's end is rolled back by the lookup first).
+    `restoreEnd`: on lookup miss or early error `step == 0`, `restoreEnd` calls `m.reset()` before `syncParked` so stale deep buffers stay freed; on hit/rollback it cuts stores to the request's bill, on served and one-row loads alike).
   - Parked seats are the ledger's `parked` line at the buffers they hold (`requestHeldBytes`, `hy4_prefix.parkedBytes`).
     A taken seat leaves the line once its lookup ends (`restoreEnd`).
   - Admission that needs room first cuts each parked seat's stores back to the rows they hold (`trimSeat`), which

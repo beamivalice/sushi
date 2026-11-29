@@ -2066,45 +2066,43 @@ pub const Scheduler = struct {
                 else
                     try model_load.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
                 const load_vision = model_load.coldLoadVision(owned.config, true);
-                const plan = if (settings_choice.mode == .total_memory) plan_blk: {
-                    const pack = model_load.packFromGeometry(&geom, owned.config, assistant_bytes);
-                    const solved = try model_load.solveMemoryBudgetForPack(&pack, settings_choice.bytes, load_vision, 0, mtp.on);
-                    switch (solved) {
-                        .too_small => |ts| {
-                            const src: bills.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
-                            var text_buf: [640]u8 = undefined;
-                            if (ts.below_vision) {
-                                const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
-                                log.err("{s}\n", .{text});
-                                rep.record(text);
-                                return error.SsdBudgetBelowVision;
-                            }
-                            const text = bills.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
-                                .min_tenths = ts.min_tenths,
-                                .total_need_bytes = ts.floor.total_need_bytes,
-                                .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
-                                .cache_floor_bytes = ts.floor.cache_bytes,
-                                .serving_bytes = ts.floor.serving_bytes,
-                            }, src, false);
-                            log.err("{s}\n", .{text});
-                            rep.record(text);
-                            return error.SsdBudgetBelowResident;
-                        },
-                        .fits => |ev| break :plan_blk ev.plan,
+                const pack = model_load.packFromGeometry(&geom, owned.config, assistant_bytes);
+                const gate_budget: model_load.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
+                    settings_choice
+                else
+                    .{ .bytes = model_load.ramDefaultFromGeometry(self.io, owned.config, &geom, model_load.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                const gate_solved = model_load.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
+                    if (e == error.SsdBudgetBelowResident) {
+                        var text_buf: [512]u8 = undefined;
+                        const text = model_load.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
                     }
-                } else plan_blk: {
-                    const gate_budget: model_load.SsdBudgetChoice = if (settings_budget > 0) settings_choice else .{ .bytes = model_load.ramDefaultFromGeometry(self.io, owned.config, &geom, model_load.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
-                    break :plan_blk model_load.planFromGeometry(&geom, owned.config, gate_budget.bytes, load_vision, assistant_bytes, true) catch |e| {
-                        if (e == error.SsdBudgetBelowResident) {
-                            var text_buf: [512]u8 = undefined;
-                            const text = model_load.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
+                    return e;
+                };
+                switch (gate_solved) {
+                    .too_small => |ts| {
+                        const src: bills.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
+                        var text_buf: [640]u8 = undefined;
+                        if (ts.below_vision) {
+                            const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
                             log.err("{s}\n", .{text});
                             rep.record(text);
+                            return error.SsdBudgetBelowVision;
                         }
-                        return e;
-                    };
-                };
-                break :blk model_load.streamedLoadRequirementBytes(plan.split.trunk +| plan.split.mtp +| plan.split.vision, plan.cache.cache_bytes, model_load.loadStagingBytes(owned.config, model_load.billedFillPeakBytes(owned.config, plan.cache.prefill_peak_bytes), plan.cache.workspace_bytes), plan.cache.bounce_bytes, model_load.warmNeedBytes(owned.config));
+                        const text = bills.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
+                            .min_tenths = ts.min_tenths,
+                            .total_need_bytes = ts.floor.total_need_bytes,
+                            .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
+                            .cache_floor_bytes = ts.floor.cache_bytes,
+                            .serving_bytes = ts.floor.serving_bytes,
+                        }, src, false);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
+                        return error.SsdBudgetBelowResident;
+                    },
+                    .gate_bytes => |bytes| break :blk bytes,
+                }
             } else if (try sched.coldLoadBill(.{
                 .io = self.io,
                 .allocator = self.allocator,
@@ -3569,8 +3567,12 @@ pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
 /// (finished, errored or cancelled) releases its reserved target state before the next
 /// admission read, not when its connection thread completes it. A request on a load's ledger parks what its state
 /// holds here too: its connection thread completes it after the next request may run.
+pub fn releaseNativeStateWith(slot: *Slot, reason: []const u8) void {
+    releaseRequestState(slot, reason);
+}
+
 pub fn releaseNativeState(slot: *Slot) void {
-    releaseRequestState(slot, "slot release");
+    releaseNativeStateWith(slot, "slot release");
 }
 
 /// Caller holds `queue_mu`; inference thread only (it owns the slots' arrays).

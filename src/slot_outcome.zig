@@ -22,7 +22,7 @@ const Slot = scheduler_mod.Slot;
 const commitSlotIfApplicable = scheduler_mod.commitSlotIfApplicable;
 const expectOutcomes = scheduler_mod.expectOutcomes;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
-const releaseNativeState = scheduler_mod.releaseNativeState;
+const releaseNativeStateWith = scheduler_mod.releaseNativeStateWith;
 const specTickMode = sched_policy.specTickMode;
 
 /// Phase A6: finalize a slot. Commits to hot prefix cache (if applicable)
@@ -419,10 +419,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     if (slot.completion_tokens <= 2) logShortGen(slot, reason);
     if (latched == null) logStop(slot, reason);
     commitSlotIfApplicable(sch, slot);
-    // Restore by move: a slot that ended without committing still holds its checkout, and
-    // the record now describes bytes that die with `slot.cache`. Above every early return.
-    if (slot.model.prefix_cache) |*hc| hc.releaseCheckout(@intFromPtr(slot), reason);
-    releaseNativeState(slot);
+    // Restore by move + native state + ledger release in one sequence so checkout release is tracked by `releaseRequestState`.
+    releaseNativeStateWith(slot, reason);
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.
@@ -1200,4 +1198,51 @@ test "a finished slot's stop token is its generator's: a stop a round recorded o
     try testing.expectEqual(@as(?u32, 248046), slot.stopToken());
     try testing.expect(slot.finished);
     try testing.expectEqualStrings("stop", slot.finish_reason);
+}
+
+test "finishSlot with slot.ledger == null releases checkout and updates ledger.parked solely through releaseRequestState" {
+    const ledger_mod = @import("ledger.zig");
+    const trunk = @import("trunk.zig");
+    const model_mod = @import("model.zig");
+
+    var led: ledger_mod.Ledger = .{};
+    led.setBudget(1 << 30);
+    _ = led.setLine(.parked, 0);
+
+    var cfg: model_mod.ModelConfig = .{};
+    cfg.static_ledger = &led;
+
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    var model: LoadedModel = undefined;
+    model.id = "test-checkout-finish";
+    model.path = "";
+    model.config = &cfg;
+    model.handle = null;
+    model.tokenizer = null;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer model.prefix_cache.?.deinit();
+
+    const hc = &model.prefix_cache.?;
+    try hc.entries.append(testing.allocator, .{
+        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try testing.allocator.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = trunk.KVQuantConfig.dense,
+        .kv_bytes = 64 * 1024,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.ledger = null;
+    slot.request = null;
+    slot.completion_tokens = 4;
+    prefix_cache_mod.HotPrefixCache.beginCheckout(&hc.entries.items[0], @intFromPtr(&slot), .whole);
+
+    finishSlot(&sch, &slot, "cancelled");
+    try testing.expect(hc.entries.items[0].checkout == null);
+    try testing.expectEqual(@as(u64, 64 * 1024), led.of(.parked));
 }

@@ -311,7 +311,15 @@ pub fn capWaitLine(buf: []u8, c: sched_policy.AdmitCand, cands: []const sched_po
 
 /// What `s` shares with a retained entry for the lookup to restore from it: the key its own lookup will ask with.
 fn restoreKey(s: *const Slot) @import("prefix_cache_index.zig").RestoreKey {
-    return .{ .has_tools = s.has_tools, .vision_key = s.vision_key, .media_start = s.media_start, .media_chain = s.media_chain, .quant_config = s.cache.config };
+    const require_ssm_checkpoint = s.ssm_entries != null or (if (s.model.config) |c| @import("arch/prefix.zig").ownsState(c) else false);
+    return .{
+        .has_tools = s.has_tools,
+        .vision_key = s.vision_key,
+        .media_start = s.media_start,
+        .media_chain = s.media_chain,
+        .quant_config = s.cache.config,
+        .require_ssm_checkpoint = require_ssm_checkpoint,
+    };
 }
 
 /// `queue_mu` held: this tick's admits and refusals from `sch.pending`, under each model's `max_concurrent` and
@@ -1593,4 +1601,72 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     sch.pending.clearRetainingCapacity();
     try sch.pending.append(a, &cand_other);
     try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
+}
+
+test "hybrid admission neither credits nor protects an entry with shed checkpoints or only a terminal checkpoint" {
+    const a = testing.allocator;
+    const ssm_cache = @import("ssm_cache.zig");
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.max_kv_tokens = 120;
+    var dummy_ssm: [0]trunk.SSMCacheEntry = .{};
+
+    // (a) Hybrid slot vs matching prefix entry whose `ssm_checkpoints == null` (shed under pressure):
+    // lookupImpl rejects it, so admission must not credit or protect it (must evict it to admit).
+    {
+        var model: model_registry_mod.LoadedModel = undefined;
+        const hc = kvCapModel(&cfg, &model);
+        defer model.prefix_cache.?.deinit();
+        var prompt: [60]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast(i + 1);
+        try hc.entries.append(a, try admissionTestEntry(a, prompt[0..50], 1));
+        hc.entries.items[0].id = 1;
+        hc.entries.items[0].ssm_checkpoints = null;
+
+        var slot = kvCapSlot(&model, &prompt, 60, 0);
+        slot.ssm_entries = &dummy_ssm;
+        var sch = submitTestScheduler(a, 8);
+        defer sch.pending.deinit(a);
+        defer sch.decoding.deinit(a);
+        defer sch.cleanup_queue.deinit(a);
+        defer sch.prefilling.deinit(a);
+        try sch.pending.append(a, &slot);
+        var planned: [16]*Slot = undefined;
+        var refused: [16]*Slot = undefined;
+        const tick = admitWithinCaps(&sch, &planned, &refused);
+        try testing.expectEqual(@as(usize, 1), tick.admits);
+        // Without credit: retained (50) + reservation (120) > 120 -> entry MUST be evicted.
+        try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    }
+
+    // (b) Hybrid slot vs full-length match whose only checkpoint is terminal (`pos == prompt.len`):
+    // lookupImpl clamps `restore_cap = prompt.len - 1` and rejects it, so admission must evict it too.
+    {
+        var model: model_registry_mod.LoadedModel = undefined;
+        const hc = kvCapModel(&cfg, &model);
+        defer model.prefix_cache.?.deinit();
+        var prompt: [60]u32 = undefined;
+        for (&prompt, 0..) |*t, i| t.* = @intCast(i + 100);
+        var entry = try admissionTestEntry(a, &prompt, 1);
+        entry.id = 2;
+        const cps = try a.alloc(ssm_cache.SSMCheckpoint, 1);
+        const layers = try a.alloc(ssm_cache.SSMCacheEntrySnapshot, 1);
+        layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+        cps[0] = .{ .pos = prompt.len, .layers = layers };
+        entry.ssm_checkpoints = cps;
+        try hc.entries.append(a, entry);
+
+        var slot = kvCapSlot(&model, &prompt, 60, 0);
+        slot.ssm_entries = &dummy_ssm;
+        var sch = submitTestScheduler(a, 8);
+        defer sch.pending.deinit(a);
+        defer sch.decoding.deinit(a);
+        defer sch.cleanup_queue.deinit(a);
+        defer sch.prefilling.deinit(a);
+        try sch.pending.append(a, &slot);
+        var planned: [16]*Slot = undefined;
+        var refused: [16]*Slot = undefined;
+        const tick = admitWithinCaps(&sch, &planned, &refused);
+        try testing.expectEqual(@as(usize, 1), tick.admits);
+        try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    }
 }

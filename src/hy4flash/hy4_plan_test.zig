@@ -2157,3 +2157,127 @@ test "hy4 plan: cached plan envelope matches cold probe bit-for-bit and runs for
         try testing.expectEqualSlices(f32, cold_logits, raw);
     }
 }
+
+test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per layer/batch and survive live groupCount == 1 without WideFull (HY4_STQ_TINY)" {
+    hy4_held.releaseHeld();
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+
+    var wide_need_3: u64 = 0;
+    var wide_need_4: u64 = 0;
+
+    // 1. Wide prefill (64 rows > DECODE_ROWS_MAX) with 3 slots (max_groups=3) vs 4 slots (max_groups=2):
+    // hostPicks and per-batch eval must reclaim host-ring bytes across layers and batches, keeping peak host
+    // ring strictly below the unreclaimed sum and independent of max_groups.
+    inline for (.{ .{ 400_000, 3 }, .{ 600_000, 4 } }) |cfg| {
+        var ld: contract.Load = undefined;
+        try ld.openLight(StreamedCache(cfg[0]), dir, true);
+        defer _ = ld.close();
+        const turn = hy4_contract.openTurn(ld.h, &ld.config);
+        defer turn.end();
+        defer @import("../arch/sched.zig").endRequest(&ld.config);
+
+        const m = ld.xfm.arch_state.hy4flash.model.?;
+        const engine = m.experts.?;
+        try testing.expectEqual(@as(u16, cfg[1]), engine.slotsPerLayer());
+        try testing.expectEqual(@as(usize, 0), engine.grouped_union.len);
+
+        var passes = try hy4_plan.recordChecked(m, a, .{ .rows = 64, .readout = .last, .keep_hidden = false, .kv = m.req().kv, .n = 0, .phase = .wide }, 96);
+        defer passes.deinit();
+        var host_sum: u64 = 0;
+        for (passes.traces[0].asks) |ak| if (ak.host and !ak.external) {
+            host_sum += std.mem.alignForward(u64, @max(ak.bytes, 1), 256);
+        };
+        const nd = try plan.region.needWithGuard(a, &passes.traces[0], 256, 256);
+        try testing.expect(nd.host < host_sum);
+        if (cfg[1] == 3) wide_need_3 = nd.host else wide_need_4 = nd.host;
+    }
+    try testing.expectEqual(wide_need_4, wide_need_3);
+
+    // 2. Live execution on streamed STQ (`slots = 5 < 8` kept, `max_groups = 2`, `union_within_cache = true`):
+    // both (a) wide 64 identical tokens and (b) narrow 8 identical tokens (`wide_rows = 0`, `groupCount == 1`)
+    // must record both narrow group arms (`passes >= 2`), avoid `error.WideFull`, and match pool logits.
+    {
+        var ld: contract.Load = undefined;
+        try ld.openLight(BiasedCache(750_000), dir, true);
+        defer _ = ld.close();
+        const turn = hy4_contract.openTurn(ld.h, &ld.config);
+        defer turn.end();
+        defer @import("../arch/sched.zig").endRequest(&ld.config);
+
+        const m = ld.xfm.arch_state.hy4flash.model.?;
+        const drafter = if (ld.xfm.arch_state.hy4flash.drafter) |*d| d else null;
+        const engine = m.experts.?;
+        try testing.expectEqual(@as(u16, 5), engine.slotsPerLayer());
+        try testing.expectEqual(@as(usize, 0), engine.grouped_union.len);
+        const saved = m.plans;
+        defer m.plans = saved;
+        defer m.reset();
+
+        // Narrow dry recording must explore both `n_groups == 1` (zero wait) and `n_groups > 1` arms.
+        {
+            var narrow_passes = try hy4_plan.recordChecked(m, a, .{ .rows = 8, .readout = .all, .keep_hidden = drafter != null, .kv = m.req().kv, .n = 0, .phase = .forward }, 64);
+            defer narrow_passes.deinit();
+            try testing.expect(narrow_passes.traces.len >= 2);
+        }
+
+        // (a) Wide 64 identical tokens on planned arena vs pool.
+        {
+            const reach: usize = 96;
+            const p = try hy4_plan.build(m, a, reach, drafter, m.req().kv, 64);
+            defer p.deinit(a);
+            const same_wide: [64]u32 = @splat(0);
+            const vocab: usize = @intCast(m.config.vocab);
+
+            m.plans = null;
+            m.reset();
+            resetExpertCaches(engine);
+            try m.reserveFor(reach);
+            const pool_lg = try hy4_plan.run(m, &same_wide, null, .last);
+            defer _ = mlx.mlx_array_free(pool_lg);
+            try mlx.check(mlx.mlx_array_eval(pool_lg));
+            const want = try a.dupe(f32, (mlx.mlx_array_data_float32(pool_lg) orelse return error.TestNoLogits)[0..vocab]);
+            defer a.free(want);
+
+            m.plans = p;
+            m.reset();
+            resetExpertCaches(engine);
+            try m.reserveFor(reach);
+            const arena_lg = try hy4_plan.run(m, &same_wide, null, .last);
+            defer _ = mlx.mlx_array_free(arena_lg);
+            try mlx.check(mlx.mlx_array_eval(arena_lg));
+            const got = (mlx.mlx_array_data_float32(arena_lg) orelse return error.TestNoLogits)[0..vocab];
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+        }
+
+        // (b) Narrow `wide_rows = 0` verify forward (8 identical tokens, `max_groups = 2`, live `groupCount == 1`).
+        if (drafter != null) {
+            const reach: usize = 64;
+            const p = try hy4_plan.build(m, a, reach, drafter, m.req().kv, 0);
+            defer p.deinit(a);
+            const same_narrow: [8]u32 = @splat(0);
+            const vocab: usize = @intCast(m.config.vocab);
+
+            m.plans = null;
+            m.reset();
+            resetExpertCaches(engine);
+            try m.reserveFor(reach);
+            const pool_lg = try hy4_plan.run(m, &same_narrow, null, .all);
+            defer _ = mlx.mlx_array_free(pool_lg);
+            try mlx.check(mlx.mlx_array_eval(pool_lg));
+            const want = try a.dupe(f32, (mlx.mlx_array_data_float32(pool_lg) orelse return error.TestNoLogits)[0 .. 8 * vocab]);
+            defer a.free(want);
+
+            m.plans = p;
+            m.reset();
+            resetExpertCaches(engine);
+            try m.reserveFor(reach);
+            const arena_lg = try hy4_plan.run(m, &same_narrow, null, .all);
+            defer _ = mlx.mlx_array_free(arena_lg);
+            try mlx.check(mlx.mlx_array_eval(arena_lg));
+            const got = (mlx.mlx_array_data_float32(arena_lg) orelse return error.TestNoLogits)[0 .. 8 * vocab];
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got));
+        }
+    }
+}

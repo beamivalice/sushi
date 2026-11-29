@@ -265,6 +265,14 @@ pub fn restoreEntry(hc: *pc.HotPrefixCache, s: State, e: *pc.Entry, restore_cap:
     }
 }
 
+/// Whether a config of this arch owns its own recurrent state (`State`), so RAM restores require checkpoints.
+pub fn ownsState(config: *const model.ModelConfig) bool {
+    const tag = registry.ofModelType(config.model_type) orelse return false;
+    switch (tag) {
+        inline else => |t| return comptime @hasDecl(P(t), "State"),
+    }
+}
+
 /// Whether a config of this arch restores only from checkpoints, so the cache is off without them.
 pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
     const tag = registry.ofModelType(config.model_type) orelse return false;

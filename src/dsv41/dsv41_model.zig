@@ -4023,6 +4023,8 @@ pub const Request = struct {
         if (m.serves_rows) return st.deinit();
         // The bound request held the one resident state, so the model parked none (`bind`).
         if (m.dec_state != null) @panic("dsv41: two decode states resident at one row");
+        // One that never ran parks nothing.
+        if (st.n == 0) return st.deinit();
         st.dropVerify();
         m.dec_state = st;
     }
