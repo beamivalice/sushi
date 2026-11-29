@@ -21,6 +21,7 @@ const GiB = 2 ** 30;
 const KEYS = [
   { name: 'ctx_size', type: 'int', min: 1, max: 4294967295 }, { name: 'kv_quant', type: 'choice', choices: ['off', '4', '6', '8'] },
   { name: 'mtp', type: 'bool' },
+  { name: 'memory_budget_gb', type: 'number', min: 0.1, max: 512, max_decimals: 1 },
   { name: 'ssd_budget_gb', type: 'int', min: 1, max: 512 }, { name: 'ssd_prefetch', type: 'int', min: 0, max: 100 },
   { name: 'preserve_thinking', type: 'bool' }, { name: 'vision', type: 'bool' }, { name: 'ds41_cooler', type: 'bool' }, { name: 'qwen_cooler', type: 'bool' },
   { name: 'max_tokens', type: 'int', min: 1, max: 4294967295 }, { name: 'yarn_factor', type: 'choice', choices: ['2', '4'] },
@@ -44,7 +45,7 @@ function makeServer(opts = {}) {
     models: [
       { id: 'Qwen-A', state: 'ready', bytes_on_disk: 38 * GiB, bytes_resident: 40 * GiB, context_length: 262144, input_modalities: ['text', 'image'], keys: [...BASE_KEYS, 'vision'], settings: allKeys({ ctx_size: keyState({ file: 65536, source: 'file' }), kv_quant: keyState({ flag: '8', source: 'flag', locked: true }) }) },
       { id: 'GLM-B', state: 'unloaded', bytes_on_disk: 61 * GiB, context_length: 131072, input_modalities: ['text'], keys: BASE_KEYS, settings: allKeys({ kv_quant: keyState({ file: 'off', source: 'file' }) }) },
-      { id: 'Deep-C', state: 'unloaded', bytes_on_disk: 96 * GiB, bytes_linked: 40 * GiB, pack_update: { current: '1.0', latest: '2.0', command: 'sushi pull deepseek-v4.1-flash', repo: 'beamster/Deep-Sushi' }, streaming: true, context_length: 131072, input_modalities: ['text'], keys: [...BASE_KEYS, 'ssd_budget_gb', 'ssd_prefetch'], settings: allKeys() },
+      { id: 'Deep-C', state: 'unloaded', bytes_on_disk: 96 * GiB, bytes_linked: 40 * GiB, pack_update: { current: '1.0', latest: '2.0', command: 'sushi pull deepseek-v4.1-flash', repo: 'beamster/Deep-Sushi' }, streaming: true, context_length: 131072, input_modalities: ['text'], keys: [...BASE_KEYS, 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch'], settings: allKeys() },
       { id: 'Broke-D', state: 'error_state', bytes_on_disk: 20 * GiB, context_length: 8192, input_modalities: ['text'], keys: BASE_KEYS, settings: allKeys() },
     ],
     server: {
@@ -74,9 +75,9 @@ function makeServer(opts = {}) {
     models: state.models.map((m) => ({ id: m.id, path: `/models/${m.id}`, state: m.state, bytes_on_disk: m.bytes_on_disk, settings: m.settings, keys: m.keys, loaded_with: m.loaded_with ?? null, rope: m.rope ?? null, defaults: m.defaults ?? null, ...(opts.limits && m.limits ? { limits: m.limits } : {}) })) });
   if (opts.limits) {
     state.models[0].limits = { ctx_size: { max: 131072, why: "This model's context window is 131072 tokens." }, kv_quant: { choices: ['off', '8'], why: '4-bit and 6-bit need a different cache layout.' } };
-    state.models[2].keys = ['ctx_size', 'mtp', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
+    state.models[2].keys = ['ctx_size', 'mtp', 'memory_budget_gb', 'ssd_budget_gb', 'ssd_prefetch', 'vision'];
     state.models[2].limits = { kv_quant: { disabled: true, why: 'This model keeps no KV cache to quantize.' }, preserve_thinking: { disabled: true, why: 'No preserve-thinking switch in this chat template.' },
-      mtp: { unset: ['ssd_budget_gb'], why: 'An SSD budget makes this model stream its experts, and its MTP head cannot run while they stream.' } };
+      mtp: { unset: ['memory_budget_gb', 'ssd_budget_gb'], why: 'A memory budget makes this model stream its experts, and its MTP head cannot run while they stream.' } };
   }
   const json = (body, status = 200) => ({ status, contentType: 'application/json', body: JSON.stringify(body) });
   const hold = (name) => new Promise((resolve) => { gates[name] = resolve; });
@@ -413,7 +414,7 @@ async function main() {
       await page.waitForSelector('.detail .alert.err');
       const shown = await page.textContent('.detail .alert.err');
       assert.doesNotMatch(shown, /ExpertCacheTooSmall/);
-      assert.match(shown, /Memory for SSD streaming/);
+      assert.match(shown, /Memory budget/);
       assert.match(await page.textContent('.list [data-id="GLM-B"]'), /Load failed/);
       await context.close();
     }
@@ -457,10 +458,11 @@ async function main() {
       assert.match(await page.textContent(row('kv_quant')), /--kv-quant 8/);
       assert.match(await page.textContent(row('kv_quant')), /Set at launch/);
       assert.equal(await page.isVisible(row('vision')), true, 'an image model lists its vision tower');
+      assert.equal(await page.locator(row('memory_budget_gb')).count(), 0, 'a resident model has no memory budget row');
       assert.equal(await page.locator(row('ssd_budget_gb')).count(), 0, 'a resident model has no SSD budget row');
       await page.click('.list [data-id="Deep-C"]');
-      await page.waitForSelector(row('ssd_budget_gb'));
-      assert.equal(await page.isVisible(row('ssd_budget_gb')), true, 'a streamed model shows it in Compact');
+      await page.waitForSelector(row('memory_budget_gb'));
+      assert.equal(await page.isVisible(row('memory_budget_gb')), true, 'a streamed model shows memory_budget_gb in Compact');
       assert.equal(await page.locator(row('vision')).count(), 0, 'a text model has no vision row');
       assert.equal(await page.evaluate(() => location.hash), '#Deep-C');
       // `streaming` only says the pack can stream; with no budget it loads resident.
@@ -609,9 +611,13 @@ async function main() {
       assert.match(await page.textContent(row('kv_quant')), /no KV cache to quantize/);
       assert.equal(await page.locator(row('max_tokens')).count(), 0, 'a key without a limits entry is not listed');
       assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
-      await page.fill(`${row('ssd_budget_gb')} input`, '8');
-      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'an SSD budget switches MTP off at once');
+      await page.fill(`${row('memory_budget_gb')} input`, '45.5');
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'a memory budget switches MTP off at once');
       assert.match(await page.textContent(row('mtp')), /cannot run while they stream/);
+      await page.fill(`${row('memory_budget_gb')} input`, '');
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
+      await page.fill(`${row('ssd_budget_gb')} input`, '8');
+      assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), true, 'a legacy SSD budget also switches MTP off at once');
       await page.fill(`${row('ssd_budget_gb')} input`, '');
       assert.equal(await page.isDisabled(`${row('mtp')} button:text-is("On")`), false);
       assert.deepEqual(errors, []);
@@ -1306,11 +1312,11 @@ async function main() {
         assert.equal(await page.evaluate(() => document.getElementById('tip').firstChild.textContent), rows[0].label.tip, 'keyboard focus opens the tooltip');
       });
     // A plain-worded setting or badge keeps its engineering name in the tooltip: the model-settings.json key and the launch flag.
-    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
+    const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', memory_budget_gb: '--memory-budget-gb', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
       preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
       update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
-    const WORDS = { ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
+    const WORDS = { memory_budget_gb: /total memory budget/, ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
     // A label that is already the common term keeps only the key and flag in its technical name.
     const KEY_ONLY = { kv_quant: 'kv_quant (--kv-quant)', mtp: 'mtp (--mtp)', vision: 'vision (--vision)' };
     const BADGE_TERMS = { Saved: /model-settings\.json/, 'Set at launch': /launch flag/, Now: /live/, 'Next load': /model load/, 'Next start': /server start/ };

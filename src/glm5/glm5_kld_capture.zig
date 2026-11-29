@@ -17,6 +17,10 @@ const glm5_state = @import("glm5_state.zig");
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Arr = mlx.mlx_array;
 const testing = std.testing;
+fn captureBudgetBytes(opts: kld.Options) u64 {
+    return if (opts.memory_budget_bytes > 0) opts.memory_budget_bytes else opts.ssd_budget_bytes;
+}
+
 pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
     if (!arch_config.isOf(cfg, "glm5") or opts.command != .capture) return false;
     // GLM's recurrent state is KDA and always f32; the Qwen GDN arm's flag has
@@ -30,7 +34,7 @@ pub fn accepts(cfg: *const model.ModelConfig, opts: kld.Options) !bool {
         return false;
     }
     if (cfg.quant_bits != 0 or
-        opts.tokens == 0 or opts.ssd_budget_bytes == 0 or opts.pick_tolerance != 0 or
+        opts.tokens == 0 or captureBudgetBytes(opts) == 0 or opts.pick_tolerance != 0 or
         !opts.no_template or (opts.mtp orelse false) or
         opts.kv_quant_config.scheme != .off or (opts.wired_margin_bytes orelse 0) != 0)
         return error.NativeGlmTeacherRequiresLosslessStreaming;
@@ -694,9 +698,10 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     const index_sha = try util.metadataHash(a, io, opts.model_dir, "model.safetensors.index.json");
     const tokenizer_sha = try util.metadataHash(a, io, opts.model_dir, "tokenizer.json");
     const headers = try auditHeaders(a, io, opts.model_dir, cfg, true);
-    const batch: u32 = if (!opts.layer_major) 0 else if (opts.batch_windows != 0) opts.batch_windows else try streaming.layerMajorWindows(cfg, opts.ssd_budget_bytes, headers.trunk_bytes, reserve, max_tokens, chunk, 32);
-    const planned = if (opts.layer_major) try streaming.layerMajorBudget(cfg, opts.ssd_budget_bytes, headers.trunk_bytes, reserve, max_tokens, chunk, batch) else null;
-    const trunk_limit = try streaming.trunkLimit(cfg, opts.ssd_budget_bytes, reserve + if (planned) |p| p.carried else 0);
+    const capture_budget = captureBudgetBytes(opts);
+    const batch: u32 = if (!opts.layer_major) 0 else if (opts.batch_windows != 0) opts.batch_windows else try streaming.layerMajorWindows(cfg, capture_budget, headers.trunk_bytes, reserve, max_tokens, chunk, 32);
+    const planned = if (opts.layer_major) try streaming.layerMajorBudget(cfg, capture_budget, headers.trunk_bytes, reserve, max_tokens, chunk, batch) else null;
+    const trunk_limit = try streaming.trunkLimit(cfg, capture_budget, reserve + if (planned) |p| p.carried else 0);
     if (headers.trunk_bytes > trunk_limit) return error.GlmResidentBudgetExceeded;
     const inputs_sha = util.inputsSha(prompts.items, inputs);
     const engine_sha: [64]u8 = if (opts.layer_major) try util.engineSha(a, io) else @splat('0');
@@ -722,7 +727,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     if (ledger) |*l| try l.verify(io, prompts.items, inputs);
     try util.json(a, io, staging, "source-header-audit.json", headers);
     try util.json(a, io, staging, "progress.json", .{ .complete = false, .phase = "validated", .prompts = prompts.items.len, .tokens_per_prompt = opts.tokens });
-    const limit: usize = std.math.cast(usize, opts.ssd_budget_bytes) orelse return error.InvalidGlmStreamBudget;
+    const limit: usize = std.math.cast(usize, capture_budget) orelse return error.InvalidGlmStreamBudget;
     const recommended = mlx.maxRecommendedWorkingSet();
     if (recommended == 0 or limit > recommended) return error.InvalidGlmWiredLimit;
     var old_memory: usize = 0;
@@ -744,7 +749,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     defer weights.deinit();
     const payload = native.storedBytes(&weights);
     if (payload != headers.trunk_bytes) return error.NativeGlmTeacherStoredBytesChanged;
-    const budget = planned orelse try streaming.captureBudget(cfg, opts.ssd_budget_bytes, payload, reserve, max_tokens, chunk);
+    const budget = planned orelse try streaming.captureBudget(cfg, capture_budget, payload, reserve, max_tokens, chunk);
     var engine = try @import("../expert_stream.zig").Engine.initWithOptions(a, opts.model_dir, cfg.expertGeometry(), budget.cache, s, .{ .layout = .bf16_individual });
     defer engine.deinit();
     var net = try forward.Model.loadStreamed(a, cfg.*, &weights, s, .{ .engine = &engine, .max_tokens = max_tokens, .max_chunk = chunk });
@@ -771,7 +776,7 @@ fn run(a: std.mem.Allocator, io: std.Io, cfg: *const model.ModelConfig, opts: kl
     if (imatrix) |c| _ = try c.flush();
     if (ledger) |*l| l.dropImatrixStatesExcept(io, std.math.maxInt(usize));
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(cfg), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy-native-glm-streamed", .prompt_set = opts.prompts, .ssd_budget_gb = opts.ssd_budget_bytes >> 30, .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
+    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(cfg), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy-native-glm-streamed", .prompt_set = opts.prompts, .ssd_budget_gb = capture_budget >> 30, .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     var peak: usize = 0;
     var cached: usize = 0;
     try mlx.check(mlx.mlx_get_peak_memory(&peak));

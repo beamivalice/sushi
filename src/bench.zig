@@ -40,7 +40,7 @@ pub const USAGE =
     \\each restoring the previous prompt end, and 3 decode samples at every rung (4k, 8k, 16k, 32k, 64k and 128k).
     \\
     \\--model loads the pack in this process and sends the requests straight to the scheduler: no server, no HTTP.
-    \\Every serve flag (--ssd-budget-gb, --kv-quant, --no-mtp, --ctx-size, ...) is accepted and applies as it does
+    \\Every serve flag (--memory-budget-gb, --kv-quant, --no-mtp, --ctx-size, ...) is accepted and applies as it does
     \\to `sushi serve --model`; the speculative mode, the prefix cache and the kv8 default are the server's. The
     \\prefix cache is a private directory under --out, removed at the end unless --out names the run. The run ends
     \\with a table of prefill, decode and mode by arm and rung.
@@ -1729,6 +1729,10 @@ test "bench args: --model alone loads in this process, leaves --out optional and
     for (want, o.serve_args) |w, got| try testing.expectEqualStrings(w, got);
     const out = try parseTest(&.{ "--out", "/r/x", "--model", "/m/pack" });
     try testing.expectEqualStrings("/r/x", out.out_dir);
+    const mem_budget = try parseTest(&.{ "--model", "/m/pack", "--rungs", "4k", "--memory-budget-gb", "45.5", "--no-mtp" });
+    const want_mem = [_][]const u8{ "--model", "/m/pack", "--memory-budget-gb", "45.5", "--no-mtp" };
+    try testing.expectEqual(want_mem.len, mem_budget.serve_args.len);
+    for (want_mem, mem_budget.serve_args) |w, got| try testing.expectEqualStrings(w, got);
     // The server's log is a client-mode input.
     try testing.expectError(error.ConflictingFlags, parseTest(&.{ "--model", "/m/pack", "--log", "l" }));
     try testing.expect((try parseTest(&.{ "--model", "/m/pack", "--help" })).help);

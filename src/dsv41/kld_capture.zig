@@ -117,6 +117,8 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
 /// The capture owns the imatrix itself, which the generic DeepSeek load refuses to arm.
 fn loadOptions(opts: kld.Options, floor: u64) kld.Options {
     var load = opts;
+    load.memory_budget_tenths = 0;
+    load.memory_budget_bytes = 0;
     load.ssd_budget_bytes = floor;
     load.imatrix_out = "";
     return load;
@@ -182,7 +184,7 @@ const Sizing = struct { budget: model_load.SsdBudgetChoice, batch: u32 };
 /// batch it buys. A RAM default too small for one window is refused by name: only the owner's flag can grant more.
 fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, opts: kld.Options, floor: u64, tier: ?model_load.RamTier) !Sizing {
     const dc = cfg.dsv41.?;
-    const asked = model_load.resolveSsdBudget(opts.ssd_budget_bytes, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    const asked = model_load.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills.SettleBudget = .{};
     const budget = try model_load.withRamDefault(io, a, cfg, opts.model_dir, asked, tier, false, 0, &settle);
     if (opts.batch_windows != 0) return .{ .budget = budget, .batch = opts.batch_windows };
@@ -197,11 +199,11 @@ fn sizeBatch(io: std.Io, a: std.mem.Allocator, cfg: *const model.ModelConfig, op
 
 fn ramDefaultTooSmallLine(buf: []u8, budget: model_load.SsdBudgetChoice, needed: u64) []const u8 {
     const gib: f64 = 1 << 30;
-    return std.fmt.bufPrint(buf, "[kld] the RAM default ssd budget ({d:.1} GiB{s}) does not fit this layer-major capture, which needs at least {d:.1} GiB for one window: pass --ssd-budget-gb <GB>", .{
+    return std.fmt.bufPrint(buf, "[kld] the RAM default ssd budget ({d:.1} GiB{s}) does not fit this layer-major capture, which needs at least {d:.1} GiB for one window: pass --memory-budget-gb <GB>", .{
         @as(f64, @floatFromInt(budget.bytes)) / gib,
         if (budget.resident) ", resident" else "",
         @as(f64, @floatFromInt(needed)) / gib,
-    }) catch "[kld] the RAM default ssd budget does not fit this layer-major capture: pass --ssd-budget-gb <GB>";
+    }) catch "[kld] the RAM default ssd budget does not fit this layer-major capture: pass --memory-budget-gb <GB>";
 }
 
 // ── what a resumed run must match ────────────────────────────────────────────────────────────────
@@ -1176,7 +1178,7 @@ pub fn runLoadedMode(a: std.mem.Allocator, io: std.Io, l: *kld.Loaded, opts: kld
     if (collector) |c| _ = try c.flush();
     run.dropStale(prompts.items.len);
     const elapsed = @as(f64, @floatFromInt(started.untilNow(io, .awake).nanoseconds)) / 1e9;
-    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
+    try fixture_mod.writeBaseline(a, io, staging, .{ .rope = kld.ropeOf(&l.config), .label = opts.label, .model = opts.model_dir, .run = opts.label, .kv_cache_format = "bf16", .inference_profile = "greedy", .prompt_set = opts.prompts, .ssd_budget_gb = kld.capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else opts.memory_budget_bytes), .tokens_per_prompt = opts.tokens, .top_k = opts.top_k, .elapsed_secs = elapsed }, records.items);
     try util.completeBaseline(a, io, staging, records.items.len, opts.tokens);
     if (!std.mem.eql(u8, &config_sha, &try util.metadataHash(a, io, opts.model_dir, "config.json")) or !std.mem.eql(u8, &stat_sha, &try sourceStatSha(a, io, opts.model_dir))) return error.Dsv41CaptureSourceChanged;
     if (!mode.lean) try finalizeSums(a, io, calib, prompts.items.len, dc);
@@ -1867,7 +1869,7 @@ test "deepseek_v41 layer-major capture: with no budget the batch is sized from t
     }
     var buf: [320]u8 = undefined;
     const line = ramDefaultTooSmallLine(&buf, .{ .bytes = 3 << 30, .origin = .ram_default, .setting_ignored = false, .resident = true }, 5 << 30);
-    try testing.expectEqualStrings("[kld] the RAM default ssd budget (3.0 GiB, resident) does not fit this layer-major capture, which needs at least 5.0 GiB for one window: pass --ssd-budget-gb <GB>", line);
+    try testing.expectEqualStrings("[kld] the RAM default ssd budget (3.0 GiB, resident) does not fit this layer-major capture, which needs at least 5.0 GiB for one window: pass --memory-budget-gb <GB>", line);
 
     // A box outside the tiers has no default to take.
     try testing.expectError(error.ExpertStreamingRequired, sizeBatch(io, a, &cfg, no_flag, floor, null));

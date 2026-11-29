@@ -74,10 +74,12 @@ pub fn tryRun(a: std.mem.Allocator, io: std.Io, opts: kld.Options, out: *kld.Out
     const floor = try captureFloor(io, a, &cfg, opts.model_dir);
     const chunk = kld.promptChunk(&cfg);
     const rows: u64 = try longestWindow(a, io, opts);
-    const asked = model_load.resolveSsdBudget(opts.ssd_budget_bytes, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
+    const asked = model_load.resolveBudget(opts.memory_budget_tenths, opts.ssd_budget_bytes, cfg.overrides.memory_budget_tenths, cfg.overrides.ssd_budget_gb, cfg.supportsExpertStreaming());
     var settle: bills.SettleBudget = .{};
     const budget = (try model_load.withRamDefault(io, a, &cfg, opts.model_dir, asked, model_load.ramDefaultTierFor(&cfg), false, 0, &settle)).bytes;
     var load = opts;
+    load.memory_budget_tenths = 0;
+    load.memory_budget_bytes = 0;
     load.ssd_budget_bytes = floor;
     const loaded = try kld.loadModel(io, a, load);
     defer loaded.deinit();

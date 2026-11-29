@@ -107,8 +107,12 @@ pub const LoadOverrides = struct {
     ctx: u32 = 0,
     kv_quant: ?kv_quant_mod.KVQuantConfig = null,
     mtp: ?bool = null,
-    /// Per-model `ssd_budget_gb` (GiB, the `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
+    /// Per-model `memory_budget_gb` (tenths of GiB, the `--memory-budget-gb` unit) from model-settings.json; 0 = none.
+    memory_budget_tenths: u32 = 0,
+    /// Per-model `ssd_budget_gb` (GiB, the deprecated `--ssd-budget-gb` unit) from model-settings.json; 0 = none.
     ssd_budget_gb: u32 = 0,
+    /// True when model-settings.json sets BOTH `memory_budget_gb` and `ssd_budget_gb` on this model entry.
+    budget_settings_conflict: bool = false,
     preserve_thinking: ?bool = null,
     /// model-settings.json `expert_cache_bias`; `expertCacheBias` resolves it under the flag.
     expert_cache_bias: ?f32 = null,
@@ -229,6 +233,8 @@ pub const ModelConfig = struct {
     /// A test load that asserts nothing of the warm skips it (read only in test builds); a served load never sets it.
     test_skip_warm: bool = false,
     expert_ssd_budget_bytes: u64 = 0,
+    /// Total RAM budget (tenths of GiB) when loaded via `--memory-budget-gb` or `memory_budget_gb`; 0 otherwise.
+    expert_memory_budget_tenths: u32 = 0,
     expert_workspace_bytes: u64 = 0,
     /// What the streamed store bills beyond its mean expert, set by the streaming plan.
     expert_shape: expert_quant.StoreShape = .{},

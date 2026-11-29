@@ -169,7 +169,11 @@ pub const Override = struct {
     ctx_size: ?u32 = null,
     kv_quant: ?kv_quant.KVQuantConfig = null,
     mtp: ?bool = null,
+    /// Total RAM budget in tenths of GiB (`--memory-budget-gb`, e.g. 455 = 45.5 GiB).
+    memory_budget_gb: ?u32 = null,
     ssd_budget_gb: ?u32 = null,
+    /// True when the file sets both `memory_budget_gb` and `ssd_budget_gb` on the same model.
+    budget_conflict: bool = false,
     ssd_prefetch: ?u8 = null,
     preserve_thinking: ?bool = null,
     vision: ?bool = null,
@@ -193,7 +197,7 @@ pub const Override = struct {
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and
-            o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
+            o.memory_budget_gb == null and o.ssd_budget_gb == null and o.ssd_prefetch == null and o.preserve_thinking == null and
             o.vision == null and o.ds41_cooler == null and o.qwen_cooler == null and o.max_tokens == null and o.yarn_factor == null and o.expert_cache_bias == null and
             o.prefill_chunk_max == null and o.prefill_chunk_min == null and
             o.max_concurrent == null and o.max_kv_tokens == null;
@@ -252,9 +256,15 @@ fn fromValue(v: std.json.Value) Override {
         .bool => |b| o.mtp = b,
         else => {},
     };
+    if (obj.get("memory_budget_gb")) |g| if (parseMemoryBudgetJsonTenths(g)) |tenths| {
+        o.memory_budget_gb = tenths;
+    };
     if (obj.get("ssd_budget_gb")) |g| if (accepts("ssd_budget_gb", g)) {
         o.ssd_budget_gb = @intCast(g.integer);
     };
+    if (o.memory_budget_gb != null and o.ssd_budget_gb != null) {
+        o.budget_conflict = true;
+    }
     if (obj.get("ssd_prefetch")) |g| if (accepts("ssd_prefetch", g)) {
         o.ssd_prefetch = @intCast(g.integer);
     };
@@ -300,7 +310,10 @@ pub fn expectedText(buf: []u8, spec: KeySpec) []const u8 {
     return (switch (spec.kind) {
         .bool => std.fmt.bufPrint(buf, "true or false", .{}),
         .int => std.fmt.bufPrint(buf, "a whole number from {d} to {d}", .{ spec.min, spec.max }),
-        .number => std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
+        .number => if (spec.max_decimals) |d|
+            std.fmt.bufPrint(buf, "a number from {d} to {d} with at most {d} decimal digit", .{ spec.min, spec.max, d })
+        else
+            std.fmt.bufPrint(buf, "a number from {d} to {d}", .{ spec.min, spec.max }),
         .choice => if (spec.choices.len == 0)
             std.fmt.bufPrint(buf, "an absolute path", .{})
         else blk: {
@@ -411,11 +424,13 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         _ = warnRejected(model_path, obj, &model_keys);
         _ = warnRemoved(model_path, obj);
     }
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} memory_budget_gb={d}.{d} ssd_budget_gb={d} ssd_prefetch={?d} preserve_thinking={s} vision={s} ds41_cooler={s} qwen_cooler={s} max_tokens={d} yarn_factor={d} expert_cache_bias={d} prefill_chunk_max={?d} prefill_chunk_min={?d}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
         if (o.mtp) |m| (if (m) "on" else "off") else "default",
+        (o.memory_budget_gb orelse 0) / 10,
+        (o.memory_budget_gb orelse 0) % 10,
         o.ssd_budget_gb orelse 0,
         o.ssd_prefetch,
         if (o.preserve_thinking) |p| (if (p) "on" else "off") else "default",
@@ -452,10 +467,61 @@ pub const KeySpec = struct {
     kind: enum { int, bool, number, choice },
     min: f64 = 0,
     max: f64 = 0,
+    max_decimals: ?u8 = null,
     choices: []const []const u8 = &.{},
     /// Maps every spelling the loader reads to its choice name; null = not a value.
     normalize: ?*const fn (std.json.Value) ?[]const u8 = null,
 };
+
+/// Parse a JSON number for `memory_budget_gb` into exact tenths of GiB (`1..5120`, i.e., `0.1..512.0` GiB
+/// with at most 1 decimal digit); returns null on invalid type, out-of-range, or > 1 decimal digit.
+pub fn parseMemoryBudgetJsonTenths(v: std.json.Value) ?u32 {
+    switch (v) {
+        .integer => |i| {
+            if (i < 1 or i > 512) return null;
+            return @intCast(i * 10);
+        },
+        .float => |f| {
+            if (!std.math.isFinite(f) or f < 0.05 or f > 512.05) return null;
+            const scaled = f * 10.0;
+            const rounded = @round(scaled);
+            if (@abs(scaled - rounded) > 1e-6) return null;
+            const tenths: i64 = @intFromFloat(rounded);
+            if (tenths < 1 or tenths > 5120) return null;
+            return @intCast(tenths);
+        },
+        .number_string => |s| {
+            if (s.len == 0) return null;
+            const dot = std.mem.indexOfScalar(u8, s, '.');
+            const whole_slice: []const u8 = if (dot) |d| blk: {
+                if (d == 0 or d + 2 != s.len) return null;
+                break :blk s[0..d];
+            } else s;
+            var whole: u64 = 0;
+            for (whole_slice) |c| {
+                if (c < '0' or c > '9') return null;
+                whole = whole * 10 + (c - '0');
+                if (whole > 512) return null;
+            }
+            var frac: u64 = 0;
+            if (dot) |d| {
+                const fc = s[d + 1];
+                if (fc < '0' or fc > '9') return null;
+                frac = fc - '0';
+            }
+            const tenths = whole * 10 + frac;
+            if (tenths == 0 or tenths > 5120) return null;
+            return @intCast(tenths);
+        },
+        else => return null,
+    }
+}
+
+/// Represent tenths of GiB as a JSON number value (`46` for 460, `45.5` for 455).
+pub fn tenthsJsonValue(tenths: u32) std.json.Value {
+    if (tenths % 10 == 0) return .{ .integer = @intCast(tenths / 10) };
+    return .{ .float = @as(f64, @floatFromInt(tenths)) / 10.0 };
+}
 
 fn kvQuantChoice(v: std.json.Value) ?[]const u8 {
     return (kv_quant.KVQuantConfig.fromJsonValue(v) orelse return null).wireName();
@@ -487,6 +553,7 @@ pub const model_keys = [_]KeySpec{
     .{ .name = "ctx_size", .kind = .int, .min = 1, .max = std.math.maxInt(u32) },
     .{ .name = "kv_quant", .kind = .choice, .choices = &.{ "off", "4", "6", "8" }, .normalize = kvQuantChoice },
     .{ .name = "mtp", .kind = .bool },
+    .{ .name = "memory_budget_gb", .kind = .number, .min = 0.1, .max = 512, .max_decimals = 1 },
     .{ .name = "ssd_budget_gb", .kind = .int, .min = 1, .max = 512 },
     .{ .name = "ssd_prefetch", .kind = .int, .min = 0, .max = 100 },
     .{ .name = "preserve_thinking", .kind = .bool },
@@ -620,7 +687,7 @@ pub fn ctxAboveWindowLine(buf: []u8, ctx: u32, window: u32, yarn: ?u8, source: s
 pub fn unavailable(key: []const u8, fit: Fit) ?[]const u8 {
     const eql = std.mem.eql;
     const special = fit.prefetch;
-    if (eql(u8, key, "ssd_budget_gb")) return if (fit.streams_experts) null else "This model does not stream its experts from SSD.";
+    if (eql(u8, key, "memory_budget_gb") or eql(u8, key, "ssd_budget_gb")) return if (fit.streams_experts) null else "This model does not stream its experts from SSD.";
     if (eql(u8, key, "ssd_prefetch")) {
         if (!special) return "This model has no expert prefetcher.";
         return if (fit.stq_experts) null else "This pack has no STQ experts, so there is no expert prefetcher.";
@@ -678,7 +745,8 @@ pub const Limit = struct {
     }
 };
 
-const unset_budget = [_][]const u8{"ssd_budget_gb"};
+const unset_budget = [_][]const u8{ "memory_budget_gb", "ssd_budget_gb" };
+const unset_memory_budget = [_][]const u8{"memory_budget_gb"};
 
 /// What the settings page may offer for `key` on this model, besides the choices `choiceAllowed` keeps.
 pub fn limit(key: []const u8, fit: Fit) Limit {
@@ -687,7 +755,11 @@ pub fn limit(key: []const u8, fit: Fit) Limit {
     var l: Limit = .{};
     if (eql(u8, key, "mtp") and budgetDropsHead(fit)) {
         l.unset = &unset_budget;
-        l.why = "An SSD budget makes this model stream its experts, and its MTP head cannot run while they stream.";
+        l.why = "A memory/SSD streaming budget makes this model stream its experts, and its MTP head cannot run while they stream.";
+    }
+    if (eql(u8, key, "ssd_budget_gb")) {
+        l.unset = &unset_memory_budget;
+        l.why = "Cannot set both ssd_budget_gb and memory_budget_gb; ssd_budget_gb is deprecated, use memory_budget_gb (--memory-budget-gb) instead.";
     }
     if (eql(u8, key, "ctx_size") or eql(u8, key, "max_tokens")) l.max = fit.context_cap;
     if (eql(u8, key, "prefill_chunk_min")) l.max = fit.prefill_chunk_ceiling;
@@ -719,6 +791,7 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
         if (lim.max > 0 and v == .integer and v.integer > lim.max and !std.mem.eql(u8, e.key, "ctx_size") and !isChunkBound(e.key)) return .{ .key = e.key, .why = if (lim.why.len > 0) lim.why else if (std.mem.eql(u8, e.key, "max_concurrent")) "This model's decode joins at most this many requests at once." else maxWhy(buf, lim.max) };
         for (lim.unset) |other| if (stateOf(existing, edits, other) != null) return .{ .key = e.key, .why = lim.why };
     }
+    if (bothBudgetsSet(existing, edits)) |r| return r;
     if (chunkMinAboveMax(existing, edits, buf)) |r| return r;
     if (chunkMinAboveCeiling(fit, existing, edits, buf)) |r| return r;
     // The `--ctx-size` in force first: a file `ctx_size` it outranks is not what the next load reads.
@@ -726,6 +799,23 @@ pub fn refuseEdits(fit: Fit, existing: ?std.json.ObjectMap, edits: []const Edit,
     if (flagAboveWindow(fit, existing, edits, buf)) |r| return r;
     if (ctxAboveKvTokens(existing, edits, buf)) |r| return r;
     return ctxAboveWindow(fit, existing, edits, buf);
+}
+
+/// A save that leaves both `memory_budget_gb` and `ssd_budget_gb` set on the same model.
+fn bothBudgetsSet(existing: ?std.json.ObjectMap, edits: []const Edit) ?Refusal {
+    var touched: ?[]const u8 = null;
+    for (edits) |e| {
+        if (std.mem.eql(u8, e.key, "ssd_budget_gb")) touched = "ssd_budget_gb";
+        if (std.mem.eql(u8, e.key, "memory_budget_gb") and touched == null) touched = "memory_budget_gb";
+    }
+    const key = touched orelse return null;
+    if (stateOf(existing, edits, "memory_budget_gb") != null and stateOf(existing, edits, "ssd_budget_gb") != null) {
+        return .{
+            .key = key,
+            .why = "Cannot set both memory_budget_gb and ssd_budget_gb; clear ssd_budget_gb and use memory_budget_gb (--memory-budget-gb).",
+        };
+    }
+    return null;
 }
 
 /// A save that leaves `ctx_size` above `max_kv_tokens`, named by the key it edits (`ctx_size` when it edits both).
@@ -825,6 +915,10 @@ pub fn validate(spec: KeySpec, v: std.json.Value) EditError!void {
             else => return error.InvalidSetting,
         },
         .number => {
+            if (spec.max_decimals == 1) {
+                if (parseMemoryBudgetJsonTenths(v) == null) return error.InvalidSetting;
+                return;
+            }
             const x: f64 = switch (v) {
                 .integer => |i| @floatFromInt(i),
                 .float => |f| f,
@@ -1558,7 +1652,8 @@ test "model_settings: limits: each arch and pack variant is offered only what th
     try t.expect(applies("ssd_prefetch", .{ .arch = "prefetcher", .prefetch = true, .streams_experts = true, .has_vision = true }));
 
     const dropped: Fit = .{ .arch = "a", .streams_experts = true, .has_vision = false, .head_streams = false };
-    try t.expectEqualStrings("ssd_budget_gb", limit("mtp", dropped).unset[0]);
+    try t.expectEqualStrings("memory_budget_gb", limit("mtp", dropped).unset[0]);
+    try t.expectEqualStrings("ssd_budget_gb", limit("mtp", dropped).unset[1]);
     try t.expect(limit("mtp", .{ .arch = "a", .streams_experts = true, .has_vision = false }).isEmpty());
 
     var forced = dropped;
@@ -1911,4 +2006,52 @@ test "model_settings: hf_cache defaults off, honors file setting, and --hf-cache
     var s = try parse(t.allocator, "{\"server\":{\"hf_cache\":true}}");
     defer s.deinit();
     try t.expectEqual(@as(?bool, true), server(&s).hf_cache);
+}
+
+test "model_settings: memory_budget_gb accepts 1-decimal-digit GiB and is mutually exclusive with ssd_budget_gb" {
+    const t = std.testing;
+    var s = try parse(t.allocator,
+        \\{"/m/a": {"memory_budget_gb": 45.5}, "/m/b": {"memory_budget_gb": 46}, "/m/c": {"memory_budget_gb": 0.5}, "/m/d": {"memory_budget_gb": 512.0}, "/m/e": {"memory_budget_gb": 45.25}, "/m/f": {"memory_budget_gb": 0}, "/m/g": {"memory_budget_gb": 512.1}, "/m/h": {"memory_budget_gb": "45.5"}, "/m/both": {"memory_budget_gb": 46, "ssd_budget_gb": 41}}
+    );
+    defer s.deinit();
+    try t.expectEqual(@as(?u32, 455), s.lookup("/m/a").memory_budget_gb);
+    try t.expect(!s.lookup("/m/a").budget_conflict);
+    try t.expectEqual(@as(?u32, 460), s.lookup("/m/b").memory_budget_gb);
+    try t.expectEqual(@as(?u32, 5), s.lookup("/m/c").memory_budget_gb);
+    try t.expectEqual(@as(?u32, 5120), s.lookup("/m/d").memory_budget_gb);
+    for ([_][]const u8{ "/m/e", "/m/f", "/m/g", "/m/h" }) |m| try t.expectEqual(@as(?u32, null), s.lookup(m).memory_budget_gb);
+    const both = s.lookup("/m/both");
+    try t.expect(both.budget_conflict);
+    try t.expectEqual(@as(?u32, 460), both.memory_budget_gb);
+    try t.expectEqual(@as(?u32, 41), both.ssd_budget_gb);
+
+    // Mutually exclusive edits via refuseEdits, while atomic migration (set memory_budget_gb + clear ssd_budget_gb) succeeds.
+    const stream_fit: Fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false, .head_streams = false };
+    var buf: [200]u8 = undefined;
+    try t.expect(refuseEdits(stream_fit, null, &.{.{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } }}, &buf) == null);
+    const conflict_both = refuseEdits(stream_fit, null, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } },
+        .{ .key = "ssd_budget_gb", .value = .{ .integer = 40 } },
+    }, &buf) orelse return error.TestExpectedRefusal;
+    try t.expect(std.mem.indexOf(u8, conflict_both.why, "memory_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, conflict_both.why, "ssd_budget_gb") != null);
+
+    var held_ssd: std.json.ObjectMap = .empty;
+    defer held_ssd.deinit(t.allocator);
+    try held_ssd.put(t.allocator, "ssd_budget_gb", .{ .integer = 40 });
+    try t.expect(refuseEdits(stream_fit, held_ssd, &.{.{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } }}, &buf) != null);
+    try t.expect(refuseEdits(stream_fit, held_ssd, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } },
+        .{ .key = "ssd_budget_gb", .value = null },
+    }, &buf) == null);
+
+    // MTP refusal applies to memory_budget_gb just like ssd_budget_gb when head_streams == false.
+    var held_mem: std.json.ObjectMap = .empty;
+    defer held_mem.deinit(t.allocator);
+    try held_mem.put(t.allocator, "memory_budget_gb", .{ .float = 45.5 });
+    try t.expectEqualStrings("mtp", refuseEdits(stream_fit, held_mem, &.{.{ .key = "mtp", .value = .{ .bool = true } }}, &buf).?.key);
+    try t.expect(refuseEdits(stream_fit, held_mem, &.{
+        .{ .key = "mtp", .value = .{ .bool = true } },
+        .{ .key = "memory_budget_gb", .value = null },
+    }, &buf) == null);
 }

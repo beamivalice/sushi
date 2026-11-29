@@ -277,12 +277,19 @@ const shared =
     \\                        0..2, 0.2 suggested; each model reads n in its own
     \\                        router units, so a value does not carry from one to
     \\                        another. Ignored when --expert-pick-tolerance is set.
-    \\  --ssd-budget-gb <n> Stream routed experts from SSD (Sushi pack or
-    \\                        source checkpoint) within a weights budget of
-    \\                        <n> GiB: the trunk, the MTP head and the routed
-    \\                        experts with their stream buffers; the expert
-    \\                        cache is what is left. The KV cache and the
-    \\                        prefill's memory are beside it.
+    \\  --memory-budget-gb <n[.d]>
+    \\                      Total RAM budget (GiB, up to 1 decimal digit, e.g. 46
+    \\                        or 45.5) for streaming routed experts from SSD
+    \\                        (Sushi pack or source checkpoint): resident weights,
+    \\                        expert cache, streaming scratch, and planned
+    \\                        serving/KV/vision overhead all stay within <n[.d]>
+    \\                        GiB. Cannot be combined with --ssd-budget-gb.
+    \\  --ssd-budget-gb <n> [deprecated; removed in Sushi 2.0 — use
+    \\                        --memory-budget-gb] Stream routed experts from SSD
+    \\                        within a weights-only budget of <n> GiB: the trunk,
+    \\                        the MTP head and the routed experts with their
+    \\                        stream buffers; the expert cache is what is left.
+    \\                        The KV cache and the prefill's memory are beside it.
     \\  --ssd-prefetch <n>  Streamed-expert prefetch read cap (default: 0, off).
     \\                        The share, in percent (0..100), of this Mac's SSD
     \\                        read rate (measured at load) that the expert

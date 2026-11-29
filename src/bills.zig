@@ -353,6 +353,83 @@ pub fn parseSsdBudgetGb(raw: []const u8) error{InvalidSsdBudgetGb}!u64 {
     return std.math.mul(u64, gb, 1 << 30) catch return error.InvalidSsdBudgetGb;
 }
 
+/// Ceiling for `--memory-budget-gb` and `memory_budget_gb` in tenths of GiB (512.0 GiB).
+pub const memory_budget_max_tenths: u32 = 5120;
+
+/// Strict 1-decimal-digit parser for `--memory-budget-gb <N[.d]>`: accepts positive integers (`1..512`)
+/// or 1-decimal-digit numbers (`0.1..512.0`), strictly rejecting `<= 0`, `> 512.0`, `> 1` decimal digit,
+/// trailing dot (`45.`), leading dot (`.5`), signs (`+`, `-`), underscores, or non-numeric input.
+/// Returns exact tenths of GiB (`1..5120`).
+pub fn parseMemoryBudgetGbTenths(raw: []const u8) error{InvalidMemoryBudgetGb}!u32 {
+    if (raw.len == 0) return error.InvalidMemoryBudgetGb;
+    const dot = std.mem.indexOfScalar(u8, raw, '.');
+    const whole_slice: []const u8 = if (dot) |d| blk: {
+        // Must have at least one digit before '.' and exactly one digit after '.'.
+        if (d == 0 or d + 2 != raw.len) return error.InvalidMemoryBudgetGb;
+        break :blk raw[0..d];
+    } else raw;
+    var whole: u64 = 0;
+    for (whole_slice) |c| {
+        if (c < '0' or c > '9') return error.InvalidMemoryBudgetGb;
+        whole = whole * 10 + (c - '0');
+        if (whole > 512) return error.InvalidMemoryBudgetGb;
+    }
+    var frac: u64 = 0;
+    if (dot) |d| {
+        const fc = raw[d + 1];
+        if (fc < '0' or fc > '9') return error.InvalidMemoryBudgetGb;
+        frac = fc - '0';
+    }
+    const tenths = whole * 10 + frac;
+    if (tenths == 0 or tenths > memory_budget_max_tenths) return error.InvalidMemoryBudgetGb;
+    return @intCast(tenths);
+}
+
+/// Exact bytes for a budget expressed in tenths of GiB: `floor(tenths * GiB / 10)`.
+pub fn memoryBudgetTenthsToBytes(tenths: u32) u64 {
+    if (tenths == 0) return 0;
+    return (@as(u64, tenths) * (1 << 30)) / 10;
+}
+
+pub fn parseMemoryBudgetGb(raw: []const u8) error{InvalidMemoryBudgetGb}!u64 {
+    return memoryBudgetTenthsToBytes(try parseMemoryBudgetGbTenths(raw));
+}
+
+/// Exact smallest tenths of GiB `t` such that `memoryBudgetTenthsToBytes(t) >= bytes`.
+pub fn bytesToMemoryBudgetTenthsCeil(bytes: u64) u32 {
+    if (bytes == 0) return 0;
+    const num: u128 = @as(u128, bytes) * 10;
+    const t = std.math.divCeil(u128, num, 1 << 30) catch unreachable;
+    return @intCast(@min(t, std.math.maxInt(u32)));
+}
+
+/// Exact largest tenths of GiB `t` such that `memoryBudgetTenthsToBytes(t) <= bytes`.
+pub fn bytesToMemoryBudgetTenthsFloor(bytes: u64) u32 {
+    const num: u128 = (@as(u128, bytes) + 1) * 10 - 1;
+    const t = num / (1 << 30);
+    return @intCast(@min(t, std.math.maxInt(u32)));
+}
+
+/// Format tenths of GiB compactly (`46` for 460, `45.5` for 455).
+pub fn formatTenthsGb(buf: []u8, tenths: u32) []const u8 {
+    if (tenths % 10 == 0) return std.fmt.bufPrint(buf, "{d}", .{tenths / 10}) catch "?";
+    return std.fmt.bufPrint(buf, "{d}.{d}", .{ tenths / 10, tenths % 10 }) catch "?";
+}
+
+/// Format tenths of GiB always with 1 decimal digit (`46.0` for 460, `45.5` for 455).
+pub fn formatTenthsGbDecimal(buf: []u8, tenths: u32) []const u8 {
+    return std.fmt.bufPrint(buf, "{d}.{d}", .{ tenths / 10, tenths % 10 }) catch "?";
+}
+
+pub const budget_flags_conflict_msg = "cannot pass both --memory-budget-gb and --ssd-budget-gb; use --memory-budget-gb <n[.d]> (--ssd-budget-gb is deprecated)";
+pub const budget_settings_conflict_msg = "cannot set both memory_budget_gb and ssd_budget_gb in model-settings.json; remove ssd_budget_gb and use memory_budget_gb (--memory-budget-gb)";
+pub const ssd_budget_flag_deprecated_msg = "warning: --ssd-budget-gb is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to --memory-budget-gb <n[.d]> for total RAM budgeting";
+pub const ssd_budget_setting_deprecated_msg = "warning: model-settings.json \"ssd_budget_gb\" is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to \"memory_budget_gb\" (--memory-budget-gb) for total RAM budgeting";
+
+pub fn checkBudgetFlagConflict(memory_budget_bytes: u64, ssd_budget_bytes: u64) error{ConflictingBudgetFlags}!void {
+    if (memory_budget_bytes > 0 and ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
+}
+
 pub fn ssdBudgetAdmits(budget_bytes: u64, kv_bytes: u64, limit: u64) bool {
     return budget_bytes +| kv_bytes <= limit;
 }
@@ -620,7 +697,7 @@ pub fn userWireWarning(buf: []u8, owned_bytes: u64, limits: [2]u64, wired_limit:
     // A declared GPU limit that holds the load is the user's choice: the user-wire limits come up to match it. The wired
     // bytes span every loaded model, so no one model's smaller pack is offered.
     const mb = if (wired_limit >= need) wired_limit >> 20 else wiredLimitMbThatFits(need, 0, total_ram) orelse
-        return std.fmt.bufPrint(buf, head ++ "This Mac cannot wire that much: use a lower --ssd-budget-gb", args) catch null;
+        return std.fmt.bufPrint(buf, head ++ "This Mac cannot wire that much: use a lower --memory-budget-gb", args) catch null;
     var cmd: [192]u8 = undefined;
     return std.fmt.bufPrint(buf, head ++ "Raise it: {s} (resets at reboot)", args ++ .{wireLimitsCommand(&cmd, mb)}) catch null;
 }
@@ -4656,7 +4733,7 @@ test "the user-wire warning fires when the wired bytes pass the lower macOS limi
     // Past what the Mac may wire, raising the limit cannot help: the line says so.
     const none = userWireWarning(&buf, 95 * GiB, .{ limit96, limit96 }, 0, ram96).?;
     try t.expect(std.mem.indexOf(u8, none, "sudo") == null);
-    try t.expect(std.mem.indexOf(u8, none, "--ssd-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, none, "--memory-budget-gb") != null);
 }
 
 test "a load's served warm prefills at most the widest ladder chunk the headroom holds with nothing borrowed, stepping down as it shrinks" {
@@ -7745,7 +7822,7 @@ test "bill pin: the wire-limit sentences" {
     var cmd: [192]u8 = undefined;
     try std.testing.expectEqualStrings("sudo sysctl iogpu.wired_limit_mb=120000 vm.global_user_wire_limit=125829120000 vm.user_wire_limit=125829120000", wireLimitsCommand(&cmd, 120_000));
     const cannot = userWireWarning(&buf, 117 * pin_gib, .{ 116 * pin_gib, 116 * pin_gib }, 0, 128 * pin_gib).?;
-    try std.testing.expectEqualStrings("[mem] warning: this load wires 118.0 GB but vm.global_user_wire_limit is 116.0 GB: prefill will run slower. This Mac cannot wire that much: use a lower --ssd-budget-gb", cannot);
+    try std.testing.expectEqualStrings("[mem] warning: this load wires 118.0 GB but vm.global_user_wire_limit is 116.0 GB: prefill will run slower. This Mac cannot wire that much: use a lower --memory-budget-gb", cannot);
     const raise = userWireWarning(&buf, 100 * pin_gib, .{ 96 * pin_gib, 96 * pin_gib }, 0, 128 * pin_gib).?;
     try std.testing.expectEqualStrings("[mem] warning: this load wires 101.0 GB but vm.global_user_wire_limit is 96.0 GB: prefill will run slower. Raise it: sudo sysctl iogpu.wired_limit_mb=103500 vm.global_user_wire_limit=108527616000 vm.user_wire_limit=108527616000 (resets at reboot)", raise);
     try std.testing.expect(userWireWarning(&buf, 10 * pin_gib, .{ 116 * pin_gib, 116 * pin_gib }, 0, 128 * pin_gib) == null);
@@ -8215,7 +8292,9 @@ pub const LoadMemoryRefusal = struct {
     total_ram: u64 = 0,
     knob: Knob = .none,
     check: Check = .preflight,
-    /// A resident load of a pack that can stream its experts: the largest `--ssd-budget-gb` that fits (0: none does).
+    /// A resident load of a pack that can stream its experts: the largest `--memory-budget-gb` (in tenths of GiB) that fits (0: none does).
+    stream_fits_tenths: u32 = 0,
+    /// Legacy whole-GiB streaming suggestion for direct test callers; superseded by `stream_fits_tenths` when nonzero.
     stream_fits_gb: u64 = 0,
     /// Whether a published pack of this model is smaller (`packs.smallerPack`); unknown for a pack it does not list.
     smaller_pack: SmallerPack = .unknown,
@@ -8231,7 +8310,9 @@ pub const LoadMemoryRefusal = struct {
         none,
         /// The requested context and the largest that fits (0: none does).
         ctx_size: struct { requested: u64, fits: u32, from_flag: bool = false },
-        /// The ssd budget in GiB and the largest the planner fits (0: none does).
+        /// The total memory budget in tenths of GiB and the largest the planner fits (0: none does).
+        memory_budget: struct { tenths: u32, fits_tenths: u32, from_flag: bool = false },
+        /// The legacy weights-only ssd budget in GiB and the largest the planner fits (0: none does).
         ssd_budget: struct { gb: u64, fits_gb: u64, from_flag: bool = false },
     };
 
@@ -8292,12 +8373,18 @@ fn writeLoadMemoryRefusal(w: *std.Io.Writer, r: LoadMemoryRefusal) std.Io.Writer
         },
     }
     try w.print("To load it:\n", .{});
-    if (r.stream_fits_gb > 0) try w.print("- Stream its experts from the SSD: set Memory for SSD streaming (GiB) in this model's settings (--ssd-budget-gb) to {d} or less: much less memory, slower decode.\n", .{r.stream_fits_gb});
+    if (r.stream_fits_tenths > 0) {
+        var fits_buf: [16]u8 = undefined;
+        try w.print("- Stream its experts from the SSD: set Memory budget (GiB) in this model's settings (--memory-budget-gb) to {s} or less: much less memory, slower decode.\n", .{formatTenthsGb(&fits_buf, r.stream_fits_tenths)});
+    } else if (r.stream_fits_gb > 0) {
+        try w.print("- Stream its experts from the SSD: set Memory for SSD streaming (GiB) in this model's settings (--ssd-budget-gb) to {d} or less: much less memory, slower decode.\n", .{r.stream_fits_gb});
+    }
     const free_short = if (a.free) |f| Mem.short(r.needed, f, u) else Mem.short(0, 0, u);
     // What this text lists after the GPU action, which may point to it.
     const knob_fits = switch (r.knob) {
         .none => false,
         .ctx_size => |c| c.fits > 0,
+        .memory_budget => |b| b.fits_tenths > 0,
         .ssd_budget => |b| b.fits_gb > 0,
     };
     const later = knob_fits or r.smaller_pack == .exists or r.check == .preflight;
@@ -8315,6 +8402,16 @@ fn writeLoadMemoryRefusal(w: *std.Io.Writer, r: LoadMemoryRefusal) std.Io.Writer
                 try w.print("- Restart sushi with --ctx-size {d} or less (it is {d}; the flag outranks Context length in Settings).\n", .{ c.fits, c.requested })
             else
                 try w.print("- Lower Context length in this model's settings (--ctx-size) to {d} or less (it is {d}).\n", .{ c.fits, c.requested });
+        },
+        .memory_budget => |b| if (b.fits_tenths > 0) {
+            var fits_buf: [16]u8 = undefined;
+            var asked_buf: [16]u8 = undefined;
+            const fits_s = formatTenthsGb(&fits_buf, b.fits_tenths);
+            const asked_s = formatTenthsGb(&asked_buf, b.tenths);
+            if (b.from_flag)
+                try w.print("- Restart sushi with --memory-budget-gb {s} (it is {s}; the flag outranks Memory budget (GiB) in Settings): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s })
+            else
+                try w.print("- Lower Memory budget (GiB) in this model's settings (--memory-budget-gb) to {s} (it is {s}): a smaller expert cache, slower decode.\n", .{ fits_s, asked_s });
         },
         .ssd_budget => |b| if (b.fits_gb > 0) {
             if (b.from_flag)
@@ -8409,6 +8506,52 @@ fn writeSsdBudgetBelow(w: *std.Io.Writer, asked_gb: u64, floor: ?BudgetFloor, so
         .flag => try w.print("Restart sushi with --ssd-budget-gb {d} or more.", .{f.gb}),
         .setting => try w.print("Set it to {d} or more.", .{f.gb}),
         .ram_default => try w.print("Free GPU memory (quit other apps or unload another model) and set it to {d} or more{s}.", .{ f.gb, if (smaller) ", or use a smaller pack" else "" }),
+    }
+}
+
+/// Minimum total RAM budget floor and breakdown for `--memory-budget-gb` refusals.
+pub const MemoryBudgetFloor = struct {
+    min_tenths: u32,
+    total_need_bytes: u64,
+    weights_and_scratch_bytes: u64,
+    cache_floor_bytes: u64,
+    serving_bytes: u64,
+};
+
+/// Refusal text for a `--memory-budget-gb` / `memory_budget_gb` budget below the minimum total RAM requirement
+/// (resident weights + streaming scratch + 2-slot cache floor + serving/KV/arena).
+pub fn memoryBudgetBelowText(buf: []u8, asked_tenths: u32, floor: ?MemoryBudgetFloor, source: BudgetSource, smaller: bool) []const u8 {
+    var w = std.Io.Writer.fixed(buf);
+    writeMemoryBudgetBelow(&w, asked_tenths, floor, source, smaller) catch return "This model's memory budget is too small to load it.";
+    return w.buffered();
+}
+
+fn writeMemoryBudgetBelow(w: *std.Io.Writer, asked_tenths: u32, floor: ?MemoryBudgetFloor, source: BudgetSource, smaller: bool) std.Io.Writer.Error!void {
+    var asked_buf: [16]u8 = undefined;
+    const asked_s = formatTenthsGb(&asked_buf, asked_tenths);
+    try w.print("This model's memory budget is too small to load it.\n", .{});
+    switch (source) {
+        .flag => try w.print("--memory-budget-gb (which outranks Memory budget (GiB) in Settings) is {s}", .{asked_s}),
+        .setting => try w.print("Memory budget (GiB) in this model's settings (--memory-budget-gb) is {s}", .{asked_s}),
+        .ram_default => try w.print("Memory budget (GiB) in this model's settings (--memory-budget-gb) is unset; available memory leaves {s}", .{asked_s}),
+    }
+    const f = floor orelse return w.print(", and no setting up to 512.0 holds this pack beside its expert cache and serving{s}.", .{if (smaller) ": use a smaller pack" else ""});
+    if (f.min_tenths > memory_budget_max_tenths) {
+        return w.print(", and no setting up to 512.0 holds this pack beside its expert cache and serving{s}.", .{if (smaller) ": use a smaller pack" else ""});
+    }
+    const u = MemUnit.of(f.total_need_bytes);
+    var min_buf: [16]u8 = undefined;
+    const min_s = formatTenthsGbDecimal(&min_buf, f.min_tenths);
+    try w.print(", and the minimum load needs {f} (weights and scratch {f}, expert cache floor {f}, serving/KV/arena {f}). ", .{
+        Mem.need(f.total_need_bytes, u),
+        Mem.need(f.weights_and_scratch_bytes, u),
+        Mem.need(f.cache_floor_bytes, u),
+        Mem.need(f.serving_bytes, u),
+    });
+    switch (source) {
+        .flag => try w.print("Restart sushi with --memory-budget-gb {s} or more.", .{min_s}),
+        .setting => try w.print("Set Memory budget (GiB) (--memory-budget-gb) to {s} or more.", .{min_s}),
+        .ram_default => try w.print("Free GPU memory (quit other apps or unload another model) and set --memory-budget-gb {s} or more{s}.", .{ min_s, if (smaller) ", or use a smaller pack" else "" }),
     }
 }
 
@@ -9815,4 +9958,107 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             }
         }
     }
+}
+
+test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB bytes" {
+    const t = std.testing;
+    const GiB: u64 = 1 << 30;
+    try t.expectEqual(@as(u32, 460), try parseMemoryBudgetGbTenths("46"));
+    try t.expectEqual(@as(u32, 455), try parseMemoryBudgetGbTenths("45.5"));
+    try t.expectEqual(@as(u32, 460), try parseMemoryBudgetGbTenths("46.0"));
+    try t.expectEqual(@as(u32, 5), try parseMemoryBudgetGbTenths("0.5"));
+    try t.expectEqual(@as(u32, 1), try parseMemoryBudgetGbTenths("0.1"));
+    try t.expectEqual(@as(u32, 5120), try parseMemoryBudgetGbTenths("512"));
+    try t.expectEqual(@as(u32, 5120), try parseMemoryBudgetGbTenths("512.0"));
+
+    try t.expectEqual(@as(u64, 46) * GiB, try parseMemoryBudgetGb("46"));
+    try t.expectEqual((@as(u64, 455) * GiB) / 10, try parseMemoryBudgetGb("45.5"));
+    try t.expectEqual((@as(u64, 5) * GiB) / 10, try parseMemoryBudgetGb("0.5"));
+    try t.expectEqual(@as(u64, 512) * GiB, try parseMemoryBudgetGb("512.0"));
+
+    for ([_][]const u8{
+        "",      "0",     "0.0",   "45.25", "45.00", "45.",  ".5",
+        "-1",    "-0.5",  "+46",   "45_0",  "512.1", "513",  "abc",
+        " 46",   "46 ",   "45.5.0", "1e2",
+    }) |bad| {
+        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
+        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
+    }
+
+    // Exact rounding invariant: passing the rounded-up tenths always yields >= bytes, and tenths-1 yields < bytes.
+    for ([_]u64{
+        1,
+        memoryBudgetTenthsToBytes(1),
+        memoryBudgetTenthsToBytes(1) + 1,
+        memoryBudgetTenthsToBytes(455) - 1,
+        memoryBudgetTenthsToBytes(455),
+        memoryBudgetTenthsToBytes(455) + 1,
+        46 * GiB,
+        46 * GiB + 1,
+        512 * GiB,
+    }) |bytes| {
+        const ceil_t = bytesToMemoryBudgetTenthsCeil(bytes);
+        try t.expect(memoryBudgetTenthsToBytes(ceil_t) >= bytes);
+        if (ceil_t > 1) try t.expect(memoryBudgetTenthsToBytes(ceil_t - 1) < bytes);
+    }
+
+    var buf: [16]u8 = undefined;
+    try t.expectEqualStrings("46", formatTenthsGb(&buf, 460));
+    try t.expectEqualStrings("45.5", formatTenthsGb(&buf, 455));
+    try t.expectEqualStrings("0.5", formatTenthsGb(&buf, 5));
+    try t.expectEqualStrings("46.0", formatTenthsGbDecimal(&buf, 460));
+    try t.expectEqualStrings("45.5", formatTenthsGbDecimal(&buf, 455));
+}
+
+test "budget flags: mutual exclusion and Sushi 2.0 deprecation messages" {
+    const t = std.testing;
+    try checkBudgetFlagConflict(0, 0);
+    try checkBudgetFlagConflict(460, 0);
+    try checkBudgetFlagConflict(0, 41 << 30);
+    try t.expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
+    try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--memory-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--ssd-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--memory-budget-gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "Sushi 2.0") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "memory_budget_gb") != null);
+    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "Sushi 2.0") != null);
+}
+
+test "memoryBudgetBelowText and LoadMemoryRefusal .memory_budget knob format exact tenths and breakdowns" {
+    const t = std.testing;
+    const gib: u64 = 1 << 30;
+    var buf: [1024]u8 = undefined;
+    const floor: MemoryBudgetFloor = .{
+        .min_tenths = 423,
+        .total_need_bytes = memoryBudgetTenthsToBytes(423),
+        .weights_and_scratch_bytes = 35 * gib,
+        .cache_floor_bytes = 2 * gib,
+        .serving_bytes = 5 * gib,
+    };
+    const flag_msg = memoryBudgetBelowText(&buf, 385, floor, .flag, false);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "--memory-budget-gb 42.3 or more") != null);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "is 38.5") != null);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "weights and scratch") != null);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "expert cache floor") != null);
+    try t.expect(std.mem.indexOf(u8, flag_msg, "serving/KV/arena") != null);
+
+    const setting_msg = memoryBudgetBelowText(&buf, 380, floor, .setting, false);
+    try t.expect(std.mem.indexOf(u8, setting_msg, "Set Memory budget (GiB) (--memory-budget-gb) to 42.3 or more.") != null);
+
+    const avail: SushiAvailable = .{ .bytes = 40 * gib, .free = 40 * gib, .gpu = 64 * gib };
+    const refusal_flag = loadMemoryRefusalText(&buf, .{
+        .needed = 46 * gib,
+        .avail = avail,
+        .wired_beside = 0,
+        .knob = .{ .memory_budget = .{ .tenths = 460, .fits_tenths = 395, .from_flag = true } },
+    });
+    try t.expect(std.mem.indexOf(u8, refusal_flag, "Restart sushi with --memory-budget-gb 39.5 (it is 46;") != null);
+
+    const refusal_stream = loadMemoryRefusalText(&buf, .{
+        .needed = 64 * gib,
+        .avail = avail,
+        .wired_beside = 0,
+        .stream_fits_tenths = 395,
+    });
+    try t.expect(std.mem.indexOf(u8, refusal_stream, "Memory budget (GiB) in this model's settings (--memory-budget-gb) to 39.5 or less") != null);
 }

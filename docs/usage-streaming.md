@@ -1,7 +1,7 @@
 # Choosing a pack, and running one bigger than your Mac's memory
 
 This page answers two questions: which pack suits your Mac, and when to stream a pack from the SSD
-(`--ssd-budget-gb`). For launch commands see [usage](usage.md#recommended-launch); for the exact memory each pack needs
+(`--memory-budget-gb`). For launch commands see [usage](usage.md#recommended-launch); for the exact memory each pack needs
 at each context see [README, Memory](../README.md#memory).
 
 ## The short answer
@@ -72,24 +72,25 @@ When it does not, sushi refuses to load and prints the `sudo sysctl` command, al
 The Qwen, GLM and DeepSeek models are mixture-of-experts models: each layer holds hundreds of "experts", and each
 token uses only a few of them. Most of a pack's size is experts.
 
-With `--ssd-budget-gb N`, sushi keeps N GiB on the GPU: the always-used parts of the model, the speculative-decoding
-head, and as many experts as fit, as a cache. When a token needs an expert that is not cached, sushi reads it from the
-SSD. The answers are byte-for-byte the same as with the whole pack in memory; only the speed changes.
+With `--memory-budget-gb N[.d]` (e.g. `46` or `45.5`), sushi keeps the entire model load within N GiB of total RAM:
+resident weights, the speculative-decoding head, as many experts as fit in cache, streaming buffers, and the planned
+context/serving overhead all fit inside that total budget. When a token needs an expert that is not cached, sushi reads
+it from the SSD. The answers are byte-for-byte the same as with the whole pack in memory; only the speed changes.
 
-- **A bigger budget is faster**: more experts stay cached, so fewer SSD reads. At 48 GiB, Qwen Sushi-4bpw caches 362 of
-  each layer's 512 experts.
-- **The budget is for the weights only.** The context's memory comes on top, so the budget plus the context must fit
-  under the GPU limit. If you do not pass `--ctx-size`, sushi picks the largest context that fits.
+- **A bigger budget is faster**: more experts stay cached, so fewer SSD reads.
+- **Total RAM budget**: if you have 46 GiB free RAM, `--memory-budget-gb 46` (or `45.5`) works directly — sushi deducts
+  the planned serving/KV/vision overhead automatically and sizes the expert cache from what remains. (The older
+  weights-only `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
 - **A fast internal SSD matters.** Every cache miss is an SSD read; an external drive is slower.
 - **On Qwen and GLM, image input is off while streaming** (it would take room from the expert cache). Add `--vision` to
   keep it: on Qwen Sushi-4bpw it costs 0.6 GB of the budget. DeepSeek keeps it on.
 - Streaming only reads from the SSD; it does not write to it.
 
-When a budget does not fit, sushi refuses the load and names the largest `--ssd-budget-gb` that loads with the GPU
+When a budget does not fit, sushi refuses the load and names the largest `--memory-budget-gb` that loads with the GPU
 limit and the free RAM it read; quitting other apps can raise it.
 
-Set the budget with `--ssd-budget-gb N` on the command line, or per model on the web page: Models tab, pick the model, and
-set "Memory for SSD streaming (GiB)" in its Settings. It applies at the next load.
+Set the budget with `--memory-budget-gb N[.d]` on the command line, or per model on the web page: Models tab, pick the
+model, and set "Memory budget (GiB)" in its Settings. It applies at the next load.
 
 ## Example setups
 

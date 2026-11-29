@@ -269,6 +269,51 @@ pub fn warn(comptime fmt: []const u8, args: anytype) void {
     }
 }
 
+pub const ANSI_YELLOW = "\x1b[33m";
+pub const ANSI_RESET = "\x1b[0m";
+
+/// PURE: format a warning line with ANSI yellow on a TTY, plain text otherwise.
+pub fn formatYellowLine(buf: []u8, text: []const u8, tty: bool) []const u8 {
+    if (tty) {
+        return std.fmt.bufPrint(buf, ANSI_YELLOW ++ "{s}" ++ ANSI_RESET ++ "\n", .{text}) catch text;
+    }
+    return std.fmt.bufPrint(buf, "{s}\n", .{text}) catch text;
+}
+
+/// True when stderr (fd 2) is attached to a terminal.
+pub fn stderrIsTty() bool {
+    return std.c.isatty(std.posix.STDERR_FILENO) != 0;
+}
+
+/// Emit a warning at `warn` level: ANSI yellow on stderr when stderr is a TTY,
+/// plain unescaped text when stderr is not a TTY and always plain text in the log file sink.
+pub fn warnYellow(text: []const u8) void {
+    if (!enabled(.warn)) return;
+    if (stderr_enabled) {
+        const io = std.Options.debug_io;
+        const prev = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prev);
+        var stderr_buf: [64]u8 = undefined;
+        const stderr = std.debug.lockStderr(&stderr_buf);
+        defer std.debug.unlockStderr();
+        const tty = stderrIsTty();
+        if (tty) stderr.file_writer.interface.writeAll(ANSI_YELLOW) catch {};
+        stderr.file_writer.interface.writeAll(text) catch {};
+        if (tty) stderr.file_writer.interface.writeAll(ANSI_RESET) catch {};
+        stderr.file_writer.interface.writeAll("\n") catch {};
+    }
+    if (!@atomicLoad(bool, &sink_active, .acquire)) return;
+    var buf: [line_buf_len]u8 = undefined;
+    var w = std.Io.Writer.fixed(buf[0 .. buf.len - truncation_marker.len]);
+    if (w.print("{s}\n", .{text})) |_| {
+        writeToSink(w.buffered());
+    } else |_| {
+        const kept = w.buffered().len;
+        @memcpy(buf[kept..][0..truncation_marker.len], truncation_marker);
+        writeToSink(buf[0 .. kept + truncation_marker.len]);
+    }
+}
+
 pub fn err(comptime fmt: []const u8, args: anytype) void {
     if (@intFromEnum(current_level) >= @intFromEnum(Level.err)) {
         emit(fmt, args);
@@ -494,5 +539,33 @@ test "enabled/atLevel: the level check a caller can ask BEFORE building its argu
     current_level = .info;
     atLevel(.debug, "suppressed {d}\n", .{1});
     atLevel(.info, "written {d}\n", .{2});
+}
+
+test "warnYellow: ANSI yellow on TTY, plain text on non-TTY and in the log file sink" {
+    var buf: [256]u8 = undefined;
+    const msg = "warning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb";
+    const tty_line = formatYellowLine(&buf, msg, true);
+    try testing.expectEqualStrings("\x1b[33mwarning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb\x1b[0m\n", tty_line);
+    const plain_line = formatYellowLine(&buf, msg, false);
+    try testing.expectEqualStrings("warning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb\n", plain_line);
+    try testing.expect(std.mem.indexOfScalar(u8, plain_line, '\x1b') == null);
+
+    // File sink always receives plain unescaped text (never ANSI escape codes), even when warnYellow is called.
+    const path = "/tmp/sushi-logtest-yellow.log";
+    defer {
+        closeFile();
+        _ = std.c.unlink(path);
+    }
+    _ = std.c.unlink(path);
+    const original = current_level;
+    defer current_level = original;
+    current_level = .warn;
+    try openFile(path, 0);
+    warnYellow(msg);
+    closeFile();
+    var file_buf: [512]u8 = undefined;
+    const n = readFileForTest(path, &file_buf);
+    try testing.expectEqualStrings("warning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb\n", file_buf[0..n]);
+    try testing.expect(std.mem.indexOfScalar(u8, file_buf[0..n], '\x1b') == null);
 }
 

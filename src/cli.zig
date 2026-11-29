@@ -145,7 +145,7 @@ pub fn installedGb(bytes: u64) u64 {
 }
 
 /// `fits`: the machine meets the pack's documented tier. `may_stream`: below it, where the pack may still run
-/// with `--ssd-budget-gb`; nothing promises it does.
+/// with `--memory-budget-gb`; nothing promises it does.
 pub const Verdict = enum {
     fits,
     may_stream,
@@ -153,7 +153,7 @@ pub const Verdict = enum {
     pub fn label(self: Verdict) []const u8 {
         return switch (self) {
             .fits => "fits",
-            .may_stream => "may stream (--ssd-budget-gb)",
+            .may_stream => "may stream (--memory-budget-gb)",
         };
     }
 };
@@ -182,7 +182,7 @@ pub fn recommendedAlias(family: []const u8, ram_gb: u64) ?Alias {
 pub fn tierWarning(buf: []u8, repo: []const u8, ram_gb: u64) ?[]const u8 {
     const a = aliasForRepo(repo) orelse return null;
     if (verdictFor(a, ram_gb) == .fits) return null;
-    return std.fmt.bufPrint(buf, "warning: {s}:{s} is below the documented {d} GB for this pack (this Mac has {d} GB); it may run with --ssd-budget-gb", .{ a.name, a.tag, a.tier_gb, ram_gb }) catch null;
+    return std.fmt.bufPrint(buf, "warning: {s}:{s} is below the documented {d} GB for this pack (this Mac has {d} GB); it may run with --memory-budget-gb", .{ a.name, a.tag, a.tier_gb, ram_gb }) catch null;
 }
 
 /// "name:tag" → "name"; a ':' before a '/' is part of the name (a host:port).
@@ -2499,7 +2499,7 @@ test "list recommends one pack per family from the tier table" {
     try testing.expectEqualStrings("beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw", resolveShortName("deepseek-v4.1-flash:2.7bpw").?.repo);
 }
 
-test "pull warns only below the documented tier, naming --ssd-budget-gb" {
+test "pull warns only below the documented tier, naming --memory-budget-gb" {
 
     try test_note.needArchs(&.{ "qwen4", "dsv41" });
     var buf: [256]u8 = undefined;
@@ -2507,7 +2507,7 @@ test "pull warns only below the documented tier, naming --ssd-budget-gb" {
     try testing.expect(tierWarning(&buf, "beamster/unlisted-pack", 8) == null);
     const warn = tierWarning(&buf, "beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw", 48).?;
     try testing.expect(std.mem.indexOf(u8, warn, "documented 64 GB") != null);
-    try testing.expect(std.mem.indexOf(u8, warn, "--ssd-budget-gb") != null);
+    try testing.expect(std.mem.indexOf(u8, warn, "--memory-budget-gb") != null);
     const dsv41_warn = tierWarning(&buf, "beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw", 64).?;
     try testing.expect(std.mem.indexOf(u8, dsv41_warn, "documented 96 GB") != null);
 }
@@ -2593,7 +2593,7 @@ test "list on a 64 GB Mac: sizes, downloaded, verdicts, and one pack recommended
     }
     try testing.expect(qwen and hy4);
     try testing.expectEqual(@as(usize, 2), recommended);
-    try testing.expect(std.mem.indexOf(u8, out, "may stream (--ssd-budget-gb)") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "may stream (--memory-budget-gb)") != null);
 }
 
 test "list: a pack size is the sum of its Hugging Face blob sizes" {

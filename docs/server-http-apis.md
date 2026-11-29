@@ -609,7 +609,7 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   `model_keys` metadata (type, range, choices) and, per registered model, each key's `file` value, `flag`, `source` and
   `locked`; a saved value the loader ignores (out of range, or the wrong type) has `file: null`, `source: default` and `invalid: {key, value, expected}`, which the page shows on the key's row. A pinned model key reports its value alone; and `effort`, the thinking-effort tables ([Effort tables](#effort-tables)). `POST /v1/settings` takes `{"server":{key:value|null}}`, `{"model":id,"set":{key:value|null}}` and/or `{"effort":{...}}`; null removes
   a key. Each model row also carries `keys`, the keys that apply to that model (`model_settings.applies`, the same gates
-  the loader's ignored-key log lines use: `ssd_budget_gb` needs expert streaming, `ssd_prefetch` and `ds41_cooler` (Sushi Cooler on or off; reports `--ds41-mlx-engine` when pinned) are DeepSeek-V4.1's,
+  the loader's ignored-key log lines use: `memory_budget_gb` and legacy `ssd_budget_gb` need expert streaming (setting both on the same model is rejected with 400 `invalid_setting`; `memory_budget_gb` carries `max_decimals: 1` for 1-decimal-digit GiB values `0.1..512.0`), `ssd_prefetch` and `ds41_cooler` (Sushi Cooler on or off; reports `--ds41-mlx-engine` when pinned) are DeepSeek-V4.1's,
   `kv_quant` is not DeepSeek-V4.1's, `vision` needs a tower), and `loaded_with`,
   null while the model is not loaded and otherwise `{key: value|null}` for every key: the file value the load stamped
   (null: the file had none then), in the shape of `settings.<key>.file`, so a page tells "saved differs from loaded".
@@ -619,18 +619,18 @@ All four routes sit behind `--api-key` like the other admin routes, and a reques
   `--config-overrides`, while that flag names the RoPE or the window.
   A ready model's row also carries `defaults`, `{key: value}` for the keys whose unset value the server can state (null while the model
   is not loaded): `settings_api.resolvedDefaults` reads it from the loader's own resolvers on the config with the file's values and the
-  launch flags cleared, so it is never a flag's value. `ctx_size` and `ssd_budget_gb` are absent (measured at load); `max_tokens` is
+  launch flags cleared, so it is never a flag's value. `ctx_size`, `memory_budget_gb` and `ssd_budget_gb` are absent (measured at load); `max_tokens` is
   the model's own default, else the engine's 32,768. A page writes "Default (value)"
   from it and a bare "Default" when a key is absent.
   Each row also carries `limits`, an object holding an entry only for a key the model constrains (`model_settings.limit`, read
   from the same `Fit` the loader's gates use): `disabled: true` (the loader ignores the key; every key missing from `keys` has
   one), `choices` (the subset a choice key takes: GLM's `kv_quant` is `off|6|8`, the widths its MLA latent stores), `max`
-  (`ctx_size`: the model's context window, YaRN-aware) and `unset: ["ssd_budget_gb"]` (a key the pack ignores while an SSD
-  budget makes it stream, because its MTP head cannot run then), each with a one-sentence `why`. A POST for a model refuses
+  (`ctx_size`: the model's context window, YaRN-aware) and `unset: ["memory_budget_gb", "ssd_budget_gb"]` (a key the pack ignores while a memory/SSD
+  budget makes it stream, because its MTP head cannot run then; `ssd_budget_gb` also sets `unset: ["memory_budget_gb"]`), each with a one-sentence `why`. A POST for a model refuses
   with a 400 `invalid_setting` naming the key and the reason a non-null value of a disabled key, a choice or integer outside
   its limit, and a set key whose `unset` fails against the file plus the request; removing a key and any value
   already in the file pass, and the loader still never refuses a load over the file. Not in `limits`: bounds that need the
-  machine's memory or the pack's weight bill (the smallest `ssd_budget_gb`, a tower beside a small budget, the memory-safe
+  machine's memory or the pack's weight bill (the smallest `memory_budget_gb` / `ssd_budget_gb`, a tower beside a small budget, the memory-safe
   `ctx_size`); the load refuses those by name.
   `kv_quant` is a choice name (`off`, `4`, `6`, `8`) wherever it is read or written; a request may say `0`, `16`, `"16"` or `"off"`
   and the file stores `"off"`. Unknown keys are a 400 `unknown_setting`, a bad value a 400 `invalid_setting`, a `models_dir` that is not a readable
@@ -719,7 +719,7 @@ catalog, thread) and `src/download_progress.zig` (host tier: names, space, byte 
   memory; the folder is the state). Server shutdown stops the curl the same way and refuses new starts (503). A Stop sent after the pull finished, while its pack is being registered, answers 409 `download_finishing` (the job then ends `done`); a Stop that landed before that point ends the job `cancelled` (its 200 removes nothing: a pull whose files finished keeps them). A server stop ends a pull whose files finished `done`, its revision recorded; only its registration waits for the next boot's discovery.
 - The page's **Models** tab draws it as its **Available** list (an Installed | Available switch in the tab's head;
   `/downloads` is the list's own URL): per pack the size, Recommended for this Mac, Needs N GB (with
-  `sushi list`'s words: "may stream (--ssd-budget-gb)", or the streamed tier for DeepSeek; a click asks first), Downloaded
+  `sushi list`'s words: "may stream (--memory-budget-gb)", or the streamed tier for DeepSeek; a click asks first), Downloaded
   with Open (the pack selected in Installed, where it loads), Update, Resume for a partial folder, and for a running
   download a bar, bytes, speed, time left and the file in flight; Stop shows "Stopping…" until the job reports. It polls
   every second while a download runs or the catalog loads, every 5 s otherwise, and writes no node on an unchanged

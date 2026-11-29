@@ -47,6 +47,8 @@ pub const Options = struct {
     qwen_gdn_f32: bool = true,
     /// DeepSeek only, compare only: the student drops this many routed experts a layer by the pack's usage list.
     drop_expert: u16 = 0,
+    memory_budget_tenths: u32 = 0,
+    memory_budget_bytes: u64 = 0,
     ssd_budget_bytes: u64 = 0,
     /// A Flash-Next model reads its n-gram table from the BF16 shards of this checkpoint instead of its own table.
     ngram_bf16_dir: []const u8 = "",
@@ -81,6 +83,7 @@ pub const ArgError = error{
     MissingOut,
     MissingFixture,
     ConflictingFlags,
+    ConflictingBudgetFlags,
     TeacherMustBeLossless,
     LayerMajorFlagWithoutLayerMajor,
 };
@@ -99,6 +102,7 @@ const ValueFlag = enum {
     kv_quant,
     qwen_gdn,
     drop_expert,
+    memory_budget_gb,
     ssd_budget_gb,
     ssd_prefetch,
     expert_pick_tolerance,
@@ -123,6 +127,7 @@ const value_flags = [_]struct { []const u8, ValueFlag }{
         .{ "--kv-quant", .kv_quant },
         .{ "--qwen-gdn", .qwen_gdn },
         .{ "--drop-expert", .drop_expert },
+        .{ "--memory-budget-gb", .memory_budget_gb },
         .{ "--ssd-budget-gb", .ssd_budget_gb },
         .{ "--ssd-prefetch", .ssd_prefetch },
         .{ "--expert-pick-tolerance", .expert_pick_tolerance },
@@ -189,6 +194,10 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
                 },
                 .qwen_gdn => o.qwen_gdn_f32 = model_mod.parseQwenGdn(v) orelse return error.BadFlagValue,
                 .drop_expert => o.drop_expert = @import("expert_usage.zig").parseCount(v) orelse return error.BadFlagValue,
+                .memory_budget_gb => {
+                    o.memory_budget_tenths = server_mod.parseMemoryBudgetGbTenths(v) catch return error.BadFlagValue;
+                    o.memory_budget_bytes = bills.memoryBudgetTenthsToBytes(o.memory_budget_tenths);
+                },
                 .ssd_budget_gb => o.ssd_budget_bytes = server_mod.parseSsdBudgetGb(v) catch return error.BadFlagValue,
                 .ssd_prefetch => o.ssd_prefetch = model_mod.parseSsdPrefetch(v) orelse return error.BadFlagValue,
                 .expert_pick_tolerance => o.pick_tolerance = expert_stream_mod.parsePickTolerance(v) catch return error.BadFlagValue,
@@ -202,6 +211,7 @@ pub fn parseArgs(args: []const []const u8) ArgError!Options {
             return error.UnknownFlag;
         }
     }
+    if (o.memory_budget_tenths > 0 and o.ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
     if (o.tokens == 0) return error.BadFlagValue;
     if (!o.layer_major and (o.batch_windows != 0 or o.imatrix_windows != 0 or o.pause_file.len != 0)) return error.LayerMajorFlagWithoutLayerMajor;
     if (o.model_dir.len == 0) return error.MissingModel;
@@ -252,9 +262,11 @@ pub const USAGE =
     \\                        scored against the f32 teacher. A GLM pack has no GDN arm and refuses it.
     \\  --drop-expert <n>     compare only, on a pack with an expert usage list: drop the n least-used routed experts of every layer by
     \\                        the pack's expert_usage.json (a multiple of 8; 0 = off). The teacher is never pruned.
-    \\  --ssd-budget-gb <n>   expert streaming budget (GiB). Optional, and it never changes the KLD: without it the load
-    \\                        takes the model-settings value, else serve's RAM default. For a box outside the RAM tiers
-    \\                        (or a model with no RAM default), which has no default to take.
+    \\  --memory-budget-gb <n[.d]>  total RAM budget (GiB, up to 1 decimal digit) for expert streaming: weights, cache,
+    \\                        scratch and serving overhead all stay within <n[.d]> GiB. Optional, and it never changes
+    \\                        the KLD: without it the load takes model-settings, else serve's RAM default.
+    \\  --ssd-budget-gb <n>   [deprecated; removed in Sushi 2.0 — use --memory-budget-gb] weights-only expert streaming
+    \\                        budget (GiB). Cannot be combined with --memory-budget-gb.
     \\  --ssd-prefetch <n>    streamed-expert prefetch read cap: percent (0..100, default 0) of the SSD read rate; 0 = no prefetch
     \\  --mtp                 keep the MTP head resident (refused under streaming)
     \\  --no-mtp              do not keep it (the default; the teacher runs without a head)
@@ -340,7 +352,20 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
     self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
 
-    const kld_budget = model_load.resolveSsdBudget(opts.ssd_budget_bytes, self.config.overrides.ssd_budget_gb, self.config.supportsExpertStreaming());
+    if (opts.memory_budget_tenths == 0 and opts.ssd_budget_bytes == 0 and self.config.overrides.budget_settings_conflict) {
+        log.err("{s}\n", .{bills.budget_settings_conflict_msg});
+        return error.ConflictingBudgetSettings;
+    }
+    const kld_budget = model_load.resolveBudget(
+        opts.memory_budget_tenths,
+        opts.ssd_budget_bytes,
+        self.config.overrides.memory_budget_tenths,
+        self.config.overrides.ssd_budget_gb,
+        self.config.supportsExpertStreaming(),
+    );
+    if (kld_budget.mode == .weights_only and kld_budget.origin == .model_settings) {
+        log.warnYellow(bills.ssd_budget_setting_deprecated_msg);
+    }
     if (expert_stream_mod.expertStreamingEngaged(
         self.config.supportsExpertStreaming(),
         self.config.expertStreamingRequired(),
@@ -360,10 +385,43 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
             },
             .drop_default, .off => {},
         }
-        const plan = try model_load.planExpertStreaming(io, allocator, &self.config, opts.model_dir, budget.bytes, false);
-        model_load.applyStreamingPlan(&self.config, plan, budget.bytes);
         var origin_buf: [160]u8 = undefined;
-        log.info("{s}\n", .{model_load.budgetOriginLine(&origin_buf, budget, if (plan.resolved.ledger) |led| led.resident else false)});
+        const plan = if (budget.mode == .total_memory) blk: {
+            const pack = try model_load.inspectStreamingPack(io, allocator, &self.config, opts.model_dir, 0);
+            const solved = try model_load.solveMemoryBudgetForPack(&pack, budget.bytes, false, 0, false);
+            switch (solved) {
+                .too_small => |ts| {
+                    const src: bills.BudgetSource = switch (budget.origin) {
+                        .flag => .flag,
+                        .ram_default => .ram_default,
+                        .model_settings, .none => .setting,
+                    };
+                    var text_buf: [640]u8 = undefined;
+                    const text = bills.memoryBudgetBelowText(&text_buf, budget.tenths, .{
+                        .min_tenths = ts.min_tenths,
+                        .total_need_bytes = ts.floor.total_need_bytes,
+                        .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
+                        .cache_floor_bytes = ts.floor.cache_bytes,
+                        .serving_bytes = ts.floor.serving_bytes,
+                    }, src, false);
+                    log.err("{s}\n", .{text});
+                    return error.SsdBudgetBelowResident;
+                },
+                .fits => |ev| {
+                    model_load.applyStreamingPlan(&self.config, ev.plan, ev.breakdown.weights_budget_bytes);
+                    self.config.expert_memory_budget_tenths = budget.tenths;
+                    log.info("{s}\n", .{model_load.budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
+                    var bd_buf: [512]u8 = undefined;
+                    log.info("{s}\n", .{model_load.memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
+                    break :blk ev.plan;
+                },
+            }
+        } else blk: {
+            const p = try model_load.planExpertStreaming(io, allocator, &self.config, opts.model_dir, budget.bytes, false);
+            model_load.applyStreamingPlan(&self.config, p, budget.bytes);
+            log.info("{s}\n", .{model_load.budgetOriginLine(&origin_buf, budget, if (p.resolved.ledger) |led| led.resident else false)});
+            break :blk p;
+        };
         if (self.config.expert_source_dir == null) self.config.expert_source_dir = try allocator.dupe(u8, opts.model_dir);
         log.info("[kld] expert streaming: cache {d:.2} GB, {d} slots/layer\n", .{
             @as(f64, @floatFromInt(plan.cache.cache_bytes)) / 1e9,
@@ -628,7 +686,7 @@ pub fn runCapture(io: std.Io, allocator: std.mem.Allocator, l: *Loaded, opts: Op
         .kv_cache_format = kvCacheFormat(opts.kv_quant_config),
         .inference_profile = "greedy",
         .prompt_set = opts.prompts,
-        .ssd_budget_gb = capturedSsdBudgetGb(&l.config, opts.ssd_budget_bytes),
+        .ssd_budget_gb = capturedSsdBudgetGb(&l.config, if (opts.ssd_budget_bytes > 0) opts.ssd_budget_bytes else opts.memory_budget_bytes),
         .tokens_per_prompt = opts.tokens,
         .top_k = opts.top_k,
         .elapsed_secs = elapsed_secs,
@@ -982,6 +1040,7 @@ pub fn cmdKld(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8
         out.print("{s}", .{USAGE});
         return;
     }
+    if (opts.ssd_budget_bytes > 0) log.warnYellow(bills.ssd_budget_flag_deprecated_msg);
     if (opts.command == .capture) if (hidden_capture.envPath()) |dir| {
         opts.hidden_out = dir;
         log.info("[kld] {s}: appending every prompt forward's block boundaries to {s}\n", .{ hidden_capture.ENV_VAR, dir });
@@ -1359,4 +1418,24 @@ test "kld load: an --ctx-size above a saved max_kv_tokens is refused by name bef
 
     const opts = Options{ .model_dir = root, .prompts = "standard4", .out_dir = "/nonexistent/out", .ctx_size = 4096 };
     try t.expectError(error.ContextSizeAboveKvTokens, loadModel(io, t.allocator, opts));
+}
+
+test "kld: --memory-budget-gb parses 1-decimal-digit GiB and refuses combination with --ssd-budget-gb" {
+    const GiB: u64 = 1 << 30;
+    const o1 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46" });
+    try testing.expectEqual(@as(u32, 460), o1.memory_budget_tenths);
+    try testing.expectEqual(@as(u64, 46) * GiB, o1.memory_budget_bytes);
+    const o2 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "45.5" });
+    try testing.expectEqual(@as(u32, 455), o2.memory_budget_tenths);
+    try testing.expectEqual((@as(u64, 455) * GiB) / 10, o2.memory_budget_bytes);
+    const o3 = try parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--memory-budget-gb", "0.5" });
+    try testing.expectEqual(@as(u32, 5), o3.memory_budget_tenths);
+    const o4 = try parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "512.0" });
+    try testing.expectEqual(@as(u32, 5120), o4.memory_budget_tenths);
+
+    for ([_][]const u8{ "0", "0.0", "45.25", "45.", ".5", "-1", "512.1", "abc" }) |bad| {
+        try testing.expectError(error.BadFlagValue, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", bad }));
+    }
+    try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "compare", "--model", "/m", "--fixture", "/f", "--memory-budget-gb", "46", "--ssd-budget-gb", "41" }));
+    try testing.expectError(error.ConflictingBudgetFlags, parseArgs(&.{ "capture", "--model", "/m", "--prompts", "/p", "--out", "/o", "--ssd-budget-gb", "41", "--memory-budget-gb", "46" }));
 }

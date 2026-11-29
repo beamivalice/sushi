@@ -1104,6 +1104,7 @@ pub const LoadRequest = struct {
     /// SSD tier byte budget (mirrors `LoadParams.prefix_cache_disk_bytes`).
     prefix_cache_disk_bytes: u64 = 0,
     prefix_cache_disk_resolver: ?model_load.DiskResolver = null,
+    memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64 = 0,
     expert_cache_fit_resolver: ?model_load.FitResolver = null,
     /// Phase 1 (perf-plan): SSM/conv state snapshot stride during prefill.
@@ -1233,6 +1234,7 @@ pub const Scheduler = struct {
     prefix_cache_mem_bytes: u64,
     prefix_cache_mem_resolver: ?*const fn (*model_mod.ModelConfig, u64, BudgetRevise, *u64) u64,
     prefix_cache_disk_resolver: ?model_load.DiskResolver,
+    memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64,
     expert_cache_fit_resolver: ?model_load.FitResolver,
     ssm_checkpoint_stride: u32,
@@ -1430,6 +1432,7 @@ pub const Scheduler = struct {
             .prefix_cache_mem_bytes = params.prefix_cache_mem_bytes,
             .prefix_cache_mem_resolver = params.prefix_cache_mem_resolver,
             .prefix_cache_disk_resolver = params.prefix_cache_disk_resolver,
+            .memory_budget_tenths = params.memory_budget_tenths,
             .ssd_budget_bytes = params.ssd_budget_bytes,
             .expert_cache_fit_resolver = params.expert_cache_fit_resolver,
             .ssm_checkpoint_stride = params.ssm_checkpoint_stride,
@@ -1965,7 +1968,18 @@ pub const Scheduler = struct {
         var victims_buf: [16]*LoadedModel = undefined;
         var n_victims: usize = 0;
 
-        const settings_choice = model_load.resolveSsdBudget(self.ssd_budget_bytes, owned.config.overrides.ssd_budget_gb, owned.config.supportsExpertStreaming());
+        if (self.memory_budget_tenths == 0 and self.ssd_budget_bytes == 0 and owned.config.overrides.budget_settings_conflict) {
+            log.err("{s}\n", .{bills.budget_settings_conflict_msg});
+            rep.record(bills.budget_settings_conflict_msg);
+            return error.ConflictingBudgetSettings;
+        }
+        const settings_choice = model_load.resolveBudget(
+            self.memory_budget_tenths,
+            self.ssd_budget_bytes,
+            owned.config.overrides.memory_budget_tenths,
+            owned.config.overrides.ssd_budget_gb,
+            owned.config.supportsExpertStreaming(),
+        );
         const settings_budget = settings_choice.bytes;
         const streaming_gate_bytes: ?u64 = if (expert_stream_mod.expertStreamingEngaged(
             owned.config.supportsExpertStreaming(),
@@ -1982,15 +1996,44 @@ pub const Scheduler = struct {
                 .drop_default, .off => {},
             }
             const assistant_bytes = try model_load.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
-            const gate_budget: model_load.SsdBudgetChoice = if (settings_budget > 0) settings_choice else .{ .bytes = model_load.ramDefaultFor(self.io, self.allocator, owned.config, entry.path, model_load.ramDefaultTierFor(owned.config).?, model_load.coldLoadVision(owned.config, true), assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
-            const plan = model_load.planExpertStreamingWith(self.io, self.allocator, owned.config, entry.path, gate_budget.bytes, model_load.coldLoadVision(owned.config, true), assistant_bytes) catch |e| {
-                if (e == error.SsdBudgetBelowResident) {
-                    var text_buf: [512]u8 = undefined;
-                    const text = model_load.ssdBudgetBelowRefusal(&text_buf, self.io, self.allocator, owned.config, entry.path, gate_budget, model_load.coldLoadVision(owned.config, true), assistant_bytes);
-                    log.err("{s}\n", .{text});
-                    rep.record(text);
+            const load_vision = model_load.coldLoadVision(owned.config, true);
+            const plan = if (settings_choice.mode == .total_memory) plan_blk: {
+                const pack = try model_load.inspectStreamingPack(self.io, self.allocator, owned.config, entry.path, assistant_bytes);
+                const solved = try model_load.solveMemoryBudgetForPack(&pack, settings_choice.bytes, load_vision, 0, mtp.on);
+                switch (solved) {
+                    .too_small => |ts| {
+                        const src: bills.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
+                        var text_buf: [640]u8 = undefined;
+                        if (ts.below_vision) {
+                            const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
+                            log.err("{s}\n", .{text});
+                            rep.record(text);
+                            return error.SsdBudgetBelowVision;
+                        }
+                        const text = bills.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
+                            .min_tenths = ts.min_tenths,
+                            .total_need_bytes = ts.floor.total_need_bytes,
+                            .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
+                            .cache_floor_bytes = ts.floor.cache_bytes,
+                            .serving_bytes = ts.floor.serving_bytes,
+                        }, src, false);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
+                        return error.SsdBudgetBelowResident;
+                    },
+                    .fits => |ev| break :plan_blk ev.plan,
                 }
-                return e;
+            } else plan_blk: {
+                const gate_budget: model_load.SsdBudgetChoice = if (settings_budget > 0) settings_choice else .{ .bytes = model_load.ramDefaultFor(self.io, self.allocator, owned.config, entry.path, model_load.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                break :plan_blk model_load.planExpertStreamingWith(self.io, self.allocator, owned.config, entry.path, gate_budget.bytes, load_vision, assistant_bytes) catch |e| {
+                    if (e == error.SsdBudgetBelowResident) {
+                        var text_buf: [512]u8 = undefined;
+                        const text = model_load.ssdBudgetBelowRefusal(&text_buf, self.io, self.allocator, owned.config, entry.path, gate_budget, load_vision, assistant_bytes);
+                        log.err("{s}\n", .{text});
+                        rep.record(text);
+                    }
+                    return e;
+                };
             };
             break :blk model_load.streamedLoadRequirementBytes(plan.split.trunk +| plan.split.mtp +| plan.split.vision, plan.cache.cache_bytes, model_load.loadStagingBytes(owned.config, model_load.billedFillPeakBytes(owned.config, plan.cache.prefill_peak_bytes), plan.cache.workspace_bytes), plan.cache.bounce_bytes, model_load.warmNeedBytes(owned.config));
         } else if (try sched.coldLoadBill(.{
@@ -2120,6 +2163,7 @@ pub const Scheduler = struct {
             .prefix_cache_mem_resolver = self.prefix_cache_mem_resolver,
             .prefix_cache_disk_bytes = cold_disk.bytes,
             .prefix_cache_disk_resolver = self.prefix_cache_disk_resolver,
+            .memory_budget_tenths = self.memory_budget_tenths,
             .ssd_budget_bytes = self.ssd_budget_bytes,
             .expert_cache_fit_resolver = self.expert_cache_fit_resolver,
             .ssm_checkpoint_stride = cold_disk.stride,
@@ -2384,6 +2428,7 @@ pub const Scheduler = struct {
             .prefix_cache_mem_bytes = 0,
             .prefix_cache_mem_resolver = null,
             .prefix_cache_disk_resolver = null,
+            .memory_budget_tenths = 0,
             .ssd_budget_bytes = 0,
             .expert_cache_fit_resolver = null,
             .ssm_checkpoint_stride = 0,

@@ -74,6 +74,7 @@ fn overrideValue(o: model_settings.Override, name: []const u8) ?std.json.Value {
     if (eql(u8, name, "ctx_size")) return if (o.ctx_size) |v| .{ .integer = v } else null;
     if (eql(u8, name, "kv_quant")) return if (o.kv_quant) |v| .{ .string = v.wireName() } else null;
     if (eql(u8, name, "mtp")) return if (o.mtp) |v| .{ .bool = v } else null;
+    if (eql(u8, name, "memory_budget_gb")) return if (o.memory_budget_gb) |v| model_settings.tenthsJsonValue(v) else null;
     if (eql(u8, name, "ssd_budget_gb")) return if (o.ssd_budget_gb) |v| .{ .integer = v } else null;
     if (eql(u8, name, "ssd_prefetch")) return if (o.ssd_prefetch) |v| .{ .integer = v } else null;
     if (eql(u8, name, "preserve_thinking")) return if (o.preserve_thinking) |v| .{ .bool = v } else null;
@@ -96,6 +97,7 @@ fn loadedWith(config: *const model_mod.ModelConfig) model_settings.Override {
         .ctx_size = if (config.overrides.ctx > 0) config.overrides.ctx else null,
         .kv_quant = config.overrides.kv_quant,
         .mtp = config.overrides.mtp,
+        .memory_budget_gb = if (config.overrides.memory_budget_tenths > 0) config.overrides.memory_budget_tenths else null,
         .ssd_budget_gb = if (config.overrides.ssd_budget_gb > 0) config.overrides.ssd_budget_gb else null,
         .ssd_prefetch = config.overrides.ssd_prefetch,
         .preserve_thinking = config.overrides.preserve_thinking,
@@ -144,7 +146,10 @@ fn writeJson(w: *std.Io.Writer, v: anytype) !void {
 fn writeSpec(w: *std.Io.Writer, spec: model_settings.KeySpec) !void {
     try w.print("{{\"name\":\"{s}\",\"type\":\"{s}\"", .{ spec.name, @tagName(spec.kind) });
     switch (spec.kind) {
-        .int, .number => try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max }),
+        .int, .number => {
+            try w.print(",\"min\":{d},\"max\":{d}", .{ spec.min, spec.max });
+            if (spec.max_decimals) |d| try w.print(",\"max_decimals\":{d}", .{d});
+        },
         .choice => if (spec.choices.len > 0) {
             try w.writeAll(",\"choices\":");
             try writeJson(w, spec.choices);
@@ -995,9 +1000,9 @@ fn save(host: anytype, arena: std.mem.Allocator, io: std.Io, path: []const u8, p
     return .{ .saved = messages };
 }
 
-/// A saved key that sizes an SSD tier: the SSD prefix cache's size, or the expert-streaming SSD budget.
+/// A saved key that sizes an SSD tier: the SSD prefix cache's size, or the expert-streaming memory/SSD budget.
 pub fn reachesSsdTier(key: []const u8) bool {
-    return std.mem.eql(u8, key, "prefix_cache_disk_gb") or std.mem.eql(u8, key, "ssd_budget_gb");
+    return std.mem.eql(u8, key, "prefix_cache_disk_gb") or std.mem.eql(u8, key, "memory_budget_gb") or std.mem.eql(u8, key, "ssd_budget_gb");
 }
 
 /// Runs after the save is applied, so the re-arm reads the new ask.
@@ -1009,13 +1014,13 @@ fn savesSsdTier(plan: Plan) bool {
 
 /// Whether saving `key` changes what a load or its preflight reads, so a model that failed to load deserves another try.
 pub fn reachesLoad(key: []const u8) bool {
-    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" };
+    const reads = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" };
     for (reads) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
 
 test "settings api: every saved key is classified, and the ones a load reads clear a stored load failure" {
-    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" }) |key| {
+    for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
     for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
@@ -1026,8 +1031,8 @@ test "settings api: every saved key is classified, and the ones a load reads cle
     for (model_settings.server_keys) |k| try std.testing.expect(classified(k.name));
 }
 
-test "settings api: only the two SSD size keys re-arm a declined SSD tier, and both reach a load" {
-    for ([_][]const u8{ "prefix_cache_disk_gb", "ssd_budget_gb" }) |key| {
+test "settings api: only the SSD size keys re-arm a declined SSD tier, and all reach a load" {
+    for ([_][]const u8{ "prefix_cache_disk_gb", "memory_budget_gb", "ssd_budget_gb" }) |key| {
         try std.testing.expect(reachesSsdTier(key));
         try std.testing.expect(reachesLoad(key));
     }
@@ -1035,7 +1040,7 @@ test "settings api: only the two SSD size keys re-arm a declined SSD tier, and b
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "memory_budget_gb", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1746,11 +1751,13 @@ test "settings api: each model lists the limits its arch and pack put on its key
     try testing.expectEqual(@as(i64, 131072), latent.get("ctx_size").?.object.get("max").?.integer);
 
     const dropped = models[1].object.get("limits").?.object;
-    try testing.expectEqualStrings("ssd_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[0].string);
+    try testing.expectEqualStrings("memory_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[0].string);
+    try testing.expectEqualStrings("ssd_budget_gb", dropped.get("mtp").?.object.get("unset").?.array.items[1].string);
     try testing.expect(dropped.get("kv_quant") == null);
 
     const plain = models[2].object.get("limits").?.object;
-    for ([_][]const u8{ "kv_quant", "mtp", "ctx_size", "ssd_budget_gb", "vision", "preserve_thinking" }) |k| try testing.expect(plain.get(k) == null);
+    for ([_][]const u8{ "kv_quant", "mtp", "ctx_size", "memory_budget_gb", "vision", "preserve_thinking" }) |k| try testing.expect(plain.get(k) == null);
+    try testing.expectEqualStrings("memory_budget_gb", plain.get("ssd_budget_gb").?.object.get("unset").?.array.items[0].string);
     try testing.expect(plain.get("ssd_prefetch").?.object.get("disabled").?.bool);
 
     const bare = models[3].object.get("limits").?.object;
@@ -2624,4 +2631,55 @@ test "settings api: hf_cache renders default off, path, flag lock, and triggers 
     try testing.expect(try save(&host, a, testing.io, path, parseRequest(a, "{\"server\":{\"hf_cache\":true}}").ok, "", null) == .saved);
     try testing.expectEqualSlices(TestHost.Event, &.{ .write, .hf_cache }, host.events[0..host.n_events]);
     try expectRejected("{\"server\":{\"hf_cache\":\"yes\"}}", 400, "invalid_setting");
+}
+
+test "settings api: memory_budget_gb renders with max_decimals=1, parses 45.5, and refuses mutual exclusion with ssd_budget_gb" {
+    const a = testing.allocator;
+    var file = try model_settings.parse(a, "{\"/m/s\":{\"memory_budget_gb\":45.5}}");
+    defer file.deinit();
+    var locks: model_settings.LaunchLocks = .{};
+    locks.modelMut("memory_budget_gb").pin("45.5", .{});
+    locks.modelMut("ssd_budget_gb").pin("--memory-budget-gb 45.5", .{});
+    const rows = [_]ModelRow{
+        .{ .id = "s", .path = "/m/s", .state = "unloaded", .bytes = 5, .fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false } },
+    };
+    const body = try render(a, "/h/s.json", &file, &rows, &locks, .{ .default_models_dir = "/h", .boot_roots = &.{}, .ask_bytes = 20 << 30 });
+    defer a.free(body);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    var found_spec = false;
+    for (parsed.value.object.get("model_keys").?.array.items) |k| {
+        if (std.mem.eql(u8, k.object.get("name").?.string, "memory_budget_gb")) {
+            found_spec = true;
+            try testing.expectEqualStrings("number", k.object.get("type").?.string);
+            try testing.expectEqual(@as(i64, 1), k.object.get("max_decimals").?.integer);
+        }
+    }
+    try testing.expect(found_spec);
+    const m = parsed.value.object.get("models").?.array.items[0].object;
+    const settings = m.get("settings").?.object;
+    const mb = settings.get("memory_budget_gb").?.object;
+    try testing.expectApproxEqAbs(@as(f64, 45.5), mb.get("file").?.float, 1e-6);
+    try testing.expect(mb.get("locked").?.bool);
+    try testing.expect(settings.get("ssd_budget_gb").?.object.get("locked").?.bool);
+
+    // Save request validation: 45.5 passes, 45.25 fails, setting both fails via refusalMessage.
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    switch (parseRequest(arena, "{\"model\":\"s\",\"set\":{\"memory_budget_gb\":45.5}}")) {
+        .ok => {},
+        .rejected => return error.TestExpectedOk,
+    }
+    switch (parseRequest(arena, "{\"model\":\"s\",\"set\":{\"memory_budget_gb\":45.25}}")) {
+        .ok => return error.TestExpectedRejection,
+        .rejected => |r| try testing.expectEqual(@as(u16, 400), r.status),
+    }
+    const fit: model_settings.Fit = .{ .arch = "qwen4_exp", .streams_experts = true, .has_vision = false };
+    const refused = refusalMessage(arena, fit, null, &.{
+        .{ .key = "memory_budget_gb", .value = .{ .float = 45.5 } },
+        .{ .key = "ssd_budget_gb", .value = .{ .integer = 40 } },
+    }) orelse return error.TestExpectedRefusal;
+    try testing.expect(std.mem.indexOf(u8, refused, "memory_budget_gb") != null);
+    try testing.expect(std.mem.indexOf(u8, refused, "ssd_budget_gb") != null);
 }

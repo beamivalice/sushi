@@ -76,10 +76,22 @@ fn bytesTotalPart(allocator: std.mem.Allocator, total: ?u64) ![]u8 {
 }
 
 pub fn streamingRowPart(buf: []u8, candidate: bool, required: bool, ssd_budget_gb: u32) []const u8 {
+    return streamingRowPartWith(buf, candidate, required, 0, ssd_budget_gb);
+}
+
+pub fn streamingRowPartWith(buf: []u8, candidate: bool, required: bool, memory_budget_tenths: u32, ssd_budget_gb: u32) []const u8 {
     if (!candidate) return "";
     const head = if (required) ",\"streaming\":true,\"streaming_required\":true" else ",\"streaming\":true";
-    if (ssd_budget_gb == 0) return head;
-    return std.fmt.bufPrint(buf, "{s},\"ssd_budget_gb\":{d}", .{ head, ssd_budget_gb }) catch head;
+    var w = std.Io.Writer.fixed(buf);
+    w.writeAll(head) catch return head;
+    if (memory_budget_tenths > 0) {
+        var mbuf: [16]u8 = undefined;
+        w.print(",\"memory_budget_gb\":{s}", .{bills.formatTenthsGb(&mbuf, memory_budget_tenths)}) catch return head;
+    }
+    if (ssd_budget_gb > 0) {
+        w.print(",\"ssd_budget_gb\":{d}", .{ssd_budget_gb}) catch return head;
+    }
+    return w.buffered();
 }
 
 /// Compute the maximum safe context length based on the GPU working-set
@@ -437,12 +449,14 @@ pub fn renderModelEntry(
         const pack_tail = try std.fmt.allocPrint(allocator, "{s},{s}{s}", .{ pack_revision_str, defaults_str, pack_update_part });
         defer allocator.free(pack_tail);
 
-        var streaming_buf: [96]u8 = undefined;
-        const streaming_part = streamingRowPart(
+        var streaming_buf: [128]u8 = undefined;
+        const row_memory_tenths: u32 = if (config.expert_memory_budget_tenths > 0) config.expert_memory_budget_tenths else config.overrides.memory_budget_tenths;
+        const streaming_part = streamingRowPartWith(
             &streaming_buf,
             config.expert_streaming or config.expertStreamingRequired(),
             config.expertStreamingRequired(),
-            rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
+            row_memory_tenths,
+            if (row_memory_tenths > 0) 0 else rowSsdBudgetGb(config.expert_ssd_budget_bytes, config.overrides.ssd_budget_gb),
         );
 
         return std.fmt.allocPrint(allocator,
@@ -529,13 +543,15 @@ pub fn renderModelEntry(
         streaming_geometry,
         streaming_precheck and entry.streaming_index_complete,
     );
-    var streaming_buf: [96]u8 = undefined;
-    const streaming_part = streamingRowPart(&streaming_buf, streaming_candidate, streaming_required, if (streaming_candidate) blk: {
+    var streaming_buf: [128]u8 = undefined;
+    const stub_budgets: struct { mem_tenths: u32 = 0, ssd_gb: u32 = 0 } = if (streaming_candidate) blk: {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         var settings = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
         defer settings.deinit();
-        break :blk settings.lookup(entry.path).ssd_budget_gb orelse 0;
-    } else 0);
+        const o = settings.lookup(entry.path);
+        break :blk .{ .mem_tenths = o.memory_budget_gb orelse 0, .ssd_gb = o.ssd_budget_gb orelse 0 };
+    } else .{};
+    const streaming_part = streamingRowPartWith(&streaming_buf, streaming_candidate, streaming_required, stub_budgets.mem_tenths, stub_budgets.ssd_gb);
 
     // Capabilities: chat/tool_use/streaming/json_schema (gated on chat-template
     // presence, the same rule the loaded path uses) plus "vision" when a vision
@@ -1637,4 +1653,21 @@ test "models row: meta.pack_update appears only for a pack with a newer publishe
     const after = try renderModelEntry(t.allocator, t.io, &entry);
     defer t.allocator.free(after);
     try t.expect(std.mem.indexOf(u8, after, "pack_update") == null);
+}
+
+test "models_api: streamingRowPartWith emits memory_budget_gb with 1 decimal digit when set" {
+    const t = std.testing;
+    var buf: [160]u8 = undefined;
+    try t.expectEqualStrings(
+        ",\"streaming\":true,\"memory_budget_gb\":45.5,\"ssd_budget_gb\":40",
+        streamingRowPartWith(&buf, true, false, 455, 40),
+    );
+    try t.expectEqualStrings(
+        ",\"streaming\":true,\"streaming_required\":true,\"memory_budget_gb\":46",
+        streamingRowPartWith(&buf, true, true, 460, 0),
+    );
+    try t.expectEqualStrings(
+        ",\"streaming\":true,\"ssd_budget_gb\":41",
+        streamingRowPartWith(&buf, true, false, 0, 41),
+    );
 }

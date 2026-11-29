@@ -1,4 +1,4 @@
-# Engine: expert streaming (`--ssd-budget-gb` / per-model `ssd_budget_gb`)
+# Engine: expert streaming (`--memory-budget-gb` / `memory_budget_gb`; legacy `--ssd-budget-gb` / `ssd_budget_gb`)
 
 How a checkpoint whose routed experts do not fit in memory is served from SSD: the budget ledger, the per-layer LRU,
 the zero-copy slab I/O and the correctness bars. Read this before touching `src/expert_stream.zig`,
@@ -91,18 +91,14 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 
 ## Budget
 
-- `expert_stream.budgetLedger`, one `[expert-stream] ssd budget` boot line. `--ssd-budget-gb N` is a weights budget
-  of N GiB (owner, 2026-11-24: the KV cache, prefill and a static-bill load's arena sit beside it) = trunk + MTP + vision tower (under `--vision`) + the all-experts union workspace + selected slab +
-  bounce + the MLX buffer pool a model caps for itself (`StoreShape.pool_bytes`, DeepSeek only; others keep the
-  RAM/16 cap outside the ledger) + the scales a load keeps in host memory (`StoreShape.kept_bytes`, below; the boot
-  line names them only where there are some); the remainder is a uniform per-layer LRU. The ledger refuses a budget under two slots per layer, and under
-  one expert of every rate group of a grouped layer (`SsdBudgetBelowResident`, `StoreShape.layer_floor_bytes`).
+- **`--memory-budget-gb <n[.d]>` (canonical, total RAM budget)** (`model_load.solveMemoryBudgetForPack`, `memory_budget_gb` in `model-settings.json`): accepts positive integers or 1-decimal-digit GiB values (`0.1..512.0`, stored as exact tenths `1..5120`, exact bytes `(tenths * GiB) / 10`). Given total RAM budget `B`, the solver deducts the exact non-weight load/serving overhead (planned KV/arena/static terms, vision encode, and warmup) and finds the largest whole-slot weights budget `W <= B` such that `planFromPack(W)` succeeds and all three checks (`W + expertStreamingBesideBudgetBytes`, `expertStreamingFitNeed` without `active`, and `loadRequirementBytes`) are `<= B` — eliminating the planner-vs-preflight gap. If the full resident pack + serving fits inside `B`, it stops at the exact resident weights need (`W_resident`, zero workspace/bounce) and leaves leftover room for context. If even the minimum viable plan exceeds `B`, it refuses naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) with weights/scratch, expert cache floor, and serving/KV/arena breakdown.
+- **`--ssd-budget-gb <n>` (deprecated in 1.x; removed in Sushi 2.0)**: preserves weights-only 1.x semantics bit-for-bit (`expert_stream.budgetLedger`: N GiB = trunk + MTP + vision tower + all-experts union workspace + selected slab + bounce + MLX pool + kept scales + expert LRU cache; KV cache, prefill, and static-bill arena sit beside it). Emits a yellow deprecation warning on TTY stderr (plain text on non-TTY and in the log file sink). Passing both `--memory-budget-gb` and `--ssd-budget-gb` (or setting both `memory_budget_gb` and `ssd_budget_gb` in `model-settings.json`) is rejected immediately.
 - **Resident**: a budget that holds every routed expert (`StoreShape.all_bytes`, set when every routed layer is
   rate-grouped) beside the trunk, MTP and tower bills no union workspace, selected slab or bounce. The engine sizes
   every pool to its whole layer, reads all of them at load (`[expert-stream] resident:` line; no 80% warm) and maps
   each expert to its slot (`LayerState.resident_map`), so a DeepSeek STQ route takes its slots on the GPU with no
   host read of the picks (`Engine.residentRoute`). Same bytes out as the streamed path (tested on the tiny STQ pack).
-- Precedence: `--ssd-budget-gb` > setting > the RAM default (DeepSeek and Hy4-Flash, the archs whose `serveDefaults` set `ram_budget`: `model_load.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming all three. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192 and 256 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
+- Precedence: explicit CLI flag (`--memory-budget-gb` or `--ssd-budget-gb`, switching modes cleanly over any saved setting) > `model-settings.json` (`memory_budget_gb` or `ssd_budget_gb`) > the RAM default (DeepSeek and Hy4-Flash, the archs whose `serveDefaults` set `ram_budget`: `model_load.ramDefaultBudget`) > `ExpertStreamingRequired` 503 naming `--memory-budget-gb` / `memory_budget_gb`. The default is 80 GiB on a 96 GB Mac, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), the planner's resident need on 48, 64, 192 and 256 GB (a 48 or 64 GB Mac that cannot hold the pack resident streams at the largest budget its limits and its preflight admit, and the load line says which limit stepped it down; a Mac of another size, 32 or 36 GB, has no default), each stepped down to the largest whole GiB that fits the lower of the residency limit and the user-wire cap beside a 1M request and an image encode. Every load path that takes a budget (serve, `kld`) resolves it through `model_load.withRamDefault`, never its own copy; the DeepSeek layer-major capture sizes its window batch from that budget.
   An explicit launch flag always beats `model-settings.json` ([server-lifecycle](server-lifecycle.md#settings)).
 - The load's fit check prices serving at the per-request ladder's floor rung (512), since a request picks its own
   rung against free memory; a pinned chunk is priced as given; an explicit
@@ -424,6 +420,6 @@ tokens x top-k exactly on every layer; the two load-time warmup forwards add a f
 ## Discovery
 
 A dense qwen4_exp checkpoint with a complete streaming index registers as a streaming stub
-(`streamingStubMarker`); `/v1/models` carries `streaming`, `streaming_required`, `ssd_budget_gb` at top level and
+(`streamingStubMarker`); `/v1/models` carries `streaming`, `streaming_required`, `memory_budget_gb` (when set), `ssd_budget_gb` at top level and
 `input_modalities: ["text"]` when it must stream. Guards: `tests/qwen4/test_bf16_streaming.sh`,
 `tests/test_cold_load.sh` [5].

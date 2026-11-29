@@ -70,6 +70,7 @@ extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int
 
 const DEFAULT_MODEL_DIR = ""; // pass --model <path> to specify
 
+var memory_budget_tenths: u32 = 0;
 var ssd_budget_bytes: u64 = 0;
 // Serve-mode default for requests that omit max_tokens (0 = flag not given).
 var serve_default_max_tokens: u32 = 0;
@@ -236,13 +237,23 @@ fn runCli(init: std.process.Init) !void {
                 std.process.exit(1);
             }
             var run_hf_cache = false;
+            var has_mem_budget = false;
+            var has_ssd_budget = false;
             var ri: usize = 3;
             while (ri < args.len) : (ri += 1) {
                 if (std.mem.eql(u8, args[ri], "--prompt") or std.mem.eql(u8, args[ri], "-p")) {
                     ri += 1;
                 } else if (std.mem.eql(u8, args[ri], "--hf-cache")) {
                     run_hf_cache = true;
+                } else if (std.mem.eql(u8, args[ri], "--memory-budget-gb")) {
+                    has_mem_budget = true;
+                } else if (std.mem.eql(u8, args[ri], "--ssd-budget-gb")) {
+                    has_ssd_budget = true;
                 }
+            }
+            if (has_mem_budget and has_ssd_budget) {
+                log.err("{s}\n", .{bills_mod.budget_flags_conflict_msg});
+                std.process.exit(1);
             }
             run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, args[2], .{
                 .use_hf_cache = if (run_hf_cache) true else null,
@@ -675,6 +686,12 @@ fn runCli(init: std.process.Init) !void {
                 log.err("--kv-quant: expected one of {{16, 8, 6, 4}} (16 = BF16, also `off`); got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
+        } else if (std.mem.eql(u8, args[i], "--memory-budget-gb") and flag_value.follows(args, i)) {
+            i += 1;
+            memory_budget_tenths = server_mod.parseMemoryBudgetGbTenths(args[i]) catch {
+                log.err("--memory-budget-gb: expected a number in 0.1..512.0 with at most 1 decimal digit; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
         } else if (std.mem.eql(u8, args[i], "--ssd-budget-gb") and flag_value.follows(args, i)) {
             i += 1;
             ssd_budget_bytes = server_mod.parseSsdBudgetGb(args[i]) catch {
@@ -707,6 +724,10 @@ fn runCli(init: std.process.Init) !void {
             std.process.exit(1);
         }
     }
+    bills_mod.checkBudgetFlagConflict(bills_mod.memoryBudgetTenthsToBytes(memory_budget_tenths), ssd_budget_bytes) catch {
+        log.err("{s}\n", .{bills_mod.budget_flags_conflict_msg});
+        std.process.exit(1);
+    };
     mtp_flag = model_settings_mod.onOffFlagFrom(mtp_on, no_mtp) catch {
         log.err("--mtp and --no-mtp conflict; pass one\n", .{});
         std.process.exit(1);
@@ -877,6 +898,7 @@ fn runCli(init: std.process.Init) !void {
         }
     }
     defer log.closeFile();
+    if (ssd_budget_bytes > 0) log.warnYellow(bills_mod.ssd_budget_flag_deprecated_msg);
     var hf_cache_on = hf_cache;
     {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -1266,6 +1288,7 @@ fn runCli(init: std.process.Init) !void {
             .prefix_cache_mem_resolver = server_mod.prefixCacheMemForLoad,
             .prefix_cache_disk_bytes = server_state.prefix_cache_disk_bytes,
             .prefix_cache_disk_resolver = server_mod.prefixCacheDiskForLoad,
+            .memory_budget_tenths = memory_budget_tenths,
             .ssd_budget_bytes = ssd_budget_bytes,
             .expert_cache_fit_resolver = server_mod.expertCacheFitForLoad,
             .ssm_checkpoint_stride = server_mod.effectiveSsmCheckpointStride(server_state.ssm_checkpoint_stride, server_state.prefix_cache_capacity, server_state.prefix_cache_ram_enabled, server_state.prefix_cache_disk_bytes),
@@ -1533,6 +1556,7 @@ fn runHeadlessServe(
         .prefix_cache_mem_bytes = server_state.prefix_cache_mem_bytes,
         .prefix_cache_mem_resolver = server_mod.prefixCacheMemForLoad,
         .prefix_cache_disk_resolver = server_mod.prefixCacheDiskForLoad,
+        .memory_budget_tenths = memory_budget_tenths,
         .ssd_budget_bytes = ssd_budget_bytes,
         .expert_cache_fit_resolver = server_mod.expertCacheFitForLoad,
         .ssm_checkpoint_stride = server_state.ssm_checkpoint_stride,
@@ -1579,7 +1603,16 @@ fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bo
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
     if (given.kv_quant) |q| locks.modelMut("kv_quant").pin("{s}", .{q});
     if (given.mtp) |m| locks.modelMut("mtp").pin("{s}", .{if (m) "on" else "off"});
-    if (ssd_budget_bytes != 0) locks.modelMut("ssd_budget_gb").pin("{d}", .{ssd_budget_bytes >> 30});
+    if (memory_budget_tenths != 0) {
+        var mbuf: [16]u8 = undefined;
+        const text = bills_mod.formatTenthsGb(&mbuf, memory_budget_tenths);
+        locks.modelMut("memory_budget_gb").pin("{s}", .{text});
+        locks.modelMut("ssd_budget_gb").pin("--memory-budget-gb {s}", .{text});
+    }
+    if (ssd_budget_bytes != 0) {
+        locks.modelMut("ssd_budget_gb").pin("{d}", .{ssd_budget_bytes >> 30});
+        locks.modelMut("memory_budget_gb").pin("--ssd-budget-gb {d}", .{ssd_budget_bytes >> 30});
+    }
     if (model_mod.ssd_prefetch) |p| locks.modelMut("ssd_prefetch").pin("{d}", .{p});
     inline for (comptime std.meta.tags(arch_config.Tag)) |t| {
         if (comptime arch_config.coolerOptOut(t)) |o| if (model_mod.cooler_off.contains(t)) locks.modelMut(o.setting).pin("{s}", .{o.flag});

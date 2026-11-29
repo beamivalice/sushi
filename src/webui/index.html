@@ -1344,7 +1344,8 @@ function loadFailureText(message) {
   const tag = /^Failed to load model: (\w+)$/.exec(message)?.[1];
   if (!tag) return message;
   return {
-    ExpertCacheTooSmall: "This model needs more memory for SSD streaming. Set Memory for SSD streaming (GiB) in its settings, or start sushi with --ssd-budget-gb.",
+    ExpertCacheTooSmall: "This model needs more memory for SSD streaming. Set Memory budget (GiB) in its settings, or start sushi with --memory-budget-gb.",
+    ConflictingBudgetSettings: "This model has both memory_budget_gb and ssd_budget_gb set in model-settings.json. Remove ssd_budget_gb and keep memory_budget_gb.",
     OutOfMemory: "Not enough memory to load this model. Unload another model or close other apps, then try again.",
   }[tag] ?? `The model could not be loaded (${tag}). The server log has the details.`;
 }
@@ -3745,7 +3746,9 @@ function adminControlValue(spec, text, badInput) {
   if (spec.type === "bool") return text === "true" || text === "false" ? { ok: true, value: text === "true" } : { ok: false };
   if (spec.type === "choice") return !spec.choices || spec.choices.includes(text) ? { ok: true, value: text } : { ok: false };
   // Plain digits only: Number() also takes 1e3, 0x10 and Infinity.
-  if (!(spec.type === "int" ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)$/).test(text)) return { ok: false };
+  if (spec.max_decimals === 1) {
+    if (!/^\d+(\.\d)?$/.test(text)) return { ok: false };
+  } else if (!(spec.type === "int" ? /^[+-]?\d+$/ : /^[+-]?(\d+\.?\d*|\.\d+)$/).test(text)) return { ok: false };
   const x = Number(text);
   if (!Number.isFinite(x) || x < spec.min || x > spec.max) return { ok: false };
   return { ok: true, value: x };
@@ -3753,6 +3756,7 @@ function adminControlValue(spec, text, badInput) {
 // What is wrong with a typed value, or null.
 function adminProblem(spec, text) {
   if (adminControlValue(spec, text).ok) return null;
+  if (spec.max_decimals === 1) return `Enter a number from ${spec.min} to ${spec.max} (at most 1 decimal digit)`;
   const noun = spec.type === "int" ? "a whole number" : "a number";
   return spec.max >= 4294967295 ? `Enter ${noun} of ${spec.min} or more` : `Enter ${noun} from ${spec.min} to ${spec.max}`;
 }
@@ -3867,8 +3871,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Fewer bits fit a longer conversation in the same memory, at a small quality cost. 8-bit suits almost everyone.", ""],
     mtp: ["Speculative decoding", "The model drafts a few tokens ahead and verifies them in one step, for faster generation. Default: on where the model can.", "--mtp",
       "Usually makes generation faster at no cost to quality. Turn it off only to save a little memory or to compare speeds. It uses the model's own draft head (MTP).", ""],
-    ssd_budget_gb: ["Memory for SSD streaming (GiB)", "Memory for the parts of the model read from the SSD as it runs. More memory, fewer slow SSD reads.", "--ssd-budget-gb",
-      "Setting it makes the model run partly from the SSD, so it fits in less memory but generates more slowly. Leave it empty if the model fits in memory.", "expert streaming budget"],
+    memory_budget_gb: ["Memory budget (GiB)", "Total RAM budget for this model when streaming from SSD: resident weights, expert cache, and serving all fit inside it. Supports 1 decimal place (e.g. 45.5).", "--memory-budget-gb",
+      "Setting it makes the model run partly from the SSD within this total RAM cap, so it fits in less memory at some cost in speed. Leave it empty if the model fits in memory.", "total memory budget"],
+    ssd_budget_gb: ["Memory for SSD streaming (GiB, deprecated)", "Deprecated (removed in Sushi 2.0): weights-only SSD streaming budget. Clear this and use Memory budget (GiB) instead.", "--ssd-budget-gb",
+      "Deprecated: budgets weights only (KV and serving sit beside it). Clear this and use Memory budget (GiB) (--memory-budget-gb) instead.", "expert streaming budget (deprecated)"],
     ssd_prefetch: ["SSD read-ahead (%)", "Share of the SSD's speed sushi may use to read model parts before they are needed. 0 turns it off.", "--ssd-prefetch",
       "Reading ahead can speed up a model that runs partly from the SSD. 0 (off) is the default.", "expert prefetch"],
     preserve_thinking: ["Keep earlier thinking", "Keeps the model's earlier thinking in the conversation it rereads each turn.", "--preserve-thinking",
@@ -3894,7 +3900,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     max_kv_tokens: ["Token budget for memory of past chats", "The most prompt and reply tokens this model may hold across its running requests and the conversations it keeps for reuse. Empty means no limit.", "",
       "Set it only to bound how much a long-lived server keeps for reuse. A request that would pass it waits; one larger than the whole budget is refused. It takes effect the next time the model loads.", "max KV tokens"],
   };
-  const COMMON = ["ctx_size", "kv_quant", "mtp", "vision", "ssd_budget_gb", "max_tokens", "yarn_factor"];
+  const COMMON = ["ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
   const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
@@ -4016,7 +4022,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   const dotOf = (m) => modelStore.pending.has(m.id) || m.state === "loading" ? "busy" : { ready: "ok", error: "err" }[m.state] ?? "off";
   // `streaming` in /v1/models means the pack can stream; it does only when it must or an SSD budget is set.
-  const streamsExperts = (m) => !!(m.streaming_required || m.ssd_budget_gb);
+  const streamsExperts = (m) => !!(m.streaming_required || m.memory_budget_gb || m.ssd_budget_gb);
 
   // Why the last load failed: the server's own answer for a failed model, else this session's note of a refusal.
   const loadError = (m) => m.state === "error" ? loadFailureText(m.error ?? "") : modelStore.failed.get(m.id)?.message ?? "";
@@ -4369,7 +4375,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const P = per(F.id), pend = modelStore.pending.get(m.id), why = loadError(m);
     setText(F.name, m.id);
     const words = pend ? (pend === "unload" ? "Unloading…" : "Loading…") : { ready: "Loaded", loading: "Loading…", error: "Load failed" }[m.state] ?? "Not loaded";
-    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], (m.input_modalities ?? []).includes("image") && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory for SSD streaming below.", "expert streaming (streams_experts, ssd_budget_gb)"]].filter(Boolean);
+    const facts = [m.bytes_on_disk && [`${adminBytes(m.bytes_on_disk)} in-memory size`, "The weight files (*.safetensors) the engine loads and bills against memory; tables it reads from the SSD (Engram) are left out.", "bytes_on_disk"], fullSizeOf(m) && [`${adminBytes(fullSizeOf(m))} full weight size`, "Everything the pack holds, a lookup table such as ngram_table.bin included: what Hugging Face downloads.", "size_bytes (Hugging Face repo)"], m.bytes_linked > 0 && [`${adminBytes(m.bytes_linked)} linked from elsewhere`, "Bytes the pack folder reaches through links to files kept elsewhere.", "bytes_linked"], m.state === "ready" && m.bytes_resident && [`${adminBytes(m.bytes_resident)} in memory`, "Memory the loaded model holds now: its weights and caches.", "bytes_resident (MLX weights + caches)"], m.context_length && [`${adminTokens(m.context_length)} max context`, "The most text one conversation can hold, prompt and generated tokens together.", "context_length (ctx_size)"], (m.input_modalities ?? []).includes("image") && ["sees images", "Takes images as input: the chat shows an attach button.", "vision (input_modalities: image)"], streamsExperts(m) ? ["runs partly from SSD", "Part of this model stays on the SSD and is read as it runs, so it needs less memory than its size, at some cost in speed.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"] : m.streaming && ["can run partly from SSD", "When memory is short, part of this model can stay on the SSD. Set Memory budget (GiB) below.", "expert streaming (streams_experts, memory_budget_gb, ssd_budget_gb)"]].filter(Boolean);
     fill(F.facts, [dotOf(m), words, ...facts.map(([t]) => t), m.path].join("|"), () => [h("span", {}, h("span", { class: `dot ${dotOf(m)}` }), words), ...facts.map(([t, tip, term]) => h("span", { class: "tip-u", tabindex: "0", "data-tip": tip, "data-term": term, text: t })), ...(m.path ? [h("span", { class: "adv mono", text: m.path })] : [])]);
     const think = effortSummary(modelStore.list.find((x) => x.id === m.id));
     setHidden(F.think, !think);
@@ -5037,7 +5043,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   // `sushi list`'s tier words: a pack below this Mac's tier "may stream (--ssd-budget-gb)"; DeepSeek always streams.
   const tierText = (p) => p.streams_experts ? `Needs ${p.tier_gb} GB of memory, reading part of the model from the SSD as it runs; this Mac has ${D.data.ram_gb} GB.`
     : `Made for Macs with ${p.tier_gb} GB of memory or more; this Mac has ${D.data.ram_gb} GB. It may still run, more slowly, with part of it read from the SSD.`;
-  const tierTerm = (p) => p.streams_experts ? "tier_gb (expert streaming, ssd_budget_gb)" : "tier_gb";
+  const tierTerm = (p) => p.streams_experts ? "tier_gb (expert streaming, memory_budget_gb)" : "tier_gb";
   const BPW_TIP = "bpw is bits per weight: how tightly the model is compressed. Fewer bits download smaller and need less memory, at some quality cost. STQ is sushi's own compression.";
   async function startDownload(p, btn) {
     if (p.fits === false && !(await confirmAction({ title: `Download ${label(p)}?`, body: `${tierText(p)} Nothing promises it runs here.`, confirm: "Download anyway" }))) return;

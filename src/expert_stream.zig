@@ -168,7 +168,7 @@ pub fn cachePlanBytesForGeometry(requested_bytes: u64, geometry: Geometry, exper
 }
 
 /// Every expert at the mean, once per union workspace the store keeps, plus its grouped layers' union meta tables.
-fn workspaceBytes(experts: u16, expert_bytes: u64, shape: quant.StoreShape) !u64 {
+pub fn workspaceBytes(experts: u16, expert_bytes: u64, shape: quant.StoreShape) !u64 {
     const one = try std.math.mul(u64, experts, expert_bytes);
     return std.math.add(u64, try std.math.mul(u64, one, shape.union_sets), shape.union_meta_bytes);
 }
