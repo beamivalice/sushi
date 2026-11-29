@@ -236,8 +236,8 @@ fn expertBf16DownRedFcFilter(targs: []const custom.RuntimeTarg) bool {
     const stage = findIntTarg(targs, "STAGE") orelse return false;
     if (topk < 1 or ndim < 1 or npt < 1 or kdim < 8 or @rem(kdim, 8) != 0) return false;
     if (!isPow2Range(lpr, 1, 32) or ssg < 1 or ssg > 32 or @rem(topk, ssg) != 0) return false;
-    const blk = @divExact(32, lpr) * npt;
-    if (@as(i64, topk) * @as(i64, blk) > 1024) return false;
+    const blk: i64 = @as(i64, @divExact(32, lpr)) * @as(i64, npt);
+    if (blk > 1024 or @as(i64, topk) * blk > 1024) return false;
     if (stage != 0 and @as(i64, ssg) * @as(i64, @divExact(kdim, 8)) > 512) return false;
     return true;
 }
