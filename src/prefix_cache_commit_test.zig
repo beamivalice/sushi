@@ -2888,3 +2888,59 @@ test "HotPrefixCache: a write-through that returns before writing leaves no medi
     hc.writeThroughHybrid(&.{}, kv_quant.KVQuantConfig.dense, &.{}, false, .{}, null, &.{}, &.{}, std.math.maxInt(u64), mlx.gpuStream());
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
 }
+
+test "prefix_cache_commit: mergeDiskCheckpoints and mergeRingCps handle duplicate positions without underflow or leaks" {
+    // Duplicate positions across lists previously over-counted `ties` (3*2 = 6 > 5) and panicked with underflow.
+    const a_cps = try testing.allocator.alloc(SSMCheckpoint, 3);
+    for (a_cps) |*c| c.* = .{ .pos = 100, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+    const b_cps = try testing.allocator.alloc(SSMCheckpoint, 2);
+    for (b_cps) |*c| c.* = .{ .pos = 100, .layers = try testing.allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+    const merged_disk = try HotPrefixCache.mergeDiskCheckpoints(testing.allocator, a_cps, b_cps);
+    defer {
+        for (merged_disk) |*c| c.deinit(testing.allocator);
+        testing.allocator.free(merged_disk);
+    }
+    try testing.expectEqual(@as(usize, 1), merged_disk.len);
+    try testing.expectEqual(@as(usize, 100), merged_disk[0].pos);
+
+    const a_rings = try testing.allocator.alloc(trunk_mod.KVCacheSnapshot, 3);
+    for (a_rings) |*r| r.* = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 100, .allocator = testing.allocator, .config = kv_quant.KVQuantConfig.dense };
+    const b_rings = try testing.allocator.alloc(trunk_mod.KVCacheSnapshot, 2);
+    for (b_rings) |*r| r.* = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 100, .allocator = testing.allocator, .config = kv_quant.KVQuantConfig.dense };
+    const merged_rings = (try HotPrefixCache.mergeRingCps(testing.allocator, a_rings, b_rings)) orelse return error.TestUnexpectedResult;
+    defer HotPrefixCache.freeRingCps(testing.allocator, merged_rings);
+    try testing.expectEqual(@as(usize, 1), merged_rings.len);
+    try testing.expectEqual(@as(usize, 100), merged_rings[0].step);
+}
+
+test "prefix_cache_commit: thinRingCps returns null on empty slice and cloneCheckpointsUpTo skips released checkpoints" {
+    const empty = try testing.allocator.alloc(trunk_mod.KVCacheSnapshot, 0);
+    const res = try HotPrefixCache.thinRingCps(testing.allocator, empty, 8, 0);
+    try testing.expectEqual(@as(?[]trunk_mod.KVCacheSnapshot, null), res);
+
+    var l0 = [_]trunk_mod.SSMCacheEntrySnapshot{.{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+    const src = [_]SSMCheckpoint{
+        .{ .pos = 512, .layers = &l0, .released_bytes = 4096 },
+    };
+    const cloned = try HotPrefixCache.cloneCheckpointsUpTo(testing.allocator, &src, 1024, null);
+    try testing.expectEqual(@as(?[]SSMCheckpoint, null), cloned);
+}
+
+test "live_points: flush returns empty when disk is null and guards covered > tokens.len" {
+    const lp = @import("live_points.zig");
+    var hc = HotPrefixCache.init(testing.allocator, 4);
+    defer hc.deinit();
+
+    const Pt = struct { pos: usize, disk_id: ?u64 = null };
+    var pts = [_]Pt{ .{ .pos = 600 }, .{ .pos = 520 } };
+    const Ctx = struct {
+        pub fn capture(_: @This(), allocator: std.mem.Allocator, p: *const Pt) !SSMCheckpoint {
+            return .{ .pos = p.pos, .layers = try allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+        }
+        pub fn prepare(_: @This(), _: *KVCache) !void {}
+    };
+    const toks: [550]u32 = @splat(1);
+    // With disk == null, flush must return empty instead of panicking on hc.disk.?.
+    const f0 = lp.flush(Ctx{}, &hc, &pts, .{ .tokens = &toks, .has_tools = false, .vision_key = 0, .media_start = null, .base = 0 }, 700, 1, kv_quant.KVQuantConfig.dense, mlx.gpuStream(), "[test]");
+    try testing.expectEqual(@as(usize, 0), f0.points);
+}

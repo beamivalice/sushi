@@ -1114,7 +1114,7 @@ pub fn releaseRingCpsToDisk(self: *HotPrefixCache) void {
         if (e.checkout != null) continue;
         const cps = e.ring_cps orelse continue;
         if (cps.len <= RING_CHECKPOINT_RAM_KEEP) continue;
-        const older = cps.len - RING_CHECKPOINT_RAM_KEEP;
+        const older = @min(cps.len - RING_CHECKPOINT_RAM_KEEP, RING_CHECKPOINT_MAX);
         var steps: [RING_CHECKPOINT_MAX]usize = undefined;
         var held: [RING_CHECKPOINT_MAX]bool = undefined;
         for (cps[0..older], steps[0..older]) |cp, *st| st.* = cp.step;
@@ -1301,31 +1301,49 @@ pub fn mergeDiskCheckpoints(allocator: std.mem.Allocator, inherited: []SSMCheckp
         allocator.free(inherited);
         allocator.free(own);
     }
-    var ties: usize = 0;
-    for (inherited) |a| {
-        for (own) |b| ties += @intFromBool(a.pos == b.pos);
-    }
-    const out = allocator.alloc(SSMCheckpoint, inherited.len + own.len - ties) catch |err| {
-        for (inherited) |*c| c.deinit(allocator);
-        for (own) |*c| c.deinit(allocator);
-        return err;
-    };
+    var out = std.ArrayList(SSMCheckpoint).empty;
     var i: usize = 0;
     var j: usize = 0;
-    for (out) |*o| {
-        if (j == own.len or (i < inherited.len and inherited[i].pos < own[j].pos)) {
-            o.* = inherited[i];
-            i += 1;
-            continue;
-        }
-        if (i < inherited.len and inherited[i].pos == own[j].pos) {
+    errdefer {
+        for (out.items) |*c| c.deinit(allocator);
+        out.deinit(allocator);
+        for (inherited[i..]) |*c| c.deinit(allocator);
+        for (own[j..]) |*c| c.deinit(allocator);
+    }
+    while (i < inherited.len or j < own.len) {
+        while (i + 1 < inherited.len and inherited[i + 1].pos == inherited[i].pos) {
             inherited[i].deinit(allocator);
             i += 1;
         }
-        o.* = own[j];
-        j += 1;
+        while (j + 1 < own.len and own[j + 1].pos == own[j].pos) {
+            own[j].deinit(allocator);
+            j += 1;
+        }
+        const next = if (j == own.len or (i < inherited.len and inherited[i].pos < own[j].pos)) blk: {
+            const c = inherited[i];
+            i += 1;
+            break :blk c;
+        } else blk: {
+            if (i < inherited.len and inherited[i].pos == own[j].pos) {
+                inherited[i].deinit(allocator);
+                i += 1;
+            }
+            const c = own[j];
+            j += 1;
+            break :blk c;
+        };
+        if (out.items.len > 0 and out.items[out.items.len - 1].pos == next.pos) {
+            out.items[out.items.len - 1].deinit(allocator);
+            out.items[out.items.len - 1] = next;
+        } else {
+            out.append(allocator, next) catch |err| {
+                var dropped = next;
+                dropped.deinit(allocator);
+                return err;
+            };
+        }
     }
-    return out;
+    return out.toOwnedSlice(allocator);
 }
 
 pub fn takeCpsIfQsaBank(self: *HotPrefixCache, cps: []SSMCheckpoint) ?[]SSMCheckpoint {
@@ -1465,23 +1483,40 @@ pub fn ringStepOf(cp: *const KVCacheSnapshot) usize {
 /// dropping where coverage loses least: the lowest (a shared preamble) and the newest stay
 /// longest. Consumes `cps` on every path; null when none survives.
 pub fn thinRingCps(allocator: std.mem.Allocator, cps: []KVCacheSnapshot, max_len: usize, need_free: u64) !?[]KVCacheSnapshot {
+    if (cps.len == 0) {
+        allocator.free(cps);
+        return null;
+    }
     errdefer freeRingCps(allocator, cps);
-    var live = try std.ArrayList(KVCacheSnapshot).initCapacity(allocator, cps.len);
+    const Item = struct {
+        idx: usize,
+        cp: KVCacheSnapshot,
+        fn stepOf(it: *const @This()) usize {
+            return it.cp.step;
+        }
+    };
+    var live = try std.ArrayList(Item).initCapacity(allocator, cps.len);
     defer live.deinit(allocator);
-    live.appendSliceAssumeCapacity(cps);
+    for (cps, 0..) |cp, idx| live.appendAssumeCapacity(.{ .idx = idx, .cp = cp });
     var freed: u64 = 0;
     while (live.items.len > 0 and (live.items.len > max_len or freed < need_free)) {
-        const k = trunk_mod.spanPreservingDropIndex(KVCacheSnapshot, live.items, ringStepOf, .min_span_recency, null);
-        freed += snapshotBytes(&live.items[k]);
+        const k = trunk_mod.spanPreservingDropIndex(Item, live.items, Item.stepOf, .min_span_recency, null);
+        freed +|= snapshotBytes(&live.items[k].cp);
         _ = live.orderedRemove(k);
     }
     if (live.items.len == cps.len) return cps;
-    const kept: ?[]KVCacheSnapshot = if (live.items.len == 0) null else try allocator.dupe(KVCacheSnapshot, live.items);
-    for (cps) |*c| {
-        const survives = for (live.items) |l| {
-            if (l.entries.ptr == c.entries.ptr) break true;
-        } else false;
-        if (!survives) c.deinit();
+    const kept: ?[]KVCacheSnapshot = if (live.items.len == 0) null else blk: {
+        const out = try allocator.alloc(KVCacheSnapshot, live.items.len);
+        for (live.items, out) |it, *dst| dst.* = it.cp;
+        break :blk out;
+    };
+    var keep_idx: usize = 0;
+    for (cps, 0..) |*c, idx| {
+        if (keep_idx < live.items.len and live.items[keep_idx].idx == idx) {
+            keep_idx += 1;
+        } else {
+            c.deinit();
+        }
     }
     allocator.free(cps);
     return kept;
@@ -1497,33 +1532,51 @@ pub fn mergeRingCps(allocator: std.mem.Allocator, old: ?[]KVCacheSnapshot, new: 
         if (old) |o| allocator.free(o);
         if (new) |n| allocator.free(n);
     }
-    var ties: usize = 0;
-    for (a) |x| {
-        for (b) |y| ties += @intFromBool(x.step == y.step);
-    }
-    const n = a.len + b.len - ties;
-    if (n == 0) return null;
-    const out = allocator.alloc(KVCacheSnapshot, n) catch |err| {
-        for (a) |*c| c.deinit();
-        for (b) |*c| c.deinit();
-        return err;
-    };
+    if (a.len == 0 and b.len == 0) return null;
+    var out = std.ArrayList(KVCacheSnapshot).empty;
     var i: usize = 0;
     var j: usize = 0;
-    for (out) |*o| {
-        if (j == b.len or (i < a.len and a[i].step < b[j].step)) {
-            o.* = a[i];
-            i += 1;
-            continue;
-        }
-        if (i < a.len and a[i].step == b[j].step) {
+    errdefer {
+        for (out.items) |*c| c.deinit();
+        out.deinit(allocator);
+        for (a[i..]) |*c| c.deinit();
+        for (b[j..]) |*c| c.deinit();
+    }
+    while (i < a.len or j < b.len) {
+        while (i + 1 < a.len and a[i + 1].step == a[i].step) {
             a[i].deinit();
             i += 1;
         }
-        o.* = b[j];
-        j += 1;
+        while (j + 1 < b.len and b[j + 1].step == b[j].step) {
+            b[j].deinit();
+            j += 1;
+        }
+        const next = if (j == b.len or (i < a.len and a[i].step < b[j].step)) blk: {
+            const c = a[i];
+            i += 1;
+            break :blk c;
+        } else blk: {
+            if (i < a.len and a[i].step == b[j].step) {
+                a[i].deinit();
+                i += 1;
+            }
+            const c = b[j];
+            j += 1;
+            break :blk c;
+        };
+        if (out.items.len > 0 and out.items[out.items.len - 1].step == next.step) {
+            out.items[out.items.len - 1].deinit();
+            out.items[out.items.len - 1] = next;
+        } else {
+            out.append(allocator, next) catch |err| {
+                var dropped = next;
+                dropped.deinit();
+                return err;
+            };
+        }
     }
-    return thinRingCps(allocator, out, RING_CHECKPOINT_MAX, 0);
+    const merged = try out.toOwnedSlice(allocator);
+    return thinRingCps(allocator, merged, RING_CHECKPOINT_MAX, 0);
 }
 
 /// The slot's own checkpoints as an ascending owned list (a tie keeps the later one, so the
@@ -1535,7 +1588,8 @@ pub fn ownRingCps(allocator: std.mem.Allocator, cps: SlotRingCps) ?[]KVCacheSnap
         all[n] = f;
         n += 1;
     }
-    for (cps.marks[0..cps.n_marks]) |m| {
+    const n_marks = @min(cps.n_marks, cps.marks.len);
+    for (cps.marks[0..n_marks]) |m| {
         all[n] = m;
         n += 1;
     }
@@ -1659,13 +1713,13 @@ pub fn cloneCheckpointsUpTo(
     while (k > 0) {
         k -= 1;
         const cp = &src[k];
-        if (cp.layers.len == 0) continue;
+        if (cp.layers.len == 0 or cp.isReleased()) continue;
         if (cp.pos > limit) continue;
         const cost = ssmCheckpointBytes(cp);
         if (budget) |b| {
-            if (spent + cost > b) break;
+            if (spent +| cost > b) break;
         }
-        spent += cost;
+        spent +|= cost;
         try out.ensureUnusedCapacity(allocator, 1);
         out.appendAssumeCapacity(try trunk_mod.shareSsmCheckpoint(allocator, cp));
     }
