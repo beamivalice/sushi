@@ -131,12 +131,19 @@ fn passHeld(t: *Tally, c: *const Config, li: usize, rows: u64, p0: u64) void {
         if (c.isOwner(l)) packedRows(t, groups, c.index_head_dim, 32);
     }
     if (c.trunk_dec != null) {
-        // `linear.gemmInputs`: each row's bank and the window table, for one bank and for `wo_a`'s groups.
+        // `linear.gemmInputs`: each row's bank and the window table, for one bank, for `wo_a`'s groups, and (when an
+        // indexer runs on span-sized chunks below `DECODED_MIN_ROWS`) for one span.
         const wins = (rows + gemm_win - 1) / gemm_win;
         t.t(1, rows * i32b);
         t.t(2, wins * i32b);
         t.t(1, c.o_groups * rows * i32b);
         t.t(2, c.o_groups * wins * i32b);
+        if (indexed) {
+            const ls = @min(rows, cfg_mod.attn_span);
+            const swins = (ls + gemm_win - 1) / gemm_win;
+            t.t(1, ls * i32b);
+            t.t(2, swins * i32b);
+        }
     }
 }
 
@@ -215,12 +222,13 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
     const H: u64 = c.heads;
     const hd: u64 = c.head_dim;
     var t: Tally = .{};
-    // `wq_a` and `q_norm`, `wkv` and the rotated window rows, `wq_b` (rotated in-place when `ropeTailInPlace` serves), the rotation's eps.
+    // `wq_a` and `q_norm`, `wkv` and the rotated window rows, `wq_b` (rotated in-place when `ropeTailInPlace` serves),
+    // the rotation's eps, plus `ropeTailInPlace`'s 2-u32 metadata scalar when in-place.
     const q_in_place = c.rope_dim > 0 and c.rope_dim % 2 == 0 and hd % 32 == 0 and hd <= 4096;
     t.t(2, L * c.q_lora * act);
     t.t(2, L * hd * act);
     t.t(if (q_in_place) 1 else 2, L * H * hd * act);
-    t.t(1, 4);
+    t.t(if (q_in_place) 2 else 1, 8);
     compress(&t, c, li, L);
     const n_spans = (L + cfg_mod.attn_span - 1) / cfg_mod.attn_span;
     const last = (n_spans - 1) * cfg_mod.attn_span;
@@ -242,15 +250,26 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
     var out: Tally = .{};
     if (!grouped) out.t(1, L * H * hd * act);
     if (!fusedHeads(c)) {
-        // The composed arm: the heads concatenated, the tail rotated back, the fp8 round trip, `wo_a`'s rows.
-        out.t(1, L * H * hd * act);
+        // The composed arm: the tail rotated back and the fp8 round trip (`qatIf`).
+        out.t(2, L * H * hd * act);
     }
-    out.t(1, L * c.o_groups * c.o_lora * act);
+    const oa_bytes = pool_class.poolBytes(@intCast(L * c.o_groups * c.o_lora * act));
+    const mid_bytes = if (c.o_groups > 1) oa_bytes else 0;
     const wo_a_dec = decodedTrunkWeight(c, L, H * hd * c.o_lora);
     const wo_b_out = pool_class.poolBytes(@intCast(L * c.dim * act));
     const wo_b_dec = decodedTrunkWeight(c, L, @as(u64, c.o_groups) * c.o_lora * c.dim);
-    out.bytes += @max(wo_a_dec, wo_b_out + wo_b_dec);
-    const last_heads = if (grouped) 0 else (L - last) * H * hd * act;
+    if (c.trunk_dec != null) {
+        // `exl3.linear.run` holds `prepared` and `inner` live alongside the decoded weight or `finishIndexedAs` output;
+        // on the composed arm, `linearGroupedWith` also flattens transposed `obg` (`flat`).
+        const flat_bytes = if (!fusedHeads(c)) pool_class.poolBytes(@intCast(L * H * hd * act)) else 0;
+        const wo_a_prep = pool_class.poolBytes(@intCast(L * H * hd * act));
+        const wo_a_peak = flat_bytes + wo_a_prep + oa_bytes + @max(wo_a_dec, oa_bytes);
+        const wo_b_peak = oa_bytes + mid_bytes + oa_bytes + wo_b_out + @max(wo_b_dec, wo_b_out);
+        out.bytes += @max(wo_a_peak, wo_b_peak);
+    } else {
+        out.bytes += oa_bytes + mid_bytes + wo_b_out;
+    }
+    const last_heads = if (grouped) 0 else pool_class.poolBytes(@intCast((L - last) * H * hd * act));
     return t.bytes + heads.bytes + @max(span, last_heads + out.bytes);
 }
 
@@ -384,45 +403,122 @@ fn routed(c: *const Config, L: u64, pools: u64) u64 {
     return if (pools > direct_planes) @max(fused, combinedChain(c, L, pools)) else fused;
 }
 
-/// `rate_groups.moePrefillSharedFusedFrom` with `p` pools: the sort, the shared expert riding the launches, a gate, an
-/// up and a down plane per pool over every sorted row, and the f32 sum.
+/// `rate_groups.moePrefillSharedFusedFrom` with `p` pools: the sort and windows stay live across the call, while each
+/// stage frees its inputs as soon as the next begins (`sprep_g`/`sprep_u`, `prep_g`/`prep_u`, `planes`/`sg`/`su`,
+/// `smid`, `mid`). On a streamed load (`c.spill_pools`), `gateUpStaged` holds both `prep` buffers until all `2 * p`
+/// gate/up planes are queued; on a resident load, `gateUp` frees `prep_g` before the `up` planes allocate.
 fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
-    var t: Tally = .{};
-    t.t(1, n * i32b);
-    t.t(2, n * 4);
-    t.t(1, L * 4);
-    t.t(2, L * D * act);
-    t.t(2, n * D * act);
-    t.t(2, L * I * act);
-    windows(&t, c, n, p);
-    t.t(2 * p, n * I * act);
-    t.t(1, n * I * act);
-    t.t(1, L * I * act);
-    t.t(1, L * D * act);
-    t.t(p, n * D * act);
-    t.t(1, L * D * f32b);
-    t.t(1, 4);
-    return t.bytes;
+    var base: Tally = .{};
+    base.t(1, n * i32b);
+    base.t(2, n * 4);
+    base.t(1, L * 4);
+    windows(&base, c, n, p);
+
+    // 1. `prep` + `sharedGemm`: `sprep_g` freed right after `sg`, `sprep_u` right after `su`.
+    var prep_sg: Tally = .{};
+    prep_sg.t(2, n * D * act);
+    prep_sg.t(2, L * D * act);
+    prep_sg.t(1, L * I * act);
+    var prep_su: Tally = .{};
+    prep_su.t(2, n * D * act);
+    prep_su.t(1, L * D * act);
+    prep_su.t(2, L * I * act);
+
+    // 2. `gateUp`: staged keeps both `prep`s alongside all `2 * p` planes; filled frees `prep_g` before `up`.
+    const gate_up: u64 = if (c.spill_pools) blk: {
+        var t: Tally = .{};
+        t.t(2, n * D * act);
+        t.t(2, L * I * act);
+        t.t(2 * p, n * I * act);
+        break :blk t.bytes;
+    } else blk: {
+        var gate: Tally = .{};
+        gate.t(2, n * D * act);
+        gate.t(2, L * I * act);
+        gate.t(p, n * I * act);
+        var up: Tally = .{};
+        up.t(1, n * D * act);
+        up.t(2, L * I * act);
+        up.t(2 * p, n * I * act);
+        break :blk @max(gate.bytes, up.bytes);
+    };
+
+    // 3. `mid_ov`: `2 * p` gate/up planes, `sg`, `su`, `mid`, `smid` (planes and `sg`/`su` freed right after).
+    var mid_phase: Tally = .{};
+    mid_phase.t(2 * p + 1, n * I * act);
+    mid_phase.t(3, L * I * act);
+
+    // 4. `dp = gemmPlanes(mid)`: `mid`, `sd`, `p` down planes (`mid` freed right after).
+    var down_phase: Tally = .{};
+    down_phase.t(1, n * I * act);
+    down_phase.t(1, L * D * act);
+    down_phase.t(p, n * D * act);
+
+    // 5. `prefillReduce`: `sd`, `p` down planes, f32 output, and scalar.
+    var reduce_phase: Tally = .{};
+    reduce_phase.t(1, L * D * act);
+    reduce_phase.t(p, n * D * act);
+    reduce_phase.t(1, L * D * f32b);
+    reduce_phase.t(1, 4);
+
+    return base.bytes + @max(
+        @max(prep_sg.bytes, prep_su.bytes),
+        @max(gate_up, @max(mid_phase.bytes, @max(down_phase.bytes, reduce_phase.bytes))),
+    );
 }
 
-/// `rate_groups.moePrefillFrom` with `p` pools (more than the fused chain binds), after the shared expert's op chain:
-/// the gate and up planes each combined, the SwiGLU rows, and the down planes beside their combine.
+/// `rate_groups.moePrefillFrom` with `p` pools (more than the fused chain binds), after the shared expert's op chain
+/// (whose scope stays live): each stage frees its inputs as soon as the next begins (`prep0`/`prep1`, `gu_gate`/`gu_up`,
+/// `mid`, `d`), and on Cooler `groupedGemm` writes each group in-place into one plane (`gemmPlaneOn`).
 fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
-    var t: Tally = .{};
-    sharedOps(&t, c, L);
-    t.t(1, n * i32b);
-    t.t(2, n * 4);
-    t.t(2, n * D * act);
-    windows(&t, c, n, p);
-    t.t(3, n * I * act);
-    t.t(p + 1, n * D * act);
-    return t.bytes;
+    var base: Tally = .{};
+    sharedOps(&base, c, L);
+    base.t(1, n * i32b);
+    base.t(2, n * 4);
+    windows(&base, c, n, p);
+
+    // 1. `gateUpCombined`: staged builds `2 * p` planes then combines into `g`/`u`; filled writes `g` then frees `prep0` before `u`.
+    const gate_up: u64 = if (c.spill_pools) blk: {
+        var staged_gemm: Tally = .{};
+        staged_gemm.t(2, n * D * act);
+        staged_gemm.t(2 * p, n * I * act);
+        var combine_gu: Tally = .{};
+        combine_gu.t(2 * p + 2, n * I * act);
+        break :blk @max(staged_gemm.bytes, combine_gu.bytes);
+    } else blk: {
+        var gate: Tally = .{};
+        gate.t(2, n * D * act);
+        gate.t(1, n * I * act);
+        var up: Tally = .{};
+        up.t(1, n * D * act);
+        up.t(2, n * I * act);
+        break :blk @max(gate.bytes, up.bytes);
+    };
+
+    // 2. `midSwigluPrepWithLimit`: `gu_gate`, `gu_up`, `mid`.
+    var mid_phase: Tally = .{};
+    mid_phase.t(3, n * I * act);
+
+    // 3. `d = groupedGemm(mid)`: `mid` + one combined down plane on Cooler (`gemmPlaneOn`).
+    var down_phase: Tally = .{};
+    down_phase.t(1, n * I * act);
+    down_phase.t(1, n * D * act);
+
+    // 4. `finishSortedInverse(d)`: `d` + bf16 output (and after `d` is freed, `y` + f32 casts + sum).
+    var finish_d: Tally = .{};
+    finish_d.t(1, n * D * act);
+    finish_d.t(1, L * D * act);
+    var finish_add: Tally = .{};
+    finish_add.t(1, L * D * act);
+    finish_add.t(3, L * D * f32b);
+
+    return base.bytes + @max(gate_up, @max(mid_phase.bytes, @max(down_phase.bytes, @max(finish_d.bytes, finish_add.bytes))));
 }
 
 /// The window table of `p` pools over `n` sorted rows, and each row's inverse and local slot.
@@ -461,14 +557,15 @@ test "dsv41 wide attention prices one grouped head buffer across prefill spans" 
     const std = @import("std");
     const c = try cfg_mod.releaseStqForTest();
     const rows = 8192;
-    const input_bytes = rows * (2 * 1280 + 2 * 512 + 64 * 512) * 2 + pool_class.page_bytes;
+    const input_bytes = rows * (2 * 1280 + 2 * 512 + 64 * 512) * 2 + 2 * pool_class.page_bytes;
     const head_bytes = rows * 64 * 512 * 2;
-    const wo_b_decoded = pool_class.poolBytes(8 * 1024 * 5120 * 2);
-    const projection_bytes = rows * (8 * 1024 + 5120) * 2 + wo_b_decoded;
-    try std.testing.expectEqual(@as(u64, input_bytes + head_bytes + projection_bytes), attention(&c, 0, rows, 0));
-    // Below DECODED_MIN_ROWS (512), decoded dense does not run; on release STQ at L >= 1024, routed dominates attn even at p=1.
+    // `wo_a.applyGrouped` (`prepared` + `inner` + `oa`) exceeds `wo_b` (`oa` + `mid` + `prepared` + `inner` + `out`).
+    const wo_a_peak = rows * (64 * 512 + 2 * 8 * 1024) * 2;
+    try std.testing.expectEqual(@as(u64, input_bytes + head_bytes + wo_a_peak), attention(&c, 0, rows, 0));
+    // Below DECODED_MIN_ROWS (1024), decoded dense does not run; on release STQ at its 5 resident rate groups,
+    // phased routed dominates attention for L >= 1024.
     try std.testing.expectEqual(@as(u64, 0), decodedTrunkWeight(&c, 512, 8 * 1024 * 5120));
     for ([_]u64{ 1024, 2048, 8192 }) |L| {
-        try std.testing.expect(attention(&c, 0, L, 0) < routed(&c, L, 1));
+        try std.testing.expect(attention(&c, 0, L, 0) < routed(&c, L, c.rate_groups));
     }
 }

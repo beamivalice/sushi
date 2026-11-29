@@ -1070,4 +1070,14 @@ test "DeepSeek static bill: ledgerTerms covers all exclusive_point_slots plus ve
     const raw_fixed = c.stateFixedBytes(true);
     const min_points_raw = @as(u64, store.exclusive_point_slots) * raw_fixed;
     try t.expect(terms.points >= min_points_raw);
+
+    // Without DSpark, spec_undo and point slots drop ring_slack and DSpark stage rings, and non-KV-source r>1 layers
+    // do not inflate fixed owners or point slots.
+    var no_draft = config;
+    no_draft.stream_mtp_head = false;
+    no_draft.dsv41.?.dspark = .{};
+    const terms_no_draft = dsv41_bill.ledgerTerms(&no_draft, kv, 2048).?;
+    try t.expect(terms_no_draft.points < terms.points);
+    try t.expect(terms_no_draft.points >= @as(u64, store.exclusive_point_slots) * no_draft.dsv41.?.stateFixedBytes(false));
+    try t.expect(terms_no_draft.fixed < terms.fixed);
 }

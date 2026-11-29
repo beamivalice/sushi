@@ -499,7 +499,7 @@ fn parseDspark(text: std.json.ObjectMap, c: Config) !Dspark {
         d.targets[i] = @intCast(v.integer);
     }
     d.n_targets = @intCast(targets.len);
-    if (c.n_mtp == 0 or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
+    if (c.n_mtp == 0 or c.n_mtp > max_targets or d.block > max_block or d.rank == 0 or d.experts == 0 or d.experts > 1024 or d.top_k == 0 or d.top_k > d.experts or d.noise_id >= c.vocab)
         return refuse("DSpark geometry (block {d}, {d} stages, rank {d}, experts {d}, top-k {d})", .{ d.block, c.n_mtp, d.rank, d.experts, d.top_k });
     return d;
 }
@@ -518,8 +518,13 @@ fn parseVision(obj: std.json.ObjectMap) !Vision {
         .max_wh_ratio = if (field(obj, "max_wh_ratio") != null) try uint(u32, obj, "max_wh_ratio") else 0,
     };
     // The 2-D rotary splits a head into row and column halves of rotate-half pairs.
-    if (v.layers == 0 or v.heads == 0 or v.hidden % v.heads != 0 or v.headDim() % 4 != 0 or v.inter == 0 or v.patch == 0 or
-        v.downsample == 0 or v.max_tokens < 4)
+    const vision_dims_ok =
+        (std.math.mul(u32, 3, std.math.mul(u32, v.patch, v.patch) catch 0) catch 0) != 0 and
+        (std.math.mul(u32, v.hidden, std.math.mul(u32, v.downsample, v.downsample) catch 0) catch 0) != 0 and
+        (std.math.mul(u32, 3, v.hidden) catch 0) != 0 and
+        (std.math.mul(u32, 2, v.inter) catch 0) != 0;
+    if (v.layers == 0 or v.hidden == 0 or v.heads == 0 or v.hidden % v.heads != 0 or v.headDim() % 4 != 0 or v.inter == 0 or v.patch == 0 or
+        v.downsample == 0 or v.max_tokens < 4 or !std.math.isFinite(v.rope_theta) or !(v.rope_theta > 0) or !vision_dims_ok)
         return refuse("vision geometry ({d} layers, hidden {d}, {d} heads, patch {d}, downsample {d})", .{ v.layers, v.hidden, v.heads, v.patch, v.downsample });
     return v;
 }
@@ -595,10 +600,16 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     if ((try uint(u32, text, "num_key_value_heads")) != 1) return refuse("num_key_value_heads is not 1", .{});
     if (field(text, "attention_bias")) |v| if (v == .bool and v.bool) return refuse("attention_bias is on", .{});
 
-    if (c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
+    if (c.vocab == 0 or c.layers == 0 or c.layers > max_layers or c.dim == 0 or c.heads == 0 or c.head_dim == 0 or
+        c.q_lora == 0 or c.o_lora == 0 or c.moe_inter == 0 or c.max_pos == 0 or
         c.rope_dim == 0 or c.rope_dim > c.head_dim or c.rope_dim % 2 != 0 or c.window == 0 or
         c.experts == 0 or c.top_k == 0 or c.top_k > c.experts or c.o_groups == 0 or c.heads % c.o_groups != 0 or
-        c.eps <= 0 or c.dim % 32 != 0 or c.head_dim % 32 != 0 or c.q_lora % 32 != 0)
+        !std.math.isFinite(c.eps) or !(c.eps > 0) or !std.math.isFinite(c.swiglu_limit) or !std.math.isFinite(c.route_scale) or
+        !std.math.isFinite(c.rope_theta) or !(c.rope_theta > 0) or
+        !std.math.isFinite(c.compress_rope_theta) or !(c.compress_rope_theta > 0) or
+        !std.math.isFinite(c.yarn_factor) or !(c.yarn_factor > 0) or
+        !std.math.isFinite(c.beta_fast) or !std.math.isFinite(c.beta_slow) or
+        c.dim % 32 != 0 or c.head_dim % 32 != 0 or c.q_lora % 32 != 0)
         return refuse("geometry (layers {d}, dim {d}, heads {d}, head_dim {d}, rope {d}, experts {d}, top-k {d})", .{ c.layers, c.dim, c.heads, c.head_dim, c.rope_dim, c.experts, c.top_k });
 
     const ratios = try intList(text, "compress_ratios");
@@ -626,7 +637,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
         const kv = c.isKvSource(l);
         const ix = c.isIndexSource(l);
         if ((kv or ix) and !compressed) return refuse("layer {d} is a source but has no compression ratio", .{l});
-        if (kv and c.ratios[l] > 1 and c.index_head_dim % 32 != 0) return refuse("index_head_dim {d} is not a multiple of 32", .{c.index_head_dim});
+        if (c.isOwner(l) and c.index_head_dim % 32 != 0) return refuse("index_head_dim {d} is not a multiple of 32", .{c.index_head_dim});
         if (!compressed) continue;
         if (c.kv_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no KV source below it", .{l});
         if (c.index_sources & ((@as(u64, 2) << @intCast(l)) -% 1) == 0) return refuse("layer {d} compresses with no index source below it", .{l});
@@ -648,7 +659,7 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     c.hc_mult = try uint(u32, text, "hc_mult");
     c.hc_iters = try uint(u32, text, "hc_sinkhorn_iters");
     c.hc_eps = @floatCast(try num(text, "hc_eps"));
-    if (c.hc_mult != 4 or c.hc_iters == 0 or c.hc_iters > 100 or c.hc_eps <= 0) return refuse("hyper-connection geometry (mult {d}, {d} iterations)", .{ c.hc_mult, c.hc_iters });
+    if (c.hc_mult != 4 or c.hc_iters == 0 or c.hc_iters > 100 or !std.math.isFinite(c.hc_eps) or !(c.hc_eps > 0)) return refuse("hyper-connection geometry (mult {d}, {d} iterations)", .{ c.hc_mult, c.hc_iters });
 
     if (field(text, "engram_layer_ids")) |ids| {
         if (ids != .array) return refuse("engram_layer_ids is not a list", .{});
@@ -678,13 +689,15 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) !Config {
     }
 
     if (field(text, "num_nextn_predict_layers")) |v| if (v == .integer and v.integer > 0) {
-        c.n_mtp = @intCast(v.integer);
+        const n_mtp = std.math.cast(u32, v.integer) orelse return refuse("num_nextn_predict_layers {d} is out of range", .{v.integer});
+        if (n_mtp > max_targets) return refuse("num_nextn_predict_layers {d} exceeds max {d}", .{ n_mtp, max_targets });
+        c.n_mtp = n_mtp;
     };
     if (field(text, "dspark_block_size")) |v| {
         if (v == .integer and v.integer > 0) c.dspark = try parseDspark(text, c);
     }
     if (field(root, "image_token_id")) |v| if (v == .integer and v.integer > 0) {
-        c.image_token_id = @intCast(v.integer);
+        c.image_token_id = std.math.cast(u32, v.integer) orelse return refuse("image_token_id {d} is out of range", .{v.integer});
     };
     if (field(root, "vision_config")) |v| if (v == .object and c.image_token_id != 0) {
         c.vision = try parseVision(v.object);
@@ -769,13 +782,13 @@ test "dsv41 forward cap: a wide forward's row term is the shape sum of its wides
     // pools reads these less the three spill pools. The release: layer 14 (the same roles) over ten pools (the STQ
     // pack's combined chain) or the FP4 experts' sorted gather.
     for ([_]Case{
-        .{ .c = &tiny, .rows = 512, .shapes = 21_692_416 },
-        .{ .c = &tiny, .rows = 2048, .shapes = 85_180_416 },
-        .{ .c = &tiny, .rows = 8192, .shapes = 339_574_784 },
-        .{ .c = &rel_stq, .rows = 363, .shapes = 485_801_984 },
-        .{ .c = &rel_stq, .rows = 2048, .shapes = 2_620_882_944 },
-        .{ .c = &rel_stq, .rows = 4096, .shapes = 5_240_438_784 },
-        .{ .c = &rel_stq, .rows = 8192, .shapes = 10_473_357_312 },
+        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752 },
+        .{ .c = &tiny, .rows = 2048, .shapes = 58_998_784 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 234_749_952 },
+        .{ .c = &rel_stq, .rows = 363, .shapes = 410_353_664 },
+        .{ .c = &rel_stq, .rows = 2048, .shapes = 2_199_404_544 },
+        .{ .c = &rel_stq, .rows = 4096, .shapes = 4_397_432_832 },
+        .{ .c = &rel_stq, .rows = 8192, .shapes = 8_787_296_256 },
         .{ .c = &rel, .rows = 2048, .shapes = 1_257_570_304 },
     }) |k| {
         const got = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
@@ -788,14 +801,15 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
     var tiny = try parseText(stq_tiny_config);
     tiny.rate_groups = 3;
     var rel_stq = try releaseStqForTest();
-    const Case = struct { c: *Config, rows: u64, shapes: u64 };
+    const Case = struct { c: *Config, rows: u64, shapes: u64, attn_wins_streamed: bool = false };
     for ([_]Case{
-        .{ .c = &tiny, .rows = 512, .shapes = 18_825_216 },
-        .{ .c = &tiny, .rows = 8192, .shapes = 264_044_544 },
-        .{ .c = &rel_stq, .rows = 363, .shapes = 419_201_024 },
-        .{ .c = &rel_stq, .rows = 2048, .shapes = 2_251_735_040 },
-        .{ .c = &rel_stq, .rows = 4096, .shapes = 4_502_224_896 },
-        .{ .c = &rel_stq, .rows = 8192, .shapes = 8_996_896_768 },
+        .{ .c = &tiny, .rows = 512, .shapes = 18_890_752, .attn_wins_streamed = true },
+        .{ .c = &tiny, .rows = 2048, .shapes = 48_119_808 },
+        .{ .c = &tiny, .rows = 8192, .shapes = 184_713_216 },
+        .{ .c = &rel_stq, .rows = 363, .shapes = 249_626_624 },
+        .{ .c = &rel_stq, .rows = 2048, .shapes = 1_325_875_200 },
+        .{ .c = &rel_stq, .rows = 4096, .shapes = 2_650_472_448 },
+        .{ .c = &rel_stq, .rows = 8192, .shapes = 5_293_359_104 },
     }) |k| {
         k.c.spill_pools = true;
         const streamed = k.c.forwardCap(k.rows, k.rows) - BILL_MARGIN_BYTES;
@@ -804,7 +818,7 @@ test "dsv41 forward cap: a resident plan's route makes no spill pool, so its wid
         errdefer std.debug.print("{d} rows: resident shape sum {d}, streamed {d}\n", .{ k.rows, got, streamed });
         try testing.expectEqual(k.shapes, got);
         try testing.expectEqual(wide_bytes.bytesAt(k.c, k.rows, k.rows, k.c.rate_groups), got);
-        try testing.expect(got < streamed);
+        if (k.attn_wins_streamed) try testing.expectEqual(streamed, got) else try testing.expect(got < streamed);
     }
 }
 
@@ -1075,4 +1089,39 @@ test "dsv41 bills: DSpark's stage windows and the backbone's verify slack are bi
     const rings: u64 = 3 * 128 * 512 * 2;
     const slack: u64 = 40 * ring_slack * 512 * 2;
     try testing.expectEqual(c.stateFixedBytes(false) + rings + slack, c.stateFixedBytes(true));
+}
+
+test "dsv41 config: rejects zero/overflow/non-finite dimensions, excessive n_mtp, and unaligned ratio-1 index owners" {
+    const cases = [_]struct { from: []const u8, to: []const u8 }{
+        .{ .from = "\"vocab_size\": 129280", .to = "\"vocab_size\": 0" },
+        .{ .from = "\"q_lora_rank\": 1280", .to = "\"q_lora_rank\": 0" },
+        .{ .from = "\"o_lora_rank\": 1024", .to = "\"o_lora_rank\": 0" },
+        .{ .from = "\"moe_intermediate_size\": 2304", .to = "\"moe_intermediate_size\": 0" },
+        .{ .from = "\"max_position_embeddings\": 1048576", .to = "\"max_position_embeddings\": 0" },
+        .{ .from = "\"rope_theta\": 10000,", .to = "\"rope_theta\": 0," },
+        .{ .from = "\"num_nextn_predict_layers\": 3", .to = "\"num_nextn_predict_layers\": 9" },
+        .{ .from = "\"num_nextn_predict_layers\": 3", .to = "\"num_nextn_predict_layers\": 5000000000" },
+        .{ .from = "\"image_token_id\": 129264", .to = "\"image_token_id\": 5000000000" },
+        .{ .from = "\"hidden_size\": 1024", .to = "\"hidden_size\": 0" },
+        .{ .from = "\"index_head_dim\": 128", .to = "\"index_head_dim\": 48" },
+    };
+    for (cases) |case| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, release_config, case.from, case.to);
+        defer testing.allocator.free(json);
+        try testing.expect(!std.mem.eql(u8, json, release_config));
+        try testing.expectError(error.UnsupportedDsv41Config, parseText(json));
+    }
+    // Ratio-1-only owner must also reject non-32-aligned index_head_dim.
+    const r1_owner = try std.mem.replaceOwned(
+        u8,
+        testing.allocator,
+        release_config,
+        "\"compress_ratios\": [0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]",
+        "\"compress_ratios\": [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0]",
+    );
+    defer testing.allocator.free(r1_owner);
+    try testing.expect(!std.mem.eql(u8, r1_owner, release_config));
+    const bad_r1 = try std.mem.replaceOwned(u8, testing.allocator, r1_owner, "\"index_head_dim\": 128", "\"index_head_dim\": 48");
+    defer testing.allocator.free(bad_r1);
+    try testing.expectError(error.UnsupportedDsv41Config, parseText(bad_r1));
 }
