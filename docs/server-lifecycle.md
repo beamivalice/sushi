@@ -395,6 +395,10 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   GPU warm tick take the turn of the model they serve ([engine-own-forward](engine-own-forward.md#the-seam)).
 - A cold prefill YIELDS to decode ticks at chunk boundaries (`scheduler.interleaveDecodeTick`;
   `SUSHI_PREFILL_INTERLEAVE=0` restores). Greedy byte-identical.
+- **A prefill is a resumable job** (`Generator.PrefillJob`): `init` reserves and plans, each `step` forwards one chunk
+  of the prefix and says `.more` or `.done`, `finish` forwards the final span and makes the Generator, and `deinit`
+  frees what the job still holds. `Generator.initWithOptions` is that loop run to its end; the hooks still run
+  inside a step.
 - **A media encode yields the same way after each image and each video frame group** (`EncodeSteps`): the boundary's
   ticks run outside the encode's bill, and the slot's cancel flag stops it before the next step, freeing what it made.
   A 60-frame 1080p video is 30 steps of about 4 s, where it held the thread 130 s. A request that arrives during the
