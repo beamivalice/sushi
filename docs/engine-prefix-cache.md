@@ -394,9 +394,10 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
 prefixes on SSD without retaining idle KV snapshots in the RAM cache. The live request still needs KV memory, and queued disk writes can hold
 buffers temporarily. No reuse at all is `--prefix-cache-mem off --prefix-cache-disk off`.
 A served restore-point model whose RAM points hold no state (Hy4-Flash: `captureCheckpoint` keeps a point's state only
-for the SSD write-through, and a served load keeps no live record) restores only from the SSD tier: with it off the load
-says `[prefix-cache] <model> restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries` and
-keeps none (`prefix_arch.ramHoldsNoState`). DeepSeek's RAM points copy their state, so it reuses from RAM alone.
+for the SSD write-through, and a served load keeps no live record) restores only from the SSD tier and keeps no RAM
+prefix entries (`prefix_arch.ramHoldsNoState`); with the SSD tier off, the load says
+`[prefix-cache] <model> restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries`.
+DeepSeek's RAM points copy their state, so it reuses from RAM alone.
 With RAM and disk disabled, SSM checkpoint capture is disabled too. `/props` reports
 `settings.prefix_cache.ram_enabled=false` and `mem_bytes=0` when RAM retention is off.
 Context and prefill-chunk sizing also reserve zero idle-cache bytes in this mode, regardless

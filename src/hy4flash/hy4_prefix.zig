@@ -29,6 +29,10 @@ const snap_slots = [per_layer][2]?usize{ .{ 0, 1 }, .{ 2, 3 }, .{ 4, null }, .{ 
 /// conversation's rows go to its segments once.
 pub const row_span: u32 = 8192;
 
+/// Restore points one SSD entry keeps: the `row_span` grid out to a million tokens, with room for prompt-end
+/// and reply-end points of earlier turns. A point holds only its small fixed arrays on disk.
+pub const disk_checkpoint_cap: u32 = 160;
+
 /// What the hot cache keeps beside its entries: the last finished request's tokens and the restore points its prefill
 /// took, which the next turn may roll the state back to (`rollbackLive`). A fresh cache keeps none.
 pub const CacheState = Live;
@@ -134,7 +138,7 @@ pub const Live = struct {
 /// repeats, so a turn that restores it after a handover prefills only what is new) joins its own, and the record is
 /// published.
 pub fn publishLive(hc: *pc.HotPrefixCache, m: State, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) void {
-    const chain = hc.takeMediaChain();
+    const chain = hc.takeCommitMeta().media_chain;
     const r = m.req();
     const newest: usize = if (r.live_points.items.len > 0) r.live_points.items[r.live_points.items.len - 1].pos else 0;
     if (r.pos <= tokens.len and r.pos > newest) m.keepLivePoint() catch |err| {
@@ -254,6 +258,18 @@ pub fn reset(m: State) void {
     m.reset();
 }
 
+/// The model's state at its position as a restore tape digests it: the arrays a restore point holds.
+pub fn stateDigest(m: State, h: *std.crypto.hash.sha2.Sha256, _: mlx.mlx_stream) !void {
+    const restore_dump = @import("../restore_dump.zig");
+    const r = try m.liveReqConst();
+    h.update(std.mem.asBytes(&std.mem.nativeToLittle(u64, r.pos)));
+    const points = try m.gpa.alloc(Point, m.config.layers);
+    defer m.gpa.free(points);
+    try m.capturePoint(points);
+    defer freePoints(points);
+    for (points) |row| for (row) |maybe| try restore_dump.feedArray(h, maybe orelse .{ .ctx = null }, m.s);
+}
+
 /// The request state restores only from its points.
 pub fn checkpointsRequired(config: *const model.ModelConfig) bool {
     _ = config;
@@ -297,7 +313,7 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *
 /// copied what it stages: one that outlived this call would make the next forward copy every store. A point off the
 /// grid is its live point only, and reaches the tier at the handover (`flushLive`).
 pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, s: mlx.mlx_stream) void {
-    writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeMediaChain(), restored, cps, s);
+    writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, s);
 }
 
 fn writeThroughChain(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, s: mlx.mlx_stream) void {
@@ -318,7 +334,7 @@ fn writeThroughChain(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCac
 }
 
 pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows) void {
-    const chain = hc.takeMediaChain();
+    const chain = hc.takeCommitMeta().media_chain;
     if (hc.disk == null or !hc.ssd_first or tokens.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
     const r = m.liveReqConst() catch |e| {
         log.err("[hy4-prefix] no restore point behind the reply: {s}\n", .{@errorName(e)});
@@ -574,7 +590,7 @@ pub fn restore(m: State, cp: *const ssm_cache.SSMCheckpoint, ids: []const u32) !
 pub fn restoreEntry(hc: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, restore_cap) orelse return 0;
-    if (cp.released_bytes != 0 or cp.pos > prompt_ids.len) return 0;
+    if (cp.isReleased() or cp.pos > prompt_ids.len) return 0;
     try restore(m, cp, prompt_ids);
     if (m.serves_requests) m.req().rows_base = cp.pos else liveOf(hc).base = cp.pos;
     return cp.pos;
@@ -788,4 +804,39 @@ test "hy4 prefix: the held bytes count each store once, two stores a dry recordi
     const row: [hy4_model.Model.point_arrays]?mlx.mlx_array = .{ a, b, shared, null, null, null };
     try held.addPoint(&.{row});
     try std.testing.expectEqual(2 * pool_class.poolBytes(64 * 64 * 4), held.bytes);
+}
+
+test "hy4 prefix: disk_checkpoint_cap is 160, restoreEntry rejects zero-byte released points, and writeEndPoint consumes commit meta" {
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(@as(u32, 160), disk_checkpoint_cap);
+
+    var hc = pc.HotPrefixCache.init(a, 2);
+    defer hc.deinit();
+    const chain = [_]pc.MediaSpan{.{ .start = 4, .key = 0x1234 }};
+    hc.commit_restored = .{ .id = 3, .rows = 64 };
+    hc.commit_media_chain = &chain;
+    var dummy_cache: trunk.KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
+    var dummy_model: hy4_model.Model = undefined;
+    // hc.disk == null -> early return, yet commit_restored and commit_media_chain must be consumed.
+    writeEndPoint(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, null);
+    try std.testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
+    try std.testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
+
+    // A zero-byte released checkpoint must be rejected by restoreEntry via `isReleased()`.
+    var cps = [_]ssm_cache.SSMCheckpoint{.{ .pos = 16, .layers = &.{} }};
+    cps[0].release();
+    try std.testing.expect(cps[0].isReleased());
+    try std.testing.expectEqual(@as(u64, 0), cps[0].released_bytes);
+    var entry: pc.Entry = .{
+        .tokens = &.{},
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = &cps,
+        .ssm_bytes = 0,
+    };
+    const prompt: [32]u32 = @splat(1);
+    try std.testing.expectEqual(@as(usize, 0), try restoreEntry(&hc, &dummy_model, &entry, 32, &prompt));
 }
