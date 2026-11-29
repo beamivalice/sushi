@@ -2928,19 +2928,40 @@ test "prefix_cache_commit: thinRingCps returns null on empty slice and cloneChec
 
 test "live_points: flush returns empty when disk is null and guards covered > tokens.len" {
     const lp = @import("live_points.zig");
+    const s = mlx.gpuStream();
     var hc = HotPrefixCache.init(testing.allocator, 4);
     defer hc.deinit();
 
     const Pt = struct { pos: usize, disk_id: ?u64 = null };
-    var pts = [_]Pt{ .{ .pos = 600 }, .{ .pos = 520 } };
+    var pts = [_]Pt{ .{ .pos = 600 }, .{ .pos = 520 }, .{ .pos = 520 } };
     const Ctx = struct {
-        pub fn capture(_: @This(), allocator: std.mem.Allocator, p: *const Pt) !SSMCheckpoint {
-            return .{ .pos = p.pos, .layers = try allocator.alloc(trunk_mod.SSMCacheEntrySnapshot, 0) };
+        stream: mlx.mlx_stream,
+        pub fn capture(self: @This(), allocator: std.mem.Allocator, p: *const Pt) !SSMCheckpoint {
+            var src = pcBuildHybrid(self.stream, 1.0, 2.0);
+            defer pcFreeHybrid(&src);
+            return trunk_mod.captureSsmCheckpoint(allocator, &src, p.pos, self.stream);
         }
-        pub fn prepare(_: @This(), _: *KVCache) !void {}
+        pub fn prepare(self: @This(), cache: *KVCache) !void {
+            try kv_disk_cache.fillCache(cache, self.stream, 3, @intCast(cache.step), 4, 0.0, .float32);
+        }
     };
     const toks: [550]u32 = @splat(1);
     // With disk == null, flush must return empty instead of panicking on hc.disk.?.
-    const f0 = lp.flush(Ctx{}, &hc, &pts, .{ .tokens = &toks, .has_tools = false, .vision_key = 0, .media_start = null, .base = 0 }, 700, 1, kv_quant.KVQuantConfig.dense, mlx.gpuStream(), "[test]");
+    const f0 = lp.flush(Ctx{ .stream = s }, &hc, &pts, .{ .tokens = &toks, .has_tools = false, .vision_key = 0, .media_start = null, .base = 0 }, 700, 3, kv_quant.KVQuantConfig.dense, s, "[test]");
     try testing.expectEqual(@as(usize, 0), f0.points);
+
+    // With disk attached, covered (700) > tokens.len (550) must filter out pos=600 instead of
+    // slicing rec.tokens[0..600] OOB, and deduplicate repeated pos=520 points.
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &buf);
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..base_len], "fp-livepts", 0, 128);
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+    const f1 = lp.flush(Ctx{ .stream = s }, &hc, &pts, .{ .tokens = &toks, .has_tools = false, .vision_key = 0, .media_start = null, .base = 0 }, 700, 3, kv_quant.KVQuantConfig.dense, s, "[test]");
+    try testing.expectEqual(@as(usize, 1), f1.points);
+    try testing.expectEqual(@as(usize, 520), f1.top);
+    try testing.expect(f1.id != null);
 }

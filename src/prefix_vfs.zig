@@ -2092,8 +2092,8 @@ pub const Vfs = struct {
         const seen = try self.seen_end.getOrPutValue(a, r.pack, 0);
         seen.value_ptr.* = @max(seen.value_ptr.*, end);
         if (self.blocks.contains(r.ext.key())) return;
-        try self.blocks.put(a, r.ext.key(), .{ .pack = r.pack, .off = r.off, .kind = r.kind, .refs = 0, .verified = false });
         _ = try self.packs.getOrPutValue(a, r.pack, .{});
+        try self.blocks.put(a, r.ext.key(), .{ .pack = r.pack, .off = r.off, .kind = r.kind, .refs = 0, .verified = false });
         self.next_pack = @max(self.next_pack, r.pack +| 1);
     }
 
@@ -2326,7 +2326,10 @@ pub const Vfs = struct {
                 if (!ro) try stray.append(a, id);
                 continue;
             };
-            const f = try pdir.openFile(self.io, ent.name, .{ .mode = if (ro) .read_only else .read_write });
+            const f = pdir.openFile(self.io, ent.name, .{ .mode = if (ro) .read_only else .read_write }) catch |err| switch (err) {
+                error.FileNotFound => if (ro) continue else return err,
+                else => return err,
+            };
             defer f.close(self.io);
             const size = try f.length(self.io);
             const refd = self.seen_end.get(id) orelse 0;
@@ -2335,7 +2338,7 @@ pub const Vfs = struct {
                 try f.setLength(self.io, refd);
             }
             p.on_disk = true;
-            p.size = @min(size, refd);
+            p.size = if (ro) size else @min(size, refd);
         }
         if (ro) return;
         for (stray.items) |id| {

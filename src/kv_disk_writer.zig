@@ -85,7 +85,7 @@ pub const Writer = struct {
     queue: std.ArrayList(Blob) = .empty,
     pending_bytes: u64 = 0,
     inflight_bytes: u64 = 0,
-    /// Valid only while `inflight_bytes > 0`; the blob owns the memory.
+    /// Valid while `inflight_path != null`; the blob owns the memory.
     inflight_path: ?[]const u8 = null,
     permit_bytes: u64 = DEFAULT_PERMIT_BYTES,
     epoch: u64 = 1,
@@ -1216,6 +1216,7 @@ test "kv_disk_writer op: drain and fence wait for zero-host-byte ops in flight" 
     var w = Writer.init(testing.allocator, testing.io);
     try w.start();
     defer w.deinit();
+    defer fake.hold.store(false, .release);
 
     // 1) drain() must wait for a 0-host-byte op currently in flight.
     fake.hold.store(true, .release);
@@ -1286,6 +1287,7 @@ test "kv_disk_writer: overPermitLocked saturates large n and waitForRoom exits w
     var w = Writer.init(testing.allocator, testing.io);
     w.permit_bytes = 1024;
     try w.start();
+    defer w.deinit();
 
     w.setPaused(true);
     try submitFakeOp(&w, &fake, "hold", 1, 1024, .kv);
@@ -1303,11 +1305,17 @@ test "kv_disk_writer: overPermitLocked saturates large n and waitForRoom exits w
             done.store(true, .release);
         }
     }.run, .{ &w, &exited });
+    var waiter_joined = false;
+    defer if (!waiter_joined) {
+        w.deinit();
+        waiter.join();
+    };
     {
         var waiting: @import("test_wait.zig").Bounded = .{ .what = "waitForRoom to block" };
         while (w.room_waiting_for_test.load(.acquire) == 0) try waiting.tick();
     }
     w.deinit();
     waiter.join();
+    waiter_joined = true;
     try testing.expect(exited.load(.acquire));
 }
