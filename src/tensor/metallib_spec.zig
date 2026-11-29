@@ -1,7 +1,7 @@
 //! Single source of truth for Sushi Cooler's precompiled Metal kernel catalog (`sushi.metallib`).
 //! Imported by:
-//! - `gen_metallib.zig` (build-time codegen emitting `.metal` units compiled into `sushi.metallib`),
-//! - `ops.zig` and `kernel.zig` (runtime lookup of precompiled function names + function constants),
+//! - `metallib_gen_main.zig` (build-time codegen emitting `.metal` units compiled into `sushi.metallib`),
+//! - `ops.zig` and `metallib_{custom,exl3}.zig` (runtime lookup of precompiled function names + function constants),
 //! - `stock.zig` (completeness test verifying every catalogued function exists in `sushi.metallib`).
 //!
 //! Pure Zig — imports no MLX, Metal, or Apple framework symbols so host-only build tools compile it directly.
@@ -16,6 +16,14 @@ pub const fc_int_base: u32 = 0;
 pub const fc_int_count: u32 = 48;
 pub const fc_bool_base: u32 = 48;
 pub const fc_bool_count: u32 = 16;
+
+/// Dedicated `ops_all` function-constant slots within the shared global layout above:
+/// - `FC_OP` (int slot 0): op selector inside folded families (`BinSameOp`, `BinCmpOp`, `UnSameOp`,
+///   `TernSameOp`, `RedOp`, `cast`/`copy_into` target dtype or predicate code, `take`/`put_along` index dtype).
+/// - `FC_B0..FC_B2` (bool slots 48..50): per-input scalar broadcast flags on `.flat` (`_v`) kernels.
+/// - `FC_G3` (bool slot 51): 3-D direct stride dot vs general `sushi_loc32` on `.i32` kernels.
+pub const fc_op: u32 = fc_int_base + 0;
+pub const fc_g3: u32 = fc_bool_base + 3;
 
 /// Mirror of `mlx.mlx_dtype` values supported on Sushi Cooler (kept dependency-free for host codegen).
 pub const Dtype = enum(u8) {
@@ -110,12 +118,63 @@ pub const Dtype = enum(u8) {
         return d == .uint8 or d == .uint16 or d == .uint32 or d == .uint64;
     }
 
+    pub fn isInt(d: Dtype) bool {
+        return d.isSignedInt() or d.isUnsignedInt();
+    }
+
+    pub fn matchesRule(d: Dtype, rule: ElemDtypeRule) bool {
+        return switch (rule) {
+            .all_same, .all_cmp => true,
+            .numeric_same => d != .bool_,
+            .int_same => d.isInt(),
+            .float_same, .float_cmp => d.isFloat(),
+        };
+    }
+
     pub fn sameBits(a: Dtype, b: Dtype) bool {
         const pairs = [_][2]Dtype{ .{ .int8, .uint8 }, .{ .int16, .uint16 }, .{ .int32, .uint32 }, .{ .int64, .uint64 } };
         for (pairs) |pair| {
             if ((a == pair[0] and b == pair[1]) or (a == pair[1] and b == pair[0])) return true;
         }
         return a == b;
+    }
+};
+
+/// Element byte width for pure bit-copy kernels (`where`, `zeros`, `concat`, `take`, `put_along`, `pad`).
+/// Every dtype in a width bucket shares identical size and alignment in MSL, so raw-bit copies are bit-exact.
+pub const ByteWidth = enum(u8) {
+    w1 = 1,
+    w2 = 2,
+    w4 = 4,
+    w8 = 8,
+
+    pub const all = [_]ByteWidth{ .w1, .w2, .w4, .w8 };
+
+    pub fn of(d: Dtype) ByteWidth {
+        return switch (d) {
+            .bool_, .uint8, .int8 => .w1,
+            .uint16, .int16, .float16, .bfloat16 => .w2,
+            .uint32, .int32, .float32 => .w4,
+            .uint64, .int64 => .w8,
+        };
+    }
+
+    pub fn metalType(w: ByteWidth) []const u8 {
+        return switch (w) {
+            .w1 => "uint8_t",
+            .w2 => "uint16_t",
+            .w4 => "uint32_t",
+            .w8 => "uint64_t",
+        };
+    }
+
+    pub fn shortName(w: ByteWidth) []const u8 {
+        return switch (w) {
+            .w1 => "w1",
+            .w2 => "w2",
+            .w4 => "w4",
+            .w8 => "w8",
+        };
     }
 };
 
@@ -137,16 +196,18 @@ pub const OpsUnit = enum {
     }
 };
 
+/// Precompiled elementwise addressing variants in `sushi.metallib`.
+/// 3-D narrow strided (`.g3`) is folded into `.i32` via `FC_G3` (`fc_g3`).
 pub const ElemVariant = enum {
     flat,
-    g3,
     i32,
     wide,
+
+    pub const all = [_]ElemVariant{ .flat, .i32, .wide };
 
     pub fn suffix(v: ElemVariant) []const u8 {
         return switch (v) {
             .flat => "_v",
-            .g3 => "_g3",
             .i32 => "_i32",
             .wide => "_w",
         };
@@ -166,82 +227,227 @@ pub const ElemDtypeRule = enum {
     all_cmp,
     /// (T, T) -> bool over 3 float dtypes.
     float_cmp,
-    /// (bool, T, T) -> T over all 12 dtypes.
-    where_all,
-    /// float -> bool over 3 float dtypes.
-    float_to_bool,
-    /// bool -> uint8.
-    bool_to_u8,
-    /// uint8 -> bool.
-    u8_to_bool,
-    /// (in, out) over all 12x12 pairs where !sameBits(in, out).
-    cast_pairs,
 };
 
-pub const ElemOp = struct {
-    unit: OpsUnit,
+/// `FC_OP` selector values for `sushi_ops_bin_same_{v,i32,w}_{T}` (`(T, T) -> T`).
+pub const BinSameOp = enum(i32) {
+    add = 0,
+    subtract = 1,
+    multiply = 2,
+    divide = 3,
+    floor_divide = 4,
+    maximum = 5,
+    minimum = 6,
+    logical_and = 7,
+    logical_or = 8,
+    chain_sigmoid_gate = 9,
+    chain_ple_gate = 10,
+};
+
+/// `FC_OP` selector values for `sushi_ops_bin_cmp_{v,i32,w}_{T}` (`(T, T) -> bool`).
+pub const BinCmpOp = enum(i32) {
+    less = 0,
+    less_equal = 1,
+    greater = 2,
+    greater_equal = 3,
+    equal = 4,
+    eq_nan = 5,
+};
+
+/// `FC_OP` selector values for `sushi_ops_un_same_{v,i32,w}_{T}` (`(T) -> T`).
+pub const UnSameOp = enum(i32) {
+    copy = 0,
+    square = 1,
+    negative = 2,
+    exp = 3,
+    log = 4,
+    abs = 5,
+    sigmoid = 6,
+    sqrt = 7,
+    rsqrt = 8,
+    floor = 9,
+    chain_twice_sigmoid = 10,
+    chain_silu = 11,
+};
+
+/// `FC_OP` selector values for `sushi_ops_tern_same_{v,i32,w}_{T}` (`(T, T, T) -> T`, floats).
+pub const TernSameOp = enum(i32) {
+    chain_sigmoid_gated_add = 0,
+    chain_multiply_add = 1,
+};
+
+/// Extra `FC_OP` selector values for `sushi_ops_cast_{v,i32,w}_{In}` beyond `@intFromEnum(out_dtype)` (0..12).
+pub const cast_op_all_miss: i32 = 16;
+pub const cast_op_all_none: i32 = 17;
+pub const cast_op_isfinite: i32 = 18;
+
+/// `FC_OP` selector values for `sushi_ops_red_{T}` (integer axis reduction).
+pub const RedOp = enum(i32) {
+    sum = 0,
+    max = 1,
+};
+
+pub const FoldedCase = struct {
+    op_id: i32,
     tag: []const u8,
     expr: []const u8,
-    n_in: u8,
+    unsigned_expr: ?[]const u8 = null,
     rule: ElemDtypeRule,
 };
 
-pub const elem_ops = [_]ElemOp{
-    // Copy & cast
-    .{ .unit = .ops_copy_cast, .tag = "copy", .expr = "x", .n_in = 1, .rule = .all_same },
-    .{ .unit = .ops_copy_cast, .tag = "cast", .expr = "$O(x)", .n_in = 1, .rule = .cast_pairs },
+pub const bin_same_cases = [_]FoldedCase{
+    .{ .op_id = @intFromEnum(BinSameOp.add), .tag = "bin_add", .expr = "x + y", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.subtract), .tag = "bin_subtract", .expr = "x - y", .rule = .numeric_same },
+    .{ .op_id = @intFromEnum(BinSameOp.multiply), .tag = "bin_multiply", .expr = "x * y", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.divide), .tag = "bin_divide", .expr = "x / y", .rule = .numeric_same },
+    .{
+        .op_id = @intFromEnum(BinSameOp.floor_divide),
+        .tag = "bin_floor_divide",
+        .expr = "$O(x / y - $O((x % y) != 0 && ((x < 0) != (y < 0))))",
+        .unsigned_expr = "$O(x / y)",
+        .rule = .int_same,
+    },
+    .{ .op_id = @intFromEnum(BinSameOp.maximum), .tag = "bin_maximum", .expr = "sushi_maximum(x, y)", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.minimum), .tag = "bin_minimum", .expr = "sushi_minimum(x, y)", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.logical_and), .tag = "bin_logical_and", .expr = "x && y", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.logical_or), .tag = "bin_logical_or", .expr = "x || y", .rule = .all_same },
+    .{ .op_id = @intFromEnum(BinSameOp.chain_sigmoid_gate), .tag = "chain_" ++ chains.sigmoid_gate.tag, .expr = chains.sigmoid_gate.expr, .rule = .float_same },
+    .{ .op_id = @intFromEnum(BinSameOp.chain_ple_gate), .tag = "chain_" ++ chains.ple_gate.tag, .expr = chains.ple_gate.expr, .rule = .float_same },
+};
 
-    // Binary ops
-    .{ .unit = .ops_elem, .tag = "bin_add", .expr = "x + y", .n_in = 2, .rule = .all_same },
-    .{ .unit = .ops_elem, .tag = "bin_subtract", .expr = "x - y", .n_in = 2, .rule = .numeric_same },
-    .{ .unit = .ops_elem, .tag = "bin_multiply", .expr = "x * y", .n_in = 2, .rule = .all_same },
-    .{ .unit = .ops_elem, .tag = "bin_divide", .expr = "x / y", .n_in = 2, .rule = .numeric_same },
-    .{ .unit = .ops_elem, .tag = "bin_floor_divide", .expr = "$O(x / y - $O((x % y) != 0 && ((x < 0) != (y < 0))))", .n_in = 2, .rule = .int_same },
-    .{ .unit = .ops_elem, .tag = "bin_maximum", .expr = "sushi_maximum(x, y)", .n_in = 2, .rule = .all_same },
-    .{ .unit = .ops_elem, .tag = "bin_minimum", .expr = "sushi_minimum(x, y)", .n_in = 2, .rule = .all_same },
-    .{ .unit = .ops_elem, .tag = "bin_less", .expr = "x < y", .n_in = 2, .rule = .all_cmp },
-    .{ .unit = .ops_elem, .tag = "bin_less_equal", .expr = "x <= y", .n_in = 2, .rule = .all_cmp },
-    .{ .unit = .ops_elem, .tag = "bin_greater", .expr = "x > y", .n_in = 2, .rule = .all_cmp },
-    .{ .unit = .ops_elem, .tag = "bin_greater_equal", .expr = "x >= y", .n_in = 2, .rule = .all_cmp },
-    .{ .unit = .ops_elem, .tag = "bin_equal", .expr = "x == y", .n_in = 2, .rule = .all_cmp },
-    .{ .unit = .ops_elem, .tag = "bin_logical_and", .expr = "x && y", .n_in = 2, .rule = .all_same },
-    .{ .unit = .ops_elem, .tag = "bin_logical_or", .expr = "x || y", .n_in = 2, .rule = .all_same },
+pub const bin_cmp_cases = [_]FoldedCase{
+    .{ .op_id = @intFromEnum(BinCmpOp.less), .tag = "bin_less", .expr = "x < y", .rule = .all_cmp },
+    .{ .op_id = @intFromEnum(BinCmpOp.less_equal), .tag = "bin_less_equal", .expr = "x <= y", .rule = .all_cmp },
+    .{ .op_id = @intFromEnum(BinCmpOp.greater), .tag = "bin_greater", .expr = "x > y", .rule = .all_cmp },
+    .{ .op_id = @intFromEnum(BinCmpOp.greater_equal), .tag = "bin_greater_equal", .expr = "x >= y", .rule = .all_cmp },
+    .{ .op_id = @intFromEnum(BinCmpOp.equal), .tag = "bin_equal", .expr = "x == y", .rule = .all_cmp },
+    .{ .op_id = @intFromEnum(BinCmpOp.eq_nan), .tag = "eq_nan", .expr = "x == y || (metal::isnan(float(x)) && metal::isnan(float(y)))", .rule = .float_cmp },
+};
 
-    // Unary ops
-    .{ .unit = .ops_elem, .tag = "un_exp", .expr = "$O(metal::precise::exp(x))", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_log", .expr = "$O(metal::precise::log(x))", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_abs", .expr = "$O(metal::abs(float(x)))", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_sigmoid", .expr = "sushi_sigmoid(x)", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_sqrt", .expr = "$O(metal::precise::sqrt(x))", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_rsqrt", .expr = "$O(metal::precise::rsqrt(x))", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_square", .expr = "x * x", .n_in = 1, .rule = .all_same },
-    .{ .unit = .ops_elem, .tag = "un_floor", .expr = "$O(floor(x))", .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_elem, .tag = "un_negative", .expr = "-x", .n_in = 1, .rule = .numeric_same },
+pub const un_same_cases = [_]FoldedCase{
+    .{ .op_id = @intFromEnum(UnSameOp.copy), .tag = "copy", .expr = "x", .rule = .all_same },
+    .{ .op_id = @intFromEnum(UnSameOp.square), .tag = "un_square", .expr = "x * x", .rule = .all_same },
+    .{ .op_id = @intFromEnum(UnSameOp.negative), .tag = "un_negative", .expr = "-x", .rule = .numeric_same },
+    .{ .op_id = @intFromEnum(UnSameOp.exp), .tag = "un_exp", .expr = "$O(metal::precise::exp(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.log), .tag = "un_log", .expr = "$O(metal::precise::log(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.abs), .tag = "un_abs", .expr = "$O(metal::abs(float(x)))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.sigmoid), .tag = "un_sigmoid", .expr = "sushi_sigmoid(x)", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.sqrt), .tag = "un_sqrt", .expr = "$O(metal::precise::sqrt(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.rsqrt), .tag = "un_rsqrt", .expr = "$O(metal::precise::rsqrt(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.floor), .tag = "un_floor", .expr = "$O(floor(x))", .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.chain_twice_sigmoid), .tag = "chain_" ++ chains.twice_sigmoid.tag, .expr = chains.twice_sigmoid.expr, .rule = .float_same },
+    .{ .op_id = @intFromEnum(UnSameOp.chain_silu), .tag = "chain_" ++ chains.silu.tag, .expr = chains.silu.expr, .rule = .float_same },
+};
 
-    // Where & predicate/equality helpers
-    .{ .unit = .ops_misc, .tag = "where", .expr = "x ? y : z", .n_in = 3, .rule = .where_all },
-    .{ .unit = .ops_misc, .tag = "isfinite", .expr = "bool(metal::isfinite(float(x)))", .n_in = 1, .rule = .float_to_bool },
-    .{ .unit = .ops_misc, .tag = "all_miss", .expr = "$O(!x)", .n_in = 1, .rule = .bool_to_u8 },
-    .{ .unit = .ops_misc, .tag = "all_none", .expr = "x == 0", .n_in = 1, .rule = .u8_to_bool },
-    .{ .unit = .ops_misc, .tag = "any_bytes", .expr = "$O(x)", .n_in = 1, .rule = .bool_to_u8 },
-    .{ .unit = .ops_misc, .tag = "any_true", .expr = "x != 0", .n_in = 1, .rule = .u8_to_bool },
-    .{ .unit = .ops_misc, .tag = "eq_nan", .expr = "x == y || (metal::isnan(float(x)) && metal::isnan(float(y)))", .n_in = 2, .rule = .float_cmp },
-    .{ .unit = .ops_misc, .tag = "eq_all", .expr = "x == y", .n_in = 2, .rule = .all_cmp },
-
-    // Fused chains (imported directly from src/tensor/chains.zig — single source of truth)
-    .{ .unit = .ops_misc, .tag = "chain_" ++ chains.sigmoid_gated_add.tag, .expr = chains.sigmoid_gated_add.expr, .n_in = 3, .rule = .float_same },
-    .{ .unit = .ops_misc, .tag = "chain_" ++ chains.twice_sigmoid.tag, .expr = chains.twice_sigmoid.expr, .n_in = 1, .rule = .float_same },
-    .{ .unit = .ops_misc, .tag = "chain_" ++ chains.multiply_add.tag, .expr = chains.multiply_add.expr, .n_in = 3, .rule = .float_same },
-    .{ .unit = .ops_misc, .tag = "chain_" ++ chains.sigmoid_gate.tag, .expr = chains.sigmoid_gate.expr, .n_in = 2, .rule = .float_same },
-    .{ .unit = .ops_misc, .tag = "chain_" ++ chains.ple_gate.tag, .expr = chains.ple_gate.expr, .n_in = 2, .rule = .float_same },
-    .{ .unit = .ops_misc, .tag = "chain_" ++ chains.silu.tag, .expr = chains.silu.expr, .n_in = 1, .rule = .float_same },
+pub const tern_same_cases = [_]FoldedCase{
+    .{ .op_id = @intFromEnum(TernSameOp.chain_sigmoid_gated_add), .tag = "chain_" ++ chains.sigmoid_gated_add.tag, .expr = chains.sigmoid_gated_add.expr, .rule = .float_same },
+    .{ .op_id = @intFromEnum(TernSameOp.chain_multiply_add), .tag = "chain_" ++ chains.multiply_add.tag, .expr = chains.multiply_add.expr, .rule = .float_same },
 };
 
 pub const concat_widths = [_]usize{ 2, 3, 4, 8, 16 };
 pub const flat_per_thread: u32 = 4;
 
-/// Canonical metallib function name for any `ops.zig` kernel.
-/// Used identically by `gen_metallib.zig`, runtime `ops.zig`, and `stock.zig`'s completeness test.
+/// Every precompiled Metal function in `sushi_gen_ops_all.metallib`.
+pub const OpKernel = union(enum) {
+    bin_same: struct { variant: ElemVariant, dtype: Dtype },
+    bin_cmp: struct { variant: ElemVariant, dtype: Dtype },
+    un_same: struct { variant: ElemVariant, dtype: Dtype },
+    where: struct { variant: ElemVariant, width: ByteWidth },
+    tern_same: struct { variant: ElemVariant, dtype: Dtype },
+    cast: struct { variant: ElemVariant, in_dtype: Dtype },
+    copy_into: Dtype,
+    zeros: ByteWidth,
+    red: Dtype,
+    concat: struct { k: usize, width: ByteWidth },
+    take: ByteWidth,
+    put_along: ByteWidth,
+    pad: ByteWidth,
+
+    pub fn unit(k: OpKernel) OpsUnit {
+        return switch (k) {
+            .cast, .copy_into, .zeros => .ops_copy_cast,
+            .bin_same, .bin_cmp, .un_same => .ops_elem,
+            .take, .put_along, .pad => .ops_gather,
+            .where, .tern_same, .red, .concat => .ops_misc,
+        };
+    }
+
+    pub fn fnName(k: OpKernel, buf: []u8) error{OutOfMemory}![]const u8 {
+        var w: std.ArrayList(u8) = .initBuffer(buf);
+        try w.appendSliceBounded("sushi_ops_");
+        switch (k) {
+            .bin_same => |s| {
+                try w.appendSliceBounded("bin_same");
+                try w.appendSliceBounded(s.variant.suffix());
+                try w.appendBounded('_');
+                try w.appendSliceBounded(s.dtype.shortName());
+            },
+            .bin_cmp => |s| {
+                try w.appendSliceBounded("bin_cmp");
+                try w.appendSliceBounded(s.variant.suffix());
+                try w.appendBounded('_');
+                try w.appendSliceBounded(s.dtype.shortName());
+            },
+            .un_same => |s| {
+                try w.appendSliceBounded("un_same");
+                try w.appendSliceBounded(s.variant.suffix());
+                try w.appendBounded('_');
+                try w.appendSliceBounded(s.dtype.shortName());
+            },
+            .where => |s| {
+                try w.appendSliceBounded("where");
+                try w.appendSliceBounded(s.variant.suffix());
+                try w.appendBounded('_');
+                try w.appendSliceBounded(s.width.shortName());
+            },
+            .tern_same => |s| {
+                try w.appendSliceBounded("tern_same");
+                try w.appendSliceBounded(s.variant.suffix());
+                try w.appendBounded('_');
+                try w.appendSliceBounded(s.dtype.shortName());
+            },
+            .cast => |s| {
+                try w.appendSliceBounded("cast");
+                try w.appendSliceBounded(s.variant.suffix());
+                try w.appendBounded('_');
+                try w.appendSliceBounded(s.in_dtype.shortName());
+            },
+            .copy_into => |in_d| {
+                try w.appendSliceBounded("copy_into_");
+                try w.appendSliceBounded(in_d.shortName());
+            },
+            .zeros => |bw| {
+                try w.appendSliceBounded("zeros_v_");
+                try w.appendSliceBounded(bw.shortName());
+            },
+            .red => |d| {
+                try w.appendSliceBounded("red_");
+                try w.appendSliceBounded(d.shortName());
+            },
+            .concat => |c| {
+                var num_buf: [16]u8 = undefined;
+                const prefix = std.fmt.bufPrint(&num_buf, "concat{d}_", .{c.k}) catch return error.OutOfMemory;
+                try w.appendSliceBounded(prefix);
+                try w.appendSliceBounded(c.width.shortName());
+            },
+            .take => |bw| {
+                try w.appendSliceBounded("take_");
+                try w.appendSliceBounded(bw.shortName());
+            },
+            .put_along => |bw| {
+                try w.appendSliceBounded("put_along_");
+                try w.appendSliceBounded(bw.shortName());
+            },
+            .pad => |bw| {
+                try w.appendSliceBounded("pad_");
+                try w.appendSliceBounded(bw.shortName());
+            },
+        }
+        return w.items;
+    }
+};
+
+/// Canonical per-op cache/profile key name for `ops.zig` specializations.
 pub fn opsFnName(buf: []u8, tag: []const u8, variant_suffix: []const u8, in_types: []const Dtype, out_type: Dtype) error{OutOfMemory}![]const u8 {
     var w: std.ArrayList(u8) = .initBuffer(buf);
     try w.appendSliceBounded("sushi_ops_");
@@ -256,155 +462,316 @@ pub fn opsFnName(buf: []u8, tag: []const u8, variant_suffix: []const u8, in_type
     return w.items;
 }
 
-/// Calls `cb(ctx, unit, fn_name, tag, expr, variant, in_types, out_type)` for EVERY elementwise op instance
-/// in `elem_ops`, plus calls `special_cb` for non-elementwise `ops.zig` kernels.
-/// Both `gen_metallib.zig` and `stock.zig` iterate this exact function so the metallib and completeness
-/// test cannot drift apart by construction.
+/// Calls `onKernel(ctx, unit, fn_name, kernel)` for EVERY precompiled Metal kernel in `ops_all`.
+/// Both `metallib_gen_main.zig` and `stock.zig`'s completeness test iterate this exact function so
+/// the metallib and completeness test cannot drift apart by construction.
 pub fn visitOps(
     ctx: anytype,
-    comptime onElem: fn (@TypeOf(ctx), OpsUnit, []const u8, ElemOp, ElemVariant, []const Dtype, Dtype) anyerror!void,
-    comptime onSpecial: fn (@TypeOf(ctx), OpsUnit, []const u8, SpecialOp, []const Dtype, Dtype) anyerror!void,
+    comptime onKernel: fn (@TypeOf(ctx), OpsUnit, []const u8, OpKernel) anyerror!void,
 ) !void {
     var name_buf: [128]u8 = undefined;
-    const variants = [_]ElemVariant{ .flat, .g3, .i32, .wide };
 
-    for (elem_ops) |op| {
-        switch (op.rule) {
-            .all_same => for (Dtype.all) |d| {
-                const ins = [3]Dtype{ d, d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), ins[0..op.n_in], d) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, ins[0..op.n_in], d);
-                }
-            },
-            .numeric_same => for (Dtype.numeric) |d| {
-                const ins = [3]Dtype{ d, d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), ins[0..op.n_in], d) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, ins[0..op.n_in], d);
-                }
-            },
-            .int_same => for (Dtype.ints) |d| {
-                const ins = [3]Dtype{ d, d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), ins[0..op.n_in], d) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, ins[0..op.n_in], d);
-                }
-            },
-            .float_same => for (Dtype.floats) |d| {
-                const ins = [3]Dtype{ d, d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), ins[0..op.n_in], d) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, ins[0..op.n_in], d);
-                }
-            },
-            .all_cmp => for (Dtype.all) |d| {
-                const ins = [2]Dtype{ d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, .bool_) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, &ins, .bool_);
-                }
-            },
-            .float_cmp => for (Dtype.floats) |d| {
-                const ins = [2]Dtype{ d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, .bool_) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, &ins, .bool_);
-                }
-            },
-            .where_all => for (Dtype.all) |d| {
-                const ins = [3]Dtype{ .bool_, d, d };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, d) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, &ins, d);
-                }
-            },
-            .float_to_bool => for (Dtype.floats) |d| {
-                const ins = [1]Dtype{d};
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, .bool_) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, &ins, .bool_);
-                }
-            },
-            .bool_to_u8 => {
-                const ins = [1]Dtype{.bool_};
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, .uint8) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, &ins, .uint8);
-                }
-            },
-            .u8_to_bool => {
-                const ins = [1]Dtype{.uint8};
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, .bool_) catch unreachable;
-                    try onElem(ctx, op.unit, name, op, v, &ins, .bool_);
-                }
-            },
-            .cast_pairs => for (Dtype.all) |from| for (Dtype.all) |to| {
-                if (Dtype.sameBits(from, to)) continue;
-                const ins = [1]Dtype{from};
-                const eff: ElemOp = .{
-                    .unit = op.unit,
-                    .tag = op.tag,
-                    .expr = if (to == .bool_ and (from == .float32 or from == .bfloat16)) "sushi_true(x)" else op.expr,
-                    .n_in = 1,
-                    .rule = op.rule,
-                };
-                for (variants) |v| {
-                    const name = opsFnName(&name_buf, op.tag, v.suffix(), &ins, to) catch unreachable;
-                    try onElem(ctx, op.unit, name, eff, v, &ins, to);
-                }
-            },
-        }
-    }
-
-    // Special non-elementwise ops
-    for (Dtype.all) |d| {
-        const name = opsFnName(&name_buf, "zeros", "_v", &.{}, d) catch unreachable;
-        try onSpecial(ctx, .ops_copy_cast, name, .zeros, &.{}, d);
-    }
-    for (Dtype.all) |from| for (Dtype.all) |to| {
-        const ins = [1]Dtype{from};
-        const name = opsFnName(&name_buf, "copy_into", "", &ins, to) catch unreachable;
-        try onSpecial(ctx, .ops_copy_cast, name, .copy_into, &ins, to);
+    for (Dtype.all) |d| for (ElemVariant.all) |v| {
+        const k: OpKernel = .{ .bin_same = .{ .variant = v, .dtype = d } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
     };
+    for (Dtype.all) |d| for (ElemVariant.all) |v| {
+        const k: OpKernel = .{ .bin_cmp = .{ .variant = v, .dtype = d } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    };
+    for (Dtype.all) |d| for (ElemVariant.all) |v| {
+        const k: OpKernel = .{ .un_same = .{ .variant = v, .dtype = d } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    };
+    for (ByteWidth.all) |bw| for (ElemVariant.all) |v| {
+        const k: OpKernel = .{ .where = .{ .variant = v, .width = bw } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    };
+    for (Dtype.floats) |d| for (ElemVariant.all) |v| {
+        const k: OpKernel = .{ .tern_same = .{ .variant = v, .dtype = d } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    };
+    for (Dtype.all) |in_d| for (ElemVariant.all) |v| {
+        const k: OpKernel = .{ .cast = .{ .variant = v, .in_dtype = in_d } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    };
+    for (Dtype.all) |in_d| {
+        const k: OpKernel = .{ .copy_into = in_d };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    }
+    for (ByteWidth.all) |bw| {
+        const k: OpKernel = .{ .zeros = bw };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    }
     for (Dtype.ints) |d| {
-        const ins = [1]Dtype{d};
-        try onSpecial(ctx, .ops_misc, opsFnName(&name_buf, "red_sum", "", &ins, d) catch unreachable, .red_sum, &ins, d);
-        try onSpecial(ctx, .ops_misc, opsFnName(&name_buf, "red_max", "", &ins, d) catch unreachable, .red_max, &ins, d);
+        const k: OpKernel = .{ .red = d };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
     }
-    for (concat_widths) |w| {
-        var tag_buf: [16]u8 = undefined;
-        const tag = std.fmt.bufPrint(&tag_buf, "concat{d}", .{w}) catch unreachable;
-        for (Dtype.all) |d| {
-            const ins = [1]Dtype{d};
-            const name = opsFnName(&name_buf, tag, "", &ins, d) catch unreachable;
-            try onSpecial(ctx, .ops_misc, name, .{ .concat = w }, &ins, d);
-        }
-    }
-    for (Dtype.all) |val_t| for (Dtype.ints) |idx_t| {
-        const ins = [2]Dtype{ val_t, idx_t };
-        try onSpecial(ctx, .ops_gather, opsFnName(&name_buf, "take", "", &ins, val_t) catch unreachable, .take, &ins, val_t);
-        try onSpecial(ctx, .ops_gather, opsFnName(&name_buf, "take_along", "", &ins, val_t) catch unreachable, .take_along, &ins, val_t);
-        try onSpecial(ctx, .ops_gather, opsFnName(&name_buf, "put_along", "", &ins, val_t) catch unreachable, .put_along, &ins, val_t);
+    for (concat_widths) |cw| for (ByteWidth.all) |bw| {
+        const k: OpKernel = .{ .concat = .{ .k = cw, .width = bw } };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
     };
-    for (Dtype.all) |d| {
-        const ins = [1]Dtype{d};
-        try onSpecial(ctx, .ops_gather, opsFnName(&name_buf, "pad", "", &ins, d) catch unreachable, .pad, &ins, d);
+    for (ByteWidth.all) |bw| {
+        const k: OpKernel = .{ .take = bw };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    }
+    for (ByteWidth.all) |bw| {
+        const k: OpKernel = .{ .put_along = bw };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
+    }
+    for (ByteWidth.all) |bw| {
+        const k: OpKernel = .{ .pad = bw };
+        try onKernel(ctx, k.unit(), k.fnName(&name_buf) catch unreachable, k);
     }
 }
 
-pub const SpecialOp = union(enum) {
-    zeros,
-    copy_into,
-    red_sum,
-    red_max,
-    concat: usize,
-    take,
-    take_along,
-    put_along,
-    pad,
+pub const FcFlag = struct { index: u32, value: bool };
+
+pub const ElemMode = union(enum) {
+    flat: u3,
+    g3,
+    i32,
+    wide,
+
+    pub fn variant(m: ElemMode) ElemVariant {
+        return switch (m) {
+            .flat => .flat,
+            .g3, .i32 => .i32,
+            .wide => .wide,
+        };
+    }
+
+    pub fn cacheSuffix(m: ElemMode, buf: *[4]u8) []const u8 {
+        return switch (m) {
+            .flat => |scalars| std.fmt.bufPrint(buf, "_v{d}", .{scalars}) catch unreachable,
+            .g3 => "_g3",
+            .i32 => "_i32",
+            .wide => "_w",
+        };
+    }
 };
+
+pub const ElemResolved = struct {
+    kernel: OpKernel,
+    flags: [3]FcFlag = undefined,
+    n_flags: u8 = 0,
+    op_id: ?i32 = null,
+    cache_tag: []const u8,
+    width_key: ?ByteWidth = null,
+
+    pub fn flagSlice(r: *const ElemResolved) []const FcFlag {
+        return r.flags[0..r.n_flags];
+    }
+
+    pub fn cacheKey(r: *const ElemResolved, buf: []u8, mode: ElemMode, in_types: []const Dtype, out_type: Dtype) error{OutOfMemory}![]const u8 {
+        var suf_buf: [4]u8 = undefined;
+        const suf = mode.cacheSuffix(&suf_buf);
+        if (r.width_key) |bw| {
+            var w: std.ArrayList(u8) = .initBuffer(buf);
+            try w.appendSliceBounded("sushi_ops_");
+            try w.appendSliceBounded(r.cache_tag);
+            try w.appendSliceBounded(suf);
+            try w.appendBounded('_');
+            try w.appendSliceBounded(bw.shortName());
+            return w.items;
+        }
+        return opsFnName(buf, r.cache_tag, suf, in_types, out_type);
+    }
+};
+
+fn fillModeFlags(r: *ElemResolved, mode: ElemMode, n_in: usize) void {
+    switch (mode) {
+        .flat => |scalars| {
+            r.n_flags = @intCast(n_in);
+            for (0..n_in) |i| {
+                r.flags[i] = .{ .index = fc_bool_base + @as(u32, @intCast(i)), .value = ((scalars >> @intCast(i)) & 1) != 0 };
+            }
+        },
+        .g3 => {
+            r.n_flags = 1;
+            r.flags[0] = .{ .index = fc_g3, .value = true };
+        },
+        .i32 => {
+            r.n_flags = 1;
+            r.flags[0] = .{ .index = fc_g3, .value = false };
+        },
+        .wide => {
+            r.n_flags = 0;
+        },
+    }
+}
+
+/// Resolves any `ops.zig` elementwise call `(tag, mode, in_types, out_type)` to its precompiled `OpKernel`,
+/// `FC_OP`, and boolean flags (`FC_B0..FC_B2` or `FC_G3`), validating dtype rules so invalid `(op, dtype)`
+/// pairs are refused rather than silently falling through a Metal switch.
+pub fn resolveElem(tag: []const u8, mode: ElemMode, in_types: []const Dtype, out_type: Dtype) ?ElemResolved {
+    const v = mode.variant();
+
+    if (in_types.len == 2) {
+        const d = in_types[0];
+        if (in_types[1] != d) return null;
+        if (out_type == d) {
+            for (bin_same_cases) |c| {
+                if (std.mem.eql(u8, tag, c.tag)) {
+                    if (!d.matchesRule(c.rule)) return null;
+                    var r: ElemResolved = .{
+                        .kernel = .{ .bin_same = .{ .variant = v, .dtype = d } },
+                        .op_id = c.op_id,
+                        .cache_tag = c.tag,
+                    };
+                    fillModeFlags(&r, mode, 2);
+                    return r;
+                }
+            }
+        }
+        if (out_type == .bool_) {
+            const eff_tag = if (std.mem.eql(u8, tag, "eq_all")) "bin_equal" else tag;
+            for (bin_cmp_cases) |c| {
+                if (std.mem.eql(u8, eff_tag, c.tag)) {
+                    if (!d.matchesRule(c.rule)) return null;
+                    var r: ElemResolved = .{
+                        .kernel = .{ .bin_cmp = .{ .variant = v, .dtype = d } },
+                        .op_id = c.op_id,
+                        .cache_tag = c.tag,
+                    };
+                    fillModeFlags(&r, mode, 2);
+                    return r;
+                }
+            }
+        }
+        return null;
+    }
+
+    if (in_types.len == 1) {
+        const d = in_types[0];
+        if (out_type == d) {
+            for (un_same_cases) |c| {
+                if (std.mem.eql(u8, tag, c.tag)) {
+                    if (!d.matchesRule(c.rule)) return null;
+                    var r: ElemResolved = .{
+                        .kernel = .{ .un_same = .{ .variant = v, .dtype = d } },
+                        .op_id = c.op_id,
+                        .cache_tag = c.tag,
+                    };
+                    fillModeFlags(&r, mode, 1);
+                    return r;
+                }
+            }
+        }
+        if (std.mem.eql(u8, tag, "cast")) {
+            if (Dtype.sameBits(d, out_type)) return null;
+            var r: ElemResolved = .{
+                .kernel = .{ .cast = .{ .variant = v, .in_dtype = d } },
+                .op_id = @intFromEnum(out_type),
+                .cache_tag = "cast",
+            };
+            fillModeFlags(&r, mode, 1);
+            return r;
+        }
+        if (std.mem.eql(u8, tag, "any_bytes")) {
+            if (d != .bool_ or out_type != .uint8) return null;
+            var r: ElemResolved = .{
+                .kernel = .{ .cast = .{ .variant = v, .in_dtype = .bool_ } },
+                .op_id = @intFromEnum(Dtype.uint8),
+                .cache_tag = "cast",
+            };
+            fillModeFlags(&r, mode, 1);
+            return r;
+        }
+        if (std.mem.eql(u8, tag, "any_true")) {
+            if (d != .uint8 or out_type != .bool_) return null;
+            var r: ElemResolved = .{
+                .kernel = .{ .cast = .{ .variant = v, .in_dtype = .uint8 } },
+                .op_id = @intFromEnum(Dtype.bool_),
+                .cache_tag = "cast",
+            };
+            fillModeFlags(&r, mode, 1);
+            return r;
+        }
+        if (std.mem.eql(u8, tag, "all_miss")) {
+            if (d != .bool_ or out_type != .uint8) return null;
+            var r: ElemResolved = .{
+                .kernel = .{ .cast = .{ .variant = v, .in_dtype = .bool_ } },
+                .op_id = cast_op_all_miss,
+                .cache_tag = "all_miss",
+            };
+            fillModeFlags(&r, mode, 1);
+            return r;
+        }
+        if (std.mem.eql(u8, tag, "all_none")) {
+            if (d != .uint8 or out_type != .bool_) return null;
+            var r: ElemResolved = .{
+                .kernel = .{ .cast = .{ .variant = v, .in_dtype = .uint8 } },
+                .op_id = cast_op_all_none,
+                .cache_tag = "all_none",
+            };
+            fillModeFlags(&r, mode, 1);
+            return r;
+        }
+        if (std.mem.eql(u8, tag, "isfinite")) {
+            if (!d.isFloat() or out_type != .bool_) return null;
+            var r: ElemResolved = .{
+                .kernel = .{ .cast = .{ .variant = v, .in_dtype = d } },
+                .op_id = cast_op_isfinite,
+                .cache_tag = "isfinite",
+            };
+            fillModeFlags(&r, mode, 1);
+            return r;
+        }
+        return null;
+    }
+
+    if (in_types.len == 3) {
+        if (std.mem.eql(u8, tag, "where")) {
+            if (in_types[0] != .bool_ or in_types[1] != out_type or in_types[2] != out_type) return null;
+            const bw = ByteWidth.of(out_type);
+            var r: ElemResolved = .{
+                .kernel = .{ .where = .{ .variant = v, .width = bw } },
+                .op_id = null,
+                .cache_tag = "where",
+                .width_key = bw,
+            };
+            fillModeFlags(&r, mode, 3);
+            return r;
+        }
+        const d = in_types[0];
+        if (in_types[1] != d or in_types[2] != d or out_type != d) return null;
+        for (tern_same_cases) |c| {
+            if (std.mem.eql(u8, tag, c.tag)) {
+                if (!d.matchesRule(c.rule)) return null;
+                var r: ElemResolved = .{
+                    .kernel = .{ .tern_same = .{ .variant = v, .dtype = d } },
+                    .op_id = c.op_id,
+                    .cache_tag = c.tag,
+                };
+                fillModeFlags(&r, mode, 3);
+                return r;
+            }
+        }
+    }
+
+    return null;
+}
+
+comptime {
+    // `sushi_read_index` in `ops_metal_helpers` switches directly on `@intFromEnum(Dtype)` for integer index types.
+    std.debug.assert(@intFromEnum(Dtype.uint8) == 1);
+    std.debug.assert(@intFromEnum(Dtype.uint16) == 2);
+    std.debug.assert(@intFromEnum(Dtype.uint32) == 3);
+    std.debug.assert(@intFromEnum(Dtype.uint64) == 4);
+    std.debug.assert(@intFromEnum(Dtype.int8) == 5);
+    std.debug.assert(@intFromEnum(Dtype.int16) == 6);
+    std.debug.assert(@intFromEnum(Dtype.int32) == 7);
+    std.debug.assert(@intFromEnum(Dtype.int64) == 8);
+    // `cast_op_*` constants must remain disjoint from all `Dtype` enum values (0..12).
+    for (Dtype.all) |d| {
+        const v: i32 = @intFromEnum(d);
+        std.debug.assert(v != cast_op_all_miss and v != cast_op_all_none and v != cast_op_isfinite);
+    }
+    // `ops_all` FC slots stay within the shared global ranges and never collide with `FC_B0..FC_B2`.
+    std.debug.assert(fc_op >= fc_int_base and fc_op < fc_int_base + fc_int_count);
+    std.debug.assert(fc_g3 >= fc_bool_base + 3 and fc_g3 < fc_bool_base + fc_bool_count);
+}
 
 /// Metal helper header shared by all `sushi_ops_*.metal` units.
 /// Matches `ops.zig`'s exact arithmetic (`sushi_sigmoid`, `sushi_maximum`, `sushi_minimum`, `sushi_true`).
@@ -414,9 +781,11 @@ pub const ops_metal_helpers =
     \\typedef bfloat bfloat16_t;
     \\typedef half float16_t;
     \\
+    \\constant int FC_OP [[function_constant(0)]];
     \\constant bool FC_B0 [[function_constant(48)]];
     \\constant bool FC_B1 [[function_constant(49)]];
     \\constant bool FC_B2 [[function_constant(50)]];
+    \\constant bool FC_G3 [[function_constant(51)]];
     \\
     \\inline long sushi_loc(uint3 at, const constant int* shape, const constant long* strides, int ndim) {
     \\  long loc = long(at.x) * strides[ndim - 1] + long(at.y) * strides[ndim - 2];
@@ -438,6 +807,19 @@ pub const ops_metal_helpers =
     \\}
     \\inline long sushi_flat(uint3 at, uint3 grid) {
     \\  return long(at.x) + long(grid.x) * (long(at.y) + long(grid.y) * long(at.z));
+    \\}
+    \\inline long sushi_read_index(const device uchar* index, long loc, int idx_dtype, int axis_len) {
+    \\  switch (idx_dtype) {
+    \\    case 1: return long(reinterpret_cast<const device uint8_t*>(index)[loc]);
+    \\    case 2: return long(reinterpret_cast<const device uint16_t*>(index)[loc]);
+    \\    case 3: return long(reinterpret_cast<const device uint32_t*>(index)[loc]);
+    \\    case 4: return long(reinterpret_cast<const device uint64_t*>(index)[loc]);
+    \\    case 5: { long p = long(reinterpret_cast<const device int8_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
+    \\    case 6: { long p = long(reinterpret_cast<const device int16_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
+    \\    case 7: { long p = long(reinterpret_cast<const device int32_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
+    \\    case 8: { long p = long(reinterpret_cast<const device int64_t*>(index)[loc]); return p < 0 ? p + axis_len : p; }
+    \\    default: return 0;
+    \\  }
     \\}
     \\// MLX's `cast_to<bool, T>` (mlx/backend/metal/kernels/utils.h): any bit under the sign, so a denormal is true.
     \\inline bool sushi_true(float v) { return (as_type<uint>(v) & 0x7FFFFFFF) != 0; }

@@ -1051,14 +1051,10 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
     // ops.zig + chains.zig (derived by construction from metallib_spec.visitOps — never a hand list)
     const spec = @import("metallib_spec.zig");
     try spec.visitOps(&check, struct {
-        fn onElem(c: *const Check, _: spec.OpsUnit, name: []const u8, _: spec.ElemOp, _: spec.ElemVariant, _: []const spec.Dtype, _: spec.Dtype) !void {
+        fn onKernel(c: *const Check, _: spec.OpsUnit, name: []const u8, _: spec.OpKernel) !void {
             c.has(name);
         }
-    }.onElem, struct {
-        fn onSpecial(c: *const Check, _: spec.OpsUnit, name: []const u8, _: spec.SpecialOp, _: []const spec.Dtype, _: spec.Dtype) !void {
-            c.has(name);
-        }
-    }.onSpecial);
+    }.onKernel);
 
     // Every precompiled custom kernel (shared, EXL3, and all built archs) — by construction from metallib_catalog.
     const catalog = @import("../metallib_catalog.zig");
@@ -3609,5 +3605,595 @@ test "stock metallib: EXL3 OTPT function-constant folding, bounds, and PSO headr
             .{ .name = "FZ_NB", .value = .{ .int = 320 } },   .{ .name = "FZ_B_FIRST", .value = .{ .int = 0 } },
         };
         try checkPair(dev, l, "sushi_exl3_fz_down_pair1_w15_spair1_w15_n48_32x0_48x0_g2_snax_tm", &fz_snax_ins, &.{ .float16, .float32 }, &fz_snax_targs, 1, &.{ 1, 2 }, &.{ 0, 3 }, 640);
+    }
+}
+
+test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupancy, GPU parity, and archive.bin round-trip" {
+    try @import("../mlx.zig").requireGpu();
+    const spec = @import("metallib_spec.zig");
+    const chains = @import("chains.zig");
+    const cache = @import("pipeline_cache.zig");
+    const dev = try metal.device();
+    const l = try lib(dev);
+
+    // (a) Exhaustive FC resolution + cache-key uniqueness across every folded op, dtype, and addressing mode.
+    const names = try l.functionNames(testing.allocator);
+    defer {
+        for (names) |s| testing.allocator.free(s);
+        testing.allocator.free(names);
+    }
+    var have: std.StringHashMapUnmanaged(void) = .empty;
+    defer have.deinit(testing.allocator);
+    for (names) |s| try have.put(testing.allocator, s, {});
+
+    var seen_keys: std.StringHashMapUnmanaged([]const u8) = .empty;
+    defer {
+        var it = seen_keys.iterator();
+        while (it.next()) |e| {
+            testing.allocator.free(e.key_ptr.*);
+            testing.allocator.free(e.value_ptr.*);
+        }
+        seen_keys.deinit(testing.allocator);
+    }
+
+    const CheckKey = struct {
+        have_map: *const std.StringHashMapUnmanaged(void),
+        keys_map: *std.StringHashMapUnmanaged([]const u8),
+
+        fn verify(self: *@This(), tag: []const u8, mode: spec.ElemMode, ins: []const spec.Dtype, out_d: spec.Dtype) !void {
+            const r = spec.resolveElem(tag, mode, ins, out_d) orelse return error.ResolveFailed;
+            var fn_buf: [128]u8 = undefined;
+            const fn_name = try r.kernel.fnName(&fn_buf);
+            try testing.expect(self.have_map.contains(fn_name));
+
+            var key_buf: [128]u8 = undefined;
+            const key = try r.cacheKey(&key_buf, mode, ins, out_d);
+
+            var sig_buf: [256]u8 = undefined;
+            var sig: std.ArrayList(u8) = .initBuffer(&sig_buf);
+            try sig.appendSliceBounded(fn_name);
+            try sig.appendBounded('|');
+            for (r.flagSlice()) |f| {
+                var tmp: [24]u8 = undefined;
+                try sig.appendSliceBounded(try std.fmt.bufPrint(&tmp, "b{d}={d},", .{ f.index, @intFromBool(f.value) }));
+            }
+            if (r.op_id) |op_id| {
+                var tmp: [24]u8 = undefined;
+                try sig.appendSliceBounded(try std.fmt.bufPrint(&tmp, "i{d}={d}", .{ spec.fc_op, op_id }));
+            }
+            if (self.keys_map.get(key)) |prev| {
+                try testing.expectEqualStrings(prev, sig.items);
+            } else {
+                const k_dup = try testing.allocator.dupe(u8, key);
+                errdefer testing.allocator.free(k_dup);
+                const s_dup = try testing.allocator.dupe(u8, sig.items);
+                errdefer testing.allocator.free(s_dup);
+                try self.keys_map.put(testing.allocator, k_dup, s_dup);
+            }
+        }
+    };
+    var ck: CheckKey = .{ .have_map = &have, .keys_map = &seen_keys };
+
+    const modes1 = [_]spec.ElemMode{ .{ .flat = 0 }, .{ .flat = 1 }, .g3, .i32, .wide };
+    const modes2 = [_]spec.ElemMode{ .{ .flat = 0 }, .{ .flat = 1 }, .{ .flat = 2 }, .{ .flat = 3 }, .g3, .i32, .wide };
+    const modes3 = [_]spec.ElemMode{ .{ .flat = 0 }, .{ .flat = 5 }, .{ .flat = 7 }, .g3, .i32, .wide };
+
+    for (spec.bin_same_cases) |c| for (spec.Dtype.all) |d| {
+        const ins = [_]spec.Dtype{ d, d };
+        if (d.matchesRule(c.rule)) {
+            for (modes2) |m| try ck.verify(c.tag, m, &ins, d);
+        } else {
+            try testing.expect(spec.resolveElem(c.tag, .{ .flat = 0 }, &ins, d) == null);
+        }
+    };
+    for (spec.bin_cmp_cases) |c| for (spec.Dtype.all) |d| {
+        const ins = [_]spec.Dtype{ d, d };
+        if (d.matchesRule(c.rule)) {
+            for (modes2) |m| try ck.verify(c.tag, m, &ins, .bool_);
+        } else {
+            try testing.expect(spec.resolveElem(c.tag, .{ .flat = 0 }, &ins, .bool_) == null);
+        }
+    };
+    for (spec.Dtype.all) |d| {
+        const ins = [_]spec.Dtype{ d, d };
+        for (modes2) |m| try ck.verify("eq_all", m, &ins, .bool_);
+    }
+    for (spec.un_same_cases) |c| for (spec.Dtype.all) |d| {
+        const ins = [_]spec.Dtype{d};
+        if (d.matchesRule(c.rule)) {
+            for (modes1) |m| try ck.verify(c.tag, m, &ins, d);
+        } else {
+            try testing.expect(spec.resolveElem(c.tag, .{ .flat = 0 }, &ins, d) == null);
+        }
+    };
+    for (spec.Dtype.all) |d| {
+        const ins = [_]spec.Dtype{ .bool_, d, d };
+        for (modes3) |m| try ck.verify("where", m, &ins, d);
+    }
+    for (spec.tern_same_cases) |c| for (spec.Dtype.all) |d| {
+        const ins = [_]spec.Dtype{ d, d, d };
+        if (d.matchesRule(c.rule)) {
+            for (modes3) |m| try ck.verify(c.tag, m, &ins, d);
+        } else {
+            try testing.expect(spec.resolveElem(c.tag, .{ .flat = 0 }, &ins, d) == null);
+        }
+    };
+    for (spec.Dtype.all) |from| for (spec.Dtype.all) |to| {
+        const ins = [_]spec.Dtype{from};
+        if (spec.Dtype.sameBits(from, to)) {
+            try testing.expect(spec.resolveElem("cast", .{ .flat = 0 }, &ins, to) == null);
+        } else {
+            for (modes1) |m| try ck.verify("cast", m, &ins, to);
+        }
+    };
+    for (modes1) |m| {
+        try ck.verify("all_miss", m, &.{.bool_}, .uint8);
+        try ck.verify("any_bytes", m, &.{.bool_}, .uint8);
+        try ck.verify("all_none", m, &.{.uint8}, .bool_);
+        try ck.verify("any_true", m, &.{.uint8}, .bool_);
+        for (spec.Dtype.floats) |f| try ck.verify("isfinite", m, &.{f}, .bool_);
+    }
+    try testing.expect(spec.resolveElem("all_miss", .{ .flat = 0 }, &.{.uint8}, .uint8) == null);
+    try testing.expect(spec.resolveElem("all_none", .{ .flat = 0 }, &.{.bool_}, .bool_) == null);
+    try testing.expect(spec.resolveElem("isfinite", .{ .flat = 0 }, &.{.int32}, .bool_) == null);
+    try testing.expect(spec.resolveElem("bin_add", .{ .flat = 0 }, &.{ .float32, .int32 }, .float32) == null);
+    try testing.expect(spec.resolveElem("bin_add", .{ .flat = 0 }, &.{ .float32, .float32 }, .int32) == null);
+    try testing.expect(spec.resolveElem("bin_less", .{ .flat = 0 }, &.{ .float32, .float32 }, .float32) == null);
+    try testing.expect(spec.resolveElem("where", .{ .flat = 0 }, &.{ .int32, .float32, .float32 }, .float32) == null);
+    try testing.expect(spec.resolveElem("no_such_op", .{ .flat = 0 }, &.{.float32}, .float32) == null);
+
+    // (b) PSO specialization occupancy headroom across every folded family (expect 1024 threads/TG).
+    const SpecProbe = struct {
+        fn_name: [:0]const u8,
+        flags: []const metal.Flag = &.{},
+        ints: []const metal.IntConstant = &.{},
+    };
+    const f_b0_off = [_]metal.Flag{.{ .index = spec.fc_bool_base, .value = false }};
+    const f_b01_on = [_]metal.Flag{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } };
+    const f_b012 = [_]metal.Flag{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = false }, .{ .index = spec.fc_bool_base + 2, .value = true } };
+    const f_g3_on = [_]metal.Flag{.{ .index = spec.fc_g3, .value = true }};
+    const f_g3_off = [_]metal.Flag{.{ .index = spec.fc_g3, .value = false }};
+    const i_add = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.add) }};
+    const i_fdiv = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.floor_divide) }};
+    const i_ple = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.chain_ple_gate) }};
+    const i_eqnan = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinCmpOp.eq_nan) }};
+    const i_silu = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.UnSameOp.chain_silu) }};
+    const i_sga = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.TernSameOp.chain_sigmoid_gated_add) }};
+    const i_to_b1 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.bool_) }};
+    const i_isfin = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = spec.cast_op_isfinite }};
+    const i_to_f32 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.float32) }};
+    const i_rsum = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.RedOp.sum) }};
+    const i_rmax = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.RedOp.max) }};
+    const i_idx32 = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(spec.Dtype.int32) }};
+
+    for ([_]SpecProbe{
+        .{ .fn_name = "sushi_ops_bin_same_v_f32", .flags = &f_b01_on, .ints = &i_add },
+        .{ .fn_name = "sushi_ops_bin_same_i32_i32", .flags = &f_g3_on, .ints = &i_fdiv },
+        .{ .fn_name = "sushi_ops_bin_same_i32_bf16", .flags = &f_g3_off, .ints = &i_ple },
+        .{ .fn_name = "sushi_ops_bin_same_w_bf16", .ints = &i_ple },
+        .{ .fn_name = "sushi_ops_bin_cmp_v_f32", .flags = &f_b01_on, .ints = &i_eqnan },
+        .{ .fn_name = "sushi_ops_un_same_v_bf16", .flags = &f_b0_off, .ints = &i_silu },
+        .{ .fn_name = "sushi_ops_where_v_w2", .flags = &f_b012 },
+        .{ .fn_name = "sushi_ops_where_i32_w2", .flags = &f_g3_on },
+        .{ .fn_name = "sushi_ops_where_w_w2" },
+        .{ .fn_name = "sushi_ops_tern_same_v_bf16", .flags = &f_b012, .ints = &i_sga },
+        .{ .fn_name = "sushi_ops_cast_v_f32", .flags = &f_b0_off, .ints = &i_to_b1 },
+        .{ .fn_name = "sushi_ops_cast_i32_f32", .flags = &f_g3_on, .ints = &i_isfin },
+        .{ .fn_name = "sushi_ops_cast_i32_f32", .flags = &f_g3_off, .ints = &i_to_b1 },
+        .{ .fn_name = "sushi_ops_copy_into_bf16", .ints = &i_to_f32 },
+        .{ .fn_name = "sushi_ops_red_i32", .ints = &i_rsum },
+        .{ .fn_name = "sushi_ops_red_i32", .ints = &i_rmax },
+        .{ .fn_name = "sushi_ops_take_w2", .ints = &i_idx32 },
+        .{ .fn_name = "sushi_ops_put_along_w2", .ints = &i_idx32 },
+        .{ .fn_name = "sushi_ops_pad_w2" },
+        .{ .fn_name = "sushi_ops_zeros_v_w2" },
+        .{ .fn_name = "sushi_ops_concat3_w2" },
+    }) |pr| {
+        const p = try dev.pipelineOfConstants(l, pr.fn_name, pr.flags, pr.ints);
+        defer p.release();
+        try testing.expectEqual(@as(usize, 1024), p.max_threads);
+    }
+
+    const target_keys = [_][]const u8{
+        "sushi_ops_bin_add_v0_f32_f32_f32",
+        "sushi_ops_bin_subtract_v0_f32_f32_f32",
+        "sushi_ops_bin_multiply_v2_f32_f32_f32",
+        "sushi_ops_bin_add_g3_f32_f32_f32",
+        "sushi_ops_bin_add_i32_f32_f32_f32",
+        "sushi_ops_cast_g3_f32_i32",
+        "sushi_ops_cast_i32_f32_i32",
+        "sushi_ops_isfinite_v0_f32_b1",
+        "sushi_ops_red_sum_i32_i32",
+        "sushi_ops_red_max_i32_i32",
+        "sushi_ops_take_w2_i32",
+        "sushi_ops_take_w2_u8",
+    };
+    // Evict any cached pipelines from earlier tests so (c) is guaranteed to record every target recipe in registry.
+    for (target_keys) |tk| forget(tk);
+
+    // (c) GPU bit-exact parity across folded bin_*, un_*, chains, where, cast (.flat/.g3/.i32), copy_into,
+    //     red_sum/red_max, take/take_along/put_along, concat, pad, zeros.
+    {
+        // Binary arithmetic & comparisons on flat + scalar broadcast (FC_B0/FC_B1).
+        const a = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1.5, -2.0, 4.0, 0.5 }), .float32, &.{4});
+        defer core.release(a);
+        const b = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 2.0, 3.0, -1.0, 0.5 }), .float32, &.{4});
+        defer core.release(b);
+        const s2 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{3.0}), .float32, &.{1});
+        defer core.release(s2);
+
+        const add_v = try ops.binary(.add, a, b);
+        defer core.release(add_v);
+        try testing.expectEqualSlices(f32, &.{ 3.5, 1.0, 3.0, 1.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(add_v))));
+
+        const sub_v = try ops.binary(.subtract, a, b);
+        defer core.release(sub_v);
+        try testing.expectEqualSlices(f32, &.{ -0.5, -5.0, 5.0, 0.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(sub_v))));
+
+        const mul_s = try ops.binary(.multiply, a, s2);
+        defer core.release(mul_s);
+        try testing.expectEqualSlices(f32, &.{ 4.5, -6.0, 12.0, 1.5 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(mul_s))));
+
+        const div_v = try ops.binary(.divide, a, b);
+        defer core.release(div_v);
+        try testing.expectEqualSlices(f32, &.{ 0.75, -2.0 / 3.0, -4.0, 1.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(div_v))));
+
+        const lt_v = try ops.binary(.less, a, b);
+        defer core.release(lt_v);
+        try testing.expectEqualSlices(u8, &.{ 1, 1, 0, 0 }, try core.hostBytes(lt_v));
+
+        const eq_v = try ops.binary(.equal, a, b);
+        defer core.release(eq_v);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 1 }, try core.hostBytes(eq_v));
+
+        // Signed negative vs unsigned floor_divide (including -/- and i8).
+        const si_a = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -7, -6, 7, -7 }), .int32, &.{4});
+        defer core.release(si_a);
+        const si_b = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ 3, 3, -3, -3 }), .int32, &.{4});
+        defer core.release(si_b);
+        const fdiv_s = try ops.binary(.floor_divide, si_a, si_b);
+        defer core.release(fdiv_s);
+        try testing.expectEqualSlices(i32, &.{ -3, -2, -3, 2 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(fdiv_s))));
+
+        const si8_a = try core.fromHost(std.mem.sliceAsBytes(&[_]i8{ -7, -6, 7, -7 }), .int8, &.{4});
+        defer core.release(si8_a);
+        const si8_b = try core.fromHost(std.mem.sliceAsBytes(&[_]i8{ 3, 3, -3, -3 }), .int8, &.{4});
+        defer core.release(si8_b);
+        const fdiv_i8 = try ops.binary(.floor_divide, si8_a, si8_b);
+        defer core.release(fdiv_i8);
+        try testing.expectEqualSlices(i8, &.{ -3, -2, -3, 2 }, std.mem.bytesAsSlice(i8, try core.hostBytes(fdiv_i8)));
+
+        const ui_a = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 7, 15, 0, 9 }), .uint32, &.{4});
+        defer core.release(ui_a);
+        const ui_b = try core.fromHost(std.mem.sliceAsBytes(&[_]u32{ 3, 4, 5, 3 }), .uint32, &.{4});
+        defer core.release(ui_b);
+        const fdiv_u = try ops.binary(.floor_divide, ui_a, ui_b);
+        defer core.release(fdiv_u);
+        try testing.expectEqualSlices(u32, &.{ 2, 3, 0, 3 }, @alignCast(std.mem.bytesAsSlice(u32, try core.hostBytes(fdiv_u))));
+
+        // maximum / minimum with NaN (left and right) and signed/unsigned ints.
+        const nan_l = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ std.math.nan(f32), 2.0, -5.0, 1.0 }), .float32, &.{4});
+        defer core.release(nan_l);
+        const nan_r = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1.0, std.math.nan(f32), 3.0, -2.0 }), .float32, &.{4});
+        defer core.release(nan_r);
+        const max_f = try ops.binary(.maximum, nan_l, nan_r);
+        defer core.release(max_f);
+        const max_fs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(max_f)));
+        try testing.expect(std.math.isNan(max_fs[0]) and std.math.isNan(max_fs[1]) and max_fs[2] == 3.0 and max_fs[3] == 1.0);
+        const min_f = try ops.binary(.minimum, nan_l, nan_r);
+        defer core.release(min_f);
+        const min_fs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(min_f)));
+        try testing.expect(std.math.isNan(min_fs[0]) and std.math.isNan(min_fs[1]) and min_fs[2] == -5.0 and min_fs[3] == -2.0);
+        const max_si = try ops.binary(.maximum, si_a, si_b);
+        defer core.release(max_si);
+        try testing.expectEqualSlices(i32, &.{ 3, 3, 7, -3 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(max_si))));
+        const min_ui = try ops.binary(.minimum, ui_a, ui_b);
+        defer core.release(min_ui);
+        try testing.expectEqualSlices(u32, &.{ 3, 4, 0, 3 }, @alignCast(std.mem.bytesAsSlice(u32, try core.hostBytes(min_ui))));
+
+        // Unary ops + chains (including abs and integer negative).
+        const sq = try ops.unary(.square, a);
+        defer core.release(sq);
+        try testing.expectEqualSlices(f32, &.{ 2.25, 4.0, 16.0, 0.25 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(sq))));
+
+        const neg = try ops.unary(.negative, a);
+        defer core.release(neg);
+        try testing.expectEqualSlices(f32, &.{ -1.5, 2.0, -4.0, -0.5 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(neg))));
+
+        const neg_si = try ops.unary(.negative, si_a);
+        defer core.release(neg_si);
+        try testing.expectEqualSlices(i32, &.{ 7, 6, -7, 7 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(neg_si))));
+
+        const ab = try ops.unary(.abs, a);
+        defer core.release(ab);
+        try testing.expectEqualSlices(f32, &.{ 1.5, 2.0, 4.0, 0.5 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(ab))));
+
+        const fl = try ops.unary(.floor, a);
+        defer core.release(fl);
+        try testing.expectEqualSlices(f32, &.{ 1.0, -2.0, 4.0, 0.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(fl))));
+
+        const ma = try ops.chain(chains.multiply_add.tag, chains.multiply_add.expr, &.{ a, b, s2 });
+        defer core.release(ma);
+        try testing.expectEqualSlices(f32, &.{ 7.5, 7.0, 1.0, 2.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(ma))));
+
+        // Strided 3-D (.g3 -> FC_G3=true) and 4-D (.i32 -> FC_G3=false) bin_*, un_*, and cast.
+        const g3_base = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4, 5, 6 }), .float32, &.{ 1, 2, 3 });
+        defer core.release(g3_base);
+        const g3_t = try ops.transpose(g3_base, &.{ 0, 2, 1 }); // shape [1, 3, 2], non-contiguous -> .g3
+        defer core.release(g3_t);
+        const g3_add = try ops.binary(.add, g3_t, s2);
+        defer core.release(g3_add);
+        try testing.expectEqualSlices(f32, &.{ 4, 7, 5, 8, 6, 9 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(g3_add))));
+
+        const g3_cast = try ops.astype(g3_t, .int32);
+        defer core.release(g3_cast);
+        try testing.expectEqualSlices(i32, &.{ 1, 4, 2, 5, 3, 6 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(g3_cast))));
+
+        const d4_vals = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+        const d4_base = try core.fromHost(std.mem.sliceAsBytes(&d4_vals), .float32, &.{ 2, 2, 2, 2 });
+        defer core.release(d4_base);
+        const d4_t = try ops.transpose(d4_base, &.{ 1, 0, 3, 2 }); // 4-D non-contiguous -> .i32 (FC_G3=false)
+        defer core.release(d4_t);
+        const d4_add = try ops.binary(.add, d4_t, s2);
+        defer core.release(d4_add);
+        const d4_cast = try ops.astype(d4_t, .int32);
+        defer core.release(d4_cast);
+        const got_d4_add: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(d4_add)));
+        const got_d4_cast: []const i32 = @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(d4_cast)));
+        var idx4: usize = 0;
+        for (0..2) |o0| for (0..2) |o1| for (0..2) |o2| for (0..2) |o3| {
+            const orig: f32 = d4_vals[((o1 * 2 + o0) * 2 + o3) * 2 + o2];
+            try testing.expectEqual(orig + 3.0, got_d4_add[idx4]);
+            try testing.expectEqual(@as(i32, @intFromFloat(orig)), got_d4_cast[idx4]);
+            idx4 += 1;
+        };
+
+        // Cast denormal float32 & bfloat16 -> bool (sushi_true), isFinite, allOf, anyAxes, arrayEqual(equal_nan).
+        const subnormal_f32: f32 = @bitCast(@as(u32, 0x00000001));
+        const neg_zero_f32: f32 = @bitCast(@as(u32, 0x80000000));
+        const nan_f32 = std.math.nan(f32);
+        const inf_f32 = std.math.inf(f32);
+        const f_edge = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 0.0, neg_zero_f32, subnormal_f32, nan_f32, inf_f32, -2.5 }), .float32, &.{6});
+        defer core.release(f_edge);
+        const f_bool = try ops.astype(f_edge, .bool_);
+        defer core.release(f_bool);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1, 1, 1 }, try core.hostBytes(f_bool));
+        const f_fin = try ops.isFinite(f_edge);
+        defer core.release(f_fin);
+        try testing.expectEqualSlices(u8, &.{ 1, 1, 1, 0, 0, 1 }, try core.hostBytes(f_fin));
+
+        const bf_edge = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{ 0x0000, 0x8000, 0x0001, 0x3F80 }), .bfloat16, &.{4});
+        defer core.release(bf_edge);
+        const bf_bool = try ops.astype(bf_edge, .bool_);
+        defer core.release(bf_bool);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1 }, try core.hostBytes(bf_bool));
+
+        const f16_edge = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{ 0x0000, 0x8000, 0x0001, 0x7E00 }), .float16, &.{4});
+        defer core.release(f16_edge);
+        const f16_bool = try ops.astype(f16_edge, .bool_);
+        defer core.release(f16_bool);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 1, 1 }, try core.hostBytes(f16_bool));
+        const b1_f32 = try ops.astype(f16_bool, .float32);
+        defer core.release(b1_f32);
+        try testing.expectEqualSlices(f32, &.{ 0.0, 0.0, 1.0, 1.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(b1_f32))));
+
+        const all_t = try ops.allOf(f_bool, false);
+        defer core.release(all_t);
+        try testing.expectEqual(@as(u8, 0), (try core.hostBytes(all_t))[0]);
+        const any_t = try ops.anyAxes(f_bool, &.{0}, false);
+        defer core.release(any_t);
+        try testing.expectEqual(@as(u8, 1), (try core.hostBytes(any_t))[0]);
+        const eq_no_nan = try ops.arrayEqual(f_edge, f_edge, false);
+        defer core.release(eq_no_nan);
+        try testing.expectEqual(@as(u8, 0), (try core.hostBytes(eq_no_nan))[0]);
+        const eq_with_nan = try ops.arrayEqual(f_edge, f_edge, true);
+        defer core.release(eq_with_nan);
+        try testing.expectEqual(@as(u8, 1), (try core.hostBytes(eq_with_nan))[0]);
+
+        // Width-folded where (.flat w8, .g3 w4, .i32 w4).
+        const cond = try core.fromHost(&[_]u8{ 1, 0, 1, 0 }, .bool_, &.{4});
+        defer core.release(cond);
+        const w8_x = try core.fromHost(std.mem.sliceAsBytes(&[_]i64{ 10, 20, 30, 40 }), .int64, &.{4});
+        defer core.release(w8_x);
+        const w8_y = try core.fromHost(std.mem.sliceAsBytes(&[_]i64{ -1, -2, -3, -4 }), .int64, &.{4});
+        defer core.release(w8_y);
+        const wh = try ops.where(cond, w8_x, w8_y);
+        defer core.release(wh);
+        try testing.expectEqualSlices(i64, &.{ 10, -2, 30, -4 }, @alignCast(std.mem.bytesAsSlice(i64, try core.hostBytes(wh))));
+
+        const cond_g3 = try core.fromHost(&[_]u8{ 1, 0, 1, 0, 1, 0 }, .bool_, &.{ 1, 3, 2 });
+        defer core.release(cond_g3);
+        const wh_g3 = try ops.where(cond_g3, g3_t, s2);
+        defer core.release(wh_g3);
+        try testing.expectEqualSlices(f32, &.{ 1, 3, 2, 3, 3, 3 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(wh_g3))));
+
+        const cond_d4 = try core.fromHost(&[_]u8{ 1, 0 }, .bool_, &.{ 1, 1, 1, 2 });
+        defer core.release(cond_d4);
+        const wh_d4 = try ops.where(cond_d4, d4_t, s2);
+        defer core.release(wh_d4);
+        const got_wh_d4: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(wh_d4)));
+        try testing.expectEqual(d4_vals[0], got_wh_d4[0]);
+        try testing.expectEqual(@as(f32, 3.0), got_wh_d4[1]);
+
+        // Folded red_sum and red_max (same sushi_ops_red_i32 function, distinct FC_OP).
+        const rmat = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -5, 3, 2, -10, -2, -7 }), .int32, &.{ 2, 3 });
+        defer core.release(rmat);
+        const rsum = try ops.reduce(.sum, rmat, 1, false);
+        defer core.release(rsum);
+        try testing.expectEqualSlices(i32, &.{ 0, -19 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(rsum))));
+        const rmax = try ops.reduce(.max, rmat, 1, false);
+        defer core.release(rmax);
+        try testing.expectEqualSlices(i32, &.{ 3, -2 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(rmax))));
+
+        // Unified take / takeAlong + putAlong across widths and signed (negative) / unsigned index types.
+        const tbl = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{ 100, 200, 300, 400 }), .uint16, &.{ 2, 2 });
+        defer core.release(tbl);
+        const idx_neg = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -1, 0 }), .int32, &.{2});
+        defer core.release(idx_neg);
+        const tk = try ops.take(tbl, idx_neg, 1);
+        defer core.release(tk);
+        try testing.expectEqualSlices(u16, &.{ 200, 100, 400, 300 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tk))));
+
+        const idx_u8 = try core.fromHost(&[_]u8{ 1, 0 }, .uint8, &.{ 2, 1 });
+        defer core.release(idx_u8);
+        const tka = try ops.takeAlong(tbl, idx_u8, 1);
+        defer core.release(tka);
+        try testing.expectEqualSlices(u16, &.{ 200, 300 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tka))));
+
+        const idx_i8_neg = try core.fromHost(std.mem.sliceAsBytes(&[_]i8{ -1, -2 }), .int8, &.{2});
+        defer core.release(idx_i8_neg);
+        const tk_i8 = try ops.take(tbl, idx_i8_neg, 1);
+        defer core.release(tk_i8);
+        try testing.expectEqualSlices(u16, &.{ 200, 100, 400, 300 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tk_i8))));
+
+        const idx_i64_neg = try core.fromHost(std.mem.sliceAsBytes(&[_]i64{ -1, -2 }), .int64, &.{ 2, 1 });
+        defer core.release(idx_i64_neg);
+        const tka_i64 = try ops.takeAlong(tbl, idx_i64_neg, 1);
+        defer core.release(tka_i64);
+        try testing.expectEqualSlices(u16, &.{ 200, 300 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tka_i64))));
+
+        const idx_u64 = try core.fromHost(std.mem.sliceAsBytes(&[_]u64{ 1, 0 }), .uint64, &.{ 2, 1 });
+        defer core.release(idx_u64);
+        const tka_u64 = try ops.takeAlong(tbl, idx_u64, 1);
+        defer core.release(tka_u64);
+        try testing.expectEqualSlices(u16, &.{ 200, 300 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tka_u64))));
+
+        const upd = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{ 999, 888 }), .uint16, &.{ 2, 1 });
+        defer core.release(upd);
+        const pta = try ops.putAlong(tbl, idx_u8, upd, 1);
+        defer core.release(pta);
+        try testing.expectEqualSlices(u16, &.{ 100, 999, 888, 400 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(pta))));
+        const pta_neg = try ops.putAlong(tbl, idx_i64_neg, upd, 1);
+        defer core.release(pta_neg);
+        try testing.expectEqualSlices(u16, &.{ 100, 999, 888, 400 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(pta_neg))));
+
+        // Width-folded concat, cross-dtype copy_into (mixed-dtype concat), pad, zerosOnGpu.
+        const cat2 = try ops.concatenate(&.{ a, b }, 0);
+        defer core.release(cat2);
+        try testing.expectEqualSlices(f32, &.{ 1.5, -2.0, 4.0, 0.5, 2.0, 3.0, -1.0, 0.5 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(cat2))));
+
+        const i16_part = try core.fromHost(std.mem.sliceAsBytes(&[_]i16{ 7, -3 }), .int16, &.{2});
+        defer core.release(i16_part);
+        const f32_part = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1.5, 2.5 }), .float32, &.{2});
+        defer core.release(f32_part);
+        const cat_mix = try ops.concatenate(&.{ i16_part, f32_part }, 0);
+        defer core.release(cat_mix);
+        try testing.expectEqualSlices(f32, &.{ 7.0, -3.0, 1.5, 2.5 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(cat_mix))));
+
+        const pad_val = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{42}), .uint16, &.{1});
+        defer core.release(pad_val);
+        const padded = try ops.pad(tbl, &.{1}, &.{1}, &.{0}, pad_val);
+        defer core.release(padded);
+        try testing.expectEqualSlices(u16, &.{ 42, 100, 200, 42, 300, 400 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(padded))));
+
+        const zg = try ops.zerosOnGpu(&.{4}, .int64);
+        defer core.release(zg);
+        try testing.expectEqualSlices(i64, &.{ 0, 0, 0, 0 }, @alignCast(std.mem.bytesAsSlice(i64, try core.hostBytes(zg))));
+        const zf = try ops.zerosOnGpu(&.{4}, .float32);
+        defer core.release(zf);
+        try testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0 }, @alignCast(std.mem.bytesAsSlice(u32, try core.hostBytes(zf))));
+        const zb = try ops.zerosOnGpu(&.{4}, .bool_);
+        defer core.release(zb);
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, try core.hostBytes(zb));
+    }
+
+    // (d) archive.bin round-trip specialization with distinct FC_OP and FC_G3 on the SAME Metal functions.
+    {
+        var picked: [target_keys.len]manifest.Recipe = undefined;
+        for (target_keys, 0..) |tk, idx| {
+            var found: ?manifest.Recipe = null;
+            for (registry.recipes()) |r| {
+                if (r.kind == .stock_flags and std.mem.eql(u8, r.key, tk)) {
+                    found = r;
+                    break;
+                }
+            }
+            picked[idx] = found orelse return error.RecipeNotRecorded;
+        }
+        const enc = try manifest.encode(testing.allocator, "ops-fc-roundtrip", &picked);
+        defer testing.allocator.free(enc);
+        var loaded = try manifest.decode(testing.allocator, enc);
+        defer loaded.deinit();
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const archive_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/ops_fc_archive.bin", .{dir_buf[0..dir_len]}, 0);
+
+        const added = try cache.writeArchive(testing.io, loaded.recipes, archive_path);
+        try testing.expectEqual(target_keys.len, added);
+
+        for (target_keys) |tk| forget(tk);
+        const arch = try cache.openArchive(archive_path);
+        defer arch.release();
+        const report = cache.finish(try cache.startWithArchive(loaded.recipes, 2, arch));
+        try testing.expectEqual(target_keys.len, report.made);
+        try testing.expectEqual(@as(usize, 0), report.failed);
+        try testing.expectEqual(@as(usize, 0), report.archive_missed);
+
+        // Re-execute pairs sharing the exact same Metal function under seal: zero late compiles, distinct exact results.
+        const made_before = core.pipelines;
+        const late_before = core.pipelines_late;
+        const preloaded_before = core.pipelines_preloaded;
+        const was_sealed = core.sealed;
+        core.sealed = true;
+        defer core.sealed = was_sealed;
+
+        const x = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 10.0, 20.0, 30.0, 40.0 }), .float32, &.{4});
+        defer core.release(x);
+        const y = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1.0, 2.0, 3.0, 4.0 }), .float32, &.{4});
+        defer core.release(y);
+        const r_add = try ops.binary(.add, x, y);
+        defer core.release(r_add);
+        const r_sub = try ops.binary(.subtract, x, y);
+        defer core.release(r_sub);
+        try testing.expectEqualSlices(f32, &.{ 11.0, 22.0, 33.0, 44.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(r_add))));
+        try testing.expectEqualSlices(f32, &.{ 9.0, 18.0, 27.0, 36.0 }, @alignCast(std.mem.bytesAsSlice(f32, try core.hostBytes(r_sub))));
+
+        const ri = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ 1, 2, 10, 4 }), .int32, &.{4});
+        defer core.release(ri);
+        const r_sum = try ops.reduce(.sum, ri, 0, false);
+        defer core.release(r_sum);
+        const r_max = try ops.reduce(.max, ri, 0, false);
+        defer core.release(r_max);
+        try testing.expectEqual(@as(i32, 17), @as([]const i32, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(r_sum))))[0]);
+        try testing.expectEqual(@as(i32, 10), @as([]const i32, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(r_max))))[0]);
+
+        // Re-execute .g3 (FC_G3=true) vs .i32 (FC_G3=false) sharing sushi_ops_cast_i32_f32, and take i32 vs u8 sharing sushi_ops_take_w2.
+        const g3_in = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 10, 20, 30, 40, 50, 60 }), .float32, &.{ 1, 2, 3 });
+        defer core.release(g3_in);
+        const g3_v = try ops.transpose(g3_in, &.{ 0, 2, 1 });
+        defer core.release(g3_v);
+        const g3_out = try ops.astype(g3_v, .int32);
+        defer core.release(g3_out);
+        try testing.expectEqualSlices(i32, &.{ 10, 40, 20, 50, 30, 60 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(g3_out))));
+
+        const d4_in = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }), .float32, &.{ 2, 2, 1, 2 });
+        defer core.release(d4_in);
+        const d4_v = try ops.transpose(d4_in, &.{ 1, 0, 2, 3 });
+        defer core.release(d4_v);
+        const d4_out = try ops.astype(d4_v, .int32);
+        defer core.release(d4_out);
+        try testing.expectEqualSlices(i32, &.{ 1, 2, 5, 6, 3, 4, 7, 8 }, @alignCast(std.mem.bytesAsSlice(i32, try core.hostBytes(d4_out))));
+
+        const tbl2 = try core.fromHost(std.mem.sliceAsBytes(&[_]u16{ 11, 22, 33, 44 }), .uint16, &.{ 2, 2 });
+        defer core.release(tbl2);
+        const i32_idx = try core.fromHost(std.mem.sliceAsBytes(&[_]i32{ -1, 0 }), .int32, &.{2});
+        defer core.release(i32_idx);
+        const tk_i32 = try ops.take(tbl2, i32_idx, 1);
+        defer core.release(tk_i32);
+        try testing.expectEqualSlices(u16, &.{ 22, 11, 44, 33 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tk_i32))));
+
+        const u8_idx = try core.fromHost(&[_]u8{ 1, 0 }, .uint8, &.{ 2, 1 });
+        defer core.release(u8_idx);
+        const tk_u8 = try ops.takeAlong(tbl2, u8_idx, 1);
+        defer core.release(tk_u8);
+        try testing.expectEqualSlices(u16, &.{ 22, 33 }, @alignCast(std.mem.bytesAsSlice(u16, try core.hostBytes(tk_u8))));
+
+        try testing.expectEqual(made_before, core.pipelines);
+        try testing.expectEqual(late_before, core.pipelines_late);
+        try testing.expectEqual(preloaded_before + 8, core.pipelines_preloaded);
     }
 }

@@ -11,9 +11,9 @@ const catalog = @import("metallib_catalog.zig");
 
 const Dtype = spec.Dtype;
 const OpsUnit = spec.OpsUnit;
-const ElemOp = spec.ElemOp;
 const ElemVariant = spec.ElemVariant;
-const SpecialOp = spec.SpecialOp;
+const FoldedCase = spec.FoldedCase;
+const OpKernel = spec.OpKernel;
 
 const OpsBuffers = struct {
     a: std.mem.Allocator,
@@ -39,7 +39,7 @@ const OpsBuffers = struct {
 
     fn ensureBuilt(self: *OpsBuffers) !void {
         if (self.built) return;
-        try spec.visitOps(self, emitElem, emitSpecial);
+        try spec.visitOps(self, emitOpKernel);
         self.built = true;
     }
 };
@@ -66,21 +66,21 @@ fn appendSubst(out: *std.ArrayList(u8), a: std.mem.Allocator, text: []const u8, 
     }
 }
 
-fn emitElem(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: ElemOp, variant: ElemVariant, in_types: []const Dtype, out_type: Dtype) !void {
-    const a = ub.a;
-    const out = ub.opsBuf(unit);
+fn emitElemPrologue(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    fn_name: []const u8,
+    variant: ElemVariant,
+    in_metal: []const []const u8,
+    out_metal: []const u8,
+) !void {
     const names = [_][]const u8{ "x", "y", "z" };
-
-    const expr = if (std.mem.eql(u8, op.tag, "bin_floor_divide") and out_type.isUnsignedInt())
-        "$O(x / y)"
-    else
-        op.expr;
-
+    const n_in = in_metal.len;
     switch (variant) {
         .flat => {
             try out.print(a, "[[kernel]] void {s}(\n", .{fn_name});
-            for (0..op.n_in) |i| {
-                try out.print(a, "  const device {s}* in{d} [[buffer({d})]],\n", .{ in_types[i].metalType(), i, i });
+            for (0..n_in) |i| {
+                try out.print(a, "  const device {s}* in{d} [[buffer({d})]],\n", .{ in_metal[i], i, i });
             }
             try out.print(a,
                 \\  device {s}* out [[buffer({d})]],
@@ -88,27 +88,22 @@ fn emitElem(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: ElemOp, var
                 \\  uint at [[thread_position_in_grid]]) {{
                 \\  for (uint e = at * {d}u; e < min(n, at * {d}u + {d}u); ++e) {{
                 \\
-            , .{ out_type.metalType(), op.n_in, op.n_in + 1, spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
-            for (0..op.n_in) |i| {
-                try out.print(a, "    const {s} {s} = in{d}[FC_B{d} ? 0u : e];\n", .{ in_types[i].metalType(), names[i], i, i });
+            , .{ out_metal, n_in, n_in + 1, spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
+            for (0..n_in) |i| {
+                try out.print(a, "    const {s} {s} = in{d}[FC_B{d} ? 0u : e];\n", .{ in_metal[i], names[i], i, i });
             }
-            try out.appendSlice(a, "    out[e] = ");
-            try appendSubst(out, a, expr, in_types, out_type);
-            try out.appendSlice(a, ";\n  }\n}\n");
         },
-        .g3, .i32, .wide => {
+        .i32, .wide => {
             const wide = variant == .wide;
-            const three = variant == .g3;
             const idx = if (wide) "long" else "int";
-            const loc = if (wide) "sushi_loc" else "sushi_loc32";
-            const base = 2 * @as(usize, op.n_in);
+            const base = 2 * n_in;
             try out.print(a, "[[kernel]] void {s}(\n", .{fn_name});
-            for (0..op.n_in) |i| {
+            for (0..n_in) |i| {
                 try out.print(a,
                     \\  const device {s}* in{d} [[buffer({d})]],
                     \\  const constant {s}* s{d} [[buffer({d})]],
                     \\
-                , .{ in_types[i].metalType(), i, 2 * i, idx, i, 2 * i + 1 });
+                , .{ in_metal[i], i, 2 * i, idx, i, 2 * i + 1 });
             }
             try out.print(a,
                 \\  device {s}* out [[buffer({d})]],
@@ -117,30 +112,139 @@ fn emitElem(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: ElemOp, var
                 \\  uint3 at [[thread_position_in_grid]],
                 \\  uint3 grid [[threads_per_grid]]) {{
                 \\
-            , .{ out_type.metalType(), base, base + 1, base + 2 });
-            if (three) {
-                try out.appendSlice(a, "  (void)shape; (void)ndim;\n");
-            }
-            for (0..op.n_in) |i| {
-                if (three) {
-                    try out.print(a, "  const {s} {s} = in{d}[int(at.x) * s{d}[2] + int(at.y) * s{d}[1] + int(at.z) * s{d}[0]];\n", .{ in_types[i].metalType(), names[i], i, i, i, i });
+            , .{ out_metal, base, base + 1, base + 2 });
+            for (0..n_in) |i| {
+                if (wide) {
+                    try out.print(a, "  const {s} {s} = in{d}[sushi_loc(at, shape, s{d}, ndim)];\n", .{ in_metal[i], names[i], i, i });
                 } else {
-                    try out.print(a, "  const {s} {s} = in{d}[{s}(at, shape, s{d}, ndim)];\n", .{ in_types[i].metalType(), names[i], i, loc, i });
+                    try out.print(a, "  const {s} {s} = in{d}[FC_G3 ? (int(at.x) * s{d}[2] + int(at.y) * s{d}[1] + int(at.z) * s{d}[0]) : sushi_loc32(at, shape, s{d}, ndim)];\n", .{ in_metal[i], names[i], i, i, i, i, i });
                 }
             }
-            const flat = if (wide) "sushi_flat(at, grid)" else "at.x + grid.x * (at.y + grid.y * at.z)";
-            try out.print(a, "  out[{s}] = ", .{flat});
-            try appendSubst(out, a, expr, in_types, out_type);
-            try out.appendSlice(a, ";\n}\n");
+            if (wide) {
+                try out.appendSlice(a, "  const long dst = sushi_flat(at, grid);\n");
+            } else {
+                try out.appendSlice(a, "  const uint dst = at.x + grid.x * (at.y + grid.y * at.z);\n");
+            }
         },
     }
 }
 
-fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialOp, in_types: []const Dtype, out_type: Dtype) !void {
+fn emitFoldedElem(
+    out: *std.ArrayList(u8),
+    a: std.mem.Allocator,
+    fn_name: []const u8,
+    variant: ElemVariant,
+    in_types: []const Dtype,
+    out_type: Dtype,
+    cases: []const FoldedCase,
+) !void {
+    var in_metal: [3][]const u8 = undefined;
+    for (in_types, 0..) |d, i| in_metal[i] = d.metalType();
+    try emitElemPrologue(out, a, fn_name, variant, in_metal[0..in_types.len], out_type.metalType());
+    const indent = if (variant == .flat) "    " else "  ";
+    const dst = if (variant == .flat) "e" else "dst";
+    const d = in_types[0];
+    try out.print(a, "{s}switch (FC_OP) {{\n", .{indent});
+    for (cases) |c| {
+        if (!d.matchesRule(c.rule)) continue;
+        const expr = if (d.isUnsignedInt()) (c.unsigned_expr orelse c.expr) else c.expr;
+        try out.print(a, "{s}  case {d}: out[{s}] = ", .{ indent, c.op_id, dst });
+        try appendSubst(out, a, expr, in_types, out_type);
+        try out.appendSlice(a, "; break;\n");
+    }
+    try out.print(a, "{s}}}\n", .{indent});
+    if (variant == .flat) try out.appendSlice(a, "  }\n");
+    try out.appendSlice(a, "}\n");
+}
+
+fn emitCast(out: *std.ArrayList(u8), a: std.mem.Allocator, fn_name: []const u8, variant: ElemVariant, in_dtype: Dtype) !void {
+    const in_metal = [_][]const u8{in_dtype.metalType()};
+    try emitElemPrologue(out, a, fn_name, variant, &in_metal, "uchar");
+    const indent = if (variant == .flat) "    " else "  ";
+    const dst = if (variant == .flat) "e" else "dst";
+    try out.print(a, "{s}switch (FC_OP) {{\n", .{indent});
+    for (Dtype.all) |to| {
+        if (Dtype.sameBits(in_dtype, to)) continue;
+        const rhs = if (to == .bool_ and (in_dtype == .float32 or in_dtype == .bfloat16))
+            "sushi_true(x)"
+        else
+            null;
+        if (rhs) |expr| {
+            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}; break;\n", .{ indent, @intFromEnum(to), to.metalType(), dst, expr });
+        } else {
+            try out.print(a, "{s}  case {d}: reinterpret_cast<device {s}*>(out)[{s}] = {s}(x); break;\n", .{ indent, @intFromEnum(to), to.metalType(), dst, to.metalType() });
+        }
+    }
+    if (in_dtype == .bool_) {
+        try out.print(a, "{s}  case {d}: reinterpret_cast<device uint8_t*>(out)[{s}] = uint8_t(!x); break;\n", .{ indent, spec.cast_op_all_miss, dst });
+    }
+    if (in_dtype == .uint8) {
+        try out.print(a, "{s}  case {d}: reinterpret_cast<device bool*>(out)[{s}] = (x == 0); break;\n", .{ indent, spec.cast_op_all_none, dst });
+    }
+    if (in_dtype.isFloat()) {
+        try out.print(a, "{s}  case {d}: reinterpret_cast<device bool*>(out)[{s}] = bool(metal::isfinite(float(x))); break;\n", .{ indent, spec.cast_op_isfinite, dst });
+    }
+    try out.print(a, "{s}}}\n", .{indent});
+    if (variant == .flat) try out.appendSlice(a, "  }\n");
+    try out.appendSlice(a, "}\n");
+}
+
+fn emitOpKernel(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, k: OpKernel) !void {
     const a = ub.a;
     const out = ub.opsBuf(unit);
-    switch (op) {
-        .zeros => {
+    switch (k) {
+        .bin_same => |s| {
+            const ins = [_]Dtype{ s.dtype, s.dtype };
+            try emitFoldedElem(out, a, fn_name, s.variant, &ins, s.dtype, &spec.bin_same_cases);
+        },
+        .bin_cmp => |s| {
+            const ins = [_]Dtype{ s.dtype, s.dtype };
+            try emitFoldedElem(out, a, fn_name, s.variant, &ins, .bool_, &spec.bin_cmp_cases);
+        },
+        .un_same => |s| {
+            const ins = [_]Dtype{s.dtype};
+            try emitFoldedElem(out, a, fn_name, s.variant, &ins, s.dtype, &spec.un_same_cases);
+        },
+        .where => |s| {
+            const t = s.width.metalType();
+            const in_metal = [_][]const u8{ "bool", t, t };
+            try emitElemPrologue(out, a, fn_name, s.variant, &in_metal, t);
+            if (s.variant == .flat) {
+                try out.appendSlice(a, "    out[e] = x ? y : z;\n  }\n}\n");
+            } else {
+                try out.appendSlice(a, "  out[dst] = x ? y : z;\n}\n");
+            }
+        },
+        .tern_same => |s| {
+            const ins = [_]Dtype{ s.dtype, s.dtype, s.dtype };
+            try emitFoldedElem(out, a, fn_name, s.variant, &ins, s.dtype, &spec.tern_same_cases);
+        },
+        .cast => |s| try emitCast(out, a, fn_name, s.variant, s.in_dtype),
+        .copy_into => |in_d| {
+            try out.print(a,
+                \\[[kernel]] void {s}(
+                \\  const device {s}* in [[buffer(0)]],
+                \\  const constant long* s0 [[buffer(1)]],
+                \\  device uchar* out [[buffer(2)]],
+                \\  const constant long* so [[buffer(3)]],
+                \\  const constant int* shape [[buffer(4)]],
+                \\  const constant int& ndim [[buffer(5)]],
+                \\  uint3 at [[thread_position_in_grid]]) {{
+                \\  const {s} x = in[sushi_loc(at, shape, s0, ndim)];
+                \\  const long dst = sushi_loc(at, shape, so, ndim);
+                \\  switch (FC_OP) {{
+                \\
+            , .{ fn_name, in_d.metalType(), in_d.metalType() });
+            for (Dtype.all) |to| {
+                if (to == .bool_ and (in_d == .float32 or in_d == .bfloat16)) {
+                    try out.print(a, "    case {d}: reinterpret_cast<device bool*>(out)[dst] = sushi_true(x); break;\n", .{@intFromEnum(to)});
+                } else {
+                    try out.print(a, "    case {d}: reinterpret_cast<device {s}*>(out)[dst] = {s}(x); break;\n", .{ @intFromEnum(to), to.metalType(), to.metalType() });
+                }
+            }
+            try out.appendSlice(a, "  }\n}\n");
+        },
+        .zeros => |bw| {
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  device {s}* out [[buffer(0)]],
@@ -151,28 +255,9 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
                 \\  }}
                 \\}}
                 \\
-            , .{ fn_name, out_type.metalType(), spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
+            , .{ fn_name, bw.metalType(), spec.flat_per_thread, spec.flat_per_thread, spec.flat_per_thread });
         },
-        .copy_into => {
-            try out.print(a,
-                \\[[kernel]] void {s}(
-                \\  const device {s}* in [[buffer(0)]],
-                \\  const constant long* s0 [[buffer(1)]],
-                \\  device {s}* out [[buffer(2)]],
-                \\  const constant long* so [[buffer(3)]],
-                \\  const constant int* shape [[buffer(4)]],
-                \\  const constant int& ndim [[buffer(5)]],
-                \\  uint3 at [[thread_position_in_grid]]) {{
-                \\  out[sushi_loc(at, shape, so, ndim)] = {s}(in[sushi_loc(at, shape, s0, ndim)]);
-                \\}}
-                \\
-            , .{ fn_name, in_types[0].metalType(), out_type.metalType(), out_type.metalType() });
-        },
-        .red_sum, .red_max => {
-            const step_line = if (op == .red_sum)
-                "    acc += in[loc];\n"
-            else
-                "    acc = max(acc, in[loc]);\n";
+        .red => |d| {
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* in [[buffer(0)]],
@@ -188,17 +273,23 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
                 \\  {s} acc = in[loc];
                 \\  for (int k = 1; k < count; ++k) {{
                 \\    loc += step;
-                \\{s}  }}
+                \\    if (FC_OP == {d}) {{
+                \\      acc += in[loc];
+                \\    }} else {{
+                \\      acc = max(acc, in[loc]);
+                \\    }}
+                \\  }}
                 \\  out[sushi_flat(at, grid)] = acc;
                 \\}}
                 \\
-            , .{ fn_name, in_types[0].metalType(), out_type.metalType(), out_type.metalType(), step_line });
+            , .{ fn_name, d.metalType(), d.metalType(), d.metalType(), @intFromEnum(spec.RedOp.sum) });
         },
-        .concat => |k| {
+        .concat => |c| {
             const names = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "p8", "p9", "p10", "p11", "p12", "p13", "p14", "p15" };
+            const t = c.width.metalType();
             try out.print(a, "[[kernel]] void {s}(\n", .{fn_name});
-            for (0..k) |i| {
-                try out.print(a, "  const device {s}* {s} [[buffer({d})]],\n", .{ in_types[0].metalType(), names[i], i });
+            for (0..c.k) |i| {
+                try out.print(a, "  const device {s}* {s} [[buffer({d})]],\n", .{ t, names[i], i });
             }
             try out.print(a,
                 \\  device {s}* out [[buffer({d})]],
@@ -215,9 +306,9 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
                 \\  uint outer = row / total;
                 \\  uint start = 0u;
                 \\
-            , .{ out_type.metalType(), k, k + 1, k + 2, k + 3, k });
-            for (0..k) |i| {
-                if (i + 1 < k) {
+            , .{ t, c.k, c.k + 1, c.k + 2, c.k + 3, c.k });
+            for (0..c.k) |i| {
+                if (i + 1 < c.k) {
                     try out.print(a, "  if (pos < start + ext[{d}]) {{ out[i] = {s}[(outer * ext[{d}] + pos - start) * inner + within]; return; }}\n  start += ext[{d}];\n", .{ i, names[i], i, i });
                 } else {
                     try out.print(a, "  out[i] = {s}[(outer * ext[{d}] + pos - start) * inner + within];\n", .{ names[i], i });
@@ -225,12 +316,13 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
             }
             try out.appendSlice(a, "}\n");
         },
-        .take, .take_along => {
+        .take => |bw| {
+            const t = bw.metalType();
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* table [[buffer(0)]],
                 \\  const constant long* st [[buffer(1)]],
-                \\  const device {s}* index [[buffer(2)]],
+                \\  const device uchar* index [[buffer(2)]],
                 \\  const constant long* si [[buffer(3)]],
                 \\  device {s}* out [[buffer(4)]],
                 \\  const constant int* shape [[buffer(5)]],
@@ -239,19 +331,19 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
                 \\  const constant int& axis_len [[buffer(8)]],
                 \\  uint3 at [[thread_position_in_grid]],
                 \\  uint3 grid [[threads_per_grid]]) {{
-                \\  long pick = long(index[sushi_loc(at, shape, si, ndim)]);
-                \\  if (pick < 0) pick += axis_len;
+                \\  long pick = sushi_read_index(index, sushi_loc(at, shape, si, ndim), FC_OP, axis_len);
                 \\  out[sushi_flat(at, grid)] = table[sushi_loc(at, shape, st, ndim) + pick * axis_stride];
                 \\}}
                 \\
-            , .{ fn_name, in_types[0].metalType(), in_types[1].metalType(), out_type.metalType() });
+            , .{ fn_name, t, t });
         },
-        .put_along => {
+        .put_along => |bw| {
+            const t = bw.metalType();
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* upd [[buffer(0)]],
                 \\  const constant long* su [[buffer(1)]],
-                \\  const device {s}* index [[buffer(2)]],
+                \\  const device uchar* index [[buffer(2)]],
                 \\  const constant long* si [[buffer(3)]],
                 \\  device {s}* out [[buffer(4)]],
                 \\  const constant long* so [[buffer(5)]],
@@ -260,14 +352,14 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
                 \\  const constant long& axis_stride [[buffer(8)]],
                 \\  const constant int& axis_len [[buffer(9)]],
                 \\  uint3 at [[thread_position_in_grid]]) {{
-                \\  long pick = long(index[sushi_loc(at, shape, si, ndim)]);
-                \\  if (pick < 0) pick += axis_len;
+                \\  long pick = sushi_read_index(index, sushi_loc(at, shape, si, ndim), FC_OP, axis_len);
                 \\  out[sushi_loc(at, shape, so, ndim) + pick * axis_stride] = upd[sushi_loc(at, shape, su, ndim)];
                 \\}}
                 \\
-            , .{ fn_name, in_types[0].metalType(), in_types[1].metalType(), out_type.metalType() });
+            , .{ fn_name, t, t });
         },
-        .pad => {
+        .pad => |bw| {
+            const t = bw.metalType();
             try out.print(a,
                 \\[[kernel]] void {s}(
                 \\  const device {s}* in [[buffer(0)]],
@@ -298,7 +390,7 @@ fn emitSpecial(ub: *OpsBuffers, unit: OpsUnit, fn_name: []const u8, op: SpecialO
                 \\  out[sushi_flat(at, grid)] = inside ? in[loc] : value[0];
                 \\}}
                 \\
-            , .{ fn_name, in_types[0].metalType(), in_types[0].metalType(), out_type.metalType() });
+            , .{ fn_name, t, t, t });
         },
     }
 }

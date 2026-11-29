@@ -243,35 +243,78 @@ pub fn reinterpret(t: *Tensor, dtype: Dtype) Error!*Tensor {
 // ── Precompiled kernels of the engine's own (`sushi.metallib` via `metallib_spec`) ──
 
 fn specDtype(d: Dtype) Error!spec.Dtype {
-    return spec.Dtype.fromInt(@intFromEnum(d)) orelse error.TensorDtype;
+    return spec.Dtype.fromInt(@intFromEnum(d)) orelse core.refusing("an ops dtype not supported in sushi.metallib", error.TensorDtype);
 }
 
-fn opsKernel(tag: []const u8, variant_suffix: []const u8, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
-    var s_ins: [3]spec.Dtype = undefined;
-    for (in_types, 0..) |d, i| s_ins[i] = try specDtype(d);
-    var name_buf: [128]u8 = undefined;
-    const name = spec.opsFnName(&name_buf, tag, variant_suffix, s_ins[0..in_types.len], try specDtype(out_type)) catch return error.TensorShape;
-    return stock.kernel(name);
-}
-
-fn flatKernel(tag: []const u8, scalars: u3, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
+fn elemKernel(tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
     if (core.dryOn()) return core.dry_pipeline;
     var s_ins: [3]spec.Dtype = undefined;
     for (in_types, 0..) |d, i| s_ins[i] = try specDtype(d);
     const s_out = try specDtype(out_type);
+    const res = spec.resolveElem(tag, mode, s_ins[0..in_types.len], s_out) orelse
+        return core.refusing("an elementwise op and dtype pair not supported in sushi.metallib", error.TensorDtype);
     var fn_buf: [128]u8 = undefined;
-    const fn_name = spec.opsFnName(&fn_buf, tag, "_v", s_ins[0..in_types.len], s_out) catch return error.TensorShape;
-    if (in_types.len == 0) return stock.kernel(fn_name);
-    var v_buf: [4]u8 = undefined;
-    const v_suf = std.fmt.bufPrint(&v_buf, "_v{d}", .{scalars}) catch unreachable;
-    var hash_buf: [128]u8 = undefined;
-    const hash = spec.opsFnName(&hash_buf, tag, v_suf, s_ins[0..in_types.len], s_out) catch return error.TensorShape;
+    const fn_name = res.kernel.fnName(&fn_buf) catch return error.TensorShape;
+    var key_buf: [128]u8 = undefined;
+    const hash = res.cacheKey(&key_buf, mode, s_ins[0..in_types.len], s_out) catch return error.TensorShape;
     var flags: [3]metal.Flag = undefined;
-    for (0..in_types.len) |i| {
-        flags[i] = .{ .index = spec.fc_bool_base + @as(u32, @intCast(i)), .value = ((scalars >> @intCast(i)) & 1) != 0 };
+    for (res.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
+    if (res.op_id) |op_id| {
+        const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = op_id }};
+        return stock.kernelConstants(fn_name, hash, flags[0..res.n_flags], &ints);
     }
-    return stock.kernelFlags(fn_name, hash, flags[0..in_types.len]);
+    if (res.n_flags > 0) return stock.kernelFlags(fn_name, hash, flags[0..res.n_flags]);
+    return stock.kernel(fn_name);
+}
+
+fn copyIntoKernel(src_dtype: Dtype, dst_dtype: Dtype) Error!metal.Pipeline {
+    if (core.dryOn()) return core.dry_pipeline;
+    const s_in = try specDtype(src_dtype);
+    const s_out = try specDtype(dst_dtype);
+    const k: spec.OpKernel = .{ .copy_into = s_in };
+    var fn_buf: [128]u8 = undefined;
+    const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
+    var key_buf: [128]u8 = undefined;
+    const hash = spec.opsFnName(&key_buf, "copy_into", "", &.{s_in}, s_out) catch return error.TensorShape;
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(s_out) }};
+    return stock.kernelConstants(fn_name, hash, &.{}, &ints);
+}
+
+fn reduceKernel(op: Reduce, dtype: Dtype) Error!metal.Pipeline {
+    if (core.dryOn()) return core.dry_pipeline;
+    const s_d = try specDtype(dtype);
+    if (!s_d.isInt()) return core.refusing("integer axis reduction on a non-integer dtype", error.TensorDtype);
+    const k: spec.OpKernel = .{ .red = s_d };
+    var fn_buf: [128]u8 = undefined;
+    const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
+    const tag = if (op == .sum) "red_sum" else "red_max";
+    var key_buf: [128]u8 = undefined;
+    const hash = spec.opsFnName(&key_buf, tag, "", &.{s_d}, s_d) catch return error.TensorShape;
+    const red_op: spec.RedOp = if (op == .sum) .sum else .max;
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(red_op) }};
+    return stock.kernelConstants(fn_name, hash, &.{}, &ints);
+}
+
+fn widthSpecialKernel(k: spec.OpKernel) Error!metal.Pipeline {
+    if (core.dryOn()) return core.dry_pipeline;
+    var fn_buf: [128]u8 = undefined;
+    const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
+    return stock.kernel(fn_name);
+}
+
+fn indexedKernel(comptime put: bool, val_dtype: Dtype, idx_dtype: Dtype) Error!metal.Pipeline {
+    if (core.dryOn()) return core.dry_pipeline;
+    const s_val = try specDtype(val_dtype);
+    const s_idx = try specDtype(idx_dtype);
+    if (!s_idx.isInt()) return core.refusing("indexed gather/scatter with non-integer indices", error.TensorDtype);
+    const bw = spec.ByteWidth.of(s_val);
+    const k: spec.OpKernel = if (put) .{ .put_along = bw } else .{ .take = bw };
+    var fn_buf: [128]u8 = undefined;
+    const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
+    var key_buf: [128]u8 = undefined;
+    const hash = std.fmt.bufPrint(&key_buf, "{s}_{s}", .{ fn_name, s_idx.shortName() }) catch return error.TensorShape;
+    const ints = [_]metal.IntConstant{.{ .index = spec.fc_op, .value = @intFromEnum(s_idx) }};
+    return stock.kernelConstants(fn_name, hash, &.{}, &ints);
 }
 
 /// A shape as the grid kernels index it: at least three axes, the last two the grid's x and y.
@@ -350,9 +393,10 @@ fn exprInputs(comptime expr: []const u8) usize {
 /// that rolls a live state back copies whole tensors, and a sampled draft joins rows of a dtype no warm width reaches.
 pub fn makeCopiesAhead() Error!void {
     inline for (.{ Dtype.bfloat16, Dtype.float16, Dtype.float32, Dtype.int32, Dtype.uint32, Dtype.uint8 }) |d| {
-        _ = try flatKernel("copy", 0, &.{d}, d);
-        _ = try opsKernel("copy_into", "", &.{d}, d);
-        inline for (concat_widths) |k| _ = try opsKernel(std.fmt.comptimePrint("concat{d}", .{k}), "", &.{d}, d);
+        _ = try elemKernel("copy", .{ .flat = 0 }, &.{d}, d);
+        _ = try copyIntoKernel(d, d);
+        const bw = spec.ByteWidth.of(try specDtype(d));
+        inline for (concat_widths) |k| _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
     }
 }
 
@@ -366,7 +410,7 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     errdefer core.release(out);
     if (out.size() == 0) return out;
     if (flatMask(inputs, out.size())) |mask| {
-        const pipeline = try flatKernel(tag, mask, types[0..n_in], out_dtype);
+        const pipeline = try elemKernel(tag, .{ .flat = mask }, types[0..n_in], out_dtype);
         const p = try core.pass();
         p.pipeline(pipeline);
         for (inputs, 0..) |in, i| core.bind(p, in, i);
@@ -380,12 +424,8 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     var narrow = out.size() <= std.math.maxInt(i32);
     for (inputs) |in| narrow = narrow and in.reach() <= std.math.maxInt(i32);
     const g = Grid.of(out_shape);
-    const pipeline = if (narrow and g.ndim == 3)
-        try opsKernel(tag, "_g3", types[0..n_in], out_dtype)
-    else if (narrow)
-        try opsKernel(tag, "_i32", types[0..n_in], out_dtype)
-    else
-        try opsKernel(tag, "_w", types[0..n_in], out_dtype);
+    const mode: spec.ElemMode = if (narrow and g.ndim == 3) .g3 else if (narrow) .i32 else .wide;
+    const pipeline = try elemKernel(tag, mode, types[0..n_in], out_dtype);
     const p = try core.pass();
     p.pipeline(pipeline);
     for (inputs, 0..) |in, i| {
@@ -551,7 +591,7 @@ pub fn reduce(comptime op: Reduce, t: *Tensor, axis_in: c_int, keepdims: bool) E
     var kept: [max_dims]c_int = undefined;
     @memcpy(kept[0..t.ndim], t.dims());
     kept[axis] = 1;
-    const pipeline = try opsKernel("red_" ++ @tagName(op), "", &.{t.dtype}, t.dtype);
+    const pipeline = try reduceKernel(op, t.dtype);
     const g = Grid.of(kept[0..t.ndim]);
     const out = try core.fresh(t.dtype, kept[0..t.ndim]);
     errdefer core.release(out);
@@ -615,7 +655,7 @@ pub fn settle(t: *Tensor) Error!void {
 
 /// Writes `src` over the bytes `dst` views; the two have one shape.
 fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
-    const pipeline = try opsKernel("copy_into", "", &.{src.dtype}, dst.dtype);
+    const pipeline = try copyIntoKernel(src.dtype, dst.dtype);
     const g = Grid.of(dst.dims());
     if (dst.size() == 0) return;
     const p = try core.pass();
@@ -662,18 +702,16 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
         for (first.dims()[axis + 1 ..]) |d| inner *= @intCast(d);
         // Until the seal, a dtype's first concatenate makes every part count's kernel: a verify's joins take the count
         // its row groups have, which the warm's widths do not all reach.
+        const bw = spec.ByteWidth.of(try specDtype(dtype));
         if (!core.sealed) inline for (concat_widths) |k| {
-            _ = try opsKernel(std.fmt.comptimePrint("concat{d}", .{k}), "", &.{dtype}, dtype);
+            _ = try widthSpecialKernel(.{ .concat = .{ .k = k, .width = bw } });
         };
         const width = switch (parts.len) {
             2...4 => parts.len,
             5...8 => 8,
             else => 16,
         };
-        const pipeline = switch (width) {
-            inline 2, 3, 4, 8, 16 => |k| try opsKernel(std.fmt.comptimePrint("concat{d}", .{k}), "", &.{dtype}, dtype),
-            else => unreachable,
-        };
+        const pipeline = try widthSpecialKernel(.{ .concat = .{ .k = width, .width = bw } });
         const p = try core.pass();
         p.pipeline(pipeline);
         var extents: [16]u32 = @splat(0);
@@ -733,7 +771,7 @@ pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
         shape[n] = t.shape[i];
         n += 1;
     }
-    const pipeline = try opsKernel("take", "", &.{ t.dtype, indices.dtype }, t.dtype);
+    const pipeline = try indexedKernel(false, t.dtype, indices.dtype);
     const g = Grid.of(shape[0..n]);
     const out = try core.fresh(t.dtype, shape[0..n]);
     errdefer core.release(out);
@@ -978,8 +1016,9 @@ pub fn zerosOnGpu(shape: []const c_int, dtype: Dtype) Error!*Tensor {
     errdefer core.release(out);
     if (out.size() == 0) return out;
     if (out.size() > std.math.maxInt(u32) - flat_per_thread) return core.refusing("GPU zeros past 2^32 elements", error.TensorShape);
+    const pipeline = try widthSpecialKernel(.{ .zeros = spec.ByteWidth.of(try specDtype(dtype)) });
     const p = try core.pass();
-    p.pipeline(try flatKernel("zeros", 0, &.{}, dtype));
+    p.pipeline(pipeline);
     core.bindOut(p, out, 0);
     const n: u32 = @intCast(out.size());
     p.constant(n, 1);
@@ -1030,7 +1069,7 @@ pub fn takeAlong(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     for (0..t.ndim) |i| {
         if (i != axis and t.shape[i] != indices.shape[i]) return error.TensorShape;
     }
-    const pipeline = try opsKernel("take_along", "", &.{ t.dtype, indices.dtype }, t.dtype);
+    const pipeline = try indexedKernel(false, t.dtype, indices.dtype);
     const g = Grid.of(indices.dims());
     const out = try core.fresh(t.dtype, indices.dims());
     errdefer core.release(out);
@@ -1086,7 +1125,7 @@ fn putAlongTo(t: *Tensor, indices: *Tensor, values_in: *Tensor, axis_in: c_int, 
     const values = try broadcastTo(typed, indices.dims());
     defer core.release(values);
     if (indices.size() == 0) return;
-    const pipeline = try opsKernel("put_along", "", &.{ t.dtype, indices.dtype }, t.dtype);
+    const pipeline = try indexedKernel(true, t.dtype, indices.dtype);
     const g = Grid.of(indices.dims());
     const lead = g.ndim - t.ndim;
     var so: [max_dims]i64 = @splat(0);
@@ -1124,7 +1163,7 @@ pub fn pad(t: *Tensor, axes: []const c_int, low: []const c_int, high: []const c_
     }
     const value = try astype(value_in, t.dtype);
     defer core.release(value);
-    const pipeline = try opsKernel("pad", "", &.{t.dtype}, t.dtype);
+    const pipeline = try widthSpecialKernel(.{ .pad = spec.ByteWidth.of(try specDtype(t.dtype)) });
     const g = Grid.of(shape[0..t.ndim]);
     const out = try core.fresh(t.dtype, shape[0..t.ndim]);
     errdefer core.release(out);
