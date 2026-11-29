@@ -68,15 +68,22 @@ pub const Load = struct {
         defer job.end();
         self.before = static_bill.Before.now();
         self.config.keeps_tower = self.vision and self.config.has_vision;
-        self.weights = try model_mod.loadWeightsForConfig(io, a, dir, &self.config, self.vision);
-        errdefer self.weights.deinit();
-        model_mod.resolveWeightPrefix(&self.config, &self.weights);
         self.xfm = try a.create(Trunk);
         errdefer a.destroy(self.xfm);
-        // As a served load makes it: the config every cell bills from takes what the load recorded past the parse.
-        self.xfm.* = try model_load.initTrunk(io, a, &self.config, &self.weights);
-        model_load.publishEngine(self.xfm, &self.config);
-        @import("model_load.zig").compileClosures(self.xfm, .all);
+        // As a served load makes it: single-pass catalog + weights + Trunk.init (adopting loaded config) + engine publish.
+        try model_load.loadTrunkCore(io, a, .{
+            .profile = .contract_test,
+            .model_dir = dir,
+            .config = &self.config,
+            .load_vision = self.vision,
+            .out_weights = &self.weights,
+            .out_xfm = self.xfm,
+        });
+        errdefer {
+            self.xfm.deinit();
+            self.weights.deinit();
+        }
+        model_load.compileClosures(self.xfm, .all);
         self.h = arch_handle.adopt(self.xfm);
     }
 
@@ -138,7 +145,13 @@ pub const Load = struct {
         const job = JobTurn.begin(self.h, &self.config);
         defer job.end();
         const kv = @import("bills.zig").kvCacheForLaunch(&self.config, null).config;
-        try self.xfm.cache.reinit(self.config.num_hidden_layers, kv);
+        try model_load.applyRuntimeSetup(.{
+            .profile = .contract_test,
+            .config = &self.config,
+            .xfm = self.xfm,
+            .kv_quant = kv,
+            .compile_closures = false,
+        });
         const mtp_on = self.mtpOn();
         if (mtp_on) _ = try @import("arch/arch_state.zig").buildDraftRerank(self.xfm);
         const policy = @import("mtp_policy.zig");

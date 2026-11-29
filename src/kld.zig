@@ -352,80 +352,31 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     if (exactTeacherLine(opts.command, &self.config)) |line| log.info("{s}\n", .{line});
     self.config.overrides.ctx = model_settings_mod.contextPick(opts.ctx_size, self.config.overrides.ctx).value;
 
-    if (opts.memory_budget_tenths == 0 and opts.ssd_budget_bytes == 0 and self.config.overrides.budget_settings_conflict) {
-        log.err("{s}\n", .{bills.budget_settings_conflict_msg});
-        return error.ConflictingBudgetSettings;
-    }
-    const kld_budget = model_load.resolveBudget(
+    const checked_budget = try model_load.resolveBudgetChecked(
+        &self.config,
         opts.memory_budget_tenths,
         opts.ssd_budget_bytes,
-        self.config.overrides.memory_budget_tenths,
-        self.config.overrides.ssd_budget_gb,
-        self.config.supportsExpertStreaming(),
+        null,
+        null,
     );
-    if (kld_budget.mode == .weights_only and kld_budget.origin == .model_settings) {
-        log.warnYellow(bills.ssd_budget_setting_deprecated_msg);
-    }
-    if (expert_stream_mod.expertStreamingEngaged(
-        self.config.supportsExpertStreaming(),
-        self.config.expertStreamingRequired(),
-        kld_budget.bytes,
-    )) {
+    var cat_scope: model_load.LoadCatalogScope = .{};
+    cat_scope.enter(io, allocator, opts.model_dir, &self.config, null);
+    defer cat_scope.deinit();
+
+    if (checked_budget.streamed) {
         var settle: bills.SettleBudget = .{};
-        const budget = try model_load.withRamDefault(io, allocator, &self.config, opts.model_dir, kld_budget, model_load.ramDefaultTierFor(&self.config), false, 0, &settle);
-        const mtp = model_settings_mod.MtpChoice.resolve(opts.mtp, self.config.overrides.mtp, false);
-        switch (expert_stream_mod.mtpUnderStreaming(mtp.on, mtp.source == .model_settings, mtp.source == .default, false)) {
-            .keep, .refuse => {
-                log.err("[expert-stream] KLD scoring under expert streaming runs without the MTP head; drop --mtp\n", .{});
-                return error.ExpertStreamingMtpUnsupported;
-            },
-            .drop_settings => {
-                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
-                self.config.overrides.mtp = false;
-            },
-            .drop_default, .off => {},
-        }
-        var origin_buf: [160]u8 = undefined;
-        const plan = if (budget.mode == .total_memory) blk: {
-            const pack = try model_load.inspectStreamingPack(io, allocator, &self.config, opts.model_dir, 0);
-            const solved = try model_load.solveMemoryBudgetForPack(&pack, budget.bytes, false, 0, false);
-            switch (solved) {
-                .too_small => |ts| {
-                    const src: bills.BudgetSource = switch (budget.origin) {
-                        .flag => .flag,
-                        .ram_default => .ram_default,
-                        .model_settings, .none => .setting,
-                    };
-                    var text_buf: [640]u8 = undefined;
-                    const text = bills.memoryBudgetBelowText(&text_buf, budget.tenths, .{
-                        .min_tenths = ts.min_tenths,
-                        .total_need_bytes = ts.floor.total_need_bytes,
-                        .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
-                        .cache_floor_bytes = ts.floor.cache_bytes,
-                        .serving_bytes = ts.floor.serving_bytes,
-                    }, src, false);
-                    log.err("{s}\n", .{text});
-                    return error.SsdBudgetBelowResident;
-                },
-                .fits => |ev| {
-                    model_load.applyStreamingPlan(&self.config, ev.plan, ev.breakdown.weights_budget_bytes);
-                    self.config.expert_memory_budget_tenths = budget.tenths;
-                    log.info("{s}\n", .{model_load.budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
-                    var bd_buf: [512]u8 = undefined;
-                    log.info("{s}\n", .{model_load.memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
-                    break :blk ev.plan;
-                },
-            }
-        } else blk: {
-            const p = try model_load.planExpertStreaming(io, allocator, &self.config, opts.model_dir, budget.bytes, false);
-            model_load.applyStreamingPlan(&self.config, p, budget.bytes);
-            log.info("{s}\n", .{model_load.budgetOriginLine(&origin_buf, budget, if (p.resolved.ledger) |led| led.resident else false)});
-            break :blk p;
-        };
-        if (self.config.expert_source_dir == null) self.config.expert_source_dir = try allocator.dupe(u8, opts.model_dir);
+        const rs = try model_load.resolveStreamingBudgetPlan(io, allocator, .{
+            .profile = .kld,
+            .model_dir = opts.model_dir,
+            .config = &self.config,
+            .catalog = cat_scope.active,
+            .budget = checked_budget.budget,
+            .mtp_flag = opts.mtp,
+            .settle_budget = &settle,
+        });
         log.info("[kld] expert streaming: cache {d:.2} GB, {d} slots/layer\n", .{
-            @as(f64, @floatFromInt(plan.cache.cache_bytes)) / 1e9,
-            plan.cache.slots_per_layer,
+            @as(f64, @floatFromInt(rs.plan.cache.cache_bytes)) / 1e9,
+            rs.plan.cache.slots_per_layer,
         });
     }
 
@@ -442,17 +393,24 @@ pub fn loadModel(io: std.Io, allocator: std.mem.Allocator, opts: Options) !*Load
     self.chat_config = try chat_mod.loadChatConfig(io, allocator, opts.model_dir, self.config.model_type);
     errdefer self.chat_config.deinit();
 
-    self.weights = try model_mod.loadWeightsForConfig(io, allocator, opts.model_dir, &self.config, false);
-    errdefer self.weights.deinit();
-    model_mod.resolveWeightPrefix(&self.config, &self.weights);
-
-    self.xfm = try model_load.initTrunk(io, allocator, &self.config, &self.weights);
-    errdefer self.xfm.deinit();
-    if (opts.kv_quant_config.scheme != .off) {
-        try self.xfm.cache.reinit(self.config.num_hidden_layers, opts.kv_quant_config);
+    try model_load.loadTrunkCore(io, allocator, .{
+        .profile = .kld,
+        .model_dir = opts.model_dir,
+        .config = &self.config,
+        .catalog = cat_scope.active,
+        .out_weights = &self.weights,
+        .out_xfm = &self.xfm,
+    });
+    errdefer {
+        self.xfm.deinit();
+        self.weights.deinit();
     }
-    _ = mlx.applyWiredPolicy();
-    model_load.compileClosures(&self.xfm, .gates);
+    try model_load.applyRuntimeSetup(.{
+        .profile = .kld,
+        .config = &self.config,
+        .xfm = &self.xfm,
+        .kv_quant = opts.kv_quant_config,
+    });
     try offline.afterLoad(&self.xfm, self.config, opts.kv_quant_config);
     return self;
 }

@@ -1,5 +1,4 @@
 const std = @import("std");
-const segment_cache_mod = @import("segment_cache.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const pipeline_manifest = @import("pipeline_manifest.zig");
 const http = @import("http.zig");
@@ -40,7 +39,6 @@ const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const bills_mod = @import("bills.zig");
 const scheduler_mod = @import("scheduler.zig");
-const arch_state = @import("arch/arch_state.zig");
 const model_load = @import("model_load.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const model_settings_mod = @import("model_settings.zig");
@@ -1321,20 +1319,23 @@ fn runCli(init: std.process.Init) !void {
         }
         model_load.logIgnoredSettings(config);
         log.info("Loading weights...\n", .{});
-        var weights = try model_mod.loadWeightsForConfig(io, allocator, model_dir, config, load_vision);
+        var weights: model_mod.Weights = undefined;
+        var xfm: trunk.Trunk = undefined;
+        try model_load.loadTrunkCore(io, allocator, .{
+            .profile = .offline,
+            .model_dir = model_dir,
+            .config = config,
+            .load_vision = load_vision,
+            .out_weights = &weights,
+            .out_xfm = &xfm,
+        });
         defer weights.deinit();
-        model_mod.resolveWeightPrefix(config, &weights);
-
-        var xfm = try model_load.initTrunk(io, allocator, config, &weights);
         defer xfm.deinit();
 
         xfm.spec.round_cost.layout = round_cost_mod.layoutFor(config);
 
         // Reserved-token suppression, same derivation as the serve path.
-        config.mergeTokenizerStops(tok);
-        try tok.bindTemplate(chat_config.printedFacts(), config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
-        try tok.enableSegmentCache(segment_cache_mod.default_budget);
-        sampler.installSuppressMask(&xfm, tok);
+        try model_load.bindTokenizerRuntime(config, tok, chat_config, &xfm);
 
         // Honor --kv-quant in offline mode too. The serve path threads this
         // through Slot caches via the scheduler; here we swap the
@@ -1343,16 +1344,12 @@ fn runCli(init: std.process.Init) !void {
         log.info("[kv-cache] {s} ({s})\n", .{ kv_cache.label(), kv_cache.sourceName() });
         const mtp_choice = model_load.mtpChoiceFor(mtp_flag, config);
         log.info("[mtp] {s} ({s})\n", .{ mtp_choice.label(), mtp_choice.sourceName() });
-        if (kv_cache.config.scheme != .off) {
-            try xfm.cache.reinit(config.num_hidden_layers, kv_cache.config);
-        }
-        try arch_state.applyHeadKvQuant(&xfm, kv_cache.config);
-
-        // JIT-compile + wire memory limits (policy: mlx.applyWiredPolicy).
-        {
-            if (mlx.applyWiredPolicy()) |limit| log.debug("[wired] limit={d} MB\n", .{limit / (1024 * 1024)});
-        }
-        model_load.compileClosures(&xfm, .gates);
+        try model_load.applyRuntimeSetup(.{
+            .profile = .offline,
+            .config = config,
+            .xfm = &xfm,
+            .kv_quant = kv_cache.config,
+        });
         log.info("Model ready.\n", .{});
 
         const user_prompt = prompt orelse "What is 2+2? Answer in one sentence.";

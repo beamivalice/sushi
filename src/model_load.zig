@@ -2953,6 +2953,652 @@ pub fn openLoadCatalog(io: std.Io, allocator: std.mem.Allocator, model_dir: []co
     }) catch null;
 }
 
+/// Thread-scoped single-pass `CheckpointCatalog` handle shared by all four load entrypoints
+/// (`serve`, `offline`, `kld`, `contract_test`). Must be initialized in place via `enter()` so the
+/// thread-local catalog pointer remains valid until `deinit()`.
+pub const LoadCatalogScope = struct {
+    owned: ?CheckpointCatalog = null,
+    active: ?*const CheckpointCatalog = null,
+    scope: ?CheckpointCatalog.Scope = null,
+
+    pub fn enter(
+        self: *LoadCatalogScope,
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        model_dir: []const u8,
+        config: *const ModelConfig,
+        borrowed: ?*const CheckpointCatalog,
+    ) void {
+        self.owned = if (borrowed == null) openLoadCatalog(io, allocator, model_dir, config) else null;
+        self.active = borrowed orelse if (self.owned) |*c| c else null;
+        self.scope = if (self.active) |c| c.enter() else null;
+    }
+
+    pub fn deinit(self: *LoadCatalogScope) void {
+        if (self.scope) |s| s.end();
+        self.scope = null;
+        if (self.owned) |*c| c.deinit();
+        self.owned = null;
+        self.active = null;
+    }
+};
+
+/// Temporarily applies a resolved `overrides.mtp` flag on `config` during weight loading and `initTrunk`,
+/// then restores the original setting on scope exit (including early errors) without copying `ModelConfig`.
+pub const ScopedMtpOverride = struct {
+    config: *ModelConfig,
+    saved: ?bool,
+
+    pub fn enter(config: *ModelConfig, resolved_on: bool) ScopedMtpOverride {
+        const saved = config.overrides.mtp;
+        config.overrides.mtp = resolved_on;
+        return .{ .config = config, .saved = saved };
+    }
+
+    pub fn end(self: ScopedMtpOverride) void {
+        self.config.overrides.mtp = self.saved;
+    }
+};
+
+/// Distinguishes the four load entrypoints sharing `model_load`'s core loading and runtime setup primitives.
+pub const LoadProfile = enum {
+    serve,
+    offline,
+    kld,
+    contract_test,
+
+    pub fn compileSet(self: LoadProfile) arch_state.CompileSet {
+        return switch (self) {
+            .serve, .contract_test => .all,
+            .offline, .kld => .gates,
+        };
+    }
+
+    pub fn publishesEngine(self: LoadProfile) bool {
+        return switch (self) {
+            .serve, .offline, .kld, .contract_test => true,
+        };
+    }
+
+    pub fn appliesWiredPolicy(self: LoadProfile) bool {
+        return switch (self) {
+            .serve, .offline, .kld => true,
+            .contract_test => false,
+        };
+    }
+
+    pub fn appliesHeadKvQuant(self: LoadProfile) bool {
+        return switch (self) {
+            .serve, .offline => true,
+            .kld, .contract_test => false,
+        };
+    }
+};
+
+pub const TrunkCoreArgs = struct {
+    profile: LoadProfile,
+    model_dir: []const u8,
+    config: *ModelConfig,
+    catalog: ?*const CheckpointCatalog = null,
+    load_vision: bool = false,
+    /// When set, temporarily scopes `config.overrides.mtp` during weight load + `initTrunk` and restores
+    /// the original value on both `config` and `out_xfm.config` (including on early errors).
+    mtp_override: ?bool = null,
+    /// Optional callback invoked after `resolveWeightPrefix` and immediately before `initTrunk`
+    /// (used by serving loads to settle async `cooler_pipelines.Plan` before Metal setup kernels).
+    on_before_trunk: ?*const fn (ctx: *anyopaque) void = null,
+    on_before_trunk_ctx: ?*anyopaque = null,
+    out_weights: *Weights,
+    out_xfm: *Trunk,
+};
+
+/// Unified core trunk load shared by serving, offline single-prompt, KLD scoring, and contract tests:
+/// opens/reuses a single-pass `CheckpointCatalog`, loads weights, resolves weight prefix, runs any
+/// pre-trunk hook, builds `Trunk` (adopting loaded config fields), and publishes the expert engine.
+pub fn loadTrunkCore(io: std.Io, allocator: std.mem.Allocator, args: TrunkCoreArgs) !void {
+    var cat_scope: LoadCatalogScope = .{};
+    cat_scope.enter(io, allocator, args.model_dir, args.config, args.catalog);
+    defer cat_scope.deinit();
+
+    const saved_mtp = args.config.overrides.mtp;
+    const mtp_scope: ?ScopedMtpOverride = if (args.mtp_override) |on| ScopedMtpOverride.enter(args.config, on) else null;
+    defer if (mtp_scope) |s| s.end();
+
+    args.out_weights.* = if (cat_scope.active) |c|
+        try model_mod.loadWeightsForConfigWithCatalog(io, allocator, c, args.config, args.load_vision)
+    else
+        try model_mod.loadWeightsForConfig(io, allocator, args.model_dir, args.config, args.load_vision);
+    errdefer args.out_weights.deinit();
+
+    model_mod.resolveWeightPrefix(args.config, args.out_weights);
+
+    if (args.on_before_trunk) |cb| cb(args.on_before_trunk_ctx.?);
+
+    const build_t0 = if (args.profile == .serve) load_clock.now() else 0;
+    args.out_xfm.* = try initTrunk(io, allocator, args.config, args.out_weights);
+    errdefer args.out_xfm.deinit();
+    if (args.mtp_override != null) {
+        args.out_xfm.config.overrides.mtp = saved_mtp;
+    }
+    if (args.profile == .serve) load_clock.buildDone(build_t0);
+    if (args.profile.publishesEngine()) publishEngine(args.out_xfm, args.config);
+}
+
+/// Binds tokenizer stop tokens, chat template facts, segment cache, and reserved-token suppression mask
+/// onto `config`/`tok`/`xfm`. Shared by serve and offline single-prompt loads.
+pub fn bindTokenizerRuntime(config: *ModelConfig, tok: *Tokenizer, chat_config: *const ChatConfig, xfm: *Trunk) !void {
+    config.mergeTokenizerStops(tok);
+    try tok.bindTemplate(chat_config.printedFacts(), config.eosTokenSlice(), &.{ config.image_token_id, config.video_token_id });
+    try tok.enableSegmentCache(segment_cache_mod.default_budget);
+    sampler.installSuppressMask(xfm, tok);
+}
+
+pub const RuntimeSetupArgs = struct {
+    profile: LoadProfile,
+    config: *const ModelConfig,
+    xfm: *Trunk,
+    kv_quant: trunk.KVQuantConfig = .dense,
+    mtp_head_kv_quant: ?bool = null,
+    compile_closures: bool = true,
+};
+
+/// Unified post-`initTrunk` runtime setup shared across all four load profiles: KV cache quantization,
+/// MTP head KV quant, GPU wired-memory policy, and JIT closure compilation.
+pub fn applyRuntimeSetup(args: RuntimeSetupArgs) !void {
+    if (args.kv_quant.scheme != .off or args.xfm.cache.config.scheme != args.kv_quant.scheme) {
+        try args.xfm.cache.reinit(args.config.num_hidden_layers, args.kv_quant);
+    }
+    if (args.mtp_head_kv_quant) |flag| Trunk.mtp_head_kv_quant_flag = flag;
+    if (args.profile.appliesHeadKvQuant()) {
+        try arch_state.applyHeadKvQuant(args.xfm, args.kv_quant);
+    }
+    if (args.profile.appliesWiredPolicy()) {
+        switch (args.profile) {
+            .serve => {
+                const wired_t0 = load_clock.now();
+                logWiredPolicy(mlx.applyWiredPolicy());
+                load_clock.wiredDone(wired_t0);
+            },
+            .offline => {
+                if (mlx.applyWiredPolicy()) |limit| log.debug("[wired] limit={d} MB\n", .{limit / (1024 * 1024)});
+            },
+            .kld => {
+                _ = mlx.applyWiredPolicy();
+            },
+            .contract_test => {},
+        }
+    }
+    if (args.compile_closures) compileClosures(args.xfm, args.profile.compileSet());
+}
+
+fn writeRefusalText(buf: ?*[640]u8, len_out: ?*usize, text: []const u8) void {
+    const dst = buf orelse return;
+    const out = len_out orelse return;
+    const n = @min(text.len, dst.len);
+    @memcpy(dst[0..n], text[0..n]);
+    out.* = n;
+}
+
+pub const CheckedBudget = struct {
+    budget: SsdBudgetChoice,
+    streamed: bool,
+};
+
+/// Validates conflicting budget settings, resolves the active streaming budget (CLI > model-settings > none),
+/// emits deprecation warnings for legacy `ssd_budget_gb` model settings, and determines whether streaming engages.
+pub fn resolveBudgetChecked(
+    config: *const ModelConfig,
+    memory_budget_tenths: u32,
+    ssd_budget_bytes: u64,
+    refusal_buf: ?*[640]u8,
+    refusal_len: ?*usize,
+) error{ConflictingBudgetSettings}!CheckedBudget {
+    if (memory_budget_tenths == 0 and ssd_budget_bytes == 0 and config.overrides.budget_settings_conflict) {
+        log.err("{s}\n", .{bills.budget_settings_conflict_msg});
+        writeRefusalText(refusal_buf, refusal_len, bills.budget_settings_conflict_msg);
+        return error.ConflictingBudgetSettings;
+    }
+    const streaming_budget = resolveBudget(
+        memory_budget_tenths,
+        ssd_budget_bytes,
+        config.overrides.memory_budget_tenths,
+        config.overrides.ssd_budget_gb,
+        config.supportsExpertStreaming(),
+    );
+    if (streaming_budget.mode == .weights_only and streaming_budget.origin == .model_settings) {
+        log.warnYellow(bills.ssd_budget_setting_deprecated_msg);
+    }
+    const streamed = expert_stream_mod.expertStreamingEngaged(
+        config.supportsExpertStreaming(),
+        config.expertStreamingRequired(),
+        streaming_budget.bytes,
+    );
+    return .{ .budget = streaming_budget, .streamed = streamed };
+}
+
+pub const StreamingBudgetRequest = struct {
+    profile: LoadProfile,
+    model_dir: []const u8,
+    config: *ModelConfig,
+    catalog: ?*const CheckpointCatalog = null,
+    budget: SsdBudgetChoice,
+    mtp_flag: ?bool = null,
+    load_vision: bool = false,
+    no_drafter: bool = true,
+    drafter_dir: []const u8 = "",
+    settle_budget: *bills.SettleBudget,
+    refusal_buf: ?*[640]u8 = null,
+    refusal_len: ?*usize = null,
+};
+
+pub const ResolvedStreamingPlan = struct {
+    budget: SsdBudgetChoice,
+    plan: StreamingPlan,
+    geom: StreamingGeometry,
+    pack: ?StreamingPack = null,
+    weights_budget: u64,
+    resident_bytes: u64,
+    assistant_bytes: u64,
+    expert_source_assigned: bool,
+};
+
+/// Shared streaming-budget solver used by both serving loads (`doLoadOnInferenceThread`) and KLD scoring
+/// (`kld.loadModel`). Computes `StreamingGeometry` once from the active `CheckpointCatalog`, resolves RAM defaults,
+/// solves `--memory-budget-gb` or legacy `--ssd-budget-gb`, logs origin/breakdown lines, applies the plan onto
+/// `req.config`, and assigns `expert_source_dir` if unset.
+pub fn resolveStreamingBudgetPlan(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    req: StreamingBudgetRequest,
+) !ResolvedStreamingPlan {
+    var budget = req.budget;
+    const tier = ramDefaultTierFor(req.config);
+    try requireBudgetSource(budget, tier);
+
+    if (req.profile == .kld) {
+        const mtp = model_settings.MtpChoice.resolve(req.mtp_flag, req.config.overrides.mtp, false);
+        switch (expert_stream_mod.mtpUnderStreaming(mtp.on, mtp.source == .model_settings, mtp.source == .default, false)) {
+            .keep, .refuse => {
+                log.err("[expert-stream] KLD scoring under expert streaming runs without the MTP head; drop --mtp\n", .{});
+                return error.ExpertStreamingMtpUnsupported;
+            },
+            .drop_settings => {
+                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
+                req.config.overrides.mtp = false;
+            },
+            .drop_default, .off => {},
+        }
+    } else {
+        const mtp = mtpChoiceFor(req.mtp_flag, req.config);
+        const head_supported = if (req.catalog) |c|
+            streamedHeadSupportedFromCatalog(io, allocator, c, req.config)
+        else
+            streamedHeadSupportedAt(io, allocator, req.config, req.model_dir);
+        switch (mtpStreamingVerdict(mtp, head_supported)) {
+            .refuse => {
+                log.err("[expert-stream] {s}; MTP is on ({s}), pass --no-mtp\n", .{ expert_stream_mod.MTP_UNSUPPORTED, mtp.sourceName() });
+                return error.ExpertStreamingMtpUnsupported;
+            },
+            .keep => {
+                log.info("[expert-stream] MTP head resident ({s}); routed experts stream\n", .{mtp.sourceName()});
+                req.config.stream_mtp_head = true;
+            },
+            .drop_settings => {
+                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
+                req.config.overrides.mtp = false;
+            },
+            .drop_default, .off => {},
+        }
+    }
+
+    const assistant_bytes: u64 = if (req.profile == .serve)
+        try streamedAssistantBytes(io, allocator, req.config, req.no_drafter, req.drafter_dir, req.model_dir)
+    else
+        0;
+    const geom = blk: {
+        const span = load_clock.beginCatalog();
+        defer span.end();
+        break :blk if (req.catalog) |c|
+            try computeStreamingGeometry(io, allocator, c, req.config)
+        else
+            try computeStreamingGeometryForDir(io, allocator, req.model_dir, req.config);
+    };
+    budget = try withRamDefaultFromGeometry(io, req.config, &geom, budget, tier, req.load_vision, assistant_bytes, req.settle_budget);
+    var planned_pack: ?StreamingPack = null;
+    var origin_buf: [160]u8 = undefined;
+    const mtp_on = if (req.profile == .kld) false else mtpChoiceFor(req.mtp_flag, req.config).on;
+    const resolved_stream: struct { plan: StreamingPlan, weights_budget: u64 } = if (budget.mode == .total_memory) blk: {
+        const pack = packFromGeometry(&geom, req.config, assistant_bytes);
+        planned_pack = pack;
+        const solved = try solveMemoryBudgetForPack(&pack, budget.bytes, req.load_vision, 0, mtp_on);
+        switch (solved) {
+            .too_small => |ts| {
+                const src: bills.BudgetSource = switch (budget.origin) {
+                    .flag => .flag,
+                    .ram_default => .ram_default,
+                    .model_settings, .none => .setting,
+                };
+                var text_buf: [640]u8 = undefined;
+                if (ts.below_vision) {
+                    const text = memoryBudgetVisionRefusal(&text_buf, budget.tenths, pack.split.vision, ts.min_tenths, src);
+                    log.err("{s}\n", .{text});
+                    writeRefusalText(req.refusal_buf, req.refusal_len, text);
+                    return error.SsdBudgetBelowVision;
+                }
+                const smaller_exists = if (req.profile == .serve) smallerPackOf(req.model_dir) == .exists else false;
+                const text = bills.memoryBudgetBelowText(&text_buf, budget.tenths, .{
+                    .min_tenths = ts.min_tenths,
+                    .total_need_bytes = ts.floor.total_need_bytes,
+                    .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
+                    .cache_floor_bytes = ts.floor.cache_bytes,
+                    .serving_bytes = ts.floor.serving_bytes,
+                }, src, smaller_exists);
+                log.err("{s}\n", .{text});
+                writeRefusalText(req.refusal_buf, req.refusal_len, text);
+                return error.SsdBudgetBelowResident;
+            },
+            .fits => |ev| {
+                log.info("{s}\n", .{budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
+                var bd_buf: [512]u8 = undefined;
+                log.info("{s}\n", .{memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
+                break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes };
+            },
+        }
+    } else blk: {
+        const p = planFromGeometry(&geom, req.config, budget.bytes, req.load_vision, assistant_bytes, true) catch |e| {
+            if (e == error.SsdBudgetBelowResident) {
+                var text_buf: [512]u8 = undefined;
+                const text = ssdBudgetBelowRefusalFromGeometry(&text_buf, req.config, &geom, req.model_dir, budget, req.load_vision, assistant_bytes);
+                log.err("{s}\n", .{text});
+                writeRefusalText(req.refusal_buf, req.refusal_len, text);
+            }
+            return e;
+        };
+        var kept_buf: [48]u8 = undefined;
+        log.info("{s}\n", .{budgetOriginLine(&origin_buf, budget, if (p.resolved.ledger) |led| led.resident else false)});
+        if (req.profile == .serve) {
+            if (p.resolved.ledger) |led| log.info("[expert-stream] ssd budget {d} GiB: trunk {d:.2} GB, mtp {d:.2} GB, vision {d:.2} GB, workspace {d:.2} GB, selected {d:.2} GB, bounce {d:.2} GB, mlx pool {d:.2} GB{s} -> expert cache {d:.2} GB = {d} slots/layer{s}\n", .{
+                led.budget_bytes >> 30,
+                @as(f64, @floatFromInt(led.trunk_bytes)) / 1e9,
+                @as(f64, @floatFromInt(led.mtp_bytes)) / 1e9,
+                @as(f64, @floatFromInt(led.vision_bytes)) / 1e9,
+                @as(f64, @floatFromInt(led.workspace_bytes)) / 1e9,
+                @as(f64, @floatFromInt(led.selected_bytes)) / 1e9,
+                @as(f64, @floatFromInt(led.bounce_bytes)) / 1e9,
+                @as(f64, @floatFromInt(led.pool_bytes)) / 1e9,
+                if (led.kept_bytes > 0) std.fmt.bufPrint(&kept_buf, ", kept scales {d:.2} GB", .{@as(f64, @floatFromInt(led.kept_bytes)) / 1e9}) catch unreachable else "",
+                @as(f64, @floatFromInt(led.cache_bytes)) / 1e9,
+                p.cache.slots_per_layer,
+                if (led.resident) ", every routed expert resident" else "",
+            });
+        }
+        break :blk .{ .plan = p, .weights_budget = budget.bytes };
+    };
+
+    const plan = resolved_stream.plan;
+    const effective_weights_budget = resolved_stream.weights_budget;
+    applyStreamingPlan(req.config, plan, effective_weights_budget);
+    if (budget.mode == .total_memory) req.config.expert_memory_budget_tenths = budget.tenths;
+    var expert_source_assigned = false;
+    if (req.config.expert_source_dir == null) {
+        req.config.expert_source_dir = try allocator.dupe(u8, req.model_dir);
+        expert_source_assigned = true;
+    }
+    return .{
+        .budget = budget,
+        .plan = plan,
+        .geom = geom,
+        .pack = planned_pack,
+        .weights_budget = effective_weights_budget,
+        .resident_bytes = plan.split.trunk +| plan.split.mtp +| plan.split.vision,
+        .assistant_bytes = assistant_bytes,
+        .expert_source_assigned = expert_source_assigned,
+    };
+}
+
+/// Value-owned transaction owning all transient and staged resources of an in-flight serving load.
+/// Replaces scattered `errdefer`s with a single deterministic `errdefer txn.rollback();` tearing down
+/// acquired resources in reverse dependency order, and a single infallible `commit()` transferring
+/// ownership onto `LoadedModel` and disarming rollback.
+pub const LoadTransaction = struct {
+    allocator: std.mem.Allocator,
+    config: *ModelConfig,
+    own_load: bool,
+    engine_before: static_bill.Before,
+    static_bill_open: bool = true,
+    pool_capped: bool = false,
+    expert_source_assigned: bool = false,
+    drafter_path_owned: []u8 = &[_]u8{},
+    cooler_manifest_settled: bool = false,
+    pipelines: ?@import("arch/cooler_pipelines.zig").Plan = null,
+    weights_ptr: ?*Weights = null,
+    xfm_ptr: ?*Trunk = null,
+    vision_ptr: ?*VisionEncoder = null,
+    dflash_ptr: ?*DflashModel = null,
+    aux_head: ?*anyopaque = null,
+    committed: bool = false,
+    /// Optional trace sink for deterministic rollback-order unit tests (null in production).
+    rollback_trace: ?*RollbackTrace = null,
+
+    pub const RollbackStep = enum {
+        aux_head,
+        dflash,
+        vision,
+        trunk,
+        weights,
+        pipelines,
+        cooler_abort,
+        pool_cap,
+        expert_source_dir,
+        drafter_path,
+        static_bill,
+    };
+
+    pub const RollbackTrace = struct {
+        steps: [16]RollbackStep = undefined,
+        len: usize = 0,
+
+        pub fn record(self: *RollbackTrace, step: RollbackStep) void {
+            if (self.len < self.steps.len) {
+                self.steps[self.len] = step;
+                self.len += 1;
+            }
+        }
+
+        pub fn slice(self: *const RollbackTrace) []const RollbackStep {
+            return self.steps[0..self.len];
+        }
+    };
+
+    pub const CommitArgs = struct {
+        entry: *LoadedModel,
+        tok: *Tokenizer,
+        chat_config: *ChatConfig,
+        drafter_block_size: u32,
+        mtp_enabled: bool,
+        mtp_depth: u32,
+        mtp_cost_profile: mtp_mod.MtpCostProfile,
+    };
+
+    pub fn init(allocator: std.mem.Allocator, config: *ModelConfig, own_load: bool) LoadTransaction {
+        return .{
+            .allocator = allocator,
+            .config = config,
+            .own_load = own_load,
+            .engine_before = static_bill.Before.now(),
+        };
+    }
+
+    pub fn settlePipelines(self: *LoadTransaction) void {
+        self.cooler_manifest_settled = true;
+        if (self.pipelines) |*p| _ = p.await();
+    }
+
+    fn settlePipelinesCb(ctx: *anyopaque) void {
+        const self: *LoadTransaction = @ptrCast(@alignCast(ctx));
+        self.settlePipelines();
+    }
+
+    pub fn deinitPipelines(self: *LoadTransaction) void {
+        if (self.pipelines) |*p| {
+            p.deinit();
+            self.pipelines = null;
+        }
+    }
+
+    /// Loads `Weights` + `Trunk` directly against `self.config` (temporarily scoping `overrides.mtp` without
+    /// duplicating `ModelConfig`), settling preloaded pipelines right before `initTrunk`.
+    pub fn loadTrunk(
+        self: *LoadTransaction,
+        io: std.Io,
+        model_dir: []const u8,
+        catalog: ?*const CheckpointCatalog,
+        load_vision: bool,
+        mtp_override: ?bool,
+    ) !void {
+        const w = try self.allocator.create(Weights);
+        errdefer if (self.weights_ptr == null) self.allocator.destroy(w);
+        const x = try self.allocator.create(Trunk);
+        errdefer if (self.xfm_ptr == null) self.allocator.destroy(x);
+        try loadTrunkCore(io, self.allocator, .{
+            .profile = .serve,
+            .model_dir = model_dir,
+            .config = self.config,
+            .catalog = catalog,
+            .load_vision = load_vision,
+            .mtp_override = mtp_override,
+            .on_before_trunk = settlePipelinesCb,
+            .on_before_trunk_ctx = self,
+            .out_weights = w,
+            .out_xfm = x,
+        });
+        self.weights_ptr = w;
+        self.xfm_ptr = x;
+    }
+
+    /// Deterministic reverse-dependency teardown of all staged/transient resources on failure.
+    /// Idempotent and no-op once `commit()` has disarmed the transaction.
+    pub fn rollback(self: *LoadTransaction) void {
+        if (self.committed) return;
+        if (self.aux_head) |h| {
+            if (self.rollback_trace) |tr| tr.record(.aux_head);
+            arch_load.freeHead(self.config, self.allocator, h);
+            self.aux_head = null;
+        }
+        if (self.dflash_ptr) |d| {
+            if (self.rollback_trace) |tr| tr.record(.dflash);
+            d.deinit();
+            self.allocator.destroy(d);
+            self.dflash_ptr = null;
+        }
+        if (self.vision_ptr) |v| {
+            if (self.rollback_trace) |tr| tr.record(.vision);
+            v.deinit();
+            self.allocator.destroy(v);
+            self.vision_ptr = null;
+        }
+        if (self.xfm_ptr) |x| {
+            if (self.rollback_trace) |tr| tr.record(.trunk);
+            x.deinit();
+            self.allocator.destroy(x);
+            self.xfm_ptr = null;
+        }
+        if (self.weights_ptr) |w| {
+            if (self.rollback_trace) |tr| tr.record(.weights);
+            w.deinit();
+            self.allocator.destroy(w);
+            self.weights_ptr = null;
+        }
+        if (self.pipelines != null) {
+            if (self.rollback_trace) |tr| tr.record(.pipelines);
+            self.deinitPipelines();
+        }
+        if (self.own_load) {
+            if (self.rollback_trace) |tr| tr.record(.cooler_abort);
+            @import("arch/cooler.zig").abortFailedLoad(self.config, self.cooler_manifest_settled);
+            self.own_load = false;
+            self.cooler_manifest_settled = false;
+        } else if (self.pool_capped) {
+            if (self.rollback_trace) |tr| tr.record(.pool_cap);
+            arch_serve.unloadModel(self.config);
+            self.pool_capped = false;
+        }
+        if (self.expert_source_assigned) {
+            if (self.rollback_trace) |tr| tr.record(.expert_source_dir);
+            if (self.config.expert_source_dir) |dir| {
+                self.allocator.free(dir);
+                self.config.expert_source_dir = null;
+            }
+            self.expert_source_assigned = false;
+        }
+        if (self.drafter_path_owned.len > 0) {
+            if (self.rollback_trace) |tr| tr.record(.drafter_path);
+            self.allocator.free(self.drafter_path_owned);
+            self.drafter_path_owned = &[_]u8{};
+        }
+        if (self.static_bill_open) {
+            if (self.rollback_trace) |tr| tr.record(.static_bill);
+            static_bill.close(self.config);
+            self.static_bill_open = false;
+        }
+    }
+
+    pub fn deinit(self: *LoadTransaction) void {
+        self.rollback();
+    }
+
+    /// Infallibly transfers ownership of all staged load resources onto `args.entry`, closes the transient
+    /// `pipelines` plan, and disarms rollback.
+    pub fn commit(self: *LoadTransaction, args: CommitArgs) void {
+        self.deinitPipelines();
+        const entry = args.entry;
+        if (self.weights_ptr) |w| entry.weights = w;
+        if (self.xfm_ptr) |xfm_ptr| {
+            entry.handle = arch_handle.adopt(xfm_ptr);
+            entry.mtp = generate_mod.MtpHeadRef.fromModel(xfm_ptr, args.mtp_enabled, self.aux_head);
+            // Resolve the auto (0) cap here so every downstream reader of
+            // `lm.mtp_depth` (server log lines, slot params) sees the real value.
+            entry.mtp_depth = generate_mod.Generator.resolveMtpDepthCapForProfile(args.mtp_depth, args.mtp_cost_profile);
+            xfm_ptr.spec.mtp_depth_free = generate_mod.Generator.mtpDepthCapFree(args.mtp_depth);
+            if (self.aux_head) |h| if (arch_load.headDepthCap(self.config, h)) |cap| {
+                entry.mtp_depth = @min(entry.mtp_depth, cap);
+                xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, cap);
+            };
+            // A round never drafts past the verify rows that stay byte-identical to serial decode.
+            const verify_drafts = generate_mod.Generator.mtpVerifyDraftsMax(self.config);
+            entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
+            xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
+            if (entry.mtp != null and !arch_config.fact(self.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
+                depth_bounds.floorFor(depth_bounds.active, entry.mtp_depth),
+                entry.mtp_depth,
+                if (depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
+            });
+        }
+        entry.vision_encoder = self.vision_ptr;
+        entry.dflash = self.dflash_ptr;
+        entry.drafter_block_size = args.drafter_block_size;
+        entry.drafter_path = self.drafter_path_owned;
+        // Transfer ownership of the heap-allocated CPU state from `params` to
+        // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
+        // walks them in the same `*X` pointer form they came in.
+        entry.releaseRetainedCpuState();
+        entry.config = self.config;
+        entry.tokenizer = args.tok;
+        entry.chat_config = args.chat_config;
+
+        self.weights_ptr = null;
+        self.xfm_ptr = null;
+        self.vision_ptr = null;
+        self.dflash_ptr = null;
+        self.aux_head = null;
+        self.drafter_path_owned = &[_]u8{};
+        self.expert_source_assigned = false;
+        self.pool_capped = false;
+        self.static_bill_open = false;
+        self.committed = true;
+    }
+};
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -2966,9 +3612,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const job = JobTurn.begin(null, params.config);
     defer job.end();
     const own_load = job.own;
-    // What the engine held before this load: the load's own bytes are what its counts gain (`static_bill`).
-    const engine_before = static_bill.Before.now();
-    errdefer static_bill.close(params.config);
+    var txn = LoadTransaction.init(sch.allocator, params.config, own_load);
+    errdefer txn.rollback();
+
     if (params.config.unsupported_note) |note| log.warn("{s}\n", .{note});
     // Every refusal of this model, a request's included, offers a smaller pack from this one fact.
     params.config.smaller_pack = blk: {
@@ -2979,49 +3625,34 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var streaming_resident_bytes: ?u64 = null;
     // The waits for memory to come back, here and in the preflight, share one bound.
     var settle_budget: bills.SettleBudget = .{};
-    // A failed load runs no unload hook (`failLoadRequest`): the caps its plan lowered go back here.
-    var pool_capped = false;
-    errdefer if (pool_capped) arch_serve.unloadModel(params.config);
-    var expert_source_assigned = false;
-    errdefer if (expert_source_assigned) {
-        sch.allocator.free(params.config.expert_source_dir.?);
-        params.config.expert_source_dir = null;
-    };
     var launch_buf: [384]u8 = undefined;
     if (launchRefusal(&launch_buf, params.config, params.kv_quant, sch.ctx_size_flag)) |r| {
         log.err("{s}\n", .{r.line});
         return r.err;
     }
     logIgnoredSettings(params.config);
-    if (params.memory_budget_tenths == 0 and params.ssd_budget_bytes == 0 and params.config.overrides.budget_settings_conflict) {
-        log.err("{s}\n", .{bills.budget_settings_conflict_msg});
-        if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(bills.budget_settings_conflict_msg);
-        return error.ConflictingBudgetSettings;
-    }
-    // Single-pass CheckpointCatalog opened ONCE per load (or reused from `ensureLoadedOnce`) and scoped
-    // onto this thread so every downstream bill, stamp/index check, weight loader, expert store, and aux head reuses it.
-    var owned_catalog: ?CheckpointCatalog = if (params.catalog == null) openLoadCatalog(sch.io, sch.allocator, params.model_dir, params.config) else null;
-    defer if (owned_catalog) |*c| c.deinit();
-    const load_catalog: ?*const CheckpointCatalog = params.catalog orelse if (owned_catalog) |*c| c else null;
-    const cat_scope = if (load_catalog) |c| c.enter() else null;
-    defer if (cat_scope) |s| s.end();
-    var streaming_geom: ?StreamingGeometry = null;
-
-    const streaming_budget = resolveBudget(
+    var refusal_buf: [640]u8 = undefined;
+    var refusal_len: usize = 0;
+    const checked_budget = resolveBudgetChecked(
+        params.config,
         params.memory_budget_tenths,
         params.ssd_budget_bytes,
-        params.config.overrides.memory_budget_tenths,
-        params.config.overrides.ssd_budget_gb,
-        params.config.supportsExpertStreaming(),
-    );
-    if (streaming_budget.mode == .weights_only and streaming_budget.origin == .model_settings) {
-        log.warnYellow(bills.ssd_budget_setting_deprecated_msg);
-    }
-    const streamed = expert_stream_mod.expertStreamingEngaged(
-        params.config.supportsExpertStreaming(),
-        params.config.expertStreamingRequired(),
-        streaming_budget.bytes,
-    );
+        &refusal_buf,
+        &refusal_len,
+    ) catch |err| {
+        if (@TypeOf(params) == *LoadRequest and refusal_len > 0) params.recordRefusalText(refusal_buf[0..refusal_len]);
+        return err;
+    };
+    // Single-pass CheckpointCatalog opened ONCE per load (or reused from `ensureLoadedOnce`) and scoped
+    // onto this thread so every downstream bill, stamp/index check, weight loader, expert store, and aux head reuses it.
+    var cat_scope: LoadCatalogScope = .{};
+    cat_scope.enter(sch.io, sch.allocator, params.model_dir, params.config, params.catalog);
+    defer cat_scope.deinit();
+    const load_catalog = cat_scope.active;
+    var streaming_geom: ?StreamingGeometry = null;
+
+    const streaming_budget = checked_budget.budget;
+    const streamed = checked_budget.streamed;
     const vision_choice = visionChoiceFor(params.config, streamed);
     var load_vision = params.load_vision and vision_choice.on;
     var vision_cost: VisionCost = .{};
@@ -3050,135 +3681,48 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
     }
     if (streamed) {
-        var budget = streaming_budget;
-        const tier = ramDefaultTierFor(params.config);
-        try requireBudgetSource(budget, tier);
-        const mtp = mtpChoiceFor(params.mtp, params.config);
-        const head_supported = if (load_catalog) |c|
-            streamedHeadSupportedFromCatalog(sch.io, sch.allocator, c, params.config)
-        else
-            streamedHeadSupportedAt(sch.io, sch.allocator, params.config, params.model_dir);
-        const verdict = mtpStreamingVerdict(mtp, head_supported);
-        switch (verdict) {
-            .refuse => {
-                log.err("[expert-stream] {s}; MTP is on ({s}), pass --no-mtp\n", .{ expert_stream_mod.MTP_UNSUPPORTED, mtp.sourceName() });
-                return error.ExpertStreamingMtpUnsupported;
-            },
-            .keep => {
-                log.info("[expert-stream] MTP head resident ({s}); routed experts stream\n", .{mtp.sourceName()});
-                params.config.stream_mtp_head = true;
-            },
-            .drop_settings => {
-                log.info("[expert-stream] model-settings mtp=true ignored: {s}\n", .{expert_stream_mod.MTP_UNSUPPORTED});
-                params.config.overrides.mtp = false;
-            },
-            .drop_default, .off => {},
-        }
-        const assistant_bytes = try streamedAssistantBytes(sch.io, sch.allocator, params.config, params.no_drafter, params.drafter_dir, params.model_dir);
-        const geom = blk: {
-            const span = load_clock.beginCatalog();
-            defer span.end();
-            break :blk if (load_catalog) |c|
-                try computeStreamingGeometry(sch.io, sch.allocator, c, params.config)
-            else
-                try computeStreamingGeometryForDir(sch.io, sch.allocator, params.model_dir, params.config);
+        refusal_len = 0;
+        const rs = resolveStreamingBudgetPlan(sch.io, sch.allocator, .{
+            .profile = .serve,
+            .model_dir = params.model_dir,
+            .config = params.config,
+            .catalog = load_catalog,
+            .budget = streaming_budget,
+            .mtp_flag = params.mtp,
+            .load_vision = load_vision,
+            .no_drafter = params.no_drafter,
+            .drafter_dir = params.drafter_dir,
+            .settle_budget = &settle_budget,
+            .refusal_buf = &refusal_buf,
+            .refusal_len = &refusal_len,
+        }) catch |err| {
+            if (@TypeOf(params) == *LoadRequest and refusal_len > 0) params.recordRefusalText(refusal_buf[0..refusal_len]);
+            return err;
         };
-        streaming_geom = geom;
-        budget = try withRamDefaultFromGeometry(sch.io, params.config, &geom, budget, tier, load_vision, assistant_bytes, &settle_budget);
-        active_budget = budget;
-        var origin_buf: [160]u8 = undefined;
-        const resolved_stream: struct { plan: StreamingPlan, weights_budget: u64 } = if (budget.mode == .total_memory) blk: {
-            const pack = packFromGeometry(&geom, params.config, assistant_bytes);
-            planned_pack = pack;
-            const solved = try solveMemoryBudgetForPack(&pack, budget.bytes, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on);
-            switch (solved) {
-                .too_small => |ts| {
-                    const src: bills.BudgetSource = switch (budget.origin) {
-                        .flag => .flag,
-                        .ram_default => .ram_default,
-                        .model_settings, .none => .setting,
-                    };
-                    var text_buf: [640]u8 = undefined;
-                    if (ts.below_vision) {
-                        const text = memoryBudgetVisionRefusal(&text_buf, budget.tenths, pack.split.vision, ts.min_tenths, src);
-                        log.err("{s}\n", .{text});
-                        if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
-                        return error.SsdBudgetBelowVision;
-                    }
-                    const text = bills.memoryBudgetBelowText(&text_buf, budget.tenths, .{
-                        .min_tenths = ts.min_tenths,
-                        .total_need_bytes = ts.floor.total_need_bytes,
-                        .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
-                        .cache_floor_bytes = ts.floor.cache_bytes,
-                        .serving_bytes = ts.floor.serving_bytes,
-                    }, src, smallerPackOf(params.model_dir) == .exists);
-                    log.err("{s}\n", .{text});
-                    if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
-                    return error.SsdBudgetBelowResident;
-                },
-                .fits => |ev| {
-                    log.info("{s}\n", .{budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
-                    var bd_buf: [512]u8 = undefined;
-                    log.info("{s}\n", .{memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
-                    break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes };
-                },
-            }
-        } else blk: {
-            const p = planFromGeometry(&geom, params.config, budget.bytes, load_vision, assistant_bytes, true) catch |e| {
-                if (e == error.SsdBudgetBelowResident) {
-                    var text_buf: [512]u8 = undefined;
-                    const text = ssdBudgetBelowRefusalFromGeometry(&text_buf, params.config, &geom, params.model_dir, budget, load_vision, assistant_bytes);
-                    log.err("{s}\n", .{text});
-                    if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
-                }
-                return e;
-            };
-            var kept_buf: [48]u8 = undefined;
-            log.info("{s}\n", .{budgetOriginLine(&origin_buf, budget, if (p.resolved.ledger) |led| led.resident else false)});
-            if (p.resolved.ledger) |led| log.info("[expert-stream] ssd budget {d} GiB: trunk {d:.2} GB, mtp {d:.2} GB, vision {d:.2} GB, workspace {d:.2} GB, selected {d:.2} GB, bounce {d:.2} GB, mlx pool {d:.2} GB{s} -> expert cache {d:.2} GB = {d} slots/layer{s}\n", .{
-                led.budget_bytes >> 30,
-                @as(f64, @floatFromInt(led.trunk_bytes)) / 1e9,
-                @as(f64, @floatFromInt(led.mtp_bytes)) / 1e9,
-                @as(f64, @floatFromInt(led.vision_bytes)) / 1e9,
-                @as(f64, @floatFromInt(led.workspace_bytes)) / 1e9,
-                @as(f64, @floatFromInt(led.selected_bytes)) / 1e9,
-                @as(f64, @floatFromInt(led.bounce_bytes)) / 1e9,
-                @as(f64, @floatFromInt(led.pool_bytes)) / 1e9,
-                if (led.kept_bytes > 0) std.fmt.bufPrint(&kept_buf, ", kept scales {d:.2} GB", .{@as(f64, @floatFromInt(led.kept_bytes)) / 1e9}) catch unreachable else "",
-                @as(f64, @floatFromInt(led.cache_bytes)) / 1e9,
-                p.cache.slots_per_layer,
-                if (led.resident) ", every routed expert resident" else "",
-            });
-            break :blk .{ .plan = p, .weights_budget = budget.bytes };
-        };
-        const plan = resolved_stream.plan;
-        const effective_weights_budget = resolved_stream.weights_budget;
-        vision_cost = plan.vision;
-        load_vision = plan.vision.on;
-        applyStreamingPlan(params.config, plan, effective_weights_budget);
-        if (budget.mode == .total_memory) params.config.expert_memory_budget_tenths = budget.tenths;
+        txn.expert_source_assigned = rs.expert_source_assigned;
         // MLX's pool holds nothing under a load that is the engine's: its cap stays the process's, with none to give back.
-        if (!own_load) if (plan.resolved.ledger) |led| if (led.pool_bytes > 0) {
-            pool_capped = gpu_mem.capMlxPool(led.pool_bytes);
+        if (!own_load) if (rs.plan.resolved.ledger) |led| if (led.pool_bytes > 0) {
+            txn.pool_capped = gpu_mem.capMlxPool(led.pool_bytes);
         };
-        if (params.config.expert_source_dir == null) {
-            params.config.expert_source_dir = try sch.allocator.dupe(u8, params.model_dir);
-            expert_source_assigned = true;
-        }
-        streaming_resident_bytes = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-        planned_resident = streaming_resident_bytes.?;
-        planned_assistant = assistant_bytes;
+        active_budget = rs.budget;
+        streaming_geom = rs.geom;
+        planned_pack = rs.pack;
+        vision_cost = rs.plan.vision;
+        load_vision = rs.plan.vision.on;
+        streaming_resident_bytes = rs.resident_bytes;
+        planned_resident = rs.resident_bytes;
+        planned_assistant = rs.assistant_bytes;
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             var refusal = refused.refusal;
             refusal.smaller_pack = smallerPackOf(params.model_dir);
-            if (budget.mode == .total_memory) {
-                const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(budget.tenths, pk, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on, refused.readings) else 0;
-                refusal.knob = .{ .memory_budget = .{ .tenths = budget.tenths, .fits_tenths = fits_t, .from_flag = budget.origin == .flag } };
+            if (active_budget.mode == .total_memory) {
+                const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on, refused.readings) else 0;
+                refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
             } else {
                 const asked = params.config.expert_ssd_budget_bytes;
                 if (asked > 0) {
-                    const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = assistant_bytes, .beside = 0, .mtp_on = mtpChoiceFor(params.mtp, params.config).on, .geom = &geom };
-                    refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = bills.streamedBudgetThatFits(asked, 0, LoadPlanner{ .plan = plan_at, .readings = refused.readings }), .from_flag = budget.origin == .flag } };
+                    const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = mtpChoiceFor(params.mtp, params.config).on, .geom = if (streaming_geom) |*g| g else null };
+                    refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = bills.streamedBudgetThatFits(asked, 0, LoadPlanner{ .plan = plan_at, .readings = refused.readings }), .from_flag = active_budget.origin == .flag } };
                 }
             }
             var text_buf: [2048]u8 = undefined;
@@ -3314,14 +3858,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         drafter_dir = prepared.path;
     }
 
-    // Allocate the drafter_path dupe up front so the post-publish step
-    // (lower down) has no fallible operations — once we start assigning
-    // pointers onto `params.entry`, an OOM during a dupe would leave the
-    // entry holding pointers that the per-ptr errdefers would double-free.
-    var drafter_path_owned: []u8 = &[_]u8{};
-    errdefer if (drafter_path_owned.len > 0) sch.allocator.free(drafter_path_owned);
+    // Allocate the drafter_path dupe up front so Phase 05 (`txn.commit`) stays completely infallible.
     if (params.drafter_dir.len > 0) {
-        drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
+        txn.drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
     }
 
     if (@TypeOf(params) == LoadParams) {
@@ -3335,51 +3874,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // Launch pipeline preload worker threads BEFORE reading weight shards from SSD so Metal pipeline creation
     // overlaps with disk I/O, then join right before `initTrunk` / first Metal dispatch.
-    // A failed Cooler load runs no unload hook (`failLoadRequest`) and `own_load` leaves `pool_capped` false:
-    // tear down Cooler pool state (and manifest state once this load has entered settlement) on any error from here
-    // on, after `pipelines.deinit()` joins workers and after `xfm_ptr`/`weights_ptr` release their buffers.
-    var cooler_manifest_settled = false;
-    errdefer if (own_load) @import("arch/cooler.zig").abortFailedLoad(params.config, cooler_manifest_settled);
     const skip_warm = comptime @import("builtin").is_test;
-    var pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
-    defer if (pipelines) |*p| p.deinit();
+    txn.pipelines = if (params.warmup_eager and !(skip_warm and params.config.test_skip_warm)) beginPipelinesAsync(sch.io, sch.allocator, params.config) else null;
 
-    // Weights — first mlx call. Binds the stream on this thread.
-    const weights_ptr = try sch.allocator.create(Weights);
-    errdefer sch.allocator.destroy(weights_ptr);
-    var load_config = params.config.*;
-    // The resolved launch choice gates lazy native-head tensors before Trunk.init binds them.
-    load_config.overrides.mtp = mtpChoiceFor(params.mtp, params.config).on;
-    weights_ptr.* = if (load_catalog) |c|
-        try model_mod.loadWeightsForConfigWithCatalog(sch.io, sch.allocator, c, &load_config, load_vision)
-    else
-        try model_mod.loadWeightsForConfig(sch.io, sch.allocator, params.model_dir, &load_config, load_vision);
-    errdefer weights_ptr.deinit();
-    model_mod.resolveWeightPrefix(params.config, weights_ptr);
-    load_config.weight_prefix = params.config.weight_prefix;
-
-    // Settle preloaded pipelines before trunk/vision init so setup kernels (`prepareGemmNax`, `sushi_cast`, tower)
-    // find them preloaded with zero live compiles.
-    cooler_manifest_settled = true;
-    if (pipelines) |*p| _ = p.await();
-
-    // Trunk — owns the bulk of the GPU memory.
-    const xfm_ptr = try sch.allocator.create(Trunk);
-    errdefer sch.allocator.destroy(xfm_ptr);
-    const build_t0 = load_clock.now();
-    xfm_ptr.* = try initTrunk(sch.io, sch.allocator, &load_config, weights_ptr);
-    arch_config.adoptLoaded(params.config, &xfm_ptr.config);
-    xfm_ptr.config.overrides.mtp = params.config.overrides.mtp;
-    load_clock.buildDone(build_t0);
-    errdefer xfm_ptr.deinit();
-    publishEngine(xfm_ptr, params.config);
+    // Weights + Trunk — first mlx call binds the stream on this thread; `loadTrunk` temporarily scopes
+    // the resolved MTP choice on `params.config` without duplicating `ModelConfig` and settles pipelines
+    // right before `initTrunk`.
+    try txn.loadTrunk(sch.io, params.model_dir, load_catalog, load_vision, mtpChoiceFor(params.mtp, params.config).on);
+    const weights_ptr = txn.weights_ptr.?;
+    const xfm_ptr = txn.xfm_ptr.?;
 
     // Reserved-token suppression mask (never sample `<|fim_hole|>`-class
     // specials): derived per model from tokenizer + template + eos.
-    params.config.mergeTokenizerStops(params.tok);
-    try params.tok.bindTemplate(params.chat_config.printedFacts(), params.config.eosTokenSlice(), &.{ params.config.image_token_id, params.config.video_token_id });
-    try params.tok.enableSegmentCache(segment_cache_mod.default_budget);
-    sampler.installSuppressMask(xfm_ptr, params.tok);
+    try bindTokenizerRuntime(params.config, params.tok, params.chat_config, xfm_ptr);
 
     // Propagate the kv-quant config to the Trunk's own cache. Slot
     // caches in serve mode honor this independently in `Slot.init`; this
@@ -3410,21 +3917,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const keep = settings_resolve.resolve(bool, model_settings.preserve_thinking_flag, params.config.overrides.preserve_thinking, model_settings.default_preserve_thinking);
         log.info("[chat] preserve_thinking {s} ({s})\n", .{ if (keep.value) "on" else "off", settings_resolve.sourceLabel(keep.source, "--preserve-thinking") });
     }
-    if (kv_quant_config.scheme != .off) {
-        try xfm_ptr.cache.reinit(params.config.num_hidden_layers, kv_quant_config);
-    }
-    Trunk.mtp_head_kv_quant_flag = params.mtp_head_kv_quant;
-    try arch_state.applyHeadKvQuant(xfm_ptr, kv_quant_config);
-
-    // Wire model weights into GPU memory (prevents paging, matches mlx-lm).
-    // Policy in mlx.applyWiredPolicy; re-applied in runLoadRequest /
-    // runUnloadRequest so `fit` capacity tracks the live set across
-    // load/unload churn (this early call covers warmup's forwards).
-    const wired_t0 = load_clock.now();
-    logWiredPolicy(mlx.applyWiredPolicy());
-    load_clock.wiredDone(wired_t0);
-
-    compileClosures(xfm_ptr, .all);
+    try applyRuntimeSetup(.{
+        .profile = .serve,
+        .config = params.config,
+        .xfm = xfm_ptr,
+        .kv_quant = kv_quant_config,
+        .mtp_head_kv_quant = params.mtp_head_kv_quant,
+    });
 
     if (trunk.diagEnvOn("SUSHI_PREFILL_UBENCH")) prefillUbench(sch.allocator, xfm_ptr, params.config, params.tok);
     arch_load.warmUbench(sch.allocator, xfm_ptr, kv_quant_config, params.tok);
@@ -3642,12 +4141,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Vision encoder if requested. `MissingVisionWeights` is a benign opt-out
     // (model declares vision in config but the safetensors didn't ship the
     // tower); other errors fail the whole load.
-    var vision_ptr: ?*VisionEncoder = null;
     if (load_vision) {
         const v = try sch.allocator.create(VisionEncoder);
         if (VisionEncoder.init(sch.allocator, params.config.*, weights_ptr)) |encoder| {
             v.* = encoder;
-            vision_ptr = v;
+            txn.vision_ptr = v;
         } else |err| {
             sch.allocator.destroy(v);
             if (err == error.MissingVisionWeights) {
@@ -3658,10 +4156,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             }
         }
     }
-    errdefer if (vision_ptr) |v| {
-        v.deinit();
-        sch.allocator.destroy(v);
-    };
 
     // The measured round-cost table (`round_cost.zig`) is keyed per (chip,
     // model, quant, OS build); restored here, written at request end.
@@ -3693,7 +4187,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // non-empty. The sidecar KIND is decided by its config CONTRACT: a
     // config declaring block_size + mask_token_id + target_layer_ids is a
     // DFlash block-drafter (any `*_assistant` family); anything else is refused.
-    var dflash_ptr: ?*DflashModel = null;
     if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         if (!drafter_mod.supportsDflash(xfm_ptr)) {
             log.err("DFlash assistant at {s} refused: {s} models have no DFlash2 drafter\n", .{ drafter_dir, params.config.model_type });
@@ -3705,27 +4198,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             log.err("Failed to load DFlash assistant at {s}: {s}\n", .{ drafter_dir, @errorName(err) });
             return err;
         };
+        txn.dflash_ptr = d;
         const bound = arch_load.bindDflash(sch.allocator, xfm_ptr, d, kv_quant_config, params.tok) catch |err| {
-            d.deinit();
-            sch.allocator.destroy(d);
             log.err("DFlash assistant at {s} is incompatible with target: {s}\n", .{ drafter_dir, @errorName(err) });
             return err;
         };
         if (!bound) {
-            d.deinit();
-            sch.allocator.destroy(d);
             log.err("--drafter: a DFlash2 assistant serves {s} only\n", .{arch_packs.dflash_targets_and});
             return error.DflashTargetMismatch;
         }
-        dflash_ptr = d;
         const wide_lane = dflash_mod.wideVerifyLaneAvailable();
         const block_cap = dflash_mod.blockCapForMachine(chip_mod.chipBrand());
         sch.drafter_block_size = dflash_mod.resolveBlockSize(d.config.block_size, wide_lane, block_cap.cap);
-        if (arch_load.dflashRowBounds(params.config, dflash_mod.drafter_min_depth, dflash_mod.drafter_max_depth, d.config.block_size) catch |err| {
-            d.deinit();
-            sch.allocator.destroy(d);
-            return err;
-        }) |rows| {
+        if (try arch_load.dflashRowBounds(params.config, dflash_mod.drafter_min_depth, dflash_mod.drafter_max_depth, d.config.block_size)) |rows| {
             sch.drafter_block_size = rows;
         }
         var cap_note_buf: [96]u8 = undefined;
@@ -3747,14 +4232,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         log.err("Drafter at {s} is not a DFlash assistant (its config lacks block_size, mask_token_id and target_layer_ids)\n", .{drafter_dir});
         return error.UnsupportedDrafter;
     }
-    errdefer if (dflash_ptr) |d| {
-        d.deinit();
-        sch.allocator.destroy(d);
-    };
 
     const mtp_cost_profile: mtp_mod.MtpCostProfile = .generic;
-    const aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
-    errdefer if (aux_head) |h| arch_load.freeHead(params.config, sch.allocator, h);
+    txn.aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
     arch_load.prepare(params.config, xfm_ptr);
     // The qwen4_exp in-checkpoint head's coarse rerank build: a
     // `requantizeRows` of the whole
@@ -3785,7 +4265,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 
     // With its weights and expert cache resident, a load on the ledger reads its budget, once, and fixes its chunk and
     // its arena in it.
-    try openLedger(params.config, xfm_ptr, engine_before, params.warmup_eager, if (vision_ptr) |v| if (v.tower) |*tw| tw else null else null);
+    try openLedger(params.config, xfm_ptr, txn.engine_before, params.warmup_eager, if (txn.vision_ptr) |v| if (v.tower) |*tw| tw else null else null);
 
     // Eager warmup: faults weight pages + compiles the decode-path kernels
     // on this thread's stream. ~600-900 ms at boot but the first user request
@@ -3795,19 +4275,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             params.config,
             generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile),
         ) else null;
-        try warmLoadWith(sch.io, sch.allocator, params.config, xfm_ptr, verify_cap, aux_head, kv_quant_config, if (pipelines) |*p| p else null);
+        try warmLoadWith(sch.io, sch.allocator, params.config, xfm_ptr, verify_cap, txn.aux_head, kv_quant_config, if (txn.pipelines) |*p| p else null);
     }
     settleLoadLatch(had_error_at_start);
     try bills.refuseLoadChunkBelowMin(params.config);
-    try sealLedger(params.config, xfm_ptr, engine_before);
+    try sealLedger(params.config, xfm_ptr, txn.engine_before);
 
     // A MERGED drafter has no `--drafter` to echo, so the reported path comes
     // from what was actually resolved — `drafter_loaded` and `drafter_path`
     // must not disagree about the same sidecar.
-    if (drafter_path_owned.len == 0 and drafter_dir.len > 0 and
-        dflash_ptr != null)
-    {
-        drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
+    if (txn.drafter_path_owned.len == 0 and drafter_dir.len > 0 and txn.dflash_ptr != null) {
+        txn.drafter_path_owned = try sch.allocator.dupe(u8, drafter_dir);
     }
 
     // ── Phase 05: install everything onto the LoadedModel entry, mark
@@ -3816,44 +4294,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     //    accounting; `state_cond.broadcast` (inside markReadyLocked) wakes
     //    any waiter blocked in ensureLoaded.
     //
-    //    Everything below this comment must be infallible — once we begin
-    //    assigning to `params.entry`, the per-ptr errdefers above would
-    //    double-free if we error-return. `drafter_path_owned` was alloc'd
-    //    up front for exactly this reason; `attachPrefixCache` declines a
-    //    tier it cannot bring up instead of failing.
+    //    Everything below this comment is infallible: `txn.commit(...)`
+    //    transfers ownership and disarms rollback cleanly; `attachPrefixCache`
+    //    declines a tier it cannot bring up instead of failing.
     const entry = params.entry;
-    entry.weights = weights_ptr;
-    entry.handle = arch_handle.adopt(xfm_ptr);
-    entry.vision_encoder = vision_ptr;
-    entry.dflash = dflash_ptr;
-    entry.drafter_block_size = sch.drafter_block_size;
-    entry.mtp = generate_mod.MtpHeadRef.fromModel(xfm_ptr, mtp_enabled, aux_head);
-    // Resolve the auto (0) cap here so every downstream reader of
-    // `lm.mtp_depth` (server log lines, slot params) sees the real value.
-    entry.mtp_depth = generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile);
-    xfm_ptr.spec.mtp_depth_free = generate_mod.Generator.mtpDepthCapFree(params.mtp_depth);
-    if (aux_head) |h| if (arch_load.headDepthCap(params.config, h)) |cap| {
-        entry.mtp_depth = @min(entry.mtp_depth, cap);
-        xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, cap);
-    };
-    // A round never drafts past the verify rows that stay byte-identical to serial decode.
-    const verify_drafts = generate_mod.Generator.mtpVerifyDraftsMax(params.config);
-    entry.mtp_depth = @min(entry.mtp_depth, verify_drafts);
-    xfm_ptr.spec.mtp_depth_free = @min(xfm_ptr.spec.mtp_depth_free, verify_drafts);
-    if (entry.mtp != null and !arch_config.fact(params.config, "no_mtp_head")) log.info("[mtp] depth range {d}..{d} ({s})\n", .{
-        depth_bounds.floorFor(depth_bounds.active, entry.mtp_depth),
-        entry.mtp_depth,
-        if (depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
+    txn.commit(.{
+        .entry = entry,
+        .tok = params.tok,
+        .chat_config = params.chat_config,
+        .drafter_block_size = sch.drafter_block_size,
+        .mtp_enabled = mtp_enabled,
+        .mtp_depth = params.mtp_depth,
+        .mtp_cost_profile = mtp_cost_profile,
     });
-    entry.drafter_path = drafter_path_owned;
-    drafter_path_owned = &[_]u8{}; // disarm the errdefer
-    // Transfer ownership of the heap-allocated CPU state from `params` to
-    // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
-    // walks them in the same `*X` pointer form they came in.
-    entry.releaseRetainedCpuState();
-    entry.config = params.config;
-    entry.tokenizer = params.tok;
-    entry.chat_config = params.chat_config;
     attachPrefixCache(sch.allocator, sch.io, entry, .{
         .capacity = params.prefix_cache_capacity,
         .ram_enabled = params.prefix_cache_ram_enabled,
@@ -5604,4 +6057,317 @@ test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memo
     try testing.expectEqualDeep(plan_direct, plan_fast);
     const pack_direct = try inspectStreamingPack(io, a, &cfg, root, 0);
     try testing.expectEqualDeep(pack_direct, pack_from_geom);
+}
+
+test "LoadTransaction: deterministic rollback order, manifest preservation before settle, and commit disarmament" {
+    const cooler_pipelines = @import("arch/cooler_pipelines.zig");
+    const manifest = @import("pipeline_manifest.zig");
+    const registry = mlx.engine.pipeline_registry;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const prev_hook = cooler_pipelines.root_hook;
+    cooler_pipelines.root_hook = tmp.dir;
+    defer cooler_pipelines.root_hook = prev_hook;
+    defer cooler_pipelines.modelUnloaded();
+    registry.resetForTest();
+    defer registry.resetForTest();
+
+    const key_a: manifest.Key = .{ .scope = @splat('a'), .build = @splat('1') };
+    try manifest.write(a, io, tmp.dir, key_a, &.{});
+
+    // Establish an already-resident Cooler model A with published manifest key_a.
+    {
+        var plan_a = cooler_pipelines.begin(a, io, tmp.dir, "", key_a, 0);
+        defer plan_a.deinit();
+        _ = plan_a.settle();
+        plan_a.store();
+    }
+    try testing.expectEqual(key_a, cooler_pipelines.writtenKey().?);
+    try testing.expect(cooler_pipelines.settledScope() != null);
+
+    // 1a. Failed Cooler load BEFORE settlePipelines (own_load == true, cooler_manifest_settled == false):
+    //     - runs deterministic reverse rollback order
+    //     - frees expert_source_dir and drafter_path_owned cleanly
+    //     - preserves resident model A's writtenKey() and settledScope()!
+    {
+        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        defer cfg.deinit(a);
+        var trace: LoadTransaction.RollbackTrace = .{};
+        var txn = LoadTransaction.init(a, &cfg, true);
+        txn.rollback_trace = &trace;
+        txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = @splat('b'), .build = @splat('2') }, 0);
+        cfg.expert_source_dir = try a.dupe(u8, "/tmp/test-src");
+        txn.expert_source_assigned = true;
+        txn.drafter_path_owned = try a.dupe(u8, "/tmp/test-drafter");
+
+        try testing.expect(!txn.cooler_manifest_settled);
+        txn.rollback();
+
+        try testing.expectEqualSlices(LoadTransaction.RollbackStep, &.{
+            .pipelines,
+            .cooler_abort,
+            .expert_source_dir,
+            .drafter_path,
+            .static_bill,
+        }, trace.slice());
+        try testing.expect(txn.pipelines == null);
+        try testing.expect(cfg.expert_source_dir == null);
+        try testing.expectEqual(@as(usize, 0), txn.drafter_path_owned.len);
+        try testing.expect(cooler_pipelines.writtenKey() != null);
+        try testing.expectEqual(key_a, cooler_pipelines.writtenKey().?);
+        try testing.expect(cooler_pipelines.settledScope() != null);
+
+        // Idempotent second rollback does nothing.
+        const len_after = trace.len;
+        txn.rollback();
+        try testing.expectEqual(len_after, trace.len);
+    }
+
+    // 1b. Failed non-Cooler load with lowered MLX pool cap (own_load == false, pool_capped == true):
+    //     - runs pool_cap unloadModel before freeing expert_source_dir, drafter_path, and closing static_bill
+    //     - leaves resident Cooler model A's manifest untouched.
+    {
+        var cfg: ModelConfig = .{ .model_type = "qwen4_exp" };
+        defer cfg.deinit(a);
+        var trace: LoadTransaction.RollbackTrace = .{};
+        var txn = LoadTransaction.init(a, &cfg, false);
+        txn.rollback_trace = &trace;
+        txn.pool_capped = true;
+        cfg.expert_source_dir = try a.dupe(u8, "/tmp/test-mlx-src");
+        txn.expert_source_assigned = true;
+        txn.drafter_path_owned = try a.dupe(u8, "/tmp/test-mlx-drafter");
+
+        txn.rollback();
+
+        try testing.expectEqualSlices(LoadTransaction.RollbackStep, &.{
+            .pool_cap,
+            .expert_source_dir,
+            .drafter_path,
+            .static_bill,
+        }, trace.slice());
+        try testing.expect(!txn.pool_capped);
+        try testing.expect(cfg.expert_source_dir == null);
+        try testing.expectEqual(@as(usize, 0), txn.drafter_path_owned.len);
+        try testing.expect(cooler_pipelines.writtenKey() != null);
+        try testing.expectEqual(key_a, cooler_pipelines.writtenKey().?);
+    }
+
+    // 2. Failed load AFTER settlePipelines (cooler_manifest_settled == true):
+    //    - clears settled manifest state via abortFailedLoad(config, true).
+    {
+        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        defer cfg.deinit(a);
+        var txn = LoadTransaction.init(a, &cfg, true);
+        txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", .{ .scope = @splat('c'), .build = @splat('3') }, 0);
+        txn.settlePipelines();
+        try testing.expect(txn.cooler_manifest_settled);
+        txn.rollback();
+
+        try testing.expect(txn.pipelines == null);
+        try testing.expect(cooler_pipelines.writtenKey() == null);
+        try testing.expect(cooler_pipelines.settledScope() == null);
+    }
+
+    // 3. Commit transfers ownership onto LoadedModel, closes transient pipelines, and disarms rollback.
+    {
+        var reg = try ModelRegistry.init(a, io, null, 3, 0, null);
+        defer reg.deinit();
+        const entry = try reg.registerStub("txn-test", "/tmp/txn-test", 1);
+        const cpu = try stubCpuState(a, .{ .model_type = "hy_v4_flash" });
+        const key_c: manifest.Key = .{ .scope = @splat('d'), .build = @splat('4') };
+
+        var trace: LoadTransaction.RollbackTrace = .{};
+        var txn = LoadTransaction.init(a, cpu.config, true);
+        txn.rollback_trace = &trace;
+        txn.pipelines = cooler_pipelines.begin(a, io, tmp.dir, "", key_c, 0);
+        txn.settlePipelines();
+        txn.pipelines.?.store();
+        cpu.config.expert_source_dir = try a.dupe(u8, "/tmp/committed-src");
+        txn.expert_source_assigned = true;
+        txn.drafter_path_owned = try a.dupe(u8, "/tmp/committed-drafter");
+        txn.pool_capped = true;
+
+        txn.commit(.{
+            .entry = entry,
+            .tok = cpu.tok,
+            .chat_config = cpu.chat_config,
+            .drafter_block_size = 8,
+            .mtp_enabled = false,
+            .mtp_depth = 0,
+            .mtp_cost_profile = .generic,
+        });
+
+        try testing.expect(txn.committed);
+        try testing.expect(txn.pipelines == null);
+        try testing.expect(cooler_pipelines.activeManifestKey() == null);
+        try testing.expectEqual(key_c, cooler_pipelines.writtenKey().?);
+        try testing.expectEqualStrings("/tmp/committed-drafter", entry.drafter_path);
+        try testing.expectEqualStrings("/tmp/committed-src", entry.config.?.expert_source_dir.?);
+
+        // Post-commit rollback must be completely disarmed!
+        txn.rollback();
+        try testing.expectEqual(@as(usize, 0), trace.len);
+        try testing.expectEqualStrings("/tmp/committed-drafter", entry.drafter_path);
+        try testing.expectEqualStrings("/tmp/committed-src", entry.config.?.expert_source_dir.?);
+        try testing.expectEqual(key_c, cooler_pipelines.writtenKey().?);
+    }
+}
+
+test "ScopedMtpOverride: restores original overrides.mtp on normal exit and on early error" {
+    const Helper = struct {
+        fn run(cfg: *ModelConfig, resolved_on: bool, fail: bool) !bool {
+            const scope = ScopedMtpOverride.enter(cfg, resolved_on);
+            defer scope.end();
+            const seen = cfg.overrides.mtp.?;
+            if (fail) return error.SimulatedLoadFailure;
+            return seen;
+        }
+    };
+    for ([_]?bool{ null, true, false }) |orig| {
+        for ([_]bool{ false, true }) |resolved| {
+            var cfg: ModelConfig = .{};
+            cfg.overrides.mtp = orig;
+            try testing.expectEqual(resolved, try Helper.run(&cfg, resolved, false));
+            try testing.expectEqual(orig, cfg.overrides.mtp);
+
+            try testing.expectError(error.SimulatedLoadFailure, Helper.run(&cfg, resolved, true));
+            try testing.expectEqual(orig, cfg.overrides.mtp);
+        }
+    }
+}
+
+test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD MTP refusal, and single-pass catalog reuse" {
+    try test_note.needArchs(&.{"qwen4"});
+    const a = testing.allocator;
+    const io = testing.io;
+
+    // 1. Conflicting budget settings refused with recorded text.
+    {
+        var cfg: ModelConfig = .{ .model_type = "qwen4_exp" };
+        cfg.overrides.budget_settings_conflict = true;
+        var rbuf: [640]u8 = undefined;
+        var rlen: usize = 0;
+        try testing.expectError(error.ConflictingBudgetSettings, resolveBudgetChecked(&cfg, 0, 0, &rbuf, &rlen));
+        try testing.expectEqualStrings(bills.budget_settings_conflict_msg, rbuf[0..rlen]);
+    }
+
+    // 2. Shared streaming solver on a tiny 2-shard checkpoint: KLD refuses explicit --mtp, and both
+    //    serve + kld profiles plan cleanly with ZERO redundant catalog opens!
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const writeShard = struct {
+        fn w(dir: std.Io.Dir, name: []const u8, hdr: []const u8, payload_len: usize) !void {
+            const buf = try a.alloc(u8, 8 + hdr.len + payload_len);
+            defer a.free(buf);
+            @memset(buf, 0);
+            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+            @memcpy(buf[8..][0..hdr.len], hdr);
+            try dir.writeFile(io, .{ .sub_path = name, .data = buf });
+        }
+    }.w;
+    try writeShard(tmp.dir, "trunk.safetensors",
+        \\{"model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[512,1024],"data_offsets":[0,1048576]},
+        \\"model.language_model.norm.weight":{"dtype":"BF16","shape":[512,1024],"data_offsets":[1048576,2097152]}}
+    , 2097152);
+    try writeShard(tmp.dir, "experts.safetensors",
+        \\{"model.language_model.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[4,64,64],"data_offsets":[0,32768]},
+        \\"model.language_model.layers.0.mlp.experts.down_proj":{"dtype":"BF16","shape":[4,64,32],"data_offsets":[32768,49152]},
+        \\"model.language_model.layers.1.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[4,64,64],"data_offsets":[49152,81920]},
+        \\"model.language_model.layers.1.mlp.experts.down_proj":{"dtype":"BF16","shape":[4,64,32],"data_offsets":[81920,98304]}}
+    , 98304);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{
+        \\"model.language_model.embed_tokens.weight":"trunk.safetensors",
+        \\"model.language_model.norm.weight":"trunk.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.gate_up_proj":"experts.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.down_proj":"experts.safetensors",
+        \\"model.language_model.layers.1.mlp.experts.gate_up_proj":"experts.safetensors",
+        \\"model.language_model.layers.1.mlp.experts.down_proj":"experts.safetensors"
+        \\}}
+        ,
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const base_cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 2,
+        .hidden_size = 64,
+        .moe_intermediate_size = 32,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 16,
+        .vocab_size = 512,
+    };
+
+    var cat_scope: LoadCatalogScope = .{};
+    cat_scope.enter(io, a, root, &base_cfg, null);
+    defer cat_scope.deinit();
+    try testing.expect(cat_scope.active != null);
+    const opens0 = catalog_mod.open_count.load(.monotonic);
+    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+
+    // KLD profile refuses explicit --mtp under streaming.
+    {
+        var cfg = base_cfg;
+        defer cfg.deinit(a);
+        const checked = try resolveBudgetChecked(&cfg, 160, 0, null, null);
+        try testing.expect(checked.streamed);
+        var settle: bills.SettleBudget = .{};
+        try testing.expectError(error.ExpertStreamingMtpUnsupported, resolveStreamingBudgetPlan(io, a, .{
+            .profile = .kld,
+            .model_dir = root,
+            .config = &cfg,
+            .catalog = cat_scope.active,
+            .budget = checked.budget,
+            .mtp_flag = true,
+            .settle_budget = &settle,
+        }));
+    }
+
+    // Both KLD (.total_memory) and serve (.weights_only) succeed using the scoped catalog with 0 extra opens!
+    {
+        var cfg_kld = base_cfg;
+        defer cfg_kld.deinit(a);
+        const checked = try resolveBudgetChecked(&cfg_kld, 160, 0, null, null);
+        var settle: bills.SettleBudget = .{};
+        const rs = try resolveStreamingBudgetPlan(io, a, .{
+            .profile = .kld,
+            .model_dir = root,
+            .config = &cfg_kld,
+            .catalog = cat_scope.active,
+            .budget = checked.budget,
+            .settle_budget = &settle,
+        });
+        try testing.expect(cfg_kld.expert_streaming);
+        try testing.expectEqual(@as(u32, 160), cfg_kld.expert_memory_budget_tenths);
+        try testing.expect(rs.expert_source_assigned);
+        try testing.expectEqualStrings(root, cfg_kld.expert_source_dir.?);
+    }
+    {
+        var cfg_serve = base_cfg;
+        defer cfg_serve.deinit(a);
+        const checked = try resolveBudgetChecked(&cfg_serve, 0, 16 << 30, null, null);
+        var settle: bills.SettleBudget = .{};
+        const rs = try resolveStreamingBudgetPlan(io, a, .{
+            .profile = .serve,
+            .model_dir = root,
+            .config = &cfg_serve,
+            .catalog = cat_scope.active,
+            .budget = checked.budget,
+            .settle_budget = &settle,
+        });
+        try testing.expect(cfg_serve.expert_streaming);
+        try testing.expect(rs.resident_bytes > 0);
+        try testing.expect(rs.expert_source_assigned);
+    }
+    try testing.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
+    try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
 }
