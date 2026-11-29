@@ -314,7 +314,8 @@ pub fn pointBudget(
     }
     const with = self.entryBytesAt(kv_entries, kv_target, kept[0..n], ring_srcs, spec_bytes);
     if (with > self.max_bytes) return 0;
-    return self.max_bytes - (with - pts);
+    const billed_pts = if (n > self.ssm_max_per_entry) pts * self.ssm_max_per_entry / n else pts;
+    return self.max_bytes -| (with -| billed_pts);
 }
 
 /// What `cp`'s file occupies: whole, or with a split tier its fixed arrays and the rows past its last whole span.
@@ -346,7 +347,7 @@ pub fn entryBytesAt(
             tensors += 1;
         }
     }
-    const chunks: u64 = (@as(u64, p) + self.chunk_tokens - 1) / self.chunk_tokens;
+    const chunks: u64 = if (self.chunk_tokens > 0) (@as(u64, p) + self.chunk_tokens - 1) / self.chunk_tokens else 0;
     var total: u64 = @as(u64, p) * (row + 4) + chunks * (FILE_OVERHEAD_BYTES + tensors * TENSOR_OVERHEAD_BYTES) + FILE_OVERHEAD_BYTES + extra;
     var cp_bytes: u64 = 0;
     var cp_count: u64 = 0;
@@ -818,6 +819,7 @@ pub fn fullPrefixEntryId(
         if (e.tokens.len < tokens.len) continue;
         if (!std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) continue;
         if (e.kv_len < target) continue;
+        if (self.chunk_tokens == 0) continue;
         const want: usize = (@as(usize, e.kv_len) + self.chunk_tokens - 1) / self.chunk_tokens;
         if (e.chunk_bytes.len < want) continue;
         var whole = true;
@@ -858,10 +860,12 @@ pub fn appendSsmOnly(
     const rings = try self.persistRings(e.id, dir_rel, e.quant, e.rings, ring_srcs, &written_bytes, s);
     errdefer self.allocator.free(rings);
     const qsa_res = try self.persistQsaHistory(dir_rel, ssm_checkpoints, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.kv_len, s, .{ .id = e.id, .own = e.qsa_segs, .own_inherited = e.qsa_segs_inherited });
+    errdefer self.allocator.free(qsa_res.segs);
     e.qsa_segs = qsa_res.segs;
     e.qsa_segs_inherited = qsa_res.segs_inherited;
 
     var spec_rewritten = false;
+    errdefer if (spec_rewritten) self.allocator.free(e.spec_segs);
     if (specWorkPending(e, dflash_snap, mtp_snap)) {
         const prev: SegPrev = .{ .id = e.id, .own = e.spec_segs, .own_inherited = e.spec_segs_inherited };
         if (self.writeSpecSidecar(dir_rel, dflash_snap, mtp_snap, s, prev)) |spec_res| {
@@ -1024,7 +1028,16 @@ pub fn writeSegments(
     var n: u32 = if (span > 0 and rows > 0) (rows - 1) / span else 0;
     for (list.items) |*t| {
         const g = growthOf(t.key, ratio) orelse continue;
-        if (span % g.div != 0 or mlx.getShape(t.arr)[g.axis] < @as(c_int, @intCast(@as(u64, n) * span / g.div))) n = 0;
+        const sh = mlx.getShape(t.arr);
+        if (g.div == 0 or g.axis >= sh.len or span % g.div != 0) {
+            n = 0;
+            continue;
+        }
+        const need = std.math.cast(c_int, @as(u64, n) * span / g.div) orelse {
+            n = 0;
+            continue;
+        };
+        if (sh[g.axis] < need) n = 0;
     }
     var segs = std.ArrayList(SideSeg).empty;
     errdefer segs.deinit(self.allocator);
@@ -1823,7 +1836,9 @@ pub fn encodePoint(
             const grows = growable(divs, span, li, arr);
             const cut = grown_k > 0 and grows;
             const from: usize = if (cut) @as(usize, grown_k) * span / divs[li] else 0;
-            if (arr.ctx != null and !skip_qsa and !(cut and from == @as(usize, @intCast(mlx.getShape(arr)[0])))) {
+            const total_rows: usize = if (cut) @intCast(mlx.getShape(arr)[0]) else 0;
+            if (cut and from > total_rows) return error.DiskCacheCorruptSsm;
+            if (arr.ctx != null and !skip_qsa and !(cut and from == total_rows)) {
                 const key = try std.fmt.allocPrint(self.allocator, "l{d}." ++ name, .{li});
                 errdefer self.allocator.free(key);
                 // The list owns every handle it holds, so a borrowed checkpoint handle is retained first.
@@ -2297,9 +2312,10 @@ pub fn linkInheritedSegments(self: *DiskTier, d: ChunkDonor, id: u64, cps: ?[]co
     }
     const limit = @min(@min(lean, @as(u32, @intCast(donor.grown.len))), @min(d.shared, kv_target) / g.span);
     if (limit <= from) return;
+    var linked: u32 = 0;
     errdefer {
         var j: u32 = from + 1;
-        while (j <= out.items.len) : (j += 1) self.unlinkSegment(id, j);
+        while (j <= from + linked) : (j += 1) self.unlinkSegment(id, j);
         out.shrinkRetainingCapacity(from);
     }
     var j: u32 = from + 1;
@@ -2310,6 +2326,7 @@ pub fn linkInheritedSegments(self: *DiskTier, d: ChunkDonor, id: u64, cps: ?[]co
         const new_abs = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/g{d:0>5}.safetensors", .{ self.root, id, j });
         defer self.allocator.free(new_abs);
         try self.fs.hardLink(old_abs, new_abs);
+        linked += 1;
         try out.append(self.allocator, donor.grown[j - 1]);
     }
     if (out.items.len > from) log.info("  [disk-cache] segment share: e{d} inherits {d} row segments from e{d} by hard link\n", .{ id, out.items.len - from, d.id });
@@ -2377,7 +2394,8 @@ pub fn bequeathPoint(self: *DiskTier, idx: usize) void {
 /// the same row segments on a split tier, and on a QSA record the same history segments?
 pub fn sameRowsBelow(self: *DiskTier, a: *const IndexEntry, b: *const IndexEntry, p: u32) bool {
     if (!self.points_hold_state or a.chunk_bytes.len > 0 or b.chunk_bytes.len > 0) {
-        const n_chunks = (p + self.chunk_tokens - 1) / self.chunk_tokens;
+        if (self.chunk_tokens == 0) return false;
+        const n_chunks: usize = @intCast((@as(u64, p) + self.chunk_tokens - 1) / self.chunk_tokens);
         if (a.chunk_bytes.len < n_chunks or b.chunk_bytes.len < n_chunks) return false;
         for (0..n_chunks) |i| {
             var pa: [1024]u8 = undefined;
@@ -2416,10 +2434,12 @@ pub fn sameRowsBelow(self: *DiskTier, a: *const IndexEntry, b: *const IndexEntry
 /// Hard-link entry `from`'s point at `pos` into entry `heir_idx` and list it there, billed to it.
 pub fn linkPointInto(self: *DiskTier, from: u64, heir_idx: usize, pos: u32, bytes: u64) !void {
     const heir = &self.entries.items[heir_idx];
+    if (std.mem.indexOfScalar(u32, heir.ssm_positions, pos) != null) return error.PointAlreadyListed;
     var ab: [std.fs.max_path_bytes]u8 = undefined;
     var nb: [std.fs.max_path_bytes]u8 = undefined;
     const old_abs = try std.fmt.bufPrint(&ab, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, from, pos });
     const new_abs = try std.fmt.bufPrint(&nb, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, heir.id, pos });
+    if (self.writer) |w| if (w.isPending(old_abs)) return error.PointNotLanded;
     if (self.fs.size(old_abs) != bytes) return error.PointNotLanded;
     try self.fs.hardLink(old_abs, new_abs);
     errdefer self.fs.deleteFile(new_abs);

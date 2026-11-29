@@ -193,7 +193,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
 - **A new entry inherits row segments from the entry holding the most** (`segmentDonor`, `linkInheritedSegments`, SSD-first
   or a writer; not the chunk donor, which may be a later turn that crossed no grid point and holds none): the segments
   whose whole span lies inside the prefix donor and heir share, which a point of the commit leans on,
-  are hard-linked (rows are append-only, so the bytes are the heir's own), and the heir writes the rest. The first
+  are hard-linked (rows are append-only, so the bytes are the heir's own; a failed append unwinds every link it made), and the heir writes the rest. The first
   `inherited_grown` of its `grown` list (the manifest's `grown.inherited`) are billed by the donor, like
   `inherited_chunks`; the filesystem is the refcount (`nlink`), so evicting either entry frees only the last link and a
   scan bills an inode once. `entryBytesAt` still assumes none is shared. A turn that drops its predecessor's thinking

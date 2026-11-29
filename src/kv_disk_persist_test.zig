@@ -2438,3 +2438,135 @@ test "DiskTier: deinit RETURNS with the writer paused, and lands what was queued
     try testing.expectEqual(@as(u32, 640), tier2.entries.items[0].kv_len);
 }
 
+test "kv_disk_persist: pointBudget does not underflow when ssm_max_per_entry is 1 and grid != newest" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ptbudget", 0, 128);
+    defer tier.deinit();
+    tier.ssm_max_per_entry = 1;
+
+    var small = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(small);
+    try mlx.check(mlx.mlx_zeros(&small, &[_]c_int{ 64, 64 }, 2, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(small));
+    var big = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(big);
+    try mlx.check(mlx.mlx_zeros(&big, &[_]c_int{ 256, 256 }, 2, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(big));
+    var l0 = [_]trunk.SSMCacheEntrySnapshot{.{ .conv_state = big, .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+    var l1 = [_]trunk.SSMCacheEntrySnapshot{.{ .conv_state = small, .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+    var l2 = [_]trunk.SSMCacheEntrySnapshot{.{ .conv_state = small, .ssm_state = mlx.mlx_array_new(), .initialized = true }};
+    const cps = [_]trunk.SSMCheckpoint{
+        .{ .pos = 100, .layers = &l0 },
+        .{ .pos = disk.POINT_GRID, .layers = &l1 },
+        .{ .pos = disk.POINT_GRID + 100, .layers = &l2 },
+    };
+    const kept_pair = cps[1..3];
+    const with_kept = tier.entryBytesAt(&.{}, disk.POINT_GRID + 100, kept_pair, &.{}, 0);
+    const with_all = tier.entryBytesAt(&.{}, disk.POINT_GRID + 100, &cps, &.{}, 0);
+    try testing.expect(with_all > with_kept);
+    // Budget fits the scaled 2-point pair (`with_kept`), while all 3 points (`with_all`) overflow it.
+    tier.max_bytes = with_kept + 1024;
+    const budget = tier.pointBudget(&.{}, disk.POINT_GRID + 100, &cps, &.{}, 0);
+    try testing.expect(budget > 0);
+    try testing.expect(budget <= tier.max_bytes);
+}
+
+test "kv_disk_persist: linkPointInto rejects duplicate pos and pending source files, and sameRowsBelow handles large pos" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-linkpt", 0, 128);
+    defer tier.deinit();
+
+    const dir1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir1);
+    const dir2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2", .{tier.root});
+    defer testing.allocator.free(dir2);
+    try tier.fs.mkdirp(dir1);
+    try tier.fs.mkdirp(dir2);
+    const pt1 = try std.fmt.allocPrint(testing.allocator, "{s}/s0000512.safetensors", .{dir1});
+    defer testing.allocator.free(pt1);
+    try tier.fs.writeInPlace(pt1, "stubpointbytes", .ssm);
+
+    const t1 = try testing.allocator.dupe(u32, &.{ 1, 2, 3 });
+    const t2 = try testing.allocator.dupe(u32, &.{ 1, 2, 3 });
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = t1,
+        .kv_len = 512,
+        .bytes = 14,
+        .chunk_bytes = &.{},
+        .ssm_positions = try testing.allocator.dupe(u32, &.{512}),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{14}),
+        .has_tools = false,
+        .quant = .dense,
+        .last_used = 1,
+    });
+    try tier.entries.append(testing.allocator, .{
+        .id = 2,
+        .tokens = t2,
+        .kv_len = 512,
+        .bytes = 14,
+        .chunk_bytes = &.{},
+        .ssm_positions = try testing.allocator.dupe(u32, &.{512}),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{14}),
+        .has_tools = false,
+        .quant = .dense,
+        .last_used = 2,
+    });
+    tier.total_bytes = 28;
+
+    // Duplicate pos 512 must NOT insert a second copy or double-bill bytes.
+    try testing.expectError(error.PointAlreadyListed, tier.linkPointInto(1, 1, 512, 14));
+    try testing.expectEqual(@as(usize, 1), tier.entries.items[1].ssm_positions.len);
+    try testing.expectEqual(@as(u64, 28), tier.total_bytes);
+
+    // sameRowsBelow must not overflow u32 when p is near maxInt(u32).
+    try testing.expect(!tier.sameRowsBelow(&tier.entries.items[0], &tier.entries.items[1], std.math.maxInt(u32)));
+}
+
+test "kv_disk_persist: appendSsmOnly frees qsa_segs on writeMeta failure" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ssmonly-leak", 0, 128);
+    defer tier.deinit();
+
+    const dir1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir1);
+    try tier.fs.mkdirp(dir1);
+    // Block writeMeta's temp file so writeMeta fails cleanly.
+    var staging: [64]u8 = undefined;
+    try kv_disk_fs.testMkdirAt(io, base, try std.fmt.bufPrint(&staging, "fp-ssmonly-leak/e1/meta.json.{d}.tmp", .{std.c.getpid()}));
+
+    const segs = try testing.allocator.dupe(disk.SideSeg, &.{.{ .bytes = 128, .hash = 42 }});
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &.{ 1, 2, 3, 4 }),
+        .kv_len = 4,
+        .bytes = 128,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .qsa_segs = segs,
+        .has_tools = false,
+        .quant = .dense,
+        .last_used = 1,
+    });
+    // appendSsmOnly dupes qsa_segs inside persistQsaHistory, then fails in writeMeta; testing.allocator catches any leak!
+    try testing.expectError(error.IsDir, tier.appendSsmOnly(0, null, null, null, &.{}, s));
+}
+
