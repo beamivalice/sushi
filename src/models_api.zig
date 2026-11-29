@@ -899,7 +899,7 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
         .mtp_depth_source = if (mtp_depth_bounds.active.explicit()) "--mtp-min-depth/--mtp-max-depth" else "default",
         .mtp_adaptive = mtp_depth_bounds.active.adaptive(generate_mod.Generator.mtpAdaptiveEnabled()),
         .max_mtp_ctx = generate_mod.max_mtp_ctx,
-        .drafter = if (lm.dflash != null) "dflash" else "none",
+        .drafter = drafterPropsName(if (lm.mtp) |head| head.kind() else null, lm.dflash != null),
         .max_concurrent = config.max_concurrent,
         .max_kv_tokens = config.max_kv_tokens,
         .reserved_tokens = lm.reserved_tokens.load(.monotonic),
@@ -916,6 +916,21 @@ fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
             .encode_bytes = config.expert_vision_encode_bytes,
         },
     };
+}
+
+/// `/props` `settings.drafter`: the arch's own drafter when the loaded head is one (`dspark`, `dfly2`, `dflash2`),
+/// `dflash` for a loaded DFlash drafter, else `none`. An MTP head is `settings.mtp`'s to describe.
+fn drafterPropsName(head: ?@import("spec_types.zig").Kind, dflash: bool) []const u8 {
+    if (head) |kind| if (kind != .mtp) return @tagName(kind);
+    return if (dflash) "dflash" else "none";
+}
+
+test "/props names the drafter a load drafts with: the arch's own for a DSpark or DFly2 head, none for an MTP head" {
+    try testing.expectEqualStrings("dfly2", drafterPropsName(.dfly2, false));
+    try testing.expectEqualStrings("dspark", drafterPropsName(.dspark, false));
+    try testing.expectEqualStrings("none", drafterPropsName(.mtp, false));
+    try testing.expectEqualStrings("dflash", drafterPropsName(null, true));
+    try testing.expectEqualStrings("none", drafterPropsName(null, false));
 }
 
 fn js(s: []const u8) json_text.Str {
@@ -992,10 +1007,10 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
 
     // The allocators' counters (MLX's and the engine's), their reclaimable pools and their peaks.
     const cache_mem = gpu_mem.cacheBytes();
-    const peak_mem = gpu_mem.peakBytes();
     const memory = try memoryLedger(allocator, config);
     defer allocator.free(memory.json);
     const active_mem = memory.active orelse gpu_mem.activeBytes();
+    const peak_mem = memory.peak orelse gpu_mem.peakBytes();
 
     // Free system RAM — same calc as the model-load pre-flight, so the app's
     // "Free RAM" line stays in lockstep with what gates a load.
@@ -1029,16 +1044,17 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     try sendResponse(stream, "200 OK", "application/json", body);
 }
 
-/// A load on the ledger's `memory.ledger` fragment, and its `active_bytes`: the ledger's sum. Empty and null for any
-/// other load, whose `active_bytes` is the allocators' reading.
-fn memoryLedger(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) !struct { json: []u8, active: ?u64 } {
-    const l = config.static_ledger orelse return .{ .json = try allocator.dupe(u8, ""), .active = null };
+/// A load on the ledger's `memory.ledger` fragment, its `active_bytes` (the ledger's sum) and its `peak_bytes` (the
+/// most that sum has been): one quantity. Empty and null for any other load, whose two are the allocators' readings.
+fn memoryLedger(allocator: std.mem.Allocator, config: *const model_mod.ModelConfig) !struct { json: []u8, active: ?u64, peak: ?u64 } {
+    const l = config.static_ledger orelse return .{ .json = try allocator.dupe(u8, ""), .active = null, .peak = null };
     const s = l.snapshot();
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
     try out.writer.writeAll(",\"ledger\":");
     try @import("ledger.zig").writeJson(s, &out.writer);
-    return .{ .json = try out.toOwnedSlice(), .active = s.committed };
+    // Read after the snapshot, so never under its sum.
+    return .{ .json = try out.toOwnedSlice(), .active = s.committed, .peak = l.peak() };
 }
 
 test "a load on the ledger's /props shows each line, the budget and what is committed, and its active_bytes is their sum" {
@@ -1052,6 +1068,15 @@ test "a load on the ledger's /props shows each line, the budget and what is comm
     const memory = try memoryLedger(testing.allocator, &config);
     defer testing.allocator.free(memory.json);
     try testing.expectEqual(@as(?u64, 8156), memory.active);
+    try testing.expectEqual(@as(?u64, 8156), memory.peak);
+    // A request's state came and went: the peak is the most the lines summed to, never the allocators' reading
+    // beside the ledger's sum.
+    try l.reserve(.state, 1500, null);
+    l.release(.state, 1500);
+    const after = try memoryLedger(testing.allocator, &config);
+    defer testing.allocator.free(after.json);
+    try testing.expectEqual(@as(?u64, 8156), after.active);
+    try testing.expectEqual(@as(?u64, 9656), after.peak);
     const body = try renderPropsBody(testing.allocator, &config, "4096", memory.active.?, 0, 0, 0, 0, 0, memory.json, "");
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
@@ -1072,6 +1097,19 @@ test "a load on the ledger's /props shows each line, the budget and what is comm
     defer testing.allocator.free(none.json);
     try testing.expectEqualStrings("", none.json);
     try testing.expectEqual(@as(?u64, null), none.active);
+    try testing.expectEqual(@as(?u64, null), none.peak);
+}
+
+test "/props total_slots is the rows the load serves at once" {
+    var config = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
+    for ([_]u32{ 1, 4 }) |rows| {
+        config.max_concurrent = rows;
+        const body = try renderPropsBody(testing.allocator, &config, "4096", 0, 0, 0, 0, 0, 0, "", "");
+        defer testing.allocator.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        try testing.expectEqual(@as(i64, rows), parsed.value.object.get("total_slots").?.integer);
+    }
 }
 
 /// Memory-only `/props` for a boot with no default chat model (headless

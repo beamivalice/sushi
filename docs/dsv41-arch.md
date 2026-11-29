@@ -205,7 +205,10 @@ mixes, sinks and the gate bias f32. Each backbone layer sits in its own shard (~
 A DeepSeek load ends with one line from `src/load_clock.zig`, each phase timed where it runs:
 `[load] headers A ms, read B ms (X GB, Y GB/s), build C ms, pipelines D ms (compiled M), warm forwards E ms, wired F ms,
 expert cache G ms, other H ms, total T ms`. The build includes its view evals; the warm forwards include MLX's own
-kernel compiles (MLX's side cannot be timed from outside); `other` is what the phases leave uncounted.
+kernel compiles (MLX's side cannot be timed from outside); `other` is what the phases leave uncounted. A phase that
+holds others is charged what they were not (`load_clock.outer`): the build less an arch's kernel warm and a resident
+pack's expert read inside it (`expert cache`), and the whole of the load's warm (`warmLoadWith`) less the arch's own,
+so a millisecond is in one phase and `other` is the load's bookkeeping alone.
 
 One run, M5 Max, AC, STQ 1.75bpw, `sushi bench --model <pack> --code-only --rungs 4k --tokens 64 --ssd-budget-gb 108
 --ctx-size 1000000 --max-tokens 128000 --log-level debug` under `taskpolicy -a` and the GPU lock, fans max, on 7c239177

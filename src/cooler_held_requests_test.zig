@@ -1276,7 +1276,13 @@ fn groupedAfterPrefill(sv: *Served, long: []const u32, mtp: bool) !void {
     if (!@import("bills.zig").ledgerArch(sv.entry.config.?)) {
         try testing.expect((mlx.engine.poolLimit() orelse uncapped) < uncapped);
     }
-    try scheduler.runDecodeTick(sch, slots[0..2]);
+    var gauges = @import("metrics.zig").Metrics.init();
+    sch.metrics = &gauges;
+    const ticked = scheduler.runDecodeTick(sch, slots[0..2]);
+    sch.metrics = null;
+    try ticked;
+    // Two plain rows are one joined forward, and the gauge says so from where it was dispatched.
+    if (!mtp) try testing.expectEqual(@as(u64, 2), gauges.batched_group_size.load());
     // A grouped tick is a narrow forward: the prefill's cap is lifted for it, as for a one-request step.
     try testing.expectEqual(uncapped, mlx.engine.poolLimit() orelse uncapped);
     while (true) {

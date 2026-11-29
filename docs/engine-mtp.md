@@ -121,7 +121,8 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   `model_load.mtpDefaultOffUnderStreaming`) unless it is a Sushi EXL3 Qwen pack, which keeps it. The load-time bill prices the
   head's KV whenever it runs by default (`server.mtpHeadDefaultOn`).
 - **Concurrent qwen4 MTP streams can share a verify**: the group planner (on by default;
-  a request opts out with `enable_batch_mtp:false`) runs a grouped round (`[mtp-planner] rows=N widths=…`, row-axis
+  a request opts out with `enable_batch_mtp:false`) runs a grouped round (`[mtp-planner] rows=N widths=…`, at info when the chosen widths change or a head primes, at debug
+  for a calibration probe and the tick that returns from it; row-axis
   verify) when it prices one cheaper, and `mtpRoundsStaySolo` does not gate it. Only when the planner declines the
   tick do rounds stay solo, two interleave and three or more go plain (`mtpRoundsStaySolo`).
   **One row never takes the group's speculation with it**: a row that cannot probe (a plain request, a thought room of

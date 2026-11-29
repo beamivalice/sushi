@@ -58,6 +58,13 @@ class Tape(unittest.TestCase):
         self.assertEqual(hot(1, 29), hot(2, 29))
         self.assertNotEqual(hot(1, 29), hot(1, 28))
 
+    def test_a_request_id_on_a_line_is_not_a_difference_nor_against_a_tape_without_one(self):
+        with_id = lambda n: tape.log_lines(f"[prefix] reused 5 of 9 prompt tokens from SSD, prefilling 4; lookup and restore 3 ms req={n}")
+        self.assertEqual(with_id(4), with_id(17))
+        old = entry(log=["[spec-stats] mode=mtp attempts=38 stalls=6/852"])
+        new = entry(log=["[spec-stats] mode=mtp attempts=38 stalls=12/2359 req=9"])
+        self.assertIsNone(tape.compare_case("spec", old, new))
+
     def test_a_tape_recorded_under_older_masks_still_compares(self):
         old = entry(log=["[spec-stats] mode=mtp attempts=38 stalls=6/852"])
         new = entry(log=["[spec-stats] mode=mtp attempts=38 stalls=12/2359"])

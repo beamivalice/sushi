@@ -34,7 +34,7 @@ for i in $(seq 1 "$N"); do
 done
 # Each request logs its dispatch at admission; `[spec-stats]` comes only at a request's end,
 # which a cancelled or still-running stream never reaches.
-if [ "$(sushi_log_since | grep -c "mtp=enabled")" -lt 2 ]; then
+if [ "$(sushi_log_since | grep -cE "(mtp|dspark|dfly2|dflash2)=enabled")" -lt 2 ]; then
     echo "FAIL: fewer than two MTP streams in the log; the cancels never raced an MTP tick" >&2
     sushi_log_since | grep -E "mtp|spec" | tail -20 >&2
     exit 1

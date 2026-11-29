@@ -103,6 +103,9 @@ pub const EndTurnForTest = struct { cache_key: u64, after: u32 };
 pub var end_turn_for_test: ?EndTurnForTest = null;
 
 pub const SubmitParams = struct {
+    /// The id its handler took when it read the request (`Scheduler.takeRequestId`), which its log lines carry
+    /// from the first. Null: a request no line named before its submit takes one there.
+    request_id: ?u64 = null,
     prompt_ids: []const u32,
     /// Full original prompt for the MTP lookup. When null, defaults to
     /// `prompt_ids` (the lookup table = full_prompt + generated).
@@ -397,6 +400,8 @@ pub const Slot = struct {
     planner_plain_transition: bool = false,
     planner_price_transition: bool = false,
     planner_last_width: u8 = 255,
+    /// The width the planner's last info line named for this row (`mtp_tick.plannerLineLevel`).
+    planner_logged_width: u8 = 255,
     planner_force_plain: bool = false,
     mtp_publish_ns: u64 = 0,
     mtp_publish_gap_ms: f32 = 0,
@@ -482,17 +487,17 @@ pub const Slot = struct {
     /// decode time), so it stays exact even if a slot finishes mid-tick. Used
     /// as `real_ttft_ns` for the metrics histogram; e2e = first_token_ns + decode_ns.
     first_token_ns: u64,
-    /// Wall-clock nanoseconds spent in `runPrefill` for this slot. Includes
-    /// hot-prefix-cache lookup/restore and the model forward over the
-    /// uncached tail. Populated by the scheduler main loop.
+    /// Wall-clock nanoseconds spent forwarding the uncached prompt tail for this
+    /// slot (excludes hosted decode ticks and `restore_ns`). Populated by the
+    /// scheduler main loop.
     prefill_ns: u64,
-    /// The prefix lookup-and-restore part of `prefill_ns`; null until a lookup ran.
+    /// Wall-clock nanoseconds spent in prefix lookup and restore, timed apart from `prefill_ns`; null until a lookup ran.
     restore_ns: ?u64 = null,
     /// What speculation drafted, set where `logSpecStats` reports it.
     spec_mode: Generator.SpecMode = .none,
     spec_totals: spec_stats.Totals = .{},
     /// The tier the prefix lookup restored from, until the prefill completes and counts the hit.
-    restore_tier: ?cache_stats.Tier = null,
+    restore_tier: ?cache_stats.Source = null,
     /// Prompt tokens the prefill forwarded itself (the restored prefix excluded), for a request that ends inside it.
     prefill_computed: u32 = 0,
     /// `finishSpec` ran: `[spec-stats]` is logged and the server's totals added once.
@@ -988,6 +993,7 @@ pub const Slot = struct {
             .planner_plain_transition = false,
             .planner_price_transition = false,
             .planner_last_width = 255,
+            .planner_logged_width = 255,
             .planner_force_plain = false,
             .mtp_publish_ns = 0,
             .mtp_publish_gap_ms = 0,
@@ -1280,7 +1286,9 @@ pub const Scheduler = struct {
     live_unflushed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Submit sequence the session rows carry as `request_id`: taken under
     /// `queue_mu` in `submit`, immutable on the slot, never reused.
-    req_seq: u64 = first_request_id,
+    req_seq: std.atomic.Value(u64) = .init(first_request_id),
+    /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
+    submitted_for_test: u64 = 0,
     /// Every ready model's hot-cache entries for `/metrics.json`, under `digest_mu`.
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,
@@ -1344,6 +1352,8 @@ pub const Scheduler = struct {
     prefilling: std.ArrayList(*Slot),
     /// Every admitted slot until its memory is freed, whichever list it is in or between (queue_mu).
     live_hold: slot_admission.LiveHold = .{},
+    /// The rows of the widest joined forward this decode tick has dispatched (inference thread).
+    tick_joined_rows: u32 = 0,
     /// Metrics sink. Null while metrics are off. Populated from LoadParams, and adopted by the inference thread
     /// (its only writer) once `POST /metrics/enable` publishes one. Read once per REQUEST in `finishSlot`.
     metrics: ?*metrics_mod.Metrics,
@@ -1357,10 +1367,6 @@ pub const Scheduler = struct {
     /// Post-cache tail the in-flight prefill will forward, same scale as
     /// `inflight_prefill_tokens`; 0 when none is running.
     inflight_prefill_expected: std.atomic.Value(u64),
-    /// Number of slots currently inside `runPrefill`. Set on entry, cleared on
-    /// every exit — so the panel can say "prefilling" IMMEDIATELY, rather than
-    /// waiting for the first 8192-token chunk to land (~40 s on a 27B).
-    requests_prefilling: std.atomic.Value(u64),
     /// Counts `pending.len + decoding.len` for back-pressure.
     in_flight: u32,
     /// Capacity for back-pressure. `submit` waits when in_flight >= cap.
@@ -1469,7 +1475,6 @@ pub const Scheduler = struct {
             .metrics = params.metrics,
             .inflight_prefill_tokens = std.atomic.Value(u64).init(0),
             .inflight_prefill_expected = std.atomic.Value(u64).init(0),
-            .requests_prefilling = std.atomic.Value(u64).init(0),
             .in_flight = 0,
             .queue_cap = cap + 32,
             .submit_cond = .init,
@@ -1691,10 +1696,10 @@ pub const Scheduler = struct {
 
         try self.cleanup_queue.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
         try self.prefilling.ensureUnusedCapacity(self.allocator, self.in_flight + 1);
-        // Stamp the stable id the `/metrics.json` session rows carry before the
-        // slot becomes visible to the inference thread; immutable from here.
-        slot.request_id = self.req_seq;
-        self.req_seq += 1;
+        // The stable id the log lines and the `/metrics.json` session rows carry, stamped before the slot becomes
+        // visible to the inference thread; immutable from here.
+        slot.request_id = params.request_id orelse self.takeRequestId();
+        if (comptime @import("builtin").is_test) self.submitted_for_test += 1;
 
         try self.pending.append(self.allocator, slot);
         self.in_flight += 1;
@@ -1838,6 +1843,45 @@ pub const Scheduler = struct {
             if (n > 0) w.print(" {s} ({d} holds)", .{ e.*.id, n }) catch {};
         }
         return w.buffered();
+    }
+
+    /// The next request's id: taken on the connection thread as a request is read, so every line about it, the
+    /// first included, names it.
+    pub fn takeRequestId(self: *Scheduler) u64 {
+        return self.req_seq.fetchAdd(1, .monotonic);
+    }
+
+    pub fn beginTickJoined(self: *Scheduler) void {
+        self.tick_joined_rows = 0;
+    }
+
+    /// A joined forward of `rows` is about to run: called where one is dispatched, so no caller can leave it out.
+    /// Single-row dispatches are not joined (`batched_group_size == 0` means none shared a pass).
+    pub fn noteJoinedForward(self: *Scheduler, rows: usize) void {
+        if (rows < 2) return;
+        self.tick_joined_rows = @max(self.tick_joined_rows, @as(u32, @intCast(rows)));
+    }
+
+    /// `batched_group_size`: the rows of the tick's widest joined forward, 0 when it joined none.
+    pub fn publishTickJoined(self: *Scheduler) void {
+        if (self.metrics) |m| m.batched_group_size.set(self.tick_joined_rows);
+    }
+
+    /// Clear `batched_group_size` when no slots are decoding (idle or prefill-only).
+    pub fn resetJoinedGauge(self: *Scheduler) void {
+        if (self.metrics) |m| m.batched_group_size.set(0);
+    }
+
+    /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).
+    pub fn phaseCounts(self: *Scheduler) metrics_mod.Phases {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        var prefilling: u64 = 0;
+        // A slot is appended to `decoding` before its prefill pass lets go of it.
+        for (self.prefilling.items) |slot| {
+            if (std.mem.indexOfScalar(*Slot, self.decoding.items, slot) == null) prefilling += 1;
+        }
+        return .{ .pending = self.pending.items.len, .prefilling = prefilling, .decoding = self.decoding.items.len };
     }
 
     /// Cancel a single in-flight slot by its request_id (user/dashboard cancellation).
@@ -2468,7 +2512,7 @@ pub const Scheduler = struct {
             .live_sessions = @splat(metrics_mod.Session.init("", .prefill, 0, 0, 0, 0)),
             .live_session_count = 0,
             .live_unflushed = std.atomic.Value(bool).init(false),
-            .req_seq = first_request_id,
+            .req_seq = .init(first_request_id),
             .cached_sessions = @splat(metrics_mod.Session.init("", .prefill, 0, 0, 0, 0)),
             .cached_session_count = 0,
             .budget_revise_sw = null,
@@ -2495,7 +2539,6 @@ pub const Scheduler = struct {
             .metrics = null,
             .inflight_prefill_tokens = std.atomic.Value(u64).init(0),
             .inflight_prefill_expected = std.atomic.Value(u64).init(0),
-            .requests_prefilling = std.atomic.Value(u64).init(0),
             .in_flight = 0,
             .queue_cap = 1,
             .submit_cond = .init,
@@ -2892,7 +2935,7 @@ fn admitPendingLocked(sch: *Scheduler, to_prefill: *[TO_PREFILL_MAX]*Slot) usize
     }
     var queue_line: [192]u8 = undefined;
     for (sch.pending.items) |held| {
-        if (slot_admission.queueLogLine(sch, &queue_line, held)) |line| log.info("{s}\n", .{line});
+        if (slot_admission.queueLogLine(sch, &queue_line, held)) |line| log.info("{s} req={d}\n", .{ line, held.request_id });
     }
     return n_prefill;
 }
@@ -3099,7 +3142,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
                 prefill: while (true) {
                     runPrefill(sch, slot) catch |err| {
                         if (err == error.Cancelled) {
-                            log.info("[scheduler] prefill aborted: client disconnected\n", .{});
+                            log.info("[scheduler] prefill aborted: client disconnected req={d}\n", .{slot.request_id});
                             slot_outcome.finishSlot(sch, slot, "cancelled");
                             break :prefill;
                         }
@@ -3134,8 +3177,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
                     break :prefill;
                 }
                 if (postPrefillTerminal(sch, slot)) continue;
-                // Interleaved decode time is billed to the decoding slots, so prefill_ns excludes it.
-                slot.prefill_ns = prefill_sw.read() -| slot.prefill_interleaved_ns;
+                slot.prefill_ns = prefillComputeNs(prefill_sw.read(), slot.prefill_interleaved_ns, slot.restore_ns);
                 if (slot.prefill_interleaved_ns > 0) log.debug("[interleave] prefill {d} ms, hosted decode {d} ms\n", .{
                     slot.prefill_ns / std.time.ns_per_ms, slot.prefill_interleaved_ns / std.time.ns_per_ms,
                 });
@@ -3179,6 +3221,8 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             runDecodeTick(sch, active.items) catch |err| failTick(active.items, err, "[scheduler]");
             const tick_ns = decode_sw.read();
             for (active.items) |s| s.decode_ns +|= tick_ns;
+        } else {
+            sch.resetJoinedGauge();
         }
         worked = n_prefill > 0 or active.items.len > 0;
 
@@ -3210,6 +3254,34 @@ pub fn failTick(active: []const *Slot, err: anyerror, tag: []const u8) void {
     const name = mlx.settledErrorName(err);
     log.err("{s} decode tick failed: {s}\n", .{ tag, name });
     for (active) |s| s.markError(name);
+}
+
+/// What a prefill computed for: its span less the decode ticks it hosted (billed to their rows) and its restore
+/// lookups (`Slot.restore_ns`, reported apart).
+fn prefillComputeNs(span_ns: u64, interleaved_ns: u64, restore_ns: ?u64) u64 {
+    return span_ns -| interleaved_ns -| (restore_ns orelse 0);
+}
+
+/// A restore that landed `matched` tokens from `source`: on the slot at once, so a live row shows it through the
+/// prefill. `discardRestore` takes it back.
+fn noteRestore(slot: anytype, matched: u32, source: cache_stats.Source) void {
+    slot.cached_tokens = matched;
+    slot.restore_tier = source;
+}
+
+/// Records a prefix restore on `slot` and updates prefill progress before publishing so a live session row
+/// always shows consistent `cached_tokens == prefill.cache == prefill.processed` during chunk 0.
+fn publishRestoredPrefill(sch: *Scheduler, slot: *Slot, matched: u32, source: cache_stats.Source, watch_prefill: bool) void {
+    if (matched > 0) noteRestore(slot, matched, source);
+    if (watch_prefill) {
+        slot.prefill_progress.processed.store(matched, .monotonic);
+        slot.prefill_progress.cache.store(matched, .monotonic);
+    }
+    if (matched > 0 and sch.metrics != null) {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        publishLiveKvResidency(sch);
+    }
 }
 
 /// Counts the tier hit of the restore a request keeps, once its prefill completes: a restore a retry or an abort throws
@@ -3264,6 +3336,7 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
             _ = sch.decoding.orderedRemove(i);
         } else i += 1;
     }
+    if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
     publishLiveKvResidency(sch);
     sch.queue_mu.unlock(sch.io);
     // A GLM decode-phase cancel commits before its native state is released; the cleanup drain's
@@ -4054,7 +4127,10 @@ fn interleaveDecodeTick(sch: *Scheduler) u64 {
     defer for (buf[0..n]) |s| {
         _ = s.in_pass.fetchSub(1, .acq_rel);
     };
-    if (n == 0) return 0;
+    if (n == 0) {
+        sch.resetJoinedGauge();
+        return 0;
+    }
     // The interval since these slots' previous tick contains a prefill chunk; the serial
     // cell must not fold it as a token's wall time. Drop it; the next tick seeds afresh.
     for (buf[0..n]) |s| {
@@ -4075,7 +4151,7 @@ fn interleaveDecodeTick(sch: *Scheduler) u64 {
 fn admitForPrefillLocked(sch: *Scheduler, slot: *Slot) *Slot {
     var start_line: [64]u8 = undefined;
     const waited_ns: u64 = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
-    if (slot_admission.queueStartLine(&start_line, slot, waited_ns)) |line| log.info("{s}\n", .{line});
+    if (slot_admission.queueStartLine(&start_line, slot, waited_ns)) |line| log.info("{s} req={d}\n", .{ line, slot.request_id });
     _ = slot.in_pass.fetchAdd(1, .acq_rel);
     slot_admission.countHoldLocked(sch, slot);
     // `submit` reserved room for every in-flight slot.
@@ -4129,17 +4205,14 @@ fn prefillProgressWake(ctx: *anyopaque) void {
 fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
     const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
     defer turn.end();
-    // Mark the phase for the whole of prefill, and clear both signals on EVERY
-    // exit path (success, cancel, error). `requests_prefilling` flips at entry
-    // so the panel isn't blind until the first chunk lands; the chunk loop in
-    // generate.zig stores the forwarded tail into `inflight_prefill_tokens`.
+    // The chunk loop in generate.zig stores the forwarded tail into `inflight_prefill_tokens`; both signals clear on
+    // EVERY exit path (success, cancel, error). The panel names the phase from `phaseCounts` before a chunk lands.
     //
     // Gated on `--metrics`, per the observability contract: when it's off the
     // prefill path executes NO extra instruction at all (the chunk loop's hook
     // is null too — see the `prefill_progress` option below).
     const observe = sch.metrics != null;
     if (observe) {
-        _ = sch.requests_prefilling.fetchAdd(1, .monotonic);
         // Advertise the prefilling slot before its first chunk lands: the cull
         // publish only lists `decoding`, so without this the row is invisible
         // for the whole (possibly multi-minute) prefill.
@@ -4148,7 +4221,6 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
         publishLiveKvResidency(sch);
     }
     defer if (observe) {
-        _ = sch.requests_prefilling.fetchSub(1, .monotonic);
         sch.inflight_prefill_tokens.store(0, .monotonic);
         sch.inflight_prefill_expected.store(0, .monotonic);
     };
@@ -4256,7 +4328,7 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
             const lookup_sw = io_util.Stopwatch.init(sch.io);
             const target = sched.restoreTarget(slot, xfm_ptr);
             const rec: prefix_cache_mod.Recurrent = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none;
-            const lookup = (hc.lookupImpl(
+            const lookup_res = hc.lookupImpl(
                 &slot.cache,
                 &slot.moe_seq_offset,
                 rec,
@@ -4270,16 +4342,17 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
                 if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head } else null) else null,
                 @intFromPtr(slot),
                 slot.skip_prefix_cache,
-            )) catch |err| blk: {
-                if (err == error.QsaHistoryGap) {
-                    if (target != null) sched.restoreEnd(slot, xfm_ptr);
-                    return err;
-                }
+            );
+            const lookup_ns = lookup_sw.read();
+            // A retried prefill looks up twice: accumulate before returning on retryable errors so failed lookup I/O
+            // never leaks into `slot.prefill_ns` / `timings.prompt_ms`.
+            slot.restore_ns = (slot.restore_ns orelse 0) + lookup_ns;
+            if (target != null) sched.restoreEnd(slot, xfm_ptr);
+            const lookup = lookup_res catch |err| blk: {
+                if (err == error.QsaHistoryGap) return err;
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{mlx.settledErrorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
-            slot.restore_ns = lookup_sw.read();
-            if (target != null) sched.restoreEnd(slot, xfm_ptr);
             var restore_line_buf: [192]u8 = undefined;
             if (prefix_cache_mod.restoreLogLine(
                 &restore_line_buf,
@@ -4287,22 +4360,16 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
                 lookup.matched,
                 slot.full_prompt.len,
                 if (lookup.matched == 0) "nothing" else if (hc.last_restored_live) "the live state" else if (hc.last_restored_held) "a held restore point (RAM)" else if (hc.last_restored_disk_id != null) "SSD" else "RAM",
-                lookup_sw.read() / std.time.ns_per_ms,
-            )) |line| log.info("{s}\n", .{line}) else |_| {}
+                lookup_ns / std.time.ns_per_ms,
+            )) |line| log.info("{s} req={d}\n", .{ line, slot.request_id }) else |_| {}
             if (lookup.matched > 0 and lookup.matched <= slot.full_prompt.len) {
                 hot_matched = @intCast(lookup.matched);
                 prefill_tokens = slot.full_prompt[hot_matched..];
                 hot_checked_out = lookup.ownsRestoredRows();
                 slot.restored_entry = lookup.entry_id;
                 slot.restored_disk = lookup.disk_restore;
-                slot.restore_tier = hc.lastRestoredTier();
             }
-            // The `return_progress` reader counts from the restored prefix on;
-            // published once, before the chunk loop stores its first chunk.
-            if (watch_prefill) {
-                slot.prefill_progress.processed.store(hot_matched, .monotonic);
-                slot.prefill_progress.cache.store(hot_matched, .monotonic);
-            }
+            publishRestoredPrefill(sch, slot, hot_matched, if (hot_matched > 0) hc.lastRestoredTier() else .hot, watch_prefill);
             // The entry this request restored off may be evicted before it commits, so the fork
             // keeps its own restore point; a full reuse is covered by the prompt end.
             if (hot_matched >= prefix_cache_mod.RING_RESTORE_MIN_TOKENS and !lookup.full_match and slot.ring_cps.fork == null) {
@@ -4710,6 +4777,14 @@ fn slotOnEngine(s: *Slot) bool {
 
 pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     if (active.len == 0) return;
+    sch.beginTickJoined();
+    defer sch.publishTickJoined();
+    return decodeTickRows(sch, active);
+}
+
+/// `runDecodeTick` for rows of a tick that is already running (the planner's, over the rows it has left).
+pub fn decodeTickRows(sch: *Scheduler, active: []*Slot) !void {
+    if (active.len == 0) return;
 
     // Publish the live-token gauge after the whole tick (all decode work + any finishSlot calls) on every
     // return path: O(active), never per token. Finished slots are excluded, so the last slot's completion
@@ -4843,10 +4918,7 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
             batchable_n += 1;
         } else tickUnit((&slot)[0..1], runSingleDecodeTick(sch, slot), "[scheduler] a row");
     }
-    if (batchable_n == 0) {
-        if (sch.metrics) |m| m.batched_group_size.set(0);
-        return;
-    }
+    if (batchable_n == 0) return;
 
     // Group batchable slots by model pointer (in-place partition by sort).
     // The order of slots within a model doesn't matter for batched decode;
@@ -4898,7 +4970,6 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
         // Honor force_batched even when only one slot is batchable so the
         // test hook actually exercises forwardBatchedDecode at N=1.
         if (group.len >= 2 or (sch.force_batched and group.len == 1)) {
-            if (sch.metrics) |m| m.batched_group_size.set(group.len);
             tickUnit(group, runBatchedDecodeTick(sch, group), "[batched] a joined group");
         } else if (group.len == 1) {
             tickUnit(group, runSingleDecodeTick(sch, group[0]), "[scheduler] a row");
@@ -4988,9 +5059,10 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
         // archaeology because this guard left no trace of having fired. The
         // tier and the trim point are logged too — five cuts in a row is a
         // different diagnosis from one, and the trim is what breaks the chain.
-        log.warn("[loop-stop] degenerate tail loop cut after {d} generated tokens (finish_reason={s} details={s} tier={s} trim_start={d})\n", .{
+        log.warn("[loop-stop] degenerate tail loop cut after {d} generated tokens (finish_reason={s} details={s} tier={s} trim_start={d}) req={d}\n", .{
             gen.generated_ids.items.len, stop.finish_reason, stop.finish_details,
             @tagName(stop.tier),         stop.trim_start,
+            slot.request_id,
         });
         slot.finish_details = stop.finish_details;
         if (slot_outcome.loopTrimEnabled()) slot.loop_trim_start = stop.trim_start;
@@ -5726,6 +5798,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         allocator.free(rows);
     };
     const arm = arm_ready orelse return error.NoBatchedKernel;
+    sch.noteJoinedForward(batch.len);
     const logits_arr = try sched.batchedForward(sch, allocator, xfm_ptr, &batch, next_tokens, ctxs, rope_offsets, arm, if (want_hidden) &hidden_rows else null);
     defer {
         for (logits_arr) |a| _ = mlx.mlx_array_free(a);
@@ -6447,6 +6520,192 @@ test "shutdown cancels a slot whose prefill is running, so the prefill stops at 
     sch.complete(slot);
     while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
     try testing.expect(cancelled);
+}
+
+test "the scheduler's phase counts are its lists: a queued request is pending alone, and a slot its prefill has just handed to decode is decoding, not both" {
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling = .empty;
+    sch.decoding = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    defer sch.prefilling.deinit(testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+    var slots: [7]Slot = @splat(Slot.initForTest(std.testing.io, std.testing.allocator, testSlotModel()));
+    try testing.expectEqual(metrics_mod.Phases{}, sch.phaseCounts());
+    // Seven requests on a four-row load: three queued, one in its prefill, three decoding.
+    for (slots[0..3]) |*s| try sch.pending.append(testing.allocator, s);
+    try sch.prefilling.append(testing.allocator, &slots[3]);
+    for (slots[4..7]) |*s| try sch.decoding.append(testing.allocator, s);
+    try testing.expectEqual(metrics_mod.Phases{ .pending = 3, .prefilling = 1, .decoding = 3 }, sch.phaseCounts());
+    // The pass over a slot ends after `decoding` has it: between the two it is one request.
+    try sch.prefilling.append(testing.allocator, &slots[6]);
+    try testing.expectEqual(metrics_mod.Phases{ .pending = 3, .prefilling = 1, .decoding = 3 }, sch.phaseCounts());
+}
+
+test "a decode tick's gauge is the rows of its widest joined forward, whoever dispatched it, and 0 for a tick that joined none" {
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    var m = metrics_mod.Metrics.init();
+    sch.metrics = &m;
+    m.batched_group_size.set(2);
+    // A planner's tick: a grouped head round over three rows, then its one plain row's forward.
+    sch.beginTickJoined();
+    sch.noteJoinedForward(3);
+    sch.noteJoinedForward(1);
+    sch.publishTickJoined();
+    try testing.expectEqual(@as(u64, 3), m.batched_group_size.load());
+    sch.beginTickJoined();
+    sch.publishTickJoined();
+    try testing.expectEqual(@as(u64, 0), m.batched_group_size.load());
+    // A single-row dispatch is not joined: the gauge stays 0.
+    m.batched_group_size.set(2);
+    sch.beginTickJoined();
+    sch.noteJoinedForward(1);
+    sch.publishTickJoined();
+    try testing.expectEqual(@as(u64, 0), m.batched_group_size.load());
+}
+
+test "batched_group_size resets to 0 when the last decoding slots cull or an interleave tick finds none" {
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling = .empty;
+    sch.decoding = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    defer sch.prefilling.deinit(testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+    var m = metrics_mod.Metrics.init();
+    sch.metrics = &m;
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.id = "m";
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    var slots: [2]Slot = @splat(Slot.initForTest(testing.io, testing.allocator, &model));
+    for (&slots, 1..) |*slot, id| {
+        slot.bindCtxForTest();
+        slot.io = testing.io;
+        slot.request_id = id;
+        slot.cancelled = .init(false);
+        slot.out_mu = .init;
+        slot.out_cond = .init;
+        slot.out_event = .unset;
+        slot.finished = false;
+        slot.state = .decoding;
+        slot.error_code = null;
+    }
+    try sch.decoding.append(testing.allocator, &slots[0]);
+    try sch.decoding.append(testing.allocator, &slots[1]);
+
+    const noopCommit = struct {
+        fn run(_: *Scheduler, _: *Slot) void {}
+    }.run;
+
+    // Culling one finished slot while another still decodes keeps the gauge intact.
+    m.batched_group_size.set(2);
+    slots[0].finished = true;
+    cullDecodingWith(&sch, noopCommit);
+    try testing.expectEqual(@as(usize, 1), sch.decoding.items.len);
+    try testing.expectEqual(@as(u64, 2), m.batched_group_size.load());
+
+    // Culling the last decoding slot resets batched_group_size to 0.
+    slots[1].finished = true;
+    cullDecodingWith(&sch, noopCommit);
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+    try testing.expectEqual(@as(u64, 0), m.batched_group_size.load());
+
+    // An interleave decode tick with no active decoding slots also clears a stale gauge.
+    m.batched_group_size.set(3);
+    try testing.expectEqual(@as(u64, 0), interleaveDecodeTick(&sch));
+    try testing.expectEqual(@as(u64, 0), m.batched_group_size.load());
+}
+
+test "request ids are taken one by one from any thread, and a submit keeps the id its handler took" {
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    const Taker = struct {
+        fn run(s: *Scheduler, out: *[64]u64) void {
+            for (out) |*id| id.* = s.takeRequestId();
+        }
+    };
+    var got: [4][64]u64 = undefined;
+    var threads: [4]std.Thread = undefined;
+    var spawned: usize = 0;
+    defer for (threads[0..spawned]) |t| t.join();
+    for (&threads, &got) |*t, *out| {
+        t.* = try std.Thread.spawn(.{}, Taker.run, .{ &sch, out });
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |t| t.join();
+    spawned = 0;
+    var seen: [256]bool = @splat(false);
+    for (got) |ids| for (ids) |id| {
+        try testing.expect(!seen[id - first_request_id]);
+        seen[id - first_request_id] = true;
+    };
+    try testing.expectEqual(first_request_id + 256, sch.takeRequestId());
+
+    // A submit carrying a handler-allocated request_id keeps it; request_id == 0 takes the next sequence id.
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.id = "m";
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    var sub_sch = submitTestScheduler(testing.allocator, 2);
+    defer sub_sch.pending.deinit(testing.allocator);
+    defer sub_sch.decoding.deinit(testing.allocator);
+    defer sub_sch.cleanup_queue.deinit(testing.allocator);
+    defer sub_sch.prefilling.deinit(testing.allocator);
+    const took = sub_sch.takeRequestId();
+    const s1 = try sub_sch.submit(.{ .request_id = took, .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    const s2 = try sub_sch.submit(.{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    defer {
+        sub_sch.complete(s1);
+        sub_sch.complete(s2);
+        while (sub_sch.cleanup_queue.items.len > 0) sub_sch.cleanup_queue.orderedRemove(0).deinit();
+    }
+    try testing.expectEqual(took, s1.request_id);
+    try testing.expectEqual(took + 1, s2.request_id);
+}
+
+test "publishRestoredPrefill publishes matching cached_tokens and prefill progress before chunk 0" {
+    var sch = Scheduler.initForTest(testing.io, testing.allocator);
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.prefilling = .empty;
+    sch.decoding = .empty;
+    defer sch.pending.deinit(testing.allocator);
+    defer sch.prefilling.deinit(testing.allocator);
+    defer sch.decoding.deinit(testing.allocator);
+    var m = metrics_mod.Metrics.init();
+    sch.metrics = &m;
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.id = "m";
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    var prompt: [1024]u32 = @splat(1);
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.io = testing.io;
+    slot.request_id = 7;
+    slot.full_prompt = &prompt;
+    slot.request_start_ts = std.Io.Timestamp.now(testing.io, .boot);
+    try sch.prefilling.append(testing.allocator, &slot);
+
+    publishRestoredPrefill(&sch, &slot, 512, .hot, true);
+    try testing.expectEqual(@as(usize, 1), sch.live_session_count);
+    const row = sch.live_sessions[0];
+    try testing.expectEqual(@as(u32, 512), row.cached_tokens);
+    try testing.expect(row.prefill != null);
+    try testing.expectEqual(@as(u32, 512), row.prefill.?.cache);
+    try testing.expectEqual(@as(u32, 512), row.prefill.?.processed);
 }
 
 test "cancelSlotById cancels the slot with that id in any queue and no other" {
@@ -7280,8 +7539,26 @@ test "the hot-tier bytes gauge sums the RAM tier of every ready model, and each 
     for (entries) |e| e.state = .unloaded;
 }
 
+test "a restore is on the slot as it lands: its tokens and its source, before the prefill forwards a chunk" {
+    const Stub = struct { restore_tier: ?cache_stats.Source = null, cached_tokens: u32 = 0 };
+    var slot = Stub{};
+    noteRestore(&slot, 900, .held);
+    try testing.expectEqual(@as(u32, 900), slot.cached_tokens);
+    try testing.expectEqual(@as(?cache_stats.Source, .held), slot.restore_tier);
+    discardRestore(&slot);
+    try testing.expectEqual(@as(u32, 0), slot.cached_tokens);
+}
+
+test "a prefill's time is its compute: less the decode ticks it hosted and the restore lookups before it" {
+    const ms = std.time.ns_per_ms;
+    // 5 s from the prefill's start: 1 s restoring from SSD, 1.5 s of other requests' decode ticks.
+    try testing.expectEqual(@as(u64, 2500 * ms), prefillComputeNs(5000 * ms, 1500 * ms, 1000 * ms));
+    try testing.expectEqual(@as(u64, 5000 * ms), prefillComputeNs(5000 * ms, 0, null));
+    try testing.expectEqual(@as(u64, 0), prefillComputeNs(10 * ms, 8 * ms, 4 * ms));
+}
+
 test "tier hits: a restore a retry throws away is not counted, the one a prefill keeps is, once" {
-    const Stub = struct { restore_tier: ?cache_stats.Tier = null, cached_tokens: u32 = 0 };
+    const Stub = struct { restore_tier: ?cache_stats.Source = null, cached_tokens: u32 = 0 };
     const before = cache_stats.process.snapshot();
     var retried = Stub{ .restore_tier = .ssd, .cached_tokens = 900 };
     discardRestore(&retried);

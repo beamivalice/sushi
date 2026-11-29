@@ -1811,6 +1811,61 @@ test "server: a chunked upload sent whole, larger than the reader's buffer, is a
     }.run);
 }
 
+/// The `req=N` the line holding `what` ends with, among the lines `from` on; null when no such line has one.
+fn loggedRequestId(logged: []const u8, from: usize, what: []const u8) ?u64 {
+    var lines = std.mem.splitScalar(u8, logged[from..], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.indexOf(u8, line, what) == null) continue;
+        const at = std.mem.lastIndexOf(u8, line, " req=") orelse continue;
+        return std.fmt.parseInt(u64, line[at + " req=".len ..], 10) catch continue;
+    }
+    return null;
+}
+
+test "server: a request's lines end with its id from the POST line on, on chat and on Responses, streamed or not, and no two requests share one" {
+    try eachArch(4, .{ .one_arch = true, .shared = true }, struct {
+        fn run() !void {
+            const log = @import("log.zig");
+            var tmp = testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = try std.fmt.bufPrint(&path_buf, "{s}/reqid.log", .{dir});
+            defer log.closeFile();
+            const sent = [_]struct { path: []const u8, body: []const u8, post: []const u8 }{
+                .{ .path = "/v1/chat/completions", .post = "POST /v1/chat/completions (", .body = "{\"model\":\"tiny\",\"max_tokens\":2,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" },
+                .{ .path = "/v1/responses", .post = "POST /v1/responses (", .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"temperature\":0,\"input\":\"hi\"}" },
+                .{ .path = "/v1/responses", .post = "POST /v1/responses (", .body = "{\"model\":\"tiny\",\"max_output_tokens\":2,\"temperature\":0,\"stream\":true,\"input\":\"hi\"}" },
+            };
+            var ids: [sent.len]u64 = undefined;
+            for (sent, &ids, 0..) |r, *id, i| {
+                // One file a request: a line is this request's, whatever it says.
+                try log.openFile(path, 0);
+                const answer = request("POST", r.path, r.body) catch |e| {
+                    log.closeFile();
+                    return e;
+                };
+                gpa.free(answer);
+                log.closeFile();
+                const logged = try tmp.dir.readFileAlloc(testing.io, "reqid.log", gpa, .limited(1 << 20));
+                defer gpa.free(logged);
+                errdefer std.debug.print("request {d} logged:\n{s}\n", .{ i, logged });
+                id.* = loggedRequestId(logged, 0, r.post) orelse return error.PostLineWithoutId;
+                for ([_][]const u8{ "  prompt=", "  <- " }) |what| {
+                    const got = loggedRequestId(logged, 0, what) orelse return error.LineWithoutId;
+                    try testing.expectEqual(id.*, got);
+                }
+                // The scheduler's lines too: the restore lookup is logged as its prefill starts, on the inference thread.
+                const restore = loggedRequestId(logged, 0, " prompt tokens from ") orelse return error.RestoreLineWithoutId;
+                try testing.expectEqual(id.*, restore);
+                tmp.dir.deleteFile(testing.io, "reqid.log") catch {};
+            }
+            try testing.expect(ids[0] != ids[1] and ids[1] != ids[2] and ids[0] != ids[2]);
+        }
+    }.run);
+}
+
 test "server: h21 a Responses envelope echoing service_tier is valid JSON" {
     try eachArch(4, .{ .one_arch = true, .shared = true }, struct {
         fn run() !void {
@@ -3130,15 +3185,17 @@ test "server: a shutdown with the submit queue full ends the request waiting for
             const sch = server_state.global_scheduler.?;
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
-            return sch.req_seq == next_id;
+            return sch.submitted_for_test == next_id;
         }
         fn run() !void {
             var b: [512]u8 = undefined;
             // The model loads first, so every request below reaches submit.
             gpa.free(try request("POST", "/v1/completions", try completionBody(&b, "hi", 2, false)));
             const sch = server_state.global_scheduler.?;
-            next_id = sch.req_seq;
-            const first_id = next_id;
+            // An id is taken as a request is read: the submits are counted apart, from the same start.
+            const first_id = sch.req_seq.load(.monotonic);
+            next_id = sch.submitted_for_test;
+            const first_submit = next_id;
             // One more than the queue holds: the last waits in submit for room. Each submits before the next is
             // sent, so stream i carries request id first_id + i.
             var fds: [34]std.posix.fd_t = undefined;
@@ -3163,7 +3220,7 @@ test "server: a shutdown with the submit queue full ends the request waiting for
                 defer sch.queue_mu.unlock(sch.io);
                 for (&waiting, 0..) |*w, i| {
                     const id = first_id + i;
-                    if (id >= sch.req_seq) continue;
+                    if (first_submit + i >= sch.submitted_for_test) continue;
                     w.* = for (sch.pending.items) |slot| {
                         if (slot.request_id == id) break true;
                     } else false;

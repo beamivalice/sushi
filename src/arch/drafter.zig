@@ -352,9 +352,9 @@ pub fn reserveNativeDflash(config: anytype, ctx: trunk.ForwardCtx, assistant: an
 }
 
 /// The `[spec-stats]` line of the native DFlash2 round the arch runs.
-pub fn logNativeRoundStats(gen: anytype) void {
+pub fn logNativeRoundStats(gen: anytype, req: u64) void {
     inline for (comptime std.meta.fieldNames(registry.Tag)) |name| {
-        if (comptime @hasDecl(drafterOf(name), "logRoundStats")) return drafterOf(name).logRoundStats(gen);
+        if (comptime @hasDecl(drafterOf(name), "logRoundStats")) return drafterOf(name).logRoundStats(gen, req);
     }
 }
 

@@ -10,9 +10,15 @@ pub const Tier = enum { hot, ssd };
 const tier_names = @typeInfo(Tier).@"enum".field_names;
 const tier_count = tier_names.len;
 
+/// Where a restored prefix came from: a tier, or a restore point of the SSD tier still held in RAM for its write
+/// (no read, and no RAM tier's hit).
+pub const Source = enum { hot, ssd, held };
+const source_names = @typeInfo(Source).@"enum".field_names;
+const source_count = source_names.len;
+
 pub const Snapshot = struct {
-    /// Requests whose restored prefix came from the tier.
-    hits: [tier_count]u64 = @splat(0),
+    /// Requests whose restored prefix came from the source.
+    hits: [source_count]u64 = @splat(0),
     /// Entries a tier dropped for room: its budget, its entry cap, or a prefill being admitted.
     evictions: [tier_count]u64 = @splat(0),
     evicted_bytes: [tier_count]u64 = @splat(0),
@@ -26,7 +32,7 @@ pub const Snapshot = struct {
 };
 
 pub const Stats = struct {
-    hits: [tier_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
+    hits: [source_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
     evictions: [tier_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
     evicted_bytes: [tier_count]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
     hot_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -47,8 +53,8 @@ pub const Stats = struct {
         _ = self.token_evictions.fetchAdd(1, .monotonic);
     }
 
-    pub fn recordHit(self: *Stats, tier: Tier) void {
-        _ = self.hits[@intFromEnum(tier)].fetchAdd(1, .monotonic);
+    pub fn recordHit(self: *Stats, source: Source) void {
+        _ = self.hits[@intFromEnum(source)].fetchAdd(1, .monotonic);
     }
 
     pub fn recordEviction(self: *Stats, tier: Tier, bytes: u64) void {
@@ -68,8 +74,8 @@ pub const Stats = struct {
             .token_misses = self.token_misses.load(.monotonic),
             .token_evictions = self.token_evictions.load(.monotonic),
         };
+        for (0..source_count) |i| s.hits[i] = self.hits[i].load(.monotonic);
         for (0..tier_count) |i| {
-            s.hits[i] = self.hits[i].load(.monotonic);
             s.evictions[i] = self.evictions[i].load(.monotonic);
             s.evicted_bytes[i] = self.evicted_bytes[i].load(.monotonic);
         }
@@ -81,12 +87,12 @@ pub var process: Stats = .{};
 
 pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
     inline for (.{
-        .{ "sushi:prefix_cache_tier_hits_total", "Requests whose restored prompt prefix came from the tier (hot = memory or the live state)", "hits" },
-        .{ "sushi:prefix_cache_evictions_total", "Entries the tier dropped for room (its budget, its entry cap, a prefill being admitted)", "evictions" },
-        .{ "sushi:prefix_cache_evicted_bytes_total", "Bytes of the entries the tier dropped for room", "evicted_bytes" },
+        .{ "sushi:prefix_cache_tier_hits_total", "Requests whose restored prompt prefix came from the tier (hot = the RAM tier or the live state, ssd = read from SSD, held = an SSD restore point still in RAM for its write)", "hits", source_names },
+        .{ "sushi:prefix_cache_evictions_total", "Entries the tier dropped for room (its budget, its entry cap, a prefill being admitted)", "evictions", tier_names },
+        .{ "sushi:prefix_cache_evicted_bytes_total", "Bytes of the entries the tier dropped for room", "evicted_bytes", tier_names },
     }) |m| {
         try w.print("# HELP {s} {s}\n# TYPE {s} counter\n", .{ m[0], m[1], m[0] });
-        inline for (tier_names, 0..) |name, i| try w.print("{s}{{tier=\"{s}\"}} {d}\n", .{ m[0], name, @field(snap, m[2])[i] });
+        inline for (m[3], 0..) |name, i| try w.print("{s}{{tier=\"{s}\"}} {d}\n", .{ m[0], name, @field(snap, m[2])[i] });
         try w.writeAll("\n");
     }
     try w.print("# HELP sushi:prefix_cache_hot_bytes Bytes the in-memory prefix caches of every ready model hold now\n# TYPE sushi:prefix_cache_hot_bytes gauge\nsushi:prefix_cache_hot_bytes {d}\n\n", .{snap.hot_bytes});
@@ -101,9 +107,9 @@ pub fn writePrometheus(snap: Snapshot, w: *std.Io.Writer) !void {
 /// `"prefix_cache_tiers":{...}` as one member of the `/metrics.json` object.
 pub fn writeJson(snap: Snapshot, w: *std.Io.Writer) !void {
     try w.writeAll("\"prefix_cache_tiers\":{");
-    inline for (.{ "hits", "evictions", "evicted_bytes" }, 0..) |field, f| {
+    inline for (.{ "hits", "evictions", "evicted_bytes" }, .{ source_names, tier_names, tier_names }, 0..) |field, names, f| {
         try w.print("{s}\"{s}\":{{", .{ if (f == 0) "" else ",", field });
-        inline for (tier_names, 0..) |name, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", name, @field(snap, field)[i] });
+        inline for (names, 0..) |name, i| try w.print("{s}\"{s}\":{d}", .{ if (i == 0) "" else ",", name, @field(snap, field)[i] });
         try w.writeAll("}");
     }
     try w.print(",\"hot_bytes\":{d}}}", .{snap.hot_bytes});
@@ -117,19 +123,20 @@ test "Stats: a hit and an eviction land in their own tier" {
     s.recordHit(.hot);
     s.recordHit(.ssd);
     s.recordHit(.ssd);
+    for (0..3) |_| s.recordHit(.held);
     s.recordEviction(.ssd, 4096);
     s.recordEviction(.hot, 100);
     s.recordEviction(.hot, 28);
     s.setHotBytes(777);
     const snap = s.snapshot();
-    try testing.expectEqual([2]u64{ 1, 2 }, snap.hits);
+    try testing.expectEqual([3]u64{ 1, 2, 3 }, snap.hits);
     try testing.expectEqual([2]u64{ 2, 1 }, snap.evictions);
     try testing.expectEqual([2]u64{ 128, 4096 }, snap.evicted_bytes);
     try testing.expectEqual(@as(u64, 777), snap.hot_bytes);
 }
 
 test "the Prometheus and JSON renderings name every tier and counter" {
-    const snap: Snapshot = .{ .hits = .{ 3, 5 }, .evictions = .{ 7, 11 }, .evicted_bytes = .{ 13, 17 }, .hot_bytes = 19, .token_bytes = 23, .token_hits = 29, .token_misses = 31, .token_evictions = 37 };
+    const snap: Snapshot = .{ .hits = .{ 3, 5, 41 }, .evictions = .{ 7, 11 }, .evicted_bytes = .{ 13, 17 }, .hot_bytes = 19, .token_bytes = 23, .token_hits = 29, .token_misses = 31, .token_evictions = 37 };
     var buf: [4096]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     try writePrometheus(snap, &w);
@@ -137,6 +144,7 @@ test "the Prometheus and JSON renderings name every tier and counter" {
     for ([_][]const u8{
         "sushi:prefix_cache_tier_hits_total{tier=\"hot\"} 3\n",
         "sushi:prefix_cache_tier_hits_total{tier=\"ssd\"} 5\n",
+        "sushi:prefix_cache_tier_hits_total{tier=\"held\"} 41\n",
         "sushi:prefix_cache_evictions_total{tier=\"hot\"} 7\n",
         "sushi:prefix_cache_evictions_total{tier=\"ssd\"} 11\n",
         "sushi:prefix_cache_evicted_bytes_total{tier=\"hot\"} 13\n",
@@ -157,6 +165,9 @@ test "the Prometheus and JSON renderings name every tier and counter" {
     const obj = parsed.value.object.get("prefix_cache_tiers").?.object;
     try testing.expectEqual(@as(i64, 3), obj.get("hits").?.object.get("hot").?.integer);
     try testing.expectEqual(@as(i64, 5), obj.get("hits").?.object.get("ssd").?.integer);
+    try testing.expectEqual(@as(i64, 41), obj.get("hits").?.object.get("held").?.integer);
+    // A restore point held in RAM is never evicted: it is written as it leaves.
+    try testing.expect(obj.get("evictions").?.object.get("held") == null);
     try testing.expectEqual(@as(i64, 7), obj.get("evictions").?.object.get("hot").?.integer);
     try testing.expectEqual(@as(i64, 17), obj.get("evicted_bytes").?.object.get("ssd").?.integer);
     try testing.expectEqual(@as(i64, 19), obj.get("hot_bytes").?.integer);

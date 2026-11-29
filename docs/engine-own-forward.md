@@ -830,9 +830,11 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
 - `[engine] since load:` (debug, at a request's end) and the decode meter's `[fwd-ubench] engine:` line carry
   dispatches, command buffers, waits, imports, the pool, and the GPU's own times: busy, idle between passes, and
   that idle by pause length and by what the host was building (forward, draft, verify, round end).
-- **Every request states its own GPU time at info**: `[engine] GPU busy N ms, idle between passes M ms (P% busy) in
-  this request`, the union of its command buffers' spans as Metal timed them (`engine.gpuTimeTaken`, reset when the
-  load seals). It is the engine's own reading: the dashboard's "busy" is the whole Mac's GPU as IOKit reports it.
+- **Every request's end states the GPU time since the last such line at info**: `[engine] GPU busy N ms, idle between
+  passes M ms (P% busy) since the last request's line`, the union of the command buffers' spans in that window as
+  Metal timed them (`engine.gpuTimeTaken`, reset when the load seals). The window holds every row's work: it is one
+  request's own only when that request ran alone. It is the engine's own reading: the dashboard's "busy" is the
+  whole Mac's GPU as IOKit reports it.
 - **`SUSHI_ENGINE_KERNEL_PROF=1` prices each kernel**: every op's pass is handed over as its own command buffer when
   the next op begins, without a wait, so the GPU stays fed and an op's time runs from the end of the buffer before to
   the end of its own (an op of several dispatches is one row, its kernel names joined by ` + `). A row is a kernel at

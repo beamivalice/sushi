@@ -1425,7 +1425,7 @@ test "HotPrefixCache: disk tier restores across a fresh cache instance (restart 
         // re-forward the last token, exactly like a RAM full-match hit.
         try testing.expect(res.full_match);
         try testing.expectEqual(@as(usize, 599), res.matched);
-        try testing.expectEqual(cache_stats.Tier.ssd, hc2.lastRestoredTier());
+        try testing.expectEqual(cache_stats.Source.ssd, hc2.lastRestoredTier());
         try testing.expectEqual(@as(usize, 599), cache2.step);
         try testing.expectEqual(@as(usize, 599), moe_off);
         for (cache2.entries) |*e| {

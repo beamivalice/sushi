@@ -780,9 +780,11 @@ pub const HotPrefixCache = struct {
         return self.arrays_on orelse mlx.gpuStream();
     }
 
-    /// The tier the last lookup's restored rows came from: memory (the RAM tier or the live state) unless the disk supplied them.
-    pub fn lastRestoredTier(self: *const HotPrefixCache) cache_stats.Tier {
-        return if (!self.last_restored_live and self.last_restored_disk_id != null and !self.last_restored_held) .ssd else .hot;
+    /// Where the last lookup's restored rows came from: memory (the RAM tier or the live state) unless the SSD tier
+    /// supplied them, read from SSD or from a restore point it still held in RAM.
+    pub fn lastRestoredTier(self: *const HotPrefixCache) cache_stats.Source {
+        if (self.last_restored_live or self.last_restored_disk_id == null) return .hot;
+        return if (self.last_restored_held) .held else .ssd;
     }
 
     /// Does a commit record the live state for the SSD tier (`pending_disk`)? Wherever the flush

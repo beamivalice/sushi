@@ -76,6 +76,20 @@ var sink_path_len: usize = 0;
 /// Read outside the mutex on every log call, so keep it atomic. When false the
 /// sink costs one relaxed load and nothing else.
 var sink_active: bool = false;
+/// The monotonic time the process's first sink opened: a file line's stamp counts from it, across reopens.
+var clock_origin_ms: ?u64 = null;
+/// Does the sink's next byte start a line? Under `sink_mutex`.
+var sink_line_start: bool = true;
+/// Scratch buffer for timestamp-prefixed writes; held under `sink_mutex` so `writeToSink` stays off the stack.
+var sink_scratch: [line_buf_len + 1024]u8 = undefined;
+var clock_ms_for_test: ?u64 = null;
+
+fn monotonicMs() u64 {
+    if (builtin.is_test) if (clock_ms_for_test) |t| return t;
+    var t: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(.MONOTONIC, &t);
+    return @as(u64, @intCast(t.sec)) * std.time.ms_per_s + @as(u64, @intCast(t.nsec)) / std.time.ns_per_ms;
+}
 
 /// Build the default log path for a server listening on `port`:
 /// `<home>/.sushi/logs/sushi-<port>.log`. Per-port so the app's server
@@ -137,6 +151,8 @@ pub fn openFile(path: []const u8, max_bytes: u64) !void {
     defer unlockSink();
     if (sink_fd >= 0) _ = std.c.close(sink_fd);
     sink_fd = fd;
+    if (clock_origin_ms == null) clock_origin_ms = monotonicMs();
+    sink_line_start = true;
     sink_max_bytes = max_bytes;
     // Start the rotation counter at the file's current size.
     const end = std.c.lseek(fd, 0, std.c.SEEK.END);
@@ -177,12 +193,12 @@ fn rotateLocked() void {
     _ = std.c.rename(@ptrCast(&live), @ptrCast(&prev));
     sink_fd = openAppend(@ptrCast(&live), true);
     sink_bytes = 0;
+    sink_line_start = true;
     if (sink_fd < 0) @atomicStore(bool, &sink_active, false, .release);
 }
 
-fn writeToSink(bytes: []const u8) void {
-    lockSink();
-    defer unlockSink();
+/// Caller holds `sink_mutex`.
+fn appendLocked(bytes: []const u8) void {
     if (sink_fd < 0) return;
     if (shouldRotate(sink_bytes, bytes.len, sink_max_bytes)) rotateLocked();
     if (sink_fd < 0) return;
@@ -194,6 +210,44 @@ fn writeToSink(bytes: []const u8) void {
         off += @intCast(n);
     }
     sink_bytes += bytes.len;
+}
+
+/// Appends `bytes` to the file, each line led by `S.mmm `: the monotonic time since the sink's clock started. Only
+/// the file is stamped: stderr keeps a line as it was formatted, which tests and tools anchor on.
+fn writeToSink(bytes: []const u8) void {
+    if (bytes.len == 0) return;
+    lockSink();
+    defer unlockSink();
+    if (sink_fd < 0) return;
+    const ms = monotonicMs() -| (clock_origin_ms orelse 0);
+    var stamp_buf: [32]u8 = undefined;
+    const stamp = std.fmt.bufPrint(&stamp_buf, "{d}.{d:0>3} ", .{ ms / std.time.ms_per_s, ms % std.time.ms_per_s }) catch return;
+    // Rotate before stamping so a fresh file after a partial line still starts with a timestamp.
+    var needed: usize = bytes.len;
+    var at_start = sink_line_start;
+    for (bytes) |c| {
+        if (at_start) needed += stamp.len;
+        at_start = c == '\n';
+    }
+    if (shouldRotate(sink_bytes, needed, sink_max_bytes)) rotateLocked();
+    if (sink_fd < 0) return;
+    // One `write(2)` for a call's lines, so another thread's line cannot land between them.
+    var n: usize = 0;
+    var rest = bytes;
+    while (rest.len > 0) {
+        const line = rest[0 .. if (std.mem.indexOfScalar(u8, rest, '\n')) |i| i + 1 else rest.len];
+        const lead = if (sink_line_start) stamp else "";
+        if (n + lead.len + line.len > sink_scratch.len) {
+            appendLocked(sink_scratch[0..n]);
+            n = 0;
+        }
+        @memcpy(sink_scratch[n..][0..lead.len], lead);
+        @memcpy(sink_scratch[n + lead.len ..][0..line.len], line);
+        n += lead.len + line.len;
+        sink_line_start = line[line.len - 1] == '\n';
+        rest = rest[line.len..];
+    }
+    if (n > 0) appendLocked(sink_scratch[0..n]);
 }
 
 /// Server builds log to stderr; TEST builds do not.
@@ -501,8 +555,89 @@ test "file sink: writes lines, honors level, survives reopen, rotates at the cap
     closeFile();
     var big: [line_buf_len * 2]u8 = undefined;
     const wrote = readFileForTest(deep, &big);
-    try testing.expectEqual(@as(usize, line_buf_len), wrote); // never exceeds the buffer
+    const stamp = std.mem.indexOfScalar(u8, big[0..wrote], ' ').? + 1;
+    try testing.expectEqual(@as(usize, line_buf_len), wrote - stamp); // the line never exceeds the buffer
     try testing.expect(std.mem.endsWith(u8, big[0..wrote], truncation_marker));
+}
+
+test "file sink: each line starts with the time since the sink's clock started, a write of several lines is stamped line by line and a line written in parts once" {
+    const path = "/tmp/sushi-logtest-stamp.log";
+    _ = std.c.unlink(path);
+    defer {
+        closeFile();
+        _ = std.c.unlink(path);
+    }
+    const original = current_level;
+    defer setLevel(original);
+    setLevel(.info);
+    const original_stderr = stderr_enabled;
+    stderr_enabled = false;
+    defer stderr_enabled = original_stderr;
+    const original_origin = clock_origin_ms;
+    defer {
+        clock_ms_for_test = null;
+        clock_origin_ms = original_origin;
+    }
+    clock_origin_ms = null;
+
+    clock_ms_for_test = 5_000;
+    try openFile(path, 0);
+    info("[load] first\n", .{});
+    clock_ms_for_test = 6_083;
+    info("[stop] one\n  detail of one\n", .{});
+    clock_ms_for_test = 65_007;
+    info("POST /v1/chat", .{});
+    clock_ms_for_test = 65_009;
+    info(" completions\n", .{});
+    warnYellow("careful");
+    closeFile();
+
+    var buf: [1024]u8 = undefined;
+    const n = readFileForTest(path, &buf);
+    try testing.expectEqualStrings(
+        \\0.000 [load] first
+        \\1.083 [stop] one
+        \\1.083   detail of one
+        \\60.007 POST /v1/chat completions
+        \\60.009 careful
+        \\
+    , buf[0..n]);
+}
+
+test "file sink: rotation starts the fresh file with a timestamp and empty writes are ignored" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(testing.io, &dir_buf)];
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}/rot.log", .{dir});
+    defer closeFile();
+
+    const original = current_level;
+    defer setLevel(original);
+    setLevel(.info);
+    const original_stderr = stderr_enabled;
+    stderr_enabled = false;
+    defer stderr_enabled = original_stderr;
+    const original_origin = clock_origin_ms;
+    defer {
+        clock_ms_for_test = null;
+        clock_origin_ms = original_origin;
+    }
+    clock_origin_ms = null;
+
+    clock_ms_for_test = 1_000;
+    try openFile(path, 16);
+    info("partial", .{});
+    writeToSink("");
+    clock_ms_for_test = 2_250;
+    // Exceeds the 16-byte cap, forcing rotation after a non-newline-terminated write.
+    info("after-rotate-line\n", .{});
+    closeFile();
+
+    const fresh = try tmp.dir.readFileAlloc(testing.io, "rot.log", testing.allocator, .limited(4096));
+    defer testing.allocator.free(fresh);
+    try testing.expectEqualStrings("1.250 after-rotate-line\n", fresh);
 }
 
 fn readFileForTest(path: [*:0]const u8, buf: []u8) usize {
@@ -565,7 +700,9 @@ test "warnYellow: ANSI yellow on TTY, plain text on non-TTY and in the log file 
     closeFile();
     var file_buf: [512]u8 = undefined;
     const n = readFileForTest(path, &file_buf);
-    try testing.expectEqualStrings("warning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb\n", file_buf[0..n]);
+    // After the line's stamp.
+    const text = file_buf[std.mem.indexOfScalar(u8, file_buf[0..n], ' ').? + 1 .. n];
+    try testing.expectEqualStrings("warning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb\n", text);
     try testing.expect(std.mem.indexOfScalar(u8, file_buf[0..n], '\x1b') == null);
 }
 

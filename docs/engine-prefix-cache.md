@@ -143,7 +143,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   holds both. Open (R2): chunked against one forward can select a different QSA block set exactly at the indexer
   budget (kv 2049). A hybrid cache hit moves the top logprob ~0.2 nats, so any
   scorer boots with the cache off.
-- Every request logs one `[prefix] reused N of M prompt tokens from RAM|SSD|nothing, prefilling K; lookup and restore X ms` line (`[dsv41-prefix]` on DeepSeek); `prompt_ms` includes that time and `sushi bench` takes it out.
+- Every request logs one `[prefix] reused N of M prompt tokens from RAM|SSD|nothing, prefilling K; lookup and restore X ms` line (`[dsv41-prefix]` on DeepSeek); `prompt_ms` is the prefill's compute and holds none of that time ([server-http-apis](server-http-apis.md#single-truth-gauges)).
 - The always-on SSM snapshot sits 30 tokens BEFORE prompt end; a restored tail inside that window forwards as ONE
   span (`prefill_plan.ssmSnapshotBackoff`). Guard: `tests/test_prefix_reuse.sh`. An arch whose template says where
   the next turn stops re-rendering places it there instead (`arch_config.snapshotBackoff`; DeepSeek-V4.1: before the
@@ -893,7 +893,7 @@ process start whatever turns `--metrics` on.
 
 - **Hits by tier** (`sushi:prefix_cache_tier_hits_total{tier}`): one per request whose lookup restored tokens, counted in
   the scheduler where the `[prefix] reused ... from <tier>` line is built. `hot` is the RAM tier or the live state a
-  request keeps by move; `ssd` only when `last_restored_disk_id` is set and the live state did not serve it
+  request keeps by move; `held` a restore point the SSD tier still had in RAM (`last_restored_held`); `ssd` only when `last_restored_disk_id` is set and the live state did not serve it
   (`HotPrefixCache.lastRestoredTier`). Every disk arm of `lookupImpl` that restores rows sets it, the plain-KV arm included.
   A hit is counted when the prefill completes (`recordKeptRestore`, beside `slot.cached_tokens`), so a restore thrown
   away (a `QsaHistoryGap` retry that re-prefills cold, a cancelled or failed prefill) is no hit: hits never exceed the

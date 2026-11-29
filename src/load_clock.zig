@@ -1,6 +1,7 @@
 //! Where a model load spends its wall time, phase by phase, printed once as the `[load]` line. A phase is timed
 //! where it runs; one that cannot be separated stays in its parent (the build includes its view evals, the warm
-//! forwards include MLX's own kernel compiles). Loads run on the inference thread, one at a time.
+//! forwards include MLX's own kernel compiles). A phase that holds others (`outer`) is charged what they were not,
+//! so a millisecond is in one phase. Loads run on the inference thread, one at a time.
 
 const std = @import("std");
 
@@ -19,21 +20,25 @@ pub const Phases = struct {
     wired_ns: u64 = 0,
     cache_ns: u64 = 0,
     total_ns: u64 = 0,
-    /// The warm's whole span, pipelines included: what the build must not count.
-    warm_span_ns: u64 = 0,
     /// Active nesting depth for `beginCatalog` so nested catalog helpers never double-count.
     catalog_depth: u32 = 0,
 
+    fn countedNs(p: *const Phases) u64 {
+        return p.catalog_ns + p.headers_ns + p.read_ns + p.build_ns + p.plan_ns + p.pipelines_ns + p.warm_ns + p.wired_ns + p.cache_ns;
+    }
+
     /// What the phases leave uncounted: the load's own bookkeeping outside them.
     pub fn otherNs(p: *const Phases) u64 {
-        const counted = p.catalog_ns + p.headers_ns + p.read_ns + p.build_ns + p.plan_ns + p.pipelines_ns + p.warm_ns + p.wired_ns + p.cache_ns;
-        return p.total_ns -| counted;
+        return p.total_ns -| p.countedNs();
     }
 };
 
 pub var load: Phases = .{};
 
+var now_for_test: ?u64 = null;
+
 pub fn now() u64 {
+    if (@import("builtin").is_test) if (now_for_test) |t| return t;
     var t: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &t);
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
@@ -78,36 +83,71 @@ pub fn planDone(t0: u64) void {
 }
 
 pub fn headersDone(t0: u64) void {
-    if (load.running) load.headers_ns += now() - t0;
+    if (load.running) load.headers_ns += now() -| t0;
 }
 
 pub fn readDone(t0: u64, bytes: u64) void {
     if (!load.running) return;
-    load.read_ns += now() - t0;
+    load.read_ns += now() -| t0;
     load.read_bytes += bytes;
 }
 
 pub fn wiredDone(t0: u64) void {
-    if (load.running) load.wired_ns += now() - t0;
+    if (load.running) load.wired_ns += now() -| t0;
 }
 
 pub fn cacheDone(t0: u64) void {
-    if (load.running) load.cache_ns += now() - t0;
+    if (load.running) load.cache_ns += now() -| t0;
 }
 
-/// The trunk's construction since `t0`, less the warm that ran inside it.
-pub fn buildDone(t0: u64) void {
-    if (load.running) load.build_ns += (now() - t0) -| load.warm_span_ns;
+/// Pipelines compiled outside a warm phase (such as trunk init), so an enclosing `Outer` (`buildDone`) excludes their
+/// time and a later `outerWarmDone` starts from a clean post-init baseline.
+pub fn pipelinesDone(pipelines_ns: u64, compiled: u64) void {
+    if (!load.running) return;
+    load.pipelines_ns += pipelines_ns;
+    load.compiled += compiled;
+}
+
+/// The start of a phase that holds others: what every phase had been charged when it began.
+pub const Outer = struct {
+    t0: u64,
+    counted_ns: u64,
+    pipelines_ns: u64,
+    compiled: u64,
+
+    /// The span since the start that no phase inside it took.
+    fn ownNs(o: Outer) u64 {
+        return (now() -| o.t0) -| (load.countedNs() -| o.counted_ns);
+    }
+};
+
+pub fn outer() Outer {
+    return .{ .t0 = now(), .counted_ns = load.countedNs(), .pipelines_ns = load.pipelines_ns, .compiled = load.compiled };
+}
+
+/// The trunk's construction, less the phases that ran inside it (an arch's kernel warm, a resident pack's expert read).
+pub fn buildDone(o: Outer) void {
+    if (load.running) load.build_ns += o.ownNs();
 }
 
 /// The warm since `t0`; `pipelines_ns` of it went to making engine pipelines, `compiled` of them by a compiler.
 pub fn warmDone(t0: u64, pipelines_ns: u64, compiled: u64) void {
     if (!load.running) return;
-    const span = now() - t0;
-    load.warm_span_ns += span;
+    const span = now() -| t0;
     load.pipelines_ns += pipelines_ns;
     load.warm_ns += span -| pipelines_ns;
     load.compiled += compiled;
+}
+
+/// The load's whole warm, which holds an arch's own (`warmDone`): `pipelines_ns` and `compiled` are the span's totals,
+/// and each is charged less what the warms inside it charged.
+pub fn outerWarmDone(o: Outer, pipelines_ns: u64, compiled: u64) void {
+    if (!load.running) return;
+    const own_pipelines = pipelines_ns -| (load.pipelines_ns -| o.pipelines_ns);
+    const own_compiled = compiled -| (load.compiled -| o.compiled);
+    load.warm_ns += o.ownNs() -| own_pipelines;
+    load.pipelines_ns += own_pipelines;
+    load.compiled += own_compiled;
 }
 
 fn ms(ns: u64) u64 {
@@ -123,4 +163,113 @@ pub fn line(buf: []u8, p: *const Phases) []const u8 {
         ms(p.warm_ns),    ms(p.wired_ns),     ms(p.cache_ns),  ms(p.otherNs()),
         ms(p.total_ns),
     }) catch buf[0..0];
+}
+
+const testing = std.testing;
+
+test "a phase that holds others is charged what they were not: the build less the kernel warm and the expert read inside it, the load's warm less an arch's own" {
+    const saved = load;
+    defer load = saved;
+    defer now_for_test = null;
+    const ms_ns = std.time.ns_per_ms;
+    now_for_test = 0;
+    begin();
+    // The build: 100 ms, of which an arch's kernel warm took 20 (5 of them making pipelines) and a resident
+    // pack's expert read 30.
+    const build = outer();
+    now_for_test = 10 * ms_ns;
+    const kernel_warm = now();
+    now_for_test = 30 * ms_ns;
+    warmDone(kernel_warm, 5 * ms_ns, 3);
+    const read = now();
+    now_for_test = 60 * ms_ns;
+    cacheDone(read);
+    now_for_test = 100 * ms_ns;
+    buildDone(build);
+    try testing.expectEqual(@as(u64, 50 * ms_ns), load.build_ns);
+    // The load's warm: 400 ms and 40 ms of pipelines in all, of which the arch's own warm inside it took 150 and 25.
+    const warm = outer();
+    now_for_test = 150 * ms_ns;
+    const arch_warm = now();
+    now_for_test = 300 * ms_ns;
+    warmDone(arch_warm, 25 * ms_ns, 7);
+    now_for_test = 500 * ms_ns;
+    outerWarmDone(warm, 40 * ms_ns, 9);
+    now_for_test = 520 * ms_ns;
+    end();
+    try testing.expectEqual(@as(u64, (5 + 40) * ms_ns), load.pipelines_ns);
+    try testing.expectEqual(@as(u64, (15 + 400 - 40) * ms_ns), load.warm_ns);
+    try testing.expectEqual(@as(u64, 3 + 9), load.compiled);
+    try testing.expectEqual(@as(u64, 30 * ms_ns), load.cache_ns);
+    // Every millisecond is in one phase: only the 20 ms after the warm is the load's own.
+    try testing.expectEqual(@as(u64, 20 * ms_ns), load.otherNs());
+    try testing.expectEqual(@as(u64, 520 * ms_ns), load.total_ns);
+}
+
+test "outer phase accounting saturates cleanly on non-monotonic test clocks" {
+    const saved = load;
+    defer load = saved;
+    defer now_for_test = null;
+    const ms_ns = std.time.ns_per_ms;
+    now_for_test = 100 * ms_ns;
+    begin();
+    const o = outer();
+    // Simulate a backward clock jump and an inner warm that reports more than outer totals.
+    now_for_test = 50 * ms_ns;
+    headersDone(100 * ms_ns);
+    readDone(100 * ms_ns, 0);
+    wiredDone(100 * ms_ns);
+    cacheDone(100 * ms_ns);
+    warmDone(100 * ms_ns, 10 * ms_ns, 5);
+    buildDone(o);
+    outerWarmDone(o, 2 * ms_ns, 1);
+    end();
+    try testing.expectEqual(@as(u64, 10 * ms_ns), load.pipelines_ns);
+    try testing.expectEqual(@as(u64, 5), load.compiled);
+}
+
+test "pipelinesDone in build keeps outerWarmDone from dropping warmServed pipelines" {
+    const saved = load;
+    defer load = saved;
+    defer now_for_test = null;
+    const ms_ns = std.time.ns_per_ms;
+
+    // Case 1: initTrunk compiles 4 pipelines, arch warmup compiles 6, warmServed/planLoad compile 3.
+    now_for_test = 0;
+    begin();
+    const build = outer();
+    now_for_test = 50 * ms_ns;
+    pipelinesDone(10 * ms_ns, 4);
+    buildDone(build);
+
+    const warm = outer();
+    now_for_test = 150 * ms_ns;
+    warmDone(50 * ms_ns, 20 * ms_ns, 6);
+    now_for_test = 200 * ms_ns;
+    // Total pipelines compiled inside warmLoadWith is 6 (arch warmup) + 3 (warmServed/planLoad) = 9.
+    outerWarmDone(warm, 35 * ms_ns, 9);
+    end();
+    try testing.expectEqual(@as(u64, 40 * ms_ns), load.build_ns);
+    try testing.expectEqual(@as(u64, 45 * ms_ns), load.pipelines_ns);
+    try testing.expectEqual(@as(u64, 115 * ms_ns), load.warm_ns);
+    try testing.expectEqual(@as(u64, 13), load.compiled);
+    try testing.expectEqual(@as(u64, 0), load.otherNs());
+
+    // Case 2: manifest skips arch warmup (0 pipelines), warmServed/planLoad still compile 3.
+    now_for_test = 0;
+    begin();
+    const build2 = outer();
+    now_for_test = 30 * ms_ns;
+    pipelinesDone(8 * ms_ns, 4);
+    buildDone(build2);
+
+    const warm2 = outer();
+    now_for_test = 80 * ms_ns;
+    outerWarmDone(warm2, 12 * ms_ns, 3);
+    end();
+    try testing.expectEqual(@as(u64, 22 * ms_ns), load.build_ns);
+    try testing.expectEqual(@as(u64, 20 * ms_ns), load.pipelines_ns);
+    try testing.expectEqual(@as(u64, 38 * ms_ns), load.warm_ns);
+    try testing.expectEqual(@as(u64, 7), load.compiled);
+    try testing.expectEqual(@as(u64, 0), load.otherNs());
 }

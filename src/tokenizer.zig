@@ -1257,12 +1257,19 @@ fn componentType(node: std.json.Value) []const u8 {
     return if (ty == .string) ty.string else "unnamed";
 }
 
+/// A `Sequence` normalizer of no steps: it changes no text, so there is nothing to apply.
+fn emptySequence(node: std.json.Value) bool {
+    if (!std.mem.eql(u8, componentType(node), "Sequence")) return false;
+    const steps = node.object.get("normalizers") orelse return false;
+    return steps == .array and steps.array.items.len == 0;
+}
+
 /// The pipeline parts a tokenizer.json declares that this reader does not honour: it encodes byte-level BPE with
 /// the word rules it recognised and decodes byte-level, whatever the file says.
 fn unappliedComponents(allocator: std.mem.Allocator, root: std.json.ObjectMap, tok: *const Tokenizer) ![]u8 {
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
-    if (declaredNode(root, "normalizer")) |n| if (!tok.nfc_input) try appendComponent(allocator, &out, "normalizer", componentType(n));
+    if (declaredNode(root, "normalizer")) |n| if (!tok.nfc_input and !emptySequence(n)) try appendComponent(allocator, &out, "normalizer", componentType(n));
     if (tok.word_rules == .legacy and tok.pretok_style == .gpt2) {
         const ty = if (declaredNode(root, "pre_tokenizer")) |pt| componentType(pt) else "absent";
         try appendComponent(allocator, &out, "pre_tokenizer (read with the legacy word rules)", ty);
@@ -2518,6 +2525,29 @@ test "a tokenizer.json whose pipeline the engine applies in full names nothing" 
     const unapplied = try unappliedComponents(a, parsed.value.object, &tok);
     defer a.free(unapplied);
     try testing.expectEqualStrings("", unapplied);
+}
+
+test "a normalizer that is an empty Sequence normalizes nothing, so the load names no unapplied normalizer; one with a step is named" {
+    const a = testing.allocator;
+    for ([_]struct { normalizer: []const u8, want: []const u8 }{
+        .{ .normalizer = "{\"type\": \"Sequence\", \"normalizers\": []}", .want = "" },
+        .{ .normalizer = "{\"type\": \"Sequence\", \"normalizers\": [{\"type\": \"Lowercase\"}]}", .want = "normalizer Sequence" },
+        .{ .normalizer = "{\"type\": \"Sequence\"}", .want = "normalizer Sequence" },
+    }) |case| {
+        const json = try std.fmt.allocPrint(a,
+            \\{{"model": {{"type": "BPE", "vocab": {{"a": 0}}, "merges": []}}, "normalizer": {s},
+            \\ "decoder": {{"type": "ByteLevel"}}, "post_processor": {{"type": "ByteLevel"}}, "pre_tokenizer": {{"type": "ByteLevel"}}}}
+        , .{case.normalizer});
+        defer a.free(json);
+        var tok = try parseTokenizerContent(testing.io, a, json);
+        defer tok.deinit();
+        tok.word_rules = .letters;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const unapplied = try unappliedComponents(a, parsed.value.object, &tok);
+        defer a.free(unapplied);
+        try testing.expectEqualStrings(case.want, unapplied);
+    }
 }
 
 test "tokenizer: parseTokenizerContent releases its page_allocator JSON AST and keeps compact pooled strings owned by caller allocator" {

@@ -1557,6 +1557,64 @@ test "DiskTier: enforceBudget handles empty entries and holdsPoint handles posit
     try testing.expect(tier.holdsPoint(1, 2));
 }
 
+test "DiskTier: every held restore point written to SSD is in one log line with its bytes, its own as it leaves RAM or the flush's sum" {
+    const disk_format = @import("disk_format.zig");
+    const log = @import("log.zig");
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-log", 0, 128);
+    defer tier.deinit();
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir);
+    try tier.fs.mkdirExclusive(dir);
+
+    const Src = struct {
+        d: disk_format.TensorDesc,
+        pub fn len(_: @This()) usize {
+            return 1;
+        }
+        pub fn desc(self: @This(), _: usize) !disk_format.TensorDesc {
+            return self.d;
+        }
+    };
+    // Three points of 1, 2 and 3 MiB of rows.
+    var want: u64 = 0;
+    for ([_]u32{ 256, 384, 512 }, 1..) |pos, mib_n| {
+        const rows = mib_n << 20;
+        const head = try disk_format.encodeHeader(testing.allocator, Src{ .d = .{ .key = "l0.ssm", .dtype = "U8", .shape = &.{@intCast(rows)}, .nbytes = rows } }, &.{});
+        defer testing.allocator.free(head);
+        const image = try testing.allocator.alloc(u8, head.len + rows);
+        @memcpy(image[0..head.len], head);
+        @memset(image[head.len..], 7);
+        try tier.held.append(testing.allocator, .{ .id = 1, .pos = pos, .bytes = image });
+        tier.held_bytes += image.len;
+        want += image.len;
+    }
+
+    const log_path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/held.log", .{base}, 0);
+    defer testing.allocator.free(log_path);
+    try log.openFile(log_path, 0);
+    errdefer log.closeFile();
+    try tier.flushHeldAt(0, .{ .ctx = null });
+    tier.flushHeld("unload", .{ .ctx = null });
+    log.closeFile();
+    try testing.expectEqual(want, tier.point_bytes_written);
+
+    const logged = try tmp.dir.readFileAlloc(io, "held.log", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(logged);
+    for ([_][]const u8{
+        "[disk-cache] wrote held restore point e1@256 (1.0 MB) as it left RAM\n",
+        "[disk-cache] wrote 2 held restore points (5.0 MB) on unload\n",
+    }) |line| if (std.mem.indexOf(u8, logged, line) == null) {
+        std.debug.print("no `{s}` in: {s}\n", .{ line, logged });
+        return error.NoHeldWriteLine;
+    };
+    try testing.expectEqual(@as(usize, 2), std.mem.count(u8, logged, "[disk-cache] wrote"));
+}
+
 test "DiskTier: cutEntryTo preserves kept held points, matches cutBytes on grown segments, and survives OOM shrink" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

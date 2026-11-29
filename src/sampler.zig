@@ -133,10 +133,23 @@ pub fn installSuppressMask(xfm: *Trunk, tok: *const Tokenizer) void {
         log.warn("[suppress] mask build failed ({s}); reserved-token suppression off\n", .{@errorName(err)});
         return;
     };
-    log.info(
-        "[suppress] {d} of {d} flagged specials masked from sampling (template + eos exempt); {d} padding rows past id {d} of {d}\n",
-        .{ ids.len, tok.flagged_specials.len, pad_rows, defined_vocab, logits_dim },
-    );
+    var line_buf: [320]u8 = undefined;
+    log.info("{s}\n", .{suppressLine(&line_buf, ids, tok.flagged_specials, pad_rows, defined_vocab, logits_dim)});
+}
+
+/// The load's `[suppress]` line. The masked ids are the reserved flagged specials and the ids only the template or a
+/// media path writes, which no flag marks: each is counted as what it is.
+fn suppressLine(buf: []u8, masked: []const u32, flagged: []const tokenizer_mod.FlaggedSpecial, pad_rows: usize, defined_vocab: usize, logits_dim: usize) []const u8 {
+    var of_flagged: usize = 0;
+    for (masked) |id| {
+        for (flagged) |f| if (f.id == id) {
+            of_flagged += 1;
+            break;
+        };
+    }
+    return std.fmt.bufPrint(buf, "[suppress] {d} ids masked from sampling: {d} of {d} flagged specials (template + eos exempt), {d} the template frames with or a media path places; {d} padding rows past id {d} of {d}", .{
+        masked.len, of_flagged, flagged.len, masked.len - of_flagged, pad_rows, defined_vocab, logits_dim,
+    }) catch buf[0..0];
 }
 
 /// `out = where(mask, -inf, logits)` — the masked lanes get EXACTLY -inf
@@ -1630,6 +1643,37 @@ fn argmax(last_logits: mlx.mlx_array, vocab: c_int, s: mlx.mlx_stream) !u32 {
 
     try mlx.check(mlx.mlx_array_eval(argmax_arr));
     return tokenOf(argmax_arr, vocab);
+}
+
+test "the [suppress] line counts the masked flagged specials against the flagged specials, and names the masked ids that are none of them" {
+    const flagged = [_]tokenizer_mod.FlaggedSpecial{ .{ .id = 5, .content = "<a>" }, .{ .id = 6, .content = "<b>" }, .{ .id = 7, .content = "<c>" } };
+    // Two flagged specials, and two ids the template frames a turn with that no flag marks.
+    var buf: [320]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[suppress] 4 ids masked from sampling: 2 of 3 flagged specials (template + eos exempt), 2 the template frames with or a media path places; 0 padding rows past id 30 of 30",
+        suppressLine(&buf, &.{ 6, 7, 20, 21 }, &flagged, 0, 30, 30),
+    );
+    try std.testing.expectEqualStrings(
+        "[suppress] 1 ids masked from sampling: 1 of 3 flagged specials (template + eos exempt), 0 the template frames with or a media path places; 2 padding rows past id 30 of 32",
+        suppressLine(&buf, &.{5}, &flagged, 2, 30, 32),
+    );
+}
+
+test "suppressLine counts masked ids once when flagged_specials repeats an id" {
+    const dup_flagged = [_]tokenizer_mod.FlaggedSpecial{
+        .{ .id = 5, .content = "<a>" },
+        .{ .id = 5, .content = "<b>" },
+        .{ .id = 7, .content = "<c>" },
+    };
+    var buf: [320]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "[suppress] 1 ids masked from sampling: 1 of 3 flagged specials (template + eos exempt), 0 the template frames with or a media path places; 0 padding rows past id 30 of 30",
+        suppressLine(&buf, &.{5}, &dup_flagged, 0, 30, 30),
+    );
+    try std.testing.expectEqualStrings(
+        "[suppress] 2 ids masked from sampling: 1 of 3 flagged specials (template + eos exempt), 1 the template frames with or a media path places; 2 padding rows past id 30 of 32",
+        suppressLine(&buf, &.{ 5, 20 }, &dup_flagged, 2, 30, 32),
+    );
 }
 
 test "SamplingParams defaults" {
