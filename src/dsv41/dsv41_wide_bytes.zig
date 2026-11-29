@@ -276,7 +276,17 @@ fn attention(c: *const Config, li: usize, L: u64, p0: u64) u64 {
 /// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `Stq.apply` / `Stq.applyGrouped` takes the
 /// decoded NAX GEMM path (`decoded_max_weights = 1 << 26` for wide prefill `L >= DECODED_MIN_ROWS`).
 fn decodedTrunkWeight(c: *const Config, L: u64, weights: u64) u64 {
-    if (c.trunk_dec == null or L < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS)) or weights > (1 << 26)) return 0;
+    return decodedWeight(c, L, weights, 1 << 26);
+}
+
+/// Transient f16 bank decoded once by `trunk_gemm.decodeDense` when `rate_groups.sharedGemm` takes the decoded NAX
+/// GEMM path (`DECODED_MAX_WEIGHTS = 1 << 25` for wide prefill `L >= DECODED_MIN_ROWS`).
+fn decodedSharedWeight(c: *const Config, L: u64, weights: u64) u64 {
+    return decodedWeight(c, L, weights, sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS);
+}
+
+fn decodedWeight(c: *const Config, L: u64, weights: u64, max_weights: u64) u64 {
+    if (c.trunk_dec == null or L < @as(u64, @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS)) or weights > max_weights) return 0;
     return pool_class.poolBytes(@intCast(weights * 2));
 }
 
@@ -411,6 +421,7 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
+    const shared_dec = decodedSharedWeight(c, L, D * I);
     var base: Tally = .{};
     base.t(1, n * i32b);
     base.t(2, n * 4);
@@ -418,14 +429,18 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     windows(&base, c, n, p);
 
     // 1. `prep` + `sharedGemm`: `sprep_g` freed right after `sg`, `sprep_u` right after `su`.
+    // When `c.trunk_dec` is active at wide prefill (`L >= DECODED_MIN_ROWS`), each `sharedGemm` call decodes a 1x
+    // dense f16 weight (`[I, D]`, `shared_dec`) inside `trunk_gemm.innerDense`.
     var prep_sg: Tally = .{};
     prep_sg.t(2, n * D * act);
     prep_sg.t(2, L * D * act);
     prep_sg.t(1, L * I * act);
+    prep_sg.bytes += shared_dec;
     var prep_su: Tally = .{};
     prep_su.t(2, n * D * act);
     prep_su.t(1, L * D * act);
     prep_su.t(2, L * I * act);
+    prep_su.bytes += shared_dec;
 
     // 2. `gateUp`: staged keeps both `prep`s alongside all `2 * p` planes; filled frees `prep_g` before `up`.
     const gate_up: u64 = if (c.spill_pools) blk: {
@@ -451,7 +466,15 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
     mid_phase.t(2 * p + 1, n * I * act);
     mid_phase.t(3, L * I * act);
 
-    // 4. `dp = gemmPlanes(mid)`: `mid`, `sd`, `p` down planes (`mid` freed right after).
+    // 4a. `sd = sharedGemm(smid)`: `mid`, `smid`, `sd`, plus `shared_dec` (`[D, I]` f16) inside `innerDense`
+    // (`smid` freed right after).
+    var shared_down: Tally = .{};
+    shared_down.t(1, n * I * act);
+    shared_down.t(1, L * I * act);
+    shared_down.t(1, L * D * act);
+    shared_down.bytes += shared_dec;
+
+    // 4b. `dp = gemmPlanes(mid)`: `mid`, `sd`, `p` down planes (`mid` freed right after).
     var down_phase: Tally = .{};
     down_phase.t(1, n * I * act);
     down_phase.t(1, L * D * act);
@@ -466,7 +489,7 @@ fn fusedChain(c: *const Config, L: u64, p: u64) u64 {
 
     return base.bytes + @max(
         @max(prep_sg.bytes, prep_su.bytes),
-        @max(gate_up, @max(mid_phase.bytes, @max(down_phase.bytes, reduce_phase.bytes))),
+        @max(gate_up, @max(mid_phase.bytes, @max(@max(shared_down.bytes, down_phase.bytes), reduce_phase.bytes))),
     );
 }
 
@@ -477,8 +500,10 @@ fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
-    var base: Tally = .{};
-    sharedOps(&base, c, L);
+    var shared: Tally = .{};
+    sharedOps(&shared, c, L);
+    const shared_peak = sharedOpsPeak(c, L, shared.bytes);
+    var base = shared;
     base.t(1, n * i32b);
     base.t(2, n * 4);
     windows(&base, c, n, p);
@@ -518,7 +543,8 @@ fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     finish_add.t(1, L * D * act);
     finish_add.t(3, L * D * f32b);
 
-    return base.bytes + @max(gate_up, @max(mid_phase.bytes, @max(down_phase.bytes, @max(finish_d.bytes, finish_add.bytes))));
+    const routed_peak = base.bytes + @max(gate_up, @max(mid_phase.bytes, @max(down_phase.bytes, @max(finish_d.bytes, finish_add.bytes))));
+    return @max(shared_peak, routed_peak);
 }
 
 /// The window table of `p` pools over `n` sorted rows, and each row's inverse and local slot.
@@ -537,20 +563,34 @@ fn sharedOps(t: *Tally, c: *const Config, L: u64) void {
     t.t(3, 4);
 }
 
+/// Peak during `sharedExpert` when `c.trunk_dec` routes `ly.shared[2]` (`I -> D`) through `exl3.linear.run`:
+/// `prepared` (`[L, I]`) and `inner` (`[L, D]`, matching `sharedOps`'s output slot) stay live alongside either
+/// the decoded f16 weight (`decodedTrunkWeight`) or `finishIndexedAs`'s output (`[L, D]`). Non-`trunk_dec` loads
+/// return `shared_bytes` untouched.
+fn sharedOpsPeak(c: *const Config, L: u64, shared_bytes: u64) u64 {
+    if (c.trunk_dec == null) return shared_bytes;
+    const D: u64 = c.dim;
+    const I: u64 = c.moe_inter;
+    const down_dec = decodedTrunkWeight(c, L, D * I);
+    return shared_bytes + pool_class.poolBytes(@intCast(L * I * act)) + @max(down_dec, pool_class.poolBytes(@intCast(L * D * act)));
+}
+
 /// `moeWide` over FP4 experts beside the shared expert's ops: the slots, the sort and its inverse, the gathered rows,
 /// the gate, up, SwiGLU and down rows over every sorted row, and the combined sum.
 fn fp4Routed(c: *const Config, L: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
-    var t: Tally = .{};
-    sharedOps(&t, c, L);
+    var shared: Tally = .{};
+    sharedOps(&shared, c, L);
+    const shared_peak = sharedOpsPeak(c, L, shared.bytes);
+    var t = shared;
     t.t(6, n * 4);
     t.t(1, n * D * act);
     t.t(3, n * I * act);
     t.t(1, n * D * act);
     t.t(1, L * D * act);
-    return t.bytes;
+    return @max(shared_peak, t.bytes);
 }
 
 test "dsv41 wide attention prices one grouped head buffer across prefill spans" {
@@ -568,4 +608,50 @@ test "dsv41 wide attention prices one grouped head buffer across prefill spans" 
     for ([_]u64{ 1024, 2048, 8192 }) |L| {
         try std.testing.expect(attention(&c, 0, L, 0) < routed(&c, L, c.rate_groups));
     }
+}
+
+test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedChain and combinedChain" {
+    const std = @import("std");
+    const L: u64 = @intCast(sushi_exl3.trunk_gemm.DECODED_MIN_ROWS);
+
+    // 1. `fusedChain` (1 pool, top_k = 1, resident): at L = DECODED_MIN_ROWS, `prep_sg` dominates `gate_up` once
+    // `sharedGemm` decodes its 1x f16 `[I, D]` weight (`poolBytes(D * I * 2)`), whereas without `trunk_dec` or
+    // below `DECODED_MIN_ROWS` or past `DECODED_MAX_WEIGHTS` the decoded buffer is 0.
+    var fused_cfg = try cfg_mod.releaseStqForTest();
+    fused_cfg.top_k = 1;
+    fused_cfg.spill_pools = false;
+    fused_cfg.rate_groups = 1;
+    const D: u64 = fused_cfg.dim;
+    const I: u64 = fused_cfg.moe_inter;
+    const expected_dec = pool_class.poolBytes(@intCast(D * I * 2));
+    try std.testing.expectEqual(expected_dec, decodedSharedWeight(&fused_cfg, L, D * I));
+    try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L - 1, D * I));
+    try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&fused_cfg, L, sushi_exl3.trunk_gemm.DECODED_MAX_WEIGHTS + 1));
+
+    var no_trunk = fused_cfg;
+    no_trunk.trunk_dec = null;
+    try std.testing.expectEqual(@as(u64, 0), decodedSharedWeight(&no_trunk, L, D * I));
+    const fused_with = fusedChain(&fused_cfg, L, 1);
+    const fused_without = fusedChain(&no_trunk, L, 1);
+    // Without `trunk_dec`, `prep_sg` (`4 * L * D * 2 + L * I * 2`) already exceeds `gate_up`/`mid`/`down`/`reduce`
+    // at p = 1, top_k = 1, so enabling `trunk_dec` raises the peak by the exact decoded f16 weight size.
+    try std.testing.expectEqual(fused_without + expected_dec, fused_with);
+    try std.testing.expectEqual(fusedChain(&no_trunk, L - 1, 1), fusedChain(&fused_cfg, L - 1, 1));
+
+    // 2. `combinedChain` (`p > direct_planes`, resident, top_k = 1, wide shared intermediate D = 4096, I = 16384):
+    // `sharedExpert` routes `shared[2]` (`I -> D`) through `Stq.apply` (`decoded_max_weights = 1 << 26`), so its
+    // `prepared` (`[L, I]`) + decoded f16 `[D, I]` weight peak exceeds `routed_peak` at L = DECODED_MIN_ROWS.
+    var comb_cfg = fused_cfg;
+    comb_cfg.dim = 4096;
+    comb_cfg.moe_inter = 16384;
+    comb_cfg.rate_groups = @intCast(direct_planes + 1);
+    var comb_no_trunk = comb_cfg;
+    comb_no_trunk.trunk_dec = null;
+    var shared_t: Tally = .{};
+    sharedOps(&shared_t, &comb_cfg, L);
+    const expected_comb_shared_peak = shared_t.bytes +
+        pool_class.poolBytes(@intCast(L * comb_cfg.moe_inter * act)) +
+        pool_class.poolBytes(@intCast(@as(u64, comb_cfg.dim) * comb_cfg.moe_inter * 2));
+    try std.testing.expectEqual(expected_comb_shared_peak, combinedChain(&comb_cfg, L, direct_planes + 1));
+    try std.testing.expect(combinedChain(&comb_cfg, L, direct_planes + 1) > combinedChain(&comb_no_trunk, L, direct_planes + 1));
 }

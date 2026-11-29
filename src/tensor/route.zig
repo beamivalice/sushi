@@ -1471,10 +1471,13 @@ pub fn mlx_fast_layer_norm(res: *A, x: A, weight: A, bias: A, eps: f32, _: S) c_
 }
 
 /// `fast::layer_norm`: x, the weight and the bias in their result type, which must be a float; a missing weight is a
-/// 0-d one, a missing bias a 0-d zero.
+/// 0-d one, a missing bias a 0-d zero. Caller-supplied weight/bias must be 1-d, matching `mlx::fast::layer_norm`.
 fn layerNormOf(x: *Tensor, w: ?*Tensor, b: ?*Tensor, eps: f32) core.Error!*Tensor {
+    if (w) |t| if (t.ndim != 1) return core.refusing("a layer norm weight that is not 1-d, which MLX refuses", error.TensorShape);
+    if (b) |t| if (t.ndim != 1) return core.refusing("a layer norm bias that is not 1-d, which MLX refuses", error.TensorShape);
     var d = x.dtype;
     if (w) |t| d = ops.promoteTypes(d, t.dtype);
+    // Matches `mlx::fast::layer_norm`: bias dtype promotes only when weight is supplied.
     if (w != null) if (b) |t| {
         d = ops.promoteTypes(d, t.dtype);
     };
@@ -1506,6 +1509,7 @@ pub fn mlx_fast_rms_norm(res: *A, x: A, weight: A, eps: f32, _: S) c_int {
 }
 
 fn rmsNormOf(x: *Tensor, w: ?*Tensor, eps: f32) core.Error!*Tensor {
+    if (w) |t| if (t.ndim != 1) return core.refusing("an rms norm weight that is not 1-d, which MLX refuses", error.TensorShape);
     var d = x.dtype;
     if (w) |t| d = ops.promoteTypes(d, t.dtype);
     if (!dtype_rule.isFloat(d)) return core.refusing("an rms norm in a dtype that is not a float, which MLX refuses", error.TensorDtype);
@@ -9877,4 +9881,85 @@ test "engine: axis bounds, empty tensors, slice step overflow, reinterpret align
     const u_out = try random.uniform(lo, hi, &.{4}, .float32, rkey);
     defer core.release(u_out);
     try t.expectEqualSlices(c_int, &.{4}, u_out.dims());
+}
+
+test "engine layer_norm and rms_norm allow omitted params and reject explicit rank-0 weight or bias matching MLX" {
+    try mlx.requireGpu();
+    const t = std.testing;
+
+    const x = hostArray(f32, &.{ 1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -3.0 }, &.{ 2, 4 }, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const w1 = hostArray(f32, &.{ 1.0, 1.5, 0.5, 2.0 }, &.{4}, .float32);
+    defer _ = mlx.mlx_array_free(w1);
+    const b1 = hostArray(f32, &.{ 0.1, -0.2, 0.3, -0.4 }, &.{4}, .float32);
+    defer _ = mlx.mlx_array_free(b1);
+    const s0 = hostArray(f32, &.{1.0}, &.{}, .float32);
+    defer _ = mlx.mlx_array_free(s0);
+
+    const B = struct {
+        fn ln(comptime w_idx: ?usize, comptime b_idx: ?usize) fn (S, []const A) anyerror!A {
+            return struct {
+                fn run(s: S, in: []const A) !A {
+                    var o: A = .{};
+                    const wa: A = if (w_idx) |i| in[i] else .{};
+                    const ba: A = if (b_idx) |i| in[i] else .{};
+                    try mlx.check(mlx.mlx_fast_layer_norm(&o, in[0], wa, ba, 1e-5, s));
+                    return o;
+                }
+            }.run;
+        }
+        fn rms(comptime w_idx: ?usize) fn (S, []const A) anyerror!A {
+            return struct {
+                fn run(s: S, in: []const A) !A {
+                    var o: A = .{};
+                    const wa: A = if (w_idx) |i| in[i] else .{};
+                    try mlx.check(mlx.mlx_fast_rms_norm(&o, in[0], wa, 1e-5, s));
+                    return o;
+                }
+            }.run;
+        }
+        fn expectBothRefuse(comptime build: anytype, inputs: []const A) !void {
+            const gpu = mlx.gpuStream();
+            defer _ = mlx.mlx_stream_free(gpu);
+            var said: [256]u8 = undefined;
+            if (build(gpu, inputs)) |o| {
+                _ = mlx.mlx_array_free(o);
+                return error.ExpectedMlxRefusal;
+            } else |_| _ = mlx.takeError(&said);
+            try expectAsMlx(build, inputs);
+        }
+    };
+
+    const inputs = [_]A{ x, w1, b1, s0 };
+
+    // 1. Omitted (`ctx == null`) weight / bias must still succeed and match MLX byte-for-byte.
+    try expectSame(B.ln(null, null), &inputs);
+    try expectSame(B.ln(1, null), &inputs);
+    try expectSame(B.ln(null, 2), &inputs);
+    try expectSame(B.rms(null), &inputs);
+
+    // 2. Explicit rank-0 weight or bias must fail on MLX and Cooler alike.
+    try B.expectBothRefuse(B.ln(3, 2), &inputs);
+    try B.expectBothRefuse(B.ln(3, null), &inputs);
+    try B.expectBothRefuse(B.ln(1, 3), &inputs);
+    try B.expectBothRefuse(B.ln(null, 3), &inputs);
+    try B.expectBothRefuse(B.ln(3, 3), &inputs);
+    try B.expectBothRefuse(B.rms(3), &inputs);
+
+    // 3. Direct internal check: `layerNormOf` and `rmsNormOf` return `error.TensorShape` for rank-0 params.
+    const was = enabled;
+    enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const scope = enter(stream());
+    defer scope.end();
+    const tx = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2, 3, 4 }), .float32, &.{ 1, 4 });
+    defer core.release(tx);
+    const tw1 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 1, 1, 1 }), .float32, &.{4});
+    defer core.release(tw1);
+    const ts0 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{1.0}), .float32, &.{});
+    defer core.release(ts0);
+    try t.expectError(error.TensorShape, layerNormOf(tx, ts0, tw1, 1e-5));
+    try t.expectError(error.TensorShape, layerNormOf(tx, tw1, ts0, 1e-5));
+    try t.expectError(error.TensorShape, layerNormOf(tx, null, ts0, 1e-5));
+    try t.expectError(error.TensorShape, rmsNormOf(tx, ts0, 1e-5));
 }

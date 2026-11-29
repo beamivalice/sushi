@@ -1840,7 +1840,7 @@ pub fn forwardQwen4VerifyRows(
                         if (mlx.mlx_array_dtype(out_logits[i]) != .bfloat16) {
                             try qwen4_plan.keepGlue(self, &out_logits[i]);
                         } else {
-                            try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
+                            try qwen4_plan.keepInFixedSlice(&p.verify_logits_fixed, &p.verify_logits_turn, &out_logits[i], 1, self.s);
                         }
                     }
                 }
@@ -1850,7 +1850,7 @@ pub fn forwardQwen4VerifyRows(
                 if (mlx.mlx_array_dtype(out_logits[i]) != .bfloat16) {
                     try qwen4_plan.keepGlue(self, &out_logits[i]);
                 } else {
-                    try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
+                    try qwen4_plan.keepInFixedSlice(&p.verify_logits_fixed, &p.verify_logits_turn, &out_logits[i], 1, self.s);
                 }
             }
         }

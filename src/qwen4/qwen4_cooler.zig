@@ -202,13 +202,53 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
         p.deinit();
         t.allocator.destroy(p);
     }
+    try p.makeLogitsBlocks(&xfm);
     try p.makePassFixed(&xfm);
+    try t.expect(p.verify_logits_fixed[17] != null);
+    try t.expect(p.verify_logits_fixed[18] == null);
     try t.expect(p.hidden_fixed[23] != null);
     try t.expect(p.hidden_all_fixed[23] != null);
     try t.expect(p.glue_bf16[19] != null);
     try t.expect(p.mtp_logits_fixed[15][0] != null);
     try t.expect(p.mtp_stream_fixed[15][0] != null);
     try t.expect(p.mtp_mixed_fixed[15][0] != null);
+
+    // 3. Streamed MTP config (joined == 0, max_concurrent == 1, as QWEN4_BF16_TINY) must still pre-allocate
+    // enough verify_logits_fixed slots for warmupSpecVerify / live multi-slot ungrouped verify under a sealed pool.
+    xfm.config.max_concurrent = 1;
+    const p_stream = try t.allocator.create(qwen4_plan.Plans);
+    p_stream.* = .{ .gpa = t.allocator, .reach = 64, .joined = 0, .has_mtp = true };
+    defer {
+        p_stream.deinit();
+        t.allocator.destroy(p_stream);
+    }
+    try p_stream.makeLogitsBlocks(&xfm);
+    try t.expect(p_stream.verify_logits_fixed[9] != null);
+    try t.expect(p_stream.verify_logits_fixed[10] == null);
+
+    const p_plain = try t.allocator.create(qwen4_plan.Plans);
+    p_plain.* = .{ .gpa = t.allocator, .reach = 64, .joined = 0, .has_mtp = false };
+    defer {
+        p_plain.deinit();
+        t.allocator.destroy(p_plain);
+    }
+    try p_plain.makeLogitsBlocks(&xfm);
+    try t.expect(p_plain.verify_logits_fixed[1] != null);
+    try t.expect(p_plain.verify_logits_fixed[2] == null);
+
+    try core.closePool(.refuse);
+    var held_verify: [8]mlx.mlx_array = @splat(.{});
+    defer for (&held_verify) |*a| if (a.ctx != null) {
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{};
+    };
+    for (&held_verify) |*out| {
+        var copy = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&copy, src));
+        errdefer _ = mlx.mlx_array_free(copy);
+        try qwen4_plan.keepInFixedSlice(&p_stream.verify_logits_fixed, &p_stream.verify_logits_turn, &copy, 1, s);
+        out.* = copy;
+    }
 }
 
 const Trunk = @import("../trunk.zig").Trunk;

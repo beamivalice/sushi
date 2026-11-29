@@ -36,6 +36,7 @@ const MAX_BATCH_ROWS = trunk_mod.MAX_BATCH_ROWS;
 const Arr = mlx.mlx_array;
 
 pub const ids_slots = 16;
+pub const verify_logits_slots = MAX_BATCH_ROWS + 2;
 pub const hidden_slots = MAX_BATCH_ROWS + 8;
 pub const hidden_all_slots = MAX_BATCH_ROWS + 8;
 pub const mtp_stream_slots = 4;
@@ -87,7 +88,7 @@ pub const Plans = struct {
     final_span_logits_fixed: ?Arr = null,
     decode_logits_fixed: [MAX_BATCH_ROWS + 4]?Arr = @splat(null),
     decode_logits_turn: usize = 0,
-    verify_logits_fixed: [2]?Arr = @splat(null),
+    verify_logits_fixed: [verify_logits_slots]?Arr = @splat(null),
     verify_logits_turn: usize = 0,
     hidden_fixed: [hidden_slots]?Arr = @splat(null),
     hidden_turn: usize = 0,
@@ -100,8 +101,6 @@ pub const Plans = struct {
     verify_joined_turn: u1 = 0,
     ids_fixed: [ids_slots]?Arr = @splat(null),
     ids_turn: usize = 0,
-
-    group_logits_fixed: [MAX_BATCH_ROWS]?Arr = @splat(null),
 
     mtp_logits_fixed: [MAX_BATCH_ROWS][2]?Arr = @splat(@splat(null)),
     mtp_logits_turn: [MAX_BATCH_ROWS]u1 = @splat(0),
@@ -160,7 +159,6 @@ pub const Plans = struct {
         freeArrSlice(&p.stream_fixed);
         freeArrSlice(&p.verify_joined_fixed);
         freeArrSlice(&p.ids_fixed);
-        freeArrSlice(&p.group_logits_fixed);
         for (&p.mtp_logits_fixed) |*row| freeArrSlice(row);
         for (&p.mtp_stream_fixed) |*row| freeArrSlice(row);
         for (&p.mtp_mixed_fixed) |*row| freeArrSlice(row);
@@ -184,7 +182,7 @@ pub const Plans = struct {
         final_span_logits_fixed: ?Arr,
         decode_logits_fixed: [MAX_BATCH_ROWS + 4]?Arr,
         decode_logits_turn: usize,
-        verify_logits_fixed: [2]?Arr,
+        verify_logits_fixed: [verify_logits_slots]?Arr,
         verify_logits_turn: usize,
         hidden_fixed: [hidden_slots]?Arr,
         hidden_turn: usize,
@@ -197,7 +195,6 @@ pub const Plans = struct {
         verify_joined_turn: u1,
         ids_fixed: [ids_slots]?Arr,
         ids_turn: usize,
-        group_logits_fixed: [MAX_BATCH_ROWS]?Arr,
         mtp_logits_fixed: [MAX_BATCH_ROWS][2]?Arr,
         mtp_logits_turn: [MAX_BATCH_ROWS]u1,
         mtp_stream_fixed: [MAX_BATCH_ROWS][mtp_stream_slots]?Arr,
@@ -248,7 +245,6 @@ pub const Plans = struct {
             .verify_joined_turn = p.verify_joined_turn,
             .ids_fixed = p.ids_fixed,
             .ids_turn = p.ids_turn,
-            .group_logits_fixed = p.group_logits_fixed,
             .mtp_logits_fixed = p.mtp_logits_fixed,
             .mtp_logits_turn = p.mtp_logits_turn,
             .mtp_stream_fixed = p.mtp_stream_fixed,
@@ -294,7 +290,6 @@ pub const Plans = struct {
         p.verify_joined_turn = 0;
         p.ids_fixed = @splat(null);
         p.ids_turn = 0;
-        p.group_logits_fixed = @splat(null);
         p.mtp_logits_fixed = @splat(@splat(null));
         p.mtp_logits_turn = @splat(0);
         p.mtp_stream_fixed = @splat(@splat(null));
@@ -345,7 +340,6 @@ pub const Plans = struct {
         p.verify_joined_turn = snap.verify_joined_turn;
         p.ids_fixed = snap.ids_fixed;
         p.ids_turn = snap.ids_turn;
-        p.group_logits_fixed = snap.group_logits_fixed;
         p.mtp_logits_fixed = snap.mtp_logits_fixed;
         p.mtp_logits_turn = snap.mtp_logits_turn;
         p.mtp_stream_fixed = snap.mtp_stream_fixed;
@@ -415,7 +409,16 @@ pub const Plans = struct {
         if (p.logits_rows > verify_max) {
             try ensureRingCap(&p.final_span_logits_fixed, p.logits_rows * vocab, .bfloat16, xfm.s);
         }
-        for (&p.verify_logits_fixed) |*b| try ensureRingCap(b, verify_max * vocab, .bfloat16, xfm.s);
+        // Ungrouped multi-slot verify (`forwardRowAxisVerify` when `verifyRowsGrouped == false`, e.g. streamed
+        // BF16/STQ during `warmupSpecVerify` or live planner ticks) and grouped fallback both hold up to N verify
+        // logits banks simultaneously (+2 for double-buffering / in-flight penalty shift).
+        const v_slots: usize = if (p.has_mtp)
+            @min(verify_logits_slots, @max(@max(p.joined, @as(usize, xfm.config.max_concurrent)), 8) + 2)
+        else if (p.joined > 1)
+            @min(verify_logits_slots, p.joined + 2)
+        else
+            2;
+        for (p.verify_logits_fixed[0..v_slots]) |*b| try ensureRingCap(b, verify_max * vocab, .bfloat16, xfm.s);
     }
 
     pub fn makeIdsBlock(p: *Plans, xfm: *Trunk) !void {
@@ -447,12 +450,8 @@ pub const Plans = struct {
             try ensureRingCap(&p.wide_hidden_all_fixed, wide_cap * hc_hidden, .bfloat16, s);
         }
         if (p.joined > 1) {
-            const group_cap: c_int = @intCast(@min(p.joined, MAX_BATCH_ROWS));
             const joined_verify_rows: c_int = @max(qwen4_forward.JOIN_LMHEAD_MAX_ROWS, verify_max);
             for (&p.verify_joined_fixed) |*b| try ensureRingCap(b, joined_verify_rows * vocab, .bfloat16, s);
-            for (0..@intCast(group_cap)) |ri| {
-                try ensureRingCap(&p.group_logits_fixed[ri], verify_max * vocab, .bfloat16, s);
-            }
         }
         const small_cap: c_int = @intCast(@max(MAX_BATCH_ROWS * 16, 128));
         for (&p.glue_u32) |*b| try ensureRingCap(b, small_cap, .uint32, s);
@@ -643,7 +642,8 @@ pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
             const bsmall_cap: c_int = if (p.glue_bf16_small[0]) |b| mlx.getShape(b)[0] else @intCast(@max(MAX_BATCH_ROWS * 16, 128));
             if (n <= bsmall_cap) break :blk .{ .slice = &p.glue_bf16_small, .turn = &p.glue_bf16_small_turn };
             if (p.glue_bf16[0]) |b| if (n <= mlx.getShape(b)[0]) break :blk .{ .slice = &p.glue_bf16, .turn = &p.glue_bf16_turn };
-            break :blk .{ .slice = &p.decode_logits_fixed, .turn = &p.decode_logits_turn };
+            if (p.decode_logits_fixed[0]) |b| if (n <= mlx.getShape(b)[0]) break :blk .{ .slice = &p.decode_logits_fixed, .turn = &p.decode_logits_turn };
+            break :blk .{ .slice = &p.verify_logits_fixed, .turn = &p.verify_logits_turn };
         },
         .float32 => blk: {
             const fsmall_cap: c_int = if (p.glue_f32_small[0]) |b| mlx.getShape(b)[0] else @intCast(@max(MAX_BATCH_ROWS * 16, 128));
