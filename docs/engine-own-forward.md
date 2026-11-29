@@ -33,9 +33,9 @@ and a small expert cache now gives the cached load's bytes. A verify wider than 
 than a one-row step on either route, so greedy tokens on that random model depend on the round mix.
 
 Qwen's BF16 checkpoint reaches the dense gathered product (`tensor/gather_mm.zig`, MLX's `gather_mm`): `gather_mv` for
-a decode row (both kernel orientations), the wide gather for up to fifteen rows a pick against a transposed bank, and
-the steel tiles past it, each held to MLX's bytes. MLX's sorted one-row kernels (`gather_mm_rhs`) are refused by name:
-no caller asks for them, since MLX's dense sorted path gives wrong rows (`gatherExpertMm`).
+a single row per pick (`m == 1`, both kernel orientations), held to MLX's bytes. Multi-row dense products (`m > 1`) and
+MLX's sorted one-row kernels (`gather_mm_rhs`) are refused by name: no caller asks for them, since every dense expert
+caller dispatches one row per pick (`m == 1`) and MLX's dense sorted path gives wrong rows (`gatherExpertMm`).
 
 The vision tower of an image request (once per image, on a load that decodes on the engine) runs on the engine whole:
 the table's `quantized_matmul`, `fast::scaled_dot_product_attention` and `erf` rows. Its load-time requantization

@@ -3701,8 +3701,8 @@ const CODEBOOKS = [_]exl3.Decode{
     exl3.Decode.tabled(.spec1, .w15),
     exl3.Decode.tabled(.std1, .w15),
     .{ .codebook = .pair1, .window = .w16 },
-    // Shipping per-rate `spec1-w16` table: each rate group decodes its own row across 24..64.
-    .{ .codebook = .spec1, .window = .w16, .table = codebook_tables.indexOf("spec1-w16") },
+    // Shipping per-rate `spec1-w16` table at a window other than its own: each rate group decodes its own row across 24..64.
+    .{ .codebook = .spec1, .window = .w9, .table = codebook_tables.indexOf("spec1-w16") },
 };
 
 test "a bank's parts on the engine's stream are joined there: none is lent to MLX" {

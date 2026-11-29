@@ -77,22 +77,32 @@ fn singleBlock(t: *Tensor, out: *Tensor, n: usize, bn: usize, comptime arg: bool
     core.bind(p, t, 0);
     core.bindOut(p, out, 1);
     p.constant(@as(c_int, @intCast(n)), 2);
-    p.constant(@as(c_int, @intCast(t.strides[t.ndim - 1])), 3);
-    p.constant(@as(c_int, @intCast(out.strides[out.ndim - 1])), 4);
+    // `t` is row-contiguous (`sort` materialized non-contiguous single-block inputs), so the sorted axis stride is 1
+    // whenever `n > 1`, and for `n == 1` only index 0 is read (avoiding `@intCast` overflow on arbitrary length-1 strides).
+    std.debug.assert(n == 1 or t.strides[t.ndim - 1] == 1);
+    p.constant(@as(c_int, 1), 3);
+    p.constant(@as(c_int, 1), 4);
     const lead = t.ndim - 1;
     // The smallest stride of a leading axis with more than one element: MLX's segment stride.
-    var segment: c_int = std.math.maxInt(i32);
+    // Compare in `usize` before narrowing to `c_int` so a >2^31 outer stride does not panic when a smaller inner stride exists.
+    var segment: usize = std.math.maxInt(i32);
     for (0..lead) |i| {
-        if (t.shape[i] != 1) segment = @min(segment, @as(c_int, @intCast(t.strides[i])));
+        if (t.shape[i] != 1) segment = @min(segment, t.strides[i]);
     }
-    p.constant(segment, 5);
-    p.constant(segment, 6);
+    p.constant(@as(c_int, @intCast(segment)), 5);
+    p.constant(@as(c_int, @intCast(segment)), 6);
     core.dispatchGroups(p, .{ .x = 1, .y = n_rows }, .{ .x = bn });
 }
 
-fn multiBlock(t: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bool) Error!*Tensor {
+fn multiBlock(t_in: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bool) Error!*Tensor {
+    const lead = t_in.ndim - 1;
+    // `mb_block_sort` indexes `inp[idx * stride_sorted_axis]` in 32-bit `int`; materialize if a strided view would overflow.
+    const t = if (t_in.strides[lead] > 1 and @as(u128, n - 1) * t_in.strides[lead] > std.math.maxInt(c_int))
+        try ops.contiguous(t_in)
+    else
+        try core.share(t_in);
+    defer core.release(t);
     const n_rows = t.size() / n;
-    const lead = t.ndim - 1;
     var shape: [max_dims]c_int = @splat(0);
     var strides: [max_dims]i64 = @splat(0);
     // With no other axis MLX sends one shape of 0 and one stride of 1.
@@ -119,8 +129,15 @@ fn multiBlock(t: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bo
 
     var buf: [96]u8 = undefined;
     const value_type = try stock.typeName(t.dtype);
+    const sort_kern = try stock.kernel(try stock.named(&buf, "sort_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
+    const part_kern = try stock.kernel(try stock.named(&buf, "partition_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
+    const merge_kern = try stock.kernel(try stock.named(&buf, "merge_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
+    if (bn > sort_kern.max_threads or bn > merge_kern.max_threads) return error.TensorShape;
+    const part_cap = if (part_kern.max_threads > 0) @min(part_kern.max_threads, 1024) else 1024;
+    if (n_rows > 1 and n_blocks + 1 > part_cap) return core.refusing("a multi-row sort over more blocks than a partition threadgroup covers", error.TensorUnsupported);
+
     const p = try core.pass();
-    p.pipeline(try stock.kernel(try stock.named(&buf, "sort_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn })));
+    p.pipeline(sort_kern);
     core.bind(p, t, 0);
     core.bindOut(p, vals[0], 1);
     core.bindOut(p, idxs[0], 2);
@@ -133,10 +150,6 @@ fn multiBlock(t: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bo
 
     var from: usize = 1;
     var merge_tiles: c_int = 2;
-    const part_kern = try stock.kernel(try stock.named(&buf, "partition_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
-    const merge_kern = try stock.kernel(try stock.named(&buf, "merge_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
-    const part_cap = if (part_kern.max_threads > 0) @min(part_kern.max_threads, 1024) else 1024;
-    if (n_rows > 1 and n_blocks + 1 > part_cap) return core.refusing("a multi-row sort over more blocks than a partition threadgroup covers", error.TensorUnsupported);
     const threads = @min(n_blocks + 1, part_cap);
     while (@divTrunc(merge_tiles, 2) < n_blocks) : (merge_tiles *= 2) {
         from = 1 - from;

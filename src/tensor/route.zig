@@ -4904,22 +4904,53 @@ test "engine sort and argsort give MLX's bytes: ties, one block and many, a bloc
         };
     }
 
-    // Dropped narrow integer dtypes are refused by name on both sort and argsort.
+    // Non-contiguous multi-block sort/argsort (n > 2048 strided/transposed along last axis) and 1-D/4-D views.
+    const mb_vals = tied(f32, 2309 * 2);
+    const mb_x = hostArray(f32, &mb_vals, &.{ 2309, 2 }, .float32);
+    defer _ = mlx.mlx_array_free(mb_x);
+    const MbNonContig = struct {
+        fn run(comptime arg: bool) fn (S, []const A) anyerror!A {
+            return struct {
+                fn build(s: S, in: []const A) anyerror!A {
+                    var tr: A = .{};
+                    defer _ = mlx.mlx_array_free(tr);
+                    try mlx.check(mlx.mlx_transpose_axes(&tr, in[0], &[_]c_int{ 1, 0 }, 2, s));
+                    var o: A = .{};
+                    try mlx.check(if (arg) mlx.mlx_argsort_axis(&o, tr, -1, s) else mlx.mlx_sort_axis(&o, tr, -1, s));
+                    return o;
+                }
+            }.build;
+        }
+    };
+    try expectSame(MbNonContig.run(false), &.{mb_x});
+    try expectSame(MbNonContig.run(true), &.{mb_x});
+    const d1_vals = tied(f32, 37);
+    const d1_x = hostArray(f32, &d1_vals, &.{37}, .float32);
+    defer _ = mlx.mlx_array_free(d1_x);
+    try expectSame(buildAxis(mlx.mlx_sort_axis, 0), &.{d1_x});
+    try expectSame(buildAxis(mlx.mlx_argsort_axis, 0), &.{d1_x});
+    const d4_vals = tied(f32, 2 * 3 * 5 * 7);
+    const d4_x = hostArray(f32, &d4_vals, &.{ 2, 3, 5, 7 }, .float32);
+    defer _ = mlx.mlx_array_free(d4_x);
+    try expectSame(buildAxis(mlx.mlx_sort_axis, 1), &.{d4_x});
+    try expectSame(buildAxis(mlx.mlx_argsort_axis, -3), &.{d4_x});
+
+    // Dropped narrow integer dtypes plus 64-bit ints and bool are refused by name on both sort and argsort.
     const was = enabled;
     enabled = true;
     defer enabled = was;
     const s = core.stream();
     var buf: [512]u8 = undefined;
     _ = mlx.takeError(&buf);
-    for ([_]mlx.mlx_dtype{ .uint8, .uint16, .int8, .int16 }) |dt| {
-        const narrow = try castByMlx(gx, dt);
-        defer _ = mlx.mlx_array_free(narrow);
+    for ([_]mlx.mlx_dtype{ .uint8, .uint16, .int8, .int16, .int64, .uint64, .bool_ }) |dt| {
+        const refused = try castByMlx(gx, dt);
+        defer _ = mlx.mlx_array_free(refused);
         var o: A = .{};
         defer if (o.ctx != null) {
             _ = mlx.mlx_array_free(o);
         };
-        try expectRefused(mlx.mlx_sort_axis(&o, narrow, -1, s), "sort", "dtype");
-        try expectRefused(mlx.mlx_argsort_axis(&o, narrow, -1, s), "argsort", "dtype");
+        try expectRefused(mlx.mlx_sort_axis(&o, refused, -1, s), "sort", "dtype");
+        try expectRefused(mlx.mlx_argsort_axis(&o, refused, -1, s), "argsort", "dtype");
     }
 }
 
@@ -4968,8 +4999,46 @@ test "engine cumsum gives MLX's bytes: forward exclusive and inclusive, short ro
     try expectSame(Build.scan(false, false), &.{n});
     try expectSame(Build.along(1, false, true), &.{n});
     try expectSame(Build.along(0, false, false), &.{n});
+    // `seen_penalty.zig:128` shape `[1, L, V]` int32 along axis 1 (both L=1 and L=4), plus 4-D non-last-axis,
+    // 1-D strided slice, and non-last-axis broadcast (0-stride).
+    const seen4 = hostArray(i32, counts[0 .. 4 * 512], &.{ 1, 4, 512 }, .int32);
+    defer _ = mlx.mlx_array_free(seen4);
+    try expectSame(Build.along(1, false, true), &.{seen4});
+    try expectSame(Build.along(1, false, false), &.{seen4});
+    const seen1 = hostArray(i32, counts[0..512], &.{ 1, 1, 512 }, .int32);
+    defer _ = mlx.mlx_array_free(seen1);
+    try expectSame(Build.along(1, false, true), &.{seen1});
+    try expectSame(Build.along(1, false, false), &.{seen1});
+    const n4d = hostArray(i32, counts[0 .. 2 * 3 * 4 * 5], &.{ 2, 3, 4, 5 }, .int32);
+    defer _ = mlx.mlx_array_free(n4d);
+    try expectSame(Build.along(1, false, true), &.{n4d});
+    try expectSame(Build.along(-3, false, false), &.{n4d});
+    const ScanViews = struct {
+        fn strided1d(s: S, in: []const A) !A {
+            var sl: A = .{};
+            defer _ = mlx.mlx_array_free(sl);
+            try mlx.check(mlx.mlx_slice(&sl, in[0], &[_]c_int{1}, 1, &[_]c_int{60}, 1, &[_]c_int{2}, 1, s));
+            var o: A = .{};
+            try mlx.check(mlx.mlx_cumsum(&o, sl, 0, false, true, s));
+            return o;
+        }
+        fn broadcastAxis1(s: S, in: []const A) !A {
+            var bc: A = .{};
+            defer _ = mlx.mlx_array_free(bc);
+            try mlx.check(mlx.mlx_broadcast_to(&bc, in[0], &[_]c_int{ 2, 5, 7 }, 3, s));
+            var o: A = .{};
+            try mlx.check(mlx.mlx_cumsum(&o, bc, 1, false, false, s));
+            return o;
+        }
+    };
+    const n1d = hostArray(i32, counts[0..64], &.{64}, .int32);
+    defer _ = mlx.mlx_array_free(n1d);
+    try expectSame(ScanViews.strided1d, &.{n1d});
+    const nbc = hostArray(i32, counts[0 .. 2 * 7], &.{ 2, 1, 7 }, .int32);
+    defer _ = mlx.mlx_array_free(nbc);
+    try expectSame(ScanViews.broadcastAxis1, &.{nbc});
 
-    // Reverse scans and dropped narrow integer dtypes are refused by name.
+    // Reverse scans and unsupported dtypes (narrow ints + 64-bit ints) are refused by name.
     const was = enabled;
     enabled = true;
     defer enabled = was;
@@ -4985,10 +5054,10 @@ test "engine cumsum gives MLX's bytes: forward exclusive and inclusive, short ro
     try expectRefused(mlx.mlx_cumsum(&o, x_small, -1, true, false, s), "cumsum", "reverse");
     try expectRefused(mlx.mlx_cumsum(&o, x_small, -1, true, true, s), "cumsum", "reverse");
     try expectRefused(mlx.mlx_cumsum(&o, n, 0, true, false, s), "cumsum", "reverse");
-    for ([_]mlx.mlx_dtype{ .uint8, .uint16, .int8, .int16 }) |dt| {
-        const narrow = try castByMlx(n, dt);
-        defer _ = mlx.mlx_array_free(narrow);
-        try expectRefused(mlx.mlx_cumsum(&o, narrow, -1, false, true, s), "cumsum", "dtype");
+    for ([_]mlx.mlx_dtype{ .uint8, .uint16, .int8, .int16, .int64, .uint64 }) |dt| {
+        const refused = try castByMlx(n, dt);
+        defer _ = mlx.mlx_array_free(refused);
+        try expectRefused(mlx.mlx_cumsum(&o, refused, -1, false, true, s), "cumsum", "dtype");
     }
 }
 
@@ -6838,6 +6907,18 @@ test "engine gather_mm refuses by name sorted one-row products and multi-row (m 
     const x40 = try bf16Array(2 * 40 * 128, &.{ 2, 40, 128 }, 1, 0);
     defer _ = mlx.mlx_array_free(x40);
     try expectRefused(mlx.mlx_gather_mm(&o, x40, w, .{}, idx2, false, s), "gather_mm", "m > 1");
+    // Unsupported non-float dtype is refused by name.
+    const xi = try castByMlx(x, .int32);
+    defer _ = mlx.mlx_array_free(xi);
+    const wi = try castByMlx(w, .int32);
+    defer _ = mlx.mlx_array_free(wi);
+    try expectRefused(mlx.mlx_gather_mm(&o, xi, wi, .{}, idx, false, s), "gather_mm", "float");
+    // Empty indices produce an empty output with no GPU dispatch (PR #154 `out.size() == 0` guard).
+    const empty_idx = mlx.mlx_array_new_data(&[_]u32{}, &[_]c_int{0}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(empty_idx);
+    try mlx.check(mlx.mlx_gather_mm(&o, x, w, empty_idx, empty_idx, false, s));
+    try t_std.expectEqual(@as(usize, 0), mlx.mlx_array_size(o));
+    try t_std.expectEqualSlices(c_int, &.{ 0, 1, 64 }, mlx.getShape(o));
 }
 
 test "engine quantized products refuse by name and reason what MLX takes and the port does not, and a negative group or width" {

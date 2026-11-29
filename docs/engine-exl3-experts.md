@@ -101,7 +101,7 @@ kernel on supported hardware.
     sum underflows f16. `exl3_pairh`, the MMA operand, keeps the 2^12, so the matrix units never see a subnormal weight.
   - The halves are often subnormal and the half sum rounds on some codewords, the same way on the host and in Metal
     (held over every codeword).
-  - The test-only `spec1-test-per-rate` (a different pair at every rate) holds every reader to its own row.
+  - The shipping per-rate `spec1-w15` and `spec1-w16` tables (including cross-window tests) hold every reader to its own row.
 - **`pair1` decodes a pair from one window.** Weights 2j and 2j+1 both come from the window of weight 2j+1 (`cw.y`;
   `cw.x` is never read), so the bitstream and every reader's codeword reads are the scalar ones. The constants are one
   row per rate (`exl3.pair1Pair`); the kernel header is generated from those rows and the kernel's own `N` picks one at

@@ -7485,10 +7485,10 @@ test "exl3 GLM serves spec1 and std1 on its lane fast paths with the staged chai
     for ([_]exl3.Decode{ SPEC1_W15, STD1_W15 }) |dec| for ([_]usize{ 1, 3, 4 }) |rows| try laneChainBytesMatch(36, dec, rows, 6200 + rows);
 }
 
-// The shipping per-rate SPEC1 table (`spec1-w15`, covering all 57 rates n=16..128), decoded by every reader at the
-// bank's own rate. A reader that took one pair for every bank, or the legacy pair, or another rate's row, fails
-// against the host decode.
-pub const SPEC1_PER_RATE: exl3.Decode = .{ .codebook = .spec1, .window = .w15, .table = codebook_tables.indexOf("spec1-w15") };
+// The shipping per-rate SPEC1 table (`spec1-w15`, covering all 57 rates n=16..128) decoded at a window other than its
+// own (`.w12`), by every reader at the bank's own rate. A reader that took one pair for every bank, or the legacy pair,
+// or another rate's row, fails against the host decode.
+pub const SPEC1_PER_RATE: exl3.Decode = .{ .codebook = .spec1, .window = .w12, .table = codebook_tables.indexOf("spec1-w15") };
 pub const PER_RATE_NS = sampleRates(24, 64, true);
 
 fn perRate(win: exl3.Window) exl3.Decode {
@@ -7533,7 +7533,7 @@ test "exl3 SPEC1 per-rate table: decode and prefill rows hold the f32-truth bar 
 
 // Each kernel of the chain decodes its own rate's row: two rates, on the one-row and the lane kernels.
 test "exl3 SPEC1 per-rate table: GLM's lane fast paths keep the staged chain's bytes" {
-    for ([_]u32{ 24, 64 }) |n| for ([_]usize{ 1, 4 }) |rows| try laneChainBytesMatch(n, perRate(.w15), rows, 6200 + rows);
+    for ([_]u32{ 24, 64 }) |n| for ([_]usize{ 1, 4 }) |rows| try laneChainBytesMatch(n, perRate(.w12), rows, 6200 + rows);
 }
 
 // The rates beyond the K1.5 to K4 run, K1 to K1.375 and K4.125 to K8, on the shipping `spec1-w15` table: each reader,

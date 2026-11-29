@@ -259,9 +259,9 @@ test "GLM prefill grid serves mixed projections and K4 with the sorted chain's b
 }
 
 test "GLM serves spec1 on the prefill grid with the unfolded sorted chain's bytes" {
-    // Shipping per-rate `spec1-w16` table: the three projections decode distinct rows of three rates.
+    // Shipping per-rate `spec1-w16` table at a window other than its own: the three projections decode distinct rows of three rates.
     const table = api.codebook_tables.indexOf("spec1-w16");
-    try gridMatchesSortedChain(.{ 24, 32, 48 }, true, .{ .codebook = .spec1, .window = .w16, .table = table });
+    try gridMatchesSortedChain(.{ 24, 32, 48 }, true, .{ .codebook = .spec1, .window = .w9, .table = table });
 }
 
 test "GLM serves PAIR1 on the prefill grid with the unfolded sorted chain's bytes" {
