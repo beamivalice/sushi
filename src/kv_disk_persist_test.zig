@@ -2452,11 +2452,13 @@ test "kv_disk_persist: pointBudget does not underflow when ssm_max_per_entry is 
 
     var small = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(small);
-    try mlx.check(mlx.mlx_zeros(&small, &[_]c_int{ 64, 64 }, 2, .float32, s));
+    // 256x256 f32 (~262 KiB) > non-point bytes (~67 KiB) so 2 * small > non_pts + small,
+    // which previously underflowed `with - pts` in `pointBudget`.
+    try mlx.check(mlx.mlx_zeros(&small, &[_]c_int{ 256, 256 }, 2, .float32, s));
     try mlx.check(mlx.mlx_array_eval(small));
     var big = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(big);
-    try mlx.check(mlx.mlx_zeros(&big, &[_]c_int{ 256, 256 }, 2, .float32, s));
+    try mlx.check(mlx.mlx_zeros(&big, &[_]c_int{ 512, 512 }, 2, .float32, s));
     try mlx.check(mlx.mlx_array_eval(big));
     var l0 = [_]trunk.SSMCacheEntrySnapshot{.{ .conv_state = big, .ssm_state = mlx.mlx_array_new(), .initialized = true }};
     var l1 = [_]trunk.SSMCacheEntrySnapshot{.{ .conv_state = small, .ssm_state = mlx.mlx_array_new(), .initialized = true }};
@@ -2469,12 +2471,14 @@ test "kv_disk_persist: pointBudget does not underflow when ssm_max_per_entry is 
     const kept_pair = cps[1..3];
     const with_kept = tier.entryBytesAt(&.{}, disk.POINT_GRID + 100, kept_pair, &.{}, 0);
     const with_all = tier.entryBytesAt(&.{}, disk.POINT_GRID + 100, &cps, &.{}, 0);
+    const raw_pair_pts = tier.pointFileBytes(&cps[1]) + tier.pointFileBytes(&cps[2]);
     try testing.expect(with_all > with_kept);
+    try testing.expect(with_kept < raw_pair_pts);
     // Budget fits the scaled 2-point pair (`with_kept`), while all 3 points (`with_all`) overflow it.
     tier.max_bytes = with_kept + 1024;
     const budget = tier.pointBudget(&.{}, disk.POINT_GRID + 100, &cps, &.{}, 0);
-    try testing.expect(budget > 0);
-    try testing.expect(budget <= tier.max_bytes);
+    const expected_non_pts = with_kept - tier.pointFileBytes(&cps[1]);
+    try testing.expectEqual(tier.max_bytes - expected_non_pts, budget);
 }
 
 test "kv_disk_persist: linkPointInto rejects duplicate pos and pending source files, and sameRowsBelow handles large pos" {
@@ -2529,6 +2533,16 @@ test "kv_disk_persist: linkPointInto rejects duplicate pos and pending source fi
     try testing.expectError(error.PointAlreadyListed, tier.linkPointInto(1, 1, 512, 14));
     try testing.expectEqual(@as(usize, 1), tier.entries.items[1].ssm_positions.len);
     try testing.expectEqual(@as(u64, 28), tier.total_bytes);
+
+    // Pending source point in background writer must be refused with PointNotLanded.
+    tier.enableBackgroundWriter();
+    tier.writer.?.setPaused(true);
+    const pending_path = try std.fmt.allocPrint(testing.allocator, "{s}/s0000516.safetensors", .{dir1});
+    const pending_bytes = try testing.allocator.dupe(u8, "pendingpointdata");
+    try tier.fs.stageBytes(tier.writer.?, pending_path, pending_bytes, .ssm);
+    try testing.expectError(error.PointNotLanded, tier.linkPointInto(1, 1, 516, 16));
+    tier.writer.?.setPaused(false);
+    tier.drainWriter();
 
     // sameRowsBelow must not overflow u32 when p is near maxInt(u32).
     try testing.expect(!tier.sameRowsBelow(&tier.entries.items[0], &tier.entries.items[1], std.math.maxInt(u32)));
