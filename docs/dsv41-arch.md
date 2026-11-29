@@ -1502,8 +1502,18 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   once, as kforge's `block.lora_apply`; `sushi` rounds base and delta apart. An adapted site never takes a fused arm
   that has no point for its delta: the stacked normed wq_a/wkv launch, the wo_a/wo_b pair, side-laid and expanding
   launches, the one-token FFN kernels, the shared expert folded into the routed chains and the expand they fold.
-- Off with a loop: Sushi Cooler (`coolerGap`), route speculation (`specOn`), the expert prefetch (`prefetchTarget`),
-  joined rows (`extendRows`) and the layer-major capture.
+- Off with a loop: Sushi Cooler (`coolerGap`), route speculation (`specOn`), the expert prefetch (`prefetchTarget`)
+  and the layer-major capture.
+- Joined rows run with a loop, on MLX and over a streamed expert plan too (`dsv41_sched.coolerRows`: a looped
+  width-exact load answers `maxJoinedRows` whatever its residency or side; `applyRows`, `forwardRows`): `--max-concurrent
+  N` decodes up to N requests as rows of one forward. `runLayersRows` is `runLayers` over the joined rows: the anchor and
+  the selection are kept per request, every request's rings are swapped for each pass, and a row takes LoopCD when its
+  request's step would (`Seg.loop_cd`, the slot's `thinking`). The `.rows` arm is exact, so the entry and LoopCD run row
+  by row, and the op chain's hyper-connection mixes (the CPU stream, the composed diagnostic) sum row by row on an exact
+  forward (`hcMixes`), as the per-row stage kernel does. A DSpark slot drafts, verifies and rolls back on its own state
+  between joined ticks. Proofs (`DSV41_TINY`, CPU stream): at T = 2 and 3, with LoopCD on a thinking request's rows only
+  and with a core that holds an index source, each joined row at ragged positions is its request's one-row step bit for
+  bit, and a draft, verify round and rollback between joined ticks are the solo run's.
 - DSpark runs with a loop: a verify chunk goes through `runLayers` as a step does, every pass writing its rows into its
   own rings at the chunk's positions. A ring is addressed by position (`ringSlot`) and every ring, a pass's too, holds
   `ringRows` = window + `ring_slack`, so `finishVerify` gives rejected rows back by `st.n` alone; its store bookkeeping

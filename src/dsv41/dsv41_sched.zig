@@ -20,6 +20,7 @@ const thought_point = @import("dsv41_thought_point.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
+const dsv41_loop = @import("dsv41_loop.zig");
 const log = @import("../log.zig");
 
 const Slot = scheduler.Slot;
@@ -38,7 +39,10 @@ pub fn facts(config: *const ModelConfig) sched.Facts {
 /// own, as many as a joined forward carries on this GPU (`joinedRowsMax`); a streamed one serves one row. Every Cooler
 /// load runs its experts through the stream engine (`expert_streaming`), resident ones too: the plan's answer is
 /// `expert_resident`, and the load refuses a config that claims it over a streamed plan (`dsv41_serving.applyRows`).
+/// A looped load joins rows on MLX and over a streamed plan alike (`--max-concurrent` asks for them).
 pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
+    // A looped load runs on MLX (`coolerGap`), and its steps already take the exact arm.
+    if (config.dsv41) |c| if (c.loop_on and c.widthExactLayout()) return .{ .rows = joinedRowsMax() };
     if (!config.expert_resident) return .{ .rows = 1, .why = "its routed experts stream from SSD (the expert cache is one request's working set)" };
     // Rows are Sushi Cooler's: the user's opt-out to MLX keeps the one-request decode it had.
     if (!@import("../cooler_side.zig").onEngine(config)) return .{ .rows = 1, .why = "its decode runs on MLX" };
@@ -123,7 +127,7 @@ pub fn batchedForward(
     if (ctxs.len > max_rows) return error.Dsv41RowsWidth;
     for (ctxs, next_tokens, 0..) |ctx, t, i| {
         ids[i] = .{t};
-        segs[i] = .{ .request = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest, .ids = &ids[i] };
+        segs[i] = .{ .request = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest, .ids = &ids[i], .loop_cd = dsv41_loop.cdApplies(ctx.thinking, true) };
     }
     if (!rows_logged) {
         rows_logged = true;
@@ -327,6 +331,22 @@ test "under --loopcd-omega a direct request skips the prefix cache and a thinkin
         _ = sched.restoreTarget(&slot, &xfm).?;
         try std.testing.expect(!slot.skip_prefix_cache);
     }
+}
+
+test "a looped STQ load joins rows over a streamed plan, on MLX or the engine, where a plain one serves one row; the release's layout serves one row looped or not" {
+    var config: ModelConfig = .{ .model_type = "deepseek_v41", .dsv41 = try @import("dsv41_config.zig").releaseStqForTest(), .expert_resident = false };
+    for ([_]bool{ false, true }) |engine| {
+        config.cooler_for_test = engine;
+        config.dsv41.?.loop_on = false;
+        try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
+        try std.testing.expect(!sched.batches(&config));
+        config.dsv41.?.loop_on = true;
+        try std.testing.expectEqual(joinedRowsMax(), coolerRows(&config).rows);
+        try std.testing.expect(sched.batches(&config));
+        try std.testing.expectEqual(joinedRowsMax(), sched.rowCap(&config).?);
+    }
+    config.dsv41.?.expert_dec = null;
+    try std.testing.expectEqual(@as(usize, 1), coolerRows(&config).rows);
 }
 
 test "a DeepSeek slot with no DSpark round ticks alone or joins as plain, and a drafting one needs three of its model's slots for company" {

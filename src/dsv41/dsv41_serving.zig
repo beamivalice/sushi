@@ -102,6 +102,7 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     try dsv41_model.setHcMixNax(mdl, kernels.hc_mix_nax_bar);
     dsv41_model.setReadDiag(diagEnvOn("SUSHI_DSV41_READ_DIAG"));
     try applyRows(mdl, @import("dsv41_sched.zig").coolerRows(&config).rows, engine.plan.resident);
+    if (mdl.serves_rows and mdl.loop != null) log.info("[dsv41] loop: one decode forward joins up to {d} requests (--max-concurrent), each row its one-row step's bytes\n", .{mdl.maxJoinedRows()});
     if (mdl.ced_split) |split|
         log.info("[dsv41] CED: layers {d}..{d} run the last {d} rows of a prefill chunk\n", .{ split, mdl.cfg.layers - 1, mdl.cfg.window });
     log.info("[dsv41] prefill pipeline: {d} layers in flight\n", .{mdl.pipe_depth});
@@ -568,14 +569,14 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
 }
 
 /// Requests joined as rows of one decode forward: each steps by its one id over its own state (`dsv41_model.extendRows`).
-/// The logits f32 `[rows, vocab]` in `segs` order. A load whose experts all stay resident only: a streamed load's
-/// expert cache is one request's working set.
+/// The logits f32 `[rows, vocab]` in `segs` order. A load whose experts all stay resident, or a looped one: a streamed
+/// load's expert cache is one request's working set.
 /// The rows the scheduler joins (`dsv41_sched.coolerRows`): a load whose config says every expert is resident serves
 /// them (`serves_rows`); a config that says so over a streamed plan, or more rows than a joined forward carries, is
-/// refused by name.
+/// refused by name. A looped load joins them over a streamed plan too (`dsv41_sched.coolerRows`).
 pub fn applyRows(mdl: *dsv41_model.Model, rows: usize, plan_resident: bool) !void {
     if (rows <= 1) return;
-    if (!plan_resident) {
+    if (!plan_resident and mdl.loop == null) {
         log.err("[cooler] the DeepSeek config claims every expert resident, but the expert plan streams them\n", .{});
         return error.Dsv41ResidencyMismatch;
     }
@@ -592,7 +593,7 @@ pub fn applyRows(mdl: *dsv41_model.Model, rows: usize, plan_resident: bool) !voi
 
 pub fn forwardRows(self: *Trunk, segs: []const dsv41_model.Seg) !mlx.mlx_array {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
-    if (self.expert_stream) |engine| if (!engine.plan.resident) return error.Dsv41RowsStreamed;
+    if (self.expert_stream) |engine| if (!engine.plan.resident and m.loop == null) return error.Dsv41RowsStreamed;
     m.s = self.s;
     // The ledger bills each request's own terms at its position (`Config.joinedCap`).
     var seqs: [16]u64 = undefined;

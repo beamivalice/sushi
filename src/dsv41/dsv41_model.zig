@@ -5335,8 +5335,9 @@ pub fn extendAhead(m: *Model, ids: []const u32, want: Want, span: usize, vision:
     return logits;
 }
 
-/// One request in a joined forward: its own state, and the ids it steps by.
-pub const Seg = struct { request: *Request, ids: []const u32 };
+/// One request in a joined forward: its own state, and the ids it steps by. `loop_cd`: under `--loop`, its rows take
+/// LoopCD as its one-row step would (`dsv41_loop.cdApplies`).
+pub const Seg = struct { request: *Request, ids: []const u32, loop_cd: bool = false };
 
 /// Advances each request of `segs` by its one id in one forward, and returns the logits of its row (f32
 /// `[segs.len, vocab]` in `segs` order; the caller frees). Each request keeps its own pass, so its embedding, Engram
@@ -5345,7 +5346,6 @@ pub const Seg = struct { request: *Request, ids: []const u32 };
 /// model's `.rows` arm, `serves_rows`). Solo only, by design: the lazy first layer, layer pipelining and the CED
 /// decoder (none runs at one row of a resident load) and route speculation (a streamed load's).
 pub fn extendRows(m: *Model, segs: []const Seg) !A {
-    if (m.loop != null) return error.Dsv41LoopRows;
     const n = segs.len;
     if (n == 0 or n > m.maxJoinedRows()) return error.Dsv41RowsWidth;
     for (segs, 0..) |sg, i| {
@@ -5369,7 +5369,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     defer joined.deinit(gpa);
     var rows: JoinedRows = .{};
     defer rows.deinit();
-    for (0..m.cfg.layers) |li| try buildLayerRows(m, passes, &joined, li, &rows);
+    try runLayersRows(m, passes, segs, &joined, &rows);
     // One vocabulary projection and one wait for every joined row; a tap, trace or profile keeps each pass's own head.
     if (m.head.stq != null and m.tap == null and m.trace == null and m.profile == null and width_probe == null) {
         var sc = m.scope();
@@ -5512,6 +5512,74 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try asyncEval(vec);
+}
+
+/// `runLayers` of a joined forward: one block a layer over every request's rows. With a loop each pass runs on every
+/// request's own rings and selection, and a row enters a pass and takes LoopCD (`Seg.loop_cd`) as its one-row step
+/// does: the `.rows` arm is exact, so the entry and LoopCD run row by row.
+fn runLayersRows(m: *Model, ps: []Pass, segs: []const Seg, joined: *Shared, rows: *JoinedRows) !void {
+    const lp = m.loop orelse {
+        for (0..m.cfg.layers) |li| try buildLayerRows(m, ps, joined, li, rows);
+        return;
+    };
+    const cs: usize = lp.meta.core_start;
+    const ce: usize = lp.meta.core_end;
+    defer setLora(m, cs, null, m.cfg.layers - cs);
+    for (0..cs) |li| try buildLayerRows(m, ps, joined, li, rows);
+    const anchor_x = handle(rows.x);
+    defer _ = mlx.mlx_array_free(anchor_x);
+    const anchor_pre = handle(rows.pre);
+    defer _ = mlx.mlx_array_free(anchor_pre);
+    const sels = try m.gpa.alloc(Selection, ps.len);
+    defer m.gpa.free(sels);
+    var taken: usize = 0;
+    defer for (sels[0..taken]) |*sel| sel.deinit(m.gpa);
+    for (ps, sels) |*p, *sel| {
+        sel.* = try Selection.take(m.gpa, &p.sh);
+        taken += 1;
+    }
+    var cd_any = false;
+    for (segs) |sg| cd_any = cd_any or sg.loop_cd;
+    const cd_at = if (cd_any) loop_mod.cdRefPass(lp.cd_omega, lp.cd_ref, lp.depth) else null;
+    var cd_ref: A = none;
+    defer if (cd_ref.ctx != null) {
+        _ = mlx.mlx_array_free(cd_ref);
+    };
+    for (0..lp.depth) |q| {
+        if (q > 0) {
+            const e = lp.entries[lp.meta.entryOf(q) - 1];
+            const x = if (e.zero) handle(anchor_x) else blk: {
+                var sc = m.scope();
+                defer sc.deinit();
+                break :blk sc.out(try entryApply(&sc, anchor_x, rows.x, e));
+            };
+            rows.deinit();
+            rows.* = .{ .x = x, .pre = handle(anchor_pre) };
+            for (ps, sels) |*p, *sel| sel.put(&p.sh);
+        }
+        setLora(m, cs, if (q > 0 or lp.meta.control) lp.core else null, ce - cs);
+        if (q > 0) for (ps) |*p| swapRings(m, p.st, lp, q);
+        defer if (q > 0) for (ps) |*p| swapRings(m, p.st, lp, q);
+        for (cs..ce) |li| try buildLayerRows(m, ps, joined, li, rows);
+        if (cd_at) |at| if (at == q) {
+            cd_ref = handle(rows.x);
+        };
+    }
+    if (cd_ref.ctx != null) {
+        var sc = m.scope();
+        defer sc.deinit();
+        const parts = try sc.a.alloc(A, segs.len);
+        defer sc.a.free(parts);
+        for (segs, parts, 0..) |sg, *o, r| {
+            const mine = try sc.slice(rows.x, 0, r, r + 1);
+            o.* = if (sg.loop_cd) try loopCdRows(&sc, mine, try sc.slice(cd_ref, 0, r, r + 1), lp.cd_omega) else mine;
+        }
+        const x = sc.out(try sc.concat(parts, 0));
+        _ = mlx.mlx_array_free(rows.x);
+        rows.x = x;
+    }
+    setLora(m, ce, if (lp.depth > 1 or lp.meta.control) lp.coda else null, m.cfg.layers - ce);
+    for (ce..m.cfg.layers) |li| try buildLayerRows(m, ps, joined, li, rows);
 }
 
 /// Whether a decode forward can queue its layer 0 before the host has read its token: that layer reads no Engram rows.
@@ -9320,6 +9388,182 @@ test "dsv41 loop: with DSpark, a verify round's rows are its one-row steps' thro
             }
         }
     }
+}
+
+/// Tests: an export of `core` with gates `gate` and no adapters.
+fn loopCoreExport(m: *const Model, core: [2]u32, passes: u32, gate: f32) !loop_mod.Export {
+    const a = testing.allocator;
+    const f = try loop_mod.fakeLoop(a, core, passes, m.cfg.hc_mult, m.cfg.dim, 4, gate, "");
+    defer f.deinit(a);
+    const mt = try loop_mod.parseMeta(a, f.json);
+    return .{ .gpa = a, .meta = mt, .entries = try loop_mod.parseEntries(a, mt, f.entry) };
+}
+
+/// Tests: `r` served alone, as a slot of a load that joins rows runs it: `ids` (a prefill, or one step) over its own
+/// state, LoopCD as its request's `cd`; the last row's logits on the host (the caller frees).
+fn loopSolo(m: *Model, r: *Request, ids: []const u32, cd: bool) ![]f32 {
+    const scope = try enterForward(m, r);
+    defer scope.endForward();
+    if (m.loop) |lp| lp.cd_on = cd;
+    const armed = m.arm(if (ids.len == 1) .step else .prefill);
+    defer armed.end();
+    const logits = try extend(m, ids, .last);
+    defer _ = mlx.mlx_array_free(logits);
+    return testing.allocator.dupe(f32, try sc_mod.hostF32(logits));
+}
+
+/// Tests: one joined forward over `segs` on the arm `dsv41_serving.forwardRows` takes; its rows' logits on the host.
+fn loopJoined(m: *Model, segs: []const Seg) ![]f32 {
+    const armed = m.arm(.rows);
+    defer armed.end();
+    const logits = try extendRows(m, segs);
+    defer _ = mlx.mlx_array_free(logits);
+    return testing.allocator.dupe(f32, try sc_mod.hostF32(logits));
+}
+
+/// Tests: joined forwards over `rounds` (request indices), each row checked against its request's solo step, bit for bit;
+/// `next` moves on by each solo step's argmax.
+fn expectJoinedSolo(m: *Model, solo: []Request, joined: []Request, next: []u32, thinks: []const bool, rounds: []const []const usize) !void {
+    const a = testing.allocator;
+    const V = m.cfg.vocab;
+    for (rounds) |round| {
+        var segs: [8]Seg = undefined;
+        for (round, 0..) |i, k| segs[k] = .{ .request = &joined[i], .ids = next[i .. i + 1], .loop_cd = thinks[i] };
+        const got = try loopJoined(m, segs[0..round.len]);
+        defer a.free(got);
+        for (round, 0..) |i, k| {
+            const want = try loopSolo(m, &solo[i], next[i .. i + 1], thinks[i]);
+            defer a.free(want);
+            try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got[k * V ..][0..V]));
+            try testing.expectEqual(solo[i].position(), joined[i].position());
+            next[i] = argmaxRow(want);
+        }
+    }
+}
+
+test "dsv41 loop: requests joined as rows at ragged positions each get the bits of their own one-row step at T = 2 and 3, LoopCD on a thinking request's rows only, a core that re-picks included (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    const n = 3;
+    // Prompts of their own lengths and tokens; request 1 thinks, so only its rows take LoopCD.
+    const prompts = [n][]const u32{ ids[0..9], ids[5..19], ids[11..30] };
+    const thinks = [n]bool{ false, true, false };
+    // Widths one to three, rows in any order, a request sitting rounds out and coming back.
+    const rounds = [_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 0 }, &.{1}, &.{ 1, 2 }, &.{ 2, 1, 0 }, &.{ 0, 1 } };
+    // (depth, w, reference, core): the plain loop, LoopCD from either reference pass, and a core holding an index
+    // source (layer 7), which re-picks each pass from the anchor's selection.
+    for ([_]struct { usize, f32, loop_mod.CdRef, [2]u32 }{ .{ 2, 0, .prev, .{ 6, 7 } }, .{ 3, 0, .prev, .{ 6, 7 } }, .{ 2, 0.25, .prev, .{ 6, 7 } }, .{ 3, 0.25, .first, .{ 6, 7 } }, .{ 3, 0.25, .prev, .{ 6, 8 } } }) |arm| {
+        const m = try tinyModel(dir, .{}, cpu);
+        defer m.deinit();
+        // Open gates (every LoRA site bound on core [6, 7)): a ring, selection or reference row another request shares
+        // shows.
+        var ex = if (arm[3][1] == 7) try loopTestExport(m, 3, 0.5, true, false, .trainer) else try loopCoreExport(m, arm[3], 3, 0.5);
+        defer ex.deinit();
+        try attachLoop(m, &ex, arm[0]);
+        m.loop.?.cd_omega = arm[1];
+        m.loop.?.cd_ref = arm[2];
+        m.serves_rows = true;
+        var solo: [n]Request = @splat(.{});
+        defer for (&solo) |*r| r.deinit();
+        var joined: [n]Request = @splat(.{});
+        defer for (&joined) |*r| r.deinit();
+        var next: [n]u32 = undefined;
+        for (0..n) |i| {
+            const want = try loopSolo(m, &solo[i], prompts[i], thinks[i]);
+            defer testing.allocator.free(want);
+            next[i] = argmaxRow(want);
+            testing.allocator.free(try loopSolo(m, &joined[i], prompts[i], thinks[i]));
+        }
+        try expectJoinedSolo(m, &solo, &joined, &next, &thinks, &rounds);
+    }
+}
+
+/// Tests: `r`'s verify round of `ids` kept to `accepted` drafts, as a DSpark slot runs it between joined ticks; the
+/// round's logits on the host.
+fn loopRound(m: *Model, r: *Request, ids: []const u32, accepted: usize, cd: bool) ![]f32 {
+    const scope = try enterForward(m, r);
+    defer scope.endForward();
+    if (m.loop) |lp| lp.cd_on = cd;
+    const vl = try verify(m, ids);
+    defer _ = mlx.mlx_array_free(vl);
+    const rows = try testing.allocator.dupe(f32, try sc_mod.hostF32(vl));
+    errdefer testing.allocator.free(rows);
+    try finishVerify(m, accepted);
+    return rows;
+}
+
+fn loopDraft(m: *Model, r: *Request, t1: u32) !Draft {
+    const scope = try enterForward(m, r);
+    defer scope.endForward();
+    return draft(m, t1, false);
+}
+
+test "dsv41 loop: with DSpark, a request's draft, verify round and rollback between joined ticks are its solo run's, and every request's joined rows stay its own steps' bits (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const a = testing.allocator;
+    const ids = try tokens(&sc, &fx);
+    defer a.free(ids);
+    const n = 3;
+    const prompts = [n][]const u32{ ids[2..13], ids[0..22], ids[7..24] };
+    // Request 0 drafts and thinks (LoopCD on its rows); the others decode plain.
+    const thinks = [n]bool{ true, false, false };
+    const all = [_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 1, 0 } };
+    for ([_]usize{ 2, 3 }) |depth| for ([_]usize{ 0, 1 }) |accepted| {
+        const m = try tinyModel(dir, .{ .dspark = true }, cpu);
+        defer m.deinit();
+        var ex = try loopTestExport(m, 2, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        try attachLoop(m, &ex, depth);
+        m.loop.?.cd_omega = 0.25;
+        m.serves_rows = true;
+        var solo: [n]Request = @splat(.{});
+        defer for (&solo) |*r| r.deinit();
+        var joined: [n]Request = @splat(.{});
+        defer for (&joined) |*r| r.deinit();
+        var next: [n]u32 = undefined;
+        for (0..n) |i| {
+            const want = try loopSolo(m, &solo[i], prompts[i], thinks[i]);
+            defer a.free(want);
+            next[i] = argmaxRow(want);
+            a.free(try loopSolo(m, &joined[i], prompts[i], thinks[i]));
+        }
+        try expectJoinedSolo(m, &solo, &joined, &next, &thinks, &all);
+        // Request 0's round: the stages draft from the main rows its joined steps committed, as from its solo steps'.
+        var want_d = try loopDraft(m, &solo[0], next[0]);
+        defer want_d.deinit();
+        var got_d = try loopDraft(m, &joined[0], next[0]);
+        defer got_d.deinit();
+        try expectDraftsEqual(want_d, got_d);
+        var round: [16]u32 = undefined;
+        round[0] = next[0];
+        const B = want_d.ids.len;
+        @memcpy(round[1 .. B + 1], want_d.ids);
+        const want_v = try loopRound(m, &solo[0], round[0 .. B + 1], accepted, true);
+        defer a.free(want_v);
+        const got_v = try loopRound(m, &joined[0], round[0 .. B + 1], accepted, true);
+        defer a.free(got_v);
+        try testing.expectEqualSlices(u32, @ptrCast(want_v), @ptrCast(got_v));
+        try testing.expectEqual(solo[0].position(), joined[0].position());
+        const V = m.cfg.vocab;
+        next[0] = argmaxRow(want_v[accepted * V ..][0..V]);
+        // After the rollback every pass's rings stand where the solo run's do: the next joined rows are its steps'.
+        try expectJoinedSolo(m, &solo, &joined, &next, &thinks, &(all ++ all));
+    };
 }
 
 test "dsv41 loop: LoopCD-Hidden is the f64 reference per (row, stream) in f32, and rounds once to bf16 streams" {
