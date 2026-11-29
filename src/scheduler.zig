@@ -2648,6 +2648,7 @@ fn reviseHotCacheBudgets(sch: *Scheduler) void {
             var idle: u64 = 0;
             hc.setBudget(resolve(config, sch.prefix_cache_mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &idle));
             hc.ssd_idle_mem = idle;
+            @import("static_bill.zig").syncParked(entry);
         }
     }
     sch.registry.mutex.unlock(sch.io);
@@ -3079,7 +3080,11 @@ fn inferenceLoop(ctx: ThreadCtx) void {
                             break :prefill;
                         }
                         if (err == error.QsaHistoryGap and !qsa_gap_retried) {
-                            if (slot.model.prefix_cache) |*hc| _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
+                            if (slot.model.prefix_cache) |*hc| {
+                                hc.releaseCheckout(@intFromPtr(slot), "QSA history gap");
+                                _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
+                            }
+                            @import("static_bill.zig").syncParked(slot.model);
                             if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
                             if (slot.model.handle) |h| {
                                 const xf = arch_handle.trunk(h);
@@ -3315,6 +3320,7 @@ fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
     if (s.model.config) |c| sched.closeRequest(c);
     // A client that left mid-decode never reaches the inference thread's release: its reservation ends here.
     @import("static_bill.zig").requestEnded(s);
+    @import("static_bill.zig").syncParked(s.model);
     slot_admission.publishModelReserved(sch, s.model);
 }
 
@@ -3327,6 +3333,9 @@ pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: *const fn (*S
 /// admission read, not when its connection thread completes it. A request on a load's ledger parks what its state
 /// holds here too: its connection thread completes it after the next request may run.
 pub fn releaseNativeState(slot: *Slot) void {
+    // Release any prefix-cache checkout BEFORE `requestEnded` reads `parkedBytes`, so an entry checked out by this
+    // slot (failed prefill, post-prefill cancel, decode cull) is counted as `.parked` and evictable by admission.
+    if (slot.model.prefix_cache) |*hc| hc.releaseCheckout(@intFromPtr(slot), "slot release");
     sched.releaseState(slot);
     @import("static_bill.zig").requestEnded(slot);
 }
@@ -3415,6 +3424,7 @@ pub fn flushLiveState(entry: *model_registry_mod.LoadedModel, why: []const u8) v
     const turn = arch_handle.turnFor(entry.handle, entry.config);
     defer turn.end();
     sched.flushResident(entry, why);
+    @import("static_bill.zig").syncParked(entry);
 }
 
 /// `flushLiveState` for every resident model, the registry lock held only to list them.
@@ -3465,8 +3475,10 @@ fn coolerSlot(slot: *const Slot) bool {
 
 /// A Sushi Cooler request reserved its last row, and a hot-cache entry bills the capacity of its buffers: the cache is cut
 /// to the rows it holds before it is committed (`KVCache.shrinkToRows`, priced by `bills.commitTrimBytes`).
-fn shrinkForCommit(slot: *Slot) !void {
-    if (!coolerSlot(slot)) return;
+/// Skipped when RAM prefix caching is off (`!hc.ram_enabled`), since SSD-only commits slice `0..step` rows directly and
+/// `slot.cache` is released when the slot drains.
+fn shrinkForCommit(slot: *Slot, hc: *const prefix_cache_mod.HotPrefixCache) !void {
+    if (!hc.ram_enabled or !coolerSlot(slot)) return;
     try slot.cache.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s);
 }
 
@@ -3483,6 +3495,9 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;
     defer mlx.settleHandled("[hot-cache] the commit");
+    // Transient commit metadata (`commit_end_note`, `commit_restored`, `commit_media_chain`, `commit_slot`) must never
+    // leak to the next request even when `sched.commitOwn` skips early or an error returns before `commitImpl`.
+    defer _ = hc.takeCommitMeta();
     const gen_ptr = if (slot.legacy_gen) |*g| g else {
         // A Generator-less slot whose cache is non-empty is a prefill the
         // client disconnected from mid-chunk-loop: initWithOptions threw
@@ -3507,7 +3522,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         log.warn("[hot-cache] {s} failed: {s} — not committed\n", .{ sched.prepareCommitLabel(slot), mlx.settledErrorName(err) });
         return;
     };
-    shrinkForCommit(slot) catch |err| {
+    shrinkForCommit(slot, hc) catch |err| {
         log.warn("[hot-cache] cutting the cache to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -3571,7 +3586,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             log.warn("[hot-cache] mtp history trim failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
             break :blk null;
         };
-        if (coolerSlot(slot)) if (mc.kv()) |head_kv| head_kv.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s) catch |err| {
+        if (hc.ram_enabled and coolerSlot(slot)) if (mc.kv()) |head_kv| head_kv.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s) catch |err| {
             log.warn("[hot-cache] cutting the mtp history to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
             break :blk null;
         };
@@ -3592,6 +3607,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     slot.ring_cps = .{};
     hc.commit_restored = slot.restored_disk;
     hc.commit_media_chain = slot.media_chain;
+    hc.commit_slot = @intFromPtr(slot);
     const finish_st = hc.commitWithRing(&slot.cache, total_tokens, slot.has_tools, slot.vision_key, slot.cache_key, slot.media_start, ssm_cps_opt, dflash_commit, mtp_commit, slot.full_prompt.len, ring_cps) catch |err| {
         // Ownership of the checkpoints transferred to the cache regardless of
         // the outcome — its error paths free them (#330 adjacent: freeing
@@ -3653,7 +3669,7 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
     };
     const cps: ?[]trunk.SSMCheckpoint = if (salvage.checkpoints.len > 0) salvage.checkpoints else null;
     sched.prepareCommit(slot) catch return;
-    shrinkForCommit(slot) catch |err| {
+    shrinkForCommit(slot, hc) catch |err| {
         log.warn("[hot-cache] cutting the cache to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
         return;
     };
@@ -3669,9 +3685,11 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
     // its error paths free them (#330 adjacent) — so detach from the slot
     // BEFORE the call or Slot.deinit frees them a second time.
     slot.cancelled_prefill = .{};
+    defer _ = hc.takeCommitMeta();
     if (sched.commitOwn(hc, slot, null, slot.full_prompt[0..len], cps, len)) return;
     hc.commit_restored = slot.restored_disk;
     hc.commit_media_chain = slot.media_chain;
+    hc.commit_slot = @intFromPtr(slot);
     const st = hc.commitWithMediaState(&slot.cache, slot.full_prompt[0..len], slot.has_tools, media.key, slot.cache_key, media_start, cps, null, null, len) catch |err| {
         log.warn("[hot-cache] cancelled-prefill commit failed: {s}\n", .{mlx.settledErrorName(err)});
         return;
@@ -4215,6 +4233,10 @@ fn prefillSteps(sch: *Scheduler, slot: *Slot) !void {
                 @intFromPtr(slot),
                 slot.skip_prefix_cache,
             )) catch |err| blk: {
+                if (err == error.QsaHistoryGap) {
+                    if (target != null) sched.restoreEnd(slot, xfm_ptr);
+                    return err;
+                }
                 log.warn("[hot-cache] lookup failed: {s} — proceeding with cold prefill\n", .{mlx.settledErrorName(err)});
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
