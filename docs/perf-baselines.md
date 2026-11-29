@@ -958,6 +958,58 @@ before each server. One binary built from `bb9adb6a`.
 - MiMo 2.3bpw comes from a fresh AC rerun: its first-pass run crossed onto battery, as did GLM's, and battery slowed GLM 8–18%.
 - GLM 2.4bpw comes from the release binary `29107ce9` (SHA `98d1760b`), after the DFlash2 in-place commit fix.
 
+## Hy4-Flash STQ 4bpw N=1 resident baseline after Hy4 speed + FC metallib waves (`8643088f`, M5 Ultra 256 GB)
+
+Apple M5 Ultra 256 GB, AC power, ReleaseFast, `taskpolicy -a`, GPU lock, quiet box (`QUIET`), shipping defaults (TF32
+on, private SSD prefix cache, no cooldown), `sushi bench` (`--tokens 256` code, `128` prose), zero late compiles
+(`compiled=0`) and zero `PlanMiss` across every rung; commit `8643088f` (binary SHA-256 `05fbc2c4eba9a65b`,
+`sushi.metallib` SHA-256 `352ff597f4bc33f6`, `88.54 MiB`, `5,362` functions — down `-67.0%` from `268 MB` and `-49.6%`
+from `06fd493b`'s `175.8 MiB`, stacking Hy4 Track 1 arch speed `cedd54da`, Track 2 EXL3 speed `92407893`, shared/arch
+FC fold `5d8bd02f`, EXL3 `OTPT` FC fold `5f0a0eda` (#149), and `ops_all` FC fold `8643088f`).
+
+Server flags: `--kv-quant 8` (Spec ON `dfly2`) and `--kv-quant 8 --no-mtp` (Spec OFF). Warm repeat-load on `8643088f`:
+Spec ON `8.5 s` (`8,478 ms`, `1,920` pipelines from binary archive in `280 ms`, `0 ms` warm forwards, model bill
+`81.6 GB` of `245.5 GB`, chunk `4096`; cold `34 s`); Spec OFF `8.6 s` (`8,553 ms`, `1,808` pipelines in `265 ms`,
+`0 ms` warm forwards, model bill `81.1 GB` of `245.7 GB`; cold `23 s`). All Spec OFF rungs ran `Nominal` (except `code 4k`
+`Moderate`); Spec ON code rungs ran `Nominal` (`1620 MHz`), while Spec ON `prose 16k..64k` ran under `Heavy` thermal
+pressure (`1607–1620 MHz`).
+
+Spec ON (`dfly2`), tok/s (prefill = window ending at rung, net of restore; decode = median of 3 samples):
+
+| rung | code prefill (`8643088f`) | `06fd493b` | `75a20f8b` | prose prefill (`8643088f`) | `06fd493b` | `75a20f8b` | code decode (`8643088f`) | `06fd493b` | `75a20f8b` | prose decode (`8643088f`) | `06fd493b` | `75a20f8b` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4k | 2,106 | 2,007 | 1,981 | 1,716 | 1,766 | 1,753 | 171.9 | 176.1 | 175.4 | 78.1 | 75.8 | 74.9 |
+| 8k | 1,923 | 1,964 | 1,951 | 1,742 | 1,755 | 1,746 | 171.0 | 163.3 | 163.5 | 100.3 | 99.5 | 98.9 |
+| 16k | 1,999 | 1,949 | 1,939 | 1,810 | 1,855 | 1,848 | 138.7 | 129.2 | 128.2 | 78.9 | 67.3 | 66.7 |
+| 32k | 2,017 | 1,910 | 1,902 | 1,837 | 1,873 | 1,869 | 116.9 | 148.8 | 148.5 | 75.7 | 80.1 | 79.2 |
+| 64k | 1,959 | 1,838 | 1,830 | 1,848 | 1,824 | 1,818 | 83.9 | 108.6 | 107.6 | 71.8 | 66.9 | 65.7 |
+| 128k | 1,882 | 1,661 | 1,692 | 1,817 | 1,710 | 1,707 | 120.4 | 120.7 | 119.1 | 69.4 | 64.1 | 63.4 |
+
+Spec OFF (`--kv-quant 8 --no-mtp`), tok/s (`8643088f` vs `06fd493b`, `75a20f8b`, and `b18faea6` code `4k/32k/128k`):
+
+| rung | code prefill (`8643088f`) | `06fd493b` | `75a20f8b` | prose prefill (`8643088f`) | `06fd493b` | `75a20f8b` | code decode (`8643088f`) | `06fd493b` | `75a20f8b` | prose decode (`8643088f`) | `06fd493b` | `75a20f8b` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 4k | 2,105 | 2,048 | 2,027 | 2,029 | 2,012 | 1,978 | 68.6 | 67.3 | 66.4 | 68.6 | 67.2 | 66.3 |
+| 8k | 1,947 | 1,990 | 1,972 | 1,886 | 1,959 | 1,934 | 68.5 | 67.2 | 66.1 | 68.6 | 67.2 | 66.3 |
+| 16k | 2,027 | 1,968 | 1,921 | 1,963 | 1,959 | 1,929 | 68.4 | 66.8 | 66.1 | 68.4 | 66.9 | 66.1 |
+| 32k | 2,033 | 1,928 | 1,907 | 1,977 | 1,946 | 1,930 | 67.7 | 66.3 | 65.6 | 67.4 | 66.4 | 65.4 |
+| 64k | 1,975 | 1,846 | 1,833 | 1,946 | 1,874 | 1,852 | 66.5 | 64.9 | 64.4 | 66.2 | 65.2 | 64.3 |
+| 128k | 1,913 | 1,714 | 1,705 | 1,891 | 1,731 | 1,723 | 64.1 | 62.9 | 62.1 | 63.9 | 62.8 | 60.5 |
+
+- Against `06fd493b`, Spec OFF beats baseline on all 12 decode cells (code decode `68.6 -> 64.1 tok/s`, `+1.9%` to `+2.5%`;
+  prose decode `68.6 -> 63.9 tok/s`, `+1.5%` to `+2.2%`) and 10 of 12 prefill cells (`4k/16k/32k/64k/128k` code `+2.8%`
+  to `+11.6%`, peaking at `2,105 tok/s` at `4k` and `1,913 tok/s` at `128k`, `+26.6%` over `b18faea6`; prose `+0.2%` to
+  `+9.2%`, reaching `1,891 tok/s` at `128k`). The `8k` ladder window (`new = 4,127 = 4,096 + 31`) splits a 31-token tail
+  chunk under the static bill's fixed `4096` chunk.
+- Spec ON beats `06fd493b` on `4k/16k/32k/64k/128k` code prefill (`+2.6%` to `+13.3%`, reaching `1,882 tok/s` at `128k`)
+  and 5 of 6 prose decode rungs (mean `79.0` vs `75.6 tok/s`, `+4.5%`; `16k` `+17.2%`, `64k` `+7.3%`, `128k` `+8.3%`). On
+  Spec ON `code 32k`/`64k`, `4aef2f1c`'s FP32 accumulator collapse shifted the greedy continuation trajectory and lowered
+  `dfly2` draft acceptance (`64k`: `avg_per_round = 0.68`, `plain = 68`) even though per-step hardware speed improved
+  across all widths (`S = 1..8`).
+- 8-category 16x512 KLD (`MLX_ENABLE_TF32=0`): `0.024284` to-first-EOS (`96.09%` top-1, cosine `0.991578`, `7,859`
+  positions) and `0.026234` all-positions (`96.01%` top-1, cosine `0.991385`) — bit-exact to pre-FC `92407893` across all
+  3 subsequent FC metallib landings (`5d8bd02f`, `5f0a0eda`, `8643088f`).
+
 ## DeepSeek-V4.1-Flash STQ 2.7bpw N=1 resident baseline after FC metallib + DS41 speed waves (`dd2cfe79`, M5 Ultra 256 GB)
 
 Apple M5 Ultra 256 GB, AC power, ReleaseFast, `taskpolicy -a`, GPU lock, quiet box (`QUIET`), shipping defaults (TF32
