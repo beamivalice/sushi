@@ -246,9 +246,30 @@ pub fn parsePullArgs(rest: []const []const u8) error{ MissingModel, UnexpectedAr
     return rest[0];
 }
 
-/// `sushi list` takes no arguments.
-pub fn parseListArgs(rest: []const []const u8) error{UnexpectedArgument}!void {
-    if (rest.len > 0) return error.UnexpectedArgument;
+pub const ListOptions = struct {
+    hf_cache: bool = false,
+};
+
+/// `sushi list [--hf-cache]`
+pub fn parseListArgs(rest: []const []const u8) error{UnexpectedArgument}!ListOptions {
+    var opts: ListOptions = .{};
+    for (rest) |arg| {
+        if (std.mem.eql(u8, arg, "--hf-cache")) {
+            opts.hf_cache = true;
+        } else {
+            return error.UnexpectedArgument;
+        }
+    }
+    return opts;
+}
+
+/// Whether CLI commands consult the Hugging Face Hub cache: `--hf-cache` flag > `server.hf_cache` > false (off).
+pub fn hfCacheEnabled(allocator: std.mem.Allocator, io: std.Io, flag_on: bool) bool {
+    if (flag_on) return true;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var file = model_settings.load(allocator, io, model_settings.defaultPath(&path_buf));
+    defer file.deinit();
+    return model_settings.hfCache(false, model_settings.server(&file).hf_cache).value;
 }
 
 /// `~/.sushi/models/<org>/<repo>` — the single models root shared with
@@ -795,10 +816,20 @@ pub fn resolveRelativeDir(allocator: std.mem.Allocator, io: std.Io, path: []cons
     return allocator.dupe(u8, buf[0..n]) catch null;
 }
 
+pub const EnsureModelOptions = struct {
+    /// null = follow `server.hf_cache` in model-settings.json (default off);
+    /// true = `--hf-cache` flag; false = never consult HF cache.
+    use_hf_cache: ?bool = null,
+};
+
 /// Resolve + download-if-missing; returns the local model dir (owned).
 /// Exits the process with a friendly message on unknown names, and on a repo of another org that is not
 /// already on disk (downloads come from the `beamster` org only).
 pub fn ensureModelAvailable(allocator: std.mem.Allocator, io: std.Io, name: []const u8) ![]u8 {
+    return ensureModelAvailableWithOptions(allocator, io, name, .{});
+}
+
+pub fn ensureModelAvailableWithOptions(allocator: std.mem.Allocator, io: std.Io, name: []const u8, opts: EnsureModelOptions) ![]u8 {
     // A path that exists locally is used as-is.
     if (std.fs.path.isAbsolute(name)) return allocator.dupe(u8, name);
     if (resolveRelativeDir(allocator, io, name)) |abs| return abs;
@@ -810,7 +841,21 @@ pub fn ensureModelAvailable(allocator: std.mem.Allocator, io: std.Io, name: []co
     const root = try modelsRootPath(allocator, homeDir());
     defer allocator.free(root);
     if (catalogPackPath(io, allocator, root, resolved.repo)) |found| return found;
-    if (!isBeamsterRepo(resolved.repo)) refuseOrg(io, name);
+    const use_hf = opts.use_hf_cache orelse hfCacheEnabled(allocator, io, false);
+    if (use_hf) {
+        if (model_discovery.hfCachePackPathFromEnv(io, allocator, resolved.repo)) |found| return found;
+    }
+    if (!isBeamsterRepo(resolved.repo)) {
+        if (!use_hf) {
+            if (model_discovery.hfCachePackPathFromEnv(io, allocator, resolved.repo)) |found| {
+                defer allocator.free(found);
+                log.err("'{s}' is in your Hugging Face cache ({s}), which is off by default.\n", .{ name, found });
+                log.err("Run with --hf-cache (or enable Hugging Face Hub cache in Settings) to use it.\n", .{});
+                std.process.exit(1);
+            }
+        }
+        refuseOrg(io, name);
+    }
     const dest = try pullFolder(io, allocator, root, resolved.repo);
     errdefer allocator.free(dest);
     warnBelowTier(resolved.repo);
@@ -1091,11 +1136,21 @@ fn isCatalogName(name: []const u8) bool {
     return false;
 }
 
-/// `sushi list` — the Sushi packs with this Mac's verdict, then the other models on disk under ~/.sushi/models.
-/// With Hugging Face unreachable it lists only the local models.
-pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
+fn markSeen(sa: std.mem.Allocator, seen: *std.StringHashMapUnmanaged(void), name: []const u8) !void {
+    const key = try sa.dupe(u8, name);
+    errdefer sa.free(key);
+    try seen.put(sa, key, {});
+}
+
+/// `sushi list` — the Sushi packs with this Mac's verdict, then the other models on disk under ~/.sushi/models
+/// (and, when `--hf-cache` or `server.hf_cache` opts in, the Hugging Face Hub cache). With Hugging Face unreachable it
+/// lists only the local models.
+pub fn cmdList(allocator: std.mem.Allocator, io: std.Io, opts: ListOptions) !void {
     const root = try modelsRootPath(allocator, homeDir());
     defer allocator.free(root);
+    const use_hf = hfCacheEnabled(allocator, io, opts.hf_cache);
+    const hf_root = if (use_hf) model_discovery.hfHubCacheRoot(allocator) catch null else null;
+    defer if (hf_root) |hr| allocator.free(hr);
 
     var out_buf: [4096]u8 = undefined;
     var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
@@ -1116,7 +1171,8 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
             if (p) |pp| allocator.free(pp);
         };
         for (aliases, 0..) |a, i| {
-            paths[i] = catalogPackPath(io, allocator, root, a.repo);
+            paths[i] = catalogPackPath(io, allocator, root, a.repo) orelse
+                if (hf_root) |hr| model_discovery.hfCachePackPath(io, allocator, hr, a.repo) else null;
             rows[i] = catalogRow(a, outcomes[i], paths[i] != null);
         }
         // Each downloaded pack asks Hugging Face for its revision at the same time, so a slow answer costs one wait.
@@ -1137,47 +1193,80 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
         try w.writeAll(offline_note);
     }
 
-    var dir = std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true }) catch {
-        if (!online) {
+    var seen_arena = std.heap.ArenaAllocator.init(allocator);
+    defer seen_arena.deinit();
+    const sa = seen_arena.allocator();
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+
+    var count: usize = 0;
+    var root_opened = false;
+    if (std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true })) |d| {
+        var dir = d;
+        defer dir.close(io);
+        root_opened = true;
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (!treeEntryDescends(entry.kind)) continue;
+            if (entry.name.len == 0 or entry.name[0] == '.') continue;
+            var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
+            defer sub.close(io);
+            if (isModelDir(io, &sub)) {
+                try markSeen(sa, &seen, entry.name);
+                if (online and isCatalogName(entry.name)) continue;
+                try printLocalHeader(w, count);
+                try printModelRow(io, allocator, w, &sub, entry.name, root, check_packs);
+                count += 1;
+                continue;
+            }
+            // org/ level: one more hop down.
+            var sub_it = sub.iterate();
+            while (sub_it.next(io) catch null) |sub_entry| {
+                if (!treeEntryDescends(sub_entry.kind)) continue;
+                var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
+                defer leaf.close(io);
+                if (!isModelDir(io, &leaf)) continue;
+                var name_buf: [512]u8 = undefined;
+                const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
+                try markSeen(sa, &seen, full);
+                if (online and isCatalogName(full)) continue;
+                try printLocalHeader(w, count);
+                try printModelRow(io, allocator, w, &leaf, full, root, check_packs);
+                count += 1;
+            }
+        }
+    } else |_| {}
+
+    if (hf_root) |hr| if (!std.mem.eql(u8, hr, root)) {
+        // Quiet `[discovery] skip ...` info lines so non-MLX / partial repos in the HF cache don't spam stderr.
+        const prev_level = log.getLevel();
+        if (@intFromEnum(prev_level) > @intFromEnum(log.Level.warn)) log.setLevel(.warn);
+        defer log.setLevel(prev_level);
+        if (model_discovery.discoverModels(io, allocator, hr)) |found_val| {
+            var found = found_val;
+            defer found.deinit();
+            for (found.models) |m| {
+                if (seen.contains(m.id)) continue;
+                if (online and isCatalogName(m.id)) continue;
+                var leaf = std.Io.Dir.openDirAbsolute(io, m.path, .{ .iterate = true }) catch continue;
+                defer leaf.close(io);
+                try markSeen(sa, &seen, m.id);
+                try printLocalHeader(w, count);
+                try printModelRowAt(io, allocator, w, &leaf, m.id, m.path, check_packs);
+                count += 1;
+            }
+        } else |_| {}
+    };
+
+    if (count == 0 and !online) {
+        if (!root_opened) {
             try w.print("no models yet (looked in {s})\n", .{root});
             // A build whose archs ship no pack yet (Hy4-Flash alone) has no name to suggest.
             if (packs.aliases.len > 0) try w.print("try: sushi pull {s}\n", .{packs.aliases[0].name});
+        } else if (packs.aliases.len > 0) {
+            try w.print("(none) — try: sushi pull {s}\n", .{packs.aliases[0].name});
+        } else {
+            try w.writeAll("(none)\n");
         }
-        return;
-    };
-    defer dir.close(io);
-
-    var count: usize = 0;
-    var it = dir.iterate();
-    while (it.next(io) catch null) |entry| {
-        if (!treeEntryDescends(entry.kind)) continue;
-        if (entry.name.len == 0 or entry.name[0] == '.') continue;
-        var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-        defer sub.close(io);
-        if (isModelDir(io, &sub)) {
-            if (online and isCatalogName(entry.name)) continue;
-            try printLocalHeader(w, count);
-            try printModelRow(io, allocator, w, &sub, entry.name, root, check_packs);
-            count += 1;
-            continue;
-        }
-        // org/ level: one more hop down.
-        var sub_it = sub.iterate();
-        while (sub_it.next(io) catch null) |sub_entry| {
-            if (!treeEntryDescends(sub_entry.kind)) continue;
-            var leaf = sub.openDir(io, sub_entry.name, .{ .iterate = true }) catch continue;
-            defer leaf.close(io);
-            if (!isModelDir(io, &leaf)) continue;
-            var name_buf: [512]u8 = undefined;
-            const full = std.fmt.bufPrint(&name_buf, "{s}/{s}", .{ entry.name, sub_entry.name }) catch continue;
-            if (online and isCatalogName(full)) continue;
-            try printLocalHeader(w, count);
-            try printModelRow(io, allocator, w, &leaf, full, root, check_packs);
-            count += 1;
-        }
-    }
-    if (count == 0 and !online) {
-        if (packs.aliases.len > 0) try w.print("(none) — try: sushi pull {s}\n", .{packs.aliases[0].name}) else try w.writeAll("(none)\n");
     }
 }
 
@@ -1199,12 +1288,16 @@ fn isModelDir(io: std.Io, dir: *std.Io.Dir) bool {
 }
 
 fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *std.Io.Dir, name: []const u8, root: []const u8, check_updates: bool) !void {
+    const abs = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, name });
+    defer allocator.free(abs);
+    return printModelRowAt(io, allocator, w, dir, name, abs, check_updates);
+}
+
+fn printModelRowAt(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, dir: *std.Io.Dir, name: []const u8, abs: []const u8, check_updates: bool) !void {
     const bytes = dirBytesOneLevel(io, dir);
-    const abs = std.fmt.allocPrint(allocator, "{s}/{s}", .{ root, name }) catch null;
-    defer if (abs) |a| allocator.free(a);
-    const state = pack_state.of(io, abs orelse "");
+    const state = pack_state.of(io, abs);
     var size_buf: [32]u8 = undefined;
-    try w.print("{s: <56} {s: <12} {s: >10}\n", .{ name, localRowType(io, allocator, abs orelse "", &state), formatSize(&size_buf, bytes) });
+    try w.print("{s: <56} {s: <12} {s: >10}\n", .{ name, localRowType(io, allocator, abs, &state), formatSize(&size_buf, bytes) });
     if (!state.loadable()) {
         try w.print("  {s}\n", .{state.reason()});
         return;
@@ -1212,7 +1305,7 @@ fn printModelRow(io: std.Io, allocator: std.mem.Allocator, w: *std.Io.Writer, di
     if (!check_updates) return;
     var arena_state: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena_state.deinit();
-    switch (pack_update.checkPack(arena_state.allocator(), io, &known_packs, abs orelse return)) {
+    switch (pack_update.checkPack(arena_state.allocator(), io, &known_packs, abs)) {
         .available => |u| {
             try w.writeAll("  ");
             try pack_update.listLine(w, u);
@@ -2330,7 +2423,8 @@ test "pull and list reject stray arguments" {
     try testing.expectEqualStrings("m", try parsePullArgs(&.{"m"}));
     try testing.expectError(error.MissingModel, parsePullArgs(&.{}));
     try testing.expectError(error.UnexpectedArgument, parsePullArgs(&.{ "m", "--anything" }));
-    try parseListArgs(&.{});
+    try testing.expectEqual(ListOptions{ .hf_cache = false }, try parseListArgs(&.{}));
+    try testing.expectEqual(ListOptions{ .hf_cache = true }, try parseListArgs(&.{"--hf-cache"}));
     try testing.expectError(error.UnexpectedArgument, parseListArgs(&.{"--anything"}));
 }
 
@@ -3868,4 +3962,58 @@ test "cli: a v1 folder with one replaced shard is hashed, and only that shard do
     try testing.expectEqualSlices(bool, &.{ true, false }, &match);
     // A small text file keeps the record's word.
     try testing.expectEqual(hf_pull.Action.skip, hf_pull.decide(rows[2], priorRow(io, tmp.dir, root, v1, "config.json"), true, 5));
+}
+
+test "cli: ensureModelAvailable resolves models in HF_HUB_CACHE without pulling or refusing non-beamster orgs" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+
+    const home = try std.fmt.allocPrint(testing.allocator, "{s}/home", .{base});
+    defer testing.allocator.free(home);
+    try tmp.dir.createDirPath(io, "home/.sushi/models");
+    try tmp.dir.createDirPath(io, "hf/models--mlx-community--Cached-Test/refs");
+    try tmp.dir.createDirPath(io, "hf/models--mlx-community--Cached-Test/snapshots/11223344");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf/models--mlx-community--Cached-Test/refs/main", .data = "11223344\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf/models--mlx-community--Cached-Test/snapshots/11223344/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf/models--mlx-community--Cached-Test/snapshots/11223344/model.safetensors", .data = "0123" });
+
+    const old_home_z: ?[:0]u8 = if (std.c.getenv("HOME")) |h| try testing.allocator.dupeSentinel(u8, std.mem.span(h), 0) else null;
+    defer {
+        if (old_home_z) |z| {
+            _ = setenv("HOME", z.ptr, 1);
+            testing.allocator.free(z);
+        } else _ = unsetenv("HOME");
+    }
+    const old_hf_z: ?[:0]u8 = if (std.c.getenv("HF_HUB_CACHE")) |h| try testing.allocator.dupeSentinel(u8, std.mem.span(h), 0) else null;
+    defer {
+        if (old_hf_z) |z| {
+            _ = setenv("HF_HUB_CACHE", z.ptr, 1);
+            testing.allocator.free(z);
+        } else _ = unsetenv("HF_HUB_CACHE");
+    }
+    const home_z = try testing.allocator.dupeSentinel(u8, home, 0);
+    defer testing.allocator.free(home_z);
+    const hf_z = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/hf", .{base}, 0);
+    defer testing.allocator.free(hf_z);
+    _ = setenv("HOME", home_z.ptr, 1);
+    _ = setenv("HF_HUB_CACHE", hf_z.ptr, 1);
+
+    // Off by default until --hf-cache or server.hf_cache opts in.
+    try testing.expect(!hfCacheEnabled(testing.allocator, io, false));
+    try testing.expect(hfCacheEnabled(testing.allocator, io, true));
+
+    // Explicit --hf-cache resolves the HF cache snapshot directly.
+    const via_flag = try ensureModelAvailableWithOptions(testing.allocator, io, "mlx-community/Cached-Test", .{ .use_hf_cache = true });
+    defer testing.allocator.free(via_flag);
+    try testing.expect(std.mem.endsWith(u8, via_flag, "/hf/models--mlx-community--Cached-Test/snapshots/11223344"));
+
+    // Persisted server.hf_cache: true also opts in with default options.
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.sushi/model-settings.json", .data = "{\"server\":{\"hf_cache\":true}}" });
+    try testing.expect(hfCacheEnabled(testing.allocator, io, false));
+    const via_settings = try ensureModelAvailableWithOptions(testing.allocator, io, "mlx-community/Cached-Test", .{});
+    defer testing.allocator.free(via_settings);
+    try testing.expectEqualStrings(via_flag, via_settings);
 }

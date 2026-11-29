@@ -35,6 +35,10 @@ pub fn setLevel(level: Level) void {
     current_level = level;
 }
 
+pub fn getLevel() Level {
+    return current_level;
+}
+
 pub fn isDebug() bool {
     return @intFromEnum(current_level) >= @intFromEnum(Level.debug);
 }

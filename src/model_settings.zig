@@ -514,6 +514,7 @@ pub const server_keys = [_]KeySpec{
     .{ .name = "wired_margin_gib", .kind = .int, .min = wired_margin_gib_min, .max = wired_margin_gib_max },
     .{ .name = "continue_after_thought", .kind = .bool },
     .{ .name = "max_concurrent", .kind = .int, .min = 1, .max = sched_policy.MAX_BATCH_GROUP },
+    .{ .name = "hf_cache", .kind = .bool },
 };
 
 pub const server_section = "server";
@@ -937,6 +938,8 @@ pub const Server = struct {
     continue_after_thought: ?bool = null,
     /// Requests of one model that run at once, for every model without a `max_concurrent` of its own.
     max_concurrent: ?u32 = null,
+    /// Also discover models already downloaded into the Hugging Face Hub cache (read-only); null = off.
+    hf_cache: ?bool = null,
 };
 
 /// An automatic network look is on unless `--no-update-check` or the file turns it off.
@@ -946,6 +949,11 @@ pub fn autoCheck(no_update_check: bool, file: ?bool) settings_resolve.Setting(bo
 
 /// The load-time memory check runs unless `--skip-mem-preflight` or the file turns it off.
 pub fn skipMemPreflight(flag: bool, file: ?bool) settings_resolve.Setting(bool) {
+    return settings_resolve.resolve(bool, if (flag) true else null, file, false);
+}
+
+/// The Hugging Face Hub cache is only scanned when `--hf-cache` or `server.hf_cache` opts in; off by default.
+pub fn hfCache(flag: bool, file: ?bool) settings_resolve.Setting(bool) {
     return settings_resolve.resolve(bool, if (flag) true else null, file, false);
 }
 
@@ -993,6 +1001,9 @@ pub fn server(self: *const Settings) Server {
     };
     if (sec.get("max_concurrent")) |v| if (v == .integer and v.integer >= 1 and v.integer <= sched_policy.MAX_BATCH_GROUP) {
         out.max_concurrent = @intCast(v.integer);
+    };
+    if (sec.get("hf_cache")) |v| if (v == .bool) {
+        out.hf_cache = v.bool;
     };
     return out;
 }
@@ -1086,6 +1097,7 @@ pub const LaunchLocks = struct {
     wired_margin_gib: Lock = .{},
     continue_after_thought: Lock = .{},
     max_concurrent: Lock = .{},
+    hf_cache: Lock = .{},
 
     pub fn model(self: *const LaunchLocks, name: []const u8) ?*const Lock {
         for (model_keys, 0..) |k, i| if (std.mem.eql(u8, k.name, name)) return &self.models[i];
@@ -1883,4 +1895,20 @@ test "model_settings: a save never leaves ctx_size above max_kv_tokens, whicheve
     try t.expectEqualStrings("max_kv_tokens", lowered.key);
     try t.expect(refuseEdits(any, existing, &.{.{ .key = "max_kv_tokens", .value = .{ .integer = 8192 } }}, &buf) == null);
     try t.expect(refuseEdits(any, existing, &.{.{ .key = "max_kv_tokens", .value = .null }}, &buf) == null);
+}
+
+test "model_settings: hf_cache defaults off, honors file setting, and --hf-cache flag outranks both" {
+    const t = std.testing;
+    try t.expectEqual(false, hfCache(false, null).value);
+    try t.expectEqual(Source.default, hfCache(false, null).source);
+    try t.expectEqual(true, hfCache(false, true).value);
+    try t.expectEqual(Source.model_settings, hfCache(false, true).source);
+    try t.expectEqual(false, hfCache(false, false).value);
+    try t.expectEqual(Source.model_settings, hfCache(false, false).source);
+    try t.expectEqual(true, hfCache(true, false).value);
+    try t.expectEqual(Source.flag, hfCache(true, false).source);
+
+    var s = try parse(t.allocator, "{\"server\":{\"hf_cache\":true}}");
+    defer s.deinit();
+    try t.expectEqual(@as(?bool, true), server(&s).hf_cache);
 }

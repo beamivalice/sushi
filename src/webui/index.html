@@ -424,7 +424,7 @@ body[data-mode="advanced"] .cmp { display: none !important; }
 .empty { color: var(--text-2); padding: var(--s3) var(--s1); }
 .skel { height: 56px; border-radius: var(--r-md); background: var(--surface-2); margin: var(--s3) var(--s4); }
 .btn[aria-busy="true"]::before { content: ""; width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin 1s linear infinite; }
-.btn[disabled] { opacity: .55; cursor: default; }
+.btn[disabled], .btn[aria-disabled="true"] { opacity: .55; cursor: default; }
 .btn.danger-fill { background: var(--err); border-color: var(--err); color: light-dark(#fff, #1a0b0a); }
 dialog.confirm { width: min(440px, calc(100vw - 32px)); padding: var(--s5); border: 1px solid var(--border); border-radius: var(--r-xl); background: var(--surface); color: var(--text); box-shadow: var(--shadow-pop); }
 dialog.confirm::backdrop { background: rgb(0 0 0 / 50%); }
@@ -965,7 +965,7 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
 <section id="modelsPanel" class="panel page" aria-label="Models" hidden>
   <div class="page-head"><div class="in">
     <button class="icon-btn" id="modelsBack" type="button" aria-label="Back to models" hidden><svg width="18" height="18"><use href="#i-back"/></svg></button>
-    <div class="titles"><h1 id="modelsTitle">Models</h1><div class="sub" id="modelsDirLine"><span class="mono tip-u" id="modelsDir" tabindex="0" data-term="models_dir"></span><button class="btn sm ghost" id="modelsDirChange" type="button" data-tip="Choose the folder sushi reads models from and saves new downloads into." hidden>Change folder…</button></div><div class="sub" id="dlSub">Sushi packs on Hugging Face</div></div>
+    <div class="titles"><h1 id="modelsTitle">Models</h1><div class="sub" id="modelsDirLine"><span class="mono tip-u" id="modelsDir" tabindex="0" data-term="models_dir"></span><button class="btn sm ghost" id="modelsDirChange" type="button" data-tip="Choose the folder sushi reads models from and saves new downloads into." hidden>Change folder…</button><button class="btn sm ghost" id="modelsHfCache" type="button" data-term="hf_cache (--hf-cache)" hidden></button></div><div class="sub" id="dlSub">Sushi packs on Hugging Face</div></div>
     <nav id="modelsTabs" aria-label="Models">
       <a id="modelsTabInstalled" href="/models" aria-current="page">Installed</a>
       <a id="modelsTabAvailable" href="/downloads">Available<span id="modelsTabPct"></span><span class="nav-dot" id="modelsTabDot" title="New model packs to download" hidden></span></a>
@@ -1006,6 +1006,10 @@ details.more-set > summary { cursor: pointer; padding: var(--s3) 0 var(--s1) var
       </div>
     </section>
     <h2 class="sec-h" id="secStorage" hidden>Storage</h2>
+    <section class="card" id="hfCacheCard" hidden>
+      <div class="card-h">Model discovery</div>
+      <div class="card-b"><div id="hfCacheSet"></div></div>
+    </section>
     <section class="card" id="cacheCard" hidden>
       <div class="card-h">Prompt cache (SSD)</div>
       <div class="card-b">
@@ -3912,7 +3916,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   };
   const isOff = (flag) => flag === "off" || flag === "false" || flag === "--ds41-mlx-engine" || flag === "--qwen-mlx-engine" || /^--no-/.test(flag);
   // The server may send a flag's whole spelling ("--qwen-mlx-engine") or just its value ("8").
-  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought" }[key] ?? "";
+  const flagName = (key) => KEY[key]?.[2] ?? { prefix_cache_disk_gb: "--prefix-cache-disk", port: "--port", update_check: "--no-update-check", pack_update_check: "--no-update-check", skip_mem_preflight: "--skip-mem-preflight", wired_margin_gib: "--wired-margin-gib", continue_after_thought: "--no-continue-after-thought", hf_cache: "--hf-cache" }[key] ?? "";
   // The model-settings.json key beside its launch flag, after any engineering name the plain label replaced.
   const keyTerm = (key, eng = KEY[key]?.[4]) => `${[eng, key].filter(Boolean).join(", ")}${flagName(key) ? ` (${flagName(key)})` : ""}`;
   const flagText = (key, flag) => /^--/.test(flag) ? flag : key === "mtp" || key === "vision" ? flagName(key).replace("--", isOff(flag) ? "--no-" : "--") : flagName(key) ? `${flagName(key)} ${flag}` : "";
@@ -4147,15 +4151,35 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     });
   }
   q("modelsDirChange").addEventListener("click", pickModelsDir);
+  q("modelsHfCache").addEventListener("click", () => {
+    const hf = A.settings?.server.hf_cache, btn = q("modelsHfCache");
+    if (!hf || hf.locked || btn.getAttribute("aria-busy") === "true") return;
+    const on = !!(hf.file ?? hf.default);
+    saveServer("hf_cache", !on, on ? "Hugging Face cache turned off." : "Hugging Face cache turned on.", btn, on ? "Turning off…" : "Scanning…");
+  });
 
   function renderModels() {
     if (!A.settings && !modelStore.list.length) return;
     const rows = rowsOf(), sel = A.leaving ? A.sel : selectionNow(rows);
     if (sel !== A.sel) { A.sel = sel; A.form = null; }
-    const dir = A.settings?.server.models_dir;
+    const dir = A.settings?.server.models_dir, hf = A.settings?.server.hf_cache;
     setText(q("modelsDir"), dir ? rootsInUse(dir).join(", ") : "");
     q("modelsDir").dataset.tip = !dir ? "" : dir.locked ? "Set by --model-dir at launch. Start sushi without it to change it here." : dir.file ? `Chosen here; the default is ${dir.default}.` : "The default models folder.";
     setHidden(q("modelsDirChange"), !dir || dir.locked);
+    const hfBtn = q("modelsHfCache");
+    setHidden(hfBtn, !hf);
+    if (hf) {
+      const hfOn = hf.locked ? !isOff(hf.flag ?? "") : !!(hf.file ?? hf.default);
+      const busy = hfBtn.getAttribute("aria-busy") === "true";
+      if (!busy) setText(hfBtn, hfOn ? "HF cache: On" : "+ HF cache");
+      hfBtn.setAttribute("aria-pressed", String(hfOn));
+      // Use aria-disabled when locked by --hf-cache so hover and keyboard focus still open the lock tooltip.
+      hfBtn.disabled = busy;
+      if (hf.locked) hfBtn.setAttribute("aria-disabled", "true"); else hfBtn.removeAttribute("aria-disabled");
+      hfBtn.dataset.tip = hf.locked ? flagHelp("hf_cache", hf.flag)
+        : hfOn ? `Discovering models from ${hf.path || "the Hugging Face Hub cache"} (read-only). Click to turn off.`
+        : `Also discover models already downloaded into ${hf.path || "the Hugging Face Hub cache"} (read-only). Rescans at once.`;
+    }
     const hasHash = A.leaving ? !!A.sel : !!hashId(), phoneDetail = hasHash && !wide();
     q("modelsMd").classList.toggle("detail-open", hasHash);
     q("modelsMd").classList.toggle("none", !rows.length);
@@ -4598,6 +4622,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     ["pack_update_check", "packUpdateSet", "Model packs", "Look for a newer revision of each model pack on Hugging Face once a day. Off stops automatic checks, the Available list's included; Check again on Available still looks.", "A model with a newer version gets a note on Models. Nothing downloads without you."],
     ["skip_mem_preflight", "memorySet", "Skip the memory check before loading", "Load a model even when sushi thinks there is not enough free memory. The check is cautious and can refuse a model that would fit. If the model really does not fit, the Mac can run out of memory: sushi may crash or the system may stall.", "Turn this on only if a model you know fits is refused with \"Not enough free memory\". If it does not fit, the Mac can run out of memory: sushi may crash or the whole system may stall. Applies to the next load."],
     ["continue_after_thought", "thoughtSet", "Continue a reply that ends its turn with only its thinking", "When a model ends its turn with its thinking and no answer or tool call, sushi closes the thought and lets it continue once, so agents do not receive an empty turn. On by default.", "The reply says so beside its finish (finish_details, or stop_details on /v1/messages). Off returns the thought alone, as the model left it."],
+    ["hf_cache", "hfCacheSet", "Hugging Face Hub cache", "Also discover models already downloaded into your Hugging Face Hub cache. Read-only: sushi never downloads into or modifies this cache. Off by default.", "Discover models already downloaded with huggingface-cli or hf in your Hugging Face Hub cache (read-only). Rescans at once without restarting."],
   ].map(([key, slot, label, help, tip]) => {
     const row = setRow(key, label, null, tip, keyTerm(key));
     const btns = [[null, "Default"], [true, "On"], [false, "Off"]].map(([value, text]) => h("button", { type: "button", "data-value": String(value), text, onclick: async (e) => {
@@ -4778,7 +4803,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         toast(typeof r.applied?.[key] === "string" && r.applied[key] ? sentence(r.applied[key]) : text);
         if (key === "port") A.portText = null; else if (key === "prefix_cache_disk_gb") A.cacheText = null; else if (key === "max_request_mb") A.requestText = null; else if (key === "max_concurrent") A.concurrentText = null; else if (key === "wired_margin_gib") A.marginText = null;
         saved = true;
-      } catch (e) { A.serr[key] = adminErrorText(e); }
+      } catch (e) {
+        A.serr[key] = adminErrorText(e);
+        if (A.view !== "settings") failToast(key === "hf_cache" ? "Hugging Face cache" : key, e);
+      }
     });
     await invalidate({ models: true, settings: true, cache: saved && key === "prefix_cache_disk_gb", failures: saved });
   }
@@ -4792,7 +4820,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const s = A.settings, c = A.cache;
     if (!s) return;
     setHidden(q("settingsSkel"), true);
-    for (const id of ["cacheCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) setHidden(q(id), false);
+    for (const id of ["hfCacheCard", "cacheCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) setHidden(q(id), false);
     for (const id of ["secStorage", "secServer"]) setHidden(q(id), false);
     renderWired();
     if (s.server.wired_margin_gib) renderMargin(s.server.wired_margin_gib);
@@ -4878,7 +4906,8 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
         b.setAttribute("aria-pressed", String(b.dataset.value === shown));
         if (b.dataset.value === "null" && b.getAttribute("aria-busy") !== "true") setText(b, `Default (${st.default ? "On" : "Off"})`);
       }
-      setText(row.help, locked ? flagHelp(key, st.flag) : help);
+      const baseHelp = key === "hf_cache" && st.path ? `${help} Folder: ${st.path}.` : help;
+      setText(row.help, locked ? flagHelp(key, st.flag) : baseHelp);
       setText(row.bad, A.serr[key] || "");
     }
   }
@@ -4953,7 +4982,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     alertIn(q("modelsAlert"), msg, true);
     alertIn(q("settingsAlert"), msg, true);
     const off = !!msg && !!A.settings;
-    for (const id of ["modelsMd", "wiredCard", "cacheCard", "effortCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
+    for (const id of ["modelsMd", "wiredCard", "hfCacheCard", "cacheCard", "effortCard", "portCard", "requestCard", "repliesCard", "memoryCard", "updatesCard", "aboutCard"]) {
       q(id).classList.toggle("stale-view", off);
       if (q(id).inert !== off) q(id).inert = off;
     }
