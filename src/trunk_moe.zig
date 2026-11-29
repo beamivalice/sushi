@@ -1625,21 +1625,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 const parts_w = try splitFusedQkvAsymRows(fused_w, q_rows, k_rows, v_rows, fused_transpose, &owned_bf16, allocator, s);
                 const parts_s = try splitFusedQkvAsymRows(fused_s, q_rows, k_rows, v_rows, false, &owned_bf16, allocator, s);
                 const parts_b = try splitFusedQkvAsymRows(fused_b, q_rows, k_rows, v_rows, false, &owned_bf16, allocator, s);
-                // Evaluate the split outputs and immediately drop the consumed fused QKV sources
-                // so weights.map does not keep the original fused buffers pinned alongside them.
-                var ev_arr: [9]mlx.mlx_array = undefined;
-                var ev_n: usize = 0;
-                for ([_][3]mlx.mlx_array{ parts_w, parts_s, parts_b }) |parts| {
-                    for (parts) |p| if (p.ctx != null) {
-                        ev_arr[ev_n] = p;
-                        ev_n += 1;
-                    };
-                }
-                if (ev_n > 0) {
-                    const ev_vec = mlx.mlx_vector_array_new_data(&ev_arr, ev_n);
-                    defer _ = mlx.mlx_vector_array_free(ev_vec);
-                    try mlx.check(mlx.mlx_eval(ev_vec));
-                }
+                // Drop the consumed fused QKV keys immediately; `parts_*` keep refcounted handles alive
+                // through `Trunk.initTrunk`'s batched `mlx_eval` without stalling per layer.
                 weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.weight", .{ prefix, li }) catch unreachable);
                 if (!own_fused_s) weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.scales", .{ prefix, li }) catch unreachable);
                 if (!own_fused_b) weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.self_attn.qkv_proj.biases", .{ prefix, li }) catch unreachable);
@@ -1766,7 +1753,6 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                 var w32 = mlx.mlx_array_new();
                 errdefer _ = mlx.mlx_array_free(w32);
                 try mlx.check(mlx.mlx_astype(&w32, w_t, .float32, s));
-                try mlx.check(mlx.mlx_array_eval(w32));
                 try owned_bf16.append(allocator, w32);
                 weights.drop(std.fmt.bufPrint(name_buf, "{s}.layers.{d}.mlp.gate.weight", .{ prefix, li }) catch unreachable);
                 router_w = w32;

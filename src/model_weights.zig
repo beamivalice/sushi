@@ -666,6 +666,10 @@ pub fn narrowsLoadedF16(key: []const u8, ndim: usize, dtype: mlx.mlx_dtype) bool
 /// shard loads never race on increments or flush.
 var narrowed_1d: std.atomic.Value(usize) = .init(0);
 
+pub fn narrowed1dCount() usize {
+    return narrowed_1d.load(.acquire);
+}
+
 pub fn reportF16Narrowing() void {
     const count = narrowed_1d.swap(0, .acq_rel);
     if (count == 0) return;
@@ -854,6 +858,7 @@ pub const WeightArena = struct {
             }
         }
         self.slabs.deinit(self.allocator);
+        self.slabs = .empty;
     }
 
     pub inline fn alignSize(nbytes: usize) usize {

@@ -1042,7 +1042,7 @@ test "initMoeLayers drops fused QKV split sources and widened router while prese
     try t.expect(weights.get("model.layers.0.mlp.gate.e_score_correction_bias") != null);
     try t.expect(weights.get("model.layers.0.mlp.switch_mlp.gate_proj.weight") != null);
 
-    // Split QKV outputs and widened f32 router are valid and properly shaped.
+    // Split QKV outputs and widened f32 router are valid, properly shaped, and evaluate cleanly after source drop.
     const fa = loaded.moe_layers[0].attn.full;
     try t.expectEqualSlices(c_int, &.{ q_rows, hidden * 4 / 32 }, mlx.getShape(fa.q_w));
     try t.expectEqualSlices(c_int, &.{ k_rows, hidden * 4 / 32 }, mlx.getShape(fa.k_w));
@@ -1050,4 +1050,12 @@ test "initMoeLayers drops fused QKV split sources and widened router while prese
     const mw = loaded.moe_layers[0].mlp.moe;
     try t.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(mw.router.weight()));
     try t.expectEqualSlices(c_int, &.{ hidden, experts }, mlx.getShape(mw.router.weight()));
+    var ev_arr = [_]mlx.mlx_array{ fa.q_w, fa.k_w, fa.v_w, mw.router.weight() };
+    const ev_vec = mlx.mlx_vector_array_new_data(&ev_arr, ev_arr.len);
+    defer _ = mlx.mlx_vector_array_free(ev_vec);
+    try mlx.check(mlx.mlx_eval(ev_vec));
+    try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.q_w).?[0]);
+    try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.k_w).?[0]);
+    try t.expectEqual(@as(u32, 1), mlx.mlx_array_data_uint32(fa.v_w).?[0]);
+    try t.expectApproxEqAbs(@as(f32, 1.0), mlx.mlx_array_data_float32(mw.router.weight()).?[0], 1e-6);
 }

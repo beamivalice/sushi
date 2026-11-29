@@ -148,7 +148,8 @@ pub const Linear = union(enum) {
         return switch (self.*) {
             .trellis => if (exl3_trunk.gemmRows(rows, ctx.wide)) pool(rows * in * 2) + pool(rows * out * 2) else 0,
             .affine => |*a| blk: {
-                const qp = a.solve(ctx.config, @intCast(in)) catch break :blk 0;
+                const in_u32 = std.math.cast(u32, in) orelse break :blk 0;
+                const qp = a.solve(ctx.config, in_u32) catch break :blk 0;
                 const dq = qp.mode == .affine and a.b.ctx != null and verify_moe.prefillDqGemmTakes(rows, qp.bits);
                 break :blk if (dq) pool(in * out * 2) else 0;
             },

@@ -1387,7 +1387,11 @@ fn prepareSharedCaches(xfm: *Trunk, joined: usize) !void {
     try warmMlpRows(cfg, &.{ 1, 2, 3, 4, 5, 6, 7, 8, mtp_mod.MAX_DEPTH + 1, mtp_mod.MAX_DEPTH + 2, j_cap, vr_cap * j_cap, vr_cap * 2 });
 }
 
-fn warmTripleDims(cfg: *const trunk_mod.ModelConfig, w: Arr, s_arr: Arr) !void {
+fn dimHint(d: u32) ?u32 {
+    return if (d > 0) d else null;
+}
+
+fn warmTripleDims(cfg: *const trunk_mod.ModelConfig, w: Arr, s_arr: Arr, in_dim: ?u32) !void {
     if (w.ctx == null) return;
     const vqmm = @import("../verify_qmm.zig");
     const wsh = mlx.getShape(w);
@@ -1406,22 +1410,22 @@ fn warmTripleDims(cfg: *const trunk_mod.ModelConfig, w: Arr, s_arr: Arr) !void {
         if (n > 0) _ = try vqmm.cachedScalarInt(n);
         return;
     }
-    const qp = try @import("../layer_weights.zig").computeQuantParams(cfg, w, s_arr, null);
+    const qp = try @import("../layer_weights.zig").computeQuantParams(cfg, w, s_arr, in_dim);
     const k: c_int = if (qp.bits > 0) @intCast(@as(usize, @intCast(cols)) * 32 / qp.bits) else cols;
     if (k > 0) _ = try vqmm.cachedScalarInt(k);
     if (n > 0) _ = try vqmm.cachedScalarInt(n);
 }
 
-fn warmLinear(cfg: *const trunk_mod.ModelConfig, lin: *const @import("../layer_weights.zig").Linear) !void {
+fn warmLinear(cfg: *const trunk_mod.ModelConfig, lin: *const @import("../layer_weights.zig").Linear, in_dim: ?u32) !void {
     const vqmm = @import("../verify_qmm.zig");
     switch (lin.*) {
         .absent, .trellis => {},
-        .dense => |w| try warmTripleDims(cfg, w, .{ .ctx = null }),
-        .fp8_block => |f| try warmTripleDims(cfg, f.w, f.s),
+        .dense => |w| try warmTripleDims(cfg, w, .{ .ctx = null }, in_dim),
+        .fp8_block => |f| try warmTripleDims(cfg, f.w, f.s, in_dim),
         .affine => |*a| {
             const wsh = mlx.getShape(a.w);
             if (wsh.len < 2) return;
-            const qp = a.solvedParams() orelse try @import("../layer_weights.zig").computeQuantParams(cfg, a.w, a.s, null);
+            const qp = a.solvedParams() orelse try @import("../layer_weights.zig").computeQuantParams(cfg, a.w, a.s, in_dim);
             const k: c_int = if (qp.bits > 0) @intCast(@as(usize, @intCast(wsh[wsh.len - 1])) * 32 / qp.bits) else wsh[wsh.len - 1];
             const n = wsh[wsh.len - 2];
             if (k > 0) _ = try vqmm.cachedScalarInt(k);
@@ -1431,47 +1435,68 @@ fn warmLinear(cfg: *const trunk_mod.ModelConfig, lin: *const @import("../layer_w
 }
 
 fn warmHcDims(cfg: *const trunk_mod.ModelConfig, hc: *const @import("../layer_weights.zig").HcWeights) !void {
-    try warmLinear(cfg, &hc.down);
-    try warmLinear(cfg, &hc.up);
-    try warmLinear(cfg, &hc.inject);
+    const hc_in: ?u32 = if (cfg.hc_count > 0 and cfg.hidden_size > 0) cfg.hc_count * cfg.hidden_size else null;
+    const down_sh = mlx.getShape(hc.down_w);
+    const up_in: ?u32 = if (down_sh.len >= 2 and down_sh[0] > 0) @intCast(down_sh[0]) else null;
+    try warmLinear(cfg, &hc.down, hc_in);
+    try warmLinear(cfg, &hc.up, up_in);
+    try warmLinear(cfg, &hc.inject, hc_in);
 }
 
 fn warmLayerLinearDims(cfg: *const trunk_mod.ModelConfig, lw: *const @import("../layer_weights.zig").MoeLayerWeights) !void {
+    const hidden = dimHint(cfg.hidden_size);
     if (lw.hc_attn) |*hc| try warmHcDims(cfg, hc);
     if (lw.hc_mlp) |*hc| try warmHcDims(cfg, hc);
     if (lw.ple) |*ple| {
-        try warmLinear(cfg, &ple.key);
-        try warmLinear(cfg, &ple.value);
+        try warmLinear(cfg, &ple.key, hidden);
+        try warmLinear(cfg, &ple.value, hidden);
     }
     switch (lw.attn) {
         .full => |*fa| {
-            inline for (.{ &fa.q, &fa.k, &fa.v, &fa.o, &fa.idx_qk }) |lin| try warmLinear(cfg, lin);
+            const o_in = dimHint(cfg.num_attention_heads * cfg.head_dim);
+            try warmLinear(cfg, &fa.q, hidden);
+            try warmLinear(cfg, &fa.k, hidden);
+            try warmLinear(cfg, &fa.v, hidden);
+            try warmLinear(cfg, &fa.o, o_in);
+            try warmLinear(cfg, &fa.idx_qk, hidden);
         },
         .linear => |*la| {
-            inline for (.{ &la.qkv, &la.z, &la.a, &la.b, &la.out }) |lin| try warmLinear(cfg, lin);
+            const out_in = dimHint(cfg.linear_num_value_heads * cfg.linear_value_head_dim);
+            try warmLinear(cfg, &la.qkv, hidden);
+            try warmLinear(cfg, &la.z, hidden);
+            try warmLinear(cfg, &la.a, hidden);
+            try warmLinear(cfg, &la.b, hidden);
+            try warmLinear(cfg, &la.out, out_in);
         },
     }
     switch (lw.mlp) {
         .dense => |*dw| {
-            inline for (.{ &dw.gate, &dw.up, &dw.down }) |lin| try warmLinear(cfg, lin);
+            try warmLinear(cfg, &dw.gate, hidden);
+            try warmLinear(cfg, &dw.up, hidden);
+            try warmLinear(cfg, &dw.down, dimHint(cfg.intermediate_size));
         },
         .moe => |*mw| {
-            inline for (.{ &mw.router, &mw.shared_gate, &mw.shared_up, &mw.shared_down, &mw.shared_expert_gate }) |lin| try warmLinear(cfg, lin);
-            try warmTripleDims(cfg, mw.switch_gate_w, mw.switch_gate_s);
-            try warmTripleDims(cfg, mw.switch_up_w, mw.switch_up_s);
-            try warmTripleDims(cfg, mw.switch_down_w, mw.switch_down_s);
+            try warmLinear(cfg, &mw.router, hidden);
+            try warmLinear(cfg, &mw.shared_gate, hidden);
+            try warmLinear(cfg, &mw.shared_up, hidden);
+            try warmLinear(cfg, &mw.shared_down, dimHint(cfg.shared_expert_intermediate_size));
+            try warmLinear(cfg, &mw.shared_expert_gate, hidden);
+            try warmTripleDims(cfg, mw.switch_gate_w, mw.switch_gate_s, hidden);
+            try warmTripleDims(cfg, mw.switch_up_w, mw.switch_up_s, hidden);
+            try warmTripleDims(cfg, mw.switch_down_w, mw.switch_down_s, dimHint(cfg.moe_intermediate_size));
         },
     }
 }
 
 fn warmLinearDims(xfm: *Trunk) !void {
     const cfg = &xfm.config;
-    try warmLinear(cfg, &xfm.head.linear);
-    try warmTripleDims(cfg, xfm.head.w, xfm.head.s);
+    const hidden = dimHint(cfg.hidden_size);
+    try warmLinear(cfg, &xfm.head.linear, hidden);
+    try warmTripleDims(cfg, xfm.head.w, xfm.head.s, hidden);
     if (xfm.arch_state.qwen4.mixer) |*mx| try warmHcDims(cfg, mx);
     if (xfm.arch_state.qwen4.mtp) |*mtp| {
-        try warmLinear(cfg, &mtp.fc_emb);
-        try warmLinear(cfg, &mtp.fc_hid);
+        try warmLinear(cfg, &mtp.fc_emb, hidden);
+        try warmLinear(cfg, &mtp.fc_hid, hidden);
         try warmHcDims(cfg, &mtp.mixer);
         try warmLayerLinearDims(cfg, &mtp.layer);
     }

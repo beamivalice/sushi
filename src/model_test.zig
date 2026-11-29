@@ -2606,11 +2606,114 @@ test "1-D F16 narrowing increments and atomically drains narrowed_1d without lea
 
     const model_weights = @import("model_weights.zig");
     model_weights.reportF16Narrowing(); // drain any prior test count
+    defer model_weights.reportF16Narrowing();
+    try t.expectEqual(@as(usize, 0), model_weights.narrowed1dCount());
     var w = Weights.init(alloc);
     defer w.deinit();
     try model_weights.loadSafetensorsFile(alloc, &w, @ptrCast(path_z[0..full.len :0].ptr), s, false);
     const norm = w.get("model.norm.weight") orelse return error.MissingWeight;
     try t.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(norm));
+    try t.expectEqual(@as(usize, 1), model_weights.narrowed1dCount());
     // Drains atomically via swap(0, .acq_rel).
     model_weights.reportF16Narrowing();
+    try t.expectEqual(@as(usize, 0), model_weights.narrowed1dCount());
+}
+
+test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler tensors across open passes" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const alloc = t.allocator;
+    const was_en = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.own_weights = was_own;
+        @import("test_support.zig").restoreEngine(was_en);
+    }
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+
+    const regions0 = ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const mapped0 = mlx.engine.stats().mapped_bytes;
+
+    {
+        var w = Weights.init(alloc);
+        defer w.deinit();
+
+        // Two tensors packed into ONE Wave 3B WeightArena slab, plus one dedicated ownedRegion tensor.
+        {
+            var arena = model.WeightArena.init(alloc);
+            defer arena.deinit();
+            const slot_a = try arena.reserve(64 * @sizeOf(f32));
+            const slot_b = try arena.reserve(64 * @sizeOf(f32));
+            try arena.allocateRegions();
+            const dst_a = std.mem.bytesAsSlice(f32, arena.sliceBytes(slot_a, 64 * @sizeOf(f32)));
+            const dst_b = std.mem.bytesAsSlice(f32, arena.sliceBytes(slot_b, 64 * @sizeOf(f32)));
+            for (dst_a, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+            for (dst_b, 0..) |*v, i| v.* = @floatFromInt(i + 100);
+            try arena.commitToEngine();
+
+            const ta = try arena.wrapSlot(slot_a, 64 * @sizeOf(f32), &.{ 8, 8 }, .float32);
+            try w.map.put(try alloc.dupe(u8, "slab.a"), ta.array);
+            const tb = try arena.wrapSlot(slot_b, 64 * @sizeOf(f32), &.{ 8, 8 }, .float32);
+            try w.map.put(try alloc.dupe(u8, "slab.b"), tb.array);
+        }
+
+        var ded_reg: ?*model.MappedRegion = try model.ownedRegion(4096);
+        errdefer if (ded_reg) |r| model.destroyRegion(r);
+        const dst_d = std.mem.bytesAsSlice(f32, ded_reg.?.ptr[0 .. 64 * @sizeOf(f32)]);
+        for (dst_d, 0..) |*v, i| v.* = @floatFromInt(i + 200);
+        const td = try model.wrapOwned(&ded_reg, &.{ 8, 8 }, .float32);
+        try w.map.put(try alloc.dupe(u8, "dedicated.d"), td);
+
+        // Tensors in `w` now solely own the slab + dedicated region.
+        try t.expectEqual(regions0 + 2, ownedRegionCount());
+
+        // Encode eager Cooler ops reading `slab.a` and `dedicated.d` in the open pass,
+        // then drop both sources BEFORE syncing: Cooler retires both stores safely until sync.
+        const two = mlx.engine.mlx_array_new_data(&[_]f32{2.0}, &[_]c_int{1}, 1, .float32);
+        defer _ = mlx.mlx_array_free(two);
+        var out_a = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out_a);
+        var out_d = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(out_d);
+        try mlx.check(mlx.mlx_multiply(&out_a, w.get("slab.a").?, two, s));
+        try mlx.check(mlx.mlx_multiply(&out_d, w.get("dedicated.d").?, two, s));
+
+        w.drop("slab.a");
+        w.drop("dedicated.d");
+        try t.expect(w.get("slab.a") == null);
+        try t.expect(w.get("dedicated.d") == null);
+        try t.expect(w.get("slab.b") != null);
+
+        // Sync once via batch eval: both outputs are bit-exact, dedicated region unmaps cleanly,
+        // and the shared slab remains alive for `slab.b`!
+        var ev_arr = [_]mlx.mlx_array{ out_a, out_d };
+        const ev_vec = mlx.mlx_vector_array_new_data(&ev_arr, 2);
+        defer _ = mlx.mlx_vector_array_free(ev_vec);
+        try mlx.check(mlx.mlx_eval(ev_vec));
+
+        const got_a = mlx.mlx_array_data_float32(out_a).?[0..64];
+        const got_d = mlx.mlx_array_data_float32(out_d).?[0..64];
+        const got_b = mlx.mlx_array_data_float32(w.get("slab.b").?).?[0..64];
+        for (0..64) |i| {
+            try t.expectEqual(@as(f32, @floatFromInt(i + 1)) * 2.0, got_a[i]);
+            try t.expectEqual(@as(f32, @floatFromInt(i + 200)) * 2.0, got_d[i]);
+            try t.expectEqual(@as(f32, @floatFromInt(i + 100)), got_b[i]);
+        }
+        // Dedicated region was reclaimed immediately on sync; shared slab still has 1 live ref (`slab.b`).
+        try t.expectEqual(regions0 + 1, ownedRegionCount());
+
+        // Dropping the last tensor in the slab reclaims the slab too.
+        w.drop("slab.b");
+        try t.expectEqual(regions0, ownedRegionCount());
+    }
+    mlx.engine.close();
+    try t.expectEqual(regions0, ownedRegionCount());
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }

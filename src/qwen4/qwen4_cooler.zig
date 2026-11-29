@@ -329,3 +329,134 @@ test "qwen4 cooler: ownBuiltWeights packs pool-built trunk weights into 1 owned 
     try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
+
+test "qwen4 cooler: ownBuiltWeights discovers and slab-owns every Linear-only weight without misses or double-counts" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    mlx.engine.close();
+
+    const regions0 = model.ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const mapped0 = mlx.engine.stats().mapped_bytes;
+
+    const scale = mlx.engine.mlx_array_new_data(&[_]f32{2.0}, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+
+    // Build 18 distinct pool-backed arrays covering every Linear-only field whose *_w shadow was removed:
+    // DenseMlpWeights.{gate(1), up(3), down(1)}, HcWeights.inject(3), MoeMlpWeights.{router(3), shared_expert_gate(1)},
+    // mixer.inject(1), Qwen4Mtp.{fc_emb(3), fc_hid(1)} + 1 shadowed control (hc.down_w + hc.down) = 18 arrays.
+    var pool_arrs: [18]mlx.mlx_array = @splat(.{});
+    defer {
+        for (&pool_arrs) |*a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a.*);
+            a.* = .{};
+        };
+        mlx.engine.close();
+    }
+    for (&pool_arrs, 0..) |*dst, idx| {
+        var host: [16]f32 = undefined;
+        for (&host, 0..) |*v, j| v.* = @floatFromInt(idx * 100 + j + 1);
+        const h = mlx.engine.mlx_array_new_data(&host, &[_]c_int{ 4, 4 }, 2, .float32);
+        defer _ = mlx.mlx_array_free(h);
+        try mlx.check(mlx.mlx_multiply(dst, h, scale, s));
+    }
+
+    var solved_dummy: @import("../linear.zig").Affine.Solved = .{};
+    const mkAffine = struct {
+        fn f(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, cell: *@import("../linear.zig").Affine.Solved) layer_weights.Linear {
+            return .{ .affine = .{ .w = w, .s = sc, .b = bi, .solved = cell } };
+        }
+    }.f;
+
+    const empty_attn: layer_weights.FullAttnWeights = std.mem.zeroInit(layer_weights.FullAttnWeights, .{});
+    var layers: [2]layer_weights.MoeLayerWeights = .{
+        .{
+            .input_norm = .{},
+            .post_attn_norm = .{},
+            .is_linear = false,
+            .attn = .{ .full = empty_attn },
+            .hc_attn = std.mem.zeroInit(layer_weights.HcWeights, .{
+                // Shadowed control: both `down_w` and `down` reference `pool_arrs[17]` — must be appended ONCE.
+                .down_w = pool_arrs[17],
+                .down = layer_weights.Linear{ .dense = pool_arrs[17] },
+                .inject = mkAffine(pool_arrs[5], pool_arrs[6], pool_arrs[7], &solved_dummy),
+            }),
+            .mlp = .{ .dense = .{
+                .gate = .{ .dense = pool_arrs[0] },
+                .up = mkAffine(pool_arrs[1], pool_arrs[2], pool_arrs[3], &solved_dummy),
+                .down = .{ .dense = pool_arrs[4] },
+            } },
+        },
+        .{
+            .input_norm = .{},
+            .post_attn_norm = .{},
+            .is_linear = false,
+            .attn = .{ .full = empty_attn },
+            .mlp = .{ .moe = std.mem.zeroInit(layer_weights.MoeMlpWeights, .{
+                .router = mkAffine(pool_arrs[8], pool_arrs[9], pool_arrs[10], &solved_dummy),
+                .shared_expert_gate = layer_weights.Linear{ .dense = pool_arrs[11] },
+            }) },
+        },
+    };
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.allocator = t.allocator;
+    xfm.s = s;
+    xfm.emb = .{};
+    xfm.head = .{};
+    xfm.moe_layers = &layers;
+    xfm.arch_state.qwen4.mixer = std.mem.zeroInit(layer_weights.HcWeights, .{
+        .inject = layer_weights.Linear{ .dense = pool_arrs[12] },
+    });
+    xfm.arch_state.qwen4.mtp = .{
+        .layer = .{
+            .input_norm = .{},
+            .post_attn_norm = .{},
+            .is_linear = false,
+            .attn = .{ .full = empty_attn },
+            .mlp = .{ .dense = .{} },
+        },
+        .pre_norm_emb = .{},
+        .pre_norm_hidden = .{},
+        .fc_emb = mkAffine(pool_arrs[13], pool_arrs[14], pool_arrs[15], &solved_dummy),
+        .fc_hid = .{ .dense = pool_arrs[16] },
+        .mixer = std.mem.zeroInit(layer_weights.HcWeights, .{}),
+        .owned = &.{},
+        .cache = undefined,
+        .entry = undefined,
+    };
+
+    // Exact count check: 18 unique arrays appended (zero missed, zero double-counted on shadowed `down`).
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try appendWeights(&xfm, vec);
+        try t.expectEqual(@as(usize, 18), mlx.mlx_vector_array_size(vec));
+    }
+
+    try ownBuiltWeights(&xfm);
+    try t.expectEqual(regions0 + 1, model.ownedRegionCount());
+    for (pool_arrs, 0..) |arr, idx| {
+        try t.expect(model.ownsPointer(mlx.engine.storePointer(arr)));
+        const got = mlx.mlx_array_data_float32(arr).?[0..16];
+        for (got, 0..) |g, j| {
+            const want: f32 = @as(f32, @floatFromInt(idx * 100 + j + 1)) * 2.0;
+            try t.expectEqual(want, g);
+        }
+    }
+
+    for (&pool_arrs) |*a| {
+        _ = mlx.mlx_array_free(a.*);
+        a.* = .{};
+    }
+    mlx.engine.close();
+    try t.expectEqual(regions0, model.ownedRegionCount());
+    try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
+}
