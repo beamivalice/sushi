@@ -833,6 +833,14 @@ fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
     return @max(@max(expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
 }
 
+/// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin and
+/// the lower bound of its arena, the forward of the narrowest chunk it may fix (an arena only grows with the chunk).
+/// The pool's kept buffers and the pipelines are known only once the load made them: the ledger, held to the same
+/// budget (`static_bill.budgetWithin`), refuses a load whose measured bill is past it. 0 for a load off the ledger.
+pub fn ledgerBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
+    return if (ledgerArch(config)) BILL_MARGIN_BYTES +| warmFloorChunkBytes(config) else 0;
+}
+
 /// What a streamed load holds beside its ssd budget: the planned KV and, under `--vision`, its largest image encode.
 pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
     return expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
@@ -1611,6 +1619,21 @@ fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
 /// The longest context a load on the ledger serves: the model's default where it has one, else its window.
 pub fn ledgerWindow(config: *const model_mod.ModelConfig) u32 {
     return if (config.defaultContext() > 0) config.defaultContext() else config.contextCap();
+}
+
+/// Why a fixed context (`--ctx-size`, the model's `ctx_size`) is refused before a load on the ledger reads a weight: the
+/// ledger serves no context past `serve_defaults.context`, whatever memory is free, so the seal after the load could
+/// only refuse it, and by a line about memory. Null for no fixed context, no model default below its window, one within
+/// it, or an arch off the ledger.
+pub fn ledgerWindowRefusal(buf: []u8, config: *const model_mod.ModelConfig, ctx_flag: u32) ?[]const u8 {
+    if (!ledgerArch(config)) return null;
+    const pick = model_settings.contextPick(ctx_flag, config.overrides.ctx);
+    const window = config.contextWindow();
+    const serves = config.serve_defaults.context;
+    if (pick.value == 0 or serves == 0 or (window > 0 and serves >= window) or pick.value <= serves) return null;
+    const key = if (pick.source == .flag) "--ctx-size" else "ctx_size";
+    const prefix = if (pick.source == .flag) "" else "[model-settings] ";
+    return std.fmt.bufPrint(buf, "{s}{s} {d} is above the {d} tokens this model serves on Sushi Cooler (its default context, inside its {d}-token window); lower {s} to {d} or less", .{ prefix, key, pick.value, serves, window, key, serves }) catch null;
 }
 
 pub const LedgerContext = struct { tokens: u32, source: ContextSource };

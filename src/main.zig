@@ -1315,7 +1315,7 @@ fn runCli(init: std.process.Init) !void {
             return error.ExpertStreamingRequired;
         }
         var launch_buf: [384]u8 = undefined;
-        if (model_load.launchRefusal(&launch_buf, config, kv_quant_flag, ctx_size)) |r| {
+        if (model_load.launchRefusalFor(&launch_buf, config, kv_quant_flag, ctx_size, .offline)) |r| {
             log.err("{s}\n", .{r.line});
             return r.err;
         }

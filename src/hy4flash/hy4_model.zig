@@ -4420,7 +4420,6 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
         try mlx.engine.submit();
     }
     const experts: usize = @intCast(mlx.getShape(m.router.weight)[0]);
-    const slots_per_layer = engine.slotsPerLayer();
     const lat = try fwd.expertLatent(o, x, m.lat_down, at);
     try fwd.At.input(at, .expert_in, lat);
     const shape = mlx.getShape(r.weights);
@@ -4483,15 +4482,17 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
         }
         return o.contiguous(try fwd.moeFinishWithShared(o, x, m, g, acc, shared_opt.?, null));
     }
-    const max_groups = mostGroups(host.len, experts, slots_per_layer);
-    const groups = try expertGroups(self.gpa, host, slots_per_layer);
-    defer self.gpa.free(groups);
-    const n_groups = plan.bound(groupCount(groups), max_groups);
-    // Single-group decode fast path (`host.len <= slots_per_layer`): deferred slab release (`deferReader`) lets `acc`
+    const pools = engine.layerPools(@intCast(l));
+    const batches = try planStqBatches(self.gpa, pools, host);
+    defer self.gpa.free(batches.groups);
+    const max_groups = batches.max_groups;
+    const groups = batches.groups;
+    const n_groups: u32 = @intCast(plan.bound(groupCount(groups), max_groups));
+    // Single-group decode fast path (`max_groups == 1`): deferred slab release (`deferReader`) lets `acc`
     // run directly with no zero-init, putAlong, or per-layer GPU wait, synchronized at the next layer's `hostPicks` or readout.
     if (max_groups == 1 and at == null) {
         for (host, occurrences) |v, *d| d.* = @intCast(v);
-        var prepared = try prepareRoute(engine, @intCast(l), occurrences, @min(host.len, slots_per_layer));
+        var prepared = try prepareRoute(engine, @intCast(l), occurrences, @min(host.len, pools.minSlots()));
         defer prepared.deinit();
         const rb = prepared.ragged orelse {
             std.log.err("hy_v4_flash: layer {d}'s streamed experts are not a rate-group bank", .{l});
@@ -4533,7 +4534,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
             d.* = if (gv == gi) @intCast(v) else first;
             mv.* = if (gv == gi) 1 else 0;
         }
-        const distinct = @min(host.len, slots_per_layer);
+        const distinct = @min(host.len, pools.minSlots());
         var prepared = try prepareRoute(engine, @intCast(l), occurrences, distinct);
         defer prepared.deinit();
         const rb = prepared.ragged orelse {
@@ -4605,6 +4606,53 @@ fn groupCount(groups: []const u32) u32 {
     var n: u32 = 0;
     for (groups) |g| n = @max(n, g + 1);
     return n;
+}
+
+const StqBatches = struct {
+    max_groups: u32,
+    groups: []u32,
+};
+
+/// The most batches `picks` picks can make against a layer's per-rate-group pools:
+/// `max_g ceil(min(picks, keptOf(g)) / slotsOf(g))`, at least 1.
+fn mostGroupsForPools(picks: usize, pools: expert_stream.Engine.LayerPools) u32 {
+    var most: u32 = 1;
+    for (0..pools.groupCount()) |g| {
+        const cap = @max(@as(u32, 1), pools.slotsOf(g));
+        const bound = @min(picks, @as(usize, pools.keptOf(g)));
+        if (bound == 0) continue;
+        most = @max(most, @as(u32, @intCast((bound + cap - 1) / cap)));
+    }
+    return most;
+}
+
+/// Each pick's batch against a layer's per-rate-group pools: distinct experts of rate group `g` are assigned in order
+/// of first pick, `pools.slotsOf(g)` to a batch (`distinct_in_g / pools.slotsOf(g)`), so every pick of an expert lands
+/// in one batch and no batch asks any rate group for more distinct experts than its pool holds.
+fn expertGroupsForPools(gpa: std.mem.Allocator, picks: []const u32, pools: expert_stream.Engine.LayerPools) ![]u32 {
+    const out = try gpa.alloc(u32, picks.len);
+    errdefer gpa.free(out);
+    var seen = std.AutoHashMap(u32, u32).init(gpa);
+    defer seen.deinit();
+    var in_group: [expert_stream.quant.rate_group_limit]u32 = @splat(0);
+    for (picks, out) |p, *d| {
+        const e = try seen.getOrPut(p);
+        if (!e.found_existing) {
+            const g: usize = pools.groupOf(@intCast(p));
+            const cap = @max(@as(u32, 1), pools.slotsOf(g));
+            e.value_ptr.* = in_group[g] / cap;
+            in_group[g] += 1;
+        }
+        d.* = e.value_ptr.*;
+    }
+    return out;
+}
+
+fn planStqBatches(gpa: std.mem.Allocator, pools: expert_stream.Engine.LayerPools, picks: []const u32) !StqBatches {
+    return .{
+        .max_groups = mostGroupsForPools(picks.len, pools),
+        .groups = try expertGroupsForPools(gpa, picks, pools),
+    };
 }
 
 /// Pools the groups the new token keys `keys` [T, d] close, after the open group's: their pooled keys join
@@ -4822,6 +4870,83 @@ test "hy4 expert groups: a chunk's picks through a cache of fewer slots than its
         // The picks of an expert are one group's, however far apart they fall.
         for (picks, groups) |p, g| try std.testing.expectEqual(@as(u32, p / c.slots), g);
     }
+}
+
+test "hy4 streamed STQ expert batches respect each rate group's pool capacity on multi-rate and narrow-pool layers" {
+    const a = std.testing.allocator;
+    // Multi-rate-group layer: 3 rate groups with distinct pool sizes [2, 3, 1] (total 6 = slots_per_layer).
+    var pools: expert_stream.Engine.LayerPools = .{};
+    pools.groups.count = 3;
+    pools.groups.base[0..3].* = .{ 0, 4, 12 };
+    pools.groups.experts[0..3].* = .{ 4, 8, 4 };
+    pools.slots[0..3].* = .{ 2, 3, 1 };
+
+    // 1. Wide multi-rate pick list (all 16 experts with repeats): no batch may exceed any group's gl.slots[g],
+    // every pick of the same expert lands in the same batch, and groupCount(groups) <= max_groups.
+    const wide_picks = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 5, 12, 15 };
+    const wide = try planStqBatches(a, pools, &wide_picks);
+    defer a.free(wide.groups);
+    const n_wide = groupCount(wide.groups);
+    try std.testing.expect(n_wide >= 4);
+    try std.testing.expect(n_wide <= wide.max_groups);
+    try std.testing.expectEqual(@as(u32, 4), wide.max_groups);
+    var gi: u32 = 0;
+    while (gi < n_wide) : (gi += 1) {
+        var seen = std.AutoHashMap(u32, void).init(a);
+        defer seen.deinit();
+        var per_group = [_]u32{ 0, 0, 0 };
+        for (wide_picks, wide.groups) |p, gv| {
+            if (gv != gi) continue;
+            const res = try seen.getOrPut(p);
+            if (!res.found_existing) per_group[pools.groupOf(@intCast(p))] += 1;
+        }
+        for (0..3) |g| try std.testing.expect(per_group[g] <= pools.slotsOf(g));
+    }
+    // Every pick of an expert lands in one batch.
+    for (wide_picks, wide.groups, 0..) |p, gv, i| {
+        for (wide_picks[i + 1 ..], wide.groups[i + 1 ..]) |q, qv| {
+            if (p == q) try std.testing.expectEqual(gv, qv);
+        }
+    }
+
+    // 2. Decode-width pick list (4 picks <= slots_per_layer = 6, but all in group 0 whose pool holds only 2 slots):
+    // must NOT take max_groups == 1 fast path, and each batch must hold <= 2 experts from group 0.
+    const decode_picks = [_]u32{ 0, 1, 2, 3 };
+    const dec = try planStqBatches(a, pools, &decode_picks);
+    defer a.free(dec.groups);
+    try std.testing.expect(dec.max_groups > 1);
+    try std.testing.expectEqual(@as(u32, 2), groupCount(dec.groups));
+
+    // 3. Single-group fast path (`max_groups == 1`) holds when every group fits: e.g. 1 pick <= min_g(slots[g]) = 1,
+    // or a layer where a smaller group is fully cached (`keptOf(0) == slots[0]`) and larger groups hold `picks.len`.
+    const one_pick = [_]u32{12};
+    const one = try planStqBatches(a, pools, &one_pick);
+    defer a.free(one.groups);
+    try std.testing.expectEqual(@as(u32, 1), one.max_groups);
+    try std.testing.expectEqual(@as(u32, 1), groupCount(one.groups));
+
+    var resident_small: expert_stream.Engine.LayerPools = .{};
+    resident_small.groups.count = 2;
+    resident_small.groups.base[0..2].* = .{ 0, 2 };
+    resident_small.groups.experts[0..2].* = .{ 2, 12 };
+    resident_small.slots[0..2].* = .{ 2, 6 };
+    const four_picks = [_]u32{ 0, 1, 2, 5 };
+    const fit_one = try planStqBatches(a, resident_small, &four_picks);
+    defer a.free(fit_one.groups);
+    try std.testing.expectEqual(@as(u32, 1), fit_one.max_groups);
+    try std.testing.expectEqual(@as(u32, 1), groupCount(fit_one.groups));
+
+    // 4. Cold layer under profiledAllot / page-padded single-group pool where gl.slots[0] < slots_per_layer:
+    var cold: expert_stream.Engine.LayerPools = .{};
+    cold.groups.count = 1;
+    cold.groups.base[0] = 0;
+    cold.groups.experts[0] = 16;
+    cold.slots[0] = 3;
+    const six_picks = [_]u32{ 0, 1, 2, 3, 4, 5 };
+    const cold_plan = try planStqBatches(a, cold, &six_picks);
+    defer a.free(cold_plan.groups);
+    try std.testing.expectEqual(@as(u32, 2), cold_plan.max_groups);
+    try std.testing.expectEqual(@as(u32, 2), groupCount(cold_plan.groups));
 }
 
 test "hy4 prefetch ranking: NaN logits leave no uninitialized candidate or score in the unfilled tail" {

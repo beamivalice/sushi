@@ -206,6 +206,31 @@ pub fn resetSsmEntries(entries: []SSMCacheEntry) void {
 /// the earliest known media-placeholder boundary; without a boundary the
 /// lookup stays conservative and rejects the entry. See
 /// `tests/test_kv_quant_per_request.sh`.
+/// What a request shares with a retained entry besides tokens, for the entry to serve it.
+pub const RestoreKey = struct {
+    has_tools: bool,
+    vision_key: u64,
+    media_start: ?usize,
+    media_chain: []const MediaSpan,
+    quant_config: kv_quant.KVQuantConfig,
+};
+
+/// How many leading tokens of a `prompt_len`-token prompt the entry `e` may serve a request of `key`, or null when it
+/// serves none: the ONE compatibility read of the lookup and of admission's credit, so the two cannot disagree. A
+/// checked-out entry's buffers belong to another slot (its snapshot is empty), and an entry committed under another
+/// tools flag or KV layout restores nothing; under another media key it serves only the text before the first block the
+/// two prompts do not share (placeholder ids do not encode pixels).
+pub fn servedSpan(e: *const Entry, key: RestoreKey, prompt_len: usize) ?usize {
+    if (e.checkout != null) return null;
+    if (e.has_tools != key.has_tools) return null;
+    if (!std.meta.eql(e.quant_config, key.quant_config)) return null;
+    var span = @min(e.tokens.len, prompt_len);
+    if (e.vision_key != key.vision_key) {
+        span = @min(span, crossKeyBoundary(e.vision_key, e.media_start, key.media_start, key.media_chain) orelse return null);
+    }
+    return span;
+}
+
 pub fn findBestRestorableMatch(
     self: *const HotPrefixCache,
     prompt_ids: []const u32,
@@ -217,22 +242,10 @@ pub fn findBestRestorableMatch(
     require_ssm_checkpoint: bool,
     probe: ?*MatchProbe,
 ) ?RamMatch {
+    const key: RestoreKey = .{ .has_tools = has_tools, .vision_key = vision_key, .media_start = media_start, .media_chain = media_chain, .quant_config = quant_config };
     var best: prefix_policy.BestMatch = .{};
     for (self.entries.items, 0..) |*e, i| {
-        // A checked-out entry's buffers belong to another slot; its snapshot is empty.
-        if (e.checkout != null) continue;
-        if (e.has_tools != has_tools) continue;
-        if (!std.meta.eql(e.quant_config, quant_config)) continue;
-
-        var max_shared = @min(e.tokens.len, prompt_ids.len);
-        if (e.vision_key != vision_key) {
-            // Placeholder token IDs do not encode media pixels. Once an
-            // image/audio/video row is forwarded, model state depends on
-            // the media and cannot cross keys past the first block the
-            // two prompts do not share.
-            const safe_boundary = crossKeyBoundary(e.vision_key, e.media_start, media_start, media_chain) orelse continue;
-            max_shared = @min(max_shared, safe_boundary);
-        }
+        const max_shared = servedSpan(e, key, prompt_ids.len) orelse continue;
         const shared = prefix_policy.commonPrefixLen(e.tokens, prompt_ids, max_shared);
 
         // Record the RAW match before the restorability filter can drop
@@ -821,22 +834,21 @@ pub fn retainedTokens(self: *const HotPrefixCache) u64 {
     return tokens;
 }
 
-/// The entry a request with `prompt` will restore from: the longest retained (not checked out) entry whose
-/// tokens are a prefix of it. Its tokens are inside the request's own reservation, so the pool must not count
-/// them a second time; it must also never be evicted for that request.
+/// The entry a request of `key` with `prompt` will restore whole: the longest retained entry the lookup may serve it
+/// from (`servedSpan`) whose tokens are a prefix of it. Its tokens are inside the request's own reservation, so the pool
+/// must not count them a second time; it must also never be evicted for that request. An entry the lookup would reject
+/// or cut short earns no credit: its tokens stay in the pool's count.
 pub const RestoreMatch = struct { id: u64 = 0, tokens: u64 = 0 };
 
-pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32) RestoreMatch {
+pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32, key: RestoreKey) RestoreMatch {
+    if (prompt.len <= 1) return .{};
     var best: RestoreMatch = .{};
-    for (self.entries.items) |e| {
-        if (e.checkout != null or e.tokens.len <= best.tokens or e.tokens.len > prompt.len) continue;
+    for (self.entries.items) |*e| {
+        if (e.tokens.len <= best.tokens or e.tokens.len > prompt.len) continue;
+        if (servedSpan(e, key, prompt.len) != e.tokens.len) continue;
         if (std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len])) best = .{ .id = e.id, .tokens = e.tokens.len };
     }
     return best;
-}
-
-pub fn restoreEntryTokens(self: *const HotPrefixCache, prompt: []const u32) u64 {
-    return self.restoreEntry(prompt).tokens;
 }
 
 /// Bytes an eviction pass can prove it will get back: the residency minus the largest

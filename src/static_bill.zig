@@ -94,15 +94,27 @@ pub fn budgetFor(b: Before) u64 {
     return bills.ceilingNowStatic().planning() -| others;
 }
 
+/// The budget of a load's ledger inside `room` (`budgetFor`): `--memory-budget-gb`, the whole of what the user gave this
+/// model, bounds it where given, so the load's bill and its requests together stay under it. The machine's room bounds
+/// it otherwise, and always from above.
+pub fn budgetWithin(room: u64, config: *const ModelConfig) u64 {
+    const given = bills.memoryBudgetTenthsToBytes(config.expert_memory_budget_tenths);
+    return if (given > 0) @min(room, given) else room;
+}
+
 /// The load's ledger opens with its budget, read once here. Returns the room its chunk and context are chosen in: the
 /// budget less what the load holds now and its margin.
 pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
     const l = try std.heap.c_allocator.create(ledger.Ledger);
     l.* = .{};
-    l.setBudget(budgetFor(b));
+    const room = budgetFor(b);
+    l.setBudget(budgetWithin(room, config));
     config.static_ledger = l;
     const held = b.heldSince();
-    log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
+    if (l.budget() < room)
+        log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
+    else
+        log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
     return l.budget() -| held -| bills.BILL_MARGIN_BYTES;
 }
 
@@ -380,6 +392,15 @@ pub fn propsJson(allocator: std.mem.Allocator, config: *const ModelConfig) !?[]u
 }
 
 const testing = std.testing;
+
+test "static bill: a load given --memory-budget-gb opens its ledger at that budget, never past the room the machine leaves" {
+    const gib: u64 = 1 << 30;
+    var config: ModelConfig = .{};
+    try testing.expectEqual(100 * gib, budgetWithin(100 * gib, &config));
+    config.expert_memory_budget_tenths = 480;
+    try testing.expectEqual(48 * gib, budgetWithin(100 * gib, &config));
+    try testing.expectEqual(40 * gib, budgetWithin(40 * gib, &config));
+}
 
 test "static bill: a request at another KV width than its load's is refused naming the load's width on a load on the ledger, and passes at the load's width or on a load off it" {
     var config: ModelConfig = .{};

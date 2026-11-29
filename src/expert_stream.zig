@@ -172,6 +172,14 @@ pub fn cachePlanBytes(requested_bytes: u64, layers: u16, experts: u16, expert_by
     };
 }
 
+/// Whether a load of rate-grouped layers makes the union workspace at its start: a streamed one whose routes may be
+/// wider than a pool. A resident pack makes it only for layers it releases (`ensureUnion`, billed by `unionPending`),
+/// and an arch that routes within its cache has none, uniform or grouped: `servedShape` bills it no workspace, so one
+/// made here would be bytes on no bill.
+fn makesGroupedUnion(geometry: Geometry, resident: bool) bool {
+    return !resident and !geometry.union_within_cache;
+}
+
 /// The store's shape as the engine serves it: an arch that routes within its cache keeps no union workspace, so its
 /// budget and fill peak price none.
 pub fn servedShape(geometry: Geometry, shape: quant.StoreShape) quant.StoreShape {
@@ -2863,7 +2871,7 @@ pub const Engine = struct {
             engine.slab_imports += presentSlabCount(engine.union_slabs);
         }
         engine.union_elems = union_elems;
-        if (widest != null and plan.resident) {
+        if (widest != null and !makesGroupedUnion(geometry, plan.resident)) {
             for (layers) |*layer| if (layer.grouped) |g| try g.buildCacheBank(s, layer.slabs);
         } else if (widest) |shape| {
             engine.grouped_union = try createGroupedSlabs(allocator, shape, null, geometry.kept(), s, union_elems);
@@ -3363,11 +3371,68 @@ pub const Engine = struct {
         return self.plan.slots_per_layer;
     }
 
+    /// Read-only view of one layer's per-pool expert capacities and rate-group membership (`layerPools`).
+    /// For a rate-grouped layer, each pool `g` in `0..groupCount()` holds at most `slotsOf(g)` distinct experts
+    /// from its rate group (of `keptOf(g)` kept experts). For a uniform layer, `groupCount() == 1` with
+    /// `slotsOf(0) == slotsPerLayer()`.
+    pub const LayerPools = struct {
+        groups: quant.LayerGroups = .{},
+        slots: [quant.rate_group_limit]u32 = @splat(0),
+
+        pub fn groupCount(self: *const LayerPools) usize {
+            return self.groups.count;
+        }
+
+        pub fn groupOf(self: *const LayerPools, expert: u16) u8 {
+            return if (self.groups.count <= 1) 0 else self.groups.groupOf(expert);
+        }
+
+        pub fn slotsOf(self: *const LayerPools, g: usize) u32 {
+            return self.slots[g];
+        }
+
+        pub fn keptOf(self: *const LayerPools, g: usize) u16 {
+            return self.groups.keptOf(g);
+        }
+
+        /// The smallest pool capacity across all active groups on this layer.
+        pub fn minSlots(self: *const LayerPools) u32 {
+            var m: u32 = std.math.maxInt(u32);
+            for (0..self.groups.count) |g| m = @min(m, self.slots[g]);
+            return if (m == std.math.maxInt(u32)) 0 else m;
+        }
+    };
+
+    /// Per-pool capacity and rate-group membership for `layer_index`.
+    pub fn layerPools(self: *const Engine, layer_index: u16) LayerPools {
+        if (layer_index < self.layers.len) {
+            if (self.layers[layer_index].grouped) |gl| {
+                var p: LayerPools = .{ .groups = gl.groups };
+                @memcpy(p.slots[0..gl.groups.count], gl.slots[0..gl.groups.count]);
+                return p;
+            }
+        }
+        var p: LayerPools = .{};
+        p.groups.count = 1;
+        p.groups.experts[0] = self.geometry.experts;
+        p.groups.dropped[0] = if (self.geometry.drop) |d| d.n else 0;
+        p.slots[0] = self.plan.slots_per_layer;
+        return p;
+    }
+
     /// Whether a route of `picks` distinct experts on `layer_index` can overflow a rate group's pool, so that it reads
-    /// the union workspace (`prepareGrouped`): a rate-grouped layer with a group whose pool holds fewer slots.
+    /// the union workspace (`prepareGrouped`): a rate-grouped layer with a union workspace and a group whose pool holds
+    /// fewer slots than both `picks` and its kept experts. Never true when `union_within_cache` is set or no union
+    /// workspace exists.
     pub fn routeMayOverflow(self: *const Engine, layer_index: u16, picks: usize) bool {
-        const gl = self.layers[layer_index].grouped orelse return false;
-        for (gl.caches) |c| if (c.slot_to_expert.len < picks) return true;
+        if (self.geometry.union_within_cache or self.grouped_union.len == 0) return false;
+        if (layer_index >= self.layers.len) return false;
+        const layer = &self.layers[layer_index];
+        const gl = layer.grouped orelse return false;
+        if (self.grouped_union.len != layer.slabs.len) return false;
+        for (gl.caches[0..gl.caches_made], 0..) |c, g| {
+            if (c.slot_to_expert.len < @min(picks, @as(usize, gl.groups.keptOf(g)))) return true;
+        }
         return false;
     }
 
@@ -3384,7 +3449,7 @@ pub const Engine = struct {
         const remapped = try self.allocator.alloc(u16, occurrences.len);
         errdefer self.allocator.free(remapped);
         if (layer.grouped) |gl| {
-            if (workspace and self.grouped_union.len != layer.slabs.len) return error.ExpertDryNoWorkspace;
+            if (workspace and (self.grouped_union.len == 0 or self.grouped_union.len != layer.slabs.len)) return error.ExpertDryNoWorkspace;
             for (occurrences, remapped) |expert, *d| d.* = @intCast(gl.slot_base[gl.groups.groupOf(expert)]);
             return .{ .allocator = self.allocator, .remapped = remapped, .quantized = true, .workspace = workspace, .ragged = if (workspace) &gl.union_ragged else &gl.cache_ragged };
         }
@@ -4907,6 +4972,7 @@ pub const Engine = struct {
                 resolved += 1;
             }
         }
+        if ((use_union or wide) and self.geometry.union_within_cache) return error.RouteWiderThanCache;
         if (use_union and self.grouped_union.len != n) return error.MissingExpertSlab;
         if (wide) return self.prepareSplit(&txn, layer_index, gl, occurrences, resolutions[0..count]);
 
@@ -5610,6 +5676,22 @@ test "expert stream rate-grouped pools and the union hold the kept experts of ea
     for (0..3) |g| min_bill += layer.expertBytes(g);
     try layer.sizePools(min_bill);
     try t.expectEqualSlices(u32, &.{ 1, 1, 1 }, layer.slots[0..3]);
+}
+
+test "expert stream: a rate-grouped load makes its union workspace only where the served shape bills one" {
+    const t = std.testing;
+    const within: Geometry = .{ .layers = 2, .experts = 8, .hidden = 64, .intermediate = 32, .union_within_cache = true };
+    var wide = within;
+    wide.union_within_cache = false;
+    const grouped: quant.StoreShape = .{ .union_sets = 1 };
+    for ([_]Geometry{ within, wide }) |g| for ([_]bool{ false, true }) |resident| {
+        // A workspace the bill prices none of is never made at the load.
+        if (servedShape(g, grouped).union_sets == 0) try t.expect(!makesGroupedUnion(g, resident));
+    };
+    // Hy4's streamed STQ load routes within its pools: no workspace, where one of every kept expert used to be made unbilled.
+    try t.expect(!makesGroupedUnion(within, false));
+    try t.expect(makesGroupedUnion(wide, false));
+    try t.expect(!makesGroupedUnion(wide, true));
 }
 
 test "exl3 expert bytes bill the pack's own halfwords per tile" {
@@ -7773,6 +7855,83 @@ const OneSlotPools = struct {
         self.tmp.cleanup();
     }
 };
+
+test "expert stream: multi-rate-group routeMayOverflow reads only active caches, declines under union_within_cache, and prepareHost refuses wide routes" {
+    const t = std.testing;
+    // 1. union_within_cache = true: no union workspace is created, routeMayOverflow is false without reading
+    // uninitialized cache slots past caches_made, prepareDry(..., false) succeeds, and a route overflowing a
+    // rate group's pool fails with RouteWiderThanCache.
+    {
+        var tmp = t.tmpDir(.{});
+        defer tmp.cleanup();
+        try writeGroupedExl3Fixture(tmp.dir);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+        const s = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        const geometry: Geometry = .{
+            .layers = 3,
+            .experts = 4,
+            .hidden = 128,
+            .intermediate = 128,
+            .first_moe_layer = 1,
+            .exl3_n = 48,
+            .union_within_cache = true,
+        };
+        const whole = blk: {
+            var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+            defer resident.deinit();
+            break :blk resident.plan.cache_bytes;
+        };
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, whole / 2, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+
+        try t.expectEqual(@as(usize, 0), eng.grouped_union.len);
+        const gl = eng.layers[1].grouped.?;
+        try t.expectEqual(@as(usize, 2), gl.caches_made);
+        for (gl.caches[gl.caches_made..]) |*uninit| uninit.slot_to_expert = &.{};
+
+        try t.expect(!eng.routeMayOverflow(1, 1));
+        try t.expect(!eng.routeMayOverflow(1, 2));
+
+        var dry = try eng.prepareDry(1, &.{ 0, 2 }, false);
+        defer dry.deinit();
+        try t.expect(!dry.workspace);
+        try t.expectEqualSlices(u16, &.{ 0, 1 }, dry.remapped);
+        try t.expectError(error.ExpertDryNoWorkspace, eng.prepareDry(1, &.{ 0, 2 }, true));
+
+        // Fitting route (1 expert per 1-slot group) succeeds; wide route (2 experts in 1-slot group 0) fails.
+        var ok = try eng.prepareHost(1, &.{ 0, 2 });
+        ok.deinit();
+        eng.drainPendingReaders();
+        try t.expectError(error.RouteWiderThanCache, eng.prepareHost(1, &.{ 0, 1 }));
+
+        // layerPools exposes exact per-group capacity and membership.
+        const pools = eng.layerPools(1);
+        try t.expectEqual(@as(usize, 2), pools.groupCount());
+        try t.expectEqual(@as(u32, 1), pools.slotsOf(0));
+        try t.expectEqual(@as(u32, 1), pools.slotsOf(1));
+        try t.expectEqual(@as(u32, 1), pools.minSlots());
+        try t.expectEqual(@as(u8, 0), pools.groupOf(0));
+        try t.expectEqual(@as(u8, 0), pools.groupOf(1));
+        try t.expectEqual(@as(u8, 1), pools.groupOf(2));
+        try t.expectEqual(@as(u8, 1), pools.groupOf(3));
+    }
+
+    // 2. union_within_cache = false with grouped_union present: routeMayOverflow must not inspect uninitialized
+    // gl.caches[caches_made..] slots, and must report overflow only when picks can exceed a group's pool.
+    {
+        var fx: OneSlotPools = undefined;
+        try fx.open(t.allocator);
+        defer fx.close();
+        const gl = fx.eng.layers[1].grouped.?;
+        try t.expectEqual(@as(usize, 2), gl.caches_made);
+        for (gl.caches[gl.caches_made..]) |*uninit| uninit.slot_to_expert = &.{};
+        // Both active pools hold 1 slot, so 1 pick cannot overflow either pool; poisoned tail has len 0.
+        try t.expect(!fx.eng.routeMayOverflow(1, 1));
+        try t.expect(fx.eng.routeMayOverflow(1, 2));
+    }
+}
 
 test "expert stream a warm that fails before its read leaves each ready slot the bytes of its expert, kept scales included" {
     const t = std.testing;

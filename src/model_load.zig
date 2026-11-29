@@ -508,6 +508,15 @@ pub const LaunchRefusal = struct { err: error{ ArchitectureUnsupported, GlmKvQua
 /// Why a load of `config` is refused before it reads a weight: its arch, a launch flag or saved kv_quant it cannot act
 /// on, a context above its window. The cold-load pre-check, the load and offline mode ask the same question.
 pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?trunk.KVQuantConfig, ctx_flag: u32) ?LaunchRefusal {
+    return launchRefusalFor(buf, config, kv_quant, ctx_flag, .serves);
+}
+
+/// What a load is for: one that serves requests warms, so an arch that bills on the ledger is on it
+/// (`static_bill.onLedger`); an offline one (`sushi kld`) is on none.
+pub const LoadUse = enum { serves, offline };
+
+/// `launchRefusal` of a load for `use`.
+pub fn launchRefusalFor(buf: []u8, config: *const ModelConfig, kv_quant: ?trunk.KVQuantConfig, ctx_flag: u32, use: LoadUse) ?LaunchRefusal {
     if (model_mod.archGateLine(buf, config)) |line| return .{ .err = error.ArchitectureUnsupported, .line = line };
     const launch_kv = trunk.KvCacheChoice.resolve(kv_quant, config.overrides.kv_quant);
     if (arch_flags.kvQuantRequestRefusal(config, launch_kv.config)) |why| {
@@ -530,6 +539,7 @@ pub fn launchRefusal(buf: []u8, config: *const ModelConfig, kv_quant: ?trunk.KVQ
     }
     if (contextWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     if (contextKvTokensRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveKvTokens, .line = line };
+    if (use == .serves) if (bills.ledgerWindowRefusal(buf, config, ctx_flag)) |line| return .{ .err = error.ContextSizeAboveWindow, .line = line };
     return null;
 }
 
@@ -886,7 +896,7 @@ fn limitsDefault(tier: RamTier, resident_need: u64, beside: u64, limits: BudgetL
         .gb48, .gb64, .gb192, .gb256 => resident_need,
     };
     const by_ceiling = limits.ceiling -| limits.margin -| beside;
-    const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin else std.math.maxInt(u64);
+    const by_wire = if (limits.user_wire > 0) limits.user_wire -| limits.user_wire_margin -| beside else std.math.maxInt(u64);
     const room = @min(by_ceiling, by_wire);
     if (wanted > 0 and wanted <= room)
         return .{
@@ -1314,7 +1324,10 @@ pub const TotalMemoryBreakdown = struct {
     scratch_bytes: u64,
     /// Non-weight serving/KV/vision/warm overhead (`total_need_bytes -| weights_budget_bytes`).
     serving_bytes: u64,
-    /// Exact binding load requirement: `@max(budget_need, @max(fit_need, preflight_need))`.
+    /// What a load on the ledger commits beside its weights that is known before it loads
+    /// (`bills.ledgerBesideLoadBytes`); 0 off the ledger.
+    cooler_bytes: u64 = 0,
+    /// Exact binding load requirement: `@max(budget_need, @max(fit_need, preflight_need))` and `cooler_bytes`.
     total_need_bytes: u64,
     budget_need_bytes: u64,
     fit_need_bytes: u64,
@@ -1358,7 +1371,8 @@ pub fn evaluateWeightsBudget(
     const budget_need = weights_budget_bytes +| bills.expertStreamingBesideBudgetBytes(&planned);
     const fit_need = bills.expertStreamingFitNeed(&planned, 0, resident);
     const preflight_need = loadRequirementBytes(&planned, weights, mtp_on, 0);
-    const total_need = @max(budget_need, @max(fit_need, preflight_need));
+    const cooler = bills.ledgerBesideLoadBytes(&planned);
+    const total_need = @max(budget_need, @max(fit_need, preflight_need)) +| cooler;
     const scratch = led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
     return .{
         .plan = plan,
@@ -1370,6 +1384,7 @@ pub fn evaluateWeightsBudget(
             .cache_bytes = led.cache_bytes,
             .scratch_bytes = scratch,
             .serving_bytes = total_need -| weights_budget_bytes,
+            .cooler_bytes = cooler,
             .total_need_bytes = total_need,
             .budget_need_bytes = budget_need,
             .fit_need_bytes = fit_need,
@@ -1486,12 +1501,16 @@ pub fn solveMemoryBudgetForPack(
     } };
 }
 
-/// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`.
+/// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`, with room for what a load
+/// on the ledger commits beside its weights (`cooler_bytes`).
 fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_on: bool, readings: bills.FitReadings) bool {
     if (bills.expertCacheRefusal(&eval.config, eval.resident, readings) != null) return false;
     const weights = eval.resident +| beside_drafter;
     const avail = readings.preflightAvailable().bytes;
     if (bills.memInsufficientForLoad(weights, avail, loadRequirementBytes(&eval.config, weights, mtp_on, 0))) return false;
+    // What a load on the ledger commits beside its weights stands under the same reading as its dearest check.
+    const dearest = @max(eval.breakdown.budget_need_bytes, @max(eval.breakdown.fit_need_bytes, eval.breakdown.preflight_need_bytes));
+    if (eval.breakdown.cooler_bytes > 0) if (avail) |a| if (dearest +| eval.breakdown.cooler_bytes > a) return false;
     return true;
 }
 
@@ -2279,10 +2298,11 @@ test "a load with no flag and no setting takes its RAM tier's budget" {
     try t.expect(stepped.bytes < 108 * GiB);
     try t.expectEqual(108 * GiB, stepped.wanted_bytes);
     try t.expectEqualStrings("the GPU working set", stepped.bound_by);
-    // The user-wire cap binds when it is the lower one.
+    // The user-wire cap binds when it is the lower one, and holds what stands beside the weights as the ceiling does.
     const wired = BudgetLimits{ .wired_limit = 125_000 << 20, .ceiling = 125 * GB, .ceiling_name = "iogpu.wired_limit_mb", .margin = GiB, .user_wire = 100 * GB, .user_wire_name = "vm.global_user_wire_limit", .user_wire_margin = GiB };
     const by_wire = ramDefaultBudget(.gb128, 0, beside, wired, TestPreflight{});
-    try t.expectEqual((100 * GB - GiB) / GiB * GiB, by_wire.bytes);
+    try t.expect(beside > 0);
+    try t.expectEqual((100 * GB - GiB - beside) / GiB * GiB, by_wire.bytes);
     try t.expectEqualStrings("vm.global_user_wire_limit", by_wire.bound_by);
     // The step-down never lands on a budget the wired-limit preflight refuses.
     try t.expect(by_wire.bytes + beside + GiB <= 125 * GB);
@@ -5057,13 +5077,65 @@ test "a context above an applied max_kv_tokens is refused as the cap, one above 
     var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
     applyModelSettings(&c, .{ .max_kv_tokens = 4096 });
     try testing.expectEqual(@as(u64, 4096), c.max_kv_tokens);
-    const kv = launchRefusal(&buf, &c, null, 16384) orelse return error.TestExpectedRefusal;
-    try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
-    try testing.expectEqualStrings("--ctx-size 16384 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", kv.line);
-    const win = launchRefusal(&buf, &c, null, 1_048_576) orelse return error.TestExpectedRefusal;
-    try testing.expectEqual(error.ContextSizeAboveWindow, win.err);
-    try testing.expectEqualStrings("--ctx-size 1048576 is above the 262144-token window this model has without yarn_factor; lower --ctx-size or set yarn_factor", win.line);
-    try testing.expect(launchRefusal(&buf, &c, null, 4096) == null);
+    // Both MLX and Sushi Cooler (ledger archs) must refuse a context past max_kv_tokens as ContextSizeAboveKvTokens,
+    // never hijacked by ledgerWindowRefusal.
+    for ([_]bool{ false, true }) |on_cooler| {
+        @import("cooler_side.zig").forTest(&c, on_cooler);
+        const kv = launchRefusal(&buf, &c, null, 16384) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
+        try testing.expectEqualStrings("--ctx-size 16384 is above this model's max_kv_tokens 4096, the tokens its requests may hold together; lower --ctx-size or raise max_kv_tokens", kv.line);
+        const win = launchRefusal(&buf, &c, null, 1_048_576) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.ContextSizeAboveWindow, win.err);
+        try testing.expectEqualStrings("--ctx-size 1048576 is above the 262144-token window this model has without yarn_factor; lower --ctx-size or set yarn_factor", win.line);
+        try testing.expect(launchRefusal(&buf, &c, null, 4096) == null);
+    }
+    if (@import("arch/registry.zig").ofModelType("hy_v4_flash") != null) {
+        var hy = ModelConfig{ .model_type = "hy_v4_flash", .max_position_embeddings = 262_144 };
+        applyModelSettings(&hy, .{ .max_kv_tokens = 4096 });
+        const kv = launchRefusal(&buf, &hy, null, 16384) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.ContextSizeAboveKvTokens, kv.err);
+    }
+    // With serve_defaults.context < ctx <= max_kv_tokens < contextWindow, ledgerWindowRefusal reports contextWindow
+    // (not contextCap clamped to max_kv_tokens), and a direct max_kv_tokens without serve_defaults.context does not
+    // falsely fire ledgerWindowRefusal.
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") != null) {
+        var cl = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
+        @import("cooler_side.zig").forTest(&cl, true);
+        cl.max_kv_tokens = 4096;
+        try testing.expect(bills.ledgerWindowRefusal(&buf, &cl, 16384) == null);
+
+        cl.serve_defaults.context = 200_000;
+        applyModelSettings(&cl, .{ .max_kv_tokens = 220_000 });
+        const above_kv = launchRefusal(&buf, &cl, null, 250_000) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.ContextSizeAboveKvTokens, above_kv.err);
+        const between = launchRefusal(&buf, &cl, null, 210_000) orelse return error.TestExpectedRefusal;
+        try testing.expectEqual(error.ContextSizeAboveWindow, between.err);
+        try testing.expectEqualStrings("--ctx-size 210000 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower --ctx-size to 200000 or less", between.line);
+    }
+}
+
+test "a fixed context past what the ledger serves is refused before the load reads a weight, naming that context, and a load off the ledger takes it" {
+    if (@import("arch/registry.zig").ofModelType("qwen4_exp") == null) return error.SkipZigTest;
+    var buf: [384]u8 = undefined;
+    var c = ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
+    c.serve_defaults.context = 200_000;
+    @import("cooler_side.zig").forTest(&c, true);
+    try testing.expect(bills.ledgerArch(&c));
+    // Inside the model's window, past its default context: after a whole load the ledger's seal blamed memory for it.
+    const r = launchRefusal(&buf, &c, null, 262_144) orelse return error.TestExpectedRefusal;
+    try testing.expectEqual(error.ContextSizeAboveWindow, r.err);
+    try testing.expectEqualStrings("--ctx-size 262144 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower --ctx-size to 200000 or less", r.line);
+    c.overrides.ctx = 250_000;
+    try testing.expectEqualStrings("[model-settings] ctx_size 250000 is above the 200000 tokens this model serves on Sushi Cooler (its default context, inside its 262144-token window); lower ctx_size to 200000 or less", (launchRefusal(&buf, &c, null, 0) orelse return error.TestExpectedRefusal).line);
+    c.overrides.ctx = 0;
+    try testing.expect(launchRefusal(&buf, &c, null, 200_000) == null);
+    try testing.expect(launchRefusal(&buf, &c, null, 0) == null);
+    // A load that serves no request (`sushi kld`) is on no ledger: its context is held to the window alone.
+    try testing.expect(launchRefusalFor(&buf, &c, null, 262_144, .offline) == null);
+    try testing.expectEqual(error.ContextSizeAboveWindow, (launchRefusalFor(&buf, &c, null, 2_000_000, .offline) orelse return error.TestExpectedRefusal).err);
+    // The same model kept on MLX has no ledger: the window alone bounds its context.
+    @import("cooler_side.zig").forTest(&c, false);
+    try testing.expect(launchRefusal(&buf, &c, null, 262_144) == null);
 }
 
 test "max_concurrent resolves where the streaming plan decides residency: a resident Hy4 load joins up to its rows, not one request at a time (HY4_STQ_TINY)" {
@@ -5304,6 +5376,11 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
                 .too_small => return error.TestExpectedFits,
             };
             try testing.expect(ev.breakdown.total_need_bytes <= B);
+            // A load on the ledger also commits its margin and its arena under B: the plan leaves them room, where the
+            // weights budget alone used to take it.
+            const dearest = @max(ev.breakdown.budget_need_bytes, @max(ev.breakdown.fit_need_bytes, ev.breakdown.preflight_need_bytes));
+            try testing.expectEqual(dearest + ev.breakdown.cooler_bytes, ev.breakdown.total_need_bytes);
+            if (on_cooler) try testing.expect(ev.breakdown.cooler_bytes >= bills.BILL_MARGIN_BYTES) else try testing.expectEqual(@as(u64, 0), ev.breakdown.cooler_bytes);
             try testing.expect(ev.breakdown.budget_need_bytes <= B);
             try testing.expect(ev.breakdown.fit_need_bytes <= B);
             try testing.expect(ev.breakdown.preflight_need_bytes <= B);
