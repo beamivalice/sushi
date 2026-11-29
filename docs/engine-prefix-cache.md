@@ -690,8 +690,12 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
 - **The budget sees physical CAS space accurately**: `refreshDiskBudget` reads free + physical -
   logical (`Fs.freeAsFiles`); `tierBytes` counts a layer's pack, journal and snapshot bytes; the sibling sweep reads a
   layer's entries (manifest mtime, a shared inode once) and deletes through it. The admin listing reads a layer
-  read-only (`Options.read_only`: it replays the journal and changes no file, so a live tier's layer is safe) and
+  read-only (`Options.read_only`: it replays the journal, attaches packs read-only so data reads/pins and physical
+  accounting work without mutating or deleting any file, and refuses mutations/compactions with `AccessDenied`) and
   lists its entries, file bytes and newest manifest.
+  Journal replay rejects corrupt directory unlinks before detaching, cyclic/mismatched renames, and zero-length or
+  `u32`-overflowing block refs without leaving 0-ref orphan blocks; `markGaps` clamps spans to each on-disk pack's
+  size, accounting saturates under truncated packs, and `readPlaced`/`splice` guard `u64` offset overflows.
 - **The layer holds at most `max_open_packs` (16) pack descriptors, whatever the tier's size** (`Vfs.usePack`,
   `PackFiles`). The pack being written stays open; any other opens for the one call that reads, writes or punches it
   and keeps its slot until the least recently used idle pack makes room. A call holds a descriptor only while it runs,
