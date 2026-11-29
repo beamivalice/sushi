@@ -525,6 +525,10 @@ pub const Vfs = struct {
 
     fn freeState(self: *Vfs) void {
         const a = self.allocator;
+        if (self.pending) |*p| {
+            p.arena.deinit();
+            self.pending = null;
+        }
         self.removeNode(.{ .dir = self.root }, false);
         self.blocks.deinit(a);
         var pit = self.packs.valueIterator();
@@ -609,6 +613,7 @@ pub const Vfs = struct {
     /// hashed or written yet.
     pub fn hold(self: *Vfs, path: []const u8, mode: HoldMode, payload: OwnedPayload) !Ticket {
         errdefer payload.deinit(self.allocator);
+        if (self.opts.read_only) return error.AccessDenied;
         const c = try split(path);
         if (c.n == 0) return error.InvalidPath;
         const a = self.allocator;
@@ -943,6 +948,7 @@ pub const Vfs = struct {
 
     /// `pwrite` at `off`; a gap past the end reads as zeros.
     pub fn appendBytes(self: *Vfs, path: []const u8, off: u64, bytes: []const u8) !void {
+        if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
         const vn = try self.fileAt(path);
@@ -951,6 +957,7 @@ pub const Vfs = struct {
     }
 
     pub fn setLength(self: *Vfs, path: []const u8, len: u64) !void {
+        if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
         const a = self.allocator;
@@ -1044,11 +1051,13 @@ pub const Vfs = struct {
 
     /// Bytes `[from, from + dst.len)` of a pinned extent, read with no lock held.
     pub fn readPlaced(self: *Vfs, pl: Placed, from: u64, dst: []u8) !void {
-        if (from + dst.len > pl.len) return error.VfsCorrupt;
+        const end = std.math.add(u64, from, dst.len) catch return error.VfsCorrupt;
+        if (end > pl.len) return error.VfsCorrupt;
+        const file_off = std.math.add(u64, pl.off, from) catch return error.VfsCorrupt;
         self.passGate(.read);
         const use = try self.usePack(pl.pack);
         defer self.releasePack(use);
-        const got = try use.file.readPositionalAll(self.io, dst, pl.off + from);
+        const got = try use.file.readPositionalAll(self.io, dst, file_off);
         if (got != dst.len) return error.VfsCorrupt;
     }
 
@@ -1240,6 +1249,7 @@ pub const Vfs = struct {
     }
 
     pub fn touch(self: *Vfs, path: []const u8, mtime_ns: i128) !void {
+        if (self.opts.read_only) return error.AccessDenied;
         self.lock();
         defer self.unlock();
         const c = try split(path);
@@ -1247,7 +1257,7 @@ pub const Vfs = struct {
         if (node == .dir) return;
         const p = try joinPath(self.allocator, c.slice());
         defer self.allocator.free(p);
-        _ = try self.commit(.{ .touch = .{ .path = p, .mtime = @intCast(mtime_ns) } });
+        _ = try self.commit(.{ .touch = .{ .path = p, .mtime = clampMtime(mtime_ns) } });
     }
 
     /// The mtime the next mutation will take: wall clock, never at or before an earlier mtime.
@@ -1270,13 +1280,13 @@ pub const Vfs = struct {
     pub fn bytesBeyondEmpty(self: *Vfs) u64 {
         self.lock();
         defer self.unlock();
-        return self.physicalLocked() - if (self.snapshot_len > 0) state_record_bytes else 0;
+        return self.physicalLocked() -| if (self.snapshot_len > 0) state_record_bytes else 0;
     }
 
     fn physicalLocked(self: *const Vfs) u64 {
-        var n = self.journal_len + self.snapshot_len;
+        var n = self.journal_len +| self.snapshot_len;
         var it = self.packs.valueIterator();
-        while (it.next()) |p| n += p.size - p.holes;
+        while (it.next()) |p| n +|= p.size -| p.holes;
         return n;
     }
 
@@ -1294,7 +1304,7 @@ pub const Vfs = struct {
         defer self.unlock();
         var n: u64 = 0;
         var it = self.packs.valueIterator();
-        while (it.next()) |p| n += p.size - p.live_bytes - p.holes;
+        while (it.next()) |p| n +|= p.size -| p.live_bytes -| p.holes;
         return n;
     }
 
@@ -1302,6 +1312,7 @@ pub const Vfs = struct {
     /// file's unlink gives back its blocks. Returns the bytes freed. Runs under the lock: a pack cannot close under a
     /// punch, and only the writer's next step waits for it.
     pub fn reclaim(self: *Vfs) u64 {
+        if (self.opts.read_only) return 0;
         self.lock();
         defer self.unlock();
         var freed: u64 = 0;
@@ -1408,6 +1419,7 @@ pub const Vfs = struct {
     // ------------------------------------------------------------ staging and blocks
 
     fn stageImpl(self: *Vfs, path: []const u8, mode: Mode, p: Payload) !Ticket {
+        if (self.opts.read_only) return error.AccessDenied;
         const c = try split(path);
         if (c.n == 0) return error.InvalidPath;
         const a = self.allocator;
@@ -1479,7 +1491,7 @@ pub const Vfs = struct {
         const a = self.allocator;
         if (self.active) |id| {
             const p = self.packs.getPtr(id).?;
-            if (p.size > 0 and p.size + bytes.len > self.opts.pack_limit) self.active = null;
+            if (p.size > 0 and (p.size + bytes.len > self.opts.pack_limit or p.size + bytes.len > std.math.maxInt(u32))) self.active = null;
         }
         if (self.active == null) try self.newPack();
         const id = self.active.?;
@@ -1507,7 +1519,7 @@ pub const Vfs = struct {
     fn place(self: *Vfs, len: u32) !struct { pack: u32, off: u32 } {
         if (self.active) |id| {
             const p = self.packs.getPtr(id).?;
-            if (p.size > 0 and p.size + len > self.opts.pack_limit) self.active = null;
+            if (p.size > 0 and (p.size + len > self.opts.pack_limit or p.size + len > std.math.maxInt(u32))) self.active = null;
         }
         if (self.active == null) try self.newPack();
         const id = self.active.?;
@@ -1595,6 +1607,7 @@ pub const Vfs = struct {
     /// Opens (or makes) pack `id`'s file. Past the process's descriptor quota it closes the least recently used idle
     /// pack and tries once more. Under `files.mutex`.
     fn openPackFile(self: *Vfs, id: u32, make: bool) !File {
+        if (make and self.opts.read_only) return error.AccessDenied;
         var name_buf: [32]u8 = undefined;
         const name = packName(&name_buf, id);
         var retried = false;
@@ -1602,7 +1615,7 @@ pub const Vfs = struct {
             const got = if (make)
                 self.vdir.createFile(self.io, name, .{ .read = true, .truncate = true })
             else
-                self.vdir.openFile(self.io, name, .{ .mode = .read_write });
+                self.vdir.openFile(self.io, name, .{ .mode = if (self.opts.read_only) .read_only else .read_write });
             return got catch |e| {
                 if (e != error.ProcessFdQuotaExceeded or retried or self.closeLru() == null) return e;
                 retried = true;
@@ -1713,18 +1726,27 @@ pub const Vfs = struct {
         defer a.free(spans);
         var it = self.blocks.iterator();
         var n: usize = 0;
-        while (it.next()) |kv| : (n += 1) spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off + kv.key_ptr.len };
+        while (it.next()) |kv| : (n += 1) spans[n] = .{ .pack = kv.value_ptr.pack, .off = kv.value_ptr.off, .end = kv.value_ptr.off +| kv.key_ptr.len };
         std.mem.sort(Span, spans, {}, Span.less);
         var i: usize = 0;
         while (i < spans.len) {
             const id = spans[i].pack;
+            const p = self.packs.get(id) orelse {
+                while (i < spans.len and spans[i].pack == id) : (i += 1) {}
+                continue;
+            };
+            if (!p.on_disk) {
+                while (i < spans.len and spans[i].pack == id) : (i += 1) {}
+                continue;
+            }
+            const limit: u32 = @intCast(@min(p.size, std.math.maxInt(u32)));
             var at: u32 = 0;
             while (i < spans.len and spans[i].pack == id) : (i += 1) {
-                if (spans[i].off > at) self.markDead(id, at, spans[i].off - at);
-                at = @max(at, spans[i].end);
+                const lo = @min(spans[i].off, limit);
+                if (lo > at) self.markDead(id, at, lo - at);
+                at = @max(at, @min(spans[i].end, limit));
             }
-            const p = self.packs.get(id) orelse continue;
-            if (p.on_disk and p.size > at) self.markDead(id, at, @intCast(p.size - at));
+            if (limit > at) self.markDead(id, at, limit - at);
         }
     }
 
@@ -1789,7 +1811,7 @@ pub const Vfs = struct {
         const a = self.allocator;
         const old = vn.exts.items;
         const from = @min(off, vn.size);
-        const end = off + bytes.len;
+        const end = std.math.add(u64, off, bytes.len) catch return error.Overflow;
         var i: usize = 0;
         var start: u64 = 0;
         while (i < old.len and start + old[i].len <= from) : (i += 1) start += old[i].len;
@@ -1872,15 +1894,20 @@ pub const Vfs = struct {
             r.* = .{ .ext = e, .pack = b.pack, .off = b.off, .kind = b.kind };
         }
         const norm = try joinPath(a, c.slice());
-        const mtime: i64 = @intCast(self.tick());
+        const mtime: i64 = clampMtime(self.tick());
         return if (old != null and mode != .replace)
             .{ .edit = .{ .path = norm, .mtime = mtime, .keep = keep, .refs = refs } }
         else
             .{ .put = .{ .path = norm, .ino = self.next_ino, .mtime = mtime, .kind = kind, .keep = keep, .refs = refs } };
     }
 
+    fn clampMtime(t: i128) i64 {
+        return @intCast(std.math.clamp(t, std.math.minInt(i64), std.math.maxInt(i64)));
+    }
+
     fn tick(self: *Vfs) i128 {
-        const t = @max(std.Io.Timestamp.now(self.io, .real).nanoseconds, self.last_mtime + 1);
+        const next = if (self.last_mtime < std.math.maxInt(i64)) self.last_mtime + 1 else std.math.maxInt(i64);
+        const t = @min(@max(std.Io.Timestamp.now(self.io, .real).nanoseconds, next), @as(i128, std.math.maxInt(i64)));
         self.last_mtime = t;
         return t;
     }
@@ -1895,6 +1922,7 @@ pub const Vfs = struct {
     }
 
     fn journalAppend(self: *Vfs, rec: Rec) !u64 {
+        if (self.opts.read_only) return error.AccessDenied;
         var e: Enc = .{ .a = self.allocator, .list = self.scratch };
         defer {
             self.scratch = e.list;
@@ -1932,7 +1960,7 @@ pub const Vfs = struct {
                 const key = try a.dupe(u8, at.name);
                 errdefer a.free(key);
                 try at.dir.children.put(a, key, .{ .dir = d });
-                self.next_ino = @max(self.next_ino, m.ino + 1);
+                self.next_ino = @max(self.next_ino, m.ino +| 1);
             },
             .put => |p| {
                 const c = try split(p.path);
@@ -1959,7 +1987,7 @@ pub const Vfs = struct {
                     try at.dir.children.put(a, key, .{ .file = vn });
                 }
                 self.logical_total += vn.size;
-                self.next_ino = @max(self.next_ino, p.ino + 1);
+                self.next_ino = @max(self.next_ino, p.ino +| 1);
                 self.last_mtime = @max(self.last_mtime, p.mtime);
             },
             .edit => |p| {
@@ -1992,9 +2020,10 @@ pub const Vfs = struct {
                 const c = try split(p);
                 if (c.n == 0) return error.VfsCorrupt;
                 const at = try self.parentOf(c.slice());
-                const kv = at.dir.children.fetchRemove(at.name) orelse return error.VfsCorrupt;
+                const existing = at.dir.children.get(at.name) orelse return error.VfsCorrupt;
+                if (existing != .file) return error.VfsCorrupt;
+                const kv = at.dir.children.fetchRemove(at.name).?;
                 a.free(kv.key);
-                if (kv.value != .file) return error.VfsCorrupt;
                 self.removeNode(kv.value, true);
             },
             .rename => |r| try self.applyRename(r.from, r.to),
@@ -2022,10 +2051,24 @@ pub const Vfs = struct {
     fn collect(self: *Vfs, vn: *Vnode, old: []const Ext, keep: u32, refs: []const Ref) !void {
         const a = self.allocator;
         if (keep > old.len) return error.VfsCorrupt;
-        try vn.exts.ensureTotalCapacity(a, keep + refs.len);
+        const total = std.math.add(usize, keep, refs.len) catch return error.VfsCorrupt;
+        for (refs) |r| {
+            if (r.ext.len == 0 or @as(u64, r.off) + r.ext.len > std.math.maxInt(u32)) return error.VfsCorrupt;
+            if (!self.replaying and !self.blocks.contains(r.ext.key())) return error.VfsCorrupt;
+        }
+        try vn.exts.ensureTotalCapacity(a, total);
         vn.exts.appendSliceAssumeCapacity(old[0..keep]);
+        var added: usize = 0;
+        errdefer if (self.replaying) {
+            for (refs[0..added]) |r| {
+                if (self.blocks.get(r.ext.key())) |b| {
+                    if (b.refs == 0) _ = self.blocks.remove(r.ext.key());
+                }
+            }
+        };
         for (refs) |r| {
             try self.ensureBlock(r);
+            added += 1;
             vn.exts.appendAssumeCapacity(r.ext);
         }
         for (vn.exts.items, 0..) |e, n| {
@@ -2045,12 +2088,13 @@ pub const Vfs = struct {
         }
         const a = self.allocator;
         const end: u64 = @as(u64, r.off) + r.ext.len;
+        if (r.ext.len == 0 or end > std.math.maxInt(u32)) return error.VfsCorrupt;
         const seen = try self.seen_end.getOrPutValue(a, r.pack, 0);
         seen.value_ptr.* = @max(seen.value_ptr.*, end);
         if (self.blocks.contains(r.ext.key())) return;
         try self.blocks.put(a, r.ext.key(), .{ .pack = r.pack, .off = r.off, .kind = r.kind, .refs = 0, .verified = false });
         _ = try self.packs.getOrPutValue(a, r.pack, .{});
-        self.next_pack = @max(self.next_pack, r.pack + 1);
+        self.next_pack = @max(self.next_pack, r.pack +| 1);
     }
 
     fn applyRename(self: *Vfs, from: []const u8, to: []const u8) !void {
@@ -2060,8 +2104,18 @@ pub const Vfs = struct {
         if (cf.n == 0 or ct.n == 0) return error.VfsCorrupt;
         const sp = try self.parentOf(cf.slice());
         const src = sp.dir.children.get(sp.name) orelse return error.VfsCorrupt;
+        if (src == .dir and ct.n > cf.n and commonPrefix(cf.slice(), ct.slice())) return error.VfsCorrupt;
         const dp = try self.parentOf(ct.slice());
-        if (dp.dir.children.get(dp.name)) |dst| if (src.same(dst)) return;
+        if (dp.dir.children.get(dp.name)) |dst| {
+            if (src.same(dst)) return;
+            switch (src) {
+                .file => if (dst == .dir) return error.VfsCorrupt,
+                .dir => switch (dst) {
+                    .file => return error.VfsCorrupt,
+                    .dir => |d| if (d.children.count() != 0) return error.VfsCorrupt,
+                },
+            }
+        }
         try dp.dir.children.ensureUnusedCapacity(a, 1);
         const new_key = try a.dupe(u8, dp.name);
         if (dp.dir.children.fetchRemove(dp.name)) |kv| {
@@ -2102,6 +2156,7 @@ pub const Vfs = struct {
     // ------------------------------------------------------------ snapshot
 
     fn compactLocked(self: *Vfs) !void {
+        if (self.opts.read_only) return error.AccessDenied;
         const a = self.allocator;
         var e: Enc = .{ .a = a };
         defer e.list.deinit(a);
@@ -2112,7 +2167,7 @@ pub const Vfs = struct {
             firsts.deinit(a);
         }
         try self.snapshotDir(&e, self.root, "", &firsts);
-        try encodeRec(&e, self.seq, .{ .state = .{ .next_ino = self.next_ino, .last_mtime = @intCast(self.last_mtime), .last_seq = self.seq } });
+        try encodeRec(&e, self.seq, .{ .state = .{ .next_ino = self.next_ino, .last_mtime = clampMtime(self.last_mtime), .last_seq = self.seq } });
 
         {
             const f = try self.vdir.createFile(self.io, "snapshot.tmp", .{ .truncate = true });
@@ -2149,7 +2204,7 @@ pub const Vfs = struct {
                         const b = self.blocks.get(x.key()).?;
                         r.* = .{ .ext = x, .pack = b.pack, .off = b.off, .kind = b.kind };
                     }
-                    try encodeRec(e, self.seq, .{ .put = .{ .path = path, .ino = vn.ino, .mtime = @intCast(vn.mtime), .kind = vn.kind, .keep = 0, .refs = refs } });
+                    try encodeRec(e, self.seq, .{ .put = .{ .path = path, .ino = vn.ino, .mtime = clampMtime(vn.mtime), .kind = vn.kind, .keep = 0, .refs = refs } });
                     try firsts.put(a, vn, path);
                     keep_path = true;
                 },
@@ -2191,7 +2246,7 @@ pub const Vfs = struct {
         }
         self.journal_len = r.valid;
         self.seq = @max(applied, r.last_seq);
-        if (!ro) try self.attachPacks();
+        try self.attachPacks();
         self.seen_end.clearAndFree(a);
     }
 
@@ -2252,10 +2307,14 @@ pub const Vfs = struct {
     }
 
     /// Opens the pack files the replay named, one at a time, trims what no record references, deletes the rest. No
-    /// pack stays open.
+    /// pack stays open. In read-only mode it records on-disk sizes without mutating or deleting anything.
     fn attachPacks(self: *Vfs) !void {
         const a = self.allocator;
-        var pdir = try self.vdir.openDir(self.io, "packs", .{ .iterate = true });
+        const ro = self.opts.read_only;
+        var pdir = self.vdir.openDir(self.io, "packs", .{ .iterate = true }) catch |err| switch (err) {
+            error.FileNotFound => if (ro) return else return err,
+            else => return err,
+        };
         defer pdir.close(self.io);
         var stray: std.ArrayList(u32) = .empty;
         defer stray.deinit(a);
@@ -2264,24 +2323,25 @@ pub const Vfs = struct {
             if (ent.kind != .file or !std.mem.endsWith(u8, ent.name, ".pack")) continue;
             const id = std.fmt.parseInt(u32, ent.name[0 .. ent.name.len - ".pack".len], 10) catch continue;
             const p = self.packs.getPtr(id) orelse {
-                try stray.append(a, id);
+                if (!ro) try stray.append(a, id);
                 continue;
             };
-            const f = try pdir.openFile(self.io, ent.name, .{ .mode = .read_write });
+            const f = try pdir.openFile(self.io, ent.name, .{ .mode = if (ro) .read_only else .read_write });
             defer f.close(self.io);
             const size = try f.length(self.io);
             const refd = self.seen_end.get(id) orelse 0;
-            if (size > refd) {
+            if (!ro and size > refd) {
                 self.recovered.pack_tail_bytes += size - refd;
                 try f.setLength(self.io, refd);
             }
             p.on_disk = true;
             p.size = @min(size, refd);
         }
+        if (ro) return;
         for (stray.items) |id| {
             var name_buf: [32]u8 = undefined;
             self.vdir.deleteFile(self.io, packName(&name_buf, id)) catch {};
-            self.next_pack = @max(self.next_pack, id + 1);
+            self.next_pack = @max(self.next_pack, id +| 1);
         }
         var dead: std.ArrayList(u32) = .empty;
         defer dead.deinit(a);
@@ -4041,4 +4101,148 @@ test "prefix_vfs: a pack open past the descriptor quota closes the least recentl
     try std.posix.setrlimit(.NOFILE, .{ .cur = 3, .max = saved.max });
     try testing.expectError(error.ProcessFdQuotaExceeded, v.readBytes(ta, packFileName(&name_buf, 0)));
     try testing.expect(!v.testPackOpen(1) and v.testPackOpen(2));
+}
+
+test "prefix_vfs: read_only open reads data and pins extents without modifying disk and rejects mutations" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const x = try blob(5000, 11);
+    defer ta.free(x);
+    {
+        const w = try openAt(&env, .{});
+        defer w.close();
+        try w.mkdirp("e1");
+        _ = try w.create("e1/a", onePayload(.kv, x));
+    }
+    const before = try onDiskBytes(&env);
+
+    const r = try openAt(&env, .{ .read_only = true });
+    defer r.close();
+    const got = try r.readBytes(ta, "e1/a");
+    defer ta.free(got);
+    try testing.expectEqualSlices(u8, x, got);
+
+    const pf = try r.pinFile(ta, "e1/a");
+    defer r.unpinFile(ta, pf, &.{});
+    var buf: [64]u8 = undefined;
+    try r.readPlaced(pf.placed[0], 0, &buf);
+    try testing.expectEqualSlices(u8, x[0..64], &buf);
+    try testing.expect(r.physicalBytes() >= 5000);
+
+    try testing.expectError(error.AccessDenied, r.compact());
+    try testing.expectError(error.AccessDenied, r.mkdirp("ro_fail"));
+    try testing.expectEqual(before, try onDiskBytes(&env));
+}
+
+test "prefix_vfs: corrupt journal unlink on dir and cyclic rename fail cleanly without leaking or recursing" {
+    // Part 1: corrupt .unlink targeting a directory must not detach/leak the directory.
+    {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        const x = try blob(256, 21);
+        defer ta.free(x);
+        {
+            const w = try openAt(&env, .{});
+            defer w.close();
+            try w.mkdirp("d");
+            _ = try w.create("d/f", onePayload(.kv, x));
+            var e: Enc = .{ .a = ta };
+            defer e.list.deinit(ta);
+            try encodeRec(&e, w.seq + 1, .{ .unlink = "d" });
+            try w.journal.writePositionalAll(tio, e.list.items, w.journal_len);
+        }
+        const v = try openAt(&env, .{});
+        defer v.close();
+        try testing.expect(v.stat("d") != null);
+        try testing.expect(v.stat("d/f") != null);
+        try testing.expect(v.recovered.journal_torn_bytes > 0);
+    }
+
+    // Part 2: corrupt .rename moving a dir into itself must not create a cycle or leak.
+    {
+        var env: Env = undefined;
+        try env.init();
+        defer env.deinit();
+        {
+            const w = try openAt(&env, .{});
+            defer w.close();
+            try w.mkdirp("d");
+            var e: Enc = .{ .a = ta };
+            defer e.list.deinit(ta);
+            try encodeRec(&e, w.seq + 1, .{ .rename = .{ .from = "d", .to = "d/self" } });
+            try w.journal.writePositionalAll(tio, e.list.items, w.journal_len);
+        }
+        const v = try openAt(&env, .{});
+        defer v.close();
+        try testing.expect(v.stat("d") != null);
+        try testing.expect(v.stat("d/self") == null);
+    }
+}
+
+test "prefix_vfs: corrupt journal u32 block offset overflow does not panic in markGaps or leave orphan blocks" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const ok_data = try blob(512, 31);
+    defer ta.free(ok_data);
+    {
+        const w = try openAt(&env, .{});
+        defer w.close();
+        _ = try w.create("ok", onePayload(.kv, ok_data));
+        var e: Enc = .{ .a = ta };
+        defer e.list.deinit(ta);
+        const bad_refs = [_]Ref{
+            .{ .ext = .{ .addr = .{ .xxh = 0x1111, .wy = 0x2222 }, .len = 64, .tensor = UNTAGGED, .group = UNTAGGED }, .pack = 99, .off = 0, .kind = .kv },
+            .{ .ext = .{ .addr = .{ .xxh = 0x3333, .wy = 0x4444 }, .len = 64, .tensor = UNTAGGED, .group = UNTAGGED }, .pack = 0, .off = std.math.maxInt(u32) - 16, .kind = .kv },
+        };
+        try encodeRec(&e, w.seq + 1, .{ .put = .{ .path = "bad", .ino = w.next_ino, .mtime = 1, .kind = .kv, .keep = 0, .refs = &bad_refs } });
+        try w.journal.writePositionalAll(tio, e.list.items, w.journal_len);
+    }
+    const v = try openAt(&env, .{});
+    defer v.close();
+    try testing.expect(v.stat("bad") == null);
+    const got = try v.readBytes(ta, "ok");
+    defer ta.free(got);
+    try testing.expectEqualSlices(u8, ok_data, got);
+    // No 0-ref orphan block from the rejected frame should remain in self.blocks.
+    try testing.expect(!v.blocks.contains(.{ .addr = .{ .xxh = 0x1111, .wy = 0x2222 }, .len = 64 }));
+}
+
+test "prefix_vfs: truncated pack and readPlaced overflow do not underflow accounting or panic" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = try blob(32768, 41);
+    defer ta.free(a);
+    const b = try blob(32768, 42);
+    defer ta.free(b);
+    {
+        const w = try openAt(&env, .{});
+        defer w.close();
+        _ = try w.create("a", onePayload(.kv, a));
+        _ = try w.create("b", onePayload(.kv, b));
+        try w.unlink("a");
+    }
+    // Truncate pack 0 below block b's offset and live_bytes.
+    {
+        const p0 = try env.path("vfs/v/packs/0.pack", .{});
+        defer ta.free(p0);
+        const f = try Dir.openFileAbsolute(tio, p0, .{ .mode = .read_write });
+        defer f.close(tio);
+        try f.setLength(tio, 4096);
+    }
+    const v = try openAt(&env, .{});
+    defer v.close();
+    _ = v.reclaim();
+    _ = v.physicalBytes();
+    _ = v.deadBytes();
+    _ = v.bytesBeyondEmpty();
+
+    const pf = try v.pinFile(ta, "b");
+    defer v.unpinFile(ta, pf, &.{});
+    var dst: [8]u8 = undefined;
+    try testing.expectError(error.VfsCorrupt, v.readPlaced(pf.placed[0], std.math.maxInt(u64), &dst));
+    try testing.expectError(error.VfsCorrupt, v.readPlaced(.{ .pack = pf.placed[0].pack, .off = std.math.maxInt(u64), .len = 32, .tensor = UNTAGGED, .group = UNTAGGED, .xxh = 0, .verified = true }, 4, &dst));
 }
