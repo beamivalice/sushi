@@ -419,7 +419,7 @@ const ThoughtStep = union(enum) {
 /// `force` holds the continuation's forced call, if any, until its slot completes.
 fn continueAfterThought(allocator: std.mem.Allocator, sch: *scheduler_mod.Scheduler, tok: *const Tokenizer, r: *const ThoughtResume, slot: *scheduler_mod.Slot, generated: []const u32, params: scheduler_mod.SubmitParams, force: *?generate_mod.CallForce) !ThoughtStep {
     if (!std.mem.eql(u8, slot.finish_reason, "stop") or slot.finish_details != null) return .none;
-    const stop = slot.stop_token orelse return .none;
+    const stop = slot.stopToken() orelse return .none;
     if (!generate_mod.isEosId(stop, slot.eos_token_ids) or !server_state.continueAfterThought()) return .none;
     const reading = think_tags.readingOf(tok);
     const text = try think_tags.decodeReply(allocator, tok, reading, generated);

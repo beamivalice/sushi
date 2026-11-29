@@ -450,8 +450,9 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   - **One epoch says which clock intervals are a request's own** (`Scheduler.work_epoch`, `sched_policy.EpochClock`):
     the loop moves it whenever it ran something that is no request's decode (a prefill unit, a cleanup, a cull's
     commit, a load), each tick hands it to its requests (`Generator.enterEpoch`), and a decode clock read across a
-    move has no sample; the round after a move is a transition. The serial cell's clock, the round clock and the
-    planner's publish gap are such clocks, so no site resets one by hand, and a new clock cannot miss a reset.
+    move has no sample; the round after a move is a transition. The serial cell's clock and the round clock are
+    such clocks, so no site resets one by hand, and a new clock cannot miss a reset. The planner's publish gap needs
+    none: it is a `Slot.decode_ns` delta, which only the slot's own ticks move ([engine-mtp](engine-mtp.md#batched-mtp)).
 - **Serial ≠ exclusive**: only a slot driving a module-owned decode state is exclusive (`slotExclusiveDecode`);
   qwen4's state is read-only shared and batches freely. The batched-decode gate reads DISPATCH, not ARMED flags
   (`slotTicksRegular` asks `specTickMode`). A batched decode guard that only runs at N=1 pins nothing:
@@ -564,8 +565,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   remaining max, an upper bound. Visibility only: no priority, preemption or queue limit.
 - **A turn that finishes `stop` on an EOS, a `tool_choice: "none"` call opener, or a pad run logs `[stop] reason=eos|tool-choice-none|pad-run token=<id> "<text>" after=<id> "<text>"
   completion=<n> path=serial|spec|batch`; a request's own stop sequence logs `[stop] reason=stop-seq match="..."`** (grep
-  `[stop]`). The EOS is never pushed or counted, so `Slot.stop_token` / `Generator.stop_token` (set where the stop is
-  decided) are the only record of it; a length finish or a disconnect logs nothing.
+  `[stop]`). The EOS is never pushed or counted, so `Generator.stop_token` (read through `Slot.stopToken`, set where
+  the stop is decided) is the only record of it; a length finish or a disconnect logs nothing.
 - **A slot whose prefill runs is in `Scheduler.prefilling`**, neither `pending` nor `decoding`, so a SIGTERM's
   `beginShutdown` stops it at the next chunk; it ran a MiMo 512k prefill on past 120 s until SIGKILL.
 - **A shutdown is a gate, not a sweep**: `beginShutdown` sets `draining` under `queue_mu` in the same hold that cancels

@@ -544,18 +544,14 @@ pub fn Rounds(comptime A: type) type {
                         },
                         .activated => unreachable,
                         .refused => {
-                            self.done = true;
-                            self.finish_reason = "stop";
-                            self.stop_token = t;
+                            self.endTurnOn(t);
                             return .stop;
                         },
                     }
                 }
             } else if (eos or pad_run) {
                 self.drafter_pending = false;
-                self.done = true;
-                self.finish_reason = "stop";
-                self.stop_token = t;
+                self.endTurnOn(t);
                 return .stop;
             }
             self.consecutive_pad = if (t == 0) self.consecutive_pad + 1 else 0;

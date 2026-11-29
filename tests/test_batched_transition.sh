@@ -54,10 +54,12 @@ print(json.dumps({
 }))
 ")
 
+# The stream's thought and its answer: whether the model thinks through the whole budget is its own choice, and the
+# transition must leave either byte-identical.
 sse_concat_content() {
     python3 -c '
 import sys, json
-out = []
+out = {"reasoning_content": [], "content": []}
 for line in sys.stdin:
     line = line.strip()
     if not line.startswith("data: "):
@@ -71,10 +73,11 @@ for line in sys.stdin:
         continue
     for ch in ev.get("choices", []) or []:
         delta = ch.get("delta", {}) or {}
-        text = delta.get("content")
-        if isinstance(text, str):
-            out.append(text)
-sys.stdout.write("".join(out))
+        for kind in ("reasoning_content", "content"):
+            text = delta.get(kind)
+            if isinstance(text, str):
+                out[kind].append(text)
+sys.stdout.write("[thought]" + "".join(out["reasoning_content"]) + "[answer]" + "".join(out["content"]))
 '
 }
 
@@ -85,7 +88,7 @@ stream_request() {
 
 echo "1) Solo streaming baseline..."
 BASELINE=$(stream_request)
-if [ -z "$BASELINE" ]; then
+if [ "$BASELINE" = "[thought][answer]" ]; then
     echo -e "${RED}FAIL${NC} baseline stream produced no text"
     exit 1
 fi

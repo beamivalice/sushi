@@ -15,6 +15,7 @@ const firstAsks = contract.firstAsks;
 const qwenTinyServed = contract.qwenTinyServed;
 const servedOn = contract.servedOn;
 const Sheet = contract.Sheet;
+const Group = @import("cooler_requests_test.zig").Group;
 
 /// DeepSeek's one-row tiny load: the exclusive load, whose model state the next request takes.
 fn dsv41OneRowServed(comptime body: fn (comptime D: type, dir: []const u8, ids: []const u32) anyerror!void) !void {
@@ -423,4 +424,138 @@ pub fn heldPrompt(a: std.mem.Allocator, ids: []const u32, n: usize, seed: usize)
     errdefer p.deinit(a);
     for (0..n) |i| try p.append(a, ids[(i * 7 + i / ids.len + seed * 131) % ids.len]);
     return p;
+}
+
+/// The first place at or after `from`, with `tail` tokens after it, where `said` says a token it has not said before:
+/// that token stands in for the end of turn.
+fn standInEnd(said: []const u32, from: usize, tail: usize) ?usize {
+    if (said.len < tail + 1) return null;
+    for (from..said.len - tail) |at| {
+        if (std.mem.indexOfScalar(u32, said[0..at], said[at]) == null) return at;
+    }
+    return null;
+}
+
+pub const ReplyEnd = struct {
+    /// Where the reply ended, and where the finished turn's MTP head history stood.
+    end: usize,
+    head_at: usize,
+    /// The planner's plain ticks, prime ticks and speculative rounds of the finished turn.
+    planner: [3]u32,
+};
+
+/// `reqs[0]` served beside the others and ended on its end-of-turn token, then its conversation's next turn, whose
+/// prompt repeats the reply and that token: the closed pool is asked nothing through the finish, the commit and the
+/// restore, and the next turn takes the conversation's state through the reply's last token. `exact`: it then says
+/// what the row went on to say when nothing ended it (where a joined row's arithmetic is its solo tick's).
+pub fn replyEndTurn(ld: *Load, dir: []const u8, reqs: []const Group.Req, from: usize, exact: bool) !ReplyEnd {
+    const a = testing.allocator;
+    const tail = 12;
+    var said: std.ArrayList(u32) = .empty;
+    defer said.deinit(a);
+    {
+        var sv: Served = undefined;
+        try sv.init(ld, dir);
+        defer sv.deinit();
+        var whole = try Group.run(&sv, reqs);
+        defer whole.deinit();
+        try said.appendSlice(a, whole.published[0].items);
+    }
+    const at = standInEnd(said.items, from, tail) orelse return error.NoStandInEndToken;
+    const eos = [_]u32{said.items[at]};
+    const prompt = reqs[0].prompt;
+    const end = prompt.len + at;
+
+    var sv: Served = undefined;
+    try sv.init(ld, dir);
+    defer sv.deinit();
+    // The reply's edges read as text the template keeps, and its stop as the template's end of turn.
+    try sv.tok.id_to_token.put(said.items[0], "a");
+    try sv.tok.id_to_token.put(said.items[at - 1], "b");
+    try sv.tok.special_tokens.put(try a.dupe(u8, "<|im_end|>"), eos[0]);
+    var ending: [8]Group.Req = @splat(reqs[0]);
+    @memcpy(ending[0..reqs.len], reqs);
+    ending[0].eos = &eos;
+    const refused = Served.refusedAsks();
+    var got = try Group.run(&sv, ending[0..reqs.len]);
+    defer got.deinit();
+    errdefer std.debug.print("cooler contract: a reply of {d} tokens after {d}: planner plain/prime/spec {any}, head history at {d}\n", .{ at, prompt.len, got.planner[0], got.head_at[0] });
+    try testing.expectEqualStrings("stop", got.finish[0]);
+    try testing.expectEqualSlices(u32, said.items[0..at], got.published[0].items);
+    const hc = &sv.entry.prefix_cache.?;
+    hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
+    hc.disk.?.drainWriter();
+
+    var next: std.ArrayList(u32) = .empty;
+    defer next.deinit(a);
+    try next.appendSlice(a, prompt);
+    try next.appendSlice(a, said.items[0 .. at + 1]);
+    var f: u32 = 0;
+    var went_on = try sv.requestWith(next.items, tail, .{ .temperature = 0 }, false, &f);
+    defer went_on.deinit(a);
+    try testing.expectEqual(refused, Served.refusedAsks());
+    // The point first: without it the next turn prefills the reply again, and its tokens are another path's.
+    try testing.expectEqual(end, @as(usize, sv.reused));
+    if (exact) try testing.expectEqualSlices(u32, said.items[at + 1 ..][0..tail], went_on.items);
+    return .{ .end = end, .head_at = got.head_at[0], .planner = got.planner[0] };
+}
+
+test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurrent state in the group's merged arrays, leaves the group at its finish and its reply-end restore point" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            // A load on MLX whose experts stream joins its rows in one padded forward, which keeps their recurrent
+            // state merged between ticks.
+            const a = testing.allocator;
+            var ld: Load = undefined;
+            try ld.prepare(Q, dir, false);
+            {
+                errdefer ld.config.deinit(a);
+                var budget: u64 = 1 << 30;
+                const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
+                    break model_load.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
+                } else return error.TestUnexpectedResult;
+                model_load.applyStreamingPlan(&ld.config, plan, budget);
+                if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
+                // As a launch that asks for MTP on a streamed pack keeps it: the end point is an MTP request's.
+                ld.config.stream_mtp_head = true;
+            }
+            try ld.loadLight(dir);
+            defer _ = ld.close();
+            if (!arch_sched.modelBatches(ld.xfm)) return error.ArmDoesNotBatch;
+            var bufs: [2][700]u32 = undefined;
+            for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
+                t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
+            };
+            // The arm under test: two of its rows in a tick leave the group live.
+            {
+                const scheduler = Served.scheduler;
+                var sv: Served = undefined;
+                try sv.init(&ld, dir);
+                defer sv.deinit();
+                const sch = &sv.sch;
+                var slots: [2]*scheduler.Slot = undefined;
+                var made: usize = 0;
+                defer {
+                    for (slots[0..made]) |slot| sch.complete(slot);
+                    for (sch.cleanup_queue.items) |s| s.deinit();
+                    sch.cleanup_queue.clearRetainingCapacity();
+                }
+                for ([_][]const u32{ bufs[0][0..600], bufs[1][0..640] }) |p| {
+                    const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = p, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 8 });
+                    slots[made] = slot;
+                    made += 1;
+                    _ = sch.pending.orderedRemove(0);
+                    try scheduler.runPrefill(sch, slot);
+                    if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(testing.allocator, slot);
+                }
+                for (0..2) |_| try scheduler.runDecodeTick(sch, slots[0..2]);
+                try testing.expect(ld.xfm.arch_state.qwen4.ssm_group.live);
+                for (slots[0..made]) |slot| slot.cancelled.store(true, .release);
+                scheduler.cullDecoding(sch);
+            }
+            // A padded forward is not its rows' solo arithmetic: the next turn's tokens are not pinned here.
+            const r = try replyEndTurn(&ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = 48 }, .{ .prompt = bufs[1][0..640], .max = 48 } }, 12, false);
+            try testing.expectEqual(@as(u32, 0), r.planner[2]);
+        }
+    }.run);
 }

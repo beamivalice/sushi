@@ -327,9 +327,7 @@ pub fn glmRoundEnd(self: *Generator, allocator: std.mem.Allocator, proposal: *co
     for (round.tokens[1..round.count], 1..) |token, i| {
         if (tokenStops(token, self.eos_token_ids, &self.consecutive_pad)) {
             if (!isEosId(token, self.eos_token_ids)) emitted = i;
-            self.done = true;
-            self.finish_reason = "stop";
-            self.stop_token = token;
+            self.endTurnOn(token);
             break;
         }
     }

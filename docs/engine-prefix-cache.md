@@ -451,10 +451,17 @@ restores at the previous prompt less 31).
 - **The point sits before the end token**, at prompt + generated: MTP never forwards the token it leaves pending, and
   the next prompt repeats `<|im_end|>` there. A round that accepts an end-of-turn draft is cut before it
   (`mtpStopPrefix`, as a planner round is), so the state stands exactly at the committed tokens.
+- **A joined plain tick leaves the same state**: it forwards the token the tick before sampled and samples the next,
+  so a row that samples its end of turn stops with nothing forwarded past its reply, as most turns of concurrent
+  requests end. A resident load's rows each run on their own entries. A streamed load pads its rows into one forward
+  and keeps their recurrent state in the group's merged arrays: there the finish gives the row its own back first
+  (`arch_state.releaseGroup`, the step a row takes whenever it leaves its group), and a row still in the group after
+  it takes no point (`failed`).
 - **Serial decode takes none** (`serial-finish`, `mtp_plan.endPointStands`): its trunk forwards the token it samples
-  before it commits it, two past the reply at EOS. The guard is the position the last MTP round left
-  (`Generator.spec_round_end`) against the committed length and the trunk; no per-token check. A switch to serial
-  with the end token already pending stops before the serial block forwards it, and takes the point.
+  before it commits it, two past the reply at EOS. The guard is the position a path last left the trunk at with
+  nothing forwarded past the committed tokens (`Generator.trunk_stands_at`, written by an MTP round's end and a joined
+  plain tick's end) against the committed length and the trunk; no per-token check. A switch to serial with the end
+  token already pending stops before the serial block forwards it, and takes the point.
 - **The state is handed over, not copied** (`ssm_cache.handOverSsmCheckpoint`): each live array is re-materialized with
   its handle dropped, so MLX donates a tight buffer, and a view of a verify capture gets a tight copy that lets the
   parent go. The slot decodes no further, so nothing is billed during decode; the entry bills the point's real bytes.
@@ -466,7 +473,10 @@ restores at the previous prompt less 31).
   ends in whitespace takes none (`edges`) and keeps its thought point.
 - **The MTP head reaches the point**: the finish applies the round's pending history and appends the row that reads
   the token AT the point when the stop token is `<|im_end|>`, so a restore adopts the head whole
-  (`[qwen4] MTP head restored`). Another stop leaves it one row short and the head starts blind, never the trunk.
+  (`[qwen4] MTP head restored`). Another stop leaves it one row short and the head starts blind, never the trunk, as
+  does a turn whose last tokens decoded on plain ticks, which grow no head history.
+  The row's token is a host id the head's own append writes into the ids the load planned (`Drafter.appendHistory`):
+  on Sushi Cooler the pool is closed at a commit, and an array made there is refused (`PoolClosed`).
 - **The SSD tier carries it unchanged**: the point is the record's newest checkpoint, so `highestSsmPosAtOrBelow`
   restores at it after the RAM entry is gone, head included.
 - **Measured** (Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw-v2.0, kv8, MTP on, greedy; this change against main

@@ -403,8 +403,8 @@ pub const Slot = struct {
     /// The width the planner's last info line named for this row (`mtp_tick.plannerLineLevel`).
     planner_logged_width: u8 = 255,
     planner_force_plain: bool = false,
-    mtp_publish: sched_policy.EpochClock = .{},
-    mtp_publish_gap_ms: f32 = 0,
+    /// `decode_ns` at this slot's last publish (`plannerOutputClock`).
+    mtp_publish_decode_ns: u64 = 0,
 
     // ── State + output channel. ──
     state: sched_policy.SlotState,
@@ -433,8 +433,6 @@ pub const Slot = struct {
     /// t1 streamed at the MTP prefill handover; the first block still commits it, and its
     /// echo is not published twice (`takeHandoverEcho`).
     handover_token: ?u32 = null,
-    /// The EOS (or pad) that ended the turn, never pushed or counted; names the `[stop]` line.
-    stop_token: ?u32 = null,
     /// `"spec"` or `"batch"` where the finishing tick knew; empty = derive from the slot's mode.
     stop_path: []const u8 = "",
     /// Test builds: this slot's token cap is `end_turn_for_test`'s, and reaching it ends the turn as its end token.
@@ -746,6 +744,12 @@ pub const Slot = struct {
         self.out_event.set(self.io);
     }
 
+    /// The end-of-turn token (or pad) that ended the turn, never pushed or counted: the generator's one record of it
+    /// (`Generator.rowStop`), which the `[stop]` line and the reply's reader take from here.
+    pub fn stopToken(self: *const Slot) ?u32 {
+        return if (self.legacy_gen) |*g| g.stop_token else null;
+    }
+
     /// The tick loop still drives this slot: not cancelled, finished or errored.
     pub fn joinsTick(self: *const Slot) bool {
         return sched_policy.joinsTick(self.cancelled.load(.acquire), self.finished, self.error_code != null);
@@ -994,7 +998,7 @@ pub const Slot = struct {
             .planner_last_width = 255,
             .planner_logged_width = 255,
             .planner_force_plain = false,
-            .mtp_publish_gap_ms = 0,
+            .mtp_publish_decode_ns = 0,
             .state = .pending_prefill,
             .out_mu = .init,
             .out_cond = .init,
@@ -1008,7 +1012,6 @@ pub const Slot = struct {
             .finish_details = null,
             .loop_trim_start = null,
             .handover_token = null,
-            .stop_token = null,
             .stop_path = "",
             .end_turn_at_cap_for_test = false,
             .cancelled = std.atomic.Value(bool).init(false),
@@ -5240,14 +5243,14 @@ fn runSideTick(sch: *Scheduler, all: []*Slot, own: bool) anyerror!void {
 }
 
 
-/// Drive one Generator step (regular / DFlash / MTP) and push emitted
-/// tokens into the slot's output ring. Mirrors the existing
-/// `StreamingTokenStream` adapter contract: 0..N tokens per call, with EOS
-/// stopping the slot but NOT being emitted.
+/// The decode time charged to the slot between two of its publishes (`decode_ns` moves when a tick it sat in ends),
+/// for the planner's stats line: what the loop ran between its ticks (a prefill chunk, a restore) is not in it, and no
+/// clock is reset by hand. It prices nothing: the planner reads a round's own measured cost.
 fn plannerOutputClock(slot: *Slot, gen: *Generator) void {
-    const gap = slot.mtp_publish.lap(gen.timer.read(), gen.work_epoch);
-    slot.mtp_publish_gap_ms = if (gap) |ns| @as(f32, @floatFromInt(ns)) / std.time.ns_per_ms else 0;
-    if (Planner.enabled() and gen.mtp_planner_owned) gen.mtp_planner_max_gap_ms = @max(gen.mtp_planner_max_gap_ms, slot.mtp_publish_gap_ms);
+    const gap_ns = slot.decode_ns -| slot.mtp_publish_decode_ns;
+    slot.mtp_publish_decode_ns = slot.decode_ns;
+    if (!Planner.enabled() or !gen.mtp_planner_owned) return;
+    gen.mtp_planner_max_gap_ms = @max(gen.mtp_planner_max_gap_ms, @as(f32, @floatFromInt(gap_ns)) / std.time.ns_per_ms);
 }
 
 pub fn publishSpeculativeBlock(sch: *Scheduler, slot: *Slot, gen: *Generator, tokens: []const u32) void {
@@ -5270,8 +5273,7 @@ fn publishBlockTokens(slot: *Slot, gen: *Generator, tokens: []const u32) ?[]cons
             if (gen.mtp != null) log.debug("[mtp-publish] cancelled after round: discarded={d}\n", .{tokens.len - i});
             return null;
         }
-        if (generate_mod.isEosId(t, slot.eos_token_ids)) {
-            slot.stop_token = t;
+        if (gen.rowStop(t)) {
             slot.stop_path = "spec";
             return "stop";
         }
@@ -5530,6 +5532,10 @@ pub fn capMtpRoundToThinkBound(gen: *Generator) void {
     } else gen.mtp_group_cap = if (gen.mtp_group_cap > 0) @min(gen.mtp_group_cap, limit) else limit;
 }
 
+/// Drive one Generator step (regular / DFlash / MTP) and push emitted
+/// tokens into the slot's output ring. Mirrors the existing
+/// `StreamingTokenStream` adapter contract: 0..N tokens per call, with EOS
+/// stopping the slot but NOT being emitted.
 pub fn runSingleDecodeTick(sch: *Scheduler, slot: *Slot) !void {
     return runSingleTick(sch, slot, .run);
 }
@@ -5890,8 +5896,7 @@ fn drainTickRows(sch: *Scheduler, active: []*Slot, live: []*Slot) !usize {
                 }
                 if (tok != 0) slot.was_pad_only = false;
                 slot.completion_tokens = gen.completion_tokens;
-                if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-                    slot.stop_token = gen.next_token_id;
+                if (gen.rowStop(gen.next_token_id)) {
                     slot.stop_path = "batch";
                     slot_outcome.finishSlot(sch, slot, "stop");
                     continue;
@@ -6121,29 +6126,18 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
             continue;
         };
         gen.advanceStep(1);
+        // The tick forwarded `emit` and nothing past it: the trunk stands right behind the committed tokens.
+        if (gen.end_point_armed) gen.trunk_stands_at = gen.ctx.moe_seq_offset.*;
         if (emit != 0) slot.was_pad_only = false;
         const val = sampled orelse continue;
         gen.next_token_id = @intCast(val);
         if (Planner.enabled()) plannerOutputClock(slot, gen);
 
-        // Stop checks (mirrors Generator.checkStop).
-        if (generate_mod.isEosId(emit, slot.eos_token_ids)) {
-            // Per existing contract, emit IS NOT yielded when it's EOS — the
-            // STOP token comes BEFORE the yield. But here the cache has
-            // already moved past it. The legacy path's checkStop runs on the
-            // NEXT token (it's checked before emit). To preserve that
-            // behavior we emit and then mark finished if `next_token_id` is
-            // EOS (i.e. STOP is the next sampled token, ignored).
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-            // not finished yet; next tick's checkStop on next_token_id ends it
-        } else {
-            slot.pushToken(emit);
-            slot.completion_tokens = gen.completion_tokens;
-        }
+        slot.pushToken(emit);
+        slot.completion_tokens = gen.completion_tokens;
 
-        if (generate_mod.isEosId(gen.next_token_id, slot.eos_token_ids)) {
-            slot.stop_token = gen.next_token_id;
+        // The sampled token is on the host, not forwarded: an end of turn stops the row where its reply ends.
+        if (gen.rowStop(gen.next_token_id)) {
             slot.stop_path = "batch";
             slot_outcome.finishSlot(sch, slot, "stop");
             continue;
@@ -6154,16 +6148,14 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !?*Slot {
         }
     }
     if (price_clean and live_n == N) {
-        var gaps: [Planner.MAX_ROWS]f32 = undefined;
-        for (batch, 0..) |slot, i| {
+        for (batch) |slot| {
             if (slot.state != .decoding or slot.cancelled.load(.acquire)) return null;
-            gaps[i] = slot.mtp_publish_gap_ms;
         }
         price_key.attention = xfm_ptr.spec.cost_trace.attention;
         price_key.moe = xfm_ptr.spec.cost_trace.moe;
         const emitted: [Planner.MAX_ROWS]u32 = @splat(1);
         const ms = @as(f32, @floatFromInt(price_watch.read())) / std.time.ns_per_ms;
-        _ = xfm_ptr.spec.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], gaps[0..N], .round);
+        _ = xfm_ptr.spec.mtp_group_cost.observeShape(price_key, ms, emitted[0..N], .round);
     }
     for (batch) |slot| slot.legacy_gen.?.epoch_moved = false;
     return null;
@@ -6327,22 +6319,42 @@ test "a speculative block ending on EOS records the stop token and leaves it out
     slot.completion_tokens = 0;
     slot.max_tokens = 100;
     slot.was_pad_only = true;
-    slot.stop_token = null;
     slot.stop_path = "";
+    gen.eos_token_ids = &eos;
+    gen.stop_token = null;
+    slot.legacy_gen = gen;
+    const g = &slot.legacy_gen.?;
 
-    const reason = publishBlockTokens(&slot, &gen, &.{ 1510, 248046 }) orelse return error.TestExpectedFinish;
+    const reason = publishBlockTokens(&slot, g, &.{ 1510, 248046 }) orelse return error.TestExpectedFinish;
     try testing.expectEqualStrings("stop", reason);
-    try testing.expectEqual(@as(?u32, 248046), slot.stop_token);
+    try testing.expectEqual(@as(?u32, 248046), slot.stopToken());
     try testing.expectEqualStrings("spec", slot.stop_path);
     try testing.expectEqual(@as(u32, 1), slot.completion_tokens);
     try testing.expectEqualSlices(u32, &.{1510}, slot.out_buf.items);
 
     // A block that runs out of tokens without an EOS or the cap names no stop token.
-    slot.stop_token = null;
+    g.stop_token = null;
     slot.completion_tokens = 1;
-    gen.completion_tokens = 3;
-    try testing.expect(publishBlockTokens(&slot, &gen, &.{ 5, 6 }) == null);
-    try testing.expectEqual(@as(?u32, null), slot.stop_token);
+    g.completion_tokens = 3;
+    try testing.expect(publishBlockTokens(&slot, g, &.{ 5, 6 }) == null);
+    try testing.expectEqual(@as(?u32, null), slot.stopToken());
+}
+
+test "the planner's publish gap is the decode time charged to the slot between two publishes, whatever ran between its ticks" {
+    var gen: Generator = undefined;
+    gen.mtp_planner_owned = true;
+    gen.mtp_planner_max_gap_ms = 0;
+    var slot = Slot.initForTest(std.testing.io, std.testing.allocator, testSlotModel());
+    slot.decode_ns = 0;
+    plannerOutputClock(&slot, &gen);
+    slot.decode_ns += 40 * std.time.ns_per_ms;
+    plannerOutputClock(&slot, &gen);
+    try testing.expectEqual(@as(f32, 40), gen.mtp_planner_max_gap_ms);
+    // No tick of the slot's ended since: a second publish reads nothing, however long the loop spent elsewhere.
+    plannerOutputClock(&slot, &gen);
+    slot.decode_ns += 10 * std.time.ns_per_ms;
+    plannerOutputClock(&slot, &gen);
+    try testing.expectEqual(@as(f32, 40), gen.mtp_planner_max_gap_ms);
 }
 
 test "complete waits out an inference pass that still holds the slot" {
@@ -7171,29 +7183,6 @@ test "prefill pick: the loop runs the request with the fewest units left, one it
     slots[2].cancelled.store(true, .release);
     try testing.expectEqual(slots[2], pickPrefillSlot(&sch).?);
     try testing.expectEqualSlices(u32, &.{ 1, 1, 0 }, &.{ slots[0].prefill_passed, slots[1].prefill_passed, slots[2].prefill_passed });
-}
-
-test "planner clock: a publish gap the loop ran other work in reads zero, with no reset by hand" {
-    var cfg = ModelConfig{ .num_hidden_layers = 0 };
-    var model: LoadedModel = undefined;
-    model.config = &cfg;
-    model.handle = null;
-    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
-    var gen: Generator = undefined;
-    gen.timer = io_util.Stopwatch.init(testing.io);
-    gen.work_epoch = 4;
-    gen.mtp_planner_owned = false;
-    while (gen.timer.read() == 0) {}
-    // The stream last published at the timer's start, in this epoch: the gap is the time since.
-    slot.mtp_publish = .{ .at_ns = 0, .epoch = 4, .running = true };
-    plannerOutputClock(&slot, &gen);
-    try testing.expect(slot.mtp_publish_gap_ms > 0);
-    // A prefill chunk ran in between: that interval is not the stream's gap.
-    slot.mtp_publish = .{ .at_ns = 0, .epoch = 4, .running = true };
-    gen.enterEpoch(5);
-    plannerOutputClock(&slot, &gen);
-    try testing.expectEqual(@as(f32, 0), slot.mtp_publish_gap_ms);
-    try testing.expectEqual(@as(u64, 5), slot.mtp_publish.epoch);
 }
 
 test "prefillPhases aborts immediately on cancel in encode, plan, and retried restore" {

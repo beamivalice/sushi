@@ -933,6 +933,11 @@ pub fn mtpPlannerObserve(self: *Generator, observed: u32, accepted: u32) void {
     self.mtp_planner_spec_rounds += 1;
     self.mtp_hidden_stale = false;
     self.mtp_planner_recovery.observe(self.completion_tokens, self.mtp_planner_recovering);
+}
+
+/// This row's round was folded into the planner's cost table (`mtp_tick.observeGroupRound`): a calibration probe
+/// counts here and nowhere else, so a round whose sample was discarded leaves the row its probe.
+pub fn mtpPlannerProbeRecorded(self: *Generator) void {
     if (self.mtp_planner_probe and !self.mtp_planner_recovering) self.mtp_planner_probes +|= 1;
 }
 
@@ -1965,7 +1970,8 @@ test "mtpRoundEndObserve suppresses regime and price samples on the first round 
     try testing.expectEqual(@as(u32, 1), gen.mtp_regime.one_n);
     try testing.expectEqual(@as(u32, 1), gen.mtp_price.filled);
 
-    // The next round in the same epoch resumes observing cleanly.
+    // The next round in the same epoch resumes observing cleanly (wait one clock tick so lap() > 0).
+    while (gen.timer.read() == gen.mtp_regime_clock.at_ns) {}
     gen.enterEpoch(4);
     gen.mtpRoundEndObserve(2, 3, false, 2, false, 12.0);
     try testing.expectEqual(@as(u32, 2), gen.mtp_regime.one_n);
@@ -3069,11 +3075,15 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
     gen.mtpPlannerObserve(2, 1);
     try testing.expectEqual(@as(u16, 1), gen.mtp_planner_history.accepted[0]);
     try testing.expectEqual(@as(u16, 0), gen.mtp_planner_history.accepted[1]);
+    // The round's acceptance is observed whether or not its cost sample is recorded; the probe counts only there.
+    try testing.expectEqual(@as(u8, 0), gen.mtp_planner_probes);
+    gen.mtpPlannerProbeRecorded();
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_probes);
     try testing.expect(!gen.mtp_hidden_stale);
     gen.mtp_planner_recovering = true;
     gen.completion_tokens = 12;
     gen.mtpPlannerObserve(2, 2);
+    gen.mtpPlannerProbeRecorded();
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_probes);
     try testing.expectEqual(@as(u8, 1), gen.mtp_planner_recovery.rounds);
     try testing.expectEqual(@as(u32, 12), gen.mtp_planner_recovery.last_spec_tokens);
