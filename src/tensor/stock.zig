@@ -101,12 +101,14 @@ pub fn kernel(name: []const u8) Error!metal.Pipeline {
     errdefer gpa.free(owned);
     @memcpy(owned, name);
     if (registry.takeStock(name)) |p| {
+        errdefer p.release();
         core.preloadedPipeline(name, p);
         pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
         return p;
     }
     const t0 = core.nowNs();
     const p = try dev.pipelineOf(try lib(dev), owned);
+    errdefer p.release();
     core.madePipeline(name, t0, p);
     registry.record(.{ .kind = .stock, .function = name, .key = name });
     pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
@@ -125,16 +127,20 @@ pub fn kernelFlags(name: []const u8, hash: []const u8, flags: []const metal.Flag
     var buf: [512]u8 = undefined;
     const function = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.TensorShape;
     if (registry.takeStock(hash)) |p| {
+        errdefer p.release();
         core.preloadedPipeline(hash, p);
         const owned = gpa.dupe(u8, hash) catch return error.OutOfMemory;
+        errdefer gpa.free(owned);
         pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
         return p;
     }
     const t0 = core.nowNs();
     const p = try dev.pipelineOfFlags(try lib(dev), function, flags);
+    errdefer p.release();
     core.madePipeline(hash, t0, p);
     registry.record(.{ .kind = .stock_flags, .function = name, .key = hash, .flags = flags });
     const owned = gpa.dupe(u8, hash) catch return error.OutOfMemory;
+    errdefer gpa.free(owned);
     pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
     return p;
 }
@@ -151,16 +157,20 @@ pub fn kernelConstants(name: []const u8, hash: []const u8, flags: []const metal.
     var buf: [512]u8 = undefined;
     const function = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.TensorShape;
     if (registry.takeStock(hash)) |p| {
+        errdefer p.release();
         core.preloadedPipeline(hash, p);
         const owned = gpa.dupe(u8, hash) catch return error.OutOfMemory;
+        errdefer gpa.free(owned);
         pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
         return p;
     }
     const t0 = core.nowNs();
     const p = try dev.pipelineOfConstants(try lib(dev), function, flags, ints);
+    errdefer p.release();
     core.madePipeline(hash, t0, p);
     registry.record(.{ .kind = .stock_flags, .function = name, .key = hash, .flags = flags, .ints = ints });
     const owned = gpa.dupe(u8, hash) catch return error.OutOfMemory;
+    errdefer gpa.free(owned);
     pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
     return p;
 }
@@ -194,12 +204,13 @@ const rms_looped_limit = 4096;
 /// `fast::RMSNorm`: `x` scaled by `w / rms(x)` over the last axis.
 pub fn rmsNorm(x_in: *Tensor, w: *Tensor, eps: f32) Error!*Tensor {
     if (x_in.ndim == 0 or x_in.dtype != w.dtype) return error.TensorShape;
+    if (w.ndim > 1 or (w.ndim == 1 and w.shape[0] != x_in.shape[x_in.ndim - 1])) return error.TensorShape;
     const x = try ops.contiguous(x_in);
     defer core.release(x);
     const out = try core.fresh(x.dtype, x.dims());
     errdefer core.release(out);
+    if (x.size() == 0) return out;
     const axis: u32 = @intCast(x.shape[x.ndim - 1]);
-    if (axis == 0) return out;
     const rows = x.size() / axis;
     var buf: [64]u8 = undefined;
     const looped = axis > rms_looped_limit;
@@ -224,12 +235,14 @@ const ln_looped_limit = 6656;
 /// `LayerNorm::eval_gpu`: x, w and b in one dtype (w and b `[axis]` or 0-d, as `fast::layer_norm` passes them).
 pub fn layerNorm(x_in: *Tensor, w: *Tensor, b: *Tensor, eps: f32) Error!*Tensor {
     if (x_in.ndim == 0 or x_in.dtype != w.dtype or x_in.dtype != b.dtype) return error.TensorShape;
+    if (w.ndim > 1 or (w.ndim == 1 and w.shape[0] != x_in.shape[x_in.ndim - 1])) return error.TensorShape;
+    if (b.ndim > 1 or (b.ndim == 1 and b.shape[0] != x_in.shape[x_in.ndim - 1])) return error.TensorShape;
     const x = try ops.contiguous(x_in);
     defer core.release(x);
     const out = try core.fresh(x.dtype, x.dims());
     errdefer core.release(out);
+    if (x.size() == 0) return out;
     const axis: u32 = @intCast(x.shape[x.ndim - 1]);
-    if (axis == 0) return out;
     const rows = x.size() / axis;
     var buf: [64]u8 = undefined;
     const looped = axis > ln_looped_limit;
@@ -483,8 +496,10 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
     const t: usize = @intCast(in.shape[1]);
     const c: usize = @intCast(in.shape[2]);
     const k: usize = @intCast(w.shape[1]);
-    const span = dilation * (k - 1) + 1;
-    if (k == 0 or span > t) return error.TensorShape;
+    if (k == 0) return error.TensorShape;
+    const span_tail = std.math.mul(usize, dilation, k - 1) catch return error.TensorShape;
+    const span = std.math.add(usize, span_tail, 1) catch return error.TensorShape;
+    if (span > t) return error.TensorShape;
     const tout = t - span + 1;
     const out = try core.fresh(in.dtype, &.{ @intCast(n), @intCast(tout), @intCast(c) });
     errdefer core.release(out);
@@ -555,7 +570,8 @@ pub fn cType(d: Dtype) Error![]const u8 {
 /// Affine computes in the scales' dtype and casts to `out_type`; the float modes write `out_type`.
 pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group: usize, bits: usize, mode: QuantMode, global: ?*Tensor, out_type: Dtype) Error!*Tensor {
     if (global != null) return core.refusing("dequantize with global_scale (nvfp4) is not ported", error.TensorUnsupported);
-    if (w_in.dtype != .uint32 or w_in.ndim < 2 or scales_in.ndim != w_in.ndim or bits == 0 or group == 0) return error.TensorShape;
+    if (w_in.dtype != .uint32 or w_in.ndim < 2 or scales_in.ndim != w_in.ndim or group == 0) return error.TensorShape;
+    if (!(bits >= 2 and bits <= 6 or bits == 8)) return core.refusing("dequantize bits other than 2 to 6 and 8", error.TensorUnsupported);
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..w_in.ndim], w_in.dims());
     const last = w_in.ndim - 1;
@@ -676,10 +692,10 @@ pub fn unaryOf(comptime op: []const u8, comptime types: UnaryTypes, x_in: *Tenso
     errdefer core.release(out);
     const size = x.size();
     if (size == 0) return out;
-    if (size > std.math.maxInt(u32)) return core.refusing("a unary op over more than 2^32 elements", error.TensorUnsupported);
-    const type_name = try typeName(x.dtype);
     // `get_work_per_thread`: 8 bytes a thread from 65536 elements.
     const per_thread: usize = if (size < 1 << 16) 1 else @max(1, 8 / core.itemSize(x.dtype));
+    if (size > std.math.maxInt(u32) - per_thread) return core.refusing("a unary op over more than 2^32 elements", error.TensorUnsupported);
+    const type_name = try typeName(x.dtype);
     var buf: [64]u8 = undefined;
     const k = try kernel(try named(&buf, "{s}_" ++ op ++ "{s}{s}", .{ if (per_thread > 1) "vn" else "v", type_name, type_name }));
     // Until the load seals the pipelines, the other size's kernel is made with it: a request's length picks it.
@@ -689,7 +705,7 @@ pub fn unaryOf(comptime op: []const u8, comptime types: UnaryTypes, x_in: *Tenso
     p.pipeline(k);
     core.bind(p, x, 0);
     core.bindOut(p, out, 1);
-    p.constant(@as(c_int, @intCast(size)), 2);
+    p.constant(@as(u32, @intCast(size)), 2);
     core.dispatch(p, .{ .x = threads }, .{ .x = @min(k.max_threads, threads) });
     return out;
 }
@@ -716,7 +732,6 @@ pub fn binaryOf(comptime op: []const u8, comptime types: UnaryTypes, a: *Tensor,
     errdefer core.release(out);
     const size = out.size();
     if (size == 0) return out;
-    if (size > std.math.maxInt(u32)) return core.refusing("a binary op over more than 2^32 elements", error.TensorUnsupported);
     const kind: []const u8 = if (a.size() == 1 and b.size() == 1)
         "ss"
     else if (a.size() == 1 and b.rowContiguous() and b.size() == size)
@@ -730,6 +745,7 @@ pub fn binaryOf(comptime op: []const u8, comptime types: UnaryTypes, a: *Tensor,
     const flat = !std.mem.eql(u8, kind, "ss");
     // Eight bytes of a row per thread once it is wide, as `get_work_per_thread`.
     const per_thread: usize = if (flat and size >= 1 << 16) @max(1, 8 / core.itemSize(a.dtype)) else 1;
+    if (size > std.math.maxInt(u32) - per_thread) return core.refusing("a binary op over more than 2^32 elements", error.TensorUnsupported);
     var buf: [96]u8 = undefined;
     const k = try kernel(try named(&buf, "{s}{s}_" ++ op ++ "{s}", .{ kind, if (flat and per_thread > 1) "n" else "", try typeName(a.dtype) }));
     if (!core.sealed and flat) _ = kernel(try named(&buf, "{s}{s}_" ++ op ++ "{s}", .{ kind, if (per_thread > 1) "" else "n", try typeName(a.dtype) })) catch {};
@@ -4225,4 +4241,397 @@ test "stock metallib: folded ops_all FC resolution, key disjointness, PSO occupa
         try testing.expectEqual(late_before, core.pipelines_late);
         try testing.expectEqual(preloaded_before + 8, core.pipelines_preloaded);
     }
+}
+
+test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and shared fc_filter boundary checks" {
+    try @import("../mlx.zig").requireGpu();
+    const dev = try metal.device();
+    const l = try lib(dev);
+    const catalog = @import("../metallib_catalog.zig");
+    const exl3_mod = @import("metallib_exl3.zig");
+    const has_nax = @import("sushi_exl3").device.current().has(.matrix_g17);
+    var res: catalog.Resolved = undefined;
+
+    // 1. tg_caps.topk (32 vs 33) on sushi_exl3_down_reduce.
+    const red_ins = [_]catalog.RuntimeInput{
+        .{ .name = "inner", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "slots", .dtype = .int32 },
+        .{ .name = "sc", .dtype = .float32 },
+    };
+    const red_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ODIM", .value = .{ .int = 512 } },
+        .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var red_bad = red_ok;
+    red_bad[2] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk + 1 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
+    red_bad[2] = .{ .name = "TOPK", .value = .{ .int = 0 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_down_reduce", &red_ins, &.{.bfloat16}, &red_bad, &res));
+
+    // 2. tg_caps.topk_fused (31 vs 32) on sushi_exl3_down_reduce_fused_shared.
+    const redf_ins = [_]catalog.RuntimeInput{
+        .{ .name = "inner", .dtype = .float16 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "slots", .dtype = .uint32 },
+        .{ .name = "sc", .dtype = .float32 },
+        .{ .name = "s_inner", .dtype = .float16 },
+        .{ .name = "s_svh", .dtype = .float16 },
+        .{ .name = "unit", .dtype = .float32 },
+    };
+    const redf_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ODIM", .value = .{ .int = 512 } },
+        .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused } },
+        .{ .name = "S_DOWN_NSPLIT", .value = .{ .int = 1 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var redf_bad = redf_ok;
+    redf_bad[3] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused + 1 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_bad, &res));
+
+    // 3. tg_caps.experts (512 vs 513) on sushi_exl3_gpu_windows.
+    const win_ins = [_]catalog.RuntimeInput{
+        .{ .name = "eids", .dtype = .uint32 },
+        .{ .name = "order", .dtype = .int32 },
+        .{ .name = "count", .dtype = .uint32 },
+    };
+    const win_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "WIN", .value = .{ .int = 32 } },
+        .{ .name = "EXPERTS", .value = .{ .int = exl3_mod.tg_caps.experts } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var win_bad = win_ok;
+    win_bad[1] = .{ .name = "EXPERTS", .value = .{ .int = exl3_mod.tg_caps.experts + 1 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_gpu_windows", &win_ins, &.{ .uint32, .uint32, .uint32 }, &win_bad, &res));
+
+    // 4. tg_caps.pair_prepared (2 * (IDIM / NSPLIT) <= 7680 & KSPAN % 128 == 0) on sushi_exl3_pair_gemv.
+    const pg_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "suhg", .dtype = .float16 },
+        .{ .name = "suhu", .dtype = .float16 },
+        .{ .name = "tg", .dtype = .uint16 },
+        .{ .name = "tu", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+    };
+    const pg_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 64 } },
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "IDIM", .value = .{ .int = 7680 } },
+        .{ .name = "ODIM", .value = .{ .int = 256 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+        .{ .name = "TOPK", .value = .{ .int = 8 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var pg_t = pg_ok;
+    pg_t[2] = .{ .name = "IDIM", .value = .{ .int = 8192 } };
+    pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 2 } }; // 2 * 4096 = 8192 > 7680
+    try testing.expect(!catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
+    pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 4 } }; // 2 * 2048 = 4096 <= 7680
+    try testing.expect(catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
+    pg_t[2] = .{ .name = "IDIM", .value = .{ .int = 384 } };
+    pg_t[4] = .{ .name = "NSPLIT", .value = .{ .int = 2 } }; // KSPAN = 192 % 128 != 0
+    try testing.expect(!catalog.resolve("sushi_exl3_pair_gemv", &pg_ins, &.{ .float32, .float32 }, &pg_t, &res));
+
+    // 5. tg_caps.down_prepared (4096 vs 4224) on sushi_exl3_down_prepared.
+    const dp_ins = [_]catalog.RuntimeInput{
+        .{ .name = "middle", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "slots", .dtype = .uint32 },
+    };
+    const dp_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 64 } },
+        .{ .name = "OTPT", .value = .{ .int = 2 } },
+        .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.down_prepared } },
+        .{ .name = "ODIM", .value = .{ .int = 256 } },
+        .{ .name = "FUNNEL", .value = .{ .int = 1 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_down_prepared", &dp_ins, &.{.float16}, &dp_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var dp_bad = dp_ok;
+    dp_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.down_prepared + 128 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_down_prepared", &dp_ins, &.{.float16}, &dp_bad, &res));
+
+    // 6. tg_caps.clamped_mid_prepared (8192 vs 8320) + int32 slots on sushi_exl3_clamped_middle_down.
+    const cmd_ins = [_]catalog.RuntimeInput{
+        .{ .name = "ig", .dtype = .float16 },
+        .{ .name = "iu", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "svhg", .dtype = .float16 },
+        .{ .name = "svhu", .dtype = .float16 },
+        .{ .name = "suhd", .dtype = .float16 },
+        .{ .name = "slots", .dtype = .int32 },
+    };
+    const cmd_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 64 } },
+        .{ .name = "OTPT", .value = .{ .int = 4 } },
+        .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.clamped_mid_prepared } },
+        .{ .name = "ODIM", .value = .{ .int = 256 } },
+        .{ .name = "CLAMP_LIMIT", .value = .{ .int = 7 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var cmd_bad = cmd_ok;
+    cmd_bad[2] = .{ .name = "IDIM", .value = .{ .int = exl3_mod.tg_caps.clamped_mid_prepared + 128 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_clamped_middle_down", &cmd_ins, &.{.float16}, &cmd_bad, &res));
+
+    // 7. tg_caps.rms_fin (4096 vs 4224), rms_kfin (2048 vs 2176), expand_hc (8 vs 9).
+    const rms_ins = [_]catalog.RuntimeInput{
+        .{ .name = "part", .dtype = .float32 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "eps", .dtype = .float32 },
+    };
+    const rms_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ODIM", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+        .{ .name = "ROWS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "NORM", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+        .{ .name = "SB1", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+        .{ .name = "SB2", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+        .{ .name = "SB3", .value = .{ .int = exl3_mod.tg_caps.rms_fin } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var rms_bad = rms_ok;
+    rms_bad[4] = .{ .name = "NORM", .value = .{ .int = exl3_mod.tg_caps.rms_fin + 128 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_rms", &rms_ins, &.{.bfloat16}, &rms_bad, &res));
+
+    const ring_ins = [_]catalog.RuntimeInput{
+        .{ .name = "part", .dtype = .float32 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "w", .dtype = .bfloat16 },
+        .{ .name = "eps", .dtype = .float32 },
+        .{ .name = "kw", .dtype = .bfloat16 },
+        .{ .name = "freqs", .dtype = .float32 },
+        .{ .name = "pos", .dtype = .int32 },
+        .{ .name = "ring", .dtype = .bfloat16 },
+    };
+    const ring_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ODIM", .value = .{ .int = 4096 } },
+        .{ .name = "ROWS", .value = .{ .int = 1 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "NORM", .value = .{ .int = 2048 } },
+        .{ .name = "KV_D", .value = .{ .int = exl3_mod.tg_caps.rms_kfin } },
+        .{ .name = "RD", .value = .{ .int = 64 } },
+        .{ .name = "QAT", .value = .{ .int = 2048 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var ring_bad = ring_ok;
+    ring_bad[5] = .{ .name = "KV_D", .value = .{ .int = exl3_mod.tg_caps.rms_kfin + 128 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_rms_ring", &ring_ins, &.{ .bfloat16, .bfloat16 }, &ring_bad, &res));
+
+    const exp_ins = [_]catalog.RuntimeInput{
+        .{ .name = "part", .dtype = .float32 },
+        .{ .name = "svh", .dtype = .float16 },
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "post", .dtype = .float32 },
+        .{ .name = "comb", .dtype = .float32 },
+    };
+    const exp_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "ODIM", .value = .{ .int = 512 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 1 } },
+        .{ .name = "HC", .value = .{ .int = exl3_mod.tg_caps.expand_hc } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var exp_bad = exp_ok;
+    exp_bad[3] = .{ .name = "HC", .value = .{ .int = exl3_mod.tg_caps.expand_hc + 1 } };
+    try testing.expect(!catalog.resolve("sushi_exl3_rows_finish_expand", &exp_ins, &.{.bfloat16}, &exp_bad, &res));
+
+    // 8. Bare sushi_exl3_rg_mid binds FC_I41=0 + accepts int32 slots; negative clamp & _clamp on non-down are refused.
+    const rg_mid_ins = [_]catalog.RuntimeInput{
+        .{ .name = "ig", .dtype = .float32 },
+        .{ .name = "iu", .dtype = .float32 },
+        .{ .name = "svhg", .dtype = .float16 },
+        .{ .name = "svhu", .dtype = .float16 },
+        .{ .name = "suhd", .dtype = .float16 },
+        .{ .name = "slots", .dtype = .int32 },
+    };
+    const rg_mid_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "IDIM", .value = .{ .int = 256 } },
+        .{ .name = "NSPLIT", .value = .{ .int = 2 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_rg_mid", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    var saw_clamp0 = false;
+    for (res.ints[0..res.n_ints]) |fc| {
+        if (fc.index == 41 and fc.value == 0) saw_clamp0 = true;
+    }
+    try testing.expect(saw_clamp0);
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    try testing.expect(!catalog.resolve("sushi_exl3_rg_mid_clamp-1", &rg_mid_ins, &.{.float16}, &rg_mid_targs, &res));
+    try testing.expect(!catalog.resolve("sushi_exl3_rg_pair_mul1_w15_32x0_64x0_clamp7_tm", &pg_ins, &.{ .float32, .float32 }, &pg_ok, &res));
+    try testing.expect(!catalog.resolve("sushi_rg_fold_down_mul1_w15_32x0_64x0_logit", &dp_ins, &.{ .float16, .bfloat16 }, &dp_ok, &res));
+
+    // 9. sushi_exl3_k4_gemm_sorted accepts int32 eids via idxSlot.
+    const gs_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .float16 },
+        .{ .name = "trellis", .dtype = .uint16 },
+        .{ .name = "eids", .dtype = .int32 },
+        .{ .name = "wstarts", .dtype = .uint32 },
+        .{ .name = "wnlive", .dtype = .uint32 },
+    };
+    const gs_targs = [_]catalog.RuntimeTarg{
+        .{ .name = "NHW", .value = .{ .int = 64 } },
+        .{ .name = "IDIM", .value = .{ .int = 256 } },
+        .{ .name = "ODIM", .value = .{ .int = 256 } },
+        .{ .name = "WIN", .value = .{ .int = 32 } },
+    };
+    try testing.expect(catalog.resolve("sushi_exl3_k4_gemm_sorted", &gs_ins, &.{.float16}, &gs_targs, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+
+    // 10. sushi_exl3_rows_nax_thru_counted_rms enforces ROWS * CHUNK <= 4096 and ODIM <= 4096.
+    if (has_nax) {
+        const cnt_rms_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = .float32 },
+            .{ .name = "trellis", .dtype = .uint16 },
+            .{ .name = "suh", .dtype = .float16 },
+            .{ .name = "svh", .dtype = .float16 },
+            .{ .name = "w", .dtype = .bfloat16 },
+            .{ .name = "eps", .dtype = .float32 },
+        };
+        const cnt_rms_ok = [_]catalog.RuntimeTarg{
+            .{ .name = "NHW", .value = .{ .int = 64 } },
+            .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
+            .{ .name = "KPH", .value = .{ .int = 1 } },
+            .{ .name = "UNR", .value = .{ .int = 2 } },
+            .{ .name = "IDIM", .value = .{ .int = 1024 } },
+            .{ .name = "ODIM", .value = .{ .int = 4096 } },
+            .{ .name = "ROWS", .value = .{ .int = 8 } },
+            .{ .name = "GROUPS", .value = .{ .int = 1 } },
+            .{ .name = "TGRP", .value = .{ .int = 4 } },
+            .{ .name = "NSPLIT", .value = .{ .int = 4 } },
+            .{ .name = "CHUNK", .value = .{ .int = 512 } }, // 8 * 512 == 4096
+            .{ .name = "FOLD", .value = .{ .int = 0 } },
+            .{ .name = "R32", .value = .{ .int = 1 } },
+            .{ .name = "SW", .value = .{ .int = 1 } },
+            .{ .name = "SB1", .value = .{ .int = 4096 } },
+            .{ .name = "SB2", .value = .{ .int = 4096 } },
+            .{ .name = "SB3", .value = .{ .int = 4096 } },
+        };
+        try testing.expect(catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_ok, &res));
+        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+        var cnt_rms_bad = cnt_rms_ok;
+        cnt_rms_bad[10] = .{ .name = "CHUNK", .value = .{ .int = 640 } }; // 8 * 640 = 5120 > 4096
+        try testing.expect(!catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
+        cnt_rms_bad = cnt_rms_ok;
+        cnt_rms_bad[5] = .{ .name = "ODIM", .value = .{ .int = 4224 } }; // > 4096
+        try testing.expect(!catalog.resolve("sushi_exl3_rows_nax_thru_counted_rms", &cnt_rms_ins, &.{ .float32, .float32, .uint32 }, &cnt_rms_bad, &res));
+    }
+
+    // 11. sushi_group_splitk_accum resolves and compiles PSO for all float output dtypes (f32/f16/bf16).
+    const gacc_ins = [_]catalog.RuntimeInput{.{ .name = "parts", .dtype = .float32 }};
+    for ([_]@import("metallib_spec.zig").Dtype{ .float32, .float16, .bfloat16 }) |dt| {
+        const gacc_targs = [_]catalog.RuntimeTarg{
+            .{ .name = "PARTS", .value = .{ .int = 4 } },
+            .{ .name = "MN", .value = .{ .int = 256 } },
+            .{ .name = "OUT_T", .value = .{ .dtype = dt } },
+        };
+        try testing.expect(catalog.resolve("sushi_group_splitk_accum", &gacc_ins, &.{dt}, &gacc_targs, &res));
+        try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    }
+
+    // 12. Shared fc_filter guards: vqmm_ks K_PARTS <= 8, vqmm_nax BITS in {4,5,6,8} & KCONST%GS==0, and non-panicking invalid BITS/NPT.
+    const vq_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w_q", .dtype = .uint32 },
+        .{ .name = "scales", .dtype = .bfloat16 },
+        .{ .name = "biases", .dtype = .bfloat16 },
+        .{ .name = "K_size", .dtype = .int32, .scalar = true },
+        .{ .name = "N_size", .dtype = .int32, .scalar = true },
+    };
+    const vq_ok = [_]catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 4 } },
+        .{ .name = "K_PARTS", .value = .{ .int = 8 } },
+    };
+    try testing.expect(catalog.resolve("sushi_vqmm_ks_m2_n4", &vq_ins, &.{.bfloat16}, &vq_ok, &res));
+    try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
+    var vq_bad = vq_ok;
+    vq_bad[3] = .{ .name = "K_PARTS", .value = .{ .int = 9 } };
+    try testing.expect(!catalog.resolve("sushi_vqmm_ks_m2_n4", &vq_ins, &.{.bfloat16}, &vq_bad, &res));
+    vq_bad = vq_ok;
+    vq_bad[2] = .{ .name = "BITS", .value = .{ .int = 3 } };
+    try testing.expect(!catalog.resolve("sushi_vqmm_ks_m2_n4", &vq_ins, &.{.bfloat16}, &vq_bad, &res));
+
+    if (has_nax) {
+        const vn_ins = [_]catalog.RuntimeInput{
+            .{ .name = "x", .dtype = .bfloat16 },
+            .{ .name = "w_q", .dtype = .uint32 },
+            .{ .name = "scales", .dtype = .bfloat16 },
+            .{ .name = "biases", .dtype = .bfloat16 },
+            .{ .name = "N_size", .dtype = .int32, .scalar = true },
+        };
+        for ([_]i32{ 4, 5, 6, 8 }) |bits| {
+            const vn_ok = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "GS", .value = .{ .int = 64 } },
+                .{ .name = "BITS", .value = .{ .int = bits } },
+                .{ .name = "KCONST", .value = .{ .int = 256 } },
+            };
+            try testing.expect(catalog.resolve("sushi_vqmm_nax_m16", &vn_ins, &.{.bfloat16}, &vn_ok, &res));
+        }
+        for ([_][3]i32{ .{ 64, 3, 256 }, .{ 64, 4, 200 }, .{ 0, 4, 256 } }) |bad| {
+            const vn_bad = [_]catalog.RuntimeTarg{
+                .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+                .{ .name = "GS", .value = .{ .int = bad[0] } },
+                .{ .name = "BITS", .value = .{ .int = bad[1] } },
+                .{ .name = "KCONST", .value = .{ .int = bad[2] } },
+            };
+            try testing.expect(!catalog.resolve("sushi_vqmm_nax_m16", &vn_ins, &.{.bfloat16}, &vn_bad, &res));
+        }
+    }
+
+    // Invalid BITS=0 and NPT=0 must return false cleanly without panicking in ReleaseSafe.
+    const gq_ins = [_]catalog.RuntimeInput{
+        .{ .name = "x", .dtype = .bfloat16 },
+        .{ .name = "w_q", .dtype = .uint32 },
+        .{ .name = "scales", .dtype = .bfloat16 },
+        .{ .name = "biases", .dtype = .bfloat16 },
+        .{ .name = "inds", .dtype = .uint32 },
+        .{ .name = "scores", .dtype = .bfloat16 },
+        .{ .name = "K_size", .dtype = .int32, .scalar = true },
+        .{ .name = "N_size", .dtype = .int32, .scalar = true },
+    };
+    const gq_bad0 = [_]catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "GS", .value = .{ .int = 64 } },
+        .{ .name = "BITS", .value = .{ .int = 0 } },
+        .{ .name = "TOPK", .value = .{ .int = 8 } },
+        .{ .name = "ROWS", .value = .{ .int = 4 } },
+        .{ .name = "LPR", .value = .{ .int = 8 } },
+        .{ .name = "KP", .value = .{ .int = 256 } },
+    };
+    try testing.expect(!catalog.resolve("sushi_moe_gather_qmv_downred", &gq_ins, &.{.bfloat16}, &gq_bad0, &res));
+
+    const bdr_ins = [_]catalog.RuntimeInput{
+        .{ .name = "h", .dtype = .bfloat16 },
+        .{ .name = "down", .dtype = .bfloat16 },
+        .{ .name = "slots", .dtype = .int32 },
+        .{ .name = "weights", .dtype = .float32 },
+    };
+    const bdr_bad0 = [_]catalog.RuntimeTarg{
+        .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "TOPK", .value = .{ .int = 8 } },
+        .{ .name = "NDIM", .value = .{ .int = 2560 } },
+        .{ .name = "KDIM", .value = .{ .int = 640 } },
+        .{ .name = "LPR", .value = .{ .int = 8 } },
+        .{ .name = "NPT", .value = .{ .int = 0 } },
+        .{ .name = "SSG", .value = .{ .int = 4 } },
+        .{ .name = "STAGE", .value = .{ .int = 1 } },
+    };
+    try testing.expect(!catalog.resolve("sushi_expert_bf16_down_reduce", &bdr_ins, &.{.bfloat16}, &bdr_bad0, &res));
 }

@@ -45,6 +45,74 @@ const RuntimeInput = custom.RuntimeInput;
 const RuntimeTarg = custom.RuntimeTarg;
 const Resolved = custom.Resolved;
 
+// ── Threadgroup / Register Buffer Capacities (Single Source of Truth for Codegen + Runtime FC Guards) ──
+
+/// Fixed capacities substituted into Metal threadgroup/register arrays when template dimensions
+/// are folded into `[[function_constant]]`s. Both build-time MSL rewriting (`fcCleanSource`,
+/// `srcClampedMidDown`, `transformRowsSource`) and runtime `fc_filter` checks read exclusively
+/// from this table so no kernel can silently overflow threadgroup SRAM.
+pub const tg_caps = struct {
+    pub const topk: i32 = 32;
+    pub const topk_fused: i32 = 31;
+    pub const experts: i32 = 512;
+    pub const pair_prepared: i32 = 7680;
+    pub const down_prepared: i32 = 4096;
+    pub const clamped_mid_prepared: i32 = 8192;
+    pub const rows_prep_halves: i32 = 4096; // PREP_F = 2048 float32 = 4096 half
+    pub const rms_fin: i32 = 4096;
+    pub const rms_kfin: i32 = 2048;
+    pub const expand_hc: i32 = 8;
+};
+
+fn capTopk(targs: []const RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    return topk >= 1 and topk <= tg_caps.topk;
+}
+
+fn capTopkFused(targs: []const RuntimeTarg) bool {
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    return topk >= 1 and topk <= tg_caps.topk_fused;
+}
+
+fn capExperts(targs: []const RuntimeTarg) bool {
+    const experts = findIntTarg(targs, "EXPERTS") orelse return false;
+    return experts >= 1 and experts <= tg_caps.experts;
+}
+
+fn capPairPrepared(targs: []const RuntimeTarg) bool {
+    const idim = findIntTarg(targs, "IDIM") orelse return false;
+    const nsplit = findIntTarg(targs, "NSPLIT") orelse return false;
+    if (idim <= 0 or nsplit <= 0 or @rem(idim, nsplit) != 0) return false;
+    const kspan = @divExact(@as(i64, idim), @as(i64, nsplit));
+    return @rem(kspan, 128) == 0 and 2 * kspan <= tg_caps.pair_prepared;
+}
+
+fn capDownPrepared(targs: []const RuntimeTarg) bool {
+    const idim = findIntTarg(targs, "IDIM") orelse return false;
+    return idim > 0 and idim <= tg_caps.down_prepared;
+}
+
+fn capClampedMidDown(targs: []const RuntimeTarg) bool {
+    const idim = findIntTarg(targs, "IDIM") orelse return false;
+    return idim > 0 and idim <= tg_caps.clamped_mid_prepared;
+}
+
+fn capRmsNorm(targs: []const RuntimeTarg) bool {
+    const norm = findIntTarg(targs, "NORM") orelse return false;
+    return norm >= 1 and norm <= tg_caps.rms_fin;
+}
+
+fn capRmsRing(targs: []const RuntimeTarg) bool {
+    const norm = findIntTarg(targs, "NORM") orelse return false;
+    const kv_d = findIntTarg(targs, "KV_D") orelse return false;
+    return norm >= 1 and norm <= tg_caps.rms_fin and kv_d >= 1 and kv_d <= tg_caps.rms_kfin;
+}
+
+fn capExpandHc(targs: []const RuntimeTarg) bool {
+    const hc = findIntTarg(targs, "HC") orelse return false;
+    return hc >= 1 and hc <= tg_caps.expand_hc;
+}
+
 // ── Reserved EXL3 Function-Constant Slot Indices (disjoint from kernel param FCs 0..33, 48..59) ──
 
 const fc_b_mode: u32 = 34; // Part B SIMD mode: 0=lane, 1=one, 2=shared_rows(2), 3=shared_rows(3)
@@ -1048,9 +1116,9 @@ fn fcSingleRateNhw(a: std.mem.Allocator, base: []const u8) ![]u8 {
 fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     var s = try a.dupe(u8, base);
     s = try replaceOptAlloc(a, s, "if constexpr (CLAMP_LIMIT > 0) {", "if (CLAMP_LIMIT > 0) {");
-    s = try replaceOptAlloc(a, s, "threadgroup float vals[uint(TOPK) * 128u];", "threadgroup float vals[32u * 128u];");
-    s = try replaceOptAlloc(a, s, "threadgroup float vals[(uint(TOPK) + 1u) * 128u];", "threadgroup float vals[32u * 128u];");
-    s = try replaceOptAlloc(a, s, "threadgroup uint counts[uint(EXPERTS)];", "threadgroup uint counts[512u];");
+    s = try replaceOptAlloc(a, s, "threadgroup float vals[uint(TOPK) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk}));
+    s = try replaceOptAlloc(a, s, "threadgroup float vals[(uint(TOPK) + 1u) * 128u];", std.fmt.comptimePrint("threadgroup float vals[{d}u * 128u];", .{tg_caps.topk_fused + 1}));
+    s = try replaceOptAlloc(a, s, "threadgroup uint counts[uint(EXPERTS)];", std.fmt.comptimePrint("threadgroup uint counts[{d}u];", .{tg_caps.experts}));
     s = try replaceOptAlloc(a, s, "constexpr uint IT = uint(IDIM) / TILE;", "const uint IT = uint(IDIM) / TILE;");
     s = try replaceOptAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
     s = try replaceOptAlloc(a, s, "constexpr uint OT = uint(ODIM) / 16u;", "const uint OT = uint(ODIM) / 16u;");
@@ -1058,18 +1126,18 @@ fn fcCleanSource(a: std.mem.Allocator, base: []const u8) ![]u8 {
     s = try replaceOptAlloc(a, s, "constexpr uint KSPAN = uint(IDIM) / uint(NSPLIT);", "const uint KSPAN = uint(IDIM) / uint(NSPLIT);");
     s = try replaceOptAlloc(a, s, "constexpr uint NW = (uint(NSLOTS) + 31u) / 32u;", "const uint NW = (uint(NSLOTS) + 31u) / 32u;");
     s = try replaceOptAlloc(a, s, "constexpr uint CHUNK_FIT = (4096u / uint(GROUP)) / 128u * 128u;\nconstexpr uint CHUNK = CHUNK_FIT < KSPAN ? CHUNK_FIT : KSPAN;", "const uint CHUNK_FIT = (4096u / uint(GROUP)) / 128u * 128u;\nconst uint CHUNK = CHUNK_FIT < KSPAN ? CHUNK_FIT : KSPAN;");
-    s = try replaceOptAlloc(a, s, "threadgroup half prepared[uint(GROUP) * CHUNK];", "threadgroup half prepared[4096];");
-    s = try replaceOptAlloc(a, s, "threadgroup half prepared[2u * KSPAN];", "threadgroup half prepared[7680];");
-    s = try replaceOptAlloc(a, s, "threadgroup half prepared[uint(IDIM)];", "threadgroup half prepared[4096];");
+    s = try replaceOptAlloc(a, s, "threadgroup half prepared[uint(GROUP) * CHUNK];", std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{tg_caps.down_prepared}));
+    s = try replaceOptAlloc(a, s, "threadgroup half prepared[2u * KSPAN];", std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{tg_caps.pair_prepared}));
+    s = try replaceOptAlloc(a, s, "threadgroup half prepared[uint(IDIM)];", std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{tg_caps.down_prepared}));
     s = try replaceOptAlloc(a, s, "threadgroup float partial[SERIAL_REDUCTION?1024:2048];", "threadgroup float partial[2048];");
     s = try replaceOptAlloc(a, s, "threadgroup float partial[SERIAL_REDUCTION?1024:3072];", "threadgroup float partial[3072];");
     s = try replaceOptAlloc(a, s, "if constexpr(SERIAL_REDUCTION)", "if (SERIAL_REDUCTION)");
-    s = try replaceOptAlloc(a, s, "threadgroup float fin[NORM];", "threadgroup float fin[4096];");
-    s = try replaceOptAlloc(a, s, "threadgroup float kfin[KV_D];", "threadgroup float kfin[2048];");
+    s = try replaceOptAlloc(a, s, "threadgroup float fin[NORM];", std.fmt.comptimePrint("threadgroup float fin[{d}];", .{tg_caps.rms_fin}));
+    s = try replaceOptAlloc(a, s, "threadgroup float kfin[KV_D];", std.fmt.comptimePrint("threadgroup float kfin[{d}];", .{tg_caps.rms_kfin}));
     s = try replaceOptAlloc(a, s, "constexpr uint U = uint(KV_D) * sizeof(OutT) / 16u;", "const uint U = uint(KV_D) * sizeof(OutT) / 16u;");
     s = try replaceOptAlloc(a, s, "constexpr uint Q_SGS = uint(NORM) / 128u;", "const uint Q_SGS = uint(NORM) / 128u;");
     s = try replaceOptAlloc(a, s, "constexpr uint KHEAD = uint(KV_D - RD);", "const uint KHEAD = uint(KV_D - RD);");
-    s = try replaceOptAlloc(a, s, "float sv[HC];", "float sv[8];");
+    s = try replaceOptAlloc(a, s, "float sv[HC];", std.fmt.comptimePrint("float sv[{d}];", .{tg_caps.expand_hc}));
     return s;
 }
 
@@ -1104,7 +1172,7 @@ fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool, is_
     s = try replaceOnceAlloc(a, s, "constexpr uint OT = uint(ODIM) / TILE;", "const uint OT = uint(ODIM) / TILE;");
     s = try replaceOnceAlloc(a, s, "constexpr uint KT = uint(IDIM) / uint(NSPLIT) / TILE;", "const uint KT = uint(IDIM) / uint(NSPLIT) / TILE;");
     s = try replaceOnceAlloc(a, s, "constexpr uint CT = uint(CHUNK) / TILE;", "const uint CT = uint(CHUNK) / TILE;");
-    s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", "constexpr uint PREP_F = 2048u;");
+    s = try replaceOnceAlloc(a, s, "constexpr uint PREP_F = uint(ROWS) * uint(CHUNK) / 2u;", std.fmt.comptimePrint("constexpr uint PREP_F = {d}u;", .{@divExact(tg_caps.rows_prep_halves, 2)}));
     s = try replaceAllAlloc(a, s, "if constexpr (GROUPS > 1) {", "if (GROUPS > 1) {");
     s = try replaceOnceAlloc(a, s, "if constexpr (uint(SB1) < uint(ODIM)) {", "if (uint(SB1) < uint(ODIM)) {");
     s = try replaceOptAlloc(a, s, "static_assert(GROUPS == 1, \"a launch that reads partials has one bank\");", "");
@@ -1598,8 +1666,13 @@ fn srcFzPrefillMid(a: std.mem.Allocator, _: usize) ![]const u8 {
 
 fn srcClampedMidDown(a: std.mem.Allocator, _: usize) ![]const u8 {
     var s = try fcCleanSource(a, kernels.CLAMPED_MIDDLE_DOWN_SOURCE);
-    // Clamped middle down allows IDIM up to 8192 (`expert_exl3_kernels.zig:7940`).
-    s = try replaceOnceAlloc(a, s, "threadgroup half prepared[4096];", "threadgroup half prepared[8192];");
+    // Clamped middle down allows IDIM up to `tg_caps.clamped_mid_prepared` (`expert_exl3_kernels.zig:7940`).
+    s = try replaceOnceAlloc(
+        a,
+        s,
+        std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{tg_caps.down_prepared}),
+        std.fmt.comptimePrint("threadgroup half prepared[{d}];", .{tg_caps.clamped_mid_prepared}),
+    );
     return fcSingleRateNhw(a, s);
 }
 
@@ -1991,7 +2064,7 @@ const static_simd_specs = [_]KernelSpec{
     .{
         .name = "sushi_exl3_rg_mid",
         .source_fn = custom.codegenFn(srcRgMid),
-        .inputs = &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) },
+        .inputs = &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), idxSlot("slots") },
         .outputs = &.{outSlot("prepared", fix(.float16))},
         .params = &.{ fcInt("IDIM"), fcInt("NSPLIT") },
     },
@@ -2009,6 +2082,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), idxSlot("slots"), inSlot("sc", par("SC")) },
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("TOPK") },
+        .fc_filter = capTopk,
     },
     .{
         .name = "sushi_exl3_down_reduce_shared",
@@ -2017,6 +2091,7 @@ const static_simd_specs = [_]KernelSpec{
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("TOPK") },
         .filter = sameOrBfFilter,
+        .fc_filter = capTopk,
     },
     .{
         .name = "sushi_exl3_down_reduce_shared_lead",
@@ -2025,6 +2100,7 @@ const static_simd_specs = [_]KernelSpec{
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "SH", .kind = .io_dtype, .dtypes = &floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("TOPK") },
         .filter = sameOrBfFilter,
+        .fc_filter = capTopk,
     },
     .{
         .name = "sushi_exl3_down_reduce_gated_shared",
@@ -2032,6 +2108,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), idxSlot("slots"), inSlot("sc", par("SC")), inSlot("shared", par("T")), inSlot("gate", par("T")) },
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("TOPK") },
+        .fc_filter = capTopk,
     },
     .{
         .name = "sushi_exl3_sorted_inverse_reduce",
@@ -2039,6 +2116,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("inverse", fix(.uint32)), inSlot("svh", fix(.float16)), idxSlot("slots"), inSlot("sc", par("SC")) },
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("TOPK") },
+        .fc_filter = capTopk,
     },
     .{
         .name = "sushi_exl3_down_reduce_shared_trellis",
@@ -2047,6 +2125,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("sc", par("SC")), inSlot("spart", fix(.float32)), inSlot("ssvh", fix(.float16)), inSlot("gate", par("T")) },
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 }, .{ .name = "SC", .kind = .io_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("TOPK"), fcInt("SNSPLIT") },
+        .fc_filter = capTopk,
     },
     .{
         .name = "sushi_exl3_down_reduce_fused_shared",
@@ -2054,6 +2133,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("sc", fix(.float32)), inSlot("s_inner", par("SI")), inSlot("s_svh", fix(.float16)), inSlot("unit", fix(.float32)) },
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "SI", .kind = .io_dtype, .dtypes = &.{ .float16, .float32 } }, fcInt("ODIM"), fcInt("TOPK"), fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = capTopkFused,
     },
     .{
         .name = "sushi_exl3_down_reduce_fused_shared_redo",
@@ -2061,6 +2141,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("part", fix(.float16)), inSlot("redo", fix(.int32)), inSlot("svh", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("sc", fix(.float32)), inSlot("s_inner", par("SI")), inSlot("s_svh", fix(.float16)), inSlot("unit", fix(.float32)) },
         .outputs = &.{outSlot("y", par("T"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &floats }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "SI", .kind = .io_dtype, .dtypes = &.{ .float16, .float32 } }, fcInt("ODIM"), fcInt("TOPK"), fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = capTopkFused,
     },
     .{
         .name = "sushi_exl3_down_reduce_fused_expand",
@@ -2068,6 +2149,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("inner", fix(.float16)), inSlot("svh", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("sc", fix(.float32)), inSlot("s_inner", par("SI")), inSlot("s_svh", fix(.float16)), inSlot("unit", fix(.float32)), inSlot("x1", par("XT")), inSlot("post", fix(.float32)), inSlot("comb", fix(.float32)) },
         .outputs = &.{outSlot("y", par("XT"))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "XT", .kind = .ct_dtype, .dtypes = &bf_f32 }, .{ .name = "SI", .kind = .io_dtype, .dtypes = &.{ .float16, .float32 } }, fcInt("ODIM"), fcInt("TOPK"), fcInt("S_DOWN_NSPLIT") },
+        .fc_filter = capTopkFused,
     },
     .{
         .name = "sushi_exl3_prefill_reduce_fused_shared_planes",
@@ -2075,6 +2157,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &prefill_reduce_ins,
         .outputs = &.{outSlot("y", fix(.float32))},
         .params = &.{ .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, .{ .name = "ST", .kind = .ct_dtype, .dtypes = &.{.bfloat16} }, fcInt("ODIM"), fcInt("TOPK") },
+        .fc_filter = capTopkFused,
     },
     // 4. Token / Pair / Lane prepare & scatter
     .{
@@ -2126,6 +2209,7 @@ const static_simd_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("eids", fix(.uint32)), idxSlot("order"), inSlot("count", fix(.uint32)) },
         .outputs = &.{ outSlot("starts", fix(.uint32)), outSlot("nlives", fix(.uint32)), outSlot("inverse", fix(.uint32)) },
         .params = &.{ fcInt("WIN"), fcInt("EXPERTS") },
+        .fc_filter = capExperts,
     },
     .{
         .name = "sushi_exl3_rg_windows",
@@ -2207,9 +2291,23 @@ fn pairCodecSpecs(
     comptime outs: []const OutputSlot,
     comptime params: []const ParamSpec,
 ) [2]KernelSpec {
+    return pairCodecSpecsFiltered(base, nax, h_scalar, h_pair1, sfn, ins, outs, params, null);
+}
+
+fn pairCodecSpecsFiltered(
+    comptime base: []const u8,
+    comptime nax: bool,
+    comptime h_scalar: usize,
+    comptime h_pair1: usize,
+    comptime sfn: ?custom.SourceFn,
+    comptime ins: []const InputSlot,
+    comptime outs: []const OutputSlot,
+    comptime params: []const ParamSpec,
+    comptime fc_filter: ?custom.FcFilterFn,
+) [2]KernelSpec {
     return .{
-        .{ .name = base ++ "_scalar", .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_scalar, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params },
-        .{ .name = base ++ "_pair1", .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_pair1, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params },
+        .{ .name = base ++ "_scalar", .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_scalar, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
+        .{ .name = base ++ "_pair1", .nax = nax, .header_fn = custom.codegenFn(exl3HeaderFn), .source_arg = h_pair1, .source_fn = sfn, .inputs = ins, .outputs = outs, .params = params, .fc_filter = fc_filter },
     };
 }
 
@@ -2223,7 +2321,7 @@ fn nhwParams(comptime rest: []const ParamSpec) [rest.len + 1]ParamSpec {
 const gemm_ins = [_]InputSlot{
     inSlot("x", fix(.float16)),
     inSlot("trellis", fix(.uint16)),
-    inSlot("eids", fix(.uint32)),
+    idxSlot("eids"),
     inSlot("wstarts", fix(.uint32)),
     inSlot("wnlive", fix(.uint32)),
 };
@@ -2292,10 +2390,10 @@ const single_simd_specs =
     pairCodecSpecs("sushi_exl3_k4_gemm_simdmat_tm", false, hdr_scalar_smat, hdr_pair1_smat, srcSingleClean(kernels.GEMM_SIMDMAT_TM_SOURCE), &gemm_ins, &gemm_outs, &gemm_smat_p) ++
     pairCodecSpecs("sushi_exl3_k4_mul1_gemv_indexed", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.INDEXED_COOP_SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &gemv_idx_p) ++
     pairCodecSpecs("sushi_exl3_indexed_pair_coop", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.INDEXED_PAIR_COOP_SOURCE), &.{ inSlot("xg", fix(.float16)), inSlot("xu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), idxSlot("slots") }, &.{ outSlot("yg", fix(.float16)), outSlot("yu", fix(.float16)) }, &gemv_idx_p) ++
-    pairCodecSpecs("sushi_exl3_k4_down_fused", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.DOWN_FUSED_SOURCE), &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &down_fused_p) ++
-    pairCodecSpecs("sushi_exl3_pair_gemv", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.PAIR_GEMV_SOURCE), &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) }, &pair_gemv_p) ++
-    pairCodecSpecs("sushi_exl3_pair_gemv_prepared", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.PAIR_GEMV_PREPARED_SOURCE), &.{ inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) }, &pair_prep_gemv_p) ++
-    pairCodecSpecs("sushi_exl3_down_prepared", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.DOWN_PREPARED_SOURCE), &.{ inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &down_prep_p) ++
+    pairCodecSpecsFiltered("sushi_exl3_k4_down_fused", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.DOWN_FUSED_SOURCE), &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &down_fused_p, capDownPrepared) ++
+    pairCodecSpecsFiltered("sushi_exl3_pair_gemv", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.PAIR_GEMV_SOURCE), &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) }, &pair_gemv_p, capPairPrepared) ++
+    pairCodecSpecsFiltered("sushi_exl3_pair_gemv_prepared", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.PAIR_GEMV_PREPARED_SOURCE), &.{ inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) }, &pair_prep_gemv_p, capPairPrepared) ++
+    pairCodecSpecsFiltered("sushi_exl3_down_prepared", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.DOWN_PREPARED_SOURCE), &.{ inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &down_prep_p, capDownPrepared) ++
     pairCodecSpecs("sushi_exl3_pair_gemv_grouped_g2", false, hdr_scalar, hdr_pair1, if (custom.is_codegen) srcSingleClean(kernels.pairGroupedSource(2)) else null, &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) }, &pg_g2_p) ++
     pairCodecSpecs("sushi_exl3_pair_gemv_prepared_grouped_g2", false, hdr_scalar, hdr_pair1, if (custom.is_codegen) srcSingleClean(kernels.pairPreparedGroupedSource(2)) else null, &.{ inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) }, &ppg_g2_p) ++
     pairCodecSpecs("sushi_exl3_down_prepared_grouped_g2", false, hdr_scalar, hdr_pair1, if (custom.is_codegen) srcSingleClean(kernels.downGroupedSource(2)) else null, &.{ inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &dpg_g2_p) ++
@@ -2303,7 +2401,7 @@ const single_simd_specs =
     pairCodecSpecs("sushi_lane_pair_one", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.ONE_ROW_PAIR_SOURCE), &.{ inSlot("xg", fix(.float16)), inSlot("xu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), idxSlot("slots") }, &.{ outSlot("yg", fix(.float16)), outSlot("yu", fix(.float16)) }, &gemv_idx_p) ++
     pairCodecSpecs("sushi_down_lane_coop", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.DOWN_LANE_COOP_SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &gemv_idx_p) ++
     pairCodecSpecs("sushi_down_one", false, hdr_scalar, hdr_pair1, srcSingleClean(kernels.ONE_ROW_COOP_SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &gemv_idx_p) ++
-    pairCodecSpecs("sushi_exl3_clamped_middle_down", false, hdr_scalar, hdr_pair1, custom.codegenFn(srcClampedMidDown), &.{ inSlot("ig", fix(.float16)), inSlot("iu", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) }, &.{outSlot("y", fix(.float16))}, &clamped_md_p) ++
+    pairCodecSpecsFiltered("sushi_exl3_clamped_middle_down", false, hdr_scalar, hdr_pair1, custom.codegenFn(srcClampedMidDown), &.{ inSlot("ig", fix(.float16)), inSlot("iu", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &clamped_md_p, capClampedMidDown) ++
     pairCodecSpecs("sushi_exl3_group2", false, hdr_scalar, hdr_pair1, srcSingleClean(coop_rows2.SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &coop_t1_p) ++
     pairCodecSpecs("sushi_exl3_group2_tile2_lane", false, hdr_scalar, hdr_pair1, srcSingleClean(coop_rows2.LANE_TILED_SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &coop_t2_p) ++
     pairCodecSpecs("sushi_exl3_group3_tile2_lane", false, hdr_scalar, hdr_pair1, srcSingleClean(coop_rows2.LANE_THREE_SOURCE), &.{ inSlot("x", fix(.float16)), inSlot("trellis", fix(.uint16)), idxSlot("slots") }, &.{outSlot("y", fix(.float16))}, &coop_t2_p) ++
@@ -2345,6 +2443,7 @@ const rows_finish_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("part", fix(.float32)), inSlot("svh", fix(.float16)), inSlot("w", par("OutT")), inSlot("eps", fix(.float32)) },
         .outputs = &.{outSlot("y", par("OutT"))},
         .params = &.{ .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("ROWS"), fcInt("NSPLIT"), fcInt("NORM"), fcInt("SB1"), fcInt("SB2"), fcInt("SB3") },
+        .fc_filter = capRmsNorm,
     },
     .{
         .name = "sushi_exl3_rows_finish_rms_thru",
@@ -2353,6 +2452,7 @@ const rows_finish_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("part", fix(.float32)), inSlot("svh", fix(.float16)), inSlot("w", par("W")), inSlot("eps", fix(.float32)) },
         .outputs = &.{outSlot("y", fix(.float32))},
         .params = &.{ .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &.{.float32} }, .{ .name = "W", .kind = .io_dtype, .dtypes = &bf_f32 }, fcInt("ODIM"), fcInt("ROWS"), fcInt("NSPLIT"), fcInt("NORM"), fcInt("SB1"), fcInt("SB2"), fcInt("SB3") },
+        .fc_filter = capRmsNorm,
     },
     .{
         .name = "sushi_exl3_rows_finish_rms_ring",
@@ -2370,6 +2470,7 @@ const rows_finish_specs = [_]KernelSpec{
         },
         .outputs = &.{ outSlot("qout", par("OutT")), outSlot("rout", par("OutT")) },
         .params = &.{ .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("ROWS"), fcInt("NSPLIT"), fcInt("NORM"), fcInt("KV_D"), fcInt("RD"), fcInt("QAT") },
+        .fc_filter = capRmsRing,
     },
     .{
         .name = "sushi_exl3_rows_finish_rms_ring_ip",
@@ -2386,6 +2487,7 @@ const rows_finish_specs = [_]KernelSpec{
         },
         .outputs = &.{ outSlot("qout", par("OutT")), outSlot("rout", par("OutT")) },
         .params = &.{ .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("ROWS"), fcInt("NSPLIT"), fcInt("NORM"), fcInt("KV_D"), fcInt("RD"), fcInt("QAT"), fcInt("CAP") },
+        .fc_filter = capRmsRing,
     },
     .{
         .name = "sushi_exl3_rows_finish_rope",
@@ -2410,6 +2512,7 @@ const rows_finish_specs = [_]KernelSpec{
         .inputs = &.{ inSlot("part", fix(.float32)), inSlot("svh", fix(.float16)), inSlot("x", par("OutT")), inSlot("post", fix(.float32)), inSlot("comb", fix(.float32)) },
         .outputs = &.{outSlot("y", par("OutT"))},
         .params = &.{ .{ .name = "OutT", .kind = .ct_dtype, .dtypes = &floats }, fcInt("ODIM"), fcInt("NSPLIT"), fcInt("HC") },
+        .fc_filter = capExpandHc,
     },
 };
 
@@ -2658,6 +2761,7 @@ fn rgPairSpec(comptime is_pair1: bool) KernelSpec {
         .inputs = &.{ inSlot("x", par("X")), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)) },
         .params = &.{ .{ .name = "X", .kind = .io_dtype, .dtypes = &floats }, fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") },
+        .fc_filter = capPairPrepared,
     };
 }
 
@@ -2670,6 +2774,7 @@ fn rgDownSpec(comptime is_pair1: bool) KernelSpec {
         .inputs = &.{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) },
         .outputs = &.{outSlot("y", fix(.float16))},
         .params = &.{ fcIntIn("OTPT", &.{ 1, 2 }), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") },
+        .fc_filter = capDownPrepared,
     };
 }
 
@@ -2687,6 +2792,7 @@ fn rgPrepPairSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
             &.{ fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
         else
             &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("TOPK"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") },
+        .fc_filter = if (group == 0) capPairPrepared else null,
     };
 }
 
@@ -2704,6 +2810,7 @@ fn rgPrepDownSpec(comptime group: u32, comptime is_pair1: bool) KernelSpec {
             &.{ fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL") }
         else
             &.{ .{ .name = "GROUP", .kind = .ct_int, .ints = &.{@as(i32, @intCast(group))} }, fcIntIn("OTPT", otpts), fcInt("NSPLIT"), fcInt("IDIM"), fcInt("ODIM"), fcInt("FUNNEL"), fcInt("NSLOTS") },
+        .fc_filter = if (group == 0) capDownPrepared else null,
     };
 }
 
@@ -2746,6 +2853,7 @@ fn fzPairSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
         },
         .outputs = &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)), outSlot("s_yg", fix(.float16)), outSlot("s_yu", fix(.float16)) },
         .params = a_p ++ b_p ++ &fz_grid_params,
+        .fc_filter = if (group == 0) capPairPrepared else null,
     };
 }
 
@@ -2767,6 +2875,7 @@ fn fzDownSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
         },
         .outputs = &.{ outSlot("y", fix(.float16)), outSlot("s_y", fix(.float16)) },
         .params = a_p ++ b_p ++ &fz_grid_params,
+        .fc_filter = if (group == 0) capDownPrepared else null,
     };
 }
 
@@ -2811,6 +2920,7 @@ fn foldAffineSpec(comptime mixed: bool, comptime is_down: bool, comptime with_lo
         else
             &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)), outSlot("s_y", fix(.bfloat16)) },
         .params = a_p ++ b_p ++ &fz_grid_params,
+        .fc_filter = if (is_down) capDownPrepared else capPairPrepared,
     };
 }
 
@@ -3323,6 +3433,7 @@ fn foldTrellisSpec(comptime mixed: bool, comptime is_down: bool, comptime with_l
         else
             &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)), outSlot("s_y", fix(.float32)) },
         .params = a_p ++ &b_base ++ b_extra ++ &fz_grid_params,
+        .fc_filter = if (is_down) capDownPrepared else capPairPrepared,
     };
 }
 
@@ -3347,6 +3458,7 @@ fn fzPairSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
         },
         .outputs = &.{ outSlot("yg", fix(.float32)), outSlot("yu", fix(.float32)), outSlot("s_yg", fix(.float32)), outSlot("s_yu", fix(.float32)) },
         .params = a_p ++ &b_p ++ &fz_grid_params,
+        .fc_filter = if (group == 0) capPairPrepared else null,
     };
 }
 
@@ -3371,6 +3483,7 @@ fn fzDownSnaxSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
         },
         .outputs = &.{ outSlot("y", fix(.float16)), outSlot("s_y", fix(.float32)) },
         .params = a_p ++ &b_p ++ &fz_grid_params,
+        .fc_filter = if (group == 0) capDownPrepared else null,
     };
 }
 
@@ -3766,7 +3879,9 @@ fn resolveMixedRg(
     }
     var clamp_limit: i32 = 0;
     if (std.mem.lastIndexOf(u8, rest, "_clamp")) |cidx| {
+        if (!std.mem.eql(u8, kind, "down")) return false;
         clamp_limit = std.fmt.parseInt(i32, rest[cidx + 6 ..], 10) catch return false;
+        if (clamp_limit < 0) return false;
         rest = rest[0..cidx];
     }
     const rate_masks = parseClassRateMasks(rest, meta) orelse return false;
@@ -3815,6 +3930,7 @@ fn resolveFusedFz(
         var lim_end = cidx + 6;
         while (lim_end < rest.len and std.ascii.isDigit(rest[lim_end])) lim_end += 1;
         const limit = std.fmt.parseInt(i32, rest[cidx + 6 .. lim_end], 10) catch return false;
+        if (limit < 0) return false;
         const spec_name = if (std.mem.indexOf(u8, rest, "_snax") != null) "sushi_exl3_fz_mid_snax" else "sushi_exl3_fz_mid";
         if (!custom.resolveSpecs(&fz_simd_specs, spec_name, inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, fc_clamp_limit, limit)) return false;
@@ -4032,12 +4148,16 @@ fn resolveFoldGatedOrRg(
 
     var spec_buf: [128]u8 = undefined;
     if (has_tr) {
-        // Verify shared_trellis fixed NAX geometry (`S_TGRP=4, S_KPH=1, S_UNR=2, 1<=S_ROWS<=16, PREP_F=4096h`) and admitted rate.
+        // Verify shared_trellis fixed NAX geometry (`S_TGRP=4, S_KPH=1, S_UNR=2, S_GROUPS=1, S_FOLD=0, 1<=S_ROWS<=16, PREP_F=4096h`) and admitted rate.
         const s_rows = findIntTarg(targs, "S_ROWS") orelse return false;
         if (s_rows < 1 or s_rows > 16) return false;
         if (findIntTarg(targs, "S_TGRP") != 4 or findIntTarg(targs, "S_KPH") != 1 or findIntTarg(targs, "S_UNR") != 2) return false;
+        if (findIntTarg(targs, "S_GROUPS") != 1 or findIntTarg(targs, "S_FOLD") != 0) return false;
+        const s_idim = findIntTarg(targs, "S_IDIM") orelse return false;
+        const s_nsplit = findIntTarg(targs, "S_NSPLIT") orelse return false;
+        if (s_idim <= 0 or s_nsplit <= 0 or @rem(s_idim, s_nsplit * 16 * 2) != 0) return false;
         const s_chunk = findIntTarg(targs, "S_CHUNK") orelse return false;
-        if (s_chunk <= 0 or @as(i64, s_rows) * @as(i64, s_chunk) > 4096) return false;
+        if (s_chunk <= 0 or @as(i64, s_rows) * @as(i64, s_chunk) > tg_caps.rows_prep_halves) return false;
         if (!admittedSingleRate(b_meta.cb, b_n)) return false;
         if (findIntTarg(targs, "S_NHW") != @as(i32, @intCast(b_n))) return false;
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_tr_{s}", .{
@@ -4115,6 +4235,18 @@ fn resolveSingleRate(
         if (targs.len + 1 > aug_targs.len) return false;
         @memcpy(aug_targs[0..targs.len], targs);
         const rows = findIntTarg(targs, "ROWS") orelse return false;
+        const chunk = findIntTarg(targs, "CHUNK") orelse return false;
+        if (chunk <= 0 or @as(i64, rows) * @as(i64, chunk) > tg_caps.rows_prep_halves) return false;
+        if (std.mem.indexOf(u8, parsed.base, "_pend") != null) {
+            if (findIntTarg(targs, "GROUPS") != 1) return false;
+        }
+        if (std.mem.indexOf(u8, parsed.base, "_counted_pair") != null) {
+            if (findIntTarg(targs, "GROUPS") != 2) return false;
+        }
+        if (std.mem.indexOf(u8, parsed.base, "_counted_rms") != null) {
+            const odim = findIntTarg(targs, "ODIM") orelse return false;
+            if (odim <= 0 or odim > tg_caps.rms_fin or @rem(odim, 128) != 0) return false;
+        }
         const cap: i32 = if (is_rows_nax) blk: {
             if (std.mem.indexOf(u8, parsed.base, "_counted") != null) {
                 if (rows < 1 or rows > 8) return false;
@@ -4174,12 +4306,18 @@ pub fn resolve(
     out: *Resolved,
 ) bool {
     // 1. Static non-codebook EXL3 kernels (utility + rows_finish*)
+    if (std.mem.eql(u8, name, "sushi_exl3_rg_mid")) {
+        if (!custom.resolveSpecs(&static_simd_specs, name, inputs, out_dtypes, targs, out)) return false;
+        if (!appendFcInt(out, fc_clamp_limit, 0)) return false;
+        return sortAndFinalize(out);
+    }
     if (custom.resolveSpecs(&static_simd_specs, name, inputs, out_dtypes, targs, out)) return true;
     if (custom.resolveSpecs(&rows_finish_specs, name, inputs, out_dtypes, targs, out)) return true;
 
     // 2. Dynamic clamped mid (`sushi_exl3_rg_mid_clamp<L>`)
     if (std.mem.startsWith(u8, name, "sushi_exl3_rg_mid_clamp")) {
         const limit = std.fmt.parseInt(i32, name["sushi_exl3_rg_mid_clamp".len..], 10) catch return false;
+        if (limit < 0) return false;
         if (!custom.resolveSpecs(&static_simd_specs, "sushi_exl3_rg_mid", inputs, out_dtypes, targs, out)) return false;
         if (!appendFcInt(out, fc_clamp_limit, limit)) return false;
         return sortAndFinalize(out);
@@ -4262,4 +4400,51 @@ pub fn emitUnit(out: *std.ArrayList(u8), a: std.mem.Allocator, unit_name: []cons
         return true;
     }
     return false;
+}
+
+comptime {
+    @setEvalBranchQuota(50000);
+    // Static invariant: every spec whose FC-folded Metal array has a fixed `tg_caps` ceiling must attach an `fc_filter`.
+    const capped_prefixes = [_][]const u8{
+        "sushi_exl3_down_reduce",
+        "sushi_exl3_sorted_inverse_reduce",
+        "sushi_exl3_prefill_reduce_fused_shared_planes",
+        "sushi_exl3_gpu_windows",
+        "sushi_exl3_rows_finish_rms",
+        "sushi_exl3_rows_finish_expand",
+        "sushi_exl3_k4_down_fused_",
+        "sushi_exl3_pair_gemv_scalar",
+        "sushi_exl3_pair_gemv_pair1",
+        "sushi_exl3_pair_gemv_prepared_scalar",
+        "sushi_exl3_pair_gemv_prepared_pair1",
+        "sushi_exl3_down_prepared_scalar",
+        "sushi_exl3_down_prepared_pair1",
+        "sushi_exl3_clamped_middle_down_",
+        "sushi_exl3_rg_pair_scalar",
+        "sushi_exl3_rg_pair_pair1",
+        "sushi_exl3_rg_down_scalar",
+        "sushi_exl3_rg_down_pair1",
+        "sushi_exl3_rg_pair_prepared_scalar",
+        "sushi_exl3_rg_pair_prepared_pair1",
+        "sushi_exl3_rg_down_prepared_scalar",
+        "sushi_exl3_rg_down_prepared_pair1",
+        "sushi_exl3_fz_pair_asc",
+        "sushi_exl3_fz_pair_ap1",
+        "sushi_exl3_fz_down_asc",
+        "sushi_exl3_fz_down_ap1",
+        "sushi_exl3_fz_pair_snax_",
+        "sushi_exl3_fz_down_snax_",
+        "sushi_rg_fold_",
+        "sushi_gated_fold_",
+    };
+    const all_lists = .{ &static_simd_specs, &rows_finish_specs, &single_simd_specs, &rg_simd_specs, &fz_simd_specs, &fz_nax_specs };
+    for (all_lists) |list| {
+        for (list) |s| {
+            for (capped_prefixes) |pfx| {
+                if (std.mem.startsWith(u8, s.name, pfx) and s.fc_filter == null) {
+                    @compileError("metallib_exl3: capped kernel spec missing fc_filter: " ++ s.name);
+                }
+            }
+        }
+    }
 }
