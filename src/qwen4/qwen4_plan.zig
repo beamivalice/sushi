@@ -470,9 +470,10 @@ pub const Plans = struct {
             for (&p.glue_i32) |*b| try ensureRingCap(b, small_cap, .int32, s);
             for (&p.glue_i64) |*b| try ensureRingCap(b, small_cap, .int64, s);
             for (&p.glue_f32_small) |*b| try ensureRingCap(b, small_cap, .float32, s);
-            const f32_vocab_slots: usize = @min(glue_f32_vocab_slots, @max(p.joined, 1) * mtp_mod.MAX_DEPTH);
+            const f32_rows: usize = @max(@max(p.joined, @as(usize, cfg.max_concurrent)), 1);
+            const f32_vocab_slots: usize = @min(glue_f32_vocab_slots, f32_rows * mtp_mod.MAX_DEPTH);
             for (p.glue_f32_vocab[0..f32_vocab_slots]) |*b| try ensureRingCap(b, vocab, .float32, s);
-            const f32_v_slots: usize = @min(glue_f32_verify_slots, @max(p.joined, 2));
+            const f32_v_slots: usize = @min(glue_f32_verify_slots, @max(f32_rows, 2));
             for (p.glue_f32_verify[0..f32_v_slots]) |*b| try ensureRingCap(b, verify_max * vocab, .float32, s);
             for (&p.glue_bf16_small) |*b| try ensureRingCap(b, small_cap, .bfloat16, s);
             const bf16_slots: usize = @min(glue_bf16_slots, @max(@max(p.joined, @as(usize, cfg.max_concurrent)) + 4, 12));
@@ -639,8 +640,7 @@ pub fn keepGlue(xfm: *Trunk, arr: *Arr) !void {
         .int64 => .{ .slice = &p.glue_i64, .turn = &p.glue_i64_turn },
         .uint32 => .{ .slice = &p.glue_u32, .turn = &p.glue_u32_turn },
         .bfloat16 => blk: {
-            const bsmall_cap: c_int = if (p.glue_bf16_small[0]) |b| mlx.getShape(b)[0] else @intCast(@max(MAX_BATCH_ROWS * 16, 128));
-            if (n <= bsmall_cap) break :blk .{ .slice = &p.glue_bf16_small, .turn = &p.glue_bf16_small_turn };
+            if (p.glue_bf16_small[0]) |b| if (n <= mlx.getShape(b)[0]) break :blk .{ .slice = &p.glue_bf16_small, .turn = &p.glue_bf16_small_turn };
             if (p.glue_bf16[0]) |b| if (n <= mlx.getShape(b)[0]) break :blk .{ .slice = &p.glue_bf16, .turn = &p.glue_bf16_turn };
             if (p.decode_logits_fixed[0]) |b| if (n <= mlx.getShape(b)[0]) break :blk .{ .slice = &p.decode_logits_fixed, .turn = &p.decode_logits_turn };
             break :blk .{ .slice = &p.verify_logits_fixed, .turn = &p.verify_logits_turn };

@@ -9895,15 +9895,19 @@ test "engine layer_norm and rms_norm allow omitted params and reject explicit ra
     defer _ = mlx.mlx_array_free(b1);
     const s0 = hostArray(f32, &.{1.0}, &.{}, .float32);
     defer _ = mlx.mlx_array_free(s0);
+    const w2 = hostArray(f32, &.{ 1.0, 1.5, 0.5, 2.0 }, &.{ 1, 4 }, .float32);
+    defer _ = mlx.mlx_array_free(w2);
+    const xf16 = hostArray(f16, &.{ 1.0, 2.0, 3.0, 4.0, -1.0, 0.5, 2.5, -3.0 }, &.{ 2, 4 }, .float16);
+    defer _ = mlx.mlx_array_free(xf16);
 
     const B = struct {
-        fn ln(comptime w_idx: ?usize, comptime b_idx: ?usize) fn (S, []const A) anyerror!A {
+        fn ln(comptime x_idx: usize, comptime w_idx: ?usize, comptime b_idx: ?usize) fn (S, []const A) anyerror!A {
             return struct {
                 fn run(s: S, in: []const A) !A {
                     var o: A = .{};
                     const wa: A = if (w_idx) |i| in[i] else .{};
                     const ba: A = if (b_idx) |i| in[i] else .{};
-                    try mlx.check(mlx.mlx_fast_layer_norm(&o, in[0], wa, ba, 1e-5, s));
+                    try mlx.check(mlx.mlx_fast_layer_norm(&o, in[x_idx], wa, ba, 1e-5, s));
                     return o;
                 }
             }.run;
@@ -9930,23 +9934,29 @@ test "engine layer_norm and rms_norm allow omitted params and reject explicit ra
         }
     };
 
-    const inputs = [_]A{ x, w1, b1, s0 };
+    const inputs = [_]A{ x, w1, b1, s0, w2, xf16 };
 
-    // 1. Omitted (`ctx == null`) weight / bias must still succeed and match MLX byte-for-byte.
-    try expectSame(B.ln(null, null), &inputs);
-    try expectSame(B.ln(1, null), &inputs);
-    try expectSame(B.ln(null, 2), &inputs);
+    // 1. Omitted (`ctx == null`) weight / bias must still succeed and match MLX byte-for-byte,
+    // including MLX's weight-gated bias promotion (`x` f16 + `w` null + `b` f32 stays f16).
+    try expectSame(B.ln(0, null, null), &inputs);
+    try expectSame(B.ln(0, 1, null), &inputs);
+    try expectSame(B.ln(0, null, 2), &inputs);
+    try expectSame(B.ln(5, null, 2), &inputs);
     try expectSame(B.rms(null), &inputs);
 
-    // 2. Explicit rank-0 weight or bias must fail on MLX and Cooler alike.
-    try B.expectBothRefuse(B.ln(3, 2), &inputs);
-    try B.expectBothRefuse(B.ln(3, null), &inputs);
-    try B.expectBothRefuse(B.ln(1, 3), &inputs);
-    try B.expectBothRefuse(B.ln(null, 3), &inputs);
-    try B.expectBothRefuse(B.ln(3, 3), &inputs);
+    // 2. Explicit non-1D (rank-0 and rank-2) weight or bias must fail on MLX and Cooler alike.
+    try B.expectBothRefuse(B.ln(0, 3, 2), &inputs);
+    try B.expectBothRefuse(B.ln(0, 3, null), &inputs);
+    try B.expectBothRefuse(B.ln(0, 1, 3), &inputs);
+    try B.expectBothRefuse(B.ln(0, null, 3), &inputs);
+    try B.expectBothRefuse(B.ln(0, 3, 3), &inputs);
+    try B.expectBothRefuse(B.ln(0, 4, 2), &inputs);
+    try B.expectBothRefuse(B.ln(0, 1, 4), &inputs);
+    try B.expectBothRefuse(B.ln(0, null, 4), &inputs);
     try B.expectBothRefuse(B.rms(3), &inputs);
+    try B.expectBothRefuse(B.rms(4), &inputs);
 
-    // 3. Direct internal check: `layerNormOf` and `rmsNormOf` return `error.TensorShape` for rank-0 params.
+    // 3. Direct internal check: `layerNormOf` and `rmsNormOf` return `error.TensorShape` for non-1D params.
     const was = enabled;
     enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
@@ -9958,8 +9968,13 @@ test "engine layer_norm and rms_norm allow omitted params and reject explicit ra
     defer core.release(tw1);
     const ts0 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{1.0}), .float32, &.{});
     defer core.release(ts0);
+    const tw2 = try core.fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 1, 1, 1 }), .float32, &.{ 1, 4 });
+    defer core.release(tw2);
     try t.expectError(error.TensorShape, layerNormOf(tx, ts0, tw1, 1e-5));
     try t.expectError(error.TensorShape, layerNormOf(tx, tw1, ts0, 1e-5));
     try t.expectError(error.TensorShape, layerNormOf(tx, null, ts0, 1e-5));
+    try t.expectError(error.TensorShape, layerNormOf(tx, tw2, tw1, 1e-5));
+    try t.expectError(error.TensorShape, layerNormOf(tx, null, tw2, 1e-5));
     try t.expectError(error.TensorShape, rmsNormOf(tx, ts0, 1e-5));
+    try t.expectError(error.TensorShape, rmsNormOf(tx, tw2, 1e-5));
 }

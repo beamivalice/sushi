@@ -214,8 +214,10 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
     try t.expect(p.mtp_mixed_fixed[15][0] != null);
 
     // 3. Streamed MTP config (joined == 0, max_concurrent == 1, as QWEN4_BF16_TINY) must still pre-allocate
-    // enough verify_logits_fixed slots for warmupSpecVerify / live multi-slot ungrouped verify under a sealed pool.
+    // enough verify_logits_fixed slots for warmupSpecVerify / live multi-slot ungrouped verify under a sealed pool,
+    // and scale glue_f32_vocab / glue_f32_verify when max_concurrent > 1.
     xfm.config.max_concurrent = 1;
+    xfm.config.vocab_size = 2048;
     const p_stream = try t.allocator.create(qwen4_plan.Plans);
     p_stream.* = .{ .gpa = t.allocator, .reach = 64, .joined = 0, .has_mtp = true };
     defer {
@@ -223,9 +225,30 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
         t.allocator.destroy(p_stream);
     }
     try p_stream.makeLogitsBlocks(&xfm);
+    try p_stream.makePassFixed(&xfm);
     try t.expect(p_stream.verify_logits_fixed[9] != null);
     try t.expect(p_stream.verify_logits_fixed[10] == null);
+    try t.expect(p_stream.glue_f32_vocab[7] != null);
+    try t.expect(p_stream.glue_f32_vocab[8] == null);
+    try t.expect(p_stream.glue_f32_verify[1] != null);
+    try t.expect(p_stream.glue_f32_verify[2] == null);
 
+    xfm.config.max_concurrent = 4;
+    const p_stream_conc = try t.allocator.create(qwen4_plan.Plans);
+    p_stream_conc.* = .{ .gpa = t.allocator, .reach = 64, .joined = 0, .has_mtp = true };
+    defer {
+        p_stream_conc.deinit();
+        t.allocator.destroy(p_stream_conc);
+    }
+    try p_stream_conc.makeLogitsBlocks(&xfm);
+    try p_stream_conc.makePassFixed(&xfm);
+    try t.expect(p_stream_conc.glue_f32_vocab[31] != null);
+    try t.expect(p_stream_conc.glue_f32_vocab[32] == null);
+    try t.expect(p_stream_conc.glue_f32_verify[3] != null);
+    try t.expect(p_stream_conc.glue_f32_verify[4] == null);
+
+    xfm.config.max_concurrent = 1;
+    xfm.config.vocab_size = 64;
     const p_plain = try t.allocator.create(qwen4_plan.Plans);
     p_plain.* = .{ .gpa = t.allocator, .reach = 64, .joined = 0, .has_mtp = false };
     defer {
@@ -233,21 +256,59 @@ test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and make
         t.allocator.destroy(p_plain);
     }
     try p_plain.makeLogitsBlocks(&xfm);
+    try p_plain.makePassFixed(&xfm);
     try t.expect(p_plain.verify_logits_fixed[1] != null);
     try t.expect(p_plain.verify_logits_fixed[2] == null);
 
+    var big_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(big_bf16);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try mlx.check(mlx.mlx_zeros(&big_bf16, &[_]c_int{ 1, 2, 2048 }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(big_bf16));
+    }
+
     try core.closePool(.refuse);
-    var held_verify: [8]mlx.mlx_array = @splat(.{});
+    var held_verify: [10]mlx.mlx_array = @splat(.{});
     defer for (&held_verify) |*a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a.*);
         a.* = .{};
     };
-    for (&held_verify) |*out| {
+    for (held_verify[0..8]) |*out| {
         var copy = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&copy, src));
         errdefer _ = mlx.mlx_array_free(copy);
         try qwen4_plan.keepInFixedSlice(&p_stream.verify_logits_fixed, &p_stream.verify_logits_turn, &copy, 1, s);
         out.* = copy;
+    }
+    // `keepGlue` must route verify-sized bf16 tensors (> decode_logits_fixed cap) into the remaining
+    // `verify_logits_fixed` slots without overwriting held slots or growing on a sealed pool, and refuse when full.
+    xfm.config.vocab_size = 2048;
+    xfm.arch_state.qwen4.plans = p_stream;
+    defer xfm.arch_state.qwen4.plans = null;
+    for (held_verify[8..10]) |*out| {
+        var copy = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&copy, big_bf16));
+        errdefer _ = mlx.mlx_array_free(copy);
+        try qwen4_plan.keepGlue(&xfm, &copy);
+        out.* = copy;
+    }
+    {
+        var extra = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&extra, big_bf16));
+        defer _ = mlx.mlx_array_free(extra);
+        try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepGlue(&xfm, &extra));
+        try t.expect(p_stream.verify_logits_fixed[10] == null);
+    }
+    // Non-MTP small-vocab `keepGlue` must fall through null `glue_bf16_small` to `decode_logits_fixed`.
+    xfm.config.vocab_size = 64;
+    xfm.arch_state.qwen4.plans = p_plain;
+    {
+        var small_copy = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&small_copy, src));
+        defer _ = mlx.mlx_array_free(small_copy);
+        try qwen4_plan.keepGlue(&xfm, &small_copy);
     }
 }
 

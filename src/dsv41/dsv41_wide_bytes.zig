@@ -500,12 +500,15 @@ fn combinedChain(c: *const Config, L: u64, p: u64) u64 {
     const D: u64 = c.dim;
     const I: u64 = c.moe_inter;
     const n = L * c.top_k;
+    // When `shared_fold` declines at `p > direct_planes`, `applyScored` + `stqRouted*` already hold `local` (`n * i32b`)
+    // and `flat` (`n * 4`) in `sc` when `shared.value` runs `sharedExpert`.
     var shared: Tally = .{};
+    shared.t(1, n * i32b);
+    shared.t(1, n * 4);
     sharedOps(&shared, c, L);
     const shared_peak = sharedOpsPeak(c, L, shared.bytes);
     var base = shared;
-    base.t(1, n * i32b);
-    base.t(2, n * 4);
+    base.t(1, n * 4);
     windows(&base, c, n, p);
 
     // 1. `gateUpCombined`: staged builds `2 * p` planes then combines into `g`/`u`; filled writes `g` then frees `prep0` before `u`.
@@ -648,6 +651,9 @@ test "dsv41 wide routed prices trunk_dec sharedGemm decoded f16 weight in fusedC
     var comb_no_trunk = comb_cfg;
     comb_no_trunk.trunk_dec = null;
     var shared_t: Tally = .{};
+    const comb_n = L * comb_cfg.top_k;
+    shared_t.t(1, comb_n * i32b);
+    shared_t.t(1, comb_n * 4);
     sharedOps(&shared_t, &comb_cfg, L);
     const expected_comb_shared_peak = shared_t.bytes +
         pool_class.poolBytes(@intCast(L * comb_cfg.moe_inter * act)) +
