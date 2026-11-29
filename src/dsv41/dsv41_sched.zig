@@ -292,10 +292,11 @@ test "an arch whose request state lives in the model restores into it under its 
     var xfm = testTrunk("deepseek_v41");
     var lm: model_registry.LoadedModel = undefined;
     var slot = sched.testSlot(&xfm, &lm, .{ .model_type = "deepseek_v41" });
-    // A model the hooks only name, and read only as a one-row load.
+    // A model the hooks only name, and read only as a one-row load with no loop.
     const m = try std.testing.allocator.create(@import("dsv41_model.zig").Model);
     defer std.testing.allocator.destroy(m);
     m.serves_rows = false;
+    m.loop = null;
     xfm.arch_state.dsv41.model = m;
     const target = sched.restoreTarget(&slot, &xfm).?;
     try std.testing.expectEqualStrings("[dsv41-prefix]", target.log_tag);
