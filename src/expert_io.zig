@@ -3,6 +3,8 @@ const io_util = @import("io_util.zig");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const fill_marks = @import("fill_marks.zig");
+const safetensors = @import("safetensors.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
 const layout = @import("sushi_exl3").group_layout;
 
 pub const align_bytes: usize = std.heap.page_size_max;
@@ -1466,10 +1468,23 @@ test "expert io file cache reopens a replaced shard and reuses a stable one" {
 
 pub const Dtype = enum { bf16, f16, u8, u16, u32, f32, f8e4m3, other };
 
+pub fn dtypeFromWire(w: safetensors.WireDtype) Dtype {
+    return switch (w) {
+        .bf16 => .bf16,
+        .f16 => .f16,
+        .u16 => .u16,
+        .u8, .i8, .f8_e8m0 => .u8,
+        .u32 => .u32,
+        .f32 => .f32,
+        .f8_e4m3 => .f8e4m3,
+        else => .other,
+    };
+}
+
 /// One byte per element, moved as opaque bytes: unsigned, signed (packed e2m1 pairs) or e8m0 scales.
 pub fn isByteDtype(name: []const u8) bool {
-    for ([_][]const u8{ "U8", "UINT8", "I8", "F8_E8M0" }) |n| if (std.mem.eql(u8, name, n)) return true;
-    return false;
+    const w = safetensors.WireDtype.fromName(name) orelse return false;
+    return w.isRawByte();
 }
 
 pub const TensorRegion = struct {
@@ -1481,25 +1496,43 @@ pub const TensorRegion = struct {
     dtype: Dtype,
 };
 
+pub fn tensorRegionFromEntry(shard: *const catalog_mod.ShardMeta, entry: *const catalog_mod.TensorEntry) !TensorRegion {
+    if (entry.ndim < 2 or entry.ndim > 5) return error.InvalidSafetensorsTensor;
+    var dims: [5]u64 = .{ 0, 0, 0, 0, 0 };
+    for (0..entry.ndim) |i| {
+        if (entry.shape[i] == 0) return error.InvalidSafetensorsTensor;
+        dims[i] = entry.shape[i];
+    }
+    return .{
+        .data_offset = shard.data_start,
+        .tensor_offset = entry.rel_offset,
+        .tensor_bytes = entry.nbytes,
+        .shape = dims,
+        .rank = entry.ndim,
+        .dtype = dtypeFromWire(entry.wire_dtype),
+    };
+}
+
 pub const readExact = io_util.readExact;
 
 /// A shard's parsed safetensors header; tensor payloads start at `data_start`.
+/// Framing and bounds validation delegate to `safetensors.readHeaderJsonFd`.
 pub const SafetensorsHeader = struct {
     parsed: std.json.Parsed(std.json.Value),
     data_start: u64,
 
     pub fn read(allocator: std.mem.Allocator, fd: std.c.fd_t) !SafetensorsHeader {
-        var len_bytes: [8]u8 = undefined;
-        try readExact(fd, &len_bytes, 0);
-        const header_len = std.mem.readInt(u64, &len_bytes, .little);
-        if (header_len == 0 or header_len > 128 * 1024 * 1024) return error.InvalidSafetensorsHeader;
-        const header = try allocator.alloc(u8, @intCast(header_len));
-        defer allocator.free(header);
-        try readExact(fd, header, 8);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, header, .{ .allocate = .alloc_always }) catch return error.InvalidSafetensorsHeader;
+        const raw = safetensors.readHeaderJsonFd(allocator, fd) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FillReadFailed => error.FillReadFailed,
+            error.SafetensorsUnexpectedEof => error.FillShortRead,
+            else => error.InvalidSafetensorsHeader,
+        };
+        defer allocator.free(raw.bytes);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw.bytes, .{ .allocate = .alloc_always }) catch return error.InvalidSafetensorsHeader;
         errdefer parsed.deinit();
         if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-        return .{ .parsed = parsed, .data_start = 8 + header_len };
+        return .{ .parsed = parsed, .data_start = raw.data_start };
     }
 
     pub fn deinit(self: *SafetensorsHeader) void {
@@ -1689,65 +1722,29 @@ pub fn preadBatch(allocator: std.mem.Allocator, reads: []const BatchRead, worker
 }
 
 pub fn tensorRegion(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8) !TensorRegion {
-    var len_bytes: [8]u8 = undefined;
-    try readExact(fd, &len_bytes, 0);
-    const header_len = std.mem.readInt(u64, &len_bytes, .little);
-    if (header_len == 0 or header_len > 128 * 1024 * 1024) return error.InvalidSafetensorsHeader;
-    const header = try allocator.alloc(u8, @intCast(header_len));
-    defer allocator.free(header);
-    try readExact(fd, header, 8);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, header, .{}) catch return error.InvalidSafetensorsHeader;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-    const value = parsed.value.object.get(key) orelse return error.MissingSafetensorsTensor;
-    if (value != .object) return error.InvalidSafetensorsTensor;
-    const object = value.object;
-    const dtype = object.get("dtype") orelse return error.InvalidSafetensorsTensor;
-    if (dtype != .string) return error.InvalidSafetensorsTensor;
-    const dt: Dtype = if (std.mem.eql(u8, dtype.string, "BF16"))
-        .bf16
-    else if (std.mem.eql(u8, dtype.string, "F16"))
-        .f16
-    else if (std.mem.eql(u8, dtype.string, "U16"))
-        .u16
-    else if (isByteDtype(dtype.string))
-        .u8
-    else if (std.mem.eql(u8, dtype.string, "U32") or std.mem.eql(u8, dtype.string, "UINT32"))
-        .u32
-    else if (std.mem.eql(u8, dtype.string, "F32"))
-        .f32
-    else if (std.mem.eql(u8, dtype.string, "F8_E4M3") or std.mem.eql(u8, dtype.string, "F8_E4M3FN"))
-        .f8e4m3
-    else
-        .other;
-    const shape = object.get("shape") orelse return error.InvalidSafetensorsTensor;
-    if (shape != .array or shape.array.items.len < 2 or shape.array.items.len > 5) return error.InvalidSafetensorsTensor;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const header = safetensors.readHeaderFd(arena.allocator(), fd) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.FillReadFailed => error.FillReadFailed,
+        error.SafetensorsUnexpectedEof => error.FillShortRead,
+        error.SafetensorsTensorOutOfBounds => error.SafetensorsTensorOutOfBounds,
+        else => error.InvalidSafetensorsHeader,
+    };
+    const entry = header.find(key) orelse return error.MissingSafetensorsTensor;
+    if (entry.shape.len < 2 or entry.shape.len > 5) return error.InvalidSafetensorsTensor;
     var dimensions: [5]u64 = .{ 0, 0, 0, 0, 0 };
-    var elements: u64 = 1;
-    for (shape.array.items, 0..) |dim, i| {
-        if (dim != .integer or dim.integer <= 0) return error.InvalidSafetensorsTensor;
-        dimensions[i] = @intCast(dim.integer);
-        elements = std.math.mul(u64, elements, dimensions[i]) catch return error.InvalidSafetensorsTensor;
+    for (entry.shape, 0..) |dim, i| {
+        if (dim <= 0) return error.InvalidSafetensorsTensor;
+        dimensions[i] = @intCast(dim);
     }
-    const offsets = object.get("data_offsets") orelse return error.InvalidSafetensorsTensor;
-    if (offsets != .array or offsets.array.items.len != 2) return error.InvalidSafetensorsTensor;
-    const start = offsets.array.items[0];
-    const end = offsets.array.items[1];
-    if (start != .integer or end != .integer or start.integer < 0 or end.integer < start.integer) return error.InvalidSafetensorsTensor;
-    const start_u: u64 = @intCast(start.integer);
-    const end_u: u64 = @intCast(end.integer);
-    const bytes = end_u - start_u;
-    const data_offset = std.math.add(u64, 8, header_len) catch return error.InvalidSafetensorsTensor;
-    var st: std.c.Stat = undefined;
-    const absolute_end = std.math.add(u64, data_offset, end_u) catch return error.InvalidSafetensorsTensor;
-    if (std.c.fstat(fd, &st) != 0 or st.size < 0 or absolute_end > @as(u64, @intCast(st.size))) return error.SafetensorsTensorOutOfBounds;
     return .{
-        .data_offset = data_offset,
-        .tensor_offset = start_u,
-        .tensor_bytes = bytes,
+        .data_offset = header.data_start,
+        .tensor_offset = entry.offset,
+        .tensor_bytes = entry.nbytes,
         .shape = dimensions,
-        .rank = @intCast(shape.array.items.len),
-        .dtype = dt,
+        .rank = @intCast(entry.shape.len),
+        .dtype = dtypeFromWire(entry.wire_dtype),
     };
 }
 

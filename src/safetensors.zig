@@ -5,11 +5,96 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const disk_format = @import("disk_format.zig");
+const io_util = @import("io_util.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const MetaPair = disk_format.MetaPair;
 pub const MAX_HEADER_BYTES: u64 = 128 << 20;
+
+/// Canonical safetensors wire dtype, preserving FP8/U8/I8 distinctions that collapse in `mlx_dtype`.
+pub const WireDtype = enum {
+    bool_,
+    u8,
+    i8,
+    f8_e4m3,
+    f8_e5m2,
+    f8_e8m0,
+    u16,
+    i16,
+    f16,
+    bf16,
+    u32,
+    i32,
+    f32,
+    u64,
+    i64,
+    f64,
+    c64,
+
+    pub fn fromName(name: []const u8) ?WireDtype {
+        const table = [_]struct { []const u8, WireDtype }{
+            .{ "BOOL", .bool_ },
+            .{ "U8", .u8 },
+            .{ "UINT8", .u8 },
+            .{ "I8", .i8 },
+            .{ "F8_E4M3", .f8_e4m3 },
+            .{ "F8_E4M3FN", .f8_e4m3 },
+            .{ "F8_E5M2", .f8_e5m2 },
+            .{ "F8_E8M0", .f8_e8m0 },
+            .{ "U16", .u16 },
+            .{ "I16", .i16 },
+            .{ "F16", .f16 },
+            .{ "BF16", .bf16 },
+            .{ "U32", .u32 },
+            .{ "UINT32", .u32 },
+            .{ "I32", .i32 },
+            .{ "F32", .f32 },
+            .{ "U64", .u64 },
+            .{ "I64", .i64 },
+            .{ "F64", .f64 },
+            .{ "C64", .c64 },
+        };
+        for (table) |row| if (std.mem.eql(u8, row[0], name)) return row[1];
+        return null;
+    }
+
+    pub fn itemSize(self: WireDtype) usize {
+        return switch (self) {
+            .bool_, .u8, .i8, .f8_e4m3, .f8_e5m2, .f8_e8m0 => 1,
+            .u16, .i16, .f16, .bf16 => 2,
+            .u32, .i32, .f32 => 4,
+            .u64, .i64, .f64, .c64 => 8,
+        };
+    }
+
+    pub fn toMlx(self: WireDtype) mlx.mlx_dtype {
+        return switch (self) {
+            .bool_ => .bool_,
+            .u8, .f8_e4m3, .f8_e5m2, .f8_e8m0 => .uint8,
+            .i8 => .int8,
+            .u16 => .uint16,
+            .i16 => .int16,
+            .f16 => .float16,
+            .bf16 => .bfloat16,
+            .u32 => .uint32,
+            .i32 => .int32,
+            .f32 => .float32,
+            .u64 => .uint64,
+            .i64 => .int64,
+            .f64 => .float64,
+            .c64 => .complex64,
+        };
+    }
+
+    /// True for 1-byte raw/scale codes treated as opaque U8 by expert stores (`U8`, `UINT8`, `I8`, `F8_E8M0`).
+    pub fn isRawByte(self: WireDtype) bool {
+        return switch (self) {
+            .u8, .i8, .f8_e8m0 => true,
+            else => false,
+        };
+    }
+};
 
 /// One named array to write into a safetensors file or byte image.
 pub const Tensor = struct { key: []const u8, arr: mlx.mlx_array };
@@ -38,6 +123,7 @@ pub const Sink = struct {
 /// One tensor entry parsed from a safetensors JSON header.
 pub const HeaderEntry = struct {
     key: []const u8,
+    wire_dtype: WireDtype,
     dtype: mlx.mlx_dtype,
     shape: []c_int,
     /// Byte offset relative to the start of the tensor data section (after the 8-byte len + header JSON).
@@ -52,8 +138,19 @@ pub const HeaderEntry = struct {
 /// A parsed safetensors header allocated in the caller's arena.
 pub const ParsedHeader = struct {
     data_start: usize,
+    file_size: u64 = 0,
     entries: []HeaderEntry,
     meta: []MetaPair,
+
+    pub fn metaValue(self: *const ParsedHeader, key: []const u8) ?[]const u8 {
+        for (self.meta) |m| if (std.mem.eql(u8, m.key, key)) return m.value;
+        return null;
+    }
+
+    pub fn find(self: *const ParsedHeader, key: []const u8) ?*const HeaderEntry {
+        for (self.entries) |*e| if (std.mem.eql(u8, e.key, key)) return e;
+        return null;
+    }
 };
 
 /// Native Zig replacement for `mlx_map_string_to_array` + `mlx_map_string_to_string`.
@@ -191,16 +288,7 @@ pub fn dtypeName(d: mlx.mlx_dtype) ?[]const u8 {
 
 /// Safetensors dtype string to `mlx_dtype` (matches MLX: FP8 codes load as `uint8`).
 pub fn dtypeFromName(name: []const u8) ?mlx.mlx_dtype {
-    const table = [_]struct { []const u8, mlx.mlx_dtype }{
-        .{ "BOOL", .bool_ },       .{ "U8", .uint8 },      .{ "U16", .uint16 },
-        .{ "U32", .uint32 },       .{ "U64", .uint64 },    .{ "I8", .int8 },
-        .{ "I16", .int16 },        .{ "I32", .int32 },     .{ "I64", .int64 },
-        .{ "F16", .float16 },      .{ "BF16", .bfloat16 }, .{ "F32", .float32 },
-        .{ "F64", .float64 },      .{ "C64", .complex64 }, .{ "F8_E4M3", .uint8 },
-        .{ "F8_E8M0", .uint8 },
-    };
-    for (table) |row| if (std.mem.eql(u8, row[0], name)) return row[1];
-    return null;
+    return (WireDtype.fromName(name) orelse return null).toMlx();
 }
 
 pub fn itemSize(d: mlx.mlx_dtype) usize {
@@ -246,13 +334,56 @@ pub fn encodeHeader(allocator: Allocator, tensors: []const Tensor, meta: []const
     return disk_format.encodeHeader(allocator, HeaderSource{ .tensors = tensors }, meta);
 }
 
-/// Parses a safetensors header (`head` = 8-byte little-endian length prefix + header JSON) in `aa`.
-pub fn parseHeader(aa: Allocator, head: []const u8) !ParsedHeader {
-    if (head.len < 8) return error.SafetensorsCorrupt;
-    const hlen = std.mem.readInt(u64, head[0..8], .little);
-    if (hlen != head.len - 8) return error.SafetensorsCorrupt;
-    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, head[8..], .{ .allocate = .alloc_always }) catch return error.SafetensorsCorrupt;
-    if (root != .object) return error.SafetensorsCorrupt;
+/// Raw header JSON slice framed and validated against file size.
+pub const RawHeaderJson = struct {
+    bytes: []u8,
+    data_start: u64,
+    file_size: u64,
+};
+
+/// Validates a safetensors header length prefix against `MAX_HEADER_BYTES`, `off_t`, and `file_size`.
+/// Returns `data_start = 8 + hlen`.
+pub fn validateHeaderLen(hlen: u64, file_size: u64) !u64 {
+    if (hlen == 0) return error.InvalidSafetensorsHeader;
+    if (hlen > MAX_HEADER_BYTES) return error.SafetensorsHeaderTooLarge;
+    const data_start_off = io_util.checkedOffT(8, hlen) orelse return error.InvalidSafetensorsHeader;
+    const data_start: u64 = @intCast(data_start_off);
+    if (data_start > file_size) return error.SafetensorsUnexpectedEof;
+    return data_start;
+}
+
+/// Reads and frames the raw safetensors JSON header from `fd` with `fstat` and canonical bounds checks.
+pub fn readHeaderJsonFd(allocator: Allocator, fd: std.c.fd_t) !RawHeaderJson {
+    var st: std.c.Stat = undefined;
+    if (std.c.fstat(fd, &st) != 0 or st.size < 0) return error.InvalidSafetensorsHeader;
+    const file_size: u64 = @intCast(st.size);
+    if (file_size < 8) return error.SafetensorsUnexpectedEof;
+    var len_bytes: [8]u8 = undefined;
+    io_util.readExact(fd, &len_bytes, 0) catch |err| return switch (err) {
+        error.FillShortRead => error.SafetensorsUnexpectedEof,
+        error.FillReadFailed => error.FillReadFailed,
+    };
+    const hlen = std.mem.readInt(u64, &len_bytes, .little);
+    const data_start = try validateHeaderLen(hlen, file_size);
+    const hlen_usize = std.math.cast(usize, hlen) orelse return error.SafetensorsHeaderTooLarge;
+    const bytes = try allocator.alloc(u8, hlen_usize);
+    errdefer allocator.free(bytes);
+    io_util.readExact(fd, bytes, 8) catch |err| return switch (err) {
+        error.FillShortRead => error.SafetensorsUnexpectedEof,
+        error.FillReadFailed => error.FillReadFailed,
+    };
+    return .{ .bytes = bytes, .data_start = data_start, .file_size = file_size };
+}
+
+/// Canonical safetensors JSON header parser. Validates every tensor's dtype, shape product,
+/// `hi - lo == nbytes`, `io_util.checkedOffT(data_start, hi)`, and (when `file_size` is provided)
+/// `data_start + hi <= file_size`.
+pub fn parseHeaderJson(aa: Allocator, json_bytes: []const u8, data_start: u64, file_size: ?u64) !ParsedHeader {
+    const data_start_usize = std.math.cast(usize, data_start) orelse return error.InvalidSafetensorsHeader;
+    if (file_size) |fs| if (data_start > fs) return error.SafetensorsUnexpectedEof;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, aa, json_bytes, .{ .allocate = .alloc_always }) catch
+        return error.InvalidSafetensorsHeader;
+    if (root != .object) return error.InvalidSafetensorsHeader;
 
     var entries: std.ArrayList(HeaderEntry) = .empty;
     var meta: std.ArrayList(MetaPair) = .empty;
@@ -260,46 +391,119 @@ pub fn parseHeader(aa: Allocator, head: []const u8) !ParsedHeader {
     while (it.next()) |kv| {
         if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) {
             if (kv.value_ptr.* == .null) continue;
-            if (kv.value_ptr.* != .object) return error.SafetensorsCorrupt;
+            if (kv.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
             var mit = kv.value_ptr.object.iterator();
             while (mit.next()) |m| {
-                if (m.value_ptr.* != .string) return error.SafetensorsCorrupt;
+                if (m.value_ptr.* != .string) return error.InvalidSafetensorsHeader;
                 try meta.append(aa, .{ .key = m.key_ptr.*, .value = m.value_ptr.string });
             }
             continue;
         }
         const obj = kv.value_ptr.*;
-        if (obj != .object) return error.SafetensorsCorrupt;
-        const dt = obj.object.get("dtype") orelse return error.SafetensorsCorrupt;
-        const sh = obj.object.get("shape") orelse return error.SafetensorsCorrupt;
-        const offs = obj.object.get("data_offsets") orelse return error.SafetensorsCorrupt;
-        if (dt != .string or sh != .array or offs != .array or offs.array.items.len != 2) return error.SafetensorsCorrupt;
-        const dtype = dtypeFromName(dt.string) orelse return error.SafetensorsCorrupt;
+        if (obj != .object) return error.InvalidSafetensorsHeader;
+        const dt = obj.object.get("dtype") orelse return error.InvalidSafetensorsHeader;
+        const sh = obj.object.get("shape") orelse return error.InvalidSafetensorsHeader;
+        const offs = obj.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
+        if (dt != .string or sh != .array or offs != .array or offs.array.items.len != 2)
+            return error.InvalidSafetensorsHeader;
+        const wire_dtype = WireDtype.fromName(dt.string) orelse return error.InvalidSafetensorsHeader;
+        const dtype = wire_dtype.toMlx();
         const shape = try aa.alloc(c_int, sh.array.items.len);
-        var nbytes: u64 = itemSize(dtype);
+        var nbytes: u64 = wire_dtype.itemSize();
         for (sh.array.items, shape) |d, *slot| {
-            if (d != .integer) return error.SafetensorsCorrupt;
-            const v = std.math.cast(c_int, d.integer) orelse return error.SafetensorsCorrupt;
-            if (v < 0) return error.SafetensorsCorrupt;
+            if (d != .integer) return error.InvalidSafetensorsHeader;
+            const v = std.math.cast(c_int, d.integer) orelse return error.InvalidSafetensorsHeader;
+            if (v < 0) return error.InvalidSafetensorsHeader;
             slot.* = v;
-            nbytes = std.math.mul(u64, nbytes, @intCast(v)) catch return error.SafetensorsCorrupt;
+            nbytes = std.math.mul(u64, nbytes, @intCast(v)) catch return error.InvalidSafetensorsHeader;
         }
         const lo_v = offs.array.items[0];
         const hi_v = offs.array.items[1];
-        if (lo_v != .integer or hi_v != .integer or lo_v.integer < 0 or hi_v.integer < lo_v.integer) return error.SafetensorsCorrupt;
+        if (lo_v != .integer or hi_v != .integer or lo_v.integer < 0 or hi_v.integer < lo_v.integer)
+            return error.InvalidSafetensorsHeader;
         const lo: u64 = @intCast(lo_v.integer);
         const hi: u64 = @intCast(hi_v.integer);
-        if (hi - lo != nbytes) return error.SafetensorsCorrupt;
-        const nbytes_usize = std.math.cast(usize, nbytes) orelse return error.SafetensorsCorrupt;
+        if (hi - lo != nbytes) return error.SafetensorsPayloadMismatch;
+        const abs_end_off = io_util.checkedOffT(data_start, hi) orelse return error.InvalidSafetensorsHeader;
+        const abs_end: u64 = @intCast(abs_end_off);
+        if (file_size) |fs| if (abs_end > fs) return error.SafetensorsTensorOutOfBounds;
+        const nbytes_usize = std.math.cast(usize, nbytes) orelse return error.InvalidSafetensorsHeader;
         try entries.append(aa, .{
             .key = kv.key_ptr.*,
+            .wire_dtype = wire_dtype,
             .dtype = dtype,
             .shape = shape,
             .offset = lo,
             .nbytes = nbytes_usize,
         });
     }
-    return .{ .data_start = head.len, .entries = entries.items, .meta = meta.items };
+    return .{
+        .data_start = data_start_usize,
+        .file_size = file_size orelse 0,
+        .entries = entries.items,
+        .meta = meta.items,
+    };
+}
+
+/// Canonical fd-based safetensors header reader: stats `fd`, reads header JSON, and validates every tensor.
+/// When `strict_file_bounds` is true (default via `readHeaderFd`), rejects any tensor whose `data_start + hi > file_size`.
+/// Callers that explicitly skip tensors (e.g., resident loads with MTP off) may pass `strict_file_bounds = false`
+/// and enforce `file_offset + nbytes <= file_size` on every kept tensor before reading.
+pub fn readHeaderFdWithOptions(aa: Allocator, fd: std.c.fd_t, strict_file_bounds: bool) !ParsedHeader {
+    const raw = try readHeaderJsonFd(aa, fd);
+    var parsed = try parseHeaderJson(aa, raw.bytes, raw.data_start, if (strict_file_bounds) raw.file_size else null);
+    parsed.file_size = raw.file_size;
+    return parsed;
+}
+
+/// Canonical fd-based safetensors header reader: stats `fd`, reads header JSON, and bounds-checks every tensor.
+pub fn readHeaderFd(aa: Allocator, fd: std.c.fd_t) !ParsedHeader {
+    return readHeaderFdWithOptions(aa, fd, true);
+}
+
+/// Opens `path` read-only, parses its safetensors header into `aa`, and closes the fd immediately.
+pub fn readHeaderPathWithOptions(aa: Allocator, path: [:0]const u8, strict_file_bounds: bool) !ParsedHeader {
+    const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.FillOpenFailed;
+    defer _ = std.c.close(fd);
+    return readHeaderFdWithOptions(aa, fd, strict_file_bounds);
+}
+
+/// Opens `path` read-only, parses and bounds-checks its safetensors header into `aa`, and closes the fd immediately.
+pub fn readHeaderPath(aa: Allocator, path: [:0]const u8) !ParsedHeader {
+    return readHeaderPathWithOptions(aa, path, true);
+}
+
+/// Reads, parses, and bounds-checks a safetensors header from an already-open `std.Io.File`.
+pub fn readHeaderFile(io: std.Io, aa: Allocator, f: std.Io.File) !ParsedHeader {
+    const st = try f.stat(io);
+    if (st.size < 8) return error.SafetensorsUnexpectedEof;
+    var word: [8]u8 = undefined;
+    if (try f.readPositionalAll(io, &word, 0) != word.len) return error.SafetensorsUnexpectedEof;
+    const hlen = std.mem.readInt(u64, &word, .little);
+    const data_start = try validateHeaderLen(hlen, st.size);
+    const hlen_usize = std.math.cast(usize, hlen) orelse return error.SafetensorsHeaderTooLarge;
+    const json_bytes = try aa.alloc(u8, hlen_usize);
+    if (try f.readPositionalAll(io, json_bytes, 8) != hlen_usize) return error.SafetensorsUnexpectedEof;
+    return parseHeaderJson(aa, json_bytes, data_start, st.size);
+}
+
+/// Parses a safetensors header (`head` = 8-byte little-endian length prefix + header JSON) in `aa`.
+pub fn parseHeader(aa: Allocator, head: []const u8) !ParsedHeader {
+    if (head.len < 8) return error.SafetensorsCorrupt;
+    const hlen = std.mem.readInt(u64, head[0..8], .little);
+    if (hlen == 0 or hlen > MAX_HEADER_BYTES or hlen != head.len - 8) return error.SafetensorsCorrupt;
+    return parseHeaderJson(aa, head[8..], head.len, null) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.SafetensorsCorrupt,
+    };
+}
+
+fn mapCorrupt(err: anyerror) error{ OutOfMemory, SafetensorsCorrupt } {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.SafetensorsCorrupt,
+    };
 }
 
 /// Allocates a Cooler Metal-backed tensor (when `s` is Cooler's stream) or an MLX array (otherwise) and fills its bytes
@@ -428,20 +632,11 @@ pub fn saveFile(allocator: Allocator, io: std.Io, abs_path: []const u8, tensors:
 pub fn loadFile(allocator: Allocator, io: std.Io, abs_path: []const u8, s: mlx.mlx_stream) !Loaded {
     const f = try std.Io.Dir.cwd().openFile(io, abs_path, .{});
     defer f.close(io);
-    const st = try f.stat(io);
-    var word: [8]u8 = undefined;
-    if (try f.readPositionalAll(io, &word, 0) != word.len) return error.SafetensorsCorrupt;
-    const hlen = std.mem.readInt(u64, &word, .little);
-    if (hlen > MAX_HEADER_BYTES or 8 + hlen > st.size) return error.SafetensorsCorrupt;
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
     const pa = parse_arena.allocator();
-    const head = try pa.alloc(u8, 8 + @as(usize, @intCast(hlen)));
-    @memcpy(head[0..8], &word);
-    if (try f.readPositionalAll(io, head[8..], 8) != hlen) return error.SafetensorsCorrupt;
-    const parsed = try parseHeader(pa, head);
-    const data_len = st.size - parsed.data_start;
+    const parsed = readHeaderFile(io, pa, f) catch |err| return mapCorrupt(err);
 
     const scope = if (mlx.engine.isStream(s)) mlx.engine.enter(s) else null;
     defer if (scope) |sc| sc.end();
@@ -458,7 +653,6 @@ pub fn loadFile(allocator: Allocator, io: std.Io, abs_path: []const u8, s: mlx.m
         }
     };
     for (parsed.entries) |*e| {
-        if (e.offset > data_len or e.nbytes > data_len - e.offset) return error.SafetensorsCorrupt;
         const arr = try makeArrayFilled(allocator, e.dtype, e.shape, e.nbytes, s, FileFill{
             .io = io,
             .f = f,
@@ -475,12 +669,12 @@ pub fn loadFile(allocator: Allocator, io: std.Io, abs_path: []const u8, s: mlx.m
 pub fn loadBytes(allocator: Allocator, bytes: []const u8, s: mlx.mlx_stream) !Loaded {
     if (bytes.len < 8) return error.SafetensorsCorrupt;
     const hlen = std.mem.readInt(u64, bytes[0..8], .little);
-    if (hlen > bytes.len - 8) return error.SafetensorsCorrupt;
+    const data_start = validateHeaderLen(hlen, bytes.len) catch |err| return mapCorrupt(err);
 
     var parse_arena = std.heap.ArenaAllocator.init(allocator);
     defer parse_arena.deinit();
     const pa = parse_arena.allocator();
-    const parsed = try parseHeader(pa, bytes[0 .. 8 + @as(usize, @intCast(hlen))]);
+    const parsed = parseHeaderJson(pa, bytes[8..@intCast(data_start)], data_start, bytes.len) catch |err| return mapCorrupt(err);
     const data = bytes[parsed.data_start..];
 
     const scope = if (mlx.engine.isStream(s)) mlx.engine.enter(s) else null;
@@ -495,7 +689,6 @@ pub fn loadBytes(allocator: Allocator, bytes: []const u8, s: mlx.mlx_stream) !Lo
         }
     };
     for (parsed.entries) |*e| {
-        if (e.offset > data.len or e.nbytes > data.len - e.offset) return error.SafetensorsCorrupt;
         const src = data[@intCast(e.offset)..][0..e.nbytes];
         const arr = try makeArrayFilled(allocator, e.dtype, e.shape, e.nbytes, s, SliceFill{ .src = src }, SliceFill.run);
         errdefer _ = mlx.mlx_array_free(arr);
@@ -509,19 +702,9 @@ pub fn loadBytes(allocator: Allocator, bytes: []const u8, s: mlx.mlx_stream) !Lo
 pub fn readFileInto(io: std.Io, abs_path: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
     const f = try std.Io.Dir.cwd().openFile(io, abs_path, .{});
     defer f.close(io);
-    const st = try f.stat(io);
-    var word: [8]u8 = undefined;
-    if (try f.readPositionalAll(io, &word, 0) != word.len) return error.SafetensorsCorrupt;
-    const hlen = std.mem.readInt(u64, &word, .little);
-    if (hlen > MAX_HEADER_BYTES or 8 + hlen > st.size) return error.SafetensorsCorrupt;
-    const head = try aa.alloc(u8, 8 + @as(usize, @intCast(hlen)));
-    @memcpy(head[0..8], &word);
-    if (try f.readPositionalAll(io, head[8..], 8) != hlen) return error.SafetensorsCorrupt;
-    const parsed = try parseHeader(aa, head);
-    const data_len = st.size - parsed.data_start;
+    const parsed = readHeaderFile(io, aa, f) catch |err| return mapCorrupt(err);
     try sink.begin(parsed.meta);
     for (parsed.entries) |*e| {
-        if (e.offset > data_len or e.nbytes > data_len - e.offset) return error.SafetensorsCorrupt;
         const out = (try sink.take(e.named(), e.nbytes)) orelse continue;
         if (out.len > 0 and try f.readPositionalAll(io, out, parsed.data_start + e.offset) != out.len) return error.SafetensorsCorrupt;
     }
@@ -532,12 +715,11 @@ pub fn readFileInto(io: std.Io, abs_path: []const u8, aa: Allocator, sink: Sink)
 pub fn readBytesInto(bytes: []const u8, aa: Allocator, sink: Sink) ![]const MetaPair {
     if (bytes.len < 8) return error.SafetensorsCorrupt;
     const hlen = std.mem.readInt(u64, bytes[0..8], .little);
-    if (hlen > bytes.len - 8) return error.SafetensorsCorrupt;
-    const parsed = try parseHeader(aa, bytes[0 .. 8 + @as(usize, @intCast(hlen))]);
+    const data_start = validateHeaderLen(hlen, bytes.len) catch |err| return mapCorrupt(err);
+    const parsed = parseHeaderJson(aa, bytes[8..@intCast(data_start)], data_start, bytes.len) catch |err| return mapCorrupt(err);
     const data = bytes[parsed.data_start..];
     try sink.begin(parsed.meta);
     for (parsed.entries) |*e| {
-        if (e.offset > data.len or e.nbytes > data.len - e.offset) return error.SafetensorsCorrupt;
         const out = (try sink.take(e.named(), e.nbytes)) orelse continue;
         if (out.len > 0) @memcpy(out, data[@intCast(e.offset)..][0..out.len]);
     }
@@ -746,4 +928,62 @@ test "safetensors: malformed headers, bad offsets, and truncated payloads are re
     try testing.expectEqual(@as(usize, 1), ok.count());
     try testing.expectEqual(@as(usize, 0), ok.meta.count());
     try testing.expectEqualSlices(u8, std.mem.asBytes(&[_]f32{ 1.5, -2.5 }), bytesOf(ok.get("w").?).?);
+}
+
+test "safetensors: canonical WireDtype table and readHeaderPath metadata + bounds checks" {
+    const cases = [_]struct { name: []const u8, size: usize }{
+        .{ .name = "BOOL", .size = 1 },
+        .{ .name = "U8", .size = 1 },
+        .{ .name = "UINT8", .size = 1 },
+        .{ .name = "I8", .size = 1 },
+        .{ .name = "F8_E4M3", .size = 1 },
+        .{ .name = "F8_E4M3FN", .size = 1 },
+        .{ .name = "F8_E5M2", .size = 1 },
+        .{ .name = "F8_E8M0", .size = 1 },
+        .{ .name = "U16", .size = 2 },
+        .{ .name = "I16", .size = 2 },
+        .{ .name = "F16", .size = 2 },
+        .{ .name = "BF16", .size = 2 },
+        .{ .name = "U32", .size = 4 },
+        .{ .name = "UINT32", .size = 4 },
+        .{ .name = "I32", .size = 4 },
+        .{ .name = "F32", .size = 4 },
+        .{ .name = "U64", .size = 8 },
+        .{ .name = "I64", .size = 8 },
+        .{ .name = "F64", .size = 8 },
+        .{ .name = "C64", .size = 8 },
+    };
+    for (cases) |c| {
+        const wd = WireDtype.fromName(c.name) orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(c.size, wd.itemSize());
+    }
+    try testing.expect(WireDtype.fromName("NOPE") == null);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const hdr =
+        \\{"__metadata__":{"pack_revision":"2.0","k":"4"},"a":{"dtype":"F8_E4M3","shape":[2,3],"data_offsets":[0,6]},"b":{"dtype":"BF16","shape":[2],"data_offsets":[6,10]}}
+    ;
+    var raw: [8 + hdr.len + 10]u8 = @splat(0);
+    std.mem.writeInt(u64, raw[0..8], hdr.len, .little);
+    @memcpy(raw[8..][0..hdr.len], hdr);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "shard.safetensors", .data = &raw });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/shard.safetensors", .{dir_buf[0..dir_len]}, 0);
+    defer testing.allocator.free(path);
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const parsed = try readHeaderPath(arena.allocator(), path);
+    try testing.expectEqual(@as(u64, raw.len), parsed.file_size);
+    try testing.expectEqual(@as(u64, 8 + hdr.len), parsed.data_start);
+    try testing.expectEqualStrings("2.0", parsed.metaValue("pack_revision").?);
+    try testing.expectEqualStrings("4", parsed.metaValue("k").?);
+    const a_e = parsed.find("a").?;
+    try testing.expectEqual(WireDtype.f8_e4m3, a_e.wire_dtype);
+    try testing.expectEqual(@as(u64, 6), a_e.nbytes);
+    const b_e = parsed.find("b").?;
+    try testing.expectEqual(WireDtype.bf16, b_e.wire_dtype);
+    try testing.expectEqual(@as(u64, 4), b_e.nbytes);
 }

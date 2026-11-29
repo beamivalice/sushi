@@ -2140,3 +2140,110 @@ test "ModelConfig.expertCacheBias: the launch flag, else the model setting, else
     model_settings_mod.expert_cache_bias_flag = 0.5;
     try t.expectEqual(@as(f32, 0.5), c.expertCacheBias());
 }
+
+test "CheckpointCatalog parity: pack_index, weights_where, QuantStore, and ExpertStore match path-based readers with zero extra parses" {
+    const t = std.testing;
+    const a = t.allocator;
+    const io = t.io;
+    const catalog_mod = @import("checkpoint_catalog.zig");
+    const pack_index = @import("pack_index.zig");
+    const weights_where = @import("weights_where.zig");
+    const expert_store = @import("expert_store.zig");
+    const expert_stream = @import("expert_stream.zig");
+
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Write a tiny valid 2-shard bf16_fused checkpoint (1 layer, 2 experts, hidden=4, inter=2).
+    const writeShard = struct {
+        fn w(dir: std.Io.Dir, name: []const u8, hdr: []const u8, payload: []const u8) !void {
+            const buf = try a.alloc(u8, 8 + hdr.len + payload.len);
+            defer a.free(buf);
+            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+            @memcpy(buf[8..][0..hdr.len], hdr);
+            @memcpy(buf[8 + hdr.len ..], payload);
+            try dir.writeFile(io, .{ .sub_path = name, .data = buf });
+        }
+    }.w;
+
+    const trunk_hdr = "{\"model.language_model.norm.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]}}";
+    const trunk_data = [_]u8{ 0x80, 0x3f, 0x00, 0x40, 0x40, 0x40, 0x80, 0x40 };
+    try writeShard(tmp.dir, "trunk.safetensors", trunk_hdr, &trunk_data);
+
+    // gate_up: [2, 4, 4] BF16 = 64 bytes; down: [2, 4, 2] BF16 = 32 bytes.
+    const exp_hdr =
+        \\{"model.language_model.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[2,4,4],"data_offsets":[0,64]},
+        \\"model.language_model.layers.0.mlp.experts.down_proj":{"dtype":"BF16","shape":[2,4,2],"data_offsets":[64,96]}}
+    ;
+    var exp_data: [96]u8 = undefined;
+    for (&exp_data, 0..) |*b, i| b.* = @intCast(i);
+    try writeShard(tmp.dir, "experts.safetensors", exp_hdr, &exp_data);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{
+        \\"model.language_model.norm.weight":"trunk.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.gate_up_proj":"experts.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.down_proj":"experts.safetensors"
+        \\}}
+        ,
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..plen];
+
+    var cat = try catalog_mod.CheckpointCatalog.open(a, io, root);
+    defer cat.deinit();
+
+    const opens0 = catalog_mod.open_count.load(.monotonic);
+    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+
+    // 1. pack_index.sourceIndexFromCatalog
+    var idx_arena = std.heap.ArenaAllocator.init(a);
+    defer idx_arena.deinit();
+    const src_cat = try pack_index.sourceIndexFromCatalog(idx_arena.allocator(), &cat);
+    try t.expectEqual(@as(usize, 3), src_cat.tensors.count());
+    try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
+    try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+
+    // 2. weights_where.loadWhereFromCatalog
+    const wantNorm = struct {
+        fn f(key: []const u8, _: void) bool {
+            return std.mem.eql(u8, key, "model.language_model.norm.weight");
+        }
+    }.f;
+    var w_cat = try weights_where.loadWhereFromCatalog("test", a, &cat, {}, wantNorm);
+    defer w_cat.deinit();
+    try t.expectEqual(@as(u32, 1), w_cat.count());
+    try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
+    try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+
+    // 3. ExpertStore.openFromCatalog + expertBillFromCatalog (zero extra opens/parses!)
+    const geom = expert_quant.Geometry{
+        .layers = 1,
+        .experts = 2,
+        .hidden = 4,
+        .intermediate = 2,
+        .first_moe_layer = 0,
+    };
+    const bill_cat = try expert_stream.expertBillFromCatalog(a, &cat, geom, .bf16_fused);
+    var store_cat = try expert_stream.ExpertStore.openFromCatalog(a, &cat, geom);
+    defer store_cat.deinit();
+    try t.expectEqual(bill_cat.expert_bytes, store_cat.span(0, 0, .gate_up).len + store_cat.span(0, 0, .down).len);
+    try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
+    try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+    // 4. Verify QuantStore catalog layout matches identically when qwen4 arch is enabled (still zero extra opens/parses!).
+    if (registry.ofModelType("qwen4_exp") != null) {
+        const layout_cat = try expert_store.streamingLayoutOfCatalog(&cat, "qwen4_exp", 1, 0);
+        try t.expectEqual(expert_quant.Layout.bf16_fused, layout_cat);
+        try t.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
+        try t.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+    }
+
+    // 5. Verify span parity against path-based ExpertStore.open.
+    var store_path = try expert_stream.ExpertStore.open(a, root, geom);
+    defer store_path.deinit();
+    try t.expectEqualSlices(expert_quant.SourceSpan, store_path.spans, store_cat.spans);
+}

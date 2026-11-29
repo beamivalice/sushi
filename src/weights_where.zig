@@ -6,6 +6,8 @@ const model = @import("model.zig");
 const expert_io = @import("expert_io.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 /// The checkpoint's weight shards in name order; the caller frees each name and the list.
 pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !std.ArrayList([]const u8) {
@@ -34,20 +36,21 @@ pub fn freeShardNames(allocator: std.mem.Allocator, shards: *std.ArrayList([]con
     shards.deinit(allocator);
 }
 
-/// Every tensor of the shards at `dir_path` that `keep(key, ctx)` selects, logged under `tag`.
-/// Collects all wanted tensors across shards, sorts by `(shard, file_offset)`, and reads all payloads in parallel
-/// directly into their final `MappedRegion`/host buffers via `expert_io.preadBatch` (no bounce copy, no per-tensor
-/// thread spawn/join).
-pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype) !model.Weights {
+/// Every tensor of `catalog` that `keep(key, ctx)` selects, logged under `tag`, with zero header re-parses
+/// and a single key allocation per loaded tensor.
+pub fn loadWhereFromCatalog(
+    comptime tag: []const u8,
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    ctx: anytype,
+    comptime keep: anytype,
+) !model.Weights {
     var weights = model.Weights.init(allocator);
     errdefer weights.deinit();
-    var shards = try shardNames(io, allocator, dir_path);
-    defer freeShardNames(allocator, &shards);
 
     const Pending = struct {
-        shard_idx: u32,
-        key: []u8,
-        meta: model.SafetensorMeta,
+        fd_idx: u32,
+        entry: *const catalog_mod.TensorEntry,
         region: ?*model.MappedRegion = null,
         host: ?[]u8 = null,
     };
@@ -60,46 +63,40 @@ pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Alloca
     var pending: std.ArrayList(Pending) = .empty;
     defer {
         for (pending.items) |*p| {
-            allocator.free(p.key);
             if (p.region) |r| model.destroyRegion(r);
             if (p.host) |h| allocator.free(h);
         }
         pending.deinit(allocator);
     }
 
-    for (shards.items) |name| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, name }, 0);
-        defer allocator.free(path);
-        const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
-        errdefer _ = std.c.close(fd);
-        const header_t0 = load_clock.now();
-        var header = try expert_io.SafetensorsHeader.read(allocator, fd);
-        defer header.deinit();
-        load_clock.headersDone(header_t0);
-        var kept_in_shard = false;
-        const shard_idx: u32 = @intCast(open_fds.items.len);
-        var tensors = header.parsed.value.object.iterator();
-        while (tensors.next()) |entry| {
-            const key = entry.key_ptr.*;
-            if (std.mem.eql(u8, key, "__metadata__") or !keep(key, ctx)) continue;
-            const meta = try model.parseSafetensorMeta(&header, entry.value_ptr.*);
-            const key_owned = try allocator.dupe(u8, key);
-            errdefer allocator.free(key_owned);
-            try pending.append(allocator, .{ .shard_idx = shard_idx, .key = key_owned, .meta = meta });
-            kept_in_shard = true;
-        }
-        if (kept_in_shard) {
-            try open_fds.append(allocator, fd);
-        } else {
-            _ = std.c.close(fd);
+    var matched_shards: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        matched_shards += 1;
+        const tensors = catalog.shardTensors(@intCast(si));
+        var fd_idx: ?u32 = null;
+        for (tensors) |*entry| {
+            if (!keep(entry.name, ctx)) continue;
+            if (fd_idx == null) {
+                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
+                defer allocator.free(path);
+                const fd = try expert_io.openHinted(path, .{ .nocache = true, .readahead_off = false });
+                errdefer _ = std.c.close(fd);
+                const next_idx: u32 = @intCast(open_fds.items.len);
+                try open_fds.append(allocator, fd);
+                fd_idx = next_idx;
+            }
+            try pending.append(allocator, .{ .fd_idx = fd_idx.?, .entry = entry });
         }
     }
+    if (matched_shards == 0) return error.NoWeightFiles;
 
-    // Sort by `(shard_idx, file_offset)` so every shard is read strictly sequentially.
+    // Sort by `(fd_idx, file_offset)` so every shard is read strictly sequentially.
     std.mem.sort(Pending, pending.items, {}, struct {
         fn lt(_: void, a: Pending, b: Pending) bool {
-            if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
-            return a.meta.offset < b.meta.offset;
+            if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
+            return a.entry.file_offset < b.entry.file_offset;
         }
     }.lt);
 
@@ -110,18 +107,19 @@ pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Alloca
     var total_bytes: u64 = 0;
 
     for (pending.items) |*p| {
-        if (p.meta.bytes == 0 or p.meta.bytes < floor) {
-            const host = try allocator.alloc(u8, @max(p.meta.bytes, 1));
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        if (nbytes == 0 or nbytes < floor) {
+            const host = try allocator.alloc(u8, @max(nbytes, 1));
             p.host = host;
-            if (p.meta.bytes > 0) {
-                reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.shard_idx], .offset = p.meta.offset, .dst = host[0..p.meta.bytes] });
+            if (nbytes > 0) {
+                reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = host[0..nbytes] });
             }
         } else {
-            const region = try model.ownedRegion(p.meta.bytes);
+            const region = try model.ownedRegion(nbytes);
             p.region = region;
-            reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.shard_idx], .offset = p.meta.offset, .dst = region.ptr[0..p.meta.bytes] });
+            reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = region.ptr[0..nbytes] });
         }
-        total_bytes += p.meta.bytes;
+        total_bytes += nbytes;
     }
 
     const read_t0 = load_clock.now();
@@ -129,12 +127,15 @@ pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Alloca
     load_clock.readDone(read_t0, total_bytes);
 
     for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+        const shape = p.entry.shapeCInt(&shape_buf);
         const read = if (p.region) |region| blk: {
             p.region = null;
-            break :blk try model.wrapFilledRegion(region, p.meta.bytes, p.meta.shape[0..p.meta.ndim], p.meta.dtype);
+            break :blk try model.wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
         } else blk: {
             const host = p.host.?;
-            break :blk try model.wrapSmallHostBytes(host, p.meta.bytes, p.meta.shape[0..p.meta.ndim], p.meta.dtype);
+            break :blk try model.wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
         };
         const value = read.array;
         var value_owned = true;
@@ -143,10 +144,10 @@ pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Alloca
         };
         // A copied import would put the weight back in MLX's allocator, outside the ledger.
         if (read.bytes.len >= model.import_min_bytes and read.mapped == null) {
-            log.err("[" ++ tag ++ "-mem] {s}: MLX refused the no-copy import of its {d} bytes\n", .{ p.key, read.bytes.len });
+            log.err("[" ++ tag ++ "-mem] {s}: MLX refused the no-copy import of its {d} bytes\n", .{ p.entry.name, read.bytes.len });
             return error.OwnedImportCopied;
         }
-        const owned = try allocator.dupe(u8, p.key);
+        const owned = try allocator.dupe(u8, p.entry.name);
         var key_owned = true;
         defer if (key_owned) allocator.free(owned);
         const gop = try weights.map.getOrPut(owned);
@@ -156,7 +157,17 @@ pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Alloca
         key_owned = false;
     }
 
-    log.info("[" ++ tag ++ "] loaded {d} resident tensors from {d} shards\n", .{ weights.count(), shards.items.len });
+    log.info("[" ++ tag ++ "] loaded {d} resident tensors from {d} shards\n", .{ weights.count(), matched_shards });
     return weights;
 }
 
+/// Every tensor of the shards at `dir_path` that `keep(key, ctx)` selects, logged under `tag`.
+/// Reuses the active `CheckpointCatalog` when available, otherwise opens a catalog once.
+pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype) !model.Weights {
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+        return loadWhereFromCatalog(tag, allocator, cat, ctx, keep);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, dir_path);
+    defer cat.deinit();
+    return loadWhereFromCatalog(tag, allocator, &cat, ctx, keep);
+}

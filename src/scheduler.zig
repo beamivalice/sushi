@@ -57,6 +57,8 @@ const disk_placement = @import("disk_placement.zig");
 const model_registry_mod = @import("model_registry.zig");
 const FolderId = @import("folder_identity.zig").FolderId;
 const model_settings = @import("model_settings.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
@@ -1082,6 +1084,8 @@ pub const LoadRequest = struct {
 
     /// Borrowed paths. Conn thread keeps the buffers alive until `done`.
     model_dir: []const u8,
+    /// Optional single-pass catalog opened during the cold-load gate; borrowed until `done`.
+    catalog: ?*const CheckpointCatalog = null,
     drafter_dir: []const u8 = "",
     /// `--no-drafter`: never load a drafter, including one MERGED into the
     /// checkpoint. `drafter_dir == ""` stopped meaning "off" the moment a
@@ -1973,6 +1977,11 @@ pub const Scheduler = struct {
             rep.record(bills.budget_settings_conflict_msg);
             return error.ConflictingBudgetSettings;
         }
+        // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
+        // inference-thread load (`req.catalog` borrows `&gate_catalog` until `req.done`).
+        var gate_catalog = model_load.openLoadCatalog(self.io, self.allocator, entry.path, owned.config);
+        defer if (gate_catalog) |*c| c.deinit();
+
         const settings_choice = model_load.resolveBudget(
             self.memory_budget_tenths,
             self.ssd_budget_bytes,
@@ -1981,85 +1990,97 @@ pub const Scheduler = struct {
             owned.config.supportsExpertStreaming(),
         );
         const settings_budget = settings_choice.bytes;
-        const streaming_gate_bytes: ?u64 = if (expert_stream_mod.expertStreamingEngaged(
-            owned.config.supportsExpertStreaming(),
-            owned.config.expertStreamingRequired(),
-            settings_budget,
-        )) blk: {
-            if (settings_budget == 0 and model_load.ramDefaultTierFor(owned.config) == null) return error.ExpertStreamingRequired;
-            const mtp = model_load.mtpChoiceFor(self.mtp, owned.config);
-            const verdict = model_load.mtpStreamingVerdict(mtp, model_load.streamedHeadSupportedAt(self.io, self.allocator, owned.config, entry.path));
-            switch (verdict) {
-                .keep => owned.config.stream_mtp_head = true,
-                .refuse => return error.ExpertStreamingMtpUnsupported,
-                .drop_settings => owned.config.overrides.mtp = false,
-                .drop_default, .off => {},
-            }
-            const assistant_bytes = try model_load.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
-            const load_vision = model_load.coldLoadVision(owned.config, true);
-            const plan = if (settings_choice.mode == .total_memory) plan_blk: {
-                const pack = try model_load.inspectStreamingPack(self.io, self.allocator, owned.config, entry.path, assistant_bytes);
-                const solved = try model_load.solveMemoryBudgetForPack(&pack, settings_choice.bytes, load_vision, 0, mtp.on);
-                switch (solved) {
-                    .too_small => |ts| {
-                        const src: bills.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
-                        var text_buf: [640]u8 = undefined;
-                        if (ts.below_vision) {
-                            const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
+        const streaming_gate_bytes: ?u64 = blk_gate: {
+            const gate_scope = if (gate_catalog) |*c| c.enter() else null;
+            defer if (gate_scope) |s| s.end();
+            break :blk_gate if (expert_stream_mod.expertStreamingEngaged(
+                owned.config.supportsExpertStreaming(),
+                owned.config.expertStreamingRequired(),
+                settings_budget,
+            )) blk: {
+                if (settings_budget == 0 and model_load.ramDefaultTierFor(owned.config) == null) return error.ExpertStreamingRequired;
+                const mtp = model_load.mtpChoiceFor(self.mtp, owned.config);
+                const head_supported = if (gate_catalog) |*c|
+                    model_load.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned.config)
+                else
+                    model_load.streamedHeadSupportedAt(self.io, self.allocator, owned.config, entry.path);
+                const verdict = model_load.mtpStreamingVerdict(mtp, head_supported);
+                switch (verdict) {
+                    .keep => owned.config.stream_mtp_head = true,
+                    .refuse => return error.ExpertStreamingMtpUnsupported,
+                    .drop_settings => owned.config.overrides.mtp = false,
+                    .drop_default, .off => {},
+                }
+                const assistant_bytes = try model_load.streamedAssistantBytes(self.io, self.allocator, owned.config, self.no_drafter, model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path), entry.path);
+                const geom = if (gate_catalog) |*c|
+                    try model_load.computeStreamingGeometry(self.io, self.allocator, c, owned.config)
+                else
+                    try model_load.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
+                const load_vision = model_load.coldLoadVision(owned.config, true);
+                const plan = if (settings_choice.mode == .total_memory) plan_blk: {
+                    const pack = model_load.packFromGeometry(&geom, owned.config, assistant_bytes);
+                    const solved = try model_load.solveMemoryBudgetForPack(&pack, settings_choice.bytes, load_vision, 0, mtp.on);
+                    switch (solved) {
+                        .too_small => |ts| {
+                            const src: bills.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
+                            var text_buf: [640]u8 = undefined;
+                            if (ts.below_vision) {
+                                const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
+                                log.err("{s}\n", .{text});
+                                rep.record(text);
+                                return error.SsdBudgetBelowVision;
+                            }
+                            const text = bills.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
+                                .min_tenths = ts.min_tenths,
+                                .total_need_bytes = ts.floor.total_need_bytes,
+                                .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
+                                .cache_floor_bytes = ts.floor.cache_bytes,
+                                .serving_bytes = ts.floor.serving_bytes,
+                            }, src, false);
                             log.err("{s}\n", .{text});
                             rep.record(text);
-                            return error.SsdBudgetBelowVision;
-                        }
-                        const text = bills.memoryBudgetBelowText(&text_buf, settings_choice.tenths, .{
-                            .min_tenths = ts.min_tenths,
-                            .total_need_bytes = ts.floor.total_need_bytes,
-                            .weights_and_scratch_bytes = ts.floor.weights_budget_bytes -| ts.floor.cache_bytes,
-                            .cache_floor_bytes = ts.floor.cache_bytes,
-                            .serving_bytes = ts.floor.serving_bytes,
-                        }, src, false);
-                        log.err("{s}\n", .{text});
-                        rep.record(text);
-                        return error.SsdBudgetBelowResident;
-                    },
-                    .fits => |ev| break :plan_blk ev.plan,
-                }
-            } else plan_blk: {
-                const gate_budget: model_load.SsdBudgetChoice = if (settings_budget > 0) settings_choice else .{ .bytes = model_load.ramDefaultFor(self.io, self.allocator, owned.config, entry.path, model_load.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
-                break :plan_blk model_load.planExpertStreamingWith(self.io, self.allocator, owned.config, entry.path, gate_budget.bytes, load_vision, assistant_bytes) catch |e| {
-                    if (e == error.SsdBudgetBelowResident) {
-                        var text_buf: [512]u8 = undefined;
-                        const text = model_load.ssdBudgetBelowRefusal(&text_buf, self.io, self.allocator, owned.config, entry.path, gate_budget, load_vision, assistant_bytes);
-                        log.err("{s}\n", .{text});
-                        rep.record(text);
+                            return error.SsdBudgetBelowResident;
+                        },
+                        .fits => |ev| break :plan_blk ev.plan,
                     }
-                    return e;
+                } else plan_blk: {
+                    const gate_budget: model_load.SsdBudgetChoice = if (settings_budget > 0) settings_choice else .{ .bytes = model_load.ramDefaultFromGeometry(self.io, owned.config, &geom, model_load.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                    break :plan_blk model_load.planFromGeometry(&geom, owned.config, gate_budget.bytes, load_vision, assistant_bytes, true) catch |e| {
+                        if (e == error.SsdBudgetBelowResident) {
+                            var text_buf: [512]u8 = undefined;
+                            const text = model_load.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
+                            log.err("{s}\n", .{text});
+                            rep.record(text);
+                        }
+                        return e;
+                    };
                 };
-            };
-            break :blk model_load.streamedLoadRequirementBytes(plan.split.trunk +| plan.split.mtp +| plan.split.vision, plan.cache.cache_bytes, model_load.loadStagingBytes(owned.config, model_load.billedFillPeakBytes(owned.config, plan.cache.prefill_peak_bytes), plan.cache.workspace_bytes), plan.cache.bounce_bytes, model_load.warmNeedBytes(owned.config));
-        } else if (try sched.coldLoadBill(.{
-            .io = self.io,
-            .allocator = self.allocator,
-            .config = owned.config,
-            .path = entry.path,
-            .load_vision = model_load.coldLoadVision(owned.config, false),
-            .mtp_on = model_load.mtpChoiceFor(self.mtp, owned.config).on,
-            .no_drafter = self.no_drafter,
-            .drafter_dir = model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
-        })) |bill|
-            bill
-        else if (model_mod.usesSushiQuantMemoryBill(owned.config))
-            try model_load.residentColdLoadBillBytes(
-                self.io,
-                self.allocator,
-                owned.config,
-                entry.path,
-                model_load.coldLoadVision(owned.config, false),
-                model_load.mtpChoiceFor(self.mtp, owned.config).on,
-                self.no_drafter,
-                model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
-            )
-        else
-            null;
+                break :blk model_load.streamedLoadRequirementBytes(plan.split.trunk +| plan.split.mtp +| plan.split.vision, plan.cache.cache_bytes, model_load.loadStagingBytes(owned.config, model_load.billedFillPeakBytes(owned.config, plan.cache.prefill_peak_bytes), plan.cache.workspace_bytes), plan.cache.bounce_bytes, model_load.warmNeedBytes(owned.config));
+            } else if (try sched.coldLoadBill(.{
+                .io = self.io,
+                .allocator = self.allocator,
+                .config = owned.config,
+                .path = entry.path,
+                .load_vision = model_load.coldLoadVision(owned.config, false),
+                .mtp_on = model_load.mtpChoiceFor(self.mtp, owned.config).on,
+                .no_drafter = self.no_drafter,
+                .drafter_dir = model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+            })) |bill|
+                bill
+            else if (model_mod.usesSushiQuantMemoryBill(owned.config))
+                try model_load.residentColdLoadBillBytes(
+                    self.io,
+                    self.allocator,
+                    owned.config,
+                    entry.path,
+                    model_load.coldLoadVision(owned.config, false),
+                    model_load.mtpChoiceFor(self.mtp, owned.config).on,
+                    self.no_drafter,
+                    model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                )
+            else
+                null;
+        };
 
         // ── Stage 1 (registry mutex): claim .loading, plan eviction.
         {
@@ -2146,6 +2167,7 @@ pub const Scheduler = struct {
             .tok = owned.tok,
             .chat_config = owned.chat_config,
             .model_dir = entry.path,
+            .catalog = if (gate_catalog) |*c| c else null,
             // Every retained launch setting is re-applied from self.
             // `--no-drafter` / `--drafter` reach cold loads too; the path
             // itself is scoped by `coldLoadDrafterDir`.

@@ -2,17 +2,34 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
+const expert_io = @import("../expert_io.zig");
+const log = @import("../log.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
-fn keepTextKey(name: []const u8, layers: usize) bool {
+/// Single declarative role classifier for GLM checkpoint tensor keys,
+/// driving both resident byte accounting and weight loading.
+pub const Role = enum {
+    trunk,
+    routed_expert,
+    vision,
+    skipped,
+};
+
+pub fn roleOf(name: []const u8, layers: usize) Role {
+    if (std.mem.startsWith(u8, name, "model.visual.")) return .vision;
     const prefix = "model.language_model.layers.";
     if (std.mem.startsWith(u8, name, prefix)) {
         const tail = name[prefix.len..];
-        const end = std.mem.indexOfScalar(u8, tail, '.') orelse return false;
-        const layer = std.fmt.parseInt(usize, tail[0..end], 10) catch return false;
-        if (layer >= layers) return false;
+        const end = std.mem.indexOfScalar(u8, tail, '.') orelse return .skipped;
+        const layer = std.fmt.parseInt(usize, tail[0..end], 10) catch return .skipped;
+        if (layer >= layers) return .skipped;
     }
-    if (std.mem.indexOf(u8, name, ".mtp.") != null or std.mem.startsWith(u8, name, "mtp.")) return false;
-    return std.mem.startsWith(u8, name, "model.language_model.") or std.mem.startsWith(u8, name, "lm_head.");
+    if (std.mem.indexOf(u8, name, ".mtp.") != null or std.mem.startsWith(u8, name, "mtp.")) return .skipped;
+    if (!std.mem.startsWith(u8, name, "model.language_model.") and !std.mem.startsWith(u8, name, "lm_head.")) return .skipped;
+    if (std.mem.indexOf(u8, name, ".mlp.experts.") != null or std.mem.indexOf(u8, name, ".mlp.switch_mlp.") != null)
+        return .routed_expert;
+    return .trunk;
 }
 
 pub fn storedBytes(weights: *const model.Weights) u64 {
@@ -25,24 +42,15 @@ pub fn storedBytes(weights: *const model.Weights) u64 {
 /// Complete assistant safetensors payload, following its index when present.
 /// DFlash2's native loader retains the stored tensor precision.
 pub fn assistantResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !u64 {
-    _ = allocator;
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var referenced = @import("../model_discovery.zig").indexShardSet(io, dir);
-    defer if (referenced) |*r| @import("../model_discovery.zig").freeShardSet(r);
-    var files = dir.iterate();
+    var owned: ?CheckpointCatalog = null;
+    defer if (owned) |*c| c.deinit();
+    const cat: *const CheckpointCatalog = CheckpointCatalog.currentFor(model_dir) orelse blk: {
+        owned = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
+        break :blk &owned.?;
+    };
     var bytes: u64 = 0;
-    while (try files.next(io)) |entry| {
-        if ((entry.kind != .file and entry.kind != .sym_link) or !std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (referenced) |r| if (!r.contains(entry.name)) continue;
-        const file = try dir.openFile(io, entry.name, .{});
-        defer file.close(io);
-        const stat = try file.stat(io);
-        var buffer: [8]u8 = undefined;
-        var reader = file.reader(io, &buffer);
-        const header = try reader.interface.takeInt(u64, .little);
-        if (header == 0 or header > 128 * 1024 * 1024 or header > stat.size -| 8) return error.InvalidSafetensorsHeader;
-        bytes = try std.math.add(u64, bytes, stat.size - header - 8);
+    for (cat.shards) |shard| {
+        bytes = try std.math.add(u64, bytes, shard.file_size - shard.data_start);
     }
     if (bytes == 0) return error.MissingIndexedGlmWeight;
     return bytes;
@@ -53,8 +61,72 @@ pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
 }
 
 fn keepLoadKey(name: []const u8, layers: usize, trunk_only: bool, vision: bool) bool {
-    if (vision and std.mem.startsWith(u8, name, "model.visual.")) return true;
-    return keepTextKey(name, layers) and (!trunk_only or (std.mem.indexOf(u8, name, ".mlp.experts.") == null and std.mem.indexOf(u8, name, ".mlp.switch_mlp.") == null));
+    return switch (roleOf(name, layers)) {
+        .trunk => true,
+        .routed_expert => !trunk_only,
+        .vision => vision,
+        .skipped => false,
+    };
+}
+
+const KeySel = struct {
+    layers: usize,
+    trunk_only: bool,
+    vision: bool,
+
+    fn want(key: []const u8, self: @This()) bool {
+        return keepLoadKey(key, self.layers, self.trunk_only, self.vision);
+    }
+};
+
+fn validateShardName(name: []const u8) !void {
+    if (name.len == 0 or std.mem.indexOfAny(u8, name, "/\\") != null or std.mem.eql(u8, name, ".."))
+        return error.InvalidGlmShardName;
+}
+
+fn openGlmCatalog(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, layers: usize, trunk_only: bool, vision: bool) !CheckpointCatalog {
+    return CheckpointCatalog.openSelected(
+        allocator,
+        io,
+        model_dir,
+        KeySel{ .layers = layers, .trunk_only = trunk_only, .vision = vision },
+        KeySel.want,
+    ) catch |err| return switch (err) {
+        error.InvalidSafetensorsIndex => error.InvalidGlmWeightIndex,
+        error.FillOpenFailed => error.MissingIndexedGlmWeight,
+        else => err,
+    };
+}
+
+/// Pure in-memory split of selected GLM tensors from `catalog` (zero syscalls).
+pub fn selectedSplitFromCatalog(catalog: *const CheckpointCatalog, layers: usize, trunk_only: bool, vision: bool) !model.ResidentSplit {
+    if (!catalog.has_index) return error.InvalidGlmWeightIndex;
+    var expected: usize = 0;
+    var wm_it = catalog.weight_map.iterator();
+    while (wm_it.next()) |wm_entry| {
+        if (!keepLoadKey(wm_entry.key_ptr.*, layers, trunk_only, vision)) continue;
+        try validateShardName(wm_entry.value_ptr.*);
+        expected += 1;
+    }
+    if (expected == 0) return error.MissingIndexedGlmWeight;
+
+    var found: usize = 0;
+    var trunk: u64 = 0;
+    var vision_bytes: u64 = 0;
+    for (catalog.tensors) |entry| {
+        if (!entry.indexed) continue;
+        const role = roleOf(entry.name, layers);
+        const dst: *u64 = switch (role) {
+            .trunk => &trunk,
+            .routed_expert => if (!trunk_only) &trunk else continue,
+            .vision => if (vision) &vision_bytes else continue,
+            .skipped => continue,
+        };
+        dst.* = try std.math.add(u64, dst.*, entry.nbytes);
+        found += 1;
+    }
+    if (found != expected) return error.MissingIndexedGlmWeight;
+    return .{ .trunk = trunk, .mtp = 0, .vision = vision_bytes };
 }
 
 /// The same indexed text tensors the native loader retains, before allocating MLX arrays.
@@ -65,160 +137,130 @@ pub fn residentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
 
 /// Counts exactly the enabled trunk and vision tensors retained by the loader.
 pub fn residentBytesWithVision(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layers: usize, vision: bool) !u64 {
-    return selectedBytes(io, allocator, model_dir, layers, false, vision);
+    const split = if (CheckpointCatalog.currentFor(model_dir)) |cat|
+        try selectedSplitFromCatalog(cat, layers, false, vision)
+    else blk: {
+        var cat = try openGlmCatalog(allocator, io, model_dir, layers, false, vision);
+        defer cat.deinit();
+        break :blk try selectedSplitFromCatalog(&cat, layers, false, vision);
+    };
+    return try std.math.add(u64, split.trunk, split.vision);
 }
 
 /// What a streamed load keeps resident: the text trunk without its routed experts, and the tower it may add.
+/// Computed in ONE single pass over selected shards (never opens expert or MTP shards).
 pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layers: usize) !model.ResidentSplit {
-    const trunk = try selectedBytes(io, allocator, model_dir, layers, true, false);
-    const with_tower = try selectedBytes(io, allocator, model_dir, layers, true, true);
-    return .{ .trunk = trunk, .mtp = 0, .vision = with_tower - trunk };
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return selectedSplitFromCatalog(cat, layers, true, true);
+    }
+    var cat = try openGlmCatalog(allocator, io, model_dir, layers, true, true);
+    defer cat.deinit();
+    return selectedSplitFromCatalog(&cat, layers, true, true);
 }
 
-fn selectedBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layers: usize, trunk_only: bool, vision: bool) !u64 {
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
-    defer dir.close(io);
-    const raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(raw);
-    const index = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
-    defer index.deinit();
-    if (index.value != .object) return error.InvalidGlmWeightIndex;
-    const wm = index.value.object.get("weight_map") orelse return error.InvalidGlmWeightIndex;
-    if (wm != .object) return error.InvalidGlmWeightIndex;
-    var files = std.StringHashMap(void).init(allocator);
-    defer files.deinit();
-    var it = wm.object.iterator();
+/// Upload selected payloads directly from `catalog`, opening ONE shard descriptor at a time so
+/// finely sharded checkpoints stay well below `RLIMIT_NOFILE`.
+pub fn loadWeightsFromCatalog(
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    layers: usize,
+    trunk_only: bool,
+    max_bytes: u64,
+    vision: bool,
+) !model.Weights {
+    if (!catalog.has_index) return error.InvalidGlmWeightIndex;
     var expected: usize = 0;
-    while (it.next()) |entry| {
-        if (!keepLoadKey(entry.key_ptr.*, layers, trunk_only, vision)) continue;
-        const value = entry.value_ptr.*;
-        if (value != .string or value.string.len == 0 or std.mem.indexOfAny(u8, value.string, "/\\") != null or std.mem.eql(u8, value.string, "..")) return error.InvalidGlmShardName;
-        try files.put(value.string, {});
+    var wm_it = catalog.weight_map.iterator();
+    while (wm_it.next()) |wm_entry| {
+        if (!keepLoadKey(wm_entry.key_ptr.*, layers, trunk_only, vision)) continue;
+        try validateShardName(wm_entry.value_ptr.*);
         expected += 1;
     }
     if (expected == 0) return error.MissingIndexedGlmWeight;
-    var found: usize = 0;
-    var total: u64 = 0;
-    var file_it = files.keyIterator();
-    while (file_it.next()) |file| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, file.* }, 0);
-        defer allocator.free(path);
-        const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.MissingIndexedGlmWeight;
-        defer _ = std.c.close(fd);
-        var size: [8]u8 = undefined;
-        try @import("../expert_io.zig").readExact(fd, &size, 0);
-        const len = std.mem.readInt(u64, &size, .little);
-        if (len == 0 or len > 128 * 1024 * 1024) return error.InvalidSafetensorsHeader;
-        const raw_header = try allocator.alloc(u8, @intCast(len));
-        defer allocator.free(raw_header);
-        try @import("../expert_io.zig").readExact(fd, raw_header, 8);
-        const header = try std.json.parseFromSlice(std.json.Value, allocator, raw_header, .{});
-        defer header.deinit();
-        if (header.value != .object) return error.InvalidSafetensorsHeader;
-        var tensors = header.value.object.iterator();
-        while (tensors.next()) |entry| {
-            const name = entry.key_ptr.*;
-            if (!keepLoadKey(name, layers, trunk_only, vision)) continue;
-            const owner = wm.object.get(name) orelse continue;
-            if (owner != .string or !std.mem.eql(u8, owner.string, file.*)) continue;
-            if (entry.value_ptr.* != .object) return error.InvalidSafetensorsTensor;
-            const offsets = entry.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsTensor;
-            if (offsets != .array or offsets.array.items.len != 2) return error.InvalidSafetensorsTensor;
-            const lo = offsets.array.items[0];
-            const hi = offsets.array.items[1];
-            if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer) return error.InvalidSafetensorsTensor;
-            total = try std.math.add(u64, total, @intCast(hi.integer - lo.integer));
-            found += 1;
-        }
-    }
-    if (found != expected) return error.MissingIndexedGlmWeight;
-    return total;
-}
 
-/// Upload selected payloads directly. MLX's lazy Load nodes retain a descriptor
-/// per shard, which exceeds a terminal's default limit on finely sharded packs.
-/// One descriptor and one temporary payload suffice here. Source E4M3 codes use
-/// U8 storage as in mimo_source; no tensor is converted or requantized.
-fn loadStoredShard(allocator: std.mem.Allocator, reader: *@import("../expert_io.zig").ParallelReader, path: [:0]const u8, file: []const u8, owners: std.json.ObjectMap, layers: usize, trunk_only: bool, vision: bool, result: *model.Weights, max_bytes: u64) !void {
-    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) {
-        const code = std.c._errno().*;
-        @import("../log.zig").err("[glm-loader] cannot open {s}: errno {d}\n", .{ path, code });
-        return switch (code) {
-            @backingInt(std.c.E.MFILE) => error.ProcessFdQuotaExceeded,
-            @backingInt(std.c.E.NFILE) => error.SystemFdQuotaExceeded,
-            @backingInt(std.c.E.NOENT) => error.MissingIndexedGlmWeight,
-            else => error.GlmShardOpenFailed,
-        };
-    }
-    defer _ = std.c.close(fd);
-    const expert_io = @import("../expert_io.zig");
-    expert_io.applyReadHints(fd, .{ .readahead_off = false });
-    var size: [8]u8 = undefined;
-    const readExact = expert_io.readExact;
-    try readExact(fd, &size, 0);
-    const len = std.mem.readInt(u64, &size, .little);
-    if (len == 0 or len > 128 * 1024 * 1024) return error.InvalidSafetensorsHeader;
-    const raw_header = try allocator.alloc(u8, @intCast(len));
-    defer allocator.free(raw_header);
-    try readExact(fd, raw_header, 8);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_header, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-    var tensors = parsed.value.object.iterator();
-    var bytes = storedBytes(result);
-    while (tensors.next()) |entry| {
-        const name = entry.key_ptr.*;
-        const owner = owners.get(name) orelse continue;
-        if (!keepLoadKey(name, layers, trunk_only, vision) or owner != .string or !std.mem.eql(u8, owner.string, file)) continue;
-        if (entry.value_ptr.* != .object) return error.InvalidSafetensorsTensor;
-        const meta = entry.value_ptr.object;
-        const dtype = meta.get("dtype") orelse return error.InvalidSafetensorsTensor;
-        const dims = meta.get("shape") orelse return error.InvalidSafetensorsTensor;
-        const offsets = meta.get("data_offsets") orelse return error.InvalidSafetensorsTensor;
-        if (dtype != .string or dims != .array or dims.array.items.len > 8 or offsets != .array or offsets.array.items.len != 2) return error.InvalidSafetensorsTensor;
-        const dt: mlx.mlx_dtype = if (isFp8Dtype(dtype.string)) .uint8 else if (std.mem.eql(u8, dtype.string, "BF16")) .bfloat16 else if (std.mem.eql(u8, dtype.string, "F32")) .float32 else if (std.mem.eql(u8, dtype.string, "F16")) .float16 else if (std.mem.eql(u8, dtype.string, "U16")) .uint16 else if (std.mem.eql(u8, dtype.string, "U32")) .uint32 else return error.UnsupportedGlmStorage;
-        const itemsize: u64 = switch (dt) {
-            .uint8 => 1,
-            .uint16, .bfloat16, .float16 => 2,
-            else => 4,
-        };
-        var shape: [8]c_int = undefined;
-        var expected: u64 = itemsize;
-        for (dims.array.items, 0..) |dim, i| {
-            if (dim != .integer or dim.integer <= 0 or dim.integer > std.math.maxInt(c_int)) return error.InvalidSafetensorsTensor;
-            shape[i] = @intCast(dim.integer);
-            expected = try std.math.mul(u64, expected, @intCast(dim.integer));
-        }
-        const lo = offsets.array.items[0];
-        const hi = offsets.array.items[1];
-        if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer or @as(u64, @intCast(hi.integer - lo.integer)) != expected) return error.InvalidSafetensorsTensor;
-        bytes = try std.math.add(u64, bytes, expected);
-        if (bytes > max_bytes) return error.GlmResidentBudgetExceeded;
-        const read = try model.readTensorArray(reader, fd, try std.math.add(u64, len + 8, @intCast(lo.integer)), @intCast(expected), shape[0..dims.array.items.len], dt);
-        const value = read.array;
-        errdefer _ = mlx.mlx_array_free(value);
-        const raw = read.bytes;
-        if (isFp8Dtype(dtype.string)) {
-            for (raw) |code| if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
-        } else if (std.mem.endsWith(u8, name, ".weight_scale_inv")) {
-            if (dt != .float32) return error.InvalidFp8Scale;
-            const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
-            for (0..raw.len / 4) |i| {
-                const scale: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
-                if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
+    var result = model.Weights.init(allocator);
+    errdefer result.deinit();
+    var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
+    defer reader.deinit();
+
+    var bytes: u64 = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        const tensors = catalog.shardTensors(@intCast(si));
+        var any_wanted = false;
+        for (tensors) |entry| {
+            if (entry.indexed and keepLoadKey(entry.name, layers, trunk_only, vision)) {
+                any_wanted = true;
+                break;
             }
         }
-        if (result.get(name) != null) return error.DuplicateGlmWeight;
-        const key = try allocator.dupe(u8, name);
-        errdefer allocator.free(key);
-        try result.map.put(key, value);
-    }
-}
+        if (!any_wanted) continue;
 
-fn isFp8Dtype(dtype: []const u8) bool {
-    return std.mem.eql(u8, dtype, "F8_E4M3") or std.mem.eql(u8, dtype, "F8_E4M3FN");
+        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
+        defer allocator.free(path);
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) {
+            const code = std.c._errno().*;
+            log.err("[glm-loader] cannot open {s}: errno {d}\n", .{ path, code });
+            return switch (code) {
+                @backingInt(std.c.E.MFILE) => error.ProcessFdQuotaExceeded,
+                @backingInt(std.c.E.NFILE) => error.SystemFdQuotaExceeded,
+                @backingInt(std.c.E.NOENT) => error.MissingIndexedGlmWeight,
+                else => error.GlmShardOpenFailed,
+            };
+        }
+        defer _ = std.c.close(fd);
+        expert_io.applyReadHints(fd, .{ .readahead_off = false });
+
+        for (tensors) |entry| {
+            if (!entry.indexed or !keepLoadKey(entry.name, layers, trunk_only, vision)) continue;
+            switch (entry.wire_dtype) {
+                .f8_e4m3, .bf16, .f32, .f16, .u16, .u32 => {},
+                else => return error.UnsupportedGlmStorage,
+            }
+            var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+            for (0..entry.ndim) |i| {
+                if (entry.shape[i] == 0) return error.InvalidSafetensorsTensor;
+                shape_buf[i] = @intCast(entry.shape[i]);
+            }
+            bytes = try std.math.add(u64, bytes, entry.nbytes);
+            if (bytes > max_bytes) return error.GlmResidentBudgetExceeded;
+            const read = try model.readTensorArray(&reader, fd, entry.file_offset, @intCast(entry.nbytes), shape_buf[0..entry.ndim], entry.dtype);
+            const value = read.array;
+            errdefer _ = mlx.mlx_array_free(value);
+            const raw = read.bytes;
+            if (entry.wire_dtype == .f8_e4m3) {
+                for (raw) |code| if (code & 0x7f == 0x7f) return error.InvalidFp8Value;
+            } else if (std.mem.endsWith(u8, entry.name, ".weight_scale_inv")) {
+                if (entry.wire_dtype != .f32) return error.InvalidFp8Scale;
+                const bf16_max: f32 = @bitCast(@as(u32, 0x7f7f0000));
+                for (0..raw.len / 4) |i| {
+                    const scale: f32 = @bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little));
+                    if (!std.math.isFinite(scale) or @abs(scale) * 448.0 > bf16_max) return error.InvalidFp8Scale;
+                }
+            }
+            if (result.get(entry.name) != null) return error.DuplicateGlmWeight;
+            const key = try allocator.dupe(u8, entry.name);
+            errdefer allocator.free(key);
+            try result.map.put(key, value);
+        }
+    }
+
+    if (result.count() != expected) {
+        log.err("[glm-loader] loaded {d}/{d} indexed tensors\n", .{ result.count(), expected });
+        var missing = catalog.weight_map.iterator();
+        var reported: usize = 0;
+        while (missing.next()) |entry| {
+            if (!keepLoadKey(entry.key_ptr.*, layers, trunk_only, vision) or result.get(entry.key_ptr.*) != null) continue;
+            if (reported < 20) log.err("[glm-loader] missing {s} from {s}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
+            reported += 1;
+        }
+        return error.MissingIndexedGlmWeight;
+    }
+    if (storedBytes(&result) > max_bytes) return error.GlmResidentBudgetExceeded;
+    // Filter ownership/vision/MTP before materializing any device allocation.
+    var values = result.map.valueIterator();
+    while (values.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
+    return result;
 }
 
 /// The budget is checked before each selected payload is read or uploaded.
@@ -245,51 +287,13 @@ pub fn loadWeightsBoundedWithVision(io: std.Io, allocator: std.mem.Allocator, mo
     const layer_value = text_config.object.get("num_hidden_layers") orelse return error.InvalidGlmConfig;
     if (layer_value != .integer or layer_value.integer < 1) return error.InvalidGlmConfig;
     const layers: usize = @intCast(layer_value.integer);
-    const raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(16 * 1024 * 1024));
-    defer allocator.free(raw);
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidGlmWeightIndex;
-    const wm = parsed.value.object.get("weight_map") orelse return error.InvalidGlmWeightIndex;
-    if (wm != .object) return error.InvalidGlmWeightIndex;
-    var files = std.StringHashMap(void).init(allocator);
-    defer files.deinit();
-    var owners = wm.object.iterator();
-    var expected: usize = 0;
-    while (owners.next()) |entry| {
-        if (!keepLoadKey(entry.key_ptr.*, layers, trunk_only, vision)) continue;
-        const value = entry.value_ptr.*;
-        if (value != .string or value.string.len == 0 or std.mem.indexOfAny(u8, value.string, "/\\") != null or std.mem.eql(u8, value.string, "..")) return error.InvalidGlmShardName;
-        try files.put(value.string, {});
-        expected += 1;
+
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadWeightsFromCatalog(allocator, cat, layers, trunk_only, max_bytes, vision);
     }
-    if (expected == 0) return error.MissingIndexedGlmWeight;
-    var result = model.Weights.init(allocator);
-    errdefer result.deinit();
-    var reader = @import("../expert_io.zig").ParallelReader.init(allocator, @import("../expert_io.zig").ParallelReader.default_chunk, @import("../expert_io.zig").ParallelReader.default_workers);
-    defer reader.deinit();
-    var file_it = files.keyIterator();
-    while (file_it.next()) |file| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, file.* }, 0);
-        defer allocator.free(path);
-        try loadStoredShard(allocator, &reader, path, file.*, wm.object, layers, trunk_only, vision, &result, max_bytes);
-    }
-    if (result.count() != expected) {
-        @import("../log.zig").err("[glm-loader] loaded {d}/{d} indexed tensors\n", .{ result.count(), expected });
-        var missing = wm.object.iterator();
-        var reported: usize = 0;
-        while (missing.next()) |entry| {
-            if (!keepLoadKey(entry.key_ptr.*, layers, trunk_only, vision) or result.get(entry.key_ptr.*) != null) continue;
-            if (reported < 20) @import("../log.zig").err("[glm-loader] missing {s} from {s}\n", .{ entry.key_ptr.*, entry.value_ptr.string });
-            reported += 1;
-        }
-        return error.MissingIndexedGlmWeight;
-    }
-    if (storedBytes(&result) > max_bytes) return error.GlmResidentBudgetExceeded;
-    // Filter ownership/vision/MTP before materializing any device allocation.
-    var values = result.map.valueIterator();
-    while (values.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
-    return result;
+    var cat = try openGlmCatalog(allocator, io, model_dir, layers, trunk_only, vision);
+    defer cat.deinit();
+    return loadWeightsFromCatalog(allocator, &cat, layers, trunk_only, max_bytes, vision);
 }
 
 fn fixture(dir: std.Io.Dir, name: []const u8, header: []const u8, data: []const u8) !void {

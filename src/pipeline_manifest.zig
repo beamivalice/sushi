@@ -232,6 +232,28 @@ pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const 
     d.add("os build", os[0..len]);
 }
 
+/// Catalog-backed equivalent of `addPack`: reuses `catalog.index_raw` and pre-stat'd shard sizes
+/// instead of re-reading `model.safetensors.index.json` or re-statting every shard on disk.
+pub fn addPackFromCatalog(d: *Digest, a: std.mem.Allocator, io: std.Io, catalog: *const @import("checkpoint_catalog.zig").CheckpointCatalog) !void {
+    var dir = try std.Io.Dir.cwd().openDir(io, catalog.dir_path, .{});
+    defer dir.close(io);
+    const cfg_bytes: ?[]u8 = dir.readFileAlloc(io, "config.json", a, .limited(64 << 20)) catch |e| switch (e) {
+        error.FileNotFound => null,
+        else => return e,
+    };
+    if (cfg_bytes) |bytes| {
+        defer a.free(bytes);
+        d.add("config.json", bytes);
+    } else {
+        d.add("config.json", "absent");
+    }
+    d.add("model.safetensors.index.json", catalog.index_raw orelse "absent");
+    for (catalog.shards) |s| {
+        d.add("shard", s.name);
+        d.addInt("shard size", s.file_size);
+    }
+}
+
 /// Which pack: its config.json (which carries the pack revision), its index, and the name and size of each shard.
 /// Not the shards' bytes.
 pub fn addPack(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u8) !void {

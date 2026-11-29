@@ -9,8 +9,8 @@ const expert_io = @import("../expert_io.zig");
 const vision = @import("dsv41_vision.zig");
 const exl3 = @import("sushi_exl3");
 const weights_where = @import("../weights_where.zig");
-const shardNames = weights_where.shardNames;
-const freeShardNames = weights_where.freeShardNames;
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 pub const Parts = struct {
     /// Routed experts as stacked-at-load banks (a checkpoint small enough to hold them); streamed ones are not read here.
@@ -21,33 +21,68 @@ pub const Parts = struct {
     vision: bool = false,
 };
 
-/// A tensor only an image request reads.
-pub fn isVisionKey(key: []const u8) bool {
-    if (std.mem.startsWith(u8, key, "mtp.")) return false;
-    for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| if (std.mem.startsWith(u8, key, p)) return true;
-    return std.mem.endsWith(u8, key, ".bias_vl");
-}
-
 /// Key prefix of the zero pad tensors a repacked shard carries.
 pub const pad_prefix = exl3.group_layout.pad_prefix;
 
+/// Single declarative role classifier for every DeepSeek-V4.1 checkpoint tensor key,
+/// driving both resident byte accounting and weight loading so bills and loads cannot drift.
+pub const Role = enum {
+    trunk,
+    routed_expert,
+    engram_table,
+    dspark,
+    vision_tower,
+    vision_bias,
+    pad,
+    dspark_vision_bias,
+};
+
+pub fn roleOf(key: []const u8) Role {
+    // A repacked shard's zero fill that puts the next trellis on a page; it is no weight.
+    if (std.mem.startsWith(u8, key, pad_prefix)) return .pad;
+    // A DSpark draft is text: its stages' image routing biases are never read.
+    if (std.mem.startsWith(u8, key, "mtp.")) {
+        return if (std.mem.endsWith(u8, key, ".bias_vl")) .dspark_vision_bias else .dspark;
+    }
+    for ([_][]const u8{ "vision.", "aligner.", "image_" }) |p| {
+        if (std.mem.startsWith(u8, key, p)) return .vision_tower;
+    }
+    if (std.mem.endsWith(u8, key, ".bias_vl")) return .vision_bias;
+    if (std.mem.indexOf(u8, key, ".engram.embed.") != null) return .engram_table;
+    if (std.mem.indexOf(u8, key, ".ffn.experts.") != null) return .routed_expert;
+    // An STQ pack's routed rate groups, which stream.
+    if (std.mem.startsWith(u8, key, "model.layers.") and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null)
+        return .routed_expert;
+    return .trunk;
+}
+
+/// A tensor only an image request reads.
+pub fn isVisionKey(key: []const u8) bool {
+    return switch (roleOf(key)) {
+        .vision_tower, .vision_bias => true,
+        else => false,
+    };
+}
+
 /// Does the resident load keep `key`?
 pub fn keeps(key: []const u8, parts: Parts) bool {
-    // A repacked shard's zero fill that puts the next trellis on a page; it is no weight.
-    if (std.mem.startsWith(u8, key, pad_prefix)) return false;
-    // A DSpark draft is text: its stages' image routing biases are never read.
-    if (std.mem.startsWith(u8, key, "mtp.")) return parts.dspark and !std.mem.endsWith(u8, key, ".bias_vl");
-    if (isVisionKey(key)) return parts.vision;
-    if (std.mem.indexOf(u8, key, ".engram.embed.") != null) return false;
-    if (std.mem.indexOf(u8, key, ".ffn.experts.") != null) return parts.experts;
-    // An STQ pack's routed rate groups, which stream.
-    if (std.mem.startsWith(u8, key, "model.layers.") and std.mem.indexOf(u8, key, ".mlp.switch_mlp.") != null) return parts.experts;
-    return true;
+    return switch (roleOf(key)) {
+        .trunk => true,
+        .routed_expert => parts.experts,
+        .dspark => parts.dspark,
+        .vision_tower, .vision_bias => parts.vision,
+        .engram_table, .pad, .dspark_vision_bias => false,
+    };
 }
 
 /// A vision-tower tensor (not a routing bias): what a tower test loads without the trunk.
 pub fn isTowerKey(key: []const u8) bool {
-    return isVisionKey(key) and !std.mem.endsWith(u8, key, ".bias_vl");
+    return roleOf(key) == .vision_tower;
+}
+
+/// Every tensor of `catalog` that `keeps`, by its release name.
+pub fn loadResidentFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, parts: Parts) !model.Weights {
+    return weights_where.loadWhereFromCatalog("dsv41", allocator, catalog, parts, keeps);
 }
 
 /// Every tensor of the checkpoint at `dir_path` that `keeps`, by its release name.
@@ -86,8 +121,14 @@ pub fn visionBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u
     return sumBytes(io, allocator, dir_path, .vision, keep_bf16, engine);
 }
 
+/// Does the catalog ship the DSpark stages? Zero syscalls.
+pub fn shipsDsparkFromCatalog(catalog: *const CheckpointCatalog) bool {
+    return catalog.hasWeight("mtp.0.main_proj.weight") or catalog.hasWeight("mtp.0.main_proj.trellis");
+}
+
 /// Does the checkpoint ship the DSpark stages? Its weight index names `mtp.0.main_proj` (stored, or a trellis bank).
 pub fn shipsDspark(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) bool {
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| return shipsDsparkFromCatalog(cat);
     var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{}) catch return false;
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20)) catch return false;
@@ -102,89 +143,85 @@ pub fn dsparkBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u
 
 const Section = enum { trunk, stages, vision };
 
-/// Computes `(trunk, mtp, vision)` resident bytes in a single pass over all shard headers (instead of 6 passes).
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
-    var shards = try shardNames(io, allocator, dir_path);
-    defer freeShardNames(allocator, &shards);
+/// Computes `(trunk, mtp, vision)` resident bytes purely in memory from `catalog` (zero syscalls).
+pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
     const floor = model.importFloor(engine);
-
-    var headers = try allocator.alloc(expert_io.SafetensorsHeader, shards.items.len);
-    var opened: usize = 0;
-    defer {
-        for (headers[0..opened]) |*h| h.deinit();
-        allocator.free(headers);
-    }
 
     var pooled: std.ArrayList(u8) = .empty;
     defer pooled.deinit(allocator);
-    for (shards.items, 0..) |name, i| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ dir_path, name }, 0);
-        defer allocator.free(path);
-        const fd = try expert_io.openHinted(path, .{ .nocache = false, .readahead_off = false });
-        defer _ = std.c.close(fd);
-        headers[i] = try expert_io.SafetensorsHeader.read(allocator, fd);
-        opened = i + 1;
-        if (headers[i].parsed.value != .object) return error.InvalidSafetensorsHeader;
-        var tensors = headers[i].parsed.value.object.iterator();
-        while (tensors.next()) |entry| if (std.mem.endsWith(u8, entry.key_ptr.*, ".attn.compressor.wgate.weight")) {
-            const k = entry.key_ptr.*;
-            try pooled.appendSlice(allocator, k[0 .. k.len - "wgate.weight".len]);
-            try pooled.append(allocator, 0);
-        };
+    var matched_shards: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        matched_shards += 1;
+        for (catalog.shardTensors(@intCast(si))) |entry| {
+            if (std.mem.endsWith(u8, entry.name, ".attn.compressor.wgate.weight")) {
+                const k = entry.name;
+                try pooled.appendSlice(allocator, k[0 .. k.len - "wgate.weight".len]);
+                try pooled.append(allocator, 0);
+            }
+        }
     }
+    if (matched_shards == 0) return error.NoWeightFiles;
 
     var totals: [3]u64 = .{ 0, 0, 0 };
     var ragged: [3][ragged_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
     var banks: [3][bank_slots]u64 = .{ @splat(0), @splat(0), @splat(0) };
-    for (headers[0..opened]) |*header| {
-        if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
-        var tensors = header.parsed.value.object.iterator();
-        while (tensors.next()) |entry| {
-            const key = entry.key_ptr.*;
-            if (std.mem.eql(u8, key, "__metadata__") or !keeps(key, .{ .dspark = true, .vision = true })) continue;
-            const mine: Section = if (isVisionKey(key)) .vision else if (std.mem.startsWith(u8, key, "mtp.")) .stages else .trunk;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            const key = entry.name;
+            const role = roleOf(key);
+            const mine: Section = switch (role) {
+                .trunk => .trunk,
+                .dspark => .stages,
+                .vision_tower, .vision_bias => .vision,
+                .routed_expert, .engram_table, .pad, .dspark_vision_bias => continue,
+            };
             if (mine == .stages and !want_stages) continue;
             if (mine == .vision and !want_vision) continue;
-            if (entry.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
-            const obj = entry.value_ptr.object;
-            const si: usize = @intFromEnum(mine);
-            const offs_val = obj.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
-            if (offs_val != .array) return error.InvalidSafetensorsHeader;
-            const offs = offs_val.array.items;
-            if (offs.len != 2 or offs[0] != .integer or offs[1] != .integer) return error.InvalidSafetensorsHeader;
-            const lo = std.math.cast(u64, offs[0].integer) orelse return error.InvalidSafetensorsHeader;
-            const hi = std.math.cast(u64, offs[1].integer) orelse return error.InvalidSafetensorsHeader;
-            if (hi < lo) return error.InvalidSafetensorsHeader;
-            const stored: u64 = hi - lo;
-            const bytes = stored *| f32From(key, obj, pooled.items);
-            if (mine == .vision and !keep_bf16) if (requantizedShape(key, obj)) |shape| {
-                totals[si] +|= vision.quantizedHeldBytes(shape[0], shape[1], engine);
+            const si_idx: usize = @intFromEnum(mine);
+            const stored: u64 = entry.nbytes;
+            const bytes = stored *| f32FromEntry(entry, pooled.items);
+            if (mine == .vision and !keep_bf16) if (requantizedShapeEntry(entry)) |shape| {
+                totals[si_idx] +|= vision.quantizedHeldBytes(shape[0], shape[1], engine);
                 continue;
             };
             if (raggedSlot(key)) |slot| {
-                ragged[si][slot] +|= bytes;
+                ragged[si_idx][slot] +|= bytes;
                 continue;
             }
             if (bankSlot(key)) |slot| {
-                banks[si][slot] +|= bytes;
+                banks[si_idx][slot] +|= bytes;
                 continue;
             }
             if (std.mem.endsWith(u8, key, ".engram.q_weight")) {
-                totals[si] +|= bytes;
+                totals[si_idx] +|= bytes;
                 continue;
             }
-            totals[si] +|= builtBytes(key, bytes, floor);
+            totals[si_idx] +|= builtBytes(key, bytes, floor);
         }
     }
-    for (0..3) |si| {
-        for (ragged[si]) |b| totals[si] +|= if (b > 0) expert_io.pageRoundUp(b) else 0;
-        for (banks[si]) |b| totals[si] +|= if (b < floor) b else expert_io.pageRoundUp(b);
+    for (0..3) |si_idx| {
+        for (ragged[si_idx]) |b| totals[si_idx] +|= if (b > 0) expert_io.pageRoundUp(b) else 0;
+        for (banks[si_idx]) |b| totals[si_idx] +|= if (b < floor) b else expert_io.pageRoundUp(b);
     }
     return .{
         .trunk = totals[@intFromEnum(Section.trunk)],
         .mtp = totals[@intFromEnum(Section.stages)],
         .vision = totals[@intFromEnum(Section.vision)],
     };
+}
+
+/// Computes `(trunk, mtp, vision)` resident bytes in a single pass over all shard headers (reusing active catalog when present).
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+        return streamedSplitFromCatalog(allocator, cat, want_stages, want_vision, keep_bf16, engine);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, dir_path);
+    defer cat.deinit();
+    return streamedSplitFromCatalog(allocator, &cat, want_stages, want_vision, keep_bf16, engine);
 }
 
 /// `keeps`' bytes as built, over the trunk, only the DSpark stages, or only the vision tower.
@@ -197,10 +234,11 @@ fn sumBytes(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, sect
     };
 }
 
-/// The `[out, in]` of a header entry the tower requantizes at load (`dsv41_vision.quantizesAtLoad`), else null.
-fn requantizedShape(key: []const u8, entry: std.json.ObjectMap) ?[2]u64 {
-    const m = @import("../vision_common.zig").headerMatrix(entry) orelse return null;
-    return if (vision.quantizesAtLoad(key, m.bf16, &m.dims)) m.dims else null;
+/// The `[out, in]` of a catalog tensor entry the tower requantizes at load (`dsv41_vision.quantizesAtLoad`), else null.
+fn requantizedShapeEntry(entry: *const catalog_mod.TensorEntry) ?[2]u64 {
+    if (entry.ndim != 2) return null;
+    const dims = [2]u64{ entry.shape[0], entry.shape[1] };
+    return if (vision.quantizesAtLoad(entry.name, entry.wire_dtype == .bf16, &dims)) dims else null;
 }
 
 /// Bytes a stored tensor holds once built. From the load's `floor` it lives in its own page-rounded mapping, built
@@ -214,10 +252,9 @@ fn builtBytes(key: []const u8, stored: u64, floor: u64) u64 {
 /// How many times a stored tensor's bytes the load's f32 copy takes: a pooling compressor's weights (a prefix in
 /// `pooled`, each 0-terminated) and Engram's q.k product (q stands for it; k is dropped once it is made) are held in
 /// f32. 1 for every other tensor, or one stored in f32 or fp8.
-fn f32From(key: []const u8, entry: std.json.ObjectMap, pooled: []const u8) u64 {
-    const dt = entry.get("dtype") orelse return 1;
-    if (dt != .string) return 1;
-    const two = std.mem.eql(u8, dt.string, "BF16") or std.mem.eql(u8, dt.string, "F16");
+fn f32FromEntry(entry: *const catalog_mod.TensorEntry, pooled: []const u8) u64 {
+    const key = entry.name;
+    const two = entry.wire_dtype == .bf16 or entry.wire_dtype == .f16;
     if (std.mem.endsWith(u8, key, ".engram.k_weight")) return 0;
     if (std.mem.endsWith(u8, key, ".engram.q_weight")) return if (two) 2 else 1;
     if (!two or !std.mem.endsWith(u8, key, ".weight") or std.mem.indexOf(u8, key, ".attn.compressor.w") == null) return 1;

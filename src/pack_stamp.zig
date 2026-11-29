@@ -3,6 +3,8 @@
 //! weight loads. Reads headers only; links no MLX.
 const std = @import("std");
 const log = @import("log.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 pub const Revision = struct {
     id: []u8,
@@ -58,27 +60,30 @@ pub fn describe(buf: []u8, name: []const u8, have: ?[]const u8, pack_id: []const
     }) catch name;
 }
 
-/// Refuses with `PackRevisionMixed` when a shard the loader will read is not stamped with `rev.id`.
-pub fn verify(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, rev: Revision) !void {
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var names: std.ArrayList([]u8) = .empty;
-    defer {
-        for (names.items) |n| allocator.free(n);
-        names.deinit(allocator);
-    }
-    try shardNames(io, allocator, dir, &names);
+/// Refuses with `PackRevisionMixed` when any shard in `catalog` is not stamped with `rev.id`.
+pub fn verifyCatalog(catalog: *const CheckpointCatalog, rev: Revision) !void {
     var mixed = false;
-    for (names.items) |name| {
-        if (rev.isUnstamped(name)) continue;
-        const stamp = try readStamp(io, allocator, dir, name) orelse continue;
-        defer if (stamp.value) |s| allocator.free(s);
-        if (stamp.value) |s| if (std.mem.eql(u8, s, rev.id)) continue;
-        var buf: [768]u8 = undefined;
-        log.err("PackRevisionMixed: {s}\n", .{describe(&buf, name, stamp.value, rev.id)});
-        mixed = true;
+    for ([_][]const catalog_mod.ShardMeta{ catalog.shards, catalog.subdir_shards }) |group| {
+        for (group) |shard| {
+            if (rev.isUnstamped(shard.name)) continue;
+            const stamp = shard.metaValue("pack_revision");
+            if (stamp) |s| if (std.mem.eql(u8, s, rev.id)) continue;
+            var buf: [768]u8 = undefined;
+            log.err("PackRevisionMixed: {s}\n", .{describe(&buf, shard.name, stamp, rev.id)});
+            mixed = true;
+        }
     }
     if (mixed) return error.PackRevisionMixed;
+}
+
+/// Refuses with `PackRevisionMixed` when a shard the loader will read is not stamped with `rev.id`.
+pub fn verify(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, rev: Revision) !void {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        if (cat.uses_index or cat.scanned_subdirs) return verifyCatalog(cat, rev);
+    }
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .scan_subdirs = true });
+    defer cat.deinit();
+    return verifyCatalog(&cat, rev);
 }
 
 /// The index's shards (MTP included) when it names any on disk, else every `.safetensors` one folder deep.
@@ -123,31 +128,6 @@ pub fn shardNames(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, out
             out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}/{s}", .{ entry.name, se.name }));
         }
     }
-}
-
-const Stamp = struct { value: ?[]u8 };
-
-/// The shard's `__metadata__.pack_revision` (null value: unstamped); null when the shard cannot be opened,
-/// which the loader reports under its own name.
-fn readStamp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, name: []const u8) !?Stamp {
-    const file = dir.openFile(io, name, .{}) catch return null;
-    defer file.close(io);
-    const size = (try file.stat(io)).size;
-    var buf: [8192]u8 = undefined;
-    var reader = file.reader(io, &buf);
-    const header_len = try reader.interface.takeInt(u64, .little);
-    if (header_len == 0 or header_len > 128 * 1024 * 1024 or header_len > size -| 8) return error.InvalidSafetensorsHeader;
-    const header = try allocator.alloc(u8, @intCast(header_len));
-    defer allocator.free(header);
-    try reader.interface.readSliceAll(header);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, header, .{}) catch return error.InvalidSafetensorsHeader;
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-    const meta = parsed.value.object.get("__metadata__") orelse return .{ .value = null };
-    if (meta != .object) return .{ .value = null };
-    const v = meta.object.get("pack_revision") orelse return .{ .value = null };
-    if (v != .string) return .{ .value = null };
-    return .{ .value = try allocator.dupe(u8, v.string) };
 }
 
 const testing = std.testing;

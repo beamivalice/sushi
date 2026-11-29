@@ -6,6 +6,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const mlx = @import("mlx.zig");
 const expert_io = @import("expert_io.zig");
+const safetensors = @import("safetensors.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 
 /// The most Engram modules a model carries, the longest n-gram and the most hash heads an n-gram size takes.
 pub const max_modules = 4;
@@ -227,9 +230,22 @@ pub const Table = struct {
     /// `dtype` is the position of the stored dtype among the ones `locate` was offered.
     pub const TensorAt = struct { file: []const u8, start: u64, shape: [2]u64, dtype: usize = 0 };
 
+    /// Resolves `name` in an already-opened `CheckpointCatalog` (zero I/O, zero JSON parsing).
+    pub fn locateInCatalog(catalog: *const CheckpointCatalog, name: []const u8, dtypes: []const []const u8) !TensorAt {
+        const entry = catalog.get(name) orelse return error.EngramTableMissing;
+        const shard = catalog.shardOf(entry);
+        if (std.mem.indexOfAny(u8, shard.name, "/\\") != null) return error.EngramTableMissing;
+        if (entry.ndim != 2) return error.EngramTableHeader;
+        const which = matchWireDtype(entry.wire_dtype, dtypes) orelse return error.EngramTableHeader;
+        return .{ .file = shard.name, .start = entry.file_offset, .shape = .{ entry.shape[0], entry.shape[1] }, .dtype = which };
+    }
+
     /// Where `name` sits: the shard the index names for it, or the first shard whose header lists it. Its stored dtype
     /// must be one of `dtypes`.
     pub fn locate(a: std.mem.Allocator, dir_path: []const u8, name: []const u8, dtypes: []const []const u8) !TensorAt {
+        if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+            return locateInCatalog(cat, name, dtypes);
+        }
         const io = std.Io.Threaded.global_single_threaded.io();
         var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true });
         defer dir.close(io);
@@ -250,35 +266,55 @@ pub const Table = struct {
         return error.EngramTableMissing;
     }
 
+    fn matchWireDtype(w: safetensors.WireDtype, dtypes: []const []const u8) ?usize {
+        for (dtypes, 0..) |d, i| {
+            if (safetensors.WireDtype.fromName(d)) |want| {
+                if (want == w) return i;
+            }
+        }
+        return null;
+    }
+
     fn inShard(a: std.mem.Allocator, dir_path: []const u8, file: []const u8, name: []const u8, dtypes: []const []const u8) !?TensorAt {
         if (std.mem.indexOfAny(u8, file, "/\\") != null) return error.EngramTableMissing;
         const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir_path, file }, 0);
         const fd = try expert_io.openHinted(path, .{ .nocache = false, .readahead_off = false });
         defer _ = std.c.close(fd);
-        var header = try expert_io.SafetensorsHeader.read(a, fd);
-        defer header.deinit();
-        const meta = header.parsed.value.object.get(name) orelse return null;
-        if (meta != .object) return error.EngramTableHeader;
-        const dt = meta.object.get("dtype") orelse return error.EngramTableHeader;
-        const shape = meta.object.get("shape") orelse return error.EngramTableHeader;
-        const offs = meta.object.get("data_offsets") orelse return error.EngramTableHeader;
-        if (dt != .string or shape != .array or shape.array.items.len != 2 or offs != .array or offs.array.items.len != 2)
-            return error.EngramTableHeader;
-        const r = shape.array.items[0];
-        const c = shape.array.items[1];
-        const lo = offs.array.items[0];
-        if (r != .integer or c != .integer or lo != .integer or r.integer < 0 or c.integer < 0 or lo.integer < 0) return error.EngramTableHeader;
-        const which = for (dtypes, 0..) |d, i| {
-            if (std.mem.eql(u8, d, dt.string)) break i;
-        } else return error.EngramTableHeader;
-        return .{ .file = file, .start = header.data_start + @as(u64, @intCast(lo.integer)), .shape = .{ @intCast(r.integer), @intCast(c.integer) }, .dtype = which };
+        var header_arena = std.heap.ArenaAllocator.init(a);
+        defer header_arena.deinit();
+        const header = safetensors.readHeaderFd(header_arena.allocator(), fd) catch return error.EngramTableHeader;
+        const entry = header.find(name) orelse return null;
+        if (entry.shape.len != 2) return error.EngramTableHeader;
+        const which = matchWireDtype(entry.wire_dtype, dtypes) orelse return error.EngramTableHeader;
+        return .{
+            .file = file,
+            .start = header.data_start + entry.offset,
+            .shape = .{ @intCast(entry.shape[0]), @intCast(entry.shape[1]) },
+            .dtype = which,
+        };
     }
 
     /// The checkpoint's names of one table's code and scale tensors.
     pub const Names = struct { weight: []const u8, scale: []const u8 };
 
+    /// The table `names` resolved from an already-opened `CheckpointCatalog`.
+    pub fn openFromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, names: Names, rows: u64, head_dim: u32) !Table {
+        const w = try locateInCatalog(catalog, names.weight, &.{"F8_E4M3"});
+        const s = try locateInCatalog(catalog, names.scale, &.{"F8_E8M0"});
+        if (!std.mem.eql(u8, w.file, s.file)) return error.EngramTableSplit;
+        if (w.shape[0] != rows or s.shape[0] != rows) return error.EngramTableSize;
+        if (w.shape[1] != head_dim or s.shape[1] * 32 != head_dim) return error.EngramTableGeometry;
+        const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ catalog.dir_path, w.file }, 0);
+        defer gpa.free(path);
+        const fd = try expert_io.openHinted(path, .{ .nocache = false, .readahead_off = true });
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = s.start, .sdim = head_dim / 32, .w_row = head_dim };
+    }
+
     /// The table `names` in the checkpoint at `dir_path`.
     pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, names: Names, rows: u64, head_dim: u32) !Table {
+        if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+            return openFromCatalog(gpa, cat, names, rows, head_dim);
+        }
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();
@@ -293,8 +329,22 @@ pub const Table = struct {
         return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = s.start, .sdim = head_dim / 32, .w_row = head_dim };
     }
 
+    /// The BF16 table `name` resolved from an already-opened `CheckpointCatalog`.
+    pub fn openBf16FromCatalog(gpa: std.mem.Allocator, catalog: *const CheckpointCatalog, name: []const u8, rows: u64, head_dim: u32) !Table {
+        const w = try locateInCatalog(catalog, name, &.{"BF16"});
+        if (w.shape[0] != rows) return error.EngramTableSize;
+        if (w.shape[1] != head_dim) return error.EngramTableGeometry;
+        const path = try std.fmt.allocPrintSentinel(gpa, "{s}/{s}", .{ catalog.dir_path, w.file }, 0);
+        defer gpa.free(path);
+        const fd = try expert_io.openHinted(path, .{ .nocache = false, .readahead_off = true });
+        return .{ .fd = fd, .rows = rows, .head_dim = head_dim, .w_off = w.start, .s_off = 0, .sdim = 0, .w_row = 2 * head_dim };
+    }
+
     /// The BF16 table `name` (`[rows, head_dim]`, no scales) in the checkpoint at `dir_path`.
     pub fn openBf16(gpa: std.mem.Allocator, dir_path: []const u8, name: []const u8, rows: u64, head_dim: u32) !Table {
+        if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+            return openBf16FromCatalog(gpa, cat, name, rows, head_dim);
+        }
         var arena = std.heap.ArenaAllocator.init(gpa);
         defer arena.deinit();
         const a = arena.allocator();

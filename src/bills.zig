@@ -8470,15 +8470,16 @@ pub const BudgetFloor = struct { gb: u64, held: u64 };
 /// The smallest `--ssd-budget-gb` above `asked_gb`, up to the 512 `parseSsdBudgetGb` takes, whose plan the planner makes
 /// (`heldAt(bytes)` is what it holds beside its cache, null when it refuses that budget); null when none up to 512 does.
 pub fn smallestBudgetGb(asked_gb: u64, planner: anytype) ?BudgetFloor {
+    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
     const top: u64 = 512;
-    if (asked_gb >= top or planner.heldAt(top << 30) == null) return null;
+    if (asked_gb >= top or active.heldAt(top << 30) == null) return null;
     var lo = asked_gb;
     var hi = top;
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
-        if (planner.heldAt(mid << 30) == null) lo = mid else hi = mid;
+        if (active.heldAt(mid << 30) == null) lo = mid else hi = mid;
     }
-    return .{ .gb = hi, .held = planner.heldAt(hi << 30).? };
+    return .{ .gb = hi, .held = active.heldAt(hi << 30).? };
 }
 
 /// Who set a streamed load's ssd budget: `--ssd-budget-gb` (which outranks the model's setting), the setting, or
@@ -8559,14 +8560,15 @@ fn writeMemoryBudgetBelow(w: *std.Io.Writer, asked_tenths: u32, floor: ?MemoryBu
 /// planner (`planner.needAt(budget_bytes)`, null where it refuses the budget); 0 when none does. Past the planner's
 /// smallest budget the need only grows with the budget, so the search halves.
 pub fn streamedBudgetThatFits(budget: u64, avail: u64, planner: anytype) u64 {
+    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
     var lo: u64 = 0;
     var hi: u64 = budget >> 30;
     while (hi - lo > 1) {
         const mid = lo + (hi - lo) / 2;
-        const need = planner.needAt(mid << 30);
+        const need = active.needAt(mid << 30);
         if (need == null or need.? <= avail) lo = mid else hi = mid;
     }
-    if (lo == 0 or planner.needAt(lo << 30) == null) return 0;
+    if (lo == 0 or active.needAt(lo << 30) == null) return 0;
     return lo;
 }
 

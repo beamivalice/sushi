@@ -6,62 +6,73 @@ const model = @import("../model.zig");
 const log = @import("../log.zig");
 const census = @import("hy4_census.zig");
 const weights_where = @import("../weights_where.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const ModelConfig = model.ModelConfig;
-
-const expert_io = @import("../expert_io.zig");
 
 /// What a load keeps beside the trunk: the tower, and DFly2 when it drafts with it.
 const Keep = struct { config: *const ModelConfig, vision: bool, dfly: bool, unknown: usize = 0 };
 
-pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
+pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model.Weights {
     var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .dfly = @import("arch.zig").drafterOn(config) };
-    var w = try weights_where.loadWhere("hy4", io, allocator, model_dir, &k, keeps);
+    var w = try weights_where.loadWhereFromCatalog("hy4", allocator, catalog, &k, keeps);
     errdefer w.deinit();
     if (k.unknown > 0) return error.Hy4TensorUnknown;
     return w;
 }
 
-/// The stored bytes `weights` holds: every tensor it keeps, as its shard headers size it, DFly2's when `mtp_on`.
-pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
+pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !?model.Weights {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return try weightsFromCatalog(allocator, cat, config, load_vision);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return try weightsFromCatalog(allocator, &cat, config, load_vision);
+}
+
+fn entryHeldBytes(entry: *const catalog_mod.TensorEntry) !u64 {
+    // A bank the model decodes at load (`decodedAtLoad`) is held as its BF16 [out, in] rows, not as stored.
+    if (decodedAtLoad(entry.name)) |part| {
+        if (part == .trellis) {
+            if (entry.ndim != 3) return error.InvalidSafetensorsHeader;
+            const in = 16 * entry.shape[0];
+            const out = 16 * entry.shape[1];
+            return in * out * 2;
+        }
+        return 0;
+    }
+    return entry.nbytes;
+}
+
+/// The stored bytes `weights` holds, computed purely in memory from `catalog` (zero syscalls).
+pub fn residentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
     var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .dfly = mtp_on and config.hy4flash.?.dfly.layers > 0 };
-    var shards = try weights_where.shardNames(io, allocator, model_dir);
-    defer weights_where.freeShardNames(allocator, &shards);
     var total: u64 = 0;
     var embed_bank = false;
-    for (shards.items) |name| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, name }, 0);
-        defer allocator.free(path);
-        const fd = try expert_io.openHinted(path, .{ .nocache = false, .readahead_off = false });
-        defer _ = std.c.close(fd);
-        var header = try expert_io.SafetensorsHeader.read(allocator, fd);
-        defer header.deinit();
-        if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
-        var it = header.parsed.value.object.iterator();
-        while (it.next()) |e| {
-            if (std.mem.eql(u8, e.key_ptr.*, "__metadata__") or !keeps(e.key_ptr.*, &k)) continue;
-            if (e.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
-            if (std.mem.eql(u8, e.key_ptr.*, "model.embed_tokens.trellis")) embed_bank = true;
-            // A bank the model decodes at load (`decodedAtLoad`) is held as its BF16 [out, in] rows, not as stored.
-            if (decodedAtLoad(e.key_ptr.*)) |part| {
-                if (part == .trellis) {
-                    const sh = e.value_ptr.object.get("shape") orelse return error.InvalidSafetensorsHeader;
-                    if (sh != .array or sh.array.items.len != 3 or sh.array.items[0] != .integer or sh.array.items[1] != .integer) return error.InvalidSafetensorsHeader;
-                    const in = 16 * (std.math.cast(u64, sh.array.items[0].integer) orelse return error.InvalidSafetensorsHeader);
-                    const out = 16 * (std.math.cast(u64, sh.array.items[1].integer) orelse return error.InvalidSafetensorsHeader);
-                    total += in * out * 2;
-                }
-                continue;
-            }
-            const offs = e.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
-            if (offs != .array or offs.array.items.len != 2 or offs.array.items[0] != .integer or offs.array.items[1] != .integer) return error.InvalidSafetensorsHeader;
-            const lo = std.math.cast(u64, offs.array.items[0].integer) orelse return error.InvalidSafetensorsHeader;
-            const hi = std.math.cast(u64, offs.array.items[1].integer) orelse return error.InvalidSafetensorsHeader;
-            if (hi < lo) return error.InvalidSafetensorsHeader;
-            total += hi - lo;
+    var matched_shards: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        matched_shards += 1;
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            if (!keeps(entry.name, &k)) continue;
+            if (std.mem.eql(u8, entry.name, "model.embed_tokens.trellis")) embed_bank = true;
+            total += try entryHeldBytes(entry);
         }
     }
+    if (matched_shards == 0) return error.NoWeightFiles;
     if (k.unknown > 0) return error.Hy4TensorUnknown;
     return total + embedCacheBytes(config, embed_bank);
+}
+
+/// The stored bytes `weights` holds: every tensor it keeps, as its shard headers size it, DFly2's when `mtp_on`.
+pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return try residentLoadBytesFromCatalog(cat, config, load_vision, mtp_on);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return try residentLoadBytesFromCatalog(&cat, config, load_vision, mtp_on);
 }
 
 /// The decoded blocks a load keeps beside its embedding bank where it gathers that bank on the host
@@ -94,8 +105,14 @@ fn keeps(key: []const u8, k: *Keep) bool {
     };
 }
 
+/// Whether the catalog ships DFly2's layers (zero syscalls).
+pub fn shipsHeadFromCatalog(catalog: *const CheckpointCatalog) bool {
+    return catalog.hasPrefix("model.dfly_layers.0.");
+}
+
 /// Whether the pack ships DFly2's layers, which a load drafting with them reads.
 pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return shipsHeadFromCatalog(cat);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return false;
     defer dir.close(io);
     const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(64 << 20)) catch return false;
@@ -103,32 +120,24 @@ pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8
     return std.mem.indexOf(u8, raw, "\"model.dfly_layers.0.") != null;
 }
 
-/// What a streamed load of `config` keeps resident, for the preflight: the trunk as `weights` keeps it (the routed
-/// banks and Engram's tables stay on SSD), DFly2 as the head (the planner drops it when the load does not draft), and the
-/// tower as stored where the release ships one. Computed in a single pass over all shard headers.
-pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model.ResidentSplit {
+/// Pure in-memory streamed resident split over `catalog` (zero syscalls).
+pub fn streamedSplitFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig) !model.ResidentSplit {
     const c = &config.hy4flash.?;
     const want_vision = config.has_vision;
     const want_dfly = c.dfly.layers > 0;
-    var shards = try weights_where.shardNames(io, allocator, model_dir);
-    defer weights_where.freeShardNames(allocator, &shards);
     var trunk: u64 = 0;
     var mtp: u64 = 0;
     var vision_bytes: u64 = 0;
     var embed_bank = false;
     var unknown: usize = 0;
-    for (shards.items) |name| {
-        const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, name }, 0);
-        defer allocator.free(path);
-        const fd = try expert_io.openHinted(path, .{ .nocache = false, .readahead_off = false });
-        defer _ = std.c.close(fd);
-        var header = try expert_io.SafetensorsHeader.read(allocator, fd);
-        defer header.deinit();
-        if (header.parsed.value != .object) return error.InvalidSafetensorsHeader;
-        var it = header.parsed.value.object.iterator();
-        while (it.next()) |e| {
-            const key = e.key_ptr.*;
-            if (std.mem.eql(u8, key, "__metadata__") or std.mem.startsWith(u8, key, pad_prefix)) continue;
+    var matched_shards: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        matched_shards += 1;
+        for (catalog.shardTensors(@intCast(si))) |*entry| {
+            const key = entry.name;
+            if (std.mem.startsWith(u8, key, pad_prefix)) continue;
             const role = (census.roleOf(c, key) catch {
                 log.err("hy_v4_flash: the pack holds {s}, a tensor the release does not ship\n", .{key});
                 unknown += 1;
@@ -141,28 +150,25 @@ pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
                 else => &trunk,
             };
             const dst = bucket orelse continue;
-            if (e.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
             if (std.mem.eql(u8, key, "model.embed_tokens.trellis")) embed_bank = true;
-            if (decodedAtLoad(key)) |part| {
-                if (part == .trellis) {
-                    const sh = e.value_ptr.object.get("shape") orelse return error.InvalidSafetensorsHeader;
-                    if (sh != .array or sh.array.items.len != 3 or sh.array.items[0] != .integer or sh.array.items[1] != .integer) return error.InvalidSafetensorsHeader;
-                    const in = 16 * (std.math.cast(u64, sh.array.items[0].integer) orelse return error.InvalidSafetensorsHeader);
-                    const out = 16 * (std.math.cast(u64, sh.array.items[1].integer) orelse return error.InvalidSafetensorsHeader);
-                    dst.* += in * out * 2;
-                }
-                continue;
-            }
-            const offs = e.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
-            if (offs != .array or offs.array.items.len != 2 or offs.array.items[0] != .integer or offs.array.items[1] != .integer) return error.InvalidSafetensorsHeader;
-            const lo = std.math.cast(u64, offs.array.items[0].integer) orelse return error.InvalidSafetensorsHeader;
-            const hi = std.math.cast(u64, offs.array.items[1].integer) orelse return error.InvalidSafetensorsHeader;
-            if (hi < lo) return error.InvalidSafetensorsHeader;
-            dst.* += hi - lo;
+            dst.* += try entryHeldBytes(entry);
         }
     }
+    if (matched_shards == 0) return error.NoWeightFiles;
     if (unknown > 0) return error.Hy4TensorUnknown;
     return .{ .trunk = trunk + embedCacheBytes(config, embed_bank), .mtp = mtp, .vision = vision_bytes };
+}
+
+/// What a streamed load of `config` keeps resident, for the preflight: the trunk as `weights` keeps it (the routed
+/// banks and Engram's tables stay on SSD), DFly2 as the head (the planner drops it when the load does not draft), and the
+/// tower as stored where the release ships one.
+pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !model.ResidentSplit {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return streamedSplitFromCatalog(cat, config);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return streamedSplitFromCatalog(&cat, config);
 }
 
 /// Whether a load keeps `key` resident. A streamed load reads the routed banks through the expert stream and Engram's

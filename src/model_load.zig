@@ -29,6 +29,8 @@ const model_settings = @import("model_settings.zig");
 const model_discovery = @import("model_discovery.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const gpu_mem = @import("gpu_mem.zig");
 const io_util = @import("io_util.zig");
 const status = @import("status.zig");
@@ -43,6 +45,7 @@ const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash.zig");
 const round_cost_mod = @import("round_cost.zig");
 const expert_stream_mod = @import("expert_stream.zig");
+const expert_store_mod = @import("expert_store.zig");
 const expert_usage = @import("expert_usage.zig");
 const DflashModel = dflash_mod.DflashModel;
 const VisionEncoder = vision_mod.VisionEncoder;
@@ -112,6 +115,8 @@ pub const LoadParams = struct {
     chat_config: *ChatConfig,
     /// Path to the model directory. Borrowed; outlive scheduler.
     model_dir: []const u8,
+    /// Optional pre-opened single-pass catalog (borrowed; caller keeps alive across load).
+    catalog: ?*const CheckpointCatalog = null,
     /// Path to the assistant drafter checkpoint. Empty disables the drafter.
     /// Borrowed; outlive scheduler.
     drafter_dir: []const u8 = "",
@@ -553,9 +558,21 @@ fn headLayoutSupported(config: *const ModelConfig, layout: expert_stream_mod.qua
     return admission.streamedMtpHead(config, layout);
 }
 
+pub fn streamedHeadSupportedFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig) bool {
+    const scope = catalog.enter();
+    defer scope.end();
+    const geometry = config.expertGeometry();
+    const layout = expert_store_mod.streamingLayoutOfCatalog(catalog, config.model_type, geometry.layers, geometry.first_moe_layer) catch return false;
+    if (!headLayoutSupported(config, layout)) return false;
+    return arch_load.shipsHead(io, allocator, config, catalog.dir_path) orelse true;
+}
+
 pub fn streamedHeadSupportedAt(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8) bool {
-    const catalog = load_clock.beginCatalog();
-    defer catalog.end();
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return streamedHeadSupportedFromCatalog(io, allocator, cat, config);
+    }
+    const span = load_clock.beginCatalog();
+    defer span.end();
     const geometry = config.expertGeometry();
     const layout = expert_stream_mod.quant.streamingLayoutOfDir(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer) catch return false;
     if (!headLayoutSupported(config, layout)) return false;
@@ -844,9 +861,10 @@ pub fn ramDefaultBudget(tier: RamTier, resident_need: u64, beside: u64, limits: 
     const d = limitsDefault(tier, resident_need, beside, limits);
     const free = limits.free orelse return d;
     if (d.bytes == 0) return d;
-    const need = preflight.needAt(d.bytes) orelse return d;
+    const active = if (comptime @hasDecl(@TypeOf(preflight), "prepared")) preflight.prepared() else preflight;
+    const need = active.needAt(d.bytes) orelse return d;
     if (need <= free) return d;
-    const fits = bills.streamedBudgetThatFits(d.bytes, free, preflight);
+    const fits = bills.streamedBudgetThatFits(d.bytes, free, active);
     if (fits == 0) return d;
     return .{ .bytes = fits << 30, .resident = false, .wanted_bytes = if (d.wanted_bytes > 0) d.wanted_bytes else d.bytes, .bound_by = limits.free_name };
 }
@@ -923,22 +941,31 @@ fn stepDownLine(buf: []u8, d: RamDefault) []const u8 {
 /// The refusal for a load that needs a budget and has no default: names the flag, the setting and the two tiers' defaults.
 pub const budget_required_message = "This checkpoint streams its experts from SSD and needs --memory-budget-gb <n[.d]> or \"memory_budget_gb\" in model-settings.json; with neither, a 48, 64, 192 or 256 GB Mac loads the pack fully resident where its memory holds it and else takes the largest budget that fits, a 96 GB Mac takes 80, and a 128 GB Mac 96 (108 with iogpu.wired_limit_mb at 120000 or more); a Mac of another memory size has no default.";
 
-/// The budget a DeepSeek load takes from its Mac's RAM tier. The planner is asked what holding every routed expert
-/// resident needs (a budget no pack exhausts), and the limits then decide whether that, or a streamed budget, fits.
-/// A `settle` budget (the load's `bills.SettleBudget`) steps it down to what every check the load runs admits on the
-/// readings at the load, once memory still being released has come back, and charges the wait to that budget; none
-/// (the registry gate, before its evictions) bills the default without them (never less). It calls no MLX.
-pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, tier: RamTier, load_vision: bool, assistant_bytes: u64, settle: ?*bills.SettleBudget) RamDefault {
+/// Zero-syscall RAM-default resolution operating purely on a precomputed `StreamingGeometry`.
+pub fn ramDefaultFromGeometry(
+    io: std.Io,
+    config: *const ModelConfig,
+    geom: ?*const StreamingGeometry,
+    tier: RamTier,
+    load_vision: bool,
+    assistant_bytes: u64,
+    settle: ?*bills.SettleBudget,
+) RamDefault {
     // A streamed plan's requirement does not read `mtp_on`.
-    const plan = BudgetPlanner{ .io = io, .allocator = allocator, .config = config, .model_dir = model_dir, .vision = load_vision, .assistant = assistant_bytes, .beside = 0, .mtp_on = false };
+    const plan = PreparedBudgetPlanner{
+        .config = config,
+        .geom = if (geom) |g| g.* else null,
+        .vision = load_vision,
+        .assistant = assistant_bytes,
+        .beside = 0,
+        .mtp_on = false,
+    };
     const limits = bills.defaultBudgetLimitsFor(bills.ledgerArch(config));
     var resident_need: u64 = 0;
     var beside: u64 = 0;
     const unbound = blk: {
-        const catalog = load_clock.beginCatalog();
-        defer catalog.end();
         const unbounded: u64 = 1 << 50;
-        const probe = planExpertStreamingWith(io, allocator, config, model_dir, unbounded, load_vision, assistant_bytes) catch null;
+        const probe = if (geom) |g| planFromGeometry(g, config, unbounded, load_vision, assistant_bytes, false) catch null else null;
         var encode: u64 = 0;
         if (probe) |p| {
             encode = if (p.vision.on) p.vision.encode_bytes else 0;
@@ -952,11 +979,7 @@ pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const Mo
     const budget = settle orelse return unbound;
     var reader = PreflightReader{ .io = io, .config = config };
     const first = reader.read();
-    const needed = blk: {
-        const catalog = load_clock.beginCatalog();
-        defer catalog.end();
-        break :blk plan.needAt(unbound.bytes) orelse 0;
-    };
+    const needed = plan.needAt(unbound.bytes) orelse 0;
     if (first) |f| if (f < needed and reader.freeRamBinds()) log.info("[expert-stream] {d:.2} GB available of {d:.2} GB needed at the default ssd budget; waiting while memory is still being released\n", .{
         @as(f64, @floatFromInt(f)) / (1024.0 * 1024.0 * 1024.0),
         @as(f64, @floatFromInt(needed)) / (1024.0 * 1024.0 * 1024.0),
@@ -965,9 +988,21 @@ pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const Mo
     var give_up_buf: [320]u8 = undefined;
     const gave_up = settled.giveUpLine(&give_up_buf);
     if (gave_up.len > 0) log.info("[expert-stream] {s}\n", .{gave_up});
-    const catalog = load_clock.beginCatalog();
-    defer catalog.end();
     return ramDefaultAtLoad(tier, resident_need, beside, limits, plan, reader.readings);
+}
+
+/// The budget a DeepSeek load takes from its Mac's RAM tier. The planner is asked what holding every routed expert
+/// resident needs (a budget no pack exhausts), and the limits then decide whether that, or a streamed budget, fits.
+/// A `settle` budget (the load's `bills.SettleBudget`) steps it down to what every check the load runs admits on the
+/// readings at the load, once memory still being released has come back, and charges the wait to that budget; none
+/// (the registry gate, before its evictions) bills the default without them (never less). It calls no MLX.
+pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, tier: RamTier, load_vision: bool, assistant_bytes: u64, settle: ?*bills.SettleBudget) RamDefault {
+    const geom_opt: ?StreamingGeometry = blk: {
+        const span = load_clock.beginCatalog();
+        defer span.end();
+        break :blk computeStreamingGeometryForDir(io, allocator, model_dir, config) catch null;
+    };
+    return ramDefaultFromGeometry(io, config, if (geom_opt) |*g| g else null, tier, load_vision, assistant_bytes, settle);
 }
 
 /// The load preflight's readings, polled by `bills.settleAvailableBytes` while memory still being released comes back:
@@ -1006,6 +1041,16 @@ pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{Expert
         log.err("{s}\n", .{budget_required_message});
         return error.ExpertStreamingRequired;
     }
+}
+
+/// Zero-syscall variant of `withRamDefault` operating on a precomputed `StreamingGeometry`.
+pub fn withRamDefaultFromGeometry(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills.SettleBudget) error{ExpertStreamingRequired}!SsdBudgetChoice {
+    try requireBudgetSource(choice, tier);
+    if (choice.bytes > 0) return choice;
+    const d = ramDefaultFromGeometry(io, config, geom, tier.?, load_vision, assistant_bytes, settle);
+    var buf: [256]u8 = undefined;
+    if (d.bound_by.len > 0) log.warn("{s}\n", .{stepDownLine(&buf, d)});
+    return .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false, .wired_limit_mb = d.wired_limit_mb, .resident = d.resident };
 }
 
 /// The one place a streamed load with no flag and no setting takes its budget: every load path that takes `--ssd-budget-gb`
@@ -1113,15 +1158,30 @@ pub const StreamingPack = struct {
     per_expert: u64,
 };
 
-/// Inspect a streaming checkpoint's headers/spans once from disk.
-pub fn inspectStreamingPack(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, assistant_bytes: u64) !StreamingPack {
-    const catalog = load_clock.beginCatalog();
-    defer catalog.end();
+/// Budget-invariant streaming geometry computed ONCE from a `CheckpointCatalog` so every
+/// `planFromGeometry`, `packFromGeometry`, `solveMemoryBudgetForPack`, `memoryBudgetThatFits`,
+/// `bills.streamedBudgetThatFits`, and `bills.smallestBudgetGb` step is pure O(1) in-memory
+/// arithmetic with zero syscalls and zero allocations.
+pub const StreamingGeometry = struct {
+    layout: expert_stream_mod.quant.Layout,
+    raw_split: model_mod.ResidentSplit,
+    bill: expert_stream_mod.ExpertBill,
+};
+
+/// Computes `StreamingGeometry` once from an already-opened `CheckpointCatalog` (zero shard FDs opened).
+pub fn computeStreamingGeometry(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+) !StreamingGeometry {
+    const scope = catalog.enter();
+    defer scope.end();
     var geometry = config.expertGeometry();
     if (config.drop_expert != 0 and !admission.expertStream(config).drop_expert) return error.LaunchFlagUnsupported;
     var streamed = config.*;
-    streamed.expert_layout = try expert_stream_mod.quant.streamingLayoutOfDir(allocator, io, config.model_type, model_dir, geometry.layers, geometry.first_moe_layer);
-    var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else expert_stream_mod.quant.loadDrop(allocator, model_dir, geometry, streamed.expert_layout, config.expertDropRequest()) catch |err| {
+    streamed.expert_layout = try expert_store_mod.streamingLayoutOfCatalog(catalog, config.model_type, geometry.layers, geometry.first_moe_layer);
+    var drop: ?expert_usage.Drop = if (config.drop_expert == 0) null else expert_store_mod.loadDropFromCatalog(allocator, catalog, geometry, streamed.expert_layout, config.expertDropRequest()) catch |err| {
         log.err("{s}\n", .{expert_usage.describe(err)});
         return error.ExpertDropRefused;
     };
@@ -1131,19 +1191,71 @@ pub fn inspectStreamingPack(io: std.Io, allocator: std.mem.Allocator, config: *c
         log.err("[expert-stream] {s}; drop --mtp\n", .{expert_stream_mod.MTP_UNSUPPORTED});
         return error.ExpertStreamingMtpUnsupported;
     }
-    var split = try model_mod.streamingResidentSplit(io, allocator, model_dir, &streamed);
-    split.trunk +|= coarseHeadBytes(&streamed) +| fp8ExpertScratchBytes(streamed.expert_layout, geometry) +| assistant_bytes +|
-        admission.residentExtra(&streamed);
-    if (!config.has_vision) split.vision = 0;
-    if (!config.stream_mtp_head) split.mtp = 0;
-    const bill = expert_stream_mod.expertBillFor(allocator, model_dir, geometry, streamed.expert_layout) catch |err| {
+    const raw_split = try model_mod.streamingResidentSplitFromCatalog(io, allocator, catalog, &streamed);
+    const bill = expert_stream_mod.expertBillFromCatalog(allocator, catalog, geometry, streamed.expert_layout) catch |err| {
         if (err == error.DropEmptiesRateGroup) log.err("--drop-expert {d} would leave a rate group of some layer with no expert; use a smaller n\n", .{config.drop_expert});
         return err;
     };
-    streamed.expert_shape = bill.shape;
+    return .{
+        .layout = streamed.expert_layout,
+        .raw_split = raw_split,
+        .bill = bill,
+    };
+}
+
+/// Computes `StreamingGeometry` once for `model_dir`, reusing `CheckpointCatalog.currentFor(model_dir)` if active.
+pub fn computeStreamingGeometryForDir(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    config: *const ModelConfig,
+) !StreamingGeometry {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return computeStreamingGeometry(io, allocator, cat, config);
+    }
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
+    defer cat.deinit();
+    return computeStreamingGeometry(io, allocator, &cat, config);
+}
+
+/// PURE O(1) in-memory construction of a `StreamingPack` from precomputed `StreamingGeometry` (zero syscalls).
+pub fn packFromGeometry(
+    geom: *const StreamingGeometry,
+    config: *const ModelConfig,
+    assistant_bytes: u64,
+) StreamingPack {
+    const geometry = config.expertGeometry();
+    var streamed = config.*;
+    streamed.expert_layout = geom.layout;
+    var split = geom.raw_split;
+    split.trunk +|= coarseHeadBytes(&streamed) +| fp8ExpertScratchBytes(geom.layout, geometry) +| assistant_bytes +|
+        admission.residentExtra(&streamed);
+    if (!config.has_vision) split.vision = 0;
+    if (!config.stream_mtp_head) split.mtp = 0;
+    streamed.expert_shape = geom.bill.shape;
     streamed.expert_shape.pool_bytes = config.expertPoolBytes();
-    streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) bill.shape.scale_bytes else 0;
-    return .{ .streamed = streamed, .split = split, .per_expert = bill.expert_bytes };
+    streamed.expert_shape.kept_bytes = if (config.expertKeepsScales()) geom.bill.shape.scale_bytes else 0;
+    return .{ .streamed = streamed, .split = split, .per_expert = geom.bill.expert_bytes };
+}
+
+/// Inspect a streaming checkpoint's headers/spans once from an already-opened `CheckpointCatalog` (zero shard FDs).
+pub fn inspectStreamingPackFromCatalog(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+    assistant_bytes: u64,
+) !StreamingPack {
+    const geom = try computeStreamingGeometry(io, allocator, catalog, config);
+    return packFromGeometry(&geom, config, assistant_bytes);
+}
+
+/// Inspect a streaming checkpoint's headers/spans once from disk (reuses active `CheckpointCatalog` when scoped).
+pub fn inspectStreamingPack(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, assistant_bytes: u64) !StreamingPack {
+    const span = load_clock.beginCatalog();
+    defer span.end();
+    const geom = try computeStreamingGeometryForDir(io, allocator, model_dir, config);
+    return packFromGeometry(&geom, config, assistant_bytes);
 }
 
 /// PURE (zero disk I/O): build the `StreamingPlan` for `pack` at weights budget `budget_bytes`.
@@ -1157,6 +1269,25 @@ pub fn planFromPack(pack: *const StreamingPack, budget_bytes: u64, vision: bool)
     return .{ .layout = pack.streamed.expert_layout, .split = split, .resolved = picked.resolved, .cache = cache, .vision = picked.cost };
 }
 
+/// PURE O(1) in-memory streaming plan from precomputed `StreamingGeometry` (zero syscalls, zero allocations).
+pub fn planFromGeometry(
+    geom: *const StreamingGeometry,
+    config: *const ModelConfig,
+    budget_bytes: u64,
+    vision: bool,
+    assistant_bytes: u64,
+    log_errors: bool,
+) !StreamingPlan {
+    const pack = packFromGeometry(geom, config, assistant_bytes);
+    return planFromPack(&pack, budget_bytes, vision) catch |err| {
+        if (log_errors and err == error.SsdBudgetBelowVision) log.err("[vision] --ssd-budget-gb {d} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer; raise the budget or pass --no-vision\n", .{
+            budget_bytes >> 30,
+            @as(f64, @floatFromInt(pack.split.vision)) / 1e9,
+        });
+        return err;
+    };
+}
+
 /// The ONE streamed-load plan, read by the serving load, its registry gate and `kld`: the
 /// on-disk layout, what stays resident, and the expert cache the budget leaves.
 pub fn planExpertStreaming(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget_bytes: u64, vision: bool) !StreamingPlan {
@@ -1165,14 +1296,10 @@ pub fn planExpertStreaming(io: std.Io, allocator: std.mem.Allocator, config: *co
 
 /// `assistant_bytes` is a resident DFlash2 drafter: it comes out of the budget the expert cache is cut from.
 pub fn planExpertStreamingWith(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget_bytes: u64, vision: bool, assistant_bytes: u64) !StreamingPlan {
-    const pack = try inspectStreamingPack(io, allocator, config, model_dir, assistant_bytes);
-    return planFromPack(&pack, budget_bytes, vision) catch |err| {
-        if (err == error.SsdBudgetBelowVision) log.err("[vision] --ssd-budget-gb {d} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer; raise the budget or pass --no-vision\n", .{
-            budget_bytes >> 30,
-            @as(f64, @floatFromInt(pack.split.vision)) / 1e9,
-        });
-        return err;
-    };
+    const span = load_clock.beginCatalog();
+    defer span.end();
+    const geom = try computeStreamingGeometryForDir(io, allocator, model_dir, config);
+    return planFromGeometry(&geom, config, budget_bytes, vision, assistant_bytes, true);
 }
 
 /// Breakdown of a load planned under `--memory-budget-gb` (total RAM budget).
@@ -1513,6 +1640,13 @@ pub fn LoadPlannerOf(comptime Plan: type) type {
         plan: Plan,
         readings: bills.FitReadings,
 
+        pub fn prepared(p: @This()) if (@hasDecl(Plan, "prepared")) LoadPlannerOf(@TypeOf(p.plan.prepared())) else @This() {
+            if (comptime @hasDecl(Plan, "prepared")) {
+                return .{ .plan = p.plan.prepared(), .readings = p.readings };
+            }
+            return p;
+        }
+
         pub fn needAt(p: @This(), budget_bytes: u64) ?u64 {
             const at = p.plan.planAt(budget_bytes) orelse return null;
             const r = p.readings;
@@ -1525,17 +1659,50 @@ pub fn LoadPlannerOf(comptime Plan: type) type {
     };
 }
 
-/// What a budget's plan holds beside its expert cache, null when the plan refuses it (`bills.smallestBudgetGb`).
-/// The refusal of a streamed load whose ssd budget holds less than its pack beside two cache slots per layer, naming
-/// the smallest budget its planner makes; in `buf`. The load and its registry gate refuse in this one text.
-pub fn ssdBudgetBelowRefusal(buf: []u8, io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget: SsdBudgetChoice, vision: bool, assistant: u64) []const u8 {
-    const floor = bills.smallestBudgetGb(budget.bytes >> 30, PlanFloor{ .io = io, .allocator = allocator, .config = config, .model_dir = model_dir, .vision = vision, .assistant = assistant });
+/// Zero-syscall refusal text over a precomputed `StreamingGeometry` (`bills.smallestBudgetGb` runs purely in memory).
+pub fn ssdBudgetBelowRefusalFromGeometry(
+    buf: []u8,
+    config: *const ModelConfig,
+    geom: ?*const StreamingGeometry,
+    model_dir: []const u8,
+    budget: SsdBudgetChoice,
+    vision: bool,
+    assistant: u64,
+) []const u8 {
+    const floor = bills.smallestBudgetGb(budget.bytes >> 30, PreparedPlanFloor{
+        .config = config,
+        .geom = if (geom) |g| g.* else null,
+        .vision = vision,
+        .assistant = assistant,
+    });
     return bills.ssdBudgetBelowText(buf, budget.bytes >> 30, floor, switch (budget.origin) {
         .flag => .flag,
         .ram_default => .ram_default,
         .model_settings, .none => .setting,
     }, smallerPackOf(model_dir) == .exists);
 }
+
+/// What a budget's plan holds beside its expert cache, null when the plan refuses it (`bills.smallestBudgetGb`).
+/// The refusal of a streamed load whose ssd budget holds less than its pack beside two cache slots per layer, naming
+/// the smallest budget its planner makes; in `buf`. The load and its registry gate refuse in this one text.
+pub fn ssdBudgetBelowRefusal(buf: []u8, io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, budget: SsdBudgetChoice, vision: bool, assistant: u64) []const u8 {
+    const geom_opt: ?StreamingGeometry = computeStreamingGeometryForDir(io, allocator, model_dir, config) catch null;
+    return ssdBudgetBelowRefusalFromGeometry(buf, config, if (geom_opt) |*g| g else null, model_dir, budget, vision, assistant);
+}
+
+const PreparedPlanFloor = struct {
+    config: *const ModelConfig,
+    geom: ?StreamingGeometry,
+    vision: bool,
+    assistant: u64,
+
+    pub fn heldAt(p: PreparedPlanFloor, budget_bytes: u64) ?u64 {
+        const g = p.geom orelse return null;
+        const plan = planFromGeometry(&g, p.config, budget_bytes, p.vision, p.assistant, false) catch return null;
+        const led = plan.resolved.ledger orelse return null;
+        return led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
+    }
+};
 
 const PlanFloor = struct {
     io: std.Io,
@@ -1544,11 +1711,43 @@ const PlanFloor = struct {
     model_dir: []const u8,
     vision: bool,
     assistant: u64,
+    geom: ?*const StreamingGeometry = null,
+
+    pub fn prepared(p: PlanFloor) PreparedPlanFloor {
+        const g: ?StreamingGeometry = if (p.geom) |ptr|
+            ptr.*
+        else
+            computeStreamingGeometryForDir(p.io, p.allocator, p.model_dir, p.config) catch null;
+        return .{ .config = p.config, .geom = g, .vision = p.vision, .assistant = p.assistant };
+    }
 
     pub fn heldAt(p: PlanFloor, budget_bytes: u64) ?u64 {
-        const plan = planExpertStreamingWith(p.io, p.allocator, p.config, p.model_dir, budget_bytes, p.vision, p.assistant) catch return null;
-        const led = plan.resolved.ledger orelse return null;
-        return led.trunk_bytes +| led.mtp_bytes +| led.vision_bytes +| led.workspace_bytes +| led.selected_bytes +| led.bounce_bytes +| led.pool_bytes +| led.kept_bytes;
+        return p.prepared().heldAt(budget_bytes);
+    }
+};
+
+pub const PlannedBudget = struct { config: ModelConfig, resident: u64 };
+
+/// Zero-syscall O(1) budget planner holding precomputed `StreamingGeometry` by value.
+pub const PreparedBudgetPlanner = struct {
+    config: *const ModelConfig,
+    geom: ?StreamingGeometry,
+    vision: bool,
+    assistant: u64,
+    beside: u64,
+    mtp_on: bool,
+
+    pub fn planAt(p: PreparedBudgetPlanner, budget_bytes: u64) ?PlannedBudget {
+        const g = p.geom orelse return null;
+        const plan = planFromGeometry(&g, p.config, budget_bytes, p.vision, p.assistant, false) catch return null;
+        var planned = p.config.*;
+        applyStreamingPlan(&planned, plan, budget_bytes);
+        return .{ .config = planned, .resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision };
+    }
+
+    pub fn needAt(p: PreparedBudgetPlanner, budget_bytes: u64) ?u64 {
+        const at = p.planAt(budget_bytes) orelse return null;
+        return loadRequirementBytes(&at.config, at.resident +| p.beside, p.mtp_on, 0);
     }
 };
 
@@ -1562,14 +1761,28 @@ pub const BudgetPlanner = struct {
     /// Resident bytes the preflight bills beside the plan's (a staged drafter).
     beside: u64,
     mtp_on: bool,
+    /// Optional precomputed `StreamingGeometry`; when set, `prepared()` / `planAt()` perform zero syscalls.
+    geom: ?*const StreamingGeometry = null,
+
+    pub fn prepared(p: BudgetPlanner) PreparedBudgetPlanner {
+        const g: ?StreamingGeometry = if (p.geom) |ptr|
+            ptr.*
+        else
+            computeStreamingGeometryForDir(p.io, p.allocator, p.model_dir, p.config) catch null;
+        return .{
+            .config = p.config,
+            .geom = g,
+            .vision = p.vision,
+            .assistant = p.assistant,
+            .beside = p.beside,
+            .mtp_on = p.mtp_on,
+        };
+    }
 
     /// The config a load at `budget_bytes` applies and the resident bytes its fit check holds; null where the planner
     /// refuses the budget.
-    pub fn planAt(p: BudgetPlanner, budget_bytes: u64) ?struct { config: ModelConfig, resident: u64 } {
-        const plan = planExpertStreamingWith(p.io, p.allocator, p.config, p.model_dir, budget_bytes, p.vision, p.assistant) catch return null;
-        var planned = p.config.*;
-        applyStreamingPlan(&planned, plan, budget_bytes);
-        return .{ .config = planned, .resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision };
+    pub fn planAt(p: BudgetPlanner, budget_bytes: u64) ?PlannedBudget {
+        return p.prepared().planAt(budget_bytes);
     }
 
     /// The preflight's need at `budget_bytes` (the RAM default steps down by it); null where the planner refuses it.
@@ -1691,11 +1904,19 @@ fn stubCpuState(allocator: std.mem.Allocator, config_value: ModelConfig) !CpuSta
     return .{ .config = config, .tok = tok, .chat_config = cc };
 }
 
+/// Zero-syscall shard byte total from an already-opened `CheckpointCatalog`.
+pub fn modelDiskBytesFromCatalog(catalog: *const CheckpointCatalog) u64 {
+    var total: u64 = 0;
+    for (catalog.shards) |shard| total += shard.file_size;
+    return total;
+}
+
 /// Sum of `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
 /// by the load pre-flight. Returns 0 if the dir can't be read (treated as
 /// "unknown" by the caller, which then skips the check). Symlinked weights
 /// count (statFile follows links) — an HF hub-cache snapshot is ALL symlinks.
 fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return modelDiskBytesFromCatalog(cat);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
     defer dir.close(io);
     // A pack's index names the shards the loader reads; a stray shard beside
@@ -1791,7 +2012,15 @@ fn sushiAssistantLoadBytes(io: std.Io, allocator: std.mem.Allocator, directory: 
     return (try dflash_mod.assistantLoadBytes(io, allocator, directory, dflash_mod.quantBitsFromEnv())).resident;
 }
 
+pub fn sushiResidentLoadBytesFromCatalog(catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
+    const split = try model_mod.residentWeightBytesFromCatalog(catalog, load_vision, mtp_on, @import("cooler_side.zig").onEngine(config));
+    return split.trunk +| split.mtp +| bills.rerankCoarseBill(split, config, mtp_on, mtp_mod.rerankCoarseBits()) +| admission.residentExtra(config);
+}
+
 pub fn sushiResidentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !u64 {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return sushiResidentLoadBytesFromCatalog(cat, config, load_vision, mtp_on);
+    }
     const catalog = load_clock.beginCatalog();
     defer catalog.end();
     const split = try model_mod.residentWeightBytes(io, allocator, model_dir, load_vision, mtp_on, @import("cooler_side.zig").onEngine(config));
@@ -2694,6 +2923,16 @@ pub fn clearMissingVisionTower(config: *ModelConfig, trunk_config: *ModelConfig)
     trunk_config.keeps_tower = false;
 }
 
+/// Opens the single-pass `CheckpointCatalog` once for a load or cold-load gate. Returns null when
+/// `model_dir` cannot be opened up front so earlier refusal paths keep their exact error precedence
+/// and real weight readers surface the underlying filesystem/header error directly.
+pub fn openLoadCatalog(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) ?CheckpointCatalog {
+    return CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{
+        .scan_subdirs = config.pack_revision != null,
+        .tolerate_bad_index = config.expert_layout != .exl3_k4,
+    }) catch null;
+}
+
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
     defer load_clock.end();
@@ -2739,6 +2978,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(bills.budget_settings_conflict_msg);
         return error.ConflictingBudgetSettings;
     }
+    // Single-pass CheckpointCatalog opened ONCE per load (or reused from `ensureLoadedOnce`) and scoped
+    // onto this thread so every downstream bill, stamp/index check, weight loader, expert store, and aux head reuses it.
+    var owned_catalog: ?CheckpointCatalog = if (params.catalog == null) openLoadCatalog(sch.io, sch.allocator, params.model_dir, params.config) else null;
+    defer if (owned_catalog) |*c| c.deinit();
+    const load_catalog: ?*const CheckpointCatalog = params.catalog orelse if (owned_catalog) |*c| c else null;
+    const cat_scope = if (load_catalog) |c| c.enter() else null;
+    defer if (cat_scope) |s| s.end();
+    var streaming_geom: ?StreamingGeometry = null;
+
     const streaming_budget = resolveBudget(
         params.memory_budget_tenths,
         params.ssd_budget_bytes,
@@ -2786,7 +3034,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const tier = ramDefaultTierFor(params.config);
         try requireBudgetSource(budget, tier);
         const mtp = mtpChoiceFor(params.mtp, params.config);
-        const verdict = mtpStreamingVerdict(mtp, streamedHeadSupportedAt(sch.io, sch.allocator, params.config, params.model_dir));
+        const head_supported = if (load_catalog) |c|
+            streamedHeadSupportedFromCatalog(sch.io, sch.allocator, c, params.config)
+        else
+            streamedHeadSupportedAt(sch.io, sch.allocator, params.config, params.model_dir);
+        const verdict = mtpStreamingVerdict(mtp, head_supported);
         switch (verdict) {
             .refuse => {
                 log.err("[expert-stream] {s}; MTP is on ({s}), pass --no-mtp\n", .{ expert_stream_mod.MTP_UNSUPPORTED, mtp.sourceName() });
@@ -2803,11 +3055,20 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .drop_default, .off => {},
         }
         const assistant_bytes = try streamedAssistantBytes(sch.io, sch.allocator, params.config, params.no_drafter, params.drafter_dir, params.model_dir);
-        budget = try withRamDefault(sch.io, sch.allocator, params.config, params.model_dir, budget, tier, load_vision, assistant_bytes, &settle_budget);
+        const geom = blk: {
+            const span = load_clock.beginCatalog();
+            defer span.end();
+            break :blk if (load_catalog) |c|
+                try computeStreamingGeometry(sch.io, sch.allocator, c, params.config)
+            else
+                try computeStreamingGeometryForDir(sch.io, sch.allocator, params.model_dir, params.config);
+        };
+        streaming_geom = geom;
+        budget = try withRamDefaultFromGeometry(sch.io, params.config, &geom, budget, tier, load_vision, assistant_bytes, &settle_budget);
         active_budget = budget;
         var origin_buf: [160]u8 = undefined;
         const resolved_stream: struct { plan: StreamingPlan, weights_budget: u64 } = if (budget.mode == .total_memory) blk: {
-            const pack = try inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, assistant_bytes);
+            const pack = packFromGeometry(&geom, params.config, assistant_bytes);
             planned_pack = pack;
             const solved = try solveMemoryBudgetForPack(&pack, budget.bytes, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on);
             switch (solved) {
@@ -2843,10 +3104,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 },
             }
         } else blk: {
-            const p = planExpertStreamingWith(sch.io, sch.allocator, params.config, params.model_dir, budget.bytes, load_vision, assistant_bytes) catch |e| {
+            const p = planFromGeometry(&geom, params.config, budget.bytes, load_vision, assistant_bytes, true) catch |e| {
                 if (e == error.SsdBudgetBelowResident) {
                     var text_buf: [512]u8 = undefined;
-                    const text = ssdBudgetBelowRefusal(&text_buf, sch.io, sch.allocator, params.config, params.model_dir, budget, load_vision, assistant_bytes);
+                    const text = ssdBudgetBelowRefusalFromGeometry(&text_buf, params.config, &geom, params.model_dir, budget, load_vision, assistant_bytes);
                     log.err("{s}\n", .{text});
                     if (@TypeOf(params) == *LoadRequest) params.recordRefusalText(text);
                 }
@@ -2896,7 +3157,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             } else {
                 const asked = params.config.expert_ssd_budget_bytes;
                 if (asked > 0) {
-                    const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = assistant_bytes, .beside = 0, .mtp_on = mtpChoiceFor(params.mtp, params.config).on };
+                    const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = assistant_bytes, .beside = 0, .mtp_on = mtpChoiceFor(params.mtp, params.config).on, .geom = &geom };
                     refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = bills.streamedBudgetThatFits(asked, 0, LoadPlanner{ .plan = plan_at, .readings = refused.readings }), .from_flag = budget.origin == .flag } };
                 }
             }
@@ -2913,7 +3174,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }) |bytes| {
         streaming_resident_bytes = bytes;
     } else if (model_mod.usesSushiQuantMemoryBill(params.config)) {
-        streaming_resident_bytes = try sushiResidentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, mtpChoiceFor(params.mtp, params.config).on);
+        streaming_resident_bytes = if (load_catalog) |c|
+            try sushiResidentLoadBytesFromCatalog(c, params.config, load_vision, mtpChoiceFor(params.mtp, params.config).on)
+        else
+            try sushiResidentLoadBytes(sch.io, sch.allocator, params.model_dir, params.config, load_vision, mtpChoiceFor(params.mtp, params.config).on);
     }
     if (params.config.has_vision) {
         var line_buf: [256]u8 = undefined;
@@ -3002,13 +3266,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 refusal.knob = .{ .ctx_size = .{ .requested = b.requested_context, .fits = maximum, .from_flag = sch.ctx_size_flag > 0 } };
             } else if (params.config.expert_streaming and params.config.expert_ssd_budget_bytes > 0) {
                 const budget = params.config.expert_ssd_budget_bytes;
-                const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = weights_bytes -| planned_resident, .mtp_on = mtp_on };
+                const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = weights_bytes -| planned_resident, .mtp_on = mtp_on, .geom = if (streaming_geom) |*g| g else null };
                 refusal.knob = .{ .ssd_budget = .{ .gb = budget >> 30, .fits_gb = bills.streamedBudgetThatFits(budget, 0, LoadPlanner{ .plan = plan_at, .readings = reader.readings }), .from_flag = streaming_budget.origin == .flag } };
             }
             // A resident load of a pack that can stream: the `--memory-budget-gb` that loads it streamed, by the same planner.
             if (!params.config.expert_streaming and params.config.supportsExpertStreaming()) {
                 const assistant = try streamedAssistantBytes(sch.io, sch.allocator, params.config, params.no_drafter, params.drafter_dir, params.model_dir);
-                if (inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, assistant)) |pack| {
+                const pack_res = if (load_catalog) |c|
+                    inspectStreamingPackFromCatalog(sch.io, sch.allocator, c, params.config, assistant)
+                else
+                    inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, assistant);
+                if (pack_res) |pack| {
                     refusal.stream_fits_tenths = memoryBudgetThatFits(bills.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, reader.readings);
                 } else |_| {}
             }
@@ -3062,7 +3330,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     var load_config = params.config.*;
     // The resolved launch choice gates lazy native-head tensors before Trunk.init binds them.
     load_config.overrides.mtp = mtpChoiceFor(params.mtp, params.config).on;
-    weights_ptr.* = try model_mod.loadWeightsForConfig(sch.io, sch.allocator, params.model_dir, &load_config, load_vision);
+    weights_ptr.* = if (load_catalog) |c|
+        try model_mod.loadWeightsForConfigWithCatalog(sch.io, sch.allocator, c, &load_config, load_vision)
+    else
+        try model_mod.loadWeightsForConfig(sch.io, sch.allocator, params.model_dir, &load_config, load_vision);
     errdefer weights_ptr.deinit();
     model_mod.resolveWeightPrefix(params.config, weights_ptr);
     load_config.weight_prefix = params.config.weight_prefix;
@@ -5110,4 +5381,150 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
         try testing.expect(std.mem.indexOf(u8, line, "serving/KV/arena") != null);
         try testing.expect(std.mem.indexOf(u8, line, "slots/layer") != null);
     }
+}
+
+test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memory with zero shard re-opens and bit-identical results" {
+    try test_note.needArchs(&.{"qwen4"});
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    // Minimal valid 2-shard bf16_fused checkpoint (2 layers, 4 experts, hidden=64, inter=32).
+    const writeShard = struct {
+        fn w(dir: std.Io.Dir, name: []const u8, hdr: []const u8, payload_len: usize) !void {
+            const buf = try a.alloc(u8, 8 + hdr.len + payload_len);
+            defer a.free(buf);
+            @memset(buf, 0);
+            std.mem.writeInt(u64, buf[0..8], hdr.len, .little);
+            @memcpy(buf[8..][0..hdr.len], hdr);
+            try dir.writeFile(io, .{ .sub_path = name, .data = buf });
+        }
+    }.w;
+
+    // Trunk shard: embed + norm + layer0/1 attn (total 2 * 1024 * 1024 bytes = 2 MiB)
+    const trunk_hdr =
+        \\{"model.language_model.embed_tokens.weight":{"dtype":"BF16","shape":[512,1024],"data_offsets":[0,1048576]},
+        \\"model.language_model.norm.weight":{"dtype":"BF16","shape":[512,1024],"data_offsets":[1048576,2097152]}}
+    ;
+    try writeShard(tmp.dir, "trunk.safetensors", trunk_hdr, 2097152);
+
+    // Expert shard: 2 layers of bf16_fused experts: gate_up [4, 64, 64] = 32768 B, down [4, 64, 32] = 16384 B.
+    const exp_hdr =
+        \\{"model.language_model.layers.0.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[4,64,64],"data_offsets":[0,32768]},
+        \\"model.language_model.layers.0.mlp.experts.down_proj":{"dtype":"BF16","shape":[4,64,32],"data_offsets":[32768,49152]},
+        \\"model.language_model.layers.1.mlp.experts.gate_up_proj":{"dtype":"BF16","shape":[4,64,64],"data_offsets":[49152,81920]},
+        \\"model.language_model.layers.1.mlp.experts.down_proj":{"dtype":"BF16","shape":[4,64,32],"data_offsets":[81920,98304]}}
+    ;
+    try writeShard(tmp.dir, "experts.safetensors", exp_hdr, 98304);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data =
+        \\{"weight_map":{
+        \\"model.language_model.embed_tokens.weight":"trunk.safetensors",
+        \\"model.language_model.norm.weight":"trunk.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.gate_up_proj":"experts.safetensors",
+        \\"model.language_model.layers.0.mlp.experts.down_proj":"experts.safetensors",
+        \\"model.language_model.layers.1.mlp.experts.gate_up_proj":"experts.safetensors",
+        \\"model.language_model.layers.1.mlp.experts.down_proj":"experts.safetensors"
+        \\}}
+        ,
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    const root = pbuf[0..plen];
+
+    var cfg = ModelConfig{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 2,
+        .hidden_size = 64,
+        .moe_intermediate_size = 32,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 16,
+        .vocab_size = 512,
+    };
+
+    const opens0 = catalog_mod.open_count.load(.monotonic);
+    const parses0 = catalog_mod.shard_parse_count.load(.monotonic);
+    var cat = try CheckpointCatalog.open(a, io, root);
+    defer cat.deinit();
+    try testing.expectEqual(opens0 + 1, catalog_mod.open_count.load(.monotonic));
+    try testing.expectEqual(parses0 + 2, catalog_mod.shard_parse_count.load(.monotonic));
+
+    // Compute StreamingGeometry once from the catalog: ZERO extra opens or shard parses!
+    const geom = try computeStreamingGeometry(io, a, &cat, &cfg);
+    try testing.expectEqual(opens0 + 1, catalog_mod.open_count.load(.monotonic));
+    try testing.expectEqual(parses0 + 2, catalog_mod.shard_parse_count.load(.monotonic));
+
+    // Run streamedBudgetThatFits, smallestBudgetGb, solveMemoryBudgetForPack, AND memoryBudgetThatFits
+    // over precomputed StreamingGeometry: MUST execute ZERO catalog opens and ZERO shard parses!
+    const opens_before_bisect = catalog_mod.open_count.load(.monotonic);
+    const parses_before_bisect = catalog_mod.shard_parse_count.load(.monotonic);
+
+    const planner_fast = BudgetPlanner{
+        .io = io,
+        .allocator = a,
+        .config = &cfg,
+        .model_dir = root,
+        .vision = false,
+        .assistant = 0,
+        .beside = 0,
+        .mtp_on = false,
+        .geom = &geom,
+    };
+    const top_budget: u64 = 64 << 30;
+    const need_16 = planner_fast.needAt(16 << 30).?;
+    const fits_fast = bills.streamedBudgetThatFits(top_budget, need_16, planner_fast);
+    const floor_fast = bills.smallestBudgetGb(0, PreparedPlanFloor{
+        .config = &cfg,
+        .geom = geom,
+        .vision = false,
+        .assistant = 0,
+    });
+    const plan_fast = try planFromGeometry(&geom, &cfg, 16 << 30, false, 0, false);
+
+    // Total-RAM solver + memoryBudgetThatFits over packFromGeometry(&geom): ZERO syscalls / shard opens!
+    const pack_from_geom = packFromGeometry(&geom, &cfg, 0);
+    const solved_mem = try solveMemoryBudgetForPack(&pack_from_geom, 16 << 30, false, 0, false);
+    try testing.expect(solved_mem == .fits);
+    const mem_readings: bills.FitReadings = .{
+        .ceiling = .{ .working_set = 16 << 30, .total_ram = 64 << 30 },
+        .free = 16 << 30,
+    };
+    const mem_fits_tenths = memoryBudgetThatFits(320, &pack_from_geom, false, 0, false, mem_readings);
+    try testing.expect(mem_fits_tenths > 0);
+
+    try testing.expectEqual(opens_before_bisect, catalog_mod.open_count.load(.monotonic));
+    try testing.expectEqual(parses_before_bisect, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expect(fits_fast > 0);
+    try testing.expect(floor_fast != null);
+
+    // Even an unprepared BudgetPlanner (geom = null) opens the catalog AT MOST ONCE across the entire bisection!
+    const planner_unprepared = BudgetPlanner{
+        .io = io,
+        .allocator = a,
+        .config = &cfg,
+        .model_dir = root,
+        .vision = false,
+        .assistant = 0,
+        .beside = 0,
+        .mtp_on = false,
+    };
+    const opens_u0 = catalog_mod.open_count.load(.monotonic);
+    const parses_u0 = catalog_mod.shard_parse_count.load(.monotonic);
+    const fits_unprepared = bills.streamedBudgetThatFits(top_budget, need_16, planner_unprepared);
+    try testing.expectEqual(opens_u0 + 1, catalog_mod.open_count.load(.monotonic));
+    try testing.expectEqual(parses_u0 + 2, catalog_mod.shard_parse_count.load(.monotonic));
+    try testing.expectEqual(fits_fast, fits_unprepared);
+
+    // Bit-identical to direct planExpertStreamingWith and inspectStreamingPack!
+    const plan_direct = try planExpertStreamingWith(io, a, &cfg, root, 16 << 30, false, 0);
+    try testing.expectEqualDeep(plan_direct, plan_fast);
+    const pack_direct = try inspectStreamingPack(io, a, &cfg, root, 0);
+    try testing.expectEqualDeep(pack_direct, pack_from_geom);
 }

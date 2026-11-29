@@ -4,10 +4,12 @@ const std = @import("std");
 const mlx = @import("mlx.zig");
 const log = @import("log.zig");
 const load_clock = @import("load_clock.zig");
-const model_discovery = @import("model_discovery.zig");
 const expert_quant = @import("expert_quant.zig");
 const expert_io = @import("expert_io.zig");
 const pack_revision_mod = @import("pack_stamp.zig");
+const safetensors = @import("safetensors.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const arch_config = @import("arch/config.zig");
 const registry = @import("arch/registry.zig");
 const arch_load = @import("arch/load.zig");
@@ -205,86 +207,109 @@ pub fn towerQuantGroupAtLoad(key: []const u8, bf16: bool, dims: []const u64) ?u3
     return null;
 }
 
+/// Declarative role of a checkpoint tensor key for generic/index-driven loaders and byte bills.
+pub const WeightRole = enum {
+    trunk,
+    vision,
+    mtp,
+    skipped,
+};
+
+pub const ClassifiedKey = struct {
+    role: WeightRole,
+    canonical: []const u8 = "",
+};
+
+/// Single declarative classifier driving both byte accounting (`indexedResidentSplitFromCatalog`)
+/// and weight loading (`loadWeightsFromCatalogMode`, `loadSafetensorsFile`).
+pub fn classifyWeightKey(
+    key_raw: []const u8,
+    key_buf: []u8,
+    streaming: ?StreamingLoad,
+) ClassifiedKey {
+    if (std.mem.eql(u8, key_raw, "__metadata__")) return .{ .role = .skipped };
+    const canonical = if (streaming) |load|
+        streamedResidentKey(load, key_buf, key_raw) orelse return .{ .role = .skipped }
+    else
+        key_raw;
+    if (std.mem.startsWith(u8, canonical, "language_model.mtp.")) return .{ .role = .mtp, .canonical = canonical };
+    if (!shouldKeepWeightKey(canonical, false)) return .{ .role = .vision, .canonical = canonical };
+    return .{ .role = .trunk, .canonical = canonical };
+}
+
+/// A pack's resident tensor payloads computed purely in memory from `catalog`.
+pub fn residentWeightBytesFromCatalog(catalog: *const CheckpointCatalog, vision: bool, mtp_on: bool, engine: bool) !ResidentSplit {
+    const split = try indexedResidentSplitFromCatalog(catalog, null, mtp_on, engine);
+    return .{ .trunk = split.trunk +| (if (vision) split.vision else 0), .mtp = split.mtp, .stq_head = split.stq_head };
+}
+
 /// A pack's resident tensor payloads from its shard headers, with the loader's vision filter and optional native head.
 pub fn residentWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool, mtp_on: bool, engine: bool) !ResidentSplit {
-    const split = try indexedResidentSplit(io, allocator, model_dir, null, mtp_on, engine);
-    return .{ .trunk = split.trunk +| (if (vision) split.vision else 0), .mtp = split.mtp, .stq_head = split.stq_head };
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return residentWeightBytesFromCatalog(cat, vision, mtp_on, engine);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return residentWeightBytesFromCatalog(&cat, vision, mtp_on, engine);
+}
+
+/// What a streamed load keeps resident under `config.expert_layout`, computed from `catalog`.
+pub fn streamingResidentSplitFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig) !ResidentSplit {
+    const scope = catalog.enter();
+    defer scope.end();
+    if (try arch_config.streamedResidentSplit(io, allocator, catalog.dir_path, config)) |split| return split;
+    return indexedResidentSplitFromCatalog(catalog, config.expert_layout, true, @import("cooler_side.zig").onEngine(config));
 }
 
 /// What a streamed load keeps resident under `config.expert_layout`: everything but the routed banks,
 /// with the tower apart.
 pub fn streamingResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig) !ResidentSplit {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return streamingResidentSplitFromCatalog(io, allocator, cat, config);
+    }
     if (try arch_config.streamedResidentSplit(io, allocator, model_dir, config)) |split| return split;
-    return indexedResidentSplit(io, allocator, model_dir, config.expert_layout, true, @import("cooler_side.zig").onEngine(config));
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return indexedResidentSplitFromCatalog(&cat, config.expert_layout, true, @import("cooler_side.zig").onEngine(config));
 }
 
 /// `engine`: the load runs on the engine of our own, where a tower's requantized codes are pool tensors of their size
-/// class and its other tensors page-rounded mappings.
-fn indexedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) !ResidentSplit {
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
-    defer dir.close(io);
-    var referenced = model_discovery.indexShardSet(io, dir) orelse return error.InvalidSafetensorsIndex;
-    defer model_discovery.freeShardSet(&referenced);
-    var owners = indexWeightMap(io, allocator, dir);
-    defer if (owners) |*o| o.deinit();
+/// class and its other tensors page-rounded mappings. Pure in-memory over `catalog`.
+pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, streaming: ?expert_quant.Layout, mtp_on: bool, engine: bool) !ResidentSplit {
+    if (!catalog.has_index) return error.InvalidSafetensorsIndex;
+    if (!catalog.uses_index) return error.NoWeightFiles;
     var total: u64 = 0;
     var mtp: u64 = 0;
     var tower: u64 = 0;
     var stq_head = false;
     var found: usize = 0;
-    var iterator = dir.iterate();
-    while (try iterator.next(io)) |entry| {
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".safetensors") or !referenced.contains(entry.name)) continue;
-        const file = try dir.openFile(io, entry.name, .{});
-        defer file.close(io);
-        const stat = try file.stat(io);
-        var read_buffer: [8192]u8 = undefined;
-        var reader = file.reader(io, &read_buffer);
-        const header_len = try reader.interface.takeInt(u64, .little);
-        if (header_len == 0 or header_len > 128 * 1024 * 1024 or header_len > stat.size -| 8) return error.InvalidSafetensorsHeader;
-        const header = try allocator.alloc(u8, @intCast(header_len));
-        defer allocator.free(header);
-        try reader.interface.readSliceAll(header);
-        const parsed = std.json.parseFromSlice(std.json.Value, allocator, header, .{}) catch return error.InvalidSafetensorsHeader;
-        defer parsed.deinit();
-        if (parsed.value != .object) return error.InvalidSafetensorsHeader;
-        var tensor_iterator = parsed.value.object.iterator();
-        while (tensor_iterator.next()) |tensor| {
-            if (std.mem.eql(u8, tensor.key_ptr.*, "__metadata__")) continue;
-            var key_buf: [512]u8 = undefined;
-            if (owners) |o| if (o.value.object.get("weight_map").?.object.get(tensor.key_ptr.*)) |owner| {
-                if (owner == .string and !std.mem.eql(u8, owner.string, entry.name) and referenced.contains(owner.string)) continue;
-            };
-            const canonical = if (streaming) |layout|
-                streamedResidentKey(.{ .layout = layout, .keep_mtp = true }, &key_buf, tensor.key_ptr.*) orelse continue
-            else
-                tensor.key_ptr.*;
-            if (!shouldKeepWeightKey(canonical, true)) continue;
-            const is_vision = !shouldKeepWeightKey(canonical, false);
-            const is_mtp = std.mem.startsWith(u8, canonical, "language_model.mtp.");
-            if (is_mtp and !mtp_on) continue;
-            if (tensor.value_ptr.* != .object) return error.InvalidSafetensorsHeader;
-            const offsets = tensor.value_ptr.object.get("data_offsets") orelse return error.InvalidSafetensorsHeader;
-            if (offsets != .array or offsets.array.items.len != 2 or offsets.array.items[0] != .integer or offsets.array.items[1] != .integer) return error.InvalidSafetensorsHeader;
-            const start = offsets.array.items[0].integer;
-            const end = offsets.array.items[1].integer;
-            if (start < 0 or end < start or @as(u64, @intCast(end)) > stat.size -| header_len -| 8) return error.InvalidSafetensorsHeader;
-            var size: u64 = @intCast(end - start);
-            // A Cooler load reads each tensor into its own page-rounded region (`readTensorArray`, floor 1).
-            if (engine) size = expert_io.pageRoundUp(size);
-            if (tensor.value_ptr.object.get("shape")) |shape| if (shape == .array and shape.array.items.len != 0 and shape.array.items[0] == .integer) {
-                size += expert_quant.rateGroupMetaBytes(canonical, std.math.cast(u64, shape.array.items[0].integer) orelse 0);
-            };
-            // A tower its arch requantizes at load (`media.quantGroupAtLoad`) is billed as the codes.
-            if (is_vision and !@import("vision_common.zig").vision_bf16) if (@import("vision_common.zig").headerMatrix(tensor.value_ptr.object)) |m| {
-                if (towerQuantGroupAtLoad(canonical, m.bf16, &m.dims)) |group| size = @import("vision_common.zig").quantizedHeldBytes(m.dims[0], m.dims[1], group, engine);
-            };
-            if (std.mem.eql(u8, canonical, "language_model.lm_head.trellis")) stq_head = true;
-            const bucket = if (is_mtp) &mtp else if (is_vision) &tower else &total;
-            bucket.* = std.math.add(u64, bucket.*, size) catch return error.InvalidSafetensorsHeader;
-            found += 1;
+    const stream_mode: ?StreamingLoad = if (streaming) |layout| .{ .layout = layout, .keep_mtp = true } else null;
+    for (catalog.tensors) |entry| {
+        var key_buf: [512]u8 = undefined;
+        const classified = classifyWeightKey(entry.name, &key_buf, stream_mode);
+        if (classified.role == .skipped) continue;
+        if (classified.role == .mtp and !mtp_on) continue;
+        var size: u64 = entry.nbytes;
+        // A Cooler load reads each tensor into its own page-rounded region (`readTensorArray`, floor 1).
+        if (engine) size = expert_io.pageRoundUp(size);
+        if (entry.ndim > 0) {
+            size += expert_quant.rateGroupMetaBytes(classified.canonical, entry.shape[0]);
         }
+        // A tower its arch requantizes at load (`media.quantGroupAtLoad`) is billed as the codes.
+        if (classified.role == .vision and !@import("vision_common.zig").vision_bf16 and entry.ndim == 2) {
+            const dims = [2]u64{ entry.shape[0], entry.shape[1] };
+            if (towerQuantGroupAtLoad(classified.canonical, entry.wire_dtype == .bf16, &dims)) |group|
+                size = @import("vision_common.zig").quantizedHeldBytes(dims[0], dims[1], group, engine);
+        }
+        if (std.mem.eql(u8, classified.canonical, "language_model.lm_head.trellis")) stq_head = true;
+        const bucket = switch (classified.role) {
+            .mtp => &mtp,
+            .vision => &tower,
+            .trunk => &total,
+            .skipped => unreachable,
+        };
+        bucket.* = std.math.add(u64, bucket.*, size) catch return error.InvalidSafetensorsHeader;
+        found += 1;
     }
     if (found == 0) return error.NoWeightFiles;
     return .{ .trunk = total, .mtp = mtp, .vision = tower, .stq_head = stq_head };
@@ -294,6 +319,32 @@ fn indexedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
 /// When `load_vision` is true, vision_tower and multi_modal_projector weights are included.
 pub fn loadWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Weights {
     return loadWeightsOpt(io, allocator, model_dir, false);
+}
+
+/// Single-pass config-driven weight loader consuming a pre-opened `CheckpointCatalog`.
+pub fn loadWeightsForConfigWithCatalog(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    config: *const ModelConfig,
+    load_vision: bool,
+) !Weights {
+    try model.archGate(config);
+    const cat_scope = catalog.enter();
+    defer cat_scope.end();
+    if (config.pack_revision) |rev| {
+        if (catalog.uses_index or catalog.scanned_subdirs) {
+            try pack_revision_mod.verifyCatalog(catalog, rev);
+        } else {
+            try pack_revision_mod.verify(io, allocator, catalog.dir_path, rev);
+        }
+    }
+    if (config.expert_layout == .exl3_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
+    if (config.expert_layout == .exl3_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateExl3Catalog(catalog, allocator, config);
+    const scope = try @import("arch/cooler.zig").LoadScope.weights(config);
+    defer scope.end();
+    if (try arch_load.weights(io, allocator, catalog.dir_path, config, load_vision)) |weights| return weights;
+    return loadWeightsGenericFromCatalog(io, allocator, catalog, config, load_vision);
 }
 
 /// The ONE weight-loader decision. A second construction site is how a
@@ -307,29 +358,61 @@ pub fn loadWeightsForConfig(
     load_vision: bool,
 ) !Weights {
     try model.archGate(config);
-    if (config.pack_revision) |rev| try pack_revision_mod.verify(io, allocator, model_dir, rev);
-    if (config.expert_layout == .exl3_k4) try @import("pack_index.zig").validateTileOrder(io, allocator, model_dir, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
-    if (config.expert_layout == .exl3_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateExl3Pack(io, allocator, model_dir, config);
-    const scope = try @import("arch/cooler.zig").LoadScope.weights(config);
-    defer scope.end();
-    if (try arch_load.weights(io, allocator, model_dir, config, load_vision)) |weights| return weights;
-    return loadWeightsGeneric(io, allocator, model_dir, config, load_vision);
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadWeightsForConfigWithCatalog(io, allocator, cat, config, load_vision);
+    }
+    const open_opts: catalog_mod.OpenOptions = .{
+        .scan_subdirs = config.pack_revision != null,
+        .tolerate_bad_index = config.expert_layout != .exl3_k4,
+    };
+    var cat = CheckpointCatalog.openWithOptions(allocator, io, model_dir, open_opts) catch |err| blk: {
+        // Resident loads with MTP off skip MTP tensors without reading their payload bytes;
+        // kept tensors still enforce strict `file_offset + nbytes <= file_size` in `loadWeightsFromCatalogMode`.
+        const skips_mtp = !config.expert_streaming and config.fact("skips_mtp_weights_when_off") and config.overrides.mtp == false;
+        if (err == error.SafetensorsTensorOutOfBounds and skips_mtp) {
+            var relaxed = open_opts;
+            relaxed.strict_file_bounds = false;
+            break :blk try CheckpointCatalog.openWithOptions(allocator, io, model_dir, relaxed);
+        }
+        return err;
+    };
+    defer cat.deinit();
+    return loadWeightsForConfigWithCatalog(io, allocator, &cat, config, load_vision);
 }
 
 /// The loaders that read a pack's shards by their names, for an arch with no reader of its own.
-pub fn loadWeightsGeneric(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !Weights {
-    if (config.expert_streaming) return loadWeightsStreaming(io, allocator, model_dir, config.expert_layout, load_vision, config.stream_mtp_head);
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
-    defer dir.close(io);
+pub fn loadWeightsGenericFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !Weights {
+    if (config.expert_streaming) return loadWeightsStreamingFromCatalog(io, allocator, catalog, config.expert_layout, load_vision, config.stream_mtp_head);
     const mtp_off = config.fact("skips_mtp_weights_when_off") and config.overrides.mtp == false;
-    return loadWeightsFromOpenDirMode(io, allocator, dir, model_dir, load_vision, null, mtp_off);
+    return loadWeightsFromCatalogMode(allocator, catalog, load_vision, null, mtp_off);
+}
+
+pub fn loadWeightsGeneric(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool) !Weights {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadWeightsGenericFromCatalog(io, allocator, cat, config, load_vision);
+    }
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
+    defer cat.deinit();
+    return loadWeightsGenericFromCatalog(io, allocator, &cat, config, load_vision);
+}
+
+pub fn loadWeightsStreamingFromCatalog(io: std.Io, allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, layout: expert_quant.Layout, vision: bool, keep_mtp: bool) !Weights {
+    if (layout == .mxfp4_individual) {
+        const cat_scope = catalog.enter();
+        defer cat_scope.end();
+        return (try arch_load.individualExpertWeights(io, allocator, catalog.dir_path, vision)) orelse error.ExpertLayoutUnsupported;
+    }
+    return loadWeightsFromCatalogMode(allocator, catalog, vision, .{ .layout = layout, .keep_mtp = keep_mtp }, false);
 }
 
 pub fn loadWeightsStreaming(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, layout: expert_quant.Layout, vision: bool, keep_mtp: bool) !Weights {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadWeightsStreamingFromCatalog(io, allocator, cat, layout, vision, keep_mtp);
+    }
     if (layout == .mxfp4_individual) return (try arch_load.individualExpertWeights(io, allocator, model_dir, vision)) orelse error.ExpertLayoutUnsupported;
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
-    defer dir.close(io);
-    return loadWeightsFromOpenDirMode(io, allocator, dir, model_dir, vision, .{ .layout = layout, .keep_mtp = keep_mtp }, false);
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
+    defer cat.deinit();
+    return loadWeightsStreamingFromCatalog(io, allocator, &cat, layout, vision, keep_mtp);
 }
 
 /// Load ONE safetensors file (absolute path) into a Weights map — for
@@ -358,22 +441,27 @@ pub fn loadWeightsWithVision(io: std.Io, allocator: std.mem.Allocator, model_dir
 }
 
 fn loadWeightsOpt(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, load_vision: bool) !Weights {
-    var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true });
-    defer dir.close(io);
-    return loadWeightsFromOpenDir(io, allocator, dir, model_dir, load_vision);
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return loadWeightsFromCatalogMode(allocator, cat, load_vision, null, false);
+    }
+    var cat = try CheckpointCatalog.openWithOptions(allocator, io, model_dir, .{ .tolerate_bad_index = true });
+    defer cat.deinit();
+    return loadWeightsFromCatalogMode(allocator, &cat, load_vision, null, false);
 }
 
 /// Load every `*.safetensors` in an already-open `dir` into a Weights map.
 /// `model_dir` is the on-disk path string, used both to build the per-file
-/// absolute path for `loadSafetensorsFile` and to phrase the error message.
+/// absolute path and to phrase the error message.
 /// Split out of `loadWeightsOpt` so the incomplete-checkpoint guard below is
 /// unit-testable against a `tmpDir` (mirrors `model_discovery.discoverModelsInDir`).
 pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, model_dir: []const u8, load_vision: bool) !Weights {
-    return loadWeightsFromOpenDirMode(io, allocator, dir, model_dir, load_vision, null, false);
+    var cat = try CheckpointCatalog.openFromDir(allocator, io, dir, model_dir, .{ .tolerate_bad_index = true });
+    defer cat.deinit();
+    return loadWeightsFromCatalogMode(allocator, &cat, load_vision, null, false);
 }
 
 /// `drop_mtp` skips the MTP head's tensors before they are read; a streamed load drops them unless `keep_mtp`.
-fn loadWeightsFromOpenDirMode(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, model_dir: []const u8, load_vision: bool, streaming: ?StreamingLoad, drop_mtp: bool) !Weights {
+pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, load_vision: bool, streaming: ?StreamingLoad, drop_mtp: bool) !Weights {
     var weights = Weights.init(allocator);
     errdefer weights.deinit();
 
@@ -385,34 +473,14 @@ fn loadWeightsFromOpenDirMode(io: std.Io, allocator: std.mem.Allocator, dir: std
         _ = mlx.mlx_stream_free(s);
     };
 
-    // The index names the shards; anything else is dead weight (issue #274:
-    // a pack shipped two shards no weight_map entry names — RAM for nothing)
-    // or a foreign file whose parse failure would be an uncatchable MLX abort.
-    var referenced = model_discovery.indexShardSet(io, dir);
-    defer if (referenced) |*r| model_discovery.freeShardSet(r);
-    // A live index also names each tensor's shard: a shard may still carry a tensor the index
-    // assigns elsewhere (a MiMo pack's source shard keeps the bf16 o_proj beside the affine one).
-    const owners: ?std.json.Parsed(std.json.Value) = if (referenced != null) indexWeightMap(io, allocator, dir) else null;
-    defer if (owners) |o| o.deinit();
-    // Only an owner that will load can claim its tensor: a partly stale index names shards that are gone.
-    var present: std.StringHashMapUnmanaged(void) = .empty;
-    defer present.deinit(allocator);
-    if (owners != null) {
-        var names = referenced.?.keyIterator();
-        while (names.next()) |n| {
-            _ = dir.statFile(io, n.*, .{}) catch continue;
-            try present.put(allocator, n.*, {});
-        }
-    }
-
-    var file_count: u32 = 0;
+    const file_count: u32 = @intCast(catalog.shards.len);
     const fused_streaming = streaming != null and streaming.?.layout == .bf16_fused;
     const drops_mtp = drop_mtp or (streaming != null and !streaming.?.keep_mtp);
 
     const Pending = struct {
-        shard_idx: u32,
+        fd_idx: u32,
         key: []u8,
-        meta: SafetensorMeta,
+        entry: *const catalog_mod.TensorEntry,
         region: ?*MappedRegion = null,
         host: ?[]u8 = null,
     };
@@ -432,59 +500,35 @@ fn loadWeightsFromOpenDirMode(io: std.Io, allocator: std.mem.Allocator, dir: std
         pending.deinit(allocator);
     }
 
-    var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        // Accept regular files AND symlinks: HuggingFace cache snapshots store
-        // every weight file as a symlink into ../../blobs/<hash>. open(2)
-        // resolves the link at the OS level, so a symlinked *.safetensors loads fine.
-        if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
-        if (referenced) |r| if (!r.contains(entry.name)) {
-            log.warn("skipping {s}: not named by model.safetensors.index.json\n", .{entry.name});
-            continue;
-        };
-
-        const path_slice = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, entry.name });
-        defer allocator.free(path_slice);
-        const path = try allocator.dupeSentinel(u8, path_slice, 0);
-        defer allocator.free(path);
-
-        const shard: ?ShardOwners = if (owners) |o| .{ .map = o.value.object.get("weight_map").?.object, .present = &present, .file = entry.name } else null;
-        const fd = try expert_io.openHinted(path, .{ .readahead_off = false });
-        errdefer _ = std.c.close(fd);
-        const header_t0 = load_clock.now();
-        var header = try expert_io.SafetensorsHeader.read(allocator, fd);
-        defer header.deinit();
-        load_clock.headersDone(header_t0);
-
-        const shard_idx: u32 = @intCast(open_fds.items.len);
-        var kept_in_shard = false;
-        var tensors = header.parsed.value.object.iterator();
-        while (tensors.next()) |te| {
+    for (catalog.shards, 0..) |shard, si| {
+        const tensors = catalog.shardTensors(@intCast(si));
+        var fd_idx: ?u32 = null;
+        for (tensors) |*entry| {
             var key_buf: [512]u8 = undefined;
-            const key_str = loadedKey(te.key_ptr.*, &key_buf, load_vision, streaming, drops_mtp, shard) orelse continue;
-            if (!kept_in_shard) {
-                log.info("Loading {s}...\n", .{entry.name});
-                kept_in_shard = true;
+            const key_str = loadedKey(entry.name, &key_buf, load_vision, streaming, drops_mtp, null) orelse continue;
+            const entry_end = std.math.add(u64, entry.file_offset, entry.nbytes) catch return error.SafetensorsTensorOutOfBounds;
+            if (entry_end > shard.file_size) return error.SafetensorsTensorOutOfBounds;
+            if (fd_idx == null) {
+                log.info("Loading {s}...\n", .{shard.name});
+                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);
+                defer allocator.free(path);
+                const fd = try expert_io.openHinted(path, .{ .readahead_off = false });
+                errdefer _ = std.c.close(fd);
+                const next_idx: u32 = @intCast(open_fds.items.len);
+                try open_fds.append(allocator, fd);
+                fd_idx = next_idx;
             }
-            const meta = try parseSafetensorMeta(&header, te.value_ptr.*);
             const key_owned = try allocator.dupe(u8, key_str);
             errdefer allocator.free(key_owned);
-            try pending.append(allocator, .{ .shard_idx = shard_idx, .key = key_owned, .meta = meta });
+            try pending.append(allocator, .{ .fd_idx = fd_idx.?, .key = key_owned, .entry = entry });
         }
-        if (kept_in_shard) {
-            try open_fds.append(allocator, fd);
-        } else {
-            _ = std.c.close(fd);
-        }
-        file_count += 1;
     }
 
-    // Sort by `(shard_idx, file_offset)` for strictly sequential reads across all shards in parallel.
+    // Sort by `(fd_idx, file_offset)` for strictly sequential reads across all shards in parallel.
     std.mem.sort(Pending, pending.items, {}, struct {
         fn lt(_: void, a: Pending, b: Pending) bool {
-            if (a.shard_idx != b.shard_idx) return a.shard_idx < b.shard_idx;
-            return a.meta.offset < b.meta.offset;
+            if (a.fd_idx != b.fd_idx) return a.fd_idx < b.fd_idx;
+            return a.entry.file_offset < b.entry.file_offset;
         }
     }.lt);
 
@@ -495,18 +539,19 @@ fn loadWeightsFromOpenDirMode(io: std.Io, allocator: std.mem.Allocator, dir: std
     var total_bytes: u64 = 0;
 
     for (pending.items) |*p| {
-        if (p.meta.bytes == 0 or p.meta.bytes < floor) {
-            const host = try allocator.alloc(u8, @max(p.meta.bytes, 1));
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        if (nbytes == 0 or nbytes < floor) {
+            const host = try allocator.alloc(u8, @max(nbytes, 1));
             p.host = host;
-            if (p.meta.bytes > 0) {
-                reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.shard_idx], .offset = p.meta.offset, .dst = host[0..p.meta.bytes] });
+            if (nbytes > 0) {
+                reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = host[0..nbytes] });
             }
         } else {
-            const region = try ownedRegion(p.meta.bytes);
+            const region = try ownedRegion(nbytes);
             p.region = region;
-            reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.shard_idx], .offset = p.meta.offset, .dst = region.ptr[0..p.meta.bytes] });
+            reads.appendAssumeCapacity(.{ .fd = open_fds.items[p.fd_idx], .offset = p.entry.file_offset, .dst = region.ptr[0..nbytes] });
         }
-        total_bytes += p.meta.bytes;
+        total_bytes += nbytes;
     }
 
     const read_t0 = load_clock.now();
@@ -514,12 +559,15 @@ fn loadWeightsFromOpenDirMode(io: std.Io, allocator: std.mem.Allocator, dir: std
     load_clock.readDone(read_t0, total_bytes);
 
     for (pending.items) |*p| {
+        const nbytes: usize = @intCast(p.entry.nbytes);
+        var shape_buf: [catalog_mod.MAX_DIMS]c_int = undefined;
+        const shape = p.entry.shapeCInt(&shape_buf);
         const wrapped = if (p.region) |region| blk: {
             p.region = null;
-            break :blk try wrapFilledRegion(region, p.meta.bytes, p.meta.shape[0..p.meta.ndim], p.meta.dtype);
+            break :blk try wrapFilledRegion(region, nbytes, shape, p.entry.dtype);
         } else blk: {
             const host = p.host.?;
-            break :blk try wrapSmallHostBytes(host, p.meta.bytes, p.meta.shape[0..p.meta.ndim], p.meta.dtype);
+            break :blk try wrapSmallHostBytes(host, nbytes, shape, p.entry.dtype);
         };
         try installLoadedTensor(allocator, &weights, p.key, wrapped.array, s, fused_streaming);
     }
@@ -533,7 +581,7 @@ fn loadWeightsFromOpenDirMode(io: std.Io, allocator: std.mem.Allocator, dir: std
     // the download. Fail here with an actionable message, mirroring the
     // tokenizer path's "incomplete download?" hint (see main.zig).
     if (weights.count() == 0) {
-        log.err("no usable weights loaded from {s} ({d} *.safetensors file(s) found) — the checkpoint looks like an incomplete download (config/tokenizer present, weight shards missing). Re-download the model (e.g. `sushi pull <model>`) or delete the dir and re-fetch.\n", .{ model_dir, file_count });
+        log.err("no usable weights loaded from {s} ({d} *.safetensors file(s) found) — the checkpoint looks like an incomplete download (config/tokenizer present, weight shards missing). Re-download the model (e.g. `sushi pull <model>`) or delete the dir and re-fetch.\n", .{ catalog.dir_path, file_count });
         return error.NoWeightFiles;
     }
 
@@ -597,7 +645,7 @@ pub fn loadSafetensorsFile(
 ) !void {
     var reader = expert_io.ParallelReader.init(allocator, expert_io.ParallelReader.default_chunk, expert_io.ParallelReader.default_workers);
     defer reader.deinit();
-    return loadSafetensorsFileMode(allocator, &reader, weights, path, s, load_vision, null, false, null, null);
+    return loadSafetensorsFileMode(allocator, &reader, weights, path, s, load_vision, null, false, null);
 }
 
 fn putLoadedWeight(allocator: std.mem.Allocator, weights: *Weights, key: []const u8, value: mlx.mlx_array) !void {
@@ -613,32 +661,6 @@ fn putLoadedWeight(allocator: std.mem.Allocator, weights: *Weights, key: []const
         return err;
     };
     gop.value_ptr.* = value;
-}
-
-/// The shard being read, the index's tensor-to-shard map and the indexed shards on disk.
-const ShardOwners = struct { map: std.json.ObjectMap, present: *const std.StringHashMapUnmanaged(void), file: []const u8 };
-
-/// `model.safetensors.index.json` parsed with its own copies of every string, or null when it
-/// has no `weight_map` object.
-fn indexWeightMap(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) ?std.json.Parsed(std.json.Value) {
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(16 * 1024 * 1024)) catch return null;
-    defer allocator.free(raw);
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{ .allocate = .alloc_always }) catch return null;
-    if (parsed.value == .object) if (parsed.value.object.get("weight_map")) |wm| if (wm == .object) return parsed;
-    parsed.deinit();
-    return null;
-}
-
-/// MLX's safetensors dtype table (`dtype_from_safetensor_str`): FP8 codes load as `uint8`.
-fn safetensorsDtype(name: []const u8) ?struct { mlx.mlx_dtype, u64 } {
-    const table = [_]struct { []const u8, mlx.mlx_dtype, u64 }{
-        .{ "F32", .float32, 4 },   .{ "F16", .float16, 2 },   .{ "BF16", .bfloat16, 2 }, .{ "I64", .int64, 8 },
-        .{ "I32", .int32, 4 },     .{ "I16", .int16, 2 },     .{ "I8", .int8, 1 },       .{ "U64", .uint64, 8 },
-        .{ "U32", .uint32, 4 },    .{ "U16", .uint16, 2 },    .{ "U8", .uint8, 1 },      .{ "BOOL", .bool_, 1 },
-        .{ "C64", .complex64, 8 }, .{ "F8_E4M3", .uint8, 1 }, .{ "F8_E8M0", .uint8, 1 },
-    };
-    for (table) |row| if (std.mem.eql(u8, row[0], name)) return .{ row[1], row[2] };
-    return null;
 }
 
 pub const TensorArray = struct {
@@ -805,45 +827,6 @@ pub fn unmapRegion(payload: ?*anyopaque) callconv(.c) void {
     destroyRegion(region);
 }
 
-/// One header entry's payload as an MLX array. Caller frees.
-pub fn readSafetensor(reader: *expert_io.ParallelReader, fd: std.c.fd_t, header: *const expert_io.SafetensorsHeader, meta: std.json.Value) !mlx.mlx_array {
-    return (try readSafetensorArray(reader, fd, header, meta)).array;
-}
-
-pub const SafetensorMeta = struct {
-    dtype: mlx.mlx_dtype,
-    ndim: usize,
-    shape: [16]c_int,
-    offset: u64,
-    bytes: usize,
-};
-
-pub fn parseSafetensorMeta(header: *const expert_io.SafetensorsHeader, meta: std.json.Value) !SafetensorMeta {
-    if (meta != .object) return error.InvalidSafetensorsTensor;
-    const dtype_value = meta.object.get("dtype") orelse return error.InvalidSafetensorsTensor;
-    const dims = meta.object.get("shape") orelse return error.InvalidSafetensorsTensor;
-    const offsets = meta.object.get("data_offsets") orelse return error.InvalidSafetensorsTensor;
-    if (dtype_value != .string or dims != .array or dims.array.items.len > 16 or offsets != .array or offsets.array.items.len != 2) return error.InvalidSafetensorsTensor;
-    const dtype, const itemsize = safetensorsDtype(dtype_value.string) orelse return error.UnsupportedSafetensorsDtype;
-    var shape: [16]c_int = undefined;
-    var bytes: u64 = itemsize;
-    for (dims.array.items, 0..) |dim, i| {
-        if (dim != .integer or dim.integer < 0 or dim.integer > std.math.maxInt(c_int)) return error.InvalidSafetensorsTensor;
-        shape[i] = @intCast(dim.integer);
-        bytes = try std.math.mul(u64, bytes, @intCast(dim.integer));
-    }
-    const lo = offsets.array.items[0];
-    const hi = offsets.array.items[1];
-    if (lo != .integer or hi != .integer or lo.integer < 0 or hi.integer < lo.integer or @as(u64, @intCast(hi.integer - lo.integer)) != bytes) return error.InvalidSafetensorsTensor;
-    return .{
-        .dtype = dtype,
-        .ndim = dims.array.items.len,
-        .shape = shape,
-        .offset = header.data_start + @as(u64, @intCast(lo.integer)),
-        .bytes = @intCast(bytes),
-    };
-}
-
 /// Wraps an already-filled `MappedRegion` as a `TensorArray` (taking ownership of `region` on every path).
 pub fn wrapFilledRegion(region: *MappedRegion, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
     const ptr = region.ptr;
@@ -862,31 +845,23 @@ pub fn wrapSmallHostBytes(host: []const u8, len: usize, shape: []const c_int, dt
     return .{ .array = array, .bytes = if (len == 0) &.{} else mlx.mlx_array_data_uint8(array).?[0..len] };
 }
 
-/// `readSafetensor` with the import's outcome: `mapped` is null for a tensor MLX copied.
-pub fn readSafetensorArray(reader: *expert_io.ParallelReader, fd: std.c.fd_t, header: *const expert_io.SafetensorsHeader, meta: std.json.Value) !TensorArray {
-    const m = try parseSafetensorMeta(header, meta);
-    const t0 = load_clock.now();
-    const array = try readTensorArray(reader, fd, m.offset, m.bytes, m.shape[0..m.ndim], m.dtype);
-    load_clock.readDone(t0, m.bytes);
-    return array;
-}
-
 /// The resident key a shard tensor loads under, or null when it is skipped.
+/// Driven by `classifyWeightKey` so resident byte bills and weight loads cannot drift.
 pub fn loadedKey(
     key_raw: []const u8,
     key_buf: []u8,
     load_vision: bool,
     streaming: ?StreamingLoad,
     drops_mtp: bool,
-    shard: ?ShardOwners,
+    _: anytype,
 ) ?[]const u8 {
-    if (std.mem.eql(u8, key_raw, "__metadata__")) return null;
-    if (shard) |sh| if (sh.map.get(key_raw)) |owner| {
-        if (owner == .string and !std.mem.eql(u8, owner.string, sh.file) and sh.present.contains(owner.string)) return null;
+    const classified = classifyWeightKey(key_raw, key_buf, streaming);
+    return switch (classified.role) {
+        .skipped => null,
+        .vision => if (load_vision) classified.canonical else null,
+        .mtp => if (!drops_mtp) classified.canonical else null,
+        .trunk => classified.canonical,
     };
-    const key = if (streaming) |load| streamedResidentKey(load, key_buf, key_raw) orelse return null else key_raw;
-    if (!shouldKeepWeightKey(key, load_vision) or (drops_mtp and streamingDropsWeightKey(key))) return null;
-    return key;
 }
 
 fn installLoadedTensor(allocator: std.mem.Allocator, weights: *Weights, key_str: []const u8, value: mlx.mlx_array, s: mlx.mlx_stream, fused_streaming: bool) !void {
@@ -955,7 +930,6 @@ fn loadSafetensorsFileMode(
     load_vision: bool,
     streaming: ?StreamingLoad,
     drop_mtp: bool,
-    shard: ?ShardOwners,
     announce: ?[]const u8,
 ) !void {
     // Only the dense HF layout needs the converter's work at load time: the
@@ -967,21 +941,23 @@ fn loadSafetensorsFileMode(
     // filtered tensors are never read, kept ones bypass the file cache (`readTensorArray`).
     const fd = try expert_io.openHinted(std.mem.span(path), .{ .readahead_off = false });
     defer _ = std.c.close(fd);
+    var header_arena = std.heap.ArenaAllocator.init(allocator);
+    defer header_arena.deinit();
     const header_t0 = load_clock.now();
-    var header = try expert_io.SafetensorsHeader.read(allocator, fd);
-    defer header.deinit();
+    const header = try safetensors.readHeaderFd(header_arena.allocator(), fd);
     load_clock.headersDone(header_t0);
-    var tensors = header.parsed.value.object.iterator();
     var pending_announce = announce;
-    while (tensors.next()) |entry| {
+    for (header.entries) |entry| {
         var key_buf: [512]u8 = undefined;
-        const key_str = loadedKey(entry.key_ptr.*, &key_buf, load_vision, streaming, drops_mtp, shard) orelse continue;
+        const key_str = loadedKey(entry.key, &key_buf, load_vision, streaming, drops_mtp, null) orelse continue;
         if (pending_announce) |name| {
             log.info("Loading {s}...\n", .{name});
             pending_announce = null;
         }
-        const value = try readSafetensor(reader, fd, &header, entry.value_ptr.*);
-        try installLoadedTensor(allocator, weights, key_str, value, s, fused_streaming);
+        const t0 = load_clock.now();
+        const loaded = try readTensorArray(reader, fd, header.data_start + entry.offset, entry.nbytes, entry.shape, entry.dtype);
+        load_clock.readDone(t0, entry.nbytes);
+        try installLoadedTensor(allocator, weights, key_str, loaded.array, s, fused_streaming);
     }
 }
 

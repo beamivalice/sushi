@@ -13,6 +13,8 @@ const mtp_policy = @import("../mtp_policy.zig");
 const mimo_source = @import("mimo_source.zig");
 const mimo_mtp = @import("mimo_mtp.zig");
 const mimo_forward = @import("mimo_forward.zig");
+const catalog_mod = @import("../checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const Trunk = trunk.Trunk;
 const ModelConfig = model.ModelConfig;
 const Weights = model.Weights;
@@ -25,15 +27,17 @@ fn logSourceLoad(config: *const ModelConfig, vision: bool) void {
 }
 
 /// MiMo's trunk is FP8 on disk under either routed-expert layout, so both take the source loader; an EXL3 pack's
-/// routed banks come resident beside it.
+/// routed banks come resident beside it. Single-pass over `CheckpointCatalog`.
 pub fn individualExpertWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool) !Weights {
     var config = try model.parseConfig(io, allocator, model_dir);
     defer config.deinit(allocator);
     logSourceLoad(&config, vision);
-    var weights_out = try mimo_source.loadWeights(io, allocator, model_dir, &config);
-    errdefer weights_out.deinit();
-    if (vision) try mimo_source.loadVisionWeightsInto(&weights_out, io, allocator, model_dir);
-    return weights_out;
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return mimo_source.loadWeightsAndVisionFromCatalog(allocator, cat, &config, vision);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return mimo_source.loadWeightsAndVisionFromCatalog(allocator, &cat, &config, vision);
 }
 
 pub const refusals = struct {
@@ -46,17 +50,27 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
     const vision = load_vision and config.mimo_vision;
     if (!config.expert_streaming) return try individualExpertWeights(io, allocator, model_dir, vision);
     logSourceLoad(config, vision);
-    var weights_out = try mimo_source.loadWeights(io, allocator, model_dir, config);
-    errdefer weights_out.deinit();
-    if (vision) try mimo_source.loadVisionWeightsInto(&weights_out, io, allocator, model_dir);
-    return weights_out;
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+        return try mimo_source.loadWeightsAndVisionFromCatalog(allocator, cat, config, vision);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+    defer cat.deinit();
+    return try mimo_source.loadWeightsAndVisionFromCatalog(allocator, &cat, config, vision);
 }
 
 /// Resident bytes of a MiMo pack the source loader prepares: the trunk as served (FP8 codes + scale grids, bf16 rest)
-/// plus any resident routed banks, plus the vision tower as stored when it is loaded.
+/// plus any resident routed banks, plus the vision tower as stored when it is loaded. Single-pass over `CheckpointCatalog`.
 pub fn sourceResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, vision: bool) !u64 {
-    const trunk_bytes = try mimo_source.residentBytes(io, allocator, model_dir);
-    return if (vision) trunk_bytes + try mimo_source.visionResidentBytes(io, allocator, model_dir) else trunk_bytes;
+    var config = try model.parseConfig(io, allocator, model_dir);
+    defer config.deinit(allocator);
+    const split = if (CheckpointCatalog.currentFor(model_dir)) |cat|
+        try mimo_source.splitBytesFromCatalog(allocator, cat, &config, vision, false)
+    else blk: {
+        var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+        defer cat.deinit();
+        break :blk try mimo_source.splitBytesFromCatalog(allocator, &cat, &config, vision, false);
+    };
+    return split.trunk + split.vision;
 }
 
 /// Resident bytes of a MiMo checkpoint's MTP heads as `mimo_source` uploads them.
@@ -65,21 +79,32 @@ pub fn headResidentBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []
 }
 
 pub fn shipsHead(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    if (CheckpointCatalog.currentFor(model_dir)) |cat| return mimo_source.shipsMtpFromCatalog(cat);
     return (headResidentBytes(io, allocator, model_dir) catch 0) > 0;
 }
 
 /// The resident bytes a MiMo source-trunk load holds: trunk and vision tower as stored, the heads when MTP is on, and
 /// the coarse lm_head copy the heads and the greedy readout share. Null for a pack the indexed scan bills.
+/// Computed in ONE single pass over `CheckpointCatalog` (kills 3x redundant `loadSourceIndex` scans).
 pub fn residentLoadBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, load_vision: bool, mtp_on: bool) !?u64 {
     if (!mimo_config.usesSourceTrunk(config)) return null;
-    var bytes = try sourceResidentBytes(io, allocator, model_dir, load_vision and config.mimo_vision);
-    if (mtp_on) bytes += try headResidentBytes(io, allocator, model_dir);
-    return bytes + bills.coarseHeadBytes(config);
+    const want_vision = load_vision and config.mimo_vision;
+    const split = if (CheckpointCatalog.currentFor(model_dir)) |cat|
+        try mimo_source.splitBytesFromCatalog(allocator, cat, config, want_vision, mtp_on)
+    else blk: {
+        var cat = try CheckpointCatalog.open(allocator, io, model_dir);
+        defer cat.deinit();
+        break :blk try mimo_source.splitBytesFromCatalog(allocator, &cat, config, want_vision, mtp_on);
+    };
+    return split.trunk + split.vision + split.mtp + bills.coarseHeadBytes(config);
 }
 
 /// MiMo's MTP heads from the checkpoint's own shard, bound to the trunk they share.
 fn loadHeads(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const ModelConfig, xfm: *Trunk) !?*mimo_mtp.Head {
-    var head_weights = try mimo_source.loadMtpWeights(io, allocator, model_dir);
+    var head_weights = if (CheckpointCatalog.currentFor(model_dir)) |cat|
+        try mimo_source.loadMtpWeightsFromCatalog(allocator, cat)
+    else
+        try mimo_source.loadMtpWeights(io, allocator, model_dir);
     defer head_weights.deinit();
     var head = (try mimo_mtp.Head.load(allocator, mlx.gpuStream(), config, &head_weights)) orelse return null;
     errdefer head.deinit();

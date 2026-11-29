@@ -948,7 +948,10 @@ pub const Trunk = struct {
     }
 
     pub const ExpertStreamParts = struct { engine: *expert_stream_mod.Engine, imatrix: ?*imatrix_capture.Collector };
-    pub const ExpertEngineOpts = struct { defer_resident_load: bool = false };
+    pub const ExpertEngineOpts = struct {
+        defer_resident_load: bool = false,
+        catalog: ?*const @import("checkpoint_catalog.zig").CheckpointCatalog = null,
+    };
 
     /// The ONE streamed expert engine of a load, keyed by the config's layout.
     pub fn newExpertEngine(allocator: std.mem.Allocator, config: *const ModelConfig, s: mlx.mlx_stream) !*expert_stream_mod.Engine {
@@ -959,13 +962,18 @@ pub const Trunk = struct {
         const engine = try allocator.create(expert_stream_mod.Engine);
         errdefer allocator.destroy(engine);
         const dir = config.expert_source_dir orelse return error.MissingExpertSourceDir;
+        const catalog_mod = @import("checkpoint_catalog.zig");
+        const cat = engine_opts.catalog orelse catalog_mod.CheckpointCatalog.currentFor(dir);
         // The engine owns the drop for its life; nothing else lets go of it.
         const traits = arch_admission.expertStream(config);
         const drop: ?*expert_usage.Drop = if (config.drop_expert == 0) null else blk: {
             if (!traits.drop_expert) return error.LaunchFlagUnsupported;
             const d = try allocator.create(expert_usage.Drop);
             errdefer allocator.destroy(d);
-            d.* = try expert_stream_mod.quant.loadDrop(allocator, dir, config.expertGeometry(), config.expert_layout, config.expertDropRequest());
+            d.* = if (cat) |c|
+                try @import("expert_store.zig").loadDropFromCatalog(allocator, c, config.expertGeometry(), config.expert_layout, config.expertDropRequest())
+            else
+                try expert_stream_mod.quant.loadDrop(allocator, dir, config.expertGeometry(), config.expert_layout, config.expertDropRequest());
             break :blk d;
         };
         errdefer if (drop) |d| {
@@ -974,7 +982,7 @@ pub const Trunk = struct {
         };
         var geometry = config.expertGeometry();
         geometry.drop = drop;
-        engine.* = try expert_stream_mod.Engine.initWithOptions(allocator, dir, geometry, config.expert_cache_bytes, s, .{ .layout = config.expert_layout, .drop_owned = drop, .tile_major = traits.tile_major, .cache_bias = if (traits.cache_bias) config.expertCacheBias() else 0, .defer_resident_load = engine_opts.defer_resident_load });
+        engine.* = try expert_stream_mod.Engine.initWithOptions(allocator, dir, geometry, config.expert_cache_bytes, s, .{ .layout = config.expert_layout, .drop_owned = drop, .tile_major = traits.tile_major, .cache_bias = if (traits.cache_bias) config.expertCacheBias() else 0, .defer_resident_load = engine_opts.defer_resident_load, .catalog = cat });
         return engine;
     }
 

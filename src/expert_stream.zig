@@ -12,6 +12,8 @@ pub const quant = @import("expert_quant.zig");
 const sushi_exl3 = @import("sushi_exl3");
 const expert_usage = @import("expert_usage.zig");
 const prefetch_plan = @import("prefetch_plan.zig");
+const catalog_mod = @import("checkpoint_catalog.zig");
+const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const PrefetchCredit = prefetch_plan.PrefetchCredit;
 const Ragged = sushi_exl3.Ragged;
 
@@ -100,11 +102,26 @@ pub fn expertBytesFor(allocator: std.mem.Allocator, model_dir: []const u8, geome
 
 pub const ExpertBill = struct { expert_bytes: u64, shape: quant.StoreShape = .{} };
 
+/// `expertBytesFor` with the rest of what the store bills, computed purely in memory from `catalog` (zero shard FDs).
+pub fn expertBillFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, layout: quant.Layout) !ExpertBill {
+    switch (layout) {
+        .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
+        .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
+            var store = try quant.QuantStore.openForLayoutFromCatalogWithMode(allocator, catalog, geometry, layout, false);
+            defer store.deinit();
+            return .{ .expert_bytes = store.expertBytes(), .shape = store.shape() };
+        },
+    }
+}
+
 /// `expertBytesFor` with the rest of what the store bills, read from the store the engine will open.
 pub fn expertBillFor(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, layout: quant.Layout) !ExpertBill {
     switch (layout) {
         .bf16_fused => return .{ .expert_bytes = try expertBytes(2 * geometry.intermediate, geometry.hidden, geometry.intermediate), .shape = .{ .union_sets = if (geometry.union_within_cache) 0 else 1 } },
         .bf16_individual, .fp8_individual, .quantized_split, .mxfp4_split, .mxfp4_individual, .mxfp4_w123, .exl3_k4 => {
+            if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+                return expertBillFromCatalog(allocator, cat, geometry, layout);
+            }
             var store = try quant.QuantStore.openForLayout(allocator, model_dir, geometry, layout);
             defer store.deinit();
             return .{ .expert_bytes = store.expertBytes(), .shape = store.shape() };
@@ -506,6 +523,8 @@ pub const Options = struct {
     /// When true on a resident pack, skip the synchronous `loadResident()` during `initWithOptions` so the caller can
     /// overlap it via `startAsyncResidentLoad()` / `awaitAsyncResidentLoad()`.
     defer_resident_load: bool = false,
+    /// Pre-opened checkpoint catalog to avoid re-reading `index.json` and shard headers.
+    catalog: ?*const CheckpointCatalog = null,
 };
 
 pub const Binding = struct {
@@ -822,12 +841,11 @@ const SourceFile = struct {
 
 pub const readExact = io_mod.readExact;
 
-fn tensorLayout(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8, shape_expected: [3]u64) !TensorLayout {
-    const region = io_mod.tensorRegion(allocator, fd, key) catch |err| return switch (err) {
-        error.MissingSafetensorsTensor => error.MissingExpertTensor,
-        error.SafetensorsTensorOutOfBounds => error.ExpertTensorOutOfBounds,
-        else => error.InvalidExpertTensor,
-    };
+fn tensorLayoutFromCatalog(catalog: *const CheckpointCatalog, shard_name: []const u8, key: []const u8, shape_expected: [3]u64) !TensorLayout {
+    const shard = catalog.shardByName(shard_name) orelse return error.MissingExpertShard;
+    const entry = catalog.get(key) orelse return error.MissingExpertTensor;
+    if (!std.mem.eql(u8, catalog.shardOf(entry).name, shard_name)) return error.MissingExpertTensor;
+    const region = io_mod.tensorRegionFromEntry(shard, entry) catch return error.InvalidExpertTensor;
     if (region.dtype != .bf16 or region.rank != 3 or !std.mem.eql(u64, region.shape[0..3], &shape_expected)) return error.InvalidExpertTensor;
     if (region.tensor_bytes != 2 * shape_expected[0] * shape_expected[1] * shape_expected[2]) return error.InvalidExpertTensor;
     return .{ .data_offset = region.data_offset, .tensor_offset = region.tensor_offset, .tensor_bytes = region.tensor_bytes, .experts = @intCast(shape_expected[0]) };
@@ -935,26 +953,26 @@ pub const ExpertStore = struct {
         return self.files[i].fd;
     }
 
+    pub fn openLayoutFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry, chosen: quant.Layout) !ExpertStore {
+        if (chosen == .bf16_fused) return openFromCatalog(allocator, catalog, geometry);
+        const q = try quant.QuantStore.openForLayoutFromCatalog(allocator, catalog, geometry, chosen);
+        return .{ .allocator = allocator, .geometry = geometry, .files = &.{}, .spans = &.{}, .quantized = q };
+    }
+
     pub fn openLayout(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, chosen: quant.Layout) !ExpertStore {
+        if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+            return openLayoutFromCatalog(allocator, cat, geometry, chosen);
+        }
         if (chosen == .bf16_fused) return open(allocator, model_dir, geometry);
         const q = try quant.QuantStore.openForLayout(allocator, model_dir, geometry, chosen);
         return .{ .allocator = allocator, .geometry = geometry, .files = &.{}, .spans = &.{}, .quantized = q };
     }
 
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry) !ExpertStore {
+    pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, geometry: Geometry) !ExpertStore {
         if (geometry.drop_n != 0) return error.ExpertDropUnsupported;
         if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0) return error.InvalidExpertGeometry;
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
-        defer dir.close(io);
-        const index_raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(index_raw);
-        const index_parsed = std.json.parseFromSlice(std.json.Value, allocator, index_raw, .{}) catch return error.InvalidSafetensorsIndex;
-        defer index_parsed.deinit();
-        if (index_parsed.value != .object) return error.InvalidSafetensorsIndex;
-        const weight_map_value = index_parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
-        if (weight_map_value != .object) return error.InvalidSafetensorsIndex;
-        const weight_map = weight_map_value.object;
+        if (!catalog.has_index) return error.FileNotFound;
+        const weight_map = &catalog.weight_map;
 
         var files_list: std.ArrayList(SourceFile) = .empty;
         errdefer {
@@ -992,16 +1010,14 @@ pub const ExpertStore = struct {
         for (geometry.first_moe_layer..geometry.layers) |layer_usize| {
             const layer: u16 = @intCast(layer_usize);
             const gate_key = std.fmt.bufPrint(&key_buf, "{s}{d}.mlp.experts.gate_up_proj", .{ geometry.fused_prefix, layer }) catch return error.InvalidExpertGeometry;
-            const gate_map = weight_map.get(gate_key) orelse return error.MissingExpertTensor;
-            if (gate_map != .string) return error.InvalidSafetensorsIndex;
-            const gate_file = try openSource(allocator, &files_list, model_dir, gate_map.string);
-            const gate_layout = try tensorLayout(allocator, files_list.items[gate_file].fd, gate_key, .{ geometry.experts, 2 * @as(u64, geometry.intermediate), geometry.hidden });
+            const gate_shard = weight_map.get(gate_key) orelse return error.MissingExpertTensor;
+            const gate_layout = try tensorLayoutFromCatalog(catalog, gate_shard, gate_key, .{ geometry.experts, 2 * @as(u64, geometry.intermediate), geometry.hidden });
+            const gate_file = try openSource(allocator, &files_list, catalog.dir_path, gate_shard);
 
             const down_key = std.fmt.bufPrint(&key_buf, "{s}{d}.mlp.experts.down_proj", .{ geometry.fused_prefix, layer }) catch return error.InvalidExpertGeometry;
-            const down_map = weight_map.get(down_key) orelse return error.MissingExpertTensor;
-            if (down_map != .string) return error.InvalidSafetensorsIndex;
-            const down_file = try openSource(allocator, &files_list, model_dir, down_map.string);
-            const down_layout = try tensorLayout(allocator, files_list.items[down_file].fd, down_key, .{ geometry.experts, geometry.hidden, geometry.intermediate });
+            const down_shard = weight_map.get(down_key) orelse return error.MissingExpertTensor;
+            const down_layout = try tensorLayoutFromCatalog(catalog, down_shard, down_key, .{ geometry.experts, geometry.hidden, geometry.intermediate });
+            const down_file = try openSource(allocator, &files_list, catalog.dir_path, down_shard);
 
             for (0..geometry.experts) |expert_usize| {
                 const expert: u16 = @intCast(expert_usize);
@@ -1014,6 +1030,26 @@ pub const ExpertStore = struct {
         }
 
         return .{ .allocator = allocator, .geometry = geometry, .files = try files_list.toOwnedSlice(allocator), .spans = spans };
+    }
+
+    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry) !ExpertStore {
+        if (geometry.drop_n != 0) return error.ExpertDropUnsupported;
+        if (geometry.layers == 0 or geometry.experts == 0 or geometry.hidden == 0 or geometry.intermediate == 0) return error.InvalidExpertGeometry;
+        if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+            return openFromCatalog(allocator, cat, geometry);
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+            error.SafetensorsTensorOutOfBounds => error.ExpertTensorOutOfBounds,
+            error.SafetensorsHeaderTooLarge,
+            error.InvalidSafetensorsHeader,
+            error.SafetensorsPayloadMismatch,
+            error.SafetensorsUnexpectedEof,
+            => error.InvalidExpertTensor,
+            else => err,
+        };
+        defer cat.deinit();
+        return openFromCatalog(allocator, &cat, geometry);
     }
 
     pub fn deinit(self: *ExpertStore) void {
@@ -1048,12 +1084,11 @@ const TableRegion = struct {
     dim: u32,
 };
 
-fn tensor2dRegion(allocator: std.mem.Allocator, fd: std.c.fd_t, key: []const u8) !TableRegion {
-    const region = io_mod.tensorRegion(allocator, fd, key) catch |err| return switch (err) {
-        error.MissingSafetensorsTensor => error.MissingNgramTensor,
-        error.SafetensorsTensorOutOfBounds => error.NgramTensorOutOfBounds,
-        else => error.InvalidNgramTensor,
-    };
+fn tensor2dRegionFromCatalog(catalog: *const CheckpointCatalog, shard_name: []const u8, key: []const u8) !TableRegion {
+    const shard = catalog.shardByName(shard_name) orelse return error.MissingNgramShard;
+    const entry = catalog.get(key) orelse return error.MissingNgramTensor;
+    if (!std.mem.eql(u8, catalog.shardOf(entry).name, shard_name)) return error.MissingNgramTensor;
+    const region = io_mod.tensorRegionFromEntry(shard, entry) catch return error.InvalidNgramTensor;
     if (region.dtype != .bf16 or region.rank != 2 or region.shape[1] > std.math.maxInt(u32)) return error.InvalidNgramTensor;
     if (region.tensor_bytes != 2 * region.shape[0] * region.shape[1]) return error.InvalidNgramTensor;
     return .{ .offset = region.data_offset + region.tensor_offset, .rows = region.shape[0], .dim = @intCast(region.shape[1]) };
@@ -1089,18 +1124,9 @@ pub const Bf16NgramStore = struct {
     rows: u64,
     dim: u32,
 
-    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !Bf16NgramStore {
-        const io = std.Io.Threaded.global_single_threaded.io();
-        var dir = try std.Io.Dir.openDirAbsolute(io, model_dir, .{});
-        defer dir.close(io);
-        const index_raw = try dir.readFileAlloc(io, "model.safetensors.index.json", allocator, .limited(32 * 1024 * 1024));
-        defer allocator.free(index_raw);
-        const index_parsed = std.json.parseFromSlice(std.json.Value, allocator, index_raw, .{}) catch return error.InvalidSafetensorsIndex;
-        defer index_parsed.deinit();
-        if (index_parsed.value != .object) return error.InvalidSafetensorsIndex;
-        const weight_map_value = index_parsed.value.object.get("weight_map") orelse return error.InvalidSafetensorsIndex;
-        if (weight_map_value != .object) return error.InvalidSafetensorsIndex;
-        const weight_map = weight_map_value.object;
+    pub fn openFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog) !Bf16NgramStore {
+        if (!catalog.has_index) return error.FileNotFound;
+        const weight_map = &catalog.weight_map;
 
         var table_layer: ?u16 = null;
         var table_shards: usize = 0;
@@ -1136,28 +1162,27 @@ pub const Bf16NgramStore = struct {
         var key_buf: [192]u8 = undefined;
         for (0..shard_count) |shard_usize| {
             const key = std.fmt.bufPrint(&key_buf, "model.language_model.layers.{d}.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{ layer, shard_usize }) catch return error.NameTooLong;
-            const mapped = weight_map.get(key) orelse return error.MissingNgramTensor;
-            if (mapped != .string) return error.InvalidSafetensorsIndex;
+            const shard_name = weight_map.get(key) orelse return error.MissingNgramTensor;
+            const region = try tensor2dRegionFromCatalog(catalog, shard_name, key);
             var file_index: ?u16 = null;
             for (files_list.items, 0..) |file, i| {
-                if (std.mem.eql(u8, file.name, mapped.string)) {
+                if (std.mem.eql(u8, file.name, shard_name)) {
                     file_index = @intCast(i);
                     break;
                 }
             }
             if (file_index == null) {
-                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ model_dir, mapped.string }, 0);
+                const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard_name }, 0);
                 defer allocator.free(path);
                 const fd = std.c.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
                 if (fd < 0) return error.MissingNgramShard;
                 errdefer _ = std.c.close(fd);
                 _ = std.c.fcntl(fd, std.c.F.NOCACHE, @as(c_int, 1));
-                const name = try allocator.dupe(u8, mapped.string);
+                const name = try allocator.dupe(u8, shard_name);
                 errdefer allocator.free(name);
                 try files_list.append(allocator, .{ .name = name, .fd = fd });
                 file_index = @intCast(files_list.items.len - 1);
             }
-            const region = try tensor2dRegion(allocator, files_list.items[file_index.?].fd, key);
             if (shard_usize == 0) {
                 rows_per_shard = region.rows;
                 dim = region.dim;
@@ -1168,6 +1193,24 @@ pub const Bf16NgramStore = struct {
         }
         const total_rows = std.math.mul(u64, rows_per_shard, shard_count) catch return error.InvalidNgramTensor;
         return .{ .allocator = allocator, .files = try files_list.toOwnedSlice(allocator), .shards = shards, .rows_per_shard = rows_per_shard, .rows = total_rows, .dim = dim };
+    }
+
+    pub fn open(allocator: std.mem.Allocator, model_dir: []const u8) !Bf16NgramStore {
+        if (CheckpointCatalog.currentFor(model_dir)) |cat| {
+            return openFromCatalog(allocator, cat);
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var cat = CheckpointCatalog.open(allocator, io, model_dir) catch |err| return switch (err) {
+            error.SafetensorsTensorOutOfBounds => error.NgramTensorOutOfBounds,
+            error.SafetensorsHeaderTooLarge,
+            error.InvalidSafetensorsHeader,
+            error.SafetensorsPayloadMismatch,
+            error.SafetensorsUnexpectedEof,
+            => error.InvalidNgramTensor,
+            else => err,
+        };
+        defer cat.deinit();
+        return openFromCatalog(allocator, &cat);
     }
 
     pub fn deinit(self: *Bf16NgramStore) void {
@@ -2737,7 +2780,11 @@ pub const Engine = struct {
     }
 
     pub fn initWithOptions(allocator: std.mem.Allocator, model_dir: []const u8, geometry: Geometry, requested_bytes: u64, s: mlx.mlx_stream, opts: Options) !Engine {
-        var store = try ExpertStore.openLayout(allocator, model_dir, geometry, opts.layout);
+        const cat = opts.catalog orelse CheckpointCatalog.currentFor(model_dir);
+        var store = if (cat) |c|
+            try ExpertStore.openLayoutFromCatalog(allocator, c, geometry, opts.layout)
+        else
+            try ExpertStore.openLayout(allocator, model_dir, geometry, opts.layout);
         errdefer store.deinit();
         // Pair-major tiles are the pools' tile-major order; the pack order's pools cannot take them without a reshuffle back.
         if (store.quantized) |q| if (q.tile_order == .pair_major and !opts.tile_major) return error.Exl3TileOrderNeedsTileMajor;
