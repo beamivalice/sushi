@@ -25,12 +25,26 @@ fn pairSplitCount() u32 {
     return 2;
 }
 
+/// Maximum `2 * (IDIM / NSPLIT)` half-elements held by `PAIR_GEMV_SOURCE`'s FC-folded
+/// `threadgroup half prepared[7680]` buffer (`metallib_exl3.tg_caps.pair_prepared`).
+pub const PAIR_PREPARED_CAP: u32 = 7680;
+
 /// A pair-GEMV threadgroup prepares its own slice of x, so the split must cut
-/// the hidden dim on a 128-wide Hadamard block boundary.
+/// the hidden dim on a 128-wide Hadamard block boundary (`in_dim % (s * 128) == 0`)
+/// and fit inside `PAIR_PREPARED_CAP` (`2 * (in_dim / s) <= 7680`).
 pub fn pairSplitCountFor(in_dim: c_int) u32 {
     const n = pairSplitCount();
-    if (@rem(in_dim, @as(c_int, @intCast(n)) * 128) != 0) return 1;
-    return n;
+    if (in_dim <= 0 or @rem(in_dim, 128) != 0) return 1;
+    const dim: u32 = @intCast(in_dim);
+    const blocks: u32 = dim / 128;
+    const base: u32 = if (n > 0 and blocks % n == 0) n else 1;
+    if (2 * (dim / base) <= PAIR_PREPARED_CAP) return base;
+    // Pick the smallest valid H128-aligned split count that fits `prepared[7680]`.
+    var s: u32 = @max(base, (2 * dim + PAIR_PREPARED_CAP - 1) / PAIR_PREPARED_CAP);
+    while (s <= blocks) : (s += 1) {
+        if (blocks % s == 0 and 2 * (dim / s) <= PAIR_PREPARED_CAP) return s;
+    }
+    return base;
 }
 
 pub fn setPairSplitsForTest(n: ?u32) void {
@@ -249,7 +263,9 @@ pub fn buildRuns(alloc: std.mem.Allocator, experts: []const u32) !RunTable {
         if (experts[i] != experts[i - 1]) n += 1;
     }
     const start = try alloc.alloc(u32, n);
+    errdefer alloc.free(start);
     const len = try alloc.alloc(u32, n);
+    errdefer alloc.free(len);
     const eid = try alloc.alloc(u32, n);
     var r: u32 = 0;
     start[0] = 0;
@@ -2897,7 +2913,8 @@ pub const REDUCE_SOURCE: [:0]const u8 =
     \\    const uint c = sg * 32u + lane;
     \\    float a = 0.0f;
     \\    for (uint k = 0u; k < uint(TOPK); k++) {
-    \\      a += vals[k * 128u + c] * float(sc[row * uint(TOPK) + k]);
+    \\      const float w = float(sc[row * uint(TOPK) + k]);
+    \\      if (w != 0.0f) a += vals[k * 128u + c] * w;
     \\    }
     \\    const size_t yb = (size_t)row * (size_t)(ODIM) + base;
     \\    y[yb + c] = T(a);
@@ -2909,10 +2926,12 @@ pub const REDUCE_SOURCE: [:0]const u8 =
     \\  float a3 = 0.0f;
     \\  for (uint k = 0u; k < uint(TOPK); k++) {
     \\    const float w = float(sc[row * uint(TOPK) + k]);
-    \\    a0 += vals[k * 128u + lane] * w;
-    \\    a1 += vals[k * 128u + lane + 32u] * w;
-    \\    a2 += vals[k * 128u + lane + 64u] * w;
-    \\    a3 += vals[k * 128u + lane + 96u] * w;
+    \\    if (w != 0.0f) {
+    \\      a0 += vals[k * 128u + lane] * w;
+    \\      a1 += vals[k * 128u + lane + 32u] * w;
+    \\      a2 += vals[k * 128u + lane + 64u] * w;
+    \\      a3 += vals[k * 128u + lane + 96u] * w;
+    \\    }
     \\  }
     \\  const size_t yb = (size_t)row * (size_t)(ODIM) + base;
     \\  y[yb + lane] = T(a0);
@@ -3498,12 +3517,14 @@ pub fn moePrefill(
     try stageEval(d_inner, "gemm_down");
     if (metadata) |m| {
         const out = try sorted_windows.finishSortedInverse(s, d_inner, m.inverse, down_svh, slots, scores, hidden, rows, topk, mlx.mlx_array_dtype(x));
+        errdefer _ = mlx.mlx_array_free(out);
         try stageEval(out, "token_reduce");
         return out;
     }
     const d_unsorted = try scatterSorted(s, d_inner, order_i, hidden, nslots);
     defer _ = mlx.mlx_array_free(d_unsorted);
     const out = try downFinishReduce(s, d_unsorted, down_svh, slots, scores, hidden, rows, topk, mlx.mlx_array_dtype(x));
+    errdefer _ = mlx.mlx_array_free(out);
     try stageEval(out, "token_reduce");
     return out;
 }
@@ -9615,5 +9636,105 @@ test "exl3 4-SG reduce matches 1-SG reference across topk 1..10, odd dim, sentin
                 }
             }
         }
+    }
+}
+
+test "exl3 pairSplitCountFor preserves shipped geometries and enforces pair_prepared cap divisibility" {
+    const t = std.testing;
+    defer setPairSplitsForTest(null);
+
+    // Default (2 splits): all shipped geometries stay at 2, oversized dims bump to smallest valid divisor of in_dim/128.
+    setPairSplitsForTest(null);
+    try t.expectEqual(@as(u32, 2), pairSplitCountFor(2048));
+    try t.expectEqual(@as(u32, 2), pairSplitCountFor(5120));
+    try t.expectEqual(@as(u32, 2), pairSplitCountFor(7168));
+    try t.expectEqual(@as(u32, 2), pairSplitCountFor(7680));
+    try t.expectEqual(@as(u32, 4), pairSplitCountFor(8192));
+    try t.expectEqual(@as(u32, 8), pairSplitCountFor(16384));
+    try t.expectEqual(@as(u32, 31), pairSplitCountFor(3968)); // 3968/128 = 31 (prime > 30)
+    try t.expectEqual(@as(u32, 1), pairSplitCountFor(0));
+    try t.expectEqual(@as(u32, 1), pairSplitCountFor(-128));
+    try t.expectEqual(@as(u32, 1), pairSplitCountFor(192));
+
+    // Even when forced to 1 split, any in_dim > PAIR_PREPARED_CAP/2 must still bump to satisfy the SRAM cap.
+    setPairSplitsForTest(1);
+    try t.expectEqual(@as(u32, 1), pairSplitCountFor(3840));
+    try t.expectEqual(@as(u32, 2), pairSplitCountFor(4096));
+    try t.expectEqual(@as(u32, 4), pairSplitCountFor(8192));
+
+    // Sweep invariant: every valid 128-multiple in_dim produces an exact 128-aligned split within PAIR_PREPARED_CAP.
+    setPairSplitsForTest(null);
+    var d: c_int = 128;
+    while (d <= 20480) : (d += 128) {
+        const s = pairSplitCountFor(d);
+        try t.expect(s >= 1);
+        const du: u32 = @intCast(d);
+        try t.expectEqual(@as(u32, 0), du % (s * 128));
+        try t.expect(2 * (du / s) <= PAIR_PREPARED_CAP);
+    }
+}
+
+test "exl3 downFinishReduce guards zero-weight infinite slots against NaN poisoning" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+
+    const dim: c_int = 256;
+    const rows: c_int = 1;
+    const topk: c_int = 2;
+    const n_el: usize = @intCast(dim);
+
+    var svh_h: [2 * n_el]u16 = @splat(exl3.f32ToF16Bits(1.0));
+    var inner_fin: [2 * n_el]u16 = @splat(exl3.f32ToF16Bits(0.5));
+    var inner_inf = inner_fin;
+    // Slot 1 has +/-Inf while its routing score is exactly 0.0.
+    for (0..n_el) |i| {
+        inner_inf[n_el + i] = if ((i & 1) == 0) 0x7c00 else 0xfc00;
+    }
+    const slots_h = [_]u32{ 0, 1 };
+    const sc_h = [_]f32{ 0.75, 0.0 };
+    var sh_h: [n_el]f32 = @splat(0.25);
+
+    for ([_]bool{ false, true }) |on_engine| {
+        mlx.engine.enabled = on_engine;
+        const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = host_side.enter(s);
+        defer scope.end();
+
+        const svh = try host_side.made(mlx.mlx_array_new_data(&svh_h, &.{ 2, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(svh);
+        const ifin = try host_side.made(mlx.mlx_array_new_data(&inner_fin, &.{ 2, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(ifin);
+        const iinf = try host_side.made(mlx.mlx_array_new_data(&inner_inf, &.{ 2, dim }, 2, .float16));
+        defer _ = mlx.mlx_array_free(iinf);
+        const slots = try host_side.made(mlx.mlx_array_new_data(&slots_h, &.{2}, 1, .uint32));
+        defer _ = mlx.mlx_array_free(slots);
+        const sc = try host_side.made(mlx.mlx_array_new_data(&sc_h, &.{2}, 1, .float32));
+        defer _ = mlx.mlx_array_free(sc);
+        const sh = try host_side.made(mlx.mlx_array_new_data(&sh_h, &.{ rows, dim }, 2, .float32));
+        defer _ = mlx.mlx_array_free(sh);
+
+        const want = try downFinishReduce(s, ifin, svh, slots, sc, dim, rows, topk, .float32);
+        defer _ = mlx.mlx_array_free(want);
+        const got = try downFinishReduce(s, iinf, svh, slots, sc, dim, rows, topk, .float32);
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(want));
+        try mlx.check(mlx.mlx_array_eval(got));
+        const wp = (mlx.mlx_array_data_float32(want) orelse return error.Unreadable)[0..n_el];
+        const gp = (mlx.mlx_array_data_float32(got) orelse return error.Unreadable)[0..n_el];
+        for (gp) |v| try t.expect(std.math.isFinite(v));
+        try t.expectEqualSlices(f32, wp, gp);
+
+        const want_s = try downFinishReduceShared(s, ifin, svh, slots, sc, dim, rows, topk, .float32, sh);
+        defer _ = mlx.mlx_array_free(want_s);
+        const got_s = try downFinishReduceShared(s, iinf, svh, slots, sc, dim, rows, topk, .float32, sh);
+        defer _ = mlx.mlx_array_free(got_s);
+        try mlx.check(mlx.mlx_array_eval(want_s));
+        try mlx.check(mlx.mlx_array_eval(got_s));
+        const wsp = (mlx.mlx_array_data_float32(want_s) orelse return error.Unreadable)[0..n_el];
+        const gsp = (mlx.mlx_array_data_float32(got_s) orelse return error.Unreadable)[0..n_el];
+        for (gsp) |v| try t.expect(std.math.isFinite(v));
+        try t.expectEqualSlices(f32, wsp, gsp);
     }
 }

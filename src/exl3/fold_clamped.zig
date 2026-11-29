@@ -143,8 +143,10 @@ fn stageFor(k: Key, sh: Shared) !*const Built {
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
     const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, p.a, p.b), try fuse.outsOf(alloc, p.a, p.b), src, head);
-    const built: Built = .{ .kernel = kernel, .cfg = try fuse.config(alloc, p.a.launch, p.b.launch, k.shared_first) };
-    try stages.put(std.heap.page_allocator, k, built);
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    const cfg = try fuse.config(alloc, p.a.launch, p.b.launch, k.shared_first);
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try stages.put(std.heap.page_allocator, k, .{ .kernel = kernel, .cfg = cfg });
     return stages.getPtr(k).?;
 }
 
