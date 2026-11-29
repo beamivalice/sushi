@@ -921,3 +921,53 @@ test "tensor files on the vfs: a flipped byte in any block of a file, header, fi
         try testing.expectEqualSlices(u8, vt.bytesOf(want[1]) orelse return error.NoBytes, vt.bytesOf(arr) orelse return error.NoBytes);
     }
 }
+
+test "prefix_vfs_tensors: Parts.initFromBytes round-trips valid safetensors and rejects malformed headers/offsets" {
+    const disk_format = @import("disk_format.zig");
+
+    const Src = struct {
+        list: []const disk_format.TensorDesc,
+        pub fn len(self: @This()) usize {
+            return self.list.len;
+        }
+        pub fn desc(self: @This(), i: usize) !disk_format.TensorDesc {
+            return self.list[i];
+        }
+    };
+    const descs = [_]disk_format.TensorDesc{
+        .{ .key = "l0.conv", .dtype = "U8", .shape = &.{ 2, 4 }, .nbytes = 8 },
+        .{ .key = "l0.ssm", .dtype = "F32", .shape = &.{ 1, 2 }, .nbytes = 8 },
+    };
+    const meta = [_]vt.MetaPair{ .{ .key = "layers", .value = "1" }, .{ .key = "init", .value = "0" } };
+    const head = try disk_format.encodeHeader(ta, Src{ .list = &descs }, &meta);
+    defer ta.free(head);
+    const body = [_]u8{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 };
+    const image = try ta.alloc(u8, head.len + body.len);
+    defer ta.free(image);
+    @memcpy(image[0..head.len], head);
+    @memcpy(image[head.len..], &body);
+
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const vroot = try env.path("vfs", .{});
+    defer ta.free(vroot);
+    const vfs = try Vfs.open(ta, tio, vroot, .{});
+    defer vfs.close();
+    const ticket = try vt.stageSafetensorsBytes(vfs, "s0000128.safetensors", .replace, image, .ssm);
+    const landed = try vfs.publish(ticket);
+    try testing.expectEqual(@as(u64, image.len), landed.size);
+    const regen = try vt.regenerate(vfs, ta, "s0000128.safetensors");
+    defer ta.free(regen);
+    try testing.expectEqualSlices(u8, image, regen);
+
+    // Malformed images must return SafetensorsCorrupt without panicking.
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, "short"));
+    var huge_hdr: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, huge_hdr[0..8], st.MAX_HEADER_BYTES + 1, .little);
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &huge_hdr));
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, image[0 .. image.len - 4]));
+    var past_end: [16]u8 = @splat(0);
+    std.mem.writeInt(u64, past_end[0..8], 100, .little);
+    try testing.expectError(error.SafetensorsCorrupt, vt.Parts.initFromBytes(ta, &past_end));
+}

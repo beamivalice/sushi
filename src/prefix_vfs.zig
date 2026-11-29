@@ -213,8 +213,33 @@ const Fill = struct {
     }
 };
 
+/// Pre-allocated memory for a journaled `.put` or `.edit` record so `publishTicket` cannot fail on OOM.
+const Prepared = union(enum) {
+    put: struct {
+        dir: *DirNode,
+        name: []const u8,
+        key: ?[]u8,
+        vn: *Vnode,
+    },
+    edit: struct {
+        vn: *Vnode,
+        exts: std.ArrayList(Ext),
+    },
+
+    fn deinit(self: *Prepared, a: Allocator) void {
+        switch (self.*) {
+            .put => |*p| {
+                if (p.key) |k| a.free(k);
+                p.vn.exts.deinit(a);
+                a.destroy(p.vn);
+            },
+            .edit => |*e| e.exts.deinit(a),
+        }
+    }
+};
+
 /// A journaled record waiting for its `publishTicket`; the Vfs lock stays held in between.
-const Pending = struct { id: u64, arena: std.heap.ArenaAllocator, rec: Rec };
+const Pending = struct { id: u64, arena: std.heap.ArenaAllocator, rec: Rec, prep: Prepared };
 
 const Comps = struct {
     items: [MAX_DEPTH][]const u8 = undefined,
@@ -526,6 +551,7 @@ pub const Vfs = struct {
     fn freeState(self: *Vfs) void {
         const a = self.allocator;
         if (self.pending) |*p| {
+            p.prep.deinit(a);
             p.arena.deinit();
             self.pending = null;
         }
@@ -884,9 +910,101 @@ pub const Vfs = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         errdefer arena.deinit();
         const rec = try self.buildRec(arena.allocator(), st.path, st.mode, st.kind, st.exts);
+        // Pre-allocate every memory-side structure BEFORE journaling so `publishTicket` cannot fail on OOM.
+        var prep = try self.prepareRec(rec);
+        errdefer prep.deinit(self.allocator);
         const n = try self.journalAppend(rec);
-        self.pending = .{ .id = id, .arena = arena, .rec = rec };
+        self.pending = .{ .id = id, .arena = arena, .rec = rec, .prep = prep };
         return n;
+    }
+
+    fn prepareRec(self: *Vfs, rec: Rec) !Prepared {
+        const a = self.allocator;
+        switch (rec) {
+            .put => |p| {
+                const c = try split(p.path);
+                if (c.n == 0) return error.VfsCorrupt;
+                const at = try self.parentOf(c.slice());
+                const old: ?*Vnode = if (at.dir.children.get(at.name)) |n| switch (n) {
+                    .file => |f| f,
+                    .dir => return error.VfsCorrupt,
+                } else null;
+                const total = std.math.add(usize, p.keep, p.refs.len) catch return error.VfsCorrupt;
+                if (p.keep > if (old) |f| f.exts.items.len else 0) return error.VfsCorrupt;
+                for (p.refs) |r| {
+                    if (r.ext.len == 0 or @as(u64, r.off) + r.ext.len > std.math.maxInt(u32)) return error.VfsCorrupt;
+                    if (!self.blocks.contains(r.ext.key())) return error.VfsCorrupt;
+                }
+                const vn = try a.create(Vnode);
+                errdefer a.destroy(vn);
+                vn.* = .{ .ino = p.ino, .nlink = 1, .mtime = p.mtime, .kind = p.kind, .size = 0 };
+                errdefer vn.exts.deinit(a);
+                try vn.exts.ensureTotalCapacity(a, total);
+                var key: ?[]u8 = null;
+                errdefer if (key) |k| a.free(k);
+                if (old == null) {
+                    key = try a.dupe(u8, at.name);
+                    try at.dir.children.ensureUnusedCapacity(a, 1);
+                }
+                return .{ .put = .{ .dir = at.dir, .name = at.name, .key = key, .vn = vn } };
+            },
+            .edit => |p| {
+                const vn = try self.fileAt(p.path);
+                if (p.keep > vn.exts.items.len) return error.VfsCorrupt;
+                const total = std.math.add(usize, p.keep, p.refs.len) catch return error.VfsCorrupt;
+                for (p.refs) |r| {
+                    if (r.ext.len == 0 or @as(u64, r.off) + r.ext.len > std.math.maxInt(u32)) return error.VfsCorrupt;
+                    if (!self.blocks.contains(r.ext.key())) return error.VfsCorrupt;
+                }
+                const exts = try std.ArrayList(Ext).initCapacity(a, total);
+                return .{ .edit = .{ .vn = vn, .exts = exts } };
+            },
+            else => unreachable,
+        }
+    }
+
+    fn applyPrepared(self: *Vfs, rec: Rec, prep: Prepared) void {
+        switch (prep) {
+            .put => |pr| {
+                const p = rec.put;
+                const old: ?*Vnode = if (pr.key == null) pr.dir.children.get(pr.name).?.file else null;
+                const vn = pr.vn;
+                if (old) |f| vn.exts.appendSliceAssumeCapacity(f.exts.items[0..p.keep]);
+                for (p.refs) |r| vn.exts.appendAssumeCapacity(r.ext);
+                for (vn.exts.items) |e| {
+                    self.acquire(e) catch unreachable;
+                    vn.size += e.len;
+                }
+                if (old) |f| {
+                    pr.dir.children.getPtr(pr.name).?.* = .{ .file = vn };
+                    self.removeNode(.{ .file = f }, true);
+                } else {
+                    pr.dir.children.putAssumeCapacity(pr.key.?, .{ .file = vn });
+                }
+                self.logical_total += vn.size;
+                self.next_ino = @max(self.next_ino, p.ino +| 1);
+                self.last_mtime = @max(self.last_mtime, p.mtime);
+            },
+            .edit => |ed| {
+                const p = rec.edit;
+                var exts = ed.exts;
+                exts.appendSliceAssumeCapacity(ed.vn.exts.items[0..p.keep]);
+                for (p.refs) |r| exts.appendAssumeCapacity(r.ext);
+                var size: u64 = 0;
+                for (exts.items) |e| {
+                    self.acquire(e) catch unreachable;
+                    size += e.len;
+                }
+                self.releaseAll(ed.vn.exts.items);
+                self.logical_total -= ed.vn.size;
+                ed.vn.exts.deinit(self.allocator);
+                ed.vn.exts = exts;
+                ed.vn.size = size;
+                ed.vn.mtime = p.mtime;
+                self.logical_total += size;
+                self.last_mtime = @max(self.last_mtime, p.mtime);
+            },
+        }
     }
 
     /// Applies the journaled record: the file is visible to `stat` from here. Releases the lock
@@ -898,7 +1016,10 @@ pub const Vfs = struct {
         var arena = p.arena;
         defer arena.deinit();
         var st = self.tickets.fetchRemove(id).?.value;
-        self.settle(p.rec) catch |e| log.warn("  [prefix-vfs] a journaled record could not be applied: {s}\n", .{@errorName(e)});
+        self.applyPrepared(p.rec, p.prep);
+        if (self.journal_len >= @max(self.opts.compact_min_bytes, 2 * self.snapshot_len)) {
+            self.compactLocked() catch {};
+        }
         self.releaseAll(st.exts);
         self.allocator.free(st.path);
         self.allocator.free(st.exts);
@@ -1288,6 +1409,13 @@ pub const Vfs = struct {
         var it = self.packs.valueIterator();
         while (it.next()) |p| n +|= p.size -| p.holes;
         return n;
+    }
+
+    /// Physical and logical bytes read together under one lock acquisition (for consistent disk-budget math).
+    pub fn spaceBytes(self: *Vfs) struct { physical: u64, logical: u64 } {
+        self.lock();
+        defer self.unlock();
+        return .{ .physical = self.physicalLocked(), .logical = self.logical_total };
     }
 
     /// The sum of the sizes of the distinct files, as `tierBytes` counts a directory of hard links.
@@ -1686,10 +1814,14 @@ pub const Vfs = struct {
         if (self.replaying or self.opts.read_only or len == 0) return;
         const a = self.allocator;
         const p = self.packs.getPtr(id) orelse return;
+        // Clamp to the pack's actual on-disk size: a pack truncated by power loss may have live block metadata
+        // extending past EOF, which must never queue holes past EOF or inflate `p.holes > p.size`.
+        if (off >= p.size) return;
+        const end: u32 = @intCast(@min(@as(u64, off) + len, p.size));
+        if (end <= off) return;
         p.dead.by_start.ensureUnusedCapacity(a, 1) catch return;
         p.dead.by_end.ensureUnusedCapacity(a, 1) catch return;
         self.holes.ensureUnusedCapacity(a, 1) catch return;
-        const end = off + len;
         var lo = off;
         var hi = end;
         if (p.dead.by_end.fetchRemove(off)) |kv| {
@@ -1916,8 +2048,16 @@ pub const Vfs = struct {
 
     /// Journals `rec`, applies it, and compacts when the journal has outgrown the snapshot.
     fn commit(self: *Vfs, rec: Rec) !u64 {
+        const prev_len = self.journal_len;
+        const prev_seq = self.seq;
         const n = try self.journalAppend(rec);
-        try self.settle(rec);
+        self.settle(rec) catch |err| {
+            // Roll back the appended journal frame so memory and journal stay in sync on OOM/error.
+            self.journal.setLength(self.io, prev_len) catch {};
+            self.journal_len = prev_len;
+            self.seq = prev_seq;
+            return err;
+        };
         return n;
     }
 
@@ -2227,7 +2367,8 @@ pub const Vfs = struct {
             if (self.replayFrames(bytes)) |r| {
                 self.snapshot_len = bytes.len;
                 applied = r.last_seq;
-            } else |_| {
+            } else |err| {
+                if (err == error.OutOfMemory) return err;
                 self.recovered.snapshot_dropped = true;
                 if (!ro) self.vdir.deleteFile(self.io, "snapshot") catch {};
                 try self.resetNamespace();
@@ -2274,9 +2415,15 @@ pub const Vfs = struct {
             const payload = bytes[pos + FRAME_HEAD ..][0..len];
             if (xxh3.hash(payload) != want) break;
             _ = arena_state.reset(.retain_capacity);
-            const d = decodeRec(arena_state.allocator(), payload) catch break;
+            const d = decodeRec(arena_state.allocator(), payload) catch |err| {
+                if (err == error.OutOfMemory) return err;
+                break;
+            };
             if (skip_upto == 0 or d.seq > skip_upto) {
-                self.apply(d.rec) catch break;
+                self.apply(d.rec) catch |err| {
+                    if (err == error.OutOfMemory) return err;
+                    break;
+                };
                 if (d.seq > last_seq) last_seq = d.seq;
                 if (d.rec == .state) {
                     saw_state = true;
@@ -2356,7 +2503,10 @@ pub const Vfs = struct {
         var best: ?u32 = null;
         var bit = self.packs.iterator();
         while (bit.next()) |kv| {
-            if (kv.value_ptr.on_disk and (best == null or kv.key_ptr.* > best.?)) best = kv.key_ptr.*;
+            // Never append into a pack shorter on disk than its journaled extents: new blocks would collide with
+            // live block offsets in `[size, refd)`.
+            const refd = self.seen_end.get(kv.key_ptr.*) orelse 0;
+            if (kv.value_ptr.on_disk and kv.value_ptr.size >= refd and (best == null or kv.key_ptr.* > best.?)) best = kv.key_ptr.*;
         }
         if (best) |id| {
             if (self.packs.get(id).?.size < self.opts.pack_limit) self.active = id;
@@ -4248,4 +4398,120 @@ test "prefix_vfs: truncated pack and readPlaced overflow do not underflow accoun
     var dst: [8]u8 = undefined;
     try testing.expectError(error.VfsCorrupt, v.readPlaced(pf.placed[0], std.math.maxInt(u64), &dst));
     try testing.expectError(error.VfsCorrupt, v.readPlaced(.{ .pack = pf.placed[0].pack, .off = std.math.maxInt(u64), .len = 32, .tensor = UNTAGGED, .group = UNTAGGED, .xxh = 0, .verified = true }, 4, &dst));
+}
+
+test "prefix_vfs: truncated pack is not reused as active and markDead clamps to pack size" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = try blob(16384, 51);
+    defer ta.free(a);
+    const b = try blob(16384, 52);
+    defer ta.free(b);
+    const c = try blob(16384, 53);
+    defer ta.free(c);
+    {
+        const w = try openAt(&env, .{});
+        defer w.close();
+        _ = try w.create("a", onePayload(.kv, a));
+        _ = try w.create("b", onePayload(.kv, b));
+    }
+    // Truncate pack 0 so b's extent lies past EOF.
+    {
+        const p0 = try env.path("vfs/v/packs/0.pack", .{});
+        defer ta.free(p0);
+        const f = try Dir.openFileAbsolute(tio, p0, .{ .mode = .read_write });
+        defer f.close(tio);
+        try f.setLength(tio, 4096);
+    }
+    const v = try openAt(&env, .{});
+    defer v.close();
+    // Truncated pack 0 must NOT be selected as active (appending would collide with b's offsets).
+    try testing.expect(v.active == null);
+    // Writing a new file opens a fresh pack (pack 1), leaving pack 0 untouched, and reads back cleanly.
+    _ = try v.create("c", onePayload(.kv, c));
+    try testing.expect(v.active != null and v.active.? != 0);
+    const got_c = try v.readBytes(ta, "c");
+    defer ta.free(got_c);
+    try testing.expectEqualSlices(u8, c, got_c);
+    // Unlinking b on the truncated pack must not queue holes past pack 0's on-disk size.
+    try v.unlink("b");
+    _ = v.reclaim();
+    if (v.packs.get(0)) |p0| try testing.expect(p0.holes <= p0.size);
+}
+
+test "prefix_vfs: recover propagates OutOfMemory without deleting snapshot or truncating journal" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = try blob(4096, 61);
+    defer ta.free(a);
+    const b = try blob(4096, 62);
+    defer ta.free(b);
+    {
+        const w = try openAt(&env, .{});
+        defer w.close();
+        _ = try w.create("a", onePayload(.kv, a));
+        try w.compact();
+        _ = try w.create("b", onePayload(.kv, b));
+    }
+    const root = try env.path("vfs", .{});
+    defer ta.free(root);
+    // Walk failing allocations during Vfs.open: every failure must be OutOfMemory and must never destroy the on-disk state.
+    var fail_idx: usize = 0;
+    while (fail_idx < 64) : (fail_idx += 1) {
+        var fa = testing.FailingAllocator.init(ta, .{ .fail_index = fail_idx });
+        const opened = Vfs.open(fa.allocator(), tio, root, .{});
+        if (opened) |vfs| {
+            vfs.close();
+            break;
+        } else |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+    // Reopen cleanly with real allocator: snapshot and journal must both still be intact (both a and b exist).
+    const v = try openAt(&env, .{});
+    defer v.close();
+    try testing.expect(!v.recovered.snapshot_dropped);
+    try testing.expectEqual(@as(u64, 0), v.recovered.journal_torn_bytes);
+    const got_a = try v.readBytes(ta, "a");
+    defer ta.free(got_a);
+    const got_b = try v.readBytes(ta, "b");
+    defer ta.free(got_b);
+    try testing.expectEqualSlices(u8, a, got_a);
+    try testing.expectEqualSlices(u8, b, got_b);
+}
+
+test "prefix_vfs: OOM during journalRecord or commit leaves journal and in-memory tree consistent" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const root = try env.path("vfs", .{});
+    defer ta.free(root);
+    const x = try blob(2048, 71);
+    defer ta.free(x);
+    const y = try blob(2048, 72);
+    defer ta.free(y);
+
+    var fa = testing.FailingAllocator.init(ta, .{});
+    const v = try Vfs.open(fa.allocator(), tio, root, .{});
+    defer v.close();
+    _ = try v.create("x", onePayload(.kv, x));
+
+    // Hold a ticket for "y", hash/append/fill with real capacity, then fail allocations during journalRecord.
+    const t = try v.stageReplace("y", onePayload(.kv, y));
+    // Trigger OOM on the first allocation inside journalRecord (prepareRec / buildRec).
+    fa.fail_index = fa.alloc_index;
+    const jres = v.journalRecord(t.id);
+    fa.fail_index = std.math.maxInt(usize);
+    try testing.expectError(error.OutOfMemory, jres);
+    // Ticket must still be abortable and "y" must NOT be in the tree or journal.
+    v.abortTicket(t.id);
+    try testing.expect(v.stat("y") == null);
+
+    // Reopen from disk to confirm no orphan journal record for "y" was written.
+    const v2 = try openAt(&env, .{ .read_only = true });
+    defer v2.close();
+    try testing.expect(v2.stat("x") != null);
+    try testing.expect(v2.stat("y") == null);
 }

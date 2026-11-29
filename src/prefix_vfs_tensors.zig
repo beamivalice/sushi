@@ -106,9 +106,9 @@ fn freeSegments(allocator: Allocator, list: *std.ArrayList(Segment)) void {
 }
 
 /// One segment of a file before its bytes exist: rows `[from, to)` of a row-mapped tensor, bytes `[from, to)` of a
-/// fixed one, or the header.
+/// fixed one, raw bytes `[from, to)` sliced directly from a serialized safetensors buffer, or the header.
 const Piece = struct {
-    what: enum { rows, fixed, head },
+    what: enum { rows, fixed, raw, head },
     ti: u32 = 0,
     tag: u32 = prefix_vfs.UNTAGGED,
     group: u32 = prefix_vfs.UNTAGGED,
@@ -170,7 +170,7 @@ fn fillPiece(p: Piece, row_maps: []const ?RowMap, conts: []const mlx.mlx_array, 
             gather(dst, src, outer, rows, inner_bytes, p.from, p.to);
         },
         .fixed => @memcpy(dst, src[p.from..p.to]),
-        .head => unreachable,
+        .raw, .head => unreachable,
     }
 }
 
@@ -179,8 +179,10 @@ fn fillPiece(p: Piece, row_maps: []const ?RowMap, conts: []const mlx.mlx_array, 
 pub const Parts = struct {
     allocator: Allocator,
     head: ?[]u8,
-    conts: []mlx.mlx_array,
-    row_maps: []const ?RowMap,
+    conts: []mlx.mlx_array = &.{},
+    row_maps: []const ?RowMap = &.{},
+    /// Borrowed raw safetensors image when constructed via `initFromBytes`; must outlive `Parts`.
+    raw_bytes: []const u8 = &.{},
     pieces: []Piece,
     next: usize = 0,
     /// The safetensors file's size.
@@ -199,9 +201,56 @@ pub const Parts = struct {
         return .{ .allocator = allocator, .head = head, .conts = conts, .row_maps = row_maps, .pieces = pieces, .size = size };
     }
 
+    /// Slices an already-serialized safetensors image directly into VFS-tagged fixed-tensor pieces + header block
+    /// without round-tripping through MLX/Metal arrays. `bytes` must outlive `Parts`.
+    pub fn initFromBytes(allocator: Allocator, bytes: []const u8) !Parts {
+        if (bytes.len < 8) return error.SafetensorsCorrupt;
+        const hlen = std.mem.readInt(u64, bytes[0..8], .little);
+        if (hlen > st.MAX_HEADER_BYTES) return error.SafetensorsCorrupt;
+        const data_start_u64 = std.math.add(u64, 8, hlen) catch return error.SafetensorsCorrupt;
+        if (data_start_u64 > bytes.len) return error.SafetensorsCorrupt;
+        const data_start: usize = @intCast(data_start_u64);
+
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const parsed = try st.parseHeader(arena.allocator(), bytes[0..data_start]);
+        if (parsed.entries.len >= MAX_TENSORS) return error.DiskCacheBadShape;
+        const data_len: u64 = bytes.len - data_start;
+
+        var pieces: std.ArrayList(Piece) = .empty;
+        errdefer pieces.deinit(allocator);
+        var size: u64 = data_start;
+        for (parsed.entries, 0..) |e, ti| {
+            const data_end = std.math.add(u64, e.offset, e.nbytes) catch return error.SafetensorsCorrupt;
+            if (data_end > data_len) return error.SafetensorsCorrupt;
+            const base = data_start + @as(usize, @intCast(e.offset));
+            var off: usize = 0;
+            var part: u32 = 0;
+            while (off < e.nbytes) : (part += 1) {
+                const len = @min(FIXED_PART, e.nbytes - off);
+                try pieces.append(allocator, .{
+                    .what = .raw,
+                    .ti = @intCast(ti),
+                    .tag = @intCast(ti),
+                    .group = part,
+                    .from = base + off,
+                    .to = base + off + len,
+                    .len = len,
+                });
+                off += len;
+            }
+            size += e.nbytes;
+        }
+        try pieces.append(allocator, .{ .what = .head, .from = 0, .to = data_start, .len = data_start });
+        const head = try allocator.dupe(u8, bytes[0..data_start]);
+        errdefer allocator.free(head);
+        const owned_pieces = try pieces.toOwnedSlice(allocator);
+        return .{ .allocator = allocator, .head = head, .raw_bytes = bytes, .pieces = owned_pieces, .size = size };
+    }
+
     pub fn deinit(self: *Parts) void {
         if (self.head) |h| self.allocator.free(h);
-        st.freeArrays(self.allocator, self.conts);
+        if (self.conts.len > 0) st.freeArrays(self.allocator, self.conts);
         self.allocator.free(self.pieces);
     }
 
@@ -241,13 +290,30 @@ pub const Parts = struct {
             }
             const buf = try a.alloc(u8, p.len);
             errdefer a.free(buf);
-            try fillPiece(p, self.row_maps, self.conts, buf);
+            if (p.what == .raw) {
+                @memcpy(buf, self.raw_bytes[p.from..p.to]);
+            } else {
+                try fillPiece(p, self.row_maps, self.conts, buf);
+            }
             segs.appendAssumeCapacity(.{ .bytes = buf, .tensor = p.tag, .group = p.group });
         }
         self.next = stop;
         return .{ .kind = kind, .segments = try segs.toOwnedSlice(a) };
     }
 };
+
+/// Holds an already-serialized safetensors image directly in `vfs` as tagged fixed-tensor blocks + header block.
+pub fn stageSafetensorsBytes(
+    vfs: *Vfs,
+    path: []const u8,
+    mode: prefix_vfs.HoldMode,
+    bytes: []const u8,
+    kind: prefix_vfs.Kind,
+) !prefix_vfs.Ticket {
+    var parts = try Parts.initFromBytes(vfs.allocator, bytes);
+    defer parts.deinit();
+    return vfs.hold(path, mode, try parts.take(std.math.maxInt(u64), kind));
+}
 
 /// Reads `tensors` back on the caller's thread and holds the file's blocks in `vfs`. The VFS steps that follow
 /// (`appendBlocks`, `fillBlocks`, `journalRecord`, `publishTicket`) never touch an array. `row_maps` is empty or
@@ -402,7 +468,7 @@ const Layout = struct { entries: []Entry, meta: []MetaPair };
 /// The header `head` (block `hi` of a file whose blocks carry `tags`) parsed: its tensors, each with the blocks that
 /// hold it, and its metadata. Allocated in `aa`.
 fn parseLayout(aa: Allocator, head: []const u8, tags: []const u32, hi: usize) !Layout {
-    const parsed = st.parseHeader(aa, head) catch return error.VfsCorrupt;
+    const parsed = st.parseHeader(aa, head) catch |e| return if (e == error.OutOfMemory) e else error.VfsCorrupt;
     const entries = try aa.alloc(Entry, parsed.entries.len);
     for (parsed.entries, entries) |pe, *e| {
         e.* = .{ .key = pe.key, .dtype = pe.dtype, .shape = pe.shape, .nbytes = pe.nbytes };

@@ -65,6 +65,8 @@ pub const IndexEntry = struct {
     /// to the last contiguous valid chunk — a kill -9 mid-flush truncates a
     /// chunk, and restoring it would poison the cache. Owned.
     chunk_bytes: []u64,
+    /// Backing allocation capacity when `chunk_bytes` was shrunk in place without reallocating; 0 means `chunk_bytes.len`.
+    chunk_bytes_cap: usize = 0,
     /// The first `inherited_chunks` chunk files are hard links into a donor entry's chunks;
     /// this entry never billed them. meta.json v6 `inherited_chunks`; 0 on older manifests.
     inherited_chunks: u32 = 0,
@@ -73,7 +75,9 @@ pub const IndexEntry = struct {
     /// the same kill -9 salvage role as `chunk_bytes`: the scan drops
     /// individual positions whose file size mismatches). Owned.
     ssm_positions: []u32,
+    ssm_positions_cap: usize = 0,
     ssm_bytes: []u64,
+    ssm_bytes_cap: usize = 0,
     /// v4: spec-snapshot sidecar (`spec.safetensors`) byte size; 0 = none.
     /// The same kill -9 salvage as chunks — a size mismatch at scan drops the
     /// SPEC only (a restore then starts blind), never the entry.
@@ -100,12 +104,14 @@ pub const IndexEntry = struct {
     /// v11: bytes of each row segment `g<n>.safetensors`, in order, and the tokens a segment spans. Empty for
     /// an entry whose restore points hold their own rows.
     grown: []u64 = &.{},
+    grown_cap: usize = 0,
     grown_span: u32 = 0,
     /// The first `inherited_grown` of them are hard links into a donor entry's: this entry never billed them.
     inherited_grown: u32 = 0,
     /// v9: the ringed layers' restore points (`r{pos}.safetensors`), ascending; empty for an
     /// entry whose layers all hold the prefix. A ringed entry restores only at one of them. Owned.
     rings: []RingFile = &.{},
+    rings_cap: usize = 0,
     /// v10: the media chain this record's rows were computed under (`prefix_cache.MediaSpan`), as
     /// its last block's key, and the first media placeholder in `tokens`. 0 / null = no media row,
     /// which is what every pre-v10 record is. A lookup hands the tier per-entry limits
@@ -115,7 +121,52 @@ pub const IndexEntry = struct {
     media_start: ?u32 = null,
     /// In-process LRU stamp; seeded from meta.json mtime order at scan.
     last_used: u64,
+    /// Read-only hit bumped `last_used` in memory without rewriting `meta.json`; flushed as a VFS `.touch` on shutdown.
+    meta_dirty: bool = false,
 };
+
+/// Returns the full backing allocation for an owned slice whose logical length may have been shrunk in place
+/// after a failed shrink `realloc`. `cap == 0` means `slice.len` is the exact backing capacity.
+pub fn fullSlice(comptime T: type, slice: []T, cap: usize) []T {
+    std.debug.assert(cap == 0 or cap >= slice.len);
+    const full_len = if (cap == 0) slice.len else cap;
+    return slice.ptr[0..full_len];
+}
+
+/// Frees an owned slice (using its full backing allocation) and resets both fields.
+pub fn freeOwned(comptime T: type, allocator: std.mem.Allocator, slice: *[]T, cap: *usize) void {
+    const full = fullSlice(T, slice.*, cap.*);
+    if (full.len > 0) allocator.free(full);
+    slice.* = &.{};
+    cap.* = 0;
+}
+
+/// Replaces an owned slice with a newly allocated slice (whose capacity equals `new_slice.len`), freeing the old one.
+pub fn replaceOwned(comptime T: type, allocator: std.mem.Allocator, slice: *[]T, cap: *usize, new_slice: []T) void {
+    freeOwned(T, allocator, slice, cap);
+    slice.* = new_slice;
+    cap.* = 0;
+}
+
+/// Shrinks an owned slice to `new_len` (`<= slice.len`). Frees directly when `new_len == 0`; otherwise attempts
+/// `realloc` on the full allocation and falls back to shrinking logical length while remembering the full capacity
+/// in `cap.*` so `freeOwned` always returns the exact original allocation size to the allocator.
+pub fn shrinkOwned(comptime T: type, allocator: std.mem.Allocator, slice: *[]T, cap: *usize, new_len: usize) void {
+    std.debug.assert(new_len <= slice.len);
+    if (new_len == 0) {
+        freeOwned(T, allocator, slice, cap);
+        return;
+    }
+    if (new_len == slice.len) return;
+    const full = fullSlice(T, slice.*, cap.*);
+    if (allocator.realloc(full, new_len)) |shrunk| {
+        slice.* = shrunk;
+        cap.* = 0;
+    } else |_| {
+        slice.* = full[0..new_len];
+        cap.* = full.len;
+    }
+}
 
 /// The newest manifest version this reader restores; an older one just carries none of the newer state.
 pub const META_VERSION_MAX: u64 = 12;
@@ -134,8 +185,9 @@ pub fn metaVersionFor(e: IndexEntry) u8 {
     // v9: an older reader would restore the chunks alone, leaving the ringed layers empty.
     if (e.rings.len > 0) return 9;
     if (e.qsa_history_rows > 0 or e.qsa_history_bytes > 0) return 8;
+    if (e.spec_mtp) |m| if (m.head) |h| if (h.mark_count > 0) return 8;
     if (e.inherited_chunks > 0) return 6;
-    if (e.spec_mtp) |m| if (m.head) |h| return if (h.mark_count > 0) 8 else 5;
+    if (e.spec_mtp) |m| if (m.head != null) return 5;
     return 4;
 }
 
@@ -830,4 +882,95 @@ test "safetensors header: a tensor name that needs JSON escaping is written esca
     // A name that is not UTF-8 is no JSON string.
     const not_utf8 = [_]TensorDesc{.{ .key = "w\xff", .dtype = "U8", .shape = &.{1}, .nbytes = 1 }};
     try testing.expectError(error.DiskCacheBadTensorName, encodeHeader(testing.allocator, TestTensors{ .list = &not_utf8 }, &.{}));
+}
+
+test "metaVersionFor: MTP head marks require v8 even when inherited_chunks > 0" {
+    var e: IndexEntry = .{
+        .id = 1,
+        .tokens = &.{},
+        .kv_len = 256,
+        .has_tools = false,
+        .quant = .{ .scheme = .off, .bits = 0, .group_size = 0 },
+        .bytes = 100,
+        .chunk_bytes = &.{},
+        .inherited_chunks = 2,
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .spec_mtp = .{
+            .base = 0,
+            .step = 4,
+            .layers = 1,
+            .quant = .{ .scheme = .off, .bits = 0, .group_size = 0 },
+            .head = .{ .pos_base = 0, .ratio = 1, .pooled = false, .rows = 4, .mark_count = 1 },
+        },
+        .last_used = 1,
+    };
+    try testing.expectEqual(@as(u8, 8), metaVersionFor(e));
+    e.spec_mtp.?.head.?.mark_count = 0;
+    try testing.expectEqual(@as(u8, 6), metaVersionFor(e));
+}
+
+test "shrinkOwned / freeOwned / replaceOwned: OOM on shrink keeps logical length accurate and frees exact backing allocation" {
+    // Wrap testing.allocator so `realloc` fails on shrink when `fail_realloc` is true (exercising the fallback
+    // path while GPA still enforces exact slice length on `free`).
+    const NoShrink = struct {
+        inner: std.mem.Allocator,
+        fail_realloc: bool = false,
+
+        fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_realloc) return null;
+            return self.inner.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_realloc) return false;
+            return self.inner.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.fail_realloc) return null;
+            return self.inner.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.inner.rawFree(memory, alignment, ret_addr);
+        }
+        fn allocator(self: *@This()) std.mem.Allocator {
+            return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+        }
+    };
+    var ns: NoShrink = .{ .inner = testing.allocator };
+    const a = ns.allocator();
+    var slice = try a.dupe(u32, &.{ 10, 20, 30, 40 });
+    var cap: usize = 0;
+    defer freeOwned(u32, a, &slice, &cap);
+
+    // Force realloc failure during shrink: logical slice shrinks to 2, cap remembers 4, GPA free succeeds.
+    ns.fail_realloc = true;
+    shrinkOwned(u32, a, &slice, &cap, 2);
+    ns.fail_realloc = false;
+    try testing.expectEqualSlices(u32, &.{ 10, 20 }, slice);
+    try testing.expectEqual(@as(usize, 4), fullSlice(u32, slice, cap).len);
+
+    // Shrinking again to 1 with realloc allowed shrinks the real allocation and clears cap.
+    shrinkOwned(u32, a, &slice, &cap, 1);
+    try testing.expectEqualSlices(u32, &.{10}, slice);
+    try testing.expectEqual(@as(usize, 0), cap);
+
+    // Force realloc failure again, then shrink to 0 (frees unconditionally without realloc).
+    var s2 = try a.dupe(u32, &.{ 1, 2, 3 });
+    var cap2: usize = 0;
+    ns.fail_realloc = true;
+    shrinkOwned(u32, a, &s2, &cap2, 2);
+    shrinkOwned(u32, a, &s2, &cap2, 0);
+    ns.fail_realloc = false;
+    try testing.expectEqual(@as(usize, 0), s2.len);
+    try testing.expectEqual(@as(usize, 0), cap2);
+
+    // replaceOwned frees old full allocation and installs new slice with cap = 0.
+    const next = try a.dupe(u32, &.{ 7, 8 });
+    replaceOwned(u32, a, &slice, &cap, next);
+    try testing.expectEqualSlices(u32, &.{ 7, 8 }, slice);
+    try testing.expectEqual(@as(usize, 0), cap);
 }
