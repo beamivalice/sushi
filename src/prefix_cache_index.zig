@@ -213,6 +213,7 @@ pub const RestoreKey = struct {
     media_start: ?usize,
     media_chain: []const MediaSpan,
     quant_config: kv_quant.KVQuantConfig,
+    require_ssm_checkpoint: bool,
 };
 
 /// How many leading tokens of a `prompt_len`-token prompt the entry `e` may serve a request of `key`, or null when it
@@ -242,7 +243,7 @@ pub fn findBestRestorableMatch(
     require_ssm_checkpoint: bool,
     probe: ?*MatchProbe,
 ) ?RamMatch {
-    const key: RestoreKey = .{ .has_tools = has_tools, .vision_key = vision_key, .media_start = media_start, .media_chain = media_chain, .quant_config = quant_config };
+    const key: RestoreKey = .{ .has_tools = has_tools, .vision_key = vision_key, .media_start = media_start, .media_chain = media_chain, .quant_config = quant_config, .require_ssm_checkpoint = require_ssm_checkpoint };
     var best: prefix_policy.BestMatch = .{};
     for (self.entries.items, 0..) |*e, i| {
         const max_shared = servedSpan(e, key, prompt_ids.len) orelse continue;
@@ -842,13 +843,26 @@ pub const RestoreMatch = struct { id: u64 = 0, tokens: u64 = 0 };
 
 pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32, key: RestoreKey) RestoreMatch {
     if (prompt.len <= 1) return .{};
-    var best: RestoreMatch = .{};
-    for (self.entries.items) |*e| {
-        if (e.tokens.len <= best.tokens or e.tokens.len > prompt.len) continue;
-        if (servedSpan(e, key, prompt.len) != e.tokens.len) continue;
-        if (std.mem.eql(u32, e.tokens, prompt[0..e.tokens.len])) best = .{ .id = e.id, .tokens = e.tokens.len };
+    const m = self.findBestRestorableMatch(
+        prompt,
+        key.has_tools,
+        key.vision_key,
+        key.media_start,
+        key.media_chain,
+        key.quant_config,
+        key.require_ssm_checkpoint,
+        null,
+    ) orelse return .{};
+    const e = &self.entries.items[m.idx];
+    if (m.shared != e.tokens.len) return .{};
+    const cap = clampLen(m.shared, prompt.len);
+    if (key.require_ssm_checkpoint) {
+        const cps = e.ssm_checkpoints orelse return .{};
+        if (highestCoveringCheckpoint(cps, cap) == null) return .{};
+    } else if (ringRestore(e, m.shared, prompt.len) == null) {
+        return .{};
     }
-    return best;
+    return .{ .id = e.id, .tokens = e.tokens.len };
 }
 
 /// Bytes an eviction pass can prove it will get back: the residency minus the largest

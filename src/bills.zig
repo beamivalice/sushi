@@ -10101,3 +10101,58 @@ test "memoryBudgetBelowText and LoadMemoryRefusal .memory_budget knob format exa
     });
     try t.expect(std.mem.indexOf(u8, refusal_stream, "Memory budget (GiB) in this model's settings (--memory-budget-gb) to 39.5 or less") != null);
 }
+
+test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_bytes (including cooler_bytes) and weights_only uses planned config plus ledgerBesideLoadBytes" {
+    if (!archBuilt("qwen4")) return error.SkipZigTest;
+    const t = std.testing;
+    const gib: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = t.allocator;
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var cfg = try model_mod.parseConfig(io, a, root);
+    defer cfg.deinit(a);
+    cfg.expert_quant_codebook = .spec1;
+    @import("cooler_side.zig").forTest(&cfg, true);
+
+    const layers: u64 = cfg.expertLayerCount();
+    const experts: u64 = cfg.keptExperts();
+    const per_expert: u64 = 1_600_000;
+    const assistant_bytes: u64 = 750 * 1024 * 1024;
+    const geom: model_load.StreamingGeometry = .{
+        .layout = .exl3_k4,
+        .raw_split = .{ .trunk = 12 * gib, .mtp = 0, .vision = 0 },
+        .bill = .{
+            .expert_bytes = per_expert,
+            .shape = .{
+                .all_bytes = layers * experts * per_expert,
+                .pool_bytes = cfg.expertPoolBytes(),
+            },
+        },
+    };
+    const pack = model_load.packFromGeometry(&geom, &cfg, assistant_bytes);
+    try t.expect(ledgerArch(&pack.streamed));
+    const total_budget: u64 = 48 * gib;
+    const ev = (try model_load.solveMemoryBudgetForPack(&pack, total_budget, false, 0, false)).fits;
+    try t.expect(ev.breakdown.cooler_bytes >= BILL_MARGIN_BYTES);
+    try t.expectEqual(ledgerBesideLoadBytes(&ev.config), ev.breakdown.cooler_bytes);
+
+    // (a) Under .total_memory: Stage-1 eviction estimate MUST equal ev.breakdown.total_need_bytes (including cooler_bytes).
+    const gate_total = (try model_load.resolveStreamedColdLoadGate(&pack, .total_memory, total_budget, false, false, false)).gate_bytes;
+    try t.expectEqual(ev.breakdown.total_need_bytes, gate_total);
+
+    // (b) Under .weights_only: Stage-1 eviction estimate MUST apply plan to a config copy and include ledgerBesideLoadBytes + assistant_bytes.
+    const w_budget = ev.breakdown.weights_budget_bytes;
+    const plan = try model_load.planFromPack(&pack, w_budget, false);
+    var planned = pack.streamed;
+    model_load.applyStreamingPlan(&planned, plan, w_budget);
+    const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
+    const want_weights = loadRequirementBytes(&planned, resident, false, 0) +| ledgerBesideLoadBytes(&planned);
+    const gate_weights = (try model_load.resolveStreamedColdLoadGate(&pack, .weights_only, w_budget, false, false, false)).gate_bytes;
+    try t.expectEqual(want_weights, gate_weights);
+    try t.expect(gate_weights >= resident +| ledgerBesideLoadBytes(&planned));
+}

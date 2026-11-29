@@ -150,7 +150,7 @@ bill function's output on the committed fixture configs of all served packs: a b
 - A request refused on the connection thread on a bill that is not a Sushi pack's (`memoryRefusalMessage`) names the max_tokens its own bill admits (`fittingMaxTokensBy` over `prefillAdmissionBill`), or says the prompt alone does not fit.
 - `--memory-budget-gb` on a load on the ledger leaves room for what that load commits beside its weights and is known
   before it loads (`bills.ledgerBesideLoadBytes`: the bill's margin and the arena's lower bound, the narrowest chunk's
-  forward; `TotalMemoryBreakdown.cooler_bytes`). The pool's kept buffers and the pipelines are measured only by the
+  forward; `TotalMemoryBreakdown.cooler_bytes`). The Stage-1 registry cold-load eviction gate (`model_load.resolveStreamedColdLoadGate`) reads `ev.breakdown.total_need_bytes` directly under `.total_memory` and applies the streaming plan to a config copy plus `bills.ledgerBesideLoadBytes` under `.weights_only` / RAM-default so Stage 1 never under-evicts relative to Stage 2. The pool's kept buffers and the pipelines are measured only by the
   load: the ledger, opened at the same budget, refuses a load whose measured bill is past it (`ModelBillPastBudget`).
 - A `--memory-budget-gb` below what a streamed pack needs (weights + streaming scratch + 2-slot cache floor + serving/KV/arena) is refused naming the exact minimum `--memory-budget-gb <X.Y>` (rounded up to 0.1 GiB) and its component breakdown (`model_load.solveMemoryBudgetForPack`, `bills.memoryBudgetBelowText`). Legacy `--ssd-budget-gb` below what a streamed pack holds beside two cache slots per layer (`SsdBudgetBelowResident`) is refused naming the smallest whole-GiB budget (`bills.smallestBudgetGb`, `ssdBudgetBelowText`).
 - A RAM default the GPU memory limit leaves no room for (0 GiB) is that same refusal, never a 500 `ExpertCacheTooSmall`,
@@ -637,7 +637,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
     passes the shortfall and the waiting prompt (`sched.ParkedAsk`): the SSD-held points leave RAM first, then a parked seat's
     reserve past its rows (Hy4), then whole conversations least recently used first, the one the prompt continues
     last, and the rest stay once the shortfall is covered. A conversation a request takes over leaves the line when its lookup ends
-    (`sched.restoreEnd` -> `syncParked`), so until then a request is weighed beside the state it continues.
+    (`sched.restoreEnd` -> `syncParked`), so until then a request is weighed beside the state it continues; `restoreEnd` resets stale deep state on lookup miss (`step == 0`) and trims oversized reserves on shorter rollback before `syncParked`, and `parkSeat` drops an unrun state (`pos/n == 0`) so pre-forward cancel never parks unbilled buffers.
   - **Admission** (`static_bill.admit`, inference thread, before the request allocates, its encode included): a `wait`
     or `refuse` is a 400 by name, the two in different words; then the reservation is taken, and free RAM is read as a
     second gate that only refuses (`ledger.freeRamRefuses`: memory is held outside this server, never by whom). A slot
@@ -651,7 +651,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
     idle model: unloading another model frees no ledger room (D90).
 - **A request's end is one sequence** (`scheduler.releaseRequestState`: checkout released, state freed or parked,
   `static_bill.requestEnded`, and `syncParked` only when a checkout or state moved without a live ledger reservation),
-  run by `releaseNativeState` (finish, error, cull, cancel) and by `cleanupSlot` (before `sched.closeRequest`) for a
+  run by `releaseNativeState` / `releaseNativeStateWith` (finish, error, cull, cancel — never a standalone `releaseCheckout` ahead of it) and by `cleanupSlot` (before `sched.closeRequest`) for a
   slot none of them reached (a client that left mid-decode); a no-op second call on an already-ended slot touches no
   ledger line, so it never zeroes `.parked` while a subsequent request holds the model's state. The order is the
   bill's: `requestEnded` reads the parked bytes after the state moved, and `trimReserve` runs before
@@ -681,11 +681,10 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
 
 ## Admission
 
-- **One read says whether a retained entry serves a request** (`prefix_cache_index.servedSpan`: not checked out, the
-  same tools flag and KV layout, and under another media key only the text before the first block the two do not
-  share): the lookup (`findBestRestorableMatch`) and the `max_kv_tokens` credit (`restoreEntry`, asked with the slot's
-  own key, `slot_admission.restoreKey`) both take it. The credit once matched tokens alone, so an entry the lookup
-  then rejected stayed out of the pool's count and out of the eviction.
+- **One read says whether a retained entry serves a request** (`prefix_cache_index.servedSpan` + `findBestRestorableMatch`: not checked out, the
+  same tools flag and KV layout, under another media key only the text before the first block the two do not
+  share, and for hybrid / state-owning models a covering checkpoint under `clampLen(shared, prompt.len)`): the lookup and the `max_kv_tokens` credit (`restoreEntry`, asked with the slot's
+  own key, `slot_admission.restoreKey`) share the same candidate pick and restorability check, so shed-checkpoint entries, terminal-only full matches, and entries shadowed by a longer partial match earn no credit.
 
 - The generation bill uses the request's concrete `max_tokens` (the client's, else the filled default, never the
   rest of the window), cut to what the window leaves ([server-http-apis](server-http-apis.md)).

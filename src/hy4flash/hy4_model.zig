@@ -4551,7 +4551,8 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     try fwd.At.input(at, .expert_in, lat);
     const shape = mlx.getShape(r.weights);
     const dec = self.quant.expert.?;
-    const use_split = at == null and shape[0] > exl3.kernels.DECODE_ROWS_MAX and engine.grouped_union.len == expert_stream.quant.component_count;
+    const is_wide = shape[0] > exl3.kernels.DECODE_ROWS_MAX;
+    const use_split = at == null and is_wide and engine.grouped_union.len == expert_stream.quant.component_count;
     // Start the independent shared expert before blocking on `hostPicksAsync` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
     if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
@@ -4569,9 +4570,9 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     }
     errdefer if (pre_async) engine.cancelPrefillSplit();
     // The picks steer the groups: a dry recording makes them up and plans the most groups there can be (D20).
-    // Wide split prefill calls `hostPicks` (with `evalPoint`) so the arena host ring reclaims per-layer host asks
-    // and keeps `chunk 4096`; decode/verify calls `hostPicksAsync` to leave `lat_down` + `moeShared` in flight during SSD fills.
-    const host = if (use_split)
+    // Wide prefill calls `hostPicks` (with `evalPoint`) so the arena host ring reclaims per-layer host asks
+    // across all streamed paths; decode/verify calls `hostPicksAsync` to leave `lat_down` + `moeShared` in flight during SSD fills.
+    const host = if (is_wide)
         try fwd.hostPicks(self.gpa, o, picks_c, @intCast(experts))
     else
         try fwd.hostPicksAsync(self.gpa, o, picks_c, @intCast(experts));
@@ -4614,7 +4615,13 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     defer self.gpa.free(batches.groups);
     const max_groups = batches.max_groups;
     const groups = batches.groups;
-    const n_groups: u32 = @intCast(plan.bound(groupCount(groups), max_groups));
+    const real_groups = groupCount(groups);
+    // Narrow forwards skip per-layer `hostPicks` (`evalPoint`), so dry recording explores both the zero-wait
+    // `n_groups == 1` path and the multi-batch path when `max_groups > 1`.
+    const n_groups: u32 = if (!is_wide and max_groups > 1)
+        if (plan.choose(@src(), bool, real_groups > 1)) @intCast(plan.bound(real_groups, max_groups)) else 1
+    else
+        @intCast(plan.bound(real_groups, max_groups));
     // Single-group decode fast path (`max_groups == 1`): deferred slab release (`deferReader`) lets `acc`
     // run directly with no zero-init, putAlong, or per-layer GPU wait, synchronized at the next layer's `hostPicks` or readout.
     if (max_groups == 1 and at == null) {
@@ -4668,23 +4675,23 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
             std.log.err("hy_v4_flash: layer {d}'s streamed experts are not a rate-group bank", .{l});
             return error.Hy4ExpertLayout;
         };
-        const skip_slot: ?u32 = if (shape[0] > exl3.kernels.DECODE_ROWS_MAX) @intCast(rb.experts) else null;
+        const skip_slot: ?u32 = if (is_wide) @intCast(rb.experts) else null;
         for (prepared.remapped, groups, slots) |v, gv, *d| d.* = if (gv == gi) v else (skip_slot orelse v);
-        var go: Ops = .{ .s = o.s };
-        defer go.deinit();
-        const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
-        const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .float32));
-        const w = try go.binary(.mul, r.weights, mask);
-        // Read from the route's slots: wait before `gi + 1` refills the layer's cache; the last group defers via `pending`.
-        var ko: Ops = .{ .s = o.s };
-        defer ko.deinit();
-        const part = try ko.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, w));
-        const val = try ko.binary(.add, sum, part);
-        if (gi + 1 < n_groups) {
-            try fwd.landRows(&ko, &sum, val, row_ids);
-        } else {
+        {
+            var go: Ops = .{ .s = o.s };
+            defer go.deinit();
+            const pk = try go.own(mlx.mlx_array_new_data(slots.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .uint32));
+            const mask = try go.own(mlx.mlx_array_new_data(mask_v.ptr, &[_]c_int{ shape[0], shape[1] }, 2, .float32));
+            const w = try go.binary(.mul, r.weights, mask);
+            var ko: Ops = .{ .s = o.s };
+            defer ko.deinit();
+            const part = try ko.own(try hy4_stq.routed(ko.s, dec, g.swiglu_limit, rb, lat, pk, w));
+            const val = try ko.binary(.add, sum, part);
             try fwd.landRowsAsync(&ko, &sum, val, row_ids);
         }
+        // Wait after `go`/`ko` free their host asks so `evalPoint` reclaims this batch's host-ring slice
+        // before `gi + 1` refills the layer's cache; the last group defers via `pending`.
+        if (gi + 1 < n_groups and mlx.engine.isStream(o.s)) try mlx.check(mlx.mlx_array_eval(sum));
     }
     handed = true;
     const acc = try o.own(sum);

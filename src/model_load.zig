@@ -1525,6 +1525,42 @@ pub fn solveMemoryBudgetForPack(
     } };
 }
 
+pub const StreamedGateSolve = union(enum) {
+    gate_bytes: u64,
+    too_small: @FieldType(TotalMemorySolve, "too_small"),
+};
+
+/// PURE: Stage-1 registry eviction estimate for a streamed cold load (`pack` already includes `assistant_bytes`).
+/// Under `.total_memory` returns `solveMemoryBudgetForPack`'s `ev.breakdown.total_need_bytes` directly (keeping
+/// `ev.config` and `cooler_bytes = bills.ledgerBesideLoadBytes(&ev.config)`). Under `.weights_only` / RAM-default
+/// applies `plan` onto a planned `ModelConfig` copy and returns `loadRequirementBytes` + `bills.ledgerBesideLoadBytes`.
+pub fn resolveStreamedColdLoadGate(
+    pack: *const StreamingPack,
+    mode: BudgetMode,
+    budget_bytes: u64,
+    load_vision: bool,
+    mtp_on: bool,
+    log_errors: bool,
+) !StreamedGateSolve {
+    if (mode == .total_memory) {
+        return switch (try solveMemoryBudgetForPack(pack, budget_bytes, load_vision, 0, mtp_on)) {
+            .too_small => |ts| .{ .too_small = ts },
+            .fits => |ev| .{ .gate_bytes = ev.breakdown.total_need_bytes },
+        };
+    }
+    const plan = planFromPack(pack, budget_bytes, load_vision) catch |err| {
+        if (log_errors and err == error.SsdBudgetBelowVision) log.err("[vision] --ssd-budget-gb {d} cannot hold the vision tower ({d:.2} GB) beside two expert slots per layer; raise the budget or pass --no-vision\n", .{
+            budget_bytes >> 30,
+            @as(f64, @floatFromInt(pack.split.vision)) / 1e9,
+        });
+        return err;
+    };
+    var planned = pack.streamed;
+    applyStreamingPlan(&planned, plan, budget_bytes);
+    const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
+    return .{ .gate_bytes = loadRequirementBytes(&planned, resident, mtp_on, 0) +| bills.ledgerBesideLoadBytes(&planned) };
+}
+
 /// PURE: returns true if a solved total-RAM plan passes all three live checks on `readings`, with room for what a load
 /// on the ledger commits beside its weights (`cooler_bytes`).
 fn totalMemoryPlanFitsReadings(eval: TotalMemoryEval, beside_drafter: u64, mtp_on: bool, readings: bills.FitReadings) bool {

@@ -851,11 +851,16 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     if (dsv.onEngine()) {
         const had = mlx.errorPending();
         defer mlx.dropLatchedErrorUnless(had);
-        const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
-        dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, past_end) catch |e|
+        reserveSlot(dsv, slot, xfm) catch |e|
             log.warn("[dsv41-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it req={d}\n", .{ e, slot.request_id });
     }
     return .{ .rec = prefix_arch.recurrent("dsv41", dsv), .log_tag = "[dsv41-prefix]" };
+}
+
+/// The state the model runs reserved to `slot`'s request (`dsv41_prefix.reserveRequest`).
+fn reserveSlot(dsv: *dsv41_model.Model, slot: *Slot, xfm: *Trunk) !void {
+    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
+    try dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, past_end);
 }
 
 /// What a load that joins rows parks beside its running requests: the other conversations' seats.
@@ -900,22 +905,26 @@ pub fn parkState(slot: *Slot) void {
 
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
 /// On a cold miss (`slot.cache.step == 0`), any evicted seat state (or pre-lookup reserve) is reset and trimmed before
-/// `syncParked` lets `.parked` drop it.
+/// `syncParked` lets `.parked` drop it; on a shorter rollback, oversized reserves are cut back to this request's bill.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const dsv = xfm.arch_state.dsv41.model orelse return;
-    if (!dsv.serves_rows) return;
-    std.debug.assert(dsv.bound == slotRequest(slot));
+    if (dsv.serves_rows) std.debug.assert(dsv.bound == slotRequest(slot));
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
     if (slot.cache.step == 0) {
-        if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+        if (dsv.serves_rows) if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
         dsv41_model.resetState(dsv);
+    } else if (dsv.onEngine()) {
+        // A seat's (or one-row model's) state that stood past this request's end was rolled back by the lookup:
+        // cut its stores to this request's bill before `syncParked` lets go of them.
+        reserveSlot(dsv, slot, xfm) catch |e|
+            log.warn("[dsv41-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ e, slot.request_id });
     }
     if (dsv.onEngine() and mlx.engine.poolFree() > 0) {
         mlx.engine.sync() catch {};
         mlx.engine.trim();
     }
-    dsv41_model.unbindRows(dsv, null);
+    if (dsv.serves_rows) dsv41_model.unbindRows(dsv, null);
     @import("../static_bill.zig").syncParked(slot.model);
 }
 

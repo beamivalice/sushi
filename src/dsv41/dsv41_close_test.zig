@@ -394,3 +394,172 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
     try testing.expect(m.seats[0].req.state != null and m.seats[0].req.state.?.n == a_n);
     try testing.expect(m.seats[1].req.state != null and m.seats[1].req.state.?.n >= 600);
 }
+
+test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims on shorter rollback before dropping parked (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
+    const xfm = arch_handle.trunk(ld.h);
+    const m = xfm.arch_state.dsv41.model.?;
+    try testing.expect(m.serves_rows and m.seats.len > 0);
+    const orig_budget = l.budget();
+    defer l.setBudget(orig_budget);
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const scheduler = contract.Served.scheduler;
+
+    // Build a deep seat on every seat slot (600-token state >= MIN_PERSIST_TOKENS with 16384-row Metal KV stores > short request's bill)
+    // so short Request B must take LRU deep Seat 0.
+    var prompt_a_buf: [600]u32 = undefined;
+    for (&prompt_a_buf, 0..) |*t, i| t.* = ids[i % ids.len];
+    const prompt_a: []const u32 = &prompt_a_buf;
+    for (0..m.seats.len) |si| {
+        var p_buf: [600]u32 = prompt_a_buf;
+        p_buf[0] = (prompt_a_buf[0] + @as(u32, @intCast(si * 3))) % @as(u32, @intCast(m.cfg.vocab));
+        _ = try sv.requestToCleanup(&p_buf, 8, false);
+        const turn = arch_handle.turnFor(ld.h, &ld.config);
+        defer turn.end();
+        const lent = dsv41_model.lend(m, &m.seats[si].req);
+        defer lent.end();
+        try dsv41_model.reserveFor(m, 16384);
+    }
+    static_bill.syncParked(sv.entry);
+    const dsv41_store = @import("dsv41_store.zig");
+    const seat0 = &m.seats[0];
+    try testing.expect(seat0.holder == null and seat0.req.state != null);
+    const deep_bytes = dsv41_store.heldBytes(&seat0.req.state.?);
+    const deep_pos = seat0.req.position();
+    try testing.expect(deep_pos >= prompt_a.len);
+    const parked_before = l.of(.parked);
+    const parked_other = parked_before -| (deep_bytes + @as(u64, hc.arch.dsv41.recs[0].tokens.len) * @sizeOf(u32));
+
+    // (a) Short unrelated Request B takes deep Seat 0 and lookup misses/fails leaving `slot.cache.step == 0`
+    // without calling `rec.reset()`: restoreEnd must reset stale deep state before syncParked, and pre-forward
+    // cancel must leave Seat 0 empty without re-parking past budget.
+    {
+        var prompt_b: [8]u32 = undefined;
+        for (&prompt_b, 0..) |*t, i| t.* = (prompt_a[0] + 19 + @as(u32, @intCast(i))) % @as(u32, @intCast(m.cfg.vocab));
+        const slot_b = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = &prompt_b, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sv.sch.pending.orderedRemove(0);
+        defer {
+            sv.sch.complete(slot_b);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try static_bill.admit(slot_b);
+        const b_bill = slot_b.ledger.?.state();
+        errdefer std.debug.print("dsv41 part a: deep={d} b_bill={d} parked={d}\n", .{ deep_bytes, b_bill, l.of(.parked) });
+        try testing.expect(deep_bytes > b_bill);
+
+        const turn = arch_handle.turnFor(ld.h, &ld.config);
+        defer turn.end();
+        _ = arch_sched.restoreTarget(slot_b, xfm) orelse return error.TestUnexpectedResult;
+        // Simulate a lookup miss/failure that leaves `slot_b.cache.step == 0` without calling `rec.reset()`.
+        arch_sched.restoreEnd(slot_b, xfm);
+
+        try testing.expectEqual(@as(usize, 0), slot_b.cache.step);
+        const req_b = slot_b.request.?.as(.dsv41).?;
+        const taken_seat = req_b.seat orelse return error.TestUnexpectedResult;
+        const held_b: u64 = if (req_b.state) |*st| dsv41_store.heldBytes(st) else 0;
+        errdefer std.debug.print("dsv41 restoreEnd miss: n={d} held={d} bill={d} deep={d} parked={d} other={d}\n", .{ req_b.position(), held_b, b_bill, deep_bytes, l.of(.parked), parked_other });
+        try testing.expectEqual(@as(usize, 0), req_b.position());
+        try testing.expectEqual(@as(u64, 0), held_b);
+        try testing.expect(held_b <= b_bill);
+        try testing.expectEqual(parked_other, l.of(.parked));
+
+        // Cancel B before its first forward under a tight budget: must park nothing on taken_seat.
+        l.setBudget(l.committed());
+        scheduler.releaseRequestState(slot_b, "cancel before forward");
+        try testing.expectEqual(parked_other, l.of(.parked));
+        try testing.expect(m.seats[taken_seat].req.state == null);
+        try testing.expect(l.committed() <= l.budget());
+        l.setBudget(orig_budget);
+    }
+
+    // (b) Shorter-rollback trim pin: park a deep seat (~652 tokens, 16384-row reserve) carrying a live rollback
+    // point at ~604 tokens, then roll back in place for short Request C; restoreEnd must trim oversized Rows to C's bill.
+    {
+        const dsv41_prefix = @import("dsv41_prefix.zig");
+        dsv41_sched.releaseParked(sv.entry, .{});
+        static_bill.syncParked(sv.entry);
+        var turn1_buf: [600]u32 = undefined;
+        for (&turn1_buf, 0..) |*t, i| t.* = ids[i % ids.len];
+        _ = try sv.requestToCleanup(&turn1_buf, 4, false);
+        const seat_b: usize = blk: {
+            for (m.seats, 0..) |*st, si| if (st.req.state != null) break :blk si;
+            return error.TestUnexpectedResult;
+        };
+        const point1 = m.seats[seat_b].req.position();
+        try testing.expect(point1 >= turn1_buf.len);
+        var turn2_prompt = std.ArrayList(u32).empty;
+        defer turn2_prompt.deinit(a);
+        try turn2_prompt.appendSlice(a, &turn1_buf);
+        while (turn2_prompt.items.len < point1) try turn2_prompt.append(a, ids[turn2_prompt.items.len % ids.len]);
+        var extra_buf: [48]u32 = undefined;
+        for (&extra_buf, 0..) |*t, i| t.* = ids[(i * 5 + 3) % ids.len];
+        try turn2_prompt.appendSlice(a, &extra_buf);
+        {
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            const wide = core.widePhase();
+            defer wide.end();
+            const lent = dsv41_model.lend(m, &m.seats[seat_b].req);
+            defer lent.end();
+            // Capture a real live rollback point at `point1`, extend to 100 tokens with a 16384-row reserve, and publish.
+            var cp = try dsv41_prefix.capture(a, m, point1);
+            defer cp.deinit(a);
+            try hc.arch.dsv41.recs[seat_b].keep(a, m, &cp, null);
+            try dsv41_model.reserveFor(m, 16384);
+            _ = mlx.mlx_array_free(try dsv41_model.extend(m, &extra_buf, .last));
+            _ = try dsv41_prefix.publishLiveDsv41(hc, m, turn2_prompt.items, false, .{}, .dense);
+        }
+        static_bill.syncParked(sv.entry);
+
+        const deep_rollback_bytes = dsv41_store.heldBytes(&m.seats[seat_b].req.state.?);
+        try testing.expectEqual(turn2_prompt.items.len, m.seats[seat_b].req.position());
+
+        // Request C matches `turn2_prompt[0..point1]` then diverges for 4 tokens (`max_tokens = 4`, far shorter than 16384 rows).
+        var prompt_c = std.ArrayList(u32).empty;
+        defer prompt_c.deinit(a);
+        try prompt_c.appendSlice(a, turn2_prompt.items[0..point1]);
+        for (0..4) |i| try prompt_c.append(a, (turn2_prompt.items[point1] + 13 + @as(u32, @intCast(i))) % @as(u32, @intCast(m.cfg.vocab)));
+
+        const slot_c = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_c.items, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sv.sch.pending.orderedRemove(0);
+        defer {
+            sv.sch.complete(slot_c);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try static_bill.admit(slot_c);
+        const c_bill = slot_c.ledger.?.state();
+        errdefer std.debug.print("dsv41 part b: deep={d} c_bill={d} point1={d}\n", .{ deep_rollback_bytes, c_bill, point1 });
+        try testing.expect(deep_rollback_bytes > c_bill);
+
+        const turn = arch_handle.turnFor(ld.h, &ld.config);
+        defer turn.end();
+        const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
+        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, null, @intFromPtr(slot_c), false);
+        arch_sched.restoreEnd(slot_c, xfm);
+
+        try testing.expectEqual(point1, lookup.matched);
+        const req_c = slot_c.request.?.as(.dsv41).?;
+        const held_c: u64 = if (req_c.state) |*st| dsv41_store.heldBytes(st) else 0;
+        errdefer std.debug.print("dsv41 restoreEnd rollback: n={d} held={d} deep={d} bill={d}\n", .{ req_c.position(), held_c, deep_rollback_bytes, c_bill });
+        try testing.expectEqual(point1, req_c.position());
+        try testing.expect(held_c < deep_rollback_bytes);
+        try testing.expect(held_c <= c_bill);
+    }
+}

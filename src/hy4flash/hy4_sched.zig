@@ -994,24 +994,23 @@ fn reserveSlot(m: *hy4_model.Model, slot: *@import("../scheduler.zig").Slot, xfm
 
 pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
     const m = xfm.arch_state.hy4flash.model orelse return;
-    if (!m.serves_requests) return;
-    std.debug.assert(m.bound == slotRequest(slot));
+    if (m.serves_requests) std.debug.assert(m.bound == slotRequest(slot));
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
     if (slot.cache.step == 0) {
         // Cold miss: drop any evicted seat state (or pre-lookup reserve) before `syncParked` lets `.parked` drop it,
         // so evicted multi-GB buffers never survive unbilled into media encode or early cancel.
-        if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+        if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
         m.reset();
     } else {
-        // A seat's state that stood past this request's end was left to the lookup, which rolled it back: its stores are
-        // cut to the request's bill here, before the parked line lets go of them.
+        // A seat's (or one-row model's) state that stood past this request's end was left to the lookup, which rolled
+        // it back: its stores are cut to the request's bill here, before the parked line lets go of them.
         reserveSlot(m, slot, xfm) catch |e| {
             @import("../log.zig").warn("[hy4-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it\n", .{e});
             const bill = if (slot.ledger) |lg| lg.state() else 0;
-            const held = if (slotRequest(slot)) |r| hy4_prefix.requestHeldBytes(r) else 0;
+            const held = if (slotRequest(slot)) |r| hy4_prefix.requestHeldBytes(r) else if (!m.serves_requests) hy4_prefix.requestHeldBytes(m.reqConst()) else 0;
             if ((bill > 0 and held > bill) or m.storesExceed(slotEnd(slot, xfm))) {
-                if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+                if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
                 m.reset();
                 slot.cache.step = 0;
                 slot.moe_seq_offset = 0;
@@ -1022,7 +1021,7 @@ pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../tru
         mlx.engine.sync() catch {};
         mlx.engine.trim();
     }
-    m.unbind(null);
+    if (m.serves_requests) m.unbind(null);
     // The seat the request took is its own now, so the ledger's parked line lets go of it.
     @import("../static_bill.zig").syncParked(slot.model);
 }
