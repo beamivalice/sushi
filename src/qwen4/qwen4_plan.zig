@@ -78,6 +78,7 @@ pub const Plans = struct {
     wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
     sample: SampleState = .{},
     host: ArenaHost = .{},
+    glue_guard: ArenaHost.NarrowGuard = .{},
 
     // Persistent fixed output & glue owners keeping all live values outside the scratch arena.
     wide_final_fixed: ?Arr = null,

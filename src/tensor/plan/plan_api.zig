@@ -201,6 +201,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         pub var fail_begin_wide: bool = false;
         pub var fail_end_wide: bool = false;
         pub var fail_begin_narrow: bool = false;
+        pub var fail_end_narrow: bool = false;
         pub var abort_wide_calls: u32 = 0;
         pub var abort_narrow_calls: u32 = 0;
         pub var tail_slice: []align(std.heap.page_size_max) u8 = undefined;
@@ -215,6 +216,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             fail_begin_wide = false;
             fail_end_wide = false;
             fail_begin_narrow = false;
+            fail_end_narrow = false;
             abort_wide_calls = 0;
             abort_narrow_calls = 0;
             tail_slice = buf;
@@ -270,6 +272,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         }
         pub fn endNarrow() !void {
             MockPlan.session = .{};
+            if (fail_end_narrow) return error.PlanEscape;
         }
         pub fn abortNarrow() void {
             abort_narrow_calls += 1;
@@ -434,6 +437,41 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     }
     try t.expectEqual(@as(u32, 1), MockCore.abort_narrow_calls);
     try t.expectEqual(Mode.off, MockPlan.session.mode);
+
+    // 9b. NarrowGuard.finish() error (PlanEscape) disarms guard so defer deinit() does NOT double-abort.
+    MockCore.fail_end_narrow = true;
+    {
+        var n = try host.beginNarrow();
+        defer n.deinit();
+        try t.expectError(error.PlanEscape, n.finish());
+    }
+    try t.expectEqual(@as(u32, 1), MockCore.abort_narrow_calls); // did NOT double-abort
+    MockCore.fail_end_narrow = false;
+
+    // 9c. beginNarrow() failure in Core still leaves a previously held tail lease cleanly released.
+    {
+        var w = try host.beginWide();
+        defer w.deinit();
+        try w.finish();
+    }
+    try t.expect(MockCore.tail_leased);
+    MockCore.fail_begin_narrow = true;
+    try t.expectError(error.TensorUnsupported, host.beginNarrow());
+    try t.expect(!MockCore.tail_leased);
+    try t.expect(!eng.borrowed);
+    try t.expectEqual(Mode.off, MockPlan.session.mode);
+    MockCore.fail_begin_narrow = false;
+
+    // 9d. WideGuard.abort() followed by defer deinit() is idempotent (only one abortWide).
+    {
+        var w = try host.beginWide();
+        defer w.deinit();
+        w.abort();
+        w.abort();
+    }
+    try t.expectEqual(@as(u32, 2), MockCore.abort_wide_calls);
+    try t.expect(!MockCore.tail_leased);
+    try t.expect(!eng.borrowed);
 
     // 10. deinit() unaliases and releases arena refcount (and is idempotent).
     host.deinit();

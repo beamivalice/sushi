@@ -257,7 +257,7 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
 pub fn glueBegin(xfm: Model) !bool {
     const p = xfm.arch_state.qwen4.plans orelse return false;
     if (@import("../tensor/plan/plan_api.zig").session.mode != .off) return false;
-    _ = try p.host.beginNarrow();
+    p.glue_guard = try p.host.beginNarrow();
     return true;
 }
 
@@ -265,12 +265,12 @@ pub fn glueKeep(xfm: Model, arr: *mlx.mlx_array) !void {
     return qwen4_plan.keepGlue(xfm, arr);
 }
 
-pub fn glueEnd(_: Model) !void {
-    return @import("../tensor/core.zig").endNarrow();
+pub fn glueEnd(xfm: Model) !void {
+    if (xfm.arch_state.qwen4.plans) |p| try p.glue_guard.finish();
 }
 
-pub fn glueAbort(_: Model) void {
-    @import("../tensor/core.zig").abortNarrow();
+pub fn glueAbort(xfm: Model) void {
+    if (xfm.arch_state.qwen4.plans) |p| p.glue_guard.deinit();
 }
 
 pub fn forward(xfm: Model, ctx: *trunk.ForwardCtx, ids: mlx.mlx_array) !mlx.mlx_array {

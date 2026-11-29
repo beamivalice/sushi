@@ -601,39 +601,31 @@ fn groupForward(
 
     const GemmScope = @import("sushi_exl3").linear.GemmScope;
     var timer = @import("../io_util.zig").Stopwatch.init(sch.io);
-    if (use_narrow) try hy4_plan.beginJoinedGroups(m);
-    const scope = GemmScope.begin() catch |e| {
-        if (use_narrow) @import("../tensor/core.zig").abortNarrow();
-        return e;
-    };
-    if (xfm.expert_stream) |engine| engine.beginForward();
-    const joined = m.extendGroups(groups[0..n]) catch |e| {
-        if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
-        scope.end();
-        if (use_narrow) @import("../tensor/core.zig").abortNarrow();
-        return e;
-    };
-    if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
-    // From here on the requests' KV rings/states hold the verify rows, so any failure before finish must reset them.
-    rollback_reset = true;
+    var narrow: hy4_plan.ArenaHost.NarrowGuard = if (use_narrow) try hy4_plan.beginJoinedGroups(m) else .{};
+    defer narrow.deinit();
     var views_perm: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
     errdefer {
         for (views_perm[0..n]) |v| _ = mlx.mlx_array_free(v);
     }
-    var start: usize = 0;
-    for (groups[0..n], 0..) |g, k| {
-        const w_k: usize = final_w[k];
-        views_perm[k] = hy4_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), m.logits_rows, xfm.s) catch |e| {
-            _ = mlx.mlx_array_free(joined);
-            scope.end();
-            if (use_narrow) @import("../tensor/core.zig").abortNarrow();
-            return e;
+    {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        if (xfm.expert_stream) |engine| engine.beginForward();
+        const joined = blk: {
+            defer if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
+            break :blk try m.extendGroups(groups[0..n]);
         };
-        start += w_k;
+        defer _ = mlx.mlx_array_free(joined);
+        // From here on the requests' KV rings/states hold the verify rows, so any failure before finish must reset them.
+        rollback_reset = true;
+        var start: usize = 0;
+        for (groups[0..n], 0..) |g, k| {
+            const w_k: usize = final_w[k];
+            views_perm[k] = try hy4_model.writeGroupBlock(g.request, joined, @intCast(start), @intCast(start + w_k), m.logits_rows, xfm.s);
+            start += w_k;
+        }
     }
-    _ = mlx.mlx_array_free(joined);
-    scope.end();
-    if (use_narrow) try hy4_plan.endJoinedGroups(m, groups[0..n]);
+    if (use_narrow) try hy4_plan.endJoinedGroups(&narrow, groups[0..n]);
 
     // Map permuted slot outputs back to original slot indices so `batch.*` and `out` preserve slot order.
     var inv_perm: [max_rows]usize = undefined;
@@ -772,30 +764,26 @@ fn plainBatchedForward(
     if (@import("builtin").is_test) hy4_state.joined_ticks_for_test += 1;
     var plain_timer = if (observe_plain_gate) @import("../io_util.zig").Stopwatch.init(sch.io) else undefined;
     if (m.plans != null) {
-        const core = @import("../tensor/core.zig");
+        const hy4_plan = @import("hy4_plan.zig");
         const GemmScope = @import("sushi_exl3").linear.GemmScope;
-        try @import("hy4_plan.zig").beginJoined(m, segs[0..ctxs.len]);
-        const scope = GemmScope.begin() catch |e| {
-            core.abortNarrow();
-            return e;
+        var narrow = try hy4_plan.beginJoined(m, segs[0..ctxs.len]);
+        defer narrow.deinit();
+        const out = blk: {
+            const scope = try GemmScope.begin();
+            defer scope.end();
+            if (xfm.expert_stream) |engine| engine.beginForward();
+            const joined = blk_j: {
+                defer if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
+                break :blk_j try m.extendRows(segs[0..ctxs.len]);
+            };
+            defer _ = mlx.mlx_array_free(joined);
+            break :blk try rowsIntoRequests(allocator, joined, segs[0..ctxs.len], m.logits_rows, xfm.s);
         };
-        if (xfm.expert_stream) |engine| engine.beginForward();
-        const joined = m.extendRows(segs[0..ctxs.len]) catch |e| {
-            if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
-            scope.end();
-            core.abortNarrow();
-            return e;
-        };
-        if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
-        const out = rowsIntoRequests(allocator, joined, segs[0..ctxs.len], m.logits_rows, xfm.s) catch |e| {
-            _ = mlx.mlx_array_free(joined);
-            scope.end();
-            core.abortNarrow();
-            return e;
-        };
-        _ = mlx.mlx_array_free(joined);
-        scope.end();
-        try @import("hy4_plan.zig").endJoined(m, segs[0..ctxs.len]);
+        errdefer {
+            for (out) |a| _ = mlx.mlx_array_free(a);
+            allocator.free(out);
+        }
+        try hy4_plan.endJoined(&narrow, segs[0..ctxs.len]);
         if (observe_plain_gate) {
             try mlx.check(mlx.mlx_array_eval(out[out.len - 1]));
             const ms: f64 = @as(f64, @floatFromInt(plain_timer.read())) / 1e6;

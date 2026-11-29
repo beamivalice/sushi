@@ -3220,4 +3220,19 @@ test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both releas
     defer sample_plan.fail(&xfm);
     try testing.expect(!core.arenaLeaseHeld());
     try sample_plan.end(&xfm);
+
+    // 3. `glueBegin` releases a held tail lease and `glueEnd` failure disarms `glue_guard` so `glueAbort` does not double-abort.
+    const qwen4_arch = @import("arch.zig");
+    var ex3 = try qwen4_plan.beginExec(&xfm, true);
+    try qwen4_plan.endExec(&ex3);
+    try testing.expect(core.arenaLeaseHeld());
+    try testing.expect(try qwen4_arch.glueBegin(&xfm));
+    try testing.expect(!core.arenaLeaseHeld());
+    try testing.expect(plans.glue_guard.active);
+    var escaped = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(escaped);
+    try mlx.check(mlx.engine.freshArray(&escaped, &[_]c_int{4}, .float32));
+    try testing.expectError(error.PlanEscape, qwen4_arch.glueEnd(&xfm));
+    try testing.expect(!plans.glue_guard.active);
+    qwen4_arch.glueAbort(&xfm); // idempotent no-op after glueEnd failure
 }

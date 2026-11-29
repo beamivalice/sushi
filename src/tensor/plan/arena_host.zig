@@ -186,7 +186,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         pub fn beginWide(self: *const Self) !WideGuard {
             if (Plan.session.mode != .off) {
                 try Core.beginWide();
-                unreachable;
+                return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
             try self.acquireAliasLease();
             errdefer self.releaseAliasLease() catch {};
@@ -199,7 +199,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         pub fn beginNarrow(self: *const Self) !NarrowGuard {
             if (Plan.session.mode != .off) {
                 try Core.beginNarrow();
-                unreachable;
+                return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
             try self.releaseAliasLease();
             try Core.beginNarrow();

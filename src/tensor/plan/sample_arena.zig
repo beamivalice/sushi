@@ -53,6 +53,7 @@ pub const State = struct {
 
     pub fn deinit(st: *State) void {
         freeTokens(&st.tokens);
+        st.planned = false;
     }
 };
 

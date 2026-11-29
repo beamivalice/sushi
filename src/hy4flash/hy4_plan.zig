@@ -699,7 +699,7 @@ pub fn runDraftBatch(
     try narrow.finish();
 }
 
-pub fn beginJoined(m: *Model, segs: []const Model.Seg) !void {
+pub fn beginJoined(m: *Model, segs: []const Model.Seg) !ArenaHost.NarrowGuard {
     const p = m.plans orelse return error.Hy4ModelMissing;
     for (segs) |sg| if (!std.meta.eql(sg.request.kv, p.kv)) {
         log.err("[plan] a joined tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
@@ -709,11 +709,11 @@ pub fn beginJoined(m: *Model, segs: []const Model.Seg) !void {
         log.err("[plan] a joined tick of {d} rows: the load plans joined ticks up to {d}\n", .{ segs.len, p.joined });
         return error.Hy4RowsWidth;
     }
-    _ = try p.host.beginNarrow();
+    return p.host.beginNarrow();
 }
 
-pub fn endJoined(_: *Model, segs: []const Model.Seg) !void {
-    core.endNarrow() catch |e| {
+pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const Model.Seg) !void {
+    guard.finish() catch |e| {
         for (segs) |sg| sg.request.reset();
         return e;
     };
@@ -790,12 +790,9 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     return @min(drafts, @min(max_w - 1, by_batch - 1));
 }
 
-pub fn beginJoinedGroups(m: *Model) !void {
-    if (m.plans) |p| {
-        _ = try p.host.beginNarrow();
-    } else {
-        try core.beginNarrow();
-    }
+pub fn beginJoinedGroups(m: *Model) !ArenaHost.NarrowGuard {
+    const p = m.plans orelse return error.Hy4ModelMissing;
+    return p.host.beginNarrow();
 }
 
 /// Distinct valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
@@ -814,8 +811,8 @@ pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usiz
     return out[0..n];
 }
 
-pub fn endJoinedGroups(_: *Model, groups: []const Model.Group) !void {
-    core.endNarrow() catch |e| {
+pub fn endJoinedGroups(guard: *ArenaHost.NarrowGuard, groups: []const Model.Group) !void {
+    guard.finish() catch |e| {
         for (groups) |g| g.request.reset();
         return e;
     };
