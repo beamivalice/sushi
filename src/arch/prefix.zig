@@ -349,6 +349,70 @@ pub fn setDiskGrownSpec(allocator: std.mem.Allocator, config: *const model.Model
     }
 }
 
+/// Prefix-cache policy resolved once from an arch's compile-time facts and prefix hooks (`model_load.attachPrefixCache`).
+pub const Traits = struct {
+    disk_cp_thin: trunk.ThinPolicy,
+    ram_cp_thin: trunk.ThinPolicy,
+    disk_ssm_max_per_entry: u32,
+    qsa_history_required: bool,
+    holds_off_grid_points: bool,
+};
+
+pub fn traits(config: *const model.ModelConfig, ram_enabled: bool) Traits {
+    const arch_config = @import("config.zig");
+    const state_beside_kv = arch_config.fact(config, "state_beside_kv");
+    const long_ctx = config.longCtxGated();
+    return .{
+        .disk_cp_thin = if (long_ctx or !ram_enabled or state_beside_kv) .min_span_recency else .oldest,
+        .ram_cp_thin = if (long_ctx or state_beside_kv) .min_span_recency else .min_span,
+        .disk_ssm_max_per_entry = if (diskCheckpointCap(config)) |cap|
+            cap
+        else if (arch_config.fact(config, "kda_state") or long_ctx or !ram_enabled)
+            kv_disk_cache.SSM_DISK_MAX_PER_ENTRY
+        else
+            kv_disk_cache.SSM_DISK_MAX_PER_ENTRY_LEGACY,
+        .qsa_history_required = config.indexer_budget != 0 and !arch_config.fact(config, "latent_kv"),
+        .holds_off_grid_points = holdsOffGridPoints(config),
+    };
+}
+
+comptime {
+    const arch_config = @import("config.zig");
+    for (tags) |t| {
+        const Mod = registry.Mod(t);
+        const Pref = Mod.prefix;
+        const owns_state = @hasDecl(Pref, "State");
+        const owns_rows = @hasDecl(Pref, "Rows");
+        const has_grown_spec = @hasDecl(Pref, "setDiskGrownSpec");
+        const facts = if (@hasDecl(Mod, "config_facts")) Mod.config_facts else arch_config.Facts{};
+
+        if (owns_state) {
+            for (.{ "reset", "restoreDisk", "restoreEntry", "stateDigest" }) |hook| {
+                if (!@hasDecl(Pref, hook)) @compileError(@tagName(t) ++ " declares prefix.State without " ++ hook);
+            }
+        }
+        if (owns_rows) {
+            for (.{ "keepThrough", "persistRows" }) |hook| {
+                if (!@hasDecl(Pref, hook)) @compileError(@tagName(t) ++ " declares prefix.Rows without " ++ hook);
+            }
+        }
+        // Every arch with grown-row restore points (`State` + `setDiskGrownSpec`) keeps its state beside KVCache
+        // and needs a >= 64 SSD checkpoint cap for 8192-token grids out to 1M context.
+        if (owns_state and has_grown_spec) {
+            if (!facts.state_beside_kv)
+                @compileError(@tagName(t) ++ " declares State + setDiskGrownSpec without config_facts.state_beside_kv = true");
+            if (!@hasDecl(Pref, "disk_checkpoint_cap") or Pref.disk_checkpoint_cap < 64)
+                @compileError(@tagName(t) ++ " declares State + setDiskGrownSpec without prefix.disk_checkpoint_cap >= 64");
+        }
+        // Any arch whose RAM points hold no state must be SSD-first capable so `--prefix-cache-mem > 0`
+        // cannot silently turn off SSD-first write-through on it.
+        if (@hasDecl(Pref, "ramHoldsNoState")) {
+            if (!(facts.ssd_first_capable or facts.long_ctx_gated))
+                @compileError(@tagName(t) ++ " declares prefix.ramHoldsNoState without ssd_first_capable or long_ctx_gated");
+        }
+    }
+}
+
 // The hooks below serve the archs whose prefill checkpoints a slot request (`captureRequest`); every call sits behind
 // a request `prefillRequest` returned, so a build with no such arch never reaches one.
 fn requestHook(comptime name: []const u8, comptime R: type, args: anytype) R {

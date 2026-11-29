@@ -277,7 +277,10 @@ pub const Live = struct {
             freePoint(allocator, &p);
         }
         if (self.points.items.len >= live_point_cap) {
-            var p = self.points.orderedRemove(0);
+            // While a rollback is open, keep the rollback anchor at index 0 so a cancel/retry or handover
+            // still has the point we rolled back to; evict the shallowest post-rollback point instead.
+            const evict_idx: usize = if (self.open and self.points.items.len > 1 and self.points.items[0].pos == self.base) 1 else 0;
+            var p = self.points.orderedRemove(evict_idx);
             freePoint(allocator, &p);
         }
         const slots = try allocator.alloc(model.Slot, n_slots);
@@ -734,6 +737,7 @@ pub fn restoreDisk(
 pub fn restoreEntry(self: *pc.HotPrefixCache, m: State, e: *pc.Entry, restore_cap: usize, prompt_ids: []const u32) !usize {
     const cps = e.ssm_checkpoints orelse return 0;
     const cp = pc.HotPrefixCache.highestCheckpointAtOrBelow(cps, restore_cap) orelse return 0;
+    if (cp.isReleased() or cp.pos > prompt_ids.len) return 0;
     try restore(m, cp, prompt_ids);
     const handled = Handled.begin();
     restoredAt(m, cp.pos);
@@ -760,10 +764,11 @@ const Handled = struct {
 /// is written: the points stay for the commit and are kept live, so the next turn rolls back to them as above it.
 /// `held` names the phase that waited on the writer, for the log.
 pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, held: []const u8) void {
-    writeThroughChain(self, m, cache, prompt, has_tools, media, self.takeMediaChain(), cps, held);
+    const meta = self.takeCommitMeta();
+    writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, held);
 }
 
-fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, cps: []SSMCheckpoint, held: []const u8) void {
+fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []SSMCheckpoint, held: []const u8) void {
     const s = dsv41_model.stateStream(m);
     if (self.disk == null) return;
     const handled = Handled.begin();
@@ -784,11 +789,9 @@ fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *tr
     // the last segment in its own file. At one row such a point stays live, and reaches the tier at the handover.
     if (!m.serves_rows) {
         keepLive(self, m, cps);
-        _ = live_points.releaseOffGrid(&self.disk.?, cps);
+        if (!live_points.releaseOffGrid(&self.disk.?, cps)) return;
     }
     var sw = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
-    const restored = self.commit_restored;
-    self.commit_restored = null;
     const w = live_points.write(self, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, restoredBase(self, m), s);
     if (w.id) |id| live_points.markOnDisk(liveOf(self).points.items, &self.disk.?, id);
     // The prefill waits here while the writer's bounded buffer is full: the stall a slow SSD costs.
@@ -818,10 +821,10 @@ fn keepLive(self: *pc.HotPrefixCache, m: *model.Model, cps: []SSMCheckpoint) voi
 /// The request's state at `tokens.len`, which must be where the model stands, as one restore point straight to the
 /// SSD tier: shared rows, staged and released before the next forward appends.
 pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCache, m: *dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp) !void {
-    const chain = self.takeMediaChain();
+    const meta = self.takeCommitMeta();
     var cps = [1]SSMCheckpoint{try captureShared(self.allocator, m, tokens.len)};
     defer cps[0].deinit(self.allocator);
-    writeThroughChain(self, m, cache, tokens, has_tools, media, chain, &cps, "decode");
+    writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, "decode");
 }
 
 /// A finished request's state stands right behind `pos`, the reply the next prompt repeats: one more point of the
@@ -849,7 +852,7 @@ pub fn keepEndPointDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, pos: u
 /// The request over `m`'s state finished with `tokens`: the points it kept are what the next prompt may roll back to.
 /// True when the record holds points that are not on SSD.
 pub fn publishLiveDsv41(self: *pc.HotPrefixCache, m: *const dsv41_model.Model, tokens: []const u32, has_tools: bool, media: pc.MediaStamp, quant: kv_quant.KVQuantConfig) !bool {
-    const chain = self.takeMediaChain();
+    const chain = self.takeCommitMeta().media_chain;
     try liveOf(self).publishWithChain(self.allocator, m, tokens, has_tools, media.key, media.start, chain);
     liveOf(self).quant = quant;
     return liveOf(self).unflushed(if (self.disk) |*d| d else null);
@@ -1027,4 +1030,34 @@ pub const checkpoint_cap: u32 = 4;
 
 pub fn checkpointMax(global: u32) u32 {
     return if (global == 0) checkpoint_cap else @min(global, checkpoint_cap);
+}
+
+test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeThroughDsv41 consumes commit metadata on early return" {
+    const a = testing.allocator;
+    var live: Live = .{};
+    defer live.deinit(a);
+    live.open = true;
+    live.base = 100;
+    for (0..live_point_cap) |i| {
+        const slots = try a.alloc(model.Slot, 0);
+        try live.points.append(a, .{ .pos = 100 + i * 100, .slots = slots });
+    }
+    const next_slots = try live.preparePointSlot(a, 0, 100 + @as(usize, live_point_cap) * 100);
+    try live.points.append(a, .{ .pos = 100 + @as(usize, live_point_cap) * 100, .slots = next_slots });
+    // Anchor at pos=100 must remain at index 0; pos=200 (the shallowest post-rollback point) was evicted instead.
+    try testing.expectEqual(@as(usize, 100), live.points.items[0].pos);
+    try testing.expectEqual(@as(usize, 300), live.points.items[1].pos);
+
+    var hc = pc.HotPrefixCache.init(a, 2);
+    defer hc.deinit();
+    const chain = [_]pc.MediaSpan{.{ .start = 8, .key = 0xABCD }};
+    hc.commit_restored = .{ .id = 7, .rows = 128 };
+    hc.commit_media_chain = &chain;
+    var dummy_model: model.Model = undefined;
+    dummy_model.s = mlx.gpuStream();
+    var dummy_cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
+    // hc.disk == null -> early return, yet commit_restored and commit_media_chain must both be cleared.
+    writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, "test");
+    try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
+    try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
 }

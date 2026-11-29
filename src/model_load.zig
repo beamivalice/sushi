@@ -2536,14 +2536,6 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     }
     var spec_failed = false;
     if (disk_tier) |*tier| {
-        tier.cp_thin =
-            if (config.longCtxGated() or !ram_prefix_cache or arch_config.fact(config, "state_beside_kv")) .min_span_recency else .oldest;
-        tier.ssm_max_per_entry = if (prefix_arch.diskCheckpointCap(config)) |cap|
-            cap
-        else if (arch_config.fact(config, "kda_state") or config.longCtxGated() or !ram_prefix_cache)
-            kv_disk_cache.SSM_DISK_MAX_PER_ENTRY
-        else
-            kv_disk_cache.SSM_DISK_MAX_PER_ENTRY_LEGACY;
         prefix_arch.setDiskGrownSpec(allocator, config, tier) catch |err| {
             log.atLevel(failed, "[disk-cache] init failed: {s} — persistence off for this model\n", .{@errorName(err)});
             tier.deinit();
@@ -2554,10 +2546,17 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     if (mode == .rearm and disk_tier == null) return;
     config.prefix_cache_disk_declined = disk_bytes > 0 and disk_tier == null;
     const disk_prefix_cache = disk_tier != null;
-    if (cache_applies and ram_prefix_cache and !disk_prefix_cache) if (xfm) |x| if (prefix_arch.ramHoldsNoState(x)) {
-        log.info("[prefix-cache] {s} restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries\n", .{config.model_type});
+    if (cache_applies and ram_prefix_cache) if (xfm) |x| if (prefix_arch.ramHoldsNoState(x)) {
+        if (!disk_prefix_cache) {
+            log.info("[prefix-cache] {s} restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries\n", .{config.model_type});
+        }
         ram_prefix_cache = false;
     };
+    const traits = prefix_arch.traits(config, ram_prefix_cache);
+    if (disk_tier) |*tier| {
+        tier.cp_thin = traits.disk_cp_thin;
+        tier.ssm_max_per_entry = traits.disk_ssm_max_per_entry;
+    }
     if (cache_applies and (ram_prefix_cache or disk_prefix_cache)) {
         if (entry.prefix_cache == null) {
             // The weights are resident here, so the resolver's active-memory read
@@ -2576,12 +2575,25 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
                 if (ram_prefix_cache) config.max_concurrent else 0,
                 clamped_prefix_mem,
             );
-            entry.prefix_cache.?.qsa_history_required = config.indexer_budget != 0 and !arch_config.fact(config, "latent_kv");
+            entry.prefix_cache.?.qsa_history_required = traits.qsa_history_required;
             // Checkpoint-retention arch gate, mirrored once: `HotPrefixCache`/`DiskTier` never
             // see a ModelConfig. The ungated value names the previous behaviour at each site.
-            entry.prefix_cache.?.cp_thin = if (config.longCtxGated() or arch_config.fact(config, "state_beside_kv")) .min_span_recency else .min_span;
+            entry.prefix_cache.?.cp_thin = traits.ram_cp_thin;
             entry.prefix_cache.?.ssd_idle_mem = ssd_idle_mem;
-            entry.prefix_cache.?.hybrid = has_ssm_layers or arch_config.fact(config, "state_beside_kv");
+        } else if (ram_prefix_cache and mode == .rearm) {
+            // The RAM cache was built while the SSD tier was declined (so `ssd_idle_mem` resolved to 0 under
+            // non-SSD-first semantics). Re-resolve now that `prefix_cache_disk_declined` is cleared so SSD-first
+            // `spillIdleEntries` keeps the configured `--prefix-cache-mem` idle allowance.
+            const hc = &entry.prefix_cache.?;
+            var ssd_idle_mem: u64 = 0;
+            const budget = if (p.mem_resolver) |resolve|
+                resolve(config, p.mem_bytes, .{ .exclude_bytes = hc.residentBytes(), .quiet = true }, &ssd_idle_mem)
+            else
+                p.mem_bytes;
+            hc.setBudget(budget);
+            hc.ssd_idle_mem = ssd_idle_mem;
+            hc.qsa_history_required = traits.qsa_history_required;
+            hc.cp_thin = traits.ram_cp_thin;
         }
         if (ram_prefix_cache) entry.prefix_cache.?.setMaxEntries(config.max_concurrent);
         if (disk_tier) |tier| {
@@ -2605,7 +2617,7 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         }
         if (entry.prefix_cache.?.ssd_first) {
             entry.prefix_cache.?.disk.?.ssd_first = true;
-            if (prefix_arch.holdsOffGridPoints(config))
+            if (traits.holds_off_grid_points)
                 entry.prefix_cache.?.disk.?.hold_stride = ssdHoldStride(config, p.ssm_checkpoint_stride);
             // Startup sweep of strays + root-wide LRU across sibling fingerprints.
             entry.prefix_cache.?.disk.?.sweepSiblings();
@@ -4480,6 +4492,56 @@ test "rearmDiskTier: a RAM cache the load built keeps its object and entries whe
     try testing.expect(before.ram_enabled);
     try testing.expect(before.disk != null);
     try testing.expectEqual(prefix_cache_mod.ssdFirstActive(&f.config, true, true), before.ssd_first);
+}
+
+test "rearmDiskTier: re-resolves ssd_idle_mem when SSD-first arms onto an existing RAM cache" {
+    const saved = bills.diskAsk();
+    defer server_state.setDiskAsk(saved.bytes, saved.source);
+    const Resolver = struct {
+        fn resolve(cfg: *model_mod.ModelConfig, asked: u64, _: BudgetRevise, ssd_idle_out: *u64) u64 {
+            // Mirror production `resolvePrefixCacheMem`: idle allowance is only nonzero once SSD is active.
+            ssd_idle_out.* = if (cfg.prefix_cache_disk_declined) 0 else asked;
+            return asked;
+        }
+    };
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    if (@import("arch/registry.zig").ofModelType("hy_v4_flash") != null) {
+        f.config.model_type = "hy_v4_flash";
+    }
+    server_state.setDiskAsk(1 << 30, .default);
+    var s = AttachFixture.settings(true);
+    s.mem_bytes = 256 << 20;
+    s.mem_resolver = Resolver.resolve;
+    s.disk_resolver = RoomProbe.refuse;
+    s.ssm_checkpoint_stride = 256;
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
+    try testing.expect(f.config.prefix_cache_disk_declined);
+    try testing.expectEqual(@as(u64, 0), f.entry.prefix_cache.?.ssd_idle_mem);
+
+    RoomProbe.free = disk_placement.DISK_FREE_RESERVE + (8 << 30);
+    s.disk_resolver = null;
+    s.space_probe = RoomProbe.probe;
+    try testing.expect(rearmDiskTier(testing.allocator, testing.io, f.entry, s, "test"));
+    try testing.expect(!f.config.prefix_cache_disk_declined);
+    try testing.expectEqual(@as(u64, 256 << 20), f.entry.prefix_cache.?.ssd_idle_mem);
+}
+
+test "attachPrefixCache: hy4flash keeps disk_checkpoint_cap 160, min_span_recency, and ssd_first under --prefix-cache-mem > 0" {
+    if (@import("arch/registry.zig").ofModelType("hy_v4_flash") == null) return error.SkipZigTest;
+    var f: AttachFixture = undefined;
+    try f.init();
+    defer f.deinit();
+    f.config.model_type = "hy_v4_flash";
+    var s = AttachFixture.settings(true);
+    s.ssm_checkpoint_stride = 256;
+    attachPrefixCache(testing.allocator, testing.io, f.entry, s, 1 << 30, .load);
+    const hc = &f.entry.prefix_cache.?;
+    try testing.expect(hc.ssd_first);
+    try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.cp_thin);
+    try testing.expectEqual(trunk.ThinPolicy.min_span_recency, hc.disk.?.cp_thin);
+    try testing.expectEqual(@as(usize, 160), hc.disk.?.ssm_max_per_entry);
 }
 
 // ── Bill pins ──
