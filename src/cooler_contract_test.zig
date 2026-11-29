@@ -871,6 +871,11 @@ pub const Served = struct {
         self.tmp.cleanup();
     }
 
+    /// The asks the closed pool has counted (`core.Stats.closed_asks`): a served request leaves this as it found it.
+    pub fn refusedAsks() u64 {
+        return @import("tensor/core.zig").stats().closed_asks;
+    }
+
     /// One greedy request through the scheduler's slot path (submit, `runPrefill`, decode ticks, the finish that
     /// commits), its writes to the tier drained; the tokens it said, and whether it restored from SSD and how far.
     pub fn request(self: *Served, prompt: []const u32, n: u32, restored: *u32) !std.ArrayList(u32) {
@@ -882,6 +887,7 @@ pub const Served = struct {
     pub fn requestWith(self: *Served, prompt: []const u32, n: u32, sampling: @import("sampler.zig").SamplingParams, mtp: bool, restored: *u32) !std.ArrayList(u32) {
         const a = testing.allocator;
         const sch = &self.sch;
+        const refused = refusedAsks();
         const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(self.entry.handle.?), true, null) else null;
         const slot = try sch.submit(.{ .model = self.entry, .prompt_ids = prompt, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = mtp, .mtp = head });
         defer {
@@ -912,6 +918,8 @@ pub const Served = struct {
         hc.flushPendingDisk(arch_handle.trunk(self.entry.handle.?).s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+        // Past the seal every ask of the pool is planned: the request, its finish and its commit made none it refused.
+        try testing.expectEqual(refused, refusedAsks());
         return got;
     }
 

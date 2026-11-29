@@ -15,6 +15,7 @@ const eachQwenServed = contract.eachQwenServed;
 const firstAsks = contract.firstAsks;
 const qwenTinyServed = contract.qwenTinyServed;
 const inUsePeak = contract.inUsePeak;
+const replyEndTurn = @import("cooler_restore_test.zig").replyEndTurn;
 const PartialShare = @import("cooler_restore_test.zig").PartialShare;
 const fitsOnlyTaken = @import("cooler_restore_test.zig").fitsOnlyTaken;
 const heldPrompt = @import("cooler_restore_test.zig").heldPrompt;
@@ -1110,4 +1111,55 @@ fn rewindPastHeld(ld: *Load, dir: []const u8, ids: []const u32, reused: *u32) !s
     const back = try sv.request(rewind.items, 16, &f);
     reused.* = sv.reused;
     return back;
+}
+
+test "cooler contract: a Qwen turn that ends beside another row, on a joined plain tick or with its end token left pending by a grouped round, leaves its reply-end restore point, and its next turn restores there and says what the row went on to say" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(Q, dir);
+            const depth_bounds = @import("mtp_depth_bounds.zig");
+            const saved = depth_bounds.active;
+            defer depth_bounds.active = saved;
+            // The planner reads the load's cost table, which the cells before this one filled: each arm starts on an
+            // empty one, so what it decodes on is its own.
+            const table = &ld.xfm.spec.mtp_group_cost;
+            const kept = table.*;
+            defer table.* = kept;
+            var bufs: [2][700]u32 = undefined;
+            for (&bufs, 0..) |*b, r| for (b, 0..) |*t, i| {
+                t.* = ids[(i * (r + 3) + 5 * r + 1) % ids.len];
+            };
+            // Rows under the 96 tokens a calibration round needs decode on plain joined ticks; a pinned depth drafts
+            // every round.
+            for ([_]?u32{ null, 2 }) |pin| {
+                depth_bounds.active = if (pin) |d| .{ .min = d, .max = d } else .{};
+                table.* = .{};
+                const r = try replyEndTurn(ld, dir, &.{ .{ .prompt = bufs[0][0..600], .max = 48 }, .{ .prompt = bufs[1][0..640], .max = 48 } }, 12, true);
+                errdefer std.debug.print("cooler contract: pinned depth {?d}: a reply ending at {d}, the head's history at {d}; planner plain/prime/spec {any}\n", .{ pin, r.end, r.head_at, r.planner });
+                // Each arm decodes as it says: no round on the plain arm, whose head grows no history; rounds on the
+                // pinned one, whose head reaches the reply end.
+                try testing.expectEqual(pin == null, r.planner[2] == 0);
+                if (pin != null) try testing.expectEqual(r.end, r.head_at);
+            }
+        }
+    }.run);
+}
+
+test "cooler contract: a speculative Qwen turn that ends on its end-of-turn token asks the closed pool nothing at its commit, and its head's history reaches the reply end" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const ld = try heldLoad(Q, dir);
+            const depth_bounds = @import("mtp_depth_bounds.zig");
+            const saved = depth_bounds.active;
+            defer depth_bounds.active = saved;
+            // A pinned depth: every tick is a round, so the turn ends on one.
+            depth_bounds.active = .{ .min = 2, .max = 2 };
+            var prompt: [600]u32 = undefined;
+            for (&prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+            const r = try replyEndTurn(ld, dir, &.{.{ .prompt = &prompt, .max = 48 }}, 12, true);
+            errdefer std.debug.print("cooler contract: a reply ending at {d}, the head's history at {d}\n", .{ r.end, r.head_at });
+            // Through the row that reads the end-of-turn token: a restore at the point adopts the head whole.
+            try testing.expectEqual(r.end, r.head_at);
+        }
+    }.run);
 }

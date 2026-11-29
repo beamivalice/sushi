@@ -1194,7 +1194,7 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
         const round = (try sw.nextMtp(a)) orelse return error.MtpRoundDeclined;
         a.free(round.tokens);
     }
-    errdefer std.debug.print("[decode-end] switched: next {d} off {d} generated {d} round_end {?d} stop {?d}\n", .{ sw.next_token_id, switched.off, sw.generated_ids.items.len, sw.spec_round_end, sw.stop_token });
+    errdefer std.debug.print("[decode-end] switched: next {d} off {d} generated {d} round_end {?d} stop {?d}\n", .{ sw.next_token_id, switched.off, sw.generated_ids.items.len, sw.trunk_stands_at, sw.stop_token });
     sw.spec_disabled_runtime = true;
     sw.spec_disable_reason = .max_ctx;
     try testing.expect(try sw.nextMtp(a) == null);
@@ -1212,7 +1212,7 @@ test "qwen4 decode-end point: an MTP finish hands over the state behind the repl
     }
     sg.spec_disabled_runtime = true;
     sg.spec_disable_reason = .max_ctx;
-    errdefer std.debug.print("[decode-end] serial: off {d} generated {d} round_end {?d} stop {?d}\n", .{ serial.off, sg.generated_ids.items.len, sg.spec_round_end, sg.stop_token });
+    errdefer std.debug.print("[decode-end] serial: off {d} generated {d} round_end {?d} stop {?d}\n", .{ serial.off, sg.generated_ids.items.len, sg.trunk_stands_at, sg.stop_token });
     while (try sg.nextMtp(a)) |round| a.free(round.tokens);
     try testing.expectEqualSlices(u32, reference[0..at], sg.generated_ids.items);
     const serial_kept = sg.ssm_checkpoints.items.len;

@@ -488,7 +488,8 @@ pub const Generator = struct {
     completion_tokens: u32,
     finish_reason: []const u8,
     done: bool,
-    /// The EOS (or pad) that ended generation, when one did; never part of `generated_ids`' accounting.
+    /// The EOS (or pad) that ended generation, when one did; never part of `generated_ids`' accounting. The one record
+    /// of it: `endTurnOn` and `rowStop` write it, and the slot reads it (`Slot.stopToken`).
     stop_token: ?u32 = null,
     eos_token_ids: []const u32,
     generated_ids: std.ArrayList(u32),
@@ -590,8 +591,10 @@ pub const Generator = struct {
     /// Armed by the scheduler for a request whose MTP head keeps a recurrent trunk's restore points: the round that carries
     /// an end-of-turn token ends before it, and a natural finish hands the state to the commit (`handOverEndPoint`).
     end_point_armed: bool = false,
-    /// The absolute position the last speculative round left the state at.
-    spec_round_end: ?usize = null,
+    /// The absolute position the trunk stood at when a path last left it right behind the committed tokens, the next
+    /// token sampled and not forwarded: an MTP round's end, a joined plain tick's end. Serial decode forwards the token
+    /// it samples and leaves this behind.
+    trunk_stands_at: ?usize = null,
     /// A constrained drafter-round request: `next_token_id` is sampled under the grammar but not yet emitted or in the
     /// cache, and `pending` is null. Serial decode (`next`) emits it first.
     drafter_pending: bool = false,
@@ -3081,11 +3084,18 @@ pub const Generator = struct {
     /// further. The MTP head's pending history is appended first so it reaches the point; a head that cannot is left
     /// short and the restore starts it blind, never the trunk.
     pub fn handOverEndPoint(self: *Generator, pos: usize, head_token: ?u32) mtp_plan.EndPoint {
-        if (!mtp_plan.endPointStands(self.spec_round_end, self.ctx.moe_seq_offset.*, pos)) return .serial_finish;
-        if (self.thoughtStateInGroup()) return .grouped;
+        if (!mtp_plan.endPointStands(self.trunk_stands_at, self.ctx.moe_seq_offset.*, pos)) return .serial_finish;
         const a = self.ssm_checkpoint_alloc orelse return .failed;
         const entries = self.ctx.ssm_entries orelse return .failed;
-        self.completeMtpHistory(pos, head_token);
+        // A joined tick keeps the row's recurrent state in its group's merged arrays. The row leaves the group at its
+        // finish either way: here its state goes back to its own entries, which the point takes.
+        arch_state.releaseGroup(self.xfm, &self.ctx) catch |err| {
+            log.warn("[prefix] decode-end restore point at {d} not taken: leaving the group failed: {s}\n", .{ pos, mlx.settledErrorName(err) });
+            return .failed;
+        };
+        // A release that left the state in the group would hand over what the entries held before it.
+        if (self.thoughtStateInGroup()) return .failed;
+        self.completeMtpHistory(a, pos, head_token);
         var cp = trunk.handOverSsmCheckpoint(a, entries, pos, self.xfm.s) catch |err| {
             log.warn("[prefix] decode-end restore point at {d} not taken: {s}\n", .{ pos, @errorName(err) });
             return .failed;
@@ -3100,12 +3110,12 @@ pub const Generator = struct {
 
     /// A restore at `pos` adopts head rows through the one that reads the token AT `pos`: the end-of-turn token,
     /// which the next prompt repeats only when it is `head_token`. Without that row the head restores blind.
-    fn completeMtpHistory(self: *Generator, pos: usize, head_token: ?u32) void {
+    fn completeMtpHistory(self: *Generator, allocator: std.mem.Allocator, pos: usize, head_token: ?u32) void {
         const mc = if (self.mtp_cache) |*m| m else return;
         if (self.mtpModuleHeadReleased() or !self.has_last_hidden or self.mtp_pre_draft != null) return;
         mc.activate();
         self.mtpApplyStash() catch |err| {
-            log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{@errorName(err)});
+            log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{mlx.settledErrorName(err)});
             return;
         };
         // The commit snapshots the head's KV: realize the lazy appends while their inputs live.
@@ -3113,22 +3123,10 @@ pub const Generator = struct {
         const token = head_token orelse return;
         const rows = self.mtpCommittedHistoryLen();
         if (token != self.next_token_id or self.mtp_position_base + rows + 1 != pos) return;
-        const id: i32 = @intCast(token);
-        var hidden = mlx.mlx_array_new();
-        if (mlx.mlx_array_set(&hidden, self.last_hidden) != 0) return;
-        const ids = mlx.newData(&id, &[_]c_int{1}, .int32) catch {
-            _ = mlx.mlx_array_free(hidden);
-            return;
-        };
-        self.mtp_hist_stash = .{
-            .ids = ids,
-            .hidden = hidden,
-            .n = 1,
-            .off0 = rows,
-        };
-        self.mtp_hist_stash.?.host_ids[0] = token;
-        self.mtpApplyStash() catch |err| {
-            log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{@errorName(err)});
+        // The row's token is one host id: the head's own append writes it into the ids the load planned, so the commit
+        // asks the pool for nothing.
+        self.mtp.?.appendHistory(self.xfm, mc, &.{token}, self.last_hidden, @intCast(rows), self.mtpMropeContext(), allocator) catch |err| {
+            log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{mlx.settledErrorName(err)});
         };
     }
 
@@ -3319,6 +3317,7 @@ pub const Generator = struct {
     pub const mtpPlanInBounds = mtp_policy.mtpPlanInBounds;
     pub const mtpPlannerMode = mtp_policy.mtpPlannerMode;
     pub const mtpPlannerObserve = mtp_policy.mtpPlannerObserve;
+    pub const mtpPlannerProbeRecorded = mtp_policy.mtpPlannerProbeRecorded;
     pub const mtpRegimeExplorePeriod = mtp_policy.mtpRegimeExplorePeriod;
     pub const mtpRegimeForce = mtp_policy.mtpRegimeForce;
     pub const mtpRegimeForceAt = mtp_policy.mtpRegimeForceAt;
@@ -3645,9 +3644,7 @@ pub const Generator = struct {
                     },
                     .activated => unreachable, // the reasoning phase always needs its close delimiter
                     .refused => {
-                        self.done = true;
-                        self.finish_reason = "stop";
-                        self.stop_token = token;
+                        self.endTurnOn(token);
                         return null;
                     },
                 }
@@ -3665,9 +3662,7 @@ pub const Generator = struct {
                     },
                     .activated => unreachable,
                     .refused => {
-                        self.done = true;
-                        self.finish_reason = "stop";
-                        self.stop_token = token;
+                        self.endTurnOn(token);
                         return null;
                     },
                 }
@@ -3756,18 +3751,14 @@ pub const Generator = struct {
         // path does if one is sampled anyway.
         for (self.eos_token_ids) |eos_id| {
             if (token == eos_id and constraint.pstate.phase != .header) {
-                self.done = true;
-                self.finish_reason = "stop";
-                self.stop_token = token;
+                self.endTurnOn(token);
                 return null;
             }
         }
         if (token == 0) {
             self.consecutive_pad += 1;
             if (self.consecutive_pad >= 3) {
-                self.done = true;
-                self.finish_reason = "stop";
-                self.stop_token = token;
+                self.endTurnOn(token);
                 return null;
             }
         } else {
@@ -3909,9 +3900,7 @@ pub const Generator = struct {
         for (self.eos_token_ids) |eos_id| {
             if (token == eos_id) {
                 if (next_logits) |nl| _ = mlx.mlx_array_free(nl);
-                self.done = true;
-                self.finish_reason = "stop";
-                self.stop_token = token;
+                self.endTurnOn(token);
                 return null;
             }
         }
@@ -3919,9 +3908,7 @@ pub const Generator = struct {
             self.consecutive_pad += 1;
             if (self.consecutive_pad >= 3) {
                 if (next_logits) |nl| _ = mlx.mlx_array_free(nl);
-                self.done = true;
-                self.finish_reason = "stop";
-                self.stop_token = token;
+                self.endTurnOn(token);
                 return null;
             }
         } else {
@@ -3988,21 +3975,33 @@ pub const Generator = struct {
     pub fn checkDispatchStop(self: *Generator) !bool {
         if (self.checkBudgetStop()) return true;
         if (isEosId(self.next_token_id, self.eos_token_ids)) {
-            self.done = true;
-            self.finish_reason = "stop";
-            self.stop_token = self.next_token_id;
+            self.endTurnOn(self.next_token_id);
             return true;
         }
         return false;
+    }
+
+    /// Ends the turn on `token`, the end-of-turn id or the pad that closed a run: never forwarded, published or
+    /// counted. With `rowStop`, the only writers of `stop_token`.
+    pub fn endTurnOn(self: *Generator, token: u32) void {
+        self.done = true;
+        self.finish_reason = "stop";
+        self.stop_token = token;
+    }
+
+    /// Does `token`, sampled by a tick the scheduler publishes, end this row's turn? An end-of-turn id is recorded as
+    /// the stop; the caller finishes the slot. A pad run is the generator's own count (`checkStop`).
+    pub fn rowStop(self: *Generator, token: u32) bool {
+        if (!isEosId(token, self.eos_token_ids)) return false;
+        self.stop_token = token;
+        return true;
     }
 
     /// Check all stop conditions. Returns true if generation should stop.
     pub fn checkStop(self: *Generator) !bool {
         if (self.checkBudgetStop()) return true;
         if (tokenStops(self.next_token_id, self.eos_token_ids, &self.consecutive_pad)) {
-            self.done = true;
-            self.finish_reason = "stop";
-            self.stop_token = self.next_token_id;
+            self.endTurnOn(self.next_token_id);
             return true;
         }
         return false;

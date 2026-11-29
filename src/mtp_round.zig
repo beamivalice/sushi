@@ -1194,7 +1194,7 @@ pub fn mtpRoundBegin(self: *Generator, allocator: std.mem.Allocator) !MtpRoundBe
 
     // A round's pending token is on the host and not forwarded: an end of turn stops here, where the decode-end
     // point stands, instead of the serial block forwarding it and its successor first.
-    if (self.end_point_armed and self.spec_round_end == self.ctx.moe_seq_offset.* and (self.pending == null or self.pending.?.token == null) and
+    if (self.end_point_armed and self.trunk_stands_at == self.ctx.moe_seq_offset.* and (self.pending == null or self.pending.?.token == null) and
         isEosId(self.next_token_id, self.eos_token_ids) and try self.checkStop()) return .{ .done = null };
 
     // Serial block: the runtime-disabled fallback, the bounded probe, or the ramp back.
@@ -2050,7 +2050,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             if (chain.lookup) self.mtpLookupObserve(m, m + 1);
             self.mtpRoundUntimed();
         }
-        self.spec_round_end = self.ctx.moe_seq_offset.*;
+        self.trunk_stands_at = self.ctx.moe_seq_offset.*;
         self.thoughtPointTake();
         return DrafterStepResult{
             .tokens = tokens,
@@ -2170,7 +2170,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         if (chain.lookup) self.mtpLookupObserve(m, accepted + 1);
         self.mtpRoundUntimed();
     }
-    self.spec_round_end = self.ctx.moe_seq_offset.*;
+    self.trunk_stands_at = self.ctx.moe_seq_offset.*;
     self.thoughtPointTake();
     return DrafterStepResult{
         .tokens = tokens,
@@ -2821,7 +2821,7 @@ test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and en
     gen.spec_round_prev_width = null;
     gen.spec_round_prev_width2 = null;
     gen.spec_cost_solo = true;
-    gen.spec_round_end = 0;
+    gen.trunk_stands_at = 0;
     gen.partial_rounds = 0;
     gen.mtp_ext_rounds = 0;
 

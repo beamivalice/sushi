@@ -171,8 +171,6 @@ pub const EndPoint = enum {
     not_eos,
     /// The template re-renders an edge of the reply differently.
     edges,
-    /// The state lives in a batched group's merged arrays.
-    grouped,
     failed,
 
     pub fn label(self: EndPoint) []const u8 {
@@ -181,16 +179,16 @@ pub const EndPoint = enum {
             .serial_finish => "serial-finish",
             .not_eos => "not-eos",
             .edges => "edges",
-            .grouped => "grouped",
             .failed => "failed",
         };
     }
 };
 
-/// The state stands right behind the committed tokens only where the last speculative round left it: serial decode
-/// forwards the token it samples before it commits it.
-pub fn endPointStands(round_end: ?usize, trunk_pos: usize, committed: usize) bool {
-    const at = round_end orelse return false;
+/// The state stands right behind the committed tokens only where a path that forwards nothing past them left it
+/// (`stands_at`: an MTP round's end, a joined plain tick's end): serial decode forwards the token it samples before
+/// it commits it.
+pub fn endPointStands(stands_at: ?usize, trunk_pos: usize, committed: usize) bool {
+    const at = stands_at orelse return false;
     return at == committed and trunk_pos == committed;
 }
 
@@ -556,7 +554,7 @@ test "cutMtpRound: a round cut at any of its tokens streams what the whole round
     try testing.expectEqual(@as(u32, 45), whole.pending);
 }
 
-test "endPointStands: only the state a speculative round left right behind the committed tokens is an end point" {
+test "endPointStands: only the state a round or a joined tick left right behind the committed tokens is an end point" {
     try testing.expect(endPointStands(1200, 1200, 1200));
     // Serial decode forwarded the token it sampled, and the EOS behind it, before it committed them.
     try testing.expect(!endPointStands(1180, 1202, 1200));

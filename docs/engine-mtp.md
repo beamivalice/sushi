@@ -127,7 +127,7 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   tick do rounds stay solo, two interleave and three or more go plain (`mtpRoundsStaySolo`).
   **One row never takes the group's speculation with it**: a row that cannot probe (a plain request, a thought room of
   1, under 96 tokens left) rides a calibration or recovery round at width 0 while the rows that can, probe
-  (`planProbe` declines only when none can); a row that cannot ride the planner's tick at all (a penalty or
+  (`planProbe` declines when none can, or by price: [below](#batched-mtp)); a row that cannot ride the planner's tick at all (a penalty or
   another non-batchable verdict, M-RoPE, an `enable_batch_mtp:false` opt-out, a context the pad-waste cap leaves out)
   decodes in the regular path while the others group (`plannerRowFits`, `plannerRows`). **A model's rows are a planner
   run of their own** (`runPlannerTicks`, model order as the batched path's): a request of another model decoding in the
@@ -137,6 +137,34 @@ Moved to [mimo2-mtp](mimo2-mtp.md).
   temperature alone. A key no round writes leaves the planner no price, and it never drafts those rows. Four MTP streams on MCG K3
   aggregate ~85 tok/s; a linear model of the measured verify-row cost predicts ~95-125 with merged verify at depth
   2-3. Measure before any code.
+- <a id="batched-mtp"></a>**The planner prices a round by its own work, and one ceiling bounds it**
+  (`mtp_group_planner.consider`, `mtp_tick.planProbe`):
+  - A price is the round's measured wall (`observeGroupRound`'s tick stopwatch, the plain tick's `price_watch`). The
+    time between two of a row's publishes is no part of it: that gap holds whatever the scheduler ran in between (a
+    prefill chunk, a restore), which is not a property of the shape. `[mtp-planner-stats] max_gap_ms` is the decode
+    time charged to the row between two publishes (`plannerOutputClock`: the `Slot.decode_ns` delta), a reading only.
+  - A round the planner chooses is refused when its measured upper bound (mean + 2 sigma) passes
+    `sched_policy.STALL_CEILING_MS` (250 ms, no flag), the one constant that names how long a round may hold a row's
+    next token back.
+  - **A probe is refused only by a standing price** (`Need.standing`: `MIN_SAMPLES` fresh rounds since any reseed, seen
+    within the table's last `RESEED_GAP` samples) of its drafting rows (their shape, a narrower one scaled, or their
+    halves) plus a standing price of the plain tick for any rows that ride at width 0. The prior drawn from the plain
+    tick never refuses one (the probes are what measure it), nor does one round (an outlier), nor a price the table has
+    moved past: a refused shape is observed no more, so a refusal that could not lapse would hold for the server's life.
+  - **A fresh head is priced by its rows' recurring rounds** (`plannerRecurringInputSame`, `cold`): the round after a
+    prime runs at a head history no round is ever recorded at, so a probe priced there alone would always pass.
+  - **A probe counts where its sample is recorded** (`recordRound`, `mtpPlannerProbeRecorded`), so the round after a
+    prime or a width change, whose sample is dropped, spends none of the row's bounded probes. **A refused probe
+    ends the row's calibration** (`CALIBRATION_DONE`, resetting recovery's idle anchor; a refused recovery waits out its
+    idle tokens again): it ran no round to count, and without that a prime, one unrecorded round and the refusal would
+    repeat while the request decodes. The bounded recovery probes retry once the rows change.
+  - Gate a change here on per-slot decode tok/s with the arms interleaved; MTP engagement is a diagnostic.
+- **One record of a row's stop** (`Generator.stop_token`; `Slot.stopToken` reads it, the scheduler keeps no copy):
+  the `[stop]` line, the decode-end point and the reply's reader take the same token. Two functions write it:
+  `endTurnOn` in the generator's own decode paths (an end-of-turn id, the pad that closes a run, a grammar that
+  refuses the transition) and `rowStop` for a token a scheduler tick sampled and publishes. A joined plain tick
+  forwards the token of the tick before and samples the next, so a row that samples its end of turn stops with
+  nothing forwarded past its reply.
 - <a id="greedy-shortlist"></a>**A greedy MiMo forward reads the trunk head through the drafts' shortlist**
   (`mimo2_shortlist.readout` through `arch_state.headShortlist`, up to 16 argmax-only rows, serial ticks and verify rows alike): the coarse top-32 per row,
   re-scored through the full head (the same qmv, so each value is the full readout's), every other id -inf. The copy

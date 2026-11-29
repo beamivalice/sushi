@@ -439,6 +439,8 @@ pub const Group = struct {
         mrope: bool = false,
         /// Another model's entry on the same scheduler; null: the served one.
         entry: ?*@import("model_registry.zig").LoadedModel = null,
+        /// The request's end-of-turn ids; none: it ends at `max`.
+        eos: []const u32 = &.{},
     };
 
     pub const Out = struct {
@@ -447,6 +449,9 @@ pub const Group = struct {
         ticks: u32 = 0,
         /// Per row: the planner's plain ticks, prime ticks and speculative rounds.
         planner: [8][3]u32 = @splat(.{ 0, 0, 0 }),
+        finish: [8][]const u8 = @splat(""),
+        /// Per row: the absolute position its MTP head's committed history reaches at the finish (0: no head).
+        head_at: [8]usize = @splat(0),
 
         pub fn deinit(self: *Out) void {
             for (&self.published) |*t| t.deinit(testing.allocator);
@@ -482,7 +487,7 @@ pub const Group = struct {
                     };
                     table = t;
                 }
-                const slot = try sch.submit(.{ .model = entry, .prompt_ids = r.prompt, .sampling = r.sampling, .eos_token_ids = &.{}, .max_tokens = r.max, .enable_mtp = r.mtp, .mtp = if (r.mtp) head else null, .mrope_pos = table, .mrope_total = r.prompt.len });
+                const slot = try sch.submit(.{ .model = entry, .prompt_ids = r.prompt, .sampling = r.sampling, .eos_token_ids = r.eos, .max_tokens = r.max, .enable_mtp = r.mtp, .mtp = if (r.mtp) head else null, .mrope_pos = table, .mrope_total = r.prompt.len });
                 slots[made] = slot;
                 _ = sch.pending.orderedRemove(0);
                 try scheduler.runPrefill(sch, slot);
@@ -505,7 +510,11 @@ pub const Group = struct {
         out.ticks = tick;
         for (slots[0..made], 0..) |s, i| {
             out.failed[i] = if (s.error_code) |ec| try a.dupe(u8, ec) else null;
-            if (s.legacy_gen) |*g| out.planner[i] = .{ g.mtp_planner_plain_ticks, g.mtp_planner_prime_ticks, g.mtp_planner_spec_rounds };
+            out.finish[i] = s.finish_reason;
+            if (s.legacy_gen) |*g| {
+                out.planner[i] = .{ g.mtp_planner_plain_ticks, g.mtp_planner_prime_ticks, g.mtp_planner_spec_rounds };
+                if (g.mtp_cache != null) out.head_at[i] = g.mtp_position_base + g.mtpCommittedHistoryLen();
+            }
             try out.published[i].appendSlice(a, s.out_buf.items);
         }
         return out;

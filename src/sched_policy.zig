@@ -9,6 +9,11 @@ const testing = std.testing;
 /// Slots one batched forward can carry; the tail decodes serial this tick.
 pub const MAX_BATCH_GROUP = 32;
 
+/// The longest a round the MTP planner chooses may hold a row's next token back, in ms, read against the round's
+/// measured upper bound (`engine-mtp.md#batched-mtp`). A probe with no standing price may pass it, and a prefill
+/// unit's width is its arch's own, fixed at load.
+pub const STALL_CEILING_MS: f32 = 250;
+
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
 /// The state `markFinished` moves a slot to; null when it already finished (idempotent). An earlier error does not block it.

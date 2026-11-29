@@ -104,6 +104,8 @@ cooler contract: a DeepSeek request's row stores are made at its last row before
 cooler contract: a DeepSeek wide forward's pool growth, the buffers its pass pins included, stays within its cap
 cooler contract: a Qwen prompt that re-renders an earlier reply restores from that turn's own point, written when the held points pass the cap
 cooler contract: a Qwen request reaching generate as one token holds no more cache rows than its bill, on Cooler
+cooler contract: a Qwen turn that ends beside another row, on a joined plain tick or with its end token left pending by a grouped round, leaves its reply-end restore point, and its next turn restores there and says what the row went on to say
+cooler contract: a Qwen turn that ends on a padded joined tick, its recurrent state in the group's merged arrays, leaves the group at its finish and its reply-end restore point
 cooler contract: a held Qwen restore point another conversation pushes out of RAM is written, not dropped, and restores
 cooler contract: a held Qwen restore point restores the same tokens as its file after a flush
 cooler contract: a held Qwen restore point whose write fails as it gives way to a staged write mid-commit leaves no listed point without bytes
@@ -121,6 +123,7 @@ cooler contract: a served Qwen turn that leaves the last turn's text between two
 cooler contract: a served Qwen turn that shares part of the last turn's RAM entry, and fits only by taking it over, takes it and says the shared restore's tokens, the engine refusing nothing (#109)
 cooler contract: a served Qwen turn whose partial share fits once an idle entry is evicted is served as a share, and the entry it restores from stays whole (#109)
 cooler contract: a served speculative Qwen conversation of takeovers, partial and whole, says its share arm's tokens with the pool poisoned
+cooler contract: a speculative Qwen turn that ends on its end-of-turn token asks the closed pool nothing at its commit, and its head's history reaches the reply end
 cooler contract: a streamed Qwen Cooler load decodes one row per forward, so a restore while two requests decode patches no live group and the engine refuses nothing
 cooler contract: after a Cooler load's served warm, lengths, restore and bench compile no kernel, on DeepSeek
 cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut
