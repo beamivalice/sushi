@@ -7,6 +7,8 @@ const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
 const disk_format = @import("disk_format.zig");
+const kv_disk_cache = @import("kv_disk_cache.zig");
+const kv_quant = @import("kv_quant.zig");
 const cache_stats = @import("cache_stats.zig");
 const pc = @import("prefix_cache.zig");
 
@@ -785,27 +787,58 @@ pub fn evictForSpace(self: *HotPrefixCache, idx: usize, reason: []const u8) void
     self.evictAt(idx, reason);
 }
 
-/// Gives up idle sessions until `want` bytes went or none is left: in eviction order (`lruIndexExcluding`), the one
-/// `prompt` shares the most tokens with last. The bytes released.
-pub fn releaseSessions(self: *HotPrefixCache, want: u64, prompt: []const u32, has_tools: bool, reason: []const u8) u64 {
-    var own: ?u64 = null;
+/// Gives up idle sessions until `want` bytes went or none is left: in eviction order (`lruIndexExcludingIds`),
+/// skipping live-protected immutable `id`s (`protect_ids`), and evicting the session `prompt` shares the most
+/// restorable tokens with last (matching `has_tools`, `kv`, and `media_limits`). The bytes released.
+pub fn releaseSessions(
+    self: *HotPrefixCache,
+    want: u64,
+    prompt: []const u32,
+    has_tools: bool,
+    media_limits: kv_disk_cache.MediaLimits,
+    kv: ?kv_quant.KVQuantConfig,
+    protect_ids: []const u64,
+    reason: []const u8,
+) u64 {
+    var own_id: ?u64 = null;
     var reach: usize = 0;
     for (self.entries.items) |*e| {
         if (e.checkout != null or e.has_tools != has_tools) continue;
-        const shared = std.mem.indexOfDiff(u32, e.tokens, prompt) orelse @min(e.tokens.len, prompt.len);
+        if (kv) |k| if (!std.meta.eql(e.quant_config, k)) continue;
+        if (e.id == 0 or std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
+        const entry_start: ?u32 = if (e.media_start) |v| @intCast(@min(v, kv_disk_cache.MediaLimits.UNBOUNDED)) else null;
+        const cap = media_limits.ceilingFor(e.vision_key, entry_start);
+        if (cap == 0) continue;
+        const max_shared = @min(cap, @min(e.tokens.len, prompt.len));
+        const shared = std.mem.indexOfDiff(u32, e.tokens[0..max_shared], prompt[0..max_shared]) orelse max_shared;
         if (shared > reach) {
             reach = shared;
-            own = e.last_used;
+            own_id = e.id;
         }
     }
+    var with_own_buf: [64]u64 = undefined;
+    var with_own_heap: ?[]u64 = null;
+    defer if (with_own_heap) |buf| self.allocator.free(buf);
+    const pass1_protect: []const u64 = if (own_id) |oid| blk: {
+        if (protect_ids.len < with_own_buf.len) {
+            @memcpy(with_own_buf[0..protect_ids.len], protect_ids);
+            with_own_buf[protect_ids.len] = oid;
+            break :blk with_own_buf[0 .. protect_ids.len + 1];
+        }
+        const buf = self.allocator.alloc(u64, protect_ids.len + 1) catch break :blk protect_ids;
+        @memcpy(buf[0..protect_ids.len], protect_ids);
+        buf[protect_ids.len] = oid;
+        with_own_heap = buf;
+        break :blk buf;
+    } else protect_ids;
     var got: u64 = 0;
-    for ([_]?u64{ own, null }) |spare| {
+    for ([_][]const u64{ pass1_protect, protect_ids }) |protect| {
         while (got < want) {
-            const idx = self.lruIndexExcluding(spare, null) orelse break;
+            const idx = self.lruIndexExcludingIds(protect, null) orelse break;
             got +|= self.entries.items[idx].kv_bytes;
             self.evictForSpace(idx, reason);
         }
-        if (spare == null) break;
+        if (own_id == null) break;
     }
     return got;
 }

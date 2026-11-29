@@ -4449,7 +4449,16 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
         publishLiveKvResidency(sch);
     }
     // A load on the ledger admits the request on its lines before it allocates anything.
-    try @import("static_bill.zig").admit(slot);
+    {
+        var protect: slot_admission.EntryIdSet = .{};
+        defer protect.deinit(sch.allocator);
+        {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            try protect.addLiveExcluding(sch.allocator, sch, @intFromPtr(slot.model), slot);
+        }
+        try @import("static_bill.zig").admitProtecting(slot, protect.items());
+    }
     const watch_prefill = slot.return_progress or observe;
     if (watch_prefill) {
         slot.prefill_progress.cache.store(0, .monotonic);

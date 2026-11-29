@@ -799,7 +799,7 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     const m = xfm.arch_state.dsv41.model orelse return;
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools) > 0) mlx.engine.trim();
+        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits) > 0) mlx.engine.trim();
         return;
     }
     if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
@@ -1257,4 +1257,46 @@ test "dsv41 Request.deinit on a leased seated request clears m.lessee and seat.r
     try testing.expectEqual(@as(?*dsv41_model.Request, null), m.seats[0].holder);
     // Lending seat.req can leave seat.req.model set; m.deinit() -> seat.req.deinit() must not trip seat.holder == self.
     m.seats[0].req.model = m;
+}
+
+test "dsv41 Request.deinit trims pre-reserved slack rows before parking onto seat" {
+    const testing = std.testing;
+    const store = @import("dsv41_store.zig");
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 1, .window = 4 },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+    try dsv41_model.setSeats(m, 1);
+
+    var req: dsv41_model.Request = .{};
+    dsv41_model.takeSeat(m, &req, 0);
+
+    const layers = try testing.allocator.alloc(store.LState, 1);
+    var comp: store.Rows = .{ .width = 128, .dtype = .float32 };
+    try comp.bind(4096, s);
+    comp.used = 64;
+    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s), .comp = comp };
+    req.state = .{ .gpa = testing.allocator, .n = 64, .reach = 4096, .layers = layers };
+    const cap_before = req.state.?.layers[0].comp.?.cap;
+
+    // Deinit directly (e.g. cleanup without reset) must trim reserved slack down before parking on seat 0.
+    req.deinit();
+    const parked = m.seats[0].req.state orelse return error.ExpectedParkedState;
+    try testing.expect(parked.layers[0].comp.?.cap < cap_before);
 }

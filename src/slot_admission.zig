@@ -254,8 +254,12 @@ pub const EntryIdSet = struct {
     }
 
     pub fn addLive(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize) !void {
+        return self.addLiveExcluding(a, sch, model, null);
+    }
+
+    pub fn addLiveExcluding(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: ?*const Slot) !void {
         for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
-            if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
+            if (s == exclude or @intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
             try self.add(a, s.restored_entry);
         };
     }

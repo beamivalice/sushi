@@ -2153,13 +2153,13 @@ test "DeepSeek seats: a joined request parks its state and record on its seat, i
     @memcpy(c_next[0..point], &tokens[2]);
     for (c_next[point..], point..) |*t, i| t.* = (net.ids[i % net.ids.len] + 4) % 90;
     const both = dsv41_prefix.seatsBytes(&hc, net.m);
-    const one = dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false);
+    const one = dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false, .{});
     try testing.expect(one > 0 and one < both);
     try testing.expect(net.m.seats[0].req.state == null and net.m.seats[1].req.state != null);
     try testing.expectEqual(both - one, dsv41_prefix.seatsBytes(&hc, net.m));
-    try testing.expectEqual(both - one, dsv41_prefix.releaseSeats(&hc, net.m, std.math.maxInt(u64), &c_next, false));
+    try testing.expectEqual(both - one, dsv41_prefix.releaseSeats(&hc, net.m, std.math.maxInt(u64), &c_next, false, .{}));
     try testing.expectEqual(@as(u64, 0), dsv41_prefix.seatsBytes(&hc, net.m));
-    try testing.expectEqual(@as(u64, 0), dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false));
+    try testing.expectEqual(@as(u64, 0), dsv41_prefix.releaseSeats(&hc, net.m, 1, &c_next, false, .{}));
 }
 
 test "DeepSeek seats: a conversation that only shares a prefix with a parked one takes an empty seat and leaves that one its state and record; the parked one's own next turn takes its seat (DSV41_TINY)" {
@@ -2575,4 +2575,70 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
     }
     try testing.expect(saved_tip);
     try expectPointOnDisk(&hc, &net, &want_tip);
+}
+
+test "DeepSeek seats: a cancelled or failed take before publishLive leaves surviving parked seat.turn unchanged (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var hc = try dsv41SsdOnlyCache(io, base, "dsv41-turn-cancel");
+    defer hc.deinit();
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    try dsv41_model.setSeats(net.m, 1);
+
+    const len = 600;
+    var a_buf: [len]u32 = undefined;
+    const turn_a = dsv41LongPrompt(&net, &a_buf, null, 0);
+    var reply: [8]u32 = undefined;
+    for (&reply, 0..) |*t, i| t.* = (net.ids[(i * 7 + 1) % net.ids.len] + 3) % 90;
+    var tok_a: [len + reply.len]u32 = undefined;
+    var ra: dsv41_model.Request = .{};
+    defer ra.deinit();
+    var want_a = try SeatTurn.run(&net, &hc, &ra, turn_a, &.{512}, &reply, &tok_a);
+    want_a.deinit(a);
+    ra.reset();
+
+    const turn_before = net.m.seats[0].turn;
+    try testing.expectEqual(@as(usize, len), turn_before.asked);
+
+    // Follow-up B takes Seat 0, then cancels before lookup/publishLive.
+    var b_buf: [tok_a.len + 40]u32 = undefined;
+    @memcpy(b_buf[0..tok_a.len], &tok_a);
+    for (b_buf[tok_a.len..], tok_a.len..) |*t, i| t.* = (net.ids[i % net.ids.len] + 5) % 90;
+
+    const scheduler = @import("../scheduler.zig");
+    const sched = @import("../arch/sched.zig");
+    const model_registry = @import("../model_registry.zig");
+    const dsv41_sched = @import("dsv41_sched.zig");
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = null;
+    lm.handle = null;
+    lm.prefix_cache = hc;
+    defer {
+        hc = lm.prefix_cache.?;
+        lm.prefix_cache = null;
+    }
+    var slot = scheduler.Slot.initForTest(io, a, &lm);
+    slot.bindCtxForTest();
+    slot.request = sched.NativeRequest.of(.dsv41, .{});
+    defer if (slot.request) |*sr| sr.deinit();
+    const rb = slot.request.?.as(.dsv41).?;
+
+    dsv41_prefix.seatRequest(&lm.prefix_cache.?, net.m, rb, &b_buf, false, .{}, 0);
+    try testing.expectEqual(@as(?u8, 0), rb.seat);
+    dsv41_sched.parkState(&slot);
+    rb.reset();
+
+    try testing.expectEqual(turn_before, net.m.seats[0].turn);
+    try testing.expectEqual(tok_a.len, net.m.seats[0].req.state.?.n);
+    try testing.expect(lm.prefix_cache.?.arch.dsv41.recs[0].ready);
 }

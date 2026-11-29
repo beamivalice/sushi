@@ -121,20 +121,30 @@ test "a streamed DeepSeek load bills its union workspace and MLX pool and no fil
 
 /// DeepSeek's decode state outside the slot request: the state the model parks between requests (a running request's
 /// is billed as its slot request's, `sched.requestBytes`), and the live restore points the record keeps. With joined
-/// rows, the record of the seat the slot's request holds.
+/// rows, the record of the seat the slot's request holds (on Cooler, token ids only since `point_slots` live in `heldBytes`).
 pub fn dsv41StateBytes(s: *const Slot) u64 {
     const dsv = arch_handle.trunk(s.model.handle orelse return 0).arch_state.dsv41.model orelse return 0;
     if (!dsv.serves_rows) return dsv41ModelStateBytes(s.model);
     const hc = if (s.model.prefix_cache) |*p| p else return 0;
     const r = if (s.request) |*sr| @constCast(sr).as(.dsv41) orelse return 0 else return 0;
-    return hc.arch.dsv41.recs[r.seat orelse return 0].bytes();
+    const rec = &hc.arch.dsv41.recs[r.seat orelse return 0];
+    return if (dsv.onEngine()) @as(u64, rec.tokens.len) * @sizeOf(u32) else rec.bytes();
 }
 
 /// `dsv41StateBytes` of the model alone, with no request on it: what it keeps for the next one, a joined load every
-/// parked seat's state and record (`dsv41_prefix.seatsBytes`).
+/// parked seat's state and record (`dsv41_prefix.seatsBytes`), a one-row Cooler load `heldBytes` plus record token ids
+/// (matching `seatBytes`, avoiding double-counting `point_slots` views while a request holds `st`).
 pub fn dsv41ModelStateBytes(entry: *model_registry_mod.LoadedModel) u64 {
     const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
     if (dsv.serves_rows) return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
+    if (dsv.onEngine()) {
+        var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0;
+        if (entry.prefix_cache) |*hc| {
+            const live = dsv41_prefix.liveOf(hc);
+            bytes += @as(u64, live.tokens.len) * @sizeOf(u32);
+        }
+        return bytes;
+    }
     var bytes: u64 = if (dsv.dec_state) |*st| @import("dsv41_model.zig").stateBytes(st) else 0;
     if (entry.prefix_cache) |*hc| bytes += dsv41_prefix.liveBytes(hc);
     return bytes;

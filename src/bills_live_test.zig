@@ -1227,3 +1227,160 @@ test "static bill: HotPrefixCache RAM entries are billed as parked and evicted o
     try testing.expectEqual(@as(usize, 1), lm.prefix_cache.?.entries.items.len);
     try testing.expect(lm.prefix_cache.?.entries.items[0].checkout != null);
 }
+
+test "static bill: admit returns must_wait (not too_big) when unreleasable .parked leaves a shortfall while another request runs" {
+    const a = testing.allocator;
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+    const model_registry = @import("model_registry.zig");
+    const scheduler_mod = @import("scheduler.zig");
+    const forward_refusal = @import("forward_refusal.zig");
+    const kv_disk_cache = @import("kv_disk_cache.zig");
+    const pc = @import("prefix_cache.zig");
+    const ModelConfig = @import("model.zig").ModelConfig;
+
+    var cfg: ModelConfig = .{};
+    var l: ledger.Ledger = .{};
+    l.setBudget(100 << 20);
+    l.terms = .{ .per_token = 1 << 20, .fixed = 0 };
+    try l.reserve(.weights, 40 << 20, null);
+    cfg.static_ledger = &l;
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const base = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 0);
+    var hc_owned = true;
+    errdefer if (hc_owned) hc.deinit();
+    hc.disk = try kv_disk_cache.DiskTier.init(a, testing.io, base, "bill-wait-test", 128 << 20, 512);
+    hc.disk.?.held_bytes = 25 << 20;
+
+    hc_owned = false;
+    var lm: model_registry.LoadedModel = .{
+        .allocator = a,
+        .id = "qwen4-test",
+        .path = "/tmp/qwen4-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = hc,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+
+    // Running request holds 10 MiB .state; 25 MiB .parked cannot be reclaimed yet.
+    // Waiting request needs 40 MiB: fits once running ends ((40 + 0) + 40 <= 100), so it must get must_wait, not too_big.
+    try l.reserve(.state, 10 << 20, null);
+    static_bill.syncParked(&lm);
+    try testing.expectEqual(@as(u64, 25 << 20), l.of(.parked));
+
+    var slot2 = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+    var prompt40: [32]u32 = @splat(1);
+    slot2.full_prompt = &prompt40;
+    slot2.max_tokens = 8;
+    _ = forward_refusal.take();
+    try testing.expectError(error.PrefillDoesNotFit, static_bill.admit(&slot2));
+    const why = forward_refusal.take() orelse return error.ExpectedRefusalText;
+    try testing.expect(std.mem.indexOf(u8, why.text(), "Retry once the running request ends") != null);
+}
+
+test "static bill: admitProtecting spares live-protected HotPrefixCache entry and returns must_wait" {
+    const a = testing.allocator;
+    const ledger = @import("ledger.zig");
+    const static_bill = @import("static_bill.zig");
+    const model_registry = @import("model_registry.zig");
+    const scheduler_mod = @import("scheduler.zig");
+    const forward_refusal = @import("forward_refusal.zig");
+    const pc = @import("prefix_cache.zig");
+    const ModelConfig = @import("model.zig").ModelConfig;
+
+    var cfg: ModelConfig = .{};
+    var l: ledger.Ledger = .{};
+    l.setBudget(100 << 20);
+    l.terms = .{ .per_token = 1 << 20, .fixed = 0 };
+    try l.reserve(.weights, 40 << 20, null);
+    cfg.static_ledger = &l;
+
+    var hc = pc.HotPrefixCache.initWithMem(a, 4, 0);
+    var hc_owned = true;
+    errdefer if (hc_owned) hc.deinit();
+    try hc.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &.{ 1, 2, 3 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 3, .allocator = a, .config = .dense },
+        .last_used = 1,
+        .quant_config = .dense,
+        .kv_bytes = 10 << 20,
+    });
+    try hc.entries.append(a, .{
+        .id = 2,
+        .tokens = try a.dupe(u32, &.{ 4, 5, 6 }),
+        .has_tools = false,
+        .snapshot = .{ .entries = &.{}, .step = 3, .allocator = a, .config = .dense },
+        .last_used = 2,
+        .quant_config = .dense,
+        .kv_bytes = 25 << 20,
+    });
+    hc.current_kv_bytes = 35 << 20;
+    hc_owned = false;
+
+    var lm: model_registry.LoadedModel = .{
+        .allocator = a,
+        .id = "qwen4-test",
+        .path = "/tmp/qwen4-test",
+        .bytes_on_disk = null,
+        .arch_hint = .{},
+        .config = &cfg,
+        .weights = null,
+        .handle = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = hc,
+        .refcount = .init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .ready,
+        .error_name = null,
+    };
+    defer {
+        lm.prefix_cache.?.deinit();
+        lm.prefix_cache = null;
+    }
+
+    // Slot 1 is running with .state=10 MiB and restored entry id=2 (25 MiB, checkout=null).
+    try l.reserve(.state, 10 << 20, null);
+    static_bill.syncParked(&lm);
+    try testing.expectEqual(@as(u64, 35 << 20), l.of(.parked));
+
+    var slot2 = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
+    var prompt40: [32]u32 = @splat(9);
+    slot2.full_prompt = &prompt40;
+    slot2.max_tokens = 8;
+    _ = forward_refusal.take();
+    try testing.expectError(error.PrefillDoesNotFit, static_bill.admitProtecting(&slot2, &.{2}));
+    const why = forward_refusal.take() orelse return error.ExpectedRefusalText;
+    try testing.expect(std.mem.indexOf(u8, why.text(), "Retry once the running request ends") != null);
+    try testing.expectEqual(@as(usize, 1), lm.prefix_cache.?.entries.items.len);
+    try testing.expectEqual(@as(u64, 2), lm.prefix_cache.?.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 25 << 20), l.of(.parked));
+}

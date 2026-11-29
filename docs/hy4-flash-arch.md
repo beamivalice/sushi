@@ -940,7 +940,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   points written to SSD first (`flushLive`). The seat's request and the slot's
   change places (`takeSeat`) and change back at the request's end (`parkSeat`, the `parkState` hook of
   `sched.releaseState`, before the slot's request is reset), so the next turn continues the state where it stands or
-  rolls it back to a live point, with no read.
+  rolls it back to a live point, with no read; `seatRequest` holds the pending turn on `Request` until `publishLive` commits `seat.turn`.
   - A seat parks its request's reserve as it stands, so a turn's end copies no row. The next turn's request grows or
     cuts it to its own reach before its lookup and again after it (`reserveRequest` in `restoreTarget` and
     `restoreEnd`: on lookup miss or early error `step == 0`, `restoreEnd` calls `m.reset()` before `syncParked` so stale deep buffers stay freed; on hit/rollback it cuts stores to the request's bill, on served and one-row loads alike).
