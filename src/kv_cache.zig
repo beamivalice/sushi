@@ -52,6 +52,7 @@ pub const KvPrefixView = struct {
             }
         }
         result.view.owned = false;
+        result.view.owns_triple = false;
         return result;
     }
     pub fn deinit(self: *KvPrefixView) void {
@@ -483,7 +484,7 @@ pub const KVCache = struct {
             copied += 1;
         }
         // Without the eval the lazy copies pin the ring buffers this exists to release.
-        if (copied > 0) _ = mlx.mlx_eval(vec);
+        if (copied > 0) try mlx.check(mlx.mlx_eval(vec));
         return snap;
     }
 
@@ -536,7 +537,7 @@ pub const KVCache = struct {
             return null;
         }
         // Without the eval the lazy copies pin the ring buffers they were sliced from.
-        _ = mlx.mlx_eval(vec);
+        try mlx.check(mlx.mlx_eval(vec));
         return cp;
     }
 
@@ -1183,7 +1184,6 @@ pub const KVCache = struct {
         const shared = self.copiesSharedRestore(entry, entry.offset + new_len);
         const will_grow = !entry.initialized or shared or entry.offset + new_len > inPlaceCapacity(entry);
         if (entry.initialized and entry.shared_view and !will_grow) try cowAffineBuffers(s, entry);
-        entry.shared_view = false;
 
         // 4. Grow buffers if needed (6 of them, in lockstep on the seq axis).
         if (will_grow) {
@@ -1206,6 +1206,7 @@ pub const KVCache = struct {
             try growQuantBuf(s, &entry.values_biases, entry.initialized, entry.ringed, entry.offset, new_cap, B, heads, vsc_last, vsc_dt);
             entry.initialized = true;
         }
+        entry.shared_view = false;
 
         // 5. slice_update each buffer at offset.
         try writeAtOffset(s, &entry.keys, entry.offset, new_kq.q);
@@ -1305,7 +1306,6 @@ pub const KVCache = struct {
             _ = mlx.mlx_array_free(entry.values.array);
             entry.values = entry.values.replaced(v_owned);
         }
-        entry.shared_view = false;
 
         // 3. Grow buffer if needed
         if (will_grow) {
@@ -1323,6 +1323,7 @@ pub const KVCache = struct {
             try growQuantBuf(s, &entry.values, initialized, entry.ringed, entry.offset, new_cap, B, heads, v_head_dim, dtype);
             entry.initialized = true;
         }
+        entry.shared_view = false;
 
         // 4. slice_update — write new_k/new_v into buffer at offset
         try writeAtOffset(s, &entry.keys, entry.offset, new_k);
@@ -1507,10 +1508,7 @@ pub const KVCache = struct {
         if (sh.len < 4) return;
         const keep: c_int = @intCast(offset - drop);
         const buf_shape = [_]c_int{ sh[0], sh[1], @intCast(cap), sh[3] };
-        var zeros = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(zeros);
-        try mlx.check(mlx.mlx_zeros(&zeros, &buf_shape, 4, mlx.mlx_array_dtype(buf.array), s));
-        var fresh = mlx_pages.InPlace.adopt(zeros, .ring);
+        var fresh = try mlx_pages.ringBuffer(&buf_shape, mlx.mlx_array_dtype(buf.array), s);
         errdefer fresh.deinit();
         const strides = [_]c_int{ 1, 1, 1, 1 };
         const tail_start = [_]c_int{ 0, 0, @intCast(drop), 0 };
@@ -1854,7 +1852,7 @@ pub const KVCacheSnapshot = struct {
                     }
                 }
             }
-            if (count > 0) _ = mlx.mlx_eval(vec);
+            if (count > 0) try mlx.check(mlx.mlx_eval(vec));
         }
         return .{ .entries = out, .step = @min(self.step, len), .allocator = self.allocator, .config = self.config, .swa_ring_window = self.swa_ring_window };
     }

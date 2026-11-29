@@ -1142,11 +1142,15 @@ pub const SSMCheckpoint = struct {
     /// Nonzero once the state left RAM for SSD (`release`): the bytes it held, which a disk byte
     /// budget still prices. The position stays, so every restore-point list still names it.
     released_bytes: u64 = 0,
+    /// Explicit release flag so a 0-byte checkpoint (`release()` on empty/uninitialized layers) is still
+    /// recognized as released by `isReleased()` instead of masquerading as a live checkpoint.
+    released: bool = false,
 
     /// Frees the recurrent state, keeping the position.
     pub fn release(self: *SSMCheckpoint) void {
-        if (self.released_bytes != 0) return;
+        if (self.isReleased()) return;
         self.released_bytes = ssmCheckpointBytes(self);
+        self.released = true;
         for (self.layers) |*l| {
             ssmSnapshotDeinit(l);
             l.conv_state = mlx.mlx_array_new();
@@ -1156,7 +1160,7 @@ pub const SSMCheckpoint = struct {
     }
 
     pub fn isReleased(self: *const SSMCheckpoint) bool {
-        return self.released_bytes != 0;
+        return self.released or self.released_bytes != 0;
     }
 
     pub fn deinit(self: *SSMCheckpoint, allocator: std.mem.Allocator) void {
@@ -1165,6 +1169,7 @@ pub const SSMCheckpoint = struct {
         self.layers = &[_]SSMCacheEntrySnapshot{};
         self.pos = 0;
         self.released_bytes = 0;
+        self.released = false;
     }
 };
 
@@ -1258,7 +1263,7 @@ pub fn captureSsmCheckpoint(
                 }
             }
         }
-        if (count > 0) _ = mlx.mlx_eval(vec);
+        if (count > 0) try mlx.check(mlx.mlx_eval(vec));
     }
     return .{ .pos = pos, .layers = layers };
 }
@@ -1404,7 +1409,7 @@ pub fn shareSsmCheckpoint(allocator: std.mem.Allocator, cp: *const SSMCheckpoint
         layers[i] = out;
         built = i + 1;
     }
-    return .{ .pos = cp.pos, .layers = layers, .released_bytes = cp.released_bytes };
+    return .{ .pos = cp.pos, .layers = layers, .released_bytes = cp.released_bytes, .released = cp.released };
 }
 
 /// Restore every layer of `ssm_entries` from `cp`. Mirrors the per-layer
@@ -1894,4 +1899,20 @@ test "a capacity buffer an append finds off MLX's page grid is refused, never wr
     defer _ = mlx.mlx_array_free(view);
     var count: c_int = 1000;
     try testing.expectError(error.InPlaceBufferOffPageGrid, capBufAppend(s, &buf, &view, &count, row, 1, .{ .end = 1100 }, 1));
+}
+
+test "SSMCheckpoint.release marks 0-byte checkpoints as released and shareSsmCheckpoint preserves it" {
+    const layers = try testing.allocator.alloc(SSMCacheEntrySnapshot, 1);
+    layers[0] = .{ .conv_state = .{}, .ssm_state = .{}, .initialized = false };
+    var cp: SSMCheckpoint = .{ .pos = 128, .layers = layers };
+    defer cp.deinit(testing.allocator);
+
+    try testing.expect(!cp.isReleased());
+    cp.release();
+    try testing.expectEqual(@as(u64, 0), cp.released_bytes);
+    try testing.expect(cp.isReleased());
+
+    var shared = try shareSsmCheckpoint(testing.allocator, &cp);
+    defer shared.deinit(testing.allocator);
+    try testing.expect(shared.isReleased());
 }
