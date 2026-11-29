@@ -297,7 +297,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   does; a call whole before its wrapper's close ships, and every `dialect_calls` corpus table carries both spellings.
 - **A family's parser reads only its own calls** (`tool_reading.maskedExcept`): the tagged families (DSML, GLM `<arg_key>`) read the text with every other family's call blanked, so a Hermes JSON string or a `<parameter=>` value that spells `<tool_call>x</tool_call>` never ships a phantom call `x`.
 - **A closer's value end is judged from the bytes before it, never from what follows** (the tag dialects excepted, next rule), so the verdict never flips as the text grows and a stream that latched a thought's close reads what the whole reply reads. Gemma's and a JSON body's repair for a dropped quote delimiter (which flips every string after it) holds when the braces before the closer already close the object (`bracesCloseObject`); a string that spells a closer after `}` stays whole unless those braces balance to the object's close, where it reads as a finished call. Cells `r174-f-closer-monotone`.
-- **A stream with no tools declared holds a thought that holds a call opener until the reply ends** (`thoughtClose`, `MarkupCut.thoughtClose`): the tag dialects keep their documented lookahead (a close that another close follows is the value's own bytes), so a later byte can flip which closer ends the call and with it the thought's close; the held text is read once, as the whole reply, and the cost is the thought's reasoning after the call, and the answer after it, arriving at the end. Cell `r174-f-closer-hold`.
+- **A stream with no tools declared holds a thought that holds a call opener until the reply ends in `.text`** (`thoughtClose`, `MarkupCut.thoughtClose`): the tag dialects keep their documented lookahead (a close that another close follows is the value's own bytes), so in `.text` a later byte can flip which closer ends the call and with it the thought's close; the held text is read once, as the whole reply. Where think tags are tokens, `firstOutsideCalls` ensures openers inside a thought never swallow its close, so `thoughtClose` closes the thought live. Cell `r174-f-closer-hold`.
 - **A call the model backticks is read as the parser reads it; only an unfinished one is a mention** (`tool_reading.readAt`): the reading, `defects`, `maskedExcept` and `outsideCalls` read every call that ends, quoted or not, so a backticked Hermes call is masked from the DSML and GLM parsers and its value's think tags are payload, while an opener quoted in a span and left with no closer (`` `<tool_call>` ``) is skipped, never declined. A span is a pair of backtick runs on one line (a run of three or more is a fence): a backtick no later run pairs with is literal and hides nothing, so a call cut after it is declined and named as without it.
 - **A bare-JSON call is the call, never content** (`reply.preambleOf`, `tool_calls.bareJsonCallStart`): when every call is inferred from bare JSON and the text holds no markup, the preamble is the text before the `[` that leads the first `{` (else that `{`), a fence line opening it included, on every surface; the stream hold (`ToolHoldScan`) holds from the first `{` followed by `"name"` and waits on a trailing `[`, backtick run or `{` that may lead into one.
 - **A parsed NAME is one identifier** (`isToolName`, applied after every tagged family and at the end): no line break,
@@ -426,6 +426,43 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   `tag-lead-named` keeps `tag_lead` in `think_tags.zig`; a tag no scan consumed (an opener in a thought, a stop cut inside a tag) is the tag as the model wrote it. A tokenizer without the
   pair, a constrained reply (`generation_stream.replyReading`) and a client's own text (a continuation prefill) keep the
   text reading below. Pins: the `token_cells` corpus test and the text-reading cell beside it.
+- **A reply is read by ONE value, resolved from the tokenizer** (`think_tags.Reading`, `readingOf`): `.text` (no think
+  token pair: every tag is its text), `.token` (think tags are tokens, call openers text), `.call_token` (the call
+  opener is an added token too: `<tool_call>` on Qwen and GLM, Hy4's `:opensource` pair), `.dsml` (DeepSeek: think
+  tokens, and a DSML opener that is a plain `<` before the `｜DSML｜` token, so it is read as text). No flag stands
+  beside it: a per-model fact about structure is an arm of this enum.
+- **A call opens only at the model's opener token** (`.call_token`): `decodeReply` gives the opener token the lead it
+  gives a think tag, and `tool_reading.nextOpener` (every reading, the cut and the stream hold) takes a `<tool_call…`
+  only behind it; `<tool_call` spelled by plain pieces is text in a thought, an answer or a value, quoted or not, whole
+  call or not. A call's markup starts at its lead (`Call.start`). The parsers know no lead: at their one entry
+  (`parseToolCallsLead`) the text becomes `think_tags.tokenOpenersAsText` (token openers bare, spelled ones hidden by a
+  lead after their `<`, which `dropLeads`, `parseToolCallsOpen`'s `open_bare` cleanup and the JSON escapers take off
+  again), and `tool_calls.closerValueEnd` (`hermesParamEndsAt`, `argValueEndsAt`) applies the same `.call_token` lead
+  rule so `tool_reading` and `tool_calls` end values at the same byte. Only the opener is marked: a closer is
+  still read by the call's value rules. Not covered: a function-tag body spelled whole in prose
+  (`<function=NAME>` with a `<parameter=`) still reads as the wrapper-less call the parser accepts, and DeepSeek cannot
+  tell its own `｜DSML｜` token quoted from one written. Pins: `structure_cells`, `call_token_cells`.
+- **Gemma's channel thought is structure only in the text reading** (`Reading.readsChannel`): a model with think tokens
+  opens no channel thought, so `<|channel>thought`, `<channel|>` and `<tool_call|>` are its prose in a thought and in
+  an answer (`Tags.find`, `thoughtCloseIn`, `ThinkScan`, `tool_progress.thoughtBefore`, `tool_schema.inferBareJsonToolCalls`,
+  the stream arms' opener and content-tag strips). A `<channel|>`
+  a Qwen thought quoted used to close it and ship the rest of the thought as the answer.
+- **Inside a thought the parse decides, where think tags are tokens**: a thought that closed is cut only at a whole
+  call of the model's own dialect (`tool_reading.closedThoughtMarkupStart`: behind its lead in `.call_token`, a DSML
+  call in `.dsml`; a container such as `<｜DSML｜ calls>`, `<｜DSML｜tool_calls>` or `<｜DSML｜function_calls>` cuts
+  only when it closes around at least one complete non-container own call); an opener it quotes, an empty or unfinished
+  container, another dialect's example call and a call it never finished are its text. A
+  call that opens in a thought ends before the thought's close or is that text, so it never takes the close as payload
+  (`firstOutsideCalls`; `Tags.opened` says the text starts inside a thought the prompt opened, from `opens_think`,
+  passed to `normalizeEmbeddedThinkBlocks` as well; `reply.leadingThoughtEnd` skips a closed leading thought in
+  `parseToolCallsForRequest`, `declinedBareCall`, `unparsedOf` and `preambleOf`). A
+  thought the reply ends inside is still cut at its first opener: that call is the declined one. A stream holds a
+  thought from an opener to the thought's end (`MarkupCut.thoughtSendable`, keeping the code span the opener stands in)
+  and then sends what the whole reply keeps (`closedThought`); the text reading keeps the cut at any opener.
+- **The call dialect is read once, at load** (`chat.callDialect`): a load's template compile keeps it
+  (`Compiled.dialect`), so no request renders the probe; a config built by hand still probes.
+- **One `[tool-parse]` cut note per reply**: only the surface's settle is a final read; the probe before it
+  (`reply.soleThought`, for a turn that may continue after its thought) reads under `PartialRead`.
 - **In the text reading, a think tag inside an inline code span is text** (`tool_reading.Spans`, read by `Tags.find` for `indexOfThinkCloseTag`
   and `indexOfThinkOpenTag`, the ONE scan every surface and `normalizeEmbeddedThinkBlocks` use): a model explaining
   its format writes `` `<think>x</think>` `` into a thought or an answer. A span opens only where its closing run follows

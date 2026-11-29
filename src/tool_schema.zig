@@ -5,6 +5,7 @@ const parseToolCalls = tool_calls_mod.parseToolCalls;
 const balancedJsonObject = tool_calls_mod.balancedJsonObject;
 const looseRepairContainer = tool_calls_mod.looseRepairContainer;
 const think_tags = @import("think_tags.zig");
+const tool_reading = @import("tool_reading.zig");
 const trimLeakedToolMarkup = think_tags.trimLeakedToolMarkup;
 const testing = std.testing;
 
@@ -676,9 +677,10 @@ pub fn filterInferredBySchema(
 pub fn inferBareJsonToolCalls(reading: think_tags.Reading, allocator: std.mem.Allocator, text: []const u8, tools_json: []const u8) !?[]ParsedToolCall {
     // Strip a leading think block, mirroring parseToolCalls.
     var effective_text = text;
-    if (std.mem.indexOf(u8, text, "<channel|>")) |end| {
-        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-    } else if (think_tags.indexOfThinkCloseTag(reading, text, 0)) |close| {
+    var tags: think_tags.Tags = .{ .reading = reading };
+    if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .channel_close)) |end| {
+        effective_text = std.mem.trimStart(u8, text[end.pos + end.len ..], "\n ");
+    } else if (tool_reading.firstOutsideCalls(text, 0, true, &tags, .think_close)) |close| {
         effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
     }
     var trimmed = std.mem.trimStart(u8, effective_text, "\n \t");
@@ -859,6 +861,42 @@ test "inferBareJsonToolCalls ignores JSON that does not lead the content" {
     // Example object mid-prose must never be promoted to a call.
     const text = "Here is an example of the payload you could send: {\"command\": \"ls\"} — adjust as needed.";
     try testing.expect((try inferBareJsonToolCalls(.text, allocator, text, test_tools_write_bash)) == null);
+}
+
+test "inferBareJsonToolCalls: channel close never splits thoughts or prose in token readings" {
+    const allocator = testing.allocator;
+    for ([_]think_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+        const prose = "The channel close marker is <channel|>{\"file_path\":\"a.txt\",\"content\":\"hi\"}";
+        if (try inferBareJsonToolCalls(reading, allocator, prose, test_tools_write_bash)) |cs| {
+            for (cs) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(cs);
+            return error.UnexpectedChannelSplit;
+        }
+        const thought = try std.mem.concat(allocator, u8, &.{ reading.open(), "mention <channel|>{\"file_path\":\"a.txt\",\"content\":\"hi\"}" });
+        defer allocator.free(thought);
+        if (try inferBareJsonToolCalls(reading, allocator, thought, test_tools_write_bash)) |cs| {
+            for (cs) |tc| {
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            allocator.free(cs);
+            return error.UnexpectedChannelSplit;
+        }
+    }
+    const chan = "<|channel>thought\nLet me write it.<channel|>\n{\"file_path\":\"a.txt\",\"content\":\"hi\"}";
+    const calls = (try inferBareJsonToolCalls(.text, allocator, chan, test_tools_write_bash)) orelse return error.ExpectedCall;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("Write", calls[0].name);
 }
 
 test "filterInferredBySchema drops undeclared inferred calls, keeps declared and explicit ones" {
@@ -1927,9 +1965,9 @@ test "parseToolCalls: Claude-style bare <invoke> markup is an inferred call" {
     try testing.expectEqualStrings("30", parsed.value.object.get("timeout").?.string);
     try testing.expect((try parseToolCalls(allocator, "I <invoked> it with <parameters> set.")) == null);
     // An unparsed block never reaches content; prose naming the tag stays.
-    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls"));
+    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup(.text, "Done.\n<function_calls>\n<invoke name=\"bash\">\n<parameter name=\"command\">ls"));
     const prose = "Claude's format wraps each call in <invoke name=\"x\"> tags.";
-    try testing.expectEqualStrings(prose, trimLeakedToolMarkup(prose));
+    try testing.expectEqualStrings(prose, trimLeakedToolMarkup(.text, prose));
 }
 
 
@@ -2042,9 +2080,9 @@ test "minicpm5 COMBINED: parser and scrubber agree on the same bytes" {
             std.debug.print("parser disagreed on: '{s}' (got call={})\n", .{ c.raw, got_call });
             return e;
         };
-        const kept = std.mem.eql(u8, std.mem.trimEnd(u8, c.raw, "\n\r\t "), trimLeakedToolMarkup(c.raw));
+        const kept = std.mem.eql(u8, std.mem.trimEnd(u8, c.raw, "\n\r\t "), trimLeakedToolMarkup(.text, c.raw));
         testing.expectEqual(c.keeps_text, kept) catch |e| {
-            std.debug.print("scrubber disagreed on: '{s}' -> '{s}'\n", .{ c.raw, trimLeakedToolMarkup(c.raw) });
+            std.debug.print("scrubber disagreed on: '{s}' -> '{s}'\n", .{ c.raw, trimLeakedToolMarkup(.text, c.raw) });
             return e;
         };
         // THE invariant: text the parser calls prose is text the scrubber keeps.

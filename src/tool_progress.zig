@@ -110,9 +110,9 @@ pub const Thought = enum { none, closed, open };
 
 /// The thought in the text before a call: none, one that closed, or one the call stands inside.
 pub fn thoughtBefore(reading: think_tags.Reading, before_call: []const u8, opens_think: bool) Thought {
-    if (think_tags.splitThinkBlock(reading, before_call, true, opens_think).reasoning_content == null) return .none;
-    const closed = think_tags.indexOfThinkCloseTag(reading, before_call, 0) != null or std.mem.indexOf(u8, before_call, "<channel|>") != null;
-    return if (closed) .closed else .open;
+    const split = think_tags.splitThinkBlock(reading, before_call, true, opens_think);
+    if (split.reasoning_content == null) return .none;
+    return if (split.closed) .closed else .open;
 }
 
 /// A `tool_calls` delta that adds nothing to the arguments of call `index`.
@@ -411,4 +411,20 @@ test "tool progress: a call delta escapes the function name" {
     const fn_obj = parsed.value.array.items[0].object.get("function").?.object;
     try testing.expectEqualStrings("say\"hi", fn_obj.get("name").?.string);
     try testing.expectEqualStrings("{\"x\":1}", fn_obj.get("arguments").?.string);
+}
+
+test "thoughtBefore: channel close inside an unclosed token-reading thought stays open" {
+    const a = testing.allocator;
+    for ([_]think_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+        const model_open = try std.mem.concat(a, u8, &.{ reading.open(), "mention <channel|> still thinking " });
+        defer a.free(model_open);
+        try testing.expectEqual(Thought.open, thoughtBefore(reading, model_open, false));
+        try testing.expectEqual(Thought.open, thoughtBefore(reading, "mention <channel|> still thinking ", true));
+
+        // Prompt-opened thought quoting an unclosed opener and then closing is recognized as closed.
+        const closed = try std.mem.concat(a, u8, &.{ "mention <|tool_call> done", reading.close(), "\n" });
+        defer a.free(closed);
+        try testing.expectEqual(Thought.closed, thoughtBefore(reading, closed, true));
+    }
+    try testing.expectEqual(Thought.closed, thoughtBefore(.text, "<|channel>thought\nplan<channel|>\n", false));
 }

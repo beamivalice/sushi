@@ -84,6 +84,9 @@ const kept_details = blk: {
 
 /// The thought of a reply that holds only its thought (no visible text, no call), trimmed and owned, or null.
 pub fn soleThought(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !?[]u8 {
+    // A probe of the reply before its surface settles it: that read is the final one and writes the `[tool-parse]` notes.
+    const probe = tool_calls_mod.PartialRead.begin();
+    defer probe.end();
     const settled = try settle(allocator, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
     defer settled.deinit(allocator);
     if (settled.reply != null) return null;
@@ -150,22 +153,38 @@ pub const ToolReply = struct {
     }
 };
 
+/// Where the leading closed thought of `text` ends when think tags are tokens (0 in `.text` or when no closed thought
+/// leads `text`): nothing inside a closed thought is a call, leaked markup, or a bare JSON call.
+fn leadingThoughtEnd(origin: Origin, text: []const u8) usize {
+    if (origin.reading == .text) return 0;
+    var leading = tool_reading.Reader.initIn(origin.reading, origin.opens_think, text, origin.model_ended);
+    const prompt_end = leading.leadingThought();
+    if (prompt_end > 0) return prompt_end;
+    const trimmed = std.mem.trimStart(u8, text, " \t\r\n");
+    const pad = text.len - trimmed.len;
+    const open_len = think_tags.thinkOpenLenAt(origin.reading, trimmed) orelse return 0;
+    var tags: think_tags.Tags = .{ .reading = origin.reading, .opened = origin.opens_think };
+    const close = tool_reading.firstOutsideCalls(text, pad + open_len, origin.model_ended, &tags, .think_close) orelse return 0;
+    return close.pos + close.len;
+}
+
 /// The calls of a generation and the text before them, or null when it holds none. A call is a call wherever it
 /// stands in the generation: one the model wrote inside a thought it never closed ships too, and its markup is cut
 /// out of the reasoning (`splitThinkBlock`). `text` outlives the result: the preamble slices it.
 pub fn toolReply(allocator: std.mem.Allocator, text: []const u8, tools_json: ?[]const u8, allow_parallel: bool, origin: Origin) !?ToolReply {
     const calls = (try parseToolCallsForRequest(allocator, text, tools_json, allow_parallel, origin)) orelse return null;
     const split = think_tags.splitThinkBlock(origin.reading, text, true, origin.opens_think);
-    return .{ .preamble = preambleOf(text, split.content, calls), .calls = calls };
+    return .{ .preamble = preambleOf(origin, text, split.content, calls), .calls = calls };
 }
 
 /// The text the model said before its calls: `content` (the split of `text`) up to the markup the split cuts, and, when
-/// the calls are bare JSON (no markup anywhere in `text`), up to the JSON, a fence around it included, which is the
-/// call and not content.
-pub fn preambleOf(text: []const u8, content: []const u8, calls: []const tool_schema.ParsedToolCall) []const u8 {
+/// the calls are bare JSON (no markup after any leading closed thought), up to the JSON, a fence around it included,
+/// which is the call and not content.
+pub fn preambleOf(origin: Origin, text: []const u8, content: []const u8, calls: []const tool_schema.ParsedToolCall) []const u8 {
     var from_bare_json = calls.len > 0;
     for (calls) |c| from_bare_json = from_bare_json and c.inferred;
-    if (!from_bare_json or think_tags.leakedToolMarkupStart(text) != null) return think_tags.visibleToolPreamble(content);
+    const post = text[leadingThoughtEnd(origin, text)..];
+    if (!from_bare_json or think_tags.leakedToolMarkupStart(origin.reading, post) != null) return think_tags.visibleToolPreamble(content);
     const at = tool_calls_mod.bareJsonCallStart(content) orelse return think_tags.visibleToolPreamble(content);
     return think_tags.visibleToolPreamble(std.mem.trimEnd(u8, content[0..at], " \t\r\n"));
 }
@@ -231,7 +250,7 @@ pub fn settle(allocator: std.mem.Allocator, gen: Generated, ask: Ask) !Settled {
     };
     errdefer out.deinit(allocator);
     if (ask.normalize) {
-        out.normalized = try think_tags.normalizeEmbeddedThinkBlocks(ask.reading, allocator, cut.text);
+        out.normalized = try think_tags.normalizeEmbeddedThinkBlocks(ask.reading, allocator, cut.text, ask.opens_think);
         if (out.normalized) |n| out.text = n;
     }
     if (ask.has_tools and shouldParseToolCalls(gen.finish_details)) {
@@ -247,7 +266,7 @@ pub fn settle(allocator: std.mem.Allocator, gen: Generated, ask: Ask) !Settled {
 /// null when it leaves none. A bare JSON call has no marker: it is a call only once its name is whole and `tools_json`
 /// declares it, as the parse chain reads it.
 fn declinedCall(allocator: std.mem.Allocator, text: []const u8, origin: Origin, tools_json: ?[]const u8) !?Declined {
-    const defects = try tool_reading.defects(origin.reading, allocator, text, origin.model_ended);
+    const defects = try tool_reading.defects(origin.reading, origin.opens_think, allocator, text, origin.model_ended);
     defer allocator.free(defects);
     if (defects.len == 0) return declinedBareCall(allocator, text, origin, tools_json);
     return try unfinishedCall(allocator, text, origin, defects[0]);
@@ -271,9 +290,10 @@ fn unfinishedCall(allocator: std.mem.Allocator, text: []const u8, origin: Origin
 }
 
 fn declinedBareCall(allocator: std.mem.Allocator, text: []const u8, origin: Origin, tools_json: ?[]const u8) !?Declined {
+    const thought_end = leadingThoughtEnd(origin, text);
     var open: ?[]u8 = null;
     errdefer if (open) |name| allocator.free(name);
-    if (try tool_calls_mod.parseToolCallsOpen(origin.reading, allocator, text, origin.dialect, &open)) |calls| {
+    if (try tool_calls_mod.parseToolCallsOpen(origin.reading, allocator, text[thought_end..], origin.dialect, &open)) |calls| {
         for (calls) |c| {
             allocator.free(c.name);
             allocator.free(c.arguments);
@@ -314,14 +334,16 @@ pub const Unparsed = struct { start: usize, len: usize, parsed_before: usize };
 /// The first cut call of `text` (the first of `defects`, else the markup of a text that parsed to no call), with the
 /// calls the text before it parsed to.
 pub fn unparsedOf(allocator: std.mem.Allocator, text: []const u8, origin: Origin, defects: []const tool_reading.Defect) !?Unparsed {
+    const thought_end = leadingThoughtEnd(origin, text);
     const start, const end = if (defects.len > 0)
         .{ defects[0].start, defects[0].end }
-    else if (think_tags.leakedToolMarkupStart(text)) |at|
-        .{ at, text.len }
+    else if (think_tags.leakedToolMarkupStart(origin.reading, text[thought_end..])) |at|
+        .{ thought_end + at, text.len }
     else
         return null;
     var parsed_before: usize = 0;
-    if (try tool_calls_mod.parseToolCallsAs(origin.reading, allocator, text[0..start], origin.dialect)) |before| {
+    const before_from = @min(thought_end, start);
+    if (try tool_calls_mod.parseToolCallsAs(origin.reading, allocator, text[before_from..start], origin.dialect)) |before| {
         parsed_before = before.len;
         for (before) |c| {
             allocator.free(c.name);
@@ -349,7 +371,7 @@ pub fn pendingCall(allocator: std.mem.Allocator, text: []const u8, origin: Origi
     // A read of a buffer that grows: the final read of the text writes the `[tool-parse]` notes, this one none.
     const partial = tool_calls_mod.PartialRead.begin();
     defer partial.end();
-    const defects = try tool_reading.defects(origin.reading, allocator, text, origin.model_ended);
+    const defects = try tool_reading.defects(origin.reading, origin.opens_think, allocator, text, origin.model_ended);
     defer allocator.free(defects);
     if (defects.len == 0) return null;
     const open = try unfinishedCall(allocator, text, origin, defects[0]);
@@ -384,13 +406,16 @@ pub fn parseToolCallsForRequest(
 ) !?[]tool_schema.ParsedToolCall {
     // An unfinished call is never shipped, whatever ended the generation (the model's own end included): the calls the
     // model finished stay, and `declinedCall` names the first unfinished one.
-    const defects = try tool_reading.defects(origin.reading, allocator, text, origin.model_ended);
+    const defects = try tool_reading.defects(origin.reading, origin.opens_think, allocator, text, origin.model_ended);
     defer allocator.free(defects);
     var rest = std.ArrayList(u8).empty;
     defer rest.deinit(allocator);
-    var body = text;
+    // Where think tags are tokens the parser reads what stands after the thought the text starts with: nothing a closed
+    // thought holds is a call, and its own search for that close knows no thought the prompt opened.
+    const thought_end = leadingThoughtEnd(origin, text);
+    var body = text[thought_end..];
     if (defects.len > 0) {
-        var at: usize = 0;
+        var at: usize = thought_end;
         for (defects) |d| {
             try rest.appendSlice(allocator, text[at..d.start]);
             at = d.end;
@@ -594,7 +619,7 @@ const two_calls_second_open = "\n\nfirst.\n\n<tool_call>\n<function=get_weather>
 
 test "unparsedOf: a buffer whose first call parsed and whose second did not names the second call's own start, its length and the one call before it" {
     const allocator = testing.allocator;
-    const defects = try tool_reading.defects(.text, allocator, two_calls_second_open, false);
+    const defects = try tool_reading.defects(.text, false, allocator, two_calls_second_open, false);
     defer allocator.free(defects);
     const got = (try unparsedOf(allocator, two_calls_second_open, .{ .reading = .text, .dialect = null }, defects)) orelse return error.NoCut;
     const second = std.mem.lastIndexOf(u8, two_calls_second_open, "<tool_call>").?;
@@ -1580,7 +1605,7 @@ test "r173-f-foreign-opener: a declined call's markup never reaches content, str
             std.debug.print("non-stream content leaks for {f}: {f}\n", .{ std.zig.fmtString(call), std.zig.fmtString(content) });
         }
         // The stream holds from the opener on: no prefix holding the opener's first byte is released.
-        var scan: think_tags.ToolHoldScan = .{};
+        var scan: think_tags.ToolHoldScan = .{ .reading = .text };
         const lead = "Let me check.\n".len;
         var released_markup: ?usize = null;
         for (lead + 1..text.len + 1) |end| {
@@ -1772,7 +1797,7 @@ test "r173-f-bare-json-preamble: a finished bare-JSON call's own JSON is the cal
             std.debug.print("{f}: calls={d} preamble={f}\n", .{ std.zig.fmtString(c.text), r.calls.len, std.zig.fmtString(r.preamble) });
         }
         // What a stream sends as content before it holds: the split content of the longest prefix the hold released.
-        var scan: think_tags.ToolHoldScan = .{};
+        var scan: think_tags.ToolHoldScan = .{ .reading = .text };
         var sent: []const u8 = "";
         for (1..c.text.len + 1) |end| {
             if (think_tags.streamShouldBufferForToolsScan(c.text[0..end], &scan)) break;
@@ -1818,7 +1843,7 @@ test "r173-f-bare-json-hold: an ordinary reply with tools declared streams: each
             bad += 1;
             std.debug.print("{f}: whole calls={d} content={f}\n", .{ std.zig.fmtString(c.text), if (s.reply) |r| r.calls.len else 0, std.zig.fmtString(whole) });
         }
-        var scan: think_tags.ToolHoldScan = .{};
+        var scan: think_tags.ToolHoldScan = .{ .reading = .text };
         var run: usize = 0;
         var longest: usize = 0;
         for (1..c.text.len + 1) |end| {
@@ -1847,4 +1872,126 @@ test "r173-f-bare-json-hold: an ordinary reply with tools declared streams: each
         }
     }
     try testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "a reply whose turn is probed for a sole thought writes its cut-markup note once, at the final read" {
+    const a = std.testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
+    const text = "<think>look at the file</think><tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a";
+    const ask: Ask = .{ .reading = .text, .stops = &.{}, .normalize = true, .has_tools = true, .tools_json = tools, .allow_parallel = true, .dialect = null, .opens_think = false };
+    const before = tool_calls_mod.notes_written;
+    if (try soleThought(a, text, ask)) |thought| a.free(thought);
+    try std.testing.expectEqual(before, tool_calls_mod.notes_written);
+    const settled = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, ask);
+    defer settled.deinit(a);
+    try std.testing.expect(settled.reply == null and settled.declined != null);
+    try std.testing.expectEqual(before + 1, tool_calls_mod.notes_written);
+}
+
+test "closed thought quoting an opener never fabricates or hides declined bare calls, logs no cut note, and keeps bare-JSON preamble clean" {
+    const a = std.testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}}]";
+    for ([_]think_tags.Reading{ .token, .call_token, .dsml }) |reading| {
+        const open = reading.open();
+        const close = reading.close();
+
+        // 1. Truncated bare JSON inside a closed prompt-opened thought quoting an opener never fabricates a declined call.
+        {
+            const text = try std.mem.concat(a, u8, &.{ "quote <|tool_call> and {\"name\":\"read_file\",\"arguments\":{\"path\":\"a", close, "Done." });
+            defer a.free(text);
+            const settled = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+                .reading = reading,
+                .stops = &.{},
+                .normalize = true,
+                .has_tools = true,
+                .tools_json = tools,
+                .allow_parallel = true,
+                .dialect = null,
+                .opens_think = true,
+            });
+            defer settled.deinit(a);
+            try testing.expect(settled.reply == null);
+            try testing.expect(settled.declined == null);
+        }
+
+        // 2. Genuine truncated bare JSON after a closed prompt-opened thought quoting an opener is still declined and named.
+        {
+            const text = try std.mem.concat(a, u8, &.{ "quote <|tool_call> here", close, "{\"name\":\"read_file\",\"arguments\":{\"path\":\"a" });
+            defer a.free(text);
+            const settled = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "length", .finish_details = null }, .{
+                .reading = reading,
+                .stops = &.{},
+                .normalize = true,
+                .has_tools = true,
+                .tools_json = tools,
+                .allow_parallel = true,
+                .dialect = null,
+                .opens_think = true,
+            });
+            defer settled.deinit(a);
+            try testing.expect(settled.reply == null);
+            const d = settled.declined orelse return error.MissingDeclinedCall;
+            try testing.expectEqualStrings("read_file", d.name orelse return error.MissingDeclinedName);
+        }
+
+        // 3. Plain answer whose closed thought (prompt-opened or model-opened) quoted an opener writes zero cut-markup notes.
+        for ([_]bool{ true, false }) |prompt_opened| {
+            const text = if (prompt_opened)
+                try std.mem.concat(a, u8, &.{ "quote <｜DSML｜tool_calls> and <|tool_call> here", close, "Plain answer." })
+            else
+                try std.mem.concat(a, u8, &.{ open, "quote <｜DSML｜tool_calls> and <|tool_call> here", close, "Plain answer." });
+            defer a.free(text);
+            const origin: Origin = .{ .reading = reading, .dialect = null, .opens_think = prompt_opened };
+            try testing.expect((try unparsedOf(a, text, origin, &.{})) == null);
+            const before = tool_calls_mod.notes_written;
+            const calls = try parseToolCallsForRequest(a, text, tools, true, origin);
+            try testing.expect(calls == null);
+            try testing.expectEqual(before, tool_calls_mod.notes_written);
+        }
+
+        // Real unparsed markup AFTER the closed thought still reports its exact byte offset in `text`.
+        {
+            const prefix = try std.mem.concat(a, u8, &.{ "quote <|tool_call> here", close, "Intro " });
+            defer a.free(prefix);
+            const text = try std.mem.concat(a, u8, &.{ prefix, "<｜DSML｜bad>" });
+            defer a.free(text);
+            const cut = (try unparsedOf(a, text, .{ .reading = reading, .dialect = null, .opens_think = true }, &.{})) orelse return error.ExpectedCut;
+            try testing.expectEqual(prefix.len, cut.start);
+            try testing.expectEqual("<｜DSML｜bad>".len, cut.len);
+        }
+
+        // 4. Bare JSON tool call after a closed thought quoting an opener never leaks into preamble/content.
+        for ([_]bool{ true, false }) |prompt_opened| {
+            const text = if (prompt_opened)
+                try std.mem.concat(a, u8, &.{ "quote <|tool_call> here", close, "Checking.\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}" })
+            else
+                try std.mem.concat(a, u8, &.{ open, "quote <|tool_call> here", close, "Checking.\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"a.txt\"}}" });
+            defer a.free(text);
+            const tr = (try toolReply(a, text, tools, true, .{ .reading = reading, .dialect = null, .opens_think = prompt_opened })) orelse return error.MissingToolReply;
+            defer tr.deinit(a);
+            try testing.expectEqual(@as(usize, 1), tr.calls.len);
+            try testing.expectEqualStrings("read_file", tr.calls[0].name);
+            try testing.expectEqualStrings("Checking.", tr.preamble);
+        }
+
+        // 5. Prompt-opened thought quoting an unclosed opener followed by a second think block normalizes cleanly.
+        {
+            const text = try std.mem.concat(a, u8, &.{ "first <|tool_call> here", close, "A", open, "second", close, "B" });
+            defer a.free(text);
+            const settled = try settle(a, .{ .text = text, .source = .whole, .finish_reason = "stop", .finish_details = null }, .{
+                .reading = reading,
+                .stops = &.{},
+                .normalize = true,
+                .has_tools = false,
+                .tools_json = null,
+                .allow_parallel = true,
+                .dialect = null,
+                .opens_think = true,
+            });
+            defer settled.deinit(a);
+            const split = think_tags.splitThinkBlock(reading, settled.text, true, true);
+            try testing.expectEqualStrings("first <|tool_call> here\n\nsecond", split.reasoning_content.?);
+            try testing.expectEqualStrings("A\nB", split.content);
+        }
+    }
 }
