@@ -392,6 +392,13 @@ pub const ContentStream = struct {
     /// The content arm takes a token of the generation. Whether it opens a thought, closes one or is text
     /// can depend on bytes to come (`ready`), so a token is acted on only through `ready`.
     pub fn arrive(self: *ContentStream, allocator: std.mem.Allocator, tt: []const u8) !void {
+        if (self.head_token == self.queued.items.len) {
+            self.queue.clearRetainingCapacity();
+            self.queued.clearRetainingCapacity();
+            self.head = 0;
+            self.head_token = 0;
+            self.look_for = null;
+        }
         try self.queue.appendSlice(allocator, tt);
         try self.queued.append(allocator, .{ .len = tt.len });
     }
@@ -456,12 +463,12 @@ pub const ContentStream = struct {
     pub const Waiting = struct { bytes: []const u8, tokens: usize };
 
     /// The tokens still queued behind a thought that opened: the thought holds them, and how many they are.
+    /// `bytes` stays valid until the next `arrive` or `ready`: advancing the heads instead of `clearRetainingCapacity`
+    /// keeps the slice inside `queue.items` rather than poisoning it under ReleaseSafe.
     pub fn takeWaiting(self: *ContentStream) Waiting {
         const rest: Waiting = .{ .bytes = self.queue.items[self.head..], .tokens = self.queued.items.len - self.head_token };
-        self.queue.clearRetainingCapacity();
-        self.queued.clearRetainingCapacity();
-        self.head = 0;
-        self.head_token = 0;
+        self.head = self.queue.items.len;
+        self.head_token = self.queued.items.len;
         self.look_for = null;
         return rest;
     }
@@ -1989,6 +1996,11 @@ test "ContentStream: a think tag after a backtick waits for its closing backtick
     try testing.expectEqualStrings("plan\n", rest.bytes);
     try testing.expectEqual(@as(usize, 1), rest.tokens);
     try testing.expect(!content.waiting());
+    // Subsequent arrival reclaims the drained queue without keeping stale bytes.
+    content.endPart();
+    try content.arrive(allocator, "after");
+    try testing.expectEqual(@as(usize, 0), content.head);
+    try testing.expectEqualStrings("\nafter", (try content.ready(allocator, false, false)).?.step.step.send);
 }
 
 test "ContentStream: a tag that waits when the reply ends is read as the whole reply reads it" {
