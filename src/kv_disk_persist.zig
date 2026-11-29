@@ -380,7 +380,7 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     const config = p.config;
     const all_tokens = p.tokens;
     const has_tools = p.has_tools;
-    const ssm_checkpoints = p.ssm_checkpoints;
+    var ssm_checkpoints = p.ssm_checkpoints;
     const ring = p.ring;
     var media: CommitMedia = .{ .key = p.vision_key, .start = p.media_start };
     var tokens = all_tokens;
@@ -472,6 +472,8 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
         log.info("  [disk-cache] skip: no restore point of {d} tokens fits the {d:.1} MB budget\n", .{ kv_target, mib(self.max_bytes) });
         return .skipped;
     };
+    var filtered_cps: FilteredCps = .{ .slice = ssm_checkpoints };
+    defer filtered_cps.deinit(self.allocator);
     if (fit < kv_target) {
         log.info("  [disk-cache] {d}-token record over the {d:.1} MB budget: persisting {d} tokens\n", .{ kv_target, mib(self.max_bytes), fit });
         kv_target = fit;
@@ -480,6 +482,8 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
         media = .{ .key = cut_media.key, .start = cut_media.start };
         dflash_snap = null;
         mtp_snap = null;
+        filtered_cps = try filterCpsUpTo(self.allocator, ssm_checkpoints, kv_target);
+        ssm_checkpoints = filtered_cps.slice;
         if (ringed) {
             const srcs = try self.ringSources(kv_entries, kv_target, ring.?);
             self.allocator.free(ring_srcs);
@@ -496,6 +500,11 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     const sw = io_util.Stopwatch.init(self.io);
 
     const id: u64 = if (extend_idx) |i| self.entries.items[i].id else try self.claimEntryId();
+    var committed_new = false;
+    errdefer if (extend_idx == null and !committed_new) {
+        self.dropHeldOf(id);
+        self.deleteEntryDir(id);
+    };
     const dir_rel = try std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, id });
     defer self.allocator.free(dir_rel);
     try self.fs.mkdirp(dir_rel);
@@ -569,8 +578,12 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     // chunks this flush reaches is still written (position-keyed,
     // immutable) and becomes restorable when a later flush extends
     // kv_len past it.
-    const old_ssm_pos: []const u32 = if (extend_idx) |i| self.entries.items[i].ssm_positions else &[_]u32{};
-    const old_ssm_bytes: []const u64 = if (extend_idx) |i| self.entries.items[i].ssm_bytes else &[_]u64{};
+    // Snapshot `old_ssm_pos`/`old_ssm_bytes` before any `saveNamed` call: `saveNamed` may call `flushHeldAt` ->
+    // `unlistPoint`, reallocating `self.entries.items[extend_idx].ssm_positions`/`ssm_bytes` out from under a view.
+    const old_ssm_pos = if (extend_idx) |i| try self.allocator.dupe(u32, self.entries.items[i].ssm_positions) else &[_]u32{};
+    defer if (extend_idx != null) self.allocator.free(old_ssm_pos);
+    const old_ssm_bytes = if (extend_idx) |i| try self.allocator.dupe(u64, self.entries.items[i].ssm_bytes) else &[_]u64{};
+    defer if (extend_idx != null) self.allocator.free(old_ssm_bytes);
     var written_bytes: u64 = 0;
     var linked_grown = std.ArrayList(u64).empty;
     defer linked_grown.deinit(self.allocator);
@@ -588,7 +601,7 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     const inherited_grown: u32 = if (extend_idx) |i| self.entries.items[i].inherited_grown else @intCast(linked_grown.items.len);
     const old_grown: []const u64 = if (extend_idx) |i| self.entries.items[i].grown else linked_grown.items;
     const old_span: u32 = if (extend_idx) |i| self.entries.items[i].grown_span else if (linked_grown.items.len > 0) self.grown.?.span else 0;
-    var ssm_res = self.persistSsmCheckpoints(id, dir_rel, kv_target, old_ssm_pos, old_ssm_bytes, old_grown, old_span, ssm_checkpoints, &written_bytes, s, self.max_flush_bytes / 2, tokens) catch |err| {
+    var ssm_res = self.persistSsmCheckpoints(id, dir_rel, kv_target, old_ssm_pos, old_ssm_bytes, old_grown, old_span, ssm_checkpoints, &written_bytes, s, self.max_flush_bytes / 2, tokens, has_tools, config, media) catch |err| {
         // errdefer already owns chunk_sizes + ssm_res; a manual deinit here
         // would double-free (the fault-injection test segfaulted on exactly this).
         return err;
@@ -695,14 +708,20 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     var bytes: u64 = non_chunk;
     for (chunk_sizes.items[@min(inherited, chunk_sizes.items.len)..]) |b| bytes += b;
 
+    const new_tokens = try self.allocator.dupe(u32, record);
+    var entry_installed = false;
+    errdefer if (!entry_installed) self.allocator.free(new_tokens);
+    const new_chunk_bytes = try chunk_sizes.toOwnedSlice(self.allocator);
+    errdefer if (!entry_installed) self.allocator.free(new_chunk_bytes);
+
     var new_entry: IndexEntry = .{
         .id = id,
-        .tokens = try self.allocator.dupe(u32, record),
+        .tokens = new_tokens,
         .kv_len = kv_len,
         .has_tools = has_tools,
         .quant = config,
         .bytes = bytes,
-        .chunk_bytes = try chunk_sizes.toOwnedSlice(self.allocator),
+        .chunk_bytes = new_chunk_bytes,
         .inherited_chunks = inherited,
         .ssm_positions = ssm_res.positions,
         .ssm_bytes = ssm_res.bytes,
@@ -724,10 +743,6 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
         .media_start = media.start,
         .last_used = self.bump(),
     };
-    errdefer {
-        self.allocator.free(new_entry.tokens);
-        self.allocator.free(new_entry.chunk_bytes);
-    }
 
     if (extend_idx) |i| {
         const e = &self.entries.items[i];
@@ -735,26 +750,22 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
         // the manifest lists as inherited (their donor died first), so it is carried forward.
         var delta: i64 = @as(i64, @intCast(non_chunk)) - @as(i64, @intCast(nonChunkBytes(e)));
         for (new_entry.chunk_bytes[@min(keep, new_entry.chunk_bytes.len)..]) |b| delta += @as(i64, @intCast(b));
-        if (e.chunk_bytes.len > keep) delta -= @as(i64, @intCast(e.chunk_bytes[keep]));
+        if (e.chunk_bytes.len > keep and keep >= e.inherited_chunks) delta -= @as(i64, @intCast(e.chunk_bytes[keep]));
         new_entry.bytes = clampAdd(e.bytes, delta);
         // meta.json is the commit point: written last, atomically.
         try self.writeMeta(new_entry);
         self.total_bytes = clampAdd(self.total_bytes, delta);
-        // ssm_positions/ssm_bytes ownership moved into new_entry.ssm_res —
-        // free only the fields NOT carried forward.
-        self.allocator.free(e.tokens);
-        self.allocator.free(e.chunk_bytes);
-        self.allocator.free(e.ssm_positions);
-        self.allocator.free(e.ssm_bytes);
-        self.allocator.free(e.grown);
-        self.allocator.free(e.rings);
-        self.allocator.free(e.spec_segs);
-        self.allocator.free(e.qsa_segs);
+        self.freeIndexEntryOwned(e);
         e.* = new_entry;
+        entry_installed = true;
     } else {
+        // Reserve capacity BEFORE staging `meta.json` so `appendAssumeCapacity` cannot OOM after commit.
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
         // meta.json is the commit point: written last, atomically.
         try self.writeMeta(new_entry);
-        try self.entries.append(self.allocator, new_entry);
+        self.entries.appendAssumeCapacity(new_entry);
+        entry_installed = true;
+        committed_new = true;
         self.total_bytes += new_entry.bytes;
     }
     self.last_store_id = id;
@@ -850,16 +861,22 @@ pub fn appendSsmOnly(
     const live = &self.entries.items[idx];
     var updated = live.*;
     const e = &updated;
-    const old_non_chunk = nonChunkBytes(e);
+    // Own copies of `old_ssm_pos`/`old_ssm_bytes` so `saveNamed` -> `flushHeldAt` -> `unlistPoint`
+    // mutating `self.entries.items[idx]` cannot dangle slices passed to `persistSsmCheckpoints`.
+    const old_ssm_pos = try self.allocator.dupe(u32, live.ssm_positions);
+    defer self.allocator.free(old_ssm_pos);
+    const old_ssm_bytes = try self.allocator.dupe(u64, live.ssm_bytes);
+    defer self.allocator.free(old_ssm_bytes);
+    const filtered_cps = try filterCpsUpTo(self.allocator, ssm_checkpoints, e.kv_len);
+    defer filtered_cps.deinit(self.allocator);
+    const cps_clamped = filtered_cps.slice;
     var written_bytes: u64 = 0;
-    // Write-ahead bound: the token record, not the flushed kv_len — a
-    // checkpoint beyond the current chunks is position-keyed and becomes
-    // restorable when a later extend raises kv_len past it.
-    var ssm_res = try self.persistSsmCheckpoints(e.id, dir_rel, @intCast(e.tokens.len), e.ssm_positions, e.ssm_bytes, e.grown, e.grown_span, ssm_checkpoints, &written_bytes, s, self.max_flush_bytes, e.tokens);
+    const media: CommitMedia = .{ .key = e.vision_key, .start = e.media_start };
+    var ssm_res = try self.persistSsmCheckpoints(e.id, dir_rel, e.kv_len, old_ssm_pos, old_ssm_bytes, e.grown, e.grown_span, cps_clamped, &written_bytes, s, self.max_flush_bytes, e.tokens, e.has_tools, e.quant, media);
     errdefer ssm_res.deinit(self.allocator);
     const rings = try self.persistRings(e.id, dir_rel, e.quant, e.rings, ring_srcs, &written_bytes, s);
     errdefer self.allocator.free(rings);
-    const qsa_res = try self.persistQsaHistory(dir_rel, ssm_checkpoints, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.kv_len, s, .{ .id = e.id, .own = e.qsa_segs, .own_inherited = e.qsa_segs_inherited });
+    const qsa_res = try self.persistQsaHistory(dir_rel, cps_clamped, e.inherited_qsa, e.qsa_history_rows, e.qsa_history_bytes, e.kv_len, s, .{ .id = e.id, .own = e.qsa_segs, .own_inherited = e.qsa_segs_inherited });
     errdefer self.allocator.free(qsa_res.segs);
     e.qsa_segs = qsa_res.segs;
     e.qsa_segs_inherited = qsa_res.segs_inherited;
@@ -881,10 +898,14 @@ pub fn appendSsmOnly(
     }
 
     e.ssm_positions = ssm_res.positions;
+    e.ssm_positions_cap = 0;
     e.ssm_bytes = ssm_res.bytes;
+    e.ssm_bytes_cap = 0;
     e.grown = ssm_res.grown;
+    e.grown_cap = 0;
     e.grown_span = ssm_res.grown_span;
     e.rings = rings;
+    e.rings_cap = 0;
     if (qsa_res.inherited) {
         e.inherited_qsa = true;
     } else if (qsa_res.bytes > 0) {
@@ -892,23 +913,31 @@ pub fn appendSsmOnly(
         e.qsa_history_rows = qsa_res.rows;
         e.inherited_qsa = false;
     }
-    // KV chunks and tokens did not change; bill the retained sidecars.
-    const delta: i64 = @as(i64, @intCast(nonChunkBytes(e))) - @as(i64, @intCast(old_non_chunk));
-    e.bytes = clampAdd(e.bytes, delta);
+    // Re-read the live entry before computing `delta`: `flushHeldAt` -> `unlistPoint` may have updated
+    // `live.bytes` and `self.total_bytes` while staging above.
+    const live_now = &self.entries.items[idx];
+    const delta: i64 = @as(i64, @intCast(nonChunkBytes(e))) - @as(i64, @intCast(nonChunkBytes(live_now)));
+    e.bytes = clampAdd(live_now.bytes, delta);
     e.last_used = self.bump();
+    e.meta_dirty = false;
     try self.writeMeta(e.*);
-    self.allocator.free(live.ssm_positions);
-    self.allocator.free(live.ssm_bytes);
-    self.allocator.free(live.grown);
-    self.allocator.free(live.rings);
-    if (spec_rewritten) self.allocator.free(live.spec_segs);
-    self.allocator.free(live.qsa_segs);
-    live.* = updated;
+    disk_format.freeOwned(u32, self.allocator, &live_now.ssm_positions, &live_now.ssm_positions_cap);
+    disk_format.freeOwned(u64, self.allocator, &live_now.ssm_bytes, &live_now.ssm_bytes_cap);
+    disk_format.freeOwned(u64, self.allocator, &live_now.grown, &live_now.grown_cap);
+    disk_format.freeOwned(RingFile, self.allocator, &live_now.rings, &live_now.rings_cap);
+    if (spec_rewritten) self.allocator.free(live_now.spec_segs);
+    self.allocator.free(live_now.qsa_segs);
+    live_now.* = updated;
     self.total_bytes = clampAdd(self.total_bytes, delta);
     self.last_store_id = updated.id;
     self.settleHeld(s);
     self.enforceBudget();
-    return if (ssm_res.complete) .persisted else .partial;
+    var whole = ssm_res.complete;
+    if (whole) {
+        _ = self.harvestWriteFailures();
+        if (self.entryPoisoned(updated.id)) whole = false;
+    }
+    return if (whole) .persisted else .partial;
 }
 
 // ── Spec-snapshot persistence (v4: dflash context / MTP history) ──
@@ -1128,7 +1157,11 @@ pub fn linkSeg(self: *DiskTier, from: u64, to: u64, letter: u8, j: u32) bool {
     var nb: [std.fs.max_path_bytes]u8 = undefined;
     const old_abs = std.fmt.bufPrint(&ab, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ self.root, from, letter, j }) catch return false;
     const new_abs = std.fmt.bufPrint(&nb, "{s}/e{d}/{c}{d:0>5}.safetensors", .{ self.root, to, letter, j }) catch return false;
-    if (self.writer) |w| if (w.isPending(old_abs)) return false;
+    if (self.writer) |w| {
+        if (w.isPending(old_abs)) return false;
+        // Fence any queued write to `new_abs` before unlinking and hard-linking over it.
+        w.fence(new_abs);
+    }
     self.fs.deleteFile(new_abs);
     self.fs.hardLink(old_abs, new_abs) catch return false;
     return true;
@@ -1569,12 +1602,13 @@ pub fn selectStoreTarget(
             if (std.mem.eql(u32, e.tokens[0..tokens.len], tokens)) {
                 if (e.kv_len >= kv_target) {
                     if (shares < tokens.len) continue;
-                    if (!self.ssmWorkPending(e, ssm_checkpoints, @intCast(e.tokens.len)) and
+                    if (!self.ssmWorkPending(e, ssm_checkpoints, kv_target) and
                         !specWorkPending(e, dflash_snap, mtp_snap) and
                         !self.ringWorkPending(e, ring_srcs))
                     {
                         // Superseded: the tier already holds this prefix in full.
                         e.last_used = self.bump();
+                        e.meta_dirty = true;
                         return .{ .superseded = true };
                     }
                     t.ssm_only_idx = i;
@@ -1584,7 +1618,7 @@ pub fn selectStoreTarget(
                 // incremental flush in progress. Resume into its dir.
                 if (shares >= e.tokens.len) t.extend_idx = i;
             }
-        } else if (shares >= e.tokens.len and std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
+        } else if (kv_target >= e.kv_len and shares >= e.tokens.len and std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
             // This commit extends `e` — reuse its directory and chunks.
             t.extend_idx = i;
         }
@@ -1636,6 +1670,9 @@ pub fn persistSsmCheckpoints(
     s: mlx.mlx_stream,
     max_spend: u64,
     tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
 ) !SsmPersistResult {
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
@@ -1704,24 +1741,30 @@ pub fn persistSsmCheckpoints(
     // Bytes the segments took count against the flush like the points'.
     for (grown.items[old_grown.len..]) |b| written_bytes.* += b;
     // A held point this commit's points extend is restored again only by a regenerate of its turn: the newest such
-    // point stays as a spare, and every older one goes unwritten.
+    // point stays as a spare, and every older one goes unwritten. Orphan held points (whose entry died) are never
+    // chosen as a spare and are dropped unconditionally.
     if (self.held.items.len > 0) {
         var top: u32 = 0;
         for (pairs.items) |pr| top = @max(top, pr.pos);
         var spare: ?usize = null;
         for (self.held.items, 0..) |h, j| {
-            if (h.pos < top and self.heldExtendedBy(h, id, tokens) and (spare == null or h.pos > self.held.items[spare.?].pos)) spare = j;
+            if (h.pos < top and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended and (spare == null or h.pos > self.held.items[spare.?].pos)) spare = j;
         }
         const spare_key: ?struct { id: u64, pos: u32 } = if (spare) |j| .{ .id = self.held.items[j].id, .pos = self.held.items[j].pos } else null;
         var i: usize = 0;
         while (i < self.held.items.len) {
             const h = self.held.items[i];
+            const match = self.heldMatchFor(h, id, tokens, has_tools, config, media);
+            if (match == .orphan) {
+                self.dropHeldAt(i);
+                continue;
+            }
             if (spare_key) |k| if (h.id == k.id and h.pos == k.pos) {
                 self.held.items[i].spare = true;
                 i += 1;
                 continue;
             };
-            if (h.pos < top and self.heldExtendedBy(h, id, tokens)) {
+            if (h.pos < top and match == .extended) {
                 if (h.id == id) {
                     for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
                         _ = pairs.orderedRemove(j);
@@ -2086,6 +2129,51 @@ pub fn holdPoint(self: *DiskTier, id: u64, dir_rel: []const u8, cp: *const trunk
     return sz;
 }
 
+const FilteredCps = struct {
+    slice: ?[]const trunk.SSMCheckpoint,
+    owned: ?[]trunk.SSMCheckpoint = null,
+
+    fn deinit(self: FilteredCps, allocator: std.mem.Allocator) void {
+        if (self.owned) |o| allocator.free(o);
+    }
+};
+
+fn filterCpsUpTo(allocator: std.mem.Allocator, cps_opt: ?[]const trunk.SSMCheckpoint, limit: u32) !FilteredCps {
+    const cps = cps_opt orelse return .{ .slice = null };
+    var first_over: ?usize = null;
+    var has_after = false;
+    for (cps, 0..) |cp, i| {
+        if (cp.pos > limit) {
+            if (first_over == null) first_over = i;
+        } else if (first_over != null) {
+            has_after = true;
+        }
+    }
+    const cut = first_over orelse return .{ .slice = cps };
+    if (!has_after) return .{ .slice = cps[0..cut] };
+    var out = std.ArrayList(trunk.SSMCheckpoint).empty;
+    errdefer out.deinit(allocator);
+    for (cps) |cp| if (cp.pos <= limit) try out.append(allocator, cp);
+    const owned = try out.toOwnedSlice(allocator);
+    return .{ .slice = owned, .owned = owned };
+}
+
+pub const HeldMatch = enum { none, orphan, extended };
+
+/// Classifies a held point `h` against a commit for `(id, tokens, has_tools, config, media)`.
+pub fn heldMatchFor(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32, has_tools: bool, config: kv_quant.KVQuantConfig, media: CommitMedia) HeldMatch {
+    if (h.id == id) return .extended;
+    const e = for (self.entries.items) |*e| {
+        if (e.id == h.id) break e;
+    } else return .orphan;
+    if (e.has_tools != has_tools or !std.meta.eql(e.quant, config)) return .none;
+    const share = commitShares(e, media);
+    if (h.pos <= share and h.pos <= e.tokens.len and h.pos <= tokens.len and std.mem.eql(u32, e.tokens[0..h.pos], tokens[0..h.pos])) {
+        return .extended;
+    }
+    return .none;
+}
+
 /// Entry `id`'s tokens extend held point `h`'s entry through `h.pos` (or `h` is `id`'s own).
 pub fn heldExtendedBy(self: *const DiskTier, h: HeldPoint, id: u64, tokens: []const u32) bool {
     if (h.id == id) return true;
@@ -2118,14 +2206,16 @@ pub fn unlistPoint(self: *DiskTier, id: u64, pos: u32) void {
     const sz = e.ssm_bytes[at];
     std.mem.copyForwards(u32, e.ssm_positions[at..], e.ssm_positions[at + 1 ..]);
     std.mem.copyForwards(u64, e.ssm_bytes[at..], e.ssm_bytes[at + 1 ..]);
-    e.ssm_positions = self.allocator.realloc(e.ssm_positions, e.ssm_positions.len - 1) catch e.ssm_positions[0 .. e.ssm_positions.len - 1];
-    e.ssm_bytes = self.allocator.realloc(e.ssm_bytes, e.ssm_bytes.len - 1) catch e.ssm_bytes[0 .. e.ssm_bytes.len - 1];
+    disk_format.shrinkOwned(u32, self.allocator, &e.ssm_positions, &e.ssm_positions_cap, e.ssm_positions.len - 1);
+    disk_format.shrinkOwned(u64, self.allocator, &e.ssm_bytes, &e.ssm_bytes_cap, e.ssm_bytes.len - 1);
     e.bytes -|= sz;
     self.total_bytes -|= sz;
 }
 
-/// Writes held point `i` as the file its bytes are; it leaves RAM.
+/// Writes held point `i` directly from its serialized safetensors bytes into tagged VFS blocks; it leaves RAM.
+/// Avoids round-tripping through MLX/Metal arrays (`loadBytes` -> `materialize` -> `encodeHeader`).
 pub fn flushHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!void {
+    _ = s;
     const h = self.held.orderedRemove(i);
     self.held_bytes -|= h.bytes.len;
     defer self.allocator.free(h.bytes);
@@ -2135,28 +2225,18 @@ pub fn flushHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!void {
         self.lost_points.append(self.allocator, .{ .id = h.id, .pos = h.pos }) catch {};
     }
     if (@import("builtin").is_test and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
-    var loaded = try vt.loadBytes(self.allocator, h.bytes, s);
-    defer loaded.deinit();
-    var list = std.ArrayList(NamedTensor).empty;
-    defer self.freeNamed(&list);
-    var tit = loaded.tensors.iterator();
-    while (tit.next()) |e| {
-        if (e.value_ptr.ctx == null) continue;
-        const key = try self.allocator.dupe(u8, e.key_ptr.*);
-        errdefer self.allocator.free(key);
-        const arr = e.value_ptr.*;
-        e.value_ptr.* = .{};
-        errdefer _ = mlx.mlx_array_free(arr);
-        try list.append(self.allocator, .{ .key = key, .arr = arr });
-    }
-    var meta_pairs = std.ArrayList(MetaPair).empty;
-    defer meta_pairs.deinit(self.allocator);
-    var mit = loaded.meta.iterator();
-    while (mit.next()) |e| try meta_pairs.append(self.allocator, .{ .key = e.key_ptr.*, .value = e.value_ptr.* });
     const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, h.id, h.pos });
-    const sz = try self.saveNamed(path, list.items, meta_pairs.items, .ssm, s);
+    const sz = if (self.writer) |w|
+        try self.fs.stageSafetensorsBytes(w, path, h.bytes, .ssm)
+    else blk: {
+        defer self.allocator.free(path);
+        const n = self.fs.saveSafetensorsBytesNow(path, h.bytes, .ssm) catch |err| {
+            self.stats.recordFailed(h.bytes.len);
+            return err;
+        };
+        self.stats.recordWritten(.ssm, n);
+        break :blk n;
+    };
     self.point_bytes_written += sz;
     if (sz != h.bytes.len) log.warn("  [disk-cache] held point e{d}@{d} wrote {d} bytes, listed {d}\n", .{ h.id, h.pos, sz, h.bytes.len });
 }
@@ -2375,6 +2455,12 @@ pub fn bequeathPoint(self: *DiskTier, idx: usize) void {
         for (dead.ssm_positions, dead.ssm_bytes) |p, b| {
             if (p > shared) break;
             if (p <= own or (best != null and p <= best.?.pos)) continue;
+            // Skip held or unlanded points so they cannot shadow a lower landed point that CAN be bequeathed.
+            if (self.heldIndex(dead.id, p) != null) continue;
+            var pb: [std.fs.max_path_bytes]u8 = undefined;
+            const old_abs = std.fmt.bufPrint(&pb, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, dead.id, p }) catch continue;
+            if (self.writer) |w| if (w.isPending(old_abs)) continue;
+            if (self.fs.size(old_abs) != b) continue;
             // Past `media_cap` on a split tier, only a grid point whose every segment is a hard link
             // proves identical rows; an off-grid tail is unverified past `k * span`.
             if (p > media_cap and (dead.grown_span == 0 or p % dead.grown_span != 0)) continue;
@@ -2457,11 +2543,14 @@ pub fn linkPointInto(self: *DiskTier, from: u64, heir_idx: usize, pos: u32, byte
     @memcpy(sizes[at + 1 ..], heir.ssm_bytes[at..]);
     var next = heir.*;
     next.ssm_positions = positions;
+    next.ssm_positions_cap = 0;
     next.ssm_bytes = sizes;
+    next.ssm_bytes_cap = 0;
     next.bytes += bytes;
+    next.meta_dirty = false;
     try self.writeMeta(next);
-    self.allocator.free(heir.ssm_positions);
-    self.allocator.free(heir.ssm_bytes);
+    disk_format.freeOwned(u32, self.allocator, &heir.ssm_positions, &heir.ssm_positions_cap);
+    disk_format.freeOwned(u64, self.allocator, &heir.ssm_bytes, &heir.ssm_bytes_cap);
     heir.* = next;
     self.total_bytes += bytes;
 }

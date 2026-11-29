@@ -191,11 +191,11 @@ pub fn drainEntry(self: *DiskTier, id: u64) void {
 /// through this so a new owned field can't leak on one of them.
 pub fn freeIndexEntryOwned(self: *DiskTier, e: *IndexEntry) void {
     self.allocator.free(e.tokens);
-    self.allocator.free(e.chunk_bytes);
-    self.allocator.free(e.ssm_positions);
-    self.allocator.free(e.ssm_bytes);
-    self.allocator.free(e.rings);
-    self.allocator.free(e.grown);
+    disk_format.freeOwned(u64, self.allocator, &e.chunk_bytes, &e.chunk_bytes_cap);
+    disk_format.freeOwned(u32, self.allocator, &e.ssm_positions, &e.ssm_positions_cap);
+    disk_format.freeOwned(u64, self.allocator, &e.ssm_bytes, &e.ssm_bytes_cap);
+    disk_format.freeOwned(RingFile, self.allocator, &e.rings, &e.rings_cap);
+    disk_format.freeOwned(u64, self.allocator, &e.grown, &e.grown_cap);
     self.allocator.free(e.spec_segs);
     self.allocator.free(e.qsa_segs);
 }
@@ -205,8 +205,8 @@ pub fn freeIndexEntryOwned(self: *DiskTier, e: *IndexEntry) void {
 /// nothing left after the reserve declines new stores without touching what is already persisted.
 pub fn refreshDiskBudget(self: *DiskTier) void {
     const vs = self.space_probe(self.root) orelse return;
-    // Our own entries are already counted in `used`; add what the tier holds back.
-    const budget = disk_placement.diskBudgetFromFreeSpace(self.operator_cap, self.fs.freeAsFiles(vs.free) +| self.total_bytes);
+    // Our own entries are already counted in `used`; add what the tier holds back before subtracting logical bytes.
+    const budget = disk_placement.diskBudgetFromFreeSpace(self.operator_cap, self.fs.freeAsFilesWith(vs.free, self.total_bytes));
     if (budget) |b| {
         self.store_declined = false;
         if (b != self.max_bytes) self.max_bytes = b;
@@ -374,12 +374,11 @@ pub fn bytesFreedByRemoving(self: *DiskTier, e: *const IndexEntry) u64 {
 
 pub fn deleteEntryDir(self: *DiskTier, id: u64) void {
     // Epoch fence, the one removal site: staged bytes for this directory are discarded.
-    const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, id }) catch null;
-    defer if (dir_abs) |da| self.allocator.free(da);
+    // Format into a stack buffer so OOM can never degrade `w.fence(dir_abs)` into a global `w.fence(null)`.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = std.fmt.bufPrint(&buf, "{s}/e{d}/", .{ self.root, id }) catch return;
     if (self.writer) |w| w.fence(dir_abs);
-    const dir = std.fmt.allocPrint(self.allocator, "{s}/e{d}", .{ self.root, id }) catch return;
-    defer self.allocator.free(dir);
-    self.fs.deleteTree(dir);
+    self.fs.deleteTree(dir_abs[0 .. dir_abs.len - 1]);
     self.fs.reclaim();
 }
 
@@ -444,13 +443,27 @@ pub fn entryCutTarget(self: *const DiskTier, e: *const IndexEntry) ?u32 {
     return if (best >= MIN_PERSIST_TOKENS) best else null;
 }
 
+/// Number of row segments (`e.grown`) needed after cutting `e` to `p`: shared between `cutBytes` and `cutEntryTo`
+/// so budget estimation and actual deletion never disagree.
+fn keepGrownForCut(e: *const IndexEntry, p: u32) usize {
+    if (e.grown.len == 0 or e.grown_span == 0) return 0;
+    var top: u32 = if (e.ssm_positions.len == 0) p else 0;
+    for (e.ssm_positions) |pos| {
+        if (pos <= p) top = @max(top, pos);
+    }
+    return @min(top / e.grown_span, e.grown.len);
+}
+
 /// What `e` bills after a cut to `p`: the files it keeps at the sizes it billed them, its spec state and
-/// its token tail gone. Inherited (linked) files it never billed do not count; the QSA history stays whole.
+/// its token tail gone. When `e` is the sole resident and `total_bytes > e.bytes` (inherited files whose
+/// donor was evicted still live in `total_bytes`), compute against `total_bytes` dropping all files past `p`
+/// so `entryCutTarget` matches what `cutEntryTo` actually leaves in `total_bytes`.
 pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
-    var b: u64 = e.bytes;
+    const sole_with_inherited = self.entries.items.len == 1 and self.total_bytes > e.bytes;
+    var b: u64 = if (sole_with_inherited) self.total_bytes else e.bytes;
     const keep: usize = @min((@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens, e.chunk_bytes.len);
     for (e.chunk_bytes[keep..], keep..) |cb, i| {
-        if (i >= e.inherited_chunks) b -|= cb;
+        if (sole_with_inherited or i >= e.inherited_chunks) b -|= cb;
     }
     for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
         if (pos > p) b -|= cb;
@@ -458,18 +471,14 @@ pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
     for (e.rings) |r| {
         if (r.pos > p) b -|= r.bytes;
     }
+    const keep_grown = keepGrownForCut(e, p);
     if (e.grown.len > 0 and e.grown_span > 0) {
-        var top: u32 = 0;
-        for (e.ssm_positions) |pos| {
-            if (pos <= p) top = pos;
-        }
-        const keep_grown: usize = @min(top / e.grown_span, e.grown.len);
         for (e.grown[keep_grown..], keep_grown..) |gb, i| {
-            if (i >= e.inherited_grown) b -|= gb;
+            if (sole_with_inherited or i >= e.inherited_grown) b -|= gb;
         }
     }
     b -|= e.spec_bytes;
-    const spec_inh = @min(e.spec_segs_inherited, e.spec_segs.len);
+    const spec_inh = if (sole_with_inherited) 0 else @min(e.spec_segs_inherited, e.spec_segs.len);
     for (e.spec_segs[spec_inh..]) |sg| b -|= sg.bytes;
     b -|= @as(u64, e.tokens.len -| p) * 4;
     return b;
@@ -480,11 +489,13 @@ pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
 pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
     const e = &self.entries.items[idx];
     if (p > e.tokens.len) return;
-    const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return;
-    defer self.allocator.free(dir_abs);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_abs = std.fmt.bufPrint(&dir_buf, "{s}/e{d}/", .{ self.root, e.id }) catch return;
     const tokens = self.allocator.dupe(u32, e.tokens[0..p]) catch return;
     if (self.writer) |w| w.fence(dir_abs);
-    self.dropHeldOf(e.id);
+    // Compute kept row segments BEFORE shrinking `e.ssm_positions` so an entry whose checkpoints are all
+    // dropped (`pos > p`) keeps 0 segments rather than falling back to `p / grown_span`.
+    const keep_grown = keepGrownForCut(e, p);
     var freed: u64 = 0;
     const keep: usize = @min((@as(usize, p) + self.chunk_tokens - 1) / self.chunk_tokens, e.chunk_bytes.len);
     var name_buf: [32]u8 = undefined;
@@ -493,15 +504,18 @@ pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
         freed += self.deleteCountFreed(dir_abs, name);
         if (i >= e.inherited_chunks) e.bytes -|= e.chunk_bytes[i];
     }
-    if (keep < e.chunk_bytes.len) {
-        e.chunk_bytes = self.allocator.realloc(e.chunk_bytes, keep) catch e.chunk_bytes;
-    }
+    disk_format.shrinkOwned(u64, self.allocator, &e.chunk_bytes, &e.chunk_bytes_cap, keep);
     if (e.inherited_chunks > e.chunk_bytes.len) e.inherited_chunks = @intCast(e.chunk_bytes.len);
     var w: usize = 0;
     for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
         if (pos > p) {
-            const name = std.fmt.bufPrint(&name_buf, "s{d:0>7}.safetensors", .{pos}) catch continue;
-            freed += self.deleteCountFreed(dir_abs, name);
+            if (self.heldIndex(e.id, pos)) |hi| {
+                self.dropHeldAt(hi);
+                freed += cb;
+            } else {
+                const name = std.fmt.bufPrint(&name_buf, "s{d:0>7}.safetensors", .{pos}) catch continue;
+                freed += self.deleteCountFreed(dir_abs, name);
+            }
             e.bytes -|= cb;
             continue;
         }
@@ -509,8 +523,8 @@ pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
         e.ssm_bytes[w] = cb;
         w += 1;
     }
-    e.ssm_positions = self.allocator.realloc(e.ssm_positions, w) catch e.ssm_positions;
-    e.ssm_bytes = self.allocator.realloc(e.ssm_bytes, w) catch e.ssm_bytes;
+    disk_format.shrinkOwned(u32, self.allocator, &e.ssm_positions, &e.ssm_positions_cap, w);
+    disk_format.shrinkOwned(u64, self.allocator, &e.ssm_bytes, &e.ssm_bytes_cap, w);
     w = 0;
     for (e.rings) |r| {
         if (r.pos > p) {
@@ -522,17 +536,14 @@ pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
         e.rings[w] = r;
         w += 1;
     }
-    e.rings = self.allocator.realloc(e.rings, w) catch e.rings;
+    disk_format.shrinkOwned(RingFile, self.allocator, &e.rings, &e.rings_cap, w);
     if (e.grown.len > 0 and e.grown_span > 0) {
-        const segs: usize = @min(p / e.grown_span, e.grown.len);
-        for (e.grown[segs..], segs..) |gb, i| {
+        for (e.grown[keep_grown..], keep_grown..) |gb, i| {
             const name = std.fmt.bufPrint(&name_buf, "g{d:0>5}.safetensors", .{i + 1}) catch continue;
             freed += self.deleteCountFreed(dir_abs, name);
             if (i >= e.inherited_grown) e.bytes -|= gb;
         }
-        if (segs < e.grown.len) {
-            e.grown = self.allocator.realloc(e.grown, segs) catch e.grown;
-        }
+        disk_format.shrinkOwned(u64, self.allocator, &e.grown, &e.grown_cap, keep_grown);
         if (e.inherited_grown > e.grown.len) e.inherited_grown = @intCast(e.grown.len);
     }
     // The spec describes the whole record; a cut record carries none (as the commit-time cut does).
@@ -561,10 +572,13 @@ pub fn cutEntryTo(self: *DiskTier, idx: usize, p: u32) void {
         e.media_start = null;
     };
     e.last_used = self.bump();
-    const tpath = std.fmt.allocPrint(self.allocator, "{s}tokens.bin", .{dir_abs}) catch return;
-    defer self.allocator.free(tpath);
-    self.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(e.tokens), e.tokens.len * 4) catch {};
+    e.meta_dirty = false;
     self.total_bytes -|= freed +| tail;
+    if (self.entries.items.len == 1) e.bytes = self.total_bytes;
+    var tpath_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&tpath_buf, "{s}tokens.bin", .{dir_abs})) |tpath| {
+        self.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(e.tokens), e.tokens.len * 4) catch {};
+    } else |_| {}
     self.writeMeta(e.*) catch {};
 }
 
@@ -898,18 +912,27 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
                 return a.pos < b.pos;
             }
         }.lt);
-        const sp_arr = self.allocator.alloc(u32, pairs.len) catch {
+        // Deduplicate positions defensively so a hand-edited manifest cannot double-bill or repeat entries.
+        var unique_ssm: usize = 0;
+        for (pairs) |pr| {
+            if (unique_ssm == 0 or pairs[unique_ssm - 1].pos != pr.pos) {
+                pairs[unique_ssm] = pr;
+                unique_ssm += 1;
+            }
+        }
+        const uniq_pairs = pairs[0..unique_ssm];
+        const sp_arr = self.allocator.alloc(u32, uniq_pairs.len) catch {
             self.allocator.free(tokens);
             self.allocator.free(chunk_bytes);
             return null;
         };
-        const sb_arr = self.allocator.alloc(u64, pairs.len) catch {
+        const sb_arr = self.allocator.alloc(u64, uniq_pairs.len) catch {
             self.allocator.free(sp_arr);
             self.allocator.free(tokens);
             self.allocator.free(chunk_bytes);
             return null;
         };
-        for (pairs, 0..) |pr, i| {
+        for (uniq_pairs, 0..) |pr, i| {
             sp_arr[i] = pr.pos;
             sb_arr[i] = pr.bytes;
             total += pr.bytes;
@@ -951,6 +974,14 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
                 return a.pos < b.pos;
             }
         }.lt);
+        var unique_rings: usize = 0;
+        for (list.items) |r| {
+            if (unique_rings == 0 or list.items[unique_rings - 1].pos != r.pos) {
+                list.items[unique_rings] = r;
+                unique_rings += 1;
+            }
+        }
+        list.shrinkRetainingCapacity(unique_rings);
         rings = if (list.items.len == 0) &.{} else list.toOwnedSlice(self.allocator) catch &.{};
         if (rings.len == 0) {
             log.info("  [disk-cache] e{d}: no valid ring file — dropping ringed entry\n", .{id});
@@ -971,7 +1002,6 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
     if (man.qsa_history) |qh| qh_blk: {
         const rec_bytes = qh.bytes;
         const rec_rows = qh.rows;
-        inherited_qsa = qh.inherited;
         const qp = std.fmt.allocPrint(self.allocator, "{s}/e{d}/qsa.safetensors", .{ self.root, id }) catch break :qh_blk;
         defer self.allocator.free(qp);
         const have = self.fs.size(qp) orelse break :qh_blk;
@@ -988,6 +1018,7 @@ pub fn loadEntry(self: *DiskTier, id: u64) ?struct { e: IndexEntry, mtime: i128 
             qsa_segs_inherited = got.inherited;
             total += got.own_bytes;
         }
+        inherited_qsa = qh.inherited;
         qsa_history_bytes = rec_bytes;
         qsa_history_rows = rec_rows;
         if (!inherited_qsa) total += rec_bytes;
