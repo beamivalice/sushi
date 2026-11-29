@@ -1,101 +1,48 @@
-// Sushi Cooler SIMD affine quantized kernels — instantiates MLX's MIT-licensed
-// quantized.h (Copyright (c) 2023-2024 Apple Inc., see NOTICE) for transposed
-// unbatched half-precision affine products (batch_0 only; no gather_qmm_t) and
-// f32/f16/bf16 quantize/dequantize in src/tensor/{stock,quantized}.zig.
+// Sushi Cooler SIMD affine quantized kernels — function-constant folded
+// adaptation of MLX's MIT-licensed quantized.h (Copyright (c) 2023-2024 Apple
+// Inc., see NOTICE) for transposed unbatched half-precision affine products
+// (batch_0 only; no gather_qmm_t) and f32/f16/bf16 quantize/dequantize in
+// src/tensor/{stock,quantized}.zig.
+//
+// Function constants:
+//   0: FC_GROUP_SIZE (int: 32, 64, 128)
+//   1: FC_BITS       (int: 2, 3, 4, 5, 6, 8)
+//   2: FC_ALIGNED    (bool: qmm_t, qmm_t_splitk)
+//   3: FC_NV         (int: 2..5, qmv_wide)
+//   4: FC_D          (int: 64, 128, qmv_quad)
+// 201: align_N       (bool: gather_qmm_rhs_nt)
+// 202: align_K       (bool: gather_qmm_rhs_nt)
 
 // clang-format off
 #include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/steel/gemm/gemm.h"
 #include "mlx/backend/metal/kernels/quantized_utils.h"
-#include "mlx/backend/metal/kernels/quantized.h"
+#include "affine_fc.h"
 
-#define instantiate_quantized(name, type, group_size, bits) \
-  instantiate_kernel(                                       \
-      #name "_" #type "_gs_" #group_size "_b_" #bits,       \
-      name, type, group_size, bits)
+#define instantiate_affine_fc(name, type) \
+  instantiate_kernel(#name "_" #type, name, type)
 
-#define instantiate_quantized_batched(name, type, group_size, bits, batched) \
-  instantiate_kernel(                                                        \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_batch_" #batched,     \
-      name, type, group_size, bits, batched)
+#define instantiate_affine_qd_fc(type)        \
+  instantiate_affine_fc(affine_quantize_fc, type) \
+  instantiate_affine_fc(affine_dequantize_fc, type)
 
-#define instantiate_quantized_aligned(name, type, group_size, bits, aligned) \
-  instantiate_kernel(                                                        \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_alN_" #aligned,       \
-      name, type, group_size, bits, aligned)
+#define instantiate_affine_matmul_fc(type)                                                 \
+  instantiate_affine_fc(affine_gather_qmv_fast_fc, type)                                   \
+  instantiate_affine_fc(affine_gather_qmv_fc, type)                                        \
+  instantiate_affine_fc(affine_qmv_fast_fc, type)                                          \
+  instantiate_affine_fc(affine_qmv_fc, type)                                               \
+  instantiate_affine_fc(affine_qmv_quad_fc, type)                                          \
+  instantiate_kernel("affine_qmv_wide_fc_" #type "_kl_8", affine_qmv_wide_fc, type)        \
+  instantiate_affine_fc(affine_qmm_t_fc, type)                                             \
+  instantiate_affine_fc(affine_qmm_t_splitk_fc, type)                                      \
+  instantiate_kernel(                                                                      \
+      "affine_gather_qmm_rhs_fc_nt_" #type "_bm_16_bn_32_bk_32_wm_1_wn_2",                 \
+      affine_gather_qmm_rhs_fc_nt, type, 16, 32, 32, 1, 2)
 
-#define instantiate_quantized_aligned_batched(name, type, group_size, bits, aligned, batched) \
-  instantiate_kernel(                                                                         \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_alN_" #aligned "_batch_" #batched,     \
-      name, type, group_size, bits, aligned, batched)
+instantiate_affine_qd_fc(float)
+instantiate_affine_qd_fc(float16_t)
+instantiate_affine_qd_fc(bfloat16_t)
 
-#define instantiate_quantized_quad(name, type, group_size, bits, D, batched)          \
-  instantiate_kernel(                                                                 \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_d_" #D "_batch_" #batched,     \
-      name, type, group_size, bits, D, batched)
-
-#define instantiate_quantized_wide(name, type, group_size, bits, vecs_per_tg, k_lanes, batched)               \
-  instantiate_kernel(                                                                                         \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched,  \
-      name, type, group_size, bits, vecs_per_tg, k_lanes, batched)
-
-#define instantiate_gather_qmm_rhs_nt(type, group_size, bits)                                         \
-  instantiate_kernel(                                                                                 \
-      "affine_gather_qmm_rhs_nt_" #type "_gs_" #group_size "_b_" #bits "_bm_16_bn_32_bk_32_wm_1_wn_2", \
-      affine_gather_qmm_rhs, type, group_size, bits, 16, 32, 32, 1, 2, true)
-
-#define instantiate_quantized_qd(type, group_size, bits)          \
-  instantiate_quantized(affine_quantize, type, group_size, bits)  \
-  instantiate_quantized(affine_dequantize, type, group_size, bits)
-
-#define instantiate_quantized_matmul(type, group_size, bits)                        \
-  instantiate_quantized(affine_gather_qmv_fast, type, group_size, bits)             \
-  instantiate_quantized(affine_gather_qmv, type, group_size, bits)                  \
-  instantiate_quantized_batched(affine_qmv_fast, type, group_size, bits, 0)         \
-  instantiate_quantized_batched(affine_qmv, type, group_size, bits, 0)              \
-  instantiate_quantized_aligned_batched(affine_qmm_t, type, group_size, bits, true, 0)  \
-  instantiate_quantized_aligned_batched(affine_qmm_t, type, group_size, bits, false, 0) \
-  instantiate_quantized_wide(affine_qmv_wide, type, group_size, bits, 2, 8, 0)      \
-  instantiate_quantized_wide(affine_qmv_wide, type, group_size, bits, 3, 8, 0)      \
-  instantiate_quantized_wide(affine_qmv_wide, type, group_size, bits, 4, 8, 0)      \
-  instantiate_quantized_wide(affine_qmv_wide, type, group_size, bits, 5, 8, 0)      \
-  instantiate_quantized_aligned(affine_qmm_t_splitk, type, group_size, bits, true)  \
-  instantiate_quantized_aligned(affine_qmm_t_splitk, type, group_size, bits, false) \
-  instantiate_gather_qmm_rhs_nt(type, group_size, bits)
-
-#define instantiate_quantized_quad_all(type, group_size, bits)                 \
-  instantiate_quantized_quad(affine_qmv_quad, type, group_size, bits, 64, 0)   \
-  instantiate_quantized_quad(affine_qmv_quad, type, group_size, bits, 128, 0)
-
-#define instantiate_quantized_types(group_size, bits)          \
-  instantiate_quantized_qd(float, group_size, bits)            \
-  instantiate_quantized_qd(float16_t, group_size, bits)        \
-  instantiate_quantized_qd(bfloat16_t, group_size, bits)       \
-  instantiate_quantized_matmul(float16_t, group_size, bits)    \
-  instantiate_quantized_matmul(bfloat16_t, group_size, bits)
-
-#define instantiate_quantized_quad_types(group_size, bits)     \
-  instantiate_quantized_quad_all(float16_t, group_size, bits)  \
-  instantiate_quantized_quad_all(bfloat16_t, group_size, bits)
-
-#define instantiate_quantized_groups(bits)   \
-  instantiate_quantized_types(128, bits)     \
-  instantiate_quantized_types(64, bits)      \
-  instantiate_quantized_types(32, bits)
-
-#define instantiate_quantized_quad_groups(bits) \
-  instantiate_quantized_quad_types(128, bits)   \
-  instantiate_quantized_quad_types(64, bits)    \
-  instantiate_quantized_quad_types(32, bits)
-
-instantiate_quantized_groups(2)
-instantiate_quantized_groups(3)
-instantiate_quantized_groups(4)
-instantiate_quantized_groups(5)
-instantiate_quantized_groups(6)
-instantiate_quantized_groups(8)
-
-instantiate_quantized_quad_groups(2)
-instantiate_quantized_quad_groups(4)
-instantiate_quantized_quad_groups(8)
+instantiate_affine_matmul_fc(float16_t)
+instantiate_affine_matmul_fc(bfloat16_t)
 // clang-format on

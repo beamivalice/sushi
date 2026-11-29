@@ -128,6 +128,11 @@ const Product = struct {
 /// `x @ w.T` for the codes `w` (uint32, `[..., n, k * bits / 32]`) with a scale per group of `group` inputs, and in the
 /// affine mode a bias per group, as `mlx::core::quantized_matmul` gives it.
 pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, mode: Mode, group: usize, bits: usize) Error!*Tensor {
+    return quantizedMatmulForGpu(x_in, w_in, scales_in, biases_in, mode, group, bits, try matmul.gpu());
+}
+
+/// Same as `quantizedMatmul`, dispatching for explicit GPU capabilities `g` (e.g. non-NAX SIMD testing on NAX GPUs).
+pub fn quantizedMatmulForGpu(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, mode: Mode, group: usize, bits: usize, g: matmul.Gpu) Error!*Tensor {
     const k, const n = try validate(x_in, w_in, scales_in, biases_in, mode, group, bits);
     // `broadcast_arrays` over the batch axes when both carry them: this port takes equal ones only,
     // and batched weights (`w.ndim > 2`) are only ported for `mxfp8` (DeepSeek-V4.1 grouped `wo_a`).
@@ -178,7 +183,6 @@ pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_
     if (out.size() == 0) return out;
     var pr: Product = .{ .x = x, .w = w, .scales = scales, .biases = biases, .out = out, .mode = mode, .group = group, .bits = bits, .m = m, .n = n, .k = k, .b = out.size() / m / n };
 
-    const g = try matmul.gpu();
     if (m >= vectorLimit(g, k, n)) {
         if (pr.b == 1) try qmmSplitK(&pr, g) else try qmm(&pr, g);
     } else if ((k == 128 or k == 64) and std.math.isPowerOfTwo(bits)) {
@@ -195,7 +199,12 @@ pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_
 /// `[E, n, k * bits / 32]`: `lhs` picks the batch of `x` and `rhs` the weight, each one the default `arange` over its
 /// batch when not given; `sorted` (the indices given are in order) lets MLX take the sorted kernels.
 pub fn gatherQmm(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, lhs_in: ?*Tensor, rhs_in: ?*Tensor, mode: Mode, group: usize, bits: usize, sorted: bool) Error!*Tensor {
-    if (lhs_in == null and rhs_in == null) return quantizedMatmul(x_in, w_in, scales_in, biases_in, mode, group, bits);
+    return gatherQmmForGpu(x_in, w_in, scales_in, biases_in, lhs_in, rhs_in, mode, group, bits, sorted, try matmul.gpu());
+}
+
+/// Same as `gatherQmm`, dispatching for explicit GPU capabilities `g`.
+pub fn gatherQmmForGpu(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, lhs_in: ?*Tensor, rhs_in: ?*Tensor, mode: Mode, group: usize, bits: usize, sorted: bool, g: matmul.Gpu) Error!*Tensor {
+    if (lhs_in == null and rhs_in == null) return quantizedMatmulForGpu(x_in, w_in, scales_in, biases_in, mode, group, bits, g);
     if (x_in.ndim < 2 or w_in.ndim < 3) return error.TensorShape;
     const k, const n = try validate(x_in, w_in, scales_in, biases_in, mode, group, bits);
     if (x_in.dtype == .float32) return core.refusing("a float32 gather_qmm is not ported", error.TensorDtype);
@@ -235,7 +244,6 @@ pub fn gatherQmm(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*
     const e = w.size() / @as(usize, @intCast(w.shape[w.ndim - 1])) / @as(usize, @intCast(w.shape[w.ndim - 2]));
     if (e == 0 or x.size() == 0) return error.TensorShape;
     const pr: Product = .{ .x = x, .w = w, .scales = scales, .biases = biases, .out = out, .mode = mode, .group = group, .bits = bits, .m = m, .n = n, .k = k, .b = b_count };
-    const g = try matmul.gpu();
     if (b_count >= 16 and right_sorted and b_count / e >= 4) {
         try gatherQmmRhs(&pr, x_in, w_in, scales_in, biases_in, rhs, e, g);
     } else {
@@ -334,13 +342,28 @@ fn bindGatherStrides(p: metal.Pass, lhs: *const Tensor, rhs: *const Tensor, at: 
     p.bytes(std.mem.sliceAsBytes(sb[0..n]), at + 3);
 }
 
+fn affineGroupBits(pr: *const Product) [2]metal.IntConstant {
+    return .{
+        .{ .index = stock.affine_fc_group, .value = @intCast(pr.group) },
+        .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+    };
+}
+
 fn gatherQmv(pr: *const Product, lhs: *const Tensor, rhs: *const Tensor) Error!void {
     const bn = 8;
     const fast = pr.n % bn == 0 and pr.k % fastKAlignment(pr.bits) == 0;
+    const stem = if (fast) "gather_qmv_fast" else "gather_qmv";
+    const ct = try pr.tname();
     var buf: [160]u8 = undefined;
-    const name = try stock.named(&buf, "{s}_{s}_{s}_gs_{d}_b_{d}", .{ @tagName(pr.mode), if (fast) "gather_qmv_fast" else "gather_qmv", try pr.tname(), pr.group, pr.bits });
+    const hash = try stock.named(&buf, "{s}_{s}_{s}_gs_{d}_b_{d}", .{ @tagName(pr.mode), stem, ct, pr.group, pr.bits });
+    const kern = if (pr.mode == .affine) blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_{s}_fc_{s}", .{ stem, ct });
+        const ints = affineGroupBits(pr);
+        break :blk try stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    } else try stock.kernel(hash);
     const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
+    p.pipeline(kern);
     _ = pr.bindWeights(p);
     core.bind(p, pr.x, 3);
     core.bind(p, lhs, 4);
@@ -384,11 +407,22 @@ fn gatherQmmRhs(pr: *const Product, x_in: *Tensor, w_in: *Tensor, scales_in: *Te
     const wn: usize = 2;
     const align_n = pr.n % bn == 0;
     const align_k = pr.k % bk == 0;
+    const ct = try pr.tname();
+    const nax_tag = if (nax) "_nax" else "";
     var name_buf: [192]u8 = undefined;
-    const name = try stock.named(&name_buf, "{s}_gather_qmm_rhs{s}_nt_{s}_gs_{d}_b_{d}_bm_{d}_bn_{d}_bk_{d}_wm_{d}_wn_{d}", .{ @tagName(pr.mode), if (nax) "_nax" else "", try pr.tname(), pr.group, pr.bits, bm, bn, bk, wm, wn });
+    const name = try stock.named(&name_buf, "{s}_gather_qmm_rhs{s}_nt_{s}_gs_{d}_b_{d}_bm_{d}_bn_{d}_bk_{d}_wm_{d}_wn_{d}", .{ @tagName(pr.mode), nax_tag, ct, pr.group, pr.bits, bm, bn, bk, wm, wn });
     var hash_buf: [224]u8 = undefined;
     const hash = try stock.named(&hash_buf, "{s}_align_N_{c}_align_K_{c}", .{ name, @as(u8, if (align_n) 't' else 'n'), @as(u8, if (align_k) 't' else 'n') });
-    const kern = try stock.kernelFlags(name, hash, &.{ .{ .index = 201, .value = align_n }, .{ .index = 202, .value = align_k } });
+    const flags = [_]metal.Flag{
+        .{ .index = stock.affine_fc_align_n, .value = align_n },
+        .{ .index = stock.affine_fc_align_k, .value = align_k },
+    };
+    const kern = if (pr.mode == .affine) blk: {
+        var fn_buf: [128]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_gather_qmm_rhs{s}_fc_nt_{s}_bm_{d}_bn_{d}_bk_{d}_wm_{d}_wn_{d}", .{ nax_tag, ct, bm, bn, bk, wm, wn });
+        const ints = affineGroupBits(pr);
+        break :blk try stock.kernelConstants(fn_name, hash, &flags, &ints);
+    } else try stock.kernelFlags(name, hash, &flags);
 
     const offsets = try gatherMmOffsets(indices, e, rows);
     defer core.release(offsets);
@@ -435,7 +469,7 @@ fn validate(x: *const Tensor, w: *const Tensor, scales: *const Tensor, biases: ?
         .affine => {
             const b = biases orelse return core.refusing("an affine weight needs its biases", error.TensorUnsupported);
             if (scales.dtype != x.dtype or b.dtype != x.dtype) return core.refusing("an affine product whose scales or biases are not x's dtype: the seam promotes them first", error.TensorDtype);
-            if (group == 0 or !(bits >= 2 and bits <= 6 or bits == 8)) return core.refusing("affine bits are 2, 3, 4, 5, 6 or 8", error.TensorUnsupported);
+            if (!stock.validAffineParams(group, bits)) return core.refusing("affine takes group 32, 64 or 128 and bits 2, 3, 4, 5, 6 or 8", error.TensorUnsupported);
         },
         .mxfp4, .mxfp8 => {
             if (biases != null) return core.refusing("an mx weight has no biases", error.TensorUnsupported);
@@ -453,10 +487,21 @@ fn validate(x: *const Tensor, w: *const Tensor, scales: *const Tensor, biases: ?
 
 fn qmvQuad(pr: *const Product) Error!void {
     const bn = 8 * 8;
+    const ct = try pr.tname();
     var buf: [160]u8 = undefined;
-    const name = try stock.named(&buf, "{s}_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, pr.k, pr.batchTag() });
+    const hash = try stock.named(&buf, "{s}_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}{s}", .{ @tagName(pr.mode), ct, pr.group, pr.bits, pr.k, pr.batchTag() });
+    const kern = if (pr.mode == .affine) blk: {
+        std.debug.assert(pr.b == 1);
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_qmv_quad_fc_{s}", .{ct});
+        break :blk try stock.kernelConstants(fn_name, hash, &.{}, &.{
+            .{ .index = stock.affine_fc_group, .value = @intCast(pr.group) },
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+            .{ .index = stock.affine_fc_d, .value = @intCast(pr.k) },
+        });
+    } else try stock.kernel(hash);
     const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
+    p.pipeline(kern);
     var c = pr.bindWeights(p);
     core.bind(p, pr.x, c);
     core.bindOut(p, pr.out, c + 1);
@@ -469,12 +514,21 @@ fn qmvQuad(pr: *const Product) Error!void {
 
 fn qmv(pr: *const Product) Error!void {
     const fast = pr.n % 8 == 0 and pr.k % fastKAlignment(pr.bits) == 0;
+    const stem = if (fast) "qmv_fast" else "qmv";
+    const ct = try pr.tname();
     // The narrow tile MLX keeps for `nvfp4` only; no other mode takes it.
     const bn = 2 * 4;
     var buf: [160]u8 = undefined;
-    const name = try stock.named(&buf, "{s}_{s}_{s}_gs_{d}_b_{d}{s}", .{ @tagName(pr.mode), if (fast) "qmv_fast" else "qmv", try pr.tname(), pr.group, pr.bits, pr.batchTag() });
+    const hash = try stock.named(&buf, "{s}_{s}_{s}_gs_{d}_b_{d}{s}", .{ @tagName(pr.mode), stem, ct, pr.group, pr.bits, pr.batchTag() });
+    const kern = if (pr.mode == .affine) blk: {
+        std.debug.assert(pr.b == 1);
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_{s}_fc_{s}", .{ stem, ct });
+        const ints = affineGroupBits(pr);
+        break :blk try stock.kernelConstants(fn_name, hash, &.{}, &ints);
+    } else try stock.kernel(hash);
     const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
+    p.pipeline(kern);
     _ = pr.bindWeights(p);
     core.bind(p, pr.x, 3);
     core.bindOut(p, pr.out, 4);
@@ -490,10 +544,21 @@ fn qmvWide(pr: *const Product) Error!void {
     const k_lanes: usize = if (pr.mode == .affine) 8 else 16;
     const simdgroups = 2;
     const rows_per_tg = (32 / k_lanes) * simdgroups;
+    const ct = try pr.tname();
     var buf: [160]u8 = undefined;
-    const name = try stock.named(&buf, "{s}_qmv_wide_{s}_gs_{d}_b_{d}_nv_{d}_kl_{d}{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, vecs, k_lanes, pr.batchTag() });
+    const hash = try stock.named(&buf, "{s}_qmv_wide_{s}_gs_{d}_b_{d}_nv_{d}_kl_{d}{s}", .{ @tagName(pr.mode), ct, pr.group, pr.bits, vecs, k_lanes, pr.batchTag() });
+    const kern = if (pr.mode == .affine) blk: {
+        std.debug.assert(pr.b == 1);
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_qmv_wide_fc_{s}_kl_8", .{ct});
+        break :blk try stock.kernelConstants(fn_name, hash, &.{}, &.{
+            .{ .index = stock.affine_fc_group, .value = @intCast(pr.group) },
+            .{ .index = stock.affine_fc_bits, .value = @intCast(pr.bits) },
+            .{ .index = stock.affine_fc_nv, .value = @intCast(vecs) },
+        });
+    } else try stock.kernel(hash);
     const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
+    p.pipeline(kern);
     var c = pr.bindWeights(p);
     core.bind(p, pr.x, c);
     core.bindOut(p, pr.out, c + 1);
@@ -544,10 +609,17 @@ fn qmmSplitK(pr: *const Product, g: matmul.Gpu) Error!void {
     defer core.release(parts);
 
     const aligned = pr.n % 32 == 0;
+    const ct = try pr.tname();
     var buf: [160]u8 = undefined;
-    const name = try stock.named(&buf, "{s}_qmm_t_splitk_{s}_gs_{d}_b_{d}_alN_{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, if (aligned) "true" else "false" });
+    const hash = try stock.named(&buf, "{s}_qmm_t_splitk_{s}_gs_{d}_b_{d}_alN_{s}", .{ @tagName(pr.mode), ct, pr.group, pr.bits, if (aligned) "true" else "false" });
+    const kern = if (pr.mode == .affine) blk: {
+        var fn_buf: [64]u8 = undefined;
+        const fn_name = try stock.named(&fn_buf, "affine_qmm_t_splitk_fc_{s}", .{ct});
+        const ints = affineGroupBits(pr);
+        break :blk try stock.kernelConstants(fn_name, hash, &.{.{ .index = stock.affine_fc_aligned, .value = aligned }}, &ints);
+    } else try stock.kernel(hash);
     const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
+    p.pipeline(kern);
     const c = pr.bindWeights(p);
     core.bind(p, pr.x, c);
     core.bindOut(p, parts, c + 1);
@@ -566,13 +638,24 @@ fn qmm(pr: *const Product, g: matmul.Gpu) Error!void {
     const bm: usize = if (!nax) 32 else if (pr.m <= 32) 32 else 64;
     const bn: usize = if (nax) 64 else 32;
     const aligned = pr.n % bn == 0;
+    const ct = try pr.tname();
     var buf: [192]u8 = undefined;
-    const name = if (nax)
-        try stock.named(&buf, "{s}_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, bm, if (aligned) "true" else "false", pr.batchTag() })
+    const hash = if (nax)
+        try stock.named(&buf, "{s}_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}{s}", .{ @tagName(pr.mode), ct, pr.group, pr.bits, bm, if (aligned) "true" else "false", pr.batchTag() })
     else
-        try stock.named(&buf, "{s}_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}{s}", .{ @tagName(pr.mode), try pr.tname(), pr.group, pr.bits, if (aligned) "true" else "false", pr.batchTag() });
+        try stock.named(&buf, "{s}_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}{s}", .{ @tagName(pr.mode), ct, pr.group, pr.bits, if (aligned) "true" else "false", pr.batchTag() });
+    const kern = if (pr.mode == .affine) blk: {
+        std.debug.assert(pr.b == 1);
+        var fn_buf: [96]u8 = undefined;
+        const fn_name = if (nax)
+            try stock.named(&fn_buf, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm })
+        else
+            try stock.named(&fn_buf, "affine_qmm_t_fc_{s}", .{ct});
+        const ints = affineGroupBits(pr);
+        break :blk try stock.kernelConstants(fn_name, hash, &.{.{ .index = stock.affine_fc_aligned, .value = aligned }}, &ints);
+    } else try stock.kernel(hash);
     const p = try core.pass();
-    p.pipeline(try stock.kernel(name));
+    p.pipeline(kern);
     _ = pr.bindWeights(p);
     // A transposed product leaves slot 2 to the biases or the global scale, bound or not.
     core.bind(p, pr.x, 3);

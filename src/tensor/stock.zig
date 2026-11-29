@@ -556,6 +556,19 @@ pub fn dilatedDepthwiseConv1d(in_pre: *Tensor, w_pre: *Tensor, dilation: usize) 
 
 pub const QuantMode = enum { affine, mxfp4, mxfp8 };
 
+/// Function-constant slot indices shared by `src/tensor/metallib/affine_fc*.h`.
+pub const affine_fc_group: usize = 0;
+pub const affine_fc_bits: usize = 1;
+pub const affine_fc_aligned: usize = 2;
+pub const affine_fc_nv: usize = 3;
+pub const affine_fc_d: usize = 4;
+pub const affine_fc_align_n: usize = 201;
+pub const affine_fc_align_k: usize = 202;
+
+pub fn validAffineParams(group: usize, bits: usize) bool {
+    return (group == 32 or group == 64 or group == 128) and ((bits >= 2 and bits <= 6) or bits == 8);
+}
+
 /// The C type MLX's quantized kernels are instantiated on.
 pub fn cType(d: Dtype) Error![]const u8 {
     return switch (d) {
@@ -572,6 +585,8 @@ pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group:
     if (global != null) return core.refusing("dequantize with global_scale (nvfp4) is not ported", error.TensorUnsupported);
     if (w_in.dtype != .uint32 or w_in.ndim < 2 or scales_in.ndim != w_in.ndim or group == 0) return error.TensorShape;
     if (!(bits >= 2 and bits <= 6 or bits == 8)) return core.refusing("dequantize bits other than 2 to 6 and 8", error.TensorUnsupported);
+    if (mode == .affine and !validAffineParams(group, bits))
+        return core.refusing("affine dequantize takes group 32, 64 or 128 and bits 2 to 6 or 8", error.TensorUnsupported);
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..w_in.ndim], w_in.dims());
     const last = w_in.ndim - 1;
@@ -583,11 +598,21 @@ pub fn dequantize(w_in: *Tensor, scales_in: *Tensor, biases_in: ?*Tensor, group:
     const scales = try ops.contiguous(scales_in);
     defer core.release(scales);
     const kernel_type = if (mode == .affine) scales.dtype else out_type;
+    const ct = try cType(kernel_type);
+    var fn_buf: [64]u8 = undefined;
     var buf: [96]u8 = undefined;
     const k = if (mode == .affine)
-        try kernel(try named(&buf, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ try cType(kernel_type), group, bits }))
+        try kernelConstants(
+            try named(&fn_buf, "affine_dequantize_fc_{s}", .{ct}),
+            try named(&buf, "affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, group, bits }),
+            &.{},
+            &.{
+                .{ .index = affine_fc_group, .value = @intCast(group) },
+                .{ .index = affine_fc_bits, .value = @intCast(bits) },
+            },
+        )
     else
-        try kernel(try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), try cType(kernel_type), group, bits }));
+        try kernel(try named(&buf, "{s}_dequantize_{s}_gs_{d}_b_{d}_hgs_false", .{ @tagName(mode), ct, group, bits }));
     const out = try core.fresh(kernel_type, shape[0..w_in.ndim]);
     errdefer core.release(out);
     const packs: usize = if (bits == 3 or bits == 5) 8 else if (bits == 6) 4 else 8 / bits;
@@ -626,8 +651,18 @@ pub fn quantize(w_in: *Tensor, group: usize, bits: usize) Error![3]*Tensor {
     if (width == 0 or width % group != 0 or (width * bits) % 32 != 0) return error.TensorShape;
     const w = try ops.contiguous(w_in);
     defer core.release(w);
+    const ct = try cType(w.dtype);
+    var fn_buf: [64]u8 = undefined;
     var buf: [96]u8 = undefined;
-    const k = try kernel(try named(&buf, "affine_quantize_{s}_gs_{d}_b_{d}", .{ try cType(w.dtype), group, bits }));
+    const k = try kernelConstants(
+        try named(&fn_buf, "affine_quantize_fc_{s}", .{ct}),
+        try named(&buf, "affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, group, bits }),
+        &.{},
+        &.{
+            .{ .index = affine_fc_group, .value = @intCast(group) },
+            .{ .index = affine_fc_bits, .value = @intCast(bits) },
+        },
+    );
     var shape: [core.max_dims]c_int = undefined;
     @memcpy(shape[0..w.ndim], w.dims());
     shape[last] = @intCast(width * bits / 32);
@@ -957,38 +992,28 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         .{ .name = "mxfp8", .bits = 8, .batched = true },
     };
     for (c_floats) |ct| {
-        for ([_]usize{ 32, 64, 128 }) |gs| for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
-            check.fmt("affine_quantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
-            check.fmt("affine_dequantize_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
-        };
+        check.fmt("affine_quantize_fc_{s}", .{ct});
+        check.fmt("affine_dequantize_fc_{s}", .{ct});
         for (mx_modes) |mx| {
             check.fmt("{s}_dequantize_{s}_gs_32_b_{d}_hgs_false", .{ mx.name, ct, mx.bits });
         }
     }
     for (c_halfs) |ct| {
-        for ([_]usize{ 32, 64, 128 }) |gs| for ([_]usize{ 2, 3, 4, 5, 6, 8 }) |bits| {
-            check.fmt("affine_gather_qmv_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
-            check.fmt("affine_gather_qmv_fast_{s}_gs_{d}_b_{d}", .{ ct, gs, bits });
-            check.fmt("affine_gather_qmm_rhs_nt_{s}_gs_{d}_b_{d}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ ct, gs, bits });
-            for ([_]usize{ 32, 64 }) |bm| {
-                check.fmt("affine_gather_qmm_rhs_nax_nt_{s}_gs_{d}_b_{d}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, gs, bits, bm });
-            }
-            check.fmt("affine_qmv_{s}_gs_{d}_b_{d}_batch_0", .{ ct, gs, bits });
-            check.fmt("affine_qmv_fast_{s}_gs_{d}_b_{d}_batch_0", .{ ct, gs, bits });
-            if (std.math.isPowerOfTwo(bits)) for ([_]usize{ 64, 128 }) |d| {
-                check.fmt("affine_qmv_quad_{s}_gs_{d}_b_{d}_d_{d}_batch_0", .{ ct, gs, bits, d });
-            };
-            for ([_]usize{ 2, 3, 4, 5 }) |nv| {
-                check.fmt("affine_qmv_wide_{s}_gs_{d}_b_{d}_nv_{d}_kl_8_batch_0", .{ ct, gs, bits, nv });
-            }
-            for ([_][]const u8{ "true", "false" }) |al| {
-                check.fmt("affine_qmm_t_splitk_{s}_gs_{d}_b_{d}_alN_{s}", .{ ct, gs, bits, al });
-                check.fmt("affine_qmm_t_{s}_gs_{d}_b_{d}_alN_{s}_batch_0", .{ ct, gs, bits, al });
-                for ([_]usize{ 32, 64 }) |bm| {
-                    check.fmt("affine_qmm_t_nax_{s}_gs_{d}_b_{d}_bm{d}_bn64_bk64_wm2_wn2_alN_{s}_batch_0", .{ ct, gs, bits, bm, al });
-                }
-            }
-        };
+        check.fmt("affine_gather_qmv_fc_{s}", .{ct});
+        check.fmt("affine_gather_qmv_fast_fc_{s}", .{ct});
+        check.fmt("affine_gather_qmm_rhs_fc_nt_{s}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ct});
+        for ([_]usize{ 32, 64 }) |bm| {
+            check.fmt("affine_gather_qmm_rhs_nax_fc_nt_{s}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, bm });
+        }
+        check.fmt("affine_qmv_fc_{s}", .{ct});
+        check.fmt("affine_qmv_fast_fc_{s}", .{ct});
+        check.fmt("affine_qmv_quad_fc_{s}", .{ct});
+        check.fmt("affine_qmv_wide_fc_{s}_kl_8", .{ct});
+        check.fmt("affine_qmm_t_splitk_fc_{s}", .{ct});
+        check.fmt("affine_qmm_t_fc_{s}", .{ct});
+        for ([_]usize{ 32, 64 }) |bm| {
+            check.fmt("affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm });
+        }
         for (mx_modes) |mx| {
             check.fmt("{s}_gather_qmv_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
             check.fmt("{s}_gather_qmv_fast_{s}_gs_32_b_{d}", .{ mx.name, ct, mx.bits });
@@ -1123,6 +1148,14 @@ test "stock metallib: every kernel src/tensor can construct across all GPU class
         "sushi_k_sushi_test_scale__f32__f32",
         "sushi_k_sushi_test_native_probe__f32__f32",
         "sushi_k_sushi_engine_bfloat_math__f32__bf16__bf16",
+        // Folded affine Cartesian templates are replaced by the 32 affine_*_fc_* functions.
+        "affine_quantize_float_gs_64_b_4",
+        "affine_dequantize_bfloat16_t_gs_64_b_4",
+        "affine_qmv_fast_bfloat16_t_gs_64_b_4_batch_0",
+        "affine_qmv_wide_bfloat16_t_gs_64_b_4_nv_4_kl_8_batch_0",
+        "affine_qmm_t_bfloat16_t_gs_64_b_4_alN_true_batch_0",
+        "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm64_bn64_bk64_wm2_wn2_alN_true_batch_0",
+        "affine_gather_qmm_rhs_nax_nt_bfloat16_t_gs_64_b_4_bm_64_bn_64_bk_64_wm_2_wn_2",
     }) |absent| try testing.expect(!have.contains(absent));
     try testing.expectError(error.MetalCompile, dev.pipelineOf(l, "no_such_sushi_kernel"));
 
@@ -4655,4 +4688,345 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
         .{ .name = "STAGE", .value = .{ .int = 1 } },
     };
     try testing.expect(!catalog.resolve("sushi_expert_bf16_down_reduce", &bdr_ins, &.{.bfloat16}, &bdr_bad0, &res));
+}
+
+test "stock metallib: affine FC PSO occupancy across all 1152 specializations and archive.bin round-trip" {
+    try @import("../mlx.zig").requireGpu();
+    const cache = @import("pipeline_cache.zig");
+    const quantized = @import("quantized.zig");
+    const dev = try metal.device();
+    const l = try lib(dev);
+    const has_nax = (try matmul.gpu()).nax;
+
+    // (a) Specialize EVERY affine FC PSO across all dtypes, groups, bits, alignments, nv, d, and bm,
+    //     and assert max_threads == 1024 (zero occupancy regression vs baseline).
+    {
+        const Probe = struct {
+            fn_name: [96]u8 = undefined,
+            fn_len: usize = 0,
+            flags: [2]metal.Flag = undefined,
+            n_flags: usize = 0,
+            ints: [3]metal.IntConstant = undefined,
+            n_ints: usize = 0,
+
+            fn make(fn_name: []const u8, flags: []const metal.Flag, ints: []const metal.IntConstant) !@This() {
+                var p: @This() = .{};
+                if (fn_name.len >= p.fn_name.len) return error.TensorShape;
+                @memcpy(p.fn_name[0..fn_name.len], fn_name);
+                p.fn_name[fn_name.len] = 0;
+                p.fn_len = fn_name.len;
+                @memcpy(p.flags[0..flags.len], flags);
+                p.n_flags = flags.len;
+                @memcpy(p.ints[0..ints.len], ints);
+                p.n_ints = ints.len;
+                return p;
+            }
+
+            fn zname(self: *const @This()) [:0]const u8 {
+                return self.fn_name[0..self.fn_len :0];
+            }
+        };
+
+        var probes: std.ArrayList(Probe) = .empty;
+        defer probes.deinit(testing.allocator);
+        try probes.ensureTotalCapacity(testing.allocator, 1152);
+
+        const groups = [_]i32{ 32, 64, 128 };
+        const all_bits = [_]i32{ 2, 3, 4, 5, 6, 8 };
+        const pow2_bits = [_]i32{ 2, 4, 8 };
+        const all_cts = [_][]const u8{ "float", "float16_t", "bfloat16_t" };
+        const half_cts = [_][]const u8{ "float16_t", "bfloat16_t" };
+        var nb: [96]u8 = undefined;
+
+        for (all_cts) |ct| for (groups) |gs| for (all_bits) |bits| {
+            const gb = [_]metal.IntConstant{
+                .{ .index = affine_fc_group, .value = gs },
+                .{ .index = affine_fc_bits, .value = bits },
+            };
+            try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_quantize_fc_{s}", .{ct}), &.{}, &gb));
+            try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_dequantize_fc_{s}", .{ct}), &.{}, &gb));
+        };
+
+        for (half_cts) |ct| for (groups) |gs| {
+            for (all_bits) |bits| {
+                const gb = [_]metal.IntConstant{
+                    .{ .index = affine_fc_group, .value = gs },
+                    .{ .index = affine_fc_bits, .value = bits },
+                };
+                for ([_][]const u8{ "qmv_fast", "qmv", "gather_qmv_fast", "gather_qmv" }) |stem| {
+                    try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_{s}_fc_{s}", .{ stem, ct }), &.{}, &gb));
+                }
+                for ([_]i32{ 2, 3, 4, 5 }) |nv| {
+                    const gbn = [_]metal.IntConstant{
+                        .{ .index = affine_fc_group, .value = gs },
+                        .{ .index = affine_fc_bits, .value = bits },
+                        .{ .index = affine_fc_nv, .value = nv },
+                    };
+                    try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_qmv_wide_fc_{s}_kl_8", .{ct}), &.{}, &gbn));
+                }
+                for ([_]bool{ false, true }) |al| {
+                    const fl = [_]metal.Flag{.{ .index = affine_fc_aligned, .value = al }};
+                    try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_qmm_t_fc_{s}", .{ct}), &fl, &gb));
+                    try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_qmm_t_splitk_fc_{s}", .{ct}), &fl, &gb));
+                    if (has_nax) for ([_]usize{ 32, 64 }) |bm| {
+                        try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_qmm_t_nax_fc_{s}_bm{d}_bn64_bk64_wm2_wn2", .{ ct, bm }), &fl, &gb));
+                    };
+                }
+                for ([_]bool{ false, true }) |al_n| for ([_]bool{ false, true }) |al_k| {
+                    const fl = [_]metal.Flag{
+                        .{ .index = affine_fc_align_n, .value = al_n },
+                        .{ .index = affine_fc_align_k, .value = al_k },
+                    };
+                    try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_gather_qmm_rhs_fc_nt_{s}_bm_16_bn_32_bk_32_wm_1_wn_2", .{ct}), &fl, &gb));
+                    if (has_nax) for ([_]usize{ 32, 64 }) |bm| {
+                        try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_gather_qmm_rhs_nax_fc_nt_{s}_bm_{d}_bn_64_bk_64_wm_2_wn_2", .{ ct, bm }), &fl, &gb));
+                    };
+                };
+            }
+            for (pow2_bits) |bits| for ([_]i32{ 64, 128 }) |d| {
+                const gbd = [_]metal.IntConstant{
+                    .{ .index = affine_fc_group, .value = gs },
+                    .{ .index = affine_fc_bits, .value = bits },
+                    .{ .index = affine_fc_d, .value = d },
+                };
+                try probes.append(testing.allocator, try Probe.make(try named(&nb, "affine_qmv_quad_fc_{s}", .{ct}), &.{}, &gbd));
+            };
+        };
+
+        const expected_total: usize = if (has_nax) 1152 else 720;
+        try testing.expectEqual(expected_total, probes.items.len);
+
+        const Ctx = struct {
+            dev: *const metal.Device,
+            mlib: metal.Library,
+            items: []const Probe,
+            next: std.atomic.Value(usize) = .init(0),
+            failed: std.atomic.Value(usize) = .init(0),
+            first_bad: std.atomic.Value(usize) = .init(std.math.maxInt(usize)),
+            first_tg: std.atomic.Value(usize) = .init(0),
+
+            fn run(self: *@This()) void {
+                while (true) {
+                    const i = self.next.fetchAdd(1, .monotonic);
+                    if (i >= self.items.len) return;
+                    const pr = &self.items[i];
+                    const p = self.dev.pipelineOfConstants(self.mlib, pr.zname(), pr.flags[0..pr.n_flags], pr.ints[0..pr.n_ints]) catch {
+                        _ = self.failed.fetchAdd(1, .monotonic);
+                        _ = self.first_bad.cmpxchgStrong(std.math.maxInt(usize), i, .acq_rel, .monotonic);
+                        continue;
+                    };
+                    defer p.release();
+                    if (p.max_threads != 1024) {
+                        _ = self.failed.fetchAdd(1, .monotonic);
+                        if (self.first_bad.cmpxchgStrong(std.math.maxInt(usize), i, .acq_rel, .monotonic) == null) {
+                            self.first_tg.store(p.max_threads, .release);
+                        }
+                    }
+                }
+            }
+        };
+
+        var ctx: Ctx = .{ .dev = dev, .mlib = l, .items = probes.items };
+        var workers: [8]std.Thread = undefined;
+        var started: usize = 0;
+        for (&workers) |*w| {
+            w.* = std.Thread.spawn(.{}, Ctx.run, .{&ctx}) catch break;
+            started += 1;
+        }
+        if (started == 0) ctx.run();
+        for (workers[0..started]) |w| w.join();
+        errdefer {
+            const bad = ctx.first_bad.load(.acquire);
+            if (bad < probes.items.len) {
+                std.debug.print("affine FC PSO fail #{d}: {s} max_threads={d}\n", .{ bad, probes.items[bad].zname(), ctx.first_tg.load(.acquire) });
+            }
+        }
+        try testing.expectEqual(@as(usize, 0), ctx.failed.load(.acquire));
+    }
+
+    // (b) archive.bin round-trip with distinct (FC_GROUP_SIZE, FC_BITS, FC_ALIGNED) sharing the same Metal functions.
+    {
+        const nax_keys = [_][]const u8{
+            "affine_quantize_bfloat16_t_gs_64_b_4",
+            "affine_quantize_bfloat16_t_gs_128_b_8",
+            "affine_dequantize_bfloat16_t_gs_64_b_4",
+            "affine_dequantize_bfloat16_t_gs_128_b_8",
+            "affine_qmv_fast_bfloat16_t_gs_64_b_4_batch_0",
+            "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
+            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
+            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
+            "affine_qmm_t_nax_bfloat16_t_gs_64_b_4_bm32_bn64_bk64_wm2_wn2_alN_true_batch_0",
+            "affine_qmm_t_nax_bfloat16_t_gs_128_b_8_bm32_bn64_bk64_wm2_wn2_alN_false_batch_0",
+        };
+        const simd_keys = [_][]const u8{
+            "affine_quantize_bfloat16_t_gs_64_b_4",
+            "affine_quantize_bfloat16_t_gs_128_b_8",
+            "affine_dequantize_bfloat16_t_gs_64_b_4",
+            "affine_dequantize_bfloat16_t_gs_128_b_8",
+            "affine_qmv_fast_bfloat16_t_gs_64_b_4_batch_0",
+            "affine_qmv_fast_bfloat16_t_gs_128_b_8_batch_0",
+            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_true",
+            "affine_qmm_t_splitk_bfloat16_t_gs_64_b_4_alN_false",
+            "affine_qmm_t_bfloat16_t_gs_64_b_4_alN_true_batch_0",
+            "affine_qmm_t_bfloat16_t_gs_128_b_8_alN_false_batch_0",
+        };
+        const target_keys: []const []const u8 = if (has_nax) &nax_keys else &simd_keys;
+        for (target_keys) |tk| forget(tk);
+
+        // Build deterministic bf16 weights & activations to run each target specialization once.
+        const w_host = try testing.allocator.alloc(u16, 64 * 512);
+        defer testing.allocator.free(w_host);
+        for (w_host, 0..) |*v, i| {
+            const f: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 29)) - 14)) * 0.125;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const w_in = try core.fromHost(std.mem.sliceAsBytes(w_host), .bfloat16, &.{ 64, 512 });
+        defer core.release(w_in);
+        const w_un = try core.fromHost(std.mem.sliceAsBytes(w_host[0 .. 50 * 512]), .bfloat16, &.{ 50, 512 });
+        defer core.release(w_un);
+
+        // Wide weight [8256, 128] / [8220, 128] with m=20 hits bm32 split=1 (NAX on M5, SIMD on M1-M4).
+        const ww_host = try testing.allocator.alloc(u16, 8256 * 128);
+        defer testing.allocator.free(ww_host);
+        for (ww_host, 0..) |*v, i| {
+            const f: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.125;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const ww_al = try core.fromHost(std.mem.sliceAsBytes(ww_host), .bfloat16, &.{ 8256, 128 });
+        defer core.release(ww_al);
+        const ww_un = try core.fromHost(std.mem.sliceAsBytes(ww_host[0 .. 8220 * 128]), .bfloat16, &.{ 8220, 128 });
+        defer core.release(ww_un);
+
+        var x_host: [33 * 512]u16 = undefined;
+        for (&x_host, 0..) |*v, i| {
+            const f: f32 = @as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.25;
+            v.* = @truncate(@as(u32, @bitCast(f)) >> 16);
+        }
+        const x1 = try core.fromHost(std.mem.sliceAsBytes(x_host[0..512]), .bfloat16, &.{ 1, 512 });
+        defer core.release(x1);
+        const x33 = try core.fromHost(std.mem.sliceAsBytes(&x_host), .bfloat16, &.{ 33, 512 });
+        defer core.release(x33);
+        const x20 = try core.fromHost(std.mem.sliceAsBytes(x_host[0 .. 20 * 128]), .bfloat16, &.{ 20, 128 });
+        defer core.release(x20);
+
+        const q4 = try quantize(w_in, 64, 4);
+        defer for (q4) |t| core.release(t);
+        const q8 = try quantize(w_in, 128, 8);
+        defer for (q8) |t| core.release(t);
+        const q4_un = try quantize(w_un, 64, 4);
+        defer for (q4_un) |t| core.release(t);
+        const qw4 = try quantize(ww_al, 64, 4);
+        defer for (qw4) |t| core.release(t);
+        const qw8 = try quantize(ww_un, 128, 8);
+        defer for (qw8) |t| core.release(t);
+
+        const d4_ref = try dequantize(q4[0], q4[1], q4[2], 64, 4, .affine, null, .bfloat16);
+        defer core.release(d4_ref);
+        const d8_ref = try dequantize(q8[0], q8[1], q8[2], 128, 8, .affine, null, .bfloat16);
+        defer core.release(d8_ref);
+        const mv4_ref = try quantized.quantizedMatmul(x1, q4[0], q4[1], q4[2], .affine, 64, 4);
+        defer core.release(mv4_ref);
+        const mv8_ref = try quantized.quantizedMatmul(x1, q8[0], q8[1], q8[2], .affine, 128, 8);
+        defer core.release(mv8_ref);
+        const sk_al_ref = try quantized.quantizedMatmul(x33, q4[0], q4[1], q4[2], .affine, 64, 4);
+        defer core.release(sk_al_ref);
+        const sk_un_ref = try quantized.quantizedMatmul(x33, q4_un[0], q4_un[1], q4_un[2], .affine, 64, 4);
+        defer core.release(sk_un_ref);
+        const mm4_ref = try quantized.quantizedMatmul(x20, qw4[0], qw4[1], qw4[2], .affine, 64, 4);
+        defer core.release(mm4_ref);
+        const mm8_ref = try quantized.quantizedMatmul(x20, qw8[0], qw8[1], qw8[2], .affine, 128, 8);
+        defer core.release(mm8_ref);
+
+        const ref_d4 = try testing.allocator.dupe(u8, try core.hostBytes(d4_ref));
+        defer testing.allocator.free(ref_d4);
+        const ref_d8 = try testing.allocator.dupe(u8, try core.hostBytes(d8_ref));
+        defer testing.allocator.free(ref_d8);
+        const ref_mv4 = try testing.allocator.dupe(u8, try core.hostBytes(mv4_ref));
+        defer testing.allocator.free(ref_mv4);
+        const ref_mv8 = try testing.allocator.dupe(u8, try core.hostBytes(mv8_ref));
+        defer testing.allocator.free(ref_mv8);
+        const ref_sk_al = try testing.allocator.dupe(u8, try core.hostBytes(sk_al_ref));
+        defer testing.allocator.free(ref_sk_al);
+        const ref_sk_un = try testing.allocator.dupe(u8, try core.hostBytes(sk_un_ref));
+        defer testing.allocator.free(ref_sk_un);
+        const ref_mm4 = try testing.allocator.dupe(u8, try core.hostBytes(mm4_ref));
+        defer testing.allocator.free(ref_mm4);
+        const ref_mm8 = try testing.allocator.dupe(u8, try core.hostBytes(mm8_ref));
+        defer testing.allocator.free(ref_mm8);
+
+        var picked: [10]manifest.Recipe = undefined;
+        for (target_keys, 0..) |tk, idx| {
+            var found: ?manifest.Recipe = null;
+            for (registry.recipes()) |r| {
+                if (r.kind == .stock_flags and std.mem.eql(u8, r.key, tk)) {
+                    found = r;
+                    break;
+                }
+            }
+            picked[idx] = found orelse return error.RecipeNotRecorded;
+        }
+        const enc = try manifest.encode(testing.allocator, "affine-fc-roundtrip", &picked);
+        defer testing.allocator.free(enc);
+        var loaded = try manifest.decode(testing.allocator, enc);
+        defer loaded.deinit();
+
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir_len = try tmp.dir.realPath(testing.io, &dir_buf);
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const archive_path = try std.fmt.bufPrintSentinel(&path_buf, "{s}/affine_fc_archive.bin", .{dir_buf[0..dir_len]}, 0);
+
+        const added = try cache.writeArchive(testing.io, loaded.recipes, archive_path);
+        try testing.expectEqual(target_keys.len, added);
+
+        for (target_keys) |tk| forget(tk);
+        const arch = try cache.openArchive(archive_path);
+        defer arch.release();
+        const report = cache.finish(try cache.startWithArchive(loaded.recipes, 4, arch));
+        try testing.expectEqual(target_keys.len, report.made);
+        try testing.expectEqual(@as(usize, 0), report.failed);
+        try testing.expectEqual(@as(usize, 0), report.archive_missed);
+
+        // Re-execute all 10 specialized affine FC pipelines under seal: zero late compiles, bit-exact results.
+        const made_before = core.pipelines;
+        const late_before = core.pipelines_late;
+        const preloaded_before = core.pipelines_preloaded;
+        const was_sealed = core.sealed;
+        core.sealed = true;
+        defer core.sealed = was_sealed;
+
+        const q4_2 = try quantize(w_in, 64, 4);
+        defer for (q4_2) |t| core.release(t);
+        const q8_2 = try quantize(w_in, 128, 8);
+        defer for (q8_2) |t| core.release(t);
+        const d4_2 = try dequantize(q4_2[0], q4_2[1], q4_2[2], 64, 4, .affine, null, .bfloat16);
+        defer core.release(d4_2);
+        const d8_2 = try dequantize(q8_2[0], q8_2[1], q8_2[2], 128, 8, .affine, null, .bfloat16);
+        defer core.release(d8_2);
+        const mv4_2 = try quantized.quantizedMatmul(x1, q4_2[0], q4_2[1], q4_2[2], .affine, 64, 4);
+        defer core.release(mv4_2);
+        const mv8_2 = try quantized.quantizedMatmul(x1, q8_2[0], q8_2[1], q8_2[2], .affine, 128, 8);
+        defer core.release(mv8_2);
+        const sk_al_2 = try quantized.quantizedMatmul(x33, q4_2[0], q4_2[1], q4_2[2], .affine, 64, 4);
+        defer core.release(sk_al_2);
+        const sk_un_2 = try quantized.quantizedMatmul(x33, q4_un[0], q4_un[1], q4_un[2], .affine, 64, 4);
+        defer core.release(sk_un_2);
+        const mm4_2 = try quantized.quantizedMatmul(x20, qw4[0], qw4[1], qw4[2], .affine, 64, 4);
+        defer core.release(mm4_2);
+        const mm8_2 = try quantized.quantizedMatmul(x20, qw8[0], qw8[1], qw8[2], .affine, 128, 8);
+        defer core.release(mm8_2);
+
+        try testing.expectEqualSlices(u8, ref_d4, try core.hostBytes(d4_2));
+        try testing.expectEqualSlices(u8, ref_d8, try core.hostBytes(d8_2));
+        try testing.expectEqualSlices(u8, ref_mv4, try core.hostBytes(mv4_2));
+        try testing.expectEqualSlices(u8, ref_mv8, try core.hostBytes(mv8_2));
+        try testing.expectEqualSlices(u8, ref_sk_al, try core.hostBytes(sk_al_2));
+        try testing.expectEqualSlices(u8, ref_sk_un, try core.hostBytes(sk_un_2));
+        try testing.expectEqualSlices(u8, ref_mm4, try core.hostBytes(mm4_2));
+        try testing.expectEqualSlices(u8, ref_mm8, try core.hostBytes(mm8_2));
+        try testing.expectEqual(made_before, core.pipelines);
+        try testing.expectEqual(late_before, core.pipelines_late);
+        try testing.expectEqual(preloaded_before + target_keys.len, core.pipelines_preloaded);
+    }
 }
