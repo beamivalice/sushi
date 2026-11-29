@@ -589,6 +589,7 @@ fn groupForward(
                     const lent = m.lend(reqs[orig]);
                     defer lent.end();
                     m.reset();
+                    ctxs[orig].cache.step = 0;
                 }
             }
         }

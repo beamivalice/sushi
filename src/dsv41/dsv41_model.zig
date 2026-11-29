@@ -6806,9 +6806,12 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
     const v = &(st.verify orelse return);
     const restorePending = struct {
         fn run(mdl: *Model, state: *State, ver: *const Verify) !void {
+            const c = &mdl.cfg;
+            if (state.layers.len > 0 and state.layers[0].win.cap < c.window + ver.rows and ver.n0 >= c.window) {
+                return error.Dsv41VerifyTooWide;
+            }
             var sc = mdl.scope();
             defer sc.deinit();
-            const c = &mdl.cfg;
             const end = ver.n0;
             for (state.layers, 0..) |*ls, li| {
                 const r = mdl.ratio(li);

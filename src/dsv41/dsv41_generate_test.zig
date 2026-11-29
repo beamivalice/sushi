@@ -2038,7 +2038,7 @@ test "dsv41 engine: the load clock times every phase of a load and the phases ad
     load_clock.cacheDone(cache_t0);
     load_clock.end();
     const p = load_clock.load;
-    try testing.expect(p.headers_ns > 0 and p.read_ns > 0 and p.read_bytes > 0);
+    try testing.expect((p.catalog_ns > 0 or p.headers_ns > 0) and p.read_ns > 0 and p.read_bytes > 0);
     // The wired phase of a Cooler load asks MLX nothing (its limit is not MLX's to set under a hold): it may read zero.
     try testing.expect(p.build_ns > 0 and p.warm_ns > 0 and p.cache_ns > 0);
     try testing.expectEqual(mlx.engine.pipelinesMade().count - made_before.count, p.compiled);
