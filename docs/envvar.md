@@ -4,7 +4,7 @@ A temporary A/B knob is fine while a kernel, optimization or fix is being develo
 
 **Reading the columns.** *where* is file:line of the read site (served path first; a group lists files). *read* is `once` (cached on first use on the served path), `boot` or `load` (once at startup or model load), `per request`, `per call` / `per forward` / `per round` (an uncached `getenv` on a repeated path), or `test` (never on the served path). Every diagnostic read treats empty and a leading `0` as off. *documented* is a hit in `docs/`, `README.md`, `tests/CLAUDE.md` or `--help`.
 
-**Summary.** 159 vars. By kind: tradeoff levers 14, diagnostics 61, microbenches 19, test-only seams 55, paths and config 8, flag twins that are not equivalents 2.
+**Summary.** 161 vars. By kind: tradeoff levers 14, diagnostics 61, microbenches 19, test-only seams 55, paths and config 10, flag twins that are not equivalents 2.
 
 ## Tradeoff levers (14)
 
@@ -155,6 +155,7 @@ A path, a credential or an output location.
 | var | where | default → effect | read | documented |
 |---|---|---|---|---|
 | `HF_TOKEN`, `HF_TOKEN_PATH`, `HF_HOME` | `cli.zig` `HfEnv` | Bearer token for `sushi pull` and `sushi list`: `HF_TOKEN`, else the file `HF_TOKEN_PATH`, else `$HF_HOME/token`, else `~/.cache/huggingface/token` (the standard Hugging Face names); curl reads it from a 0600 temp header file, never argv | per call | yes: usage |
+| `HF_HUB_CACHE`, `HF_HOME`, `XDG_CACHE_HOME` | `model_discovery.zig` (`hfHubCacheRoot`) | Hugging Face Hub cache scanned read-only when `--hf-cache` or `server.hf_cache` opts in: `HF_HUB_CACHE`, else `$HF_HOME/hub`, else `$XDG_CACHE_HOME/huggingface/hub`, else `~/.cache/huggingface/hub` (off by default) | boot / per call | yes: usage, server-lifecycle, server-webui, --help |
 | `SUSHI_HIDDEN_OUT`, `SUSHI_HIDDEN_SPOOL_BYTES`, `SUSHI_HIDDEN_SPOOL_FIRST` | `hidden_capture.zig` | `<abs dir>` enables hidden-state block-boundary capture; spool budget and first window index of its spool mode | boot | yes: engine-expert-streaming, glm5-arch, quality-kld |
 | `SUSHI_IMATRIX_OUT` | `imatrix.zig:34` | `<abs>.safetensors` enables expert-imatrix capture (also the file a DeepSeek-V4.1 layer-major capture writes it to) | boot | yes: engine-expert-streaming, quality-kld |
 | `SUSHI_NGRAM_BF16_DIR` | `model.zig:1086` | serves a Flash-Next pack with the original bf16 n-gram table (KLD isolation) | load | yes: engine-expert-streaming, quality-kld, qwen4-arch |

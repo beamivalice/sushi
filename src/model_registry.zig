@@ -233,6 +233,8 @@ pub const LoadedModel = struct {
     /// that does not hold `mutex` may be reading, and the registry keeps every string it ever held until it is freed.
     arch_hint: ArchHint,
     streaming_index_complete: bool = false,
+    /// True when discovered from the opt-in Hugging Face Hub cache (so disabling `hf_cache` retires unloaded stubs).
+    from_hf_cache: bool = false,
 
     // ── Mlx-allocating state. Non-null iff state == .ready (or transitioning
     //    out of .ready via eviction). Owned by this entry; freed in deinit.
@@ -882,6 +884,7 @@ pub const ModelRegistry = struct {
                 const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete);
                 stub.bytes_linked = m.bytes_linked;
                 stub.bytes_total = m.bytes_total;
+                stub.from_hf_cache = m.from_hf_cache;
             }
         }
 
@@ -1160,7 +1163,7 @@ pub const ModelRegistry = struct {
 
     /// An unheld entry no walk found. `at` is the entry's own path string when `copy` was taken (the probe reads the
     /// copy outside the mutex); `verdict` is what that read said.
-    const Candidate = struct { entry: *LoadedModel, at: []const u8, copy: []u8, verdict: Verdict = .unknown };
+    const Candidate = struct { entry: *LoadedModel, at: []const u8, copy: []u8, from_hf_cache: bool = false, verdict: Verdict = .unknown };
 
     /// Reads the folder at `path`, which the caller owns (never the mutex held: a streaming pack's index opens stores).
     fn probeVerdict(self: *ModelRegistry, path: []const u8) Verdict {
@@ -1222,18 +1225,30 @@ pub const ModelRegistry = struct {
     pub const Rescanned = struct { added: u32 = 0, removed: u32 = 0 };
 
     pub fn rescanWithSettings(self: *ModelRegistry, settings_path: []const u8) !Rescanned {
+        return self.rescanWithSettingsAndHf(settings_path, null);
+    }
+
+    fn rescanWithSettingsAndHf(self: *ModelRegistry, settings_path: []const u8, hf_root_override: ?[]const u8) !Rescanned {
         const boot_roots = if (self.discovery) |d| d.roots else &.{};
         // The settings file's models directory joins the boot roots, so a changed one is found without a restart.
         var file = model_settings.load(self.allocator, self.io, settings_path);
         defer file.deinit();
+        const srv = model_settings.server(&file);
         var with_file: [9][]const u8 = undefined;
-        const roots = rootsWithFileDir(&with_file, boot_roots, model_settings.launch_locks.models_dir.set, model_settings.server(&file).models_dir);
+        const roots = rootsWithFileDir(&with_file, boot_roots, model_settings.launch_locks.models_dir.set, srv.models_dir);
+        const hf_on = model_settings.hfCache(model_settings.launch_locks.hf_cache.set, srv.hf_cache).value;
+        const hf_root_owned: ?[]u8 = if (hf_on and hf_root_override == null)
+            model_discovery.hfHubCacheRoot(self.allocator) catch null
+        else
+            null;
+        defer if (hf_root_owned) |p| self.allocator.free(p);
+        const hf_root: ?[]const u8 = if (hf_on) (hf_root_override orelse hf_root_owned) else null;
         const read = blk: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             break :blk self.beginReadLocked();
         };
-        var found: ?model_discovery.DiscoveryResult = if (roots.len == 0) null else try model_discovery.discoverModelsMany(self.io, self.allocator, roots);
+        var found: ?model_discovery.DiscoveryResult = if (roots.len == 0 and hf_root == null) null else try model_discovery.discoverModelsWithHf(self.io, self.allocator, roots, hf_root);
         defer if (found) |*f| f.deinit();
         const walked = if (found) |f| f.models else &.{};
         // The folders no walk found are read here too, outside the mutex and under the walk's number, and reconcile
@@ -1248,7 +1263,10 @@ pub const ModelRegistry = struct {
             defer self.mutex.unlock(self.io);
             try self.collectUnlistedLocked(walked, &candidates);
         }
-        for (candidates.items) |*c| c.verdict = self.probeVerdict(c.copy);
+        for (candidates.items) |*c| {
+            // Unheld stubs that came from the opt-in HF cache leave the list as soon as `hf_cache` is turned off.
+            c.verdict = if (c.from_hf_cache and !hf_on) .not_listable else self.probeVerdict(c.copy);
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return (try self.applyWalkLocked(read, walked, candidates.items)) orelse .{};
@@ -1276,7 +1294,7 @@ pub const ModelRegistry = struct {
             } else |_| {}
             const copy = try self.allocator.dupe(u8, e.path);
             errdefer self.allocator.free(copy);
-            try out.append(self.allocator, .{ .entry = e, .at = e.path, .copy = copy });
+            try out.append(self.allocator, .{ .entry = e, .at = e.path, .copy = copy, .from_hf_cache = e.from_hf_cache });
         }
     }
 
@@ -1290,6 +1308,7 @@ pub const ModelRegistry = struct {
         var added: u32 = 0;
         for (found) |m| {
             if (self.peekByPathLocked(&m.folder)) |e| {
+                e.from_hf_cache = m.from_hf_cache;
                 try self.refreshFactsLocked(e, read, m.model_type, m.bytes_on_disk, m.bytes_linked, m.bytes_total, m.streaming_index_complete);
                 continue;
             }
@@ -1297,6 +1316,7 @@ pub const ModelRegistry = struct {
             const stub = try self.registerStubAt(m.id, m.path, m.folder, m.bytes_on_disk, m.model_type, m.streaming_index_complete);
             stub.bytes_linked = m.bytes_linked;
             stub.bytes_total = m.bytes_total;
+            stub.from_hf_cache = m.from_hf_cache;
             stub.facts_read = read;
             added += 1;
         }
@@ -4379,4 +4399,60 @@ test "ModelRegistry: a load a memory budget refuses at its chunk or seal is a re
         try testing.expectEqual(LoadState.unloaded, stub.state);
         try testing.expectEqual(error.InsufficientMemory, ModelRegistry.loadErrorFromName(name));
     }
+}
+
+test "ModelRegistry: server.hf_cache toggles HF Hub cache discovery live without affecting held or regular models" {
+    try test_note.needArchs(&.{"glm5"});
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    try tmp.dir.createDirPath(io, "models/org/regular");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/regular/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/org/regular/model.safetensors", .data = "0123" });
+
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-A/snapshots/rev1");
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-A/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/refs/main", .data = "rev1\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/snapshots/rev1/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-A/snapshots/rev1/model.safetensors", .data = "0123" });
+
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2");
+    try tmp.dir.createDirPath(io, "hf_hub/models--mlx-community--Cached-Held/refs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/refs/main", .data = "rev2\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/config.json", .data = "{\"model_type\":\"glm5_next\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "hf_hub/models--mlx-community--Cached-Held/snapshots/rev2/model.safetensors", .data = "0123" });
+
+    const models_dir = try std.fmt.allocPrint(testing.allocator, "{s}/models", .{base});
+    defer testing.allocator.free(models_dir);
+    const hf_hub = try std.fmt.allocPrint(testing.allocator, "{s}/hf_hub", .{base});
+    defer testing.allocator.free(hf_hub);
+    const settings_path = try std.fmt.allocPrint(testing.allocator, "{s}/model-settings.json", .{base});
+    defer testing.allocator.free(settings_path);
+
+    const discovery = try model_discovery.discoverModelsMany(io, testing.allocator, &.{models_dir});
+    var reg = try ModelRegistry.init(testing.allocator, io, discovery, 3, 0, null);
+    defer reg.deinit();
+
+    // Default (no setting): HF cache is NOT scanned.
+    try testing.expectEqual(ModelRegistry.Rescanned{ .added = 0, .removed = 0 }, try reg.rescanWithSettingsAndHf(no_settings, hf_hub));
+    try testing.expect(reg.peek("org/regular") != null);
+    try testing.expect(reg.peek("mlx-community/Cached-A") == null);
+
+    // Enable server.hf_cache: both HF models appear immediately.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"server\":{\"hf_cache\":true}}" });
+    try testing.expectEqual(ModelRegistry.Rescanned{ .added = 2, .removed = 0 }, try reg.rescanWithSettingsAndHf(settings_path, hf_hub));
+    try testing.expect(reg.peek("mlx-community/Cached-A") != null);
+    const held = reg.peek("mlx-community/Cached-Held") orelse return error.TestExpectedResult;
+    _ = held.refcount.fetchAdd(1, .seq_cst);
+    defer _ = held.refcount.fetchSub(1, .seq_cst);
+
+    // Disable server.hf_cache: unheld HF stub is retired immediately, held HF entry and regular model stay.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-settings.json", .data = "{\"server\":{\"hf_cache\":false}}" });
+    try testing.expectEqual(ModelRegistry.Rescanned{ .added = 0, .removed = 1 }, try reg.rescanWithSettingsAndHf(settings_path, hf_hub));
+    try testing.expect(reg.peek("mlx-community/Cached-A") == null);
+    try testing.expect(reg.peek("mlx-community/Cached-Held") != null);
+    try testing.expect(reg.peek("org/regular") != null);
 }

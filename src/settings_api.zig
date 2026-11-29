@@ -56,6 +56,8 @@ pub const ModelRow = struct {
 pub const ServerView = struct {
     default_models_dir: []const u8,
     boot_roots: []const []const u8,
+    /// Resolved Hugging Face Hub cache path (`HF_HUB_CACHE` / `$HF_HOME/hub` / `~/.cache/huggingface/hub`), or null.
+    hf_cache_dir: ?[]const u8 = null,
     /// The server-wide ask, which loads without a number of their own start from.
     ask_bytes: u64,
     /// `--think <word>`, which pins each family's default word it binds.
@@ -366,6 +368,15 @@ pub fn render(
     try writeToggle(w, "pack_update_check", srv.pack_update_check, &locks.pack_update_check, true);
     try writeToggle(w, "skip_mem_preflight", srv.skip_mem_preflight, &locks.skip_mem_preflight, false);
     try writeToggle(w, "continue_after_thought", srv.continue_after_thought, &locks.continue_after_thought, true);
+    try w.writeAll(",\"hf_cache\":{\"file\":");
+    try writeJson(w, srv.hf_cache);
+    try w.writeAll(",\"flag\":");
+    if (locks.hf_cache.set) try writeJson(w, locks.hf_cache.text()) else try w.writeAll("null");
+    try w.writeAll(",\"path\":");
+    try writeJson(w, view.hf_cache_dir);
+    try w.print(",\"default\":false,\"source\":\"{s}\",\"locked\":{},\"applies\":\"models are rescanned at once\"}}", .{
+        if (locks.hf_cache.set) "flag" else if (srv.hf_cache != null) "file" else "default", locks.hf_cache.set,
+    });
     try w.writeAll(",\"max_request_mb\":{\"file\":");
     try writeJson(w, srv.max_request_mb);
     try w.print(",\"default\":{d},\"min\":1,\"max\":{d},\"source\":\"{s}\",\"locked\":false,\"applies\":\"applies at once to new requests; uploads already in progress keep their limit\"}}", .{
@@ -717,10 +728,13 @@ pub fn handleGet(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     const home = std.mem.span(std.c.getenv("HOME") orelse "/tmp");
     const default_dir = try std.fmt.allocPrint(allocator, "{s}/.sushi/models", .{home});
     defer allocator.free(default_dir);
+    const hf_dir = model_discovery.hfHubCacheRoot(allocator) catch null;
+    defer if (hf_dir) |p| allocator.free(p);
     const roots: []const []const u8 = if (registry.discovery) |d| d.roots else &.{};
     const body = try render(allocator, path, &file, rows, &model_settings.launch_locks, .{
         .default_models_dir = default_dir,
         .boot_roots = roots,
+        .hf_cache_dir = hf_dir,
         .ask_bytes = server.diskAsk().bytes,
         .think = effort_mod.think_effort_flag,
         .total_ram = status_mod.getTotalMemBytes(),
@@ -857,6 +871,10 @@ const Live = struct {
         return applyModelsDir(self.sch, arena.alloc(u8, 160) catch return "saved; models rescanned");
     }
 
+    fn hfCache(self: Live, arena: std.mem.Allocator) []const u8 {
+        return applyHfCache(self.sch, arena.alloc(u8, 160) catch return "saved; models rescanned");
+    }
+
     fn rearmDisk(self: Live) void {
         self.sch.requestDiskRearm();
     }
@@ -889,6 +907,7 @@ fn serverKeyMoves(locks: *const model_settings.LaunchLocks, was: model_settings.
     if (eql(u8, e.key, "max_request_mb")) return differs(u32, was.max_request_mb, now_int, model_settings.default_max_request_mb);
     if (eql(u8, e.key, "wired_margin_gib")) return !locks.wired_margin_gib.set and differs(u32, was.wired_margin_gib, now_int, model_settings.default_wired_margin_gib);
     if (eql(u8, e.key, "max_concurrent")) return !locks.max_concurrent.set and differs(u32, was.max_concurrent, now_int, default_max_concurrent);
+    if (eql(u8, e.key, "hf_cache")) return !locks.hf_cache.set and differs(bool, was.hf_cache, if (e.value) |v| v.bool else null, false);
     return false;
 }
 
@@ -917,6 +936,7 @@ fn applyServerEdit(host: anytype, arena: std.mem.Allocator, locks: *const model_
     if (eql(u8, e.key, "wired_margin_gib")) return applyWiredMargin(locks, e.value, moved);
     if (eql(u8, e.key, "port")) return portMessage(locks);
     if (eql(u8, e.key, "max_concurrent")) return applyMaxConcurrent(locks, e.value);
+    if (eql(u8, e.key, "hf_cache")) return host.hfCache(arena);
     return host.modelsDir(arena);
 }
 
@@ -998,7 +1018,7 @@ test "settings api: every saved key is classified, and the ones a load reads cle
     for ([_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "wired_margin_gib" }) |key| {
         try std.testing.expect(reachesLoad(key));
     }
-    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought" }) |key| {
+    for ([_][]const u8{ "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "continue_after_thought", "hf_cache" }) |key| {
         try std.testing.expect(!reachesLoad(key));
     }
     // A new key must be classified above before it ships.
@@ -1015,7 +1035,7 @@ test "settings api: only the two SSD size keys re-arm a declined SSD tier, and b
 }
 
 fn classified(key: []const u8) bool {
-    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought" };
+    const known = [_][]const u8{ "ctx_size", "kv_quant", "mtp", "vision", "ds41_cooler", "qwen_cooler", "ssd_budget_gb", "ssd_prefetch", "yarn_factor", "expert_cache_bias", "prefill_chunk_max", "prefill_chunk_min", "max_concurrent", "max_kv_tokens", "models_dir", "prefix_cache_disk_gb", "skip_mem_preflight", "preserve_thinking", "max_tokens", "update_check", "pack_update_check", "port", "max_request_mb", "wired_margin_gib", "continue_after_thought", "hf_cache" };
     for (known) |n| if (std.mem.eql(u8, n, key)) return true;
     return false;
 }
@@ -1113,6 +1133,19 @@ fn modelsDirMessage(buf: []u8, rescan: anyerror!u32) []const u8 {
 fn applyModelsDir(sch: *@import("scheduler.zig").Scheduler, buf: []u8) []const u8 {
     if (model_settings.launch_locks.models_dir.set) return "saved; the --model-dir flag still sets the directories until a start without it";
     return modelsDirMessage(buf, if (sch.registry.rescan()) |r| r.added else |e| e);
+}
+
+fn hfCacheMessage(buf: []u8, rescan: anyerror!model_registry_mod.ModelRegistry.Rescanned) []const u8 {
+    const r = rescan catch return "saved; the rescan failed, use /v1/models/rescan";
+    if (r.added > 0 and r.removed > 0) return std.fmt.bufPrint(buf, "saved; models rescanned, {d} added, {d} removed", .{ r.added, r.removed }) catch "saved; models rescanned";
+    if (r.added > 0) return std.fmt.bufPrint(buf, "saved; models rescanned, {d} added", .{r.added}) catch "saved; models rescanned";
+    if (r.removed > 0) return std.fmt.bufPrint(buf, "saved; models rescanned, {d} removed", .{r.removed}) catch "saved; models rescanned";
+    return "saved; models rescanned";
+}
+
+fn applyHfCache(sch: *@import("scheduler.zig").Scheduler, buf: []u8) []const u8 {
+    if (model_settings.launch_locks.hf_cache.set) return "saved; --hf-cache still includes the Hugging Face cache until a start without it";
+    return hfCacheMessage(buf, sch.registry.rescan());
 }
 
 // ── Tests ──
@@ -2302,7 +2335,7 @@ const TestHost = struct {
     skip_at_forget: bool = false,
     max_request_at_forget: usize = 0,
 
-    const Event = enum { write, cache_budget, models_dir, forget_all, forget_model, rearm };
+    const Event = enum { write, cache_budget, models_dir, hf_cache, forget_all, forget_model, rearm };
 
     fn note(self: *TestHost, e: Event) void {
         self.events[self.n_events] = e;
@@ -2344,6 +2377,11 @@ const TestHost = struct {
 
     fn modelsDir(self: *TestHost, _: std.mem.Allocator) []const u8 {
         self.note(.models_dir);
+        return "rescanned";
+    }
+
+    fn hfCache(self: *TestHost, _: std.mem.Allocator) []const u8 {
+        self.note(.hf_cache);
         return "rescanned";
     }
 
@@ -2539,4 +2577,51 @@ test "settings api: a save that moves the margin logs one new ceiling line, and 
     }
     const text = try tmp.dir.readFileAlloc(testing.io, "model-settings.json.log", a, .limited(1 << 16));
     try testing.expect(std.mem.indexOf(u8, text, "margin 8192 MB") != null);
+}
+
+test "settings api: hf_cache renders default off, path, flag lock, and triggers rescan on save" {
+    const globals = SavedGlobals.take();
+    defer globals.restore();
+    model_settings.launch_locks = .{};
+
+    var file = try model_settings.parse(testing.allocator, "{}");
+    defer file.deinit();
+    var locks: model_settings.LaunchLocks = .{};
+    const view: ServerView = .{ .default_models_dir = "/h/.sushi/models", .boot_roots = &.{}, .hf_cache_dir = "/h/.cache/huggingface/hub", .ask_bytes = 20 << 30 };
+    {
+        const body = try render(testing.allocator, "/h/s.json", &file, &.{}, &locks, view);
+        defer testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const hf = parsed.value.object.get("server").?.object.get("hf_cache").?.object;
+        try testing.expect(hf.get("file").? == .null);
+        try testing.expect(!hf.get("default").?.bool);
+        try testing.expectEqualStrings("default", hf.get("source").?.string);
+        try testing.expect(!hf.get("locked").?.bool);
+        try testing.expectEqualStrings("/h/.cache/huggingface/hub", hf.get("path").?.string);
+    }
+
+    locks.hf_cache.pin("--hf-cache", .{});
+    {
+        const body = try render(testing.allocator, "/h/s.json", &file, &.{}, &locks, view);
+        defer testing.allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+        defer parsed.deinit();
+        const hf = parsed.value.object.get("server").?.object.get("hf_cache").?.object;
+        try testing.expect(hf.get("locked").?.bool);
+        try testing.expectEqualStrings("flag", hf.get("source").?.string);
+        try testing.expectEqualStrings("--hf-cache", hf.get("flag").?.string);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [600]u8 = undefined;
+    const path = try savedFile(&tmp, &path_buf, null);
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var host: TestHost = .{ .io = testing.io, .path = path };
+    try testing.expect(try save(&host, a, testing.io, path, parseRequest(a, "{\"server\":{\"hf_cache\":true}}").ok, "", null) == .saved);
+    try testing.expectEqualSlices(TestHost.Event, &.{ .write, .hf_cache }, host.events[0..host.n_events]);
+    try expectRejected("{\"server\":{\"hf_cache\":\"yes\"}}", 400, "invalid_setting");
 }

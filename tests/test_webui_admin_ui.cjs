@@ -54,6 +54,7 @@ function makeServer(opts = {}) {
       pack_update_check: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
       skip_mem_preflight: { file: null, flag: null, default: false, source: 'default', locked: false, applies: 'applies at once' },
       continue_after_thought: { file: null, flag: null, default: true, source: 'default', locked: false, applies: 'applies at once' },
+      hf_cache: { file: null, flag: null, path: '/h/.cache/huggingface/hub', default: false, source: 'default', locked: false, applies: 'models are rescanned at once' },
       port: { file: null, flag: null, default: 12345, source: 'default', locked: false, applies: 'the next start; a running server keeps its port' },
       wired_margin_gib: { file: null, flag: null, default: 1, min: 0, max: 32, source: 'default', locked: false, applies: 'applies at once: the next request and the next load use it' },
       max_concurrent: { file: null, flag: null, default: 1, min: 1, max: 32, source: 'default', locked: false, applies: "applies to each model's next load; a model's own value outranks it" },
@@ -1141,6 +1142,36 @@ async function main() {
       assert.equal(await row.locator('button[data-value="true"]').getAttribute('aria-pressed'), 'true');
       assert.match(await row.textContent(), /Set by --skip-mem-preflight at launch/);
     });
+    await scenario('the Hugging Face cache switch defaults to Off, shows its path, and can be toggled from Settings or Models', { path: '/settings', open: { mode: 'advanced' } }, async ({ page, server }) => {
+      await page.waitForSelector('.set[data-key="hf_cache"]');
+      const row = page.locator('.set[data-key="hf_cache"]');
+      assert.equal(await row.locator('.lab > .tip-u').textContent(), 'Hugging Face Hub cache');
+      assert.match(await row.locator('.lab > .tip-u').getAttribute('data-term'), /hf_cache.*--hf-cache/);
+      assert.match(await row.locator('.help').textContent(), /\/h\/\.cache\/huggingface\/hub/);
+      assert.equal(await row.locator('button[data-value="null"]').textContent(), 'Default (Off)');
+      assert.equal(await row.locator('button[data-value="null"]').getAttribute('aria-pressed'), 'true');
+      await row.locator('button[data-value="true"]').click();
+      await page.waitForFunction(() => document.querySelector('.set[data-key="hf_cache"] button[data-value="true"]').getAttribute('aria-pressed') === 'true');
+      assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { server: { hf_cache: true } });
+      await page.click('#navModels');
+      await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === 'HF cache: On');
+      await page.click('#modelsHfCache');
+      await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === '+ HF cache');
+      assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings')[1].body, { server: { hf_cache: false } });
+    });
+    await scenario('--hf-cache locks the Hugging Face cache switch on in Settings and Models', { path: '/settings', setup: (s) => {
+      Object.assign(s.state.server.hf_cache, { flag: '--hf-cache', source: 'flag', locked: true });
+    } }, async ({ page }) => {
+      await page.waitForSelector('.set[data-key="hf_cache"]');
+      const row = page.locator('.set[data-key="hf_cache"]');
+      assert.equal(await row.locator('button[data-value="false"]').isDisabled(), true);
+      assert.equal(await row.locator('button[data-value="true"]').getAttribute('aria-pressed'), 'true');
+      assert.match(await row.textContent(), /Set by --hf-cache at launch/);
+      await page.click('#navModels');
+      await page.waitForFunction(() => document.getElementById('modelsHfCache').textContent === 'HF cache: On');
+      assert.equal(await page.isDisabled('#modelsHfCache'), true);
+      assert.match(await page.getAttribute('#modelsHfCache', 'data-tip'), /--hf-cache/);
+    });
     await scenario('the default port shows its ghost text, refuses a bad number and saves a good one', { path: '/settings' }, async ({ page, server }) => {
       await page.waitForSelector('#portNum');
       assert.equal(await page.getAttribute('#portNum', 'placeholder'), 'Default (12345)');
@@ -1275,7 +1306,7 @@ async function main() {
     const FLAGS = { ctx_size: '--ctx-size', kv_quant: '--kv-quant', mtp: '--mtp', ssd_budget_gb: '--ssd-budget-gb', ssd_prefetch: '--ssd-prefetch',
       preserve_thinking: '--preserve-thinking', vision: '--vision', ds41_cooler: '--ds41-mlx-engine', expert_cache_bias: '--expert-cache-bias', max_tokens: '--max-tokens', prefix_cache_disk_gb: '--prefix-cache-disk', models_dir: null, port: '--port',
       prefill_chunk_max: '--prefill-chunk-max', prefill_chunk_min: '--prefill-chunk-min',
-      update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight' };
+      update_check: '--no-update-check', pack_update_check: '--no-update-check', skip_mem_preflight: '--skip-mem-preflight', hf_cache: '--hf-cache' };
     const WORDS = { ssd_budget_gb: /expert/, ssd_prefetch: /prefetch/, expert_cache_bias: /expert cache bias/ };
     // A label that is already the common term keeps only the key and flag in its technical name.
     const KEY_ONLY = { kv_quant: 'kv_quant (--kv-quant)', mtp: 'mtp (--mtp)', vision: 'vision (--vision)' };

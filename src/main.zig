@@ -224,18 +224,24 @@ fn runCli(init: std.process.Init) !void {
             try cli_mod.cmdPull(allocator, io, pull_model);
             return;
         } else if (std.mem.eql(u8, cmd, "list")) {
-            cli_mod.parseListArgs(args[2..]) catch {
-                log.err("sushi list: unexpected argument '{s}' (usage: sushi list)\n", .{args[2]});
+            const list_opts = cli_mod.parseListArgs(args[2..]) catch {
+                log.err("sushi list: unexpected argument (usage: sushi list [--hf-cache])\n", .{});
                 std.process.exit(1);
             };
-            try cli_mod.cmdList(allocator, io);
+            try cli_mod.cmdList(allocator, io, list_opts);
             return;
         } else if (std.mem.eql(u8, cmd, "run")) {
             if (args.len < 3) {
                 log.err("usage: sushi run <model> [options]\n", .{});
                 std.process.exit(1);
             }
-            run_model_dir = try cli_mod.ensureModelAvailable(allocator, io, args[2]);
+            var run_hf_cache = false;
+            for (args[3..]) |a| if (std.mem.eql(u8, a, "--hf-cache")) {
+                run_hf_cache = true;
+            };
+            run_model_dir = try cli_mod.ensureModelAvailableWithOptions(allocator, io, args[2], .{
+                .use_hf_cache = if (run_hf_cache) true else null,
+            });
             // `run` is the chat UX — refuse non-chat models up front instead
             // of booting a server whose chat surface can only 400.
             if (model_discovery.classifyModelPath(io, allocator, run_model_dir.?)) |kind| {
@@ -301,6 +307,7 @@ fn runCli(init: std.process.Init) !void {
     var log_file_arg: ?[]const u8 = null;
     var parent_pid: ?std.posix.pid_t = null;
     var no_update_check = false;
+    var hf_cache = false;
     var skip_mem_preflight = false;
     var no_continue_after_thought = false;
     var serve_mode = false;
@@ -548,6 +555,8 @@ fn runCli(init: std.process.Init) !void {
             server_state.host_managed = true;
         } else if (std.mem.eql(u8, args[i], "--no-update-check")) {
             no_update_check = true;
+        } else if (std.mem.eql(u8, args[i], "--hf-cache")) {
+            hf_cache = true;
         } else if (removedFlagRefusal(args[i])) |line| {
             log.err("{s}\n", .{line});
             std.process.exit(1);
@@ -750,6 +759,7 @@ fn runCli(init: std.process.Init) !void {
         .no_update_check = no_update_check,
         .skip_mem_preflight = skip_mem_preflight,
         .no_continue_after_thought = no_continue_after_thought,
+        .hf_cache = hf_cache,
         .port = port_flag,
     });
     if (dflash_mod.drafter_min_depth) |lo| if (dflash_mod.drafter_max_depth) |hi| if (lo > hi) {
@@ -773,6 +783,8 @@ fn runCli(init: std.process.Init) !void {
     // so every pulled model is loadable by name (Ollama-style).
     var default_models_root_storage: ?[]u8 = null;
     defer if (default_models_root_storage) |r| allocator.free(r);
+    var hf_root_storage: ?[]u8 = null;
+    defer if (hf_root_storage) |r| allocator.free(r);
     if (run_model_dir) |d| {
         model_dir = d;
         serve_mode = true;
@@ -860,6 +872,7 @@ fn runCli(init: std.process.Init) !void {
         }
     }
     defer log.closeFile();
+    var hf_cache_on = hf_cache;
     {
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
         var file = model_settings_mod.load(allocator, io, model_settings_mod.defaultPath(&path_buf));
@@ -870,6 +883,7 @@ fn runCli(init: std.process.Init) !void {
         server_state.setWiredMarginFile(srv.wired_margin_gib);
         server_state.setMaxConcurrentFile(srv.max_concurrent);
         server_state.setContinueAfterThought(model_settings_mod.continueAfterThought(no_continue_after_thought, srv.continue_after_thought).value);
+        hf_cache_on = model_settings_mod.hfCache(hf_cache, srv.hf_cache).value;
         const serving = serve_mode and prompt == null and bench_run == null;
         if (serving) update_mod.startDailyCheck(io, no_update_check, srv.update_check);
         cli_mod.configurePackUpdates(io, serving and !no_update_check, model_settings_mod.autoCheck(no_update_check, srv.pack_update_check).value);
@@ -889,24 +903,37 @@ fn runCli(init: std.process.Init) !void {
     // discovered. v2 (plan 05 phases 2-5) adds on-demand load and LRU.
     var discovery_storage: ?model_discovery.DiscoveryResult = null;
     defer if (discovery_storage) |*d| d.deinit();
-    if (models_root) |root| {
+    if (models_root != null or hf_cache) {
         // Every `--model-dir`, first-wins on a repeated id (see
-        // `discoverModelsMany` for why de-dup is not optional here).
+        // `discoverModelsWithHf` for why de-dup is not optional here).
         var roots_buf: [8][]const u8 = undefined;
-        roots_buf[0] = root;
-        for (extra_roots[0..extra_roots_n], 0..) |r, n| roots_buf[n + 1] = r;
-        const roots = roots_buf[0 .. 1 + extra_roots_n];
-        discovery_storage = model_discovery.discoverModelsMany(io, allocator, roots) catch |err| blk: {
+        var roots_n: usize = 0;
+        if (models_root) |root| {
+            roots_buf[0] = root;
+            roots_n = 1;
+            for (extra_roots[0..extra_roots_n]) |r| {
+                roots_buf[roots_n] = r;
+                roots_n += 1;
+            }
+        }
+        const roots = roots_buf[0..roots_n];
+        if (hf_cache_on) {
+            hf_root_storage = model_discovery.hfHubCacheRoot(allocator) catch null;
+        }
+        discovery_storage = model_discovery.discoverModelsWithHf(io, allocator, roots, hf_root_storage) catch |err| blk: {
             log.warn("--model-dir scan failed: {s}\n", .{@errorName(err)});
             break :blk null;
         };
         if (discovery_storage) |*d| {
             if (d.models.len > 0) {
-                if (roots.len == 1) {
-                    log.info("Discovered {d} model(s) under {s}:\n", .{ d.models.len, root });
+                const hf_extra: usize = if (hf_root_storage != null) 1 else 0;
+                if (roots.len + hf_extra == 1) {
+                    const only = if (roots.len == 1) roots[0] else hf_root_storage.?;
+                    log.info("Discovered {d} model(s) under {s}:\n", .{ d.models.len, only });
                 } else {
-                    log.info("Discovered {d} model(s) under {d} folders:\n", .{ d.models.len, roots.len });
+                    log.info("Discovered {d} model(s) under {d} folders:\n", .{ d.models.len, roots.len + hf_extra });
                     for (roots) |r| log.info("  (scanning {s})\n", .{r});
+                    if (hf_root_storage) |hf| log.info("  (scanning {s})\n", .{hf});
                 }
                 for (d.models) |m| {
                     if (m.bytes_on_disk) |b| {
@@ -1535,7 +1562,7 @@ pub fn removedFlagRefusal(arg: []const u8) ?[]const u8 {
     return "--prefill-chunk is removed: use --prefill-chunk-max <n> and --prefill-chunk-min <n> (" ++ settings_resolve.static_chunk_rungs_text ++ ")";
 }
 /// Records which launch flags were given, so the settings API shows their keys locked: a flag outranks the file.
-fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bool, vision: ?bool, models_dir: ?[]const u8, no_update_check: bool, skip_mem_preflight: bool = false, no_continue_after_thought: bool = false, port: ?u16 = null }) void {
+fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bool, vision: ?bool, models_dir: ?[]const u8, no_update_check: bool, skip_mem_preflight: bool = false, no_continue_after_thought: bool = false, hf_cache: bool = false, port: ?u16 = null }) void {
     const locks = &model_settings_mod.launch_locks;
     if (given.ctx_size > 0) locks.modelMut("ctx_size").pin("{d}", .{given.ctx_size});
     if (given.kv_quant) |q| locks.modelMut("kv_quant").pin("{s}", .{q});
@@ -1565,6 +1592,7 @@ fn pinLaunchFlags(given: struct { ctx_size: u32, kv_quant: ?[]const u8, mtp: ?bo
     if (given.port) |p| locks.port.pin("{d}", .{p});
     if (given.skip_mem_preflight) locks.skip_mem_preflight.pin("--skip-mem-preflight", .{});
     if (given.no_continue_after_thought) locks.continue_after_thought.pin("--no-continue-after-thought", .{});
+    if (given.hf_cache) locks.hf_cache.pin("--hf-cache", .{});
     if (given.no_update_check) {
         locks.update_check.pin("--no-update-check", .{});
         locks.pack_update_check.pin("--no-update-check", .{});
@@ -1691,6 +1719,16 @@ test "launch flags: --skip-mem-preflight pins server.skip_mem_preflight, and no 
     try std.testing.expect(!model_settings_mod.launch_locks.skip_mem_preflight.set);
     pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .skip_mem_preflight = true });
     try std.testing.expectEqualStrings("--skip-mem-preflight", model_settings_mod.launch_locks.skip_mem_preflight.text());
+}
+
+test "launch flags: --hf-cache pins server.hf_cache, and no flag leaves it free" {
+    const saved = model_settings_mod.launch_locks;
+    defer model_settings_mod.launch_locks = saved;
+    model_settings_mod.launch_locks = .{};
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false });
+    try std.testing.expect(!model_settings_mod.launch_locks.hf_cache.set);
+    pinLaunchFlags(.{ .ctx_size = 0, .kv_quant = null, .mtp = null, .vision = null, .models_dir = null, .no_update_check = false, .hf_cache = true });
+    try std.testing.expectEqualStrings("--hf-cache", model_settings_mod.launch_locks.hf_cache.text());
 }
 
 test "launch flags: --wired-margin-gib pins server.wired_margin_gib to the flag's value, and no flag leaves it free" {

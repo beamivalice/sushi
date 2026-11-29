@@ -427,6 +427,8 @@ pub const DiscoveredModel = struct {
     /// can advertise arch-derived capabilities before a cold load. Static, never freed.
     model_type: []const u8 = "",
     streaming_index_complete: bool = false,
+    /// True when discovered from the opt-in Hugging Face Hub cache root (not from an explicit `--model-dir` / `models_dir`).
+    from_hf_cache: bool = false,
 };
 
 pub const DiscoveryResult = struct {
@@ -462,11 +464,216 @@ pub fn discoverModels(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
     return discoverModelsInDir(io, allocator, dir, model_dir);
 }
 
-/// The default models folder is scanned whether or not it exists; a user who never pulled a pack has none, and a
-/// warning would blame a `--model-dir` they did not pass.
+/// Inputs to `resolveHfHubCacheRoot`; separated from `std.c.getenv` so tests never mutate process env.
+pub const HfCacheEnv = struct {
+    hf_hub_cache: ?[]const u8 = null,
+    hf_home: ?[]const u8 = null,
+    xdg_cache_home: ?[]const u8 = null,
+    home: ?[]const u8 = null,
+};
+
+fn expandEnvDir(allocator: std.mem.Allocator, raw: []const u8, home: ?[]const u8) !?[]u8 {
+    const trimmed = trimTrailingSlash(raw);
+    if (trimmed.len == 0) return null;
+    if (std.fs.path.isAbsolute(trimmed)) return try allocator.dupe(u8, trimmed);
+    if (home) |h| {
+        const h_trim = trimTrailingSlash(h);
+        if (h_trim.len > 0 and std.fs.path.isAbsolute(h_trim)) {
+            if (std.mem.eql(u8, trimmed, "~")) return try allocator.dupe(u8, h_trim);
+            if (std.mem.startsWith(u8, trimmed, "~/")) {
+                return try std.fmt.allocPrint(allocator, "{s}/{s}", .{ h_trim, trimmed[2..] });
+            }
+        }
+    }
+    return null;
+}
+
+/// Resolve the Hugging Face Hub cache directory following `huggingface_hub` precedence:
+///   HF_HUB_CACHE -> $HF_HOME/hub -> $XDG_CACHE_HOME/huggingface/hub -> $HOME/.cache/huggingface/hub
+/// Returns null if no absolute path can be resolved. Caller frees the returned slice.
+pub fn resolveHfHubCacheRoot(allocator: std.mem.Allocator, env: HfCacheEnv) !?[]u8 {
+    if (env.hf_hub_cache) |v| if (v.len > 0) {
+        return try expandEnvDir(allocator, v, env.home);
+    };
+    if (env.hf_home) |v| if (v.len > 0) {
+        const base = (try expandEnvDir(allocator, v, env.home)) orelse return null;
+        defer allocator.free(base);
+        return try std.fmt.allocPrint(allocator, "{s}/hub", .{base});
+    };
+    if (env.xdg_cache_home) |v| if (v.len > 0) {
+        const base = (try expandEnvDir(allocator, v, env.home)) orelse return null;
+        defer allocator.free(base);
+        return try std.fmt.allocPrint(allocator, "{s}/huggingface/hub", .{base});
+    };
+    if (env.home) |h| if (h.len > 0 and std.fs.path.isAbsolute(h)) {
+        return try std.fmt.allocPrint(allocator, "{s}/.cache/huggingface/hub", .{trimTrailingSlash(h)});
+    };
+    return null;
+}
+
+fn readHfCacheEnv() HfCacheEnv {
+    return .{
+        .hf_hub_cache = if (std.c.getenv("HF_HUB_CACHE")) |p| std.mem.span(p) else null,
+        .hf_home = if (std.c.getenv("HF_HOME")) |p| std.mem.span(p) else null,
+        .xdg_cache_home = if (std.c.getenv("XDG_CACHE_HOME")) |p| std.mem.span(p) else null,
+        .home = if (std.c.getenv("HOME")) |p| std.mem.span(p) else null,
+    };
+}
+
+/// Resolve the Hugging Face Hub cache directory from the process environment. Caller frees.
+pub fn hfHubCacheRoot(allocator: std.mem.Allocator) !?[]u8 {
+    return resolveHfHubCacheRoot(allocator, readHfCacheEnv());
+}
+
+const hf_models_prefix = "models--";
+
+/// Decode a Hugging Face cache folder name (`models--<org>--<repo>` or `models--<repo>`) into `<org>/<repo>`
+/// (replacing only the first `--` after `models--`, so repo names containing `--` stay intact).
+pub fn parseHfCacheRepoName(buf: []u8, dir_name: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, dir_name, hf_models_prefix)) return null;
+    const rest = dir_name[hf_models_prefix.len..];
+    if (rest.len == 0 or std.mem.indexOfScalar(u8, rest, '/') != null) return null;
+    if (std.mem.indexOf(u8, rest, "--")) |sep| {
+        const org = rest[0..sep];
+        const repo = rest[sep + 2 ..];
+        if (org.len == 0 or repo.len == 0) return null;
+        if (std.mem.eql(u8, org, ".") or std.mem.eql(u8, org, "..")) return null;
+        if (std.mem.eql(u8, repo, ".") or std.mem.eql(u8, repo, "..")) return null;
+        return std.fmt.bufPrint(buf, "{s}/{s}", .{ org, repo }) catch null;
+    }
+    if (std.mem.eql(u8, rest, ".") or std.mem.eql(u8, rest, "..")) return null;
+    return std.fmt.bufPrint(buf, "{s}", .{rest}) catch null;
+}
+
+/// Encode a Hugging Face repo id (`<org>/<repo>` or `<repo>`) into its HF cache directory name (`models--...`).
+pub fn hfCacheDirName(buf: []u8, repo: []const u8) ?[]const u8 {
+    if (repo.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, repo, '/')) |slash| {
+        const org = repo[0..slash];
+        const name = repo[slash + 1 ..];
+        if (org.len == 0 or name.len == 0 or std.mem.indexOfScalar(u8, name, '/') != null) return null;
+        if (std.mem.eql(u8, org, ".") or std.mem.eql(u8, org, "..")) return null;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+        return std.fmt.bufPrint(buf, "{s}{s}--{s}", .{ hf_models_prefix, org, name }) catch null;
+    }
+    if (std.mem.eql(u8, repo, ".") or std.mem.eql(u8, repo, "..")) return null;
+    return std.fmt.bufPrint(buf, "{s}{s}", .{ hf_models_prefix, repo }) catch null;
+}
+
+fn isSafeRevName(rev: []const u8) bool {
+    if (rev.len == 0) return false;
+    if (std.mem.eql(u8, rev, ".") or std.mem.eql(u8, rev, "..")) return false;
+    return std.mem.indexOfAny(u8, rev, "/\\\x00") == null;
+}
+
+fn readRefMain(io: std.Io, repo_dir: std.Io.Dir, buf: *[256]u8) ?[]const u8 {
+    var file = repo_dir.openFile(io, "refs/main", .{}) catch return null;
+    defer file.close(io);
+    var rbuf: [256]u8 = undefined;
+    var rs = file.reader(io, &rbuf);
+    const n = rs.interface.readSliceShort(buf) catch return null;
+    const trimmed = std.mem.trim(u8, buf[0..n], " \t\r\n");
+    return if (isSafeRevName(trimmed)) trimmed else null;
+}
+
+fn snapshotHasConfig(io: std.Io, snaps: std.Io.Dir, rev: []const u8) bool {
+    var sub = snaps.openDir(io, rev, .{}) catch return false;
+    defer sub.close(io);
+    const st = sub.statFile(io, "config.json", .{}) catch return false;
+    return st.kind == .file;
+}
+
+fn isLoadableSnapshot(io: std.Io, snaps: std.Io.Dir, rev: []const u8) bool {
+    var sub = snaps.openDir(io, rev, .{ .iterate = true }) catch return false;
+    defer sub.close(io);
+    const st = sub.statFile(io, "config.json", .{}) catch return false;
+    if (st.kind != .file) return false;
+    return pack_state.ofDir(io, sub, rev).loadable();
+}
+
+/// Choose the snapshot revision under `models--<org>--<repo>/snapshots/`:
+///   1. `refs/main` when it names a loadable snapshot;
+///   2. else the newest loadable snapshot by mtime (tie-broken by rev name descending);
+///   3. else `refs/main` if it names an existing snapshot with `config.json` (so discovery logs why it was skipped).
+fn resolveHfSnapshot(io: std.Io, allocator: std.mem.Allocator, repo_dir: std.Io.Dir) !?[]u8 {
+    var snaps = repo_dir.openDir(io, "snapshots", .{ .iterate = true }) catch return null;
+    defer snaps.close(io);
+
+    var main_buf: [256]u8 = undefined;
+    const main_rev = readRefMain(io, repo_dir, &main_buf);
+    if (main_rev) |rev| {
+        if (isLoadableSnapshot(io, snaps, rev)) return try allocator.dupe(u8, rev);
+    }
+
+    var best_name_buf: [256]u8 = undefined;
+    var best_len: usize = 0;
+    var best_mtime: i128 = std.math.minInt(i128);
+    var it = snaps.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .directory and entry.kind != .sym_link) continue;
+        if (entry.name.len == 0 or entry.name[0] == '.' or entry.name.len > best_name_buf.len) continue;
+        if (!isSafeRevName(entry.name)) continue;
+        if (!isLoadableSnapshot(io, snaps, entry.name)) continue;
+        const st = snaps.statFile(io, entry.name, .{}) catch continue;
+        const mt: i128 = st.mtime.nanoseconds;
+        const better = best_len == 0 or mt > best_mtime or (mt == best_mtime and std.mem.order(u8, entry.name, best_name_buf[0..best_len]) == .gt);
+        if (better) {
+            @memcpy(best_name_buf[0..entry.name.len], entry.name);
+            best_len = entry.name.len;
+            best_mtime = mt;
+        }
+    }
+    if (best_len > 0) return try allocator.dupe(u8, best_name_buf[0..best_len]);
+    if (main_rev) |rev| {
+        if (snapshotHasConfig(io, snaps, rev)) return try allocator.dupe(u8, rev);
+    }
+    return null;
+}
+
+/// Path to a loadable Hugging Face cache snapshot for `repo` (`<org>/<name>`) under `hub_root`, or null.
+/// Caller frees the returned path.
+pub fn hfCachePackPath(io: std.Io, allocator: std.mem.Allocator, hub_root: []const u8, repo: []const u8) ?[]u8 {
+    if (hub_root.len == 0 or !std.fs.path.isAbsolute(hub_root)) return null;
+    var dir_name_buf: [512]u8 = undefined;
+    const dir_name = hfCacheDirName(&dir_name_buf, repo) orelse return null;
+    var root = std.Io.Dir.openDirAbsolute(io, hub_root, .{}) catch return null;
+    defer root.close(io);
+    var repo_dir = root.openDir(io, dir_name, .{}) catch return null;
+    defer repo_dir.close(io);
+    const rev = (resolveHfSnapshot(io, allocator, repo_dir) catch return null) orelse return null;
+    defer allocator.free(rev);
+    var snaps = repo_dir.openDir(io, "snapshots", .{}) catch return null;
+    defer snaps.close(io);
+    if (!isLoadableSnapshot(io, snaps, rev)) return null;
+    return std.fmt.allocPrint(allocator, "{s}/{s}/snapshots/{s}", .{ trimTrailingSlash(hub_root), dir_name, rev }) catch null;
+}
+
+/// Resolve `repo` in the environment's Hugging Face Hub cache, or null if absent or not loadable. Caller frees.
+pub fn hfCachePackPathFromEnv(io: std.Io, allocator: std.mem.Allocator, repo: []const u8) ?[]u8 {
+    const hub = (hfHubCacheRoot(allocator) catch return null) orelse return null;
+    defer allocator.free(hub);
+    return hfCachePackPath(io, allocator, hub, repo);
+}
+
+/// The default models folder (and default HF Hub cache) are scanned whether or not they exist; a user who never
+/// pulled a pack or used `hf` has none, and a warning would blame a `--model-dir` they did not pass.
 fn isUnusedDefaultRoot(root: []const u8, err: anyerror, home: []const u8) bool {
-    if (err != error.FileNotFound or home.len == 0) return false;
-    return std.mem.startsWith(u8, root, home) and std.mem.eql(u8, root[home.len..], "/.sushi/models");
+    return isUnusedDefaultRootWithEnv(root, err, .{ .home = if (home.len > 0) home else null });
+}
+
+fn isUnusedDefaultRootWithEnv(root: []const u8, err: anyerror, env: HfCacheEnv) bool {
+    if (err != error.FileNotFound) return false;
+    if (env.home) |home| {
+        if (home.len > 0 and std.mem.startsWith(u8, root, home) and std.mem.eql(u8, root[home.len..], "/.sushi/models")) {
+            return true;
+        }
+    }
+    var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    if (resolveHfHubCacheRoot(fba.allocator(), env) catch null) |hf_root| {
+        if (std.mem.eql(u8, trimTrailingSlash(root), trimTrailingSlash(hf_root))) return true;
+    }
+    return false;
 }
 
 /// Scan several roots and merge them into ONE result, first-root-wins on a
@@ -483,8 +690,45 @@ fn isUnusedDefaultRoot(root: []const u8, err: anyerror, home: []const u8) bool {
 /// the second folder can live on an external drive, and unplugging it must not
 /// stop the server serving everything else.
 pub fn discoverModelsMany(io: std.Io, allocator: std.mem.Allocator, roots: []const []const u8) !DiscoveryResult {
-    // Dupe the roots first so the result can carry them (see
-    // `DiscoveryResult.roots`).
+    return discoverModelsWithHf(io, allocator, roots, null);
+}
+
+fn mergeRoot(io: std.Io, allocator: std.mem.Allocator, merged: *std.ArrayList(DiscoveredModel), root: []const u8, mark_hf_cache: bool) !void {
+    const one = discoverModels(io, allocator, root) catch |err| {
+        if (isUnusedDefaultRootWithEnv(root, err, readHfCacheEnv())) {
+            log.debug("models folder {s} does not exist yet\n", .{root});
+        } else {
+            log.warn("--model-dir scan failed ({s}): {s}\n", .{ root, @errorName(err) });
+        }
+        return;
+    };
+    // Transfer ownership per model, freeing only the ones we drop — the
+    // whole result's `deinit` would free the strings we just handed over.
+    defer allocator.free(one.models);
+    for (one.models) |entry| {
+        var m = entry;
+        if (mark_hf_cache) m.from_hf_cache = true;
+        var dup = false;
+        for (merged.items) |seen| {
+            if (std.mem.eql(u8, seen.id, m.id) or seen.folder.eql(&m.folder)) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            log.warn("[discovery] {s}: already found (same id or folder) in an earlier --model-dir, skipping {s}\n", .{ m.id, m.path });
+            allocator.free(m.id);
+            allocator.free(m.path);
+            continue;
+        }
+        try merged.append(allocator, m);
+    }
+}
+
+/// Scan `roots` (kept in `DiscoveryResult.roots` for subsequent rescans) and, when `hf_root` is non-null and not
+/// already listed in `roots`, also scan the Hugging Face Hub cache at `hf_root` (marking its models `from_hf_cache = true`).
+pub fn discoverModelsWithHf(io: std.Io, allocator: std.mem.Allocator, roots: []const []const u8, hf_root: ?[]const u8) !DiscoveryResult {
+    // Dupe only `roots` so `DiscoveryResult.roots` holds the models_dir boot roots, never the toggled HF cache root.
     var roots_owned: []const []const u8 = &.{};
     if (roots.len > 0) {
         const dupes = try allocator.alloc([]const u8, roots.len);
@@ -514,33 +758,18 @@ pub fn discoverModelsMany(io: std.Io, allocator: std.mem.Allocator, roots: []con
     }
 
     for (roots) |root| {
-        const one = discoverModels(io, allocator, root) catch |err| {
-            if (isUnusedDefaultRoot(root, err, if (std.c.getenv("HOME")) |h| std.mem.span(h) else "")) {
-                log.debug("models folder {s} does not exist yet\n", .{root});
-            } else {
-                log.warn("--model-dir scan failed ({s}): {s}\n", .{ root, @errorName(err) });
+        try mergeRoot(io, allocator, &merged, root, false);
+    }
+    if (hf_root) |hf| {
+        const hf_trim = trimTrailingSlash(hf);
+        var already_root = false;
+        for (roots) |r| {
+            if (std.mem.eql(u8, trimTrailingSlash(r), hf_trim)) {
+                already_root = true;
+                break;
             }
-            continue;
-        };
-        // Transfer ownership per model, freeing only the ones we drop — the
-        // whole result's `deinit` would free the strings we just handed over.
-        defer allocator.free(one.models);
-        for (one.models) |m| {
-            var dup = false;
-            for (merged.items) |seen| {
-                if (std.mem.eql(u8, seen.id, m.id) or seen.folder.eql(&m.folder)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (dup) {
-                log.warn("[discovery] {s}: already found (same id or folder) in an earlier --model-dir, skipping {s}\n", .{ m.id, m.path });
-                allocator.free(m.id);
-                allocator.free(m.path);
-                continue;
-            }
-            try merged.append(allocator, m);
         }
+        if (!already_root) try mergeRoot(io, allocator, &merged, hf, true);
     }
 
     return .{ .models = try merged.toOwnedSlice(allocator), .allocator = allocator, .roots = roots_owned };
@@ -558,11 +787,12 @@ fn skipsBelowRoot(name: []const u8, root: []const u8) bool {
     return true;
 }
 
-/// Core scan over an already-open root. Two layouts are recognized:
-///   <root>/<model>/config.json               → id "<model>"
-///   <root>/<org>/<model>/config.json         → id "<org>/<model>"
-/// The second is the HF-style layout `~/.sushi/models` uses (the app's
-/// DownloadManager and `sushi pull` both write there).
+/// Core scan over an already-open root. Three layouts are recognized:
+///   <root>/<model>/config.json                            → id "<model>"
+///   <root>/<org>/<model>/config.json                      → id "<org>/<model>"
+///   <root>/models--<org>--<model>/snapshots/<rev>/config.json → id "<org>/<model>"
+/// The second is the layout `~/.sushi/models` uses (`sushi pull` / Downloads);
+/// the third is the Hugging Face Hub cache layout (`~/.cache/huggingface/hub`).
 pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, model_dir: []const u8) !DiscoveryResult {
     var found = std.ArrayList(DiscoveredModel).empty;
     errdefer {
@@ -580,6 +810,8 @@ pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io
 
         const is_model_dir = try tryAddModel(io, allocator, dir, entry.name, "", model_dir, &found);
         if (is_model_dir) continue;
+
+        if (try tryAddHfCacheModel(io, allocator, dir, entry.name, model_dir, &found)) continue;
 
         // No config.json at this level — maybe an org dir (org/repo layout).
         var org = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
@@ -601,6 +833,91 @@ pub fn discoverModelsInDir(io: std.Io, allocator: std.mem.Allocator, dir: std.Io
     };
 }
 
+const ModelCheck = union(enum) {
+    not_model,
+    skipped,
+    accepted: []const u8,
+};
+
+fn checkModelDir(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    parent: std.Io.Dir,
+    leaf_name: []const u8,
+    sub: std.Io.Dir,
+    log_name: []const u8,
+) ModelCheck {
+    const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
+    if (!has_config) return .not_model;
+    const state = pack_state.ofDir(io, sub, log_name);
+    if (!state.loadable()) {
+        log.info("[discovery] skip {s}: {s}\n", .{ log_name, state.reason() });
+        return .skipped;
+    }
+
+    // Filter by supported model_type AND quantization scheme. Catches:
+    //   - partially-downloaded checkpoints (missing/garbage config)
+    //   - unsupported arches
+    //   - unsupported quants (modes outside supported_quant_modes)
+    // before they reach the tokenizer/weight loaders.
+    return switch (peekConfig(io, allocator, parent, leaf_name)) {
+        .missing_or_unparseable => {
+            log.info("[discovery] skip {s}: config.json missing or unparseable\n", .{log_name});
+            return .skipped;
+        },
+        .unsupported_arch => |mt| {
+            defer allocator.free(mt);
+            log.info("[discovery] skip {s}: unsupported model_type '{s}'\n", .{ log_name, mt });
+            return .skipped;
+        },
+        .unsupported_quant => |mode| {
+            defer allocator.free(mode);
+            log.info("[discovery] skip {s}: unsupported quantization mode '{s}' (supported: affine, mxfp4, mxfp8)\n", .{ log_name, mode });
+            return .skipped;
+        },
+        .drafter => {
+            log.info("[discovery] skip {s}: DFlash drafter sidecar, not a standalone model\n", .{log_name});
+            return .skipped;
+        },
+        .supported => |mt| .{ .accepted = mt },
+    };
+}
+
+fn appendDiscoveredModel(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    sub: std.Io.Dir,
+    model_type: []const u8,
+    id: []u8,
+    path: []u8,
+    found: *std.ArrayList(DiscoveredModel),
+) !void {
+    errdefer allocator.free(id);
+    errdefer allocator.free(path);
+    const folder = try FolderId.of(io, path);
+    for (found.items) |seen| {
+        if (std.mem.eql(u8, seen.id, id) or seen.folder.eql(&folder)) {
+            allocator.free(id);
+            allocator.free(path);
+            return;
+        }
+    }
+    const weights = weightBytes(io, sub, model_type);
+    const streaming_index_complete = expert_quant.isExpertStreamingArch(model_type) and
+        streamingIndexComplete(io, allocator, path) != null;
+    const total = folderBytes(io, sub, 3);
+    try found.append(allocator, .{
+        .id = id,
+        .path = path,
+        .folder = folder,
+        .bytes_on_disk = weights.bytes,
+        .bytes_linked = weights.linked,
+        .bytes_total = if (total > 0) total else null,
+        .model_type = model_type,
+        .streaming_index_complete = streaming_index_complete,
+    });
+}
+
 /// Inspect `parent/<name>` as a model-dir candidate; append to `found` if
 /// it holds a supported config.json. Returns true when the dir was
 /// model-shaped (config.json present — even if unsupported), so callers know
@@ -617,66 +934,59 @@ fn tryAddModel(
     var sub = parent.openDir(io, name, .{ .iterate = true }) catch return false;
     defer sub.close(io);
 
-    const model_type: []const u8 = blk: {
-        const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
-        if (!has_config) return false;
-        const state = pack_state.ofDir(io, sub, name);
-        if (!state.loadable()) {
-            log.info("[discovery] skip {s}: {s}\n", .{ name, state.reason() });
-            return true;
-        }
-
-        // Filter by supported model_type AND quantization scheme. Catches:
-        //   - partially-downloaded checkpoints (missing/garbage config)
-        //   - unsupported arches
-        //   - unsupported quants (modes outside supported_quant_modes)
-        // before they reach the tokenizer/weight loaders.
-        break :blk switch (peekConfig(io, allocator, parent, name)) {
-            .missing_or_unparseable => {
-                log.info("[discovery] skip {s}: config.json missing or unparseable\n", .{name});
-                return true;
-            },
-            .unsupported_arch => |mt| {
-                defer allocator.free(mt);
-                log.info("[discovery] skip {s}: unsupported model_type '{s}'\n", .{ name, mt });
-                return true;
-            },
-            .unsupported_quant => |mode| {
-                defer allocator.free(mode);
-                log.info("[discovery] skip {s}: unsupported quantization mode '{s}' (supported: affine, mxfp4, mxfp8)\n", .{ name, mode });
-                return true;
-            },
-            .drafter => {
-                log.info("[discovery] skip {s}: DFlash drafter sidecar, not a standalone model\n", .{name});
-                return true;
-            },
-            .supported => |mt| mt,
-        };
+    const model_type = switch (checkModelDir(io, allocator, parent, name, sub, name)) {
+        .not_model => return false,
+        .skipped => return true,
+        .accepted => |mt| mt,
     };
-    const weights = weightBytes(io, sub, model_type);
 
     const id = if (id_prefix.len > 0)
         try std.fmt.allocPrint(allocator, "{s}/{s}", .{ id_prefix, name })
     else
         try allocator.dupe(u8, name);
-    errdefer allocator.free(id);
-    const path = if (id_prefix.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ trimTrailingSlash(model_dir), id_prefix, name })
+    const path = (if (id_prefix.len > 0)
+        std.fmt.allocPrint(allocator, "{s}/{s}/{s}", .{ trimTrailingSlash(model_dir), id_prefix, name })
     else
-        try std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimTrailingSlash(model_dir), name });
-    const streaming_index_complete = expert_quant.isExpertStreamingArch(model_type) and
-        streamingIndexComplete(io, allocator, path) != null;
-    const total = folderBytes(io, sub, 3);
-    try found.append(allocator, .{
-        .id = id,
-        .path = path,
-        .folder = try FolderId.of(io, path),
-        .bytes_on_disk = weights.bytes,
-        .bytes_linked = weights.linked,
-        .bytes_total = if (total > 0) total else null,
-        .model_type = model_type,
-        .streaming_index_complete = streaming_index_complete,
-    });
+        std.fmt.allocPrint(allocator, "{s}/{s}", .{ trimTrailingSlash(model_dir), name })) catch |err| {
+        allocator.free(id);
+        return err;
+    };
+    try appendDiscoveredModel(io, allocator, sub, model_type, id, path, found);
+    return true;
+}
+
+/// Inspect `<root>/models--<org>--<repo>/snapshots/<rev>` (the Hugging Face Hub cache layout).
+/// Returns true whenever `entry_name` is a `models--*` repo dir so the caller never descends into `blobs/` or `refs/`.
+fn tryAddHfCacheModel(
+    io: std.Io,
+    allocator: std.mem.Allocator,
+    root_dir: std.Io.Dir,
+    entry_name: []const u8,
+    model_dir: []const u8,
+    found: *std.ArrayList(DiscoveredModel),
+) !bool {
+    var id_buf: [512]u8 = undefined;
+    const id_text = parseHfCacheRepoName(&id_buf, entry_name) orelse return false;
+    var repo_dir = root_dir.openDir(io, entry_name, .{}) catch return true;
+    defer repo_dir.close(io);
+    const rev = (try resolveHfSnapshot(io, allocator, repo_dir)) orelse return true;
+    defer allocator.free(rev);
+    var snaps = repo_dir.openDir(io, "snapshots", .{}) catch return true;
+    defer snaps.close(io);
+    var sub = snaps.openDir(io, rev, .{ .iterate = true }) catch return true;
+    defer sub.close(io);
+
+    const model_type = switch (checkModelDir(io, allocator, snaps, rev, sub, id_text)) {
+        .not_model, .skipped => return true,
+        .accepted => |mt| mt,
+    };
+
+    const id = try allocator.dupe(u8, id_text);
+    const path = std.fmt.allocPrint(allocator, "{s}/{s}/snapshots/{s}", .{ trimTrailingSlash(model_dir), entry_name, rev }) catch |err| {
+        allocator.free(id);
+        return err;
+    };
+    try appendDiscoveredModel(io, allocator, sub, model_type, id, path, found);
     return true;
 }
 
@@ -1983,4 +2293,141 @@ test "a stale index leaves out an arch SSD table shard by its header, not by the
     defer d.close(io);
     const w = weightBytes(io, d, "hy_v4_flash");
     try std.testing.expectEqual(@as(?u64, 4), w.bytes);
+}
+
+test "hf cache root: HF_HUB_CACHE > HF_HOME/hub > XDG_CACHE_HOME/huggingface/hub > HOME/.cache/huggingface/hub" {
+    const a = std.testing.allocator;
+    const Case = struct { env: HfCacheEnv, want: ?[]const u8 };
+    for ([_]Case{
+        .{ .env = .{ .hf_hub_cache = "/custom/hub/", .hf_home = "/hf", .xdg_cache_home = "/xdg", .home = "/home" }, .want = "/custom/hub" },
+        .{ .env = .{ .hf_hub_cache = "", .hf_home = "/hf/", .xdg_cache_home = "/xdg", .home = "/home" }, .want = "/hf/hub" },
+        .{ .env = .{ .hf_home = "~/my-hf", .home = "/home" }, .want = "/home/my-hf/hub" },
+        .{ .env = .{ .xdg_cache_home = "/xdg/", .home = "/home" }, .want = "/xdg/huggingface/hub" },
+        .{ .env = .{ .home = "/home/" }, .want = "/home/.cache/huggingface/hub" },
+        .{ .env = .{ .hf_hub_cache = "relative/path", .home = "/home" }, .want = null },
+        .{ .env = .{}, .want = null },
+    }) |c| {
+        const got = try resolveHfHubCacheRoot(a, c.env);
+        defer if (got) |g| a.free(g);
+        if (c.want) |w| {
+            try std.testing.expect(got != null);
+            try std.testing.expectEqualStrings(w, got.?);
+        } else {
+            try std.testing.expectEqual(@as(?[]u8, null), got);
+        }
+    }
+    try std.testing.expect(isUnusedDefaultRootWithEnv("/h/.cache/huggingface/hub", error.FileNotFound, .{ .home = "/h" }));
+    try std.testing.expect(isUnusedDefaultRootWithEnv("/hf/hub", error.FileNotFound, .{ .hf_home = "/hf", .home = "/h" }));
+    try std.testing.expect(!isUnusedDefaultRootWithEnv("/h/.cache/huggingface/hub", error.AccessDenied, .{ .home = "/h" }));
+}
+
+test "hf cache repo name: models--org--repo decodes and encodes cleanly, preserving -- in repo names" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("beamster/Qwen3.8-35B-Sushi", parseHfCacheRepoName(&buf, "models--beamster--Qwen3.8-35B-Sushi").?);
+    try std.testing.expectEqualStrings("org/name--with--dashes", parseHfCacheRepoName(&buf, "models--org--name--with--dashes").?);
+    try std.testing.expectEqualStrings("standalone", parseHfCacheRepoName(&buf, "models--standalone").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "datasets--org--ds"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models--"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models--org--"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models----repo"));
+    try std.testing.expectEqual(@as(?[]const u8, null), parseHfCacheRepoName(&buf, "models--..--repo"));
+
+    try std.testing.expectEqualStrings("models--beamster--Qwen3.8-35B-Sushi", hfCacheDirName(&buf, "beamster/Qwen3.8-35B-Sushi").?);
+    try std.testing.expectEqualStrings("models--org--name--with--dashes", hfCacheDirName(&buf, "org/name--with--dashes").?);
+    try std.testing.expectEqualStrings("models--standalone", hfCacheDirName(&buf, "standalone").?);
+    try std.testing.expectEqual(@as(?[]const u8, null), hfCacheDirName(&buf, "a/b/c"));
+    try std.testing.expectEqual(@as(?[]const u8, null), hfCacheDirName(&buf, "../escape"));
+}
+
+test "discoverModels finds Hugging Face cache snapshots via refs/main, fallback snapshots, symlinks, and first-wins precedence" {
+    try test_note.needArchs(&.{"qwen4"});
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const sushi_rel = "sushi-models";
+    const hf_rel = "hf-hub";
+    try tmp.dir.createDirPath(io, sushi_rel ++ "/beamster/Shadowed");
+    try tmp.dir.writeFile(io, .{ .sub_path = sushi_rel ++ "/beamster/Shadowed/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = sushi_rel ++ "/beamster/Shadowed/model.safetensors", .data = "01234567" });
+
+    // 1. Standard HF cache layout: blobs/<sha> symlinked from snapshots/<rev>/, selected via refs/main.
+    const repo1 = hf_rel ++ "/models--mlx-community--Qwen4-Cached";
+    try tmp.dir.createDirPath(io, repo1 ++ "/blobs");
+    try tmp.dir.createDirPath(io, repo1 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo1 ++ "/snapshots/aaaa1111");
+    try tmp.dir.createDirPath(io, repo1 ++ "/snapshots/bbbb2222");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/blobs/cfg_blob", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/blobs/w_blob", .data = "0123456789ab" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/refs/main", .data = "bbbb2222\n" });
+    try tmp.dir.symLink(io, "../../blobs/cfg_blob", repo1 ++ "/snapshots/bbbb2222/config.json", .{});
+    try tmp.dir.symLink(io, "../../blobs/w_blob", repo1 ++ "/snapshots/bbbb2222/model.safetensors", .{});
+    // Older snapshot aaaa1111 also valid, but refs/main must win.
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/snapshots/aaaa1111/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo1 ++ "/snapshots/aaaa1111/model.safetensors", .data = "old" });
+
+    // 2. Fallback when refs/main is absent or hostile (../../escape): picks the loadable snapshot.
+    const repo2 = hf_rel ++ "/models--org--NoRef";
+    try tmp.dir.createDirPath(io, repo2 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo2 ++ "/snapshots/deadbeef");
+    try tmp.dir.createDirPath(io, repo2 ++ "/snapshots/partial_snap");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/refs/main", .data = "../../etc\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/snapshots/partial_snap/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/snapshots/deadbeef/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo2 ++ "/snapshots/deadbeef/model.safetensors", .data = "0123" });
+
+    // 3. Same org/repo as in sushi-models: must be shadowed by sushi-models in discoverModelsMany.
+    const repo3 = hf_rel ++ "/models--beamster--Shadowed";
+    try tmp.dir.createDirPath(io, repo3 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo3 ++ "/snapshots/cccc3333");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo3 ++ "/refs/main", .data = "cccc3333\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo3 ++ "/snapshots/cccc3333/config.json", .data = "{\"model_type\":\"qwen4_exp\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo3 ++ "/snapshots/cccc3333/model.safetensors", .data = "9999" });
+
+    // 4. Unsupported model_type in HF cache must be silently skipped.
+    const repo4 = hf_rel ++ "/models--openai--whisper-tiny";
+    try tmp.dir.createDirPath(io, repo4 ++ "/refs");
+    try tmp.dir.createDirPath(io, repo4 ++ "/snapshots/dddd4444");
+    try tmp.dir.writeFile(io, .{ .sub_path = repo4 ++ "/refs/main", .data = "dddd4444\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo4 ++ "/snapshots/dddd4444/config.json", .data = "{\"model_type\":\"whisper\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = repo4 ++ "/snapshots/dddd4444/model.safetensors", .data = "0123" });
+
+    const root_abs = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root_abs);
+    const sushi_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, sushi_rel });
+    defer a.free(sushi_abs);
+    const hf_abs = try std.fmt.allocPrint(a, "{s}/{s}", .{ root_abs, hf_rel });
+    defer a.free(hf_abs);
+
+    var merged = try discoverModelsMany(io, a, &.{ sushi_abs, hf_abs });
+    defer merged.deinit();
+    try std.testing.expectEqual(@as(usize, 3), merged.models.len);
+
+    var saw_shadowed = false;
+    var saw_cached = false;
+    var saw_noref = false;
+    for (merged.models) |m| {
+        if (std.mem.eql(u8, m.id, "beamster/Shadowed")) {
+            saw_shadowed = true;
+            try std.testing.expect(std.mem.startsWith(u8, m.path, sushi_abs));
+            try std.testing.expectEqual(@as(?u64, 8), m.bytes_on_disk);
+        } else if (std.mem.eql(u8, m.id, "mlx-community/Qwen4-Cached")) {
+            saw_cached = true;
+            try std.testing.expect(std.mem.endsWith(u8, m.path, "/models--mlx-community--Qwen4-Cached/snapshots/bbbb2222"));
+            try std.testing.expectEqual(@as(?u64, 12), m.bytes_on_disk);
+            try std.testing.expectEqual(@as(u64, 12), m.bytes_linked);
+            try std.testing.expectEqualStrings("qwen4_exp", m.model_type);
+        } else if (std.mem.eql(u8, m.id, "org/NoRef")) {
+            saw_noref = true;
+            try std.testing.expect(std.mem.endsWith(u8, m.path, "/models--org--NoRef/snapshots/deadbeef"));
+        }
+    }
+    try std.testing.expect(saw_shadowed and saw_cached and saw_noref);
+
+    // Direct lookup via hfCachePackPath for `sushi run` / `sushi list`.
+    const looked = hfCachePackPath(io, a, hf_abs, "mlx-community/Qwen4-Cached") orelse return error.TestUnexpectedResult;
+    defer a.free(looked);
+    try std.testing.expect(std.mem.endsWith(u8, looked, "/models--mlx-community--Qwen4-Cached/snapshots/bbbb2222"));
+    try std.testing.expectEqual(@as(?[]u8, null), hfCachePackPath(io, a, hf_abs, "missing/repo"));
 }

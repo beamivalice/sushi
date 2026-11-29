@@ -298,6 +298,10 @@ const shared =
     \\                        your models live in. Scanned in order; the
     \\                        first folder wins a repeated model id, and a
     \\                        folder that can't be opened is skipped.
+    \\  --hf-cache          Also discover models from the Hugging Face Hub cache
+    \\                        ($HF_HUB_CACHE, $HF_HOME/hub, or
+    \\                        ~/.cache/huggingface/hub) read-only. Off by default;
+    \\                        can also be toggled in WebUI Settings or Models.
     \\  --max-resident-models <n>
     \\                      Maximum loaded models in memory (default: 3).
     \\                        ensureLoaded evicts LRU before exceeding.
@@ -398,8 +402,9 @@ pub const pull_usage =
     \\
 ;
 pub const list_usage =
-    \\usage: sushi list
-    \\  Show the Sushi packs and the other models on disk. Takes no options.
+    \\usage: sushi list [--hf-cache]
+    \\  Show the Sushi packs and the other models on disk.
+    \\  --hf-cache  Also include models from the Hugging Face Hub cache.
     \\
 ;
 

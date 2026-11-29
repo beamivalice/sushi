@@ -156,11 +156,13 @@ and the page tooltip share them.
 
 - Settings groups its cards under small uppercase section labels (`.sec-h`): GPU memory (the `sudo sysctl` wired-limit
   command: copy button, a MB box that defaults to the Mac's memory in GB less 4 and is saved in the browser under
-  `sushi-wired-limit-mb`, never on the server; hidden when the RAM is unknown), Storage (SSD cache),
+  `sushi-wired-limit-mb`, never on the server; hidden when the RAM is unknown), Storage (Model discovery for the opt-in
+  Hugging Face Hub cache toggle `server.hf_cache`, and SSD cache),
   Inference (Thinking effort), Server (port, request size limit, update checks, about).
-- The models folder is chosen on the Models page: the header shows the folders in use, and **Change folder…** opens the
+- The models folder is chosen on the Models page: the header shows the folders in use, **Change folder…** opens the
   chat's folder picker (`/v1/tools` browse, so this Mac's page on a loopback bind; elsewhere a typed absolute path is
-  taken as is). A pick saves `server.models_dir` and rescans at once; **Use the default folder** clears it; a
+  taken as is), and **+ HF cache** / **HF cache: On** toggles `server.hf_cache` read-only with a live rescan (disabled
+  with its tooltip when `--hf-cache` locks it at launch). A pick saves `server.models_dir` and rescans at once; **Use the default folder** clears it; a
   `--model-dir` launch leaves no Change button. Only a saved folder that is gone (a 404) opens on its nearest parent;
   one the server will not open (a macOS privacy block, its permissions, a file) opens on itself with the server's reason.
 - A toast that carries the server's refusal (a load, an update and its result, a Models or Settings action) stays until dismissed

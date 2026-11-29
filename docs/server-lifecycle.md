@@ -181,8 +181,14 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   consumes the banks it stacks from the map ([qwen4-arch](qwen4-arch.md#trunk-rules)).
 - **A missing tensor is a load ERROR, never `unreachable`** (`error.MissingWeight` → named 503 via
   `loadErrorFromName`); a load failure crosses the inference thread by NAME, in `LoadRequest.outcome` (`LoadAttempt.Outcome`, a failure's name a static `@errorName`): an answer never rides an allocation whose failure would read as success.
-- Discovery (`src/model_discovery.zig` / `src/model_registry.zig`): two-level org/name, multi-root, streaming stubs,
-  multi-model registry. **`--model-dir` is REPEATABLE** (`discoverModelsMany` merges roots FIRST-WINS, by id and by folder).
+- Discovery (`src/model_discovery.zig` / `src/model_registry.zig`): flat, two-level `org/name`, and Hugging Face Hub
+  cache (`models--<org>--<repo>/snapshots/<rev>`, selecting `refs/main` else the newest loadable snapshot), multi-root,
+  streaming stubs, multi-model registry. **`--model-dir` is REPEATABLE** (`discoverModelsMany` / `discoverModelsWithHf`
+  merge roots FIRST-WINS, by id and by folder). Hugging Face Hub cache discovery is **opt-in (default off)**: when
+  `--hf-cache` or `server.hf_cache: true` is set, boot and `ModelRegistry.rescan` also scan the resolved HF Hub cache
+  (`HF_HUB_CACHE` → `$HF_HOME/hub` → `$XDG_CACHE_HOME/huggingface/hub` → `~/.cache/huggingface/hub`) read-only after
+  the models directories (toggling `server.hf_cache` off rescans and retires unheld HF-cache stubs immediately; downloads
+  always land in the models directory, never in the HF cache; an explicit `--model-dir <hf-hub-cache>` also works directly).
   **A folder has ONE identity, `FolderId` (`src/folder_identity.zig`: what the filesystem says, so a trailing slash, `//`,
   a symlink and APFS case are one folder)**: the registry, the download queue, discovery and `--model` compare folders
   only by it (lint `folder-bytes-compare`), a folder registers once (`error.FolderRegistered`), and a path no entry is at
