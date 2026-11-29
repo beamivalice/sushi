@@ -5,9 +5,9 @@ const mlx = @import("mlx.zig");
 const trunk_mod = @import("trunk.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
+const disk_format = @import("disk_format.zig");
 const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
-const prefix_policy = @import("prefix_policy.zig");
 const pc = @import("prefix_cache.zig");
 
 const KVCache = trunk_mod.KVCache;
@@ -152,11 +152,11 @@ pub fn commitImpl(
 ) !CommitStatus {
     const owned_wide = if (mlx.engine.isStream(self.arraysStream())) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
-    const end_note = self.commit_end_note;
-    self.commit_end_note = "";
-    const restored = self.commit_restored;
-    self.commit_restored = null;
-    const media_chain = self.takeMediaChain();
+    const meta = self.takeCommitMeta();
+    const end_note = meta.end_note;
+    const restored = meta.restored;
+    const media_chain = meta.media_chain;
+    const commit_slot = meta.slot_id;
     // Freed on every path that does not move it into an entry.
     var new_rings = ownRingCps(self.allocator, ring_cps);
     defer if (new_rings) |r| freeRingCps(self.allocator, r);
@@ -231,12 +231,20 @@ pub fn commitImpl(
         if (e.has_tools != has_tools) continue;
         if (e.vision_key != eff_vision_key) continue;
         if (!std.meta.eql(e.quant_config, quant_config)) continue;
+        // Never hijack another slot's checked-out entry when slot identity is known; prefer our own checkout.
+        if (e.checkout) |c| {
+            if (commit_slot) |sid| {
+                if (c.slot != sid) continue;
+            }
+        }
         if (e.tokens.len <= tokens.len) {
             var shared: usize = 0;
             while (shared < e.tokens.len and e.tokens[shared] == tokens[shared]) shared += 1;
             if (shared == e.tokens.len) {
                 replace_idx = i;
-                break;
+                // Keep scanning if `commit_slot` is set and this match is not our own checkout, in case our own
+                // checked-out entry sits later in `entries`.
+                if (commit_slot == null or (e.checkout != null and e.checkout.?.slot == commit_slot.?)) break;
             }
         }
     }
@@ -338,7 +346,7 @@ pub fn commitImpl(
                     return .{ .kept_resident = self.entries.items[idx].tokens.len };
                 }
             }
-            const trimmed = new_snap.trimmedCopy(tl, ring_cp, self.arraysStream()) catch |err| {
+            var cand_snap = new_snap.trimmedCopy(tl, ring_cp, self.arraysStream()) catch |err| {
                 // A copy that failed at this width is not a verdict on the entry: retry at the next-lower checkpoint.
                 decline = .snapshot_copy_failed;
                 decline_err = err;
@@ -349,18 +357,38 @@ pub fn commitImpl(
                 limit = tl - 1;
                 continue;
             };
-            new_snap.deinit();
-            new_snap = trimmed;
+            var cand_rows: ?prefix_arch.Rows = null;
             if (new_rows) |*rows| if (tl < rows.len()) {
-                const short = rows.trimmedCopy(tl, self.arraysStream()) catch |err| {
+                cand_rows = rows.trimmedCopy(tl, self.arraysStream()) catch |err| {
+                    cand_snap.deinit();
                     decline = .snapshot_copy_failed;
                     decline_err = err;
                     break :trim_blk;
                 };
-                rows.deinit();
-                new_rows = short;
-                new_rows_bytes = short.bytes();
             };
+            // Truncate checkpoints BEFORE committing `cand_snap`/`cand_rows` so a failed trim leaves `new_snap`
+            // and `new_rows` at full length matching `tokens` for `spillDeclinedToDisk` below.
+            var cand_cps = eff_cps;
+            if (eff_cps) |cps| {
+                cand_cps = truncateCheckpoints(self.allocator, cps, tl, self.arraysStream()) catch |err| {
+                    cand_snap.deinit();
+                    if (cand_rows) |*cr| cr.deinit();
+                    decline = switch (err) {
+                        error.QsaHistorySliceFailed => .qsa_history_slice_failed,
+                        error.CheckpointListCopyFailed => .checkpoint_list_copy_failed,
+                    };
+                    decline_err = err;
+                    break :trim_blk;
+                };
+            }
+            new_snap.deinit();
+            new_snap = cand_snap;
+            if (cand_rows) |cr| {
+                if (new_rows) |*rows| rows.deinit();
+                new_rows = cr;
+                new_rows_bytes = cr.bytes();
+            }
+            eff_cps = cand_cps;
             // Spec payloads describe the FULL-length state; a trimmed
             // prefix rebuilds them on its first reused turn. A rows arch's window is the prompt end's,
             // which a restore at any lower checkpoint clamps (`specAdoptPlan`).
@@ -373,16 +401,6 @@ pub fn commitImpl(
                 m3.deinit();
                 new_mtp = null;
                 new_mtp_bytes = 0;
-            }
-            if (eff_cps) |cps| {
-                eff_cps = truncateCheckpoints(self.allocator, cps, tl, self.arraysStream()) catch |err| {
-                    decline = switch (err) {
-                        error.QsaHistorySliceFailed => .qsa_history_slice_failed,
-                        error.CheckpointListCopyFailed => .checkpoint_list_copy_failed,
-                    };
-                    decline_err = err;
-                    break :trim_blk;
-                };
             }
             eff_tokens = tokens[0..tl];
             if (eff_media_start) |ms| {
@@ -561,28 +579,44 @@ pub fn commitImpl(
 
     if (replace_idx) |idx| {
         const e = &self.entries.items[idx];
+        const old_tokens_len = e.tokens.len;
 
-        // Phase 1: SSM checkpoint inheritance on prefix-extend. The
-        // replace path triggers when the new entry's tokens fully
-        // extend the old's (i.e., e.tokens is a prefix of `tokens`).
-        // The old SSM checkpoints were captured at positions inside
-        // e.tokens, so they're still valid for the new entry — those
-        // positions are a strict prefix of `tokens`. Inherit them and
-        // append any new checkpoints from this turn that don't overlap.
-        //
-        // Without this, multi-turn flows lose checkpoints fast: turn 2's
-        // prefill of the short tail captures few or no checkpoints, so
-        // turn 3 has nothing to restore from even though turn 2's match
-        // covered nearly the full prefix. (Reproducible by alternating
-        // identical-prompt requests at ssm_checkpoint_stride > prompt_len.)
+        // Phase 1: SSM checkpoint inheritance on prefix-extend. When a checked-out entry was budget-trimmed
+        // below `old_tokens_len`, clamp `old` checkpoints (and rings below) to `eff_tokens.len` first so no
+        // inherited restore point can ever exceed the replaced entry's token length.
+        var merged_cps_cap: usize = 0;
         var merged_cps: ?[]SSMCheckpoint = blk: {
-            const old = e.ssm_checkpoints orelse break :blk eff_cps;
+            var old = e.ssm_checkpoints orelse break :blk eff_cps;
+            var old_cap = e.ssm_checkpoints_cap;
             // Detach old from its container either way: it is either moved
             // wholesale or consumed by the merge, and the free-below must
             // not touch it.
             e.ssm_checkpoints = null;
-            const new = eff_cps orelse break :blk old;
-            break :blk self.mergeCheckpointLists(old, new) catch |err| {
+            e.ssm_checkpoints_cap = 0;
+            if (eff_tokens.len < old_tokens_len) {
+                old = HotPrefixCache.truncateCheckpointsCap(self.allocator, old, old_cap, eff_tokens.len, self.arraysStream()) catch |err| {
+                    for (old) |*cp| cp.deinit(self.allocator);
+                    const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
+                    if (full_old.len > 0) self.allocator.free(full_old);
+                    if (eff_cps) |ncps| {
+                        for (ncps) |*cp| cp.deinit(self.allocator);
+                        self.allocator.free(ncps);
+                    }
+                    self.allocator.free(tokens_owned);
+                    var snap = new_snap;
+                    snap.deinit();
+                    if (new_dflash) |*d| d.deinit();
+                    if (new_mtp) |*m3| m3.deinit();
+                    self.evictAt(idx, "checkpoint trim failed");
+                    return err;
+                };
+                old_cap = 0;
+            }
+            const new = eff_cps orelse {
+                merged_cps_cap = old_cap;
+                break :blk old;
+            };
+            break :blk self.mergeCheckpointListsCap(old, old_cap, new) catch |err| {
                 // The merge consumed both lists, so the entry has no checkpoints to restore from: evict it.
                 self.allocator.free(tokens_owned);
                 var snap = new_snap;
@@ -606,9 +640,12 @@ pub fn commitImpl(
         e.dflash = null;
         if (e.mtp) |*m4| m4.deinit();
         e.mtp = null;
-        // The old restore points sit inside the new tokens too; at a tie the newer wins.
-        const old_rings = e.ring_cps;
+        // The old restore points sit inside the new tokens too (clamped if budget-trimmed); at a tie the newer wins.
+        var old_rings = e.ring_cps;
         e.ring_cps = null;
+        if (old_rings) |r| if (eff_tokens.len < old_tokens_len) {
+            old_rings = ringCpsUpTo(self.allocator, r, eff_tokens.len);
+        };
         const merged_rings = mergeRingCps(self.allocator, old_rings, new_rings);
         new_rings = null;
         e.ring_cps = merged_rings catch |err| blk: {
@@ -618,7 +655,7 @@ pub fn commitImpl(
         const ring_bytes = ringCpsBytes(e.ring_cps);
         self.current_kv_bytes -|= e.kv_bytes;
 
-        if (hot_keeps_newest) self.keepNewestCheckpoints(&merged_cps, record_text);
+        if (hot_keeps_newest) self.keepNewestCheckpointsCap(&merged_cps, &merged_cps_cap, record_text);
         // Recompute ssm bytes from the merged list.
         var merged_ssm_bytes: u64 = 0;
         if (merged_cps) |cps| {
@@ -638,6 +675,7 @@ pub fn commitImpl(
         e.rows_bytes = new_rows_bytes;
         new_rows = null;
         e.ssm_checkpoints = merged_cps;
+        e.ssm_checkpoints_cap = merged_cps_cap;
         e.ssm_bytes = merged_ssm_bytes;
         e.dflash = new_dflash;
         e.dflash_bytes = new_dflash_bytes;
@@ -645,20 +683,21 @@ pub fn commitImpl(
         e.mtp_bytes = new_mtp_bytes;
         // Restore by move: the replacement the checkout promised; the entry is whole again.
         endCheckout(e);
-        e.last_used = self.bumpCounter();
+        const replaced_used = self.bumpCounter();
+        e.last_used = replaced_used;
         self.current_kv_bytes += e.kv_bytes;
         // Inherited SSM checkpoints can make a replacement larger than
         // `new_bytes`, so enforce the cap again on the final entry — but
         // never by evicting the entry we just paid to update (#330
         // adjacent: near the budget that thrashed commit → evict all →
-        // cold prefill, every turn). Evict OTHER entries first, then shed
-        // this entry's checkpoints; eviction of the sole entry is the
+        // cold prefill, every turn). Evict OTHER entries first (protecting `replaced_used`),
+        // then shed this entry's checkpoints; eviction of the sole entry is the
         // last resort that keeps the load-time headroom clamp real.
         if (self.max_kv_bytes > 0) {
             while (self.current_kv_bytes > self.max_kv_bytes and
                 self.entries.items.len > 1)
             {
-                if (!self.reclaimFromLru("byte budget", null, self.current_kv_bytes - self.max_kv_bytes)) break;
+                if (!self.reclaimFromLruProtecting("byte budget", null, replaced_used, self.current_kv_bytes - self.max_kv_bytes)) break;
             }
             self.shedCheckpointsToFit();
             while (self.current_kv_bytes > self.max_kv_bytes and
@@ -914,11 +953,39 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
         if (e.last_used == newest_used) continue; // the active session
         // Checked out: the bytes are the slot's, the snapshot is empty. Skipped before the allowance count.
         if (e.checkout != null) continue;
-        // Counted against the allowance before the vision skip: it occupies RAM either way.
-        idle_bytes +|= e.kv_bytes;
-        // Vision entries never spill: a token-only disk key is ambiguous.
+        // Vision entries never spill (`oldestIdleIndex` skips them too): do not charge them into the spillable
+        // `idle_bytes` sum or a large vision entry evicts every text entry down to 0.
         if (e.vision_key != 0) continue;
+        idle_bytes +|= e.kv_bytes;
         const specs = entrySpecCommits(e);
+        if (e.rows) |*rows| {
+            const media = MediaStamp.of(e.vision_key, e.media_start);
+            const outcome = rows.persist(d, e.tokens, e.has_tools, media, e.ssm_checkpoints, specs.dflash, true, s) catch |err| {
+                log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
+                continue;
+            };
+            if (outcome != .persisted) continue;
+            const disk_id = d.last_store_id orelse blk: {
+                for (d.entries.items) |*de| {
+                    if (!de.poisoned and de.has_tools == e.has_tools and de.tokens.len >= e.tokens.len and
+                        std.mem.eql(u32, de.tokens[0..e.tokens.len], e.tokens) and de.kv_len >= rows.len())
+                        break :blk de.id;
+                }
+                break :blk null;
+            } orelse continue;
+            if (d.entryWritesPending(disk_id)) continue;
+            if (d.writeErrors() != errs_before) {
+                log.warn("  [hot-cache] idle spill: background write failed — entry stays resident\n", .{});
+                continue;
+            }
+            if (!d.entryWholeOnDisk(disk_id)) {
+                log.warn("  [hot-cache] idle spill: the persisted chunks do not match the index — entry stays resident\n", .{});
+                continue;
+            }
+            e.spill_durable = true;
+            spilled += 1;
+            continue;
+        }
         const outcome = d.appendCommitWithSpec(
             e.snapshot.entries,
             e.snapshot.step,
@@ -933,7 +1000,8 @@ pub fn spillIdleEntries(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
             log.warn("  [hot-cache] idle spill failed: {s} — entry stays resident\n", .{@errorName(err)});
             continue;
         };
-        // Only `.persisted`: a silent skip or a `.partial` copy is not a copy.
+        // Only `.persisted` proves the SSD holds this entry (including superseded hits). `.skipped`
+        // (short layer offset, below persist floor, store declined) is never a durable copy.
         if (outcome != .persisted) continue;
         // `.persisted` is the write path's claim; the index has to agree.
         const disk_id = d.fullPrefixEntryId(e.snapshot.entries, e.snapshot.step, e.tokens, e.has_tools, e.snapshot.config) orelse {
@@ -1030,7 +1098,7 @@ pub fn writeThroughHybrid(
     flush_bound: u64,
     s: mlx.mlx_stream,
 ) void {
-    const media_chain = self.takeMediaChain();
+    const media_chain = self.takeCommitMeta().media_chain;
     const d = if (self.disk) |*dd| dd else return;
     // A hybrid record restores only at a stored SSM point: before the prefill holds one (or extends a record that
     // does), a chunk waits for the next record, which writes it too, instead of leaving an entry nothing restores.
@@ -1154,8 +1222,17 @@ pub fn flushPendingDisk(self: *HotPrefixCache, caller_stream: mlx.mlx_stream) vo
     defer self.releaseRingCpsToDisk();
     // Flush the live state captured at commit, not what the RAM entry retained after its trim.
     if (self.pending_disk != null) return self.flushPendingRecord(d, s);
-    if (self.entries.items.len == 0) return;
-    const newest = &self.entries.items[prefix_policy.newestIndex(Entry, self.entries.items, .first).?];
+    // Skip checked-out entries whose snapshot handles are empty/donated to a running slot.
+    var newest_idx: ?usize = null;
+    var newest_used: u64 = 0;
+    for (self.entries.items, 0..) |*e, i| {
+        if (e.checkout != null) continue;
+        if (newest_idx == null or e.last_used > newest_used) {
+            newest_used = e.last_used;
+            newest_idx = i;
+        }
+    }
+    const newest = &self.entries.items[newest_idx orelse return];
     const text_len = diskTextLen(newest.tokens.len, newest.vision_key, newest.media_start);
     const media = MediaStamp.of(newest.vision_key, newest.media_start);
     if (text_len == 0) return;
@@ -1236,6 +1313,15 @@ pub fn mergeCheckpointLists(
     old: []SSMCheckpoint,
     new: []SSMCheckpoint,
 ) !?[]SSMCheckpoint {
+    return self.mergeCheckpointListsCap(old, 0, new);
+}
+
+pub fn mergeCheckpointListsCap(
+    self: *HotPrefixCache,
+    old: []SSMCheckpoint,
+    old_cap: usize,
+    new: []SSMCheckpoint,
+) !?[]SSMCheckpoint {
     var merged = std.ArrayList(SSMCheckpoint).empty;
     var i: usize = 0;
     var j: usize = 0;
@@ -1249,40 +1335,84 @@ pub fn mergeCheckpointLists(
         if (!sources_freed) {
             for (old[@min(i, old.len)..]) |*c| c.deinit(self.allocator);
             for (new[@min(j, new.len)..]) |*c| c.deinit(self.allocator);
-            self.allocator.free(old);
+            const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
+            if (full_old.len > 0) self.allocator.free(full_old);
             self.allocator.free(new);
         }
     }
     while (i < old.len or j < new.len) {
-        if (i >= old.len) {
-            try merged.append(self.allocator, new[j]);
-            j += 1;
-        } else if (j >= new.len) {
-            try merged.append(self.allocator, old[i]);
+        if (i < old.len and old[i].isReleased()) {
+            old[i].deinit(self.allocator);
             i += 1;
-        } else if (old[i].pos < new[j].pos) {
-            try merged.append(self.allocator, old[i]);
-            i += 1;
-        } else if (old[i].pos > new[j].pos) {
-            try merged.append(self.allocator, new[j]);
+            continue;
+        }
+        if (j < new.len and new[j].isReleased()) {
+            new[j].deinit(self.allocator);
             j += 1;
-        } else {
+            continue;
+        }
+        const pick: SSMCheckpoint = if (i >= old.len) blk: {
+            const c = new[j];
+            j += 1;
+            break :blk c;
+        } else if (j >= new.len) blk: {
+            const c = old[i];
+            i += 1;
+            break :blk c;
+        } else if (old[i].pos < new[j].pos) blk: {
+            const c = old[i];
+            i += 1;
+            break :blk c;
+        } else if (old[i].pos > new[j].pos) blk: {
+            const c = new[j];
+            j += 1;
+            break :blk c;
+        } else blk: {
             var dropped = old[i];
             dropped.deinit(self.allocator);
             i += 1;
-            try merged.append(self.allocator, new[j]);
+            const c = new[j];
             j += 1;
+            break :blk c;
+        };
+        if (merged.items.len > 0 and merged.items[merged.items.len - 1].pos == pick.pos) {
+            merged.items[merged.items.len - 1].deinit(self.allocator);
+            merged.items[merged.items.len - 1] = pick;
+        } else {
+            merged.append(self.allocator, pick) catch |err| {
+                var owned_pick = pick;
+                owned_pick.deinit(self.allocator);
+                return err;
+            };
         }
     }
-    self.allocator.free(old);
+    const full_old = disk_format.fullSlice(SSMCheckpoint, old, old_cap);
+    if (full_old.len > 0) self.allocator.free(full_old);
     self.allocator.free(new);
     sources_freed = true;
+    if (merged.items.len == 0) {
+        merged.deinit(self.allocator);
+        return null;
+    }
     while (self.ssm_checkpoint_max > 0 and
         merged.items.len > self.ssm_checkpoint_max)
     {
-        // Under three there is no interior to thin; honour the cap by
-        // dropping the oldest, which is also the cheapest to redo.
-        const drop = trunk_mod.ssmCheckpointDropIndex(merged.items, self.cp_thin, null);
+        // Protect a sole QSA-bank carrier from interior thinning; if it must be dropped, slice its bank below.
+        var bank_idx: ?usize = null;
+        var bank_count: usize = 0;
+        for (merged.items, 0..) |*cp, mi| {
+            if (checkpointHasQsaPooled(cp)) {
+                bank_idx = mi;
+                bank_count += 1;
+            }
+        }
+        const protect: ?usize = if (bank_count == 1) bank_idx else null;
+        const drop = trunk_mod.ssmCheckpointDropIndex(merged.items, self.cp_thin, protect);
+        if (checkpointHasQsaPooled(&merged.items[drop]) and bank_count == 1 and drop > 0) {
+            sliceQsaHistoryOntoCheckpoint(&merged.items[drop - 1], &merged.items[drop], merged.items[drop - 1].pos, self.arraysStream()) catch |err| {
+                log.warn("  [hot-cache] checkpoint merge thinning dropped QSA history: {s}\n", .{@errorName(err)});
+            };
+        }
         var dropped = merged.orderedRemove(drop);
         dropped.deinit(self.allocator);
     }
@@ -1347,10 +1477,15 @@ pub fn mergeDiskCheckpoints(allocator: std.mem.Allocator, inherited: []SSMCheckp
 }
 
 pub fn takeCpsIfQsaBank(self: *HotPrefixCache, cps: []SSMCheckpoint) ?[]SSMCheckpoint {
+    return self.takeCpsIfQsaBankCap(cps, 0);
+}
+
+pub fn takeCpsIfQsaBankCap(self: *HotPrefixCache, cps: []SSMCheckpoint, cps_cap: usize) ?[]SSMCheckpoint {
     if (!self.qsa_history_required) return cps;
     if (checkpointListHasQsaPooled(cps)) return cps;
     for (cps) |*cp| cp.deinit(self.allocator);
-    self.allocator.free(cps);
+    const full = disk_format.fullSlice(SSMCheckpoint, cps, cps_cap);
+    if (full.len > 0) self.allocator.free(full);
     log.info("  [hot-cache] dropped checkpoints: no QSA indexer bank\n", .{});
     return null;
 }
@@ -1734,8 +1869,13 @@ pub fn cloneCheckpointsUpTo(
 
 /// Frees all but the newest `CHECKPOINT_HOT_KEPT` of an ascending checkpoint list. The older
 /// ones are restored from the SSD tier, which holds them all; one past `text_len` is not in the SSD record
-/// and stays.
+/// and stays. Allocates the replacement slice BEFORE deiniting dropped entries so OOM leaves `list` intact.
 pub fn keepNewestCheckpoints(self: *HotPrefixCache, list: *?[]SSMCheckpoint, text_len: usize) void {
+    var cap: usize = 0;
+    self.keepNewestCheckpointsCap(list, &cap, text_len);
+}
+
+pub fn keepNewestCheckpointsCap(self: *HotPrefixCache, list: *?[]SSMCheckpoint, cap: *usize, text_len: usize) void {
     const cps = list.* orelse return;
     const newest: usize = CHECKPOINT_HOT_KEPT;
     var n_keep: usize = 0;
@@ -1743,16 +1883,27 @@ pub fn keepNewestCheckpoints(self: *HotPrefixCache, list: *?[]SSMCheckpoint, tex
         if (cps.len - i <= newest or cp.pos > text_len) n_keep += 1;
     }
     if (n_keep == cps.len) return;
+    if (n_keep == 0) {
+        for (cps) |*cp| cp.deinit(self.allocator);
+        const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
+        if (full.len > 0) self.allocator.free(full);
+        list.* = null;
+        cap.* = 0;
+        return;
+    }
+    const kept = self.allocator.alloc(SSMCheckpoint, n_keep) catch return;
     var at: usize = 0;
     for (cps, 0..) |*cp, i| {
         if (cps.len - i <= newest or cp.pos > text_len) {
-            cps[at] = cp.*;
+            kept[at] = cp.*;
             at += 1;
         } else {
             cp.deinit(self.allocator);
         }
     }
-    for (cps[at..]) |*stub| stub.* = .{ .pos = 0, .layers = &.{} };
-    list.* = self.allocator.realloc(cps, at) catch cps;
+    const full = disk_format.fullSlice(SSMCheckpoint, cps, cap.*);
+    if (full.len > 0) self.allocator.free(full);
+    list.* = kept;
+    cap.* = 0;
 }
 

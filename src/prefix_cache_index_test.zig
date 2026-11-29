@@ -1935,3 +1935,78 @@ test "prefix_cache_index: restoreSpecSnap resets target cache when clamp fails a
     defer tier.deinit();
     HotPrefixCache.poisonUnreadable(&tier, 5, error.DiskCacheCorruptChunk, 0);
 }
+
+test "prefix_cache_index: QsaHistoryGap records last_restored_used so dropQsaGapEntry evicts the broken entry" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    hc.qsa_history_required = true;
+
+    var prompt: [64]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(10 + i);
+    var src_kv = try KVCache.init(testing.allocator, 1);
+    defer src_kv.deinit();
+    try testFillCache(&src_kv, s, 1, 64);
+
+    // Build a hybrid entry whose checkpoint carries a QSA pooled bank too short for pos=32 (1 block * ratio 4 < 32).
+    var ssm = util.pcBuildHybrid(s, 1.0, 2.0);
+    defer util.pcFreeHybrid(&ssm);
+    const cps = try testing.allocator.alloc(trunk_mod.SSMCheckpoint, 1);
+    cps[0] = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm, 32, s);
+    cps[0].layers[0].qsa_rows = 64;
+    cps[0].layers[0].qsa_ratio = 4;
+    var short_pooled = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&short_pooled, &[_]c_int{ 1, 1, 4 }, 3, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(short_pooled));
+    cps[0].layers[0].qsa_pooled = short_pooled;
+    _ = try hc.commitWithState(&src_kv, &prompt, false, 0, cps, null, null);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+
+    var dst_kv = try KVCache.init(testing.allocator, 1);
+    defer dst_kv.deinit();
+    var dst_ssm = util.pcEmptySsm();
+    defer util.pcFreeHybrid(&dst_ssm);
+    var moe_off: usize = 0;
+
+    try testing.expectError(error.QsaHistoryGap, hc.lookupAndRestore(&dst_kv, &moe_off, &dst_ssm, s, &prompt, false, 0, null, null));
+    try testing.expect(hc.last_restored_used != null);
+    // Calling dropQsaGapEntry must now actually evict the poisoned entry instead of returning false.
+    try testing.expect(HotPrefixCache.dropQsaGapEntry(&hc));
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+}
+
+test "prefix_cache_index: plain SSD restore sets slot_owned = true" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+    defer hc.deinit();
+    hc.ssd_first = true;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "fp-plain-owned", 0, 128);
+    hc.disk.?.ssd_first = true;
+    hc.disk.?.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+
+    var prompt: [600]u32 = undefined;
+    for (&prompt, 0..) |*t, i| t.* = @intCast(50 + i);
+    var src_kv = try KVCache.init(testing.allocator, 1);
+    defer src_kv.deinit();
+    try testFillCache(&src_kv, s, 1, 600);
+    _ = try hc.commit(&src_kv, &prompt, false);
+    hc.flushPendingDisk(s);
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
+
+    var dst_kv = try KVCache.init(testing.allocator, 1);
+    defer dst_kv.deinit();
+    var moe_off: usize = 0;
+    const hit = try hc.lookupAndRestore(&dst_kv, &moe_off, null, s, &prompt, false, 0, null, null);
+    try testing.expect(hit.matched >= 512);
+    try testing.expect(hit.slot_owned);
+    try testing.expect(hit.ownsRestoredRows());
+}

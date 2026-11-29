@@ -20,6 +20,7 @@ const trunk_mod = @import("trunk.zig");
 const model_mod = @import("model.zig");
 const kv_quant = @import("kv_quant.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
+const disk_format = @import("disk_format.zig");
 const log = @import("log.zig");
 const prefix_arch = @import("arch/prefix.zig");
 const prefix_policy = @import("prefix_policy.zig");
@@ -323,6 +324,8 @@ pub const Entry = struct {
     /// cache restore picks the largest `pos ≤ matched` and rewinds both KV
     /// and SSM to it.
     ssm_checkpoints: ?[]SSMCheckpoint = null,
+    /// Backing allocation length when `ssm_checkpoints` was shrunk in place without reallocating; 0 means `len`.
+    ssm_checkpoints_cap: usize = 0,
     /// Bytes resident in `ssm_checkpoints` (sum across all checkpoints and
     /// layers). Folded into `kv_bytes` for the byte-budget accounting so the
     /// memory cap covers both KV and SSM state.
@@ -551,13 +554,16 @@ pub const HotCacheGauge = struct {
     /// a hint, an empty one credits bytes that exist.
     pub fn publish(self: *HotCacheGauge, allocator: std.mem.Allocator, io: std.Io, hc: ?*const HotPrefixCache) void {
         const residency: u64 = if (hc) |c| c.residentBytes() else 0;
+        // `digests` exclude checked-out entries, so `digest_residency` must exclude checked-out bytes too;
+        // otherwise `reclaimableFor` over-credits checked-out entries as reclaimable.
+        const evictable: u64 = if (hc) |c| c.evictableBytes() else 0;
         self.resident.store(residency, .monotonic);
         self.reclaimable.store(if (hc) |c| c.reclaimableBytes() else 0, .monotonic);
         const fresh: []HotPrefixCache.EntryDigest = if (hc) |c| (c.digestsAlloc(allocator) catch return) else &.{};
         self.mu.lockUncancelable(io);
         const old = self.digests;
         self.digests = fresh;
-        self.digest_residency = residency;
+        self.digest_residency = evictable;
         self.mu.unlock(io);
         if (old.len > 0) allocator.free(old);
     }
@@ -597,22 +603,19 @@ pub const HotPrefixCache = struct {
     /// every turn of an agent conversation — gains one checkpoint per turn for
     /// the life of the session. 0 = unlimited.
     ssm_checkpoint_max: u32 = 0,
-    /// The next commit's `Entry.end_note`, set by the committer right before it; the commit consumes it.
+    /// The next commit's `Entry.end_note`, set by the committer right before it; `takeCommitMeta` consumes it.
     commit_end_note: []const u8 = "",
-    /// The next commit's SSD restore source (`LookupResult.disk_restore`); the commit consumes it.
+    /// The next commit's SSD restore source (`LookupResult.disk_restore`); `takeCommitMeta` consumes it.
     commit_restored: ?kv_disk_cache.RestoredRows = null,
-    /// The next commit's media chain (`MediaSpan`), borrowed from the request's slot. A consumer takes it
-    /// (`takeMediaChain`) before any return, so it never outlives the request that set it.
+    /// The next commit's media chain (`MediaSpan`), borrowed from the request's slot; `takeCommitMeta` consumes it.
     commit_media_chain: []const MediaSpan = &.{},
+    /// Identity of the slot performing this commit, so `commitImpl` never hijacks another slot's checked-out entry.
+    commit_slot: ?usize = null,
     /// Running total of `kv_bytes` across all live entries. Updated on
     /// commit/evict/invalidate.
     current_kv_bytes: u64,
     allocator: std.mem.Allocator,
     counter: u64 = 0,
-    /// Set to true once we've called `xfm.resetCache()` at least once after
-    /// init. The first commit on a fresh cache must seed an empty entry so
-    /// future restores have something to land on.
-    initialized: bool = false,
     /// SSD tier (kv_disk_cache.zig). Attached by the scheduler at model load
     /// when `--prefix-cache-disk` is non-zero and the arch is pure-attention.
     /// Lookup falls back to it when it beats the RAM match; commits mark
@@ -640,12 +643,11 @@ pub const HotPrefixCache = struct {
     /// A restore that leaves the live entries without it cannot prefill —
     /// `qsaMaskFromQk` errors on every turn on that prefix — so it is a MISS.
     qsa_history_required: bool = false,
-    /// The arch carries recurrent state, so an entry restores only from a checkpoint. Set at
-    /// load: an empty checkpoint list arrives as null, so the list cannot say.
-    hybrid: bool = false,
     /// Checkpoint-retention policy, mirrored once at wiring from `ModelConfig.longCtxGated()`
     /// (this struct never sees a ModelConfig). The default is the previous behaviour.
     cp_thin: trunk_mod.ThinPolicy = .min_span,
+    /// Deprecated 1.x no-op kept for out-of-scope arch test compatibility; removed in 2.0.
+    hybrid: bool = false,
     /// Whether completed requests retain reusable KV in RAM. The live slot still owns its
     /// working KV; false keeps reusable prefixes only on the SSD tier.
     ram_enabled: bool = true,
@@ -659,8 +661,31 @@ pub const HotPrefixCache = struct {
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
     restore_pin_min_bytes: u64 = RESTORE_PIN_MIN_BYTES,
 
+    /// Per-commit transient metadata consumed atomically by `takeCommitMeta` at every commit/write-through entry point.
+    pub const CommitMeta = struct {
+        end_note: []const u8 = "",
+        restored: ?kv_disk_cache.RestoredRows = null,
+        media_chain: []const MediaSpan = &.{},
+        slot_id: ?usize = null,
+    };
+
     pub fn init(allocator: std.mem.Allocator, max_entries: u32) HotPrefixCache {
         return initWithMem(allocator, max_entries, 0);
+    }
+
+    /// Atomically consumes all per-commit transient side-channel fields so no early return can leak them.
+    pub fn takeCommitMeta(self: *HotPrefixCache) CommitMeta {
+        const meta: CommitMeta = .{
+            .end_note = self.commit_end_note,
+            .restored = self.commit_restored,
+            .media_chain = self.commit_media_chain,
+            .slot_id = self.commit_slot,
+        };
+        self.commit_end_note = "";
+        self.commit_restored = null;
+        self.commit_media_chain = &.{};
+        self.commit_slot = null;
+        return meta;
     }
 
     /// The chain the committer set for this call, which the cache no longer holds.
@@ -703,8 +728,10 @@ pub const HotPrefixCache = struct {
         e.rows = null;
         if (e.ssm_checkpoints) |cps| {
             for (cps) |*cp| cp.deinit(allocator);
-            allocator.free(cps);
+            const full = disk_format.fullSlice(SSMCheckpoint, cps, e.ssm_checkpoints_cap);
+            if (full.len > 0) allocator.free(full);
             e.ssm_checkpoints = null;
+            e.ssm_checkpoints_cap = 0;
         }
         if (e.dflash) |*d| {
             d.deinit();
@@ -776,6 +803,15 @@ pub const HotPrefixCache = struct {
 
     pub fn residentBytes(self: *const HotPrefixCache) u64 {
         return self.current_kv_bytes;
+    }
+
+    /// Bytes held by non-checked-out entries (the base `HotCacheGauge.digests` describes).
+    pub fn evictableBytes(self: *const HotPrefixCache) u64 {
+        var checked_out: u64 = 0;
+        for (self.entries.items) |*e| {
+            if (e.checkout != null) checked_out +|= e.kv_bytes;
+        }
+        return self.current_kv_bytes -| checked_out;
     }
 
     pub fn logResident(self: *const HotPrefixCache) void {
@@ -917,6 +953,7 @@ pub const HotPrefixCache = struct {
     pub const releaseCheckout = prefix_cache_evict.releaseCheckout;
     pub const TruncateCheckpointsError = prefix_cache_evict.TruncateCheckpointsError;
     pub const truncateCheckpoints = prefix_cache_evict.truncateCheckpoints;
+    pub const truncateCheckpointsCap = prefix_cache_evict.truncateCheckpointsCap;
     pub const checkpointListBytes = prefix_cache_evict.checkpointListBytes;
     pub const rebillCheckpoints = prefix_cache_evict.rebillCheckpoints;
     pub const retainNewEntry = prefix_cache_evict.retainNewEntry;
@@ -927,6 +964,7 @@ pub const HotPrefixCache = struct {
     pub const setMaxEntries = prefix_cache_evict.setMaxEntries;
     pub const evictOneLru = prefix_cache_evict.evictOneLru;
     pub const reclaimFromLru = prefix_cache_evict.reclaimFromLru;
+    pub const reclaimFromLruProtecting = prefix_cache_evict.reclaimFromLruProtecting;
     pub const victimTrimLen = prefix_cache_evict.victimTrimLen;
     pub const trimVictim = prefix_cache_evict.trimVictim;
     pub const evictForSpace = prefix_cache_evict.evictForSpace;
@@ -963,8 +1001,10 @@ pub const HotPrefixCache = struct {
     pub const releaseRingCpsToDisk = prefix_cache_commit.releaseRingCpsToDisk;
     pub const flushPendingDisk = prefix_cache_commit.flushPendingDisk;
     pub const mergeCheckpointLists = prefix_cache_commit.mergeCheckpointLists;
+    pub const mergeCheckpointListsCap = prefix_cache_commit.mergeCheckpointListsCap;
     pub const mergeDiskCheckpoints = prefix_cache_commit.mergeDiskCheckpoints;
     pub const takeCpsIfQsaBank = prefix_cache_commit.takeCpsIfQsaBank;
+    pub const takeCpsIfQsaBankCap = prefix_cache_commit.takeCpsIfQsaBankCap;
     pub const bestCheckpointDonor = prefix_cache_commit.bestCheckpointDonor;
     pub const donorShared = prefix_cache_commit.donorShared;
     pub const RingDonor = prefix_cache_commit.RingDonor;
@@ -982,6 +1022,7 @@ pub const HotPrefixCache = struct {
     pub const textCheckpoints = prefix_cache_commit.textCheckpoints;
     pub const cloneCheckpointsUpTo = prefix_cache_commit.cloneCheckpointsUpTo;
     pub const keepNewestCheckpoints = prefix_cache_commit.keepNewestCheckpoints;
+    pub const keepNewestCheckpointsCap = prefix_cache_commit.keepNewestCheckpointsCap;
 
 };
 

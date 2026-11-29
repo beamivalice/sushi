@@ -57,11 +57,14 @@ pub fn restoreSpecSnap(snap_opt: ?*const DflashSnap, target: ?DflashTarget, matc
     // An in-checkpoint head adopts its KV and aux halves together or not at all.
     if (t.head) |xfm| return prefix_arch.adoptSpecHead(xfm, plan, snap, t.base_pos);
     const want = plan.kv_only;
+    const had_error = mlx.errorPending();
     t.cache.restore(&snap.snapshot) catch |err| {
+        mlx.dropLatchedErrorUnless(had_error);
         log.warn("  [hot-cache] {s} restore failed: {s} — starts blind\n", .{ what, @errorName(err) });
         return null;
     };
     t.cache.truncate(want, s) catch |err| {
+        mlx.dropLatchedErrorUnless(had_error);
         log.warn("  [hot-cache] {s} clamp failed: {s} — starts blind\n", .{ what, @errorName(err) });
         t.cache.truncate(0, s) catch {};
         return null;
@@ -240,12 +243,13 @@ pub fn findBestRestorableMatch(
             if (shared > p.best_raw) p.best_raw = shared;
         }
 
-        // An un-restorable ringed candidate stays eligible at 0, so a lookup with nothing
-        // better still lands on it and declines by name.
+        // An un-restorable ringed or QSA-gap candidate stays eligible at 0, so any healthy covering
+        // entry strictly outranks it while a lookup with nothing better still surfaces the named miss/gap.
         const effective = if (require_ssm_checkpoint) blk: {
             const cps = e.ssm_checkpoints orelse continue;
-            const cp = highestCheckpointAtOrBelow(cps, shared) orelse continue;
-            break :blk cp.pos;
+            if (highestCoveringCheckpoint(cps, shared)) |cp| break :blk cp.pos;
+            if (highestCheckpointAtOrBelow(cps, shared) != null) break :blk 0;
+            continue;
         } else if (ringRestore(e, shared, prompt_ids.len)) |rr| rr.len else 0;
         best.offer(i, effective, shared);
     }
@@ -451,7 +455,7 @@ pub fn lookupImpl(
         if (rec == .arch) {
             const ram_eff: usize = if (match) |m| blk: {
                 const cps = self.entries.items[m.idx].ssm_checkpoints orelse break :blk 0;
-                const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse break :blk 0;
+                const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
                 break :blk cp.pos;
             } else 0;
             if (prefix_arch.restoreDisk(self, d, rec.arch, target_cache, ram_eff, prompt_ids, has_tools, media_limits, dflash_target, s)) |res| {
@@ -511,7 +515,7 @@ pub fn lookupImpl(
             const ram_eff: usize = if (match) |m| blk: {
                 const e = &self.entries.items[m.idx];
                 const cps = e.ssm_checkpoints orelse break :blk 0;
-                const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse break :blk 0;
+                const cp = highestCoveringCheckpoint(cps, m.shared) orelse break :blk 0;
                 break :blk cp.pos;
             } else 0;
             const hm = d.bestHybridMatch(prompt_ids, has_tools, target_cache.config, disk_limit, media_limits) orelse break :disk;
@@ -589,6 +593,7 @@ pub fn lookupImpl(
             .full_match = full_match,
             .dflash_base = diskRestoreSpec(d, dm.idx, dflash_target, final_len, s, .dflash),
             .mtp_base = disk_mtp,
+            .slot_owned = true,
             .disk_restore = .{ .id = d.entries.items[dm.idx].id, .rows = @intCast(final_len) },
         };
     }
@@ -645,6 +650,8 @@ pub fn lookupImpl(
     };
     if (e.ssm_checkpoints) |cps| {
         if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
+            // Record the broken entry's identity so `dropQsaGapEntry` can locate and evict it before cold retry.
+            self.last_restored_used = e.last_used;
             target_cache.truncate(0, s) catch {};
             rec.reset();
             target_moe_seq_offset.* = 0;
