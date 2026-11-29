@@ -1992,7 +1992,7 @@ test "prefix_cache_index: restoreSpecSnap resets target cache when clamp fails a
     HotPrefixCache.poisonUnreadable(&tier, 5, error.DiskCacheCorruptChunk, 0);
 }
 
-test "prefix_cache_index: QsaHistoryGap records last_restored_used so dropQsaGapEntry evicts the broken entry" {
+test "prefix_cache_index: QsaHistoryGap records last_restored_entry_id so dropQsaGapEntry evicts the broken entry" {
     try mlx.requireGpu();
     const s = mlx.gpuStream();
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
@@ -2026,7 +2026,7 @@ test "prefix_cache_index: QsaHistoryGap records last_restored_used so dropQsaGap
     var moe_off: usize = 0;
 
     try testing.expectError(error.QsaHistoryGap, hc.lookupAndRestore(&dst_kv, &moe_off, &dst_ssm, s, &prompt, false, 0, null, null));
-    try testing.expect(hc.last_restored_used != null);
+    try testing.expect(hc.last_restored_entry_id != 0);
     // Calling dropQsaGapEntry must now actually evict the poisoned entry instead of returning false.
     try testing.expect(HotPrefixCache.dropQsaGapEntry(&hc));
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);

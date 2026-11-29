@@ -82,93 +82,159 @@ pub fn skippedMedia(blocks: []const MediaBlock, consumed_rows: usize) MediaSkip 
 
 const EncodedMedia = struct { embeddings: ?mlx.mlx_array, skipped_rows: usize };
 
-/// What an encode runs after each step (one image, or one temporal-patch group of a video): the prefill's
-/// chunk-boundary decode ticks. `call` returns the ns those ticks took, which the encode's time leaves out.
-pub const EncodeYield = struct {
-    ctx: *anyopaque,
-    call: *const fn (*anyopaque) u64,
-};
-
-/// How an encode shares the inference thread: `yield` after every step (null runs it in one piece), and
-/// `cancel`, read before every step, stops it and frees what it made.
+/// How an encode shares the inference thread: `cancel`, read before every step (one image, or one temporal-patch group
+/// of a video), stops it and frees what it made.
 pub const EncodeSteps = struct {
-    yield: ?EncodeYield = null,
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
-/// Encodes what `consumed_rows` of restored prefix leaves uncovered. `embeddings` is null when the
-/// restore covers every block; its row 0 is placeholder row `skipped_rows` of the prompt.
-pub fn encodeMediaAfterRestore(sch: *Scheduler, model: *LoadedModel, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps, refusal: *?MediaRefusal) !EncodedMedia {
-    const skip = skippedMedia(d.blocks, consumed_rows);
-    const blocks = d.blocks[skip.blocks..];
-    const images = d.images[skip.images..];
-    const videos = d.videos[skip.videos..];
-    var rows: usize = 0;
-    for (blocks) |b| rows += b.rows;
-    const sw = io_util.Stopwatch.init(sch.io);
-    var decode_ns = d.decode_ns;
-    var yielded_ns: u64 = 0;
-    var encoded = false;
-    defer if (encoded) log.info("  Multimodal: encoded {d} of {d} image(s) and {d} of {d} video(s), {d} of {d} soft tokens (the restored prefix holds {d}): decode {d} ms, encode {d} ms\n", .{
-        images.len,                                     d.images.len,
-        videos.len,                                     d.videos.len,
-        rows,                                           rows + skip.rows,
-        skip.rows,                                      decode_ns / std.time.ns_per_ms,
-        (sw.read() -| yielded_ns) / std.time.ns_per_ms,
-    }) else log.info("  Multimodal: the encode of {d} image(s) and {d} video(s), {d} soft tokens, failed after {d} ms\n", .{
-        images.len, videos.len, rows, sw.read() / std.time.ns_per_ms,
-    });
-    if (blocks.len == 0) {
-        encoded = true;
-        return .{ .embeddings = null, .skipped_rows = skip.rows };
+/// The encode of what a restored prefix leaves uncovered, as a cursor the scheduler's loop steps between other
+/// requests' ticks: `begin` (in place: the run points into it), `step` until `.done`, then `finish`; `end` after either.
+pub const MediaEncode = struct {
+    sch: *Scheduler,
+    d: *const DeferredMedia,
+    skip: MediaSkip,
+    images: []const chat_mod.ImageData,
+    videos: []const chat_mod.VideoData,
+    rows: usize,
+    pix: []VisionImagePixels = &.{},
+    vids: []VisionVideoPixels = &.{},
+    order: []chat_mod.MediaPart.Kind = &.{},
+    req: VisionEncodeRequest,
+    run: ?EncodeRun = null,
+    /// The steps' own time: what ran between them is other requests'.
+    encode_ns: u64 = 0,
+    logged: bool = false,
+
+    /// Encodes what `consumed_rows` of restored prefix leaves uncovered.
+    pub fn begin(self: *MediaEncode, sch: *Scheduler, model: *LoadedModel, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps) !void {
+        const skip = skippedMedia(d.blocks, consumed_rows);
+        const blocks = d.blocks[skip.blocks..];
+        var rows: usize = 0;
+        for (blocks) |b| rows += b.rows;
+        self.* = .{
+            .sch = sch,
+            .d = d,
+            .skip = skip,
+            .images = d.images[skip.images..],
+            .videos = d.videos[skip.videos..],
+            .rows = rows,
+            .req = .{ .model = model, .images = &.{}, .allocator = sch.allocator, .steps = steps },
+        };
+        // The restore covers every block: nothing to encode.
+        if (blocks.len == 0) return;
+        errdefer self.end();
+        const allocator = sch.allocator;
+        self.pix = try allocator.alloc(VisionImagePixels, self.images.len);
+        for (self.images, self.pix) |img, *p| p.* = .{ .pixels = img.pixels, .width = @intCast(img.width), .height = @intCast(img.height), .grid_h = img.grid_h, .grid_w = img.grid_w, .undecoded = img.undecoded };
+        self.vids = try allocator.alloc(VisionVideoPixels, self.videos.len);
+        for (self.videos, self.vids) |vid, *v| v.* = .{ .pixels = vid.pixels, .grid_t = vid.grid_t, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
+        self.order = try allocator.alloc(chat_mod.MediaPart.Kind, blocks.len);
+        for (blocks, self.order) |b, *k| k.* = b.kind;
+        const cfg = model.config.?;
+        self.req.images = self.pix;
+        self.req.videos = self.vids;
+        self.req.order = self.order;
+        self.req.bill_bytes = if (cfg.qv_heads == 0) 0 else if (scheduler_mod.vision_encode_bill) |bill| bill(cfg, self.images, self.videos, rows) else 0;
+        self.run = EncodeRun.begin(sch, &self.req);
     }
 
-    const allocator = sch.allocator;
-    const pix = try allocator.alloc(VisionImagePixels, images.len);
-    defer allocator.free(pix);
-    for (images, pix) |img, *p| p.* = .{ .pixels = img.pixels, .width = @intCast(img.width), .height = @intCast(img.height), .grid_h = img.grid_h, .grid_w = img.grid_w, .undecoded = img.undecoded };
-    const vids = try allocator.alloc(VisionVideoPixels, videos.len);
-    defer allocator.free(vids);
-    for (videos, vids) |vid, *v| v.* = .{ .pixels = vid.pixels, .grid_t = vid.grid_t, .grid_h = vid.grid_h, .grid_w = vid.grid_w };
-    const order = try allocator.alloc(chat_mod.MediaPart.Kind, blocks.len);
-    defer allocator.free(order);
-    for (blocks, order) |b, *k| k.* = b.kind;
+    /// Steps the encode has left: its images and its videos' frame groups.
+    pub fn stepsLeft(self: *const MediaEncode) u32 {
+        const run = self.run orelse return 0;
+        if (run.state == .over) return 0;
+        var n: usize = self.images.len - run.next_image;
+        for (self.videos[run.next_video..]) |vid| n += vid.grid_t;
+        return @intCast(@max(1, n -| run.group));
+    }
 
-    const cfg = model.config.?;
-    var req = VisionEncodeRequest{
-        .model = model,
-        .images = pix,
-        .videos = vids,
-        .order = order,
-        .bill_bytes = if (cfg.qv_heads == 0) 0 else if (scheduler_mod.vision_encode_bill) |bill| bill(cfg, images, videos, rows) else 0,
-        .allocator = allocator,
-        .steps = steps,
-    };
-    runVisionEncode(sch, &req);
-    decode_ns += req.decode_ns;
-    yielded_ns = req.yielded_ns;
-    if (req.error_name) |name| {
-        defer allocator.free(name);
-        if (std.mem.eql(u8, name, encode_cancelled_error)) return error.Cancelled;
-        if (std.mem.eql(u8, name, image_undecodable_error)) {
-            refusal.* = MediaRefusal.init(false, "image {d} could not be decoded: the payload is not a readable JPEG, PNG, GIF, BMP or WebP image", .{skip.images + req.failed_image + 1});
+    pub fn step(self: *MediaEncode) EncodeRun.Step {
+        const run = if (self.run) |*r| r else return .done;
+        const sw = io_util.Stopwatch.init(self.sch.io);
+        defer self.encode_ns +|= sw.read();
+        return run.step();
+    }
+
+    /// What the encode made, once `step` said `.done`. `embeddings` is null when the restore covers every block; its
+    /// row 0 is placeholder row `skipped_rows` of the prompt.
+    pub fn finish(self: *MediaEncode, refusal: *?MediaRefusal) !EncodedMedia {
+        const d = self.d;
+        const req = &self.req;
+        const decode_ns = d.decode_ns + req.decode_ns;
+        var encoded = false;
+        self.logged = true;
+        defer if (encoded) log.info("  Multimodal: encoded {d} of {d} image(s) and {d} of {d} video(s), {d} of {d} soft tokens (the restored prefix holds {d}): decode {d} ms, encode {d} ms\n", .{
+            self.images.len,                     d.images.len,
+            self.videos.len,                     d.videos.len,
+            self.rows,                           self.rows + self.skip.rows,
+            self.skip.rows,                      decode_ns / std.time.ns_per_ms,
+            self.encode_ns / std.time.ns_per_ms,
+        }) else self.logFailed();
+        if (self.run == null) {
+            encoded = true;
+            return .{ .embeddings = null, .skipped_rows = self.skip.rows };
+        }
+        const cfg = req.model.config.?;
+        if (req.error_name) |name| {
+            if (std.mem.eql(u8, name, encode_cancelled_error)) return error.Cancelled;
+            if (std.mem.eql(u8, name, image_undecodable_error)) {
+                refusal.* = MediaRefusal.init(false, "image {d} could not be decoded: the payload is not a readable JPEG, PNG, GIF, BMP or WebP image", .{self.skip.images + req.failed_image + 1});
+                return error.MediaRefused;
+            }
+            // A refusal for memory is the request's own 503, as a prefill's is.
+            if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
+            if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
+            const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (scheduler_mod.vision_fit_fault) |f| f(cfg, self.images, self.videos, self.rows, req.available_bytes) else null) else null;
+            refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
             return error.MediaRefused;
         }
-        // A refusal for memory is the request's own 503, as a prefill's is.
-        if (std.mem.eql(u8, name, "TransientCapExceeded")) return error.TransientCapExceeded;
-        if (std.mem.eql(u8, name, "OutOfMemory")) return error.OutOfMemory;
-        const fit = if (std.mem.eql(u8, name, vision_headroom_error)) (if (scheduler_mod.vision_fit_fault) |f| f(cfg, images, videos, rows, req.available_bytes) else null) else null;
-        refusal.* = fit orelse MediaRefusal.init(true, "vision encoding failed: {s}", .{name});
-        return error.MediaRefused;
+        const arr = req.result orelse return error.MediaRefused;
+        req.result = null;
+        if (req.n_vision_tokens + req.n_video_tokens != self.rows) {
+            refusal.* = MediaRefusal.init(true, "vision encoder produced {d} rows for {d} placeholder tokens", .{ req.n_vision_tokens + req.n_video_tokens, self.rows });
+            freeVisionArray(arr);
+            return error.MediaRefused;
+        }
+        encoded = true;
+        return .{ .embeddings = arr, .skipped_rows = self.skip.rows };
     }
-    const arr = req.result orelse return error.MediaRefused;
-    if (req.n_vision_tokens + req.n_video_tokens != rows) {
-        refusal.* = MediaRefusal.init(true, "vision encoder produced {d} rows for {d} placeholder tokens", .{ req.n_vision_tokens + req.n_video_tokens, rows });
-        _ = mlx.mlx_array_free(arr);
-        return error.MediaRefused;
+
+    fn logFailed(self: *const MediaEncode) void {
+        log.info("  Multimodal: the encode of {d} image(s) and {d} video(s), {d} soft tokens, failed after {d} ms\n", .{
+            self.images.len, self.videos.len, self.rows, self.encode_ns / std.time.ns_per_ms,
+        });
     }
-    encoded = true;
-    return .{ .embeddings = arr, .skipped_rows = skip.rows };
+
+    /// Frees what the encode still holds; one that never reached `finish` (its request ended first) says so.
+    pub fn end(self: *MediaEncode) void {
+        const allocator = self.sch.allocator;
+        const turn = @import("arch/handle.zig").turnFor(self.req.model.handle, self.req.model.config);
+        defer turn.end();
+        if (self.run) |*r| {
+            if (!self.logged) self.logFailed();
+            r.end();
+        }
+        self.run = null;
+        if (self.req.result) |arr| freeVisionArray(arr);
+        self.req.result = null;
+        if (self.req.error_name) |name| allocator.free(name);
+        self.req.error_name = null;
+        allocator.free(self.pix);
+        allocator.free(self.vids);
+        allocator.free(self.order);
+        self.pix = &.{};
+        self.vids = &.{};
+        self.order = &.{};
+    }
+};
+
+/// `MediaEncode` in one piece.
+pub fn encodeMediaAfterRestore(sch: *Scheduler, model: *LoadedModel, d: *const DeferredMedia, consumed_rows: usize, steps: EncodeSteps, refusal: *?MediaRefusal) !EncodedMedia {
+    var encode: MediaEncode = undefined;
+    try encode.begin(sch, model, d, consumed_rows, steps);
+    defer encode.end();
+    while (encode.step() == .more) {}
+    return encode.finish(refusal);
 }
 
 /// Tests only: stands in for the tower on one image block.
@@ -255,8 +321,6 @@ pub const VisionEncodeRequest = struct {
     /// Output: time spent decoding `undecoded` images.
     decode_ns: u64 = 0,
     steps: EncodeSteps = .{},
-    /// Output: time the steps' yields gave to other requests.
-    yielded_ns: u64 = 0,
     /// Done flag (under done_mu). Caller's wait-loop drains the cond when
     /// this flips true.
     done: bool = false,
@@ -391,192 +455,201 @@ fn encodeVideoGroup(vision_enc: *VisionEncoder, vid: VisionVideoPixels, t: u32) 
     return vision_enc.forwardVideoPatches(pixel_arr, 1, group.grid_h, group.grid_w);
 }
 
-/// Gives the thread to other requests after an encode step, outside the encode's bill phase: their ticks run under
-/// their own caps, as between two prefill chunks.
-fn yieldStep(req: *VisionEncodeRequest) void {
-    const y = req.steps.yield orelse return;
-    if (req.model.config) |cfg| arch_serve.leaveVision(cfg);
-    defer if (req.model.config) |cfg| arch_serve.enterVision(req.bill_bytes, cfg);
-    req.yielded_ns +|= y.call(y.ctx);
-}
+/// One vision encode as a cursor on the inference thread: each `step` encodes one image or one temporal-patch group of
+/// a video inside the encode's bill phase, and the step that says `.done` has set `req.result` or `req.error_name`.
+/// Between two steps the thread is the caller's (other requests' ticks run under their own caps). `end` frees what a
+/// run that stops early still holds. Routes through `req.model.vision_encoder`: each LoadedModel has its own.
+pub const EncodeRun = struct {
+    sch: *Scheduler,
+    req: *VisionEncodeRequest,
+    /// Soft tokens so far: images and videos in prompt `order`, so the single splice channel scatters them in the
+    /// order of the placeholder rows.
+    emb_parts: std.ArrayList(mlx.mlx_array) = .empty,
+    window: ImageDecodeWindow,
+    /// A tower that writes the request's rows into the request's own buffer takes it sized from every image's grid,
+    /// and writes each image into it in turn: no image's rows are joined after.
+    media: ?mlx.mlx_array = null,
+    media_row: usize = 0,
+    n_vision: usize = 0,
+    n_video: usize = 0,
+    next_image: usize = 0,
+    next_video: usize = 0,
+    /// The video frame group the next step encodes, inside the block at the cursor.
+    group: u32 = 0,
+    state: enum { opening, stepping, over } = .opening,
 
-/// Encode one or more images on the inference thread into `req.result`. On error, sets `req.error_name`.
-/// Plan 05 Phase D: routes the encode through `req.model.vision_encoder`,
-/// not the scheduler's borrowed-view singleton — each LoadedModel has its
-/// own vision encoder when applicable.
-pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
-    const turn = @import("arch/handle.zig").turnFor(req.model.handle, req.model.config);
-    defer turn.end();
-    const vision_enc = req.model.vision_encoder orelse {
-        finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
-        return;
-    };
-    if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) {
-        finishVisionRequest(sch, req, "EmptyImages");
-        return;
+    pub const Step = enum { more, done };
+
+    pub fn begin(sch: *Scheduler, req: *VisionEncodeRequest) EncodeRun {
+        return .{ .sch = sch, .req = req, .window = .{ .allocator = req.allocator, .config = req.model.config, .decode = scheduler_mod.vision_image_decode, .images = req.images } };
     }
-    // The connection thread's fit check ran before the queue: a prefill's cache growth, or the
-    // output of an encode ahead of this one, may have taken the headroom since. A load on the ledger reserved the encode
-    // with its request (`static_bill.admit`), so no live reading gates it.
-    if (req.bill_bytes > 0) if (scheduler_mod.vision_encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
-        const available = available_fn(cfg);
-        if (req.bill_bytes > available) {
-            req.available_bytes = available;
-            finishVisionRequest(sch, req, vision_headroom_error);
-            return;
-        }
-    };
 
-    if (req.model.config) |cfg| arch_serve.enterVision(req.bill_bytes, cfg);
-    defer if (req.model.config) |cfg| arch_serve.leaveVision(cfg);
-
-    // Encode all soft tokens into `emb_parts`: images and videos in prompt
-    // `order`, then audio, so the single splice channel scatters them in the
-    // order of the placeholder rows.
-    var emb_parts = std.ArrayList(mlx.mlx_array).empty;
-    defer emb_parts.deinit(req.allocator);
-    const failParts = struct {
-        fn f(s: *Scheduler, r: *VisionEncodeRequest, parts: []mlx.mlx_array, name: []const u8) void {
-            for (parts) |e| freeVisionArray(e);
-            finishVisionRequest(s, r, name);
-        }
-    }.f;
-
-    if (req.order.len > 0 and req.order.len != req.images.len + req.videos.len) {
-        finishVisionRequest(sch, req, "MediaOrderMismatch");
-        return;
+    pub fn end(self: *EncodeRun) void {
+        const turn = @import("arch/handle.zig").turnFor(self.req.model.handle, self.req.model.config);
+        defer turn.end();
+        for (self.emb_parts.items) |e| freeVisionArray(e);
+        self.emb_parts.deinit(self.req.allocator);
+        self.emb_parts = .empty;
+        if (self.media) |md| freeVisionArray(md);
+        self.media = null;
+        self.window.deinit();
+        self.state = .over;
     }
-    var n_vision: usize = 0;
-    var n_video: usize = 0;
-    var next_image: usize = 0;
-    var next_video: usize = 0;
-    var window = ImageDecodeWindow{ .allocator = req.allocator, .config = req.model.config, .decode = scheduler_mod.vision_image_decode, .images = req.images };
-    defer window.deinit();
-    // A tower that writes the request's rows into the request's own buffer takes it sized from every image's grid, and
-    // writes each image into it in turn: no image's rows are joined after.
-    var media: ?mlx.mlx_array = null;
-    defer if (media) |md| freeVisionArray(md);
-    var media_row: usize = 0;
-    // A test's hook stands in for the encoder, whose handle it never reads.
-    const hooked = @import("builtin").is_test and vision_block_test_hook != null;
-    if (!hooked and vision_enc.writesMedia()) {
-        const cfg = req.model.config orelse return finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
-        if (req.model.handle == null) return finishVisionRequest(sch, req, "VisionEncoderNotLoaded");
-        if (req.audio.len > 0 or (req.videos.len > 0 and !vision_enc.supportsVideo())) return finishVisionRequest(sch, req, "NoVideoEncoder");
-        const merge = @import("arch/media.zig").preproc(cfg).merge;
-        var rows: usize = 0;
-        for (req.images) |img| rows += @import("arch/media.zig").imageRows(cfg, merge, img.grid_h, img.grid_w);
-        for (req.videos) |vid| rows += @as(usize, vid.grid_t) * @import("arch/media.zig").imageRows(cfg, merge, vid.grid_h, vid.grid_w);
-        media = vision_enc.tower.?.makeMedia(rows) catch |err| return finishVisionRequest(sch, req, mlx.settledErrorName(err));
+
+    fn fail(self: *EncodeRun, name: []const u8) Step {
+        for (self.emb_parts.items) |e| freeVisionArray(e);
+        self.emb_parts.clearRetainingCapacity();
+        if (self.media) |md| freeVisionArray(md);
+        self.media = null;
+        self.window.deinit();
+        finishVisionRequest(self.sch, self.req, name);
+        self.state = .over;
+        return .done;
     }
-    for (0..req.images.len + req.videos.len) |block| {
-        const is_image = if (req.order.len > 0) req.order[block] == .image else block < req.images.len;
-        if ((is_image and next_image == req.images.len) or (!is_image and next_video == req.videos.len)) {
-            failParts(sch, req, emb_parts.items, "MediaOrderMismatch");
-            return;
-        }
-        // A step is an image, or one temporal-patch group of a video.
-        const n_steps: u32 = if (is_image) 1 else req.videos[next_video].grid_t;
-        for (0..n_steps) |step| {
-            if (req.steps.cancel) |c| if (c.load(.acquire)) {
-                failParts(sch, req, emb_parts.items, encode_cancelled_error);
-                return;
-            };
-            const emb = (if (is_image) blk: {
-                defer req.decode_ns = window.decode_ns;
-                const px = window.view(next_image) orelse {
-                    req.failed_image = next_image;
-                    failParts(sch, req, emb_parts.items, image_undecodable_error);
-                    return;
-                };
-                defer window.release(next_image);
-                if (media) |*md| {
-                    const rows = @import("arch/media.zig").imageRows(req.model.config.?, @import("arch/media.zig").preproc(req.model.config.?).merge, px.grid_h, px.grid_w);
-                    vision_enc.tower.?.encodeInto(@import("arch/handle.zig").trunk(req.model.handle.?), md, media_row, px.pixels, px.grid_h, px.grid_w) catch |err| {
-                        failParts(sch, req, emb_parts.items, mlx.settledErrorName(err));
-                        return;
-                    };
-                    media_row += rows;
-                    n_vision += rows;
-                    yieldStep(req);
-                    continue;
+
+    pub fn step(self: *EncodeRun) Step {
+        const req = self.req;
+        if (self.state == .over) return .done;
+        const turn = @import("arch/handle.zig").turnFor(req.model.handle, req.model.config);
+        defer turn.end();
+        if (req.steps.cancel) |c| if (c.load(.acquire)) return self.fail(encode_cancelled_error);
+        const vision_enc = req.model.vision_encoder orelse return self.fail("VisionEncoderNotLoaded");
+        // A test's hook stands in for the encoder, whose handle it never reads.
+        const hooked = @import("builtin").is_test and (vision_block_test_hook != null or video_group_test_hook != null);
+        if (self.state == .opening) {
+            if (req.images.len == 0 and req.videos.len == 0 and req.audio.len == 0) return self.fail("EmptyImages");
+            // The connection thread's fit check ran before the queue: a prefill's cache growth, or the
+            // output of an encode ahead of this one, may have taken the headroom since. A load on the ledger reserved the encode
+            // with its request (`static_bill.admit`), so no live reading gates it.
+            if (req.bill_bytes > 0) if (scheduler_mod.vision_encode_available) |available_fn| if (req.model.config) |cfg| if (cfg.static_ledger == null) {
+                const available = available_fn(cfg);
+                if (req.bill_bytes > available) {
+                    req.available_bytes = available;
+                    return self.fail(vision_headroom_error);
                 }
-                break :blk encodeImageBlock(vision_enc, px);
-            } else blk: {
-                if (media) |*md| {
-                    const vid = req.videos[next_video];
-                    const bytes = vid.pixels.len / vid.grid_t;
-                    const group_pixels = vid.pixels[step * bytes ..][0..bytes];
-                    const rows = @import("arch/media.zig").imageRows(req.model.config.?, @import("arch/media.zig").preproc(req.model.config.?).merge, vid.grid_h, vid.grid_w);
-                    vision_enc.tower.?.encodeInto(@import("arch/handle.zig").trunk(req.model.handle.?), md, media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| {
-                        failParts(sch, req, emb_parts.items, mlx.settledErrorName(err));
-                        return;
-                    };
-                    media_row += rows;
-                    n_video += rows;
-                    yieldStep(req);
-                    continue;
-                }
-                break :blk encodeVideoGroup(vision_enc, req.videos[next_video], @intCast(step));
-            }) catch |err| {
-                failParts(sch, req, emb_parts.items, mlx.settledErrorName(err));
-                return;
             };
-            const rows: usize = @intCast(mlx.getShape(emb)[1]);
-            if (is_image) n_vision += rows else n_video += rows;
-            emb_parts.append(req.allocator, emb) catch |err| {
-                _ = mlx.mlx_array_free(emb);
-                failParts(sch, req, emb_parts.items, mlx.settledErrorName(err));
-                return;
-            };
-            yieldStep(req);
+            if (req.order.len > 0 and req.order.len != req.images.len + req.videos.len) return self.fail("MediaOrderMismatch");
         }
-        if (is_image) next_image += 1 else next_video += 1;
+        if (req.model.config) |cfg| arch_serve.enterVision(req.bill_bytes, cfg);
+        defer if (req.model.config) |cfg| arch_serve.leaveVision(cfg);
+        if (self.state == .opening) {
+            self.state = .stepping;
+            if (!hooked and vision_enc.writesMedia()) {
+                const cfg = req.model.config orelse return self.fail("VisionEncoderNotLoaded");
+                if (req.model.handle == null) return self.fail("VisionEncoderNotLoaded");
+                if (req.audio.len > 0 or (req.videos.len > 0 and !vision_enc.supportsVideo())) return self.fail("NoVideoEncoder");
+                const merge = @import("arch/media.zig").preproc(cfg).merge;
+                var rows: usize = 0;
+                for (req.images) |img| rows += @import("arch/media.zig").imageRows(cfg, merge, img.grid_h, img.grid_w);
+                for (req.videos) |vid| rows += @as(usize, vid.grid_t) * @import("arch/media.zig").imageRows(cfg, merge, vid.grid_h, vid.grid_w);
+                self.media = vision_enc.tower.?.makeMedia(rows) catch |err| return self.fail(mlx.settledErrorName(err));
+            }
+        }
+        const block = self.next_image + self.next_video;
+        if (block < req.images.len + req.videos.len) {
+            const is_image = if (req.order.len > 0) req.order[block] == .image else block < req.images.len;
+            if ((is_image and self.next_image == req.images.len) or (!is_image and self.next_video == req.videos.len)) return self.fail("MediaOrderMismatch");
+            // A step is an image, or one temporal-patch group of a video.
+            const n_groups: u32 = if (is_image) 1 else req.videos[self.next_video].grid_t;
+            if (self.group < n_groups) {
+                if (self.encodeStep(vision_enc, is_image)) |name| return self.fail(name);
+                self.group += 1;
+            }
+            if (self.group >= n_groups) {
+                self.group = 0;
+                if (is_image) self.next_image += 1 else self.next_video += 1;
+            }
+            if (self.next_image + self.next_video < req.images.len + req.videos.len) return .more;
+        }
+        self.state = .over;
+        if (self.media) |md| {
+            self.media = null;
+            self.finishWith(md);
+            return .done;
+        }
+        if (self.emb_parts.items.len == 0) return self.fail("EmptyImages");
+
+        // Single modality/clip: pass through. Multiple: concatenate along token dim.
+        var combined: mlx.mlx_array = undefined;
+        if (self.emb_parts.items.len == 1) {
+            combined = self.emb_parts.items[0];
+            self.emb_parts.clearRetainingCapacity();
+        } else {
+            const host = mlx.engine.enter(vision_enc.s);
+            defer host.end();
+            const cat_vec = mlx.mlx_vector_array_new_data(self.emb_parts.items.ptr, self.emb_parts.items.len);
+            defer _ = mlx.mlx_vector_array_free(cat_vec);
+            combined = mlx.mlx_array_new();
+            if (mlx.mlx_concatenate_axis(&combined, cat_vec, 1, vision_enc.s) != 0) {
+                _ = mlx.mlx_array_free(combined);
+                const settled = mlx.settledErrorName(error.MlxError);
+                return self.fail(if (std.mem.eql(u8, settled, "MlxError")) "ConcatenateFailed" else settled);
+            }
+            for (self.emb_parts.items) |e| freeVisionArray(e);
+            self.emb_parts.clearRetainingCapacity();
+        }
+        self.finishWith(combined);
+        return .done;
     }
 
-    if (media) |md| {
-        media = null;
-        req.done_mu.lockUncancelable(sch.io);
-        defer req.done_mu.unlock(sch.io);
-        req.result = md;
-        req.n_vision_tokens = n_vision;
-        req.n_video_tokens = n_video;
+    /// Encodes the image or frame group at the cursor; the failure's name, or null.
+    fn encodeStep(self: *EncodeRun, vision_enc: *VisionEncoder, is_image: bool) ?[]const u8 {
+        const req = self.req;
+        const media_mod = @import("arch/media.zig");
+        const emb = (if (is_image) blk: {
+            defer req.decode_ns = self.window.decode_ns;
+            const px = self.window.view(self.next_image) orelse {
+                req.failed_image = self.next_image;
+                return image_undecodable_error;
+            };
+            defer self.window.release(self.next_image);
+            if (self.media) |*md| {
+                const rows = media_mod.imageRows(req.model.config.?, media_mod.preproc(req.model.config.?).merge, px.grid_h, px.grid_w);
+                vision_enc.tower.?.encodeInto(@import("arch/handle.zig").trunk(req.model.handle.?), md, self.media_row, px.pixels, px.grid_h, px.grid_w) catch |err| return mlx.settledErrorName(err);
+                self.media_row += rows;
+                self.n_vision += rows;
+                return null;
+            }
+            break :blk encodeImageBlock(vision_enc, px);
+        } else blk: {
+            const vid = req.videos[self.next_video];
+            if (self.media) |*md| {
+                const bytes = vid.pixels.len / vid.grid_t;
+                const group_pixels = vid.pixels[self.group * bytes ..][0..bytes];
+                const rows = media_mod.imageRows(req.model.config.?, media_mod.preproc(req.model.config.?).merge, vid.grid_h, vid.grid_w);
+                vision_enc.tower.?.encodeInto(@import("arch/handle.zig").trunk(req.model.handle.?), md, self.media_row, group_pixels, vid.grid_h, vid.grid_w) catch |err| return mlx.settledErrorName(err);
+                self.media_row += rows;
+                self.n_video += rows;
+                return null;
+            }
+            break :blk encodeVideoGroup(vision_enc, vid, self.group);
+        }) catch |err| return mlx.settledErrorName(err);
+        const rows: usize = @intCast(mlx.getShape(emb)[1]);
+        if (is_image) self.n_vision += rows else self.n_video += rows;
+        self.emb_parts.append(req.allocator, emb) catch |err| {
+            _ = mlx.mlx_array_free(emb);
+            return mlx.settledErrorName(err);
+        };
+        return null;
+    }
+
+    fn finishWith(self: *EncodeRun, result: mlx.mlx_array) void {
+        const req = self.req;
+        req.done_mu.lockUncancelable(self.sch.io);
+        defer req.done_mu.unlock(self.sch.io);
+        req.result = result;
+        req.n_vision_tokens = self.n_vision;
+        req.n_video_tokens = self.n_video;
         req.done = true;
-        req.done_cond.broadcast(sch.io);
-        return;
+        req.done_cond.broadcast(self.sch.io);
     }
-    if (emb_parts.items.len == 0) {
-        finishVisionRequest(sch, req, "EmptyImages");
-        return;
-    }
+};
 
-    // Single modality/clip: pass through. Multiple: concatenate along token dim.
-    var combined: mlx.mlx_array = undefined;
-    if (emb_parts.items.len == 1) {
-        combined = emb_parts.items[0];
-        emb_parts.items[0] = mlx.mlx_array_new(); // sentinel so the deferred-free path is a no-op
-    } else {
-        const host = mlx.engine.enter(vision_enc.s);
-        defer host.end();
-        const cat_vec = mlx.mlx_vector_array_new_data(emb_parts.items.ptr, emb_parts.items.len);
-        defer _ = mlx.mlx_vector_array_free(cat_vec);
-        combined = mlx.mlx_array_new();
-        if (mlx.mlx_concatenate_axis(&combined, cat_vec, 1, vision_enc.s) != 0) {
-            _ = mlx.mlx_array_free(combined);
-            const settled = mlx.settledErrorName(error.MlxError);
-            failParts(sch, req, emb_parts.items, if (std.mem.eql(u8, settled, "MlxError")) "ConcatenateFailed" else settled);
-            return;
-        }
-    }
-    for (emb_parts.items) |e| _ = mlx.mlx_array_free(e);
-
-    req.done_mu.lockUncancelable(sch.io);
-    defer req.done_mu.unlock(sch.io);
-    req.result = combined;
-    req.n_vision_tokens = n_vision;
-    req.n_video_tokens = n_video;
-    req.done = true;
-    req.done_cond.broadcast(sch.io);
+/// Encode one or more images on the inference thread into `req.result`, in one piece. On error, sets `req.error_name`.
+pub fn runVisionEncode(sch: *Scheduler, req: *VisionEncodeRequest) void {
+    var run = EncodeRun.begin(sch, req);
+    defer run.end();
+    while (run.step() == .more) {}
 }
 
 fn finishVisionRequest(sch: *Scheduler, req: *VisionEncodeRequest, err_name: []const u8) void {
@@ -1313,21 +1386,19 @@ test "a refused encode logs its failure, never an encoded count" {
     try testing.expect(std.mem.indexOf(u8, text, "Multimodal: the encode of 1 image(s) and 0 video(s), 3 soft tokens, failed after") != null);
 }
 
-test "a media encode yields to other requests after each image and frame group, and a cancel between steps frees what it made" {
-    // Fake towers whose every call is logged: `i` an image, `v` a video's frame group, `y` a yield to other requests.
+test "a media encode runs one image or frame group a step, and a cancel between steps frees what it made" {
+    // Fake towers whose every call is logged: `i` an image, `v` a video's frame group, `y` the caller's turn between steps.
     const StepProbe = struct {
         var events: [32]u8 = undefined;
         var n_events: usize = 0;
         var made: usize = 0;
         var freed: usize = 0;
-        var cancel_at_yield: ?usize = null;
         var cancel = std.atomic.Value(bool).init(false);
 
         fn reset() void {
             n_events = 0;
             made = 0;
             freed = 0;
-            cancel_at_yield = null;
             cancel.store(false, .release);
         }
         fn note(c: u8) void {
@@ -1351,11 +1422,6 @@ test "a media encode yields to other requests after each image and frame group, 
             note('v');
             try testing.expectEqual(@as(u32, 1), vid.grid_t);
             return row(std.mem.bytesAsSlice(f32, vid.pixels)[0]);
-        }
-        fn yield(_: *anyopaque) u64 {
-            note('y');
-            if (cancel_at_yield) |at| if (std.mem.count(u8, trail(), "y") == at) cancel.store(true, .release);
-            return 0;
         }
         fn free(arr: mlx.mlx_array) void {
             freed += 1;
@@ -1387,19 +1453,23 @@ test "a media encode yields to other requests after each image and frame group, 
     const blocks = [_]MediaBlock{ .{ .kind = .image, .rows = 1 }, .{ .kind = .video, .rows = 3 } };
     const media = DeferredMedia{ .allocator = testing.allocator, .images = &images, .videos = &videos, .blocks = &blocks };
     var refusal: ?MediaRefusal = null;
-    var token: u8 = 0;
-    const yield = EncodeYield{ .ctx = &token, .call = StepProbe.yield };
 
     StepProbe.reset();
     const whole = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{}, &refusal);
     defer _ = mlx.mlx_array_free(whole.embeddings.?);
     try testing.expectEqualStrings("ivvv", StepProbe.trail());
 
-    // Another request's tick lands after every step, so it never waits out the whole video.
+    // The caller has the thread back after every step, so another request never waits out the whole video.
     StepProbe.reset();
-    const stepped = try encodeMediaAfterRestore(&sch, &model, &media, 0, .{ .yield = yield }, &refusal);
+    var encode: MediaEncode = undefined;
+    try encode.begin(&sch, &model, &media, 0, .{});
+    defer encode.end();
+    try testing.expectEqual(@as(u32, 4), encode.stepsLeft());
+    while (encode.step() == .more) StepProbe.note('y');
+    try testing.expectEqual(@as(u32, 0), encode.stepsLeft());
+    const stepped = try encode.finish(&refusal);
     defer _ = mlx.mlx_array_free(stepped.embeddings.?);
-    try testing.expectEqualStrings("iyvyvyvy", StepProbe.trail());
+    try testing.expectEqualStrings("iyvyvyv", StepProbe.trail());
     try mlx.check(mlx.mlx_array_eval(whole.embeddings.?));
     try mlx.check(mlx.mlx_array_eval(stepped.embeddings.?));
     const a = mlx.mlx_array_data_float32(whole.embeddings.?).?[0..16];
@@ -1407,12 +1477,83 @@ test "a media encode yields to other requests after each image and frame group, 
     for (0..4) |r| try testing.expectEqual(a[r * 4], b[r * 4]);
     try testing.expectEqualSlices(f32, &.{ 7, 10, 20, 30 }, &.{ b[0], b[4], b[8], b[12] });
 
-    // The client leaves during the second yield: the frame groups after it are never encoded.
+    // The client leaves after the second step: the frame groups after it are never encoded.
     StepProbe.reset();
-    StepProbe.cancel_at_yield = 2;
-    try testing.expectError(error.Cancelled, encodeMediaAfterRestore(&sch, &model, &media, 0, .{ .yield = yield, .cancel = &StepProbe.cancel }, &refusal));
-    try testing.expectEqualStrings("iyvy", StepProbe.trail());
+    var left: MediaEncode = undefined;
+    try left.begin(&sch, &model, &media, 0, .{ .cancel = &StepProbe.cancel });
+    defer left.end();
+    try testing.expectEqual(EncodeRun.Step.more, left.step());
+    try testing.expectEqual(EncodeRun.Step.more, left.step());
+    try testing.expectEqual(@as(u32, 2), left.stepsLeft());
+    StepProbe.cancel.store(true, .release);
+    try testing.expectEqual(EncodeRun.Step.done, left.step());
+    try testing.expectError(error.Cancelled, left.finish(&refusal));
+    try testing.expectEqualStrings("iv", StepProbe.trail());
     try testing.expectEqual(@as(usize, 2), StepProbe.made);
     try testing.expectEqual(StepProbe.made, StepProbe.freed);
     try testing.expect(refusal == null);
+}
+
+test "EncodeRun.step checks cancellation before opening headroom gate and frees window on fail" {
+    const Probe = struct {
+        var available_calls: usize = 0;
+        fn available(_: *const ModelConfig) u64 {
+            available_calls += 1;
+            return 0;
+        }
+        fn tower(_: VisionImagePixels) anyerror!mlx.mlx_array {
+            return error.TowerMustNotRun;
+        }
+    };
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.io = testing.io;
+    sch.allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.vision_encoder = @ptrFromInt(@alignOf(VisionEncoder));
+    vision_block_test_hook = Probe.tower;
+    scheduler_mod.vision_encode_available = Probe.available;
+    defer {
+        vision_block_test_hook = null;
+        scheduler_mod.vision_encode_available = null;
+    }
+
+    var cancel = std.atomic.Value(bool).init(true);
+    const pixels = [_]VisionImagePixels{.{ .pixels = &.{}, .width = 1, .height = 1 }};
+    var req = VisionEncodeRequest{
+        .model = &model,
+        .images = &pixels,
+        .bill_bytes = 100,
+        .steps = .{ .cancel = &cancel },
+        .allocator = testing.allocator,
+    };
+    Probe.available_calls = 0;
+    var run = EncodeRun.begin(&sch, &req);
+    defer run.end();
+    defer if (req.error_name) |e| testing.allocator.free(e);
+    // Simulate a live decoded image slot and media buffer held on the cursor before fail().
+    run.window.slots[0] = .{ .pixels = try testing.allocator.alloc(u8, 4), .width = 1, .height = 1 };
+    run.window.len = 1;
+    var media_freed: usize = 0;
+    const FreeProbe = struct {
+        var count: *usize = undefined;
+        fn free(_: mlx.mlx_array) void {
+            count.* += 1;
+        }
+    };
+    FreeProbe.count = &media_freed;
+    slot_vision_free_test_hook = FreeProbe.free;
+    defer slot_vision_free_test_hook = null;
+    run.media = .{ .ctx = @ptrFromInt(1) };
+
+    try testing.expectEqual(EncodeRun.Step.done, run.step());
+    try testing.expectEqualStrings(encode_cancelled_error, req.error_name orelse return error.TestExpectedCancelled);
+    try testing.expectEqual(@as(usize, 0), Probe.available_calls);
+    // fail() must release media and decode window immediately without waiting for end().
+    try testing.expect(run.media == null);
+    try testing.expectEqual(@as(usize, 1), media_freed);
+    try testing.expectEqual(@as(usize, 0), run.window.len);
+    try testing.expect(run.window.slots[0] == null);
 }

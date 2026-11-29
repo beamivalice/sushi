@@ -222,24 +222,24 @@ pub fn hasLiveEntryId(sch: *Scheduler, model: usize, entry_id: u64) bool {
 
 /// Deduplicated entry-id set for eviction protection: keeps up to 64 ids on the stack and spills to `ArrayList`
 /// past 64 so live slots and pending restore targets are never silently dropped.
-const EntryIdSet = struct {
+pub const EntryIdSet = struct {
     stack: [64]u64 = undefined,
     len: usize = 0,
     heap: std.ArrayList(u64) = .empty,
 
-    fn deinit(self: *EntryIdSet, a: std.mem.Allocator) void {
+    pub fn deinit(self: *EntryIdSet, a: std.mem.Allocator) void {
         self.heap.deinit(a);
     }
 
-    fn items(self: *const EntryIdSet) []const u64 {
+    pub fn items(self: *const EntryIdSet) []const u64 {
         return if (self.heap.items.len > 0) self.heap.items else self.stack[0..self.len];
     }
 
-    fn contains(self: *const EntryIdSet, id: u64) bool {
+    pub fn contains(self: *const EntryIdSet, id: u64) bool {
         return std.mem.indexOfScalar(u64, self.items(), id) != null;
     }
 
-    fn add(self: *EntryIdSet, a: std.mem.Allocator, id: u64) !void {
+    pub fn add(self: *EntryIdSet, a: std.mem.Allocator, id: u64) !void {
         if (id == 0 or self.contains(id)) return;
         if (self.heap.items.len == 0) {
             if (self.len < self.stack.len) {
@@ -253,7 +253,7 @@ const EntryIdSet = struct {
         try self.heap.append(a, id);
     }
 
-    fn addLive(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize) !void {
+    pub fn addLive(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize) !void {
         for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
             if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
             try self.add(a, s.restored_entry);
@@ -328,7 +328,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
     var pass: u8 = 0;
     while (true) : (pass += 1) {
         var live_buf: [32]sched_policy.AdmitCand = undefined;
-        const n_live = heldExclusive(&live_buf, &.{ sch.decoding.items, sch.cleanup_queue.items }, slotExclusiveDecode);
+        const n_live = heldExclusive(&live_buf, &.{ sch.prefilling.items, sch.decoding.items, sch.cleanup_queue.items }, slotExclusiveDecode);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
             const model = @as(usize, @intFromPtr(s.model));
             const cfg = s.model.config;
@@ -449,7 +449,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
     return tick;
 }
 
-/// Exclusive slots in `lists` (decoding, then queued for cleanup) that still hold admission.
+/// Exclusive slots in `lists` (prefilling, decoding, then queued for cleanup) that still hold admission.
 pub fn heldExclusive(out: []sched_policy.AdmitCand, lists: []const []const *Slot, exclusive: *const fn (*const Slot) bool) usize {
     var n: usize = 0;
     for (lists) |list| for (list) |s| {
@@ -555,6 +555,41 @@ pub fn admitsWithinMemory(bills: []const ?MemoryBill, live_company: bool, outsta
     return bills.len;
 }
 
+/// Like `admitsWithinMemory`, with per-candidate `outstanding` bytes: a candidate billed on a static ledger
+/// omits live slots whose reservation is already subtracted from that same ledger's `roomAfter(.parked)`.
+pub fn admitsWithinMemoryPerBill(bills: []const ?MemoryBill, live_company: bool, outstanding: []const u64) usize {
+    std.debug.assert(bills.len == outstanding.len);
+    var promised: u64 = 0;
+    for (bills, outstanding, 0..) |bill, out, i| {
+        const b = bill orelse continue;
+        if ((live_company or i > 0) and b.needed +| (out +| promised) > b.available) return i;
+        promised +|= b.needed;
+    }
+    return bills.len;
+}
+
+fn slotReservedOnLedger(s: *const Slot, cand_ledger: ?*const @import("ledger.zig").Ledger) bool {
+    const cl = cand_ledger orelse return false;
+    if (s.ledger == null) return false;
+    const cfg = s.model.config orelse return false;
+    return cfg.static_ledger == cl;
+}
+
+fn outstandingForLedger(sch: *const Scheduler, cand_ledger: ?*const @import("ledger.zig").Ledger) u64 {
+    var outstanding: u64 = 0;
+    for (sch.decoding.items) |s| {
+        if (!s.joinsTick() or slotReservedOnLedger(s, cand_ledger)) continue;
+        outstanding +|= slotOutstandingGrowth(s);
+    }
+    // A request still prefilling has its prefill's peak to come as well as its growth: what its bill priced it to
+    // hold, less what it holds now (already subtracted from `cand_ledger` when `s.ledger != null` on the same ledger).
+    for (sch.prefilling.items) |s| {
+        if (slotReservedOnLedger(s, cand_ledger)) continue;
+        outstanding +|= outstandingGrowth(@max(s.admitted_held, s.growth_commit), s.cache.residentBytes() +| sched.requestBytes(s));
+    }
+    return outstanding;
+}
+
 /// What a live slot was admitted to allocate and has not: its commitment less its resident
 /// cache. A DFlash2 slot reserves its capacity after prefill, so its share drains at once.
 pub fn outstandingGrowth(commit: u64, resident: u64) u64 {
@@ -602,21 +637,23 @@ pub fn releaseHoldLocked(sch: *Scheduler, freed: LiveHold) void {
     sch.live_hold.bytes -|= freed.bytes;
 }
 
-/// `admitsWithinMemory` over this tick's admits; called under `queue_mu`.
+/// `admitsWithinMemoryPerBill` over this tick's admits; called under `queue_mu`.
 pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
     const numbers_fn = scheduler_mod.prefill_admission_numbers;
     // A finished request whose slot is not freed yet still holds its memory: it is company too.
-    var live = sch.live_hold.requests > 0;
-    var outstanding: u64 = 0;
-    for (sch.decoding.items) |s| {
-        if (!s.joinsTick()) continue;
-        live = true;
-        outstanding +|= slotOutstandingGrowth(s);
-    }
+    var live = sch.live_hold.requests > 0 or sch.prefilling.items.len > 0;
+    if (!live) for (sch.decoding.items) |s| {
+        if (s.joinsTick()) {
+            live = true;
+            break;
+        }
+    };
     var bills: [16]?MemoryBill = undefined;
+    var outstanding: [16]u64 = undefined;
     const n = @min(admit_idx.len, bills.len);
     for (admit_idx[0..n], 0..) |idx, i| {
         bills[i] = null;
+        outstanding[i] = 0;
         const s = sch.pending.items[idx];
         const cfg = s.model.config orelse continue;
         // A model with no handle is not loaded, except where a test's own bill hook stands in for the load.
@@ -625,8 +662,9 @@ pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
             f(cfg, s.full_prompt.len, s.max_tokens, s.cache.config, prefill_plan.visionPrefillUnchunked(s.vision_embeddings != null or s.deferred_media != null), s.enable_mtp)
         else
             null;
+        if (bills[i] != null) outstanding[i] = outstandingForLedger(sch, cfg.static_ledger);
     }
-    const admitted = admitsWithinMemory(bills[0..n], live, outstanding);
+    const admitted = admitsWithinMemoryPerBill(bills[0..n], live, outstanding[0..n]);
     for (admit_idx[0..admitted], bills[0..admitted]) |idx, bill| {
         const s = sch.pending.items[idx];
         s.growth_commit = if (bill) |b| b.commit else 0;
@@ -643,7 +681,7 @@ pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
                 promised +|= b.needed;
             };
             log.info("[admission] held: {d} tokens need ~{d}MB, ~{d}MB available beside live requests (~{d}MB of their growth outstanding, ~{d}MB to the {d} admitted with it); waiting for one to finish\n", .{
-                held.full_prompt.len, bills[admitted].?.needed >> 20, bills[admitted].?.available >> 20, outstanding >> 20, promised >> 20, siblings,
+                held.full_prompt.len, bills[admitted].?.needed >> 20, bills[admitted].?.available >> 20, outstanding[admitted] >> 20, promised >> 20, siblings,
             });
         }
     }
@@ -896,6 +934,21 @@ test "a staggered admission waits for the growth an earlier request was admitted
     try sch.pending.append(testing.allocator, &b);
     try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
     try testing.expectEqual(@as(u64, 0), b.growth_commit);
+
+    // A is still prefilling: the whole of what its bill holds is to come, its prefill's peak too.
+    _ = sch.decoding.orderedRemove(0);
+    sch.prefilling = .empty;
+    defer sch.prefilling.deinit(testing.allocator);
+    try sch.prefilling.append(testing.allocator, &a);
+    a.admitted_held = 9 * gb;
+    Probe.available = 17 * gb;
+    try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
+    Probe.available = 18 * gb;
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
+    b.growth_commit = 0;
+    Probe.available = 10 * gb;
+    _ = sch.prefilling.orderedRemove(0);
+    try sch.decoding.append(testing.allocator, &a);
 
     // A finished A holds its memory until its slot is freed: B, short of it, waits instead of going on alone.
     a.finished = true;
@@ -1272,7 +1325,7 @@ test "a stale last-restored entry never blocks eviction: nothing live, the candi
     for (&entry_tokens, 0..) |*t, i| t.* = @intCast(i + 1);
     try hc.entries.append(a, try admissionTestEntry(a, &entry_tokens, 1));
     hc.entries.items[0].id = 1;
-    hc.last_restored_used = 1; // the PREVIOUS request's restore, stale
+    hc.last_restored_entry_id = 1; // the PREVIOUS request's restore, stale
     var prompt: [80]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(101 + i);
     var slot = kvCapSlot(&model, &prompt, 70, 0);
@@ -1470,4 +1523,70 @@ test "live entry protection and retained token accounting handle more than 64 di
     }
     try testing.expect(saw_live_65);
     try testing.expect(saw_cand_own);
+}
+
+test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger candidates while other models still count them" {
+    const a = testing.allocator;
+    const gb: u64 = 1 << 30;
+    const ledger_mod = @import("ledger.zig");
+
+    var l: ledger_mod.Ledger = .{};
+    l.setBudget(10 * gb);
+    l.terms = .{ .per_token = 4 * gb };
+    var why: ledger_mod.Refusal = undefined;
+    // Slot A already reserved 4 GB on `l` via `static_bill.admit`, leaving 6 GB room.
+    try l.reserve(.state, 4 * gb, &why);
+
+    var cfg_ledger = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg_ledger.static_ledger = &l;
+    var model_ledger: model_registry_mod.LoadedModel = undefined;
+    model_ledger.config = &cfg_ledger;
+    model_ledger.handle = null;
+    model_ledger.prefix_cache = null;
+    model_ledger.mtp = null;
+
+    var cfg_other = ModelConfig{ .model_type = "mimo_v2", .num_hidden_layers = 0 };
+    var model_other: model_registry_mod.LoadedModel = undefined;
+    model_other.config = &cfg_other;
+    model_other.handle = null;
+    model_other.prefix_cache = null;
+    model_other.mtp = null;
+
+    const Probe = struct {
+        fn numbers(_: *const ModelConfig, _: usize, _: u32, _: trunk.KVQuantConfig, _: bool, _: bool) MemoryBill {
+            return .{ .needed = 4 * gb, .available = 6 * gb, .held = 4 * gb };
+        }
+    };
+    const saved = scheduler_mod.prefill_admission_numbers;
+    scheduler_mod.prefill_admission_numbers = Probe.numbers;
+    defer scheduler_mod.prefill_admission_numbers = saved;
+
+    var prompt = [_]u32{1};
+    var slot_a = kvCapSlot(&model_ledger, &prompt, 0, 0);
+    slot_a.ledger = .{ .reach = 4 * gb };
+    slot_a.admitted_held = 4 * gb;
+
+    var cand_same = kvCapSlot(&model_ledger, &prompt, 0, 0);
+    var cand_other = kvCapSlot(&model_other, &prompt, 0, 0);
+
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
+    defer sch.prefilling.deinit(a);
+
+    try sch.prefilling.append(a, &slot_a);
+    try sch.pending.append(a, &cand_same);
+    // Same-ledger candidate needs 4 GB out of 6 GB remaining on `l`: must admit, not double-count slot A's 4 GB.
+    try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
+
+    // Unreserved prefilling slot (ledger == null) on the same ledger is not yet in `roomAfter(.parked)`, so it still counts.
+    slot_a.ledger = null;
+    try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
+    slot_a.ledger = .{ .reach = 4 * gb };
+
+    // Candidate on a different non-ledger model reads live GPU RAM (6 GB), so slot A's unallocated 4 GB still counts against it.
+    sch.pending.clearRetainingCapacity();
+    try sch.pending.append(a, &cand_other);
+    try testing.expectEqual(@as(usize, 0), memoryAdmitCount(&sch, &.{0}));
 }

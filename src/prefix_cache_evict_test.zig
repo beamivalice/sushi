@@ -831,7 +831,7 @@ test "evictLruToAdmit: oldest first, never the entry THIS request restored, and 
     var moe_off: usize = 0;
     const hit = try hc.lookupAndRestore(&live_b, &moe_off, null, s, &toks_b, false, 0, null, null);
     try testing.expect(hit.full_match);
-    try testing.expect(hc.last_restored_used != null);
+    try testing.expect(hc.last_restored_entry_id != 0);
 
     const Never = struct {
         fn call(ctx: ?*anyopaque) bool {
@@ -905,7 +905,7 @@ test "a trivial share of a whole session is a LIEN, and the admission pass gets 
     try t.expectEqual(@as(usize, 0), hit.matched);
     try t.expect(!hit.full_match);
     try t.expectEqual(@as(usize, 0), moe_off);
-    try t.expect(hc.last_restored_used == null);
+    try t.expect(hc.last_restored_entry_id == 0);
     try t.expectEqual(@as(usize, 0), slot_cache.step);
 
     // ...so the admission pass reclaims it, and reclaims real bytes.
@@ -950,7 +950,7 @@ test "a PROPORTIONATE share still restores, and is still protected" {
     var moe_off: usize = 0;
     const hit = try hc.lookupAndRestore(&slot_cache, &moe_off, null, s, &warm, false, 0, null, null);
     try t.expectEqual(@as(usize, 2048), hit.matched);
-    try t.expect(hc.last_restored_used != null);
+    try t.expect(hc.last_restored_entry_id != 0);
 
     const Never = struct {
         fn call(ctx: ?*anyopaque) bool {
@@ -1031,7 +1031,7 @@ test "a 0-token outcome is not a restore: no LRU bump, no protection, and the en
 
     // ...therefore nothing to protect, nothing to promote, and nothing
     // checked out to another slot.
-    try t.expect(hc.last_restored_used == null);
+    try t.expect(hc.last_restored_entry_id == 0);
     try t.expectEqual(used_before, hc.entries.items[hybrid_idx].last_used);
     try t.expect(hc.entries.items[hybrid_idx].checkout == null);
 
@@ -1166,7 +1166,7 @@ test "the lien weighs the share a restore DELIVERS, not the one it matched" {
     try t.expectEqual(@as(usize, 0), hit.matched);
     try t.expectEqual(@as(usize, 0), moe_off);
     try t.expectEqual(@as(usize, 0), slot_cache.step);
-    try t.expect(hc.last_restored_used == null);
+    try t.expect(hc.last_restored_entry_id == 0);
     try t.expectEqual(used_before, hc.entries.items[0].last_used);
 
     // ...and the admission pass gets real bytes back for it.
@@ -1616,7 +1616,7 @@ test "a one-token prompt that hits its own entry prefills cold: a restore leaves
     try testing.expectEqual(@as(usize, 0), res.matched);
     try testing.expectEqual(@as(usize, 0), moe_off);
     try testing.expectEqual(@as(usize, 0), slot.step);
-    try testing.expect(hc.last_restored_used == null);
+    try testing.expect(hc.last_restored_entry_id == 0);
 }
 
 test "restore by move ON DEMAND: a share that does not fit is taken over, off SSD-first" {
@@ -2555,4 +2555,96 @@ test "HotPrefixCache: admission's release takes sessions least recently used fir
     try testing.expectEqual(2 * each, hc.releaseSessions(3 * each, &.{ 100, 101, 102, 9 }, false, "test"));
     try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
     try testing.expectEqual(@as(u64, 0), hc.releaseSessions(each, &.{}, false, "test"));
+}
+
+test "interleaved prefills: a second restore bumping last_used does not break evictLruToAdmit, checkoutRestored, or dropLastRestored" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    pc.restore_move_override = true;
+    defer pc.restore_move_override = null;
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    var toks_a: [600]u32 = undefined;
+    for (&toks_a, 0..) |*t, i| t.* = @intCast(i + 1);
+    var toks_b: [600]u32 = undefined;
+    for (&toks_b, 0..) |*t, i| t.* = @intCast(i + 100_001);
+
+    inline for (.{ &toks_a, &toks_b }) |toks| {
+        var c = try KVCache.init(testing.allocator, 1);
+        defer c.deinit();
+        try testFillCache(&c, s, 1, toks.len);
+        for (c.entries) |*e| {
+            if (e.keys.array.ctx != null) _ = mlx.mlx_array_eval(e.keys.array);
+            if (e.values.array.ctx != null) _ = mlx.mlx_array_eval(e.values.array);
+        }
+        _ = try hc.commit(&c, toks, false);
+    }
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    const id_a = hc.entries.items[0].id;
+    try testing.expect(id_a != 0);
+
+    // Interleaved prefiller 1 restores shared entry A and saves its Restored record.
+    var slot1 = try KVCache.init(testing.allocator, 1);
+    defer slot1.deinit();
+    var off1: usize = 0;
+    const hit1 = try hc.lookupAndRestore(&slot1, &off1, null, s, &toks_a, false, 0, null, null);
+    try testing.expect(hit1.matched > 0);
+    const saved1 = hc.lastRestored();
+
+    // Interleaved prefiller 2 restores the same shared entry A, bumping A.last_used.
+    var slot2 = try KVCache.init(testing.allocator, 1);
+    defer slot2.deinit();
+    var off2: usize = 0;
+    const hit2 = try hc.lookupAndRestore(&slot2, &off2, null, s, &toks_a, false, 0, null, null);
+    try testing.expect(hit2.matched > 0);
+
+    // Prefiller 1 restores its saved record and runs eviction: A must stay protected despite its bumped last_used!
+    hc.setLastRestored(saved1);
+    const Never = struct {
+        fn call(_: ?*anyopaque) bool {
+            return false;
+        }
+    };
+    const rep = hc.evictLruToAdmit(toks_a.len, null, Never.call, true);
+    try testing.expectEqual(@as(usize, 1), rep.entries);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(id_a, hc.entries.items[0].id);
+
+    // Prefiller 1's checkoutRestored must still locate A by entry_id despite the bumped last_used.
+    hc.setLastRestored(saved1);
+    try testing.expect(hc.checkoutRestored(0x101, false));
+    hc.releaseCheckout(0x101, "test");
+
+    // Prefiller 1's dropLastRestored must still locate and drop A by entry_id despite the bumped last_used.
+    hc.setLastRestored(saved1);
+    try testing.expect(hc.dropLastRestored());
+    try testing.expectEqual(@as(usize, 0), hc.entryCount());
+
+    // Two interleaved prefillers holding DISTINCT shared entries A and B plus an unrelated entry C:
+    // evictLruToAdmitProtecting must evict only C and protect both A and B.
+    var toks_c: [600]u32 = undefined;
+    for (&toks_c, 0..) |*t, i| t.* = @intCast(i + 200_001);
+    inline for (.{ &toks_a, &toks_b, &toks_c }) |toks| {
+        var c = try KVCache.init(testing.allocator, 1);
+        defer c.deinit();
+        try testFillCache(&c, s, 1, toks.len);
+        for (c.entries) |*e| {
+            if (e.keys.array.ctx != null) _ = mlx.mlx_array_eval(e.keys.array);
+            if (e.values.array.ctx != null) _ = mlx.mlx_array_eval(e.values.array);
+        }
+        _ = try hc.commit(&c, toks, false);
+    }
+    try testing.expectEqual(@as(usize, 3), hc.entryCount());
+    const id_a2 = hc.entries.items[0].id;
+    const id_b2 = hc.entries.items[1].id;
+    const id_c2 = hc.entries.items[2].id;
+    const rep2 = hc.evictLruToAdmitProtecting(toks_a.len, null, Never.call, &.{ id_a2, id_b2 });
+    try testing.expectEqual(@as(usize, 1), rep2.entries);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    for (hc.entries.items) |e| {
+        try testing.expect(e.id != id_c2);
+        try testing.expect(e.id == id_a2 or e.id == id_b2);
+    }
 }

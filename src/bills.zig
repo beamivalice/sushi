@@ -1710,6 +1710,13 @@ pub fn refuseStaticChunkBeforePlans(config: *const model_mod.ModelConfig, room: 
     return error.PrefillChunkDoesNotFit;
 }
 
+/// Fixes, with the load's chunk, the widest chunk a prefill runs beside a decoding request
+/// (`sched_policy.interleaveChunkAt`): within `chunk`, so the chunk's bill and its warm cover it.
+pub fn fixInterleaveChunk(config: *model_mod.ModelConfig, chunk: u32) u32 {
+    config.interleave_prefill_chunk = @import("sched_policy.zig").interleaveChunkAt(arch_config.interleaveChunk(config), cooler_side.onEngine(config), chunk);
+    return config.interleave_prefill_chunk;
+}
+
 /// Fixes a static-bill load's prefill chunk once, before its warm (D4): every prefill then runs chunks of it, and
 /// nothing re-sizes it. `ledger` is the load's (`static_bill.open`): the chunk is chosen on it, and a static-bill load
 /// with none (it does not warm) is refused by name. 0 for a load off the static bill.
@@ -1733,7 +1740,12 @@ pub fn fixStaticPrefillChunk(config: *model_mod.ModelConfig, ledger: ?LedgerChoi
         .chunk => |c| {
             config.static_prefill_chunk = c;
             config.pinned_prefill_chunk = c;
-            log.info("[prefill] chunk {d} fixed at load (min {d}, max {d}{s})\n", .{ c, b.min, b.max, if (!b.max_given) ", the default; --prefill-chunk-max sets it" else "" });
+            const beside = fixInterleaveChunk(config, c);
+            const max_note = if (!b.max_given) ", the default; --prefill-chunk-max sets it" else "";
+            if (beside != 0 and beside < c)
+                log.info("[prefill] chunk {d} fixed at load (min {d}, max {d}{s}), {d} beside a decoding request\n", .{ c, b.min, b.max, max_note, beside })
+            else
+                log.info("[prefill] chunk {d} fixed at load (min {d}, max {d}{s})\n", .{ c, b.min, b.max, max_note });
             return c;
         },
         .refused => |r| {
@@ -1867,6 +1879,8 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         if (b.raised_by_min) log.info("[prefill] the given prefill chunk min {d} is above the model's default max {d}: the max is {d}\n", .{ b.min, settings_resolve.defaultChunkMax(config), b.max });
         var buf: [256]u8 = undefined;
         if (prefillChunkLoadLine(&buf, config, config.pinned_prefill_chunk, b.max)) |line| log.info("{s}", .{line});
+        const beside = fixInterleaveChunk(config, config.pinned_prefill_chunk);
+        if (beside != 0 and beside < config.pinned_prefill_chunk) log.info("[prefill] a chunk beside a decoding request runs {d} rows\n", .{beside});
     }
     return config.pinned_prefill_chunk;
 }

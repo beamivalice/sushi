@@ -341,7 +341,9 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
     is stable, since off a long-context trunk every key ties), `batchedKvKeepCount`, `groupKeepCount`;
   - admission order: `admitPendingTick` (single-flight FIFO), `headExclusiveFor`, `holdsAdmission`;
   - the slot's end: `finishState`/`errorLands` (a slot ends once), `joinsTick`, `cancelOpen`;
-  - the arithmetic: `runOwedDecodeTicks` and the decode-share budget, `gpuWarm*`, `idleEvictTickMs`.
+  - the loop's pick: `pickPrefill` (which prefill runs the next unit), `DecodeShare` (what the streams decoding are
+    owed after a prefill unit), `interleaveChunkAt` (the width a chunk runs at beside them), `EpochClock`;
+  - the arithmetic: the decode-share budget, `gpuWarm*`, `idleEvictTickMs`.
   - **The GLM KV-scheme rule** has one list in the arch's flags (`glm5_flags.kvQuantRequestRefusal`): the request check,
     the submit-time `checkKvQuant`, the load refusal and `applyModelSettings` read it. The settings page reads the
     same rule as `glm5_flags.kv_quant_choices` through `Fit.kv_choices` (empty = every width); a test pins the list
@@ -393,23 +395,61 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   models on MLX run first inside a turn of MLX's, then the Cooler's inside a turn of the engine's, each in their
   order; with no Cooler model loaded the tick is one, as before. Slot cleanup, an orphaned image array's free and the
   GPU warm tick take the turn of the model they serve ([engine-own-forward](engine-own-forward.md#the-seam)).
-- A cold prefill YIELDS to decode ticks at chunk boundaries (`scheduler.interleaveDecodeTick`;
-  `SUSHI_PREFILL_INTERLEAVE=0` restores). Greedy byte-identical.
-- **A prefill is a resumable job** (`Generator.PrefillJob`): `init` reserves and plans, each `step` forwards one chunk
-  of the prefix and says `.more` or `.done`, `finish` forwards the final span and makes the Generator, and `deinit`
-  frees what the job still holds. `Generator.initWithOptions` is that loop run to its end; the hooks still run
-  inside a step.
-- **A media encode yields the same way after each image and each video frame group** (`EncodeSteps`): the boundary's
-  ticks run outside the encode's bill, and the slot's cancel flag stops it before the next step, freeing what it made.
-  A 60-frame 1080p video is 30 steps of about 4 s, where it held the thread 130 s. A request that arrives during the
-  encode still waits for the whole prefill: a yield ticks only streams already decoding.
-- `--prefill-decode-share S` (default 0.25) targets the fraction of wall time given
-  to existing decoders during another request's prefill. Values above 0.9 clamp; negative values and NaN refuse.
-  Zero preserves one decode tick per boundary; a nonzero share adds ticks until `chunk_ns*S/(1-S)` is spent or
-  decoders finish. `SUSHI_PREFILL_INTERLEAVE=0` disables the share.
-- **Chunk cap during decode interleaving** (`sched_policy.interleaveChunkCap`): while active decoders are waiting,
-  cold prefill chunks cap at `2048` rows so decoder inter-token latency stays bounded while preserving prefill
-  throughput. Hosted decode time is excluded from prefill compute time but remains part of request latency.
+<a id="the-loop"></a>
+- **The inference loop is flat: cleanup, admit, then one unit of work** (`scheduler.loopUnit`), and nothing it calls
+  calls back into it. A unit is a tick of the streams decoding, or one unit of one request's prefill
+  (`scheduler.SlotPrefill`): one chunk of its prefix (the first with its prefix-cache lookup and restore, the
+  admission pass and the plan; the last with the final span and the handover), or one step of its media encode. So
+  a slot that finished or was cancelled is culled, its KV and its hold released and its end point written, and a
+  waiting request admitted, between any two chunks of another request's prefill, where they waited for the whole
+  of it.
+  - **Several requests prefill at once, a unit at a time.** The next unit goes to the prefill with the fewest units
+    left, each unit it waited through counting one off, ties to the earliest arrival (`sched_policy.pickPrefill`): a
+    short turn is not behind a long prompt, and a prefill with n units left runs after at most n units of others.
+    Units are counted at the interleave width. A request its client left runs first, its connection not kept
+    waiting for the streams' ticks either; then one that has not started (`scheduler.pickPrefillSlot`). A request's
+    tokens do not depend on what ran between its units (the contract test `requests that arrive while a long one
+    prefills`), where a load's bytes do not follow the chunk width.
+  - **A request takes its memory in its first unit, and admission waits for it.** The ledger lines, the reserved rows
+    and the restore are that unit's, so no request is admitted while an admitted one has not started, and the caps
+    and the memory sum count a prefilling request with the decoding ones (`slot_admission.memoryAdmitCount`,
+    `heldExclusive`): what its bill holds, less what is resident.
+  - **Nothing of another request runs between a request's restore and its first rows**: the prefix cache's record of
+    the last restore is per model. A media request's encode steps do come between, so its `SlotPrefill` keeps the
+    record and puts it back (`HotPrefixCache.setLastRestored`) before the plan or a QSA-gap retry reads it.
+  - **A unit that fails leaves the prefill as before its first unit** (`SlotPrefill.reset`, called by name: an
+    `errdefer` does not run for an error that leaves a block as a value). The QSA-gap retry depends on it.
+  - **A prefill is a resumable job** (`Generator.PrefillJob`): `init` reserves and plans, each `step(cap)` forwards
+    one chunk of the prefix and says `.more` or `.done`, `finish` forwards the final span and makes the Generator,
+    and `deinit` frees what the job still holds. A step calls nobody: its owner prices the next chunk's width right
+    before the step (`repriceWidth` then `confirmWiden`), once whatever ran since the last chunk (ticks, other
+    prefills' rows) has allocated, and passes the cap. `Generator.initWithOptions` is that loop run to its end at
+    the admitted width, and `scheduler.runPrefill` is one request's prefill run whole with the loop's ticks between
+    its units (harnesses).
+  - **A media encode is a cursor too** (`vision_queue.MediaEncode`, `EncodeRun`): a step is one image or one frame
+    group of a video, inside the encode's bill phase; between two steps the thread is the loop's, and the slot's
+    cancel flag stops the encode before the next step, freeing what it made. A 60-frame 1080p video is 30 steps of
+    about 4 s, where it held the thread 130 s.
+  - **`--prefill-decode-share S`** (default 0.25) is the fraction of wall time the streams decoding get while
+    another request prefills (`sched_policy.DecodeShare`). After each prefill unit they tick once at any share, then
+    until their time reaches `unit*S/(1-S)` or none is left. Values above 0.9 clamp; negative values and NaN refuse.
+    A unit may leave GPU work in flight, which the first tick after it waits out: the part of that tick past two clean
+    ticks is counted as the unit's, in the budget and in the two requests' `prefill_ns`/`decode_ns`, so the loop
+    synchronizes nothing to split them. `SUSHI_PREFILL_INTERLEAVE=0` runs a prefill that started to its end
+    before another, at its own width, with one tick of the streams after each (the cleanup and the admission still
+    run between its units).
+  - **The interleave width is fixed at load** (`ModelConfig.interleave_prefill_chunk`, `bills.fixInterleaveChunk`): a
+    chunk beside a decoding request is capped at the arch's `Facts.interleave_chunk` on Sushi Cooler, never above the
+    chunk the load fixed, so it is inside that chunk's bill and the served warm runs one chunk of exactly that width
+    (`cooler_warm.besideChunk`). The `[prefill]` load line names it. It is one fact per arch, 2048 on Qwen, DeepSeek
+    and Hy4-Flash: DeepSeek's is measured ([dsv41-arch](dsv41-arch.md#interleave-width)), Qwen's and Hy4-Flash's are
+    the width they ran before it was a fact. Never sized in flight: a width the load did not run is a late pipeline
+    and an unbilled shape. A prefill with no stream decoding keeps its own width.
+  - **One epoch says which clock intervals are a request's own** (`Scheduler.work_epoch`, `sched_policy.EpochClock`):
+    the loop moves it whenever it ran something that is no request's decode (a prefill unit, a cleanup, a cull's
+    commit, a load), each tick hands it to its requests (`Generator.enterEpoch`), and a decode clock read across a
+    move has no sample; the round after a move is a transition. The serial cell's clock, the round clock and the
+    planner's publish gap are such clocks, so no site resets one by hand, and a new clock cannot miss a reset.
 - **Serial ≠ exclusive**: only a slot driving a module-owned decode state is exclusive (`slotExclusiveDecode`);
   qwen4's state is read-only shared and batches freely. The batched-decode gate reads DISPATCH, not ARMED flags
   (`slotTicksRegular` asks `specTickMode`). A batched decode guard that only runs at N=1 pins nothing:
@@ -420,8 +460,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `2 * top_k` slots per layer (`dsv41_config.streamedRowsCap`, `hy4_plan.streamedRowsCap`) batch concurrently up to
   `min(hw_max, slots / top_k)` rows so each tick fits in the cache without intra-tick eviction; tighter streamed
   budgets stay exclusive. The boot line and `/props batching.reason` (`ok` vs `exclusive`) say which.
-- **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `decoding` plus
-  `cleanup_queue`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
+- **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `prefilling`,
+  `decoding` and `cleanup_queue`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
   request prefill while the slot still owns the stream (`GlmStreamRequestBusy`).
 - **A cancelled slot commits at the cull when its state is not the slot's own** (`commitsAtCull`: GLM's native request,
   DeepSeek's live record), and its cleanup drain skips the commit (`committed_at_cull`). The cull drops the slot from
@@ -586,7 +626,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   DeepSeek-V4.1's template reads `content` as a string, so `ChatConfig.image_placeholder` renders each image's atom at
   its offset instead, and `placeMedia` expands it to the image's whole span (`dsv41_vision.spanRows`: aligner rows,
   newlines, start and end), not a merged-grid count.
-- **The tower runs after the prefix restore, on the inference thread** (`encodeMediaAfterRestore`, `DeferredMedia`):
+- **The tower runs after the prefix restore, on the inference thread** (`vision_queue.MediaEncode`, `DeferredMedia`):
   a leading block whose every placeholder row sits inside the restored prefix is not encoded (its KV is restored),
   the encode and its bill (`visionEncodeBill`) cover the blocks after it, and a block the restore cuts through is
   encoded whole. The slot's splice offset is the placeholder rows in the prefix less the rows skipped.
@@ -596,11 +636,11 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   19.8 MB of patches on DeepSeek-V4.1. The media key is unchanged, a hash of the decoded pixels: `keyMedia` decodes
   `decode_workers` (8) images at a time on that many threads (`ImageDecodeWindow`), feeds each to the chain and frees
   it, so keying holds at most 8 decoded images, and a file that will not decode is a 400 naming its place there.
-  `encodeMediaAfterRestore` decodes again, only the images it encodes, through the same window, freeing each after
+  `MediaEncode` decodes again, only the images it encodes, through the same window, freeing each after
   its tower call; an image its restored prefix holds is decoded once, for its key. Qwen, MiMo and GLM take the same
   path; Gemma's fixed square and `x-mlx-pixels` decode on the connection thread. The `Multimodal: encoded N of M` line gives decode and
   encode ms (a failed encode logs `Multimodal: the encode of ... failed after N ms` instead), and the encode counts in
-  the request's prefill time, less the decode ticks its yields hosted.
+  the request's prefill time; the loop's ticks between its steps do not.
 - **Media refusals are named**: an undecodable image is a 400 naming `messages[i]`/`input[i]` and the reason
   (`imageRejectReason`), an `input_audio` part a 400 unless the model encodes audio (`RequestMedia.accepts_audio`),
   more than `chat.MAX_REQUEST_IMAGES` (1024) a 400 with both counts, a prompt the media pushes past the context a 400

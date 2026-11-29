@@ -1579,7 +1579,7 @@ test "the tail-merge gate reads the ARCH, not the installed hook (serve installs
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
-    // `serve` installs `prefill_chunk_adapt` unconditionally, so `chunk_width_hook != null` is
+    // `serve` installs `prefill_chunk_adapt` unconditionally, so `InitOptions.width_priced` is
     // true on every arch and reading it as the gate put the scaled bound back everywhere. This
     // builds the slot state the way `serve` does and asserts the two answers differ.
     const t = std.testing;

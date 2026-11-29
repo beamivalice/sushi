@@ -459,15 +459,6 @@ pub fn specTickMode(
 }
 
 pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
-/// Cooler prefill chunk cap while active decoders are interleaving: halves 4k/8k chunks to 2048 so worst-case
-/// inter-token stall stays ~1 s without doubling MoE expert-weight reads during prefill. Solo prefills keep full chunk.
-pub const INTERLEAVE_CHUNK_CAP_STATIC: usize = 2048;
-pub const INTERLEAVE_CHUNK_CAP_DYNAMIC: usize = 2048;
-
-pub fn interleaveChunkCap(has_decoders: bool, on_engine: bool, static_chunk: usize) usize {
-    if (!has_decoders or !on_engine) return 0;
-    return if (static_chunk != 0) INTERLEAVE_CHUNK_CAP_STATIC else INTERLEAVE_CHUNK_CAP_DYNAMIC;
-}
 
 pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
     const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
@@ -481,19 +472,115 @@ pub fn decodeShareBudgetNs(chunk_ns: u64, share: f32) u64 {
     if (budget >= @as(f64, @floatFromInt(std.math.maxInt(u64)))) return std.math.maxInt(u64);
     return @intFromFloat(budget);
 }
-pub const OwedTicks = struct { ticks: u32, spent_ns: u64 };
-pub fn runOwedDecodeTicks(share: f32, chunk_ns: u64, first_ns: u64, ctx: *anyopaque, tick: *const fn (*anyopaque) u64) OwedTicks {
-    var result = OwedTicks{ .ticks = 1, .spent_ns = first_ns };
-    if (first_ns == 0) return result;
-    const budget = decodeShareBudgetNs(chunk_ns, share);
-    while (result.spent_ns < budget) {
-        const ns = tick(ctx);
-        if (ns == 0) break;
-        result.ticks +|= 1;
-        result.spent_ns +|= ns;
+
+/// What the loop owes the decoding streams after a prefill unit: one tick at any share, then ticks until their time
+/// reaches `unit * S / (1 - S)`. A unit may leave GPU work in flight, which the first tick after it waits out: the part
+/// of that tick past `TAIL_TICKS` clean ticks is the unit's, so no synchronize is needed to split the two.
+pub const DecodeShare = struct {
+    unit_ns: u64 = 0,
+    spent_ns: u64 = 0,
+    /// Ticks since the unit; null when no unit is being paid for.
+    ticks: ?u32 = null,
+    /// The last tick that did not follow a unit directly; 0 until one ran.
+    clean_tick_ns: u64 = 0,
+
+    pub const TAIL_TICKS = 2;
+
+    pub fn prefillRan(self: *DecodeShare, unit_ns: u64) void {
+        self.unit_ns = unit_ns;
+        self.spent_ns = 0;
+        self.ticks = 0;
     }
-    return result;
+
+    /// Counts a decode tick. Returns the part of it that was the unit's (0 for a clean tick).
+    pub fn decodeRan(self: *DecodeShare, tick_ns: u64) u64 {
+        const n = self.ticks orelse {
+            self.clean_tick_ns = tick_ns;
+            return 0;
+        };
+        self.ticks = n +| 1;
+        if (n > 0) {
+            self.clean_tick_ns = tick_ns;
+            self.spent_ns +|= tick_ns;
+            return 0;
+        }
+        const own = if (self.clean_tick_ns == 0) tick_ns else @min(tick_ns, TAIL_TICKS *| self.clean_tick_ns);
+        self.spent_ns = own;
+        self.unit_ns +|= tick_ns - own;
+        return tick_ns - own;
+    }
+
+    /// Whether the decoding streams tick before the next prefill unit.
+    pub fn owed(self: DecodeShare, share: f32) bool {
+        const n = self.ticks orelse return false;
+        return n == 0 or self.spent_ns < decodeShareBudgetNs(self.unit_ns, share);
+    }
+};
+
+/// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk: the arch's width where
+/// the load is on Sushi Cooler, never above the chunk the load prices and warms, so no request runs a width the load
+/// did not. 0 = a chunk keeps its width.
+pub fn interleaveChunkAt(arch_width: u32, on_engine: bool, chunk: u32) u32 {
+    if (!on_engine or arch_width == 0) return 0;
+    return if (chunk == 0) arch_width else @min(arch_width, chunk);
 }
+
+/// The chunk width the pick counts a prefill's units at before its load pinned one.
+pub const UNPINNED_PICK_WIDTH: usize = 2048;
+
+/// One request's prefill as the loop's pick sees it.
+pub const PrefillCand = struct {
+    /// Units its prefill has left (chunks at its width, and what comes before them).
+    remaining: u32,
+    /// Units of other prefills that ran while it waited, since it last ran.
+    passed: u32,
+    /// Admission order: the lower arrived first.
+    arrival: u64,
+};
+
+/// Which prefill runs the next unit: the fewest remaining, each unit it waited through counting one off, ties to the
+/// earliest arrival. A prefill with n units left runs after at most n units of others. Null when there is none.
+pub fn pickPrefill(cands: []const PrefillCand) ?usize {
+    var best: ?usize = null;
+    for (cands, 0..) |c, i| {
+        const b = cands[best orelse {
+            best = i;
+            continue;
+        }];
+        const key = c.remaining -| c.passed;
+        const best_key = b.remaining -| b.passed;
+        if (key < best_key or (key == best_key and c.arrival < b.arrival)) best = i;
+    }
+    return best;
+}
+
+/// A wall clock over one request's own decode work. The loop moves its epoch whenever it ran anything else, and a lap
+/// across that move has no sample: no site resets a clock by hand.
+pub const EpochClock = struct {
+    at_ns: u64 = 0,
+    epoch: u64 = 0,
+    running: bool = false,
+
+    /// The time since the clock last started, null when it is stopped or the epoch moved since.
+    pub fn read(self: EpochClock, now_ns: u64, epoch: u64) ?u64 {
+        if (!self.running or self.epoch != epoch or now_ns < self.at_ns) return null;
+        return now_ns - self.at_ns;
+    }
+
+    pub fn start(self: *EpochClock, now_ns: u64, epoch: u64) void {
+        self.* = .{ .at_ns = now_ns, .epoch = epoch, .running = true };
+    }
+
+    /// `read`, then `start`.
+    pub fn lap(self: *EpochClock, now_ns: u64, epoch: u64) ?u64 {
+        defer self.start(now_ns, epoch);
+        return self.read(now_ns, epoch);
+    }
+
+    pub fn stop(self: *EpochClock) void {
+        self.running = false;
+    }
+};
 
 /// Shorter than the idle time after which the state is gone.
 pub const GPU_WARM_TICK_NS: u64 = 500 * std.time.ns_per_ms;
@@ -1122,60 +1209,113 @@ test "decode share: the budget is chunk * S / (1 - S), zero when off" {
     try testing.expectApproxEqAbs(@as(f64, 400 * ms * 3 / 7), @as(f64, @floatFromInt(decodeShareBudgetNs(400 * ms, 0.3))), 1e4);
 }
 
-const FakeDecodeTicks = struct {
-    left: u32,
-    ns: u64,
-    calls: u32 = 0,
-    fn tick(ctx: *anyopaque) u64 {
-        const f: *FakeDecodeTicks = @ptrCast(@alignCast(ctx));
-        f.calls += 1;
-        if (f.left == 0) return 0;
-        f.left -= 1;
-        return f.ns;
-    }
-};
-
-test "decode share: ticks to the budget, keeps one tick at zero, stops when decoders run out" {
+test "decode share: after a prefill unit the streams tick once at any share, then to the unit's budget" {
     const ms = std.time.ns_per_ms;
-    // S=0.5 on a 400 ms chunk with 8 ms ticks: 50 ticks, 400 ms of decode.
-    var full = FakeDecodeTicks{ .left = 1000, .ns = 8 * ms };
-    const r = runOwedDecodeTicks(0.5, 400 * ms, 8 * ms, &full, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 50), r.ticks);
-    try testing.expectEqual(@as(u64, 400 * ms), r.spent_ns);
-    // Share zero retains sushi's single boundary tick.
-    for ([_]u64{ 100, 300, 2300, 8000 }) |c| {
-        var legacy = FakeDecodeTicks{ .left = 1000, .ns = 8 * ms };
-        const l = runOwedDecodeTicks(0, c * ms, 8 * ms, &legacy, FakeDecodeTicks.tick);
-        try testing.expectEqual(@as(u32, 1), l.ticks);
+    // Nothing is owed before a prefill unit ran.
+    var share: DecodeShare = .{};
+    try testing.expect(!share.owed(0.5));
+    // S=0.5 on a 400 ms unit with 8 ms ticks: 50 ticks, 400 ms of decode.
+    share.prefillRan(400 * ms);
+    var ticks: u32 = 0;
+    while (share.owed(0.5)) : (ticks += 1) try testing.expectEqual(@as(u64, 0), share.decodeRan(8 * ms));
+    try testing.expectEqual(@as(u32, 50), ticks);
+    try testing.expectEqual(@as(u64, 400 * ms), share.spent_ns);
+    // Share zero keeps the one tick of the boundary, whatever the unit took.
+    for ([_]u64{ 100, 300, 2300, 8000 }) |unit| {
+        share.prefillRan(unit * ms);
+        try testing.expect(share.owed(0));
+        _ = share.decodeRan(8 * ms);
+        try testing.expect(!share.owed(0));
     }
-    // The decoders finish after 3 more ticks: the 4th call returns 0 and the loop stops.
-    var dry = FakeDecodeTicks{ .left = 3, .ns = 8 * ms };
-    const d = runOwedDecodeTicks(0.5, 400 * ms, 8 * ms, &dry, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 4), d.ticks);
-    try testing.expectEqual(@as(u32, 4), dry.calls);
-    try testing.expectEqual(@as(u64, 32 * ms), d.spent_ns);
-    // Nobody decoding at the boundary: the first tick measured 0, no more are tried.
-    var none = FakeDecodeTicks{ .left = 1000, .ns = 8 * ms };
-    const n = runOwedDecodeTicks(0.5, 2300 * ms, 0, &none, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 1), n.ticks);
-    try testing.expectEqual(@as(u32, 0), none.calls);
+    // 0.25 owes a third of the unit's time.
+    share.prefillRan(3000 * ms);
+    ticks = 0;
+    while (share.owed(0.25)) : (ticks += 1) _ = share.decodeRan(10 * ms);
+    try testing.expectEqual(@as(u32, 100), ticks);
 }
 
-test "decode share: 0.25 owes a third of the chunk time in ticks" {
+test "decode share: a first tick that waited out the unit's GPU work gives that wait to the unit" {
     const ms = std.time.ns_per_ms;
-    var f = FakeDecodeTicks{ .left = 1000, .ns = 10 * ms };
-    const r = runOwedDecodeTicks(0.25, 3000 * ms, 10 * ms, &f, FakeDecodeTicks.tick);
-    try testing.expectEqual(@as(u32, 100), r.ticks);
-    try testing.expectEqual(@as(u64, 1000 * ms), r.spent_ns);
+    var share: DecodeShare = .{};
+    // No clean tick measured yet: the first tick is all decode.
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRan(900 * ms));
+    try testing.expect(!share.owed(0.5));
+    // A clean 10 ms tick is known: a 910 ms first tick is 20 ms of decode and 890 ms of the unit, which the budget
+    // then counts, so the streams are not starved by a wait they did not cause.
+    share = .{};
+    try testing.expectEqual(@as(u64, 0), share.decodeRan(10 * ms));
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 890 * ms), share.decodeRan(910 * ms));
+    try testing.expectEqual(@as(u64, 990 * ms), share.unit_ns);
+    try testing.expectEqual(@as(u64, 20 * ms), share.spent_ns);
+    try testing.expect(share.owed(0.5));
+    // A first tick within twice a clean one is a tick: nothing moves to the unit.
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRan(19 * ms));
+    try testing.expectEqual(@as(u64, 100 * ms), share.unit_ns);
 }
 
-test "interleaveChunkCap: solo prefills and off-engine loads stay uncapped; co-tenant Cooler prefills cap static and dynamic widths" {
-    try testing.expectEqual(@as(usize, 0), interleaveChunkCap(false, true, 0));
-    try testing.expectEqual(@as(usize, 0), interleaveChunkCap(false, true, 4096));
-    try testing.expectEqual(@as(usize, 0), interleaveChunkCap(true, false, 0));
-    try testing.expectEqual(@as(usize, 0), interleaveChunkCap(true, false, 4096));
-    try testing.expectEqual(INTERLEAVE_CHUNK_CAP_DYNAMIC, interleaveChunkCap(true, true, 0));
-    try testing.expectEqual(INTERLEAVE_CHUNK_CAP_STATIC, interleaveChunkCap(true, true, 4096));
+test "interleave chunk: the arch's width on Cooler, never above the load's chunk; none off the engine" {
+    try testing.expectEqual(@as(u32, 2048), interleaveChunkAt(2048, true, 4096));
+    try testing.expectEqual(@as(u32, 2048), interleaveChunkAt(2048, true, 8192));
+    // A load whose chunk is narrower runs that chunk: nothing wider than what it billed and warmed.
+    try testing.expectEqual(@as(u32, 512), interleaveChunkAt(2048, true, 512));
+    try testing.expectEqual(@as(u32, 2048), interleaveChunkAt(2048, true, 0));
+    try testing.expectEqual(@as(u32, 0), interleaveChunkAt(2048, false, 4096));
+    try testing.expectEqual(@as(u32, 0), interleaveChunkAt(0, true, 4096));
+}
+
+test "prefill pick: the fewest units left runs first, a wait counts one off, ties go to the earliest arrival" {
+    try testing.expectEqual(@as(?usize, null), pickPrefill(&.{}));
+    // A turn of 2 chunks that arrived behind a 13-chunk prefill runs first.
+    try testing.expectEqual(@as(?usize, 1), pickPrefill(&.{
+        .{ .remaining = 13, .passed = 0, .arrival = 1 },
+        .{ .remaining = 2, .passed = 0, .arrival = 2 },
+    }));
+    // Equal keys: the earlier arrival.
+    try testing.expectEqual(@as(?usize, 0), pickPrefill(&.{
+        .{ .remaining = 3, .passed = 0, .arrival = 4 },
+        .{ .remaining = 3, .passed = 0, .arrival = 9 },
+    }));
+    try testing.expectEqual(@as(?usize, 1), pickPrefill(&.{
+        .{ .remaining = 3, .passed = 0, .arrival = 9 },
+        .{ .remaining = 5, .passed = 2, .arrival = 4 },
+    }));
+    // A wait longer than the units left saturates: it never outranks an earlier arrival at zero.
+    try testing.expectEqual(@as(?usize, 0), pickPrefill(&.{
+        .{ .remaining = 1, .passed = 1, .arrival = 1 },
+        .{ .remaining = 2, .passed = 7, .arrival = 2 },
+    }));
+}
+
+test "prefill pick: a long prefill behind a stream of one-unit turns waits at most its own unit count" {
+    // The long prefill has 5 units; a one-unit turn arrives after every unit served. At 4 pass-overs it ties and is the
+    // earlier arrival.
+    var long: PrefillCand = .{ .remaining = 5, .passed = 0, .arrival = 0 };
+    var waited: u32 = 0;
+    var arrival: u64 = 1;
+    while (true) : (arrival += 1) {
+        const picked = pickPrefill(&.{ long, .{ .remaining = 1, .passed = 0, .arrival = arrival } }).?;
+        if (picked == 0) break;
+        long.passed += 1;
+        waited += 1;
+        try testing.expect(waited <= 5);
+    }
+    try testing.expectEqual(@as(u32, 4), waited);
+}
+
+test "epoch clock: a lap has a sample only inside one epoch" {
+    var c: EpochClock = .{};
+    // Stopped: no sample, and the lap starts it.
+    try testing.expectEqual(@as(?u64, null), c.lap(100, 7));
+    try testing.expectEqual(@as(?u64, 40), c.lap(140, 7));
+    try testing.expectEqual(@as(?u64, 25), c.read(165, 7));
+    // The loop ran something else: the interval is no one's sample, and the clock restarts in the new epoch.
+    try testing.expectEqual(@as(?u64, null), c.lap(900, 8));
+    try testing.expectEqual(@as(?u64, 5), c.lap(905, 8));
+    c.stop();
+    try testing.expectEqual(@as(?u64, null), c.read(910, 8));
 }
 
 test "takeFront moves the taken items to the front in their order and keeps every item" {

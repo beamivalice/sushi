@@ -789,7 +789,9 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   alone, its prefill evicts or refuses it by name. Every surface and arch bills here (`checkAttentionMemory`).
 - **An admitted request keeps its unallocated cache growth promised across ticks** (`Slot.growth_commit`, the bill's
   `commit`, released as the slot's resident cache reaches it): a later admission subtracts every live slot's
-  outstanding share from its headroom. Native GLM MLA grows row by row, so two short-prompt requests with large output
+  outstanding share from its headroom. A request still prefilling owes more, its prefill's peak too: what its bill
+  holds (`Slot.admitted_held`) less what is resident, since admission runs between its chunks
+  ([the loop](server-lifecycle.md#the-loop)). Native GLM MLA grows row by row, so two short-prompt requests with large output
   limits otherwise both admit and together outgrow the box; a DFlash2 request reserves its capacity after prefill and
   owes nothing. A Qwen request commits its whole cache and state at their allocated capacity (`bills.cacheCommitBytes`,
   the 256-row step and, on Sushi Cooler, the pool's size class), priced at the width the request is admitted and

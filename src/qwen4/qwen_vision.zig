@@ -2175,7 +2175,7 @@ test "qwen vision: a channels-last patch embedding is held once, flattened, and 
     try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(of).?[0..n], mlx.mlx_array_data_uint8(ol).?[0..n]);
 }
 
-test "qwen vision: a video the scheduler encodes a frame group a step, yielding between, gives forwardVideo's bytes" {
+test "qwen vision: a video the scheduler encodes a frame group a step gives forwardVideo's bytes" {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     const vision_queue = @import("../vision_queue.zig");
@@ -2200,13 +2200,6 @@ test "qwen vision: a video the scheduler encodes a frame group a step, yielding 
     defer _ = mlx.mlx_array_free(whole);
     try mlx.check(mlx.mlx_array_eval(whole));
 
-    const Count = struct {
-        fn call(ctx: *anyopaque) u64 {
-            const n: *usize = @ptrCast(@alignCast(ctx));
-            n.* += 1;
-            return 0;
-        }
-    };
     var sch = @import("../scheduler.zig").Scheduler.initForTest(std.testing.io, a);
     sch.io = std.testing.io;
     sch.allocator = a;
@@ -2214,10 +2207,12 @@ test "qwen vision: a video the scheduler encodes a frame group a step, yielding 
     model.config = &cfg;
     model.handle = null;
     model.vision_encoder = &enc;
-    var yields: usize = 0;
+    var steps: usize = 1;
     const videos = [_]vision_queue.VisionVideoPixels{.{ .pixels = std.mem.sliceAsBytes(px), .grid_t = grid_t, .grid_h = 4, .grid_w = 4 }};
-    var req = vision_queue.VisionEncodeRequest{ .model = &model, .images = &.{}, .videos = &videos, .allocator = a, .steps = .{ .yield = .{ .ctx = &yields, .call = Count.call } } };
-    vision_queue.runVisionEncode(&sch, &req);
+    var req = vision_queue.VisionEncodeRequest{ .model = &model, .images = &.{}, .videos = &videos, .allocator = a };
+    var run = vision_queue.EncodeRun.begin(&sch, &req);
+    defer run.end();
+    while (run.step() == .more) steps += 1;
     if (req.error_name) |name| {
         defer a.free(name);
         std.debug.print("qwen vision: the stepped encode failed: {s}\n", .{name});
@@ -2226,7 +2221,7 @@ test "qwen vision: a video the scheduler encodes a frame group a step, yielding 
     const stepped = req.result.?;
     defer _ = mlx.mlx_array_free(stepped);
     try mlx.check(mlx.mlx_array_eval(stepped));
-    try std.testing.expectEqual(@as(usize, grid_t), yields);
+    try std.testing.expectEqual(@as(usize, grid_t), steps);
     try std.testing.expectEqual(@as(usize, grid_t * 4), req.n_video_tokens);
     try std.testing.expectEqualSlices(c_int, mlx.getShape(whole), mlx.getShape(stepped));
     const n = mlx.mlx_array_size(whole) * mlx.mlx_array_itemsize(whole);

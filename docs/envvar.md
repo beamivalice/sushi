@@ -96,7 +96,7 @@ Log, trace or dump output, off by default, and the knobs a correctness test need
 | `SUSHI_EXL3_GEMM_WIN`, `SUSHI_EXL3_WIN_ALIGN` | `exl3/expert_exl3_kernels.zig` | prefill GEMM window rows (default 32) and `0` unaligns it; the window-geometry parity tests drive both | once | yes: engine-exl3-experts |
 | `SUSHI_MTP_COST_TABLE` | `mtp_policy.zig:223` | `0` uses the prior only, no measured round costs; `tests/test_mtp_equivalence.sh` needs it for a seeded sampled byte comparison | once | yes: engine-mtp, tests/CLAUDE |
 | `SUSHI_MTP_HEAD_PERSIST` | `generate.zig:413` | default on: Qwen4 MTP head history rides the prefix cache; `0` turns it off (kill switch; no script boots it) | once | no |
-| `SUSHI_PREFILL_INTERLEAVE` | `scheduler.zig:2991` | default on: a cold prefill yields to decode streams; `0` disables it (kill switch; no script boots it) | once | yes: server-lifecycle |
+| `SUSHI_PREFILL_INTERLEAVE` | `scheduler.zig:3960` | default on: decode streams tick between another request's prefill units; `0` runs a prefill that started to its end before another, one tick of the streams after each (kill switch; no script boots it) | once | yes: server-lifecycle |
 | `SUSHI_QSA_NAX` | `qwen4_qsa_gather.zig:356, 432` | `0` runs the stock QSA arm instead of the NAX path (dev A/B lever; `tests/qwen4/test_qsa_nax_prefill.py` runs the default NAX arm) | once | no |
 | `SUSHI_VISION_CHUNKED` | `prefill_plan.zig:329` | `0` restores the whole-prompt vision prefill and its full-width bill; `tests/test_vision_chunked_prefill.sh` boots both arms | once | yes: tests/CLAUDE |
 

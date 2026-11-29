@@ -2060,7 +2060,7 @@ test "qsa arm tally is owned by the request: two ForwardCtx owners never mix" {
     // the seam that logs it (the Generator's own ForwardCtx), never to the
     // shared Trunk. qwen4 text slots batch-decode on ONE Trunk
     // (`forwardMoeBatchedDecode`) and a cold prefill interleaves with other
-    // slots' decode ticks (`scheduler.interleaveDecodeTick`), so a
+    // slots' decode ticks (`scheduler.decodeTick`), so a
     // Trunk-level counter printed the union of every concurrent slot
     // since the last reset and left the next finisher a near-empty tally — a
     // short chat claimed `qsa=verify_gather` while the 40k chat later logged

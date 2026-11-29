@@ -127,6 +127,9 @@ pub const Facts = struct {
     exclusive_decode_of: ?*const fn (*const model.ModelConfig) bool = null,
     reads_yarn: bool = false,
     ssd_first_capable: bool = false,
+    /// The widest prefill chunk beside a decoding request on Sushi Cooler (`ModelConfig.interleave_prefill_chunk`):
+    /// one chunk is how long those streams wait. One fact per arch, never sized in flight. 0 = a chunk keeps its width.
+    interleave_chunk: u32 = 0,
 };
 
 /// The config data only `name`'s arch reads, parsed once with the config: its `OwnConfig`, or an empty struct where the
@@ -176,6 +179,11 @@ pub fn exclusiveDecode(config: *const model.ModelConfig) bool {
 /// it is not, or the config is unclaimed.
 pub fn staticChunkMax(config: *const model.ModelConfig) u32 {
     return if (facts(config)) |f| f.static_chunk_max else 0;
+}
+
+/// The arch's `Facts.interleave_chunk`; 0 for an unclaimed config.
+pub fn interleaveChunk(config: *const model.ModelConfig) u32 {
+    return if (facts(config)) |f| f.interleave_chunk else 0;
 }
 
 /// The widest chunk a static-bill load of the config's arch fixes when no bound names its max.

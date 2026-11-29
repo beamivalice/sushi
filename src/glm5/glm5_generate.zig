@@ -852,12 +852,12 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
     for (next[290..], 0..) |*t, i| t.* = @intCast((i * 3 + 1) % 4);
     const greedy = SamplingParams{ .temperature = 0.0 };
     var dummy: u8 = 0;
-    const hook: Generator.ChunkWidthHook = .{ .ctx = &dummy, .call = GlmStepDown.call, .confirm = GlmStepDown.confirm };
-    const opts: Generator.InitOptions = .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = 64, .adaptive_chunk_width = true, .chunk_width_hook = hook, .ssm_checkpoint_stride = 64, .ssm_checkpoint_max = 16 };
+    const pricing: Generator.WidthPricing = .{ .ctx = &dummy, .call = GlmStepDown.call, .confirm = GlmStepDown.confirm };
+    const opts: Generator.InitOptions = .{ .skip_lazy_preforward = true, .pinned_prefill_chunk = 64, .adaptive_chunk_width = true, .ssm_checkpoint_stride = 64, .ssm_checkpoint_max = 16 };
 
     var turn = try Trunk.init(testing.io, a, cfg, &weights);
     defer turn.deinit();
-    var gen = try Generator.initWithOptions(testing.io, a, &turn, &tok, &first, 2, greedy, &.{}, opts);
+    var gen = try Generator.initPricingWidth(testing.io, a, &turn, &tok, &first, 2, greedy, &.{}, opts, pricing);
     defer gen.deinit(a);
     var at: [5]usize = undefined;
     for (gen.ssm_checkpoints.items, 0..) |cp, i| at[i] = cp.pos;
@@ -868,7 +868,7 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
 
     var cold_xfm = try Trunk.init(testing.io, a, cfg, &weights);
     defer cold_xfm.deinit();
-    var cold = try Generator.initWithOptions(testing.io, a, &cold_xfm, &tok, &next, 2, greedy, &.{}, opts);
+    var cold = try Generator.initPricingWidth(testing.io, a, &cold_xfm, &tok, &next, 2, greedy, &.{}, opts, pricing);
     defer cold.deinit(a);
 
     var warm_xfm = try Trunk.init(testing.io, a, cfg, &weights);
@@ -879,7 +879,7 @@ test "GLM checkpoints stay on the grid when a request steps its chunk down, and 
     warm_opts.ssm_checkpoint_pos_offset = 192;
     // The width in force at 192 in the cold run.
     warm_opts.pinned_prefill_chunk = 32;
-    var warm = try Generator.initWithOptions(testing.io, a, &warm_xfm, &tok, next[192..], 2, greedy, &.{}, warm_opts);
+    var warm = try Generator.initPricingWidth(testing.io, a, &warm_xfm, &tok, next[192..], 2, greedy, &.{}, warm_opts, pricing);
     defer warm.deinit(a);
     try glm5_prefix.expectSameLogicalState(glm5_state.ownRequestOf(&cold_xfm).?, glm5_state.ownRequestOf(&warm_xfm).?);
     try testing.expectEqual(cold.next_token_id, warm.next_token_id);

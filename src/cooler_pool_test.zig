@@ -28,7 +28,6 @@ const fixtureChosen = contract.fixtureChosen;
 const greedy = contract.greedy;
 const qwenTinyServed = contract.qwenTinyServed;
 const selection = contract.selection;
-const serialWith = contract.serialWith;
 const servedOn = contract.servedOn;
 const servedRows = contract.servedRows;
 
@@ -1485,7 +1484,7 @@ test "cooler contract: a DeepSeek request's row stores are made at its last row 
             for (prompt, 0..) |*t, i| t.* = ids[i % ids.len];
             const Log = BoundaryLog(D);
             var log: Log = .{ .xfm = ld.xfm };
-            var got = try serialWith(&ld, prompt, 1, .{ .temperature = 0.0 }, .{ .pinned_prefill_chunk = 64, .chunk_width_hook = .{ .ctx = &log, .call = Log.call, .confirm = Log.confirm } });
+            var got = try contract.serialPricingWidth(&ld, prompt, 1, .{ .temperature = 0.0 }, .{ .pinned_prefill_chunk = 64 }, .{ .ctx = &log, .call = Log.call, .confirm = Log.confirm });
             got.deinit(a);
             if (log.failed) |e| return e;
             const end = try D.rowStores(ld.xfm);

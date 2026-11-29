@@ -735,6 +735,10 @@ pub fn serial(ld: *Load, ids: []const u32, n: u32, sampling: SamplingParams) !st
 
 /// `serial` with the generator's options, as a served request's own.
 pub fn serialWith(ld: *Load, ids: []const u32, n: u32, sampling: SamplingParams, options: Generator.InitOptions) !std.ArrayList(u32) {
+    return serialPricingWidth(ld, ids, n, sampling, options, null);
+}
+
+pub fn serialPricingWidth(ld: *Load, ids: []const u32, n: u32, sampling: SamplingParams, options: Generator.InitOptions, pricing: ?Generator.WidthPricing) !std.ArrayList(u32) {
     const a = testing.allocator;
     const turn = arch_handle.turnFor(ld.h, &ld.config);
     defer turn.end();
@@ -743,7 +747,7 @@ pub fn serialWith(ld: *Load, ids: []const u32, n: u32, sampling: SamplingParams,
     var tok = Tokenizer.initEmpty(a);
     defer tok.deinit();
     try xfm.resetCache();
-    var gen = try Generator.initWithOptions(io, a, xfm, &tok, ids, n, sampling, &.{}, options);
+    var gen = try Generator.initPricingWidth(io, a, xfm, &tok, ids, n, sampling, &.{}, options, pricing);
     defer gen.deinit(a);
     var got: std.ArrayList(u32) = .empty;
     errdefer got.deinit(a);
@@ -1143,7 +1147,7 @@ pub fn servedRows(sv: *Served, prompts: [2][]const u32, n: u32, mtp: bool, out: 
 }
 
 /// Requests through one scheduler as the inference loop runs them, with the loop's own failure and cleanup steps: all
-/// submitted at once and prefilled in turn (a second one after a tick of the first, as `interleaveDecodeTick` runs),
+/// submitted at once and prefilled in turn (a second one after a tick of the first, as the loop pays one between two prefills),
 /// then joined in each decode tick; a client that leaves is completed and drained at its tick.
 pub const MixedTick = struct {
     pub const scheduler = Served.scheduler;
