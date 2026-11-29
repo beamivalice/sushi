@@ -2466,7 +2466,6 @@ fn attentionDecodeFused(sc: *Scope, m: *const Model, st: *State, li: usize, h: A
     const qout_ip: A = if (use_ip) blk: {
         const core = @import("../tensor/core.zig");
         const qt = try core.freshOut(mlx.mlx_array_dtype(h), &.{ ci(L), sh_in.cols[1] });
-        errdefer core.release(qt);
         break :blk try sc.keep(core.handle(qt));
     } else none;
     const kr: exl3.project_rows.KvRing = .{
@@ -2482,14 +2481,10 @@ fn attentionDecodeFused(sc: *Scope, m: *const Model, st: *State, li: usize, h: A
     };
     const qr_ring = try exl3.linear.linearSharedNormedRing(sc.s, h, sh_in, qa.dec, .{ .rows = sc.rows }, norm, kr) orelse return null;
     const qr = if (qr_ring.in_place) qout_ip else sc.keep(qr_ring.q) catch |e| {
-        _ = mlx.mlx_array_free(qr_ring.q);
         _ = mlx.mlx_array_free(qr_ring.ring);
         return e;
     };
-    const next_ring = if (qr_ring.in_place) none else sc.keep(qr_ring.ring) catch |e| {
-        _ = mlx.mlx_array_free(qr_ring.ring);
-        return e;
-    };
+    const next_ring = if (qr_ring.in_place) none else try sc.keep(qr_ring.ring);
     const q = if (try exl3.linear.linearRope(sc.s, qr, qb.p, qb.dec, .{ .rows = sc.rows }, .{ .freqs = rope, .pos = pos, .hd = ci(hd), .rd = ci(rd) })) |q_flat|
         try sc.reshape(try sc.keep(q_flat), &.{ ci(L), ci(c.heads), ci(hd) })
     else blk: {
@@ -2885,7 +2880,7 @@ fn dsparkAttention(sc: *Scope, m: *const Model, li: usize, h: A, ds: DsKeys, p0:
     const qr = in[0];
     try tapInput(m, li, .q_lora, qr);
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
-    const can_nax = ds.pos.ctx == null and ds.band.ctx == null and m.tap == null and m.trace == null and
+    const can_nax = m.attn_nax and ds.pos.ctx == null and ds.band.ctx == null and m.tap == null and m.trace == null and
         fusedOn(sc, m) and mlx.engine.isStream(sc.s) and c.rope_dim > 0 and
         m.act == .bfloat16 and mlx.mlx_array_dtype(ds.keys) == .bfloat16 and
         kernels.attnDecodeNaxFits(c.heads, hd, m.act, m.act, false, 0) and kernels.attnEpilogueFits(c.heads, hd, c.o_groups) and kernels.kvRowFits(hd);
@@ -4573,6 +4568,7 @@ fn restoreRows(r: *Rows, buf: A, sbuf: A, want: usize, s: S, on_engine: bool) !v
 /// Makes the request's state the restore point `slots` at position `n`, over the first `n` of the request's
 /// token ids (the Engram history). A failure leaves the state reset.
 pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) !void {
+    try pipeDrain(m);
     if (slots.len != slotCount(m) or ids.len < n) return error.Dsv41CheckpointMismatch;
     const s = stateStream(m);
     const owned = if (m.onEngine()) mlx.engine.widePhase() else null;
@@ -4595,7 +4591,7 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
             try ls.win.writeAll(a[0], s);
             ls.win.dt = mlx.mlx_array_dtype(a[0]);
             const r = m.ratio(li);
-            if (r > 1) {
+            if (m.cfg.isKvSource(li) and r > 1) {
                 if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
                 if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
                 ls.pend_kv = none;
@@ -4633,6 +4629,7 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
 
 /// Readies the request's state for `DiskTier.restorePointInto` at `pos` tokens (`dsv41_store.emptyForRestore`), zero pool asks.
 pub fn restoreBegin(m: *Model, pos: usize) !void {
+    try pipeDrain(m);
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
     const st = try ensureState(m);
     try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dspark != null, true, m.serves_rows, pos, stateStream(m));
@@ -4678,6 +4675,7 @@ fn billedRows(ratio: usize, prompt_len: usize) usize {
 /// `n / ratio`, because rows are append-only. Checked whole before anything changes; the caller guarantees the first `n`
 /// of `ids` are the tokens the state was built from.
 pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) !void {
+    try pipeDrain(m);
     const st = if ((try liveSlot(m)).*) |*st| st else return error.Dsv41NoLiveState;
     if (st.verify != null or slots.len != slotCount(m) or ids.len < n or st.n < n) return error.Dsv41CheckpointMismatch;
     if (m.hash != null and st.hist.items.len < n) return error.Dsv41CheckpointMismatch;
@@ -4699,7 +4697,7 @@ pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32)
             try ls.win.writeAll(a[0], s);
             ls.win.dt = mlx.mlx_array_dtype(a[0]);
             const r = m.ratio(li);
-            if (r > 1) {
+            if (m.cfg.isKvSource(li) and r > 1) {
                 if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
                 if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
                 ls.pend_kv = none;
@@ -4904,6 +4902,8 @@ pub fn beginPassWith(m: *Model, st: *State, ids: []const u32, p0: usize, span: u
     const c = &m.cfg;
     const L = ids.len;
 
+    const hist0 = st.hist.items.len;
+    errdefer st.hist.shrinkRetainingCapacity(hist0);
     var rows: []u32 = &.{};
     errdefer gpa.free(rows);
     if (m.hash) |*hs| {
@@ -5079,7 +5079,7 @@ const Undo = struct {
     fn take(c: *const Config, st: *State, li: usize, rows: usize, s: S) !Undo {
         const ls = &st.layers[li];
         const v = if (st.verify) |*vv| vv else null;
-        if (st.spec_undo.win.cap > 0) {
+        if (st.spec_undo.win.cap > 0 and st.spec_undo.win.cap == ls.win.cap) {
             var su = &st.spec_undo;
             const win_saved = rows > 1;
             if (win_saved) try su.win.writeAll(ls.win.buf.array, s);
@@ -5154,11 +5154,11 @@ const Undo = struct {
             const su = &self.st.spec_undo;
             if (self.win_saved) try ls.win.writeAll(su.win.buf.array, self.s);
             if (self.ratio > 1) {
-                try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, su.pend_kv_buf.?, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
-                try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, su.pend_gate_buf.?, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
+                if (su.pend_kv_buf) |pkv| try restoreFixedView(&ls.pend_kv, &ls.pend_kv_buf, pkv, self.pend_kv_rows, self.ratio - 1, self.head_dim, self.s);
+                if (su.pend_gate_buf) |pg| try restoreFixedView(&ls.pend_gate, &ls.pend_gate_buf, pg, self.pend_gate_rows, self.ratio - 1, self.head_dim, self.s);
                 if (self.st.verify) |*v| {
-                    try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], su.verify_kv_buf.?, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
-                    try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], su.verify_gate_buf.?, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                    if (su.verify_kv_buf) |vkv| try restoreFixedView(&v.pend_kv[self.li], &self.st.verify_pend_kv[self.li], vkv, self.verify_kv_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
+                    if (su.verify_gate_buf) |vg| try restoreFixedView(&v.pend_gate[self.li], &self.st.verify_pend_gate[self.li], vg, self.verify_gate_rows, self.ratio - 1 + cfg_mod.ring_slack, self.head_dim, self.s);
                 }
             }
             return;
@@ -5297,6 +5297,8 @@ fn replaceWithFixed(dst: *A, buf: *?A, cap: c_int, s: S) !void {
 }
 
 fn adoptFixedStream(m: *const Model, x_turn: *u1, cpre_turn: *u1, x: *A, cpre: *A, new_x: A, new_cpre: A, s: S) !void {
+    defer _ = mlx.mlx_array_free(new_x);
+    defer _ = mlx.mlx_array_free(new_cpre);
     const pf = m.pass_fixed.?;
     const nx_slot = x_turn.* ^ 1;
     const nc_slot = cpre_turn.* ^ 1;
@@ -5305,8 +5307,6 @@ fn adoptFixedStream(m: *const Model, x_turn: *u1, cpre_turn: *u1, x: *A, cpre: *
     const fc = try store_mod.storeFixed(&pf.cpre[nc_slot], new_cpre, pf.cpre_cap, s);
     freeHandle(x);
     freeHandle(cpre);
-    _ = mlx.mlx_array_free(new_x);
-    _ = mlx.mlx_array_free(new_cpre);
     x.* = fx;
     cpre.* = fc;
     x_turn.* = nx_slot;
@@ -5358,10 +5358,10 @@ fn settleLast(m: *Model, p: *Pass) !bool {
     defer settle_site = .settle;
     const exact = try settleRecord(m, &u) orelse return false;
     if (m.activePassFixed()) |pf| if (p.ids.len <= NARROW_ROWS) {
+        defer _ = mlx.mlx_array_free(exact);
         const nxt = p.x_turn ^ 1;
         const fx = try store_mod.storeFixed(&pf.x[nxt], exact, pf.x_cap, stateStream(m));
         freeHandle(&p.x);
-        _ = mlx.mlx_array_free(exact);
         p.x = fx;
         p.x_turn = nxt;
         return true;
@@ -5388,8 +5388,10 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     try buildLayer(m, p, li);
     if (prior == null) return;
     const u = &prior.?;
-    const exact = try settleRecord(m, u);
-    if (exact == null) return;
+    var exact = try settleRecord(m, u) orelse return;
+    errdefer if (exact.ctx != null) {
+        _ = mlx.mlx_array_free(exact);
+    };
     if (p.unresolved) |*next| next.deinit();
     p.unresolved = null;
     try undo.?.restore();
@@ -5399,9 +5401,12 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     if (m.activePassFixed() != null and p.ids.len <= NARROW_ROWS) {
         p.x = none;
         p.cpre = none;
-        try adoptFixedStream(m, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, exact.?, handle(u.pre), stateStream(m));
+        const ex_take = exact;
+        exact = none;
+        try adoptFixedStream(m, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, ex_take, handle(u.pre), stateStream(m));
     } else {
-        p.x = exact.?;
+        p.x = exact;
+        exact = none;
         p.cpre = handle(u.pre);
     }
     // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
@@ -5720,6 +5725,7 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
     const gpa = m.gpa;
     errdefer m.dropAhead();
     transient_peak.begin();
+    defer transient_peak.end(.decode, total_rows, null);
     const passes = try gpa.alloc(Pass, n);
     defer gpa.free(passes);
     var begun: usize = 0;
@@ -5753,7 +5759,6 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         } else {
             try waitHead(m, out, total_rows);
         }
-        transient_peak.end(.decode, total_rows, null);
         return sc.out(out);
     }
     try rows.split(m, passes);
@@ -5767,7 +5772,6 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         h.* = try finishPass(m, p, if (p.ids.len > 1) .all else .last);
         made += 1;
     }
-    transient_peak.end(.decode, total_rows, null);
     var sc = m.scope();
     defer sc.deinit();
     const out = sc.out(try sc.concat(heads, 0));
@@ -5981,10 +5985,10 @@ fn settleLastRows(m: *Model, rows: *JoinedRows) !bool {
     defer settle_site = .settle;
     const exact = try settleRecord(m, &u) orelse return false;
     if (m.pass_fixed) |pf| {
+        defer _ = mlx.mlx_array_free(exact);
         const nxt = rows.x_turn ^ 1;
         const fx = try store_mod.storeFixed(&pf.x[nxt], exact, pf.x_cap, stateStream(m));
         freeHandle(&rows.x);
-        _ = mlx.mlx_array_free(exact);
         rows.x = fx;
         rows.x_turn = nxt;
         return true;
@@ -6015,17 +6019,22 @@ fn passLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Joine
     try buildLayerRows(m, ps, joined, li, rows);
     if (prior == null) return;
     const u = &prior.?;
-    const exact = try settleRecord(m, u);
-    if (exact == null) return;
+    var exact = try settleRecord(m, u) orelse return;
+    errdefer if (exact.ctx != null) {
+        _ = mlx.mlx_array_free(exact);
+    };
     if (rows.unresolved) |*next| next.deinit();
     rows.unresolved = null;
     for (undos[0..n_undo]) |*un| try un.restore();
     for (ps) |*p| p.sh.clearUnpackedAll();
     rows.deinitArrays();
     if (m.pass_fixed != null and total_rows <= NARROW_ROWS) {
-        try adoptFixedStream(m, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, exact.?, handle(u.pre), stateStream(m));
+        const ex_take = exact;
+        exact = none;
+        try adoptFixedStream(m, &rows.x_turn, &rows.cpre_turn, &rows.x, &rows.pre, ex_take, handle(u.pre), stateStream(m));
     } else {
-        rows.x = exact.?;
+        rows.x = exact;
+        exact = none;
         rows.pre = handle(u.pre);
     }
     // Release the prior layer's unresolved views before rebuilding `li` so both `pf.unres` slots stay sole.
@@ -6119,6 +6128,8 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
     transient_peak.begin();
     defer transient_peak.end(.decode, 1, null);
     try flushMain(m, st);
+    const hist0 = st.hist.items.len;
+    errdefer st.hist.shrinkRetainingCapacity(hist0);
     var pass: Pass = .{ .st = st, .ids = host, .p0 = st.n, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
     defer pass.deinit(m.gpa);
     {
@@ -6126,6 +6137,7 @@ pub fn extendLazy(m: *Model, id: A, host: *[1]u32) !A {
         defer sc.deinit();
         pass.x, pass.cpre = try startStreams(&sc, m, try m.embed.rows(&sc, try sc.reshape(id, &.{1}), m.act), 1);
     }
+    try adoptInitialPassFixed(m, &pass);
     try passLayer(m, &pass, 0);
     try mlx.check(mlx.mlx_array_eval(id));
     host[0] = (mlx.mlx_array_data_uint32(id) orelse return error.InvalidDsv41Input)[0];
@@ -6378,10 +6390,16 @@ const Commit = enum { wait, lazy };
 fn commitMain(sc: *Scope, m: *Model, st: *State, rows: A, p0: usize, how: Commit) !void {
     const ds = &m.dspark.?;
     const c = &m.cfg;
-    const n = dim(rows, 0);
-    const main_x = try sc.rms(try ds.main_proj.apply(sc, rows), ds.main_norm, c.eps);
+    const total = dim(rows, 0);
+    // Stage rings have capacity `c.window`: keep only the trailing `c.window` rows when `total > c.window`, avoiding
+    // both redundant projection work and concurrent write-write races into aliased ring slots.
+    const drop = if (total > c.window) total - c.window else 0;
+    const tail = if (drop > 0) try sc.slice(rows, 0, drop, total) else rows;
+    const n = total - drop;
+    const base_p0 = p0 + drop;
+    const main_x = try sc.rms(try ds.main_proj.apply(sc, tail), ds.main_norm, c.eps);
     if (m.trace) |t| try t.put("ds_mainx", .{}, main_x);
-    const pos = try posArray(sc, p0, n, 1);
+    const pos = try posArray(sc, base_p0, n, 1);
     const fus = fusedOn(sc, m) and kernels.kvRowFits(c.head_dim);
     for (st.ds, 0..) |*ring, si| {
         const ly = &m.layers[c.layers + si];
@@ -6391,7 +6409,7 @@ fn commitMain(sc: *Scope, m: *Model, st: *State, rows: A, p0: usize, how: Commit
         {
             continue;
         }
-        try ring.write(try windowRow(sc, m, ly, kv_proj, m.rope_plain.freqs, pos), p0, sc.s);
+        try ring.write(try windowRow(sc, m, ly, kv_proj, m.rope_plain.freqs, pos), base_p0, sc.s);
     }
     st.main_lazy = how == .lazy and !mlx.engine.isStream(sc.s);
     if (how == .lazy) return;
@@ -6741,28 +6759,38 @@ pub fn draftBatch(
     }
 }
 
+fn initVerify(gpa: std.mem.Allocator, st: *const State, nl: usize, rows: usize) !Verify {
+    const comp_used = try gpa.alloc(usize, nl);
+    errdefer gpa.free(comp_used);
+    const idx_used = try gpa.alloc(usize, nl);
+    errdefer gpa.free(idx_used);
+    const pend_kv = try gpa.alloc(A, nl);
+    errdefer gpa.free(pend_kv);
+    const pend_gate = try gpa.alloc(A, nl);
+    errdefer gpa.free(pend_gate);
+    for (st.layers, 0..) |*ls, li| {
+        comp_used[li] = if (ls.comp) |r| r.used else 0;
+        idx_used[li] = if (ls.idx_k) |r| r.used else 0;
+        pend_kv[li] = none;
+        pend_gate[li] = none;
+    }
+    return .{
+        .n0 = st.n,
+        .rows = rows,
+        .comp_used = comp_used,
+        .idx_used = idx_used,
+        .pend_kv = pend_kv,
+        .pend_gate = pend_gate,
+    };
+}
+
 /// Opens a verify snapshot on `req`'s state before a grouped multi-row `extendRows` (no-op when `rows == 1`).
 pub fn beginVerifyReq(m: *Model, req: *Request, rows: usize) !void {
     const st = &(req.state orelse return error.Dsv41NoLiveState);
     if (st.verify != null) return error.Dsv41VerifyOpen;
     if (rows <= 1) return;
-    if (rows > cfg_mod.ring_slack) return error.Dsv41VerifyTooWide;
-    const nl = m.cfg.layers;
-    var v: Verify = .{
-        .n0 = st.n,
-        .rows = rows,
-        .comp_used = try m.gpa.alloc(usize, nl),
-        .idx_used = try m.gpa.alloc(usize, nl),
-        .pend_kv = try m.gpa.alloc(A, nl),
-        .pend_gate = try m.gpa.alloc(A, nl),
-    };
-    for (st.layers, 0..) |*ls, li| {
-        v.comp_used[li] = if (ls.comp) |r| r.used else 0;
-        v.idx_used[li] = if (ls.idx_k) |r| r.used else 0;
-        v.pend_kv[li] = none;
-        v.pend_gate[li] = none;
-    }
-    st.verify = v;
+    if (rows > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1)) return error.Dsv41VerifyTooWide;
+    st.verify = try initVerify(m.gpa, st, m.cfg.layers, rows);
 }
 
 /// Aborts an open verify snapshot on `req` (on error before `finishVerifyJoined`).
@@ -6770,10 +6798,69 @@ pub fn dropVerifyReq(req: *Request) void {
     if (req.state) |*st| st.dropVerify();
 }
 
+/// Rolls back any state mutations written by a failed grouped verify pass back to `v.n0`, then drops the verify
+/// snapshot. Falls back to resetting the request's state if pending-group restoration fails.
+pub fn abortVerifyReq(m: *Model, req: *Request) void {
+    const st = &(req.state orelse return);
+    defer st.dropVerify();
+    const v = &(st.verify orelse return);
+    const restorePending = struct {
+        fn run(mdl: *Model, state: *State, ver: *const Verify) !void {
+            var sc = mdl.scope();
+            defer sc.deinit();
+            const c = &mdl.cfg;
+            const end = ver.n0;
+            for (state.layers, 0..) |*ls, li| {
+                const r = mdl.ratio(li);
+                if (r == 0) continue;
+                if (ls.comp) |*rows| rows.used = ver.comp_used[li];
+                if (ls.idx_k) |*rows| rows.used = ver.idx_used[li];
+                if (r > 1 and ver.pend_kv[li].ctx != null) {
+                    const hi = end % r;
+                    const tail: [2]mlx.mlx_array = if (hi > 0) .{ try sc.slice(ver.pend_kv[li], 0, 0, hi), try sc.slice(ver.pend_gate[li], 0, 0, hi) } else .{ none, none };
+                    if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
+                    if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
+                    ls.pend_kv = none;
+                    ls.pend_gate = none;
+                    if (hi > 0) {
+                        if (mdl.onEngine()) {
+                            try store_mod.writeFixed(&ls.pend_kv_buf, tail[0], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                            try store_mod.writeFixed(&ls.pend_gate_buf, tail[1], &.{ ci(r - 1), ci(c.head_dim) }, sc.s);
+                            ls.pend_kv = try store_mod.headRows(ls.pend_kv_buf.?, hi, sc.s);
+                            ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, hi, sc.s) catch |e| {
+                                _ = mlx.mlx_array_free(ls.pend_kv);
+                                ls.pend_kv = none;
+                                return e;
+                            };
+                        } else {
+                            ls.pend_kv = sc.out(tail[0]);
+                            ls.pend_gate = sc.out(tail[1]);
+                        }
+                    }
+                }
+            }
+            state.n = end;
+            if (state.hist.items.len > end) state.hist.shrinkRetainingCapacity(end);
+        }
+    }.run;
+    restorePending(m, st, v) catch {
+        const lent = lend(m, req);
+        defer lent.end();
+        resetState(m);
+    };
+}
+
 /// Cuts back every request's open verify snapshot to `accepteds[i] + 1` rows in O(1), and joins all kept main-row
 /// commits into ONE `ds.main_proj` + stage `wkv` pass (reading the ~40 MB `ds.main_proj` once instead of N times).
 pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const usize) !void {
-    if (reqs.len != accepteds.len) return error.Dsv41RowsWidth;
+    if (reqs.len != accepteds.len or reqs.len > 16) return error.Dsv41RowsWidth;
+    for (reqs, accepteds) |req, accepted| {
+        const st = &(req.state orelse return error.Dsv41NoLiveState);
+        if (st.verify) |v| {
+            if (accepted + 1 > v.rows) return error.Dsv41VerifyTooWide;
+        } else if (accepted != 0) return error.Dsv41NoVerify;
+    }
+    defer for (reqs) |req| if (req.state) |*st| st.dropVerify();
     var sc = m.scope();
     defer sc.deinit();
     const c = &m.cfg;
@@ -6788,13 +6875,9 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
     var total_kept: usize = 0;
 
     for (reqs, accepteds) |req, accepted| {
-        const st = &(req.state orelse return error.Dsv41NoLiveState);
-        const v = &(st.verify orelse {
-            if (accepted != 0) return error.Dsv41NoVerify;
-            continue;
-        });
+        const st = &req.state.?;
+        const v = &(st.verify orelse continue);
         const keep = accepted + 1;
-        if (keep > v.rows) return error.Dsv41VerifyTooWide;
         const end = v.n0 + keep;
         if (keep < v.rows) {
             for (st.layers, 0..) |*ls, li| {
@@ -6840,7 +6923,6 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
             total_kept += keep;
         }
     }
-    defer for (reqs) |req| if (req.state) |*st| st.dropVerify();
 
     if (n_commit == 0) return;
     const ds = &(m.dspark orelse return);
@@ -6940,24 +7022,9 @@ pub fn verify(m: *Model, ids: []const u32) !A {
     defer armed.end();
     armed.lazyHead(true);
     if (ids.len == 1) return extend(m, ids, .all);
-    const nl = m.cfg.layers;
-    var v: Verify = .{
-        .n0 = st.n,
-        .rows = ids.len,
-        .comp_used = try m.gpa.alloc(usize, nl),
-        .idx_used = try m.gpa.alloc(usize, nl),
-        .pend_kv = try m.gpa.alloc(A, nl),
-        .pend_gate = try m.gpa.alloc(A, nl),
-    };
-    for (st.layers, 0..) |*ls, li| {
-        v.comp_used[li] = if (ls.comp) |r| r.used else 0;
-        v.idx_used[li] = if (ls.idx_k) |r| r.used else 0;
-        v.pend_kv[li] = none;
-        v.pend_gate[li] = none;
-    }
-    st.verify = v;
+    if (ids.len > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + ids.len - 1)) return error.Dsv41VerifyTooWide;
+    st.verify = try initVerify(m.gpa, st, m.cfg.layers, ids.len);
     errdefer st.dropVerify();
-    if (ids.len > cfg_mod.ring_slack) return error.Dsv41VerifyTooWide;
     return extend(m, ids, .all);
 }
 

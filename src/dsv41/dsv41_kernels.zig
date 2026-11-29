@@ -453,9 +453,9 @@ pub const Routes = struct {
 /// plus `bias` (`[1, E]` or `[L, E]`, f32), best first, an equal score to the lower expert; weighted by the unbiased
 /// score, normalized when `norm`, times `scale`. A row holds at least `k` finite biased scores.
 pub fn route(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32) !Routes {
-    if (k > ROUTE_MAX_K) return error.RouteTooWide;
     const L = dim(logits, 0);
     const E = dim(logits, 1);
+    if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
     const tg = (E + 31) / 32 * 32;
     var o: [2]A = undefined;
     try launch(sc, &route_def, &.{ logits, bias, try f32Const(sc, &.{scale}) }, &.{
@@ -472,9 +472,9 @@ pub const RouteSplit = struct { routes: Routes, split: HcSplit };
 
 /// `route` and `hcSplitZ(z)` in one launch.
 pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32, z: A, hc: usize, iters: usize, eps: A) !RouteSplit {
-    if (k > ROUTE_MAX_K) return error.RouteTooWide;
     const L = dim(logits, 0);
     const E = dim(logits, 1);
+    if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
     const tg = (E + 31) / 32 * 32;
     var o: [5]A = undefined;
     try launch(sc, &route_split_def, &.{ logits, bias, try f32Const(sc, &.{scale}), z, eps }, &.{
@@ -489,9 +489,9 @@ pub fn routeSplit(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f
 
 /// `routeSplit` that also gives each pick's slot in a resident layer's bank: `map` `[E]` int32, the slot of each expert.
 pub fn routeSplitSlots(sc: *Scope, logits: A, bias: A, k: usize, norm: bool, scale: f32, z: A, hc: usize, iters: usize, eps: A, map: A) !RouteSplit {
-    if (k > ROUTE_MAX_K) return error.RouteTooWide;
     const L = dim(logits, 0);
     const E = dim(logits, 1);
+    if (k == 0 or k > ROUTE_MAX_K or E == 0 or E > 1024 or k > E) return error.RouteTooWide;
     const tg = (E + 31) / 32 * 32;
     var o: [6]A = undefined;
     try launch(sc, &route_split_slots_def, &.{ logits, bias, try f32Const(sc, &.{scale}), z, eps, map }, &.{
@@ -795,6 +795,7 @@ pub fn ropeKvRing(sc: *Scope, q: A, kv: A, w: A, freqs: A, pos: A, rd: usize, ep
     const n = mlx.mlx_array_size(q);
     const L = dim(kv, 0);
     const D = dim(kv, 1);
+    if (cap == 0 or L > cap) return error.TensorShape;
     const dt = mlx.mlx_array_dtype(kv);
     const tg = ((D + 3) / 4 + 31) / 32 * 32;
     const qtgs = (n + tg - 1) / tg;
@@ -840,6 +841,7 @@ pub fn kvRowRingInPlace(sc: *Scope, kv: A, w: A, freqs: A, pos: A, rd: usize, ep
     if (!mlx.engine.isStream(sc.s)) return false;
     const L = dim(kv, 0);
     const D = dim(kv, 1);
+    if (cap == 0 or L > cap) return false;
     const dt = mlx.mlx_array_dtype(kv);
     if (mlx.mlx_array_dtype(ring) != dt) return false;
     const tg = ((D + 3) / 4 + 31) / 32 * 32;
@@ -862,6 +864,7 @@ pub fn ropeKvRingInPlace(sc: *Scope, q: A, kv: A, w: A, freqs: A, pos: A, H: usi
     if (rd == 0 or rd % 2 != 0) return false;
     const L = dim(kv, 0);
     const D = dim(kv, 1);
+    if (cap == 0 or L > cap) return false;
     const dt = mlx.mlx_array_dtype(kv);
     if (mlx.mlx_array_dtype(q) != dt or mlx.mlx_array_dtype(ring) != dt) return false;
     const tg = ((D + 3) / 4 + 31) / 32 * 32;
@@ -1300,7 +1303,7 @@ pub fn attnDecodeFits(d: usize) bool {
 /// Whether `attnDecode` can serve Q·K and P·V on the NAX matrix units (`HB = 16`, `NSG = 8`, `KT = 16`).
 pub fn attnDecodeNaxFits(h: usize, d: usize, q_dt: mlx.mlx_dtype, ring_dt: mlx.mlx_dtype, packed_comp: bool, pack_group: usize) bool {
     if (!nax_gate.verifyQmmNaxAvailable() or h == 0 or h % 16 != 0 or d == 0 or d % (8 * 32) != 0 or d > 512) return false;
-    if ((q_dt != .bfloat16 and q_dt != .float16) or q_dt != ring_dt) return false;
+    if (q_dt != .bfloat16 or q_dt != ring_dt) return false;
     if (packed_comp and (pack_group < 8 or pack_group % 8 != 0 or d % pack_group != 0)) return false;
     return true;
 }
@@ -1326,7 +1329,8 @@ pub fn attnDecode(sc: *Scope, a: DecodeArgs) !A {
     const L = dim(a.q, 0);
     const packed_comp = K > 0 and a.comp_scales.ctx != null;
     const use_nax = a.nax and mlx.engine.isStream(sc.s) and attnDecodeNaxFits(dim(a.q, 1), dim(a.q, 2), mlx.mlx_array_dtype(a.q), mlx.mlx_array_dtype(a.ring), packed_comp, a.pack_group);
-    var parts: [16]A = undefined;
+    const parts = try sc.a.alloc(A, L);
+    defer sc.a.free(parts);
     var np: usize = 0;
     var r0: usize = 0;
     while (r0 < L) {
@@ -1597,11 +1601,11 @@ const ATTN_FUSED_TAIL =
     \\    tmax = metal::max(tmax, v);
     \\  }
     \\  for (int off = TPH / 2; off > 0; off >>= 1) tmax = metal::max(tmax, metal::simd_shuffle_xor(tmax, ushort(off)));
-    \\  const float mn = metal::max(m, tmax), corr = metal::precise::exp(m - mn);
+    \\  const float mn = metal::max(m, tmax), corr = (m > -INFINITY) ? metal::precise::exp(m - mn) : 0.0f;
     \\  float psum = 0.0f;
     \\  for (int jj = 0; jj < NJ; ++jj) {
     \\    const int j = sub + jj * TPH;
-    \\    const float p = metal::precise::exp(sv[jj] - mn);
+    \\    const float p = (sv[jj] > -INFINITY) ? metal::precise::exp(sv[jj] - mn) : 0.0f;
     \\    const T hi = T(p);
     \\    psum += p;
     \\    ph[hh * KT + j] = hi;
@@ -1643,7 +1647,7 @@ const ATTN_FUSED_TAIL =
     \\    }
     \\  }
     \\}
-    \\if (sub == 0) rl[hh] = 1.0f / lsum;
+    \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\#pragma clang loop unroll(full)
     \\for (int r = 0; r < RT; ++r) {
@@ -1948,7 +1952,7 @@ const ATTN_NAX_TAIL =
     \\    }
     \\  }
     \\}
-    \\if (sub == 0) rl[hh] = 1.0f / lsum;
+    \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
     \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\const int cc0 = dsv41_nax_c(lane, 0);
     \\#pragma clang loop unroll(full)
@@ -2205,7 +2209,7 @@ fn attnDecNaxSource(comptime packed_comp: bool, comptime split_k: bool, comptime
         \\  }
         \\}
     else
-        \\if (sub == 0) rl[hh] = 1.0f / lsum;
+        \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\const int cc0 = dsv41_nax_c(lane, 0);
         \\#pragma clang loop unroll(full)
@@ -2377,7 +2381,7 @@ fn attnDsparkNaxSource(comptime ride: bool) [:0]const u8 {
         \\    dsv41_nax_mma<32, 16>(o + g * 16, ah, kf[g]);
         \\  }
         \\}
-        \\if (sub == 0) rl[hh] = 1.0f / lsum;
+        \\if (sub == 0) rl[hh] = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
         \\const int cc0 = dsv41_nax_c(lane, 0);
         \\#pragma clang loop unroll(full)
@@ -2621,7 +2625,7 @@ fn attnFusedLaunch(sc: *Scope, def: *Def, sink: A, q: A, keys: A, comp: []const 
     const D = dim(q, 2);
     if (!attnFusedFits(H, D)) return error.TensorShape;
     if ((def == &attn_nax_def or def == &attn_nax_fp4_def) and D % (fused_nsg * 32) != 0) return error.TensorShape;
-    if (epi) |e| if (e.rd > D or e.rd % 2 != 0 or e.og == 0 or (H * D) % e.og != 0 or (H * D / e.og) % 4 != 0) return error.TensorShape;
+    if (epi) |e| if (e.rd > D or e.rd % 2 != 0 or e.og == 0 or (H * D) % e.og != 0 or (H * D / e.og) % 4 != 0 or (e.qat and D % 256 != 0)) return error.TensorShape;
     const span = if (epi) |e| e.span else null;
     const rows = if (span) |part| part.rows else L;
     const first = if (span) |part| part.first else 0;
@@ -2783,7 +2787,7 @@ pub const IDX_GATHER_SOURCE: [:0]const u8 = sel.IDX_SCORE_FIRST ++
 ++ IDX_PACKED_SECOND4 ++
     \\const int blk = blocks[l * blocks_shape[1] + n / BS];
     \\const int key = blk * BS + n % BS;
-    \\if (blk < 0 || key >= (meta[0] + l + 1) / meta[1]) {
+    \\if (blk < 0 || key >= (meta[0] + l + 1) / meta[1] || key >= codes_shape[0]) {
     \\  scores[size_t(l) * nb + n] = -INFINITY;
     \\  return;
     \\}
@@ -3304,7 +3308,7 @@ pub const MARKOV_ROW_SOURCE =
     \\threadgroup float sg_val[TG / 32], sg_c[TG / 32];
     \\threadgroup int sg_idx[TG / 32];
     \\const float smx = metal::simd_max(val);
-    \\const int sbi = metal::simd_min(val == smx ? int(tid) : 0x7fffffff);
+    \\const int sbi = metal::simd_min((val == smx && v < V) ? int(tid) : 0x7fffffff);
     \\if (lane == 0u) { sg_val[sg] = smx; sg_idx[sg] = sbi; }
     \\if (tgx == 0u) {
     \\  float c = 0.0f;
@@ -3323,7 +3327,7 @@ pub const MARKOV_ROW_SOURCE =
     \\  const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
     \\  if (lane == 0u) {
     \\    part_val[tgx] = bmx;
-    \\    part_idx[tgx] = int(tgx) * TG + bbi;
+    \\    part_idx[tgx] = (bbi < TG) ? (int(tgx) * TG + bbi) : 0x7fffffff;
     \\  }
     \\  if (tgx == 0u) {
     \\    const float cs = metal::simd_sum(lane < (TG / 32u) ? sg_c[lane] : 0.0f);
@@ -3355,7 +3359,7 @@ pub const MARKOV_PICK_SOURCE =
     \\  const int li = lane < 8u ? sg_idx[lane] : 0x7fffffff;
     \\  const float bmx = metal::simd_max(lv);
     \\  const int bbi = metal::simd_min(lv == bmx ? li : 0x7fffffff);
-    \\  if (lane == 0u) pick[0] = bbi;
+    \\  if (lane == 0u) pick[0] = (bbi < 0x7fffffff) ? bbi : 0;
     \\}
 ;
 
@@ -3573,7 +3577,7 @@ var hc_split_part_def = Def{ .name = "dsv41_hc_split_part", .ins = &.{ "z", "eps
 
 pub fn hcStageFastFits(x: A, hw: HcWeights) bool {
     const D = dim(x, 2);
-    return dim(x, 1) == 4 and dim(hw.fn_w, 0) == 24 and D % 4 == 0 and D <= 8192;
+    return dim(x, 1) == 4 and dim(hw.fn_w, 0) == 24 and D > 0 and D % 4 == 0 and D <= 8192;
 }
 
 /// Fast plain decode hyper-connection stage (`ex == null`): returns `h` `[L, D]` and stream partials `z` `[L, 125]`.
@@ -6630,4 +6634,56 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
         }, 4));
         for (dec_out) |v| try testing.expect(!std.math.isNan(v));
     }
+}
+
+test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid route/ring args, and NaN markov logits" {
+    try testing.expect(!attnDecodeNaxFits(32, 256, .float16, .float16, false, 16));
+    try testing.expect(!attnDecodeNaxFits(32, 256, .float32, .bfloat16, false, 16));
+
+    try mlx.requireGpu();
+    try testing.expectEqual(nax_gate.verifyQmmNaxAvailable(), attnDecodeNaxFits(32, 256, .bfloat16, .bfloat16, false, 16));
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+
+    const hc_zero = try sc.zeros(&.{ 1, 4, 0 }, .bfloat16);
+    const hw_dummy: HcWeights = .{
+        .fn_w = try sc.zeros(&.{ 1, 1 }, .bfloat16),
+        .scale = try sc.zeros(&.{1}, .float32),
+        .base = try sc.zeros(&.{1}, .float32),
+    };
+    try testing.expect(!hcStageFastFits(hc_zero, hw_dummy));
+
+    const g_in = try sc.zeros(&.{ 1, 8 }, .float32);
+    const b_in = try sc.zeros(&.{8}, .float32);
+    try testing.expectError(error.RouteTooWide, route(&sc, g_in, b_in, 0, true, 1.0));
+    try testing.expectError(error.RouteTooWide, route(&sc, g_in, b_in, 9, true, 1.0));
+
+    const ring0 = try sc.zeros(&.{ 0, 64 }, .bfloat16);
+    const q1 = try sc.zeros(&.{ 1, 2, 64 }, .bfloat16);
+    const kv1 = try sc.zeros(&.{ 1, 64 }, .bfloat16);
+    const nw1 = try sc.zeros(&.{64}, .bfloat16);
+    const fr = try sc.zeros(&.{ 1, 16 }, .float32);
+    const pos1 = try sc.ints(&.{0}, &.{1});
+    try testing.expectError(error.TensorShape, ropeKvRing(&sc, q1, kv1, nw1, fr, pos1, 32, 1e-6, false, ring0, 0, 64));
+
+    // Markov step with all-NaN logits and non-256-aligned vocab must still produce a valid in-range pick (< V).
+    const V: usize = 300;
+    const R: usize = 4;
+    const D: usize = 8;
+    const nan_buf = try testing.allocator.alloc(f32, V);
+    defer testing.allocator.free(nan_buf);
+    @memset(nan_buf, std.math.nan(f32));
+    const logits = try sc.floats(nan_buf, &.{ 1, ci(V) });
+    const head = try sc.zeros(&.{ ci(V), ci(R) }, .bfloat16);
+    const embed = try sc.zeros(&.{ ci(V), ci(R) }, .bfloat16);
+    const prev = try sc.ints(&.{0}, &.{1});
+    const hout = try sc.zeros(&.{ 1, ci(D) }, .bfloat16);
+    const cw = try sc.zeros(&.{ 1, ci(D + R) }, .float32);
+    const step = try markovStep(&sc, logits, head, embed, prev, hout, cw, 0);
+    const pick = try sc_mod.hostI32(step.pick);
+    try testing.expectEqual(@as(usize, 1), pick.len);
+    try testing.expect(pick[0] >= 0 and pick[0] < @as(i32, @intCast(V)));
 }
