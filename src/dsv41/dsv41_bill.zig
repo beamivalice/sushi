@@ -43,13 +43,12 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     _ = kv_bits;
     const c = config.dsv41 orelse return null;
     // The row stores are made at the request's last row, so it holds them whole from its first chunk on.
-    const engine_side = @import("../cooler_side.zig").onEngine(config);
-    const held = c.stateReservedBytes(engine_side, @as(u64, seq) +| max_tokens) +| c.stateFixedBytes(config.drafterOn());
+    const engine = @import("../cooler_side.zig").onEngine(config);
+    const held = c.stateReservedBytes(engine, @as(u64, seq) +| max_tokens) +| c.stateFixedBytes(config.drafterOn());
     // The cap a forward runs under (`Config.forwardCap`) is its bill. The prefill's comes out of the decoder pools it
     // may release or already holds lent (`bills.lendableBytes`, `dsv41_borrow`); a decode forward's never does, and the
     // last runs at the reply's end, its verify block past it. On MLX the decode pool is parked beside either. On a
     // Cooler load the engine's pool is the cap itself (its free buffers are inside it) and MLX holds nothing.
-    const engine = @import("../cooler_side.zig").onEngine(config);
     const decode_end = seq +| max_tokens +| dsv41_borrow.verify_rows;
     const capped = @max(c.forwardCap(dsv41_borrow.verify_rows, decode_end), c.forwardCapOn(engine, bills.requestForwardRows(config, seq, chunk, warm.matched_tokens), seq) -| bills.lendableBytes(config));
     // A Cooler cap carries the bill's one margin, which `bills.billMargin` adds to the bill: the bill takes the cost.
@@ -57,7 +56,7 @@ pub fn requestBill(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u
     const work = forward +| (if (engine) 0 else config.expertPoolBytes());
     const stored = held +| checkpointReserve(config, seq, chunk);
     // On Sushi Cooler the bill is exact (`bills.billMargin` adds the one margin); MLX keeps its calibrated quarter.
-    return (if (@import("../cooler_side.zig").onEngine(config)) stored else stored *| 5 / 4) +| work +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
+    return (if (engine) stored else stored *| 5 / 4) +| work +| (if (config.expert_streaming) config.expert_fill_peak_bytes else 0);
 }
 
 /// A fully resident load joins rows (`dsv41_sched.coolerRows`): a request's decode state is its own, made at its first
@@ -204,9 +203,32 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     }
     const floors = store_bufs * pool_class.page_bytes +| rate *| dsv41_config.verify_rows;
     const drafts = config.drafterOn();
-    const rings_raw = c.stateFixedBytes(drafts);
-    const ring_bufs: u64 = @as(u64, c.layers) + (if (drafts) @as(u64, c.n_mtp) else 0) + store_bufs;
-    const rings_fixed = rings_raw +| (std.math.divCeil(u64, rings_raw, pool_class.steps) catch unreachable) +| ring_bufs * pool_class.page_bytes;
+    const slack: u64 = if (drafts) dsv41_config.ring_slack else 0;
+    const win_ring_bytes = pool_class.poolBytes(@intCast((@as(u64, c.window) + slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const ds_ring_bytes = pool_class.poolBytes(@intCast(@as(u64, c.window) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
+    const live_rings = @as(u64, c.layers) *| win_ring_bytes +| (if (drafts) @as(u64, c.n_mtp) *| ds_ring_bytes else 0);
+    var pend_slot_bytes: u64 = 0;
+    var owners_fixed: u64 = 0;
+    var max_r: u64 = 1;
+    for (0..c.layers) |l| {
+        if (!c.isKvSource(l)) continue;
+        const r: u64 = @max(c.ratios[l], 1);
+        max_r = @max(max_r, r);
+        if (r > 1) {
+            const pend_pair = 2 *| pool_class.poolBytes(@intCast((r - 1) * @as(u64, c.head_dim) * 4));
+            pend_slot_bytes +|= pend_pair;
+            owners_fixed +|= pend_pair;
+            if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
+        }
+    }
+    if (drafts) {
+        owners_fixed +|= pool_class.poolBytes(@intCast(@as(u64, dsv41_config.ring_slack) * @as(u64, c.dspark.n_targets) * @as(u64, c.dim) * dsv41_config.act_bytes));
+    }
+    owners_fixed +|= win_ring_bytes;
+    if (max_r > 1) {
+        owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
+        if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
+    }
     const joined = coolerJoinedMax(config);
     const logits_rows: u64 = @max(@as(u64, dsv41_config.verify_rows), joined);
     const logits_fixed: u64 = 2 *| pool_class.poolBytes(@intCast(logits_rows * @as(u64, c.vocab) * 4));
@@ -214,32 +236,15 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     // point slots, plus per-layer `pend_*_buf`, `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
     const dsv41_store = @import("dsv41_store.zig");
     const point_slots: u64 = if (joined > 1) @as(u64, dsv41_store.joined_point_slots) else @as(u64, dsv41_store.exclusive_point_slots);
-    const points = point_slots *| rings_fixed;
-    var owners_fixed: u64 = 0;
-    var max_r: u64 = 1;
-    for (0..c.layers) |l| {
-        const r: u64 = @max(c.ratios[l], 1);
-        max_r = @max(max_r, r);
-        if (r > 1) {
-            owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((r - 1) * @as(u64, c.head_dim) * 4));
-            if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
-        }
-    }
-    if (drafts) {
-        owners_fixed +|= pool_class.poolBytes(@intCast(@as(u64, dsv41_config.ring_slack) * @as(u64, c.dspark.n_targets) * @as(u64, c.dim) * dsv41_config.act_bytes));
-    }
-    owners_fixed +|= pool_class.poolBytes(@intCast((@as(u64, c.window) + dsv41_config.ring_slack) * @as(u64, c.head_dim) * dsv41_config.act_bytes));
-    if (max_r > 1) {
-        owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1) * @as(u64, c.head_dim) * 4));
-        if (drafts) owners_fixed +|= 2 *| pool_class.poolBytes(@intCast((max_r - 1 + dsv41_config.ring_slack) * @as(u64, c.head_dim) * 4));
-    }
+    const point_slot_bytes = live_rings +| pend_slot_bytes;
+    const points = point_slots *| point_slot_bytes;
     const base = bills.launchCheckpointStride(config);
     const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
     const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
     const copy_cap: u64 = if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) 0 else bills.launch_state.disk_writer_permit_bytes;
     return .{
         .per_token = rate,
-        .fixed = rings_fixed +| floors +| logits_fixed +| owners_fixed,
+        .fixed = live_rings +| floors +| logits_fixed +| owners_fixed,
         .points = points,
         .copy_cap = copy_cap,
     };

@@ -199,7 +199,7 @@ pub fn beforeRowsForward(engine: *stream.Engine, config: *const ModelConfig, c: 
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
-    return restore(engine, config, headroom, c.joinedCap(seqs));
+    return restore(engine, config, headroom, c.joinedCapOn(cooler_side.onEngine(config), seqs));
 }
 
 /// `beforeRowsForward` for a joined multi-row verify/decode forward (`enterGroupRows`).
@@ -209,7 +209,7 @@ pub fn beforeGroupRowsForward(engine: *stream.Engine, config: *const ModelConfig
     const headroom = headroom_fn orelse return;
     if (engine.borrow_from >= engine.layers.len) return;
     if (!lease.readsBack()) return;
-    return restore(engine, config, headroom, c.joinedGroupsCap(rows, seqs));
+    return restore(engine, config, headroom, c.joinedGroupsCapOn(cooler_side.onEngine(config), rows, seqs));
 }
 
 /// The engine's budget of a forward that bills `bytes`; the warm's, which `endWarm` lifts, while it runs.
@@ -402,7 +402,7 @@ pub fn beforeForward(engine: *stream.Engine, config: *const ModelConfig, c: *con
     if (engine.borrow_from >= engine.layers.len) return;
     if (rows <= verify_rows) {
         if (!lease.readsBack()) return;
-        return restore(engine, config, headroom, c.forwardCap(rows, seq));
+        return restore(engine, config, headroom, c.forwardCapOn(cooler_side.onEngine(config), rows, seq));
     }
     defer lease.take(engine);
     const need = prefillNeed(c, cooler_side.onEngine(config), rows, seq);
@@ -729,7 +729,7 @@ test "dsv41 borrow: at the budget-115 and 117 geometries no chunk releases a poo
         try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, true, 2048 + 511, 1 << 20), headroom));
         // At 117 the headroom is ~4.6 GB, over what a 2048-row chunk holds on the engine; under it, one pool goes.
         try testing.expectEqual(@as(?usize, 0), releaseCount(&pools, prefillNeed(&c, true, 2048, 2048), 4_600_000_000));
-        try testing.expectEqual(@as(?usize, 1), releaseCount(&pools, prefillNeed(&c, true, 2048, 2048), 2_800_000_000));
+        try testing.expectEqual(@as(?usize, 1), releaseCount(&pools, prefillNeed(&c, true, 2048, 2048), 2_000_000_000));
     }
 }
 
