@@ -325,6 +325,9 @@ pub const Verify = struct {
     pend_kv: []A,
     pend_gate: []A,
     mh: A = none,
+    /// True once `finishVerifyJoined` / `commitMain` has overwritten a wrapped slot in `st.ds` (which has cap `window`
+    /// with no slack), so `abortVerifyReq` must fall back to `resetState` rather than returning stale stage rows.
+    ds_dirty: bool = false,
 };
 
 /// Pre-allocated fixed restore-point slots on `State` (`exclusive_point_slots` or `joined_point_slots`) so live points

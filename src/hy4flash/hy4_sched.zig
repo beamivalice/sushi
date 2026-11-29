@@ -580,12 +580,13 @@ fn groupForward(
     var ids_perm: [max_rows][hy4_drafter.max_rows]u32 = undefined;
     var groups: [max_rows]hy4_model.Model.Group = undefined;
     var opened_ctxs: [max_rows]?*ForwardCtx = @splat(null);
+    var is_verify: [max_rows]bool = @splat(false);
     var rollback_reset = false;
     errdefer {
         for (opened_ctxs) |maybe_ctx| if (maybe_ctx) |ctx| dropVerify(xfm, ctx, rollback_reset);
         if (rollback_reset) {
             for (0..n) |orig| {
-                if (opened_ctxs[orig] == null and ctxs[orig].cache.step != reqs[orig].pos) {
+                if (!is_verify[orig]) {
                     const lent = m.lend(reqs[orig]);
                     defer lent.end();
                     m.reset();
@@ -604,6 +605,7 @@ fn groupForward(
             @memcpy(ids_perm[k][0..w_k], draft_out[di].ids[0..w_k]);
             try hy4_drafter.beginGroupVerify(xfm, ctxs[orig], ids_perm[k][0..w_k]);
             opened_ctxs[orig] = ctxs[orig];
+            is_verify[orig] = true;
         } else {
             ids_perm[k][0] = next_tokens[orig];
         }
@@ -623,13 +625,13 @@ fn groupForward(
         const scope = try GemmScope.begin();
         defer scope.end();
         if (xfm.expert_stream) |engine| engine.beginForward();
+        // Mark before `extendGroups` so a partial failure mid-forward still resets every touched request.
+        rollback_reset = true;
         const joined = blk: {
             defer if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
             break :blk try m.extendGroups(groups[0..n]);
         };
         defer _ = mlx.mlx_array_free(joined);
-        // From here on the requests' KV rings/states hold the verify rows, so any failure before finish must reset them.
-        rollback_reset = true;
         var start: usize = 0;
         for (groups[0..n], 0..) |g, k| {
             const w_k: usize = final_w[k];
@@ -672,6 +674,11 @@ fn groupForward(
     }
     const verify_ns: u64 = timer.read();
 
+    // Pre-allocate plain logits array before Phase 2 cuts so OOM rolls back cleanly while verify marks are still open.
+    const n_plain = n - n_verifying;
+    const out = try allocator.alloc(mlx.mlx_array, n_plain);
+    errdefer allocator.free(out);
+
     // Phase 2: cut back every verifying slot's state back-to-back so GPU pipelines all `keepRows` rollbacks together.
     for (0..n_verifying) |vi| {
         const orig = verify_orig[vi];
@@ -680,11 +687,8 @@ fn groupForward(
     }
     const finish_ns: u64 = timer.read();
 
-    // Phase 3: pre-allocate plain logits array and commit all verifying verdicts before any irreversible publish or
-    // `batch.*` compaction, so an OOM mid-loop never leaves half-published slots or duplicated batch pointers.
-    const n_plain = n - n_verifying;
-    const out = try allocator.alloc(mlx.mlx_array, n_plain);
-    errdefer allocator.free(out);
+    // Phase 3: commit all verifying verdicts before any irreversible publish or `batch.*` compaction,
+    // so an OOM mid-loop never leaves half-published slots or duplicated batch pointers.
 
     var committed_results: [max_rows]@import("../generate.zig").Generator.DrafterStepResult = undefined;
     var committed_confs: [max_rows][]const f32 = undefined;
@@ -768,6 +772,16 @@ fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
     const lent = m.lend(r);
     defer lent.end();
     @import("hy4_state.zig").dropVerifyReq(m, r, reset);
+    if (reset) ctx.cache.step = 0;
+}
+
+fn resetPlainBatchedOnError(m: *hy4_model.Model, ctxs: []const *ForwardCtx, segs: []const hy4_model.Model.Seg) void {
+    for (ctxs, segs) |ctx, sg| {
+        const lent = m.lend(sg.request);
+        defer lent.end();
+        m.reset();
+        ctx.cache.step = 0;
+    }
 }
 
 fn plainBatchedForward(
@@ -790,12 +804,15 @@ fn plainBatchedForward(
     if (m.plans != null) {
         const hy4_plan = @import("hy4_plan.zig");
         const GemmScope = @import("sushi_exl3").linear.GemmScope;
+        var extended = false;
+        errdefer if (extended) resetPlainBatchedOnError(m, ctxs, segs[0..ctxs.len]);
         var narrow = try hy4_plan.beginJoined(m, segs[0..ctxs.len]);
         defer narrow.deinit();
         const out = blk: {
             const scope = try GemmScope.begin();
             defer scope.end();
             if (xfm.expert_stream) |engine| engine.beginForward();
+            extended = true;
             const joined = blk_j: {
                 defer if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
                 break :blk_j try m.extendRows(segs[0..ctxs.len]);
@@ -821,12 +838,16 @@ fn plainBatchedForward(
         for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.pos;
         return out;
     }
+    var extended = false;
+    errdefer if (extended) resetPlainBatchedOnError(m, ctxs, segs[0..ctxs.len]);
     if (xfm.expert_stream) |engine| engine.beginForward();
     defer if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
+    extended = true;
     const joined = try m.extendRows(segs[0..ctxs.len]);
     defer _ = mlx.mlx_array_free(joined);
+    const out = try rowsOf(allocator, joined, ctxs.len, xfm.s);
     for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.pos;
-    return rowsOf(allocator, joined, ctxs.len, xfm.s);
+    return out;
 }
 
 pub fn batchedForward(
@@ -1183,4 +1204,46 @@ test "hy4 rows: allocateGroupWidths and pickPlannedTemplate treat NaN probabilit
     const all_nan: [2][]const f32 = .{ &nan_p, &nan_p };
     const perm2 = [_]usize{ 0, 1 };
     try std.testing.expectEqual(@as(?usize, null), pickPlannedTemplate(2, templates[0..cnt2], allowed[0..cnt2], &perm2, &.{ 1, 1 }, &.{ 4, 4 }, &all_nan, 33.5, 4.65, true));
+}
+
+test "hy4 plainBatchedForward error unwind resets every segment request and zeroes ctx.cache.step" {
+    const testing = std.testing;
+    const KVCache = @import("../kv_cache.zig").KVCache;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = mlx.mlx_array_new(),
+        .lm_head = mlx.mlx_array_new(),
+        .final_norm = mlx.mlx_array_new(),
+        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+    };
+    var req0: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 6 };
+    defer req0.deinit();
+    var req1: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 9 };
+    defer req1.deinit();
+
+    var kv0 = try KVCache.init(testing.allocator, 0);
+    defer kv0.deinit();
+    kv0.step = 5;
+    var kv1 = try KVCache.init(testing.allocator, 0);
+    defer kv1.deinit();
+    kv1.step = 8;
+    var off0: usize = 0;
+    var off1: usize = 0;
+    var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    const segs = [_]hy4_model.Model.Seg{
+        .{ .request = &req0, .id = 1 },
+        .{ .request = &req1, .id = 2 },
+    };
+
+    resetPlainBatchedOnError(&m, &.{ &ctx0, &ctx1 }, &segs);
+    try testing.expectEqual(@as(usize, 0), req0.pos);
+    try testing.expectEqual(@as(usize, 0), req1.pos);
+    try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
+    try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
 }

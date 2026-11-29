@@ -172,6 +172,7 @@ const Hooks = struct {
         const scope = m.enterForward(@import("hy4_state.zig").requestOf(ctx));
         defer scope.endForward();
         @import("hy4_state.zig").dropVerifyReq(m, m.req(), true);
+        ctx.cache.step = 0;
     }
 
     /// Keeps the first `accepted + 1` rows of the open verify: back to its mark, the kept rows run again.
@@ -181,9 +182,7 @@ const Hooks = struct {
         const scope = m.enterForward(@import("hy4_state.zig").requestOf(ctx));
         defer scope.endForward();
         const r = m.req();
-        var v = r.verify orelse return error.Hy4VerifyNotOpen;
-        r.verify = null;
-        defer if (v.mark) |*mk| m.dropMark(mk);
+        const v = if (r.verify) |*vp| vp else return error.Hy4VerifyNotOpen;
         const keep = 1 + accepted;
         if (keep > v.n) return error.SpecDecodeUnsupported;
         if (keep < v.n) {
@@ -195,6 +194,9 @@ const Hooks = struct {
                 try m.rollbackTo(&v.mark.?, v.ids[0..keep]);
             }
         }
+        var done = r.verify.?;
+        r.verify = null;
+        if (done.mark) |*mk| m.dropMark(mk);
         ctx.cache.step = r.pos;
     }
 
@@ -248,3 +250,58 @@ const Hooks = struct {
 pub const rounds = drafter_round.Rounds(Hooks);
 pub const drafter_rounds = rounds;
 pub const nextDrafterRound = rounds.nextDrafterRound;
+
+test "hy4 drafter: finish keeps r.verify intact on rollback failure so abort drops mark once and resets request" {
+    const testing = @import("std").testing;
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const hy4_model = @import("hy4_model.zig");
+    const hy4_state = @import("hy4_state.zig");
+    const KVCache = @import("../kv_cache.zig").KVCache;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = mlx.mlx_array_new(),
+        .lm_head = mlx.mlx_array_new(),
+        .final_norm = mlx.mlx_array_new(),
+        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+    };
+    var req: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 4, .marked = true, .epoch = 1 };
+    defer req.deinit();
+    // Stale mark epoch causes rollbackTo -> error.Hy4PointMismatch cleanly.
+    var verify: hy4_state.State.Verify = .{
+        .mark = .{ .pos = 2, .span = 2, .epoch = 999, .hidden = false },
+        .ids = @splat(0),
+        .n = 2,
+    };
+    verify.ids[0] = 1;
+    verify.ids[1] = 2;
+    req.verify = verify;
+
+    var xfm = testTrunk("hy_v4_flash");
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.arch_state.hy4flash.model = &m;
+    defer xfm.arch_state.hy4flash.model = null;
+
+    var kv = try KVCache.init(testing.allocator, 0);
+    defer kv.deinit();
+    kv.step = 2;
+    var off: usize = 0;
+    var ctx = ForwardCtx{ .cache = &kv, .moe_seq_offset = &off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    ctx.arch_ctx.hy4flash.request = &req;
+
+    try testing.expectError(error.Hy4PointMismatch, finishGroupVerify(&xfm, &ctx, 0));
+    // r.verify must still be open so caller errdefer -> Hooks.abort / dropVerifyReq resets the request!
+    try testing.expect(req.verify != null);
+    try testing.expectEqual(@as(usize, 4), req.pos);
+
+    Hooks.abort(&xfm, &ctx);
+    try testing.expect(req.verify == null);
+    try testing.expectEqual(@as(usize, 0), req.pos);
+    try testing.expectEqual(@as(usize, 0), kv.step);
+    try testing.expect(!req.marked);
+}

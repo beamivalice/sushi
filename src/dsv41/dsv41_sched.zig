@@ -283,6 +283,40 @@ fn batchSignature(ctxs: []const *ForwardCtx) u64 {
     return h;
 }
 
+fn resetAllSlotsOnError(
+    m: *dsv41_model.Model,
+    ctxs: []const *ForwardCtx,
+    segs: []const dsv41_model.Seg,
+) void {
+    for (ctxs, segs) |ctx, sg| {
+        if (sg.request.state != null) {
+            const lent = dsv41_model.lend(m, sg.request);
+            defer lent.end();
+            dsv41_model.resetState(m);
+        }
+        ctx.cache.step = 0;
+    }
+}
+
+/// Resets every plain (non-verifying) slot in a grouped verify batch on error, unconditionally (even when
+/// `st.n == ctx.cache.step`, because `extendRows` can mutate layer state before `advancePass` updates `st.n`).
+fn resetPlainSlotsOnError(
+    m: *dsv41_model.Model,
+    ctxs: []const *ForwardCtx,
+    segs: []const dsv41_model.Seg,
+    slot_verify_idx: []const ?usize,
+) void {
+    for (ctxs, segs, 0..) |ctx, sg, i| {
+        if (slot_verify_idx[i] != null) continue;
+        if (sg.request.state != null) {
+            const lent = dsv41_model.lend(m, sg.request);
+            defer lent.end();
+            dsv41_model.resetState(m);
+        }
+        ctx.cache.step = 0;
+    }
+}
+
 /// Grouped DSpark speculative tick across `batch`: drafts all eligible slots in ONE batched stage+LM-head pass,
 /// allocates verify rows across slots by calibrated confidence marginal gain (`allocateGroupWidths`), verifies
 /// all slots (drafting + pruned/plain slots) in ONE joined trunk forward, evaluates ALL verifying verdicts in ONE GPU
@@ -445,14 +479,10 @@ fn groupForward(
     errdefer {
         for (opened_ctxs[0..opened]) |ctx| dsv41_serving.dsv41DropGroupVerify(xfm, ctx);
         if (forwarded) {
-            for (ctxs, segs[0..n], 0..) |ctx, sg, i| {
-                if (slot_verify_idx[i] != null) continue;
-                if (sg.request.state) |st| if (st.n != ctx.cache.step) {
-                    const lent = dsv41_model.lend(m, sg.request);
-                    defer lent.end();
-                    dsv41_model.resetState(m);
-                    ctx.cache.step = 0;
-                };
+            if (opened == 0) {
+                resetAllSlotsOnError(m, ctxs, segs[0..n]);
+            } else {
+                resetPlainSlotsOnError(m, ctxs, segs[0..n], slot_verify_idx[0..n]);
             }
         }
     }
@@ -483,9 +513,9 @@ fn groupForward(
     }
 
     var verify_timer = io_util.Stopwatch.init(sch.io);
+    forwarded = true;
     const joined = try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
     defer _ = mlx.mlx_array_free(joined);
-    forwarded = true;
 
     const vs = dsv41_serving.verdictStream(xfm, xfm.s);
     const vocab: c_int = mlx.getShape(joined)[1];
@@ -629,11 +659,14 @@ fn plainBatchedForward(
     const m = xfm.arch_state.dsv41.model orelse return error.Dsv41NoModel;
     if (m.plans != null) {
         if (m.logits_fixed[0] != null) for (segs[0..ctxs.len]) |sg| try m.makeRequestLogits(sg.request);
+        var forwarded = false;
+        errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, segs[0..ctxs.len]);
         var raw_views: [max_rows]mlx.mlx_array = @splat(.{ .ctx = null });
         var views_made: usize = 0;
         errdefer for (raw_views[0..ctxs.len]) |v| if (v.ctx != null) {
             _ = mlx.mlx_array_free(v);
         };
+        forwarded = true;
         try dsv41_serving.forwardRowsViews(xfm, segs[0..ctxs.len], true, raw_views[0..ctxs.len]);
         if (observe_gate) {
             try mlx.check(mlx.mlx_array_eval(raw_views[0]));
@@ -656,6 +689,9 @@ fn plainBatchedForward(
         }
         return out;
     }
+    var forwarded = false;
+    errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, segs[0..ctxs.len]);
+    forwarded = true;
     const joined = try dsv41_serving.forwardRowsDeferred(xfm, segs[0..ctxs.len]);
     defer _ = mlx.mlx_array_free(joined);
     if (observe_gate) {
@@ -666,8 +702,9 @@ fn plainBatchedForward(
             group_gates[ctxs.len].observePlain(ms / @as(f64, @floatFromInt(ctxs.len)));
         }
     }
+    const out = try rowsOf(allocator, joined, ctxs.len, dsv41_serving.verdictStream(xfm, xfm.s));
     for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.state.?.n;
-    return rowsOf(allocator, joined, ctxs.len, dsv41_serving.verdictStream(xfm, xfm.s));
+    return out;
 }
 
 /// One decode forward over the group's requests: runs grouped DSpark (`groupForward`) whenever any slot in the batch
@@ -985,4 +1022,130 @@ test "allocateGroupWidths treats NaN probabilities as 0 and rejects non-finite r
 
     // sigmoidF32 on NaN must not turn into 1.0 under unitProbF32.
     try std.testing.expectEqual(@as(f32, 0.0), unitProbF32(sigmoidF32(nan)));
+}
+
+test "dsv41 groupForward error unwind resets plain slots even when st.n still equals ctx.cache.step" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4 },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    var req_plain: dsv41_model.Request = .{ .model = m };
+    defer req_plain.deinit();
+    req_plain.state = .{ .gpa = testing.allocator, .n = 5, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
+    var req_verify: dsv41_model.Request = .{ .model = m };
+    defer req_verify.deinit();
+    req_verify.state = .{ .gpa = testing.allocator, .n = 5, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
+
+    var kv0 = try @import("../kv_cache.zig").KVCache.init(testing.allocator, 0);
+    defer kv0.deinit();
+    kv0.step = 5;
+    var kv1 = try @import("../kv_cache.zig").KVCache.init(testing.allocator, 0);
+    defer kv1.deinit();
+    kv1.step = 5;
+    var off0: usize = 0;
+    var off1: usize = 0;
+    var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    const id0 = [_]u32{1};
+    const id1 = [_]u32{ 2, 3 };
+    const segs = [_]dsv41_model.Seg{
+        .{ .request = &req_plain, .ids = &id0 },
+        .{ .request = &req_verify, .ids = &id1 },
+    };
+    const verify_map = [_]?usize{ null, 0 };
+
+    // Simulate extendRows mutating layer state before advancePass updates st.n (so st.n == ctx.cache.step == 5).
+    resetPlainSlotsOnError(m, &.{ &ctx0, &ctx1 }, &segs, &verify_map);
+    try testing.expect(req_plain.state == null);
+    try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
+    // Verifying slot is left for dsv41DropGroupVerify.
+    try testing.expect(req_verify.state != null);
+    try testing.expectEqual(@as(usize, 5), ctx1.cache.step);
+
+    // resetAllSlotsOnError (used by plainBatchedForward and post-finish groupForward OOM) resets all slots.
+    resetAllSlotsOnError(m, &.{ &ctx0, &ctx1 }, &segs);
+    try testing.expect(req_verify.state == null);
+    try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
+}
+
+test "dsv41 cleanupSlot parks exclusive request state before billing static ledger .parked" {
+    const testing = std.testing;
+    const ledger = @import("../ledger.zig");
+    const store = @import("dsv41_store.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 1, .window = 4, .head_dim = 4 },
+        .on_engine = false,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    var l: ledger.Ledger = .{};
+    l.setBudget(1 << 20);
+    try l.reserve(.state, 4096, null);
+
+    var cfg = model.ModelConfig{ .model_type = "deepseek_v41", .static_ledger = &l };
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = cfg;
+    xfm.s = s;
+    xfm.arch = .dsv41;
+    xfm.arch_state.dsv41.model = m;
+    defer xfm.arch_state.dsv41.model = null;
+
+    var lm: model_registry.LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = arch_handle.handleOf(&xfm);
+    lm.prefix_cache = null;
+    lm.reserved_tokens = std.atomic.Value(u64).init(0);
+
+    var sch = scheduler.submitTestScheduler(testing.allocator, 4);
+    var slot = Slot.initForTest(testing.io, testing.allocator, &lm);
+    slot.bindCtxForTest();
+    slot.ledger = .{ .reach = 4096 };
+    slot.request = sched.NativeRequest.of(.dsv41, .{ .model = m });
+    defer slot.request.?.deinit();
+
+    const layers = try testing.allocator.alloc(store.LState, 1);
+    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s) };
+    slot.request.?.as(.dsv41).?.state = .{ .gpa = testing.allocator, .n = 2, .layers = layers };
+
+    const want_bytes = slot.request.?.residentBytes();
+    try testing.expect(want_bytes > 0);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+
+    scheduler.cleanupSlot(&sch, &slot);
+    try testing.expect(slot.request.?.as(.dsv41).?.state == null);
+    try testing.expect(m.dec_state != null);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+    try testing.expectEqual(want_bytes, l.of(.parked));
 }

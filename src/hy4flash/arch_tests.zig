@@ -49,6 +49,7 @@ pub const tests = .{
     @import("hy4_encode_plan_test.zig"),
     @import("hy4_close_test.zig"),
     @import("hy4_sched.zig"),
+    @import("hy4_drafter.zig"),
 };
 
 /// The MLX-free test files `src/tests_host.zig` runs for this arch.

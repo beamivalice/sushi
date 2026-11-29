@@ -354,8 +354,8 @@ pub fn Rounds(comptime A: type) type {
             const accepted = verdict.accepted;
             const pending = verdict.pending;
             if (meter) |m| m.mark(.verdict);
-            finished = true;
             try A.finish(xfm, &self.ctx, accepted);
+            finished = true;
             const verify_ns = timer.read();
             if (meter) |m| m.mark(.finish);
 

@@ -1809,6 +1809,22 @@ fn compress(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, p0: usize,
         // Both slices before either leaves the scope: a failed second one leaves the first to the scope.
         const tail: [2]mlx.mlx_array = if (full < total) .{ try sc.slice(kv, 0, full, total), try sc.slice(gate, 0, full, total) } else .{ none, none };
         if (m.onEngine()) {
+            // Save verify snapshots into `st.verify_pend_*` BEFORE mutating `ls.pend_*` so a mid-layer error never
+            // wipes `ls.pend_*` while `v.pend_kv[li]` is still unset.
+            if (st.verify) |*v| {
+                if (v.pend_kv[li].ctx != null) _ = mlx.mlx_array_free(v.pend_kv[li]);
+                if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
+                v.pend_kv[li] = none;
+                v.pend_gate[li] = none;
+                try store_mod.writeFixed(&st.verify_pend_kv[li], kv, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
+                try store_mod.writeFixed(&st.verify_pend_gate[li], gate, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
+                v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, sc.s);
+                v.pend_gate[li] = store_mod.headRows(st.verify_pend_gate[li].?, total, sc.s) catch |e| {
+                    _ = mlx.mlx_array_free(v.pend_kv[li]);
+                    v.pend_kv[li] = none;
+                    return e;
+                };
+            }
             // Free open views first so fixed owners stay sole (`refs == 1`) before in-place write.
             if (ls.pend_kv.ctx != null) _ = mlx.mlx_array_free(ls.pend_kv);
             if (ls.pend_gate.ctx != null) _ = mlx.mlx_array_free(ls.pend_gate);
@@ -1821,20 +1837,6 @@ fn compress(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, p0: usize,
                 ls.pend_gate = store_mod.headRows(ls.pend_gate_buf.?, total - full, sc.s) catch |e| {
                     _ = mlx.mlx_array_free(ls.pend_kv);
                     ls.pend_kv = none;
-                    return e;
-                };
-            }
-            if (st.verify) |*v| {
-                if (v.pend_kv[li].ctx != null) _ = mlx.mlx_array_free(v.pend_kv[li]);
-                if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
-                v.pend_kv[li] = none;
-                v.pend_gate[li] = none;
-                try store_mod.writeFixed(&st.verify_pend_kv[li], kv, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
-                try store_mod.writeFixed(&st.verify_pend_gate[li], gate, &.{ ci(r - 1 + cfg_mod.ring_slack), ci(hd) }, sc.s);
-                v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, sc.s);
-                v.pend_gate[li] = store_mod.headRows(st.verify_pend_gate[li].?, total, sc.s) catch |e| {
-                    _ = mlx.mlx_array_free(v.pend_kv[li]);
-                    v.pend_kv[li] = none;
                     return e;
                 };
             }
@@ -3965,6 +3967,7 @@ pub const Request = struct {
         if (m.serves_rows) return st.deinit();
         // The bound request held the one resident state, so the model parked none (`bind`).
         if (m.dec_state != null) @panic("dsv41: two decode states resident at one row");
+        st.dropVerify();
         m.dec_state = st;
     }
 };
@@ -6525,6 +6528,9 @@ fn commitMain(sc: *Scope, m: *Model, st: *State, rows: A, p0: usize, how: Commit
     for (st.ds, 0..) |*ring, si| {
         const ly = &m.layers[c.layers + si];
         const kv_proj = try ly.wkv.apply(sc, main_x);
+        if (st.verify) |*v| if (base_p0 + n > ring.cap) {
+            v.ds_dirty = true;
+        };
         if (fus and ring.dt == mlx.mlx_array_dtype(kv_proj) and ring.width == c.head_dim and
             try kernels.kvRowRingInPlace(sc, kv_proj, ly.kv_norm, m.rope_plain.freqs, pos, c.rope_dim, c.eps, m.qat_on, ring.buf.array, ring.cap))
         {
@@ -6923,11 +6929,13 @@ pub fn dropVerifyReq(req: *Request) void {
 /// snapshot. Falls back to resetting the request's state if pending-group restoration fails.
 pub fn abortVerifyReq(m: *Model, req: *Request) void {
     const st = &(req.state orelse return);
-    defer st.dropVerify();
+    defer if (req.state) |*cur| cur.dropVerify();
     const v = &(st.verify orelse return);
     const restorePending = struct {
         fn run(mdl: *Model, state: *State, ver: *const Verify) !void {
+            try pipeDrain(mdl);
             const c = &mdl.cfg;
+            if (ver.ds_dirty) return error.Dsv41VerifyTooWide;
             if (state.layers.len > 0 and state.layers[0].win.cap < c.window + ver.rows and ver.n0 >= c.window) {
                 return error.Dsv41VerifyTooWide;
             }
@@ -6961,6 +6969,11 @@ pub fn abortVerifyReq(m: *Model, req: *Request) void {
                             ls.pend_gate = sc.out(tail[1]);
                         }
                     }
+                } else if (r > 1) {
+                    const hi = end % r;
+                    if (store_mod.rowsOf(ls.pend_kv) != hi or store_mod.rowsOf(ls.pend_gate) != hi) {
+                        return error.Dsv41VerifyTooWide;
+                    }
                 }
             }
             state.n = end;
@@ -6984,7 +6997,8 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
             if (accepted + 1 > v.rows) return error.Dsv41VerifyTooWide;
         } else if (accepted != 0) return error.Dsv41NoVerify;
     }
-    defer for (reqs) |req| if (req.state) |*st| st.dropVerify();
+    var finished = false;
+    defer if (finished) for (reqs) |req| if (req.state) |*st| st.dropVerify();
     var sc = m.scope();
     defer sc.deinit();
     const c = &m.cfg;
@@ -7048,8 +7062,14 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
         }
     }
 
-    if (n_commit == 0) return;
-    const ds = &(m.dspark orelse return);
+    if (n_commit == 0) {
+        finished = true;
+        return;
+    }
+    const ds = &(m.dspark orelse {
+        finished = true;
+        return;
+    });
     var stage_stq = ds.main_proj.stq != null and n_commit > 1 and total_kept <= m.maxJoinedRows() and m.trace == null;
     if (stage_stq) for (0..c.n_mtp) |si| {
         if (m.layers[c.layers + si].wkv.stq == null) stage_stq = false;
@@ -7067,6 +7087,9 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
                 const ring = &kept_st[i].ds[si];
                 const kv_mine = try sc.slice(kv_all, 0, r0, r1);
                 const pos = try posArray(&sc, kept_n0[i], kept_len[i], 1);
+                if (kept_st[i].verify) |*v| if (kept_n0[i] + kept_len[i] > ring.cap) {
+                    v.ds_dirty = true;
+                };
                 if (!(fus and ring.dt == mlx.mlx_array_dtype(kv_mine) and ring.width == c.head_dim and
                     try kernels.kvRowRingInPlace(&sc, kv_mine, ly.kv_norm, m.rope_plain.freqs, pos, c.rope_dim, c.eps, m.qat_on, ring.buf.array, ring.cap)))
                 {
@@ -7076,9 +7099,11 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
             }
         }
         for (0..n_commit) |i| kept_st[i].main_lazy = !mlx.engine.isStream(sc.s);
+        finished = true;
         return;
     }
     for (0..n_commit) |i| try commitMain(&sc, m, kept_st[i], kept_mh[i], kept_n0[i], .lazy);
+    finished = true;
 }
 
 /// The DSpark stages over one window's stored main rows `main_rows` `[T, targets * dim]`, for the converter's
@@ -10576,4 +10601,135 @@ test "dsv41 InitBatch: O(1) disown and unstage preserve swap-remove index integr
     try batch.flush();
     try testing.expectEqual(@as(usize, 0), batch.pending.items.len);
     try testing.expectEqual(@as(u64, 0), batch.pending_bytes);
+}
+
+test "dsv41 abortVerifyReq drains pipelined layers and falls back to resetState on drain error" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4 },
+        .on_engine = false,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer m.deinit();
+
+    var req: Request = .{ .model = m };
+    defer req.deinit();
+    req.state = .{
+        .gpa = testing.allocator,
+        .n = 3,
+        .layers = try testing.allocator.alloc(LState, 0),
+    };
+    try beginVerifyReq(m, &req, 2);
+    req.state.?.n = 5;
+
+    // Seed an in-flight pipelined array: abortVerifyReq must drain it before rolling back.
+    const inflight = try mlx.newData(&[_]f32{1.0}, &[_]c_int{1}, .float32);
+    try testing.expect(m.pipe.push(2, inflight) == null);
+    try testing.expectEqual(@as(usize, 1), m.pipe.n);
+
+    abortVerifyReq(m, &req);
+    try testing.expectEqual(@as(usize, 0), m.pipe.n);
+    try testing.expect(req.state != null);
+    try testing.expectEqual(@as(usize, 3), req.state.?.n);
+    try testing.expect(req.state.?.verify == null);
+
+    // When pipeDrain fails, abortVerifyReq must fall back cleanly to resetState without UB or leaks.
+    try beginVerifyReq(m, &req, 2);
+    req.state.?.n = 5;
+    m.drain_fault = error.OutOfMemory;
+    defer m.drain_fault = null;
+    abortVerifyReq(m, &req);
+    try testing.expect(req.state == null);
+}
+
+test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller abortVerifyReq rollback" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 2, .eps = 1e-6 },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer m.deinit();
+
+    // Give main_proj a [2, 2] weight and main_norm a [2] weight so req0's [keep, 2] commitMain succeeds
+    // while req1's mismatched [keep, 5] mh fails inside commitMain.
+    const w_proj = try m.own(try mlx.newData(&[_]f32{ 1, 0, 0, 1 }, &[_]c_int{ 2, 2 }, .float32));
+    const w_norm = try m.own(try mlx.newData(&[_]f32{ 1, 1 }, &[_]c_int{2}, .float32));
+    m.dspark = .{
+        .main_proj = .{ .w = w_proj },
+        .main_norm = w_norm,
+        .norm = none,
+        .markov_embed = none,
+        .markov_head = none,
+        .conf = none,
+        .banks = &.{},
+    };
+
+    var req0: Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    var req1: Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+
+    try beginVerifyReq(m, &req0, 3);
+    try beginVerifyReq(m, &req1, 3);
+    req0.state.?.n = 5;
+    req1.state.?.n = 5;
+    req0.state.?.verify.?.mh = try mlx.newData(&[_]f32{ 1, 2, 3, 4, 5, 6 }, &[_]c_int{ 3, 2 }, .float32);
+    req1.state.?.verify.?.mh = try mlx.newData(&[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 }, &[_]c_int{ 3, 5 }, .float32);
+
+    const res = finishVerifyJoined(m, &.{ &req0, &req1 }, &.{ 1, 0 });
+    try testing.expect(std.meta.isError(res));
+    var err_buf: [512]u8 = undefined;
+    try testing.expect(mlx.takeError(&err_buf) != null);
+    // Verify snapshots must remain intact after failure so caller errdefer -> abortVerifyReq can roll back both.
+    try testing.expect(req0.state.?.verify != null);
+    try testing.expect(req1.state.?.verify != null);
+
+    abortVerifyReq(m, &req0);
+    abortVerifyReq(m, &req1);
+    try testing.expectEqual(@as(usize, 2), req0.state.?.n);
+    try testing.expectEqual(@as(usize, 2), req1.state.?.n);
+    try testing.expect(req0.state.?.verify == null);
+    try testing.expect(req1.state.?.verify == null);
+
+    // If a wrapped DSpark stage ring was already dirtied (`ds_dirty`), abortVerifyReq must fall back to resetState
+    // instead of keeping stale stage rows, and Request.park must drop any open verify snapshot before parking.
+    try beginVerifyReq(m, &req0, 3);
+    req0.state.?.verify.?.ds_dirty = true;
+    abortVerifyReq(m, &req0);
+    try testing.expect(req0.state == null);
+
+    m.serves_rows = false;
+    req1.state.?.n = 2;
+    try beginVerifyReq(m, &req1, 2);
+    try testing.expect(req1.state.?.verify != null);
+    req1.park();
+    try testing.expect(req1.state == null);
+    try testing.expect(m.dec_state != null);
+    try testing.expect(m.dec_state.?.verify == null);
 }
