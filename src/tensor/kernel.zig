@@ -6,6 +6,7 @@ const std = @import("std");
 const metal = @import("../metal.zig");
 const log = @import("../log.zig");
 const catalog = @import("../metallib_catalog.zig");
+const custom = @import("metallib_custom.zig");
 const core = @import("core.zig");
 const ops = @import("ops.zig");
 const stock = @import("stock.zig");
@@ -137,28 +138,67 @@ pub const Def = struct {
 
     pub fn create(name: []const u8, inputs: []const []const u8, outputs: []const []const u8, source: []const u8, header: []const u8, ensure_row_contiguous: bool, atomic_outputs: bool) !*Def {
         const d = try gpa.create(Def);
-        d.* = .{
-            .id = next_def,
-            .name = try gpa.dupe(u8, name),
-            .inputs = try gpa.alloc([]u8, inputs.len),
-            .outputs = try gpa.alloc([]u8, outputs.len),
-            .source = try gpa.dupe(u8, source),
-            .header = try gpa.dupe(u8, header),
-            .ensure_row_contiguous = ensure_row_contiguous,
-            .atomic_outputs = atomic_outputs,
-            .shape_infos = try gpa.alloc([3]bool, inputs.len),
-        };
+        errdefer gpa.destroy(d);
+        const dup_name = try gpa.dupe(u8, name);
+        errdefer gpa.free(dup_name);
+        const dup_inputs = try gpa.alloc([]u8, inputs.len);
+        errdefer gpa.free(dup_inputs);
+        const dup_outputs = try gpa.alloc([]u8, outputs.len);
+        errdefer gpa.free(dup_outputs);
+        const dup_source = try gpa.dupe(u8, source);
+        errdefer gpa.free(dup_source);
+        const dup_header = try gpa.dupe(u8, header);
+        errdefer gpa.free(dup_header);
+        const shape_infos = try gpa.alloc([3]bool, inputs.len);
+        errdefer gpa.free(shape_infos);
+        const stripped = try custom.stripComments(gpa, source);
+        defer gpa.free(stripped);
+        var in_done: usize = 0;
+        errdefer for (dup_inputs[0..in_done]) |s| gpa.free(s);
         for (inputs, 0..) |n, i| {
-            d.inputs[i] = try gpa.dupe(u8, n);
+            dup_inputs[i] = try gpa.dupe(u8, n);
+            in_done += 1;
             inline for (.{ "_shape", "_strides", "_ndim" }, 0..) |suffix, k| {
                 const needle = try std.mem.concat(gpa, u8, &.{ n, suffix });
                 defer gpa.free(needle);
-                d.shape_infos[i][k] = std.mem.indexOf(u8, source, needle) != null;
+                shape_infos[i][k] = std.mem.indexOf(u8, stripped, needle) != null;
             }
         }
-        for (outputs, 0..) |n, i| d.outputs[i] = try gpa.dupe(u8, n);
+        var out_done: usize = 0;
+        errdefer for (dup_outputs[0..out_done]) |s| gpa.free(s);
+        for (outputs, 0..) |n, i| {
+            dup_outputs[i] = try gpa.dupe(u8, n);
+            out_done += 1;
+        }
+        d.* = .{
+            .id = next_def,
+            .name = dup_name,
+            .inputs = dup_inputs,
+            .outputs = dup_outputs,
+            .source = dup_source,
+            .header = dup_header,
+            .ensure_row_contiguous = ensure_row_contiguous,
+            .atomic_outputs = atomic_outputs,
+            .shape_infos = shape_infos,
+        };
         next_def += 1;
         return d;
+    }
+
+    /// Frees a `Def` and its owned metadata (pipelines in `instances` are borrowed from `stock`).
+    pub fn destroy(d: *Def) void {
+        var it = d.instances.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        d.instances.deinit(gpa);
+        for (d.inputs) |s| gpa.free(s);
+        gpa.free(d.inputs);
+        for (d.outputs) |s| gpa.free(s);
+        gpa.free(d.outputs);
+        gpa.free(d.name);
+        gpa.free(d.source);
+        gpa.free(d.header);
+        gpa.free(d.shape_infos);
+        gpa.destroy(d);
     }
 };
 
@@ -789,4 +829,18 @@ test "kernel: an unregistered custom kernel is refused with MetalCompile and com
     const before = core.pipelines;
     try testing.expectError(error.MetalCompile, launch(def, &.{x}, &cfg, &out));
     try testing.expectEqual(before, core.pipelines);
+}
+
+test "kernel: Def.create ignores commented shape tokens and Def.destroy frees cleanly" {
+    const def = try Def.create(
+        "sushi_comment_shape_probe",
+        &.{"x"},
+        &.{"out"},
+        "// x_shape x_strides\n/* x_ndim */\nout[thread_position_in_grid.x] = x[thread_position_in_grid.x];",
+        "",
+        true,
+        false,
+    );
+    defer def.destroy();
+    try testing.expectEqual([3]bool{ false, false, false }, def.shape_infos[0]);
 }

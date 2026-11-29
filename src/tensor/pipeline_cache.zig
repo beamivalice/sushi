@@ -196,6 +196,7 @@ pub fn finish(job: *Job) Report {
             .stock, .stock_flags => stock.preload(r, p),
             .source, .marker => unreachable,
         } catch {
+            p.release();
             report.failed += 1;
             continue;
         };

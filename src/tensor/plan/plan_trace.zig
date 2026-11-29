@@ -71,9 +71,11 @@ pub const Recorder = struct {
     }
 
     pub fn ask(r: *Recorder, bytes: u64, host: bool, external: bool) Error!Ref {
+        try r.asks.ensureUnusedCapacity(r.gpa, 1);
+        try r.events.ensureUnusedCapacity(r.gpa, 1);
         const ordinal: Ref = @intCast(r.asks.items.len);
-        try r.asks.append(r.gpa, .{ .bytes = bytes, .host = host, .external = external });
-        try r.events.append(r.gpa, .{ .ask = ordinal });
+        r.asks.appendAssumeCapacity(.{ .bytes = bytes, .host = host, .external = external });
+        r.events.appendAssumeCapacity(.{ .ask = ordinal });
         return ordinal;
     }
 
@@ -171,4 +173,15 @@ test "consecutive waits collapse to latest deaths and external asks may remain a
     try t.expectEqual(@as(usize, 2), tr.asks.len);
     try t.expectEqual(@as(usize, 4), tr.events.len);
     try t.expectEqual(Event{ .wait = 1 }, tr.events[3]);
+}
+
+test "plan trace: Recorder.ask keeps asks and events in lockstep on OOM" {
+    const t = std.testing;
+    // Fail on the second allocation (inside events.ensureUnusedCapacity after asks grows).
+    var fail = t.FailingAllocator.init(t.allocator, .{ .fail_index = 1 });
+    var r = Recorder.begin(fail.allocator());
+    defer r.deinit();
+    try t.expectError(error.OutOfMemory, r.ask(64, false, false));
+    try t.expectEqual(@as(usize, 0), r.asks.items.len);
+    try t.expectEqual(@as(usize, 0), r.events.items.len);
 }

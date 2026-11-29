@@ -26,12 +26,16 @@ pub fn reshape(t: *Tensor, shape_in: []const c_int) Error!*Tensor {
         if (d == -1) {
             if (infer != null) return error.TensorShape;
             infer = i;
-        } else known *= @intCast(d);
+        } else if (d < 0) {
+            return error.TensorShape;
+        } else {
+            known = std.math.mul(usize, known, @intCast(d)) catch return error.TensorShape;
+        }
     }
     const total = t.size();
     if (infer) |i| {
         if (known == 0 or total % known != 0) return error.TensorShape;
-        shape[i] = @intCast(total / known);
+        shape[i] = std.math.cast(c_int, total / known) orelse return error.TensorShape;
     } else if (known != total) return error.TensorShape;
 
     if (!t.rowContiguous() and total != 0) if (viewStrides(t, shape[0..shape_in.len])) |strides| {
@@ -99,12 +103,12 @@ fn viewStrides(t: *const Tensor, shape: []const c_int) ?[max_dims]usize {
 pub fn transpose(t: *Tensor, axes: []const c_int) Error!*Tensor {
     if (axes.len != t.ndim) return error.TensorShape;
     const v = try core.share(t);
+    errdefer core.release(v);
+    var seen: [max_dims]bool = @splat(false);
     for (axes, 0..) |a, i| {
-        const from: usize = @intCast(if (a < 0) a + @as(c_int, t.ndim) else a);
-        if (from >= t.ndim) {
-            core.release(v);
-            return error.TensorShape;
-        }
+        const from = try core.resolveAxis(a, t.ndim);
+        if (seen[from]) return error.TensorShape;
+        seen[from] = true;
         v.shape[i] = t.shape[from];
         v.strides[i] = t.strides[from];
     }
@@ -124,7 +128,7 @@ pub fn slice(t: *Tensor, start: []const c_int, stop: []const c_int, step: []cons
         const lo = std.math.clamp(if (start[i] < 0) start[i] + n else start[i], 0, n);
         const hi = std.math.clamp(if (stop[i] < 0) stop[i] + n else stop[i], lo, n);
         skip += @as(usize, @intCast(lo)) * t.strides[i];
-        v.shape[i] = @divFloor(hi - lo + step[i] - 1, step[i]);
+        v.shape[i] = if (hi == lo) 0 else @divTrunc(hi - lo - 1, step[i]) + 1;
         v.strides[i] = t.strides[i] * @as(usize, @intCast(step[i]));
     }
     v.offset += skip * core.itemSize(t.dtype);
@@ -148,8 +152,8 @@ pub fn squeeze(t: *Tensor, axes: ?[]const c_int) Error!*Tensor {
     var drop: [max_dims]bool = @splat(false);
     if (axes) |list| {
         for (list) |a| {
-            const axis: usize = @intCast(if (a < 0) a + @as(c_int, t.ndim) else a);
-            if (axis >= t.ndim or t.shape[axis] != 1) return error.TensorShape;
+            const axis = try core.resolveAxis(a, t.ndim);
+            if (t.shape[axis] != 1) return error.TensorShape;
             drop[axis] = true;
         }
     } else for (0..t.ndim) |i| {
@@ -160,8 +164,7 @@ pub fn squeeze(t: *Tensor, axes: ?[]const c_int) Error!*Tensor {
 
 pub fn expandDims(t: *Tensor, axis_in: c_int) Error!*Tensor {
     if (t.ndim == max_dims) return error.TensorShape;
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) + 1 else axis_in);
-    if (axis > t.ndim) return error.TensorShape;
+    const axis = try core.resolveInsertAxis(axis_in, t.ndim);
     const v = try core.share(t);
     var i: usize = t.ndim;
     while (i > axis) : (i -= 1) {
@@ -181,6 +184,7 @@ pub fn broadcastTo(t: *Tensor, shape: []const c_int) Error!*Tensor {
     errdefer core.release(v);
     const lead = shape.len - t.ndim;
     for (shape, 0..) |d, i| {
+        if (d < 0) return error.TensorShape;
         v.shape[i] = d;
         if (i < lead) {
             v.strides[i] = 0;
@@ -219,15 +223,17 @@ pub fn astype(t: *Tensor, dtype: Dtype) Error!*Tensor {
 pub fn reinterpret(t: *Tensor, dtype: Dtype) Error!*Tensor {
     const from = core.itemSize(t.dtype);
     const to = core.itemSize(dtype);
-    const base = if (t.rowContiguous()) try core.share(t) else try contiguousCopy(t);
+    if (t.ndim == 0 and from != to) return error.TensorShape;
+    const base = if (t.rowContiguous() and t.offset % to == 0) try core.share(t) else try contiguousCopy(t);
     errdefer core.release(base);
     base.dtype = dtype;
     if (from == to or base.ndim == 0) return base;
     const last = base.ndim - 1;
     const bytes = @as(usize, @intCast(base.shape[last])) * from;
     if (bytes % to != 0) return error.TensorShape;
+    const last_dim = std.math.cast(c_int, bytes / to) orelse return error.TensorShape;
     var shape: [max_dims]c_int = base.shape;
-    shape[last] = @intCast(bytes / to);
+    shape[last] = last_dim;
     base.ndim = t.ndim;
     var stride: usize = 1;
     var axis: usize = base.ndim;
@@ -235,7 +241,7 @@ pub fn reinterpret(t: *Tensor, dtype: Dtype) Error!*Tensor {
         axis -= 1;
         base.shape[axis] = shape[axis];
         base.strides[axis] = stride;
-        stride *= @intCast(shape[axis]);
+        stride = std.math.mul(usize, stride, @intCast(shape[axis])) catch return error.TensorShape;
     }
     return base;
 }
@@ -322,7 +328,6 @@ const Grid = struct {
     shape: [max_dims]c_int,
     ndim: usize,
     size: metal.Size,
-    group: metal.Size,
 
     fn of(shape: []const c_int) Grid {
         var g: Grid = undefined;
@@ -332,8 +337,12 @@ const Grid = struct {
         var rest: usize = 1;
         for (g.shape[0 .. g.ndim - 2]) |d| rest *= @intCast(d);
         g.size = .{ .x = @intCast(g.shape[g.ndim - 1]), .y = @intCast(g.shape[g.ndim - 2]), .z = rest };
-        g.group = block(g.size, 1024);
         return g;
+    }
+
+    fn groupFor(g: *const Grid, pipeline: metal.Pipeline) metal.Size {
+        const cap = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 1024) else 1024;
+        return block(g.size, cap);
     }
 
     /// `t`'s strides against this shape: an axis `t` lacks or has one element of does not move.
@@ -418,7 +427,8 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
         const n: u32 = @intCast(out.size());
         p.constant(n, n_in + 1);
         const threads = (out.size() + flat_per_thread - 1) / flat_per_thread;
-        core.dispatch(p, .{ .x = threads }, .{ .x = @min(threads, 256) });
+        const max_tg = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 256) else 256;
+        core.dispatch(p, .{ .x = threads }, .{ .x = @min(threads, max_tg) });
         return out;
     }
     var narrow = out.size() <= std.math.maxInt(i32);
@@ -440,7 +450,7 @@ fn elementwise(comptime tag: []const u8, comptime n_in: usize, inputs: []const *
     core.bindOut(p, out, base);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), base + 1);
     p.constant(@as(c_int, @intCast(g.ndim)), base + 2);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
     return out;
 }
 
@@ -561,8 +571,7 @@ pub const Reduce = enum { sum, max };
 
 /// A reduction along one axis, read in index order.
 pub fn reduce(comptime op: Reduce, t: *Tensor, axis_in: c_int, keepdims: bool) Error!*Tensor {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
     if (t.size() == 0) {
         // Nothing to reduce into nothing. Over an axis of no elements into a result that has some, MLX fills in the
         // op's identity or refuses: not served.
@@ -610,7 +619,7 @@ pub fn reduce(comptime op: Reduce, t: *Tensor, axis_in: c_int, keepdims: bool) E
     p.constant(@as(c_int, @intCast(g.ndim)), 4);
     p.constant(@as(i64, @intCast(t.strides[axis])), 5);
     p.constant(t.shape[axis], 6);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
     if (keepdims) return out;
     const squeezed = try squeeze(out, &.{@intCast(axis)});
     core.release(out);
@@ -670,14 +679,13 @@ fn copyInto(dst: *Tensor, src: *Tensor) Error!void {
     p.bytes(std.mem.sliceAsBytes(s_out[0..g.ndim]), 3);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), 4);
     p.constant(@as(c_int, @intCast(g.ndim)), 5);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
 }
 
 pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
     if (parts.len == 0) return error.TensorShape;
     const first = parts[0];
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, first.ndim) else axis_in);
-    if (axis >= first.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, first.ndim);
     var shape: [max_dims]c_int = undefined;
     @memcpy(shape[0..first.ndim], first.dims());
     shape[axis] = 0;
@@ -688,7 +696,7 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
         for (0..first.ndim) |i| {
             if (i != axis and part.shape[i] != first.shape[i]) return error.TensorShape;
         }
-        shape[axis] += part.shape[axis];
+        shape[axis] = std.math.add(c_int, shape[axis], part.shape[axis]) catch return error.TensorShape;
         dtype = promoteTypes(dtype, part.dtype);
     }
     const out = try core.fresh(dtype, shape[0..first.ndim]);
@@ -726,7 +734,8 @@ pub fn concatenate(parts: []const *Tensor, axis_in: c_int) Error!*Tensor {
         p.constant(inner, width + 1);
         p.bytes(std.mem.sliceAsBytes(extents[0..width]), width + 2);
         p.constant(n, width + 3);
-        core.dispatch(p, .{ .x = n }, .{ .x = @min(n, 256) });
+        const max_tg = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 256) else 256;
+        core.dispatch(p, .{ .x = n }, .{ .x = @min(n, max_tg) });
         return out;
     }
     var start: [max_dims]c_int = @splat(0);
@@ -748,8 +757,7 @@ const concat_widths = spec.concat_widths;
 
 /// `t[indices]` along `axis`: the result has `indices`' shape in that axis's place.
 pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
     switch (indices.dtype) {
         .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
         else => return core.refusing("take with indices that are not integers", error.TensorDtype),
@@ -776,6 +784,7 @@ pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     const out = try core.fresh(t.dtype, shape[0..n]);
     errdefer core.release(out);
     if (out.size() == 0) return out;
+    if (t.shape[axis] == 0) return error.TensorShape;
     const lead = g.ndim - n;
     var st: [max_dims]i64 = @splat(0);
     var si: [max_dims]i64 = @splat(0);
@@ -793,7 +802,7 @@ pub fn take(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     p.constant(@as(c_int, @intCast(g.ndim)), 6);
     p.constant(@as(i64, @intCast(t.strides[axis])), 7);
     p.constant(t.shape[axis], 8);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
     return out;
 }
 
@@ -891,8 +900,8 @@ pub fn tile(t: *Tensor, reps_in: []const c_int) Error!*Tensor {
 
 /// MLX's `split` into `parts` equal pieces along `axis`: views of `t`.
 pub fn split(t: *Tensor, parts: c_int, axis_in: c_int, out: []*Tensor) Error!void {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim or parts <= 0 or out.len != parts) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
+    if (parts <= 0 or out.len != parts) return error.TensorShape;
     const width = t.shape[axis];
     if (@rem(width, parts) != 0) return error.TensorShape;
     const each = @divExact(width, parts);
@@ -961,11 +970,10 @@ pub fn allOf(t: *Tensor, keepdims: bool) Error!*Tensor {
 pub fn anyAxes(t: *Tensor, axes: []const c_int, keepdims: bool) Error!*Tensor {
     if (t.dtype != .bool_) return core.refusing("any of an array that is not bool", error.TensorDtype);
     if (t.size() == 0) return core.refusing("any over an array of no elements", error.TensorUnsupported);
+    if (axes.len > max_dims) return error.TensorShape;
     var norm: [max_dims]c_int = undefined;
     for (axes, 0..) |ax, i| {
-        const at = if (ax < 0) ax + @as(c_int, t.ndim) else ax;
-        if (at < 0 or at >= t.ndim) return error.TensorShape;
-        norm[i] = at;
+        norm[i] = @intCast(try core.resolveAxis(ax, t.ndim));
     }
     var x = try elementwise("any_bytes", 1, &.{t}, .uint8, t.dims());
     defer core.release(x);
@@ -1023,14 +1031,15 @@ pub fn zerosOnGpu(shape: []const c_int, dtype: Dtype) Error!*Tensor {
     const n: u32 = @intCast(out.size());
     p.constant(n, 1);
     const threads = (out.size() + flat_per_thread - 1) / flat_per_thread;
-    core.dispatch(p, .{ .x = threads }, .{ .x = @min(threads, 256) });
+    const max_tg = if (pipeline.max_threads > 0) @min(pipeline.max_threads, 256) else 256;
+    core.dispatch(p, .{ .x = threads }, .{ .x = @min(threads, max_tg) });
     return out;
 }
 
 /// `t` with each element along `axis` written `count` times in a row.
 pub fn repeat(t: *Tensor, count: c_int, axis_in: c_int) Error!*Tensor {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim or count < 0 or t.ndim + 1 > max_dims) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
+    if (count < 0 or t.ndim + 1 > max_dims) return error.TensorShape;
     const wide = try expandDims(t, @intCast(axis + 1));
     defer core.release(wide);
     var shape: [max_dims]c_int = undefined;
@@ -1039,19 +1048,20 @@ pub fn repeat(t: *Tensor, count: c_int, axis_in: c_int) Error!*Tensor {
     const spread = try broadcastTo(wide, shape[0..wide.ndim]);
     defer core.release(spread);
     @memcpy(shape[0..t.ndim], t.dims());
-    shape[axis] *= count;
+    shape[axis] = std.math.mul(c_int, shape[axis], count) catch return error.TensorShape;
     return reshape(spread, shape[0..t.ndim]);
 }
 
 /// `parts` joined along a new axis.
 pub fn stack(parts: []const *Tensor, axis: c_int) Error!*Tensor {
     if (parts.len == 0) return error.TensorShape;
+    const at: c_int = @intCast(try core.resolveInsertAxis(axis, parts[0].ndim));
     const wide = try gpa.alloc(*Tensor, parts.len);
     defer gpa.free(wide);
     var n: usize = 0;
     defer for (wide[0..n]) |w| core.release(w);
-    const at = if (axis < 0) axis + @as(c_int, parts[0].ndim) + 1 else axis;
     for (parts) |part| {
+        if (part.ndim != parts[0].ndim) return error.TensorShape;
         wide[n] = try expandDims(part, at);
         n += 1;
     }
@@ -1060,8 +1070,8 @@ pub fn stack(parts: []const *Tensor, axis: c_int) Error!*Tensor {
 
 /// `t[.., indices[..], ..]` along `axis`: the result has `indices`' shape, which matches `t`'s off the axis.
 pub fn takeAlong(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim or indices.ndim != t.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
+    if (indices.ndim != t.ndim) return error.TensorShape;
     switch (indices.dtype) {
         .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
         else => return core.refusing("take_along with indices that are not integers", error.TensorDtype),
@@ -1074,6 +1084,7 @@ pub fn takeAlong(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     const out = try core.fresh(t.dtype, indices.dims());
     errdefer core.release(out);
     if (out.size() == 0) return out;
+    if (t.shape[axis] == 0) return error.TensorShape;
     const lead = g.ndim - t.ndim;
     var st: [max_dims]i64 = @splat(0);
     for (0..t.ndim) |i| {
@@ -1091,7 +1102,7 @@ pub fn takeAlong(t: *Tensor, indices: *Tensor, axis_in: c_int) Error!*Tensor {
     p.constant(@as(c_int, @intCast(g.ndim)), 6);
     p.constant(@as(i64, @intCast(t.strides[axis])), 7);
     p.constant(t.shape[axis], 8);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
     return out;
 }
 
@@ -1111,8 +1122,8 @@ pub fn putAlongInPlace(t: *Tensor, indices: *Tensor, values: *Tensor, axis: c_in
 }
 
 fn putAlongTo(t: *Tensor, indices: *Tensor, values_in: *Tensor, axis_in: c_int, out: *Tensor) Error!void {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim or indices.ndim != t.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
+    if (indices.ndim != t.ndim) return error.TensorShape;
     switch (indices.dtype) {
         .uint8, .uint16, .uint32, .uint64, .int8, .int16, .int32, .int64 => {},
         else => return core.refusing("put_along with indices that are not integers", error.TensorDtype),
@@ -1125,6 +1136,7 @@ fn putAlongTo(t: *Tensor, indices: *Tensor, values_in: *Tensor, axis_in: c_int, 
     const values = try broadcastTo(typed, indices.dims());
     defer core.release(values);
     if (indices.size() == 0) return;
+    if (t.shape[axis] == 0) return error.TensorShape;
     const pipeline = try indexedKernel(true, t.dtype, indices.dtype);
     const g = Grid.of(indices.dims());
     const lead = g.ndim - t.ndim;
@@ -1146,7 +1158,7 @@ fn putAlongTo(t: *Tensor, indices: *Tensor, values_in: *Tensor, axis_in: c_int, 
     p.constant(@as(c_int, @intCast(g.ndim)), 7);
     p.constant(@as(i64, @intCast(out.strides[axis])), 8);
     p.constant(t.shape[axis], 9);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
 }
 
 /// MLX's constant `pad`: `t` with `low[i]` and `high[i]` elements of `value` added around `axes[i]`.
@@ -1156,10 +1168,11 @@ pub fn pad(t: *Tensor, axes: []const c_int, low: []const c_int, high: []const c_
     @memcpy(shape[0..t.ndim], t.dims());
     var before: [max_dims]c_int = @splat(0);
     for (axes, low, high) |a, lo, hi| {
-        const axis: usize = @intCast(if (a < 0) a + @as(c_int, t.ndim) else a);
-        if (axis >= t.ndim or lo < 0 or hi < 0) return error.TensorShape;
-        before[axis] += lo;
-        shape[axis] += lo + hi;
+        const axis = try core.resolveAxis(a, t.ndim);
+        if (lo < 0 or hi < 0) return error.TensorShape;
+        before[axis] = std.math.add(c_int, before[axis], lo) catch return error.TensorShape;
+        const pad_sum = std.math.add(c_int, lo, hi) catch return error.TensorShape;
+        shape[axis] = std.math.add(c_int, shape[axis], pad_sum) catch return error.TensorShape;
     }
     const value = try astype(value_in, t.dtype);
     defer core.release(value);
@@ -1187,14 +1200,13 @@ pub fn pad(t: *Tensor, axes: []const c_int, low: []const c_int, high: []const c_
     core.bindOut(p, out, 5);
     p.bytes(std.mem.sliceAsBytes(g.shape[0..g.ndim]), 6);
     p.constant(@as(c_int, @intCast(g.ndim)), 7);
-    core.dispatch(p, g.size, g.group);
+    core.dispatch(p, g.size, g.groupFor(pipeline));
     return out;
 }
 
 /// The index of the first largest element along `axis`, uint32.
 pub fn argmax(t: *Tensor, axis_in: c_int, keepdims: bool) Error!*Tensor {
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
     const out = try stock_reduce.argmax(t, axis);
     if (keepdims) return out;
     const squeezed = try squeeze(out, &.{@intCast(axis)});

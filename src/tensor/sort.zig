@@ -33,8 +33,7 @@ fn sortable(d: core.Dtype) bool {
 /// the last one of a turned view, as MLX does.
 pub fn sort(t: *Tensor, axis_in: c_int, comptime arg: bool) Error!*Tensor {
     if (t.ndim == 0 or !sortable(t.dtype)) return core.refusing("a sort of a scalar or of a dtype MLX's sort does not take", error.TensorDtype);
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t.ndim) else axis_in);
-    if (axis >= t.ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t.ndim);
     if (axis != t.ndim - 1) {
         var axes: [core.max_dims]c_int = undefined;
         for (axes[0..t.ndim], 0..) |*a, i| a.* = @intCast(i);
@@ -148,12 +147,16 @@ fn multiBlock(t: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bo
 
     var from: usize = 1;
     var merge_tiles: c_int = 2;
-    const threads = @min(n_blocks + 1, 1024);
+    const part_kern = try stock.kernel(try stock.named(&buf, "partition_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
+    const merge_kern = try stock.kernel(try stock.named(&buf, "merge_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn }));
+    const part_cap = if (part_kern.max_threads > 0) @min(part_kern.max_threads, 1024) else 1024;
+    if (n_rows > 1 and n_blocks + 1 > part_cap) return core.refusing("a multi-row sort over more blocks than a partition threadgroup covers", error.TensorUnsupported);
+    const threads = @min(n_blocks + 1, part_cap);
     while (@divTrunc(merge_tiles, 2) < n_blocks) : (merge_tiles *= 2) {
         from = 1 - from;
         const to = 1 - from;
         const part = try core.pass();
-        part.pipeline(try stock.kernel(try stock.named(&buf, "partition_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn })));
+        part.pipeline(part_kern);
         core.bindOut(part, partitions, 0);
         core.bind(part, vals[from], 1);
         core.bind(part, idxs[from], 2);
@@ -163,7 +166,7 @@ fn multiBlock(t: *Tensor, n: usize, bn: usize, n_blocks: usize, comptime arg: bo
         core.dispatchGroups(part, .{ .x = 1, .y = n_rows }, .{ .x = threads });
 
         const merge = try core.pass();
-        merge.pipeline(try stock.kernel(try stock.named(&buf, "merge_mbsort_{s}_uint32_bn{d}_tn{d}", .{ value_type, bn, tn })));
+        merge.pipeline(merge_kern);
         core.bind(merge, partitions, 0);
         core.bind(merge, vals[from], 1);
         core.bind(merge, idxs[from], 2);

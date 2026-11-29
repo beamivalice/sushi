@@ -58,6 +58,22 @@ pub const Dims = struct {
     }
 };
 
+/// Resolves an axis index in `[-ndim, ndim)` to `[0, ndim)`, refusing out-of-range axes with `TensorShape`.
+pub fn resolveAxis(axis_in: c_int, ndim: u8) Error!usize {
+    const n: c_int = @intCast(ndim);
+    const ax = if (axis_in < 0) axis_in + n else axis_in;
+    if (ax < 0 or ax >= n) return error.TensorShape;
+    return @intCast(ax);
+}
+
+/// Resolves an insertion axis index in `[-(ndim + 1), ndim]` to `[0, ndim]`, refusing out-of-range axes with `TensorShape`.
+pub fn resolveInsertAxis(axis_in: c_int, ndim: u8) Error!usize {
+    const n: c_int = @intCast(ndim);
+    const ax = if (axis_in < 0) axis_in + n + 1 else axis_in;
+    if (ax < 0 or ax > n) return error.TensorShape;
+    return @intCast(ax);
+}
+
 pub fn itemSize(d: Dtype) usize {
     return switch (d) {
         .bool_, .uint8, .int8 => 1,
@@ -75,6 +91,8 @@ pub const Store = struct {
     ptr: [*]u8,
     len: usize,
     refs: u32 = 1,
+    /// Active MLX arrays holding this store via `lend`, decremented on `twinGone`.
+    lent: std.atomic.Value(u32) = .init(0),
     /// The last pass that binds it. The host touches the bytes only once that pass has run.
     seq: u64 = 0,
     origin: Origin,
@@ -814,8 +832,8 @@ fn poolStore(len: usize, for_host: bool) Error!*Store {
         if (for_host and store.seq > s.done) continue;
         // A buffer the open pass already binds would make its next dispatch wait for the ones before it.
         if (store.seq == s.seq and s.pass != null) continue;
-        _ = list.swapRemove(at);
         if (comptime builtin.is_test) try poison.handOut(s, store, bytes);
+        _ = list.swapRemove(at);
         store.refs = 1;
         store.len = len;
         s.stats.pool_free -= bytes;
@@ -987,7 +1005,10 @@ pub fn room(lens: []const usize) void {
     const limit = s.pool_limit orelse return;
     var bytes: u64 = 0;
     for (lens) |len| {
-        if (len > 0) bytes += classBytes(classOf(len));
+        if (len > 0) {
+            const class = classOf(len);
+            if (class < classes) bytes += classBytes(class);
+        }
     }
     s.pool_limit = limit +| bytes;
 }
@@ -1074,6 +1095,7 @@ fn freeAlias(s: *State, store: *Store) void {
 /// Stores whose MLX array has gone. MLX may drop an array from a Metal completion thread, so the list has a lock
 /// and the inference thread takes the stores back.
 var returned_lock: std.atomic.Value(bool) = .init(false);
+var returned_count: std.atomic.Value(usize) = .init(0);
 var returned: std.ArrayList(*Store) = .empty;
 
 fn lockReturned() void {
@@ -1082,18 +1104,21 @@ fn lockReturned() void {
 
 fn twinGone(payload: ?*anyopaque) callconv(.c) void {
     const store: *Store = @ptrCast(@alignCast(payload.?));
+    _ = store.lent.fetchSub(1, .acq_rel);
     lockReturned();
     defer returned_lock.store(false, .release);
     returned.append(gpa, store) catch @panic("engine: out of memory returning a lent store");
+    _ = returned_count.fetchAdd(1, .release);
 }
 
 fn takeBack() void {
-    if (returned.items.len == 0) return;
+    if (returned_count.load(.acquire) == 0) return;
     var mine: std.ArrayList(*Store) = .empty;
     {
         lockReturned();
         defer returned_lock.store(false, .release);
         std.mem.swap(std.ArrayList(*Store), &mine, &returned);
+        returned_count.store(0, .release);
     }
     defer mine.deinit(gpa);
     for (mine.items) |store| dropStore(store);
@@ -1114,13 +1139,17 @@ pub fn lend(t: *Tensor) Error!mlx.mlx_array {
     const s = try st();
     if (t.store.seq > s.done) try waitFor(s, t.store.seq);
     if (t.store.origin == .mlx and sameLayout(t, t.store.origin.mlx)) {
-        t.twin = mlx.raw.mlx_array_new();
-        try mlx.check(mlx.raw.mlx_array_set(&t.twin, t.store.origin.mlx));
-        return t.twin;
+        var twin = mlx.raw.mlx_array_new();
+        errdefer _ = mlx.raw.mlx_array_free(twin);
+        try mlx.check(mlx.raw.mlx_array_set(&twin, t.store.origin.mlx));
+        t.twin = twin;
+        return twin;
     }
     t.store.refs += 1;
+    _ = t.store.lent.fetchAdd(1, .monotonic);
     const arr = mlx.raw.mlx_array_new_data_managed_payload(t.store.ptr, &t.shape, t.ndim, t.dtype, t.store, twinGone);
     if (arr.ctx == null) {
+        _ = t.store.lent.fetchSub(1, .monotonic);
         t.store.refs -= 1;
         return error.MlxError;
     }
@@ -1136,7 +1165,14 @@ pub fn lend(t: *Tensor) Error!mlx.mlx_array {
 /// Whether a lend of `t` is made for one call and freed after it. MLX bills and wires every buffer it wraps for as
 /// long as it holds it: a twin kept with a weight would stand, billed and wired twice, until the unload.
 pub fn lendsOnce(t: *const Tensor) bool {
-    return t.store.origin == .mapped and t.twin.ctx == null;
+    if (!t.live or t.store.origin != .mapped or t.twin.ctx != null) return false;
+    // `route.lendOf` adopts a pool copy for sliced or non-contiguous views, so the resulting lend owns `t.twin`.
+    if (t.offset != 0 or !t.rowContiguous()) return false;
+    if (t.pending != null) {
+        const mp = t.store.origin.mapped;
+        if (!mp.owned or t.repeats() or t.store.refs != 1) return false;
+    }
+    return true;
 }
 
 /// Whether `t` reads the whole of the MLX array `a` as `a` itself does.
@@ -1175,7 +1211,7 @@ fn setShape(t: *Tensor, shape: []const c_int) Error!void {
         if (shape[axis] < 0) return error.TensorShape;
         t.shape[axis] = shape[axis];
         t.strides[axis] = stride;
-        stride *= @intCast(shape[axis]);
+        stride = std.math.mul(usize, stride, @intCast(shape[axis])) catch return error.TensorShape;
     }
 }
 
@@ -1236,7 +1272,8 @@ fn freshFor(dtype: Dtype, shape: []const c_int, for_host: bool) Error!*Tensor {
     try setShape(t, shape);
     t.dtype = dtype;
     t.offset = 0;
-    const len = @max(t.nbytes(), 1);
+    const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
+    const len = @max(nbytes, 1);
     if (plan.arenaActive()) {
         t.store = try arenaStore(len, for_host);
     } else if (dryOn()) {
@@ -1610,7 +1647,10 @@ pub fn arenaReturnLease() Error!void {
             return refusing("a tail lease returned while a store in the tail is alive", error.TensorUnsupported);
     }
     if (s.pass != null and ar.tail_end_seq >= s.seq) try submit();
-    if (ar.tail_end_seq > s.done) try waitFor(s, ar.tail_end_seq);
+    if (ar.tail_end_seq > s.done) waitFor(s, ar.tail_end_seq) catch |e| {
+        if (ar.tail_end_seq <= s.done) ar.tail_leased = false;
+        return e;
+    };
     ar.tail_leased = false;
 }
 
@@ -1754,12 +1794,18 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
     } else {
         const cap = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
         const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 << 20), cap / 8), ar.layout.alignment);
+        const prev_high = region.fit.high;
+        const prev_top_mark = region.fit.top_mark;
+        const prev_top_mark_hi = region.fit.top_mark_hi;
         const got = if (plan.session.mode == .narrow)
             (region.fit.takePreferCold(gpa, place_len, (s.seq << 32) | 1, cap, cold_limit) catch return error.OutOfMemory)
         else
             region.fit.take(place_len);
         if (got.at + place_len > cap) {
             region.fit.give(gpa, got.at, got.at + place_len, got.mark) catch {};
+            region.fit.high = prev_high;
+            region.fit.top_mark = prev_top_mark;
+            region.fit.top_mark_hi = prev_top_mark_hi;
             if (!ar.tail_leased and ar.layout.keep != null and got.at + place_len <= ar.layout.g)
                 return refusing("an execution's scratch past Layout.keep without the tail lease", error.PlanNeedsLease);
             if (refused_wide == null) refused_wide = .{ .asked = got.at + place_len, .room = cap, .host = false };
@@ -1768,7 +1814,11 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
         at = ar.layout.h * ar.layout.replicas + got.at;
         after = @max(after, got.mark);
     }
-    errdefer if (!for_host) region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + place_len, after) catch {};
+    errdefer if (for_host) {
+        region.host_top -= place_len;
+    } else {
+        region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + place_len, after) catch {};
+    };
     try ar.live.ensureUnusedCapacity(gpa, 1);
     const store = ar.spare.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
     errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
@@ -1860,7 +1910,11 @@ fn dropArenaStore(store: *Store, at: u64, len: u64, host: bool) void {
             last.live_at = store.live_at;
         }
     }
-    ar.spare.append(gpa, store) catch gpa.destroy(store);
+    ar.spare.append(gpa, store) catch {
+        const s = &state.?;
+        if (store.seq > s.done) syncState(s) catch {};
+        gpa.destroy(store);
+    };
 }
 
 /// `fresh` over a buffer no pass has yet to run over: the host may write it at once.
@@ -1926,7 +1980,8 @@ pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*any
     try setShape(t, shape);
     t.dtype = dtype;
     t.offset = 0;
-    const len = @max(t.nbytes(), 1);
+    const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
+    const len = @max(nbytes, 1);
     const store = gpa.create(Store) catch return error.OutOfMemory;
     errdefer gpa.destroy(store);
     const buffer = try (try metal.device()).wrap(ptr, len);
@@ -1950,9 +2005,11 @@ pub fn wrapOwned(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyo
 /// back. For a weight a load built with an op, which would otherwise sit in the pool under every forward's cap.
 pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, release_fn: MappedRelease) Error!void {
     const s = try st();
+    takeBack();
+    if (!t.live) return refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
     const store = t.store;
     if (store.origin != .pool) return refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
-    if (t.twin.ctx != null or t.pending != null) return refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+    if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null) return refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
     if (len < store.len) return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
     try syncState(s);
     @memcpy(ptr[0..store.len], store.ptr[0..store.len]);
@@ -1963,6 +2020,8 @@ pub fn moveToMapped(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, re
     };
     old.* = store.*;
     old.refs = 1;
+    old.lent = .init(0);
+    if (peakTraceOn()) _ = peak_live.remove(@intFromPtr(store));
     store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .refs = store.refs, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
     s.stats.mapped_bytes += len;
     mapped_total.store(s.stats.mapped_bytes, .monotonic);
@@ -2025,8 +2084,9 @@ pub fn import(a: mlx.mlx_array) Error!*Tensor {
     var kept = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_array_set(&kept, a));
     errdefer _ = mlx.mlx_array_free(kept);
+    const raw_buf = raw orelse return error.NotEvaluated;
     const store = gpa.create(Store) catch return error.OutOfMemory;
-    store.* = .{ .buffer = .{ .raw = raw orelse return error.NotEvaluated }, .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
+    store.* = .{ .buffer = .{ .raw = raw_buf }, .at = at, .ptr = ptr, .len = metal_mlx.span(a) * itemSize(dtype), .origin = .{ .mlx = kept } };
     t.store = store;
     s.stats.imports += 1;
     return t;
@@ -2051,6 +2111,10 @@ pub fn ready(a: mlx.mlx_array) Error!*Tensor {
 
 /// `t` now owns `from`'s bytes and layout; `from` is gone.
 pub fn adopt(t: *Tensor, from: *Tensor) void {
+    if (t.twin.ctx != null) {
+        _ = mlx.mlx_array_free(t.twin);
+        t.twin = .{};
+    }
     dropStore(t.store);
     t.store = from.store;
     t.offset = from.offset;
@@ -2121,7 +2185,7 @@ pub fn pass() Error!metal.Pass {
     const s = try st();
     if (dryOn()) return .{ .pool = null, .cmd = null, .encoder = null, .rec = &dry_rec };
     if (s.pass) |open| {
-        if (kernelProfOn() and s.pass_dispatches > 0) {
+        if (kernelProfOn() and s.pass_dispatches > 0 and s.next_in.count() == 0 and s.next_out.count() == 0) {
             s.pass = null;
             try commitPass(s, open);
         } else if (s.pass_dispatches >= s.kick_after and s.next_in.count() == 0 and s.next_out.count() == 0 and (s.burst or gpuIdle(s))) {
@@ -2415,17 +2479,36 @@ pub fn nowNs() u64 {
     return @as(u64, @intCast(t.sec)) * std.time.ns_per_s + @as(u64, @intCast(t.nsec));
 }
 
+fn discardOpenPass(s: *State, open: metal.Pass) void {
+    open.discard();
+    clearHazards(s);
+    // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
+    // until a later pass ran, and a request whose first buffer needs that room would be refused for good.
+    var binds = s.pass_binds.keyIterator();
+    while (binds.next()) |store| if (store.*.seq == s.seq) {
+        store.*.seq = s.seq -| 1;
+    };
+    clearPassBinds(s);
+    s.pass_kernels = .{};
+    s.pass_dispatches = 0;
+    s.pass_level_hi = 0;
+    s.pass_freed = 0;
+}
+
 /// Ends the open pass's encoding rules and hands it to the GPU: it waits for the passes that wrote what it binds
 /// and marks what it writes.
 fn commitPass(s: *State, open: metal.Pass) Error!void {
     if (fill_marks.live.load(.acquire) != 0) try refuseFillingReads(s, open);
+    errdefer discardOpenPass(s, open);
     // At most `passes` committed and unfinished once this one is: the open pass is not one of them, so no wait commits it.
     if (plan.session.mode == .narrow and s.flying.items.len >= execution_pass_bounds.passes)
         try waitFor(s, s.flying.items[s.flying.items.len - execution_pass_bounds.passes].seq);
-    s.stats.barriers += open.replay();
-    clearHazards(s);
     const fence = try s.dev.fence();
     errdefer fence.release();
+    s.writers.ensureUnusedCapacity(gpa, s.pass_writes.count()) catch return error.OutOfMemory;
+    s.flying.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+    s.stats.barriers += open.replay();
+    clearHazards(s);
     // Each pass also waits for the one before it, so passes finish in the order of their numbers and the event's
     // value says that every pass up to it has run.
     var waited: [16]metal.Fence = undefined;
@@ -2453,10 +2536,10 @@ fn commitPass(s: *State, open: metal.Pass) Error!void {
     const kernels = s.pass_kernels;
     s.pass_kernels = .{};
     var writes = s.pass_writes.keyIterator();
-    while (writes.next()) |store| s.writers.put(gpa, store.*, flying) catch return error.OutOfMemory;
+    while (writes.next()) |store| s.writers.putAssumeCapacity(store.*, flying);
     open.updateFence(fence);
     clearPassBinds(s);
-    s.flying.append(gpa, .{ .cmd = open.commit(), .fence = fence, .seq = s.seq, .phase = phase, .kernels = kernels }) catch return error.OutOfMemory;
+    s.flying.appendAssumeCapacity(.{ .cmd = open.commit(), .fence = fence, .seq = s.seq, .phase = phase, .kernels = kernels });
     s.stats.commit_ns += nowNs() - t0;
     s.stats.longest_pass = @max(s.stats.longest_pass, s.pass_dispatches);
     s.seq += 1;
@@ -2491,19 +2574,7 @@ fn refuseFillingReads(s: *State, open: metal.Pass) Error!void {
         return;
     };
     refused_fill = .{ .read = read.ptr, .read_len = read.len, .fill = mark[0], .fill_len = mark[1] - mark[0], .dispatches = s.pass_dispatches };
-    open.discard();
-    clearHazards(s);
-    // The pass never runs, so nothing it bound waits for it: left at this pass, a freed buffer could not leave the pool
-    // until a later pass ran, and a request whose first buffer needs that room would be refused for good.
-    binds = s.pass_binds.keyIterator();
-    while (binds.next()) |store| if (store.*.seq == s.seq) {
-        store.*.seq = s.seq -| 1;
-    };
-    clearPassBinds(s);
-    s.pass_kernels = .{};
-    s.pass_dispatches = 0;
-    s.pass_level_hi = 0;
-    s.pass_freed = 0;
+    discardOpenPass(s, open);
     return error.ReadsFillingSlab;
 }
 
@@ -2706,10 +2777,10 @@ pub fn freshForHost(dtype: Dtype, shape: []const c_int) Error!*Tensor {
 /// `t`'s bytes for the host to read once the pass that last wrote them has run: a queued pass that only reads them
 /// may still be running. Row-contiguous tensors only. A host write takes `hostBytes`.
 pub fn hostRead(t: *const Tensor) Error![]u8 {
-    if (!t.rowContiguous()) return error.NotRowContiguous;
     // In a dry recording this is a wait (`mlx_array_eval`) and reads nothing.
     if (!dryOn() and (t.store.origin == .dry or t.store.dry_written)) return refusing("a host read of a store a dry recording made or wrote: reset the state it ran on", error.DryStore);
     if (t.store.escaped) return refusing("a host read of an arena store its execution left alive", error.PlanEscape);
+    if (!t.rowContiguous()) return error.NotRowContiguous;
     const s = try st();
     if (t.store.seq > s.done) {
         if (s.pass != null and s.pass_writes.contains(t.store)) {
@@ -3891,4 +3962,82 @@ test "arena tail binding: refuses arenaDrop UAF on resize and refuses double-ali
     // The bound tail remains intact and writable.
     tail[0] = 0x5a;
     try t.expectEqual(@as(u8, 0x5a), tail[0]);
+}
+
+test "core: pool_class handles zero and near-max sizes without underflow or overflow" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), pool_class.classOf(0));
+    try t.expectEqual(@as(usize, 0), pool_class.poolBytes(0));
+    try t.expectEqual(@as(usize, 0), pool_class.classOf(1));
+    try t.expectEqual(@as(usize, 0), pool_class.classOf(pool_class.page_bytes));
+    try t.expectEqual(@as(usize, 1), pool_class.classOf(pool_class.page_bytes + 1));
+    try t.expect(pool_class.classOf(std.math.maxInt(usize)) >= pool_class.classes);
+    try t.expectEqual(std.math.maxInt(usize), pool_class.poolBytes(std.math.maxInt(usize)));
+}
+
+test "core: resolveAxis and resolveInsertAxis reject out-of-range positive and negative axes" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 0), try resolveAxis(0, 3));
+    try t.expectEqual(@as(usize, 2), try resolveAxis(-1, 3));
+    try t.expectEqual(@as(usize, 0), try resolveAxis(-3, 3));
+    try t.expectError(error.TensorShape, resolveAxis(3, 3));
+    try t.expectError(error.TensorShape, resolveAxis(-4, 3));
+    try t.expectError(error.TensorShape, resolveAxis(std.math.minInt(c_int), 3));
+    try t.expectError(error.TensorShape, resolveAxis(0, 0));
+    try t.expectError(error.TensorShape, resolveAxis(-1, 0));
+
+    try t.expectEqual(@as(usize, 0), try resolveInsertAxis(0, 0));
+    try t.expectEqual(@as(usize, 0), try resolveInsertAxis(-1, 0));
+    try t.expectError(error.TensorShape, resolveInsertAxis(1, 0));
+    try t.expectError(error.TensorShape, resolveInsertAxis(-2, 0));
+    try t.expectEqual(@as(usize, 3), try resolveInsertAxis(3, 3));
+    try t.expectEqual(@as(usize, 0), try resolveInsertAxis(-4, 3));
+    try t.expectError(error.TensorShape, resolveInsertAxis(4, 3));
+    try t.expectError(error.TensorShape, resolveInsertAxis(-5, 3));
+    try t.expectError(error.TensorShape, resolveInsertAxis(std.math.minInt(c_int), 3));
+}
+
+test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped refuses actively lent stores" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops_mod = @import("ops.zig");
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const noop = struct {
+        fn rel(_: ?*anyopaque) callconv(.c) void {}
+    }.rel;
+
+    // 1. Mapped tensor: base view lends once, sliced/transposed views do not.
+    const map1 = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+    defer std.posix.munmap(map1);
+    const base = try wrapMapped(map1.ptr, .float32, &.{ 4, 4 }, null, noop);
+    defer release(base);
+    try t.expect(lendsOnce(base));
+
+    const sliced = try ops_mod.slice(base, &.{ 1, 0 }, &.{ 4, 4 }, &.{ 1, 1 });
+    defer release(sliced);
+    try t.expect(sliced.offset != 0);
+    try t.expect(!lendsOnce(sliced));
+
+    const trans = try ops_mod.transpose(base, &.{ 1, 0 });
+    defer release(trans);
+    try t.expect(!trans.rowContiguous());
+    try t.expect(!lendsOnce(trans));
+
+    // 2. moveToMapped must refuse a pool store currently lent to MLX, and succeed once MLX drops the lend.
+    const map2 = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+    defer std.posix.munmap(map2);
+    const vals = [_]f32{ 1, 2, 3, 4 };
+    const pooled = try fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+    defer release(pooled);
+    const lent = try lend(pooled);
+    var holder = mlx.raw.mlx_array_new();
+    try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
+    try t.expectError(error.TensorUnsupported, moveToMapped(pooled, map2.ptr, map2.len, null, noop));
+    _ = mlx.raw.mlx_array_free(holder);
+    // Drop the tensor's own cached twin too so the store's lent count reaches zero.
+    _ = mlx.raw.mlx_array_free(pooled.twin);
+    pooled.twin = .{};
+    try moveToMapped(pooled, map2.ptr, map2.len, null, noop);
+    try t.expectEqual(Store.Origin.mapped, std.meta.activeTag(pooled.store.origin));
+    try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try hostBytes(pooled))));
 }

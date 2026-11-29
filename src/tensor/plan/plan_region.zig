@@ -123,8 +123,10 @@ pub const Fit = struct {
                     const gap_mark = if (f.top < f.top_mark_hi) f.top_mark else 0;
                     try f.gaps.append(gpa, .{ .lo = f.top, .hi = cold_at, .mark = gap_mark });
                     f.top = cold_at;
-                    f.top_mark = 0;
-                    f.top_mark_hi = 0;
+                    if (cold_at >= f.top_mark_hi) {
+                        f.top_mark = 0;
+                        f.top_mark_hi = 0;
+                    }
                 }
                 const at = f.top;
                 const mark = if (at < f.top_mark_hi) f.top_mark else 0;
@@ -535,4 +537,33 @@ test "region: takePreferCold never fragments a narrow-headroom arena into WideFu
             }
         }
     }
+}
+
+test "region: Fit.takePreferCold preserves top_mark when cold_at stops below top_mark_hi" {
+    const a = testing.allocator;
+    var f: Fit = .{};
+    defer f.deinit(a);
+    const blk: u64 = 32 * 1024;
+    const cap: u64 = 256 * 1024;
+    const cold_limit: u64 = 128 * 1024; // cold_base = 128K
+    const warm: u64 = 50;
+    const hot: u64 = 100;
+
+    // b0=[0,32K) freed hot (creates seen_hot_gap), b1=[32K,64K) stays live, [64K,192K) freed warm (< hot).
+    const b0 = f.take(blk);
+    _ = f.take(blk); // b1 live at [32K, 64K)
+    const b2 = f.take(4 * blk); // [64K, 192K)
+    try f.give(a, b0.at, b0.at + blk, hot);
+    try f.give(a, b2.at, b2.at + 4 * blk, warm);
+    try testing.expectEqual(2 * blk, f.top);
+    try testing.expectEqual(warm, f.top_mark);
+    try testing.expectEqual(6 * blk, f.top_mark_hi);
+
+    // takePreferCold skips hot b0 and jumps to cold_base = 128K (< top_mark_hi = 192K).
+    // top_mark (warm=50) must be preserved so [128K, 160K) reports mark=50 instead of 0.
+    const got = try f.takePreferCold(a, blk, hot, cap, cold_limit);
+    try testing.expectEqual(@as(u64, 128 * 1024), got.at);
+    try testing.expectEqual(warm, got.mark);
+    try testing.expectEqual(warm, f.top_mark);
+    try testing.expectEqual(6 * blk, f.top_mark_hi);
 }

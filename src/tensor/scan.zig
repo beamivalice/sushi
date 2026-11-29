@@ -66,8 +66,7 @@ pub fn cumsum(t_in: *Tensor, axis_in: c_int, reverse: bool, inclusive: bool) Err
         else => return core.refusing("a cumsum over a dtype MLX's scan kernels do not take here", error.TensorDtype),
     }
     const ndim: usize = t_in.ndim;
-    const axis: usize = @intCast(if (axis_in < 0) axis_in + @as(c_int, t_in.ndim) else axis_in);
-    if (axis >= ndim) return error.TensorShape;
+    const axis = try core.resolveAxis(axis_in, t_in.ndim);
     if (t_in.size() == 0) return core.fresh(t_in.dtype, t_in.dims());
 
     // One element along the axis has no stride to go by: MLX's own is then that of a row-major array.

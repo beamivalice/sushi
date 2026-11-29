@@ -166,6 +166,7 @@ pub fn attention(q_pre: *Tensor, k_pre: *Tensor, v_pre: *Tensor, scale: f32, cau
     const gqa: usize = @intCast(@divExact(heads, k_heads));
 
     if (q_len > vector_rows) {
+        if (causal and q_len > k_len) return core.refusing("a causal full attention kernel with more queries than keys", error.TensorUnsupported);
         const dim = q_pre.shape[3];
         if (v_pre.shape[3] != dim) return core.refusing("a full attention kernel with value and query head dimensions that differ", error.TensorUnsupported);
         const tiles = tilesOf(g, q_pre.dtype);
@@ -255,7 +256,7 @@ fn full(tiles: Tiles, q_pre: *Tensor, k_pre: *Tensor, v_pre: *Tensor, scale: f32
         .nk_aligned = @intCast(k_len / bk),
         .q_len_rem = @intCast(q_len - (q_len / bq) * bq),
         .k_len_rem = @intCast(k_len - (k_len / bk) * bk),
-        .q_len_off = @intCast(true_k_len - q_len),
+        .q_len_off = @as(c_int, @intCast(true_k_len)) - @as(c_int, @intCast(q_len)),
         .q_strides = .{ strideOf(q, 0), strideOf(q, 1), strideOf(q, 2) },
         .k_strides = .{ strideOf(k, 0), strideOf(k, 1), strideOf(k, 2) },
         .v_strides = .{ strideOf(v, 0), strideOf(v, 1), strideOf(v, 2) },

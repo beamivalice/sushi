@@ -175,7 +175,7 @@ pub fn quantizedMatmul(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_
     const m: usize = if (non_batched) x.size() / k else @intCast(x.shape[x.ndim - 2]);
     const out = try core.fresh(x.dtype, out_shape[0..x.ndim]);
     errdefer core.release(out);
-    if (m == 0) return out;
+    if (out.size() == 0) return out;
     var pr: Product = .{ .x = x, .w = w, .scales = scales, .biases = biases, .out = out, .mode = mode, .group = group, .bits = bits, .m = m, .n = n, .k = k, .b = out.size() / m / n };
 
     const g = try matmul.gpu();
@@ -233,6 +233,7 @@ pub fn gatherQmm(x_in: *Tensor, w_in: *Tensor, scales_in: *Tensor, biases_in: ?*
 
     const b_count = out.size() / m / n;
     const e = w.size() / @as(usize, @intCast(w.shape[w.ndim - 1])) / @as(usize, @intCast(w.shape[w.ndim - 2]));
+    if (e == 0 or x.size() == 0) return error.TensorShape;
     const pr: Product = .{ .x = x, .w = w, .scales = scales, .biases = biases, .out = out, .mode = mode, .group = group, .bits = bits, .m = m, .n = n, .k = k, .b = b_count };
     const g = try matmul.gpu();
     if (b_count >= 16 and right_sorted and b_count / e >= 4) {
@@ -429,6 +430,7 @@ fn validate(x: *const Tensor, w: *const Tensor, scales: *const Tensor, biases: ?
         else => return core.refusing("a quantized product with an x that is not a float", error.TensorDtype),
     }
     if (w.dtype != .uint32 or x.ndim < 1 or w.ndim < 2 or scales.ndim != w.ndim) return error.TensorShape;
+    if (!std.mem.eql(c_int, scales.shape[0 .. scales.ndim - 2], w.shape[0 .. w.ndim - 2])) return error.TensorShape;
     switch (mode) {
         .affine => {
             const b = biases orelse return core.refusing("an affine weight needs its biases", error.TensorUnsupported);
