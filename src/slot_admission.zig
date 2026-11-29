@@ -210,31 +210,66 @@ pub fn liveFor(sch: *Scheduler, model: usize) ModelLive {
     return live;
 }
 
-/// Entry ids the model's live slots restored from (shared buffers or a checkout): each is inside that slot's own
-/// reservation, so the token pool counts it once and no eviction may take it.
-pub fn liveEntryIds(sch: *Scheduler, model: usize, out: []u64) usize {
-    var n: usize = 0;
+/// True when any live slot of `model` restored from `entry_id` (shared buffers or a checkout), so the token pool
+/// counts it once inside that slot's reservation and no eviction may take it.
+pub fn hasLiveEntryId(sch: *Scheduler, model: usize, entry_id: u64) bool {
+    if (entry_id == 0) return false;
     for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
-        if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
-        if (std.mem.indexOfScalar(u64, out[0..n], s.restored_entry) != null) continue;
-        if (n < out.len) {
-            out[n] = s.restored_entry;
-            n += 1;
-        }
+        if (@intFromPtr(s.model) == model and slotHoldsAdmission(s) and s.restored_entry == entry_id) return true;
     };
-    return n;
+    return false;
 }
+
+/// Deduplicated entry-id set for eviction protection: keeps up to 64 ids on the stack and spills to `ArrayList`
+/// past 64 so live slots and pending restore targets are never silently dropped.
+const EntryIdSet = struct {
+    stack: [64]u64 = undefined,
+    len: usize = 0,
+    heap: std.ArrayList(u64) = .empty,
+
+    fn deinit(self: *EntryIdSet, a: std.mem.Allocator) void {
+        self.heap.deinit(a);
+    }
+
+    fn items(self: *const EntryIdSet) []const u64 {
+        return if (self.heap.items.len > 0) self.heap.items else self.stack[0..self.len];
+    }
+
+    fn contains(self: *const EntryIdSet, id: u64) bool {
+        return std.mem.indexOfScalar(u64, self.items(), id) != null;
+    }
+
+    fn add(self: *EntryIdSet, a: std.mem.Allocator, id: u64) !void {
+        if (id == 0 or self.contains(id)) return;
+        if (self.heap.items.len == 0) {
+            if (self.len < self.stack.len) {
+                self.stack[self.len] = id;
+                self.len += 1;
+                return;
+            }
+            try self.heap.ensureTotalCapacity(a, self.stack.len * 2);
+            self.heap.appendSliceAssumeCapacity(self.stack[0..self.len]);
+        }
+        try self.heap.append(a, id);
+    }
+
+    fn addLive(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize) !void {
+        for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+            if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
+            try self.add(a, s.restored_entry);
+        };
+    }
+};
 
 /// Tokens the model's retained hot-cache entries hold in RAM, never an entry a live slot uses (its slot's
 /// reservation holds it) and never a checked-out one. The SSD tier's records hold nothing in the token pool.
 pub fn retainedTokensFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel) u64 {
     const hc = model.prefix_cache orelse return 0;
-    var ids: [64]u64 = undefined;
-    const n = liveEntryIds(sch, @intFromPtr(model), &ids);
+    const model_id = @intFromPtr(model);
     var tokens: u64 = 0;
     for (hc.entries.items) |e| {
         if (e.checkout != null) continue;
-        if (std.mem.indexOfScalar(u64, ids[0..n], e.id) != null) continue;
+        if (hasLiveEntryId(sch, model_id, e.id)) continue;
         tokens +|= e.tokens.len;
     }
     return tokens;
@@ -300,9 +335,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             var own_id: u64 = 0;
             if (kv_cap) if (s.model.prefix_cache) |*cache| {
                 const match = cache.restoreEntry(s.full_prompt);
-                var ids: [64]u64 = undefined;
-                const n_ids = liveEntryIds(sch, model, &ids);
-                if (match.id != 0 and std.mem.indexOfScalar(u64, ids[0..n_ids], match.id) == null) {
+                if (match.id != 0 and !hasLiveEntryId(sch, model, match.id)) {
                     own = match.tokens;
                     own_id = match.id;
                 }
@@ -328,32 +361,31 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             const cfg = s.model.config orelse continue;
             const hc = if (s.model.prefix_cache) |*h| h else continue;
             const live = liveFor(sch, @intFromPtr(s.model));
-            var protect: [64]u64 = undefined;
-            const n_ids = liveEntryIds(sch, @intFromPtr(s.model), &protect);
+            var protect: EntryIdSet = .{};
+            defer protect.deinit(sch.allocator);
+            protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch continue;
             const match = hc.restoreEntry(s.full_prompt);
-            const own = if (match.id != 0 and std.mem.indexOfScalar(u64, protect[0..n_ids], match.id) == null) match.tokens else 0;
-            var n_protect = n_ids;
-            if (match.id != 0 and n_protect < protect.len) {
-                protect[n_protect] = match.id;
-                n_protect += 1;
-            }
+            const own = if (match.id != 0 and !protect.contains(match.id)) match.tokens else 0;
+            protect.add(sch.allocator, match.id) catch continue;
             // A candidate this tick admits is not live yet: its reservation is held and its restore match kept.
             var sib_reserved: u64 = 0;
             var sib_own: u64 = 0;
+            var protect_oom = false;
             for (sch.pending.items[0..n_cands], verdicts[0..n_cands]) |o, ov| {
                 if (ov != .admit or o.model != s.model) continue;
                 sib_reserved +|= slotReservation(o);
                 const m = hc.restoreEntry(o.full_prompt);
-                if (m.id == 0 or std.mem.indexOfScalar(u64, protect[0..n_protect], m.id) != null) continue;
+                if (m.id == 0 or protect.contains(m.id)) continue;
                 sib_own +|= m.tokens;
-                if (n_protect < protect.len) {
-                    protect[n_protect] = m.id;
-                    n_protect += 1;
-                }
+                protect.add(sch.allocator, m.id) catch {
+                    protect_oom = true;
+                    break;
+                };
             }
+            if (protect_oom) continue;
             const held = live.reserved +| sib_reserved +| (retainedTokensFor(sch, s.model) -| own -| sib_own) +| slotReservation(s);
             const need = held -| cfg.max_kv_tokens;
-            if (need == 0 or hc.evictOldestForTokens(need, protect[0..n_protect]) == 0) continue;
+            if (need == 0 or hc.evictOldestForTokens(need, protect.items()) == 0) continue;
             reclaimed = true;
         }
         if (!reclaimed or pass >= 8) break;
@@ -1374,4 +1406,63 @@ test "the reserved-token gauge is what /props reads, published without touching 
     try sch.decoding.append(a, &slot);
     publishModelReserved(&sch, &model);
     try testing.expectEqual(@as(u64, 60 + 40 + 40), model.reserved_tokens.load(.monotonic));
+}
+
+test "live entry protection and retained token accounting handle more than 64 distinct entries" {
+    const a = testing.allocator;
+    const N_LIVE: usize = 65;
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.max_kv_tokens = N_LIVE * 25 + 75; // 1700: fits live (1625) + candidate (50), must evict unrelated (40)
+    var model: model_registry_mod.LoadedModel = undefined;
+    const hc = kvCapModel(&cfg, &model);
+    defer model.prefix_cache.?.deinit();
+
+    var live_tokens: [N_LIVE][20]u32 = undefined;
+    var live_slots: [N_LIVE]Slot = undefined;
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
+    defer sch.prefilling.deinit(a);
+
+    for (0..N_LIVE) |i| {
+        const id: u64 = i + 1;
+        for (&live_tokens[i], 0..) |*tok, j| tok.* = @intCast(10_000 + i * 100 + j);
+        try hc.entries.append(a, try admissionTestEntry(a, &live_tokens[i], @intCast(i + 1)));
+        hc.entries.items[hc.entries.items.len - 1].id = id;
+        live_slots[i] = kvCapSlot(&model, &live_tokens[i], 5, id);
+        try sch.decoding.append(a, &live_slots[i]);
+    }
+
+    // Candidate's own restore target (id 66) is older than the unrelated entry (id 67), so silent truncation would evict it first.
+    var cand_tokens: [30]u32 = undefined;
+    for (&cand_tokens, 0..) |*tok, j| tok.* = @intCast(80_000 + j);
+    try hc.entries.append(a, try admissionTestEntry(a, &cand_tokens, 2));
+    hc.entries.items[hc.entries.items.len - 1].id = N_LIVE + 1;
+
+    var other_tokens: [40]u32 = undefined;
+    for (&other_tokens, 0..) |*tok, j| tok.* = @intCast(90_000 + j);
+    try hc.entries.append(a, try admissionTestEntry(a, &other_tokens, 1000));
+    hc.entries.items[hc.entries.items.len - 1].id = N_LIVE + 2;
+
+    // None of the 65 live entries may be double-billed as retained (only id 66 + id 67 = 70 tokens).
+    try testing.expectEqual(@as(u64, 70), retainedTokensFor(&sch, &model));
+
+    var cand_slot = kvCapSlot(&model, &cand_tokens, 20, 0);
+    try sch.pending.append(a, &cand_slot);
+    var planned: [16]*Slot = undefined;
+    var refused: [16]*Slot = undefined;
+    const tick = admitWithinCaps(&sch, &planned, &refused);
+    try testing.expectEqual(@as(usize, 1), tick.admits);
+    // All 65 live entries plus the candidate's own match (id 66) must survive; only the unrelated entry (id 67) is evicted.
+    try testing.expectEqual(@as(usize, N_LIVE + 1), hc.entries.items.len);
+    var saw_live_65 = false;
+    var saw_cand_own = false;
+    for (hc.entries.items) |e| {
+        if (e.id == N_LIVE) saw_live_65 = true;
+        if (e.id == N_LIVE + 1) saw_cand_own = true;
+        try testing.expect(e.id != N_LIVE + 2);
+    }
+    try testing.expect(saw_live_65);
+    try testing.expect(saw_cand_own);
 }

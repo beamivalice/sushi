@@ -544,11 +544,14 @@ pub const Bound = struct { buffer: Buffer, offset: usize };
 /// The pipeline the latest `Pass.pipeline` set, whichever pass: the one thread that encodes asks it at a dispatch.
 pub var bound_pipeline: id = null;
 
+/// Apple Metal compute command encoder buffer argument table limit (indices 0..30).
+pub const max_buffer_slots: usize = 31;
+
 /// A concurrent pass's dispatches, held instead of encoded: each keeps the pipeline, buffers and bytes bound when it
 /// was made and its level in the pass's dependency order (`next_level`, set by the engine before it), so `replay`
 /// encodes them level by level with one barrier between levels.
 pub const Recorder = struct {
-    const slots = 32;
+    pub const slots = max_buffer_slots;
     const Bind = struct { index: u8, raw: id, offset: usize };
     const Bytes = struct { index: u8, at: u32, len: u32 };
     const Cmd = struct { pipe: id, binds: [2]u32, bytes: [2]u32, grid: Size, group: Size, groups: bool, level: u32 };
@@ -567,18 +570,30 @@ pub const Recorder = struct {
     order: std.ArrayList(u32) = .empty,
     counts: std.ArrayList(u32) = .empty,
 
-    fn setBuffer(r: *Recorder, raw: id, offset: usize, index: usize) void {
+    pub fn trySetBuffer(r: *Recorder, raw: id, offset: usize, index: usize) error{SlotOutOfRange}!void {
+        if (index >= slots) return error.SlotOutOfRange;
+        const bit: u5 = @intCast(index);
         r.buf[index] = .{ .index = @intCast(index), .raw = raw, .offset = offset };
-        r.buf_set |= @as(u32, 1) << @intCast(index);
-        r.bytes_set &= ~(@as(u32, 1) << @intCast(index));
+        r.buf_set |= @as(u32, 1) << bit;
+        r.bytes_set &= ~(@as(u32, 1) << bit);
     }
 
-    fn setBytes(r: *Recorder, data: []const u8, index: usize) void {
+    pub fn trySetBytes(r: *Recorder, data: []const u8, index: usize) error{SlotOutOfRange}!void {
+        if (index >= slots) return error.SlotOutOfRange;
+        const bit: u5 = @intCast(index);
         const at: u32 = @intCast(r.arena.items.len);
         r.arena.appendSlice(std.heap.c_allocator, data) catch @panic("engine: out of memory recording a pass");
         r.bytes_at[index] = .{ .index = @intCast(index), .at = at, .len = @intCast(data.len) };
-        r.bytes_set |= @as(u32, 1) << @intCast(index);
-        r.buf_set &= ~(@as(u32, 1) << @intCast(index));
+        r.bytes_set |= @as(u32, 1) << bit;
+        r.buf_set &= ~(@as(u32, 1) << bit);
+    }
+
+    fn setBuffer(r: *Recorder, raw: id, offset: usize, index: usize) void {
+        r.trySetBuffer(raw, offset, index) catch @panic("metal: buffer slot index out of range");
+    }
+
+    fn setBytes(r: *Recorder, data: []const u8, index: usize) void {
+        r.trySetBytes(data, index) catch @panic("metal: buffer slot index out of range");
     }
 
     fn record(r: *Recorder, grid: Size, group: Size, groups: bool) void {
@@ -661,12 +676,14 @@ pub const Pass = struct {
     }
 
     pub fn buffer(p: Pass, b: Buffer, offset: usize, index: usize) void {
+        if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBuffer(b.raw, offset, index);
         send(void, p.encoder, "setBuffer:offset:atIndex:", .{ b.raw, offset, index });
     }
 
     /// A small constant copied into the command buffer.
     pub fn constant(p: Pass, value: anytype, index: usize) void {
+        if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         const v = value;
         if (p.rec) |r| return r.setBytes(std.mem.asBytes(&v), index);
         send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, &v), @as(usize, @sizeOf(@TypeOf(v))), index });
@@ -674,6 +691,7 @@ pub const Pass = struct {
 
     /// A few constant bytes copied into the command buffer.
     pub fn bytes(p: Pass, data: []const u8, index: usize) void {
+        if (index >= max_buffer_slots) @panic("metal: buffer slot index out of range");
         if (p.rec) |r| return r.setBytes(data, index);
         send(void, p.encoder, "setBytes:length:atIndex:", .{ @as(*const anyopaque, data.ptr), data.len, index });
     }
@@ -966,4 +984,27 @@ test "a binary archive serializes compiled GPU pipelines and serves them with fa
     try t.expect(p2.max_threads > 0);
     // A function not added to the archive fails when fail_on_miss is enforced.
     try t.expectError(error.MetalCompile, dev.pipelineFromArchive(reader, lib, "rms_loopedfloat16", &.{}, &.{}, true));
+}
+
+test "Recorder rejects buffer and bytes indices at or past max_buffer_slots without OOB or shift UB" {
+    const t = std.testing;
+    var r: Recorder = .{};
+    defer r.arena.deinit(std.heap.c_allocator);
+
+    const last = max_buffer_slots - 1;
+    try r.trySetBuffer(null, 16, last);
+    try t.expectEqual(@as(u32, 1) << @intCast(last), r.buf_set);
+    try t.expectEqual(@as(u32, 0), r.bytes_set);
+    try r.trySetBytes(&.{ 1, 2, 3, 4 }, last);
+    try t.expectEqual(@as(u32, 0), r.buf_set);
+    try t.expectEqual(@as(u32, 1) << @intCast(last), r.bytes_set);
+
+    const arena_before = r.arena.items.len;
+    for ([_]usize{ max_buffer_slots, 32, 64, 136 }) |bad| {
+        try t.expectError(error.SlotOutOfRange, r.trySetBuffer(null, 0, bad));
+        try t.expectError(error.SlotOutOfRange, r.trySetBytes(&.{ 9, 9 }, bad));
+    }
+    try t.expectEqual(arena_before, r.arena.items.len);
+    try t.expectEqual(@as(u32, 0), r.buf_set);
+    try t.expectEqual(@as(u32, 1) << @intCast(last), r.bytes_set);
 }

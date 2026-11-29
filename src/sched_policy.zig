@@ -305,60 +305,84 @@ pub fn heldTokensFor(c: AdmitCand, cands: []const AdmitCand, verdicts: []const A
 /// returns the admitted count. Held candidates stay where they are and retry
 /// next tick; no release bookkeeping exists — the busy signal IS presence in
 /// `decoding`.
+fn exclusiveClaimed(cands: []const AdmitCand, active: []const AdmitCand, admitted: []const usize, model: usize) bool {
+    for (active) |a| if (a.exclusive and a.model == model) return true;
+    for (admitted) |j| if (cands[j].exclusive and cands[j].model == model) return true;
+    return false;
+}
+
+fn recordBlocked(blocked: []usize, n_blocked: *usize, overflow: *bool, model: usize) void {
+    if (n_blocked.* < blocked.len) {
+        blocked[n_blocked.*] = model;
+        n_blocked.* += 1;
+    } else {
+        overflow.* = true;
+    }
+}
+
+fn modelBlocked(
+    cands: []const AdmitCand,
+    verdicts: []const AdmitVerdict,
+    active: []const AdmitCand,
+    admitted: []const usize,
+    blocked: []const usize,
+    overflow: bool,
+    out_full_at: ?usize,
+    model: usize,
+) bool {
+    for (blocked) |m| if (m == model) return true;
+    if (!overflow) return false;
+    for (cands[0..verdicts.len], verdicts, 0..) |prev, v, j| {
+        if (prev.model != model) continue;
+        if (v == .reclaim) return true;
+        if (v != .wait) continue;
+        if (prev.exclusive and exclusiveClaimed(cands, active, admitted, model)) continue;
+        if (out_full_at == null or j < out_full_at.?) return true;
+        // Once `out` filled, `tick_live` is fixed; distinguish cap waits from `n >= out.len`.
+        var tick_live: u32 = 0;
+        for (admitted) |a| if (cands[a].model == model) {
+            tick_live += 1;
+        };
+        if (prev.max_concurrent > 0 and prev.live +| tick_live >= prev.max_concurrent) return true;
+        if (prev.max_kv_tokens > 0 and heldTokensFor(prev, cands, verdicts[0 .. j + 1]).live +| prev.reservation > prev.max_kv_tokens) return true;
+    }
+    return false;
+}
+
 pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out: []usize, verdicts: []AdmitVerdict) usize {
     var n: usize = 0;
     // FIFO per model: a candidate that waits holds back every later candidate of the same model, so a small request
     // never passes a large one of its own model.
     var blocked: [MAX_BATCH_GROUP * 2]usize = undefined;
     var n_blocked: usize = 0;
+    var overflow = false;
+    var out_full_at: ?usize = if (out.len == 0) 0 else null;
     for (cands, 0..) |c, i| {
         verdicts[i] = .wait;
         if (c.max_kv_tokens > 0 and c.reservation > c.max_kv_tokens) {
             verdicts[i] = .refuse;
             continue;
         }
-        var held = false;
-        for (blocked[0..n_blocked]) |m| {
-            if (m != c.model) continue;
-            held = true;
-            break;
-        }
-        if (held) continue;
-        if (c.exclusive) {
-            var claimed = false;
-            for (active) |a| if (a.exclusive and a.model == c.model) {
-                claimed = true;
-                break;
-            };
-            if (!claimed) for (out[0..n]) |j| {
-                if (cands[j].exclusive and cands[j].model == c.model) {
-                    claimed = true;
-                    break;
-                }
-            };
-            if (claimed) continue;
-        }
+        if (modelBlocked(cands, verdicts[0..i], active, out[0..n], blocked[0..n_blocked], overflow, out_full_at, c.model)) continue;
+        if (c.exclusive and exclusiveClaimed(cands, active, out[0..n], c.model)) continue;
         var tick_live: u32 = 0;
         for (out[0..n]) |j| {
             if (cands[j].model == c.model) tick_live += 1;
         }
         if (c.max_concurrent > 0 and c.live +| tick_live >= c.max_concurrent) {
-            if (n_blocked < blocked.len) blocked[n_blocked] = c.model;
-            n_blocked += 1;
+            recordBlocked(&blocked, &n_blocked, &overflow, c.model);
             continue;
         }
         if (c.max_kv_tokens > 0) {
             const held_tokens = heldTokensFor(c, cands, verdicts[0 .. i + 1]);
             const live_tokens = held_tokens.live +| c.reservation;
             if (live_tokens > c.max_kv_tokens) {
-                if (n_blocked < blocked.len) blocked[n_blocked] = c.model;
-                n_blocked += 1;
+                recordBlocked(&blocked, &n_blocked, &overflow, c.model);
                 continue;
             }
             if (held_tokens.retained > 0 and live_tokens +| held_tokens.retained > c.max_kv_tokens) {
                 verdicts[i] = .reclaim;
-                if (n_blocked < blocked.len) blocked[n_blocked] = c.model;
-                n_blocked += 1;
+                recordBlocked(&blocked, &n_blocked, &overflow, c.model);
                 continue;
             }
         }
@@ -366,6 +390,7 @@ pub fn admitPendingTick(cands: []const AdmitCand, active: []const AdmitCand, out
         verdicts[i] = .admit;
         out[n] = i;
         n += 1;
+        if (n == out.len and out_full_at == null) out_full_at = i + 1;
     }
     return n;
 }
@@ -1168,4 +1193,77 @@ test "takeFront moves the taken items to the front in their order and keeps ever
     var all = [_]u8{ 1, 3 };
     try testing.expectEqual(@as(usize, 2), takeFront(u8, &all, {}, odd));
     try testing.expectEqualSlices(u8, &.{ 1, 3 }, &all);
+}
+
+test "admitPendingTick: more than 64 blocked models preserve FIFO without out-of-bounds slice" {
+    const N_BLOCKED = MAX_BATCH_GROUP * 2 + 6; // 70 distinct blocked models (> 64)
+    var cands: [N_BLOCKED + 2]AdmitCand = undefined;
+    for (0..N_BLOCKED) |i| {
+        // Blocked on max_kv_tokens (live 60 + req 50 > 100), so a later small req on the same model must still wait.
+        cands[i] = .{
+            .model = 0x1000 + i,
+            .exclusive = false,
+            .max_concurrent = 4,
+            .reserved = 60,
+            .reservation = 50,
+            .max_kv_tokens = 100,
+        };
+    }
+    // Follow-up small request for the 69th blocked model (past the 64-entry stack cache): must stay held behind it.
+    cands[N_BLOCKED] = .{
+        .model = 0x1000 + N_BLOCKED - 2,
+        .exclusive = false,
+        .max_concurrent = 4,
+        .reserved = 60,
+        .reservation = 10,
+        .max_kv_tokens = 100,
+    };
+    // Unblocked distinct model at the tail must still admit.
+    cands[N_BLOCKED + 1] = .{
+        .model = 0x9000,
+        .exclusive = false,
+        .max_concurrent = 4,
+        .reserved = 0,
+        .reservation = 10,
+        .max_kv_tokens = 100,
+    };
+    var out: [16]usize = undefined;
+    var verdicts: [cands.len]AdmitVerdict = undefined;
+    const admitted = admitPendingTick(&cands, &.{}, &out, &verdicts);
+    try testing.expectEqual(@as(usize, 1), admitted);
+    try testing.expectEqual(@as(usize, N_BLOCKED + 1), out[0]);
+    for (verdicts[0..N_BLOCKED]) |v| try testing.expectEqual(AdmitVerdict.wait, v);
+    try testing.expectEqual(AdmitVerdict.wait, verdicts[N_BLOCKED]);
+    try testing.expectEqual(AdmitVerdict.admit, verdicts[N_BLOCKED + 1]);
+
+    // Overflow + `out_full_at != null`: distinguish cap-blocked waits from `n >= out.len` waits past the 64-entry stack cache.
+    var full_cands: [N_BLOCKED + 6]AdmitCand = undefined;
+    // Candidate 0 fills `small_out` (`out_full_at = 1`).
+    full_cands[0] = .{ .model = 0x8000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .reservation = 10, .max_kv_tokens = 100 };
+    // Candidates 1..N_BLOCKED: 69 blocked on max_kv_tokens + 1 blocked on max_concurrent, overflowing `blocked[64]`.
+    for (0..N_BLOCKED - 1) |i| {
+        full_cands[1 + i] = .{ .model = 0x1000 + i, .exclusive = false, .max_concurrent = 4, .reserved = 60, .reservation = 50, .max_kv_tokens = 100 };
+    }
+    full_cands[N_BLOCKED] = .{ .model = 0x1000 + N_BLOCKED - 1, .exclusive = false, .live = 2, .max_concurrent = 2, .reserved = 0, .reservation = 10, .max_kv_tokens = 100 };
+    // Candidate N_BLOCKED + 1 (model 0x9000): fits caps, so it waits ONLY because `n >= small_out.len`.
+    full_cands[N_BLOCKED + 1] = .{ .model = 0x9000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .reservation = 10, .max_kv_tokens = 100 };
+    // Follow-up for 0x9000 needing reclaim: must NOT be treated as blocked by the `out`-full wait above -> `.reclaim`.
+    full_cands[N_BLOCKED + 2] = .{ .model = 0x9000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+    // Follow-up for the 69th kv-blocked model (past `out_full_at` and past `blocked[64]`): stays `.wait` instead of `.reclaim`.
+    full_cands[N_BLOCKED + 3] = .{ .model = 0x1000 + N_BLOCKED - 2, .exclusive = false, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+    // Follow-up for the 70th max_concurrent-blocked model (past `out_full_at` and past `blocked[64]`): stays `.wait` instead of `.reclaim`.
+    full_cands[N_BLOCKED + 4] = .{ .model = 0x1000 + N_BLOCKED - 1, .exclusive = false, .live = 1, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+    // Follow-up for model 0x8000 (admitted at 0, not blocked) needing reclaim: reaches `.reclaim`.
+    full_cands[N_BLOCKED + 5] = .{ .model = 0x8000, .exclusive = false, .max_concurrent = 4, .reserved = 0, .retained = 60, .reservation = 50, .max_kv_tokens = 100 };
+
+    var small_out: [1]usize = undefined;
+    var full_verdicts: [full_cands.len]AdmitVerdict = undefined;
+    try testing.expectEqual(@as(usize, 1), admitPendingTick(&full_cands, &.{}, &small_out, &full_verdicts));
+    try testing.expectEqual(@as(usize, 0), small_out[0]);
+    try testing.expectEqual(AdmitVerdict.admit, full_verdicts[0]);
+    for (full_verdicts[1 .. N_BLOCKED + 2]) |v| try testing.expectEqual(AdmitVerdict.wait, v);
+    try testing.expectEqual(AdmitVerdict.reclaim, full_verdicts[N_BLOCKED + 2]);
+    try testing.expectEqual(AdmitVerdict.wait, full_verdicts[N_BLOCKED + 3]);
+    try testing.expectEqual(AdmitVerdict.wait, full_verdicts[N_BLOCKED + 4]);
+    try testing.expectEqual(AdmitVerdict.reclaim, full_verdicts[N_BLOCKED + 5]);
 }

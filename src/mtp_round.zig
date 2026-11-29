@@ -1916,7 +1916,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         greedy_next_pending = verdict.next_pending;
     }
 
-    const stop_prefix = mtpStopPrefix(drafts, accepted, if (self.mtp_planner_owned or self.end_point_armed) self.eos_token_ids else &.{});
+    const stop_prefix = mtpStopPrefix(drafts, accepted, self.eos_token_ids);
     if (stop_prefix.stop) |token| log.debug("[mtp-stop] accepted EOS token={d} accepted={d}->{d}\n", .{ token, accepted, stop_prefix.accepted });
     accepted = stop_prefix.accepted;
     var next_pending: u32 = blk: {
@@ -2728,6 +2728,173 @@ test "MTP commit stops before an accepted EOS and keeps EOS pending" {
     try testing.expect(rejected_eos.stop == null);
     try testing.expectEqual(@as(u32, 0), Generator.mtpStopPrefix(&drafts, 0, &eos).accepted);
     try testing.expectEqual(@as(u32, 4), Generator.mtpStopPrefix(&drafts, 4, &.{}).accepted);
+}
+
+test "mtpRoundFinish cuts accepted EOS drafts even when mtp_planner_owned and end_point_armed are false" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("mimo2")) return error.SkipZigTest;
+    const a = testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .model_type = "mimo_v2" };
+    xfm.arch = @import("arch/registry.zig").ofModelType("mimo_v2").?;
+    xfm.s = cpu;
+    xfm.spec = .{};
+    xfm.cooler_budget = .{};
+
+    var kv = try trunk.KVCache.init(a, 0);
+    defer kv.deinit();
+    kv.step = 9;
+    var off: usize = 9;
+
+    const eos = [_]u32{2};
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{
+        .cache = &kv,
+        .moe_seq_offset = &off,
+        .ssm_entries = null,
+        .vision_embeddings = null,
+        .capture_hidden = null,
+        .arch_ctx = .{},
+    };
+    gen.sampling = .{ .temperature = 0 };
+    gen.eos_token_ids = &eos;
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(a);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 20;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.mtp = null;
+    gen.mtp_planner_owned = false;
+    gen.end_point_armed = false;
+    gen.thought_point = null;
+    gen.mtp_after_lookup = false;
+    gen.mtp_attempted = 0;
+    gen.mtp_drafted_tokens = 0;
+    gen.mtp_accepted_tokens = 0;
+    gen.mtp_lookup_rounds = 0;
+    gen.mtp_lookup_drafted = 0;
+    gen.mtp_lookup_accepted = 0;
+    gen.mtp_lookup_ema = 0;
+    gen.mtp_lookup_streak = false;
+    gen.mtp_round_ema = 0;
+    gen.mtp_round_drafted_ema = 0;
+    gen.mtp_hist_stash = null;
+    defer if (gen.mtp_hist_stash) |*hs| hs.deinit();
+    gen.mtp_pre_draft = null;
+    defer if (gen.mtp_pre_draft) |*pd| pd.deinit(a);
+    gen.mtp_planner_width = null;
+    gen.mtp_depth = 3;
+    gen.mtp_depth_current = 3;
+    gen.mtp_depth_free = 3;
+    gen.mtp_window_drafted = @splat(0);
+    gen.mtp_window_accepted = @splat(0);
+    gen.mtp_window_idx = 0;
+    gen.mtp_rounds_since_switch = 0;
+    gen.mtp_promote_cooldown = 0;
+    gen.mtp_ext_dry_streak = 0;
+    gen.mtp_ext_cooldown = 0;
+    gen.mtp_ev_rounds = 0;
+    gen.mtp_ev_round_ms = 0;
+    gen.mtp_ev_accept = @splat(0);
+    gen.mtp_ev_m_lo_prev = 1;
+    gen.mtp_ev_sync_ms = 0;
+    gen.mtp_regime = .{};
+    gen.mtp_width_trial = .{};
+    gen.mtp_round_log = .{};
+    gen.mtp_price = .{};
+    gen.mtp_adaptive = .{};
+    gen.mtp_serial_left = 0;
+    gen.mtp_serial_exit = .none;
+    gen.mtp_batch_head = true;
+    gen.mtp_planner_pending = false;
+    gen.spec_disabled_runtime = false;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+    gen.spec_cost_solo = true;
+    gen.spec_round_end = 0;
+    gen.partial_rounds = 0;
+    gen.mtp_ext_rounds = 0;
+
+    const h0_data = [_]f32{ 1, 2 };
+    gen.last_hidden = mlx.mlx_array_new_data(&h0_data, &[_]c_int{ 1, 1, 2 }, 3, .float32);
+    gen.has_last_hidden = true;
+    defer if (gen.has_last_hidden) {
+        _ = mlx.mlx_array_free(gen.last_hidden);
+    };
+
+    const drafts_buf = try a.alloc(u32, 3);
+    @memcpy(drafts_buf, &[_]u32{ 11, 2, 12 });
+    var draft_arrs: [mtp_mod.MAX_DEPTH]mlx.mlx_array = undefined;
+    for ([_]i32{ 11, 2, 12 }, 0..) |tok, idx| {
+        draft_arrs[idx] = mlx.mlx_array_new_int(tok);
+    }
+    const vl_data: [16]f32 = @splat(0);
+    const vh_data = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const am_data = [_]i32{ 11, 2, 12, 99 };
+
+    var st: MtpRoundState = .{
+        .chain = .{
+            .plan = .{ .m_lo = 3, .m_hi = 3, .tau_ln = 0 },
+            .off0 = 5,
+            .t1 = 10,
+            .t1_arr = mlx.mlx_array_new_int(10),
+            .drafts = drafts_buf,
+            .draft_arrs = draft_arrs,
+            .n_drafted = 3,
+            .conf_arrs = null,
+            .n_conf = 0,
+            .q_probs = null,
+            .n_qp = 0,
+            .h_chain = null,
+            .m = 3,
+            .lookup = false,
+        },
+        .tracing = false,
+        .ph = io_util.Stopwatch.init(testing.io),
+        .round_watch = io_util.Stopwatch.init(testing.io),
+        .kv_step_snap = 5,
+        .moe_seq_offset_snap = 5,
+        .kv_snap = null,
+        .verify_input = mlx.mlx_array_new(),
+        .verify_len = 4,
+        .verify_logits = mlx.mlx_array_new_data(&vl_data, &[_]c_int{ 1, 4, 4 }, 3, .float32),
+        .verify_hidden_all = mlx.mlx_array_new_data(&vh_data, &[_]c_int{ 1, 4, 2 }, 3, .float32),
+        .new_hidden = mlx.mlx_array_new_data(&h0_data, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .verify_argmax = .{ .arr = mlx.mlx_array_new_data(&am_data, &[_]c_int{ 1, 4 }, 2, .int32) },
+    };
+    defer st.deinit(a);
+
+    const res = (try gen.mtpRoundFinish(a, &st)) orelse return error.TestExpectedTokens;
+    defer a.free(res.tokens);
+
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, res.tokens);
+    try testing.expectEqual(@as(u32, 1), res.accepted_tokens);
+    try testing.expectEqualSlices(u32, &.{ 10, 11 }, gen.generated_ids.items);
+    try testing.expectEqual(@as(u64, 1), gen.mtp_accepted_tokens);
+    try testing.expectEqual(@as(u32, 2), gen.completion_tokens);
+    try testing.expectEqual(@as(usize, 7), off);
+    try testing.expectEqual(@as(usize, 7), kv.step);
+    try testing.expectEqual(@as(u32, 2), gen.next_token_id);
+    try testing.expect(gen.mtp_hist_stash != null);
+    try testing.expectEqual(@as(usize, 2), gen.mtp_hist_stash.?.n);
+    try testing.expect(!Generator.mtpPreDraftOpenAllows(gen.completion_tokens, gen.max_tokens, isEosId(gen.next_token_id, gen.eos_token_ids)));
+
+    try testing.expect(try gen.checkStop());
+    try testing.expect(gen.done);
+    try testing.expectEqualStrings("stop", gen.finish_reason);
+    try testing.expectEqual(@as(?u32, 2), gen.stop_token);
 }
 
 test "mtpPreDraftOpenAllows: a pre-draft needs a later round to read it" {

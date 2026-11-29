@@ -2606,9 +2606,12 @@ pub const Model = struct {
         if (st.open) |o| _ = mlx.mlx_array_free(o);
         st.open = null;
         const rows = src orelse return;
+        if (rows.ctx == null) return error.Hy4PointMismatch;
+        const sh = mlx.getShape(rows);
         const g: c_int = @intCast(self.config.indexer.group);
-        try writeFixed(&st.open_buf, rows, &.{ g - 1, mlx.getShape(rows)[1] }, self.s);
-        st.open = try headRows(st.open_buf.?, @intCast(mlx.getShape(rows)[0]), self.s);
+        if (sh.len != 2 or g <= 1 or sh[0] < 0 or sh[0] > g - 1 or sh[1] < 0) return error.Hy4PointMismatch;
+        try writeFixed(&st.open_buf, rows, &.{ g - 1, sh[1] }, self.s);
+        if (sh[0] > 0) st.open = try headRows(st.open_buf.?, @intCast(sh[0]), self.s);
     }
 
     /// A sparse layer's open block made `src`, whole, its open group its first `rows` (none at 0), in place.
@@ -2616,7 +2619,10 @@ pub const Model = struct {
         if (st.open) |o| _ = mlx.mlx_array_free(o);
         st.open = null;
         const block = src orelse return;
-        try writeFixed(&st.open_buf, block, mlx.getShape(block), self.s);
+        if (block.ctx == null) return error.Hy4PointMismatch;
+        const sh = mlx.getShape(block);
+        if (sh.len != 2 or sh[0] < 0 or sh[1] < 0 or rows > @as(usize, @intCast(sh[0]))) return error.Hy4PointMismatch;
+        try writeFixed(&st.open_buf, block, sh, self.s);
         if (rows > 0) st.open = try headRows(st.open_buf.?, rows, self.s);
     }
 
@@ -4622,14 +4628,20 @@ fn poolClosed(o: *Ops, st: *LayerState, keys: Arr, w: fwd.Indexer, g: fwd.Indexe
 /// `value`'s dtype) when it has none or another: it is the state's own, so the forward that writes it leaves nothing of
 /// its own behind (docs/bill_redesign.md part 8). No other handle on the block may stand, or the write copies it.
 pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream) !void {
+    if (value.ctx == null) return error.TensorShape;
+    const sh = mlx.getShape(value);
+    const start: [4]c_int = @splat(0);
+    if (sh.len != full.len or sh.len > start.len) return error.TensorShape;
+    for (sh, full) |d, f| {
+        if (d < 0 or f < 0 or d > f) return error.TensorShape;
+    }
     const dt = mlx.mlx_array_dtype(value);
     if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), full)) {
         _ = mlx.mlx_array_free(b);
         buf.* = null;
     };
     if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(full, dt, s)).array;
-    const sh = mlx.getShape(value);
-    const start: [4]c_int = @splat(0);
+    if (mlx.mlx_array_size(value) == 0) return;
     const next = blk: {
         var up = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(up);
@@ -4871,4 +4883,68 @@ test "hy4 model: wideClass ignores inactive layers beyond config.layers and roll
     try m.rollbackFrom(.{ .pos = 1, .arrays = &empty_arrays, .hidden = null }, 1);
     try std.testing.expectEqual(@as(usize, 1), m.own.pos);
     try std.testing.expectEqual(@as(?Picks, null), m.own.last_picks[0]);
+}
+
+test "hy4 writeFixed and openFrom reject null, rank-mismatched, rank>4, and out-of-bounds shapes" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var buf: ?Arr = null;
+    defer if (buf) |b| {
+        _ = mlx.mlx_array_free(b);
+    };
+
+    // Null array must be refused before any MLX dtype/shape access.
+    try std.testing.expectError(error.TensorShape, writeFixed(&buf, .{ .ctx = null }, &.{ 2, 4 }, cpu));
+
+    // Rank > 4 must be refused rather than slicing past `start: [4]c_int`.
+    const v5_data = [_]f32{1.0};
+    const v5 = mlx.mlx_array_new_data(&v5_data, &[_]c_int{ 1, 1, 1, 1, 1 }, 5, .float32);
+    defer _ = mlx.mlx_array_free(v5);
+    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v5, &.{ 1, 1, 1, 1, 1 }, cpu));
+
+    // Rank mismatch (`sh.len != full.len`) and extent overflow (`d > f`) must be refused.
+    const v2_data = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    const v2 = mlx.mlx_array_new_data(&v2_data, &[_]c_int{ 3, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v2);
+    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 3, 2, 1 }, cpu));
+    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ 2, 2 }, cpu));
+    try std.testing.expectError(error.TensorShape, writeFixed(&buf, v2, &.{ -1, 2 }, cpu));
+
+    // Zero-size tensor allocates/matches the fixed buffer cleanly without issuing a zero-extent write.
+    var z = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(z);
+    try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ 0, 2 }, 2, .float32, cpu));
+    try writeFixed(&buf, z, &.{ 3, 2 }, cpu);
+    try std.testing.expect(buf != null);
+
+    // `openFrom` and `openBlockFrom` reject null, rank-1, rank-3, and oversized open groups cleanly.
+    var m: Model = undefined;
+    m.config = .{};
+    m.config.indexer = .{ .heads = 2, .head_dim = 64, .group = 4, .group_topk = 2 };
+    m.s = cpu;
+    var st: LayerState = .{};
+    defer freeLayer(&st);
+
+    const v1_data = [_]f32{ 1, 2, 3, 4 };
+    const v1 = mlx.mlx_array_new_data(&v1_data, &[_]c_int{4}, 1, .float32);
+    defer _ = mlx.mlx_array_free(v1);
+    const v3 = mlx.mlx_array_new_data(&v1_data, &[_]c_int{ 1, 2, 2 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(v3);
+    const v_over = mlx.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 }, &[_]c_int{ 4, 2 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v_over);
+
+    try std.testing.expectError(error.Hy4PointMismatch, m.openFrom(&st, .{ .ctx = null }));
+    try std.testing.expectError(error.Hy4PointMismatch, m.openFrom(&st, v1));
+    try std.testing.expectError(error.Hy4PointMismatch, m.openFrom(&st, v3));
+    try std.testing.expectError(error.Hy4PointMismatch, m.openFrom(&st, v_over));
+    try std.testing.expectError(error.Hy4PointMismatch, m.openBlockFrom(&st, .{ .ctx = null }, 1));
+    try std.testing.expectError(error.Hy4PointMismatch, m.openBlockFrom(&st, v1, 1));
+    try std.testing.expectError(error.Hy4PointMismatch, m.openBlockFrom(&st, v2, 4));
+
+    // Zero-row open group allocates/matches `st.open_buf` and leaves `st.open == null`.
+    try m.openFrom(&st, v2);
+    try std.testing.expect(st.open != null);
+    try m.openFrom(&st, z);
+    try std.testing.expect(st.open_buf != null);
+    try std.testing.expect(st.open == null);
 }
