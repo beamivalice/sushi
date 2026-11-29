@@ -430,7 +430,6 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
     const t0 = @import("../load_clock.zig").now();
     try m.probeWide();
     const p = try gpa.create(Plans);
-    errdefer gpa.destroy(p);
     p.* = .{
         .gpa = gpa,
         .reach = reach,
@@ -467,11 +466,11 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                 const n_deep = reach -| vr;
                 try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_deep });
                 probes += 1;
+                if (straddleDepth(c, reach, vr)) |n_straddle| if (n_straddle != n_deep) {
+                    try measureProbe(m, p, .{ .rows = vr, .readout = .all, .keep_hidden = true, .kv = kv, .n = n_straddle });
+                    probes += 1;
+                };
                 if (vr == verify_max) break;
-            }
-            if (verify_max > 2) {
-                try measureProbe(m, p, .{ .rows = 2, .readout = .all, .keep_hidden = true, .kv = kv, .n = reach -| 2 });
-                probes += 1;
             }
         }
         const replay_max = @min(verify_max -| 1, reach -| 1);
@@ -661,13 +660,14 @@ pub fn runDraftBatch(
     const n = reqs.len;
     if (n == 0 or t1s.len != n or out_drafts.len != n) return error.Hy4RowsWidth;
     const n_use = @min(max_drafts, @as(usize, m.config.dfly.draft));
+    if (n_use == 0) return error.Hy4RowsWidth;
     if (n == 1 or n * (n_use + 1) > 64) {
         var made: usize = 0;
         errdefer for (out_drafts[0..made]) |*b| b.deinit();
         for (reqs, t1s, out_drafts) |r, t1, *dst| {
             const lent = m.lend(r);
             defer lent.end();
-            dst.* = try runDraft(m, d, t1);
+            dst.* = try runDraftLimit(m, d, t1, n_use);
             made += 1;
         }
         return;
@@ -683,7 +683,7 @@ pub fn runDraftBatch(
         for (reqs, t1s, out_drafts) |rq, t1, *dst| {
             const lent = m.lend(rq);
             defer lent.end();
-            dst.* = try runDraft(m, d, t1);
+            dst.* = try runDraftLimit(m, d, t1, n_use);
             made += 1;
         }
         return;
@@ -790,8 +790,20 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     return @min(drafts, @min(max_w - 1, by_batch - 1));
 }
 
-pub fn beginJoinedGroups(m: *Model) !ArenaHost.NarrowGuard {
+pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.NarrowGuard {
     const p = m.plans orelse return error.Hy4ModelMissing;
+    var total_rows: usize = 0;
+    for (groups) |g| {
+        if (!std.meta.eql(g.request.kv, p.kv)) {
+            log.err("[plan] a joined group tick's request holds a kv the load's plans do not: refused, never served in the wide region\n", .{});
+            return error.Hy4JoinedKvUnplanned;
+        }
+        total_rows += g.ids.len;
+    }
+    if (total_rows > p.joined) {
+        log.err("[plan] a joined group tick of {d} rows: the load plans joined ticks up to {d}\n", .{ total_rows, p.joined });
+        return error.Hy4RowsWidth;
+    }
     return p.host.beginNarrow();
 }
 

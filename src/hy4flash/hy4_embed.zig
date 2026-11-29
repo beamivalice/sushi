@@ -226,9 +226,11 @@ pub const Gather = struct {
             try metal_def.launch(s, &rows_def, &.{ x, had, b.suh, b.svh, pairs }, &.{.{ .shape = &.{ ci(out_rows), ci(dim) }, .dt = .float32 }}, .{ dim, launched, 1 }, .{ @min(dim, 256), 1, 1 }, &.{.{ .name = "DIM", .v = ci(dim) }}, &.{}, &eo);
             if (landed) |l| {
                 const part = try o.slice(try o.own(eo[0]), 0, 0, ci(tn));
-                var up = mlx.mlx_array_new();
-                errdefer _ = mlx.mlx_array_free(up);
-                const moved = try l.write(&up, part, &.{ ci(t0), 0 }, &.{ ci(t0 + tn), ci(dim) }, s);
+                const moved = blk: {
+                    var up = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(up);
+                    break :blk try l.write(&up, part, &.{ ci(t0), 0 }, &.{ ci(t0 + tn), ci(dim) }, s);
+                };
                 _ = mlx.mlx_array_free(l.array);
                 landed = moved;
                 try moved.landed(s);

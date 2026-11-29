@@ -479,7 +479,7 @@ test "hy4 request: three drafting requests join as plain rows, then the last res
         try scheduler.runDecodeTick(&sv.sch, act[0..k]);
         for (0..made) |i| if (!grown[i] and !slots[i].joinsTick()) {
             grown[i] = true;
-            const bill = slots[i].ledger.?.state();
+            const bill = if (slots[i].ledger) |lg| lg.state() else 0;
             if (bill > 0) try testing.expectEqual(bills[i], bill);
         };
         for (0..made) |i| if (slots[i].joinsTick()) try testing.expectEqual(bills[i], slots[i].ledger.?.state());

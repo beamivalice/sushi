@@ -378,7 +378,7 @@ fn batchSignature(ctxs: []const *ForwardCtx) u64 {
 }
 
 fn joinedCap(xfm: *const Trunk, m: *const hy4_model.Model) usize {
-    if (m.plans) |p| if (p.joined > 1) return p.joined;
+    if (m.plans) |p| return p.joined;
     const cfg_cap = @import("hy4_plan.zig").joinedRows(&xfm.config);
     if (cfg_cap > 1) return cfg_cap;
     return @intCast(@import("hy4_forward.zig").joinedRowsMax());
@@ -581,7 +581,18 @@ fn groupForward(
     var groups: [max_rows]hy4_model.Model.Group = undefined;
     var opened_ctxs: [max_rows]?*ForwardCtx = @splat(null);
     var rollback_reset = false;
-    errdefer for (opened_ctxs) |maybe_ctx| if (maybe_ctx) |ctx| dropVerify(xfm, ctx, rollback_reset);
+    errdefer {
+        for (opened_ctxs) |maybe_ctx| if (maybe_ctx) |ctx| dropVerify(xfm, ctx, rollback_reset);
+        if (rollback_reset) {
+            for (0..n) |orig| {
+                if (opened_ctxs[orig] == null and ctxs[orig].cache.step != reqs[orig].pos) {
+                    const lent = m.lend(reqs[orig]);
+                    defer lent.end();
+                    m.reset();
+                }
+            }
+        }
+    }
 
     var total_rows: usize = 0;
     for (0..n) |k| {
@@ -601,7 +612,7 @@ fn groupForward(
 
     const GemmScope = @import("sushi_exl3").linear.GemmScope;
     var timer = @import("../io_util.zig").Stopwatch.init(sch.io);
-    var narrow: hy4_plan.ArenaHost.NarrowGuard = if (use_narrow) try hy4_plan.beginJoinedGroups(m) else .{};
+    var narrow: hy4_plan.ArenaHost.NarrowGuard = if (use_narrow) try hy4_plan.beginJoinedGroups(m, groups[0..n]) else .{};
     defer narrow.deinit();
     var views_perm: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
     errdefer {
@@ -668,37 +679,49 @@ fn groupForward(
     }
     const finish_ns: u64 = timer.read();
 
-    // Phase 3: commit verdicts, publish accepted blocks, and gather plain slots' logits.
-    const out = try allocator.alloc(mlx.mlx_array, n);
-    var made: usize = 0;
-    errdefer {
-        for (out[0..made]) |a| _ = mlx.mlx_array_free(a);
-        allocator.free(out);
+    // Phase 3: pre-allocate plain logits array and commit all verifying verdicts before any irreversible publish or
+    // `batch.*` compaction, so an OOM mid-loop never leaves half-published slots or duplicated batch pointers.
+    const n_plain = n - n_verifying;
+    const out = try allocator.alloc(mlx.mlx_array, n_plain);
+    errdefer allocator.free(out);
+
+    var committed_results: [max_rows]@import("../generate.zig").Generator.DrafterStepResult = undefined;
+    var committed_confs: [max_rows][]const f32 = undefined;
+    var n_committed: usize = 0;
+    errdefer for (committed_results[0..n_committed]) |r| allocator.free(r.tokens);
+    for (0..n_verifying) |vi| {
+        const orig = verify_orig[vi];
+        const k = verify_k[vi];
+        const cut = verify_cut[vi];
+        const gen = if (batch.*[orig].legacy_gen) |*g| g else return error.Hy4NoGenerator;
+        const di = slot_draft_idx[orig].?;
+        const b = &draft_out[di];
+        const conf_slice = b.conf[0..@min(cut -| 1, b.conf.len)];
+        committed_confs[vi] = conf_slice;
+        committed_results[vi] = try hy4_drafter.rounds.commitVerdict(gen, allocator, ids_perm[k][0..cut], conf_slice, verify_verdicts[vi], batch_draft_ns, verify_ns);
+        n_committed = vi + 1;
     }
+
+    // All fallible work is done; now publish accepted blocks and compact plain slots infallibly.
     var total_tokens: u32 = 0;
     var kept: usize = 0;
     var vi_cur: usize = 0;
     for (batch.*, 0..) |slot, orig| {
         const k = inv_perm[orig];
         const w_k: usize = final_w[k];
-        const gen = if (slot.legacy_gen) |*g| g else return error.Hy4NoGenerator;
         const req = reqs[orig];
         if (w_k < 2) {
-            out[made] = views_perm[k];
+            out[kept] = views_perm[k];
             views_perm[k] = mlx.mlx_array_new();
-            made += 1;
             batch.*[kept] = slot;
             kept += 1;
             ctxs[orig].cache.step = req.pos;
             total_tokens += 1;
         } else {
-            const cut = verify_cut[vi_cur];
-            const verdict = verify_verdicts[vi_cur];
+            const gen = &slot.legacy_gen.?;
+            const result = committed_results[vi_cur];
+            const conf_slice = committed_confs[vi_cur];
             vi_cur += 1;
-            const di = slot_draft_idx[orig].?;
-            const b = &draft_out[di];
-            const conf_slice = b.conf[0..@min(cut -| 1, b.conf.len)];
-            const result = try hy4_drafter.rounds.commitVerdict(gen, allocator, ids_perm[k][0..cut], conf_slice, verdict, batch_draft_ns, verify_ns);
             if (comptime !@import("builtin").is_test) if (conf_slice.len > 0) {
                 group_calib.observeRound(conf_slice, @intCast(conf_slice.len), @intCast(result.accepted_tokens));
             };
@@ -717,7 +740,7 @@ fn groupForward(
         }
     }
     batch.* = batch.*[0..kept];
-    return try allocator.realloc(out, kept);
+    return out;
 }
 
 var last_model_ptr: usize = 0;

@@ -154,9 +154,11 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     c.vocab = try uint(u32, text, "vocab_size");
     c.dim = try uint(u32, text, "hidden_size");
     c.layers = try uint(u32, text, "num_hidden_layers");
-    if (c.layers == 0 or c.layers > max_layers) return refuse("{d} layers", .{c.layers});
+    if (c.vocab == 0 or c.dim == 0 or c.layers == 0 or c.layers > max_layers) return refuse("vocab {d}, dim {d}, layers {d}", .{ c.vocab, c.dim, c.layers });
     c.eps = @floatCast(try num(text, "rms_norm_eps"));
+    if (!std.math.isFinite(c.eps) or !(c.eps > 0)) return refuse("rms_norm_eps {d}", .{c.eps});
     c.max_pos = try uint(u32, text, "max_position_embeddings");
+    if (c.max_pos == 0) return refuse("max_position_embeddings is 0", .{});
     c.bos = try uint(u32, text, "bos_token_id");
     c.eos = try uint(u32, text, "eos_token_id");
     c.pad = try uint(u32, text, "pad_token_id");
@@ -204,15 +206,16 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     c.nope_dim = try uint(u32, text, "qk_nope_head_dim");
     c.rope_dim = try uint(u32, text, "qk_rope_head_dim");
     c.v_dim = try uint(u32, text, "v_head_dim");
-    if ((try uint(u32, text, "qk_head_dim")) != c.qkDim()) return refuse("qk_head_dim is not nope + rope", .{});
+    const qk_dim = std.math.add(u32, c.nope_dim, c.rope_dim) catch return refuse("qk_nope_head_dim + qk_rope_head_dim overflows u32", .{});
+    if ((try uint(u32, text, "qk_head_dim")) != qk_dim) return refuse("qk_head_dim is not nope + rope", .{});
     inline for (.{ .{ "swa_qk_nope_head_dim", "nope_dim" }, .{ "swa_qk_rope_head_dim", "rope_dim" }, .{ "swa_v_head_dim", "v_dim" } }) |kv|
         if ((try uint(u32, text, kv[0])) != @field(c, kv[1])) return refuse(kv[0] ++ " differs from the sparse layers'", .{});
-    if ((try uint(u32, text, "swa_qk_head_dim")) != c.qkDim()) return refuse("swa_qk_head_dim is not nope + rope", .{});
+    if ((try uint(u32, text, "swa_qk_head_dim")) != qk_dim) return refuse("swa_qk_head_dim is not nope + rope", .{});
     c.window = try uint(u32, text, "sliding_window");
+    if (c.sparse_heads == 0 or c.sliding_heads == 0 or c.q_lora == 0 or c.v_dim == 0 or c.rope_dim == 0 or c.rope_dim % 2 != 0 or c.kv_lora == 0 or c.window == 0 or c.dim % 32 != 0)
+        return refuse("attention geometry (heads {d}/{d}, rope {d}, latent {d}, window {d})", .{ c.sparse_heads, c.sliding_heads, c.rope_dim, c.kv_lora, c.window });
     const ws = try list(text, "window_size");
     if (ws.len != 2 or ws[0] != .integer or ws[0].integer != c.window - 1 or ws[1] != .integer or ws[1].integer != 0) return refuse("window_size is not [sliding_window - 1, 0]", .{});
-    if (c.sparse_heads == 0 or c.sliding_heads == 0 or c.rope_dim == 0 or c.rope_dim % 2 != 0 or c.kv_lora == 0 or c.window == 0 or c.dim % 32 != 0)
-        return refuse("attention geometry (heads {d}/{d}, rope {d}, latent {d}, window {d})", .{ c.sparse_heads, c.sliding_heads, c.rope_dim, c.kv_lora, c.window });
     const rope = try obj(text, "rope_parameters");
     c.sliding_rope = try parseRope(rope, "sliding_attention");
     c.sparse_rope = try parseRope(rope, "deepseek_sparse_attention");
@@ -225,7 +228,8 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
         .group_topk = try uint(u32, text, "compressed_indexer_group_topk"),
     };
     if (!std.mem.eql(u8, try str(text, "compressed_indexer_key_pooling"), "gated")) return refuse("compressed_indexer_key_pooling is not gated", .{});
-    if ((try uint(u32, text, "compressed_indexer_candidate_topk")) != c.indexer.group * c.indexer.group_topk) return refuse("compressed_indexer_candidate_topk is not group x group_topk", .{});
+    const cand_topk = std.math.mul(u32, c.indexer.group, c.indexer.group_topk) catch return refuse("indexer group x group_topk overflows u32", .{});
+    if ((try uint(u32, text, "compressed_indexer_candidate_topk")) != cand_topk) return refuse("compressed_indexer_candidate_topk is not group x group_topk", .{});
     if (c.indexer.heads == 0 or c.indexer.head_dim < c.rope_dim or c.indexer.group == 0 or c.indexer.group_topk == 0) return refuse("indexer geometry", .{});
 
     // MoE: sigmoid scores, the bias picks only, one group, experts in a latent as wide as their inner width.
@@ -237,14 +241,14 @@ pub fn parse(text: std.json.ObjectMap, root: std.json.ObjectMap) Error!Config {
     if ((try uint(u32, text, "routed_expert_hidden_size")) != c.moe_inter) return refuse("routed_expert_hidden_size is not moe_intermediate_size", .{});
     if ((try uint(u32, text, "n_shared_experts")) != 1) return refuse("n_shared_experts is not 1", .{});
     if ((try uint(u32, text, "n_group")) != 1 or (try uint(u32, text, "topk_group")) != 1) return refuse("n_group and topk_group are not 1", .{});
-    if (c.experts == 0 or c.experts > 1024 or c.top_k == 0 or c.top_k > c.experts or c.swiglu_limit != @trunc(c.swiglu_limit))
+    if (c.experts == 0 or c.experts > 1024 or c.top_k == 0 or c.top_k > c.experts or c.moe_inter == 0 or !std.math.isFinite(c.route_scale) or !std.math.isFinite(c.swiglu_limit) or !(c.swiglu_limit > 0) or c.swiglu_limit != @trunc(c.swiglu_limit))
         return refuse("MoE geometry (experts {d}, top-k {d}, swiglu_limit {d})", .{ c.experts, c.top_k, c.swiglu_limit });
 
     // iHC: the hyper-connection streams with no comb.
     c.hc_mult = try uint(u32, text, "hc_mult");
     c.hc_eps = @floatCast(try num(text, "hc_eps"));
     c.hc_magnitude = @floatCast(try num(text, "hc_magnitude"));
-    if (c.hc_mult == 0 or c.hc_mult > 8) return refuse("hc_mult {d}", .{c.hc_mult});
+    if (c.hc_mult == 0 or c.hc_mult > 8 or !std.math.isFinite(c.hc_eps) or !(c.hc_eps > 0) or !std.math.isFinite(c.hc_magnitude) or !(c.hc_magnitude > 0)) return refuse("hc_mult {d}", .{c.hc_mult});
 
     c.engram = try parseEngram(text, c);
     c.dfly = try parseDfly(root, c);
@@ -303,7 +307,7 @@ fn parseRope(rope: std.json.ObjectMap, kind: []const u8) Error!Rope {
     const r = try obj(rope, kind);
     if (!std.mem.eql(u8, try str(r, "rope_type"), "default")) return refuse("rope_parameters.{s}.rope_type is not default", .{kind});
     const theta = try num(r, "rope_theta");
-    if (!(theta > 0)) return refuse("rope_parameters.{s}.rope_theta", .{kind});
+    if (!std.math.isFinite(theta) or !(theta > 0)) return refuse("rope_parameters.{s}.rope_theta", .{kind});
     return .{ .theta = theta };
 }
 
@@ -317,7 +321,9 @@ fn parseEngram(text: std.json.ObjectMap, c: Config) Error!Engram {
     const per_ngram = try uint(u32, text, "engram_n_embed_per_ngram");
     e.seed = try uint(u32, text, "engram_seed");
     e.pad_id = try uint(u32, text, "engram_pad_id");
-    if (e.max_ngram < 2 or e.heads == 0 or e.primeCount() > max_engram_primes or per_ngram % e.heads != 0) return refuse("Engram geometry (n-gram {d}, heads {d})", .{ e.max_ngram, e.heads });
+    if (e.max_ngram < 2 or e.heads == 0 or per_ngram == 0 or per_ngram % e.heads != 0) return refuse("Engram geometry (n-gram {d}, heads {d})", .{ e.max_ngram, e.heads });
+    const n_primes = std.math.mul(u32, e.max_ngram - 1, e.heads) catch return refuse("Engram prime count overflows u32", .{});
+    if (n_primes > max_engram_primes) return refuse("Engram geometry (n-gram {d}, heads {d})", .{ e.max_ngram, e.heads });
     e.head_dim = per_ngram / e.heads;
     const vocab = try list(text, "engram_vocab_size");
     if (vocab.len != e.max_ngram - 1) return refuse("engram_vocab_size does not name {d} orders", .{e.max_ngram - 1});
@@ -342,8 +348,9 @@ fn parseEngram(text: std.json.ObjectMap, c: Config) Error!Engram {
             if (o != .array or o.array.items.len != e.heads) return refuse("engram_layer_head_vocab_sizes.{s} does not hold {d} primes an order", .{ key, e.heads });
             for (o.array.items) |p| {
                 if (p != .integer or p.integer <= 0) return refuse("engram_layer_head_vocab_sizes.{s} holds a non-positive size", .{key});
-                e.primes[i][at] = @intCast(p.integer);
-                e.rows[i] += e.primes[i][at];
+                const prime: u64 = @intCast(p.integer);
+                e.primes[i][at] = prime;
+                e.rows[i] = std.math.add(u64, e.rows[i], prime) catch return refuse("engram_layer_head_vocab_sizes.{s} overflows u64", .{key});
                 at += 1;
             }
         }
@@ -388,7 +395,7 @@ fn parseVision(root: std.json.ObjectMap, c: Config) Error!?Vision {
     };
     if (out.out_hidden != c.dim) return refuse("vision_config.out_hidden_size is not hidden_size", .{});
     if ((try uint(u32, v, "temporal_patch_size")) != 1) return refuse("vision_config.temporal_patch_size is not 1", .{});
-    if (out.heads == 0 or out.hidden % out.heads != 0 or out.merge == 0) return refuse("vision geometry", .{});
+    if (out.layers == 0 or out.hidden == 0 or out.heads == 0 or out.inter == 0 or out.patch == 0 or out.hidden % out.heads != 0 or out.merge == 0) return refuse("vision geometry", .{});
     var with = out;
     with.quant = try parseVisionQuant(root, out);
     return with;
@@ -625,6 +632,15 @@ test "hy4 config: a form the release does not take is refused by name" {
         .{ "\"qk_head_dim\": 256", "\"qk_head_dim\": 192" },
         .{ "\"dfly_target_kv_layers\": [25, 29, 33, 37, 41]", "\"dfly_target_kv_layers\": [25, 29, 33, 37, 42]" },
         .{ "\"num_speculative_tokens\": 5", "\"num_speculative_tokens\": 17" },
+        .{ "\"sliding_window\": 512", "\"sliding_window\": 0" },
+        .{ "\"vocab_size\": 120832", "\"vocab_size\": 0" },
+        .{ "\"hidden_size\": 3072", "\"hidden_size\": 0" },
+        .{ "\"rms_norm_eps\": 1e-05", "\"rms_norm_eps\": 0.0" },
+        .{ "\"swiglu_limit\": 10.0", "\"swiglu_limit\": -2.0" },
+        .{ "\"qk_nope_head_dim\": 192", "\"qk_nope_head_dim\": 4294967290" },
+        .{ "\"compressed_indexer_group_topk\": 512", "\"compressed_indexer_group_topk\": 2000000000" },
+        .{ "\"engram_n_head_per_ngram\": 8", "\"engram_n_head_per_ngram\": 2147483649" },
+        .{ "\"num_hidden_layers\": 27", "\"num_hidden_layers\": 0" },
     };
     for (edits) |e| try testing.expectError(error.UnsupportedHy4Config, parseEdited(e[0], e[1]));
 }
