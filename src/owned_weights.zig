@@ -38,7 +38,8 @@ fn parallelFor(
     ctx: anytype,
     comptime runRange: fn (@TypeOf(ctx), usize, usize) void,
 ) void {
-    if (total < min_total) {
+    if (total == 0) return;
+    if (total < min_total or min_per_worker == 0) {
         runRange(ctx, 0, total);
         return;
     }

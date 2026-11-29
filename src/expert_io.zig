@@ -1688,7 +1688,7 @@ pub const IoPool = struct {
 
         self.mu.lockUncancelable(io);
         while (self.done_helpers < helpers) {
-            self.cv.wait(io, &self.mu) catch {};
+            self.cv.waitUncancelable(io, &self.mu);
         }
         self.active_helpers = 0;
         self.items = &.{};
@@ -1717,7 +1717,7 @@ pub const IoPool = struct {
         while (true) {
             self.mu.lockUncancelable(io);
             while (!self.quit and (self.generation == seen_gen or id >= self.active_helpers)) {
-                self.cv.wait(io, &self.mu) catch {};
+                self.cv.waitUncancelable(io, &self.mu);
             }
             if (self.quit) {
                 self.mu.unlock(io);
@@ -2165,6 +2165,63 @@ test "IoPool reads out-of-order multi-shard jobs, splits large reads across pers
         // Pool remains healthy after an error.
         try pool.readOne(fdb, tiny[0..16], 10);
         try t.expectEqualSlices(u8, bytes_b[10..26], &tiny);
+    }
+}
+
+test "IoPool handles zero-length reads, exact chunk boundaries, dynamic worker growth, and safe error unwinding" {
+    const t = std.testing;
+    const chunk: usize = 4096;
+    var file = try TestFile.make(t.allocator, "edge.bin", chunk * 4 + 17, 0x3C);
+    defer file.deinit(t.allocator);
+    const fd = try file.open(t.allocator);
+    defer _ = std.c.close(fd);
+
+    var pool = IoPool.initWithChunk(t.allocator, 6, chunk);
+    defer pool.deinit();
+
+    // 1. Empty batch and all-zero-length reads spawn 0 workers and succeed.
+    var empty: [0]u8 = .{};
+    try pool.readBatch(&.{});
+    try pool.readBatch(&.{ .{ .fd = fd, .offset = 0, .dst = &empty }, .{ .fd = fd, .offset = 999999999, .dst = &empty } });
+    try t.expectEqual(@as(usize, 0), pool.spawned);
+
+    // 2. Exact chunk boundary (== chunk) stays 1 chunk; chunk + 1 splits into 2 chunks and grows helpers incrementally.
+    const exact = try t.allocator.alloc(u8, chunk);
+    defer t.allocator.free(exact);
+    try pool.readOne(fd, exact, 0);
+    try t.expectEqual(@as(usize, 1), pool.chunks.items.len);
+    try t.expectEqual(@as(usize, 0), pool.spawned);
+    try t.expectEqualSlices(u8, file.bytes[0..chunk], exact);
+
+    const plus1 = try t.allocator.alloc(u8, chunk + 1);
+    defer t.allocator.free(plus1);
+    try pool.readOne(fd, plus1, 5);
+    try t.expectEqual(@as(usize, 2), pool.chunks.items.len);
+    try t.expectEqual(@as(usize, 1), pool.spawned);
+    try t.expectEqualSlices(u8, file.bytes[5..][0 .. chunk + 1], plus1);
+
+    // 3. Grow worker pool to full width (5 helpers) then shrink active helpers then fail mid-batch and free dst immediately.
+    var bufs: [8][1024]u8 = undefined;
+    var ops: [8]ReadOp = undefined;
+    for (0..8) |i| {
+        ops[i] = .{ .fd = fd, .offset = i * 1024, .dst = &bufs[i] };
+    }
+    try pool.readBatch(&ops);
+    try t.expectEqual(@as(usize, 5), pool.spawned);
+    for (bufs, 0..) |b, i| try t.expectEqualSlices(u8, file.bytes[i * 1024 ..][0..1024], &b);
+
+    // Trigger an error alongside valid reads across all helpers and free destination buffers immediately on return
+    // (verifying caller waited for every worker before returning error).
+    for (0..16) |_| {
+        const scratch = try t.allocator.alloc(u8, chunk * 4);
+        defer t.allocator.free(scratch);
+        const fail_ops = [_]ReadOp{
+            .{ .fd = fd, .offset = 0, .dst = scratch[0..chunk] },
+            .{ .fd = fd, .offset = chunk, .dst = scratch[chunk .. 2 * chunk] },
+            .{ .fd = fd, .offset = 2 * chunk, .dst = scratch[2 * chunk .. 3 * chunk] },
+            .{ .fd = fd, .offset = 4 * chunk, .dst = scratch[3 * chunk .. 4 * chunk] }, // past EOF -> FillShortRead
+        };
+        try t.expectError(error.FillShortRead, pool.readBatch(&fail_ops));
     }
 }
 

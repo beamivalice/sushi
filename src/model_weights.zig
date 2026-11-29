@@ -852,24 +852,30 @@ pub const WeightArena = struct {
         return std.mem.alignForward(usize, @max(nbytes, 1), suballoc_align);
     }
 
+    fn alignSizeChecked(nbytes: usize) error{OutOfMemory}!usize {
+        const clamped = @max(nbytes, 1);
+        if (clamped > std.math.maxInt(usize) - (suballoc_align - 1)) return error.OutOfMemory;
+        return std.mem.alignForward(usize, clamped, suballoc_align);
+    }
+
     pub inline fn packsSize(nbytes: usize) bool {
         return nbytes > 0 and nbytes < large_threshold;
     }
 
     /// Planned mode phase 1: reserve `nbytes` without mapping yet so every slab's exact size is known upfront.
     pub fn reserve(self: *WeightArena, nbytes: usize) !Slot {
-        const aligned = alignSize(nbytes);
+        const aligned = try alignSizeChecked(nbytes);
         if (self.slabs.items.len > 0) {
             const last_idx: u32 = @intCast(self.slabs.items.len - 1);
             const last = &self.slabs.items[last_idx];
-            if (last.region == null and last.core_slab == null and last.used + aligned <= max_slab_bytes) {
+            if (last.region == null and last.core_slab == null and last.used <= max_slab_bytes and aligned <= max_slab_bytes - last.used) {
                 const off = last.used;
                 last.used += aligned;
                 last.planned_len = last.used;
                 return .{ .slab_idx = last_idx, .offset = off };
             }
         }
-        const idx: u32 = @intCast(self.slabs.items.len);
+        const idx = std.math.cast(u32, self.slabs.items.len) orelse return error.OutOfMemory;
         try self.slabs.append(self.allocator, .{ .planned_len = aligned, .used = aligned });
         return .{ .slab_idx = idx, .offset = 0 };
     }
@@ -907,12 +913,12 @@ pub const WeightArena = struct {
 
     /// Dynamic mode (unknown upfront total): allocates from a live committed slab, growing slabs from 1 MiB up to `max_slab_bytes`.
     pub fn allocDynamic(self: *WeightArena, nbytes: usize) !Slot {
-        const aligned = alignSize(nbytes);
+        const aligned = try alignSizeChecked(nbytes);
         if (self.slabs.items.len > 0) {
             const last_idx: u32 = @intCast(self.slabs.items.len - 1);
             const last = &self.slabs.items[last_idx];
             if (last.core_slab) |cs| {
-                if (last.used + aligned <= cs.len) {
+                if (last.used <= cs.len and aligned <= cs.len - last.used) {
                     const off = last.used;
                     last.used += aligned;
                     return .{ .slab_idx = last_idx, .offset = off };
@@ -930,9 +936,9 @@ pub const WeightArena = struct {
             return error.EngineWeightWrap;
         };
         errdefer core.releaseMappedSlab(cs);
-        const idx: u32 = @intCast(self.slabs.items.len);
+        const idx = std.math.cast(u32, self.slabs.items.len) orelse return error.OutOfMemory;
         try self.slabs.append(self.allocator, .{ .planned_len = cs.len, .used = aligned, .core_slab = cs });
-        self.next_dynamic_cap = @min(self.next_dynamic_cap * 2, max_slab_bytes);
+        self.next_dynamic_cap = @min(self.next_dynamic_cap *| 2, max_slab_bytes);
         return .{ .slab_idx = idx, .offset = 0 };
     }
 
@@ -943,6 +949,7 @@ pub const WeightArena = struct {
     /// Wraps a filled `slot` in a committed slab as an evaluated `TensorArray`.
     pub fn wrapSlot(self: *const WeightArena, slot: Slot, len: usize, shape: []const c_int, dtype: mlx.mlx_dtype) !TensorArray {
         const cs = self.slabOf(slot);
+        if (slot.offset > cs.len or len > cs.len - slot.offset) return error.EngineWeightWrap;
         const t = core.wrapMappedSlice(cs, slot.offset, dtype, shape) catch |e| {
             log.err("[load] the engine could not wrap a slab weight: {s}\n", .{@errorName(e)});
             return error.EngineWeightWrap;
@@ -956,25 +963,38 @@ pub const WeightArena = struct {
 
     /// Computes exact total mapped bytes produced by planned slab packing of `sizes` (for byte bills).
     pub fn plannedMappedBytes(sizes: []const u64) u64 {
+        const page: u64 = @intCast(expert_io.pageSize());
+        const roundUp = struct {
+            fn f(n: u64, p: u64) u64 {
+                if (n > std.math.maxInt(u64) - (p - 1)) return std.math.maxInt(u64);
+                return expert_io.pageRoundUp(n);
+            }
+        }.f;
         var total: u64 = 0;
         var cur: u64 = 0;
         for (sizes) |nbytes| {
             if (nbytes == 0) continue;
-            const aligned = std.mem.alignForward(u64, nbytes, suballoc_align);
-            if (cur > 0 and cur + aligned > max_slab_bytes) {
-                total += expert_io.pageRoundUp(cur);
+            const aligned = if (nbytes > std.math.maxInt(u64) - (suballoc_align - 1))
+                std.math.maxInt(u64)
+            else
+                std.mem.alignForward(u64, nbytes, suballoc_align);
+            if (cur > 0 and (cur > max_slab_bytes or aligned > max_slab_bytes - cur)) {
+                total +|= roundUp(cur, page);
                 cur = 0;
             }
-            cur += aligned;
+            cur +|= aligned;
         }
-        if (cur > 0) total += expert_io.pageRoundUp(cur);
+        if (cur > 0) total +|= roundUp(cur, page);
         return total;
     }
 };
 
 /// A zeroed, page-rounded anonymous mapping of at least `len` bytes (a mapping cannot be empty).
 pub fn ownedRegion(len: usize) !*MappedRegion {
-    const size: usize = @intCast(expert_io.pageRoundUp(@max(len, 1)));
+    const page: usize = @intCast(expert_io.pageSize());
+    const clamped = @max(len, 1);
+    if (clamped > std.math.maxInt(usize) - (page - 1)) return error.OutOfMemory;
+    const size: usize = @intCast(expert_io.pageRoundUp(clamped));
     const mapped = std.c.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
     const region = std.heap.c_allocator.create(MappedRegion) catch {
@@ -988,7 +1008,10 @@ pub fn ownedRegion(len: usize) !*MappedRegion {
 /// A weight a Cooler load built with an op, moved from the engine's pool into an owned region in place: every handle
 /// and view on it reads the region from here on. A weight already mapped, or one of MLX's, stays where it is.
 pub fn ownInPlace(arr: mlx.mlx_array) !void {
-    if (arr.ctx == null or !mlx.engine.isOurs(arr) or mlx.engine.isMapped(arr)) return;
+    if (arr.ctx == null or !mlx.engine.isOurs(arr)) return;
+    const t = core.of(arr);
+    if (!t.live) return error.EngineWeightWrap;
+    if (t.store.origin == .mapped) return;
     const region = try ownedRegion(mlx.engine.storeLen(arr));
     trackRegion(region) catch |err| {
         destroyRegion(region);
@@ -1013,11 +1036,19 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
     var items: std.ArrayList(Item) = .empty;
     defer items.deinit(allocator);
 
+    // Pre-validate every handle before deduplicating or allocating slabs so an invalid, lent,
+    // released, non-pool, or pending handle fails atomically with no partial moves.
     for (arrays) |arr| {
-        if (arr.ctx == null or !mlx.engine.isOurs(arr) or mlx.engine.isMapped(arr)) continue;
+        if (arr.ctx == null or !mlx.engine.isOurs(arr)) continue;
+        const t = core.of(arr);
+        if (!t.live) return error.EngineWeightWrap;
+        if (t.store.origin == .mapped) continue;
+        if (t.store.origin != .pool or t.twin.ctx != null or t.store.lent.load(.acquire) != 0 or t.pending != null) {
+            return error.EngineWeightWrap;
+        }
         const gop = try seen.getOrPut(allocator, core.storeKey(arr));
         if (gop.found_existing) continue;
-        try items.append(allocator, .{ .arr = arr, .store_len = core.of(arr).store.len });
+        try items.append(allocator, .{ .arr = arr, .store_len = t.store.len });
     }
     if (items.items.len == 0) return;
 
@@ -1046,7 +1077,8 @@ pub fn ownInPlaceBatch(allocator: std.mem.Allocator, arrays: []const mlx.mlx_arr
                 destroyRegion(region);
                 return err;
             };
-            core.moveToMappedSynced(core.of(it.arr), region.ptr, region.len, region, unmapRegion) catch {
+            core.moveToMappedSynced(core.of(it.arr), region.ptr, region.len, region, unmapRegion) catch |e| {
+                log.err("[load] the engine could not move a built weight into a region: {s}\n", .{@errorName(e)});
                 unmapRegion(region);
                 return error.EngineWeightWrap;
             };

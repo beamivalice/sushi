@@ -2063,6 +2063,98 @@ test "ownInPlaceBatch moves multiple Cooler pool weights and views into 1 slab w
     try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
 
+test "WeightArena overflow guards, sorted spans boundary probes, and ownInPlaceBatch atomic lent refusal" {
+    const a = testing.allocator;
+
+    // 1. WeightArena.reserve, ownedRegion, and plannedMappedBytes handle near-max sizes without overflow panics.
+    var arena = model.WeightArena.init(a);
+    defer arena.deinit();
+    try testing.expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize)));
+    try testing.expectError(error.OutOfMemory, arena.reserve(std.math.maxInt(usize) - 100));
+    try testing.expectError(error.OutOfMemory, model.ownedRegion(std.math.maxInt(usize)));
+    try testing.expectEqual(std.math.maxInt(u64), model.WeightArena.plannedMappedBytes(&.{std.math.maxInt(u64)}));
+    try testing.expectEqual(@as(u64, 0), model.WeightArena.plannedMappedBytes(&.{ 0, 0 }));
+
+    // 2. Sorted spans binary search boundary probes across multiple distinct regions (lo-1, lo, hi-1, hi).
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("test_support.zig").restoreEngine(was);
+    const s = mlx.engine.stream();
+    mlx.engine.close();
+
+    const regions0 = ownedRegionCount();
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const mapped0 = mlx.engine.stats().mapped_bytes;
+    {
+        const R = 6;
+        var arrs: [R]mlx.mlx_array = @splat(.{});
+        var ptrs: [R][*]u8 = undefined;
+        var lens: [R]usize = undefined;
+        defer {
+            for (&arrs) |*arr| if (arr.ctx != null) {
+                _ = mlx.mlx_array_free(arr.*);
+                arr.* = .{};
+            };
+            mlx.engine.close();
+        }
+        for (0..R) |i| {
+            var reg: ?*model.MappedRegion = try model.ownedRegion(4096 * (i + 1));
+            errdefer if (reg) |r| model.destroyRegion(r);
+            ptrs[i] = reg.?.ptr;
+            lens[i] = reg.?.len;
+            const n: c_int = @intCast(lens[i]);
+            arrs[i] = try model.wrapOwned(&reg, &.{n}, .uint8);
+        }
+        try testing.expectEqual(regions0 + R, ownedRegionCount());
+        for (0..R) |i| {
+            const base = @intFromPtr(ptrs[i]);
+            try testing.expect(ownsPointer(@ptrFromInt(base)));
+            try testing.expect(ownsPointer(@ptrFromInt(base + lens[i] - 1)));
+            // `hi` and `lo - 1` must only be owned if another distinct live region happens to abut that address.
+            var abut_lo = false;
+            var abut_hi = false;
+            for (0..R) |j| if (j != i) {
+                const b = @intFromPtr(ptrs[j]);
+                if (base - 1 >= b and base - 1 < b + lens[j]) abut_lo = true;
+                if (base + lens[i] >= b and base + lens[i] < b + lens[j]) abut_hi = true;
+            };
+            if (!abut_lo) try testing.expect(!ownsPointer(@ptrFromInt(base - 1)));
+            if (!abut_hi) try testing.expect(!ownsPointer(@ptrFromInt(base + lens[i])));
+        }
+    }
+    try testing.expectEqual(regions0, ownedRegionCount());
+    try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+    try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
+
+    // 3. ownInPlaceBatch refuses atomically when ANY handle in the batch is lent to MLX (no partial slab move).
+    {
+        const two = mlx.engine.mlx_array_new_data(&[_]f32{2.0}, &[_]c_int{1}, 1, .float32);
+        defer _ = mlx.mlx_array_free(two);
+        const h0 = mlx.engine.mlx_array_new_data(&[_]f32{ 1, 2, 3, 4 }, &[_]c_int{4}, 1, .float32);
+        defer _ = mlx.mlx_array_free(h0);
+        const h1 = mlx.engine.mlx_array_new_data(&[_]f32{ 5, 6, 7, 8 }, &[_]c_int{4}, 1, .float32);
+        defer _ = mlx.mlx_array_free(h1);
+        var b0 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b0);
+        var b1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b1);
+        try mlx.check(mlx.mlx_multiply(&b0, h0, two, s));
+        try mlx.check(mlx.mlx_multiply(&b1, h1, two, s));
+        // Lend `b1` to MLX; batch `[b0, b1]` must refuse without moving `b0` or allocating any slab!
+        const lent = mlx.engine.lend(b1).?;
+        var holder = mlx.raw.mlx_array_new();
+        defer _ = mlx.raw.mlx_array_free(holder);
+        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
+        try testing.expectError(error.EngineWeightWrap, model.ownInPlaceBatch(a, &.{ b0, b1 }));
+        try testing.expect(!mlx.engine.isMapped(b0));
+        try testing.expect(!mlx.engine.isMapped(b1));
+        try testing.expectEqual(regions0, ownedRegionCount());
+        try testing.expectEqual(owned0, model.owned_bytes.load(.monotonic));
+        try testing.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
+    }
+}
+
 test "a text prompt's BOS comes from the release config, whose bos_token_id sits outside text_config" {
     if (registry.ofModelType("deepseek_v41") == null) return error.SkipZigTest;
     var config = try parseConfigFromJson(testing.allocator, arch_config.fixtureConfig("dsv41") orelse return error.SkipZigTest);

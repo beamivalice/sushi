@@ -80,27 +80,88 @@ pub fn isTowerKey(key: []const u8) bool {
     return roleOf(key) == .vision_tower;
 }
 
+/// Collects NUL-terminated layer prefixes that ship `.attn.compressor.wgate.weight` (pooling compressor).
+fn collectPooledPrefixes(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, pooled: *std.ArrayList(u8)) !usize {
+    var matched_shards: usize = 0;
+    for (catalog.shards, 0..) |shard, si| {
+        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
+            continue;
+        matched_shards += 1;
+        for (catalog.shardTensors(@intCast(si))) |entry| {
+            if (std.mem.endsWith(u8, entry.name, ".attn.compressor.wgate.weight")) {
+                const k = entry.name;
+                try pooled.appendSlice(allocator, k[0 .. k.len - "wgate.weight".len]);
+                try pooled.append(allocator, 0);
+            }
+        }
+    }
+    return matched_shards;
+}
+
+/// True for DS41 tensors that `Model.init` / `Dsv41Vision.init` transforms into new storage and drops
+/// immediately after load (stacked expert banks, requantized vision bf16 matrices, Engram q/k inputs,
+/// widened/repeated weights). Kept in dedicated regions instead of resident `WeightArena` slabs so 100%
+/// of their pages unmap on drop.
+fn isTransientEntry(entry: *const catalog_mod.TensorEntry, pooled: []const u8) bool {
+    const key = entry.name;
+    if (raggedSlot(key) != null or bankSlot(key) != null) return true;
+    if (std.mem.indexOf(u8, key, ".ffn.experts.") != null) return true;
+    if (requantizedShapeEntry(entry) != null) return true;
+    if (std.mem.endsWith(u8, key, ".engram.k_weight") or std.mem.endsWith(u8, key, ".engram.q_weight")) return true;
+    if (widening(key) != 1) return true;
+    if (f32FromEntry(entry, pooled) != 1) return true;
+    return false;
+}
+
+const LoadCtx = struct {
+    parts: Parts,
+    pooled: []const u8,
+};
+
+fn keepResident(key: []const u8, ctx: LoadCtx) bool {
+    return keeps(key, ctx.parts);
+}
+
+fn transientResident(entry: *const catalog_mod.TensorEntry, ctx: LoadCtx) bool {
+    return isTransientEntry(entry, ctx.pooled);
+}
+
 /// Every tensor of `catalog` that `keeps`, by its release name.
 pub fn loadResidentFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, parts: Parts) !model.Weights {
-    return weights_where.loadWhereFromCatalog("dsv41", allocator, catalog, parts, keeps);
+    var pooled: std.ArrayList(u8) = .empty;
+    defer pooled.deinit(allocator);
+    _ = try collectPooledPrefixes(allocator, catalog, &pooled);
+    return weights_where.loadWhereFromCatalogWithTransient(
+        "dsv41",
+        allocator,
+        catalog,
+        LoadCtx{ .parts = parts, .pooled = pooled.items },
+        keepResident,
+        transientResident,
+    );
 }
 
 /// Every tensor of the checkpoint at `dir_path` that `keeps`, by its release name.
 pub fn loadResident(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, parts: Parts) !model.Weights {
-    return loadWhere(io, allocator, dir_path, parts, keeps);
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+        return loadResidentFromCatalog(allocator, cat, parts);
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, dir_path);
+    defer cat.deinit();
+    return loadResidentFromCatalog(allocator, &cat, parts);
 }
 
 /// Only the vision tower, aligner and span delimiters of the checkpoint at `dir_path`.
 pub fn loadTower(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !model.Weights {
-    return loadWhere(io, allocator, dir_path, {}, struct {
+    return weights_where.loadWhereWithTransient("dsv41", io, allocator, dir_path, {}, struct {
         fn f(key: []const u8, _: void) bool {
             return isTowerKey(key);
         }
-    }.f);
-}
-
-fn loadWhere(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype) !model.Weights {
-    return weights_where.loadWhere("dsv41", io, allocator, dir_path, ctx, keep);
+    }.f, struct {
+        fn tr(entry: *const catalog_mod.TensorEntry, _: void) bool {
+            return requantizedShapeEntry(entry) != null;
+        }
+    }.tr);
 }
 
 /// The pack's routed trellis tensors against the `order` its config names, before any weight loads: each is stored
@@ -149,19 +210,7 @@ pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const Ch
 
     var pooled: std.ArrayList(u8) = .empty;
     defer pooled.deinit(allocator);
-    var matched_shards: usize = 0;
-    for (catalog.shards, 0..) |shard, si| {
-        if (!catalog.uses_index and (!std.mem.startsWith(u8, shard.name, "model") or !std.mem.endsWith(u8, shard.name, ".safetensors")))
-            continue;
-        matched_shards += 1;
-        for (catalog.shardTensors(@intCast(si))) |entry| {
-            if (std.mem.endsWith(u8, entry.name, ".attn.compressor.wgate.weight")) {
-                const k = entry.name;
-                try pooled.appendSlice(allocator, k[0 .. k.len - "wgate.weight".len]);
-                try pooled.append(allocator, 0);
-            }
-        }
-    }
+    const matched_shards = try collectPooledPrefixes(allocator, catalog, &pooled);
     if (matched_shards == 0) return error.NoWeightFiles;
 
     const SlabEntry = struct { shard_idx: usize, file_offset: u64, nbytes: u64 };
@@ -201,26 +250,24 @@ pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const Ch
                 continue;
             }
             if (engine and mine == .trunk) {
-                // On Cooler, `weights_where.loadWhereFromCatalog` packs `< large_threshold` tensors into
-                // 256B-aligned `WeightArena` slabs; rebuilt tensors (`widenF32`/`repeatRows`) get their own
-                // owned regions and `engram.qk` lives in the pool.
-                const in_slab = stored > 0 and stored < model.WeightArena.large_threshold;
-                if (in_slab) {
+                // On Cooler, `loadResidentFromCatalog` packs non-transient `< large_threshold` tensors into
+                // 256B-aligned `WeightArena` slabs; transient tensors (`widenF32`/`repeatRows`/`engram` inputs)
+                // land in dedicated regions that unmap on drop, leaving only their built storage.
+                const transient = isTransientEntry(entry, pooled.items);
+                if (!transient and stored > 0 and stored < model.WeightArena.large_threshold) {
                     try trunk_slab_entries.append(allocator, .{
                         .shard_idx = si,
                         .file_offset = entry.file_offset,
                         .nbytes = stored,
                     });
+                    continue;
                 }
                 if (std.mem.endsWith(u8, key, ".engram.k_weight")) continue;
                 if (std.mem.endsWith(u8, key, ".engram.q_weight")) {
                     totals[si_idx] +|= bytes;
                     continue;
                 }
-                const built = bytes *| widening(key);
-                if (built != stored or !in_slab) {
-                    totals[si_idx] +|= if (built < floor) built else expert_io.pageRoundUp(built);
-                }
+                totals[si_idx] +|= builtBytes(key, bytes, floor);
                 continue;
             }
             if (std.mem.endsWith(u8, key, ".engram.q_weight")) {
@@ -582,4 +629,61 @@ test "dsv41 source: a repack's zero pad tensors are never kept, loaded or billed
     var all = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
     defer all.deinit();
     try testing.expectEqual(@as(usize, 2), all.count());
+}
+
+test "dsv41 source: Cooler load keeps transient vision/engram/rebuilt tensors out of resident WeightArena slabs so drop unmaps 100%" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    const was_own = mlx.engine.own_weights;
+    mlx.engine.enabled = true;
+    mlx.engine.own_weights = true;
+    defer {
+        mlx.engine.own_weights = was_own;
+        @import("../test_support.zig").restoreEngine(was_enabled);
+    }
+    mlx.engine.close();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Mix of permanent trunk tensors (packed in 1 WeightArena slab) + transient tensors
+    // (requantized bf16 vision matrix, DSpark expert bank, engram q/k, widened head.weight).
+    const header =
+        \\{"embed.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[0,8192]},
+        \\"norm.weight":{"dtype":"BF16","shape":[64],"data_offsets":[8192,8320]},
+        \\"head.weight":{"dtype":"BF16","shape":[64,64],"data_offsets":[8320,16512]},
+        \\"layers.1.engram.q_weight":{"dtype":"BF16","shape":[32,32],"data_offsets":[16512,18560]},
+        \\"layers.1.engram.k_weight":{"dtype":"BF16","shape":[32,32],"data_offsets":[18560,20608]},
+        \\"mtp.0.ffn.experts.0.w1.weight":{"dtype":"U8","shape":[128,128],"data_offsets":[20608,36992]},
+        \\"vision.blocks.0.attn.wqkv.weight":{"dtype":"BF16","shape":[384,256],"data_offsets":[36992,233600]}}
+    ;
+    var file: [8 + header.len + 233600]u8 = @splat(0);
+    std.mem.writeInt(u64, file[0..8], header.len, .little);
+    @memcpy(file[8..][0..header.len], header);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model-a.safetensors", .data = &file });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path_buf[0..try tmp.dir.realPath(testing.io, &path_buf)];
+
+    const owned0 = model.owned_bytes.load(.monotonic);
+    const regions0 = model.ownedRegionCount();
+    var w = try loadResident(testing.io, testing.allocator, root, .{ .dspark = true, .vision = true });
+    defer {
+        w.deinit();
+        mlx.engine.close();
+    }
+
+    // Drop every transient tensor; permanent trunk tensors stay alive in 1 slab with zero transient bytes pinned.
+    drop(&w, "head.weight");
+    drop(&w, "layers.1.engram.q_weight");
+    drop(&w, "layers.1.engram.k_weight");
+    drop(&w, "mtp.0.ffn.experts.0.w1.weight");
+    drop(&w, "vision.blocks.0.attn.wqkv.weight");
+    mlx.engine.close();
+
+    const permanent_slab = model.WeightArena.plannedMappedBytes(&.{ 8192, 128 });
+    try testing.expectEqual(regions0 + 1, model.ownedRegionCount());
+    try testing.expectEqual(owned0 + permanent_slab, model.owned_bytes.load(.monotonic));
+
+    // Cooler trunk bill = permanent slab + widened head.weight (page-rounded) + engram.qk (f32 in pool).
+    const want_trunk = permanent_slab + expert_io.pageRoundUp(8192 * 2) + 2048 * 2;
+    try testing.expectEqual(want_trunk, try residentBytes(testing.io, testing.allocator, root, true));
 }

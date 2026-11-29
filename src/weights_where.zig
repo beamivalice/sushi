@@ -36,6 +36,11 @@ pub fn freeShardNames(allocator: std.mem.Allocator, shards: *std.ArrayList([]con
     shards.deinit(allocator);
 }
 
+fn isTransientEntry(comptime transient_fn: anytype, entry: *const catalog_mod.TensorEntry, ctx: anytype) bool {
+    if (@TypeOf(transient_fn) == @TypeOf(null)) return false;
+    return transient_fn(entry, ctx);
+}
+
 /// Every tensor of `catalog` that `keep(key, ctx)` selects, logged under `tag`, with zero header re-parses
 /// and a single key allocation per loaded tensor.
 pub fn loadWhereFromCatalog(
@@ -44,6 +49,20 @@ pub fn loadWhereFromCatalog(
     catalog: *const CheckpointCatalog,
     ctx: anytype,
     comptime keep: anytype,
+) !model.Weights {
+    return loadWhereFromCatalogWithTransient(tag, allocator, catalog, ctx, keep, null);
+}
+
+/// Like `loadWhereFromCatalog`, excluding entries where `transient_fn(entry, ctx)` is true from
+/// shared `WeightArena` slabs so transient load-time tensors (e.g. requantized vision weights, stacked
+/// expert banks, widened/decoded weights) unmap 100% of their pages immediately when dropped after init.
+pub fn loadWhereFromCatalogWithTransient(
+    comptime tag: []const u8,
+    allocator: std.mem.Allocator,
+    catalog: *const CheckpointCatalog,
+    ctx: anytype,
+    comptime keep: anytype,
+    comptime transient_fn: anytype,
 ) !model.Weights {
     var weights = model.Weights.init(allocator);
     errdefer weights.deinit();
@@ -111,7 +130,7 @@ pub fn loadWhereFromCatalog(
         const nbytes: usize = @intCast(p.entry.nbytes);
         if (nbytes == 0 or nbytes < floor) {
             p.host = try allocator.alloc(u8, @max(nbytes, 1));
-        } else if (own and model.WeightArena.packsSize(nbytes)) {
+        } else if (own and model.WeightArena.packsSize(nbytes) and !isTransientEntry(transient_fn, p.entry, ctx)) {
             p.slot = try arena.reserve(nbytes);
         } else {
             p.region = try model.ownedRegion(nbytes);
@@ -184,10 +203,14 @@ pub fn loadWhereFromCatalog(
 /// Every tensor of the shards at `dir_path` that `keep(key, ctx)` selects, logged under `tag`.
 /// Reuses the active `CheckpointCatalog` when available, otherwise opens a catalog once.
 pub fn loadWhere(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype) !model.Weights {
+    return loadWhereWithTransient(tag, io, allocator, dir_path, ctx, keep, null);
+}
+
+pub fn loadWhereWithTransient(comptime tag: []const u8, io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, ctx: anytype, comptime keep: anytype, comptime transient_fn: anytype) !model.Weights {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return loadWhereFromCatalog(tag, allocator, cat, ctx, keep);
+        return loadWhereFromCatalogWithTransient(tag, allocator, cat, ctx, keep, transient_fn);
     }
     var cat = try CheckpointCatalog.open(allocator, io, dir_path);
     defer cat.deinit();
-    return loadWhereFromCatalog(tag, allocator, &cat, ctx, keep);
+    return loadWhereFromCatalogWithTransient(tag, allocator, &cat, ctx, keep, transient_fn);
 }

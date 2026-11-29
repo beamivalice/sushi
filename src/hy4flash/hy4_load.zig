@@ -13,9 +13,15 @@ const ModelConfig = model.ModelConfig;
 /// What a load keeps beside the trunk: the tower, and DFly2 when it drafts with it.
 const Keep = struct { config: *const ModelConfig, vision: bool, dfly: bool, unknown: usize = 0 };
 
+fn isTransientEntry(entry: *const catalog_mod.TensorEntry, k: *Keep) bool {
+    if (decodedAtLoad(entry.name) != null) return true;
+    if (!k.config.expert_streaming and std.mem.indexOf(u8, entry.name, ".mlp.switch_mlp.") != null) return true;
+    return false;
+}
+
 pub fn weightsFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, config: *const ModelConfig, load_vision: bool) !model.Weights {
     var k: Keep = .{ .config = config, .vision = load_vision and config.has_vision, .dfly = @import("arch.zig").drafterOn(config) };
-    var w = try weights_where.loadWhereFromCatalog("hy4", allocator, catalog, &k, keeps);
+    var w = try weights_where.loadWhereFromCatalogWithTransient("hy4", allocator, catalog, &k, keeps, isTransientEntry);
     errdefer w.deinit();
     if (k.unknown > 0) return error.Hy4TensorUnknown;
     return w;

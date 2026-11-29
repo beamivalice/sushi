@@ -2066,7 +2066,8 @@ pub fn wrapMappedSlice(slab: *MappedSlab, offset: usize, dtype: Dtype, shape: []
     try setShape(t, shape);
     t.dtype = dtype;
     t.offset = 0;
-    const len = @max(t.nbytes(), 1);
+    const nbytes = std.math.mul(usize, t.size(), itemSize(dtype)) catch return error.TensorShape;
+    const len = @max(nbytes, 1);
     const end = std.math.add(usize, offset, len) catch return error.TensorShape;
     if (end > slab.len) return error.TensorShape;
     const store = gpa.create(Store) catch return error.OutOfMemory;
@@ -2104,7 +2105,7 @@ fn moveToMappedInner(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, r
     // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
     takeBack();
     if (len < store.len) return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
-    if (!already_synced) try syncState(s);
+    if (!already_synced or store.seq > s.done) try syncState(s);
     @memcpy(ptr[0..store.len], store.ptr[0..store.len]);
     const buffer = try (try metal.device()).wrap(ptr, len);
     const old = gpa.create(Store) catch {
@@ -2122,20 +2123,27 @@ fn moveToMappedInner(t: *Tensor, ptr: [*]u8, len: usize, payload: ?*anyopaque, r
 }
 
 /// Like `moveToMapped`, moving `t`'s pool store into `[offset .. offset + store.len]` of `slab`
-/// (sharing `slab`'s single `metal.Buffer`). When `already_synced` is true, skips redundant `syncState`.
+/// (sharing `slab`'s single `metal.Buffer`). When `already_synced` is true, skips redundant `syncState`
+/// unless `t.store` still has in-flight or open-pass GPU work (`store.seq > s.done`).
 pub fn moveToMappedSlice(t: *Tensor, slab: *MappedSlab, offset: usize, already_synced: bool) Error!void {
     const s = try st();
+    if (!t.live) return refusing("a move into a mapping of a released tensor", error.TensorUnsupported);
     const store = t.store;
     if (store.origin != .pool) return refusing("a move into a mapping of a tensor not in the pool", error.TensorUnsupported);
-    if (t.twin.ctx != null or t.pending != null) return refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+    if (t.twin.ctx != null or store.lent.load(.acquire) != 0 or t.pending != null) return refusing("a move into a mapping of a tensor lent to MLX or with a write pending", error.TensorUnsupported);
+    // Pairs with `twinGone`'s release store of `returned_count` before `store.lent.fetchSub(1, .release)`:
+    // once `store.lent == 0` is observed, `takeBack()` is guaranteed to drain any already-queued return of `store`.
+    takeBack();
     const end = std.math.add(usize, offset, store.len) catch return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
     if (end > slab.len) return refusing("a move into a mapping smaller than the tensor's store", error.TensorUnsupported);
-    if (!already_synced) try syncState(s);
+    if (!already_synced or store.seq > s.done) try syncState(s);
     const dst = slab.ptr + offset;
     @memcpy(dst[0..store.len], store.ptr[0..store.len]);
     const old = gpa.create(Store) catch return error.OutOfMemory;
     old.* = store.*;
     old.refs = 1;
+    old.lent = .init(0);
+    if (peakTraceOn()) _ = peak_live.remove(@intFromPtr(store));
     _ = slab.refs.fetchAdd(1, .monotonic);
     store.* = .{
         .buffer = slab.buffer,
@@ -4160,4 +4168,104 @@ test "core: lendsOnce rejects sliced or strided mapped views and moveToMapped re
     try moveToMapped(pooled, map2.ptr, map2.len, null, noop);
     try t.expectEqual(Store.Origin.mapped, std.meta.activeTag(pooled.store.origin));
     try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try hostBytes(pooled))));
+}
+
+test "core: MappedSlab refcounting, wrapMappedSlice bounds/overflow, moveToMappedSlice PR154 guards, and offset lend" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops_mod = @import("ops.zig");
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    try sync();
+    const mapped0 = stats().mapped_bytes;
+
+    const Counter = struct {
+        released: usize = 0,
+        fn rel(payload: ?*anyopaque) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(payload.?));
+            self.released += 1;
+        }
+    };
+
+    // 1. Slab with 0 wrapped tensors releases cleanly and restores mapped_bytes.
+    {
+        const map = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+        defer std.posix.munmap(map);
+        var c: Counter = .{};
+        try t.expectError(error.TensorShape, createMappedSlab(map.ptr, 0, &c, Counter.rel));
+        try t.expectEqual(@as(usize, 0), c.released);
+        const slab = try createMappedSlab(map.ptr, map.len, &c, Counter.rel);
+        try t.expectEqual(mapped0 + map.len, stats().mapped_bytes);
+        try t.expectEqual(mapped0 + map.len, mappedTotal());
+        // Out-of-bounds offset and shape overflow must fail without retaining a ref.
+        try t.expectError(error.TensorShape, wrapMappedSlice(slab, map.len, .uint8, &.{1}));
+        try t.expectError(error.TensorShape, wrapMappedSlice(slab, std.math.maxInt(usize) - 2, .float32, &.{4}));
+        try t.expectError(error.TensorShape, wrapMappedSlice(slab, 0, .float32, &.{ 1 << 30, 1 << 30, 1 << 30 }));
+        releaseMappedSlab(slab);
+        try t.expectEqual(@as(usize, 1), c.released);
+        try t.expectEqual(mapped0, stats().mapped_bytes);
+        try t.expectEqual(mapped0, mappedTotal());
+    }
+
+    // 2. moveToMappedSlice enforces PR #154 guards (released, lent, already_synced with pending GPU op)
+    //    and keeps the slab alive while a retired slice is still bound by an open/in-flight pass.
+    {
+        const map = std.posix.mmap(null, page, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return error.OutOfMemory;
+        defer std.posix.munmap(map);
+        var c: Counter = .{};
+        const slab = try createMappedSlab(map.ptr, map.len, &c, Counter.rel);
+        var builder_held = true;
+        defer if (builder_held) releaseMappedSlab(slab);
+
+        // Released tensor refused.
+        const dead = try fromHost(std.mem.sliceAsBytes(&[_]f32{ 1, 2 }), .float32, &.{2});
+        release(dead);
+        try t.expectError(error.TensorUnsupported, moveToMappedSlice(dead, slab, 0, true));
+
+        // Lent pool store refused until MLX drops all holds and twin is cleared.
+        const vals = [_]f32{ 10, 20, 30, 40 };
+        const pooled = try fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+        var pooled_held = true;
+        defer if (pooled_held) release(pooled);
+        const lent = try lend(pooled);
+        var holder = mlx.raw.mlx_array_new();
+        try mlx.check(mlx.raw.mlx_array_set(&holder, lent));
+        try t.expectError(error.TensorUnsupported, moveToMappedSlice(pooled, slab, 256, true));
+        _ = mlx.raw.mlx_array_free(holder);
+        _ = mlx.raw.mlx_array_free(pooled.twin);
+        pooled.twin = .{};
+        try moveToMappedSlice(pooled, slab, 256, true);
+        try t.expectEqual(@as(usize, 256), pooled.store.at);
+        try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try hostRead(pooled))));
+
+        // Lending a sub-allocated slab tensor at non-zero Store.at works cleanly.
+        try t.expect(lendsOnce(pooled));
+        const slab_lent = try lend(pooled);
+        try mlx.check(mlx.raw.mlx_array_eval(slab_lent));
+        try t.expectEqualSlices(f32, &vals, mlx.mlx_array_data_float32(slab_lent).?[0..4]);
+        _ = mlx.raw.mlx_array_free(slab_lent);
+
+        // already_synced = true must STILL sync if a GPU op produced the tensor after caller's last sync.
+        const produced = try ops_mod.unary(.negative, pooled);
+        var produced_held = true;
+        defer if (produced_held) release(produced);
+        // `produced` is still in the open pass (`store.seq > s.done`); moveToMappedSlice must sync before memcpy.
+        try moveToMappedSlice(produced, slab, 512, true);
+        try t.expectEqualSlices(f32, &[_]f32{ -10, -20, -30, -40 }, @alignCast(std.mem.bytesAsSlice(f32, try hostRead(produced))));
+
+        // Retire path: encode a GPU read of `produced`, release builder + both tensors BEFORE sync;
+        // slab MUST NOT be released until `sync()` finishes the GPU pass!
+        const out = try ops_mod.unary(.negative, produced);
+        defer release(out);
+        releaseMappedSlab(slab);
+        builder_held = false;
+        release(pooled);
+        pooled_held = false;
+        release(produced);
+        produced_held = false;
+        try t.expectEqual(@as(usize, 0), c.released);
+        try sync();
+        try t.expectEqual(@as(usize, 1), c.released);
+        try t.expectEqualSlices(f32, &vals, @alignCast(std.mem.bytesAsSlice(f32, try hostRead(out))));
+        try t.expectEqual(mapped0, stats().mapped_bytes);
+    }
 }
