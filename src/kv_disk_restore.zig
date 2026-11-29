@@ -108,6 +108,7 @@ pub fn bestRingMatch(
         if (!std.meta.eql(e.quant, quant)) continue;
         const cap = media.at(e) orelse continue;
         const usable: u32 = @intCast(@min(@min(commonPrefixLen(e.tokens, prompt_ids), e.kv_len), @min(@as(usize, limit), @as(usize, cap))));
+        if (usable == 0) continue;
         for (e.rings) |r| {
             if (r.rows == 0 or r.rows > r.pos) continue;
             const at = @min(usable, r.pos);
@@ -174,7 +175,7 @@ pub fn restoreIntoRinged(self: *DiskTier, cache: *KVCache, idx: usize, pos: u32,
     try cache.restoreRing(&cp);
     try cache.truncate(len, s);
     e.last_used = self.bump();
-    self.writeMeta(e.*) catch {};
+    e.meta_dirty = true;
 }
 
 /// Load ring file `pos` as a checkpoint snapshot (`KVCache.ringCheckpoint`'s shape): each
@@ -255,8 +256,8 @@ pub fn restorePrefixInto(self: *DiskTier, cache: *KVCache, idx: usize, limit: u3
     const e = &self.entries.items[idx];
     try self.restoreKvInto(cache, e, limit, s);
     e.last_used = self.bump();
-    // Bump meta.json mtime so cross-restart LRU sees the use.
-    self.writeMeta(e.*) catch {};
+    // Deferred to a VFS `.touch` on shutdown so read-only hits perform zero disk writes.
+    e.meta_dirty = true;
 }
 
 /// Phase 3 hybrid variant: rebuild the KV prefix covering [0, cp_pos)
@@ -303,6 +304,9 @@ pub fn restoreIntoHybrid(
     } else if (!snap_has_pooled and e.ssm_positions.len > 0) {
         const latest = e.ssm_positions[e.ssm_positions.len - 1];
         if (latest != cp_pos) {
+            // Preserve `last_point_held` for `cp_pos` across the legacy `latest` probe.
+            const target_held = self.last_point_held;
+            defer self.last_point_held = target_held;
             if (self.loadSsmFile(e.id, latest, ssm_entries.len)) |latest_cp_val| {
                 var latest_cp = latest_cp_val;
                 if (prefix_arch.aux.checkpointHasQsaPooled(&latest_cp)) {
@@ -339,7 +343,7 @@ pub fn restoreIntoHybrid(
         try prefix_arch.aux.applyQsaHistoryAt(ssm_entries, qsa_cp, cp_pos, s, true);
     }
     e.last_used = self.bump();
-    self.writeMeta(e.*) catch {};
+    e.meta_dirty = true;
     return cp_pos;
 }
 
@@ -367,7 +371,7 @@ pub fn restoreIntoKda(
     errdefer cache.truncate(0, s) catch {};
     try trunk.restoreSsmCheckpoint(ssm_entries, &cp, s);
     e.last_used = self.bump();
-    self.writeMeta(e.*) catch {};
+    e.meta_dirty = true;
     return cp_pos;
 }
 
@@ -393,7 +397,7 @@ pub fn restoreCheckpointInto(
     errdefer cp.deinit(self.allocator);
     try self.restoreKvInto(cache, e, cp_pos, s);
     e.last_used = self.bump();
-    self.writeMeta(e.*) catch {};
+    e.meta_dirty = true;
     return cp;
 }
 
@@ -419,7 +423,7 @@ pub fn restorePointInto(self: *DiskTier, cache: *KVCache, idx: usize, cp_pos: u3
     try self.readPointInto(e.id, cp_pos, n_layers, sink);
     try self.restoreKvInto(cache, e, cp_pos, s);
     e.last_used = self.bump();
-    self.writeMeta(e.*) catch {};
+    e.meta_dirty = true;
 }
 
 /// A point file's or a row segment's tensors handed to a `PointSink`, each at the row its array holds it from.
@@ -477,7 +481,11 @@ pub fn readPointInto(self: *DiskTier, id: u64, pos: u32, n_layers: usize, sink: 
     defer arena.deinit();
     const aa = arena.allocator();
     const g = self.grown;
-    var r: PointRead = .{ .sink = sink, .divs = if (g) |x| x.divs else &.{}, .span = if (g) |x| x.span else 0, .n_layers = n_layers };
+    // Prefer the entry's own recorded `grown_span` so entries written under a different span still decode cleanly.
+    const entry_span: u32 = for (self.entries.items) |*en| {
+        if (en.id == id and en.grown_span > 0) break en.grown_span;
+    } else if (g) |x| x.span else 0;
+    var r: PointRead = .{ .sink = sink, .divs = if (g) |x| x.divs else &.{}, .span = entry_span, .n_layers = n_layers };
     const into: vt.Sink = .{ .ctx = &r, .dest = PointRead.dest, .meta = PointRead.meta };
     self.last_point_held = self.heldIndex(id, pos) != null;
     if (self.heldIndex(id, pos)) |hi| {
@@ -872,6 +880,10 @@ pub fn loadSpecSnap(
     /// clamps as it does today (a mid-block warm clamp declines, head starts blind).
     head_marks: trunk.QsaHeadMarkSet = .{},
 } {
+    // Best-effort sidecar load: drop any MLX error latch this call raises so the caller's turn stays healthy.
+    const had_error = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_error);
+    self.drainEntry(self.entries.items[idx].id);
     const e = &self.entries.items[idx];
     const meta = (switch (which) {
         .dflash => e.spec_dflash,
@@ -934,6 +946,12 @@ pub fn loadSpecSnap(
                 ok = false; // partial layer = corrupt
                 break :outer;
             };
+            const sh = mlx.getShape(arr);
+            if (sh.len != 4 or sh[2] < @as(c_int, @intCast(meta.step))) {
+                _ = mlx.mlx_array_free(arr);
+                ok = false;
+                break :outer;
+            }
             // transfer the +1 handed by _get, replacing the empty handle
             switch (ki) {
                 0 => {
@@ -988,12 +1006,14 @@ pub fn loadSpecSnap(
             }
             count += 1;
         }
-        if (count > 0) {
-            mlx.check(mlx.mlx_eval(vec)) catch {
-                snap.deinit();
-                return null;
-            };
+        if (count == 0) {
+            snap.deinit();
+            return null;
         }
+        mlx.check(mlx.mlx_eval(vec)) catch {
+            snap.deinit();
+            return null;
+        };
     }
     // v5 head half, best-effort: a pre-v5 sidecar returns none and the head declines the adoption.
     var head_aux: ?trunk.SSMCacheEntrySnapshot = null;
@@ -1081,6 +1101,12 @@ pub fn joinSegments(
         }
     }
     if (n > 0) {
+        // Every growing key present in `tail` must also exist in `segs[0]`, or a corrupt segment would drop it.
+        var tail_it = tail.tensors.iterator();
+        while (tail_it.next()) |te| {
+            if (te.value_ptr.ctx == null) continue;
+            if (growthOf(te.key_ptr.*, ratio) != null and segs[0].get(te.key_ptr.*) == null) return null;
+        }
         var tit = segs[0].tensors.iterator();
         while (tit.next()) |e| {
             const k = e.key_ptr.*;

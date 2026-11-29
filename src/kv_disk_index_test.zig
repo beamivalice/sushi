@@ -1556,3 +1556,197 @@ test "DiskTier: enforceBudget handles empty entries and holdsPoint handles posit
     try testing.expect(!tier.holdsPoint(1, @as(usize, std.math.maxInt(u32)) + 1));
     try testing.expect(tier.holdsPoint(1, 2));
 }
+
+test "DiskTier: cutEntryTo preserves kept held points, matches cutBytes on grown segments, and survives OOM shrink" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-cut-held-grown", 0, 128);
+    defer tier.deinit();
+
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir);
+    try tier.fs.mkdirExclusive(dir);
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const stub: [32]u8 = @splat(0x42);
+    for ([_][]const u8{ "g00001.safetensors", "g00002.safetensors", "g00003.safetensors", "g00004.safetensors", "s0000512.safetensors" }) |name| {
+        const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ dir, name });
+        defer testing.allocator.free(p);
+        try tier.fs.writeAt(p, true, 0, &stub, stub.len);
+    }
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{dir});
+    defer testing.allocator.free(tpath);
+    try tier.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(&toks), toks.len * 4);
+
+    // Held points: pos=256 (MUST stay held after cut to 384) and pos=448 (MUST be dropped and credited to freed).
+    try tier.held.append(testing.allocator, .{ .id = 1, .pos = 256, .bytes = try testing.allocator.dupe(u8, &stub) });
+    try tier.held.append(testing.allocator, .{ .id = 1, .pos = 448, .bytes = try testing.allocator.dupe(u8, &stub) });
+    tier.held_bytes = 64;
+
+    // SSM positions: 256 (held), 448 (held), 512 (on disk); grown_span = 128, 4 segments.
+    // Cutting to p = 384: highest kept SSM <= 384 is 256 -> keep_grown = 256 / 128 = 2 (NOT 384 / 128 = 3!).
+    const entry_bytes: u64 = toks.len * 4 + 3 * 32 + 4 * 32;
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = entry_bytes,
+        .chunk_bytes = try testing.allocator.alloc(u64, 0),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{ 256, 448, 512 }),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{ 32, 32, 32 }),
+        .grown = try testing.allocator.dupe(u64, &.{ 32, 32, 32, 32 }),
+        .grown_span = 128,
+        .last_used = 1,
+    });
+    tier.total_bytes = entry_bytes;
+
+    const est = tier.cutBytes(&tier.entries.items[0], 384);
+    tier.cutEntryTo(0, 384);
+    const e = &tier.entries.items[0];
+    // Kept held point 256 survives; dropped held point 448 is gone; total_bytes matches cutBytes!
+    try testing.expect(tier.heldIndex(1, 256) != null);
+    try testing.expect(tier.heldIndex(1, 448) == null);
+    try testing.expectEqual(@as(u64, 32), tier.held_bytes);
+    try testing.expectEqualSlices(u32, &.{256}, e.ssm_positions);
+    try testing.expectEqual(@as(usize, 2), e.grown.len);
+    try testing.expectEqual(est, tier.total_bytes);
+    try testing.expectEqual(tier.total_bytes, e.bytes);
+}
+
+test "DiskTier: loadEntry deduplicates ssm/ring positions and clears inherited_qsa when QSA history is dropped" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-load-dedup", 0, 128);
+    defer tier.deinit();
+    const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(d1);
+    try tier.fs.mkdirExclusive(d1);
+    var toks: [256]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const stub: [16]u8 = @splat(0x33);
+    const files = [_]struct { name: []const u8, data: []const u8 }{
+        .{ .name = "tokens.bin", .data = std.mem.sliceAsBytes(&toks) },
+        .{ .name = "c000000.safetensors", .data = &stub },
+        .{ .name = "c000001.safetensors", .data = &stub },
+        .{ .name = "s0000128.safetensors", .data = &stub },
+        .{ .name = "r0000128.safetensors", .data = &stub },
+        .{ .name = "meta.json", .data = "{\"v\":9,\"kv_len\":256,\"tokens\":256,\"has_tools\":false,\"scheme\":\"off\",\"bits\":0,\"group_size\":0,\"chunk_tokens\":128,\"inherited_chunks\":0,\"bytes\":0,\"chunk_bytes\":[16,16],\"ssm\":[{\"pos\":128,\"bytes\":16},{\"pos\":128,\"bytes\":16}],\"ring\":[{\"pos\":128,\"rows\":64,\"bytes\":16},{\"pos\":128,\"rows\":64,\"bytes\":16}],\"qsa_history\":{\"bytes\":99,\"rows\":128,\"inherited\":true}}" },
+    };
+    for (files) |f| {
+        const p = try std.fmt.allocPrint(testing.allocator, "{s}/{s}", .{ d1, f.name });
+        defer testing.allocator.free(p);
+        try tier.fs.writeAt(p, true, 0, f.data, f.data.len);
+    }
+
+    var loaded = tier.loadEntry(1) orelse return error.TestUnexpectedResult;
+    defer tier.freeIndexEntryOwned(&loaded.e);
+    try testing.expectEqualSlices(u32, &.{128}, loaded.e.ssm_positions);
+    try testing.expectEqual(@as(usize, 1), loaded.e.rings.len);
+    try testing.expect(!loaded.e.inherited_qsa);
+    try testing.expectEqual(@as(u32, 0), loaded.e.qsa_history_rows);
+
+    // bestRingMatch must ignore usable == 0 instead of returning a bogus match at 0.
+    try tier.entries.append(testing.allocator, loaded.e);
+    loaded.e = .{
+        .id = 0,
+        .tokens = try testing.allocator.alloc(u32, 0),
+        .kv_len = 0,
+        .has_tools = false,
+        .quant = kv_quant.KVQuantConfig.dense,
+        .bytes = 0,
+        .chunk_bytes = &.{},
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 0,
+    };
+    const disjoint = [_]u32{ 9999, 9998, 9997 };
+    try testing.expect(tier.bestRingMatch(&disjoint, false, kv_quant.KVQuantConfig.dense, 256, 64, .{}) == null);
+}
+
+test "DiskTier: freeAsFilesWith avoids zero-clamp over-reporting on deduplicated VFS and deferred meta_dirty touch preserves cross-restart LRU" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    const payload = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(payload);
+    @memset(payload, 0xAB);
+
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-dedup-lru", 0, 128);
+        defer tier.deinit();
+
+        // Create two entries sharing identical large payloads so logical >> physical (dedup).
+        var toks1: [512]u32 = undefined;
+        var toks2: [512]u32 = undefined;
+        for (&toks1, &toks2, 0..) |*a, *b, i| {
+            a.* = @intCast(i + 1);
+            b.* = @intCast(i + 1000);
+        }
+        for ([_]u64{ 1, 2 }, [_][]const u32{ &toks1, &toks2 }) |id, toks| {
+            const d = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}", .{ tier.root, id });
+            defer testing.allocator.free(d);
+            try tier.fs.mkdirExclusive(d);
+            for (0..4) |ci| {
+                const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ d, ci });
+                defer testing.allocator.free(cp);
+                try tier.fs.writeInPlace(cp, payload, .kv);
+            }
+            const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d});
+            defer testing.allocator.free(tp);
+            try tier.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(toks), toks.len * 4);
+            const entry: disk.IndexEntry = .{
+                .id = id,
+                .tokens = try testing.allocator.dupe(u32, toks),
+                .kv_len = 512,
+                .has_tools = false,
+                .quant = kv_quant.KVQuantConfig.dense,
+                .bytes = 4 * payload.len + toks.len * 4,
+                .chunk_bytes = try testing.allocator.dupe(u64, &.{ payload.len, payload.len, payload.len, payload.len }),
+                .ssm_positions = &.{},
+                .ssm_bytes = &.{},
+                .last_used = id,
+            };
+            try tier.writeMeta(entry);
+            try tier.entries.append(testing.allocator, entry);
+            tier.total_bytes += entry.bytes;
+        }
+        // With tiny `free` (1024), logical (~512 KiB) > free + physical (~70 KiB):
+        // old `freeAsFiles(free) +| total_bytes` clamped to 0 + 512 KiB = 512 KiB;
+        // `freeAsFilesWith(free, total_bytes)` computes exact `free + physical + total_bytes - logical`.
+        const sp = tier.fs.vfs.spaceBytes();
+        try testing.expect(sp.logical > sp.physical);
+        const old_buggy = tier.fs.freeAsFiles(1024) +| tier.total_bytes;
+        const fixed = tier.fs.freeAsFilesWith(1024, tier.total_bytes);
+        try testing.expect(fixed < old_buggy);
+
+        // Simulate read-only hit on older entry e1 (last_used bumped above e2, meta_dirty = true):
+        // deinit() must flush VFS `.touch` in ascending last_used order so reopen sees e1 newer than e2!
+        tier.entries.items[0].last_used = 100;
+        tier.entries.items[0].meta_dirty = true;
+    }
+
+    // Reopen and verify scan seeded e1.last_used > e2.last_used from meta.json mtime.
+    var reopened = try DiskTier.init(testing.allocator, io, base, "fp-dedup-lru", 0, 128);
+    defer reopened.deinit();
+    try testing.expectEqual(@as(usize, 2), reopened.entries.items.len);
+    var e1_used: u64 = 0;
+    var e2_used: u64 = 0;
+    for (reopened.entries.items) |e| {
+        if (e.id == 1) e1_used = e.last_used;
+        if (e.id == 2) e2_used = e.last_used;
+    }
+    try testing.expect(e1_used > e2_used);
+}

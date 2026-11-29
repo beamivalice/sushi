@@ -415,6 +415,8 @@ pub const DiskTier = struct {
         // The gate keeps a stale clear from deleting the namespace between this tier's mkdir and its lock.
         const gate = try disk_placement.lockNamespaceGate(io, base_dir, fingerprint);
         var lock: ?std.Io.File = null;
+        errdefer if (lock) |f| f.close(io);
+        errdefer if (root.ptr != shared.ptr) disk_placement.deleteTreeAbsolute(io, root);
         {
             defer gate.close(io);
             try io_util.makeDirPath(io, root);
@@ -552,6 +554,9 @@ pub const DiskTier = struct {
             self.allocator.destroy(w);
             self.writer = null;
         }
+        // Flush deferred read-only LRU hits as tiny VFS `.touch` records in ascending `last_used` order
+        // so cross-restart LRU stays accurate without rewriting `meta.json` on every restore hit.
+        if (!self.private_root) self.flushDirtyMetaTouches();
         for (self.entries.items) |*e| {
             self.freeIndexEntryOwned(e);
         }
@@ -563,6 +568,37 @@ pub const DiskTier = struct {
         self.root_lock = null;
         self.allocator.destroy(self.stats);
         self.allocator.free(self.root);
+    }
+
+    fn flushDirtyMetaTouches(self: *DiskTier) void {
+        var min_dirty_used: ?u64 = null;
+        for (self.entries.items) |*e| {
+            if (!e.meta_dirty or e.poisoned) continue;
+            min_dirty_used = if (min_dirty_used) |m| @min(m, e.last_used) else e.last_used;
+        }
+        const floor = min_dirty_used orelse return;
+        const Item = struct { id: u64, last_used: u64 };
+        var to_touch = std.ArrayList(Item).empty;
+        defer to_touch.deinit(self.allocator);
+        // Touch every non-poisoned entry at or above the oldest dirty entry's `last_used` in strictly
+        // increasing timestamp order so a deferred touch of an earlier hit can never outrank a newer store.
+        for (self.entries.items) |*e| {
+            if (e.poisoned or e.last_used < floor) continue;
+            to_touch.append(self.allocator, .{ .id = e.id, .last_used = e.last_used }) catch break;
+            e.meta_dirty = false;
+        }
+        if (to_touch.items.len == 0) return;
+        std.mem.sort(Item, to_touch.items, {}, struct {
+            fn lt(_: void, a: Item, b: Item) bool {
+                return a.last_used < b.last_used;
+            }
+        }.lt);
+        const base_ns: i128 = self.fs.vfs.nowNs();
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        for (to_touch.items, 0..) |item, rank| {
+            const p = std.fmt.bufPrint(&path_buf, "{s}/e{d}/meta.json", .{ self.root, item.id }) catch continue;
+            self.fs.touchAt(p, base_ns + @as(i128, @intCast(rank)));
+        }
     }
 
 
@@ -695,6 +731,7 @@ pub const DiskTier = struct {
     pub const holdsPosition = kv_disk_persist.holdsPosition;
     pub const heldIndex = kv_disk_persist.heldIndex;
     pub const holdPoint = kv_disk_persist.holdPoint;
+    pub const heldMatchFor = kv_disk_persist.heldMatchFor;
     pub const heldExtendedBy = kv_disk_persist.heldExtendedBy;
     pub const dropHeldAt = kv_disk_persist.dropHeldAt;
     pub const dropHeldOf = kv_disk_persist.dropHeldOf;
