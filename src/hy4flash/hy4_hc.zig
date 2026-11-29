@@ -819,12 +819,16 @@ fn encodePipe(p: Pipe) [pipe_encoded_len]u8 {
     return out;
 }
 
+fn validTg(tg: i32) bool {
+    return tg >= 32 and tg <= 1024 and (tg & (tg - 1)) == 0;
+}
+
 fn decodePipe(raw: []const u8) ?Pipe {
     if (raw.len != pipe_encoded_len) return null;
     const form = std.enums.fromInt(Form, raw[0]) orelse return null;
     if (raw[1] > 1) return null;
     const tg = std.mem.readInt(i32, raw[10..14], .little);
-    if (tg < 32) return null;
+    if (!validTg(tg)) return null;
     return .{
         .form = form,
         .wide = raw[1] != 0,
@@ -894,27 +898,42 @@ pub fn encodeGrants(a: std.mem.Allocator, hc: c_int, d: c_int) ![]u8 {
 /// Validates and restores `grants` and `narrow_tgs` from bytes produced by `encodeGrants`.
 /// Returns false without mutating process tables if the payload is truncated or malformed.
 pub fn decodeGrants(bytes: []const u8) !bool {
+    return decodeGrantsImpl(bytes, null);
+}
+
+/// Like `decodeGrants`, additionally verifying that every entry matches the model's `(hc, d)`.
+pub fn decodeGrantsFor(bytes: []const u8, hc: c_int, d: c_int) !bool {
+    return decodeGrantsImpl(bytes, .{ .hc = hc, .d = d });
+}
+
+fn decodeGrantsImpl(bytes: []const u8, expect: ?struct { hc: c_int, d: c_int }) !bool {
     if (bytes.len < 8) return false;
     const ng: usize = std.mem.readInt(u32, bytes[0..4], .little);
     const g_bytes = std.math.mul(usize, ng, pipe_encoded_len + 1) catch return false;
-    if (4 + g_bytes + 4 > bytes.len) return false;
+    const mid = std.math.add(usize, 4 + 4, g_bytes) catch return false;
+    if (mid > bytes.len) return false;
     const nn: usize = std.mem.readInt(u32, bytes[4 + g_bytes ..][0..4], .little);
     const n_bytes = std.math.mul(usize, nn, pipe_encoded_len + 4) catch return false;
-    if (4 + g_bytes + 4 + n_bytes != bytes.len) return false;
+    const total = std.math.add(usize, mid, n_bytes) catch return false;
+    if (total != bytes.len) return false;
 
     // Validate all records completely before mutating global maps.
     var at: usize = 4;
     for (0..ng) |_| {
-        if (decodePipe(bytes[at..][0..pipe_encoded_len]) == null) return false;
+        const p = decodePipe(bytes[at..][0..pipe_encoded_len]) orelse return false;
+        if (!p.wide) return false;
+        if (expect) |ex| if (p.hc != ex.hc or p.d != ex.d) return false;
         at += pipe_encoded_len;
         if (bytes[at] > 1) return false;
         at += 1;
     }
     at += 4;
     for (0..nn) |_| {
-        if (decodePipe(bytes[at..][0..pipe_encoded_len]) == null) return false;
+        const p = decodePipe(bytes[at..][0..pipe_encoded_len]) orelse return false;
+        if (p.wide) return false;
+        if (expect) |ex| if (p.hc != ex.hc or p.d != ex.d) return false;
         at += pipe_encoded_len;
-        if (std.mem.readInt(i32, bytes[at..][0..4], .little) < 32) return false;
+        if (!validTg(std.mem.readInt(i32, bytes[at..][0..4], .little))) return false;
         at += 4;
     }
 
@@ -1819,6 +1838,27 @@ test "hy4 hc: encodeGrants and decodeGrants round-trip bit-exact and reject corr
     const bad = try t.allocator.dupe(u8, enc);
     defer t.allocator.free(bad);
     bad[4] = 0xfe; // invalid Form tag
+    try t.expect(!(try decodeGrants(bad)));
+    try t.expectEqual(@as(usize, 0), grants.count());
+
+    // Wrong (hc, d), non-wide pipe in grants, wide pipe in narrow_tgs, or non-power-of-2 tg all rejected cleanly.
+    try t.expect(!(try decodeGrantsFor(enc, 4, 4096)));
+    try t.expectEqual(@as(usize, 0), grants.count());
+    try t.expectEqual(@as(usize, 0), narrow_tgs.count());
+
+    @memcpy(bad, enc);
+    bad[5] = 0; // wide=false inside grants section
+    try t.expect(!(try decodeGrants(bad)));
+    try t.expectEqual(@as(usize, 0), grants.count());
+
+    @memcpy(bad, enc);
+    const n_off = 4 + (pipe_encoded_len + 1) + 4;
+    bad[n_off + 1] = 1; // wide=true inside narrow_tgs section
+    try t.expect(!(try decodeGrants(bad)));
+    try t.expectEqual(@as(usize, 0), grants.count());
+
+    @memcpy(bad, enc);
+    std.mem.writeInt(i32, bad[n_off + pipe_encoded_len ..][0..4], 96, .little); // non-power-of-2 tg
     try t.expect(!(try decodeGrants(bad)));
     try t.expectEqual(@as(usize, 0), grants.count());
 }

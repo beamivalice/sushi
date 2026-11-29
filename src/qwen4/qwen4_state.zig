@@ -341,9 +341,9 @@ fn load(self: *State, args: arch_state.InitArgs) !?Trunk.ExpertStreamParts {
     const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
     var stream: ?Trunk.ExpertStreamParts = null;
     errdefer if (stream) |parts| {
-        if (parts.imatrix) |c| c.deinit();
         parts.engine.deinit();
         allocator.destroy(parts.engine);
+        if (parts.imatrix) |c| c.deinit();
     };
     if (config.expert_streaming) {
         stream = try Trunk.initExpertStreamWithOptions(allocator, &config, s, .{ .defer_resident_load = true });

@@ -196,3 +196,136 @@ test "qwen4 pick tolerance: a lossy pick keeps its states out of the exact names
     try testing.expect(std.mem.indexOf(u8, picked, "-pick") != null);
     for (keys, 0..) |x, i| for (keys[i + 1 ..]) |y| try testing.expect(!std.mem.eql(u8, x, y));
 }
+
+test "qwen4 plan: cached plan envelope matches cold probe bit-for-bit and runs forwards with zero PlanMiss (QWEN4_STQ_TINY)" {
+    try contract.qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const qwen4_arch = @import("arch.zig");
+            const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
+            const manifest = @import("../pipeline_manifest.zig");
+            const plan_region = @import("../tensor/plan/plan_region.zig");
+            const core = @import("../tensor/core.zig");
+            const reg = mlx.engine.pipeline_registry;
+            const stock = mlx.engine.stock_kernels;
+
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            cooler_pipelines.root_hook = tmp.dir;
+            defer cooler_pipelines.root_hook = null;
+            defer cooler_pipelines.forget();
+            defer reg.resetForTest();
+            cooler_pipelines.plan_envelope_for_test = true;
+            defer cooler_pipelines.plan_envelope_for_test = false;
+
+            var ld: contract.Load = undefined;
+            try ld.prepare(Q, dir, true);
+            ld.config.test_skip_warm = true;
+            try ld.load(dir);
+            defer _ = ld.close();
+            const turn = arch_handle.turnFor(ld.h, &ld.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&ld.config);
+
+            const xfm = ld.xfm;
+            const qs = &xfm.arch_state.qwen4;
+            const scope = qwen4_arch.coolerPipelineScope(&ld.config);
+            const seed_recipe: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+            const chunk: u32 = @min(64, @as(u32, @intCast(xfm.config.max_position_embeddings)));
+            const pre_n = @min(ids.len, 12);
+            const prompt = try a.alloc(i32, pre_n);
+            defer a.free(prompt);
+            for (prompt, ids[0..pre_n]) |*d, t| d.* = @intCast(t);
+
+            // 1. Cold load: full dry probes + writes .plan.bin + manifest.bin.
+            reg.resetForTest();
+            var cold_narrow: plan_region.Need = undefined;
+            var cold_encode: plan_region.Need = undefined;
+            var cold_region: plan_region.Need = undefined;
+            var cold_region_rows: usize = 0;
+            var cold_layout: plan_region.Layout = undefined;
+            var cold_hash: u64 = 0;
+            {
+                var pp = cooler_pipelines.beginScope(a, testing.io, scope);
+                defer pp.deinit();
+                try testing.expect(!pp.settle());
+                try testing.expect(!cooler_pipelines.planEnvelopeReadAllowed());
+
+                try qwen4_arch.planRecord(xfm, null);
+                _ = try qwen4_arch.planArena(xfm, chunk);
+                try qwen4_arch.planBuild(xfm);
+
+                const p = qs.plans orelse return error.MissingPlans;
+                cold_narrow = p.narrow;
+                cold_encode = p.encode;
+                cold_region = p.region;
+                cold_region_rows = p.region_rows;
+                cold_layout = p.layoutWith(p.region);
+
+                const slot = try Slot.initWith(a, xfm.config.num_hidden_layers, p.kv);
+                defer slot.deinit(a);
+                try @import("qwen4_store.zig").reserveFor(xfm, &slot.cache, slot.entries, pre_n + 1, null);
+                mlx.engine.close();
+                const pre = try slot.forward(xfm, prompt);
+                _ = mlx.mlx_array_free(pre);
+                const tok = [_]i32{prompt[0]};
+                const lg = try slot.forward(xfm, &tok);
+                defer _ = mlx.mlx_array_free(lg);
+                cold_hash = try bytesHash(lg, xfm.s);
+
+                reg.record(seed_recipe);
+                pp.store();
+            }
+
+            // Tear down plans to simulate a fresh process.
+            if (qs.plans) |p| {
+                p.deinit();
+                a.destroy(p);
+                qs.plans = null;
+            }
+            reg.resetForTest();
+            stock.forget(seed_recipe.key);
+
+            // 2. Warm load: trusted .same manifest hit -> restores from cached envelope (skipping dry probes).
+            {
+                var pp = cooler_pipelines.beginScope(a, testing.io, scope);
+                defer pp.deinit();
+                try testing.expect(pp.settle());
+                try testing.expect(cooler_pipelines.planEnvelopeReadAllowed());
+
+                try qwen4_arch.planRecord(xfm, null);
+                const rec_p = qs.recorded orelse return error.MissingPlans;
+                try testing.expect(!rec_p.envelope_dirty);
+                _ = try qwen4_arch.planArena(xfm, chunk);
+                try testing.expect(!rec_p.envelope_dirty);
+                try qwen4_arch.planBuild(xfm);
+
+                const p = qs.plans orelse return error.MissingPlans;
+                try testing.expectEqual(cold_narrow, p.narrow);
+                try testing.expectEqual(cold_encode, p.encode);
+                try testing.expectEqual(cold_region, p.region);
+                try testing.expectEqual(cold_region_rows, p.region_rows);
+                try testing.expectEqual(cold_layout, p.layoutWith(p.region));
+
+                const slot = try Slot.initWith(a, xfm.config.num_hidden_layers, p.kv);
+                defer slot.deinit(a);
+                try @import("qwen4_store.zig").reserveFor(xfm, &slot.cache, slot.entries, pre_n + 1, null);
+                mlx.engine.close();
+                mlx.engine.trim();
+
+                const prev_gate = core.poolGate();
+                try core.closePool(.refuse);
+                defer core.closePool(prev_gate) catch {};
+
+                const before = core.stats();
+                const pre = try slot.forward(xfm, prompt);
+                _ = mlx.mlx_array_free(pre);
+                const tok = [_]i32{prompt[0]};
+                const lg = try slot.forward(xfm, &tok);
+                defer _ = mlx.mlx_array_free(lg);
+                try testing.expect(core.stats().executions > before.executions);
+                try testing.expectEqual(cold_hash, try bytesHash(lg, xfm.s));
+            }
+        }
+    }.run);
+}

@@ -1813,6 +1813,8 @@ pub const EnvelopeKeyInput = struct {
     sched_batches: bool = false,
     has_vision: bool = false,
     has_encode: bool = false,
+    vision_quantized: bool = false,
+    vision_bf16: bool = false,
     max_patches: u64 = 0,
     vision_depth: u32 = 0,
     vision_hidden: u32 = 0,
@@ -1858,7 +1860,26 @@ pub const EnvelopeKeyInput = struct {
     stream_f32: bool = false,
     decode_async_ladder: u32 = 0,
     qsa_gather_flags: u8 = 0,
+    qsa_nax_enabled: bool = true,
+    qsa_score_sheet_budget: u64 = 0,
+    num_experts_per_tok: u32 = 0,
+    partial_rotary_bits: u32 = 0,
+    layer_types_hash: [16]u8 = @splat('0'),
 };
+
+fn layerTypesHash(xfm: *const Trunk) [16]u8 {
+    var d: manifest.Digest = .{};
+    if (xfm.moe_layers) |layers| {
+        d.addInt("count", layers.len);
+        for (layers) |*lw| {
+            const code: u64 = @as(u64, @intFromBool(lw.is_linear)) |
+                (@as(u64, @intFromBool(lw.ple != null)) << 1) |
+                (@as(u64, @intFromBool(lw.mlp == .moe)) << 2);
+            d.addInt("layer", code);
+        }
+    }
+    return d.hex();
+}
 
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     var d: manifest.Digest = .{};
@@ -1880,6 +1901,8 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("sched batches", @intFromBool(in.sched_batches));
     d.addInt("has vision", @intFromBool(in.has_vision));
     d.addInt("has encode", @intFromBool(in.has_encode));
+    d.addInt("vision quantized", @intFromBool(in.vision_quantized));
+    d.addInt("vision bf16", @intFromBool(in.vision_bf16));
     d.addInt("max patches", in.max_patches);
     d.addInt("vision depth", in.vision_depth);
     d.addInt("vision hidden", in.vision_hidden);
@@ -1925,6 +1948,11 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("stream f32", @intFromBool(in.stream_f32));
     d.addInt("decode ladder", in.decode_async_ladder);
     d.addInt("qsa gather flags", in.qsa_gather_flags);
+    d.addInt("qsa nax", @intFromBool(in.qsa_nax_enabled));
+    d.addInt("qsa score sheet", in.qsa_score_sheet_budget);
+    d.addInt("top k", in.num_experts_per_tok);
+    d.addInt("partial rotary", in.partial_rotary_bits);
+    d.add("layer types", &in.layer_types_hash);
     return d.final();
 }
 
@@ -1955,6 +1983,8 @@ pub fn envelopeKeyFor(
         .sched_batches = @import("qwen4_sched.zig").batches(cfg),
         .has_vision = cfg.qwen_vision,
         .has_encode = tower != null,
+        .vision_quantized = if (tower) |t| (t.merger_fc1_q != null) else false,
+        .vision_bf16 = @import("../vision_common.zig").vision_bf16,
         .max_patches = max_patches,
         .vision_depth = if (tower) |t| t.depth else 0,
         .vision_hidden = if (tower) |t| t.hidden else 0,
@@ -1995,10 +2025,15 @@ pub fn envelopeKeyFor(
         .resident = if (xfm.expert_stream) |e| e.plan.resident else true,
         .slots_per_layer = if (xfm.expert_stream) |e| e.plan.slots_per_layer else 0,
         .drop_n = if (xfm.expert_stream) |e| e.geometry.drop_n else 0,
-        .stream_f32 = xfm.arch_state.qwen4.stream_f32,
+        .stream_f32 = xfm.arch_state.qwen4.stream_f32 or trunk_mod.diagEnvOn("QWEN4_STREAM_F32"),
         .decode_async_ladder = xfm.arch_state.qwen4.decode_async_ladder,
         .qsa_gather_flags = @as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(1))) |
             (@as(u8, @intFromBool(qwen4_qsa_gather.qsaBatchedGatherOn(2))) << 1),
+        .qsa_nax_enabled = qwen4_qsa_gather.qsaNaxEnabled(),
+        .qsa_score_sheet_budget = @import("qwen4_qsa_attn.zig").qsaScoreSheetBudget(),
+        .num_experts_per_tok = cfg.num_experts_per_tok,
+        .partial_rotary_bits = @bitCast(cfg.partial_rotary_factor),
+        .layer_types_hash = layerTypesHash(xfm),
     });
 }
 
@@ -2154,4 +2189,24 @@ test "qwen4 plan: envelopeKey invalidates on every key input mutation" {
     var m_manifest = base;
     m_manifest.manifest_key.build = @splat('2');
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
+
+    var m_vq = base;
+    m_vq.vision_quantized = !base.vision_quantized;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vq)));
+
+    var m_vbf = base;
+    m_vbf.vision_bf16 = !base.vision_bf16;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vbf)));
+
+    var m_nax = base;
+    m_nax.qsa_nax_enabled = !base.qsa_nax_enabled;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_nax)));
+
+    var m_sheet = base;
+    m_sheet.qsa_score_sheet_budget = 512 << 20;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_sheet)));
+
+    var m_topk = base;
+    m_topk.num_experts_per_tok = 8;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_topk)));
 }

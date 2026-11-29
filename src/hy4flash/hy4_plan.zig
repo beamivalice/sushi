@@ -847,7 +847,9 @@ pub const EnvelopeKeyInput = struct {
     drafts: bool,
     dfly_draft: u32 = 0,
     dfly_layers: u32 = 0,
+    dfly_targets_hash: [16]u8 = @splat('0'),
     keep_hidden: bool = false,
+    serves_requests: bool = true,
     has_encode: bool = false,
     max_patches: u64 = 0,
     vision_attn_rows: u64 = 0,
@@ -860,10 +862,20 @@ pub const EnvelopeKeyInput = struct {
     slots_per_layer: u16 = 0,
     drop_n: u16 = 0,
     has_engram: bool = false,
+    engram_hash: [16]u8 = @splat('0'),
     embed_gpu: bool = false,
+    embed_gather: bool = false,
     lm_head_stq: bool = false,
     trunk_stq: bool = false,
+    trunk_dec_code: u32 = 0,
     expert_stq: bool = false,
+    expert_dec_code: u32 = 0,
+    dense_layers: u32 = 0,
+    dense_inter: u32 = 0,
+    nope_dim: u32 = 0,
+    v_dim: u32 = 0,
+    indexer_head_dim: u32 = 0,
+    kinds_hash: [16]u8 = @splat('0'),
     image_id: u32 = 0,
     hc_tg: usize = 0,
     wide_on: bool = true,
@@ -909,6 +921,43 @@ fn trunkRatesHash(m: *const Model) [16]u8 {
     return d.hex();
 }
 
+fn kindsHash(c: *const hy4_config.Config) [16]u8 {
+    var d: manifest.Digest = .{};
+    const n = @min(c.layers, c.kinds.len);
+    for (c.kinds[0..n]) |k| d.addInt("kind", @intFromEnum(k));
+    return d.hex();
+}
+
+fn engramHash(e: *const hy4_config.Engram) [16]u8 {
+    var d: manifest.Digest = .{};
+    const n = @min(e.n, e.layers.len);
+    d.addInt("n", n);
+    d.addInt("heads", e.heads);
+    d.addInt("hd", e.head_dim);
+    d.addInt("max_ngram", e.max_ngram);
+    for (e.layers[0..n], e.rows[0..n]) |l, r| {
+        d.addInt("layer", l);
+        d.addInt("rows", r);
+    }
+    return d.hex();
+}
+
+fn dflyTargetsHash(df: *const hy4_config.Dfly) [16]u8 {
+    var d: manifest.Digest = .{};
+    const n = @min(df.n_targets, df.targets.len);
+    d.addInt("n", n);
+    for (df.targets[0..n]) |t| d.addInt("target", t);
+    return d.hex();
+}
+
+fn stqDecodeCode(dec: ?@import("sushi_exl3").format.Decode) u32 {
+    const v = dec orelse return 0;
+    const cb: u32 = @intFromEnum(v.codebook);
+    const win: u32 = @intFromEnum(v.window);
+    const tbl: u32 = if (v.table) |t| @as(u32, t) + 1 else 0;
+    return 1 | (cb << 1) | (win << 9) | (tbl << 17);
+}
+
 pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     var d: manifest.Digest = .{};
     d.add("plan envelope arch", envelope_arch);
@@ -923,7 +972,9 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("drafts", @intFromBool(in.drafts));
     d.addInt("dfly draft", in.dfly_draft);
     d.addInt("dfly layers", in.dfly_layers);
+    d.add("dfly targets", &in.dfly_targets_hash);
     d.addInt("keep hidden", @intFromBool(in.keep_hidden));
+    d.addInt("serves requests", @intFromBool(in.serves_requests));
     d.addInt("has encode", @intFromBool(in.has_encode));
     d.addInt("max patches", in.max_patches);
     d.addInt("vision attn rows", in.vision_attn_rows);
@@ -944,10 +995,20 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("slots per layer", in.slots_per_layer);
     d.addInt("drop n", in.drop_n);
     d.addInt("has engram", @intFromBool(in.has_engram));
+    d.add("engram geom", &in.engram_hash);
     d.addInt("embed gpu", @intFromBool(in.embed_gpu));
+    d.addInt("embed gather", @intFromBool(in.embed_gather));
     d.addInt("lm head stq", @intFromBool(in.lm_head_stq));
     d.addInt("trunk stq", @intFromBool(in.trunk_stq));
+    d.addInt("trunk dec", in.trunk_dec_code);
     d.addInt("expert stq", @intFromBool(in.expert_stq));
+    d.addInt("expert dec", in.expert_dec_code);
+    d.addInt("dense layers", in.dense_layers);
+    d.addInt("dense inter", in.dense_inter);
+    d.addInt("nope dim", in.nope_dim);
+    d.addInt("v dim", in.v_dim);
+    d.addInt("indexer hd", in.indexer_head_dim);
+    d.add("layer kinds", &in.kinds_hash);
     d.addInt("image id", in.image_id);
     d.addInt("hc tg", in.hc_tg);
     d.addInt("wide on", @intFromBool(in.wide_on));
@@ -980,7 +1041,9 @@ pub fn envelopeKeyFor(
         .drafts = drafter != null,
         .dfly_draft = m.config.dfly.draft,
         .dfly_layers = m.config.dfly.layers,
+        .dfly_targets_hash = dflyTargetsHash(&m.config.dfly),
         .keep_hidden = m.keep_hidden,
+        .serves_requests = m.serves_requests,
         .has_encode = has_encode,
         .max_patches = max_patches,
         .vision_attn_rows = vision_attn_rows,
@@ -991,10 +1054,20 @@ pub fn envelopeKeyFor(
         .slots_per_layer = if (m.experts) |e| e.plan.slots_per_layer else 0,
         .drop_n = if (m.experts) |e| e.geometry.drop_n else 0,
         .has_engram = m.hash != null,
+        .engram_hash = engramHash(&m.config.engram),
         .embed_gpu = m.embed_gpu != null,
+        .embed_gather = m.embed_gather != null,
         .lm_head_stq = m.lm_head_stq != null,
         .trunk_stq = m.quant.trunk != null,
+        .trunk_dec_code = stqDecodeCode(m.quant.trunk),
         .expert_stq = m.quant.expert != null,
+        .expert_dec_code = stqDecodeCode(m.quant.expert),
+        .dense_layers = m.config.dense_layers,
+        .dense_inter = m.config.dense_inter,
+        .nope_dim = m.config.nope_dim,
+        .v_dim = m.config.v_dim,
+        .indexer_head_dim = m.config.indexer.head_dim,
+        .kinds_hash = kindsHash(&m.config),
         .image_id = m.config.image_id,
         .hc_tg = @import("../hc_kernels.zig").hc_tg,
         .wide_on = hy4_hc.wide_on,
@@ -1021,7 +1094,7 @@ pub fn restoreFromEnvelope(
     env: *const manifest.LoadedPlanEnvelope,
 ) !?*Plans {
     const t0 = @import("../load_clock.zig").now();
-    if (!(try hy4_hc.decodeGrants(env.extra))) return null;
+    if (!(try hy4_hc.decodeGrantsFor(env.extra, @intCast(m.config.hc_mult), @intCast(m.config.dim)))) return null;
     const p = try gpa.create(Plans);
     p.* = .{
         .gpa = gpa,
@@ -1139,6 +1212,18 @@ test "hy4 plan: envelopeKey invalidates on every key input mutation" {
     var m_wide = base;
     m_wide.wide_on = false;
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_wide)));
+
+    var m_serves = base;
+    m_serves.serves_requests = false;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_serves)));
+
+    var m_dense = base;
+    m_dense.dense_inter = 8192;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dense)));
+
+    var m_dec = base;
+    m_dec.trunk_dec_code = 7;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_dec)));
 }
 
 test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty for every joined >= 4" {

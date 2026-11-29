@@ -97,8 +97,16 @@ pub const Plan = struct {
     async_archive: ?cache.Archive = null,
     async_t0: u64 = 0,
     async_started: bool = false,
+    /// Sequence token linking this `Plan` to `active_envelope` so `deinit()` clears it without clobbering a newer load.
+    envelope_seq: u64 = 0,
 
     pub fn deinit(p: *Plan) void {
+        if (p.envelope_seq != 0) {
+            if (active_envelope) |e| if (e.seq == p.envelope_seq) {
+                active_envelope = null;
+            };
+            p.envelope_seq = 0;
+        }
         if (p.async_job) |job| {
             cache.abort(job);
             p.async_job = null;
@@ -159,6 +167,7 @@ pub const Plan = struct {
         // A later warm adds to a manifest only where a complete one stands: the one found, or the one `store` writes.
         last = null;
         active_envelope = null;
+        p.envelope_seq = 0;
         // Every way out settles the markers: this manifest's if it is trusted, and none of an earlier load's.
         var trusted = false;
         const recipes: []const manifest.Recipe = switch (p.found) {
@@ -204,7 +213,10 @@ pub const Plan = struct {
                 l.written_gen = if (p.manifest_dirty) null else registry.generation;
             }
             if (p.root) |root| {
+                const seq = next_envelope_seq.fetchAdd(1, .monotonic);
+                p.envelope_seq = seq;
                 active_envelope = .{
+                    .seq = seq,
                     .io = p.io,
                     .root = root,
                     .from_path = p.from_path,
@@ -356,9 +368,12 @@ var last: ?struct {
 /// can hold them (no root, or no scope).
 var settled_scope: ?[16]u8 = null;
 
+var next_envelope_seq = std.atomic.Value(u64).init(1);
+
 /// Settled manifest context for cached static-bill plan envelopes. `trusted_warm` is true ONLY when `await()`
-/// succeeded on a `.same` manifest with zero failed pipelines.
+/// succeeded on a `.same` manifest with zero failed pipelines. Scoped strictly to its `Plan` (`deinit` clears it).
 var active_envelope: ?struct {
+    seq: u64,
     io: std.Io,
     root: std.Io.Dir,
     from_path: bool,
@@ -379,11 +394,10 @@ pub fn verifyPlanEnabled() bool {
     return io_util.diagEnvOn("SUSHI_VERIFY_PLAN");
 }
 
-/// Active manifest key of the load in progress (on both cold and warm loads), or null when no manifest root is active.
+/// Active manifest key of the load in progress (between `Plan.await()` and `Plan.deinit()`), or null when no load
+/// manifest is active. Never falls back to a previously loaded model's `last` manifest.
 pub fn activeManifestKey() ?manifest.Key {
-    if (active_envelope) |e| return e.key;
-    if (last) |l| return l.key;
-    return null;
+    return if (active_envelope) |e| e.key else null;
 }
 
 /// True when a warm load may read a verified cached plan envelope (trusted `.same` manifest hit, `SUSHI_VERIFY_PLAN`
@@ -934,5 +948,21 @@ test "pipelines: plan envelope cache obeys cold/warm trust, test default-off, ve
         const rel = try std.fmt.bufPrint(&rel_buf, "{s}/{s}", .{ key.dirName(&dir_buf), manifest.planEnvelopeFileName(&file_buf, env_key) });
         try root_dir.writeFile(t.io, .{ .sub_path = rel, .data = "truncated" });
         try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+    }
+
+    // 3. Once `Plan.deinit()` runs (even without `modelUnloaded()`/`forget()`, while `writtenKey()` stays live for
+    // `rewriteLate()`), `active_envelope` and `activeManifestKey()` are cleared so a subsequent load without a
+    // manifest Plan can never read or write into the previous model's envelope directory.
+    try t.expect(writtenKey() != null);
+    try t.expect(activeManifestKey() == null);
+    try t.expect(!planEnvelopeReadAllowed());
+    try t.expect(loadPlanEnvelope(t.allocator, "test_arch", env_key) == null);
+    var env2 = env;
+    env2.key[0] ^= 0xff;
+    savePlanEnvelope(t.allocator, env2);
+    {
+        var root_dir = try std.Io.Dir.cwd().openDir(t.io, manifest.configuredRoot().?, .{});
+        defer root_dir.close(t.io);
+        try t.expectError(error.EnvelopeMissing, manifest.readPlanEnvelope(t.allocator, t.io, root_dir, key, "test_arch", env2.key));
     }
 }

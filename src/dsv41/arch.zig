@@ -312,14 +312,26 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
     const reach: usize = @max(@as(usize, bills.planReach(&xfm.config)), @max(warm_reach, 2 * chunk_cap + 128));
     const joined: usize = if (m.serves_rows) m.servedJoinedRows() else 0;
     const masks: dsv41_sample_plan.Masks = .{ .suppress = xfm.suppress_mask };
+    const loaded_dsv41_tower: ?*const dsv41_vision.Dsv41Vision = if (loaded_tower) |t|
+        (if (std.meta.activeTag(t.arch) == .dsv41) &t.arch.dsv41 else null)
+    else
+        null;
     const vision_tower_ready = m.cfg.vision != null and xfm.config.keeps_tower and
-        ((loaded_tower != null and std.meta.activeTag(loaded_tower.?.arch) == .dsv41) or
-            (xfm.arch_state.dsv41.loader_weights != null and xfm.arch_state.dsv41.loader_weights.?.get("vision.patch_embed.proj.weight") != null));
+        if (loaded_tower != null)
+            loaded_dsv41_tower != null
+        else
+            (xfm.arch_state.dsv41.loader_weights != null and xfm.arch_state.dsv41.loader_weights.?.get("vision.patch_embed.proj.weight") != null);
+    const vision_quantized = if (!vision_tower_ready)
+        false
+    else if (loaded_dsv41_tower) |t|
+        (t.blocks.len > 0 and t.blocks[0].wqkv.q != null)
+    else
+        !@import("../vision_common.zig").vision_bf16;
     const max_patches: u64 = if (vision_tower_ready) @import("../arch/media.zig").maxImagePatches(media.preproc(&xfm.config)) else 0;
 
     const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
     const env_key: ?[32]u8 = if (cooler_pipelines.activeManifestKey()) |mk|
-        dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, max_patches, masks.suppress != null)
+        dsv41_plan.envelopeKeyFor(mk, m, xfm.expert_stream, reach, 0, joined, vision_tower_ready, vision_quantized, max_patches, masks.suppress != null)
     else
         null;
     if (env_key) |ek| {

@@ -938,6 +938,7 @@ pub const EnvelopeKeyInput = struct {
     dspark_block: u32 = 0,
     has_vision: bool = false,
     has_encode: bool = false,
+    vision_quantized: bool = false,
     max_patches: u64 = 0,
     vision_layers: u32 = 0,
     vision_hidden: u32 = 0,
@@ -1011,6 +1012,7 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("dspark block", in.dspark_block);
     d.addInt("has vision", @intFromBool(in.has_vision));
     d.addInt("has encode", @intFromBool(in.has_encode));
+    d.addInt("vision quantized", @intFromBool(in.vision_quantized));
     d.addInt("max patches", in.max_patches);
     d.addInt("vision layers", in.vision_layers);
     d.addInt("vision hidden", in.vision_hidden);
@@ -1055,6 +1057,7 @@ pub fn envelopeKeyFor(
     chunk_max: usize,
     joined: usize,
     has_encode: bool,
+    vision_quantized: bool,
     max_patches: u64,
     has_suppress: bool,
 ) [32]u8 {
@@ -1071,6 +1074,7 @@ pub fn envelopeKeyFor(
         .dspark_block = m.cfg.dspark.block,
         .has_vision = has_vision,
         .has_encode = has_encode,
+        .vision_quantized = has_encode and vision_quantized,
         .max_patches = max_patches,
         .vision_layers = if (v) |vis| vis.layers else 0,
         .vision_hidden = if (v) |vis| vis.hidden else 0,
@@ -1237,4 +1241,8 @@ test "dsv41 plan: envelopeKey invalidates on every key input mutation" {
     var m_manifest = base;
     m_manifest.manifest_key.build = @splat('2');
     try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_manifest)));
+
+    var m_vq = base;
+    m_vq.vision_quantized = !base.vision_quantized;
+    try t.expect(!std.mem.eql(u8, &k0, &envelopeKey(m_vq)));
 }

@@ -247,7 +247,7 @@ fn parseMachoUuid(base: [*]const u8, max_len: ?usize) ?[16]u8 {
         const cmdsize: usize = std.mem.readInt(u32, cmds[off + 4 ..][0..4], .little);
         if (cmdsize < 8 or cmdsize > sizeofcmds - off) return null;
         if (cmd == lc_uuid) {
-            if (cmdsize < 24) return null;
+            if (cmdsize != 24) return null;
             const uuid = cmds[off + 8 ..][0..16].*;
             for (uuid) |b| if (b != 0) return uuid;
             return null;
@@ -489,8 +489,8 @@ pub fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, recip
     defer dir.close(io);
     var temp_buf: [64]u8 = undefined;
     const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ file_name, std.c.getpid(), temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
-    try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
     errdefer dir.deleteFile(io, temp_name) catch {};
+    try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
     try dir.rename(temp_name, dir, file_name, io);
 }
 
@@ -530,6 +530,7 @@ pub const envelope_magic = "SUSHIPLN";
 pub const envelope_version: u32 = 1;
 pub const envelope_suffix = ".plan.bin";
 pub const envelope_file_name_len = 32 + envelope_suffix.len;
+pub const max_envelope_arch_bytes: usize = 256;
 pub const max_envelope_wide_entries: usize = 256;
 pub const max_envelope_extra_bytes: usize = 1 << 20;
 const max_envelope_file_bytes: usize = 4 << 20;
@@ -591,7 +592,7 @@ fn encodedEnvelopeLen(env: PlanEnvelope) usize {
 
 /// Encodes a static-bill plan envelope with its exact 32-byte key and trailing SHA-256 checksum.
 pub fn encodePlanEnvelope(a: std.mem.Allocator, env: PlanEnvelope) ![]u8 {
-    if (env.wide.len > max_envelope_wide_entries or env.extra.len > max_envelope_extra_bytes) return error.EnvelopeCorrupt;
+    if (env.arch.len == 0 or env.arch.len > max_envelope_arch_bytes or env.wide.len > max_envelope_wide_entries or env.extra.len > max_envelope_extra_bytes) return error.EnvelopeCorrupt;
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
     try out.ensureTotalCapacityPrecise(a, encodedEnvelopeLen(env));
@@ -698,8 +699,8 @@ pub fn writePlanEnvelope(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, man
     defer dir.close(io);
     var temp_buf: [envelope_file_name_len + 32]u8 = undefined;
     const temp_name = std.fmt.bufPrint(&temp_buf, "{s}.{d}-{d}.tmp", .{ final_name, std.c.getpid(), temp_seq.fetchAdd(1, .monotonic) }) catch unreachable;
-    try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
     errdefer dir.deleteFile(io, temp_name) catch {};
+    try dir.writeFile(io, .{ .sub_path = temp_name, .data = bytes });
     try dir.rename(temp_name, dir, final_name, io);
 }
 
@@ -1178,9 +1179,36 @@ test "pipeline manifest: parseMachoUuid validates header magic, load-command bou
     bad = buf;
     std.mem.writeInt(u32, bad[36..40], 100, .little);
     try testing.expect(parseMachoUuid(&bad, bad.len) == null);
-    // LC_UUID cmdsize < 24 -> null.
+    // LC_UUID cmdsize != 24 -> null (both too short and oversized).
     bad = buf;
     std.mem.writeInt(u32, bad[52..56], 16, .little);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    var wide_uuid: [mach_header_64_size + 28]u8 = @splat(0);
+    std.mem.writeInt(u32, wide_uuid[0..4], mh_magic_64, .little);
+    std.mem.writeInt(u32, wide_uuid[16..20], 1, .little);
+    std.mem.writeInt(u32, wide_uuid[20..24], 28, .little);
+    std.mem.writeInt(u32, wide_uuid[32..36], lc_uuid, .little);
+    std.mem.writeInt(u32, wide_uuid[36..40], 28, .little);
+    @memcpy(wide_uuid[40..56], &want);
+    try testing.expect(parseMachoUuid(&wide_uuid, wide_uuid.len) == null);
+    // Unaligned preceding cmdsize (9 B) parses safely without alignment UB.
+    var unaligned: [mach_header_64_size + 33]u8 = @splat(0);
+    std.mem.writeInt(u32, unaligned[0..4], mh_magic_64, .little);
+    std.mem.writeInt(u32, unaligned[16..20], 2, .little);
+    std.mem.writeInt(u32, unaligned[20..24], 33, .little);
+    std.mem.writeInt(u32, unaligned[32..36], 0x19, .little);
+    std.mem.writeInt(u32, unaligned[36..40], 9, .little);
+    std.mem.writeInt(u32, unaligned[41..45], lc_uuid, .little);
+    std.mem.writeInt(u32, unaligned[45..49], 24, .little);
+    @memcpy(unaligned[49..65], &want);
+    try testing.expectEqualSlices(u8, &want, &(parseMachoUuid(&unaligned, unaligned.len) orelse return error.ExpectedUuid));
+    // Huge ncmds or sizeofcmds terminates cleanly without overflow.
+    bad = buf;
+    std.mem.writeInt(u32, bad[16..20], std.math.maxInt(u32), .little);
+    std.mem.writeInt(u32, bad[48..52], 0x20, .little);
+    try testing.expect(parseMachoUuid(&bad, bad.len) == null);
+    bad = buf;
+    std.mem.writeInt(u32, bad[20..24], std.math.maxInt(u32), .little);
     try testing.expect(parseMachoUuid(&bad, bad.len) == null);
     // All-zero UUID -> null (forces full-file fallback).
     bad = buf;
@@ -1274,4 +1302,60 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
     const expected_name = planEnvelopeFileName(&file_buf, key);
     var it = sub_dir.iterate();
     while (try it.next(io)) |entry| try testing.expectEqualStrings(expected_name, entry.name);
+
+    // Encoder rejects empty or oversized arch names.
+    var bad_env = env;
+    bad_env.arch = "";
+    try testing.expectError(error.EnvelopeCorrupt, encodePlanEnvelope(a, bad_env));
+    const long_arch: [max_envelope_arch_bytes + 1]u8 = @splat('a');
+    bad_env.arch = &long_arch;
+    try testing.expectError(error.EnvelopeCorrupt, encodePlanEnvelope(a, bad_env));
+
+    // Crafted valid-checksum payloads with unbounded wide_count, extra_len, or trailing bytes are rejected cleanly.
+    const finalize = struct {
+        fn go(list: *std.ArrayList(u8), alloc: std.mem.Allocator) !void {
+            var s: [digest_len]u8 = undefined;
+            Sha256.hash(list.items, &s, .{});
+            try list.appendSlice(alloc, &s);
+        }
+    }.go;
+
+    // 1. Huge wide_count (1 << 30) with valid checksum -> EnvelopeCorrupt before alloc.
+    {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(a);
+        try raw.appendSlice(a, envelope_magic);
+        try putU32(&raw, a, envelope_version);
+        try raw.appendSlice(a, &key);
+        try putBytes(&raw, a, "test_arch");
+        for (0..4) |_| try putU64(&raw, a, 0);
+        try putU32(&raw, a, 1 << 30);
+        try putU32(&raw, a, 0);
+        try finalize(&raw, a);
+        try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
+    }
+    // 2. Trailing byte after extra with valid checksum -> EnvelopeCorrupt.
+    {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(a);
+        try raw.appendSlice(a, bytes[0 .. bytes.len - digest_len]);
+        try raw.append(a, 0x00);
+        try finalize(&raw, a);
+        try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
+    }
+    // 3. Oversized extra (> max_envelope_extra_bytes) with valid checksum -> EnvelopeCorrupt.
+    {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(a);
+        try raw.appendSlice(a, envelope_magic);
+        try putU32(&raw, a, envelope_version);
+        try raw.appendSlice(a, &key);
+        try putBytes(&raw, a, "test_arch");
+        for (0..4) |_| try putU64(&raw, a, 0);
+        try putU32(&raw, a, 0);
+        try putU32(&raw, a, max_envelope_extra_bytes + 1);
+        try raw.appendNTimes(a, 0, max_envelope_extra_bytes + 1);
+        try finalize(&raw, a);
+        try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
+    }
 }
