@@ -656,6 +656,10 @@ pub const HotPrefixCache = struct {
     /// SSD-first: the RAM allowance for idle entries (the resolved `--prefix-cache-mem`).
     /// `spillIdleEntries` evicts only past it; 0 = nothing idle stays resident.
     ssd_idle_mem: u64 = 0,
+    /// SSD-first: the sessions RAM keeps whatever the idle allowance, the most recently used first. One (the active
+    /// session), or on a load on the ledger one for each request it runs at once: they are the ledger's parked bytes,
+    /// which admission takes back in eviction order (`releaseSessions`).
+    session_floor: u32 = 1,
     /// The live-cache state of the most recent commit, flushed instead of the (possibly trimmed) RAM entry.
     pending_disk: ?PendingDiskFlush = null,
     /// Byte floor for `restoreWouldPinEntry`; a field so a test can reproduce the live shape.
@@ -971,6 +975,7 @@ pub const HotPrefixCache = struct {
     pub const victimTrimLen = prefix_cache_evict.victimTrimLen;
     pub const trimVictim = prefix_cache_evict.trimVictim;
     pub const evictForSpace = prefix_cache_evict.evictForSpace;
+    pub const releaseSessions = prefix_cache_evict.releaseSessions;
     pub const evictOneLruProgress = prefix_cache_evict.evictOneLruProgress;
     pub const dropLastRestored = prefix_cache_evict.dropLastRestored;
     pub const dropQsaGapEntry = prefix_cache_evict.dropQsaGapEntry;
@@ -998,6 +1003,7 @@ pub const HotPrefixCache = struct {
     pub const entrySpecCommits = prefix_cache_commit.entrySpecCommits;
     pub const spillIdleEntries = prefix_cache_commit.spillIdleEntries;
     pub const oldestIdleIndex = prefix_cache_commit.oldestIdleIndex;
+    pub const keptFrom = prefix_cache_commit.keptFrom;
     pub const unpersistableReason = prefix_cache_commit.unpersistableReason;
     pub const writeThroughHybrid = prefix_cache_commit.writeThroughHybrid;
     pub const flushPendingRecord = prefix_cache_commit.flushPendingRecord;

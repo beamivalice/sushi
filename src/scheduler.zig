@@ -3471,10 +3471,9 @@ fn publishLiveKvResidency(sch: *Scheduler) void {
         current_billed = current_billed or s.model == sch.current_model;
         if (observe) recordLiveSession(sch, s, .decode, b);
     }
-    // What the current model keeps between requests: a live slot of it bills that (`modelStateBytes`), else it is here.
-    if (!current_billed) if (sch.current_model) |m| {
-        bytes += sched.parkedStateBytes(m);
-    };
+    // What the current model keeps between requests: a live slot of it bills that (`modelStateBytes`), else it is
+    // here; the conversations it parks beside its running requests are here either way.
+    if (sch.current_model) |m| bytes += if (current_billed) sched.parkedBesideLive(m) else sched.parkedStateBytes(m);
     sch.resident_live_kv_bytes.store(bytes, .monotonic);
 }
 

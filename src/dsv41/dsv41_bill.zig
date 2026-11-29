@@ -232,10 +232,9 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const joined = coolerJoinedMax(config);
     const logits_rows: u64 = @max(@as(u64, dsv41_config.verify_rows), joined);
     const logits_fixed: u64 = 2 *| pool_class.poolBytes(@intCast(logits_rows * @as(u64, c.vocab) * 4));
-    // `dsv41_store.ensureFixedOwners` pre-allocates `exclusive_point_slots` (12) or `joined_point_slots` (4) fixed
-    // point slots, plus per-layer `pend_*_buf`, `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
-    const dsv41_store = @import("dsv41_store.zig");
-    const point_slots: u64 = if (joined > 1) @as(u64, dsv41_store.joined_point_slots) else @as(u64, dsv41_store.exclusive_point_slots);
+    // `dsv41_store.ensureFixedOwners` pre-allocates `point_slots` fixed point slots, plus per-layer `pend_*_buf`,
+    // `verify_pend_*`, `verify_mh`, and `spec_undo` scratch owners.
+    const point_slots: u64 = @import("dsv41_store.zig").point_slots;
     const point_slot_bytes = live_rings +| pend_slot_bytes;
     const points = point_slots *| point_slot_bytes;
     const base = bills.launchCheckpointStride(config);

@@ -258,6 +258,11 @@ A quantized pack whose experts stream takes `--drop-expert n` as DeepSeek does
   MLX, refused by name.
 - **Rows**: a Cooler load joins as many decode rows as on MLX (`qwen4_sched.coolerRows` = `rowCap`, 8 on a
   non-streamed pack), each row its solo request's tokens (the contract's rows test, `qwen4_contract.greedyRows`).
+- **A conversation's KV stays in RAM for its next turn only with `--prefix-cache-mem`**: the RAM tier then keeps one
+  session for each request the load runs at once (`session_floor`), parked on the ledger and given up to admission
+  least recently used first ([engine-prefix-cache](engine-prefix-cache.md#ssd-first)), and a next turn takes its
+  entry by move. Without the flag every turn restores its whole KV from the SSD tier; turning retention on by
+  default is the owner's call.
 - **The contract** (`src/cooler_contract_test.zig`, fixture `QWEN4_STQ_TINY` on the served geometry, head dim 256):
   owned weights, no MLX call in a request or the unload, MTP rounds saying greedy's tokens, every checked failure of a
   load or a request freed, and an unload that gives back everything.

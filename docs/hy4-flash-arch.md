@@ -929,6 +929,28 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   the tools, and the media key and start (the next turn is held to the text before the first media row, placeholder
   ids being ordinary vocab). A forward that fails mid-layer resets the model; a restore of a stored point keeps that
   point alone as the request's own.
+- **A served load keeps each conversation's state live on a seat** (`Model.seats`, `arch/seats.zig`, as DeepSeek's
+  joined rows do): a served load runs every request on its slot's own `Request`, and fixes `max_concurrent` seats at
+  load (`setSeats`), each the whole request a finished turn left (state, point slots, live points, history) with its
+  live record in the cache (`hy4_prefix.Lives`, by the seat's index). A request takes a seat before its lookup
+  (`seatRequest`): the one whose conversation its prompt continues furthest at its KV width (`Live.serves`), else one
+  that parks nothing, else the least recently used. A prompt is a seat's own when the state serves it from where the
+  seat's last request landed, or from that request's own prompt-end point (`arch_seats.Turn.ownFrom`); a conversation
+  that only shares a prefix with it takes another seat. A seat given up to another conversation has its record's
+  points written to SSD first (`flushLive`). The seat's request and the slot's
+  change places (`takeSeat`) and change back at the request's end (`parkSeat`, the `parkState` hook of
+  `sched.releaseState`, before the slot's request is reset), so the next turn continues the state where it stands or
+  rolls it back to a live point, with no read.
+  - A seat parks its request's reserve as it stands, so a turn's end copies no row. The next turn's request grows or
+    cuts it to its own reach before its lookup and again after it (`reserveRequest` in `restoreTarget` and
+    `restoreEnd`: a state that stood past the request's end is rolled back by the lookup first).
+  - Parked seats are the ledger's `parked` line at the buffers they hold (`requestHeldBytes`, `hy4_prefix.parkedBytes`).
+    A taken seat leaves the line once its lookup ends (`restoreEnd`).
+  - Admission that needs room first cuts each parked seat's stores back to the rows they hold (`trimSeat`), which
+    costs no conversation; still short, it releases seats least recently used first and the waiting prompt's own
+    last, until its shortfall is covered (`releaseSeats`): the record reaches SSD, then the request is reset.
+  - With every seat held a request runs unseated (`[hy4-prefix] every live seat is held`): it keeps no record, the
+    point behind its reply goes to the SSD tier (`writeEndPoint`), and its state is freed at its end.
 
 <a id="kv-width"></a>
 **KV width: an 8-bit affine latent by default, BF16 also served** (owner's ruling, 2026-11-18: 8-bit affine KV on

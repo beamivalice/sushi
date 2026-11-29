@@ -2528,3 +2528,31 @@ test "prefix_cache_evict: HotCacheGauge excludes checked-out entries from reclai
     // Prompt matching entry 1 leaves 0 reclaimable (entry 0 is checked out, entry 1 is matched by this prompt).
     try testing.expectEqual(@as(u64, 0), gauge.reclaimableFor(testing.io, &p2));
 }
+
+test "HotPrefixCache: admission's release takes sessions least recently used first, the waiting prompt's own last, and stops once its ask is covered" {
+    const each: u64 = 64 * 1024;
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    for ([_]u32{ 100, 200, 300 }, 1..) |first, used| {
+        try hc.entries.append(testing.allocator, .{
+            .tokens = try testing.allocator.dupe(u32, &.{ first, first + 1, first + 2 }),
+            .has_tools = false,
+            .snapshot = .{ .entries = try testing.allocator.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = testing.allocator, .config = trunk_mod.KVQuantConfig.dense },
+            .last_used = used,
+            .quant_config = trunk_mod.KVQuantConfig.dense,
+            .kv_bytes = each,
+            .ssm_checkpoints = null,
+            .ssm_bytes = 0,
+        });
+        hc.current_kv_bytes += each;
+    }
+    // The prompt continues the oldest session, so the next oldest goes; one covers the ask and the newest stays.
+    try testing.expectEqual(each, hc.releaseSessions(each, &.{ 100, 101, 102, 9 }, false, "test"));
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expectEqual(@as(u32, 100), hc.entries.items[0].tokens[0]);
+    try testing.expectEqual(@as(u32, 300), hc.entries.items[1].tokens[0]);
+    // An ask the others cannot cover takes the prompt's own session too, and one past everything takes what there is.
+    try testing.expectEqual(2 * each, hc.releaseSessions(3 * each, &.{ 100, 101, 102, 9 }, false, "test"));
+    try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 0), hc.releaseSessions(each, &.{}, false, "test"));
+}

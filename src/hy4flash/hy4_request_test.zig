@@ -27,10 +27,12 @@ fn captureRequestBytes(a: std.mem.Allocator, m: *const hy4_model.Model, r: *cons
     errdefer out.deinit(a);
     try out.appendSlice(a, std.mem.asBytes(&r.pos));
     try out.appendSlice(a, std.mem.sliceAsBytes(r.history.items));
-    var arrays: [hy4_model.max_state_arrays]mlx.mlx_array = undefined;
-    for (r.state[0..m.config.layers]) |*st| {
-        for (hy4_model.stateArrays(st, &arrays)) |arr| try appendArrayBytes(a, arr, &out);
+    var arrays = try hy4_contract.stateRead(a, m, r);
+    defer {
+        for (arrays.items) |x| _ = mlx.mlx_array_free(x);
+        arrays.deinit(a);
     }
+    for (arrays.items) |arr| try appendArrayBytes(a, arr, &out);
     if (r.last_hidden) |h| try appendArrayBytes(a, h, &out);
     return out;
 }
@@ -189,7 +191,7 @@ test "hy4 request: join mid-decode and cancel mid-decode leave survivor unchange
     scheduler.cullDecoding(&sv.sch);
     try testing.expectEqual(@as(u64, 0), sched.requestBytes(slot_b));
     try testing.expectEqual(bill_a, l.of(.state));
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
     b_ended = true;
     endSlot(&sv, slot_b);
     try testing.expectEqual(bill_a, l.of(.state));
@@ -199,11 +201,11 @@ test "hy4 request: join mid-decode and cancel mid-decode leave survivor unchange
     try testing.expectEqualSlices(u32, solo_a.tokens.items, slot_a.legacy_gen.?.generated_ids.items);
     try testing.expectEqual(@as(u64, 0), sched.requestBytes(slot_a));
     try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
     a_ended = true;
     endSlot(&sv, slot_a);
     try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
 }
 
 test "hy4 request: N running requests bill N states exactly (HY4_STQ_TINY)" {
@@ -257,7 +259,7 @@ test "hy4 request: N running requests bill N states exactly (HY4_STQ_TINY)" {
         endSlot(&sv, slots[i]);
     }
     try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
 }
 
 test "hy4 request: two and three resident requests join into batchedForward, match solo tokens and end state, and mid-decode cancel preserves survivors (HY4_STQ_TINY)" {
@@ -381,7 +383,7 @@ test "hy4 request: two and three resident requests join into batchedForward, mat
         try testing.expectEqual(@as(u64, 0), sched.requestBytes(slots[i]));
     }
     try testing.expectEqual(@as(u64, 0), l.of(.state));
-    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
 }
 
 test "hy4 request: a drafting slot rides rows only on a batching load, unconstrained and unpenalised (HY4_STQ_TINY)" {
@@ -1031,9 +1033,12 @@ fn repeatOnSsd(ld: *Load, dir: []const u8, ids: []const u32, len: usize, stride:
     var r1: u32 = 0;
     var first = try sv.request(prompt, n, &r1);
     defer first.deinit(a);
+    // The seat goes between the turns, as under admission pressure: the repeat has the tier alone.
+    sv.releaseParked();
     var r2: u32 = 0;
     var second = try sv.request(prompt, n, &r2);
     defer second.deinit(a);
+    sv.releaseParked();
     var out: @TypeOf(repeatOnSsd(ld, dir, ids, len, stride, n) catch unreachable) = .{ .first = r1, .second = r2, .same = std.mem.eql(u32, first.items, second.items), .points = @splat(0), .count = 0 };
     for (sv.entry.prefix_cache.?.disk.?.entries.items) |e| for (e.ssm_positions) |p| if (out.count < out.points.len) {
         out.points[out.count] = p;
@@ -1084,18 +1089,170 @@ test "hy4 request: a served reply's end point serves the next turn that adds to 
     @memcpy(turn[0..prompt.len], prompt);
     @memcpy(turn[prompt.len..end], first.items);
     turn[end] = ids[3];
+    // The seat goes before each turn, as under admission pressure, so each restores from the tier.
+    sv.releaseParked();
     // The exact re-issue's restore stops one token short of the reply's end point, so it takes the prompt's.
     var exact: u32 = 0;
     var e = try sv.request(turn[0..end], 2, &exact);
     e.deinit(a);
     errdefer std.debug.print("exact re-issue of {d} tokens restored {d}\n", .{ end, exact });
     try testing.expect(exact >= kv_floor() and exact < prompt.len);
+    sv.releaseParked();
     // A turn that adds a token after the reply restores at the reply's end.
     var next: u32 = 0;
     var t = try sv.request(turn, 2, &next);
     t.deinit(a);
     errdefer std.debug.print("the next turn of {d} tokens restored {d}\n", .{ turn.len, next });
     try testing.expect(next >= end);
+}
+
+/// One conversation through `Served`: each `say` is a request over all of it so far, whose reply and one new token join it.
+const Conversation = struct {
+    turn: std.ArrayList(u32) = .empty,
+
+    fn say(self: *Conversation, served: *Served, vocab: []const u32, restored: *u32) !void {
+        const a = testing.allocator;
+        var reply = try served.request(self.turn.items, 4, restored);
+        defer reply.deinit(a);
+        try self.turn.appendSlice(a, reply.items);
+        try self.turn.append(a, vocab[5]);
+    }
+};
+
+test "hy4 request: two conversations that share a prompt prefix park on a seat each and neither reads or writes the SSD tier on its next turn; a third takes the least recently used seat, whose conversation restores from the tier (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const m = @import("../arch/handle.zig").trunk(h.ld.h).arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(2);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const recs = &hc.arch.hy4flash.recs;
+
+    // A and B share their first `shared` tokens, as two chats under one system prompt do; C shares nothing.
+    const len = 1300;
+    const shared = 1280;
+    var convs: [3]Conversation = .{ .{}, .{}, .{} };
+    defer for (&convs) |*c| c.turn.deinit(a);
+    for (&convs, 0..) |*c, k| for (0..len) |i| {
+        const seed: usize = if (k == 1 and i < shared) 0 else k;
+        try c.turn.append(a, ids[(i * (2 * seed + 3) + 17 * seed + 1) % ids.len]);
+    };
+    var ssd: u32 = 0;
+    errdefer {
+        std.debug.print("seats:", .{});
+        for (m.seats, recs[0..m.seats.len]) |*seat, *rec| {
+            std.debug.print(" [pos {d}, record {d} tokens, points", .{ seat.req.pos, rec.tokens.items.len });
+            for (rec.points.items) |pt| std.debug.print(" {d}", .{pt.pos});
+            std.debug.print("]", .{});
+        }
+        std.debug.print("; the last request reused {d} tokens, {d} of them from SSD\n", .{ sv.reused, ssd });
+    }
+    // A's two turns: the second continues the first on A's seat.
+    try convs[0].say(&sv, ids, &ssd);
+    try convs[0].say(&sv, ids, &ssd);
+    try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > len);
+    try testing.expect(sv.reused >= len and ssd == 0);
+    // A's record keeps its first prompt's end point, inside the shared prefix: A's state could serve B's prompt that far.
+    try testing.expect(recs[0].pointBelow(shared + 1) != null);
+    const a_tokens = recs[0].tokens.items.len;
+    try convs[1].say(&sv, ids, &ssd);
+    // B is another conversation: it took the empty seat, and A's state and record stand as its turn left them.
+    try testing.expect(m.seats[1].holder == null and m.seats[1].req.pos > 0);
+    try testing.expect(m.seats[0].req.pos > shared);
+    try testing.expectEqual(a_tokens, recs[0].tokens.items.len);
+    if (h.ld.config.static_ledger) |l| {
+        try testing.expect(l.of(.parked) > 0);
+        try testing.expectEqual(sched.parkedStateBytes(sv.entry), l.of(.parked));
+    }
+
+    // Each conversation's next turn: its own seat's state serves it past its first prompt, the tier untouched.
+    const written = hc.disk.?.point_bytes_written;
+    for (convs[0..2]) |*c| {
+        try c.say(&sv, ids, &ssd);
+        errdefer std.debug.print("the next turn reused {d} tokens, {d} of them from SSD; the tier grew {d} B\n", .{ sv.reused, ssd, hc.disk.?.point_bytes_written - written });
+        try testing.expect(sv.reused >= len);
+        try testing.expect(hc.last_restored_live);
+        try testing.expectEqual(@as(u32, 0), ssd);
+        try testing.expectEqual(written, hc.disk.?.point_bytes_written);
+    }
+    // While B's next turn decodes, the live KV bytes `/props` reports count A, parked beside it.
+    {
+        const sch = &sv.sch;
+        const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = convs[1].turn.items, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sch.pending.orderedRemove(0);
+        defer {
+            sch.complete(slot);
+            Served.scheduler.drainSlots(sch, sch.cleanup_queue.items);
+            sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try Served.scheduler.runPrefill(sch, slot);
+        try sch.decoding.append(a, slot);
+        const current = sch.current_model;
+        sch.current_model = sv.entry;
+        defer sch.current_model = current;
+        Served.scheduler.cullDecoding(sch);
+        const beside = sched.parkedBesideLive(sv.entry);
+        try testing.expectEqual(hy4_prefix.requestHeldBytes(&m.seats[0].req), beside);
+        try testing.expect(beside > 0);
+        try testing.expectEqual(Served.scheduler.slotStateBytes(slot) + beside, sch.resident_live_kv_bytes.load(.monotonic));
+        var one = [_]*Served.scheduler.Slot{slot};
+        while (slot.joinsTick()) try Served.scheduler.runDecodeTick(sch, &one);
+        Served.scheduler.cullDecoding(sch);
+    }
+    // C has no seat of its own and none is empty: A's, used longest ago, gives way with its record on the tier.
+    try convs[2].say(&sv, ids, &ssd);
+    try testing.expectEqual(@as(u32, 0), sv.reused);
+    try testing.expect(hc.disk.?.point_bytes_written > written);
+    try testing.expect(m.seats[1].req.pos > shared);
+    // A restores from the tier.
+    try convs[0].say(&sv, ids, &ssd);
+    try testing.expect(ssd >= len);
+}
+
+test "hy4 request: a served conversation, plain and drafting, says the same tokens with every pool buffer poisoned (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const drafts = @import("../arch/handle.zig").trunk(h.ld.h).arch_state.hy4flash.drafter != null;
+    for ([_]bool{ false, true }) |mtp| {
+        if (mtp and !drafts) continue;
+        var said: [2]std.ArrayList(u32) = .{ .empty, .empty };
+        defer for (&said) |*s| s.deinit(a);
+        // Clean, then with 0xFF (a NaN in every float width) over each buffer the pool hands out and each free one:
+        // a row past the ones a store holds, read by any forward, changes the reply.
+        for ([_]?u8{ null, 0xFF }, &said) |poison, *out| {
+            var sv: Served = undefined;
+            try sv.init(h.ld, h.dir);
+            defer sv.deinit();
+            mlx.engine.poison.byte = poison;
+            defer mlx.engine.poison.byte = null;
+            var turn: std.ArrayList(u32) = .empty;
+            defer turn.deinit(a);
+            for (0..1300) |i| try turn.append(a, ids[(i * 5 + 2) % ids.len]);
+            var f: u32 = 0;
+            // A cold prompt across chunks, a turn continued on its seat, and one that rolls the seat back.
+            for ([_]usize{ 0, 0, 40 }, 0..) |cut, k| {
+                turn.shrinkRetainingCapacity(turn.items.len - cut);
+                try turn.append(a, ids[(7 * k + 3) % ids.len]);
+                if (poison) |b| _ = mlx.engine.poison.free(b);
+                var reply = try sv.requestWith(turn.items, 12, .{ .temperature = 0.0 }, mtp, &f);
+                defer reply.deinit(a);
+                try out.appendSlice(a, reply.items);
+                try turn.appendSlice(a, reply.items);
+            }
+        }
+        errdefer std.debug.print("drafting {}: the poisoned conversation said other tokens\n", .{mtp});
+        try testing.expectEqualSlices(u32, said[0].items, said[1].items);
+    }
 }
 
 fn kv_floor() u32 {

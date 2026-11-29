@@ -46,7 +46,7 @@ pub fn coolerRows(config: *const ModelConfig) sched.CoolerRows {
     // Rows are Sushi Cooler's: the user's opt-out to MLX keeps the one-request decode it had.
     if (!@import("../cooler_side.zig").onEngine(config)) return .{ .rows = 1, .why = "its decode runs on MLX" };
     if (config.dsv41) |c| if (!c.widthExactLayout()) return .{ .rows = 1, .why = "its FP8 trunk or FP4 experts give a row other bytes beside other rows" };
-    return .{ .rows = joinedRowsMax(), .note = "steps run the exact arm (+~0.6 ms a step on NAX); a next turn restores from the SSD tier" };
+    return .{ .rows = joinedRowsMax(), .note = "steps run the exact arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn" };
 }
 
 /// The rows a joined forward carries with each row its one-row step's bytes (`Model.maxJoinedRows`): 16 with matrix
@@ -792,11 +792,16 @@ pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
     return thought_point.dsv41ModelStateBytes(entry);
 }
 
-/// Drops the parked state and unreleased live prefix points when admission reclaims them.
-pub fn releaseParked(entry: *model_registry.LoadedModel) void {
+/// Drops the parked state and unreleased live prefix points when admission reclaims them: a one-row load's one state,
+/// a joined load's seats least recently used first until `ask.bytes` went (`dsv41_prefix.releaseSeats`).
+pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
     const xfm = arch_handle.trunk(entry.handle orelse return);
     const m = xfm.arch_state.dsv41.model orelse return;
-    if (m.serves_rows) return;
+    if (m.serves_rows) {
+        const hc = if (entry.prefix_cache) |*p| p else return;
+        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools) > 0) mlx.engine.trim();
+        return;
+    }
     if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
     mlx.engine.trim();
@@ -829,13 +834,18 @@ pub fn cancelledNeedsCheckpoints() bool {
     return true;
 }
 
-/// With joined rows the restore installs into the slot's own request, lent until `restoreEnd`.
+/// With joined rows the restore installs into the slot's own request, lent until `restoreEnd`: it first takes the seat
+/// its prompt continues (`dsv41_prefix.seatRequest`), whose parked state the lookup then rolls back in place.
 /// On Cooler, reserves the state to the request's end before lookup so a restore asks the pool for nothing.
 pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     const dsv = xfm.arch_state.dsv41.model orelse return null;
     if (dsv.serves_rows) {
         // Nothing is lent at a lookup, so `restoreEnd` ends this lend by clearing it.
         std.debug.assert(dsv.bound == null);
+        if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
+            const rule: prefix_cache.MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
+            dsv41_prefix.seatRequest(hc, dsv, r, slot.full_prompt, slot.has_tools, rule.limits());
+        };
         _ = dsv41_model.lendFor(dsv, slotRequest(slot));
     }
     if (dsv.onEngine()) {
@@ -846,12 +856,31 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     return .{ .rec = prefix_arch.recurrent("dsv41", dsv), .log_tag = "[dsv41-prefix]" };
 }
 
+/// What a load that joins rows parks beside its running requests: the other conversations' seats.
+pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
+    const dsv = arch_handle.trunk(entry.handle orelse return 0).arch_state.dsv41.model orelse return 0;
+    if (!dsv.serves_rows) return 0;
+    return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
+}
+
+/// A joined request's end, before its state parks on its seat (`Request.reset`): a record the state no longer backs
+/// goes first (`dsv41_prefix.dropOrphanRecord`).
+pub fn parkState(slot: *Slot) void {
+    const r = slotRequest(slot) orelse return;
+    // Only a joined request is seated.
+    const seat = r.seat orelse return;
+    const hc = if (slot.model.prefix_cache) |*p| p else return;
+    dsv41_prefix.dropOrphanRecord(hc, seat, if (r.state) |*st| st else null);
+}
+
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
+/// The seat the request took is its own now, so the ledger's parked line lets go of it.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const dsv = xfm.arch_state.dsv41.model orelse return;
     if (!dsv.serves_rows) return;
     std.debug.assert(dsv.bound == slotRequest(slot));
     dsv41_model.unbindRows(dsv, null);
+    @import("../static_bill.zig").syncParked(slot.model);
 }
 
 /// The slot's DeepSeek request; null when it holds none.

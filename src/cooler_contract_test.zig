@@ -833,8 +833,21 @@ pub const Served = struct {
         self.sch.force_batched = false;
     }
 
+    /// What the model parks for its next requests goes, as admission takes it under pressure: each record reaches the
+    /// SSD tier and its state is released, so a conversation's next turn restores from the tier.
+    pub fn releaseParked(self: *Served) void {
+        @import("arch/sched.zig").releaseParked(self.entry, .{});
+        @import("static_bill.zig").syncParked(self.entry);
+        const hc = if (self.entry.prefix_cache) |*p| p else return;
+        hc.flushPendingDisk(arch_handle.trunk(self.entry.handle.?).s);
+        if (hc.disk) |*d| d.drainWriter();
+    }
+
     /// The entry's cache, and the entry's hold on the load, which stays the contract's.
     fn release(self: *Served) void {
+        // The load outlives this entry: what the model parks for the entry's conversations goes with the entry's cache,
+        // as it does at an unload.
+        if (self.entry.prefix_cache != null and self.entry.handle != null) self.releaseParked();
         if (self.entry.prefix_cache) |*hc| hc.deinit();
         self.entry.prefix_cache = null;
         self.entry.config = null;

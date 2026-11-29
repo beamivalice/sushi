@@ -8,6 +8,7 @@
 const std = @import("std");
 const mlx = @import("../mlx.zig");
 const arm_trial = @import("../arm_trial.zig");
+const arch_seats = @import("../arch/seats.zig");
 const log = @import("../log.zig");
 const builtin = @import("builtin");
 const cfg_mod = @import("dsv41_config.zig");
@@ -570,6 +571,11 @@ pub const Model = struct {
     /// With joined rows, the model's own state is lent (`lendOwn`): a forward that carries no slot request (a warm, a
     /// test, a tool's run) runs it, as every forward does at one row.
     own_lent: bool = false,
+    /// The conversations a load that joins rows keeps live between their turns, fixed at load (`setSeats`); none at one
+    /// row, where `dec_state` is the one.
+    seats: []Seat = &.{},
+    /// Counts each take and park of a seat (`Seat.used`).
+    seat_clock: u64 = 0,
     /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).
     rows: exl3.project_rows.Mode = .{},
     /// The next chunk's Engram rows, read while this one runs; the next pass takes them when its row ids are the same.
@@ -857,6 +863,16 @@ pub const Model = struct {
             r.state = null;
             r.model = null;
         }
+        for (self.seats) |*seat| {
+            if (seat.req.state) |*st| st.deinit();
+            // A request that outlives the model frees the state it holds itself, and parks on nothing.
+            if (seat.holder) |r| {
+                r.seat = null;
+                r.model = null;
+            }
+        }
+        self.gpa.free(self.seats);
+        self.seats = &.{};
         self.dropAhead();
         if (self.engram_pool) |pool| pool.destroy();
         for (self.engrams) |*e| closeEngram(e);
@@ -3881,14 +3897,17 @@ fn appendVerifyArrays(gpa: std.mem.Allocator, ev: *std.ArrayList(A), st: *const 
     if (v.pend_gate[li].ctx != null) try ev.append(gpa, v.pend_gate[li]);
 }
 
-/// A slot's DeepSeek request: the decode state while the request runs. One state is resident at a time: the request
+/// A slot's DeepSeek request: the decode state while the request runs. At one row one state is resident: the request
 /// takes the model's parked one at its first forward and parks it again at its end, so the next turn rolls back onto it.
+/// With joined rows it runs a seat's conversation (`takeSeat`) and parks the state on that seat at its end.
 pub const Request = struct {
     state: ?State = null,
     /// The model the request is bound to while it holds the state.
     model: ?*Model = null,
-    /// With joined rows, the position its restore took from a stored entry: the rows below it are that entry's, so the
-    /// SSD tier links them (at one row the live record keeps it, `dsv41_prefix.Live.base`).
+    /// The seat whose conversation it runs (`Model.seats`); null at one row, and for a request no seat was free for.
+    seat: ?u8 = null,
+    /// With joined rows and no seat, the position its restore took from a stored entry: the rows below it are that
+    /// entry's, so the SSD tier links them (a seat's record and a one-row load's keep it, `dsv41_prefix.Live.base`).
     rows_base: usize = 0,
     logits_fixed: [2]?A = .{ null, null },
     logits_turn: u1 = 0,
@@ -3899,6 +3918,7 @@ pub const Request = struct {
 
     /// Parks the state on the model it came from; a request never bound frees its own.
     pub fn deinit(self: *Request) void {
+        if (self.model) |m| self.parkSeat(m);
         self.park();
         if (self.state) |*st| st.deinit();
         self.state = null;
@@ -3909,17 +3929,31 @@ pub const Request = struct {
         self.logits_turn = 0;
     }
 
-    /// The request ended: its state is the model's again. With joined rows it stays the request's until the slot goes
-    /// (`deinit`), so the slot's commit still writes its points from it.
+    /// The request ended: its state is the model's again, on its seat with joined rows. A joined request that holds no
+    /// seat keeps no record, so its state goes with it.
     pub fn reset(self: *Request) void {
         self.endLease();
         self.trimReserve();
         self.logits_turn = 0;
-        if (self.model) |m| if (m.serves_rows) {
-            if (m.bound == self) m.bound = null;
-            return;
-        };
+        if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
         self.park();
+    }
+
+    /// Gives the state back to the seat it was taken from, for the conversation's next turn.
+    fn parkSeat(self: *Request, m: *Model) void {
+        const seat = &m.seats[self.seat orelse return];
+        // A failed wait still empties the ring, so nothing in flight reads the state where it moves from.
+        pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as its request ended: {s}\n", .{@errorName(e)});
+        if (m.bound == self) m.bound = null;
+        self.seat = null;
+        self.model = null;
+        seat.holder = null;
+        m.seat_clock += 1;
+        seat.used = m.seat_clock;
+        // A verify left open is its request's: the next turn rolls back a state with none.
+        if (self.state) |*st| st.dropVerify();
+        seat.req.state = self.state;
+        self.state = null;
     }
 
     pub fn residentBytes(self: *const Request) u64 {
@@ -3963,7 +3997,7 @@ pub const Request = struct {
         self.model = null;
         var st = self.state orelse return;
         self.state = null;
-        // Joined rows keep no RAM record of a finished request (its points went to the SSD tier): nothing parks.
+        // A joined request reaches here with no seat (`parkSeat` took a seated one's state): nothing keeps its record.
         if (m.serves_rows) return st.deinit();
         // The bound request held the one resident state, so the model parked none (`bind`).
         if (m.dec_state != null) @panic("dsv41: two decode states resident at one row");
@@ -3972,10 +4006,57 @@ pub const Request = struct {
     }
 };
 
+/// A conversation a load that joins rows keeps live between its turns: the state its last request left, which the
+/// next turn's request takes over (`takeSeat`). The cache keeps each seat's record (`dsv41_prefix.Lives`).
+pub const Seat = struct {
+    /// Holds the state while no slot request runs it, and is lent where the model reads it parked (a flush).
+    req: Request = .{},
+    /// The slot request running the seat's conversation.
+    holder: ?*Request = null,
+    /// `Model.seat_clock` when it was last taken or parked.
+    used: u64 = 0,
+    /// The last request seated here (`dsv41_prefix.seatRequest`).
+    turn: arch_seats.Turn = .{},
+};
+
+/// Fixes the load's seats: `n` conversations stay live between their turns (a load that joins rows: its
+/// `max_concurrent`).
+pub fn setSeats(m: *Model, n: usize) !void {
+    std.debug.assert(m.seats.len == 0);
+    const seats = try m.gpa.alloc(Seat, @min(n, arch_seats.max));
+    for (seats, 0..) |*seat, i| seat.* = .{ .req = .{ .seat = @intCast(i) } };
+    m.seats = seats;
+}
+
+/// `r` runs seat `i`'s conversation from here: it takes the state the seat parks and gives it back at its end
+/// (`Request.reset`).
+pub fn takeSeat(m: *Model, r: *Request, i: usize) void {
+    const seat = &m.seats[i];
+    std.debug.assert(seat.holder == null and r.state == null and r.seat == null);
+    m.seat_clock += 1;
+    seat.used = m.seat_clock;
+    seat.holder = r;
+    r.seat = @intCast(i);
+    r.model = m;
+    r.rows_base = 0;
+    r.state = seat.req.state;
+    seat.req.state = null;
+}
+
+/// Frees the state seat `i` parks; a held seat's state is its request's, and stays.
+pub fn dropSeat(m: *Model, i: usize) void {
+    const seat = &m.seats[i];
+    if (seat.holder != null) return;
+    pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as a parked state was released: {s}\n", .{@errorName(e)});
+    if (seat.req.state) |*st| st.deinit();
+    seat.req.state = null;
+    seat.turn = .{};
+}
+
 /// Runs `r`'s state from here on: `r` takes the model's parked state. One state is resident at one row, so a request
 /// holds one only while bound; one that holds another is refused, never dropped beside the parked one. A load that
-/// joins rows keeps a state per request and parks none: `r` runs its own (made at its first forward), and only until
-/// the forward ends (`unbindRows`).
+/// joins rows keeps a state per request, parked on a seat between its turns: `r` runs its own (its seat's, or made at
+/// its first forward), and only until the forward ends (`unbindRows`).
 pub fn bind(m: *Model, r: *Request) !void {
     if (m.bound == r) return;
     // Layers in flight read the state where it is: a failed wait moves nothing.
@@ -4064,7 +4145,7 @@ pub fn liveSlot(m: *Model) !*?State {
 /// between requests so forwards make zero state allocations).
 pub fn reserveFor(m: *Model, reach: usize) !void {
     const st = try ensureState(m);
-    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), m.serves_rows, reach, stateStream(m));
+    try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 
@@ -4078,7 +4159,7 @@ pub fn reserveNew(m: *Model, reach: usize) !void {
 pub fn prepareUnboundForward(m: *Model, n: usize) !void {
     const st = try ensureState(m);
     const s = stateStream(m);
-    if (m.onEngine()) try store_mod.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, m.serves_rows, s);
+    if (m.onEngine()) try store_mod.ensureFixedOwners(st, &m.cfg, m.act, m.dspark != null, s);
     for (st.layers, 0..) |*ls, li| {
         const r = m.layers[li].ratio;
         if (r == 0) continue;
@@ -4105,7 +4186,7 @@ pub fn bindRequest(m: *Model, end: usize, fresh: bool) !void {
     const st = try ensureState(m);
     st.bound_fresh = fresh;
     if (m.onEngine()) {
-        try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, true, m.serves_rows, end, stateStream(m));
+        try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, true, end, stateStream(m));
         if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
         return;
     }
@@ -4700,7 +4781,7 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
     errdefer resetState(m);
     const st = if (m.onEngine()) blk: {
         const cur = try ensureState(m);
-        try store_mod.emptyForRestore(cur, &m.cfg, m.act, m.dspark != null, true, m.serves_rows, @max(n, cur.reach), s);
+        try store_mod.emptyForRestore(cur, &m.cfg, m.act, m.dspark != null, true, @max(n, cur.reach), s);
         break :blk cur;
     } else blk: {
         resetState(m);
@@ -4756,7 +4837,7 @@ pub fn restoreBegin(m: *Model, pos: usize) !void {
     try pipeDrain(m);
     if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
     const st = try ensureState(m);
-    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dspark != null, true, m.serves_rows, pos, stateStream(m));
+    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dspark != null, true, pos, stateStream(m));
     if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
 }
 

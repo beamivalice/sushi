@@ -147,7 +147,7 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
     sv.sch.cleanup_queue.clearRetainingCapacity();
     try testing.expectEqual(@as(u64, 0), l.of(.state));
 
-    dsv41_sched.releaseParked(sv.entry);
+    dsv41_sched.releaseParked(sv.entry, .{});
     try testing.expectEqual(@as(u64, 0), dsv41_sched.parkedStateBytes(sv.entry));
 
     const asked: u32 = 1_000_000;
@@ -159,4 +159,74 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
     };
     try testing.expect(refused.fitting_max_tokens > 0 and refused.fitting_max_tokens < asked);
     try testing.expect(static_bill.check(&ld.config, prompt.len, refused.fitting_max_tokens, null) == .proceed);
+}
+
+test "dsv41 ledger: a joined request's end parks its state on its seat at the bytes the pool holds for it, the next turn takes the seat off the parked line, and admission's release gives every byte back (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const l = ld.config.static_ledger orelse return error.TestUnexpectedResult;
+    const m = arch_handle.trunk(ld.h).arch_state.dsv41.model.?;
+    try testing.expect(m.serves_rows and m.seats.len > 0);
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const scheduler = contract.Served.scheduler;
+    const prompt = ids[0..@min(ids.len, 24)];
+    _ = try sv.requestToCleanup(prompt, 8, false);
+    const seat = &m.seats[0];
+    try testing.expect(seat.holder == null and seat.req.state != null);
+    try testing.expect(l.of(.parked) > 0);
+    try testing.expectEqual(dsv41_sched.parkedStateBytes(sv.entry), l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+
+    // The conversation's next turn takes the seat: its reservation holds the state, and the parked line lets go.
+    const slot = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 8 });
+    _ = sv.sch.pending.orderedRemove(0);
+    {
+        errdefer {
+            sv.sch.complete(slot);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try scheduler.runPrefill(&sv.sch, slot);
+        try testing.expect(seat.holder != null and seat.req.state == null);
+        try testing.expectEqual(@as(u64, 0), l.of(.parked));
+        try testing.expect(l.of(.state) > 0);
+    }
+    // Its client leaves: the state parks again.
+    slot.cancelled.store(true, .release);
+    sv.sch.complete(slot);
+    scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+    sv.sch.cleanup_queue.clearRetainingCapacity();
+    try testing.expect(seat.holder == null and seat.req.state != null);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+
+    // The line is what the pool holds for the seat: admission's release gives back exactly it, less the record's
+    // token ids, which are host bytes.
+    hc.flushPendingDisk(arch_handle.trunk(ld.h).s);
+    hc.disk.?.drainWriter();
+    mlx.engine.close();
+    const parked = l.of(.parked);
+    try testing.expectEqual(dsv41_sched.parkedStateBytes(sv.entry), parked);
+    const ids_bytes: u64 = hc.arch.dsv41.recs[0].tokens.len * @sizeOf(u32);
+    const in_use = mlx.engine.poolTotal() - mlx.engine.poolFree();
+    dsv41_sched.releaseParked(sv.entry, .{});
+    static_bill.syncParked(sv.entry);
+    hc.disk.?.drainWriter();
+    mlx.engine.close();
+    errdefer std.debug.print("dsv41 ledger: the seat was billed {d} B ({d} B of them token ids) and its release gave the pool {d} B\n", .{ parked, ids_bytes, in_use - (mlx.engine.poolTotal() - mlx.engine.poolFree()) });
+    try testing.expectEqual(parked - ids_bytes, in_use - (mlx.engine.poolTotal() - mlx.engine.poolFree()));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expect(seat.req.state == null);
 }

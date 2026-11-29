@@ -1224,17 +1224,36 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   single request's DSpark verify takes the same projection up to its widest copy round (16 rows), so an adaptive
   stream equals serial decode there too (before 1.7.4 it parted at token 8,293 of an 8k code reply on 2.7bpw, 8,303 on
   1.75bpw).
-- **A load that joins rows keeps a state per request and parks none** (`serves_rows`): a slot's first forward makes
-  its request's state, and a forward runs it only for its own span (`bind`, `unbindRows`). Off a forward a hook reads a
-  state only where it lends one (`lend`, `lendFor`: the restore through `restoreTarget`/`restoreEnd`, a write-through,
-  a thought or end point, a prefill's checkpoint); an unlent read is `Dsv41StateNotLent` and a lookup refuses before it
-  touches anything (`prefix_arch.checkLent`). There is no live record: every point the record would hold goes to the
-  SSD tier as it is taken (off the row-segment grid too), the point behind the reply at the request's end
-  (`writeEndPoint`); the request keeps its restore position (`Request.rows_base`), so its write-through links the
-  stored entry's row segments below it as at one row. A next turn restores from SSD at the position a one-row load rolls back to, ~25 ms for 1.5k
-  tokens on the M5 against none from RAM. A per-request record would win that back for ~50 MB a running request.
-  The tier keeps no point under `MIN_PERSIST_TOKENS` (512), so a next turn of a conversation shorter than that reuses
-  nothing on a joined load, where a one-row load rolls its live record back.
+- **A load that joins rows keeps each conversation's state live on a seat** (`serves_rows`, `Model.seats`,
+  `arch/seats.zig`): the load fixes `max_concurrent` seats (`setSeats`), each the state a finished request left and,
+  in the cache, its live record (`dsv41_prefix.Lives`, by the seat's index). A request takes a seat before its lookup
+  (`seatRequest`): the one whose conversation its prompt continues furthest, else one that parks nothing, else the
+  least recently used. A prompt is a seat's own when the seat's state serves it from where its last request landed, or
+  from that request's own prompt-end point (`arch_seats.Turn.ownFrom`): a reply continued, regenerated, its last
+  message edited. A conversation that only shares a prefix with it (one system prompt, two chats) is not, and takes
+  another seat. A seat given up to another conversation has its record's points written to SSD first, so the request
+  may roll the state back to a prefix the two share or start it over, and the conversation restores from the tier. The state is the slot
+  request's for the span of the request and the seat's again at its end (`takeSeat`, `Request.reset` -> `parkSeat`), so
+  the rollback, the points, the write-through and the idle flush are the one-row load's, per seat. A forward runs a
+  state only for its own span (`bind`, `unbindRows`); off a forward a hook reads a state only where it lends one
+  (`lend`, `lendFor`: the restore through `restoreTarget`/`restoreEnd`, a write-through, a thought or end point, a
+  prefill's checkpoint, a parked seat's flush); an unlent read is `Dsv41StateNotLent` and a lookup refuses before it
+  touches anything (`prefix_arch.checkLent`).
+  - **Parked seats are the ledger's `parked` line** at the bytes the pool holds for them (`dsv41_store.heldBytes`,
+    each buffer at its size class: the rows as the request's end trimmed them, the rings, every point slot), plus the
+    record's tokens. A record whose state a failed tick freed goes at the request's end (`dropOrphanRecord`). A taken seat
+    leaves the line once its lookup ends (`restoreEnd`), and its request's reservation covers it from there.
+  - **Admission that needs room releases seats** least recently used first and the waiting prompt's own last, until
+    its shortfall is covered (`releaseSeats`): each record reaches SSD, then the state goes. A request weighed beside
+    the seat it continues counts both until its lookup, so a prompt near the budget can give up its own seat and
+    restore from SSD.
+  - **A request that finds every seat held runs unseated** (`[dsv41-prefix] every live seat is held`): it keeps no
+    record, every point it takes goes to the SSD tier as it is taken (off the row-segment grid too), the point behind
+    the reply at its end (`writeEndPoint`), and its state is freed at its end (`Request.reset`). It keeps its restore position
+    (`Request.rows_base`), so its write-through links the stored entry's row segments below it. The tier keeps no
+    point under `MIN_PERSIST_TOKENS` (512), so its next turn reuses nothing shorter than that.
+  - **A state carries `point_slots` (12) point slots** at one row and on a seat alike, and the bill counts them
+    (`dsv41_bill`).
 <a id="concurrency"></a>
 - **A fully resident load joins rows** (`dsv41_sched.coolerRows`, the owner's call: batching for full residence, never
   for streaming; on Sushi Cooler only, so the opt-out to MLX keeps one request at a time): when the expert plan holds
@@ -1252,7 +1271,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   after admission (`dsv41_bill.commitBytes`). Decode rows take no lazy first layer, layer pipelining or CED, none of
   which runs at a resident load's decode anyway. A forward with no slot request (a warm, a test) runs the state lent
   around it, else the model's own (`lendOwn`). Load line: `[cooler] one forward carries N rows; steps run the exact
-  arm (+~0.6 ms a step on NAX); a next turn restores from the SSD tier`. The Cooler contract's rows test runs on the
+  arm (+~0.6 ms a step on NAX); a conversation's state stays live for its next turn`. The Cooler contract's rows test runs on the
   STQ fixtures (`cooler_contract.greedyRows`).
 - **Write cost of an agent conversation** (`DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw-repack-test`, default flags, `--log-level debug`,
   30 turns of a tool-result chat from a 72k-token prompt to 176k, thinking on, greedy, max_tokens 512, `taskpolicy -a`, GPU lock, M5 Max;

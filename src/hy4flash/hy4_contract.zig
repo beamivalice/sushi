@@ -118,3 +118,31 @@ fn specRounds(a: std.mem.Allocator, xfm: *Trunk, ids: []const u32, n: u32, sampl
     }
     return got;
 }
+
+/// What a forward reads of request state `r`, in a fixed order, each array the caller's to free: every layer's ring and
+/// open group whole, and its row stores' held rows (their reserve holds whatever its buffer last did).
+pub fn stateRead(a: std.mem.Allocator, m: anytype, r: anytype) !std.ArrayList(mlx.mlx_array) {
+    var out: std.ArrayList(mlx.mlx_array) = .empty;
+    errdefer {
+        for (out.items) |x| _ = mlx.mlx_array_free(x);
+        out.deinit(a);
+    }
+    for (r.state[0..m.config.layers]) |*st| {
+        inline for (.{ "c", "c_scales", "c_biases", "k_pe", "open_buf" }) |f| if (@field(st, f)) |x| {
+            var h = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(h);
+            try mlx.check(mlx.mlx_array_set(&h, x));
+            try out.append(a, h);
+        };
+        for ([_]?@import("../row_store.zig").Store{ st.rows, st.pooled }) |maybe| if (maybe) |rows| for (0..rows.n) |i| {
+            if (rows.used == 0) continue;
+            const view = try rows.held(i, m.s);
+            defer _ = mlx.mlx_array_free(view);
+            var whole = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(whole);
+            try mlx.check(mlx.mlx_contiguous(&whole, view, false, m.s));
+            try out.append(a, whole);
+        };
+    }
+    return out;
+}

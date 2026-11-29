@@ -125,7 +125,9 @@ test "hy4 close: past the seal, a served image request and a restore from the SS
     defer first.deinit(a);
     var said: [2]Said = .{ .{}, .{} };
     defer for (&said) |*s| s.deinit();
-    for ([_]bool{ false, true }, &said) |planned, *out| {
+    var live: [2]Said = .{ .{}, .{} };
+    defer for (&live) |*s| s.deinit();
+    for ([_]bool{ false, true }, &said, &live) |planned, *out, *on_seat| {
         const saved = m.plans;
         if (!planned) m.plans = null;
         defer m.plans = saved;
@@ -142,14 +144,25 @@ test "hy4 close: past the seal, a served image request and a restore from the SS
         try next.appendSlice(a, first.items);
         try next.appendSlice(a, reply.items);
         try next.appendSlice(a, ids[0..20]);
+        // The seat the reply parked on goes, as under admission pressure, so the next turn reads the tier.
+        sv.releaseParked();
         const before = core.stats().closed_asks;
         out.tokens = try sv.request(next.items, 8, &f);
         out.closed = core.stats().closed_asks - before;
         // The reply's end point gives back the whole conversation: the next turn prefills only its new tokens.
         try testing.expectEqual(first.items.len + reply.items.len, @as(usize, sv.reused));
         try testing.expectEqual(sv.reused, f);
+        // The turn after runs on the state its seat parked: nothing is read.
+        try next.appendSlice(a, out.tokens.items);
+        try next.appendSlice(a, ids[20..30]);
+        const before_live = core.stats().closed_asks;
+        on_seat.tokens = try sv.request(next.items, 8, &f);
+        on_seat.closed = core.stats().closed_asks - before_live;
+        try testing.expectEqual(@as(u32, 0), f);
+        try testing.expect(sv.reused >= first.items.len + reply.items.len);
     }
     try expectSame("restore from the SSD point", &said[0], &said[1]);
+    try expectSame("the next turn on its seat", &live[0], &live[1]);
 }
 
 test "hy4 close: past the seal, served text requests greedy, sampled, under penalties and in DFly2 rounds ask the closed pool nothing outside a wide phase and give the plans-off tokens (HY4_STQ_TINY)" {

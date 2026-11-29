@@ -1569,6 +1569,41 @@ test "SSD-first: an idle entry spills to disk and leaves RAM; the active session
     }
 }
 
+test "SSD-first: a cache that keeps a session a request holds its newest sessions in RAM, and only the older ones leave for the SSD" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tokens: [3][600]u32 = undefined;
+    for (&tokens, 0..) |*row, k| for (row, 0..) |*t, i| {
+        t.* = @intCast(i + 7 + k * 90_000);
+    };
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try testFillCache(&cache, s, 1, 600);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &buf);
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    hc.ssd_first = true;
+    hc.session_floor = 2;
+    hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, buf[0..root_len], "fp-floor", 0, 128);
+    defer hc.deinit();
+    for (&tokens) |*row| {
+        _ = try hc.commit(&cache, row, false);
+        hc.flushPendingDisk(s);
+    }
+    try testing.expectEqual(@as(usize, 3), hc.entryCount());
+    hc.spillIdleEntries(s);
+    // The two newest sessions stay, with no idle allowance; the oldest is on the SSD alone.
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    for (hc.entries.items) |*e| try testing.expect(!std.mem.eql(u32, &tokens[0], e.tokens));
+    try testing.expectEqual(@as(usize, 3), hc.disk.?.entryCount());
+    // A second pass with nothing new changes nothing.
+    hc.spillIdleEntries(s);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+}
+
 test "SSD-first: an in-flight write does not stall the tick — the entry is re-checked next pass" {
     // The durability check must not drain the writer on the inference thread: an entry whose
     // files are still staged is not evictable on this pass, and the next pass evicts.

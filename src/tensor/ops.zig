@@ -1013,9 +1013,18 @@ pub fn arrayEqual(a: *Tensor, b: *Tensor, equal_nan: bool) Error!*Tensor {
 pub fn zeros(shape: []const c_int, dtype: Dtype) Error!*Tensor {
     const out = try core.freshForHost(dtype, shape);
     errdefer core.release(out);
-    // A dry ask's bytes are zeros already.
-    if (!core.dryFresh(out)) @memset(try core.hostBytes(out), 0);
+    // A dry ask's bytes are zeros already, and so is a buffer new from the device.
+    if (core.dryFresh(out) or core.takeZero(out)) return out;
+    const bytes = try core.hostBytes(out);
+    @memset(bytes, 0);
+    core.noteZeroFill(bytes.len);
     return out;
+}
+
+/// A buffer of `shape` nothing has written: for rows a holder writes before it reads them (a row store's reserve), so
+/// no fill is paid for them. Under test the pool's poison shows a read of one.
+pub fn reserve(shape: []const c_int, dtype: Dtype) Error!*Tensor {
+    return core.freshForHost(dtype, shape);
 }
 
 /// `zeros` written by a GPU pass: arena bytes, none of the host ring's.

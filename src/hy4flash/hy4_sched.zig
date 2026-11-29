@@ -59,7 +59,7 @@ pub fn flushResident(entry: *@import("../model_registry.zig").LoadedModel, why: 
     const hc = if (entry.prefix_cache) |*p| p else return;
     const xfm = @import("../arch/handle.zig").trunk(entry.handle orelse return);
     const m = xfm.arch_state.hy4flash.model orelse return;
-    if (m.serves_requests) return;
+    if (m.serves_requests) return hy4_prefix.flushSeats(hc, m, why);
     hy4_prefix.flushLive(hc, m, why);
 }
 
@@ -960,24 +960,54 @@ pub fn cancelledNeedsCheckpoints() bool {
 }
 
 /// A lookup restores into the model's own request state (`hy4_prefix`), reserved first at the request's end
-/// (`hy4_prefix.reserveRequest`), so a restore into it asks for no buffer.
+/// (`hy4_prefix.reserveRequest`), so a restore into it asks for no buffer. A served request first takes the seat its
+/// prompt continues (`hy4_prefix.seatRequest`), whose parked state the lookup then rolls back in place.
 pub fn restoreTarget(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) ?@import("../arch/sched.zig").RestoreTarget {
     const m = xfm.arch_state.hy4flash.model orelse return null;
     if (m.serves_requests) {
         std.debug.assert(m.bound == null);
+        if (slotRequest(slot)) |r| if (slot.model.prefix_cache) |*hc| {
+            const rule: @import("../prefix_cache.zig").MediaRule = .{ .vision_key = slot.vision_key, .media_start = slot.media_start, .chain = slot.media_chain };
+            hy4_prefix.seatRequest(hc, m, r, slot.cache.config, slot.full_prompt, slot.has_tools, rule.limits());
+        };
         _ = m.lendFor(slotRequest(slot));
     }
-    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
-    hy4_prefix.reserveRequest(m, slot.prompt_ids.len, slot.max_tokens, past_end) catch |e|
+    reserveSlot(m, slot, xfm) catch |e|
         @import("../log.zig").warn("[hy4-prefix] the request's state was not reserved before its lookup ({t}): its restore reserves it\n", .{e});
     return .{ .rec = @import("../arch/prefix.zig").recurrent("hy4flash", m), .log_tag = "[hy4-prefix]" };
+}
+
+/// The state the model runs reserved to `slot`'s request (`hy4_prefix.reserveRequest`).
+fn reserveSlot(m: *hy4_model.Model, slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) !void {
+    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
+    try hy4_prefix.reserveRequest(m, slot.prompt_ids.len, slot.max_tokens, past_end);
 }
 
 pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
     const m = xfm.arch_state.hy4flash.model orelse return;
     if (!m.serves_requests) return;
     std.debug.assert(m.bound == slotRequest(slot));
+    // A seat's state that stood past this request's end was left to the lookup, which rolled it back: its stores are
+    // cut to the request's bill here, before the parked line lets go of them.
+    reserveSlot(m, slot, xfm) catch |e|
+        @import("../log.zig").warn("[hy4-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it\n", .{e});
     m.unbind(null);
+    // The seat the request took is its own now, so the ledger's parked line lets go of it.
+    @import("../static_bill.zig").syncParked(slot.model);
+}
+
+/// What a served load parks beside its running requests: the other conversations' seats.
+pub fn parkedBesideLive(entry: *@import("../model_registry.zig").LoadedModel) u64 {
+    const xfm = @import("../arch/handle.zig").trunk(entry.handle orelse return 0);
+    const m = xfm.arch_state.hy4flash.model orelse return 0;
+    return if (m.serves_requests) hy4_prefix.parkedBytes(m, null) else 0;
+}
+
+/// A served request's end parks what it holds on its seat, before the slot's request is reset (`sched.releaseState`).
+pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
+    const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return);
+    const m = xfm.arch_state.hy4flash.model orelse return;
+    if (slotRequest(slot)) |r| m.parkSeat(r);
 }
 
 /// The request over the model's state finished with `tokens`: the live record's tokens and the tools and media they
@@ -986,31 +1016,37 @@ pub fn publishLive(sch: *@import("../scheduler.zig").Scheduler, slot: *@import("
     const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return);
     const m = xfm.arch_state.hy4flash.model orelse return;
     const media = @import("../prefix_cache.zig").MediaStamp.of(slot.vision_key, slot.media_start);
-    if (m.serves_requests) {
-        const lent = lendSlot(slot);
-        defer if (lent) |l| l.end();
-        hc.commit_media_chain = slot.media_chain;
-        hy4_prefix.writeEndPoint(hc, m, &slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
-        return;
-    }
+    const lent = lendSlot(slot);
+    defer if (lent) |l| l.end();
     hc.commit_media_chain = slot.media_chain;
+    // A served request with no seat keeps no record: the point behind its reply goes to the SSD tier.
+    const live = hy4_prefix.liveFor(hc, m) orelse return hy4_prefix.writeEndPoint(hc, m, &slot.cache, tokens, slot.has_tools, media, slot.restored_disk);
     hy4_prefix.publishLive(hc, m, tokens, slot.has_tools, media);
     // A point only in RAM reaches SSD on the idle flush, if no other request takes the state first.
-    if (hy4_prefix.liveOf(hc).unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
+    if (live.unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
 }
 
 /// The state the model holds outside its hot cache's entries, which a running request's slot bills (the request's own
 /// is the model's): the state, its running points and the live record's (`hy4_prefix.heldBytes`).
 pub fn modelStateBytes(slot: *const @import("../scheduler.zig").Slot) u64 {
+    const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return 0);
+    const m = xfm.arch_state.hy4flash.model orelse return 0;
+    // A served slot's request holds its own state (`sched.requestBytes`); the seats are other conversations'.
+    if (m.serves_requests) return 0;
     return parkedStateBytes(slot.model);
 }
 
 /// Admission needs the room of the state the model parks: the live record's points reach SSD and go, and the state
-/// is released; the next request starts over or restores from SSD.
-pub fn releaseParked(entry: *@import("../model_registry.zig").LoadedModel) void {
+/// is released; the next request starts over or restores from SSD. A served load releases its seats least recently
+/// used first until `ask.bytes` went (`hy4_prefix.releaseSeats`).
+pub fn releaseParked(entry: *@import("../model_registry.zig").LoadedModel, ask: sched.ParkedAsk) void {
     const xfm = @import("../arch/handle.zig").trunk(entry.handle orelse return);
     const m = xfm.arch_state.hy4flash.model orelse return;
-    if (m.serves_requests) return;
+    if (m.serves_requests) {
+        const hc = if (entry.prefix_cache) |*p| p else return;
+        if (hy4_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools) > 0) @import("../mlx.zig").engine.trim();
+        return;
+    }
     if (entry.prefix_cache) |*hc| hy4_prefix.releaseLive(hc, m, "admission");
     m.reset();
     @import("../mlx.zig").engine.trim();

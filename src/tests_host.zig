@@ -59,6 +59,7 @@ test {
     _ = @import("utf8_seq.zig");
     _ = @import("arch/chat.zig");
     _ = @import("arch/packs.zig");
+    _ = @import("arch/seats.zig");
     _ = @import("arch/flags.zig");
     _ = @import("help.zig");
     _ = @import("flag_value.zig");

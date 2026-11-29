@@ -374,16 +374,38 @@ pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
     };
 }
 
+/// What admission asks a model's parked state for: the bytes a waiting request is short of, and its prompt, whose own
+/// conversation an arch that parks several gives up last.
+pub const ParkedAsk = struct {
+    bytes: u64 = std.math.maxInt(u64),
+    prompt: []const u32 = &.{},
+    has_tools: bool = false,
+};
+
 /// Admission takes the room of the state a model parks: it reaches SSD where it keeps restore points, and is released.
-pub fn releaseParked(entry: *model_registry.LoadedModel) void {
+/// An arch that parks several conversations (`arch/seats.zig`) releases the least recently used until `ask.bytes` went.
+pub fn releaseParked(entry: *model_registry.LoadedModel, ask: ParkedAsk) void {
     const tag = tagOfConfig(entry.config) orelse return;
     switch (tag) {
-        inline else => |t| if (comptime has(t, "releaseParked")) S(t).releaseParked(entry),
+        inline else => |t| if (comptime has(t, "releaseParked")) S(t).releaseParked(entry, ask),
     }
 }
 
-/// A slot the inference thread stops touching releases the state a later admission would otherwise read as held.
+/// What the model parks beside its running requests, which none of them bills (`modelStateBytes`): the other
+/// conversations of a load that keeps one a request. 0 for a model that parks one state, which its request takes.
+pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
+    const tag = tagOfConfig(entry.config) orelse return 0;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "parkedBesideLive")) S(t).parkedBesideLive(entry) else 0,
+    };
+}
+
+/// A slot the inference thread stops touching releases the state a later admission would otherwise read as held: an
+/// arch that keeps a conversation's state for its next turn parks it first (`parkState`, or its request's own `reset`).
 pub fn releaseState(slot: *Slot) void {
+    if (tagOfSlot(slot)) |tag| switch (tag) {
+        inline else => |t| if (comptime has(t, "parkState")) S(t).parkState(slot),
+    };
     if (slot.request) |*request| request.reset();
 }
 
@@ -580,6 +602,7 @@ const known_hooks = [_][]const u8{
     "cancelledNeedsCheckpoints", "handoffHistory",     "mtpHeadCommit",        "restoreTarget",         "restoreEnd",       "writeThrough",
     "nativeDflashArmed",         "thoughtGrid",        "armThoughtPoint",      "afterSpecBlock",        "endRequest",       "resetForRetry",
     "flushResident",             "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min", "joined_rows_min",
+    "parkState",                 "parkedBesideLive",
 };
 
 fn isHook(comptime name: []const u8) bool {
