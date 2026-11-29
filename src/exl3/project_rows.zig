@@ -1281,6 +1281,7 @@ const ROWS_COUNTED_OUTS = [_][*:0]const u8{ "y", "fin", "ctr" };
 /// Whether `launchRowsCounted` serves `l` under `g` on stream `s` leaving `c`: a one-bank through launch that leaves
 /// partials, on a stream whose counter page holds a counter for each 128-wide output block (and, normed, one more).
 pub fn countedFits(s: mlx.mlx_stream, l: RowsLaunch, g: RowsGeom, c: Counted) bool {
+    if (l.rows < 1 or l.rows > PROJECT_ROWS_MAX) return false;
     const blocks = @divFloor(l.out_dim, 128) + @intFromBool(c == .normed);
     const fits = l.thru and l.groups == 1 and !rowsFolds(g) and @rem(l.out_dim, 128) == 0 and host_side.counters(s) >= blocks;
     return fits and switch (c) {
@@ -1572,11 +1573,14 @@ var pinned: std.ArrayList(struct { key: RowsKey, cfgs: PinnedCfg }) = .empty;
 /// bound. For a load to call, not a forward.
 pub fn pinCfg(l: RowsLaunch, g: RowsGeom, seg_bounds: ?[3]c_int) !PinnedCfg {
     const bounds = seg_bounds orelse @as([3]c_int, @splat(l.out_dim));
-    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g };
+    const key = RowsKey{ .in_dim = l.in_dim, .out_dim = l.out_dim, .rows = l.rows, .groups = l.groups, .n = l.n, .out_dt = l.out_dt, .bounds = bounds, .geom = g, .thru = l.thru };
     for (pinned.items) |p| if (std.meta.eql(p.key, key)) return p.cfgs;
     const cfg = try buildRowsCfg(l, g, bounds, .{}, null);
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const finish: ?mlx.mlx_fast_metal_kernel_config = if (rowsFolds(g)) null else try buildFinishCfg(l, g.nsplit, bounds, null);
+    errdefer if (finish) |f| {
+        _ = mlx.mlx_fast_metal_kernel_config_free(f);
+    };
     try pinned.append(std.heap.page_allocator, .{ .key = key, .cfgs = .{ .cfg = cfg, .finish = finish } });
     return pinned.items[pinned.items.len - 1].cfgs;
 }
@@ -1701,7 +1705,7 @@ pub const NormedRingOut = struct { q: mlx.mlx_array, ring: mlx.mlx_array, in_pla
 
 pub fn normedRingFits(l: RowsLaunch, g: RowsGeom, bounds: [3]c_int, norm: Norm, kr: KvRing) bool {
     if (l.thru or !normedFits(l, g, bounds, norm)) return false;
-    if (l.out_dim != norm.cols + kr.kv_dim or kr.kv_dim < 128 or @rem(kr.kv_dim, 128) != 0) return false;
+    if (l.out_dim != norm.cols + kr.kv_dim or kr.kv_dim < 128 or kr.kv_dim > 2048 or @rem(kr.kv_dim, 128) != 0) return false;
     if (kr.rd <= 0 or @rem(kr.rd, 4) != 0 or kr.rd > kr.kv_dim or kr.cap < l.rows) return false;
     if (mlx.mlx_array_dtype(kr.kw) != l.out_dt or mlx.mlx_array_dtype(kr.ring) != l.out_dt) return false;
     if (mlx.mlx_array_dtype(kr.freqs) != .float32 or mlx.mlx_array_dtype(kr.pos) != .int32) return false;
@@ -2512,4 +2516,60 @@ test "exl3 counted spill-free sum, two-pass norm, and scalar-gv pair match separ
             try t.expectEqualSlices(f32, (mlx.mlx_array_data_float32(ref_pair) orelse return error.Unreadable)[0..n_elem], (mlx.mlx_array_data_float32(got_pair) orelse return error.Unreadable)[0..n_elem]);
         }
     }
+}
+
+test "exl3 project_rows: countedFits and normedRingFits enforce SRAM caps and pinCfg keys thru" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.engine.stream();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was;
+
+    const g: RowsGeom = .{ .tgrp = 4, .kph = 2, .nsplit = 4, .chunk = 256, .nax = true, .unr = 1, .r32 = true, .sw = true };
+    const base_l: RowsLaunch = .{ .in_dim = 1024, .out_dim = 1024, .rows = 8, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = true };
+    try t.expect(countedFits(s, base_l, g, .thru));
+    var bad_l = base_l;
+    bad_l.rows = 0;
+    try t.expect(!countedFits(s, bad_l, g, .thru));
+    bad_l.rows = PROJECT_ROWS_MAX + 1;
+    try t.expect(!countedFits(s, bad_l, g, .thru));
+    bad_l.rows = NAX_ROWS_MAX;
+    try t.expect(!countedFits(s, bad_l, g, .thru));
+
+    // normedRingFits must cap kv_dim at 2048 (matching kfin[2048] in ROWS_FINISH_RMS_RING_SOURCE).
+    const bf2048: [2048]u16 = @splat(0);
+    const f0 = [_]f32{1e-5};
+    const iv0 = [_]i32{0};
+    const scope = host_side.enter(s);
+    defer scope.end();
+    const w_ok = try host_side.made(mlx.mlx_array_new_data(&bf2048, &.{2048}, 1, .bfloat16));
+    defer _ = mlx.mlx_array_free(w_ok);
+    const w_hi = try host_side.made(mlx.mlx_array_new_data(&bf2048, &.{1024}, 1, .bfloat16));
+    defer _ = mlx.mlx_array_free(w_hi);
+    const eps_f = try host_side.made(mlx.mlx_array_new_data(&f0, &.{1}, 1, .float32));
+    defer _ = mlx.mlx_array_free(eps_f);
+    const pos_i = try host_side.made(mlx.mlx_array_new_data(&iv0, &.{1}, 1, .int32));
+    defer _ = mlx.mlx_array_free(pos_i);
+
+    const ring_g: RowsGeom = .{ .tgrp = 1, .kph = 4, .nsplit = 2, .chunk = 512, .nax = false };
+    const norm_ok: Norm = .{ .w = w_ok, .eps = eps_f, .cols = 2048 };
+    const ring_l_ok: RowsLaunch = .{ .in_dim = 1024, .out_dim = 4096, .rows = 1, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = false };
+    const kr_ok: KvRing = .{ .kw = w_ok, .freqs = eps_f, .pos = pos_i, .ring = w_ok, .cap = 64, .kv_dim = 2048, .rd = 64, .qat = false };
+    try t.expect(normedRingFits(ring_l_ok, ring_g, .{ 2048, 4096, 4096 }, norm_ok, kr_ok));
+
+    // Keep out_dim <= 4096 so normedFits passes and ONLY kv_dim > 2048 causes normedRingFits to return false.
+    const norm_hi: Norm = .{ .w = w_hi, .eps = eps_f, .cols = 1024 };
+    const ring_l_hi: RowsLaunch = .{ .in_dim = 1024, .out_dim = 3200, .rows = 1, .groups = 1, .n = 64, .out_dt = .bfloat16, .thru = false };
+    const kr_hi: KvRing = .{ .kw = w_hi, .freqs = eps_f, .pos = pos_i, .ring = w_hi, .cap = 64, .kv_dim = 2176, .rd = 64, .qat = false };
+    try t.expect(normedFits(ring_l_hi, ring_g, .{ 1024, 3200, 3200 }, norm_hi));
+    try t.expect(!normedRingFits(ring_l_hi, ring_g, .{ 1024, 3200, 3200 }, norm_hi, kr_hi));
+
+    // pinCfg must cache distinct configs for thru=false (OutT=f32) vs thru=true (OutT=bf16) at identical launch geometry.
+    const l_plain: RowsLaunch = .{ .in_dim = 512, .out_dim = 512, .rows = 2, .groups = 1, .n = 64, .out_dt = .float32, .thru = false };
+    var l_thru = l_plain;
+    l_thru.thru = true;
+    const p1 = try pinCfg(l_plain, ring_g, null);
+    const p2 = try pinCfg(l_thru, ring_g, null);
+    try t.expect(p1.cfg.ctx != p2.cfg.ctx);
 }

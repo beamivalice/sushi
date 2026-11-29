@@ -23,6 +23,7 @@ const Key = struct {
     width: c_int,
     topk: c_int,
     rows: c_int,
+    nsplit: c_int,
     n: u32,
     group: c_int,
     logit_group: c_int,
@@ -61,9 +62,8 @@ fn outs(alloc: std.mem.Allocator, comptime count: usize, dims: [count][]const c_
 
 /// The routed pair launch (`pairGemv`) and the fused-mid down launch (`downGemvFusedMid`), as those functions
 /// configure them.
-fn routedParts(alloc: std.mem.Allocator, stage: Stage, hidden: c_int, inter: c_int, topk: c_int, rows: c_int, n: u32, layout: kernels.GemvLayout, header: []const u8) !fuse.Part {
+fn routedParts(alloc: std.mem.Allocator, stage: Stage, hidden: c_int, inter: c_int, topk: c_int, rows: c_int, nsplit: c_int, n: u32, layout: kernels.GemvLayout, header: []const u8) !fuse.Part {
     const nslots = rows * topk;
-    const nsplit: c_int = @intCast(kernels.pairSplitCountFor(hidden));
     const funnel: c_int = @intFromBool(layout.funnel);
     switch (stage) {
         .pair => return .{
@@ -89,7 +89,7 @@ fn stageFor(k: Key) !*const Built {
     defer arena.deinit();
     const alloc = arena.allocator();
     const geo: riders.Geometry = .{ .hidden = k.hidden, .width = k.width, .group = k.group, .logit_group = k.logit_group, .tr = k.tr };
-    const a = try routedParts(alloc, k.stage, k.hidden, k.inter, k.topk, k.rows, k.n, k.layout, try rate_groups.headerOf(alloc, k.dec));
+    const a = try routedParts(alloc, k.stage, k.hidden, k.inter, k.topk, k.rows, k.nsplit, k.n, k.layout, try rate_groups.headerOf(alloc, k.dec));
     const b = switch (k.stage) {
         .pair => try riders.gateUpPart(alloc, geo, k.rows, k.logit),
         .down => try riders.downPart(alloc, geo, k.rows),
@@ -99,7 +99,7 @@ fn stageFor(k: Key) !*const Built {
     var name: std.ArrayList(u8) = .empty;
     try name.print(alloc, "sushi_gated_fold_{s}_{s}_w{d}", .{ @tagName(k.stage), @tagName(k.dec.codebook), k.dec.window.bits() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
-    if (k.logit) try name.appendSlice(alloc, "_logit");
+    if (k.stage == .pair and k.logit) try name.appendSlice(alloc, "_logit");
     if (k.tr) |t| {
         try name.print(alloc, "_tr_{s}_w{d}_n{d}_{d}", .{ @tagName(t.dec.codebook), t.dec.window.bits(), t.n_gu, t.n_dn });
         if (t.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[t.dec.table.?].digest});
@@ -107,8 +107,10 @@ fn stageFor(k: Key) !*const Built {
     try name.append(alloc, 0);
     var slot: ?mlx.mlx_fast_metal_kernel = null;
     const kernel = try kernels.getNamedKernel(&slot, @ptrCast(name.items.ptr), try fuse.insOf(alloc, a, b), try fuse.outsOf(alloc, a, b), src, head);
-    const built: Built = .{ .kernel = kernel, .cfg = try fuse.config(alloc, a.launch, b.launch, k.shared_first) };
-    try stages.put(std.heap.page_allocator, k, built);
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    const cfg = try fuse.config(alloc, a.launch, b.launch, k.shared_first);
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try stages.put(std.heap.page_allocator, k, .{ .kernel = kernel, .cfg = cfg });
     return stages.getPtr(k).?;
 }
 
@@ -196,7 +198,8 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, 
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_reshape(&sc, scores, &[_]c_int{nslots}, 1, s));
 
-    var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = geo.width, .topk = topk, .rows = rows, .n = shape.n, .group = geo.group, .logit_group = geo.logit_group, .logit = want_logit, .tr = geo.tr, .layout = kernels.gemvLayout(@divExact(inter, 16)), .dec = dec, .shared_first = shared_first };
+    const nsplit: c_int = @intCast(kernels.pairSplitCountFor(hidden));
+    var key: Key = .{ .stage = .pair, .hidden = hidden, .inter = inter, .width = geo.width, .topk = topk, .rows = rows, .nsplit = nsplit, .n = shape.n, .group = geo.group, .logit_group = geo.logit_group, .logit = want_logit, .tr = geo.tr, .layout = kernels.gemvLayout(@divExact(inter, 16)), .dec = dec, .shared_first = shared_first };
     const pair = try stageFor(key);
     var buf: [11]mlx.mlx_array = undefined;
     const rider_in = riders.gateUpInputs(sh, x2, &buf);
@@ -217,6 +220,7 @@ fn fold(s: mlx.mlx_stream, x: mlx.mlx_array, bank: root.Bank, shape: BankShape, 
     };
 
     key.stage = .down;
+    key.logit = false;
     key.n = shape.down_n;
     key.layout = kernels.gemvLayout(@divExact(hidden, 16));
     const down_stage = try stageFor(key);

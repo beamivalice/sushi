@@ -28,14 +28,14 @@ pub const HEADER: [:0]const u8 =
     \\#include <metal_simdgroup>
     \\#include <metal_stdlib>
     \\using namespace metal;
-    \\template <int K, int GS, int FST, int RPS>
-    \\inline void qmv_rows(const device uint8_t* w, const device bfloat16_t* sc, const device bfloat16_t* bi, const device bfloat16_t* x, uint lane, thread float* result) {
+    \\template <int K, int GS, int FST, int RPS, typename ScPtr, typename BiPtr>
+    \\inline void qmv_rows(const device uint8_t* w, ScPtr sc, BiPtr bi, const device bfloat16_t* x, uint lane, thread float* result) {
     \\  constexpr int VPT = FST != 0 ? 8 : 4;
     \\  constexpr int BLOCK = VPT * 32;
     \\  constexpr int GROUPS = K / GS;
     \\  const device uint8_t* ws = w + lane * VPT;
-    \\  const device bfloat16_t* sp = sc + lane / (GS / VPT);
-    \\  const device bfloat16_t* bp = bi + lane / (GS / VPT);
+    \\  ScPtr sp = sc + lane / (GS / VPT);
+    \\  BiPtr bp = bi + lane / (GS / VPT);
     \\  const device bfloat16_t* xp = x + lane * VPT;
     \\  int k = 0;
     \\  for (; k < (FST != 0 ? K : K - BLOCK); k += BLOCK) {
