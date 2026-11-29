@@ -198,12 +198,17 @@ pub fn handoffHistory(slot: *Slot, cps: []trunk_mod.SSMCheckpoint) void {
 
 /// The in-checkpoint head commits its QSA half beside the KV. Its row count IS its cache's step; a snapshot whose
 /// step disagrees is refused.
-pub fn mtpHeadCommit(head: *const Trunk) ?sched.HeadParts {
+/// `own_rows`: the entry stays in RAM, so the head's history is cut to its rows first, as its KV is.
+pub fn mtpHeadCommit(head: *Trunk, own_rows: bool) ?sched.HeadParts {
     const hm = &head.arch_state.qwen4.mtp.?;
     if (hm.cache.step != hm.seq_offset) {
         log.warn("[hot-cache] mtp head step gap (cache.step={d}, history={d} rows) — head history not committed\n", .{ hm.cache.step, hm.seq_offset });
         return null;
     }
+    if (own_rows) qwen4_forward.qwen4MtpShrinkToRows(head) catch |err| {
+        log.warn("[hot-cache] cutting the mtp head's QSA history to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
+        return null;
+    };
     return .{ .entry = &hm.entry, .pos_base = hm.pos_base, .marks = qwen4_forward.qwen4MtpMarks(head) };
 }
 

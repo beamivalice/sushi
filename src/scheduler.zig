@@ -3820,14 +3820,15 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             log.warn("[hot-cache] mtp history trim failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
             break :blk null;
         };
-        if (hc.ram_enabled and coolerSlot(slot)) if (mc.kv()) |head_kv| head_kv.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s) catch |err| {
+        const own_rows = hc.ram_enabled and coolerSlot(slot);
+        if (own_rows) if (mc.kv()) |head_kv| head_kv.shrinkToRows(arch_handle.trunk(slot.model.handle.?).s) catch |err| {
             log.warn("[hot-cache] cutting the mtp history to its rows failed: {s} — not committed\n", .{mlx.settledErrorName(err)});
             break :blk null;
         };
         // An in-checkpoint head commits its own half beside the KV.
         mc.activate();
         const head = mc.head();
-        const parts = if (head) |t| sched.mtpHeadCommit(slot, t) orelse break :blk null else sched.HeadParts{};
+        const parts = if (head) |t| sched.mtpHeadCommit(slot, t, own_rows) orelse break :blk null else sched.HeadParts{};
         break :blk .{
             .cache = mc.kv() orelse break :blk null,
             .base_pos = gen_ptr.mtp_position_base,

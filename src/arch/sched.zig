@@ -496,10 +496,10 @@ pub fn handoffHistory(slot: *Slot, cps: []trunk.SSMCheckpoint) void {
 }
 
 /// The in-checkpoint head's rows a commit stores beside the KV; null refuses the head's history.
-pub fn mtpHeadCommit(slot: *const Slot, head: *const Trunk) ?HeadParts {
+pub fn mtpHeadCommit(slot: *const Slot, head: *Trunk, own_rows: bool) ?HeadParts {
     const tag = tagOfSlot(slot) orelse return .{};
     return switch (tag) {
-        inline else => |t| if (comptime has(t, "mtpHeadCommit")) S(t).mtpHeadCommit(head) else HeadParts{},
+        inline else => |t| if (comptime has(t, "mtpHeadCommit")) S(t).mtpHeadCommit(head, own_rows) else HeadParts{},
     };
 }
 

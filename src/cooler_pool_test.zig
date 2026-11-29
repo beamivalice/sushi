@@ -1344,8 +1344,8 @@ test "cooler contract: a served request, plain or speculative, solo or joined, s
 }
 
 /// A greedy request's slot, submitted and prefilled as the inference loop runs it (`failPrefill` on a failure).
-/// `refuse_first`: its prefill's first pool buffer is refused, as when it meets a full pool.
-fn servedAdmit(sv: *Served, prompt: []const u32, n: u32, refuse_first: bool) !*Served.scheduler.Slot {
+/// `refuse`: every pool buffer its prefill asks for is refused, as when it meets a full pool.
+fn servedAdmit(sv: *Served, prompt: []const u32, n: u32, refuse: bool) !*Served.scheduler.Slot {
     const scheduler = Served.scheduler;
     const sch = &sv.sch;
     const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = n });
@@ -1353,9 +1353,11 @@ fn servedAdmit(sv: *Served, prompt: []const u32, n: u32, refuse_first: bool) !*S
         _ = sch.pending.orderedRemove(k);
         break;
     };
-    if (refuse_first) mlx.engine.fault.arm(1);
-    const prefilled = scheduler.runPrefill(sch, slot);
-    mlx.engine.fault.disarm();
+    const prefilled = blk: {
+        if (refuse) mlx.engine.fault.armEvery();
+        defer mlx.engine.fault.disarm();
+        break :blk scheduler.runPrefill(sch, slot);
+    };
     prefilled catch |e| scheduler.failPrefill(slot, e);
     if (!scheduler.postPrefillTerminal(sch, slot)) try sch.decoding.append(testing.allocator, slot);
     return slot;
@@ -1374,7 +1376,7 @@ fn servedTick(sv: *Served) void {
     scheduler.cullDecoding(&sv.sch);
 }
 
-test "cooler contract: a served request refused at its prefill's first pool buffer fails alone as TransientCapExceeded; the request after it and one decoding beside it say their solo tokens" {
+test "cooler contract: a served request whose prefill meets a full pool fails alone as TransientCapExceeded; the request after it and one decoding beside it say their solo tokens" {
     const Body = struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;

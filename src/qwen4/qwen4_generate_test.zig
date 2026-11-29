@@ -1910,3 +1910,155 @@ test "PrefillJob DFlash stepping, mid-prefill abort, and fault unwind (QWEN4_STQ
         }
     }.run);
 }
+
+test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a tight cap, shrinks detached views, and guards empty shapes" {
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const test_support = @import("../test_support.zig");
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    defer mlx.engine.budget(std.math.maxInt(u64)) catch {};
+
+    const s = mlx.engine.stream();
+    var t = testTrunk("qwen4_exp");
+    t.s = s;
+    var head: qwen4_forward.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(testing.allocator, 1);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    t.arch_state.qwen4.mtp = head;
+    defer {
+        const m = &t.arch_state.qwen4.mtp.?;
+        qwen4_qsa_state.ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+
+    const live_entry = &t.arch_state.qwen4.mtp.?.entry;
+    const cap_blocks: c_int = 2048; // 512 KiB reservation store
+    const used_blocks: c_int = 8; // 2 KiB live slice
+    const hd: c_int = 128;
+
+    // Case 1: direct view over oversized qsa_pooled_buf.
+    // Under a zero-slack pool budget (`budget(0)`), shrink must take room via `roomFor`,
+    // evaluate the copy, and settle/evict the 512 KiB store immediately WITHOUT `mlx.engine.close()`.
+    {
+        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(
+            &live_entry.qsa_pooled,
+            live_entry.qsa_pooled_buf.array,
+            &[_]c_int{ 0, 0, 0 },
+            3,
+            &[_]c_int{ 1, used_blocks, hd },
+            3,
+            &[_]c_int{ 1, 1, 1 },
+            3,
+            s,
+        ));
+        live_entry.qsa_pooled_blocks = used_blocks;
+        mlx.engine.close();
+        mlx.engine.trim();
+
+        const big_len = core.of(live_entry.qsa_pooled).store.len;
+        const small_len = core.of(live_entry.qsa_pooled).nbytes();
+        try testing.expectEqual(@as(usize, @intCast(cap_blocks * hd * 2)), big_len);
+        try testing.expectEqual(@as(usize, @intCast(used_blocks * hd * 2)), small_len);
+        const before_total = mlx.engine.poolTotal();
+
+        try mlx.engine.budget(0);
+        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try mlx.engine.budget(std.math.maxInt(u64));
+
+        // Still NO `mlx.engine.close()` before `trim()`: the old 512 KiB store must already be settled and evicted.
+        mlx.engine.trim();
+        const after_total = mlx.engine.poolTotal();
+        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
+        try testing.expectEqual(small_len, core.of(live_entry.qsa_pooled).store.len);
+        try testing.expect(after_total < before_total);
+        try testing.expect(before_total - after_total >= 256 * 1024);
+
+        // Idempotent when there is no slack left.
+        const shrunk_ctx = live_entry.qsa_pooled.ctx;
+        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try testing.expectEqual(shrunk_ctx, live_entry.qsa_pooled.ctx);
+        qwen4_qsa_state.ssmFreeQsaState(live_entry);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // Case 2: detached view left by `qwen4MtpTruncate` staying within the same QSA block
+    // (`qsa_pooled_buf == .none` while `qsa_pooled` still pins the 512 KiB reservation store).
+    {
+        const m = &t.arch_state.qwen4.mtp.?;
+        m.seq_offset = 35;
+        live_entry.qsa_ratio = 4;
+        live_entry.qsa_hist_rows = 35;
+        live_entry.qsa_key_rows = 3;
+        live_entry.aux_state = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&live_entry.aux_state, &[_]c_int{ 1, 3, hd }, 3, .bfloat16, s));
+        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(
+            &live_entry.qsa_pooled,
+            live_entry.qsa_pooled_buf.array,
+            &[_]c_int{ 0, 0, 0 },
+            3,
+            &[_]c_int{ 1, used_blocks, hd },
+            3,
+            &[_]c_int{ 1, 1, 1 },
+            3,
+            s,
+        ));
+        live_entry.qsa_pooled_blocks = used_blocks;
+        mlx.engine.close();
+        mlx.engine.trim();
+
+        // Truncate 35 -> 34 stays in block 8 (`34 / 4 == 8 == used_blocks`): `qsa_pooled_buf` is cleared
+        // to `.none` and `truncatePooled` returns early, leaving `qsa_pooled` as a detached view over 512 KiB.
+        try qwen4_forward.qwen4MtpTruncate(&t, 34);
+        mlx.engine.close();
+        mlx.engine.trim();
+        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
+        try testing.expect(live_entry.qsa_pooled.ctx != null);
+        const small_len = core.of(live_entry.qsa_pooled).nbytes();
+        try testing.expect(core.of(live_entry.qsa_pooled).store.len > small_len);
+        const before_total = mlx.engine.poolTotal();
+
+        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        mlx.engine.trim();
+        const after_total = mlx.engine.poolTotal();
+        try testing.expectEqual(small_len, core.of(live_entry.qsa_pooled).store.len);
+        try testing.expect(after_total < before_total);
+        try testing.expect(before_total - after_total >= 256 * 1024);
+
+        qwen4_qsa_state.ssmFreeQsaState(live_entry);
+        mlx.engine.close();
+        mlx.engine.trim();
+    }
+
+    // Case 3: rank < 2 or zero-block pooled bank cleanly frees to null instead of panicking or copying 0 elements.
+    {
+        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{4}, 1, .bfloat16, s));
+        live_entry.qsa_pooled_blocks = 1;
+        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try testing.expect(live_entry.qsa_pooled.ctx == null);
+        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
+        try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
+
+        live_entry.qsa_pooled_buf = try mlx_pages.reserveBuffer(&.{ 1, cap_blocks, hd }, .bfloat16, s);
+        live_entry.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&live_entry.qsa_pooled, &[_]c_int{ 1, 0, hd }, 3, .bfloat16, s));
+        live_entry.qsa_pooled_blocks = 1;
+        try qwen4_forward.qwen4MtpShrinkToRows(&t);
+        try testing.expect(live_entry.qsa_pooled.ctx == null);
+        try testing.expect(live_entry.qsa_pooled_buf.array.ctx == null);
+        try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
+    }
+}

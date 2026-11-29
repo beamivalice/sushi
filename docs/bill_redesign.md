@@ -1252,7 +1252,8 @@ Ruled by the owner on 2026-11-23, before stage 3 (the open questions of stage 2)
   before. A DFly2 round's blocks are Hy4's own host ids and ask nothing.
 - **D63. The pool's open sites past Hy4's seal are named**: a forward no root holds (`hy4_plan.unplanned`: a prefill
   chunk, an image's splice, a round wider than a verify block, a request at another KV width) and the request's state
-  reservation (`Model.reserveFor`, the state owner's own, billed with the request) each open it by `core.widePhase()`.
+  reservation (`Model.reserveFor`, the state owner's own, billed with the request; a rollback's cut of the same
+  stores to the bill, `Model.rollbackFrom`) each open it by `core.widePhase()`.
   The first goes when stage 4a plans the prefill; the second when stage 5's ledger allocates state apart from the pool.
 - **D64. The pool closes per model's turn** (stage 4c, the coordinator's): a load that plans gets `.refuse` when its
   turn begins and the previous gate back at `Turn.end`; the gate lives in the model's turn slot, set at its seal
