@@ -628,8 +628,8 @@ pub const HotPrefixCache = struct {
     arrays_on: ?mlx.mlx_stream = null,
     /// A commit landed since the last `flushPendingDisk`.
     disk_dirty: bool = false,
-    /// `last_used` of the entry the current request restored from; `evictLruToAdmit` refuses to evict it.
-    last_restored_used: ?u64 = null,
+    /// Immutable `Entry.id` of the entry the current request restored from (0 = none); `evictLruToAdmit` refuses to evict it.
+    last_restored_entry_id: u64 = 0,
     /// The raw prefix that restore matched, before a hybrid clamp (`checkoutRestored`).
     last_restored_shared: usize = 0,
     last_restored_disk_id: ?u64 = null,
@@ -858,6 +858,22 @@ pub const HotPrefixCache = struct {
         self.current_kv_bytes = 0;
     }
 
+    /// The `last_restored_*` record of the lookup that just ran. Several requests of one model prefill at once, so a
+    /// request that reads the record after another's lookup may have run puts its own back first (`setLastRestored`).
+    pub const Restored = struct { entry_id: u64 = 0, shared: usize = 0, disk_id: ?u64 = null, held: bool = false, live: bool = false };
+
+    pub fn lastRestored(self: *const HotPrefixCache) Restored {
+        return .{ .entry_id = self.last_restored_entry_id, .shared = self.last_restored_shared, .disk_id = self.last_restored_disk_id, .held = self.last_restored_held, .live = self.last_restored_live };
+    }
+
+    pub fn setLastRestored(self: *HotPrefixCache, r: Restored) void {
+        self.last_restored_entry_id = r.entry_id;
+        self.last_restored_shared = r.shared;
+        self.last_restored_disk_id = r.disk_id;
+        self.last_restored_held = r.held;
+        self.last_restored_live = r.live;
+    }
+
     /// Empty the SSD tier only: staged writes are fenced off, the index and the files go together. The RAM tier stays.
     pub fn clearDisk(self: *HotPrefixCache) void {
         const d = &(self.disk orelse return);
@@ -987,7 +1003,9 @@ pub const HotPrefixCache = struct {
     pub const RESTORE_PIN_RATIO = prefix_cache_evict.RESTORE_PIN_RATIO;
     pub const restoreWouldPinEntry = prefix_cache_evict.restoreWouldPinEntry;
     pub const evictLruToAdmit = prefix_cache_evict.evictLruToAdmit;
+    pub const evictLruToAdmitProtecting = prefix_cache_evict.evictLruToAdmitProtecting;
     pub const lruIndexExcluding = prefix_cache_evict.lruIndexExcluding;
+    pub const lruIndexExcludingIds = prefix_cache_evict.lruIndexExcludingIds;
 
     // ── Commit, SSD Flush & Checkpoint Donors (prefix_cache_commit.zig) ──
     pub const commit = prefix_cache_commit.commit;

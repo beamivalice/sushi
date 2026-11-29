@@ -423,7 +423,7 @@ pub fn lookupImpl(
     skip: bool,
 ) !LookupResult {
     const s = self.arrays_on orelse caller_stream;
-    self.last_restored_used = null;
+    self.last_restored_entry_id = 0;
     self.last_restored_disk_id = null;
     self.last_restored_held = false;
     self.last_restored_live = false;
@@ -631,7 +631,7 @@ pub fn lookupImpl(
     const m = match.?;
     const e = &self.entries.items[m.idx];
     // Decline a restore that is a lien (`restoreWouldPinEntry`), before the bump and before
-    // `last_restored_used`; weighed on the DELIVERABLE share (a hybrid is clamped to its
+    // `last_restored_entry_id`; weighed on the DELIVERABLE share (a hybrid is clamped to its
     // highest checkpoint at or below the match). SSD-first only.
     const deliverable = deliverableShare(e.ssm_checkpoints, rec.hybrid(), m.shared);
     if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) {
@@ -664,7 +664,7 @@ pub fn lookupImpl(
     if (e.ssm_checkpoints) |cps| {
         if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
             // Record the broken entry's identity so `dropQsaGapEntry` can locate and evict it before cold retry.
-            self.last_restored_used = e.last_used;
+            self.last_restored_entry_id = e.id;
             target_cache.truncate(0, s) catch {};
             rec.reset();
             target_moe_seq_offset.* = 0;
@@ -674,7 +674,7 @@ pub fn lookupImpl(
     const used_before_restore = e.last_used;
     e.last_used = self.bumpCounter();
     // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
-    self.last_restored_used = e.last_used;
+    self.last_restored_entry_id = e.id;
     self.last_restored_shared = m.shared;
 
     // The sole caller reads an error as "no match" and cold-prefills the whole prompt, so a
@@ -683,7 +683,7 @@ pub fn lookupImpl(
         target_cache.truncate(0, s) catch {};
         rec.reset();
         target_moe_seq_offset.* = 0;
-        self.last_restored_used = null;
+        self.last_restored_entry_id = 0;
         e.last_used = used_before_restore;
     }
     try target_cache.restore(&e.snapshot);
@@ -760,7 +760,7 @@ pub fn lookupImpl(
         // A 0-token outcome is not a restore: the marker was set above the restore (the hybrid
         // clamp needs the entry live) and would otherwise shield a fully reclaimable entry from
         // the admission pass. Promoted, the entry would make a usable one the next eviction victim.
-        self.last_restored_used = null;
+        self.last_restored_entry_id = 0;
         e.last_used = used_before_restore;
         log.info("  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d}); cold prefill\n", .{ m.shared, prompt_ids.len });
         return .{ .matched = 0, .full_match = false };
@@ -789,7 +789,7 @@ pub fn lookupImpl(
         try target_cache.truncate(0, s);
         rec.reset();
         target_moe_seq_offset.* = 0;
-        self.last_restored_used = null;
+        self.last_restored_entry_id = 0;
         // Nothing was restored: promoted, this entry made a usable one the next eviction victim.
         e.last_used = used_before_restore;
         return .{ .matched = 0, .full_match = false };

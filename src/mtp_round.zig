@@ -247,16 +247,18 @@ pub fn mtpLookupDraftCap(config: *const trunk.ModelConfig) u32 {
 /// End a round that stays out of the cost table. The regime clock runs from
 /// the last observed round, so an unobserved round must end the interval too.
 pub fn mtpRoundUntimed(self: *Generator) void {
-    if (self.mtp_regime_clock) |*c| c.reset();
-    self.mtp_serial_clock = null;
+    // Across an epoch move the clock stops: the next round times itself.
+    const now = self.timer.read();
+    if (self.mtp_regime_clock.read(now, self.work_epoch) != null) self.mtp_regime_clock.start(now, self.work_epoch) else self.mtp_regime_clock.stop();
+    self.mtp_serial_clock.stop();
     self.mtp_serial_warm = 0;
 }
 
 /// Price a lookup round into the table's lookup row: the wall since the previous round
 /// ended, the quantity the width grid stores. No sample before the regime clock runs.
 pub fn mtpLookupObserve(self: *Generator, drafts: u32, tokens: u32) void {
-    const c = if (self.mtp_regime_clock) |*c| c else return;
-    const ms = @as(f32, @floatFromInt(c.read())) / @as(f32, std.time.ns_per_ms);
+    const ns = self.mtp_regime_clock.read(self.timer.read(), self.work_epoch) orelse return;
+    const ms = @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
     _ = self.xfm.spec.round_cost.observeLookup(drafts, self.mtpKvLen(), ms, @floatFromInt(tokens), self.spec_cost_solo);
 }
 
@@ -992,15 +994,11 @@ pub fn mtpSerialOneToken(allocator: std.mem.Allocator, tok: u32) !DrafterStepRes
     return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
 }
 
-/// Inter-tick wall clock for the table's serial cell (twin of `mtpRegimeWallMs`). Null on the first read of a block.
+/// Inter-tick wall clock for the table's serial cell (twin of `mtpRegimeWallMs`). Null on the first read of a block,
+/// and across other work of the scheduler's loop (a prefill chunk).
 pub fn mtpSerialWallMs(self: *Generator) ?f32 {
-    if (self.mtp_serial_clock) |*c| {
-        const ns = c.read();
-        c.reset();
-        return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
-    }
-    self.mtp_serial_clock = io_util.Stopwatch.init(self.timer.io);
-    return null;
+    const ns = self.mtp_serial_clock.lap(self.timer.read(), self.work_epoch) orelse return null;
+    return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
 }
 
 /// May `mtpSerialCaptureTick` run? It forwards the one pending token with capture, so
@@ -1091,9 +1089,9 @@ pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?Dr
     self.next_token_id = @intCast(val);
 
     self.mtp_serial_exit = .none;
-    self.mtp_serial_clock = null;
+    self.mtp_serial_clock.stop();
     self.mtp_serial_warm = 0;
-    self.mtp_regime_clock = null;
+    self.mtp_regime_clock.stop();
     return try mtpSerialOneToken(allocator, token);
 }
 

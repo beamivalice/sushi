@@ -370,10 +370,11 @@ pub fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, slot
 /// With `partial_ok` a partial share qualifies too, keeping only the shared prefix at donation (#109): the caller
 /// asks for it only once evicting the other entries left no room, since it drops what the entry held past the share.
 pub fn checkoutRestored(self: *HotPrefixCache, slot_id: usize, partial_ok: bool) bool {
-    const used = self.last_restored_used orelse return false;
+    const entry_id = self.last_restored_entry_id;
+    if (entry_id == 0) return false;
     if (!movable(restoreMoveEnabled(), self.pending_disk != null)) return false;
     for (self.entries.items) |*e| {
-        if (e.last_used != used) continue;
+        if (e.id != entry_id) continue;
         if (e.checkout != null) return false;
         const shared = @min(self.last_restored_shared, e.tokens.len);
         const kind: Checkout.Kind = if (wholeTakeEligible(e.tokens.len, shared))
@@ -655,8 +656,9 @@ pub fn setBudget(self: *HotPrefixCache, max_kv_bytes: u64) void {
 pub fn setMaxEntries(self: *HotPrefixCache, max_entries: u32) void {
     self.max_entries = max_entries;
     if (max_entries == unlimited_entries or self.entries.items.len <= max_entries) return;
+    const protect: []const u64 = if (self.last_restored_entry_id != 0) &.{self.last_restored_entry_id} else &.{};
     while (self.entries.items.len > max_entries) {
-        const idx = self.lruIndexExcluding(self.last_restored_used, null) orelse break;
+        const idx = self.lruIndexExcludingIds(protect, null) orelse break;
         self.evictForSpace(idx, "count cap revised");
     }
     self.logResident();
@@ -825,14 +827,14 @@ pub fn dropLastRestored(self: *HotPrefixCache) bool {
             if (d.poisonId(id, "QSA history check")) dropped = true;
         }
     }
-    const used = self.last_restored_used orelse return dropped;
+    const entry_id = self.last_restored_entry_id;
+    if (entry_id == 0) return dropped;
+    self.last_restored_entry_id = 0;
     for (self.entries.items, 0..) |*e, i| {
-        if (e.last_used != used) continue;
-        self.last_restored_used = null;
+        if (e.id != entry_id) continue;
         self.evictAt(i, "QSA history check");
         return true;
     }
-    self.last_restored_used = null;
     return dropped;
 }
 
@@ -903,12 +905,25 @@ pub fn evictLruToAdmit(
     fits: *const fn (?*anyopaque) bool,
     protect_restored: bool,
 ) EvictionReport {
+    const protect: []const u64 = if (protect_restored and self.last_restored_entry_id != 0) &.{self.last_restored_entry_id} else &.{};
+    return self.evictLruToAdmitProtecting(seq_tokens, ctx, fits, protect);
+}
+
+/// Evict least-recently-used entries until `fits()` says the request fits, skipping every entry whose
+/// immutable `id` appears in `protect_ids` (this request's own restored entry and all live siblings').
+pub fn evictLruToAdmitProtecting(
+    self: *HotPrefixCache,
+    seq_tokens: u64,
+    ctx: ?*anyopaque,
+    fits: *const fn (?*anyopaque) bool,
+    protect_ids: []const u64,
+) EvictionReport {
     var report = EvictionReport{};
     // A command buffer in flight keeps its inputs' buffers until it completes: drain the
     // stream so `fits` and every live delta below read settled memory.
     _ = mlx.mlx_synchronize(self.arraysStream());
     while (!fits(ctx)) {
-        const idx = self.lruIndexExcluding(if (protect_restored) self.last_restored_used else null, null) orelse break;
+        const idx = self.lruIndexExcludingIds(protect_ids, null) orelse break;
         // Accounting bytes are what the entry was billed; live bytes are what the allocator got back.
         var live_before: usize = 0;
         _ = mlx.mlx_get_active_memory(&live_before);
@@ -942,5 +957,9 @@ pub fn evictLruToAdmit(
 
 pub fn lruIndexExcluding(self: *const HotPrefixCache, protect: ?u64, incoming_key: ?u64) ?usize {
     return prefix_policy.lruIndexExcluding(Entry, self.entries.items, protect, incoming_key);
+}
+
+pub fn lruIndexExcludingIds(self: *const HotPrefixCache, protect_ids: []const u64, incoming_key: ?u64) ?usize {
+    return prefix_policy.lruIndexExcludingIds(Entry, self.entries.items, protect_ids, incoming_key);
 }
 

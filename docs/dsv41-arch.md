@@ -1254,6 +1254,14 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
     point under `MIN_PERSIST_TOKENS` (512), so its next turn reuses nothing shorter than that.
   - **A state carries `point_slots` (12) point slots** at one row and on a seat alike, and the bill counts them
     (`dsv41_bill`).
+<a id="interleave-width"></a>
+- **A prefill chunk beside a decoding request is 2,048 rows** (`dsv41_config.interleave_chunk`, fixed at load:
+  [server-lifecycle](server-lifecycle.md#the-loop)). A chunk's time is a fixed part plus its rows: every routed expert
+  and the trunk are read whatever the width, so a narrower chunk pays that part more often. Measured on the M5 Max
+  (STQ 1.75bpw, `--drop-expert 128`, fully resident, `8ac6bd44d`, `taskpolicy -a`, GPU lock held, 20 chunks of 70 to
+  2,048 rows restored at 299k): `chunk_ms = 234 + 0.818 * rows`, the same at a prefill's first chunk and its later
+  ones. At 512 rows a chunk is 653 ms and prefill falls 27% (1,073 to 784 tok/s) while the other streams still wait
+  more than half a second, so the width is not sized to a pause target.
 <a id="concurrency"></a>
 - **A fully resident load joins rows** (`dsv41_sched.coolerRows`, the owner's call: batching for full residence, never
   for streaming; on Sushi Cooler only, so the opt-out to MLX keeps one request at a time): when the expert plan holds

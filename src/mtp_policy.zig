@@ -43,30 +43,16 @@ pub fn serialCellWanted(self: *const Generator) bool {
     return mtpAdaptiveKvEligible(self.mtpKvLen(), mtpAdaptiveMinKvFor(&self.xfm.config));
 }
 
-/// Drop the serial cell's pending interval: something ran between two decode ticks that
-/// was not decode (a prefill chunk under `interleaveDecodeTick`).
-pub fn invalidateSerialClock(self: *Generator) void {
-    self.mtp_serial_clock = null;
-    self.mtp_serial_warm = 0;
-}
-
-/// Same for the spec round's clock: the interval since the previous round end held a
-/// prefill chunk. The next round times itself and is dropped as a transition.
-pub fn invalidateRoundClock(self: *Generator) void {
-    self.mtp_regime_clock = null;
-    self.spec_round_prev_width = null;
-}
-
 /// Fold one plain serial decode token into the model's serial cell. The first
 /// `MTP_ADAPTIVE_PROBE_WARM` ticks of a block are transitions; contention restarts the clock.
 pub fn observeSerialTick(self: *Generator) void {
     if (!self.serialCellWanted()) {
-        self.mtp_serial_clock = null;
+        self.mtp_serial_clock.stop();
         self.mtp_serial_warm = 0;
         return;
     }
     if (!self.spec_cost_solo) {
-        self.mtp_serial_clock = null;
+        self.mtp_serial_clock.stop();
         self.mtp_serial_warm = 0;
         return;
     }
@@ -154,8 +140,10 @@ pub var mtp_depth_cap_logged: bool = false;
 /// per-round work outside the round stopwatch belongs to the width).
 pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool, m_lo: u32, width_trial: bool, round_ms: f32) void {
     if (group_planner.enabled() and self.mtp_planner_width != null) return;
+    const epoch_moved = self.epoch_moved;
+    self.epoch_moved = false;
     // An interval spanning a speculative round is neither arm's number.
-    self.mtp_serial_clock = null;
+    self.mtp_serial_clock.stop();
     self.mtp_serial_warm = 0;
     const post_warmup = self.mtp_ev_rounds >= MTP_EV_WARMUP_ROUNDS;
     // The table wants rounds the EV controller PLANNED: the round that
@@ -165,7 +153,7 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
     const wall = if (post_warmup) self.mtpRegimeWallMs(round_ms) else round_ms;
     self.mtp_round_log.add(m, wall);
     const tok: f32 = @floatFromInt(tokens);
-    if (post_warmup and self.spec_cost_solo and !width_trial) mtpRegimeObserve(&self.mtp_regime, two_chunk, m_lo, wall, tok);
+    if (post_warmup and self.spec_cost_solo and !width_trial and !epoch_moved) mtpRegimeObserve(&self.mtp_regime, two_chunk, m_lo, wall, tok);
     // A trial round was a single-chunk shape at another depth: not a
     // regime sample, but the shape its successor transitions from.
     if (width_trial) self.mtp_regime.last_two = false;
@@ -180,7 +168,7 @@ pub fn mtpRoundEndObserve(self: *Generator, m: u32, tokens: u32, two_chunk: bool
     self.spec_round_prev_two_chunk = two_chunk;
     // The realized price of speculation for this request (every non-trial round, extension
     // included). Gated with its one consumer, `mtpAdaptiveVoteFor`.
-    if (post_warmup and self.spec_cost_solo and self.mtpAdaptiveModelOk()) self.mtp_price.observe(wall, tok, width_trial);
+    if (post_warmup and self.spec_cost_solo and !epoch_moved and self.mtpAdaptiveModelOk()) self.mtp_price.observe(wall, tok, width_trial);
     self.specObserveRound(m, wall, tok, ev_planned and !two_chunk, shape_changed);
 }
 
@@ -558,15 +546,11 @@ pub fn regimeFold(prev: f32, sample: f32, n: u32) f32 {
 }
 
 /// Wall time since the previous round ended (the first round reads its
-/// own stopwatch), so inter-round work is charged to the shape.
+/// own stopwatch), so inter-round work is charged to the shape. An interval the scheduler's loop ran other work in
+/// (a prefill chunk) is no sample: that round times itself, and is dropped as a transition (`enterEpoch`).
 pub fn mtpRegimeWallMs(self: *Generator, round_ms: f32) f32 {
-    if (self.mtp_regime_clock) |*c| {
-        const ns = c.read();
-        c.reset();
-        return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
-    }
-    self.mtp_regime_clock = io_util.Stopwatch.init(self.timer.io);
-    return round_ms;
+    const ns = self.mtp_regime_clock.lap(self.timer.read(), self.work_epoch) orelse return round_ms;
+    return @as(f32, @floatFromInt(ns)) / @as(f32, std.time.ns_per_ms);
 }
 
 /// Both shapes are compared at the SAME base depth: a shape observed at
@@ -1903,6 +1887,90 @@ pub const MtpAdaptive = struct {
         return .to_mtp;
     }
 };
+
+test "decode clocks: an interval the scheduler's loop ran other work in is no sample, for the round clock and the serial cell" {
+    var gen: Generator = undefined;
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.work_epoch = 3;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = 2;
+    // The first round times itself; the one after it reads the wall since. A tick in the same epoch changes nothing.
+    try testing.expectEqual(@as(f32, 7.5), gen.mtpRegimeWallMs(7.5));
+    gen.enterEpoch(3);
+    try testing.expect(gen.mtpRegimeWallMs(1e9) < 1e9);
+    try testing.expectEqual(@as(?u32, 2), gen.spec_round_prev_width);
+    // The loop ran a prefill chunk: the round times itself again and is a transition.
+    gen.enterEpoch(4);
+    try testing.expectEqual(@as(f32, 9.25), gen.mtpRegimeWallMs(9.25));
+    try testing.expectEqual(@as(?u32, null), gen.spec_round_prev_width);
+    try testing.expect(gen.mtpRegimeWallMs(1e9) < 1e9);
+    // A round outside the cost table restarts the clock inside an epoch, and leaves it stopped across a move.
+    gen.mtpRoundUntimed();
+    try testing.expect(gen.mtp_regime_clock.running);
+    gen.enterEpoch(5);
+    gen.mtpRoundUntimed();
+    try testing.expect(!gen.mtp_regime_clock.running);
+
+    try testing.expectEqual(@as(?f32, null), gen.mtpSerialWallMs());
+    try testing.expect(gen.mtpSerialWallMs() != null);
+    // The serial block's warm-up starts again after the chunk.
+    gen.mtp_serial_warm = 2;
+    gen.enterEpoch(6);
+    try testing.expectEqual(@as(?f32, null), gen.mtpSerialWallMs());
+    try testing.expectEqual(@as(u32, 0), gen.mtp_serial_warm);
+}
+
+test "mtpRoundEndObserve suppresses regime and price samples on the first round after an epoch move and resumes cleanly" {
+    try @import("test_note.zig").needArchs(&.{"mimo2"});
+    var xfm: @import("trunk.zig").Trunk = undefined;
+    xfm.config = model_mod.ModelConfig{ .model_type = "mimo_v2" };
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 512;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.work_epoch = 3;
+    gen.epoch_moved = false;
+    gen.mtp_planner_width = null;
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_regime = .{};
+    gen.mtp_price = .{};
+    gen.mtp_round_log = .{};
+    gen.mtp_ev_rounds = MTP_EV_WARMUP_ROUNDS + 1;
+    gen.spec_cost_solo = true;
+    gen.model_has_mtp = true;
+    gen.spec_round_prev_two_chunk = false;
+    gen.spec_round_prev_two_chunk2 = false;
+    gen.spec_round_prev_width = 2;
+    gen.spec_round_prev_width2 = 2;
+
+    // Warm baseline round in epoch 3.
+    gen.mtpRoundEndObserve(2, 3, false, 2, false, 10.0);
+    try testing.expectEqual(@as(u32, 1), gen.mtp_regime.one_n);
+    try testing.expectEqual(@as(u32, 1), gen.mtp_price.filled);
+
+    // An epoch move (e.g. async prefill chunk) precedes the next round: its 500 ms tail must not poison regime or price.
+    gen.enterEpoch(4);
+    gen.mtpRoundEndObserve(2, 3, false, 2, false, 500.0);
+    try testing.expectEqual(@as(u32, 1), gen.mtp_regime.one_n);
+    try testing.expectEqual(@as(u32, 1), gen.mtp_price.filled);
+
+    // The next round in the same epoch resumes observing cleanly.
+    gen.enterEpoch(4);
+    gen.mtpRoundEndObserve(2, 3, false, 2, false, 12.0);
+    try testing.expectEqual(@as(u32, 2), gen.mtp_regime.one_n);
+    try testing.expectEqual(@as(u32, 2), gen.mtp_price.filled);
+}
 
 test "mtpNextDepth: adaptive depth policy transitions" {
     const configured: u32 = 3;

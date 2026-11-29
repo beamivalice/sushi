@@ -38,6 +38,14 @@ const penalized = [_]sampler.SamplingParams{
     .{ .temperature = 0.7, .top_p = 0.9, .top_k = 40, .seed = 1, .repeat_penalty = 1.3, .presence_penalty = 1.0, .frequency_penalty = 0.7 },
 };
 
+/// The interleave width of a load whose chunk is `chunk` (`bills.fixInterleaveChunk`), from the arch's fact: the
+/// trunk's copy of the config is not the one the load's chunk was fixed on.
+fn besideChunk(c: *const @import("model.zig").ModelConfig, chunk: u32) u32 {
+    return @import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(c), @import("cooler_side.zig").onEngine(c), chunk);
+}
+
+/// The interleave-width chunk the last served warm ran, in a test process.
+pub var beside_rows_for_test: u32 = 0;
 /// Served warms that ran their requests, in a test process.
 pub var runs_for_test: u32 = 0;
 /// Arch warms (DeepSeek's `warmAllAt`) that ran, in a test process.
@@ -55,6 +63,7 @@ fn warmMarker(scope: [16]u8, c: *const @import("model.zig").ModelConfig, drafter
     d.add("scope", &scope);
     d.addInt("rung", top);
     d.addInt("chunk", chunk);
+    d.addInt("interleave chunk", besideChunk(c, chunk));
     d.addInt("longest", longest);
     d.addInt("kv scheme", @intFromEnum(kv.scheme));
     d.addInt("kv bits", kv.bits);
@@ -140,7 +149,10 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         log.info("[warm] served requests skipped: the manifest holds a complete served warm of {d}-row chunks to {d} tokens with {s}, and made every pipeline it makes\n", .{ chunk, longest, drafts });
         return;
     };
-    if (@import("builtin").is_test) runs_for_test += 1;
+    if (@import("builtin").is_test) {
+        beside_rows_for_test = 0;
+        runs_for_test += 1;
+    }
     const ids = try a.alloc(u32, @max(wide[wide.len - 1], longest));
     defer a.free(ids);
     // A repeated span: a model continues it, so its drafts are accepted and the round shapes acceptance unlocks (prompt
@@ -150,6 +162,12 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     const spec: Spec = .{ .drafter = if (dspark) null else drafter, .drafter_on = dspark, .chunk = chunk };
     for (1..narrow_max + 1) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
     for (wide) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
+    // A chunk beside a decoding request runs the width the load fixes for it: one chunk of exactly those rows.
+    const beside = besideChunk(c, chunk);
+    if (beside != 0 and beside < chunk) {
+        try request(io, a, xfm, ids[0 .. beside + 1], .{ .drafter = spec.drafter, .drafter_on = spec.drafter_on, .chunk = beside }, .{ .temperature = 0 }, 2, 0);
+        if (@import("builtin").is_test) beside_rows_for_test = beside;
+    }
     // Split where a served prompt is, at its prefix-cache restore point: its tail and the drafter's history take the
     // pieces' shapes.
     {

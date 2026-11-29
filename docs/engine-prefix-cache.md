@@ -954,6 +954,10 @@ process start whatever turns `--metrics` on.
   writer. A whole take and a partial one keep separate rules (`wholeTakeEligible`, `partialTakeEligible`).
 - **A full-entry hit is taken whole whatever the prompt's length**, up front or on demand: a prompt that is exactly the
   entry (a cut reply continued) re-forwards its last token from below the share, and its commit extends the entry.
+- **The record of the last restore is per model, read only by the request that made it** (`last_restored_*`): a
+  request restores, admits and forwards its first chunk in one unit of the loop, and one whose media encode comes
+  between puts its own record back first (`HotPrefixCache.setLastRestored`). A reader that trusted the field after
+  another request's lookup would check out, protect or drop that request's entry.
 - **Off SSD-first, a warm share that does not fit is taken over, not refused** (`checkoutRestored`, qwen4_exp's
   admission pass): a full-entry hit is checked out on demand and billed as donated. The tradeoff: a request that
   fails after donating loses the entry. A partial hit is taken over too (a long conversation's next turn re-renders

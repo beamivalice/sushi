@@ -698,9 +698,15 @@ fn observeGroupRound(live: []*Slot, states: []const mtp_round.MtpRoundState, exp
     const xfm = arch_handle.trunk(live[0].model.handle orelse return);
     if (live.len > group_cost_mod.MAX_GROUP_ROWS) return;
     var price_transition = false;
-    for (live) |slot| price_transition = price_transition or slot.planner_price_transition;
+    for (live) |slot| {
+        const epoch_moved = if (slot.legacy_gen) |*g| g.epoch_moved else false;
+        price_transition = price_transition or slot.planner_price_transition or epoch_moved;
+    }
     defer {
-        for (live) |slot| slot.planner_price_transition = false;
+        for (live) |slot| {
+            slot.planner_price_transition = false;
+            if (slot.legacy_gen) |*g| g.epoch_moved = false;
+        }
     }
     var emitted: [group_cost_mod.MAX_GROUP_ROWS]u32 = undefined;
     var published: [group_cost_mod.MAX_GROUP_ROWS]bool = undefined;
@@ -1121,6 +1127,57 @@ test "transition pricing skips the first realized round after prime or width cha
     try testing.expect(!plannerPriceTransition(1, 1, false));
     try testing.expect(plannerPriceTransition(1, 2, false));
     try testing.expect(!plannerPriceTransition(2, 0, true));
+}
+
+test "observeGroupRound skips mtp_group_cost on the first tick after an epoch move and resumes cleanly" {
+    if (comptime !@import("arch/drafter.zig").Drafter.has("dsv41")) return error.SkipZigTest;
+    var xfm: Trunk = undefined;
+    xfm.arch_state = .{};
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    var model: LoadedModel = undefined;
+    model.handle = arch_handle.fixtureHandle(&xfm);
+
+    var slot = Slot.initForTest(testing.io, testing.allocator, &model);
+    slot.bindCtxForTest();
+    slot.model = &model;
+    slot.state = .decoding;
+    slot.mtp_publish_gap_ms = 12.0;
+    slot.planner_price_transition = false;
+
+    var gen: Generator = undefined;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp = generate_mod.MtpHeadRef.of("dsv41", undefined);
+    gen.sampling = .{ .temperature = 0 };
+    slot.legacy_gen = gen;
+
+    var st: mtp_round.MtpRoundState = undefined;
+    st.retained = 2;
+    st.verify_len = 3;
+    st.moe_seq_offset_snap = 100;
+    st.chain = undefined;
+    st.chain.m = 2;
+    st.chain.n_drafted = 2;
+    st.chain.off0 = 100;
+    st.chain.head_input_rows = 2;
+    st.chain.plan = .{ .m_lo = 2, .m_hi = 2, .tau_ln = 0, .width_trial = false };
+    st.chain.conf_arrs = null;
+    st.chain.q_probs = null;
+
+    var sw = io_util.Stopwatch.init(testing.io);
+    while (sw.read() == 0) {}
+    var live = [_]*Slot{&slot};
+    const states = [_]mtp_round.MtpRoundState{st};
+
+    // Epoch moved before this tick: observeGroupRound must treat it as a transition and record nothing.
+    slot.legacy_gen.?.enterEpoch(2);
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+    try testing.expectEqual(@as(u32, 0), xfm.spec.mtp_group_cost.shapes[0].cell.n);
+
+    // Same epoch on the next tick: resumes recording cleanly.
+    slot.legacy_gen.?.enterEpoch(2);
+    observeGroupRound(&live, &states, 1, &sw, moe_gqmv.mtp_head_row_dispatches);
+    try testing.expectEqual(@as(u32, 1), xfm.spec.mtp_group_cost.shapes[0].cell.n);
 }
 
 test "loop recovery: a loop inside an open think block closes the thought once" {

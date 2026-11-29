@@ -70,6 +70,7 @@ pub fn snapshotBackoff(tok: anytype, prompt_ids: []const u32) ?usize {
 
 pub const config_facts: arch_config.Facts = .{
     .thinks_by_default = true,
+    .interleave_chunk = config_file.interleave_chunk,
     .ssd_tables = &.{".engram.embed."},
     .reads_pair_major = true,
     .prefill_start_width_of = config_file.prefillWidthFor,

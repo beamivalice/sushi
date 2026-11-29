@@ -438,6 +438,9 @@ pub const ModelConfig = struct {
     /// of exactly these rows and one shorter tail, and the arena is planned for it. 0 = not fixed: the chunk is chosen
     /// as before.
     static_prefill_chunk: u32 = 0,
+    /// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk
+    /// (`bills.fixInterleaveChunk`): how long the streams decoding wait for one chunk. 0 = a chunk keeps its width.
+    interleave_prefill_chunk: u32 = 0,
     /// The ledger of a load on the static bill that plans (`static_bill`, docs/bill_redesign.md part 9): its budget,
     /// its model bill and its requests' lines. Null for every other load: its bills are read from the allocators.
     static_ledger: ?*@import("ledger.zig").Ledger = null,

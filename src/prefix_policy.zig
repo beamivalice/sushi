@@ -215,6 +215,31 @@ pub fn lruIndexExcluding(comptime E: type, entries: []const E, protect: ?u64, in
     return best;
 }
 
+/// Least-recently-used entry index, skipping any entry whose immutable non-zero `id` is in `protect_ids`.
+/// Workload-fair: only entries of the `cache_key` holding the most eligible entries (`incoming_key` counts as
+/// one more) are candidates. Checked-out entries are never candidates.
+pub fn lruIndexExcludingIds(comptime E: type, entries: []const E, protect_ids: []const u64, incoming_key: ?u64) ?usize {
+    var best: ?usize = null;
+    var best_used: u64 = std.math.maxInt(u64);
+    var max_count: usize = 0;
+    for (entries, 0..) |*e, i| {
+        if (e.checkout != null) continue;
+        if (e.id != 0 and std.mem.indexOfScalar(u64, protect_ids, e.id) != null) continue;
+        var count: usize = if (incoming_key != null and incoming_key.? == e.cache_key) 1 else 0;
+        for (entries) |*o| {
+            if (o.checkout != null or o.cache_key != e.cache_key) continue;
+            if (o.id != 0 and std.mem.indexOfScalar(u64, protect_ids, o.id) != null) continue;
+            count += 1;
+        }
+        if (count > max_count or (count == max_count and e.last_used < best_used)) {
+            max_count = count;
+            best_used = e.last_used;
+            best = i;
+        }
+    }
+    return best;
+}
+
 /// Which of two entries tied on `last_used` is the newest.
 pub const NewestTie = enum { first, last };
 
@@ -517,4 +542,15 @@ test "restore pin: only a large entry whose share is a sliver of it is a lien" {
     try testing.expect(restoreWouldPinEntry(RESTORE_PIN_MIN_BYTES, RESTORE_PIN_MIN_BYTES, 1 << 20, 0));
     try testing.expect(restoreWouldPinEntry(RESTORE_PIN_MIN_BYTES, RESTORE_PIN_MIN_BYTES, 6500, 100));
     try testing.expect(!restoreWouldPinEntry(RESTORE_PIN_MIN_BYTES, RESTORE_PIN_MIN_BYTES, 6400, 100));
+}
+
+test "lruIndexExcludingIds protects every listed entry id regardless of last_used bumps" {
+    const IdStub = struct { id: u64, cache_key: u64 = 0, last_used: u64, checkout: ?u8 = null };
+    const entries = [_]IdStub{
+        .{ .id = 10, .last_used = 100 }, // bumped last_used
+        .{ .id = 20, .last_used = 2 },
+        .{ .id = 30, .last_used = 3 },
+    };
+    try testing.expectEqual(@as(?usize, 2), lruIndexExcludingIds(IdStub, &entries, &.{ 10, 20 }, null));
+    try testing.expectEqual(@as(?usize, null), lruIndexExcludingIds(IdStub, &entries, &.{ 10, 20, 30 }, null));
 }

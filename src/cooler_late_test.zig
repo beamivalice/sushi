@@ -27,8 +27,13 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     var cooler: Load = undefined;
     try cooler.prepare(C, dir, true);
     const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) G.mtpVerifyDraftsMax(&cooler.config) else null;
+    const warms = @import("cooler_warm.zig").runs_for_test;
     try cooler.loadServedWith(dir, verify_cap);
     defer _ = cooler.close();
+    // A served warm that ran its requests ran one chunk at the width a prefill takes beside a decoding request.
+    const beside = cooler.config.interleave_prefill_chunk;
+    if (@import("cooler_warm.zig").runs_for_test != warms and beside != 0 and beside < cooler.config.static_prefill_chunk)
+        try testing.expectEqual(beside, @import("cooler_warm.zig").beside_rows_for_test);
     if (!std.meta.eql(cooler.xfm.cache.config, @import("bills.zig").kvCacheForLaunch(&cooler.config, null).config)) {
         const turn = arch_handle.turnFor(cooler.h, &cooler.config);
         defer turn.end();
@@ -230,6 +235,30 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
             try mlx.check(mlx.mlx_array_eval(spliced));
             if (first_late == null and mlx.engine.latePipelines() != late) first_late = "an image's rows spliced into the prompt";
         }
+    }
+
+    // 2b. Interleave chunk width (beside a decoding request): runs on every load where interleave_prefill_chunk < static_prefill_chunk.
+    if (beside != 0 and beside < cooler.config.static_prefill_chunk) {
+        const len: usize = if (budget > 0) @max(budget + 400, beside + 1) else beside + 1;
+        const prompt = try a.alloc(u32, len);
+        defer a.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = if (budget > 0)
+            ids[i % 61 % ids.len] +% @as(u32, @intCast(i % 61))
+        else
+            ids[i % ids.len];
+        const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+        defer turn.end();
+        defer arch_sched.endRequest(&cooler.config);
+        var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
+        defer tok.deinit();
+        try cooler.xfm.resetCache();
+        var job = try G.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 2, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = cooler.config.static_prefill_chunk });
+        defer job.deinit();
+        while (try job.step(beside) == .more) {}
+        var gen = try job.finish();
+        defer gen.deinit(a);
+        while (try gen.next(a)) |_| {}
+        if (first_late == null and mlx.engine.latePipelines() != late) first_late = "the interleave chunk";
     }
 
     // 3. Served request that restores live state behind its reply.

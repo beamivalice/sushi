@@ -241,7 +241,8 @@ serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladder()` is that 
   planned from the acceptance EMAs below 8192 KV (never shipped, reverted) ran depth ~5 rounds on 4bpw's llmprobe decode
   for -11% and won 6% on its 2k rung: a wash ([perf-baselines](qwen4-perf.md#mtp-depth-policy)).
 - Persistence is OPT-IN (`SUSHI_ROUND_COST_PERSIST=1`); an A/B with the table live measures the TABLE, so set
-  `=0` on BOTH arms. A round's wall is between round ENDS, so an interleaved prefill chunk drops the round clock too.
+  `=0` on BOTH arms. A round's wall is between round ENDS, so an interval the scheduler's loop ran other work in (a
+  prefill chunk) is no sample: the clocks carry the loop's epoch ([server-lifecycle](server-lifecycle.md#the-loop)).
 - **The EV seed lives on `Qwen4Mtp`** (`ev_seed_accept`/`ev_seed_m_lo`), per loaded model; publish AND consume
   decline under a pinned depth. `MtpCostProfile` comes from the runtime fingerprint
   (`g17_nax_qwen4_q4_gs64`); unmeasured = generic/cap-6.

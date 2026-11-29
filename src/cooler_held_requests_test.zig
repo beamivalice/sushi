@@ -902,17 +902,247 @@ test "cooler contract: a cold prompt admitted at its 512-row bill holds no more 
     const held0 = mlx.engine.poolTotal();
     var box: AdmittedBox = .{ .cfg = c, .bits = bits, .avail = bill, .in0 = mlx.engine.poolTotal() - mlx.engine.poolFree() };
     mlx.engine.resetPoolPeak(.process);
-    var gen = try Generator.initWithOptions(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{
+    var gen = try Generator.initPricingWidth(io, a, ld.xfm, &tok, long, n, .{ .temperature = 0.0 }, &.{}, .{
         .pinned_prefill_chunk = picked,
         .adaptive_chunk_width = true,
-        .chunk_width_hook = .{ .ctx = &box, .call = AdmittedBox.call, .confirm = AdmittedBox.confirm },
-    });
+    }, .{ .ctx = &box, .call = AdmittedBox.call, .confirm = AdmittedBox.confirm });
     defer gen.deinit(a);
     _ = try gen.next(a);
     mlx.engine.close();
     const held = mlx.engine.poolHeldPeak(.process) -| held0;
     errdefer std.debug.print("a cold {d}-token prompt admitted at its {d} MB bill (width {d}), the hook's widths {any}, {d} widens confirmed: {d} MB held at the peak\n", .{ len, bill >> 20, picked, box.widths[0..@min(box.n, box.widths.len)], box.widened, held >> 20 });
     try testing.expect(held <= bill);
+}
+
+test "cooler contract: requests that arrive while a long one prefills are admitted between its chunks and answer first, each frees its slot as it ends, and all say their solo tokens" {
+    try contract.eachResidency(struct {
+        fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try heldLoad(C, dir);
+            const scheduler = Served.scheduler;
+            // Room for all three, one tick of the streams decoding per prefill unit, and a long prompt of eight of the
+            // load's chunks beside two short ones of a chunk. Every chunk keeps the load's width: where a load's bytes
+            // follow the chunk width (the BF16 Qwen tiny), a request capped beside a stream says other tokens than alone.
+            const was = .{ ld.config.max_concurrent, scheduler.prefill_decode_share, ld.config.interleave_prefill_chunk };
+            ld.config.max_concurrent = 4;
+            scheduler.prefill_decode_share = 0;
+            ld.config.interleave_prefill_chunk = 0;
+            defer {
+                ld.config.max_concurrent = was[0];
+                scheduler.prefill_decode_share = was[1];
+                ld.config.interleave_prefill_chunk = was[2];
+            }
+            const width = @import("prefill_plan.zig").prefillWidth(&ld.xfm.config, 0, ld.config.pinned_prefill_chunk);
+            const long = try a.alloc(u32, 8 * width + 97);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            var short: [120]u32 = undefined;
+            for (&short, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+            var third: [90]u32 = undefined;
+            for (&third, 0..) |*t, i| t.* = ids[(i * 5 + 2) % ids.len];
+            const prompts = [_][]const u32{ long, &short, &third };
+            const replies = [_]u32{ 8, 5, 3 };
+            // Each request alone on the scheduler, its prefill run whole: what it says whoever shares the loop with it.
+            var alone: [3]std.ArrayList(u32) = .{ .empty, .empty, .empty };
+            defer for (&alone) |*l| l.deinit(a);
+            for (&alone, prompts, replies) |*l, prompt, n| {
+                var solo: Served = undefined;
+                try solo.init(ld, dir);
+                defer solo.deinit();
+                var restored: u32 = 0;
+                l.* = try solo.request(prompt, n, &restored);
+            }
+            var sv: Served = undefined;
+            try sv.init(ld, dir);
+            defer sv.deinit();
+            const sch = &sv.sch;
+            sch.queue_cap = 4;
+            var loop: scheduler.LoopState = .{};
+            defer loop.active.deinit(sch.allocator);
+            var slots: [3]?*scheduler.Slot = .{ null, null, null };
+            defer {
+                scheduler.endPrefilling(sch);
+                for (slots) |s| if (s) |x| sch.complete(x);
+                scheduler.drainSlots(sch, sch.cleanup_queue.items);
+                sch.cleanup_queue.clearRetainingCapacity();
+            }
+            const first = try sch.submit(.{ .model = sv.entry, .prompt_ids = long, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = replies[0] });
+            slots[0] = first;
+            var passes: usize = 0;
+            errdefer std.debug.print("cooler contract: after {d} passes the long request has {d} of {d} rows in ({s}prefilling, {s}), the second is {s}; {d} prefilling, {d} decoding\n", .{
+                passes,                                                                   slots[0].?.prefill_computed, long.len,
+                if (slots[0].?.prefill != null) "" else "not ",                           @tagName(slots[0].?.state),  if (slots[1]) |x| @tagName(x.state) else "not submitted",
+                sch.prefilling.items.len,                                                 sch.decoding.items.len,
+            });
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            // Its first unit restores, admits and forwards a chunk at the load's own width, and moves the loop's epoch.
+            const epoch = sch.work_epoch;
+            try testing.expect(scheduler.loopUnit(sch, &loop));
+            try testing.expect(sch.work_epoch != epoch);
+            try testing.expect(first.prefill != null);
+            try testing.expectEqual(@as(u32, @intCast(width)), first.prefill_computed);
+
+            const second = try sch.submit(.{ .model = sv.entry, .prompt_ids = &short, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = replies[1] });
+            slots[1] = second;
+            if (@import("slot_admission.zig").slotExclusiveDecode(first)) {
+                // A load that serves one request at a time holds the second while the first still prefills.
+                try testing.expectEqual(@as(usize, 0), scheduler.admitPending(sch));
+                try testing.expect(scheduler.loopUnit(sch, &loop));
+                try testing.expectEqual(@as(usize, 0), scheduler.admitPending(sch));
+                return;
+            }
+            // Admitted between two chunks of the long prefill, not after it; the one after it waits only until the
+            // second has started, since a request takes its memory in its first unit.
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            try testing.expectEqual(@as(usize, 2), sch.prefilling.items.len);
+            const last = try sch.submit(.{ .model = sv.entry, .prompt_ids = &third, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = replies[2] });
+            slots[2] = last;
+            try testing.expectEqual(@as(usize, 0), scheduler.admitPending(sch));
+            // A request not started yet runs next: the short one decodes while the long one still prefills.
+            try testing.expect(scheduler.loopUnit(sch, &loop));
+            try testing.expect(second.state == .decoding and first.prefill != null);
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            // The streams tick between the long prefill's chunks; a pass that only ticks leaves the epoch where it
+            // was; and the pass in which a stream ends takes it out of `decoding`.
+            const rows_then = first.prefill_computed;
+            while ((second.joinsTick() or last.joinsTick() or last.prefill != null or last.state == .pending_prefill) and passes < 4096) : (passes += 1) {
+                const before = .{ sch.work_epoch, second.completion_tokens + last.completion_tokens, second.joinsTick(), last.joinsTick() };
+                _ = scheduler.loopUnit(sch, &loop);
+                const ticked = second.completion_tokens + last.completion_tokens != before[1];
+                if (ticked and second.joinsTick() == before[2] and last.joinsTick() == before[3]) try testing.expectEqual(before[0], sch.work_epoch);
+                for ([_]*scheduler.Slot{ second, last }) |s| if (s.state == .finished) {
+                    for (sch.decoding.items) |d| try testing.expect(d != s);
+                };
+            }
+            try testing.expect(!second.joinsTick() and second.error_code == null and !last.joinsTick() and last.error_code == null);
+            try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+            try testing.expect(first.prefill != null and first.prefill_computed > rows_then and first.prefill_computed < long.len);
+            while (first.error_code == null and (first.prefill != null or first.joinsTick()) and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+            try testing.expect(first.error_code == null and !first.joinsTick());
+            for (slots, alone) |slot, want| try testing.expectEqualSlices(u32, want.items, slot.?.legacy_gen.?.generated_ids.items);
+        }
+    }.run);
+}
+
+test "cooler contract: a prefill chunk runs the load's interleave width beside a decoding request and its own width with none" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try heldLoad(Q, dir);
+            const scheduler = Served.scheduler;
+            const was = .{ ld.config.max_concurrent, scheduler.prefill_decode_share };
+            ld.config.max_concurrent = 4;
+            scheduler.prefill_decode_share = 0;
+            defer {
+                ld.config.max_concurrent = was[0];
+                scheduler.prefill_decode_share = was[1];
+            }
+            const width = @import("prefill_plan.zig").prefillWidth(&ld.xfm.config, 0, ld.config.pinned_prefill_chunk);
+            // Fixed with the load's chunk, from the arch's fact, and narrower than this load's chunk.
+            const beside = ld.config.interleave_prefill_chunk;
+            try testing.expectEqual(@import("sched_policy.zig").interleaveChunkAt(@import("arch/config.zig").interleaveChunk(&ld.config), true, @intCast(width)), beside);
+            try testing.expect(beside != 0 and beside < width);
+            const long = try a.alloc(u32, 6 * width + 97);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            var sv: Served = undefined;
+            try sv.init(ld, dir);
+            defer sv.deinit();
+            const sch = &sv.sch;
+            sch.queue_cap = 4;
+            var loop: scheduler.LoopState = .{};
+            defer loop.active.deinit(sch.allocator);
+            var slots: [4]?*scheduler.Slot = .{ null, null, null, null };
+            defer {
+                scheduler.endPrefilling(sch);
+                for (slots) |s| if (s) |x| sch.complete(x);
+                scheduler.drainSlots(sch, sch.cleanup_queue.items);
+                sch.cleanup_queue.clearRetainingCapacity();
+            }
+            const first = try sch.submit(.{ .model = sv.entry, .prompt_ids = long, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 2 });
+            slots[0] = first;
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            // Nothing decodes: its own width.
+            try testing.expect(scheduler.loopUnit(sch, &loop));
+            try testing.expectEqual(@as(u32, @intCast(width)), first.prefill_computed);
+            const second = try sch.submit(.{ .model = sv.entry, .prompt_ids = long[0..60], .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 3 });
+            slots[1] = second;
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            try testing.expect(scheduler.loopUnit(sch, &loop));
+            try testing.expect(second.state == .decoding);
+            // A stream decodes: the long prefill's next chunk is the interleave width.
+            var rows = first.prefill_computed;
+            var passes: usize = 0;
+            while (first.prefill_computed == rows and passes < 16) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+            try testing.expect(second.joinsTick());
+            try testing.expectEqual(@as(u32, @intCast(beside)), first.prefill_computed - rows);
+            // The stream ends: back to its own width, once a chunk has ended on a restore point's row again.
+            while (second.joinsTick() and passes < 64) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+            var widest: u32 = 0;
+            while (first.prefill != null and passes < 96) : (passes += 1) {
+                rows = first.prefill_computed;
+                _ = scheduler.loopUnit(sch, &loop);
+                widest = @max(widest, first.prefill_computed - rows);
+            }
+            try testing.expectEqual(@as(u32, @intCast(width)), widest);
+            while (first.joinsTick() and passes < 128) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+
+            // A client that leaves its prefill is not kept waiting for the streams' ticks: with a tick owed after
+            // its last chunk, the next pass ends it and no stream moves.
+            const stream = try sch.submit(.{ .model = sv.entry, .prompt_ids = long[0..60], .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 64 });
+            slots[2] = stream;
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            try testing.expect(scheduler.loopUnit(sch, &loop));
+            // Another prompt from its first token on: nothing of it is restored.
+            const other = try a.alloc(u32, 3 * width + 97);
+            defer a.free(other);
+            for (other, 0..) |*t, i| t.* = ids[(i * 11 + 3) % ids.len];
+            const leaver = try sch.submit(.{ .model = sv.entry, .prompt_ids = other, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 2 });
+            slots[3] = leaver;
+            try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
+            while (leaver.prefill_computed == 0 and passes < 160) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+            try testing.expect(leaver.prefill != null and stream.joinsTick() and loop.share.owed(0));
+            const said = stream.completion_tokens;
+            leaver.cancelled.store(true, .release);
+            try testing.expect(scheduler.loopUnit(sch, &loop));
+            try testing.expect(leaver.prefill == null and !leaver.joinsTick());
+            try testing.expectEqual(said, stream.completion_tokens);
+        }
+    }.run);
+}
+
+test "cooler contract: a prefill unit that fails leaves the request before its first unit, its job freed" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const ld = try heldLoad(Q, dir);
+            const scheduler = Served.scheduler;
+            const width = @import("prefill_plan.zig").prefillWidth(&ld.xfm.config, 0, ld.config.pinned_prefill_chunk);
+            const long = try a.alloc(u32, 3 * width + 97);
+            defer a.free(long);
+            for (long, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            var sv: Served = undefined;
+            try sv.init(ld, dir);
+            defer sv.deinit();
+            const sch = &sv.sch;
+            const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = long, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+            defer {
+                scheduler.closePrefill(slot);
+                sch.complete(slot);
+                scheduler.drainSlots(sch, sch.cleanup_queue.items);
+                sch.cleanup_queue.clearRetainingCapacity();
+            }
+            _ = sch.pending.orderedRemove(0);
+            try testing.expectEqual(scheduler.PrefillStep.more, try scheduler.prefillUnit(sch, slot));
+            try testing.expect(slot.prefill.?.job != null and slot.prefill.?.phase == .chunks);
+            // The client leaves between two chunks: the next unit fails, and nothing of the job is left for a retry
+            // to resume over a cache it no longer matches.
+            slot.cancelled.store(true, .release);
+            try testing.expectError(error.Cancelled, scheduler.prefillUnit(sch, slot));
+            try testing.expect(slot.prefill.?.job == null and slot.prefill.?.phase == .restore);
+            try testing.expectEqual(@as(u32, 0), slot.prefill.?.hot_matched);
+        }
+    }.run);
 }
 
 test "cooler contract: a prefill its caller steps forwards one chunk a step, and its Generator says the tokens a whole prefill's does" {
@@ -944,13 +1174,13 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 var more: usize = 0;
                 var at: usize = 0;
                 errdefer std.debug.print("cooler contract: a {d}-token prefill at {d}-row chunks stood at {d} of {d} after {d} steps\n", .{ long.len, job.prefill_chunk, job.pos, job.loop_end, more });
-                while (try job.step() == .more) : (more += 1) {
+                while (try job.step(0) == .more) : (more += 1) {
                     try testing.expect(job.pos > at and job.pos - at <= job.prefill_chunk and job.pos < job.loop_end);
                     at = job.pos;
                 }
                 try testing.expectEqual(job.loop_end, job.pos);
                 try testing.expect(more >= 2);
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step());
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
                 var gen = try job.finish();
                 defer gen.deinit(a);
                 var got: std.ArrayList(u32) = .empty;
@@ -977,7 +1207,7 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 abort_opts.ssm_checkpoint_stride = @intCast(width);
                 var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, abort_opts);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step());
+                try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
                 job.deinit();
                 job.deinit();
                 try ld.xfm.resetCache();
@@ -1002,8 +1232,8 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 try ld.xfm.resetCache();
                 var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long[0..1], 6, .{ .temperature = 0.0 }, &.{}, options);
                 defer job.deinit();
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step());
-                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step());
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
+                try testing.expectEqual(Generator.PrefillJob.Step.done, try job.step(0));
                 var gen = try job.finish();
                 defer gen.deinit(a);
                 var got: std.ArrayList(u32) = .empty;

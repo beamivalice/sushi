@@ -573,6 +573,7 @@ pub const LoadedModel = struct {
         if (self.config) |c| {
             c.pinned_prefill_chunk = 0;
             c.static_prefill_chunk = 0;
+            c.interleave_prefill_chunk = 0;
             @import("static_bill.zig").close(c);
         }
     }

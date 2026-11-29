@@ -13,6 +13,7 @@ const json_schema = @import("json_schema.zig");
 const token_mask = @import("token_mask.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const io_util = @import("io_util.zig");
+const sched_policy = @import("sched_policy.zig");
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtp_mod = @import("mtp.zig");
 const round_cost = @import("round_cost.zig");
@@ -501,6 +502,13 @@ pub const Generator = struct {
     timeout_ns: u64, // 0 = no timeout; measures SILENCE, not total time (see StallClock)
     stall: degenerate.StallClock = .{},
     timer: io_util.Stopwatch,
+    /// The scheduler's epoch as of this request's last tick (`enterEpoch`): it moves whenever the loop ran something
+    /// that is not a request's own decode, and a clock below that spans a move has no sample
+    /// (`sched_policy.EpochClock`). A Generator no loop drives never moves.
+    work_epoch: u64 = 0,
+    /// Set by `enterEpoch` when `work_epoch` advances; cleared after the first tick/observation so an async prefill
+    /// GPU tail left in the command queue never poisons MTP cost/regime/price tables.
+    epoch_moved: bool = false,
     /// The decode pipeline's lookahead, owned here and freed by `deinit` whatever state a failed step left.
     pending: ?Pending = null,
 
@@ -719,7 +727,7 @@ pub const Generator = struct {
     /// tok/s reports, so per-round work OUTSIDE the round stopwatch (token
     /// publish, stop checks, scheduler) must be in the denominator — fewer
     /// rounds is part of a wider shape's win.
-    mtp_regime_clock: ?io_util.Stopwatch = null,
+    mtp_regime_clock: sched_policy.EpochClock = .{},
     /// True while this generator is the ONLY decoding stream. Contention is
     /// strictly one-sided — it only ADDS time — so a busy server simply
     /// stops feeding the kv-term learner rather than teaching it a lie.
@@ -808,8 +816,8 @@ pub const Generator = struct {
     /// Ticks of the current serial block spent warming (the previous round's tail).
     mtp_serial_warm: u32 = 0,
     mtp_serial_giveup_logged: bool = false,
-    /// Inter-tick wall clock feeding the table's serial cell. Null = the next read seeds.
-    mtp_serial_clock: ?io_util.Stopwatch = null,
+    /// Inter-tick wall clock feeding the table's serial cell. Stopped = the next read seeds.
+    mtp_serial_clock: sched_policy.EpochClock = .{},
     pub const dflashBreakEvenAccepted = dflash_policy.dflashBreakEvenAccepted;
     pub const dflashGateShouldDisable = dflash_policy.dflashGateShouldDisable;
 
@@ -1184,22 +1192,10 @@ pub const Generator = struct {
         /// cache commit from them. Null keeps the old drop-everything
         /// behaviour.
         cancelled_checkpoint_sink: ?*CancelledCheckpointSink = null,
-        /// LIVE prefill progress, in tokens actually forwarded so far by THIS
-        /// prefill. Bumped once per chunk (not per token), read off-thread by
-        /// the metrics gauge sampler.
-        ///
-        /// Without it the panel is blind during prefill: `prompt_tokens_total`
-        /// and `prefill_time_seconds` only advance at request COMPLETION, and
-        /// generated tokens only accrue during decode — so a multi-minute
-        /// prefill saturates the GPU while both tiles read 0 / "—". The
-        /// scheduler resets it to 0 when the prefill ends.
-        prefill_progress: ?*std.atomic.Value(u64) = null,
         /// Prompt tokens this prefill has forwarded itself (the restored prefix excluded), kept current per chunk so a
-        /// prefill that fails or is cancelled still reports them.
+        /// prefill that fails or is cancelled still reports them. The scheduler's live gauge sums these per chunk
+        /// over the prefills running (`SlotPrefill.publish`), with each job's `loop_end` as what it will forward.
         prefill_computed: ?*u32 = null,
-        /// Total tokens this prefill will forward (post-cache tail, same scale
-        /// as `prefill_progress`), published once; null on the bypass engines.
-        prefill_expected: ?*std.atomic.Value(u64) = null,
         /// Per-slot live prefill progress (`scheduler.Slot.PrefillProgress`), stored once per chunk and once the final
         /// span is forwarded: absolute prompt tokens processed (the restored prefix included, so it ends at the whole
         /// prompt) and the prefill's forwarding milliseconds so far. Null unless a `return_progress` stream
@@ -1208,33 +1204,17 @@ pub const Generator = struct {
         prefill_progress_ms: ?*std.atomic.Value(u64) = null,
         prefill_wake: ?PrefillWake = null,
 
-        /// Called once per completed prefill chunk boundary (chunk state
-        /// evaluated, allocator cache cleared), except the final one. The
-        /// scheduler runs decode ticks for the streams already decoding at
-        /// this seam, so a long cold prefill stalls them for at most one
-        /// chunk-forward instead of its whole duration. Null = the prefill
-        /// runs atomically (pre-interleave behavior, and the
-        /// SUSHI_PREFILL_INTERLEAVE=0 kill switch).
-        interleave_hook: ?InterleaveHook = null,
         /// SSD-first write-through (qwen4_exp and GLM; see `WriteThroughHook`).
         write_through_hook: ?WriteThroughHook = null,
         /// DeepSeek: a prefill chunk whose decoder tail nothing reads leaves state only. False runs every tail, the
         /// full passes the tests compare against.
         skip_unread_tails: bool = true,
-        /// The per-chunk prefill width, asked at every chunk boundary after that chunk's
-        /// `mlx_clear_cache` and before the interleave tick. Null keeps the admitted width.
-        /// Presence is NOT the arch gate (`serve` installs it process-wide); read `adaptive_chunk_width`.
-        chunk_width_hook: ?ChunkWidthHook = null,
+        /// The owner re-prices the width at chunk boundaries (`PrefillJob.repriceWidth`), so a chunk may run narrower
+        /// than the one before it. NOT the arch gate (`serve` prices process-wide); read `adaptive_chunk_width`.
+        width_priced: bool = false,
         /// Is the per-chunk adaptive width live for this request (`server.adaptivePrefillChunkEnabled`)?
         /// The only thing that may widen `tailMergeMaxFor`'s bound.
         adaptive_chunk_width: bool = false,
-    };
-
-    pub const InterleaveHook = struct {
-        ctx: *anyopaque,
-        call: *const fn (ctx: *anyopaque) void,
-        /// Optional chunk width cap while co-tenant decoders are active (0 = uncapped).
-        chunk_cap: ?*const fn (ctx: *anyopaque) usize = null,
     };
 
     /// Wakes a reader parked on the slot's live prefill progress, once per chunk right after its stores.
@@ -1251,12 +1231,13 @@ pub const Generator = struct {
         call: *const fn (ctx: *anyopaque, abs_kv_pos: usize, cps: []SSMCheckpoint) void,
     };
 
-    /// Returns the width the next chunk should run at (`cur` unchanged = no change).
-    pub const ChunkWidthHook = struct {
+    /// An owner's price of the next chunk's width, asked between two steps (`PrefillJob.repriceWidth`, `confirmWiden`).
+    pub const WidthPricing = struct {
         ctx: *anyopaque,
+        /// The width the next chunk should run at (`cur` unchanged = no change).
         call: *const fn (ctx: *anyopaque, pos: usize, cur: u32, cap: u32, st: *mtp_plan.AdaptiveWidthState) u32,
-        /// Re-price a widen after the interleave tick has allocated for co-tenant slots. A
-        /// step-down needs no confirmation: it is the safe direction.
+        /// Re-prices a widen once the owner has run what it runs between two chunks (other requests' decode ticks
+        /// allocate). A step-down needs no confirmation: it is the safe direction.
         confirm: *const fn (ctx: *anyopaque, pos: usize, want: u32) bool,
     };
 
@@ -1315,6 +1296,10 @@ pub const Generator = struct {
         phase: enum { stepping, prefix_done, finished } = .stepping,
         cur_chunk: usize,
         adapt_state: mtp_plan.AdaptiveWidthState,
+        /// The next chunk's width is up for `repriceWidth`: after a wide start and at every boundary.
+        reprice_due: bool,
+        /// A wider width `repriceWidth` was given, until `confirmWiden`.
+        pending_widen: u32 = 0,
         vision_rows_consumed: usize,
         ssm_checkpoints: std.ArrayList(SSMCheckpoint) = std.ArrayList(SSMCheckpoint).empty,
         ssm_cp_peak: u32 = 0,
@@ -1345,6 +1330,12 @@ pub const Generator = struct {
             eos_token_ids: []const u32,
             options_in: InitOptions,
         ) !PrefillJob {
+            // The restored caches are the job's from the call: one it does not adopt (an exit before the adoption, a
+            // mode the request does not run) is freed here.
+            var mtp_given = options_in.mtp_cache_restored;
+            errdefer if (mtp_given) |*r| r.cache.deinit();
+            var dflash_given = options_in.dflash_ctx_restored;
+            errdefer if (dflash_given) |*d| d.deinit();
             // The logits forward starts at the prompt's last token; there is none to index.
             if (prompt_ids.len == 0) return error.EmptyPrompt;
             // The embedding gather reads past its table for an id outside the vocabulary; the server refuses one at parse.
@@ -1489,6 +1480,7 @@ pub const Generator = struct {
                     // cache-relative, so continuation is self-consistent).
                     std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
                     mtp_cache = restored.cache;
+                    mtp_given = null;
                     mtp_position_base = restored.base;
                     mtp_history_started = true;
                 } else {
@@ -1508,6 +1500,7 @@ pub const Generator = struct {
                 null
             else if (options.dflash_ctx_restored) |restored| blk: {
                 std.debug.assert(restored.absLen() == ssm_cp_offset);
+                dflash_given = null;
                 break :blk restored;
             } else try dflash_mod.DflashCtx.init(allocator, options.dflash.?, ssm_cp_offset);
             errdefer if (dflash_ctx) |*dc| dc.deinit();
@@ -1570,8 +1563,7 @@ pub const Generator = struct {
             // boundary re-asks the same estimator. `cap_adapt` is the widest this arch forwards
             // for this prompt, never wider than `ssm_cp_stride`.
             const adapt_chunked = !(has_vision and !vision_chunked);
-            // The scaled tail-merge bound reads the arch predicate, never `chunk_width_hook != null`
-            // (installed process-wide).
+            // The scaled tail-merge bound reads the arch predicate, never `width_priced` (priced process-wide).
             const width_is_adaptive = adapt_chunked and options.adaptive_chunk_width;
             const bounds = @import("bills.zig").chunkBoundsOf(&xfm.config);
             const cap_adapt: u32 = if (!adapt_chunked) 0 else @intCast(@min(prefill_plan.effectivePrefillChunk(
@@ -1589,6 +1581,7 @@ pub const Generator = struct {
             const cp_thin: trunk.ThinPolicy =
                 if (xfm.config.longCtxGated() or arch_request != null) .min_span_recency else .oldest;
             var cur_chunk: usize = default_chunk;
+            var reprice_due = false;
 
             if (prompt_ids.len > 1) {
                 final_start = loop_end;
@@ -1603,15 +1596,11 @@ pub const Generator = struct {
                     cur_chunk = start_chunk;
                     adapt_state.width_min = @intCast(start_chunk);
                     adapt_state.width_max = @intCast(start_chunk);
-                    if (options.chunk_width_hook) |hk| {
-                        adapt_state.room = try chunkRoom(xfm, &ctx, &xfm.config, ssm_cp_offset);
-                        const w = hk.call(hk.ctx, ssm_cp_offset, @intCast(cur_chunk), cap_adapt, &adapt_state);
-                        if (w != 0 and w < cur_chunk) mtp_plan.commitAdaptiveWidth(&cur_chunk, &adapt_state, w);
-                    }
+                    reprice_due = options.width_priced;
                 }
-
-                if (options.prefill_expected) |e| e.store(@intCast(loop_end), .monotonic);
             }
+            if (mtp_given) |*r| r.cache.deinit();
+            if (dflash_given) |*d| d.deinit();
             // Clear consumed handles so `self.options` holds no stale moved values.
             options.mtp_cache_restored = null;
             options.dflash_ctx_restored = null;
@@ -1650,6 +1639,7 @@ pub const Generator = struct {
                 .final_start = final_start,
                 .cur_chunk = cur_chunk,
                 .adapt_state = adapt_state,
+                .reprice_due = reprice_due,
                 .vision_rows_consumed = options.vision_rows_before,
                 .mtp_cache = mtp_cache,
                 .mtp_position_base = mtp_position_base,
@@ -1663,57 +1653,89 @@ pub const Generator = struct {
             };
         }
 
-        /// Forwards the next chunk of the prefix. `.done` once the prefix is in and its end point is taken.
-        pub fn step(self: *PrefillJob) !Step {
+        /// Forwards the next chunk of the prefix, at most `cap` rows of it (0 = its own width: the load's width beside
+        /// a decoding request, `ModelConfig.interleave_prefill_chunk`). `.done` once the prefix is in and its end
+        /// point is taken.
+        pub fn step(self: *PrefillJob, cap: usize) !Step {
             std.debug.assert(self.phase != .finished);
             if (self.phase == .prefix_done) return .done;
+            try self.checkCancelled();
             if (self.prompt_ids.len == 1) {
                 self.phase = .prefix_done;
                 return .done;
             }
             if (self.pos < self.loop_end) {
-                try self.forwardChunk();
+                try self.forwardChunk(cap);
                 if (self.pos < self.loop_end) return .more;
+                try self.checkCancelled();
             }
             try self.closePrefix();
             self.phase = .prefix_done;
             return .done;
         }
 
-        fn forwardChunk(self: *PrefillJob) !void {
+        /// Abandoned-request abort: the client disconnected and the conn thread flagged the slot.
+        /// Salvages forwarded progress and captured SSM checkpoints when chunks have already run (`pos > 0`).
+        fn checkCancelled(self: *PrefillJob) error{Cancelled}!void {
+            const cf = self.options.cancel_flag orelse return;
+            if (!cf.load(.acquire)) return;
+            if (self.pos > 0) {
+                if (self.options.cancelled_checkpoint_sink) |sink| {
+                    sink.forwarded = self.ssm_cp_offset + self.pos;
+                    if (self.ssm_checkpoints.items.len > 0) {
+                        if (self.ctx.ssm_entries) |ents| {
+                            prefix_arch.aux.commitQsaHistoryToLatest(self.ssm_checkpoints.items, ents, self.xfm.s) catch {};
+                        }
+                        if (self.ssm_checkpoints.toOwnedSlice(self.allocator)) |owned| {
+                            sink.checkpoints = owned;
+                            sink.alloc = self.allocator;
+                        } else |_| {}
+                    }
+                }
+            }
+            return error.Cancelled;
+        }
+
+        /// Steps the prefix has left at its width, or at `cap` where that is narrower (0 = none): its chunks, one
+        /// while it is not `.done`.
+        pub fn stepsLeft(self: *const PrefillJob, cap: usize) u32 {
+            if (self.phase != .stepping) return 0;
+            const rows = self.loop_end -| self.pos;
+            const width = @max(if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk, 1);
+            return @intCast(@max(1, std.math.divCeil(usize, rows, width) catch 1));
+        }
+
+        /// Prices the next chunk's width where one is due: after a wide start, and at each boundary of a prefill
+        /// whose owner prices (`InitOptions.width_priced`). The owner calls it right before the next step, once
+        /// whatever it runs between two chunks has allocated. A narrower width is taken at once; a wider one waits
+        /// for `confirmWiden`, which follows.
+        pub fn repriceWidth(self: *PrefillJob, pricing: WidthPricing) !void {
+            if (!self.reprice_due) return;
+            self.reprice_due = false;
+            const at = self.ssm_cp_offset + self.pos;
+            self.adapt_state.room = try chunkRoom(self.xfm, &self.ctx, &self.xfm.config, at);
+            const w = pricing.call(pricing.ctx, at, @intCast(self.cur_chunk), self.cap_adapt, &self.adapt_state);
+            if (w == 0 or w == self.cur_chunk) return;
+            // The first chunk starts at the arch's widest: nothing wider is priced for it.
+            if (w < self.cur_chunk) mtp_plan.commitAdaptiveWidth(&self.cur_chunk, &self.adapt_state, w) else if (self.pos > 0) self.pending_widen = w;
+        }
+
+        pub fn confirmWiden(self: *PrefillJob, pricing: WidthPricing) void {
+            const want = self.pending_widen;
+            if (want == 0) return;
+            self.pending_widen = 0;
+            if (pricing.confirm(pricing.ctx, self.ssm_cp_offset + self.pos, want)) {
+                mtp_plan.commitAdaptiveWidth(&self.cur_chunk, &self.adapt_state, want);
+            } else {
+                self.adapt_state.supporting = 0;
+            }
+        }
+
+        fn forwardChunk(self: *PrefillJob, cap: usize) !void {
             const allocator = self.allocator;
             const xfm = self.xfm;
             const options = &self.options;
             const ctx = &self.ctx;
-            // Abandoned-request abort: the client disconnected and the
-            // conn thread flagged the slot. Bail before the next chunk —
-            // the KV built so far is freed with the slot.
-            if (options.cancel_flag) |cf| {
-                if (cf.load(.acquire)) {
-                    // Salvage the chunk loop's progress: `forwarded` is
-                    // the authoritative length (cache.step only advances
-                    // when init completes), the stride checkpoints ride
-                    // for hybrid restore (they die with the failed
-                    // construction otherwise). toOwnedSlice empties the
-                    // local list so the errdefer frees nothing (on OOM
-                    // the items stay and the errdefer cleans up — the
-                    // sink keeps the length, the commit declines the
-                    // checkpoints only).
-                    if (options.cancelled_checkpoint_sink) |sink| {
-                        sink.forwarded = self.ssm_cp_offset + self.pos;
-                        if (self.ssm_checkpoints.items.len > 0) {
-                            if (ctx.ssm_entries) |ents| {
-                                prefix_arch.aux.commitQsaHistoryToLatest(self.ssm_checkpoints.items, ents, xfm.s) catch {};
-                            }
-                            if (self.ssm_checkpoints.toOwnedSlice(allocator)) |owned| {
-                                sink.checkpoints = owned;
-                                sink.alloc = allocator;
-                            } else |_| {}
-                        }
-                    }
-                    return error.Cancelled;
-                }
-            }
             // An MLX failure in a previous chunk latched instead of killing the process (#353);
             // abandon this request, keep the server. No checkpoint salvage: the state failed.
             try mlx.checkError();
@@ -1734,8 +1756,7 @@ pub const Generator = struct {
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const interleave_cap = if (options.interleave_hook) |hk| (if (hk.chunk_cap) |f| f(hk.ctx) else 0) else 0;
-            const step_chunk = if (interleave_cap > 0) @min(self.cur_chunk, interleave_cap) else self.cur_chunk;
+            const step_chunk = if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk;
             const end = if (self.arch_request != null)
                 prefix_arch.requestChunkEnd(self.pos, self.loop_end, step_chunk, self.ssm_cp_stride, self.ssm_cp_offset, self.width_is_adaptive)
             else
@@ -1749,8 +1770,8 @@ pub const Generator = struct {
                     self.prompt_ids.len;
                 ctx.ahead_ids = self.ids_i32[end..ahead_end];
                 ctx.prefill_rest = self.prompt_ids.len - end;
-                // A narrower width can follow the hook's step-down at this boundary, never below the ladder's floor.
-                const floor: usize = if (self.adapt_chunked and options.chunk_width_hook != null) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
+                // A narrower width can follow the owner's step-down at this boundary, never below the ladder's floor.
+                const floor: usize = if (self.adapt_chunked and options.width_priced) @min(self.cap_adapt, prefill_plan.PREFILL_CHUNK_FLOOR) else std.math.maxInt(usize);
                 ctx.ahead_min_rows = if (options.skip_unread_tails and end < self.loop_end) @min(ahead_end - end, floor) else 0;
                 ctx.holds_point = self.want_ssm_cp and self.cp_grid > 0 and (end + self.ssm_cp_offset) % self.cp_grid == 0;
             }
@@ -1912,7 +1933,6 @@ pub const Generator = struct {
             self.n_chunks += 1;
             // Publish progress once per chunk — same cadence discipline as
             // the live-token gauge (once per decode tick), never per token.
-            if (options.prefill_progress) |p| p.store(@intCast(self.pos), .monotonic);
             if (options.prefill_computed) |c| c.* = @intCast(self.pos);
             if (options.prefill_progress_abs) |p| p.store(@intCast(self.pos + self.ssm_cp_offset), .monotonic);
             if (options.prefill_progress_ms) |p| p.store(self.prefill_sw.read() / std.time.ns_per_ms, .monotonic);
@@ -1921,42 +1941,8 @@ pub const Generator = struct {
             if (options.write_through_hook) |wt| {
                 wt.call(wt.ctx, self.pos + self.ssm_cp_offset, self.ssm_checkpoints.items);
             }
-            // The next chunk's width, re-priced at this boundary: after the `mlx_clear_cache`
-            // (steady state) and before the interleave tick (a co-tenant's decode is not this
-            // prefill's pressure). A step-down commits here; a widen is re-priced after the tick.
-            var pending_widen: u32 = 0;
-            var widen_confirm: ?*const fn (*anyopaque, usize, u32) bool = null;
-            var widen_ctx: ?*anyopaque = null;
-            if (self.adapt_chunked and self.pos < self.loop_end) {
-                if (options.chunk_width_hook) |hk| {
-                    self.adapt_state.room = try chunkRoom(xfm, ctx, &xfm.config, self.ssm_cp_offset + self.pos);
-                    const next_w = hk.call(hk.ctx, self.ssm_cp_offset + self.pos, @intCast(self.cur_chunk), self.cap_adapt, &self.adapt_state);
-                    if (next_w != 0 and next_w != self.cur_chunk) {
-                        if (next_w < self.cur_chunk) {
-                            mtp_plan.commitAdaptiveWidth(&self.cur_chunk, &self.adapt_state, next_w);
-                        } else {
-                            pending_widen = next_w;
-                            widen_confirm = hk.confirm;
-                            widen_ctx = hk.ctx;
-                        }
-                    }
-                }
-            }
-            // Yield to the scheduler between chunks — never after the
-            // last (the post-prefill decode tick covers that boundary).
-            if (self.pos < self.loop_end) {
-                if (options.interleave_hook) |hk| hk.call(hk.ctx);
-            }
-            // The tick allocated for co-tenant slots; re-price the widen against what is left.
-            if (pending_widen != 0) {
-                if (widen_confirm) |cf| {
-                    if (cf(widen_ctx.?, self.ssm_cp_offset + self.pos, pending_widen)) {
-                        mtp_plan.commitAdaptiveWidth(&self.cur_chunk, &self.adapt_state, pending_widen);
-                    } else {
-                        self.adapt_state.supporting = 0;
-                    }
-                }
-            }
+            // The next chunk's width is priced at this boundary, after the `mlx_clear_cache` (steady state).
+            self.reprice_due = options.width_priced and self.adapt_chunked and self.pos < self.loop_end;
         }
 
         fn closePrefix(self: *PrefillJob) !void {
@@ -2476,9 +2462,33 @@ pub const Generator = struct {
         eos_token_ids: []const u32,
         options_in: InitOptions,
     ) !Generator {
-        var job = try PrefillJob.init(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling_in, eos_token_ids, options_in);
+        return initPricingWidth(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling_in, eos_token_ids, options_in, null);
+    }
+
+    /// A whole prefill whose every chunk's width `pricing` prices, as the scheduler's loop does between two steps.
+    pub fn initPricingWidth(
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        xfm: *Trunk,
+        tok: *const Tokenizer,
+        prompt_ids: []const u32,
+        max_tokens: u32,
+        sampling_in: sampler.SamplingParams,
+        eos_token_ids: []const u32,
+        options_in: InitOptions,
+        pricing: ?WidthPricing,
+    ) !Generator {
+        var options = options_in;
+        options.width_priced = pricing != null;
+        var job = try PrefillJob.init(io, allocator, xfm, tok, prompt_ids, max_tokens, sampling_in, eos_token_ids, options);
         defer job.deinit();
-        while (try job.step() == .more) {}
+        while (true) {
+            if (pricing) |p| {
+                try job.repriceWidth(p);
+                job.confirmWiden(p);
+            }
+            if (try job.step(0) == .done) break;
+        }
         return job.finish();
     }
 
@@ -3224,6 +3234,16 @@ pub const Generator = struct {
     pub const mtpSerialMayResume = mtp_round.mtpSerialMayResume;
     pub const mtpSerialOneToken = mtp_round.mtpSerialOneToken;
     pub const mtpSerialTick = mtp_round.mtpSerialTick;
+    /// The scheduler's tick names its epoch: after a move, the last round's width and the serial block's warm-up
+    /// are another interval's, as the clocks' open laps are.
+    pub fn enterEpoch(self: *Generator, epoch: u64) void {
+        if (self.work_epoch == epoch) return;
+        self.work_epoch = epoch;
+        self.epoch_moved = true;
+        self.spec_round_prev_width = null;
+        self.mtp_serial_warm = 0;
+    }
+
     pub const mtpSerialWallMs = mtp_round.mtpSerialWallMs;
     pub const mtpStopPrefix = mtp_round.mtpStopPrefix;
     pub const nextMtp = mtp_round.nextMtp;
@@ -3240,8 +3260,6 @@ pub const Generator = struct {
     // tick the second. The head's committed history does not grow across a serial block
     // (a content gap that costs acceptance for a while); M-RoPE turns never come back.
 
-    pub const invalidateRoundClock = mtp_policy.invalidateRoundClock;
-    pub const invalidateSerialClock = mtp_policy.invalidateSerialClock;
     pub const mtpAdaptiveArchEligible = mtp_policy.mtpAdaptiveArchEligible;
     pub const mtpAdaptiveBucket = mtp_policy.mtpAdaptiveBucket;
     pub const mtpAdaptiveBucketOf = mtp_policy.mtpAdaptiveBucketOf;
@@ -4633,4 +4651,39 @@ test "specTotals: a DFlash2 request reports the ticks it ran without a draft as 
     g.dflash_plain = .{ .ticks = 3 };
     try testing.expectEqual(Generator.SpecMode.dflash, g.specMode());
     try testing.expectEqual(spec_stats.Totals{ .rounds = 6, .drafted = 24, .accepted = 9, .plain = 3 }, g.specTotals());
+}
+
+test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == loop_end with salvage" {
+    var cancel = std.atomic.Value(bool).init(true);
+    var sink: Generator.CancelledCheckpointSink = .{};
+    defer sink.deinit();
+
+    // 1-token prompt: step must return error.Cancelled before setting prefix_done (and salvage nothing since pos == 0).
+    var job1: Generator.PrefillJob = undefined;
+    job1.allocator = testing.allocator;
+    job1.phase = .stepping;
+    job1.prompt_ids = &.{42};
+    job1.loop_end = 0;
+    job1.pos = 0;
+    job1.ssm_cp_offset = 10;
+    job1.ssm_checkpoints = .empty;
+    job1.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
+    try testing.expectError(error.Cancelled, job1.step(0));
+    try testing.expectEqual(@as(usize, 0), sink.forwarded);
+
+    // pos == loop_end after chunks forwarded: step must abort before closePrefix and salvage forwarded progress.
+    var job2: Generator.PrefillJob = undefined;
+    job2.allocator = testing.allocator;
+    job2.phase = .stepping;
+    job2.prompt_ids = &.{ 1, 2, 3 };
+    job2.loop_end = 2;
+    job2.pos = 2;
+    job2.ssm_cp_offset = 10;
+    job2.want_ssm_cp = false;
+    job2.adapt_state = .{ .width_min = 1, .width_max = 1 };
+    job2.ssm_checkpoints = .empty;
+    job2.ctx = .{ .cache = undefined, .moe_seq_offset = undefined, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    job2.options = .{ .cancel_flag = &cancel, .cancelled_checkpoint_sink = &sink };
+    try testing.expectError(error.Cancelled, job2.step(0));
+    try testing.expectEqual(@as(usize, 12), sink.forwarded);
 }

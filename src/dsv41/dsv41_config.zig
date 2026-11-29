@@ -387,6 +387,11 @@ pub fn prefillWidthFor(chip: []const u8) u32 {
     return 8192;
 }
 
+/// The widest prefill chunk beside a decoding request (`arch_config.Facts.interleave_chunk`). A chunk costs a fixed
+/// part (every routed expert is read, whatever the rows) plus its rows, so a narrower one loses prefill throughput for
+/// a pause that stays long (dsv41-arch.md, "Interleave width").
+pub const interleave_chunk: u32 = 2048;
+
 /// The widest chunk the load's own kernel warm runs (`dsv41_serving.warmAll`); the served warm (`cooler_warm`) runs a
 /// request's widest rung.
 pub const warm_width: u32 = 2048;
