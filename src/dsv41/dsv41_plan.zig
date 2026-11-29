@@ -54,6 +54,8 @@ pub fn joinedRows(config: *const model.ModelConfig) usize {
 }
 
 pub const SampleState = @import("dsv41_sample_plan.zig").State;
+const arena_host = plan.arena_host;
+pub const ArenaHost = arena_host.ArenaHost;
 
 pub const Plans = struct {
     gpa: std.mem.Allocator,
@@ -67,21 +69,10 @@ pub const Plans = struct {
     region_rows: usize = 0,
     wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
     sample: SampleState = .{},
-    has_arena: bool = false,
-    alias_engine: ?*expert_stream.Engine = null,
-    keep_g: ?u64 = null,
-    alias_bytes: u64 = 0,
+    host: ArenaHost = .{},
 
     pub fn deinit(p: *Plans) void {
-        if (p.alias_engine) |eng| {
-            eng.releaseAliasedLayers();
-            core.arenaUnbindTail();
-            p.alias_engine = null;
-        }
-        if (p.has_arena) {
-            core.arenaRelease() catch {};
-            p.has_arena = false;
-        }
+        p.host.deinit();
         p.sample.deinit();
         p.wide_cache.deinit(p.gpa);
     }
@@ -91,28 +82,15 @@ pub const Plans = struct {
     }
 
     pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
-        const n = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-        const w = plan.region.withWideHeadroom(wide_need.max(p.encode), p.alignment);
-        var l: plan.region.Layout = .{
-            .g = @max(n.scratch, w.scratch),
-            .h = @max(n.host, w.host),
-            .replicas = 2,
-            .alignment = p.alignment,
-            .guard = p.guard,
-        };
-        if (p.keep_g) |keep| {
-            l.keep = keep;
-            l.g = @max(l.g, keep + p.alias_bytes);
-        }
-        return l;
+        return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
     }
 
     pub fn acquireAliasLease(p: *const Plans) !void {
-        if (p.alias_engine) |eng| try eng.acquireAliasLease();
+        try p.host.acquireAliasLease();
     }
 
     pub fn releaseAliasLease(p: *const Plans) !void {
-        if (p.alias_engine) |eng| try eng.releaseAliasLease();
+        try p.host.releaseAliasLease();
     }
 };
 
@@ -764,21 +742,15 @@ pub fn makeArena(m: *Model, p: *Plans) !void {
     return makeArenaWithBorrow(m, p, null);
 }
 
-pub const BorrowMode = enum { all_from_borrow, within_wide };
+pub const BorrowMode = arena_host.BorrowMode;
 
 /// Test hook: allow `planBuild` to alias decoder slabs even on a resident load so tiny-fixture tests can
 /// exercise lent-route late-compile contracts without artificially forcing SSD streaming.
 pub var force_alias_for_test: bool = false;
 
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
-/// A resident load holds every routed expert in RAM ("routes read no SSD") and already fits the full wide arena
-/// inside its static-bill budget (`openLedger`); aliasing a resident layer's slabs into the wide arena tail forces
-/// SSD reads on wide prefill and a ~300 ms synchronous SSD refill on every request's first decode tick.
 pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
-    const eng = engine orelse return null;
-    if (!eng.plan.resident) return eng;
-    if (comptime @import("builtin").is_test) if (force_alias_for_test) return eng;
-    return null;
+    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, force_alias_for_test);
 }
 
 pub fn makeArenaWithBorrow(m: *Model, p: *Plans, engine: ?*expert_stream.Engine) !void {
@@ -793,48 +765,7 @@ pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.E
     if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
     if (m.ids_fixed == null) try m.makeIdsBlock();
     if (p.sample.planned) try @import("dsv41_sample_plan.zig").makeTokens(m, &p.sample);
-    p.keep_g = null;
-    p.alias_bytes = 0;
-    p.alias_engine = null;
-    if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
-        const base_l = p.layout();
-        const narrow_g = plan.region.withNarrowHeadroom(p.narrow, p.alignment).scratch;
-        const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
-        const h_bytes = base_l.h * base_l.replicas;
-        const tail_off = std.mem.alignForward(u64, h_bytes + narrow_g, page);
-        const keep = tail_off - h_bytes;
-        const budget: ?u64 = switch (mode) {
-            .all_from_borrow => null,
-            .within_wide => base_l.g -| keep,
-        };
-        const ap = eng.aliasPlan(eng.borrow_from, budget);
-        if (ap.total_bytes > 0) {
-            p.keep_g = keep;
-            p.alias_bytes = ap.total_bytes;
-            errdefer {
-                p.keep_g = null;
-                p.alias_bytes = 0;
-            }
-            try core.arenaFor(p.layout());
-            p.has_arena = true;
-            const tail = core.arenaBindTail() catch |e| {
-                core.arenaRelease() catch {};
-                p.has_arena = false;
-                return e;
-            };
-            const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
-                eng.releaseAliasedLayers();
-                core.arenaUnbindTail();
-                core.arenaRelease() catch {};
-                p.has_arena = false;
-                return e;
-            };
-            if (installed > 0) p.alias_engine = eng else core.arenaUnbindTail();
-            return;
-        }
-    };
-    try core.arenaFor(p.layout());
-    p.has_arena = true;
+    try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }
 
 /// Executes a narrow `extendVision` (1..DECODE_ROWS_MAX rows) on the static arena (or delegates to `wide`).
@@ -844,26 +775,19 @@ pub fn run(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.VisionR
         return dsv41_model.extendVision(m, ids, eff_want, dsv41_model.SPAN, vision);
     };
     if (ids.len > exl3.kernels.DECODE_ROWS_MAX) return wide(m, ids, eff_want, vision);
-    try p.releaseAliasLease();
     const dh = m.defer_head;
     const armed = m.arm(.step);
     defer armed.end();
     m.defer_head = dh;
-    try core.beginNarrow();
-    const scope: ?GemmScope = if (ids.len > 1) GemmScope.begin() catch |e| {
-        core.abortNarrow();
-        return e;
-    } else null;
-    const logits = dsv41_model.extendVision(m, ids, eff_want, dsv41_model.SPAN, vision) catch |e| {
-        if (scope) |sc| sc.end();
-        core.abortNarrow();
-        return e;
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    const logits = blk: {
+        const scope: ?GemmScope = if (ids.len > 1) try GemmScope.begin() else null;
+        defer if (scope) |sc| sc.end();
+        break :blk try dsv41_model.extendVision(m, ids, eff_want, dsv41_model.SPAN, vision);
     };
-    if (scope) |sc| sc.end();
-    core.endNarrow() catch |e| {
-        _ = mlx.mlx_array_free(logits);
-        return e;
-    };
+    errdefer _ = mlx.mlx_array_free(logits);
+    try narrow.finish();
     return logits;
 }
 
@@ -880,23 +804,15 @@ pub fn wideAhead(m: *Model, ids: []const u32, want: Want, vision: ?dsv41_model.V
     defer m.route_spec = spec_was;
     m.route_spec = false;
     const p = m.plans orelse return dsv41_model.extendAhead(m, ids, want, dsv41_model.SPAN, vision, ahead);
-    try p.acquireAliasLease();
-    {
-        errdefer p.releaseAliasLease() catch {};
-        try core.beginWide();
-    }
-    const scope = GemmScope.begin() catch |e| {
-        core.abortWide();
-        return e;
+    var wide_guard = try p.host.beginWide();
+    defer wide_guard.deinit();
+    const logits = blk: {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        break :blk try dsv41_model.extendAhead(m, ids, want, dsv41_model.SPAN, vision, ahead);
     };
-    const logits = dsv41_model.extendAhead(m, ids, want, dsv41_model.SPAN, vision, ahead) catch |e| {
-        scope.end();
-        core.abortWide();
-        return e;
-    };
-    scope.end();
     errdefer _ = mlx.mlx_array_free(logits);
-    try core.endWide();
+    try wide_guard.finish();
     return logits;
 }
 
@@ -907,28 +823,18 @@ pub fn wideState(m: *Model, ids: []const u32, vision: ?dsv41_model.VisionRows, a
     defer m.route_spec = spec_was;
     m.route_spec = false;
     const p = m.plans orelse return dsv41_model.extendState(m, ids, dsv41_model.SPAN, vision, ahead);
-    try p.acquireAliasLease();
+    var wide_guard = try p.host.beginWide();
+    defer wide_guard.deinit();
     {
-        errdefer p.releaseAliasLease() catch {};
-        try core.beginWide();
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        dsv41_model.extendState(m, ids, dsv41_model.SPAN, vision, ahead) catch |e| {
+            dsv41_model.pipeDrain(m) catch {};
+            return e;
+        };
+        try dsv41_model.pipeDrain(m);
     }
-    const scope = GemmScope.begin() catch |e| {
-        core.abortWide();
-        return e;
-    };
-    dsv41_model.extendState(m, ids, dsv41_model.SPAN, vision, ahead) catch |e| {
-        dsv41_model.pipeDrain(m) catch {};
-        scope.end();
-        core.abortWide();
-        return e;
-    };
-    dsv41_model.pipeDrain(m) catch |e| {
-        scope.end();
-        core.abortWide();
-        return e;
-    };
-    scope.end();
-    try core.endWide();
+    try wide_guard.finish();
 }
 
 pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
@@ -941,22 +847,15 @@ pub fn runVerify(m: *Model, ids: []const u32) !mlx.mlx_array {
         defer w.end();
         return dsv41_model.verify(m, ids);
     }
-    try p.releaseAliasLease();
-    try core.beginNarrow();
-    const scope = GemmScope.begin() catch |e| {
-        core.abortNarrow();
-        return e;
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    const logits = blk: {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        break :blk try dsv41_model.verify(m, ids);
     };
-    const logits = dsv41_model.verify(m, ids) catch |e| {
-        scope.end();
-        core.abortNarrow();
-        return e;
-    };
-    scope.end();
-    core.endNarrow() catch |e| {
-        _ = mlx.mlx_array_free(logits);
-        return e;
-    };
+    errdefer _ = mlx.mlx_array_free(logits);
+    try narrow.finish();
     return logits;
 }
 
@@ -971,27 +870,19 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
         defer w.end();
         return dsv41_model.finishVerify(m, accepted);
     }
-    try p.releaseAliasLease();
-    try core.beginNarrow();
-    dsv41_model.finishVerify(m, accepted) catch |e| {
-        core.abortNarrow();
-        return e;
-    };
-    try core.endNarrow();
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    try dsv41_model.finishVerify(m, accepted);
+    try narrow.finish();
 }
 
 pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@import("../round_meter.zig").RoundMeter) !dsv41_model.Draft {
     const p = m.plans orelse return dsv41_model.draftMeasured(m, t1, heads_wanted, limit, meter);
-    try p.releaseAliasLease();
-    try core.beginNarrow();
-    var drafted = dsv41_model.draftMeasured(m, t1, heads_wanted, limit, meter) catch |e| {
-        core.abortNarrow();
-        return e;
-    };
-    core.endNarrow() catch |e| {
-        drafted.deinit();
-        return e;
-    };
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    var drafted = try dsv41_model.draftMeasured(m, t1, heads_wanted, limit, meter);
+    errdefer drafted.deinit();
+    try narrow.finish();
     return drafted;
 }
 
@@ -1002,37 +893,25 @@ pub fn runJoined(m: *Model, segs: []const dsv41_model.Seg, lazy_head: bool, out_
     const armed = m.arm(.rows);
     defer armed.end();
     armed.lazyHead(lazy_head);
-    try p.releaseAliasLease();
-    try core.beginNarrow();
-    const scope = GemmScope.begin() catch |e| {
-        core.abortNarrow();
-        return e;
-    };
-    const joined = dsv41_model.extendRows(m, segs) catch |e| {
-        scope.end();
-        core.abortNarrow();
-        return e;
-    };
-    const s = dsv41_model.stateStream(m);
-    var start: usize = 0;
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
     var wrote: usize = 0;
-    for (segs, 0..) |sg, i| {
-        out_views[i] = store_mod.writeGroupBlock(&sg.request.logits_fixed, &sg.request.logits_turn, joined, @intCast(start), @intCast(start + sg.ids.len), m.logits_rows, s) catch |e| {
-            for (out_views[0..wrote]) |v| _ = mlx.mlx_array_free(v);
-            @memset(out_views[0..segs.len], .{ .ctx = null });
-            _ = mlx.mlx_array_free(joined);
-            scope.end();
-            core.abortNarrow();
-            return e;
-        };
-        wrote += 1;
-        start += sg.ids.len;
-    }
-    _ = mlx.mlx_array_free(joined);
-    scope.end();
-    core.endNarrow() catch |e| {
-        for (out_views[0..segs.len]) |v| _ = mlx.mlx_array_free(v);
+    errdefer {
+        for (out_views[0..wrote]) |v| _ = mlx.mlx_array_free(v);
         @memset(out_views[0..segs.len], .{ .ctx = null });
-        return e;
-    };
+    }
+    {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        const joined = try dsv41_model.extendRows(m, segs);
+        defer _ = mlx.mlx_array_free(joined);
+        const s = dsv41_model.stateStream(m);
+        var start: usize = 0;
+        for (segs, 0..) |sg, i| {
+            out_views[i] = try store_mod.writeGroupBlock(&sg.request.logits_fixed, &sg.request.logits_turn, joined, @intCast(start), @intCast(start + sg.ids.len), m.logits_rows, s);
+            wrote += 1;
+            start += sg.ids.len;
+        }
+    }
+    try narrow.finish();
 }

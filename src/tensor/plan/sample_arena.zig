@@ -1,0 +1,488 @@
+//! Shared D97 static-arena sample execution and dry-probe envelope measurement (`dsv41`, `hy4flash`, `qwen4`).
+//!
+//! All served narrow draws enter through `ArenaHost.beginNarrow()`, guaranteeing any held wide-arena tail alias
+//! lease is released before a narrow sample execution starts. Per-architecture probing/ring-layout knobs are
+//! expressed as explicit comptime `TokenConfig` fields (`probe_grammar_off`, `flat_logits`, `settle_bf16`, `log_tag`)
+//! rather than drifting copy-paste.
+const std = @import("std");
+const mlx = @import("../../mlx.zig");
+const core = @import("../core.zig");
+const mlx_pages = @import("../../mlx_pages.zig");
+const log = @import("../../log.zig");
+const sampler = @import("../../sampler.zig");
+const sampler_draw = @import("../../sampler_draw.zig");
+const load_clock = @import("../../load_clock.zig");
+const plan = @import("plan_api.zig");
+const plan_trace = @import("plan_trace.zig");
+const arena_host = @import("arena_host.zig");
+
+const ArenaHost = arena_host.ArenaHost;
+const Mix = sampler.Mix;
+const Arr = mlx.mlx_array;
+
+pub const token_slots = 32;
+
+/// Reserved-token mask borrowed from the load (`Trunk.suppress_mask`).
+pub const Masks = struct {
+    suppress: ?Arr = null,
+};
+
+/// Explicit per-architecture behavior knobs for sample ring layout and envelope probing.
+pub const TokenConfig = struct {
+    /// When true (Hy4), `envelopeMixes` probes both `grammar = false` and `grammar = true`; when false (DS41, Qwen4),
+    /// probes worst-case `grammar = true` only.
+    probe_grammar_off: bool = false,
+    /// When true (Qwen4), `logits_fixed[0]` is a flat `[cap * vocab, 1]` ring; when false (DS41, Hy4), `[cap, vocab]`.
+    flat_logits: bool = false,
+    /// When true (Qwen4), settle `.bfloat16` sampler draw kernels in addition to `.float32`.
+    settle_bf16: bool = false,
+    /// Diagnostic prefix for log lines (e.g. `"[dsv41-plan]"`, `"[plan]"`, `"[qwen4-plan]"`).
+    log_tag: []const u8 = "[plan]",
+};
+
+/// What a load's samples hold beside its forwards' plans (`Plans.sample`).
+pub const State = struct {
+    planned: bool = false,
+    masks: Masks = .{},
+    tokens: [token_slots]?Arr = @splat(null),
+    turn: usize = 0,
+    narrow: ArenaHost.NarrowGuard = .{},
+    wide: ?core.Wide = null,
+    rows_max: u8 = 0,
+    draws: u64 = 0,
+
+    pub fn deinit(st: *State) void {
+        freeTokens(&st.tokens);
+    }
+};
+
+pub fn freeTokens(tokens: *[token_slots]?Arr) void {
+    for (tokens) |*b| if (b.*) |a| {
+        _ = mlx.mlx_array_free(a);
+        b.* = null;
+    };
+}
+
+/// Begins a planned sample execution on the narrow arena (releasing any held wide-arena tail lease via `host`),
+/// or opens a pool `widePhase` when `mix.rows` exceeds the planned verify width.
+pub fn begin(st: *State, host: *const ArenaHost, s: mlx.mlx_stream, mix: Mix) !bool {
+    if (!st.planned) return false;
+    try remakeTokens(st, s);
+    if (mix.rows > @max(st.rows_max, 1)) {
+        st.wide = core.widePhase();
+        return true;
+    }
+    st.narrow = try host.beginNarrow();
+    st.draws += 1;
+    return true;
+}
+
+fn endWide(st: *State) bool {
+    const w = st.wide orelse return false;
+    w.end();
+    st.wide = null;
+    return true;
+}
+
+/// Ends the active sample execution.
+pub fn end(st: *State) !void {
+    if (endWide(st)) return;
+    try st.narrow.finish();
+}
+
+/// Aborts the active sample execution on error.
+pub fn fail(st: *State) void {
+    if (endWide(st)) return;
+    st.narrow.deinit();
+}
+
+/// Keeps a lazy sampled token `lazy` (owned) in the fixed token ring and ends the sample execution.
+pub fn token(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
+    if (endWide(st)) return lazy;
+    const view = kept(st, s, lazy) catch |e| {
+        fail(st);
+        return e;
+    };
+    errdefer _ = mlx.mlx_array_free(view);
+    try end(st);
+    return view;
+}
+
+/// Writes a forced token `id` in place into a sole token ring slot without touching the closed pool.
+pub fn forced(st: *State, s: mlx.mlx_stream, id: u32) !?Arr {
+    if (!st.planned) return null;
+    try remakeTokens(st, s);
+    const turn = try freeToken(st);
+    const host = std.mem.bytesAsSlice(u32, try mlx.engine.hostWritable(st.tokens[turn].?));
+    host[0] = id;
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_reshape(&view, st.tokens[turn].?, &[_]c_int{1}, 1, s));
+    return view;
+}
+
+/// Picks the first sole token ring slot in ring order, or refuses with `SampleTokenBlocksHeld` when all slots have
+/// live external views (preventing clobbering a live token or escaping onto the arena).
+pub fn freeToken(st: *State) !usize {
+    for (0..token_slots) |off| {
+        const idx = (st.turn + off) % token_slots;
+        const b = st.tokens[idx] orelse continue;
+        if (try mlx.engine.sole(b)) {
+            st.turn = (idx + 1) % token_slots;
+            return idx;
+        }
+    }
+    return error.SampleTokenBlocksHeld;
+}
+
+/// Copies `lazy` (owned, freed on every path) into a sole ring slot and returns a view outside the arena preserving
+/// `lazy`'s exact shape.
+pub fn kept(st: *State, s: mlx.mlx_stream, lazy: Arr) !Arr {
+    defer _ = mlx.mlx_array_free(lazy);
+    const turn = try freeToken(st);
+    // A write that fails inside an execution may leave its block owing arena bytes, which the execution's end
+    // reclaims: drop the slot and let `remakeTokens` rebuild it outside an execution.
+    errdefer {
+        st.turn = turn;
+        if (st.tokens[turn]) |b| _ = mlx.mlx_array_free(b);
+        st.tokens[turn] = null;
+    }
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_reshape(&flat, lazy, &[_]c_int{1}, 1, s));
+    try writeTokenSlot(&st.tokens[turn], flat, s);
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    const sh = mlx.getShape(lazy);
+    try mlx.check(mlx.mlx_reshape(&view, st.tokens[turn].?, sh.ptr, sh.len, s));
+    return view;
+}
+
+fn writeTokenSlot(buf: *?Arr, value: Arr, s: mlx.mlx_stream) !void {
+    const dt = mlx.mlx_array_dtype(value);
+    const full = [_]c_int{1};
+    if (buf.*) |b| if (mlx.mlx_array_dtype(b) != dt or !std.mem.eql(c_int, mlx.getShape(b), &full)) {
+        _ = mlx.mlx_array_free(b);
+        buf.* = null;
+    };
+    if (buf.* == null) buf.* = (try mlx_pages.ringBuffer(&full, dt, s)).array;
+    const next = blk: {
+        var up = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(up);
+        break :blk try mlx_pages.InPlace.adopt(buf.*.?, .ring).write(&up, value, &.{0}, &.{1}, s);
+    };
+    _ = mlx.mlx_array_free(buf.*.?);
+    buf.* = next.array;
+    try next.landed(s);
+}
+
+pub fn makeTokens(st: *State, s: mlx.mlx_stream) !void {
+    freeTokens(&st.tokens);
+    st.turn = 0;
+    const wide = core.widePhase();
+    defer wide.end();
+    try fillTokens(st, s);
+}
+
+fn fillTokens(st: *State, s: mlx.mlx_stream) !void {
+    for (&st.tokens) |*b| if (b.* == null) {
+        b.* = (try mlx_pages.ringBuffer(&.{1}, .uint32, s)).array;
+    };
+}
+
+fn remakeTokens(st: *State, s: mlx.mlx_stream) !void {
+    for (st.tokens) |b| if (b == null) {
+        const wide = core.widePhase();
+        defer wide.end();
+        try fillTokens(st, s);
+        return;
+    };
+}
+
+// ── Probes & Dry Envelope Recording ──
+
+pub const Probe = struct { mix: Mix, other: bool = false };
+
+/// Full cartesian mix sweep for parity tests.
+pub fn mixes(gpa: std.mem.Allocator, st: *const State) ![]Mix {
+    const suppress = st.masks.suppress != null;
+    var list: std.ArrayList(Mix) = .empty;
+    errdefer list.deinit(gpa);
+    const bools = [_]bool{ false, true };
+    for (bools) |greedy| for (bools) |repeat| for (bools) |additive| {
+        const base: Mix = .{
+            .entry = .step,
+            .suppress = suppress,
+            .greedy = greedy,
+            .repeat = repeat,
+            .additive = additive,
+        };
+        for (bools) |grammar| {
+            var step = base;
+            step.grammar = grammar;
+            try list.append(gpa, step);
+            if (st.rows_max == 0) continue;
+            for (1..@as(usize, st.rows_max) + 1) |rows| {
+                var v = step;
+                v.entry = .verdict;
+                v.rows = @intCast(rows);
+                try list.append(gpa, v);
+            }
+        }
+        var sync = base;
+        sync.entry = .sync;
+        try list.append(gpa, sync);
+    };
+    return list.toOwnedSlice(gpa);
+}
+
+/// Worst-case envelope mixes probed at load time to size the narrow arena quickly.
+pub fn envelopeMixes(gpa: std.mem.Allocator, st: *const State, comptime probe_grammar_off: bool) ![]Mix {
+    const suppress = st.masks.suppress != null;
+    var list: std.ArrayList(Mix) = .empty;
+    errdefer list.deinit(gpa);
+    const grammars: []const bool = if (probe_grammar_off) &.{ false, true } else &.{true};
+    for ([_]bool{ false, true }) |greedy| {
+        for (grammars) |grammar| {
+            try list.append(gpa, .{
+                .entry = .step,
+                .suppress = suppress,
+                .greedy = greedy,
+                .repeat = true,
+                .additive = true,
+                .grammar = grammar,
+            });
+            if (st.rows_max > 0) {
+                try list.append(gpa, .{
+                    .entry = .verdict,
+                    .rows = 1,
+                    .suppress = suppress,
+                    .greedy = greedy,
+                    .repeat = true,
+                    .additive = true,
+                    .grammar = grammar,
+                });
+                if (st.rows_max > 1) {
+                    try list.append(gpa, .{
+                        .entry = .verdict,
+                        .rows = st.rows_max,
+                        .suppress = suppress,
+                        .greedy = greedy,
+                        .repeat = true,
+                        .additive = true,
+                        .grammar = grammar,
+                    });
+                }
+            }
+        }
+        try list.append(gpa, .{
+            .entry = .sync,
+            .suppress = suppress,
+            .greedy = greedy,
+            .repeat = true,
+            .additive = true,
+        });
+    }
+    return list.toOwnedSlice(gpa);
+}
+
+pub fn Inputs(comptime max_verdict_rows: usize) type {
+    return struct {
+        gpa: std.mem.Allocator,
+        logits: Arr,
+        masks: ?[]bool = null,
+        sampling: sampler.SamplingParams,
+        generated: []const u32,
+        ids: [max_verdict_rows]u32 = undefined,
+
+        pub fn deinit(in: *@This()) void {
+            _ = mlx.mlx_array_free(in.logits);
+            if (in.masks) |b| in.gpa.free(b);
+        }
+    };
+}
+
+const few_ids = [_]u32{ 1, 2, 3 };
+const many_ids: [40]u32 = @splat(7);
+
+pub fn makeInputs(
+    comptime max_verdict_rows: usize,
+    comptime flat_logits: bool,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    st: *const State,
+    gpa: std.mem.Allocator,
+    probe: Probe,
+) !Inputs(max_verdict_rows) {
+    const mix = probe.mix;
+    const vocab: c_int = @intCast(vocab_size);
+    const rows: c_int = mix.rows;
+    var head = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head);
+    const stop: [2]c_int = if (flat_logits) .{ rows * vocab, 1 } else .{ rows, vocab };
+    try mlx.check(mlx.mlx_slice(&head, logits_block, &[_]c_int{ 0, 0 }, 2, &stop, 2, &[_]c_int{ 1, 1 }, 2, s));
+    var in: Inputs(max_verdict_rows) = .{
+        .gpa = gpa,
+        .logits = mlx.mlx_array_new(),
+        .sampling = .{ .draw_root = 1 },
+        .generated = if (probe.other) &many_ids else &few_ids,
+    };
+    errdefer in.deinit();
+    try mlx.check(mlx.mlx_reshape(&in.logits, head, &[_]c_int{ 1, rows, vocab }, 3, s));
+    if (comptime max_verdict_rows > 0) {
+        for (&in.ids, 0..) |*id, i| id.* = @intCast(i + 1);
+    }
+    var sp = &in.sampling;
+    sp.suppress_mask = if (mix.suppress) st.masks.suppress else null;
+    sp.temperature = if (mix.greedy) 0 else if (probe.other) 1.3 else 0.7;
+    if (!mix.greedy and probe.other) {
+        sp.top_k = 40;
+        sp.top_p = 0.9;
+        sp.min_p = 0.05;
+        sp.seed = 7;
+    }
+    if (mix.repeat) sp.repeat_penalty = 1.1;
+    if (mix.additive) {
+        sp.presence_penalty = 0.5;
+        if (probe.other) sp.frequency_penalty = 0.25;
+    }
+    if (mix.grammar) {
+        in.masks = try gpa.alloc(bool, @as(usize, mix.rows) * vocab_size);
+        @memset(in.masks.?, true);
+    }
+    return in;
+}
+
+/// Records one dry pass of `draw_fn(ctx, st, &in, probe.mix)` under `fill`, isolating the token ring during probing.
+pub fn recordPass(
+    comptime max_verdict_rows: usize,
+    comptime cfg: TokenConfig,
+    st: *State,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    probe: Probe,
+    fill: core.Fill,
+    ctx: anytype,
+    comptime draw_fn: anytype,
+) !plan_trace.Trace {
+    var in = try makeInputs(max_verdict_rows, cfg.flat_logits, logits_block, vocab_size, s, st, gpa, probe);
+    defer in.deinit();
+    const held = st.tokens;
+    const turn = st.turn;
+    st.tokens = @splat(null);
+    defer {
+        freeTokens(&st.tokens);
+        st.tokens = held;
+        st.turn = turn;
+    }
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    {
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        var prep_driver: plan.Driver = .{ .gpa = gpa };
+        defer prep_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &rec);
+        defer core.endRecording() catch {};
+        try makeTokens(st, s);
+    }
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
+        defer core.endRecording() catch {};
+        (try draw_fn(ctx, st, &in, probe.mix)).deinit();
+    }
+    return rec.end() catch |e| {
+        if (e == error.PlanEscape) {
+            const at = rec.escape.?;
+            log.err("{s} PlanEscape in sample {t} rows={d} at ordinal {d} ({d} B)\n", .{
+                cfg.log_tag,
+                probe.mix.entry,
+                probe.mix.rows,
+                at,
+                rec.asks.items[at].bytes,
+            });
+        }
+        return e;
+    };
+}
+
+/// Records `probe` under `.zeros` and `.ramp` fills, verifying readbacks never steer allocation shapes.
+pub fn recordChecked(
+    comptime max_verdict_rows: usize,
+    comptime cfg: TokenConfig,
+    st: *State,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    probe: Probe,
+    ctx: anytype,
+    comptime draw_fn: anytype,
+) !plan_trace.Trace {
+    var zeros = try recordPass(max_verdict_rows, cfg, st, logits_block, vocab_size, s, gpa, probe, .zeros, ctx, draw_fn);
+    errdefer zeros.deinit();
+    var ramp = try recordPass(max_verdict_rows, cfg, st, logits_block, vocab_size, s, gpa, probe, .ramp, ctx, draw_fn);
+    defer ramp.deinit();
+    if (plan_trace.firstDifference(zeros.view(), ramp.view())) |d| {
+        log.err("{s} a sample ({t}, {d} rows) records two shapes under two fills ({t} at {d})\n", .{
+            cfg.log_tag,
+            probe.mix.entry,
+            probe.mix.rows,
+            d.what,
+            d.at,
+        });
+        return error.PlanReadbackSteers;
+    }
+    return zeros;
+}
+
+/// Settles sampler draw kernels, creates the token ring, dry-probes all worst-case envelopes, and folds demand into
+/// `narrow_need`.
+pub fn recordEnvelopes(
+    comptime max_verdict_rows: usize,
+    comptime cfg: TokenConfig,
+    st: *State,
+    narrow_need: *plan.region.Need,
+    alignment: u64,
+    guard: u64,
+    logits_block: Arr,
+    vocab_size: usize,
+    s: mlx.mlx_stream,
+    gpa: std.mem.Allocator,
+    masks: Masks,
+    rows_max: u8,
+    ctx: anytype,
+    comptime draw_fn: anytype,
+) !void {
+    const t0 = load_clock.now();
+    st.* = .{ .planned = true, .masks = masks, .rows_max = rows_max };
+    errdefer st.deinit();
+    try sampler_draw.settle(vocab_size, .float32, s);
+    if (comptime cfg.settle_bf16) try sampler_draw.settle(vocab_size, .bfloat16, s);
+    try makeTokens(st, s);
+    const envs = try envelopeMixes(gpa, st, cfg.probe_grammar_off);
+    defer gpa.free(envs);
+    var sample_need: plan.region.Need = .{};
+    for (envs) |mix| {
+        for ([_]bool{ false, true }) |other| {
+            var tr = try recordChecked(max_verdict_rows, cfg, st, logits_block, vocab_size, s, gpa, .{ .mix = mix, .other = other }, ctx, draw_fn);
+            defer tr.deinit();
+            sample_need = sample_need.max(try plan.region.needWithGuard(gpa, &tr, alignment, guard));
+        }
+    }
+    narrow_need.* = narrow_need.max(sample_need);
+    const ms = (load_clock.now() - t0) / std.time.ns_per_ms;
+    log.info("{s} samples: {d} envelopes, verdicts to {d} rows; scratch {d} KB, host ring {d} KB in {d} ms\n", .{
+        cfg.log_tag,
+        envs.len,
+        st.rows_max,
+        sample_need.scratch >> 10,
+        sample_need.host >> 10,
+        ms,
+    });
+}

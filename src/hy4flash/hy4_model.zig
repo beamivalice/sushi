@@ -555,7 +555,6 @@ pub const Model = struct {
         if (self.plans) |p| {
             p.deinit(self.gpa);
             self.plans = null;
-            @import("../tensor/core.zig").arenaRelease() catch |e| @import("../log.zig").warn("[plan] the arena stays: {t}\n", .{e});
         }
         self.freeLogitsBlocks();
         if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);

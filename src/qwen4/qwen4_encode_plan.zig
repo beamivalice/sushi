@@ -1,20 +1,16 @@
-//! Qwen3-VL vision encode on the static bill (`docs/bill_redesign.md`, D97): each Cooler tower encode
-//! (image or video temporal group) runs as one wide execution inside the load's measured region and writes its
-//! `.bfloat16` merged rows directly into the request's mmapped `Media` buffer, asking nothing of the pool.
+//! Qwen3-VL vision encode on the static bill (`docs/bill_redesign.md`, D97), backed by `encode_media`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const mlx_pages = @import("../mlx_pages.zig");
-const log = @import("../log.zig");
+const encode_media = plan.encode_media;
 const matmul = @import("../tensor/matmul.zig");
 const qwen_vision = @import("qwen_vision.zig");
 const QwenVision = qwen_vision.QwenVision;
 const Plans = @import("qwen4_plan.zig").Plans;
 const Arr = mlx.mlx_array;
 
-pub const Grid = struct { h: u32, w: u32 };
+pub const Grid = encode_media.Grid;
 
 fn validGrid(m: u32, max_patches: u64, gh: u32, gw: u32) bool {
     if (gh < m or gw < m or gh % m != 0 or gw % m != 0) return false;
@@ -136,56 +132,36 @@ pub fn probeGrids(gpa: std.mem.Allocator, t: *const QwenVision, max_patches: u64
 
 /// Page-aligned bytes of one request's `[1, rows, out_hidden]` bfloat16 Media buffer.
 pub fn mediaBytes(out_hidden: u32, rows: usize) u64 {
-    return std.mem.alignForward(u64, @max(@as(u64, rows) * out_hidden * 2, 1), std.heap.page_size_min);
+    return encode_media.mediaBytes(out_hidden, rows, .bfloat16);
 }
 
 /// Request's own mmapped bfloat16 `[1, rows, out_hidden]` Media buffer, unmapped cleanly on release.
 pub fn makeMedia(out_hidden: u32, rows: usize) !Arr {
-    const len: usize = @intCast(mediaBytes(out_hidden, rows));
-    const mapped = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
-    const region = std.heap.c_allocator.create(Region) catch {
-        _ = std.c.munmap(@alignCast(mapped), len);
-        return error.OutOfMemory;
-    };
-    region.* = .{ .ptr = @ptrCast(@alignCast(mapped)), .len = len };
-    const a = mlx.engine.wrapOwned(region.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(out_hidden) }, .bfloat16, region, Region.release);
-    if (a.ctx == null) {
-        Region.release(region);
-        return error.Qwen4MediaWrap;
-    }
-    return a;
+    return encode_media.makeMedia(out_hidden, rows, .bfloat16);
 }
-
-const Region = struct {
-    ptr: [*]align(std.heap.page_size_min) u8,
-    len: usize,
-
-    fn release(payload: ?*anyopaque) callconv(.c) void {
-        const r: *Region = @ptrCast(@alignCast(payload.?));
-        _ = std.c.munmap(r.ptr, r.len);
-        std.heap.c_allocator.destroy(r);
-    }
-};
 
 /// Encodes one image or video temporal group into `media` starting at row `row0`, running in the
 /// measured wide region when `plans != null`.
 pub fn run(plans: ?*const Plans, t: *QwenVision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const p = plans orelse return encodeInto(t, media, row0, pixels, grid_h, grid_w);
-    try p.acquireAliasLease();
-    {
-        errdefer p.releaseAliasLease() catch {};
-        try core.beginWide();
-    }
-    encodeInto(t, media, row0, pixels, grid_h, grid_w) catch |e| {
-        core.abortWide();
-        if (core.refused_wide) |r| {
-            log.err("[qwen4-plan] an encode of {d} x {d} patches asked {d} KB of the region's {s}, past the {d} KB the load holds\n", .{ grid_h, grid_w, r.asked >> 10, if (r.host) "host ring" else "scratch", r.room >> 10 });
-            return error.WideFull;
+    const RunCtx = struct {
+        t: *QwenVision,
+        media: *Arr,
+        row0: usize,
+        pixels: []const u8,
+        grid_h: u32,
+        grid_w: u32,
+        fn call(c: @This()) !void {
+            return encodeInto(c.t, c.media, c.row0, c.pixels, c.grid_h, c.grid_w);
         }
-        return e;
     };
-    try core.endWide();
+    return encode_media.run(
+        if (plans) |p| &p.host else null,
+        "[qwen4-plan]",
+        grid_h,
+        grid_w,
+        RunCtx{ .t = t, .media = media, .row0 = row0, .pixels = pixels, .grid_h = grid_h, .grid_w = grid_w },
+        RunCtx.call,
+    );
 }
 
 fn encodeInto(t: *QwenVision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
@@ -199,95 +175,22 @@ fn encodeInto(t: *QwenVision, media: *Arr, row0: usize, pixels: []const u8, grid
     defer _ = mlx.mlx_array_free(patches);
     const sp = try t.forward(patches, grid_h, grid_w);
     defer _ = mlx.mlx_array_free(sp);
-
-    const r: c_int = mlx.getShape(sp)[1];
-    const out: c_int = @intCast(t.out_hidden);
-    const at: c_int = @intCast(row0);
-    if (mlx.getShape(media.*)[1] < at + r) return error.Qwen4MediaShort;
-
-    const media_dt = mlx.mlx_array_dtype(media.*);
-    var cast = mlx.mlx_array_new();
-    defer if (cast.ctx != null) {
-        _ = mlx.mlx_array_free(cast);
-    };
-    const update = if (mlx.mlx_array_dtype(sp) == media_dt) sp else blk: {
-        try mlx.check(mlx.mlx_astype(&cast, sp, media_dt, s));
-        break :blk cast;
-    };
-    const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        break :blk try mlx_pages.InPlace.adopt(media.*, .ring).write(&up, update, &.{ 0, at, 0 }, &.{ 1, at + r, out }, s);
-    };
-    _ = mlx.mlx_array_free(media.*);
-    media.* = next.array;
-    try next.landed(s);
+    try encode_media.writeRows(media, row0, sp, t.out_hidden, s);
 }
 
-fn record(t: *QwenVision, gpa: std.mem.Allocator, grid: Grid, fill: core.Fill, spread: bool) ![]plan_trace.Trace {
-    const n: usize = @as(usize, grid.h) * grid.w;
-    const feat: usize = @intCast(mlx.getShape(t.patch_w)[1]);
-    const values = try gpa.alloc(f32, n * feat);
-    defer gpa.free(values);
-    for (values, 0..) |*x, i| x.* = if (spread) @as(f32, @floatFromInt(@as(i32, @intCast(i % 255)) - 127)) / 64 else 0;
-    const pixels = std.mem.sliceAsBytes(values);
-    var passes: std.ArrayList(plan_trace.Trace) = .empty;
-    errdefer {
-        for (passes.items) |*tr| tr.deinit();
-        passes.deinit(gpa);
-    }
-    var driver: plan.Driver = .{ .gpa = gpa };
-    defer driver.deinit();
-    while (true) {
-        var media = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(media);
-        {
-            var rec = plan.Recorder.begin(gpa);
-            defer rec.deinit();
-            var state_driver: plan.Driver = .{ .gpa = gpa };
-            defer state_driver.deinit();
-            try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
-            defer core.endRecording() catch {};
-            const m = @max(t.merge, 1);
-            const rows = (grid.h / m) * (grid.w / m);
-            try mlx.check(mlx.engine.freshArray(&media, &[_]c_int{ 1, @intCast(rows), @intCast(t.out_hidden) }, .bfloat16));
-        }
-        var rec = plan.Recorder.begin(gpa);
-        defer rec.deinit();
-        {
-            try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
-            defer core.endRecording() catch {};
-            try encodeInto(t, &media, 0, pixels, grid.h, grid.w);
-        }
-        var tr = rec.end() catch |e| {
-            if (e == error.PlanEscape) log.err("[qwen4-plan] an ask outlives an encode of {d} x {d} patches\n", .{ grid.h, grid.w });
-            return e;
-        };
-        passes.append(gpa, tr) catch |e| {
-            tr.deinit();
-            return e;
-        };
-        if (!try driver.next()) break;
-    }
-    return passes.toOwnedSlice(gpa);
+fn specOf(t: *QwenVision, grid: Grid) encode_media.Spec {
+    const m = @max(t.merge, 1);
+    return .{
+        .grid = grid,
+        .feat = @intCast(mlx.getShape(t.patch_w)[1]),
+        .out_dim = t.out_hidden,
+        .media_rows = (grid.h / m) * (grid.w / m),
+        .dtype = .bfloat16,
+    };
 }
 
 pub fn recordChecked(t: *QwenVision, gpa: std.mem.Allocator, grid: Grid) ![]plan_trace.Trace {
-    const zeros = try record(t, gpa, grid, .zeros, false);
-    errdefer freeTraces(gpa, zeros);
-    const other = try record(t, gpa, grid, .ramp, true);
-    defer freeTraces(gpa, other);
-    if (zeros.len != other.len) return error.Qwen4PlanDataSteers;
-    for (zeros, other) |z, r| if (plan_trace.firstDifference(z.view(), r.view())) |d| {
-        log.err("[qwen4-plan] an encode of {d} x {d} patches records two shapes over two inputs ({t} at {d})\n", .{ grid.h, grid.w, d.what, d.at });
-        return error.Qwen4PlanDataSteers;
-    };
-    return zeros;
-}
-
-fn freeTraces(gpa: std.mem.Allocator, traces: []plan_trace.Trace) void {
-    for (traces) |*tr| tr.deinit();
-    gpa.free(traces);
+    return encode_media.recordChecked(gpa, specOf(t, grid), "[qwen4-plan]", t, encodeInto);
 }
 
 /// Measures the shared wide region (`scratch`, `host`) across all probe grids up to `max_patches`.
@@ -295,11 +198,5 @@ pub fn need(t: *QwenVision, gpa: std.mem.Allocator, max_patches: u64, alignment:
     if (!t.own) return error.EngineNotEnabled;
     const grids = try probeGrids(gpa, t, max_patches);
     defer gpa.free(grids);
-    var most: plan.region.Need = .{};
-    for (grids) |g| {
-        const traces = try recordChecked(t, gpa, g);
-        defer freeTraces(gpa, traces);
-        for (traces) |*tr| most = most.max(try plan.region.needWithGuard(gpa, tr, alignment, guard));
-    }
-    return most;
+    return encode_media.need(gpa, grids, alignment, guard, "[qwen4-plan]", t, specOf, encodeInto);
 }

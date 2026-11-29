@@ -146,7 +146,7 @@ test "dsv41 encode plan: wide-region encode matches pool bit-for-bit, asks close
     }
 
     try core.arenaFor(.{ .g = encode_need.scratch, .h = encode_need.host, .alignment = plan.region.default_alignment, .guard = plan.region.test_guard });
-    dummy_plans.has_arena = true;
+    dummy_plans.host.has_arena = true;
 
     const pool_was = core.poolGate();
     try core.closePool(.refuse);
@@ -239,6 +239,60 @@ test "dsv41 encode plan: ask past measured wide region is refused with WideFull"
     var said: [512]u8 = undefined;
     try testing.expect(std.mem.indexOf(u8, mlx.takeError(&said) orelse "", "WideFull:") != null);
     try testing.expectEqual(@as(u64, 64), core.refused_wide.?.room >> 10);
+}
+
+test "dsv41 encode plan: mid-encode failure releases wide-arena tail lease cleanly" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+    const expert_stream = @import("../expert_stream.zig");
+
+    const vis: cfg_mod.Vision = .{
+        .layers = 2,
+        .hidden = 128,
+        .heads = 2,
+        .inter = 128,
+        .patch = 4,
+        .rope_theta = 10000,
+        .downsample = 2,
+        .max_tokens = 256,
+        .min_pixels = 256,
+        .max_wh_ratio = 0,
+    };
+    var cfg: model.ModelConfig = .{ .model_type = "deepseek_v41", .cooler = .{ .for_test = true } };
+    cfg.dsv41 = .{ .dim = test_dim, .vision = vis };
+
+    var w = try makeWeights(vis, test_dim);
+    defer w.deinit();
+    var tower = try dsv41_vision.Dsv41Vision.init(a, cfg, &w);
+    defer tower.deinit();
+    defer mlx.engine.seal(false);
+    defer mlx.engine.budget(1 << 62) catch {};
+
+    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+    try core.arenaFor(.{ .g = 2 * page, .h = page, .replicas = 2, .alignment = 256, .keep = page });
+    defer core.arenaRelease() catch {};
+
+    var eng: expert_stream.Engine = undefined;
+    eng.layers = &.{};
+    eng.pending = @splat(null);
+    eng.s = mlx.engine.stream();
+    const plans: dsv41_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = &eng, .has_arena = true } };
+    defer plans.releaseAliasLease() catch {};
+
+    var media = blk: {
+        const scope = mlx.engine.enter(mlx.engine.stream());
+        defer scope.end();
+        break :blk try tower.makeMedia(dsv41_vision.spanRows(4, 4, vis.downsample));
+    };
+    defer _ = mlx.mlx_array_free(media);
+
+    // Passing truncated pixels fails mid-wide inside encodeInto: WideGuard MUST abortWide AND release the lease.
+    try testing.expect(!core.arenaLeaseHeld());
+    try testing.expectError(error.InvalidPatchGrid, dsv41_encode_plan.run(&plans, &tower, &media, 0, &.{}, 4, 4));
+    try testing.expect(!core.arenaLeaseHeld());
 }
 
 test "dsv41 media bill: Cooler returns Media + host input bytes while --ds41-mlx-engine keeps null and skips past-plan refusal" {

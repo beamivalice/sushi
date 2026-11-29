@@ -1935,10 +1935,7 @@ test "hy4 plan: a drafting load whose context is narrower than a verify block or
     defer m.plans = saved;
     const reach: usize = 5;
     const narrow = try hy4_plan.build(m, a, reach, d, m.req().kv, 0);
-    defer {
-        narrow.deinit(a);
-        core.arenaRelease() catch {};
-    }
+    defer narrow.deinit(a);
     m.plans = narrow;
     m.reset();
     try m.reserveFor(reach);
@@ -1978,4 +1975,32 @@ test "hy4 plan: a Cooler load of an STQ pack proves its experts' and its trunk's
         try testing.expectError(error.Exl3KernelProofDry, kernels.prepareGemmNax(q.expert.?, .tile_major, mlx.engine.stream()));
     }
     try testing.expect(!kernels.gemmNaxProven(q.expert.?, .tile_major));
+}
+
+test "hy4 plan: Plans.deinit standalone releases its mounted arena without Model.deinit" {
+    hy4_held.releaseHeld();
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    try testing.expect(core.arenaLayout() == null);
+    try testing.expectEqual(@as(u64, 0), core.arenaTotal());
+
+    const p = try a.create(hy4_plan.Plans);
+    p.* = .{
+        .gpa = a,
+        .reach = 16,
+        .kv = .engine_default,
+        .narrow = .{ .scratch = 64 << 10, .host = 16 << 10 },
+    };
+    try p.host.mount(p.narrow, .{}, p.alignment, p.guard, null, .within_wide);
+    try testing.expect(p.host.has_arena);
+    try testing.expect(core.arenaLayout() != null);
+    try testing.expect(core.arenaTotal() > 0);
+
+    // Standalone Plans.deinit (without Model.deinit) MUST release the arena refcount.
+    p.deinit(a);
+    try testing.expect(core.arenaLayout() == null);
+    try testing.expectEqual(@as(u64, 0), core.arenaTotal());
 }

@@ -1,13 +1,9 @@
-//! DeepSeek-V4.1's image encode on the static bill (`docs/bill_redesign.md`, D97): each Cooler tower encode runs as one
-//! wide execution inside the load's measured region and writes its `.bfloat16` span rows directly into the request's
-//! mmapped `Media` buffer, asking nothing of the pool.
+//! DeepSeek-V4.1's image encode on the static bill (`docs/bill_redesign.md`, D97), backed by `encode_media`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
-const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
-const mlx_pages = @import("../mlx_pages.zig");
-const log = @import("../log.zig");
+const encode_media = plan.encode_media;
 const matmul = @import("../tensor/matmul.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_vision = @import("dsv41_vision.zig");
@@ -15,7 +11,7 @@ const Dsv41Vision = dsv41_vision.Dsv41Vision;
 const Plans = @import("dsv41_plan.zig").Plans;
 const Arr = mlx.mlx_array;
 
-pub const Grid = struct { h: u32, w: u32 };
+pub const Grid = encode_media.Grid;
 
 fn validGrid(v: cfg_mod.Vision, max_patches: u64, gh: u32, gw: u32) bool {
     if (gh == 0 or gw == 0) return false;
@@ -50,8 +46,6 @@ fn addTargetCountGrids(
 ) !void {
     if (n < 8 or n > max_patches) return;
     const r: u64 = @max(v.downsample, 1);
-    const max_tokens_cap: u64 = if (v.max_tokens >= 4) v.max_tokens else std.math.maxInt(u64);
-    _ = max_tokens_cap;
 
     // 1. Wide strip 1 x n and factor pairs around small widths and sqrt(n).
     try addGrid(gpa, seen, out, v, max_patches, 1, @intCast(n));
@@ -181,55 +175,35 @@ pub fn probeGrids(gpa: std.mem.Allocator, v: cfg_mod.Vision, out_dim: u32, max_p
 
 /// Page-aligned bytes of one request's `[1, rows, out_dim]` bfloat16 Media buffer.
 pub fn mediaBytes(out_dim: u32, rows: usize) u64 {
-    return std.mem.alignForward(u64, @max(@as(u64, rows) * out_dim * 2, 1), std.heap.page_size_min);
+    return encode_media.mediaBytes(out_dim, rows, .bfloat16);
 }
 
 /// Request's own mmapped bfloat16 `[1, rows, out_dim]` Media buffer, unmapped cleanly on release.
 pub fn makeMedia(out_dim: u32, rows: usize) !Arr {
-    const len: usize = @intCast(mediaBytes(out_dim, rows));
-    const mapped = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
-    if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
-    const region = std.heap.c_allocator.create(Region) catch {
-        _ = std.c.munmap(@alignCast(mapped), len);
-        return error.OutOfMemory;
-    };
-    region.* = .{ .ptr = @ptrCast(@alignCast(mapped)), .len = len };
-    const a = mlx.engine.wrapOwned(region.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(out_dim) }, .bfloat16, region, Region.release);
-    if (a.ctx == null) {
-        Region.release(region);
-        return error.Dsv41MediaWrap;
-    }
-    return a;
+    return encode_media.makeMedia(out_dim, rows, .bfloat16);
 }
-
-const Region = struct {
-    ptr: [*]align(std.heap.page_size_min) u8,
-    len: usize,
-
-    fn release(payload: ?*anyopaque) callconv(.c) void {
-        const r: *Region = @ptrCast(@alignCast(payload.?));
-        _ = std.c.munmap(r.ptr, r.len);
-        std.heap.c_allocator.destroy(r);
-    }
-};
 
 /// Encodes one image into `media` starting at row `row0`, running in the measured wide region when `plans != null`.
 pub fn run(plans: ?*const Plans, t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
-    const p = plans orelse return encodeInto(t, media, row0, pixels, grid_h, grid_w);
-    try p.acquireAliasLease();
-    {
-        errdefer p.releaseAliasLease() catch {};
-        try core.beginWide();
-    }
-    encodeInto(t, media, row0, pixels, grid_h, grid_w) catch |e| {
-        core.abortWide();
-        if (core.refused_wide) |r| {
-            log.err("[dsv41-plan] an encode of {d} x {d} patches asked {d} KB of the region's {s}, past the {d} KB the load holds\n", .{ grid_h, grid_w, r.asked >> 10, if (r.host) "host ring" else "scratch", r.room >> 10 });
-            return error.WideFull;
+    const RunCtx = struct {
+        t: *Dsv41Vision,
+        media: *Arr,
+        row0: usize,
+        pixels: []const u8,
+        grid_h: u32,
+        grid_w: u32,
+        fn call(c: @This()) !void {
+            return encodeInto(c.t, c.media, c.row0, c.pixels, c.grid_h, c.grid_w);
         }
-        return e;
     };
-    try core.endWide();
+    return encode_media.run(
+        if (plans) |p| &p.host else null,
+        "[dsv41-plan]",
+        grid_h,
+        grid_w,
+        RunCtx{ .t = t, .media = media, .row0 = row0, .pixels = pixels, .grid_h = grid_h, .grid_w = grid_w },
+        RunCtx.call,
+    );
 }
 
 fn encodeInto(t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, grid_h: u32, grid_w: u32) !void {
@@ -243,93 +217,21 @@ fn encodeInto(t: *Dsv41Vision, media: *Arr, row0: usize, pixels: []const u8, gri
     defer _ = mlx.mlx_array_free(patches);
     const sp = try t.encode(patches, grid_h, grid_w);
     defer _ = mlx.mlx_array_free(sp);
-
-    const r: c_int = mlx.getShape(sp)[1];
-    const out: c_int = @intCast(t.out_dim);
-    const at: c_int = @intCast(row0);
-    if (mlx.getShape(media.*)[1] < at + r) return error.Dsv41MediaShort;
-
-    const media_dt = mlx.mlx_array_dtype(media.*);
-    var cast = mlx.mlx_array_new();
-    defer if (cast.ctx != null) {
-        _ = mlx.mlx_array_free(cast);
-    };
-    const update = if (mlx.mlx_array_dtype(sp) == media_dt) sp else blk: {
-        try mlx.check(mlx.mlx_astype(&cast, sp, media_dt, s));
-        break :blk cast;
-    };
-    const next = blk: {
-        var up = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(up);
-        break :blk try mlx_pages.InPlace.adopt(media.*, .ring).write(&up, update, &.{ 0, at, 0 }, &.{ 1, at + r, out }, s);
-    };
-    _ = mlx.mlx_array_free(media.*);
-    media.* = next.array;
-    try next.landed(s);
+    try encode_media.writeRows(media, row0, sp, t.out_dim, s);
 }
 
-fn record(t: *Dsv41Vision, gpa: std.mem.Allocator, grid: Grid, fill: core.Fill, spread: bool) ![]plan_trace.Trace {
-    const n: usize = @as(usize, grid.h) * grid.w;
-    const values = try gpa.alloc(f32, n * 3 * @as(usize, t.v.patch) * t.v.patch);
-    defer gpa.free(values);
-    for (values, 0..) |*x, i| x.* = if (spread) @as(f32, @floatFromInt(@as(i32, @intCast(i % 255)) - 127)) / 64 else 0;
-    const pixels = std.mem.sliceAsBytes(values);
-    var passes: std.ArrayList(plan_trace.Trace) = .empty;
-    errdefer {
-        for (passes.items) |*tr| tr.deinit();
-        passes.deinit(gpa);
-    }
-    var driver: plan.Driver = .{ .gpa = gpa };
-    defer driver.deinit();
-    while (true) {
-        var media = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(media);
-        {
-            var rec = plan.Recorder.begin(gpa);
-            defer rec.deinit();
-            var state_driver: plan.Driver = .{ .gpa = gpa };
-            defer state_driver.deinit();
-            try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
-            defer core.endRecording() catch {};
-            const rows = dsv41_vision.spanRows(grid.h, grid.w, t.v.downsample);
-            try mlx.check(mlx.engine.freshArray(&media, &[_]c_int{ 1, @intCast(rows), @intCast(t.out_dim) }, .bfloat16));
-        }
-        var rec = plan.Recorder.begin(gpa);
-        defer rec.deinit();
-        {
-            try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
-            defer core.endRecording() catch {};
-            try encodeInto(t, &media, 0, pixels, grid.h, grid.w);
-        }
-        var tr = rec.end() catch |e| {
-            if (e == error.PlanEscape) log.err("[dsv41-plan] an ask outlives an encode of {d} x {d} patches\n", .{ grid.h, grid.w });
-            return e;
-        };
-        passes.append(gpa, tr) catch |e| {
-            tr.deinit();
-            return e;
-        };
-        if (!try driver.next()) break;
-    }
-    return passes.toOwnedSlice(gpa);
+fn specOf(t: *Dsv41Vision, grid: Grid) encode_media.Spec {
+    return .{
+        .grid = grid,
+        .feat = 3 * @as(usize, t.v.patch) * t.v.patch,
+        .out_dim = t.out_dim,
+        .media_rows = dsv41_vision.spanRows(grid.h, grid.w, t.v.downsample),
+        .dtype = .bfloat16,
+    };
 }
 
 pub fn recordChecked(t: *Dsv41Vision, gpa: std.mem.Allocator, grid: Grid) ![]plan_trace.Trace {
-    const zeros = try record(t, gpa, grid, .zeros, false);
-    errdefer freeTraces(gpa, zeros);
-    const other = try record(t, gpa, grid, .ramp, true);
-    defer freeTraces(gpa, other);
-    if (zeros.len != other.len) return error.Dsv41PlanDataSteers;
-    for (zeros, other) |z, r| if (plan_trace.firstDifference(z.view(), r.view())) |d| {
-        log.err("[dsv41-plan] an encode of {d} x {d} patches records two shapes over two inputs ({t} at {d})\n", .{ grid.h, grid.w, d.what, d.at });
-        return error.Dsv41PlanDataSteers;
-    };
-    return zeros;
-}
-
-fn freeTraces(gpa: std.mem.Allocator, traces: []plan_trace.Trace) void {
-    for (traces) |*tr| tr.deinit();
-    gpa.free(traces);
+    return encode_media.recordChecked(gpa, specOf(t, grid), "[dsv41-plan]", t, encodeInto);
 }
 
 /// Measures the shared wide region (`scratch`, `host`) across all probe grids up to `max_patches`.
@@ -337,13 +239,7 @@ pub fn need(t: *Dsv41Vision, gpa: std.mem.Allocator, max_patches: u64, alignment
     if (!t.own) return error.EngineNotEnabled;
     const grids = try probeGrids(gpa, t.v, t.out_dim, max_patches);
     defer gpa.free(grids);
-    var most: plan.region.Need = .{};
-    for (grids) |g| {
-        const traces = try recordChecked(t, gpa, g);
-        defer freeTraces(gpa, traces);
-        for (traces) |*tr| most = most.max(try plan.region.needWithGuard(gpa, tr, alignment, guard));
-    }
-    return most;
+    return encode_media.need(gpa, grids, alignment, guard, "[dsv41-plan]", t, specOf, encodeInto);
 }
 
 test "dsv41 encode plan: release config probeGrids satisfy patch/span caps and cover chunk, padded, unpadded, and corner regimes" {

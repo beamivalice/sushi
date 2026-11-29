@@ -59,6 +59,7 @@ pub const Phase = enum {
 };
 
 pub const Encode = struct { tower: *const @import("hy4_vision.zig").Tower, max_patches: u64 };
+pub const ArenaHost = plan.arena_host.ArenaHost;
 
 pub const Plans = struct {
     gpa: std.mem.Allocator,
@@ -74,20 +75,15 @@ pub const Plans = struct {
     region: plan.region.Need = .{},
     region_rows: usize = 0,
     wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
+    host: ArenaHost = .{},
 
     /// Combined arena layout across narrow envelopes (with narrow headroom) and wide prefill/encode envelopes (with wide headroom).
     pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
-        const n = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-        const w = plan.region.withWideHeadroom(wide_need.max(p.encode), p.alignment);
-        return .{
-            .g = @max(n.scratch, w.scratch),
-            .h = @max(n.host, w.host),
-            .alignment = p.alignment,
-            .guard = p.guard,
-        };
+        return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
     }
 
     pub fn deinit(p: *Plans, gpa: std.mem.Allocator) void {
+        p.host.deinit();
         p.sample.deinit();
         p.wide_cache.deinit(gpa);
         gpa.destroy(p);
@@ -590,8 +586,8 @@ pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
     const wide_need: plan.region.Need = if (wide_rows > 0) try regionAt(m, p, wide_rows) else .{};
     p.region = wide_need;
     p.region_rows = wide_rows;
+    try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
     const layout = p.layoutWith(wide_need);
-    try core.arenaFor(layout);
     log.info("[plan] arena ready: scratch {d} KB, host ring {d} KB x {d} (wide chunk {d})\n", .{ layout.g >> 10, layout.h >> 10, layout.replicas, wide_rows });
 }
 
@@ -607,39 +603,32 @@ pub fn run(m: *Model, ids: []const u32, vision: ?Model.VisionRows, readout: Read
     const p = m.plans orelse return m.forwardServed(ids, vision, readout);
     const req_ = m.reqConst();
     if (!isNarrowForward(m, p, ids, vision, req_)) return wide(m, p, ids, vision, readout);
-    try core.beginNarrow();
-    const logits = m.forwardServed(ids, vision, readout) catch |e| {
-        core.abortNarrow();
-        return e;
-    };
-    core.endNarrow() catch |e| {
-        _ = mlx.mlx_array_free(logits);
-        return e;
-    };
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    const logits = try m.forwardServed(ids, vision, readout);
+    errdefer _ = mlx.mlx_array_free(logits);
+    try narrow.finish();
     return logits;
 }
 
 fn wide(m: *Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, readout: Readout) !mlx.mlx_array {
     const at = m.reqConst().pos;
-    try core.beginWide();
-    const scope = GemmScope.begin() catch |e| {
-        core.abortWide();
-        return e;
-    };
-    const logits = m.forwardServed(ids, vision, readout) catch |e| {
-        scope.end();
-        core.abortWide();
+    var wide_guard = try p.host.beginWide();
+    defer wide_guard.deinit();
+    const logits = blk: {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        break :blk m.forwardServed(ids, vision, readout);
+    } catch |e| {
+        wide_guard.deinit();
         if (core.refused_wide) |r| {
             log.err("[plan] a forward of {d} rows at {d} asked {d} KB of the region's {s}, past the {d} KB the load holds (measured at {d}-row chunks)\n", .{ ids.len, at, r.asked >> 10, if (r.host) "host ring" else "scratch", r.room >> 10, p.region_rows });
             return error.WideFull;
         }
         return e;
     };
-    scope.end();
-    core.endWide() catch |e| {
-        _ = mlx.mlx_array_free(logits);
-        return e;
-    };
+    errdefer _ = mlx.mlx_array_free(logits);
+    try wide_guard.finish();
     return logits;
 }
 
@@ -653,15 +642,11 @@ pub fn runDraftLimit(m: *Model, d: *const Drafter, t1: u32, max_drafts: ?usize) 
     const n_draft: usize = @min(max_drafts orelse cap, cap);
     const p = m.plans orelse return d.draftLimit(m, t1, n_draft);
     if (!std.meta.eql(m.reqConst().kv, p.kv)) return d.draftLimit(m, t1, n_draft);
-    try core.beginNarrow();
-    var drafted = d.draftLimit(m, t1, n_draft) catch |e| {
-        core.abortNarrow();
-        return e;
-    };
-    core.endNarrow() catch |e| {
-        drafted.deinit();
-        return e;
-    };
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    var drafted = try d.draftLimit(m, t1, n_draft);
+    errdefer drafted.deinit();
+    try narrow.finish();
     return drafted;
 }
 
@@ -703,21 +688,15 @@ pub fn runDraftBatch(
         }
         return;
     };
-    try core.beginNarrow();
-    const scope = GemmScope.begin() catch |e| {
-        core.abortNarrow();
-        return e;
-    };
-    d.draftBatch(m, reqs, t1s, n_use, out_drafts) catch |e| {
-        scope.end();
-        core.abortNarrow();
-        return e;
-    };
-    scope.end();
-    core.endNarrow() catch |e| {
-        for (out_drafts) |*b| b.deinit();
-        return e;
-    };
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        try d.draftBatch(m, reqs, t1s, n_use, out_drafts);
+    }
+    errdefer for (out_drafts) |*b| b.deinit();
+    try narrow.finish();
 }
 
 pub fn beginJoined(m: *Model, segs: []const Model.Seg) !void {
@@ -730,7 +709,7 @@ pub fn beginJoined(m: *Model, segs: []const Model.Seg) !void {
         log.err("[plan] a joined tick of {d} rows: the load plans joined ticks up to {d}\n", .{ segs.len, p.joined });
         return error.Hy4RowsWidth;
     }
-    try core.beginNarrow();
+    _ = try p.host.beginNarrow();
 }
 
 pub fn endJoined(_: *Model, segs: []const Model.Seg) !void {
@@ -811,8 +790,12 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     return @min(drafts, @min(max_w - 1, by_batch - 1));
 }
 
-pub fn beginJoinedGroups(_: *Model) !void {
-    try core.beginNarrow();
+pub fn beginJoinedGroups(m: *Model) !void {
+    if (m.plans) |p| {
+        _ = try p.host.beginNarrow();
+    } else {
+        try core.beginNarrow();
+    }
 }
 
 /// Distinct valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where

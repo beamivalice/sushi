@@ -1,0 +1,230 @@
+//! Shared D97 static-bill vision encode media buffer, wide execution runner, and dry-probe measurement
+//! (`dsv41`, `hy4flash`, `qwen4`).
+//!
+//! Every planned vision encode runs through `ArenaHost.beginWide()`, guaranteeing:
+//! - Wide-arena tail alias lease acquisition before `core.beginWide()`.
+//! - Automatic lease release on `beginWide()` failure, mid-encode abort (`WideFull` or any error), or `endWide()`
+//!   failure — structurally eliminating the missing-lease / leaked-lease bug class (`5853a0fd`).
+const std = @import("std");
+const mlx = @import("../../mlx.zig");
+const core = @import("../core.zig");
+const mlx_pages = @import("../../mlx_pages.zig");
+const log = @import("../../log.zig");
+const plan = @import("plan_api.zig");
+const plan_trace = @import("plan_trace.zig");
+const arena_host = @import("arena_host.zig");
+
+const ArenaHost = arena_host.ArenaHost;
+const Arr = mlx.mlx_array;
+
+pub const Grid = struct { h: u32, w: u32 };
+
+/// Per-grid dry recording descriptor supplied by the architecture's vision tower.
+pub const Spec = struct {
+    grid: Grid,
+    feat: usize,
+    out_dim: u32,
+    media_rows: usize,
+    dtype: mlx.mlx_dtype,
+};
+
+/// Page-aligned bytes of one request's `[1, rows, out_dim]` `dtype` Media buffer.
+pub fn mediaBytes(out_dim: u32, rows: usize, dtype: mlx.mlx_dtype) u64 {
+    const elem_bytes: u64 = switch (dtype) {
+        .float32 => @sizeOf(f32),
+        .bfloat16, .float16 => 2,
+        else => @sizeOf(f32),
+    };
+    return std.mem.alignForward(u64, @max(@as(u64, rows) * out_dim * elem_bytes, 1), std.heap.page_size_min);
+}
+
+/// Request's own mmapped `[1, rows, out_dim]` `dtype` Media buffer (never from the pool), unmapped cleanly on release.
+pub fn makeMedia(out_dim: u32, rows: usize, dtype: mlx.mlx_dtype) !Arr {
+    const len: usize = @intCast(mediaBytes(out_dim, rows, dtype));
+    const mapped = std.c.mmap(null, len, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
+    if (mapped == std.c.MAP_FAILED) return error.OutOfMemory;
+    const region = std.heap.c_allocator.create(Region) catch {
+        _ = std.c.munmap(@alignCast(mapped), len);
+        return error.OutOfMemory;
+    };
+    region.* = .{ .ptr = @ptrCast(@alignCast(mapped)), .len = len };
+    const a = mlx.engine.wrapOwned(region.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(out_dim) }, dtype, region, Region.release);
+    if (a.ctx == null) {
+        Region.release(region);
+        return error.MediaWrap;
+    }
+    return a;
+}
+
+const Region = struct {
+    ptr: [*]align(std.heap.page_size_min) u8,
+    len: usize,
+
+    fn release(payload: ?*anyopaque) callconv(.c) void {
+        const r: *Region = @ptrCast(@alignCast(payload.?));
+        _ = std.c.munmap(r.ptr, r.len);
+        std.heap.c_allocator.destroy(r);
+    }
+};
+
+/// Writes `[1, r, out_dim]` rows (casting dtype to match `media` when needed) into `media` starting at `row0` in place.
+pub fn writeRows(media: *Arr, row0: usize, rows_3d: Arr, out_dim: u32, s: mlx.mlx_stream) !void {
+    const r: c_int = mlx.getShape(rows_3d)[1];
+    const out: c_int = @intCast(out_dim);
+    const at: c_int = @intCast(row0);
+    if (mlx.getShape(media.*)[1] < at + r) return error.MediaShort;
+
+    const media_dt = mlx.mlx_array_dtype(media.*);
+    var cast = mlx.mlx_array_new();
+    defer if (cast.ctx != null) {
+        _ = mlx.mlx_array_free(cast);
+    };
+    const update = if (mlx.mlx_array_dtype(rows_3d) == media_dt) rows_3d else blk: {
+        try mlx.check(mlx.mlx_astype(&cast, rows_3d, media_dt, s));
+        break :blk cast;
+    };
+    const next = blk: {
+        var up = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(up);
+        break :blk try mlx_pages.InPlace.adopt(media.*, .ring).write(&up, update, &.{ 0, at, 0 }, &.{ 1, at + r, out }, s);
+    };
+    _ = mlx.mlx_array_free(media.*);
+    media.* = next.array;
+    try next.landed(s);
+}
+
+/// Runs one vision encode inside the measured wide arena region (with RAII tail-lease management) when `host != null`,
+/// or directly on the pool when `host == null`.
+pub fn run(
+    host: ?*const ArenaHost,
+    comptime log_tag: []const u8,
+    grid_h: u32,
+    grid_w: u32,
+    ctx: anytype,
+    comptime encode_fn: anytype,
+) !void {
+    const h = host orelse return encode_fn(ctx);
+    var wide = try h.beginWide();
+    defer wide.deinit();
+    encode_fn(ctx) catch |e| {
+        wide.deinit();
+        if (core.refused_wide) |r| {
+            log.err("{s} an encode of {d} x {d} patches asked {d} KB of the region's {s}, past the {d} KB the load holds\n", .{
+                log_tag,
+                grid_h,
+                grid_w,
+                r.asked >> 10,
+                if (r.host) "host ring" else "scratch",
+                r.room >> 10,
+            });
+            return error.WideFull;
+        }
+        return e;
+    };
+    try wide.finish();
+}
+
+/// Dry-records one grid encode across all driver branches under `fill` and zero/spread pixel inputs.
+pub fn record(
+    gpa: std.mem.Allocator,
+    spec: Spec,
+    fill: core.Fill,
+    spread: bool,
+    comptime log_tag: []const u8,
+    ctx: anytype,
+    comptime encode_fn: anytype,
+) ![]plan_trace.Trace {
+    const n: usize = @as(usize, spec.grid.h) * spec.grid.w;
+    const values = try gpa.alloc(f32, n * spec.feat);
+    defer gpa.free(values);
+    for (values, 0..) |*x, i| x.* = if (spread) @as(f32, @floatFromInt(@as(i32, @intCast(i % 255)) - 127)) / 64 else 0;
+    const pixels = std.mem.sliceAsBytes(values);
+    var passes: std.ArrayList(plan_trace.Trace) = .empty;
+    errdefer {
+        for (passes.items) |*tr| tr.deinit();
+        passes.deinit(gpa);
+    }
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    while (true) {
+        var media = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(media);
+        {
+            var rec = plan.Recorder.begin(gpa);
+            defer rec.deinit();
+            var state_driver: plan.Driver = .{ .gpa = gpa };
+            defer state_driver.deinit();
+            try core.beginRecording(.{ .dry = .{ .driver = &state_driver } }, &rec);
+            defer core.endRecording() catch {};
+            try mlx.check(mlx.engine.freshArray(&media, &[_]c_int{ 1, @intCast(spec.media_rows), @intCast(spec.out_dim) }, spec.dtype));
+        }
+        var rec = plan.Recorder.begin(gpa);
+        defer rec.deinit();
+        {
+            try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = fill } }, &rec);
+            defer core.endRecording() catch {};
+            try encode_fn(ctx, &media, 0, pixels, spec.grid.h, spec.grid.w);
+        }
+        var tr = rec.end() catch |e| {
+            if (e == error.PlanEscape) log.err("{s} an ask outlives an encode of {d} x {d} patches\n", .{ log_tag, spec.grid.h, spec.grid.w });
+            return e;
+        };
+        passes.append(gpa, tr) catch |e| {
+            tr.deinit();
+            return e;
+        };
+        if (!try driver.next()) break;
+    }
+    return passes.toOwnedSlice(gpa);
+}
+
+/// Records `spec` twice (zeros/flat vs ramp/spread) and verifies identical trace shapes.
+pub fn recordChecked(
+    gpa: std.mem.Allocator,
+    spec: Spec,
+    comptime log_tag: []const u8,
+    ctx: anytype,
+    comptime encode_fn: anytype,
+) ![]plan_trace.Trace {
+    const zeros = try record(gpa, spec, .zeros, false, log_tag, ctx, encode_fn);
+    errdefer freeTraces(gpa, zeros);
+    const other = try record(gpa, spec, .ramp, true, log_tag, ctx, encode_fn);
+    defer freeTraces(gpa, other);
+    if (zeros.len != other.len) return error.PlanDataSteers;
+    for (zeros, other) |z, r| if (plan_trace.firstDifference(z.view(), r.view())) |d| {
+        log.err("{s} an encode of {d} x {d} patches records two shapes over two inputs ({t} at {d})\n", .{
+            log_tag,
+            spec.grid.h,
+            spec.grid.w,
+            d.what,
+            d.at,
+        });
+        return error.PlanDataSteers;
+    };
+    return zeros;
+}
+
+pub fn freeTraces(gpa: std.mem.Allocator, traces: []plan_trace.Trace) void {
+    for (traces) |*tr| tr.deinit();
+    gpa.free(traces);
+}
+
+/// Measures the shared wide region (`scratch`, `host`) across all `grids`.
+pub fn need(
+    gpa: std.mem.Allocator,
+    grids: []const Grid,
+    alignment: u64,
+    guard: u64,
+    comptime log_tag: []const u8,
+    ctx: anytype,
+    comptime spec_fn: anytype,
+    comptime encode_fn: anytype,
+) !plan.region.Need {
+    var most: plan.region.Need = .{};
+    for (grids) |g| {
+        const traces = try recordChecked(gpa, spec_fn(ctx, g), log_tag, ctx, encode_fn);
+        defer freeTraces(gpa, traces);
+        for (traces) |*tr| most = most.max(try plan.region.needWithGuard(gpa, tr, alignment, guard));
+    }
+    return most;
+}

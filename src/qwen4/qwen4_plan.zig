@@ -49,7 +49,9 @@ pub const glue_f32_verify_slots = MAX_BATCH_ROWS + 4;
 pub const glue_bf16_small_slots = 48;
 pub const glue_bf16_slots = 12;
 
-pub const BorrowMode = enum { all_from_borrow, within_wide };
+const arena_host = plan.arena_host;
+pub const ArenaHost = arena_host.ArenaHost;
+pub const BorrowMode = arena_host.BorrowMode;
 
 pub const Encode = struct {
     tower: *qwen_vision.QwenVision,
@@ -75,10 +77,7 @@ pub const Plans = struct {
     region_rows: usize = 0,
     wide_cache: std.AutoHashMapUnmanaged(usize, plan.region.Need) = .empty,
     sample: SampleState = .{},
-    has_arena: bool = false,
-    alias_engine: ?*expert_stream.Engine = null,
-    keep_g: ?u64 = null,
-    alias_bytes: u64 = 0,
+    host: ArenaHost = .{},
 
     // Persistent fixed output & glue owners keeping all live values outside the scratch arena.
     wide_final_fixed: ?Arr = null,
@@ -136,15 +135,7 @@ pub const Plans = struct {
     glue_bf16_turn: usize = 0,
 
     pub fn deinit(p: *Plans) void {
-        if (p.alias_engine) |eng| {
-            eng.releaseAliasedLayers();
-            core.arenaUnbindTail();
-            p.alias_engine = null;
-        }
-        if (p.has_arena) {
-            core.arenaRelease() catch {};
-            p.has_arena = false;
-        }
+        p.host.deinit();
         p.freeFixedBlocks();
         p.sample.deinit();
         p.wide_cache.deinit(p.gpa);
@@ -408,28 +399,15 @@ pub const Plans = struct {
     }
 
     pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
-        const n = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
-        const w = plan.region.withWideHeadroom(wide_need.max(p.encode), p.alignment);
-        var l: plan.region.Layout = .{
-            .g = @max(n.scratch, w.scratch),
-            .h = @max(n.host, w.host),
-            .replicas = 2,
-            .alignment = p.alignment,
-            .guard = p.guard,
-        };
-        if (p.keep_g) |keep| {
-            l.keep = keep;
-            l.g = @max(l.g, keep + p.alias_bytes);
-        }
-        return l;
+        return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
     }
 
     pub fn acquireAliasLease(p: *const Plans) !void {
-        if (p.alias_engine) |eng| try eng.acquireAliasLease();
+        try p.host.acquireAliasLease();
     }
 
     pub fn releaseAliasLease(p: *const Plans) !void {
-        if (p.alias_engine) |eng| try eng.releaseAliasLease();
+        try p.host.releaseAliasLease();
     }
 
     fn ensureRingCap(slot: *?Arr, cap: c_int, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
@@ -532,11 +510,10 @@ fn freeArrSlice(slice: []?Arr) void {
     };
 }
 
-/// Active Cooler execution guard on `qwen4`: opens `beginWide`/`beginNarrow` when not already
-/// inside a plan/recording session.
+/// Active Cooler execution guard on `qwen4`: opens `ArenaHost.beginWide`/`beginNarrow` when not already
+/// inside a plan/recording session, automatically unwinding the tail alias lease on abort or `endWide` error.
 pub const Exec = struct {
-    active: bool = false,
-    wide: bool = false,
+    guard: union(enum) { none, wide: ArenaHost.WideGuard, narrow: ArenaHost.NarrowGuard } = .none,
     plans: ?*Plans = null,
     xfm: ?*Trunk = null,
     gemm_scope: ?@import("sushi_exl3").linear.GemmScope = null,
@@ -547,15 +524,12 @@ pub fn beginExec(xfm: *Trunk, wide: bool) !Exec {
     if (plan.session.mode != .off) return .{};
     const gs = try @import("sushi_exl3").linear.GemmScope.begin();
     errdefer gs.end();
-    if (wide) {
-        try p.acquireAliasLease();
-        errdefer p.releaseAliasLease() catch {};
-        try core.beginWide();
-    } else {
-        try p.releaseAliasLease();
-        try core.beginNarrow();
-    }
-    return .{ .active = true, .wide = wide, .plans = p, .xfm = xfm, .gemm_scope = gs };
+    return .{
+        .guard = if (wide) .{ .wide = try p.host.beginWide() } else .{ .narrow = try p.host.beginNarrow() },
+        .plans = p,
+        .xfm = xfm,
+        .gemm_scope = gs,
+    };
 }
 
 fn clearExecCaches(xfm: *Trunk) void {
@@ -564,21 +538,38 @@ fn clearExecCaches(xfm: *Trunk) void {
 }
 
 pub fn endExec(ex: *Exec) !void {
-    if (!ex.active) return;
-    ex.active = false;
+    if (ex.guard == .none) return;
     if (ex.xfm) |xfm| clearExecCaches(xfm);
-    if (ex.gemm_scope) |gs| gs.end();
-    if (ex.wide) try core.endWide() else try core.endNarrow();
+    if (ex.gemm_scope) |gs| {
+        gs.end();
+        ex.gemm_scope = null;
+    }
+    switch (ex.guard) {
+        .none => {},
+        .wide => |*g| {
+            defer ex.guard = .none;
+            try g.finish();
+        },
+        .narrow => |*g| {
+            defer ex.guard = .none;
+            try g.finish();
+        },
+    }
 }
 
 pub fn abortExec(ex: *Exec) void {
-    if (!ex.active) return;
-    ex.active = false;
+    if (ex.guard == .none) return;
     if (ex.xfm) |xfm| clearExecCaches(xfm);
-    if (ex.gemm_scope) |gs| gs.end();
-    if (plan.session.mode != .off) {
-        if (ex.wide) core.abortWide() else core.abortNarrow();
+    if (ex.gemm_scope) |gs| {
+        gs.end();
+        ex.gemm_scope = null;
     }
+    switch (ex.guard) {
+        .none => {},
+        .wide => |*g| g.deinit(),
+        .narrow => |*g| g.deinit(),
+    }
+    ex.guard = .none;
 }
 
 pub fn idsInput(xfm: *Trunk, ids: []const i32) !?Arr {
@@ -1774,14 +1765,8 @@ pub fn regionAt(xfm: *Trunk, p: *Plans, rows: usize) !plan.region.Need {
 pub var force_alias_for_test: bool = false;
 
 /// Returns `engine` for tail-aliasing only when experts stream from SSD (`!resident`), or under a test hook.
-/// A resident load holds every routed expert in RAM ("routes read no SSD") and already fits the full wide arena
-/// inside its static-bill budget; aliasing a resident layer's slabs forces SSD reads on wide prefill and a
-/// synchronous SSD refill on the next decode tick.
 pub fn aliasEngineForServing(engine: ?*expert_stream.Engine) ?*expert_stream.Engine {
-    const eng = engine orelse return null;
-    if (!eng.plan.resident) return eng;
-    if (comptime @import("builtin").is_test) if (force_alias_for_test) return eng;
-    return null;
+    return arena_host.aliasEngineForServingWith(expert_stream.Engine, engine, force_alias_for_test);
 }
 
 pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream.Engine, mode: BorrowMode) !void {
@@ -1791,46 +1776,5 @@ pub fn makeArenaWithBorrowBudget(xfm: *Trunk, p: *Plans, engine: ?*expert_stream
     try p.makePassFixed(xfm);
     if (engine) |eng| try eng.fixSpecMaps() else if (xfm.expert_stream) |eng| try eng.fixSpecMaps();
     if (p.sample.planned) try qwen4_sample_plan.makeTokens(xfm, &p.sample);
-    p.keep_g = null;
-    p.alias_bytes = 0;
-    p.alias_engine = null;
-    if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
-        const base_l = p.layout();
-        const narrow_g = plan.region.withNarrowHeadroom(p.narrow, p.alignment).scratch;
-        const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
-        const h_bytes = base_l.h * base_l.replicas;
-        const tail_off = std.mem.alignForward(u64, h_bytes + narrow_g, page);
-        const keep = tail_off - h_bytes;
-        const budget: ?u64 = switch (mode) {
-            .all_from_borrow => null,
-            .within_wide => base_l.g -| keep,
-        };
-        const ap = eng.aliasPlan(eng.borrow_from, budget);
-        if (ap.total_bytes > 0) {
-            p.keep_g = keep;
-            p.alias_bytes = ap.total_bytes;
-            errdefer {
-                p.keep_g = null;
-                p.alias_bytes = 0;
-            }
-            try core.arenaFor(p.layout());
-            p.has_arena = true;
-            const tail = core.arenaBindTail() catch |e| {
-                core.arenaRelease() catch {};
-                p.has_arena = false;
-                return e;
-            };
-            const installed = eng.installAliasedLayers(eng.borrow_from, tail) catch |e| {
-                eng.releaseAliasedLayers();
-                core.arenaUnbindTail();
-                core.arenaRelease() catch {};
-                p.has_arena = false;
-                return e;
-            };
-            if (installed > 0) p.alias_engine = eng else core.arenaUnbindTail();
-            return;
-        }
-    };
-    try core.arenaFor(p.layout());
-    p.has_arena = true;
+    try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);
 }

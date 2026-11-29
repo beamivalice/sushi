@@ -2507,7 +2507,7 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     eng.layers = &.{};
     eng.pending = @splat(null);
     eng.s = tower.s;
-    const plans: qwen4_plan.Plans = .{ .gpa = a, .reach = 1, .alias_engine = &eng, .has_arena = true };
+    const plans: qwen4_plan.Plans = .{ .gpa = a, .reach = 1, .host = .{ .alias_engine = &eng, .has_arena = true } };
     defer plans.releaseAliasLease() catch {};
 
     try std.testing.expect(core.arenaTail() != null);
@@ -2521,9 +2521,13 @@ test "qwen vision: qwen4_encode_plan.run acquires the wide-arena tail lease when
     const nbytes: usize = merged_rows * tower.out_hidden * 2;
     try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(ref).?[0..nbytes], mlx.mlx_array_data_uint8(media).?[0..nbytes]);
 
-    // If `core.beginWide()` fails (nested execution), `run` must unwind the lease it took.
+    // Mid-encode failure (`abortWide`) MUST release the wide-arena tail lease automatically.
     try plans.releaseAliasLease();
     try std.testing.expect(!core.arenaLeaseHeld());
+    try std.testing.expectError(error.InvalidPatchGrid, encode_plan.run(&plans, &tower, &media, 0, &.{}, gh, gw));
+    try std.testing.expect(!core.arenaLeaseHeld());
+
+    // If `core.beginWide()` fails (nested execution), `run` must unwind the lease it took.
     try core.beginNarrow();
     defer core.abortNarrow();
     try std.testing.expectError(error.TensorUnsupported, encode_plan.run(&plans, &tower, &media, 0, std.mem.sliceAsBytes(px), gh, gw));

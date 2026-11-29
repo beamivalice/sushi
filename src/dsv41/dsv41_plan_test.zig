@@ -465,7 +465,7 @@ test "dsv41 plan: resident planBuild skips tail aliasing and performs zero SSD f
         try dsv41_arch.planBuild(pack.loaded.xfm);
         const plans = m.plans orelse return error.TestUnexpectedResult;
         try testing.expect(reach <= plans.reach);
-        try testing.expect(plans.alias_engine == null);
+        try testing.expect(plans.host.alias_engine == null);
         try testing.expect(core.arenaTail() == null);
         try testing.expect(!core.arenaLeaseHeld());
         try testing.expectEqual(@as(usize, 0), engine.grouped_union.len);
@@ -501,4 +501,55 @@ test "dsv41 plan: resident planBuild skips tail aliasing and performs zero SSD f
     }
     try testing.expect(core.arenaLayout() == null);
     try testing.expectEqual(@as(u64, 0), core.arenaTotal());
+}
+
+test "dsv41 plan: mid-wide abort and sample_plan.begin both release the wide-arena tail alias lease (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    var pack = try Packed.open("DSV41_STQ_TINY", false);
+    defer pack.deinit();
+    const m = pack.mdl;
+    try testing.expect(m.cfg.layers > 4);
+    const stq = dsv41_state.stqExpertsOf(pack.loaded.xfm) orelse return error.MissingExpertStream;
+    const engine = stq.engine;
+    engine.borrow_from = 4;
+
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 96);
+    const plans = try dsv41_plan.record(m, testing.allocator, reach, 24, 0);
+    m.plans = plans;
+    try @import("dsv41_sample_plan.zig").record(m, plans, .{});
+    try dsv41_plan.makeArenaWithBorrow(m, plans, engine);
+    try testing.expect(core.arenaTail() != null);
+    try testing.expect(engine.layers[4].aliased);
+    try testing.expect(!core.arenaLeaseHeld());
+
+    // 1. Mid-wide failure (WideGuard.deinit without finish) MUST call abortWide AND release the alias lease.
+    {
+        var wg = try plans.host.beginWide();
+        defer wg.deinit();
+        try testing.expect(core.arenaLeaseHeld());
+        try testing.expect(engine.layers[4].borrowed);
+    }
+    try testing.expect(!core.arenaLeaseHeld());
+    try testing.expect(!engine.layers[4].borrowed);
+
+    // 2. Narrow sample_plan.begin MUST release a held wide-arena tail lease before entering narrow.
+    {
+        var wg = try plans.host.beginWide();
+        defer wg.deinit();
+        try wg.finish();
+    }
+    try testing.expect(core.arenaLeaseHeld());
+    try testing.expect(engine.layers[4].borrowed);
+    const sample_plan = @import("dsv41_sample_plan.zig");
+    try testing.expect(try sample_plan.begin(m, .{ .entry = .step, .greedy = true }));
+    defer sample_plan.fail(m);
+    try testing.expect(!core.arenaLeaseHeld());
+    try testing.expect(!engine.layers[4].borrowed);
+    try sample_plan.end(m);
 }

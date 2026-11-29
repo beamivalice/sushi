@@ -255,10 +255,9 @@ pub fn forwardIds(xfm: Model, ids: []const i32) !?mlx.mlx_array {
 }
 
 pub fn glueBegin(xfm: Model) !bool {
-    if (xfm.arch_state.qwen4.plans == null) return false;
+    const p = xfm.arch_state.qwen4.plans orelse return false;
     if (@import("../tensor/plan/plan_api.zig").session.mode != .off) return false;
-    try xfm.arch_state.qwen4.plans.?.releaseAliasLease();
-    try @import("../tensor/core.zig").beginNarrow();
+    _ = try p.host.beginNarrow();
     return true;
 }
 

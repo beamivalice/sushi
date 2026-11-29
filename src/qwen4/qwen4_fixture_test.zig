@@ -3142,7 +3142,7 @@ test "qwen4 plan: resident planBuild skips wide-arena tail aliasing (QWEN4_STQ_T
             const ap = eng.aliasPlan(eng.borrow_from, base_l.g -| keep);
             try testing.expect(ap.layer_count > 0);
 
-            try testing.expect(plans.alias_engine == null);
+            try testing.expect(plans.host.alias_engine == null);
             try testing.expect(core.arenaTail() == null);
             for (eng.layers) |*layer| {
                 try testing.expect(!layer.aliased);
@@ -3170,4 +3170,54 @@ test "qwen4 plan: aliasEngineForServing gates tail aliasing to streamed loads un
 
     qwen4_plan.force_alias_for_test = true;
     try testing.expectEqual(@as(?*expert_stream_mod.Engine, &eng), qwen4_plan.aliasEngineForServing(&eng));
+}
+
+test "qwen4 plan: abortExec on wide Exec and qwen4_sample_plan.begin both release the wide-arena tail lease" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const core = @import("../tensor/core.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+    const sample_plan = @import("qwen4_sample_plan.zig");
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+    try core.arenaFor(.{ .g = 2 * page, .h = page, .replicas = 2, .alignment = 256, .keep = page });
+    defer core.arenaRelease() catch {};
+
+    var eng: expert_stream_mod.Engine = undefined;
+    eng.layers = &.{};
+    eng.pending = @splat(null);
+    eng.s = mlx.engine.stream();
+
+    var plans: qwen4_plan.Plans = .{
+        .gpa = a,
+        .reach = 1,
+        .host = .{ .alias_engine = &eng, .has_arena = false },
+        .sample = .{ .planned = true },
+    };
+    defer plans.deinit();
+    defer plans.releaseAliasLease() catch {};
+
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = mlx.engine.stream();
+    xfm.qk_angle_cache = @splat(.{});
+    xfm.arch_state = .{ .qwen4 = .{ .plans = &plans } };
+    try sample_plan.makeTokens(&xfm, &plans.sample);
+
+    // 1. Mid-wide abort via `qwen4_plan.abortExec` MUST call abortWide AND release the tail lease.
+    var ex = try qwen4_plan.beginExec(&xfm, true);
+    try testing.expect(core.arenaLeaseHeld());
+    qwen4_plan.abortExec(&ex);
+    try testing.expect(!core.arenaLeaseHeld());
+
+    // 2. Narrow `qwen4_sample_plan.begin` MUST release a held wide-arena tail lease.
+    var ex2 = try qwen4_plan.beginExec(&xfm, true);
+    try qwen4_plan.endExec(&ex2);
+    try testing.expect(core.arenaLeaseHeld());
+    try testing.expect(try sample_plan.begin(&xfm, .{ .entry = .step, .greedy = true }));
+    defer sample_plan.fail(&xfm);
+    try testing.expect(!core.arenaLeaseHeld());
+    try sample_plan.end(&xfm);
 }
