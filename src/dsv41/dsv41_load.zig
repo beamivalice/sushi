@@ -5,7 +5,6 @@ const log = @import("../log.zig");
 const expert_quant = @import("../expert_quant.zig");
 const source = @import("dsv41_source.zig");
 const arch = @import("arch.zig");
-const mlx = @import("../mlx.zig");
 const ModelConfig = model.ModelConfig;
 
 /// The resident trunk, and the vision tower when asked for; the routed experts stream.
@@ -15,19 +14,7 @@ pub fn weights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, 
         log.err("deepseek_v41: model.safetensors.index.json does not list every routed expert (layout {s}); the download is incomplete\n", .{@tagName(config.expert_layout)});
         return error.ExpertLayoutUnsupported;
     }
-    pipelines_before = mlx.engine.pipelinesMade().count;
-    errdefer pipelines_before = null;
     return try source.loadResident(io, allocator, model_dir, .{ .dspark = arch.drafterOn(config), .vision = load_vision and config.has_vision });
-}
-
-/// The engine's pipelines before this load wrapped its first weight: the load's own ops on its weights make some, and
-/// the load line counts them with the warm's.
-var pipelines_before: ?u64 = null;
-
-/// `pipelines_before`, once: the model init that follows a weight load takes it.
-pub fn takePipelinesBefore() ?u64 {
-    defer pipelines_before = null;
-    return pipelines_before;
 }
 
 /// Whether the pack ships the DSpark stages its drafter runs on.

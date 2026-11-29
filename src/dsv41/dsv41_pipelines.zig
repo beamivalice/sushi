@@ -2,17 +2,9 @@
 //! what it makes ahead of the warm, and the manifest it leaves behind. Every case is one `[pipelines]` line.
 
 const std = @import("std");
-const mlx = @import("../mlx.zig");
 const manifest = @import("../pipeline_manifest.zig");
 const model_mod = @import("../model.zig");
-const stream_mod = @import("../expert_stream.zig");
-const dsv41_model = @import("dsv41_model.zig");
 const shared = @import("../arch/cooler_pipelines.zig");
-const Plan = shared.Plan;
-const forget = shared.forget;
-const rewriteLate = shared.rewriteLate;
-const begin = shared.begin;
-const Case = shared.Case;
 
 const ModelConfig = model_mod.ModelConfig;
 
@@ -29,21 +21,81 @@ const recipe_env = [_][*:0]const u8{
     "SUSHI_DSV41_CAPTURE_LEAN",
 };
 
-/// Which pack and which warm; the build part is `cooler_pipelines.buildKey`.
-pub fn scopeKey(a: std.mem.Allocator, io: std.Io, config: *const ModelConfig, engine: *const stream_mod.Engine) ![16]u8 {
+/// What a DeepSeek load's pipeline manifest is keyed by: the pack geometry, quant/tile layout, residency, expert drop,
+/// drafter state, and kernel-selecting env vars; the build part is `cooler_pipelines.buildKey`. Pure over `config` so
+/// `model_load.beginPipelinesAsync` can overlap Metal pipeline preloading with trunk weight I/O.
+pub fn scopeKey(config: *const ModelConfig) [16]u8 {
+    const c = config.dsv41 orelse return @splat('0');
     var d: manifest.Digest = .{};
-    try manifest.addPack(&d, a, io, config.expert_source_dir orelse return error.MissingExpertSourceDir);
-    const c = &config.dsv41.?;
-    d.addInt("context", c.max_pos);
-    d.addInt("window", c.window);
-    d.addInt("yarn", @bitCast(c.yarn_factor));
-    d.addInt("candidate blocks", c.cand_blocks);
-    d.addInt("dspark", @intFromBool(config.drafterOn()));
-    d.addInt("tile order", @intFromEnum(config.expert_tile_order));
-    d.addInt("expert cache", config.expert_cache_bytes);
-    d.addInt("ssd budget", config.expert_ssd_budget_bytes);
-    d.addInt("resident", @intFromBool(engine.plan.resident));
-    d.addInt("dropped experts", engine.geometry.drop_n);
+    d.add("model type", config.model_type);
+    for ([_]struct { []const u8, u64 }{
+        .{ "vocab", c.vocab },
+        .{ "dim", c.dim },
+        .{ "layers", c.layers },
+        .{ "heads", c.heads },
+        .{ "head dim", c.head_dim },
+        .{ "rope dim", c.rope_dim },
+        .{ "q lora", c.q_lora },
+        .{ "o lora", c.o_lora },
+        .{ "o groups", c.o_groups },
+        .{ "window", c.window },
+        .{ "context", c.max_pos },
+        .{ "yarn", @bitCast(c.yarn_factor) },
+        .{ "experts", c.experts },
+        .{ "top k", c.top_k },
+        .{ "moe inter", c.moe_inter },
+        .{ "swiglu limit", @as(u32, @bitCast(c.swiglu_limit)) },
+        .{ "kv sources", c.kv_sources },
+        .{ "index sources", c.index_sources },
+        .{ "index heads", c.index_heads },
+        .{ "index head dim", c.index_head_dim },
+        .{ "index topk", c.index_topk },
+        .{ "cand source", @bitCast(@as(i64, c.cand_source)) },
+        .{ "candidate blocks", c.cand_blocks },
+        .{ "cand block size", c.cand_block_size },
+        .{ "hc mult", c.hc_mult },
+        .{ "hc iters", c.hc_iters },
+        .{ "engram n", c.engram.n },
+        .{ "engram head dim", c.engram.head_dim },
+        .{ "engram max ngram", c.engram.max_ngram },
+        .{ "engram heads", c.engram.heads },
+        .{ "n mtp", c.n_mtp },
+        .{ "dspark block", c.dspark.block },
+        .{ "dspark experts", c.dspark.experts },
+        .{ "dspark top k", c.dspark.top_k },
+        .{ "dspark rank", c.dspark.rank },
+        .{ "dspark", @intFromBool(config.drafterOn()) },
+        .{ "expert layout", @intFromEnum(config.expert_layout) },
+        .{ "tile order", @intFromEnum(config.expert_tile_order) },
+        .{ "expert codebook", if (c.expert_dec) |dec| @intFromEnum(dec.codebook) else 0xff },
+        .{ "expert window", if (c.expert_dec) |dec| @intFromEnum(dec.window) else 0xff },
+        .{ "expert table", if (c.expert_dec) |dec| (dec.table orelse 0xff) else 0xff },
+        .{ "expert rate", config.expert_quant_rate.n },
+        .{ "expert rates lo", @truncate(config.expert_quant_rates orelse 0) },
+        .{ "expert rates hi", @truncate((config.expert_quant_rates orelse 0) >> 64) },
+        .{ "trunk codebook", if (c.trunk_dec) |dec| @intFromEnum(dec.codebook) else 0xff },
+        .{ "trunk window", if (c.trunk_dec) |dec| @intFromEnum(dec.window) else 0xff },
+        .{ "trunk table", if (c.trunk_dec) |dec| (dec.table orelse 0xff) else 0xff },
+        .{ "trunk rate", if (config.trunk_quant_rate) |r| r.n else 0 },
+        .{ "rate groups", @max(c.rate_groups, config.expert_rate_groups) },
+        .{ "streamed", @intFromBool(config.expert_streaming) },
+        .{ "resident", @intFromBool(config.expert_resident) },
+        .{ "dropped experts", config.drop_expert },
+        .{ "start width", config.prefillStartWidth() },
+    }) |f| d.addInt(f[0], f[1]);
+    d.add("ratios", c.ratios[0..@min(c.layers, c.ratios.len)]);
+    for (c.engram.layers[0..@min(c.engram.n, c.engram.layers.len)]) |el| d.addInt("engram layer", el);
+    if (c.vision) |v| {
+        for ([_]struct { []const u8, u64 }{
+            .{ "vision layers", v.layers },
+            .{ "vision hidden", v.hidden },
+            .{ "vision heads", v.heads },
+            .{ "vision inter", v.inter },
+            .{ "vision patch", v.patch },
+            .{ "vision downsample", v.downsample },
+            .{ "vision max tokens", v.max_tokens },
+        }) |f| d.addInt(f[0], f[1]);
+    }
     for (recipe_env) |name| if (std.c.getenv(name)) |v| d.add(std.mem.span(name), std.mem.span(v));
     shared.addRecipeEnv(&d);
     return d.hex();
@@ -52,6 +104,13 @@ pub fn scopeKey(a: std.mem.Allocator, io: std.Io, config: *const ModelConfig, en
 // ── Tests ──
 
 const testing = std.testing;
+const mlx = @import("../mlx.zig");
+const dsv41_model = @import("dsv41_model.zig");
+const Plan = shared.Plan;
+const forget = shared.forget;
+const rewriteLate = shared.rewriteLate;
+const begin = shared.begin;
+const Case = shared.Case;
 const trunk_mod = @import("../trunk.zig");
 const tokenizer_mod = @import("../tokenizer.zig");
 const generate = @import("../generate.zig");
@@ -175,7 +234,7 @@ test "dsv41 pipelines: a load with no manifest writes one with the wide chunks' 
     const key = testKey("b1b1b1b1b1b1b1b1");
 
     // A load given no manifest root keeps none, says so, and warms in full.
-    var rootless = dsv41_serving.beginPipelines(testing.allocator, &served.config, served.xfm.expert_stream.?, true);
+    var rootless = shared.beginFor(testing.allocator, std.Io.Threaded.global_single_threaded.io(), &served.config).?;
     defer rootless.deinit();
     try testing.expectEqual(Case.off, rootless.case);
     try testing.expect(rootless.root == null);
@@ -333,4 +392,50 @@ test "dsv41 pipelines: a truncated manifest is reported by name and rebuilt, nev
     defer rebuilt.deinit();
     try testing.expect(rebuilt == .same);
     try testing.expectEqual(whole.len, (try tmp.dir.statFile(io, file, .{})).size);
+}
+
+test "dsv41 pipelines: coolerPipelineScope distinguishes DSpark, residency, expert drop, tile order, layout and quant rates" {
+    const arch = @import("arch.zig");
+    const cfg_file = @import("dsv41_config.zig");
+    const base_own = try cfg_file.parseText(cfg_file.release_config);
+    const base: ModelConfig = .{
+        .model_type = "deepseek_v41",
+        .dsv41 = base_own,
+        .expert_streaming = true,
+        .expert_layout = .exl3_k4,
+        .expert_tile_order = .pair_major,
+        .expert_resident = true,
+        .stream_mtp_head = true,
+        .drop_expert = 0,
+    };
+    const s0 = arch.coolerPipelineScope(&base);
+    try testing.expectEqualSlices(u8, &s0, &scopeKey(&base));
+
+    var no_dspark = base;
+    no_dspark.stream_mtp_head = false;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&no_dspark)));
+
+    var streamed = base;
+    streamed.expert_resident = false;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&streamed)));
+
+    var dropped = base;
+    dropped.drop_expert = 4;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&dropped)));
+
+    var pack_order = base;
+    pack_order.expert_tile_order = .pack;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&pack_order)));
+
+    var mxfp4 = base;
+    mxfp4.expert_layout = .mxfp4_w123;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&mxfp4)));
+
+    var other_rate = base;
+    other_rate.expert_quant_rate = .{ .n = 44 };
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_rate)));
+
+    var other_rates = base;
+    other_rates.expert_quant_rates = (@as(u128, 1) << 70) | 3;
+    try testing.expect(!std.mem.eql(u8, &s0, &arch.coolerPipelineScope(&other_rates)));
 }

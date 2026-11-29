@@ -521,16 +521,26 @@ pub const Model = struct {
     }
 
     pub fn initPrefetchBias(self: *Model) !void {
+        var o: Ops = .{ .s = self.s };
+        defer o.deinit();
+        var layers: [max_layers]usize = undefined;
+        var bfs: [max_layers]Arr = undefined;
+        var count: usize = 0;
         for (0..self.config.layers) |l| {
             const m = switch (self.layers[l].ffn) {
                 .moe => |moe| moe,
                 .dense => continue,
             };
             if (self.router_bias_host[l] != null) continue;
-            var o: Ops = .{ .s = self.s };
-            defer o.deinit();
-            const bf = if (mlx.mlx_array_dtype(m.router.bias) == .float32) try o.contiguous(m.router.bias) else try o.contiguous(try o.cast(m.router.bias, .float32));
-            try mlx.check(mlx.mlx_array_eval(bf));
+            bfs[count] = try o.contiguous(try o.cast(m.router.bias, .float32));
+            layers[count] = l;
+            count += 1;
+        }
+        if (count == 0) return;
+        const vec = mlx.mlx_vector_array_new_data(&bfs, count);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+        for (layers[0..count], bfs[0..count]) |l, bf| {
             const raw = try mlx.hostResult(f32, bf, null);
             const copy = try self.gpa.alloc(f32, raw.len);
             @memcpy(copy, raw);

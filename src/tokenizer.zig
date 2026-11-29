@@ -144,11 +144,14 @@ pub const Tokenizer = struct {
     bos_id: ?u32,
     eos_id: ?u32,
 
-    /// Parsed `tokenizer.json`. We keep it alive so the map keys/values
-    /// (vocab strings, merge pair halves, special-token names) can be
-    /// borrowed directly from its arena instead of duped per entry — a 30×
-    /// speedup on Gemma-class tokenizers (262k vocab + 514k merges).
+    /// Optional parsed JSON retained by legacy/test callers; `parseTokenizerContent` unmaps its temporary
+    /// `page_allocator`-backed `std.json.Value` arena before returning and keeps all strings in `string_pool`.
     parsed_json: ?std.json.Parsed(std.json.Value) = null,
+    /// Compact flat byte pool backing vocab, merge-half, and added-token strings loaded from `tokenizer.json`.
+    /// Allocated with `allocator` (one allocation, freed in `deinit`).
+    string_pool: []u8 = &.{},
+    /// True when map keys/values borrow from `string_pool` or `parsed_json` rather than per-entry dupes.
+    borrowed_strings: bool = false,
 
     /// Added tokens flagged `special: true` in tokenizer.json — the
     /// candidate set for reserved-output suppression. NOT the same as
@@ -204,19 +207,21 @@ pub const Tokenizer = struct {
     }
 
     pub fn deinit(self: *Tokenizer) void {
-        // Map keys/values either point into `parsed_json`'s arena (no
-        // per-entry free needed) or were duped explicitly when no parsed
-        // JSON is held (e.g., the test-only constructors). Freeing the
-        // parsed JSON deinits its arena in one shot.
+        // Map keys/values either point into `string_pool` / `parsed_json` (no
+        // per-entry free needed) or were duped explicitly when constructed by
+        // hand (e.g., the test-only constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
         self.freeLoadIndexes();
-        if (self.parsed_json) |*p| {
+        if (self.borrowed_strings or self.parsed_json != null) {
             self.vocab.deinit();
             self.id_to_token.deinit();
             self.merge_ranks.deinit();
             self.special_tokens.deinit();
             self.unicode_to_byte.deinit();
-            p.deinit();
+            if (self.string_pool.len > 0) self.allocator.free(self.string_pool);
+            self.string_pool = &.{};
+            if (self.parsed_json) |*p| p.deinit();
+            self.parsed_json = null;
             return;
         }
         var vit = self.vocab.iterator();
@@ -1022,7 +1027,8 @@ pub fn loadTokenizerSlow(io: std.Io, allocator: std.mem.Allocator, model_dir: []
     defer allocator.free(merges_txt);
 
     // Read as one JSON value and written back, so its text cannot add keys of its own to the document built here.
-    const vocab = std.json.parseFromSlice(std.json.Value, allocator, vocab_json, .{}) catch return badKey("vocab.json", "one JSON object");
+    // Back the short-lived JSON AST with `page_allocator` so macOS unmaps its pages immediately on `vocab.deinit()`.
+    const vocab = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, vocab_json, .{}) catch return badKey("vocab.json", "one JSON object");
     defer vocab.deinit();
     if (vocab.value != .object) return badKey("vocab.json", "one JSON object");
     const vocab_text = try std.json.Stringify.valueAlloc(allocator, vocab.value, .{});
@@ -1094,74 +1100,117 @@ fn idAt(v: ?std.json.Value, key: []const u8) error{InvalidTokenizerJson}!u32 {
     return std.math.cast(u32, i.integer) orelse badKey(key, "an id from 0 to 2^32-1");
 }
 
+fn copyPool(pool: []u8, cursor: *usize, src: []const u8) []const u8 {
+    const dst = pool[cursor.*..][0..src.len];
+    @memcpy(dst, src);
+    cursor.* += src.len;
+    return dst;
+}
+
 /// Parse a `tokenizer.json`-shaped JSON document into a `Tokenizer`. Split out
 /// from `loadTokenizer` so the slow-format loader (`loadTokenizerSlow`) can feed
-/// synthesized content. `parsed` (and the string keys borrowed from it) is owned
-/// by the returned `Tokenizer.parsed_json`, so `content` may be freed after.
+/// synthesized content. The temporary ~280 MB `std.json.Value` AST arena is backed
+/// by `std.heap.page_allocator` and unmapped immediately before returning; all
+/// retained string bytes live in a single compact `string_pool` owned by `allocator`.
 /// The tokenizer owns every part from the start, so a failed load is its one `deinit`.
 fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
     var sw = io_util.Stopwatch.init(io);
     var tok = Tokenizer.initEmpty(allocator);
-    tok.parsed_json = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     errdefer tok.deinit();
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, content, .{});
+    defer parsed.deinit();
     log.info("  parsed tokenizer ({d} MB) in {d}ms\n", .{ content.len / (1024 * 1024), sw.read() / std.time.ns_per_ms });
 
-    const root = try objectAt(tok.parsed_json.?.value, "the root");
+    const root = try objectAt(parsed.value, "the root");
     const model_obj = try objectAt(root.get("model"), "model");
-
-    // Vocab keys borrow directly from `parsed`'s arena (no per-entry dupe). Pre-size to avoid rehashing.
     const vocab_obj = try objectAt(model_obj.get("vocab"), "model.vocab");
+
+    const merges_items: []const std.json.Value = if (model_obj.get("merges")) |merges_val| blk: {
+        if (merges_val != .array) return badKey("model.merges", "an array");
+        break :blk merges_val.array.items;
+    } else &.{};
+    const added_items: []const std.json.Value = if (root.get("added_tokens")) |at_val| blk: {
+        if (at_val != .array) return badKey("added_tokens", "an array");
+        break :blk at_val.array.items;
+    } else &.{};
+
+    // Pass 1: validate structure and compute exact byte size for the compact string pool.
+    var pool_bytes: usize = 0;
+    {
+        var vit = vocab_obj.iterator();
+        while (vit.next()) |entry| {
+            _ = try idAt(entry.value_ptr.*, "a model.vocab value");
+            pool_bytes += entry.key_ptr.len;
+        }
+    }
+    for (merges_items) |merge_val| {
+        const pair = parseMergePair(merge_val) orelse continue;
+        if (!vocab_obj.contains(pair.left)) pool_bytes += pair.left.len;
+        if (!vocab_obj.contains(pair.right)) pool_bytes += pair.right.len;
+    }
+    for (added_items) |token_val| {
+        const obj = try objectAt(token_val, "an added_tokens item");
+        const content_v = obj.get("content") orelse return badKey("an added_tokens content", "a string");
+        if (content_v != .string) return badKey("an added_tokens content", "a string");
+        // An empty special matches everywhere and nowhere: a pack that has one is malformed.
+        if (content_v.string.len == 0) return badKey("an added_tokens content", "a non-empty string");
+        _ = try idAt(obj.get("id"), "an added_tokens id");
+        pool_bytes += content_v.string.len;
+    }
+
+    tok.borrowed_strings = true;
+    const pool: []u8 = if (pool_bytes > 0) try allocator.alloc(u8, pool_bytes) else &.{};
+    tok.string_pool = pool;
+    var cursor: usize = 0;
+
+    // Vocab keys live in `tok.string_pool` (single allocation, no per-entry dupe). Pre-size to avoid rehashing.
     try tok.vocab.ensureTotalCapacity(@intCast(vocab_obj.count()));
     try tok.id_to_token.ensureTotalCapacity(@intCast(vocab_obj.count()));
     sw = io_util.Stopwatch.init(io);
     var vit = vocab_obj.iterator();
     while (vit.next()) |entry| {
-        const key = entry.key_ptr.*;
+        const key = copyPool(pool, &cursor, entry.key_ptr.*);
         const id = try idAt(entry.value_ptr.*, "a model.vocab value");
         try tok.vocab.put(key, id);
         try tok.id_to_token.put(id, key);
     }
     log.info("  loaded {d} vocab entries in {d}ms\n", .{ tok.vocab.count(), sw.read() / std.time.ns_per_ms });
 
-    // Merges: string halves are borrowed from `parsed`'s arena.
-    if (model_obj.get("merges")) |merges_val| {
-        if (merges_val != .array) return badKey("model.merges", "an array");
-        const merges_arr = merges_val.array;
-        try tok.merge_ranks.ensureTotalCapacity(@intCast(merges_arr.items.len));
+    // Merges: reuse already-pooled vocab strings when present, otherwise pack into `tok.string_pool`.
+    if (merges_items.len > 0) {
+        try tok.merge_ranks.ensureTotalCapacity(@intCast(merges_items.len));
         sw = io_util.Stopwatch.init(io);
-        for (merges_arr.items, 0..) |merge_val, rank| {
+        for (merges_items, 0..) |merge_val, rank| {
             // Two on-disk formats: newer HF tokenizers store each merge as a
             // 2-element array `["a","b"]` (Qwen3, Gemma 4); older / GPT-2-style
             // exports store it as a single space-joined string `"a b"` (Qwen2.5,
             // many Llama/Mistral). `parseMergePair` handles both.
             const pair = parseMergePair(merge_val) orelse continue;
-            try tok.merge_ranks.put(pair, @intCast(rank));
+            const left = tok.vocab.getKey(pair.left) orelse copyPool(pool, &cursor, pair.left);
+            const right = tok.vocab.getKey(pair.right) orelse copyPool(pool, &cursor, pair.right);
+            try tok.merge_ranks.put(.{ .left = left, .right = right }, @intCast(rank));
         }
         log.info("  loaded {d} merges in {d}ms\n", .{ tok.merge_ranks.count(), sw.read() / std.time.ns_per_ms });
     }
 
     var flagged = std.ArrayList(FlaggedSpecial).empty;
     defer flagged.deinit(allocator);
-    if (root.get("added_tokens")) |at_val| {
-        if (at_val != .array) return badKey("added_tokens", "an array");
-        for (at_val.array.items) |token_val| {
-            const obj = try objectAt(token_val, "an added_tokens item");
-            const content_v = obj.get("content") orelse return badKey("an added_tokens content", "a string");
-            if (content_v != .string) return badKey("an added_tokens content", "a string");
-            // An empty special matches everywhere and nowhere: a pack that has one is malformed.
-            if (content_v.string.len == 0) return badKey("an added_tokens content", "a non-empty string");
-            const content_str = content_v.string;
-            const id = try idAt(obj.get("id"), "an added_tokens id");
-            // Include ALL added tokens (both special=true and special=false like <think>, <tool_call>)
-            // so they are tokenized as single atomic units.
-            try tok.special_tokens.put(content_str, id);
-            // `special: true` entries additionally feed reserved-output suppression (see `reservedOutputIds`).
-            if (obj.get("special")) |sv| {
-                if (sv == .bool and sv.bool) try flagged.append(allocator, .{ .id = id, .content = content_str });
-            }
-            if (!tok.id_to_token.contains(id)) try tok.id_to_token.put(id, content_str);
+    for (added_items) |token_val| {
+        const obj = try objectAt(token_val, "an added_tokens item");
+        const content_v = obj.get("content") orelse return badKey("an added_tokens content", "a string");
+        if (content_v != .string or content_v.string.len == 0) return badKey("an added_tokens content", "a non-empty string");
+        const content_str = copyPool(pool, &cursor, content_v.string);
+        const id = try idAt(obj.get("id"), "an added_tokens id");
+        // Include ALL added tokens (both special=true and special=false like <think>, <tool_call>)
+        // so they are tokenized as single atomic units.
+        try tok.special_tokens.put(content_str, id);
+        // `special: true` entries additionally feed reserved-output suppression (see `reservedOutputIds`).
+        if (obj.get("special")) |sv| {
+            if (sv == .bool and sv.bool) try flagged.append(allocator, .{ .id = id, .content = content_str });
         }
+        if (!tok.id_to_token.contains(id)) try tok.id_to_token.put(id, content_str);
     }
+    std.debug.assert(cursor == pool.len);
     tok.flagged_specials = try flagged.toOwnedSlice(allocator);
     aliasOpensourceTags(&tok) catch return error.OutOfMemory;
 
@@ -2452,16 +2501,44 @@ test "a load names the tokenizer.json components it does not apply in one [load]
 
 test "a tokenizer.json whose pipeline the engine applies in full names nothing" {
     const a = testing.allocator;
-    var tok = try parseTokenizerContent(testing.io, a,
+    const json =
         \\{"model": {"type": "BPE", "vocab": {"a": 0}, "merges": []}, "normalizer": null,
         \\ "decoder": {"type": "ByteLevel"}, "post_processor": {"type": "ByteLevel"}, "pre_tokenizer": {"type": "ByteLevel"}}
-    );
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, json);
     defer tok.deinit();
+    try testing.expect(tok.parsed_json == null);
     tok.word_rules = .letters;
-    const root = tok.parsed_json.?.value.object;
-    const unapplied = try unappliedComponents(a, root, &tok);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const unapplied = try unappliedComponents(a, parsed.value.object, &tok);
     defer a.free(unapplied);
     try testing.expectEqualStrings("", unapplied);
+}
+
+test "tokenizer: parseTokenizerContent releases its page_allocator JSON AST and keeps compact pooled strings owned by caller allocator" {
+    const a = testing.allocator;
+    const raw = try a.dupe(u8,
+        \\{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1, "ab": 2},
+        \\  "merges": [["a", "b"], "x y"]},
+        \\ "added_tokens": [{"id": 9, "content": "<s>", "special": true}],
+        \\ "pre_tokenizer": {"type": "ByteLevel"}}
+    );
+    var tok = try parseTokenizerContent(testing.io, a, raw);
+    defer tok.deinit();
+    // Overwrite and free input buffer: tokenizer must hold no slices into it or the unmapped JSON AST.
+    @memset(raw, 'Z');
+    a.free(raw);
+    try testing.expect(tok.parsed_json == null);
+    try testing.expect(tok.borrowed_strings);
+    // "a" + "b" + "ab" (4) + non-vocab merge halves "x" + "y" (2) + "<s>" (3) = 9 bytes (dedups vocab merge halves "a","b").
+    try testing.expectEqual(@as(usize, 9), tok.string_pool.len);
+    const ids = try tok.encode(a, "ab<s>");
+    defer a.free(ids);
+    try testing.expectEqualSlices(u32, &.{ 2, 9 }, ids);
+    const text = try tok.decode(a, ids);
+    defer a.free(text);
+    try testing.expectEqualStrings("ab<s>", text);
 }
 
 test "encode: a lead byte cut off at the end of a segment is read as one byte, whatever follows" {

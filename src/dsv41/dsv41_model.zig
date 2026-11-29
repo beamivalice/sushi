@@ -636,6 +636,63 @@ pub const Model = struct {
     pass_fixed: ?*store_mod.PassFixed = null,
     plans: ?*@import("dsv41_plan.zig").Plans = null,
     recorded: ?*@import("dsv41_plan.zig").Plans = null,
+    /// Transient batching/indexing state alive only during `init` (null once `init` returns).
+    init_batch: ?*InitBatch = null,
+
+    const InitBatch = struct {
+        const max_count: usize = 256;
+        const max_bytes: u64 = 64 << 20;
+
+        pending: std.ArrayList(A) = .empty,
+        pending_bytes: u64 = 0,
+        owned_idx: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+        pending_idx: std.AutoHashMapUnmanaged(usize, usize) = .empty,
+
+        fn deinit(self: *InitBatch, gpa: std.mem.Allocator) void {
+            self.pending.deinit(gpa);
+            self.owned_idx.deinit(gpa);
+            self.pending_idx.deinit(gpa);
+        }
+
+        fn flush(self: *InitBatch) !void {
+            if (self.pending.items.len == 0) return;
+            defer {
+                self.pending.clearRetainingCapacity();
+                self.pending_idx.clearRetainingCapacity();
+                self.pending_bytes = 0;
+            }
+            try evalAll(self.pending.items);
+        }
+
+        fn stage(self: *InitBatch, gpa: std.mem.Allocator, x: A) !void {
+            if (x.ctx == null) return;
+            const key_ptr = @intFromPtr(x.ctx);
+            if (self.pending_idx.contains(key_ptr)) return;
+            const bytes: u64 = @as(u64, mlx.mlx_array_size(x)) * mlx.mlx_array_itemsize(x);
+            if (self.pending.items.len > 0 and (self.pending.items.len >= max_count or self.pending_bytes +| bytes > max_bytes)) {
+                try self.flush();
+            }
+            try self.pending.ensureUnusedCapacity(gpa, 1);
+            try self.pending_idx.ensureUnusedCapacity(gpa, 1);
+            const idx = self.pending.items.len;
+            self.pending.appendAssumeCapacity(x);
+            self.pending_idx.putAssumeCapacityNoClobber(key_ptr, idx);
+            self.pending_bytes +|= bytes;
+        }
+
+        fn unstage(self: *InitBatch, x: A) void {
+            if (x.ctx == null) return;
+            const kv = self.pending_idx.fetchRemove(@intFromPtr(x.ctx)) orelse return;
+            const idx = kv.value;
+            const bytes: u64 = @as(u64, mlx.mlx_array_size(x)) * mlx.mlx_array_itemsize(x);
+            self.pending_bytes -|= bytes;
+            _ = self.pending.swapRemove(idx);
+            if (idx < self.pending.items.len) {
+                const moved = self.pending.items[idx];
+                if (self.pending_idx.getPtr(@intFromPtr(moved.ctx))) |slot| slot.* = idx;
+            }
+        }
+    };
 
     /// What a forward is for: it alone picks the arm the trellis linears launch on (`rowsOf`).
     pub const Forward = enum {
@@ -919,11 +976,19 @@ pub const Model = struct {
     }
 
     fn own(self: *Model, x: A) !A {
-        self.owned.append(self.gpa, x) catch |e| {
-            _ = mlx.mlx_array_free(x);
-            return e;
-        };
+        errdefer _ = mlx.mlx_array_free(x);
+        if (self.init_batch) |b| try b.owned_idx.ensureUnusedCapacity(self.gpa, 1);
+        try self.owned.append(self.gpa, x);
+        if (self.init_batch) |b| {
+            if (x.ctx != null) b.owned_idx.putAssumeCapacity(@intFromPtr(x.ctx), self.owned.items.len - 1);
+        }
         return x;
+    }
+
+    /// Stages `x` into `init_batch` for chunked `mlx_eval`, or evaluates immediately outside `init`.
+    fn stageEval(self: *Model, x: A) !void {
+        if (self.init_batch) |b| return b.stage(self.gpa, x);
+        try mlx.check(mlx.mlx_array_eval(x));
     }
 
     /// The result `o` of the op whose status is `rc`, owned by the model; freed when the op failed.
@@ -935,24 +1000,31 @@ pub const Model = struct {
         return self.own(o.*);
     }
 
-    /// `x` cast to `dt` and evaluated, owned by the model. A bf16 tensor widened to f32 is built in an owned region.
+    /// `x` cast to `dt` and staged for eval, owned by the model. Same-dtype tensors share their handle with zero copy;
+    /// a bf16 tensor widened to f32 is built in an owned region.
     fn ownCast(self: *Model, x: A, dt: mlx.mlx_dtype) !A {
+        if (mlx.mlx_array_dtype(x) == dt and (!self.on_engine or mlx.engine.isOurs(x))) {
+            var made = mlx.mlx_array_new();
+            const o = try self.res(mlx.mlx_array_set(&made, x), &made);
+            if (!self.on_engine) try self.stageEval(o);
+            return o;
+        }
         if (dt == .float32) if (try owned_mod.widenF32(x)) |wide| {
             self.built.widened += mlx.mlx_array_size(wide) * 4;
             return self.own(wide);
         };
         var made = mlx.mlx_array_new();
         const o = try self.res(mlx.mlx_astype(&made, x, dt, self.s), &made);
-        try mlx.check(mlx.mlx_array_eval(o));
+        try self.stageEval(o);
         return o;
     }
 
-    /// The view `x[start..stop]`, evaluated and owned by the model.
+    /// The view `x[start..stop]`, staged for eval and owned by the model.
     fn ownSlice(self: *Model, x: A, start: []const c_int, stop: []const c_int) !A {
         var ones: [4]c_int = @splat(1);
         var made = mlx.mlx_array_new();
         const o = try self.res(mlx.mlx_slice(&made, x, start.ptr, start.len, stop.ptr, stop.len, &ones, start.len, self.s), &made);
-        try mlx.check(mlx.mlx_array_eval(o));
+        try self.stageEval(o);
         return o;
     }
 
@@ -984,6 +1056,21 @@ pub const Model = struct {
 
     /// Frees `x`, an array the model owns, ahead of `deinit`.
     fn disown(self: *Model, x: A) void {
+        if (x.ctx == null) return;
+        if (self.init_batch) |b| {
+            b.unstage(x);
+            if (b.owned_idx.fetchRemove(@intFromPtr(x.ctx))) |kv| {
+                const i = kv.value;
+                _ = mlx.mlx_array_free(self.owned.swapRemove(i));
+                if (i < self.owned.items.len) {
+                    const moved = self.owned.items[i];
+                    if (moved.ctx != null) if (b.owned_idx.getPtr(@intFromPtr(moved.ctx))) |slot| {
+                        slot.* = i;
+                    };
+                }
+                return;
+            }
+        }
         for (self.owned.items, 0..) |a, i| if (a.ctx == x.ctx) {
             _ = mlx.mlx_array_free(self.owned.swapRemove(i));
             return;
@@ -993,7 +1080,7 @@ pub const Model = struct {
     fn ownReshape(self: *Model, x: A, shape: []const c_int) !A {
         var made = mlx.mlx_array_new();
         const o = try self.res(mlx.mlx_reshape(&made, x, shape.ptr, shape.len, self.s), &made);
-        try mlx.check(mlx.mlx_array_eval(o));
+        try self.stageEval(o);
         return o;
     }
 
@@ -1064,7 +1151,7 @@ fn loadLin(m: *Model, w: *model_mod.Weights, base: []const u8, dense: ?mlx.mlx_d
         // A scale is a weight: built on the host, never an op's result in the pool a forward is capped by.
         if (try owned_mod.repeatRows(scales, out)) |host_rows| {
             const rows = try m.own(host_rows);
-            try evalAll(&.{codes});
+            try m.stageEval(codes);
             return .{ .w = codes, .s = rows };
         }
         var rep = mlx.mlx_array_new();
@@ -1072,7 +1159,8 @@ fn loadLin(m: *Model, w: *model_mod.Weights, base: []const u8, dense: ?mlx.mlx_d
         try mlx.check(mlx.mlx_repeat_axis(&rep, scales, 32, 0, m.s));
         var sliced = mlx.mlx_array_new();
         const rows = try m.res(mlx.mlx_slice(&sliced, rep, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(out), ci(inp / 32) }, 2, &[_]c_int{ 1, 1 }, 2, m.s), &sliced);
-        try evalAll(&.{ codes, rows });
+        try m.stageEval(codes);
+        try m.stageEval(rows);
         return .{ .w = codes, .s = rows };
     }
     return .{ .w = if (dense) |dt| try m.ownCast(wt, dt) else try m.ownCast(wt, mlx.mlx_array_dtype(wt)) };
@@ -1199,7 +1287,7 @@ fn loadBank(m: *Model, w: *model_mod.Weights, pfx: []const u8, id: usize, compti
             var stacked_o = mlx.mlx_array_new();
             const o = try m.res(mlx.mlx_stack_axis(&stacked_o, vec, 0, m.s), &stacked_o);
             @field(out, f[0]) = o;
-            try mlx.check(mlx.mlx_array_eval(o));
+            try m.stageEval(o);
         }
     }
     for (0..experts) |e| {
@@ -1220,7 +1308,7 @@ fn maskDropped(m: *Model, bias: A, drop: *const expert_usage.Drop, layer: usize,
     defer _ = mlx.mlx_array_free(arr);
     var made = mlx.mlx_array_new();
     const o = try m.res(mlx.mlx_add(&made, bias, arr, m.s), &made);
-    try mlx.check(mlx.mlx_array_eval(o));
+    try m.stageEval(o);
     return o;
 }
 
@@ -1347,8 +1435,8 @@ fn fuseShared(m: *Model, lins: []const *Lin) !?exl3.linear.Shared {
         defer _ = mlx.mlx_vector_array_free(v);
         var made = mlx.mlx_array_new();
         cat[k] = try m.res(mlx.mlx_concatenate_axis(&made, v, @as(c_int, if (k == 0) 2 else if (k == 1) 0 else 1), m.s), &made);
+        try m.stageEval(cat[k]);
     }
-    try evalAll(&cat);
     const in = t0[1] * 16;
     for (lins, 0..) |l, i| {
         const c0 = cols[i];
@@ -1389,6 +1477,12 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_mod.Weights, di
         .drop = opts.drop,
     };
     errdefer m.deinit();
+    var batch: Model.InitBatch = .{};
+    m.init_batch = &batch;
+    defer {
+        m.init_batch = null;
+        batch.deinit(gpa);
+    }
     const c = &m.cfg;
     m.embed = try loadEmbed(m, weights);
     m.head = if (try loadStq(m, weights, "head")) |q| .{ .w = none, .stq = q } else .{ .w = try loadDense(m, weights, "head.weight", .float32) };
@@ -1419,6 +1513,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_mod.Weights, di
     }
     if (opts.dspark) try initDspark(m, weights);
     if (c.engram.n > 0) try initEngram(m, weights, dir_path);
+    try batch.flush();
     if (mlx.streamIsGpu(s)) try kernels.probeHc(gpa, s, c.hc_mult, c.dim, c.hc_iters);
     if (mlx.streamIsGpu(s)) try kernels.probeTopk(s);
     setWideArms(m);
@@ -1455,6 +1550,23 @@ pub fn logMemory(m: *const Model) void {
     });
 }
 
+/// Loads and casts `name` to `dt` as a caller-owned temporary handle (not added to `m.owned`), dropping `name` from `w`.
+/// Never widens into a sushi-owned region (the temporary is only used to compute a derived tensor and then freed).
+fn tempCast(m: *Model, w: *model_mod.Weights, name: []const u8, dt: mlx.mlx_dtype) !A {
+    const x = try getW(w, name);
+    defer source.drop(w, name);
+    if (mlx.mlx_array_dtype(x) == dt and (!m.on_engine or mlx.engine.isOurs(x))) {
+        var made = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(made);
+        try mlx.check(mlx.mlx_array_set(&made, x));
+        return made;
+    }
+    var made = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(made);
+    try mlx.check(mlx.mlx_astype(&made, x, dt, m.s));
+    return made;
+}
+
 fn initEngram(m: *Model, w: *model_mod.Weights, dir_path: []const u8) !void {
     const c = &m.cfg;
     const e = c.engram;
@@ -1468,19 +1580,26 @@ fn initEngram(m: *Model, w: *model_mod.Weights, dir_path: []const u8) !void {
     errdefer m.gpa.free(engrams);
     var opened: usize = 0;
     errdefer for (engrams[0..opened]) |*t| closeEngram(t);
+    var temps: std.ArrayList(A) = .empty;
+    defer {
+        for (temps.items) |t| _ = mlx.mlx_array_free(t);
+        temps.deinit(m.gpa);
+    }
     var b: NameBuf = undefined;
     var base: NameBuf = undefined;
     for (0..e.n) |i| {
         const l = e.layers[i];
         const wkv = try loadLin(m, w, try key(&base, "layers.{d}.engram.wkv", .{l}), m.act);
-        const qw = try loadDense(m, w, try key(&b, "layers.{d}.engram.q_weight", .{l}), .float32);
-        const kw = try loadDense(m, w, try key(&b, "layers.{d}.engram.k_weight", .{l}), .float32);
+        // Only the product is kept; keep temporary f32 casts alive until the batch evaluates `prod` so MLX never
+        // donates a sushi-owned source buffer into `prod`, without touching `m.owned`.
+        try temps.ensureUnusedCapacity(m.gpa, 2);
+        const qw = try tempCast(m, w, try key(&b, "layers.{d}.engram.q_weight", .{l}), .float32);
+        temps.appendAssumeCapacity(qw);
+        const kw = try tempCast(m, w, try key(&b, "layers.{d}.engram.k_weight", .{l}), .float32);
+        temps.appendAssumeCapacity(kw);
         var made = mlx.mlx_array_new();
         const prod = try m.res(mlx.mlx_multiply(&made, qw, kw, m.s), &made);
-        try mlx.check(mlx.mlx_array_eval(prod));
-        // Only the product is read.
-        m.disown(qw);
-        m.disown(kw);
+        try m.stageEval(prod);
         var table = try engram.openTable(m.gpa, dir_path, l, e.rows[i], e.head_dim);
         errdefer table.close();
         const rows = @min(engram.cache_rows, e.rows[i]);
@@ -1489,6 +1608,8 @@ fn initEngram(m: *Model, w: *model_mod.Weights, dir_path: []const u8) !void {
         engrams[i] = .{ .layer = l, .wkv = wkv, .qk = prod, .table = table };
         opened = i + 1;
     }
+    // Flush staged evals while `temps` still hold `qw`/`kw` alive so MLX allocates `e.qk` fresh rather than donating.
+    if (m.init_batch) |batch| try batch.flush();
     m.token_map = token_map;
     m.hash = hash;
     m.engram_pool = engram_pool;
@@ -7129,7 +7250,6 @@ fn loadStqExperts(m: *Model, w: *model_mod.Weights, si: usize) !exl3.Ragged {
         log.err("deepseek_v41: DSpark stage {d}'s trellis experts are {d} of {d}x{d}, config says {d} of {d}x{d}\n", .{ si, rb.experts, rb.hidden, rb.inter, c.dspark.experts, c.dim, c.moe_inter });
         return error.Dsv41WeightLayout;
     }
-    try evalAll(&rb.storage());
     for (rb.storage()[0..9]) |a| m.built.ragged += mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
     return rb;
 }
@@ -7153,6 +7273,7 @@ fn initDspark(m: *Model, w: *model_mod.Weights) !void {
         if (c.expert_dec != null) {
             stq[si] = try loadStqExperts(m, w, si);
             stq_made += 1;
+            for (stq[si].storage()) |a| try m.stageEval(a);
             continue;
         }
         const ex = c.dspark.experts;

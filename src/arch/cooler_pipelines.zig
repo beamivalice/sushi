@@ -86,6 +86,8 @@ pub const Plan = struct {
     archive_recipes: usize = 0,
     /// `pipeline_registry.generation` captured right after `await` settled, so warm loads with 0 new recipes skip disk rewrite.
     settled_gen: u64 = 0,
+    /// True when `await` accepted an early marker (recorded before `await`) not already present in the manifest on disk.
+    manifest_dirty: bool = false,
     /// In-flight async preload state between `startAsync` and `await`.
     async_job: ?*cache.Job = null,
     async_archive: ?cache.Archive = null,
@@ -154,20 +156,33 @@ pub const Plan = struct {
         last = null;
         // Every way out settles the markers: this manifest's if it is trusted, and none of an earlier load's.
         var trusted = false;
+        const recipes: []const manifest.Recipe = switch (p.found) {
+            .same, .other => |l| l.recipes,
+            else => &.{},
+        };
         defer {
             registry.settleMarkers(trusted);
             p.settled_gen = registry.generation;
+            if (trusted) {
+                for (registry.recipes()) |r| if (r.kind == .marker) {
+                    var in_file = false;
+                    for (recipes) |f| if (f.kind == .marker and std.mem.eql(u8, f.key, r.key)) {
+                        in_file = true;
+                        break;
+                    };
+                    if (!in_file) {
+                        p.manifest_dirty = true;
+                        break;
+                    }
+                };
+            }
             if (last) |*l| {
-                l.written_gen = registry.generation;
+                l.written_gen = if (p.manifest_dirty) 0 else registry.generation;
             }
         }
         settled_scope = if (p.root != null) p.key.scope else null;
         var dir_buf: [manifest.Key.dir_len]u8 = undefined;
         const dir = p.key.dirName(&dir_buf);
-        const recipes: []const manifest.Recipe = switch (p.found) {
-            .same, .other => |l| l.recipes,
-            else => &.{},
-        };
         if (p.async_job) |job| {
             p.async_job = null;
             const archive_used = p.async_archive != null;
@@ -219,30 +234,25 @@ pub const Plan = struct {
         return p.await();
     }
 
-    /// After a complete warm: the recipes the process made, written for this key, and the older builds of the scope
-    /// removed. A failure is a warning, not a failed load.
+    /// After a complete warm: writes the manifest and binary archive only when changed, and removes older builds of
+    /// this scope. A failure is a warning, not a failed load.
     pub fn store(p: *Plan) void {
-        p.storeWithArchive(true);
-    }
-
-    /// Writes the manifest and prunes older builds, deferring `archive.bin` until `finalizeLate()` (used by archs
-    /// whose vision tower and served warm run after their initial arch warm so `archive.bin` is written once with all recipes).
-    pub fn storeManifestOnly(p: *Plan) void {
-        p.storeWithArchive(false);
-    }
-
-    fn storeWithArchive(p: *Plan, write_archive: bool) void {
         const root = p.root orelse return;
         const total = registry.recipes().len;
-        const archive_needed = write_archive and p.from_path and (!p.archive_loaded or total > p.archive_recipes);
+        const manifest_needed = p.case != .same or registry.generation != p.settled_gen or p.manifest_dirty;
+        const archive_needed = p.from_path and (!p.archive_loaded or total > p.archive_recipes);
         remember(p);
         // A manifest found whole and left as it was still has the older builds of its scope removed.
-        if (p.case == .same and registry.generation == p.settled_gen and !archive_needed) return pruneOlder(p, root);
-        if (!write(p.a, p.io, root, p.key)) return;
-        if (last) |*l| l.written_gen = registry.generation;
+        if (!manifest_needed and !archive_needed) return pruneOlder(p, root);
         var dir_buf: [manifest.Key.dir_len]u8 = undefined;
         const dir = p.key.dirName(&dir_buf);
-        log.info("[pipelines] manifest {s} written: {d} recipes\n", .{ dir, total });
+        if (manifest_needed) {
+            if (!write(p.a, p.io, root, p.key)) return;
+            p.manifest_dirty = false;
+            p.settled_gen = registry.generation;
+            if (last) |*l| l.written_gen = registry.generation;
+            log.info("[pipelines] manifest {s} written: {d} recipes\n", .{ dir, total });
+        }
         pruneOlder(p, root);
         if (archive_needed) {
             if (writeArchiveForKey(p.io, p.key, dir)) |n| {
@@ -431,8 +441,7 @@ pub fn beginScope(a: std.mem.Allocator, io: std.Io, scope: anyerror![16]u8) Plan
     return plan;
 }
 
-/// The plan of a load of `config` whose arch names its scope (`coolerPipelineScope`); null for an arch that settles its
-/// manifest in its own load (DeepSeek's decides there which warm forwards run).
+/// The plan of a load of `config` whose arch names its scope (`coolerPipelineScope`); null for an arch without one.
 pub fn beginFor(a: std.mem.Allocator, io: std.Io, config: *const @import("../model.zig").ModelConfig) ?Plan {
     const tag = @import("config.zig").tagOf(config) orelse return null;
     return switch (tag) {
@@ -528,5 +537,114 @@ test "pipelines: a recipe a request compiled late and wrote into the manifest is
             return e;
         };
         held.release();
+    }
+}
+
+test "pipelines: unchanged warm reload skips manifest rewrite, while new recipes or markers rewrite it" {
+    const t = std.testing;
+    const stock = mlx.engine.stock_kernels;
+    try mlx.requireGpu();
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var home_buf: [std.fs.max_path_bytes]u8 = undefined;
+    try manifest.setRootFromHome(home_buf[0..try tmp.dir.realPath(t.io, &home_buf)]);
+    defer manifest.clearRootForTest();
+    defer forget();
+
+    const scope: [16]u8 = @splat('c');
+    const r1: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedbfloat16", .key = "rms_loopedbfloat16" };
+    const r2: manifest.Recipe = .{ .kind = .stock, .function = "rms_loopedfloat16", .key = "rms_loopedfloat16" };
+    const sentinel_sec: i96 = 1_000_000;
+
+    // 1. Cold load writes manifest.bin + archive.bin with r1 and marker m1.
+    registry.resetForTest();
+    var key: manifest.Key = undefined;
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(!p.settle());
+        registry.record(r1);
+        registry.recordMarker("warm", "m1");
+        p.store();
+        key = writtenKey() orelse return error.NoManifestWritten;
+    }
+
+    var dir_buf: [manifest.Key.dir_len]u8 = undefined;
+    var path_buf: [64]u8 = undefined;
+    const rel_manifest = try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ key.dirName(&dir_buf), manifest.file_name });
+    var root_dir = try std.Io.Dir.cwd().openDir(t.io, manifest.configuredRoot().?, .{ .iterate = true });
+    defer root_dir.close(t.io);
+
+    // 2. Unchanged warm reload: manifest.bin mtime stays at the sentinel (NOT rewritten).
+    try manifest.setWrittenForTest(t.io, root_dir, key, @intCast(sentinel_sec));
+    const mtime_before = (try root_dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds();
+    try t.expectEqual(sentinel_sec, mtime_before);
+    registry.resetForTest();
+    stock.forget(r1.key);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expectEqual(Case.same, p.case);
+        try t.expect(p.settle());
+        p.store();
+    }
+    try t.expectEqual(sentinel_sec, (try root_dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds());
+
+    // 3. Adding a new recipe during warm DOES rewrite manifest.bin.
+    registry.resetForTest();
+    stock.forget(r1.key);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(p.settle());
+        registry.record(r2);
+        p.store();
+    }
+    try t.expect((try root_dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds() != sentinel_sec);
+    {
+        var found = try manifest.lookup(t.allocator, t.io, root_dir, key);
+        defer found.deinit();
+        try t.expect(found == .same);
+        var has_r2 = false;
+        for (found.same.recipes) |r| if (r.eql(r2)) {
+            has_r2 = true;
+        };
+        try t.expect(has_r2);
+    }
+
+    // 4. Adding a new warm marker after settle DOES rewrite manifest.bin.
+    try manifest.setWrittenForTest(t.io, root_dir, key, @intCast(sentinel_sec));
+    registry.resetForTest();
+    for ([_]manifest.Recipe{ r1, r2 }) |r| stock.forget(r.key);
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(p.settle());
+        registry.recordMarker("warm", "m2");
+        p.store();
+    }
+    try t.expect((try root_dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds() != sentinel_sec);
+
+    // 5. Adding an early marker BEFORE settle (unseen on disk) DOES rewrite manifest.bin.
+    try manifest.setWrittenForTest(t.io, root_dir, key, @intCast(sentinel_sec));
+    registry.resetForTest();
+    for ([_]manifest.Recipe{ r1, r2 }) |r| stock.forget(r.key);
+    registry.recordMarker("vision tower", "early-m3");
+    {
+        var p = beginScope(t.allocator, t.io, scope);
+        defer p.deinit();
+        try t.expect(p.settle());
+        p.store();
+    }
+    try t.expect((try root_dir.statFile(t.io, rel_manifest, .{})).mtime.toSeconds() != sentinel_sec);
+    {
+        var found = try manifest.lookup(t.allocator, t.io, root_dir, key);
+        defer found.deinit();
+        try t.expect(found == .same);
+        var has_m3 = false;
+        for (found.same.recipes) |r| if (r.kind == .marker and std.mem.eql(u8, r.key, "early-m3")) {
+            has_m3 = true;
+        };
+        try t.expect(has_m3);
     }
 }

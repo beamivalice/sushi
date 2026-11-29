@@ -300,9 +300,8 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                     const R = struct {
                         dir: []const u8,
                         phase: Phase,
-                        keep_dsv41_warm: bool,
                         fn go(r: @This()) anyerror!void {
-                            if ((try faultedLoadImpl(C, r.dir, r.phase, 0, r.keep_dsv41_warm)).left) return error.CleanLoadLeft;
+                            if ((try faultedLoad(C, r.dir, r.phase, 0)).left) return error.CleanLoadLeft;
                         }
                     };
                     const points = blk: {
@@ -315,7 +314,7 @@ test "cooler contract: a Cooler load failed at the first checked MLX call of any
                             shared.forget();
                         };
                         mlx.fault.sites = .{ .from = .root, .frames = load_sweep_frames.get(phase), .lasts = phase == .load };
-                        break :blk try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, R{ .dir = dir, .phase = phase, .keep_dsv41_warm = phase == .serve and have_manifest }, R.go);
+                        break :blk try mlx.sweepPoints(testing.allocator, &mlx.fault.sites, R{ .dir = dir, .phase = phase }, R.go);
                     };
                     defer testing.allocator.free(points);
                     try testing.expect(points.len > 0);
@@ -382,10 +381,6 @@ const FaultedLoadResult = struct { fired: bool, left: bool };
 /// A served load whose `phase` fails at its checked call `k` from the phase's start (0: none fails), on an allocator that
 /// counts leaks: whether the fault fired, and whether anything of the load was left.
 fn faultedLoad(comptime C: type, dir: []const u8, phase: Phase, k: u64) !FaultedLoadResult {
-    return faultedLoadImpl(C, dir, phase, k, false);
-}
-
-fn faultedLoadImpl(comptime C: type, dir: []const u8, phase: Phase, k: u64, keep_dsv41_warm: bool) !FaultedLoadResult {
     // Safety on whatever the build: it is what counts a leak at `deinit`, and ReleaseFast turns it off by default.
     var gpa: std.heap.DebugAllocator(.{ .safety = true }) = .init;
     const base = Sheet.now();
@@ -396,11 +391,6 @@ fn faultedLoadImpl(comptime C: type, dir: []const u8, phase: Phase, k: u64, keep
     if (phase == .load) mlx.fault.disarm();
     const r: anyerror!void = if (loaded) |_| blk: {
         if (phase == .serve) {
-            // When recording with a cached manifest on DeepSeek, keep `warm_scope = .all` so `xfm.warmup()` still
-            // hits the `warmLoad` site on its exact first call while `warmServed` skips its 50 redundant requests.
-            if (keep_dsv41_warm and @hasField(@TypeOf(fx.xfm.arch_state), "dsv41") and fx.xfm.arch_state.dsv41.warm_deferred) {
-                fx.xfm.arch_state.dsv41.warm_scope = .all;
-            }
             mlx.fault.arm(k);
             const served = fx.serve();
             mlx.fault.disarm();

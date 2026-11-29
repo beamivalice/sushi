@@ -5,8 +5,6 @@ const dsv41_state = @import("dsv41_state.zig");
 const dsv41_stream = @import("dsv41_stream.zig");
 const kernels = @import("dsv41_kernels.zig");
 const dsv41_borrow = @import("dsv41_borrow.zig");
-const dsv41_pipelines = @import("dsv41_pipelines.zig");
-const cooler_pipelines = @import("../arch/cooler_pipelines.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const expert_stream_mod = @import("../expert_stream.zig");
 const PrefetchCredit = @import("../prefetch_plan.zig").PrefetchCredit;
@@ -16,7 +14,6 @@ const expert_quant_mod = @import("../expert_quant.zig");
 const mlx = @import("../mlx.zig");
 const model_mod = @import("../model.zig");
 const log = @import("../log.zig");
-const manifest_mod = @import("../pipeline_manifest.zig");
 const load_clock = @import("../load_clock.zig");
 const sampler = @import("../sampler.zig");
 const seen_penalty = @import("../seen_penalty.zig");
@@ -41,28 +38,39 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // on MLX's stream would take one as a second buffer over its pages. The engine's hold, budget and seal are the
     // shared load scope's (`arch_cooler.LoadScope`).
     const model_stream = if (own_decode) mlx.engine.stream() else s;
-    // What this function makes is its own until the shell takes it, and the shell's from then on: one owner at a time.
-    var engine_mine: ?*expert_stream_mod.Engine = try Trunk.newExpertEngine(allocator, &config, model_stream);
-    errdefer if (engine_mine) |e| {
-        e.deinit();
-        allocator.destroy(e);
-    };
-    const engine = engine_mine.?;
-    if (dsv41_borrow.keepsScales(&config) and !engine.plan.resident) try engine.keepScales();
+    const pipelines_at_init = mlx.engine.pipelinesMade().count;
     const skip_warm = if (comptime @import("builtin").is_test) config.test_skip_warm else false;
-    var plan_opt: ?cooler_pipelines.Plan = if (skip_warm)
-        cooler_pipelines.begin(allocator, std.Io.Threaded.global_single_threaded.io(), null, "test_skip_warm", .{ .scope = @splat('0'), .build = @splat('0') }, 0)
-    else
-        beginPipelines(allocator, &config, engine, own_decode);
-    defer if (plan_opt) |*p| p.deinit();
-    const plan = &plan_opt.?;
-    // On a warm manifest load with streamed experts and no prefetch rate probe, start bulk cache preloading in the
-    // background so SSD reads overlap with `plan.settle()` and `dsv41_model.init()`.
-    if (!skip_warm and !engine.plan.resident and plan.case == .same and config.ssdPrefetchPct() == 0) {
+    var shell = try Trunk.initHost(allocator, config, model_stream);
+    errdefer shell.deinitTrunk();
+    const ds = &shell.arch_state.dsv41;
+    errdefer ds.deinit(allocator);
+    // Join/stop any background expert engine thread (async resident load, warm cache, or prefetch) BEFORE tearing down
+    // `ds.model` or the rest of `shell`, detaching/freeing `StqStream`/`Stream` first while `eng` is still alive.
+    errdefer if (shell.expert_stream) |eng| {
+        if (ds.stq_experts) |st| {
+            if (ds.model) |m| m.experts = .{ .resident = &.{} };
+            st.deinit();
+            allocator.destroy(st);
+            ds.stq_experts = null;
+        }
+        if (ds.experts) |st| {
+            if (ds.model) |m| m.experts = .{ .resident = &.{} };
+            allocator.destroy(st);
+            ds.experts = null;
+        }
+        eng.deinit();
+        allocator.destroy(eng);
+        shell.expert_stream = null;
+    };
+    const engine = try Trunk.newExpertEngineWithOptions(allocator, &config, model_stream, .{ .defer_resident_load = true });
+    shell.expert_stream = engine;
+    if (dsv41_borrow.keepsScales(&config) and !engine.plan.resident) try engine.keepScales();
+    // Overlap bulk expert SSD reads with `prepareGemmNax` and `dsv41_model.init()` (neither reads routed expert slabs).
+    if (engine.plan.resident) {
+        try engine.startAsyncResidentLoad();
+    } else if (!skip_warm) {
         try engine.startAsyncWarmCache();
     }
-    // Settle the manifest before `prepareGemmNax` and `dsv41_model.init` so a warm load preloads their pipelines.
-    const settled = if (skip_warm) false else plan.settle();
     if (own_decode) {
         const dsv41 = &config.dsv41.?;
         if (dsv41.expert_dec) |dec| {
@@ -74,9 +82,10 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
     // The pools a route makes follow the plan this load runs under, whatever the config said before it.
     var own_cfg = config.dsv41.?;
     own_cfg.spill_pools = !engine.plan.resident;
-    var mdl_mine: ?*dsv41_model.Model = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode });
-    errdefer if (mdl_mine) |m| m.deinit();
-    const mdl = mdl_mine.?;
+    const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode });
+    ds.model = mdl;
+    ds.loader_weights = weights;
+    ds.init_pipelines = pipelines_at_init;
     dsv41_model.logMemory(mdl);
     var line_buf: [256]u8 = undefined;
     log.info("{s}\n", .{@import("../cooler_side.zig").line(&line_buf, "[dsv41] decode forwards (one row, DSpark draft and verify rows)", &config)});
@@ -97,69 +106,52 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         mdl.profile = try allocator.create(dsv41_model.Profile);
         mdl.profile.?.* = .init(verify_profile);
     }
-    var shell = try Trunk.initHost(allocator, config, model_stream);
     // The trunk's bills price the arms this load serves; `arch_config.adoptLoaded` hands them to the caller's config.
     shell.config.dsv41.?.wide_arms = mdl.cfg.wide_arms;
     shell.config.dsv41.?.spill_pools = mdl.cfg.spill_pools;
-    // The shell frees what it has been given: the experts' stream from its making, the model and the engine below.
-    errdefer {
-        shell.arch_state.dsv41.deinit(allocator);
-        shell.deinitTrunk();
-    }
+    // Join any background expert SSD read strictly before setting `borrow_from`, probing/starting prefetch, or routing.
+    try engine.awaitAsyncResidentLoad();
+    try engine.awaitAsyncWarmCache();
     if (stq) {
         // CED runs the decoder over a chunk's last rows, so a prefill can take the decoder's pools for its working set.
         if (mdl.ced_split) |split| engine.borrow_from = @intCast(split);
         const experts = try allocator.create(dsv41_stream.StqStream);
         experts.* = .{ .engine = engine, .cfg = &mdl.cfg };
-        shell.arch_state.dsv41.stq_experts = experts;
+        ds.stq_experts = experts;
         mdl.experts = .{ .hook = experts.hook() };
         try startExpertPrefetch(engine, mdl, config.ssdPrefetchPct());
     } else {
         const experts = try allocator.create(dsv41_stream.Stream);
         experts.* = .{ .engine = engine, .cfg = &mdl.cfg, .act = mdl.act };
-        shell.arch_state.dsv41.experts = experts;
+        ds.experts = experts;
         mdl.experts = .{ .hook = experts.hook() };
         if (prefetchIgnoredLine(&config)) |line| log.info("{s}\n", .{line});
     }
-    shell.arch_state.dsv41.loader_weights = weights;
-    shell.arch_state.dsv41.model = mdl;
-    mdl_mine = null;
-    shell.expert_stream = engine;
-    engine_mine = null;
+    if (own_decode) {
+        // Commit and synchronously wire Metal residency sets for weights + resident/warmed expert slabs before returning.
+        mlx.engine.touchSync();
+        if (skip_warm) mlx.engine.trim();
+        return shell;
+    }
     if (skip_warm) {
-        if (own_decode) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
+        _ = mlx.mlx_clear_cache();
         return shell;
     }
     var clock = expert_stream_mod.Clock.init();
     const had_error = mlx.errorPending();
     const warm_t0 = load_clock.now();
     const made_before = mlx.engine.pipelinesMade();
-    const scope = warmScopeOf(settled);
-    // The background cache fill ends before any forward routes experts, on every path that loads a model.
-    try engine.awaitAsyncWarmCache();
-    if (own_decode and @import("../bills.zig").ledgerArch(&config)) {
-        shell.arch_state.dsv41.warm_scope = scope;
-        shell.arch_state.dsv41.warm_deferred = true;
-        shell.arch_state.dsv41.warm_plan = plan_opt;
-        plan_opt = null;
-        return shell;
-    }
-    if (warmAll(&shell, mdl, shell.arch_state.dsv41.stq_experts, scope)) {
-        log.info("[dsv41] kernels warmed for 1..{d} rows{s}{s} in {d} ms\n", .{ expert_exl3_kernels.DECODE_ROWS_MAX, if (mdl.dspark != null) " and the DSpark rounds" else "", if (scope == .mlx) " (the engine's from the manifest)" else "", clock.lap() / std.time.ns_per_ms });
-        if (scope == .all and own_decode) plan.storeManifestOnly();
+    if (warmAll(&shell, mdl, ds.stq_experts, .all)) {
+        log.info("[dsv41] kernels warmed for 1..{d} rows{s} in {d} ms\n", .{ expert_exl3_kernels.DECODE_ROWS_MAX, if (mdl.dspark != null) " and the DSpark rounds" else "", clock.lap() / std.time.ns_per_ms });
     } else |e| {
         mlx.dropLatchedErrorUnless(had_error);
-        // A forward the bill does not cover would be a Metal OOM in a request, and a forward of the engine's that
-        // fails here fails in a request too: neither load serves. On MLX a failed warm costs requests their compiles.
-        if (e == error.PoolOverBudget or own_decode) return e;
+        // A forward the bill does not cover would be a Metal OOM in a request. On MLX a failed warm costs requests their compiles.
+        if (e == error.PoolOverBudget) return e;
         log.warn("[dsv41] kernel warm failed ({s}); requests compile their own\n", .{@errorName(e)});
     }
     const made = mlx.engine.pipelinesMade();
-    const count_before = @import("dsv41_load.zig").takePipelinesBefore() orelse made_before.count;
-    load_clock.warmDone(warm_t0, made.ns - made_before.ns + plan.made_ns, made.count - count_before + plan.made_count);
-    // The warm's transients leave the pool, so the load's memory reading is the model's. The seal is the served warm's
-    // to set (`arch_cooler.warmEnded`), after the requests it runs.
-    if (own_decode) mlx.engine.trim() else _ = mlx.mlx_clear_cache();
+    load_clock.warmDone(warm_t0, made.ns - made_before.ns, made.count - pipelines_at_init);
+    _ = mlx.mlx_clear_cache();
     return shell;
 }
 
@@ -220,14 +212,6 @@ fn warmForwards(self: *Trunk, mdl: *dsv41_model.Model, stq: ?*dsv41_stream.StqSt
             log.info("[dsv41] lent-route kernels made in {d} ms\n", .{clock.lap() / std.time.ns_per_ms});
         };
     }
-}
-
-/// The manifest to start the load from, its pipelines already being made. A load whose decode is on MLX makes none.
-pub fn beginPipelines(allocator: std.mem.Allocator, config: *const ModelConfig, engine: *const expert_stream_mod.Engine, own_decode: bool) cooler_pipelines.Plan {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const none: manifest_mod.Key = .{ .scope = @splat('0'), .build = @splat('0') };
-    if (!own_decode) return cooler_pipelines.begin(allocator, io, null, "decode runs on MLX", none, 0);
-    return cooler_pipelines.beginScope(allocator, io, dsv41_pipelines.scopeKey(allocator, io, config, engine));
 }
 
 /// The warm a load runs after its manifest: the forwards on MLX only when the manifest made every engine pipeline.

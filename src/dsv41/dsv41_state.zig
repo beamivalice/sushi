@@ -16,20 +16,15 @@ pub const State = struct {
     stq_experts: ?*dsv41_stream.StqStream = null,
     /// What `lendOwn` replaced, for `endOwn`.
     own_run: ?dsv41_model.Lent = null,
-    /// Cooler ledger loads defer `warmAll` from `initDsv41` into `arch.warmup` so the warm runs on the arena (D107).
-    warm_scope: dsv41_model.WarmScope = .all,
-    warm_deferred: bool = false,
-    warm_plan: ?@import("../arch/cooler_pipelines.zig").Plan = null,
+    /// Process pipeline count when `initDsv41` began, consumed once by `arch.warmup` for load-clock accounting.
+    init_pipelines: ?u64 = null,
     loader_weights: ?*trunk.Weights = null,
 
     /// `Model.deinit` frees the model itself, and a `Stream` holds no resource of its own (the engine it reads is the
     /// trunk's `expert_stream`): neither takes more than the destroy below.
     pub fn deinit(self: *State, allocator: std.mem.Allocator) void {
         self.loader_weights = null;
-        if (self.warm_plan) |*p| {
-            p.deinit();
-            self.warm_plan = null;
-        }
+        self.init_pipelines = null;
         if (self.model) |m| {
             m.deinit();
             self.model = null;

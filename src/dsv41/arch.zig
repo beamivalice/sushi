@@ -196,30 +196,58 @@ pub fn resetCache(xfm: Model) !void {
     return xfm.resetTrunk();
 }
 
+/// What a DeepSeek load's pipeline manifest is keyed by (`dsv41_pipelines.scopeKey`): pure over `config` so
+/// `model_load.beginPipelinesAsync` overlaps Metal pipeline preloading with trunk weight I/O.
+pub fn coolerPipelineScope(config: *const Config) [16]u8 {
+    return @import("dsv41_pipelines.zig").scopeKey(config);
+}
+
+/// What the arch warm's kernels follow beside the scope: the wide prefill width, joined row count, DSpark, vision
+/// tower, spill pools, lent routes, wide arms, and expert cache sizing.
+fn archWarmMarker(scope: [16]u8, config: *const Config, m: *const @import("dsv41_model.zig").Model, stq: ?*const @import("dsv41_stream.zig").StqStream, width: usize) [16]u8 {
+    const manifest = @import("../pipeline_manifest.zig");
+    var d: manifest.Digest = .{};
+    d.add("dsv41 arch warm", &scope);
+    d.addInt("width", width);
+    d.addInt("joined", if (m.serves_rows) m.servedJoinedRows() else 1);
+    d.addInt("dspark", @intFromBool(m.dspark != null));
+    d.addInt("vision", @intFromBool(config.keeps_tower));
+    d.addInt("spill pools", @intFromBool(m.cfg.spill_pools));
+    d.addInt("lent routes", @intFromBool(if (stq) |st| st.engine.borrow_from < st.engine.layers.len else false));
+    d.addInt("wide arms", if (m.cfg.wide_arms) |wa|
+        (@as(u64, @intFromBool(wa.expand_fused)) | (@as(u64, @intFromBool(wa.engram_fused)) << 1) | (@as(u64, @intFromBool(wa.grouped_heads)) << 2))
+    else
+        0xff);
+    d.addInt("expert cache", config.expert_cache_bytes);
+    d.addInt("ssd budget", config.expert_ssd_budget_bytes);
+    return d.hex();
+}
+
 pub fn warmup(xfm: Model) !void {
+    if (!cooler_side.onEngine(&xfm.config)) return xfm.warmupTrunk();
     const ds = &xfm.arch_state.dsv41;
-    if (ds.warm_deferred) {
-        ds.warm_deferred = false;
-        defer if (ds.warm_plan) |*p| {
-            p.deinit();
-            ds.warm_plan = null;
-        };
-        const load_clock = @import("../load_clock.zig");
-        const warm_t0 = load_clock.now();
-        const made_before = mlx.engine.pipelinesMade();
-        const plan_made_ns: u64 = if (ds.warm_plan) |*p| p.made_ns else 0;
-        const plan_made_count: u64 = if (ds.warm_plan) |*p| p.made_count else 0;
-        const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
-        try serving.warmAllAt(xfm, ds.model.?, ds.stq_experts, ds.warm_scope, w);
-        if (ds.warm_scope == .all) if (ds.warm_plan) |*p| p.storeManifestOnly();
-        const made = mlx.engine.pipelinesMade();
-        const count_before = @import("dsv41_load.zig").takePipelinesBefore() orelse made_before.count;
-        load_clock.warmDone(warm_t0, made.ns - made_before.ns + plan_made_ns, made.count - count_before + plan_made_count);
-        mlx.engine.trim();
-    }
-    // Runs on a warm manifest too: its first forward takes the expert routes' first cost, which a skip moves into the
-    // first request.
-    return xfm.warmupTrunk();
+    const m = ds.model orelse return xfm.warmupTrunk();
+    const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
+    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+        archWarmMarker(scope, &xfm.config, m, ds.stq_experts, w)
+    else
+        null;
+    if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {
+        ds.init_pipelines = null;
+        log.info("[warm] dsv41 arch warmup skipped: the manifest holds all arch, wide and trunk pipelines\n", .{});
+        return;
+    };
+    const load_clock = @import("../load_clock.zig");
+    const warm_t0 = load_clock.now();
+    const made_before = mlx.engine.pipelinesMade();
+    try serving.warmAllAt(xfm, m, ds.stq_experts, .all, w);
+    try xfm.warmupTrunk();
+    if (marker) |mk| mlx.engine.pipeline_registry.recordMarker("dsv41 arch warm", &mk);
+    const made = mlx.engine.pipelinesMade();
+    const count_before = ds.init_pipelines orelse made_before.count;
+    ds.init_pipelines = null;
+    load_clock.warmDone(warm_t0, made.ns - made_before.ns, made.count - count_before);
+    mlx.engine.trim();
 }
 
 /// Records narrow worst-case plans and sample draws before the warm (`planRecord`) so candidate prefill chunks price against them.
@@ -328,4 +356,28 @@ test "a model stamped as dsv41 is dispatched to dsv41" {
     var xfm: Trunk = undefined;
     xfm.arch = tag;
     try std.testing.expectEqual(tag, std.meta.activeTag(registry.handleOf(&xfm)));
+}
+
+test "dsv41 arch: archWarmMarker distinguishes prefill width, joined rows, vision, spill pools and wide arms" {
+    const own = try config_file.parseText(config_file.release_config);
+    var m: @import("dsv41_model.zig").Model = undefined;
+    m.cfg = own;
+    m.cfg.spill_pools = false;
+    m.cfg.wide_arms = config_file.WideArms.kernels;
+    m.serves_rows = false;
+    m.joined_rows_cap = 0;
+    m.dspark = null;
+    const cfg: Config = .{ .model_type = "deepseek_v41", .dsv41 = own, .keeps_tower = false, .expert_cache_bytes = 64 << 20 };
+    const scope: [16]u8 = @splat('d');
+    const base = archWarmMarker(scope, &cfg, &m, null, 2048);
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m, null, 1024)));
+    var cfg_v = cfg;
+    cfg_v.keeps_tower = true;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg_v, &m, null, 2048)));
+    var m_spill = m;
+    m_spill.cfg.spill_pools = true;
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_spill, null, 2048)));
+    var m_arms = m;
+    m_arms.cfg.wide_arms = .{ .expand_fused = false, .engram_fused = true, .grouped_heads = true };
+    try std.testing.expect(!std.mem.eql(u8, &base, &archWarmMarker(scope, &cfg, &m_arms, null, 2048)));
 }
