@@ -1271,6 +1271,9 @@ pub const RerankFixture = struct {
         ));
         var xfm: Trunk = undefined;
         xfm.arch_state = .{};
+        xfm.cells = .{};
+        xfm.spec_capture_ssm = false;
+        xfm.suppress_mask = null;
         xfm.config = .{};
         xfm.config.hidden_size = @intCast(hidden);
         xfm.config.quant_mode = .affine;

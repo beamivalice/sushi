@@ -184,7 +184,7 @@ bill function's output on the committed fixture configs of all served packs: a b
 - **Flash-Next with a DFlash2 drafter bills the drafter as it is resident and as it loads**: `assistantLoadBytes` reads the
   safetensors headers and bills what the 8-bit gs64 quantize step leaves (0.71 GiB for the shipped drafter, not its 1.12
   GiB of BF16 file bytes: the codebooks and norms stay dense) plus a load transient, the dense linears the weight map keeps
-  until the load ends (0.89 GiB), which `loadWarmupBytes` adds through `dflash_load_transient_bytes` (stamped with the
+  until the load ends (0.89 GiB), which `loadWarmupBytes` adds through `dflash.load_transient_bytes` (stamped with the
   other drafter terms). Measured on the real drafter: resident 760.8 MB, peak over before 1712.4 MB; the formula is
   never under either, within 0.04%.
 - **An arch's own `requestBill` restates every term of `bills.requestTerms` that is not zero for it**: the shared bill is

@@ -1771,8 +1771,13 @@ test "exl3 shared add releases routed output study3" {
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     var xfm: Trunk = undefined;
     xfm.config = .{};
+    xfm.arch_state = .{};
     xfm.cells = .{};
     xfm.closures = .{};
+    xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
+    xfm.expert_stream = null;
+    xfm.imatrix = null;
     xfm.allocator = testing.allocator;
     xfm.s = s;
     xfm.config.expert_layout = .exl3_k4;
@@ -2117,6 +2122,7 @@ fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
     const rnd = rng.random();
     var xfm: Trunk = undefined;
     xfm.config = .{ .hidden_size = hidden, .moe_intermediate_size = inter, .quant_bits = 4, .quant_group_size = 64, .hidden_act = .silu, .num_experts = experts, .num_experts_per_tok = 2 };
+    xfm.arch_state = .{};
     xfm.cells = .{};
     xfm.closures = .{};
     xfm.allocator = testing.allocator;
@@ -2124,6 +2130,7 @@ fn routedParamsCase(bits: u32, group: u32, rows: c_int) !void {
     xfm.expert_stream = null;
     xfm.imatrix = null;
     xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
     const gate = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
     const up = try quantizedExperts(s, rnd, experts, inter, hidden, bits, group);
     const down = try quantizedExperts(s, rnd, experts, hidden, inter, bits, group);

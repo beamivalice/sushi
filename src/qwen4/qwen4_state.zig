@@ -154,6 +154,8 @@ pub const State = struct {
         self.qsa_pooled_rope.deinit();
         if (self.mtp) |*m| m.deinit(allocator);
         self.mtp = null;
+        self.mtp_owner = null;
+        self.mixer = null;
         if (self.model) |st| {
             st.deinit();
             allocator.destroy(st);

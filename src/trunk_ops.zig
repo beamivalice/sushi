@@ -140,7 +140,7 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, lin: *const Linear) 
 }
 
 /// Final logits projection. For dense bf16 the lm_head weight is [vocab, hidden]
-/// and is NOT pre-transposed at load (when tied it aliases emb_w, which must stay
+/// and is NOT pre-transposed at load (when tied it aliases emb.w, which must stay
 /// [vocab, hidden] for the embedding lookup), so we project via a lazy transposed
 /// view. Quantized models fall through to the standard gather/qmm path unchanged.
 /// `argmax_only` (the Generator's request-level gate, via ForwardCtx) permits
@@ -222,7 +222,7 @@ pub inline fn rmsNorm(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array) !m
 }
 
 /// Raw embedding-table lookup: gather + dequant — no
-/// normed-embeddings RMS norm, no emb_scale. The DFlash noise embeds are
+/// normed-embeddings RMS norm, no emb.scale. The DFlash noise embeds are
 /// contractually the raw table rows (the reference calls `F.embedding`
 /// on the weight directly — the un-foldable embed norm is exactly what
 /// makes this hook possible); the trunk's own forward goes through

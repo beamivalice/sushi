@@ -292,7 +292,7 @@ pub const Qwen4Mtp = struct {
     /// Draft rerank (`mtp.rerankSelect`): a low-bit copy of the TRUNK lm_head
     /// that shortlists 32 candidates, which the real head then re-scores.
     /// Built at LOAD by `qwen4BuildDraftRerank` — not in `loadQwen4Mtp`, which
-    /// runs while the Trunk is still under construction and `lm_head_w`
+    /// runs while the Trunk is still under construction and `head.w`
     /// is not assigned yet, but from the scheduler's load path once it is.
     /// `tried` makes it (and the refusal) one-shot, so the draft path's own
     /// ask is a pure read; a null `rerank` after it means the full readout is
@@ -4867,9 +4867,11 @@ test "exl3 MTP rows wider than the decode arm refuse by Exl3MtpRowsExceedDecode"
     };
     xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
+    xfm.arch_state = .{};
     xfm.cells = .{};
     xfm.closures = .{};
     xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
     var mw: MoeMlpWeights = .{
         .router_w = mlx.mlx_array_new(),
         .router_s = mlx.mlx_array_new(),
@@ -4972,9 +4974,11 @@ test "exl3 MTP fused rows match N solo calls on the same kernel" {
     };
     xfm.scalars = .{ .one = mlx.mlx_array_new_float(1.0) };
     defer _ = mlx.mlx_array_free(xfm.scalars.one);
+    xfm.arch_state = .{};
     xfm.cells = .{};
     xfm.closures = .{};
     xfm.spec = .{};
+    xfm.spec_capture_ssm = false;
     const prev_st = qwen4_standin_override;
     qwen4_standin_override = .{ .moe_shared = true };
     defer qwen4_standin_override = prev_st;

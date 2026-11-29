@@ -98,7 +98,6 @@ pub const handOverSsmCheckpoint = ssm_cache.handOverSsmCheckpoint;
 pub const attn256Base16Aligned = attn_kernels.attn256Base16Aligned;
 pub const bf16Scalar = mlx_util.bf16Scalar;
 
-/// The trunk's scalar constants, made together: a refused one frees those made before it.
 pub const compactConvStateEnabled = ssm_cache.compactConvStateEnabled;
 pub const computeQuantParams = layer_weights.computeQuantParams;
 pub const decodeRowsProjection = verify_moe.decodeRowsProjection;
@@ -197,6 +196,7 @@ const group_cost_mod = @import("mtp_group_cost.zig");
 pub const ModelConfig = model_mod.ModelConfig;
 pub const Weights = model_mod.Weights;
 
+/// The trunk's scalar constants, made together: a refused one frees those made before it.
 pub const ScalarConsts = struct {
     gelu_coeff: ?mlx.mlx_array = null,
     gelu_inner: ?mlx.mlx_array = null,
@@ -878,12 +878,6 @@ pub const Trunk = struct {
         self.moe_seq_offset = 0;
     }
 
-    /// Compile MoE routing (negate→argpartition→slice→softmax→take_along_axis→sum→expand→divide)
-    /// into a single fused kernel. Input: router_logits. Outputs: inds, norm_scores.
-    /// shapeless=false: slice bounds derive from input ndim, so the closure must
-    /// re-trace per input shape. MoE inference only sees two shapes in practice
-    /// (decode seq_len=1, prefill seq_len=N), so the trace cost amortizes after
-    /// the first prefill + first decode.
     /// Write the activation capture out and drop it. Idempotent, and MUST run on
     /// the inference thread: the accumulators' stream is bound to it, while
     /// `Scheduler.deinit` tears models down on the caller's thread.
@@ -904,12 +898,12 @@ pub const Trunk = struct {
         self.cells.destroy(self.allocator);
     }
 
-    /// The arch-neutral part of `deinit`; the arch frees its own state first (`life.deinit`).
     /// The weights the load evaluated (`appendWeightArrays`), appended to `vec`.
     pub fn appendWeights(self: *const Trunk, vec: mlx.mlx_vector_array) !void {
         trunk_moe.appendWeightArrays(vec, .{ self.emb.w, self.emb.s, self.emb.b, self.head.w, self.head.s, self.head.b }, self.moe_layers);
     }
 
+    /// The arch-neutral part of `deinit`; the arch frees its own state first (`life.deinit`).
     pub fn deinitTrunk(self: *Trunk) void {
         // A model that goes, by whatever path, leaves no turn or cap in force on its budget slot.
         mlx.engine.forgetSlot(&self.cooler_budget);

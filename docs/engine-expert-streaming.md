@@ -309,7 +309,7 @@ its reason read that trait.
   pick, never a weight.
 - DeepSeek adds the penalty to its router's bias, in sqrt-softplus score units, on the GPU, and the routed chain is
   still queued ahead of the host (`canQueue` stays true). Qwen's softmax router picks on logits plus the penalty
-  (`Trunk.cachePenalizedRouting`, `moeRoutingChainOn`; `n` is in router logits, a probability factor of e^-n) and
+  (`trunk_moe.cachePenalizedRouting`, `moeRoutingChainOn`; `n` is in router logits, a probability factor of e^-n) and
   weights the picked experts by the plain softmax; it queues no chain of its own, so the gain is fewer SSD reads.
 - Hy4-Flash STQ, decode widths (`hy4_model.moeStqStreamed`, rows up to `DECODE_ROWS_MAX`): the same penalty is added to
   `e_score_correction_bias` (`hy4_forward.cacheBiased`), the bias row `hy4_route.pick` reads, in sigmoid score units

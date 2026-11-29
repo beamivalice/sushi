@@ -90,6 +90,12 @@ const Trunk = trunk.Trunk;
 const trunk_kernels = @import("trunk_kernels.zig");
 const trunk_ops = @import("trunk_ops.zig");
 
+/// Compile MoE routing (negate→argpartition→slice→softmax→take_along_axis→sum→expand→divide)
+/// into a single fused kernel. Input: router_logits. Outputs: inds, norm_scores.
+/// shapeless=false: slice bounds derive from input ndim, so the closure must
+/// re-trace per input shape. MoE inference only sees two shapes in practice
+/// (decode seq_len=1, prefill seq_len=N), so the trace cost amortizes after
+/// the first prefill + first decode.
 pub fn compileMoeRouting(self: *Trunk) void {
     // MiMo's sigmoid chain takes the per-layer expert_bias as a second input and runs uncompiled.
     if (self.config.moe_sigmoid_router) return;

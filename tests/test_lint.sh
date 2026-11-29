@@ -550,13 +550,30 @@ expect_green "the hot cache's checkout calls, a read, a test and a fn only tests
 
 # rule cooler-side-query
 tree
-printf '%s\n' 'fn side(c: *const C) bool {' '    return c.cooler.ask == .none;' '}' > "$TMP/t/src/p.zig"
-expect_red "a side input read outside cooler_side" "src/p.zig:2:21 \[cooler-side-query\] side: cooler.ask outside src/cooler_side.zig"
+printf '%s\n' \
+  'fn side(c: *const C) bool {' '    return c.cooler.ask == .none;' '}' \
+  'fn local(c: *const C) bool {' '    const cooler = c.cooler;' '    return cooler.ask == .none;' '}' \
+  'fn testSide(c: *const C) bool {' '    return c.cooler.for_test orelse false;' '}' \
+  'fn stampAsk(c: *C) void {' '    c.cooler = .{ .ask = .flag };' '}' \
+  'fn stampTest(c: *C) void {' '    c.cooler = .{ .for_test = true };' '}' \
+  'fn ctor() CoolerPolicy {' '    return CoolerPolicy{ .ask = .setting };' '}' > "$TMP/t/src/p.zig"
+expect_red "a side input read or initialized outside cooler_side" \
+  "src/p.zig:2:21 \[cooler-side-query\] side: cooler.ask outside src/cooler_side.zig" \
+  "src/p.zig:6:19 \[cooler-side-query\] local: cooler.ask outside src/cooler_side.zig" \
+  "src/p.zig:9:21 \[cooler-side-query\] testSide: cooler.for_test outside src/cooler_side.zig" \
+  "src/p.zig:12:20 \[cooler-side-query\] stampAsk: cooler.ask outside src/cooler_side.zig" \
+  "src/p.zig:15:20 \[cooler-side-query\] stampTest: cooler.for_test outside src/cooler_side.zig" \
+  "src/p.zig:18:27 \[cooler-side-query\] ctor: cooler.ask outside src/cooler_side.zig"
 
 tree
 printf '%s\n' 'fn side(c: *const C) bool {' '    return c.cooler.ask == .none;' '}' > "$TMP/t/src/cooler_side.zig"
-printf '%s\n' 'test "t" {' '    c.cooler.for_test = true;' '}' > "$TMP/t/src/p.zig"
-expect_green "cooler_side itself, and a test"
+printf '%s\n' \
+  'fn other(o: *const Other, c: *const C) bool {' \
+  '    return o.for_test or c.cooler.flag != null or c.cooler.setting_stray != null;' \
+  '}' \
+  'fn otherInit() Other {' '    return Other{ .for_test = true };' '}' \
+  'test "t" {' '    c.cooler.for_test = true;' '    c.cooler = .{ .ask = .flag };' '}' > "$TMP/t/src/p.zig"
+expect_green "cooler_side itself, unrelated for_test, non-side cooler fields, and a test"
 
 # rule detached-global-read
 tree
