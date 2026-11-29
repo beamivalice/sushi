@@ -132,6 +132,85 @@ test "qwen4 sample plan: kept refuses when all token slots are held instead of e
     try t.expectError(error.Qwen4SampleTokensHeld, qwen4_sample.token(&xfm, lazy_extra));
 }
 
+test "qwen4 plan: keepInFixedSlice refuses null slots under sealed pool and makePassFixed scales with max_concurrent" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const core = @import("../tensor/core.zig");
+    const mlx_pages = @import("../mlx_pages.zig");
+    const qwen4_plan = @import("qwen4_plan.zig");
+
+    const s = mlx.engine.stream();
+    const eng_was = mlx.engine.enabled;
+    mlx.engine.enable();
+    defer mlx.engine.enabled = eng_was;
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+    const page: u64 = 1 << 20;
+    try core.arenaFor(.{ .g = page, .h = page });
+    defer core.arenaRelease() catch {};
+
+    // 1. Partially-filled bank under a sealed pool: holding slot 0 must fail with Qwen4FixedBlocksHeld,
+    // never escape to allocate slot 1 on a closed pool.
+    var bank: [4]?mlx.mlx_array = @splat(null);
+    defer for (&bank) |*b| if (b.*) |a| {
+        _ = mlx.mlx_array_free(a);
+        b.* = null;
+    };
+    {
+        const w = core.widePhase();
+        defer w.end();
+        bank[0] = (try mlx_pages.ringBuffer(&.{ 8, 1 }, .bfloat16, s)).array;
+    }
+    var held_view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(held_view);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try mlx.check(mlx.mlx_slice(&held_view, bank[0].?, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 4, 1 }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    }
+    var vals = [_]f32{ 1, 2, 3, 4 };
+    const src_f32 = try mlx.newData(&vals, &[_]c_int{ 1, 4 }, .float32);
+    defer _ = mlx.mlx_array_free(src_f32);
+    var src = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(src);
+    {
+        const w = core.widePhase();
+        defer w.end();
+        try mlx.check(mlx.mlx_astype(&src, src_f32, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(src));
+    }
+    const prev_gate = core.poolGate();
+    try core.closePool(.refuse);
+    defer core.gatePool(prev_gate);
+
+    var turn: usize = 0;
+    try t.expectError(error.Qwen4FixedBlocksHeld, qwen4_plan.keepInFixedSlice(&bank, &turn, &src, 1, s));
+    try t.expect(bank[1] == null);
+
+    // 2. makePassFixed must size hidden_fixed, hidden_all_fixed, glue_bf16, and mtp_*_fixed for max_concurrent > 8.
+    core.gatePool(.open);
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.config.vocab_size = 64;
+    xfm.config.hidden_size = 32;
+    xfm.config.hc_count = 4;
+    xfm.config.max_concurrent = 16;
+
+    const p = try t.allocator.create(qwen4_plan.Plans);
+    p.* = .{ .gpa = t.allocator, .reach = 64, .joined = 8, .has_mtp = true };
+    defer {
+        p.deinit();
+        t.allocator.destroy(p);
+    }
+    try p.makePassFixed(&xfm);
+    try t.expect(p.hidden_fixed[23] != null);
+    try t.expect(p.hidden_all_fixed[23] != null);
+    try t.expect(p.glue_bf16[19] != null);
+    try t.expect(p.mtp_logits_fixed[15][0] != null);
+    try t.expect(p.mtp_stream_fixed[15][0] != null);
+    try t.expect(p.mtp_mixed_fixed[15][0] != null);
+}
+
 const Trunk = @import("../trunk.zig").Trunk;
 const layer_weights = @import("../layer_weights.zig");
 const model = @import("../model.zig");

@@ -828,6 +828,7 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
                 if (live.entry.aux_state.ctx == null) {
                     live.entry.qsa_hist_rows = keep;
                     try truncatePooled(&live.entry.qsa_pooled, @intCast(len), live.entry.qsa_ratio, self.s, true);
+                    live.entry.qsa_pooled_blocks = if (live.entry.qsa_pooled.ctx != null) mlx.getShape(live.entry.qsa_pooled)[1] else 0;
                 } else {
                     const hist = qsaHistoryRows(live.entry);
                     const drop_tail = hist - keep;
@@ -851,6 +852,7 @@ pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void
                         live.entry.qsa_key_rows = new_held;
                         live.entry.qsa_hist_rows = keep;
                         try truncatePooled(&live.entry.qsa_pooled, @intCast(len), live.entry.qsa_ratio, self.s, true);
+                        live.entry.qsa_pooled_blocks = if (live.entry.qsa_pooled.ctx != null) mlx.getShape(live.entry.qsa_pooled)[1] else 0;
                     }
                 }
             }
@@ -880,6 +882,7 @@ pub fn qwen4MtpTruncateToMarkLive(self: *Trunk, live: *Qwen4MtpLive, keep: c_int
     live.entry.qsa_key_rows = want_lv;
     live.entry.qsa_hist_rows = keep;
     try truncatePooled(&live.entry.qsa_pooled, keep, live.entry.qsa_ratio, self.s, true);
+    live.entry.qsa_pooled_blocks = if (live.entry.qsa_pooled.ctx != null) mlx.getShape(live.entry.qsa_pooled)[1] else 0;
 }
 
 /// Adopt a committed head history from the prefix cache: the head's KV plus the QSA aux
@@ -1436,7 +1439,8 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) !bool {
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
     // The ONE env read: the built head carries its width from here on.
-    const rc = (try mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.rerankCoarseBits())) orelse return false;
+    var rc = (try mtp_mod.buildRerankCoarse(self.s, self, mtp_mod.rerankCoarseBits())) orelse return false;
+    errdefer rc.deinit();
     if (mlx.engine.isStream(self.s)) {
         try model_mod.ownInPlace(rc.q.w);
         try model_mod.ownInPlace(rc.q.s);
@@ -1844,18 +1848,28 @@ pub fn forwardQwen4VerifyRows(
             } else {
                 for (rows[0..initialized], 0..) |row, i| {
                     out_logits[i] = try self.lmHeadProject(lmhead_inputs[i], row.ctx.argmax_only);
-                    if (ex.plans) |p| try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
+                    if (ex.plans) |p| {
+                        if (mlx.mlx_array_dtype(out_logits[i]) != .bfloat16) {
+                            try qwen4_plan.keepGlue(self, &out_logits[i]);
+                        } else {
+                            try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
+                        }
+                    }
                 }
             }
         } else if (ex.plans) |p| {
             for (0..initialized) |i| {
-                try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
+                if (mlx.mlx_array_dtype(out_logits[i]) != .bfloat16) {
+                    try qwen4_plan.keepGlue(self, &out_logits[i]);
+                } else {
+                    try qwen4_plan.keepInFixedOne(&p.group_logits_fixed[i], &out_logits[i], 1, self.s);
+                }
             }
         }
         if (ex.plans) |p| {
             for (0..initialized) |i| {
-                try qwen4_plan.keepInFixedSlice(&p.group_hidden_fixed[i], &p.group_hidden_turn[i], &out_last[i], 1, self.s);
-                try qwen4_plan.keepInFixedSlice(&p.group_all_fixed[i], &p.group_all_turn[i], &out_all[i], 1, self.s);
+                try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &out_last[i], 1, self.s);
+                try qwen4_plan.keepInFixedSlice(&p.hidden_all_fixed, &p.hidden_all_turn, &out_all[i], 1, self.s);
             }
         }
     }
@@ -2074,8 +2088,12 @@ pub fn forwardQwen4DecodeRows(
         try qwen4_hc.flushDeferredPleGroup(self, ctxs);
         if (ex.plans) |p| {
             for (0..n) |i| {
-                try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &lgs[i], 1, self.s);
-                if (hidden_out) |hs| try qwen4_plan.keepInFixedSlice(&p.group_hidden_fixed[i], &p.group_hidden_turn[i], &hs[i], 1, self.s);
+                if (mlx.mlx_array_dtype(lgs[i]) != .bfloat16) {
+                    try qwen4_plan.keepGlue(self, &lgs[i]);
+                } else {
+                    try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, &lgs[i], 1, self.s);
+                }
+                if (hidden_out) |hs| try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, &hs[i], 1, self.s);
             }
         }
         break :exec_blk lgs;
@@ -2632,10 +2650,13 @@ pub fn gatedFullAttnProjected(
         // (`mropeCosSinAt`), and the scalar arms take the freqs array below.
         if (ctx.arch_ctx.qwen4.mrope_cos_cur) |cos| {
             const sin = ctx.arch_ctx.qwen4.mrope_sin_cur.?;
+            const new_q = try self.applyMrope(q_t, cos, sin, rope_dims);
+            errdefer _ = mlx.mlx_array_free(new_q);
+            const new_k = try self.applyMrope(k_t, cos, sin, rope_dims);
             _ = mlx.mlx_array_free(q_rope);
             _ = mlx.mlx_array_free(k_rope.?);
-            q_rope = try self.applyMrope(q_t, cos, sin, rope_dims);
-            k_rope = try self.applyMrope(k_t, cos, sin, rope_dims);
+            q_rope = new_q;
+            k_rope = new_k;
         } else if (ctx.batch_rope_offsets) |off_arr| {
             // Batched decode: every slot sits at its own position, so the
             // offset is an [N] array, not a scalar. The driver already
@@ -4532,7 +4553,7 @@ pub fn forwardMoeBatchedDecode(
                 for (hs) |a| _ = mlx.mlx_array_free(a);
                 self.allocator.free(hs);
             }
-            if (ex.plans) |p| for (hs, 0..) |*a, i| try qwen4_plan.keepInFixedSlice(&p.group_hidden_fixed[i], &p.group_hidden_turn[i], a, 1, self.s);
+            if (ex.plans) |p| for (hs) |*a| try qwen4_plan.keepInFixedSlice(&p.hidden_fixed, &p.hidden_turn, a, 1, self.s);
             hs_out = hs;
         }
         const out_lgs = try sliceBatchRows(self.allocator, self.s, logits, next_tokens.len);
@@ -4540,7 +4561,13 @@ pub fn forwardMoeBatchedDecode(
             for (out_lgs) |a| _ = mlx.mlx_array_free(a);
             self.allocator.free(out_lgs);
         }
-        if (ex.plans) |p| for (out_lgs) |*a| try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, a, 1, self.s);
+        if (ex.plans) |p| for (out_lgs) |*a| {
+            if (mlx.mlx_array_dtype(a.*) != .bfloat16) {
+                try qwen4_plan.keepGlue(self, a);
+            } else {
+                try qwen4_plan.keepInFixedSlice(&p.decode_logits_fixed, &p.decode_logits_turn, a, 1, self.s);
+            }
+        };
         break :blk out_lgs;
     };
     errdefer {

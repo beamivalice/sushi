@@ -95,16 +95,20 @@ fn qsaRingTail(src: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
 pub fn ssmFreeQsaState(e: *SSMCacheEntry) void {
     if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
     e.qsa_key_buf.deinit();
+    e.qsa_key_alt.deinit();
     if (e.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(e.qsa_pooled);
     e.qsa_pooled_buf.deinit();
+    e.qsa_pooled_alt.deinit();
     if (e.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(e.qsa_score_bank);
     e.qsa_score_buf.deinit();
     e.aux_state = .{ .ctx = null };
     e.qsa_key_buf = .none;
+    e.qsa_key_alt = .none;
     e.qsa_key_rows = 0;
     e.qsa_hist_rows = 0;
     e.qsa_pooled = .{ .ctx = null };
     e.qsa_pooled_buf = .none;
+    e.qsa_pooled_alt = .none;
     e.qsa_pooled_blocks = 0;
     e.qsa_score_bank = .{ .ctx = null };
     e.qsa_score_buf = .none;
@@ -223,6 +227,8 @@ pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !
     if (keep > hist) return false;
     const drop_tail = hist - keep;
     const held = entry.qsa_key_rows;
+    const aux_rows: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
+    if (aux_rows != held) return false;
     if (drop_tail > held) return false;
     const new_held = held - drop_tail;
     // The retained ring must still hold `keep`'s own leftover for the next append to re-pool

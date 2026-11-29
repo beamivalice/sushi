@@ -42,7 +42,7 @@ fn ensureRingSlot(slot: *?mlx.mlx_array, cap_elems: c_int, dtype: mlx.mlx_dtype,
     slot.* = (try mlx_pages.ringBuffer(&.{ cap_elems, 1 }, dtype, s)).array;
 }
 
-fn ensureQsaLayerFixed(
+pub fn ensureQsaLayerFixed(
     entry: *SSMCacheEntry,
     batch: c_int,
     idx_hd: c_int,
@@ -143,11 +143,13 @@ fn ensureQsaLayerFixed(
         if (entry.qsa_pooled.ctx != null and nb_cur > 0) {
             _ = mlx.mlx_array_free(entry.qsa_pooled);
             entry.qsa_pooled = .{ .ctx = null };
+            entry.qsa_pooled_blocks = 0;
             const is_sole = try mlx.engine.sole(entry.qsa_pooled_buf.array);
             var restored = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(restored);
             try mlx.check(mlx.mlx_slice(&restored, entry.qsa_pooled_buf.array, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, ci(nb_cur), idx_hd }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             entry.qsa_pooled = restored;
+            entry.qsa_pooled_blocks = ci(nb_cur);
             if (!is_sole) need_pooled_sync = true;
         } else if (!(try mlx.engine.sole(entry.qsa_pooled_buf.array))) {
             need_pooled_sync = true;
