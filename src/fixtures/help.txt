@@ -207,9 +207,8 @@ Options:
   --loop <dir>        DeepSeek-V4.1 only: run a looped core exported by kforge's
                       tools/loop_export_sushi.py (loop.json, entry.safetensors,
                       core/ and coda/ adapters): its layers run --loop-depth
-                      passes. On MLX; route speculation and the expert
-                      prefetch are off past one pass, and DSpark verifies
-                      through every pass.
+                      passes. On MLX; route speculation, the expert prefetch
+                      and DSpark verifies follow every pass.
   --loop-depth <T>    Passes of the --loop core, 1..4 (default: the trained
                       passes; 1 is the stock model unless the export is a
                       control run).

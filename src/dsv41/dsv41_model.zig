@@ -908,6 +908,8 @@ pub const Model = struct {
     lessee: ?*const Request = null,
     /// Tests: the error the next `pipeDrain` returns, its ring left as it was.
     drain_fault: if (builtin.is_test) ?anyerror else void = if (builtin.is_test) null else {},
+    /// Tests: each layer build's visit (`visitOf`), in build order.
+    visits_built: if (builtin.is_test) ?*std.ArrayList(usize) else void = if (builtin.is_test) null else {},
     /// Tests: named intermediates of a chunk.
     trace: ?*Trace = null,
     /// `--loop`: the looped core and its adapters (`attachLoop`); null runs the stock layers.
@@ -2209,6 +2211,8 @@ const Shared = struct {
     /// The layer being built queues its routed chain from the cache map, and the record it leaves for `settleRecord`.
     spec_on: bool = false,
     spec: ?Unresolved = null,
+    /// The layer being built's visit in the forward (`visitOf`), which names its prefetch target.
+    visit: usize = 0,
     /// The positions and group counts the layers of the pass have in common.
     index_keys: [8]IndexKey = undefined,
     index_arrays: [8]A = @splat(none),
@@ -3203,7 +3207,7 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
             .hook => |hk| hk,
         };
         if (sh.spec_on) {
-            const target = prefetchTarget(m, li, dim(h, 0));
+            const target = prefetchTarget(m, li, sh.visit, dim(h, 0));
             // Submitted ahead of the chain, with the picks, so the host's read of it waits for nothing but the router.
             // Without a prediction the host reads the picks only after the next layer is submitted: they leave with this layer's.
             const pred = if (target) |j| try predictLogits(sc, m, h, j) else none;
@@ -3211,10 +3215,14 @@ fn moe(sc: *Scope, m: *const Model, li: usize, h: A, sh: *Shared, r: kernels.Rou
             @memcpy(rode[0..ride.len], ride);
             const rode_n = ride.len + @intFromBool(pred.ctx != null);
             if (pred.ctx != null) rode[ride.len] = pred;
-            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, .{ .layer = .{ .m = m, .li = li, .expand = expand } }, if (pred.ctx != null) rode[0..rode_n] else null);
+            // An adapted shared expert has no point in the routed launches: it runs apart, as the waiting schedule runs
+            // it, and the settle adds the same output.
+            const own: A = if (sharedLora(ly)) try sharedExpert(sc, m, li, ly, h) else none;
+            const shared: SharedOp = if (own.ctx != null) .{ .array = own } else .{ .layer = .{ .m = m, .li = li, .expand = expand } };
+            var q = try hk.spec.?.queue(hk.ctx, sc, li, h, r.idx, r.local, r.wts, shared, if (pred.ctx != null) rode[0..rode_n] else null);
             errdefer q.kept.deinit();
             const out = try sc.astype(q.out, m.act);
-            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .kept = q.kept };
+            sh.spec = .{ .li = li, .map = q.map, .h = sc.out(h), .idx = sc.out(q.idx), .wts = sc.out(r.wts), .kept = q.kept, .lora = ly.lora, .shared = if (own.ctx != null) sc.out(own) else none };
             if (pred.ctx != null) {
                 sh.spec.?.pred = sc.out(pred);
                 sh.spec.?.pred_layer = target.?;
@@ -4440,6 +4448,8 @@ pub const Pass = struct {
     engram_rows: [cfg_mod.max_engram]A = @splat(none),
     /// Layers this pass rebuilt after a pick missed the map: past `Model.route_spec_rebuilds` it waits for every layer's picks.
     rollbacks: u32 = 0,
+    /// `--loop`: the pass of the core the layers run in (`runLayers`), which with the layer names the visit.
+    loop_q: usize = 0,
 
     pub fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
         if (self.unresolved) |*u| u.deinit();
@@ -4609,12 +4619,21 @@ const Unresolved = struct {
     pred: A = none,
     pred_layer: usize = 0,
     kept: exl3.rate_groups.Kept = .{},
+    /// `--loop`: the adapter the layer was built with, and its adapted shared expert's output (none: the stock expert,
+    /// which the routed chain folds in). The settle runs the layer as built, whatever the pass has bound since.
+    lora: ?*const LayerLora = null,
+    shared: A = none,
 
     fn deinit(self: *Unresolved) void {
         self.kept.deinit();
-        for ([_]A{ self.h, self.idx, self.wts, self.x1, self.post, self.comb, self.pre, self.pred }) |a| if (a.ctx != null) {
+        for ([_]A{ self.h, self.idx, self.wts, self.x1, self.post, self.comb, self.pre, self.pred, self.shared }) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
         };
+    }
+
+    /// The shared expert the queued chain added, for the settle's exact sum.
+    fn sharedOp(self: *const Unresolved, m: *const Model) SharedOp {
+        return if (self.shared.ctx != null) .{ .array = self.shared } else .{ .layer = .{ .m = m, .li = self.li } };
     }
 };
 
@@ -4700,11 +4719,16 @@ const Undo = struct {
     }
 };
 
-/// Whether layer `li` of the pass queues its routed chain from the stream's cache map.
+/// The visit of layer `li` in the pass's forward (`dsv41_loop.visitOf`): the layer itself without a loop.
+fn visitOf(m: *const Model, p: *const Pass, li: usize) usize {
+    const lp = m.loop orelse return li;
+    return loop_mod.visitOf(lp.meta, lp.depth, p.loop_q, li);
+}
+
+/// Whether layer `li` of the pass queues its routed chain from the stream's cache map. A loop's passes settle at their
+/// ends (`runLayers`), so no rebuild crosses a pass.
 fn specOn(m: *const Model, p: *const Pass, li: usize) bool {
-    // A loop's core repeats: its layers' picks are not the cache map's guess, and a rebuild would cross a pass.
-    if (m.loop != null) return false;
-    if (!m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or p.rollbacks >= m.route_spec_rebuilds + li / 3) return false;
+    if (!m.route_spec or m.sync_layers or p.ids.len > cfg_mod.route_spec_rows or p.rollbacks >= m.route_spec_rebuilds + visitOf(m, p, li) / 3) return false;
     if (m.trace != null or m.profile != null or p.tail != null or p.img.ctx != null) return false;
     const hk = switch (m.experts) {
         .resident => return false,
@@ -4714,18 +4738,22 @@ fn specOn(m: *const Model, p: *const Pass, li: usize) bool {
     return sp.can(hk.ctx, li);
 }
 
-/// The layer whose picks layer `li`'s router input is used to predict, or null where nothing is prefetched.
-fn prefetchTarget(m: *const Model, li: usize, rows: usize) ?usize {
+/// The layer whose picks layer `li`'s router input (visit `v` of the forward) is used to predict, or null where nothing
+/// is prefetched.
+fn prefetchTarget(m: *const Model, li: usize, v: usize, rows: usize) ?usize {
     const hk = switch (m.experts) {
         .resident => return null,
         .hook => |hk| hk,
     };
-    // A loop's next layer after the core's last is the core's first again, not li + lead.
-    if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS or m.loop != null) return null;
+    if (hk.prefetch == null or rows < 2 or rows > NARROW_ROWS) return null;
     const lead: usize = m.prefetch_lead_rows;
-    if (lead == 0 or li + lead >= m.cfg.layers) return null;
-    if (hk.can_prefetch) |can| if (!can(hk.ctx, li + lead)) return null;
-    return li + lead;
+    // A loop's visit `lead` on may run the core's first layer again: the target follows the visits.
+    const j = if (m.loop) |lp| loop_mod.prefetchLayer(lp.meta, lp.depth, m.cfg.layers, v, lead) orelse return null else blk: {
+        if (lead == 0 or li + lead >= m.cfg.layers) return null;
+        break :blk li + lead;
+    };
+    if (hk.can_prefetch) |can| if (!can(hk.ctx, j)) return null;
+    return j;
 }
 
 /// Layer `j`'s router logits over `h`, the input of an earlier layer's router: the stream drifts slowly enough that
@@ -4779,10 +4807,15 @@ fn issuePrefetch(m: *const Model, u: *const Unresolved) !void {
 fn settleRecord(m: *const Model, u: *const Unresolved) !?A {
     const hk = m.experts.hook;
     if (u.pred.ctx != null) issuePrefetch(m, u) catch {};
+    // The layer settles with the adapter it was built with: the coda's last settles after `runLayers` unbinds it.
+    const ly = &m.layers[u.li];
+    const bound = ly.lora;
+    ly.lora = u.lora;
+    defer ly.lora = bound;
     var sc = m.scope();
     defer sc.deinit();
     const t0 = readStart();
-    const sum = try hk.spec.?.settle(hk.ctx, &sc, u.li, u.h, u.idx, u.wts, .{ .layer = .{ .m = m, .li = u.li } }, u.map, u.kept);
+    const sum = try hk.spec.?.settle(hk.ctx, &sc, u.li, u.h, u.idx, u.wts, u.sharedOp(m), u.map, u.kept);
     readDone(settle_site, t0);
     if (sum == null) spec_kept += 1 else spec_rebuilt += 1;
     if ((spec_kept + spec_rebuilt) % 4096 == 0) log.info("[dsv41] route-spec: {d} layers kept, {d} rebuilt after a pick left the map ({d} of those {d} picks recomputed)\n", .{ spec_kept, spec_rebuilt, spec_redo_picks, spec_rebuilt_picks });
@@ -5054,7 +5087,9 @@ pub fn runLayers(m: *Model, p: *Pass, from: usize, to: usize) !void {
     defer if (cd_ref.ctx != null) {
         _ = mlx.mlx_array_free(cd_ref);
     };
+    defer p.loop_q = 0;
     for (0..lp.depth) |q| {
+        p.loop_q = q;
         if (q > 0) {
             _ = try settleLast(m, p);
             const e = lp.entries[lp.meta.entryOf(q) - 1];
@@ -5103,6 +5138,8 @@ pub fn passLayer(m: *Model, p: *Pass, li: usize) !void {
     var undo: ?Undo = if (prior != null) Undo.take(p.st, li, p.ids.len) else null;
     defer if (undo) |*u| u.deinit();
     p.sh.spec_on = on;
+    p.sh.visit = visitOf(m, p, li);
+    if (comptime builtin.is_test) if (m.visits_built) |l| try l.append(m.gpa, p.sh.visit);
     try buildLayer(m, p, li);
     if (prior == null) return;
     const u = &prior.?;
@@ -9092,7 +9129,7 @@ fn loopTestLayer(gpa: std.mem.Allocator, g: lora_mod.Geometry, index: u32, r: us
 
 /// Tests: an export over the tiny model's ratio-1 consumers, core [6, 7) and coda [7, 8), `passes` trained, gates
 /// `gate` (0: identity entries), adapters on every site (B zero when `zero_b`) or none.
-fn loopTestExport(m: *const Model, passes: u32, gate: f32, adapters: bool, zero_b: bool, round: loop_mod.Round) !loop_mod.Export {
+pub fn loopTestExport(m: *const Model, passes: u32, gate: f32, adapters: bool, zero_b: bool, round: loop_mod.Round) !loop_mod.Export {
     const a = testing.allocator;
     const f = try loop_mod.fakeLoop(a, .{ 6, 7 }, passes, m.cfg.hc_mult, m.cfg.dim, 4, gate, "");
     defer f.deinit(a);
@@ -9219,6 +9256,38 @@ test "dsv41 loop: with open gates and every LoRA site bound, one-row and five-ro
             try compare("one row", got, want[row * vocab ..][0..vocab], 1e-4);
         }
     };
+}
+
+test "dsv41 loop: a forward builds its layers in visit order, each pass of the core after the last and the coda after them, a CED prefill and decode steps alike (DSV41_TINY)" {
+    try mlx.requireGpu();
+    const dir = try fixtureDir();
+    var fx = try loadFixture(dir, "fixture.safetensors");
+    defer fx.deinit();
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var sc = Scope.plain(testing.allocator, cpu);
+    defer sc.deinit();
+    const ids = try tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    for ([_]usize{ 1, 2, 3 }) |depth| {
+        const m = try tinyModel(dir, .{}, cpu);
+        defer m.deinit();
+        var ex = try loopTestExport(m, 3, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        try attachLoop(m, &ex, depth);
+        try testing.expect(m.ced_split != null);
+        var built: std.ArrayList(usize) = .empty;
+        defer built.deinit(testing.allocator);
+        m.visits_built = &built;
+        // The visit names a layer's prefetch target and its share of the route-spec rebuild budget.
+        const visits = loop_mod.visits(m.loop.?.meta, depth, m.cfg.layers);
+        for ([_][]const u32{ ids[0..24], ids[24..25], ids[25..28] }) |chunk| {
+            built.clearRetainingCapacity();
+            _ = mlx.mlx_array_free(try extend(m, chunk, .last));
+            try testing.expectEqual(visits, built.items.len);
+            for (built.items, 0..) |v, i| try testing.expectEqual(i, v);
+        }
+    }
 }
 
 test "dsv41 loop: with DSpark, a verify round's rows are its one-row steps' through every pass, and a rollback leaves every pass's rings as serial decode left them (DSV41_TINY)" {

@@ -1497,6 +1497,67 @@ fn oneExpertAJob(engine: *const stream.Engine) PrefetchCredit {
     return .{ .pct = 0, .max_bps = 0, .target_layers = 1, .credit = std.math.inf(f64), .share = @floatFromInt(widest) };
 }
 
+test "dsv41 loop: queued routed chains and the visit-ordered prefetch give the waiting schedule's bytes at T = 2 and 3, every LoRA site bound, LoopCD off and on, through rebuilt layers and verify rounds (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const dir = try stqDir();
+    var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
+    defer fx.deinit();
+    const s = mlx.gpuStream();
+    var sc = Scope.plain(testing.allocator, s);
+    defer sc.deinit();
+    const ids = try model.tokens(&sc, &fx);
+    defer testing.allocator.free(ids);
+    for ([_]struct { usize, f32 }{ .{ 2, 0 }, .{ 3, 0 }, .{ 2, 0.25 } }) |arm| {
+        // Three slots a pool: most layers miss a pick, so queued chains are rebuilt, a pass's last layer's too.
+        var waiting: StqServed = undefined;
+        try waiting.init(dir, .bfloat16, true, true, 3, s);
+        defer waiting.deinit();
+        waiting.m.route_spec = false;
+        var eager: StqServed = undefined;
+        try eager.init(dir, .bfloat16, true, true, 3, s);
+        defer eager.deinit();
+        eager.m.route_spec_rebuilds = std.math.maxInt(u32);
+        try enablePrefetch(&eager, 2, 8, 2);
+        // Open gates and every site bound, the shared expert's too: its delta has no point in the routed launches.
+        var ex = try model.loopTestExport(waiting.m, 2, 0.5, true, false, .trainer);
+        defer ex.deinit();
+        for ([_]*model.Model{ waiting.m, eager.m }) |m| {
+            try model.attachLoop(m, &ex, arm[0]);
+            m.loop.?.cd_omega = arm[1];
+            m.loop.?.cd_ref = .first;
+            m.loop.?.cd_on = true;
+        }
+        const kept0 = model.spec_kept;
+        const rebuilt0 = model.spec_rebuilt;
+        const predicted0 = model.prefetch_predicted;
+        const pa = try model.extend(waiting.m, ids[0..20], .last);
+        defer _ = mlx.mlx_array_free(pa);
+        const pb = try model.extend(eager.m, ids[0..20], .last);
+        defer _ = mlx.mlx_array_free(pb);
+        try expectSameBits(&sc, pa, pb);
+        var at: usize = 20;
+        // (rows, accepted) of a verify round; 0 rows is a one-row decode step.
+        for ([_][2]usize{ .{ 0, 0 }, .{ 5, 2 }, .{ 0, 0 }, .{ 3, 1 }, .{ 0, 0 }, .{ 4, 3 }, .{ 2, 0 }, .{ 0, 0 }, .{ 3, 2 }, .{ 0, 0 } }) |round| {
+            const a = if (round[0] == 0) try model.extend(waiting.m, ids[at..][0..1], .all) else try model.verify(waiting.m, ids[at..][0..round[0]]);
+            defer _ = mlx.mlx_array_free(a);
+            const c = if (round[0] == 0) try model.extend(eager.m, ids[at..][0..1], .all) else try model.verify(eager.m, ids[at..][0..round[0]]);
+            defer _ = mlx.mlx_array_free(c);
+            try expectSameBits(&sc, a, c);
+            if (round[0] == 0) {
+                at += 1;
+            } else {
+                try model.finishVerify(waiting.m, round[1]);
+                try model.finishVerify(eager.m, round[1]);
+                at += round[1] + 1;
+            }
+        }
+        try testing.expect(model.spec_kept > kept0 and model.spec_rebuilt > rebuilt0);
+        // The verify rounds predicted ahead along the visits, the second pass's core and the coda included.
+        try testing.expect(model.prefetch_predicted > predicted0);
+        try testing.expect(eager.engine.prefetcher.?.jobs_queued.load(.monotonic) > 0);
+    }
+}
+
 test "dsv41 prefetch: the read-rate probe leaves the caches and the engine's counters as a load without it (DSV41_STQ_TINY)" {
     try mlx.requireGpu();
     const dir = try stqDir();

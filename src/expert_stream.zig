@@ -2817,7 +2817,8 @@ pub const Engine = struct {
         return if (least == std.math.maxInt(u64)) 0 else least;
     }
 
-    fn prefetchable(self: *const Engine, layer: u16) bool {
+    /// Whether a prefetch job can fill `layer`'s pool: rate-grouped, active, neither lent nor resident.
+    pub fn prefetchable(self: *const Engine, layer: u16) bool {
         if (layer >= self.layers.len) return false;
         const state = &self.layers[layer];
         return state.grouped != null and state.active and !state.borrowed and state.resident_map.ctx == null and state.slabs.len == quant.component_count;

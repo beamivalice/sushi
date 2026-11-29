@@ -53,6 +53,39 @@ pub fn passRing(mt: Meta, layers: usize, q: usize, j: usize) usize {
     return if (q == 0) mt.core_start + j else layers + (q - 1) * mt.coreLen() + j;
 }
 
+/// The layer visits of one forward at `depth_t` passes over a backbone of `layers`: the prelude, the core `depth_t`
+/// times, the coda. A visit, not a layer, is what routes: pass q of a core layer picks experts of its own.
+pub fn visits(mt: Meta, depth_t: usize, layers: usize) usize {
+    return layers + (depth_t - 1) * mt.coreLen();
+}
+
+/// The layer visit `v` runs.
+pub fn visitLayer(mt: Meta, depth_t: usize, v: usize) usize {
+    const cs: usize = mt.core_start;
+    const n: usize = mt.coreLen();
+    if (v < cs) return v;
+    if (v < cs + depth_t * n) return cs + (v - cs) % n;
+    return v - (depth_t - 1) * n;
+}
+
+/// The visit of layer `li` in pass `q` (q counts only inside the core).
+pub fn visitOf(mt: Meta, depth_t: usize, q: usize, li: usize) usize {
+    if (li < mt.core_start) return li;
+    if (li < mt.core_end) return li + q * mt.coreLen();
+    return li + (depth_t - 1) * mt.coreLen();
+}
+
+/// The layer whose picks visit `v`'s router input predicts for the expert prefetch, `lead` visits on; null past the
+/// forward's last visit, or where that layer runs again before then (a core shorter than the lead): its pool would be
+/// read ahead while a queued chain of an earlier visit of it may still read it.
+pub fn prefetchLayer(mt: Meta, depth_t: usize, layers: usize, v: usize, lead: usize) ?usize {
+    const t = v + lead;
+    if (lead == 0 or t >= visits(mt, depth_t, layers)) return null;
+    const j = visitLayer(mt, depth_t, t);
+    for (v..t) |w| if (visitLayer(mt, depth_t, w) == j) return null;
+    return j;
+}
+
 /// The launch's loop, as the flags set it (inference thread reads it at load).
 pub var dir: ?[]const u8 = null;
 pub var meta: ?Meta = null;
@@ -684,6 +717,65 @@ test "dsv41 loop: LoopCD's flags take w in 0..4 and first or prev, need --loop a
     try testing.expect(cdRefPass(0, .prev, 3) == null and cdRefPass(0.25, .first, 1) == null);
     // A direct request runs the plain loop; a thinking one and a forward no request carries take LoopCD.
     try testing.expect(cdApplies(true, true) and !cdApplies(false, true) and cdApplies(false, false));
+}
+
+test "dsv41 loop: a forward visits the prelude, the core once a pass and the coda in order, and the prefetch targets the visit `lead` on, never a layer that runs again before it" {
+    const mt: Meta = .{ .core_start = 24, .core_end = 36, .passes = 3, .entry_rank = 128, .dim = 5120, .hc = 4, .lora_scale = 2, .round = .trainer, .control = false, .entry_sha256 = @splat(0), .has_core = true, .has_coda = true };
+    const layers = 40;
+    for (1..max_depth + 1) |t| {
+        // The visits as `runLayers` makes them: prelude, the core t times, the coda.
+        var order: [layers + (max_depth - 1) * 12]usize = undefined;
+        var n: usize = 0;
+        for (0..24) |li| {
+            order[n] = li;
+            n += 1;
+        }
+        for (0..t) |_| for (24..36) |li| {
+            order[n] = li;
+            n += 1;
+        };
+        for (36..layers) |li| {
+            order[n] = li;
+            n += 1;
+        }
+        try testing.expectEqual(n, visits(mt, t, layers));
+        for (order[0..n], 0..) |li, v| try testing.expectEqual(li, visitLayer(mt, t, v));
+        // visitOf numbers each (pass, layer) as runLayers reaches it.
+        var v: usize = 0;
+        for (0..24) |li| {
+            try testing.expectEqual(v, visitOf(mt, t, 0, li));
+            v += 1;
+        }
+        for (0..t) |q| for (24..36) |li| {
+            try testing.expectEqual(v, visitOf(mt, t, q, li));
+            v += 1;
+        };
+        for (36..layers) |li| {
+            try testing.expectEqual(v, visitOf(mt, t, t - 1, li));
+            v += 1;
+        }
+        for (0..n) |w| for ([_]usize{ 1, 3, 5 }) |lead| {
+            const got = prefetchLayer(mt, t, layers, w, lead);
+            if (w + lead >= n) {
+                try testing.expect(got == null);
+                continue;
+            }
+            // The core (12) is longer than every lead here: the target is always the visit `lead` on.
+            try testing.expectEqual(@as(?usize, order[w + lead]), got);
+            // One pass: the stock rule, layer li + lead while it is a layer.
+            if (t == 1) try testing.expectEqual(@as(?usize, w + lead), got);
+        };
+    }
+    try testing.expect(prefetchLayer(mt, 2, layers, 10, 0) == null);
+    // Depth 2: the core's last layers predict the second pass's first, the second pass's last the coda's.
+    try testing.expectEqual(@as(?usize, 24), prefetchLayer(mt, 2, layers, visitOf(mt, 2, 0, 33), 3));
+    try testing.expectEqual(@as(?usize, 37), prefetchLayer(mt, 2, layers, visitOf(mt, 2, 1, 34), 3));
+    // A core of two layers under a lead of three: the target layer runs again before its visit, so none is read ahead.
+    const short: Meta = .{ .core_start = 6, .core_end = 8, .passes = 3, .entry_rank = 4, .dim = 8, .hc = 4, .lora_scale = 2, .round = .trainer, .control = false, .entry_sha256 = @splat(0), .has_core = false, .has_coda = false };
+    try testing.expectEqual(@as(usize, 12), visits(short, 3, 8));
+    // Visits 0..5 are the prelude, 6..11 the core 6, 7 three times.
+    const want = [12]?usize{ 3, 4, 5, 6, 7, null, null, null, null, null, null, null };
+    for (want, 0..) |j, w| try testing.expectEqual(j, prefetchLayer(short, 3, 8, w, 3));
 }
 
 test "dsv41 loop: the LoopCD reference extrapolates past the last pass and keeps its RMS, and is the last pass at w 0" {

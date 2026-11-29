@@ -488,14 +488,24 @@ fn startExpertPrefetch(engine: *expert_stream_mod.Engine, mdl: *dsv41_model.Mode
         log.warn("[dsv41] expert prefetch off: the read-rate probe read nothing\n", .{});
         return;
     }
-    const targets = engine.prefetchTargets(prefetch_lead_rows);
-    const credit = PrefetchCredit.init(pct, probe.max_bps, targets);
+    const credit = PrefetchCredit.init(pct, probe.max_bps, prefetchTargets(engine, mdl));
     engine.startPrefetch(credit) catch |e| {
         log.warn("[dsv41] expert prefetch off: {s}\n", .{@errorName(e)});
         return;
     };
     mdl.prefetch_lead_rows = prefetch_lead_rows;
     log.info("[dsv41] expert prefetch on: {d}% of {d:.1} GB/s (probe k2/k4/k8 {d:.1}/{d:.1}/{d:.1} GB/s)\n", .{ pct, probe.max_bps / 1e9, probe.bps[0] / 1e9, probe.bps[1] / 1e9, probe.bps[2] / 1e9 });
+}
+
+/// The prefetch jobs one forward can queue, which share its read credit: one from each layer `prefetch_lead_rows` before
+/// a prefetchable one, or with a loop from each such visit (`dsv41_loop.prefetchLayer`).
+fn prefetchTargets(engine: *const expert_stream_mod.Engine, mdl: *const dsv41_model.Model) usize {
+    const lp = mdl.loop orelse return engine.prefetchTargets(prefetch_lead_rows);
+    var n: usize = 0;
+    for (0..dsv41_loop.visits(lp.meta, lp.depth, mdl.cfg.layers)) |v| {
+        if (dsv41_loop.prefetchLayer(lp.meta, lp.depth, mdl.cfg.layers, v, prefetch_lead_rows)) |j| n += @intFromBool(engine.prefetchable(@intCast(j)));
+    }
+    return n;
 }
 
 /// Whether the chunk's CED decoder tail is read by nothing (`dsv41_model.extendState`): no restore point at its end,

@@ -1502,8 +1502,14 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   once, as kforge's `block.lora_apply`; `sushi` rounds base and delta apart. An adapted site never takes a fused arm
   that has no point for its delta: the stacked normed wq_a/wkv launch, the wo_a/wo_b pair, side-laid and expanding
   launches, the one-token FFN kernels, the shared expert folded into the routed chains and the expand they fold.
-- Off with a loop: Sushi Cooler (`coolerGap`), route speculation (`specOn`), the expert prefetch (`prefetchTarget`),
-  joined rows (`extendRows`) and the layer-major capture.
+- Off with a loop: Sushi Cooler (`coolerGap`; its kernels are not MLX's bytes), joined rows (`extendRows`) and the
+  layer-major capture (each layer once a window).
+- Route speculation and the expert prefetch run through every pass, by visit (`dsv41_loop.visitOf`: the prelude, the
+  core once a pass, the coda): pass q of a core layer routes on its own, so the prefetch targets the visit
+  `prefetch_lead_rows` on (`prefetchLayer`; none where that layer runs again before it) and the rebuild budget counts
+  visits. A pass settles its last layer before the entry, the LoopCD reference or the coda reads its output. An adapted
+  shared expert runs apart from the queued routed chain, as the waiting schedule runs it, and the settle adds that
+  same output (`Unresolved.shared`) under the adapter the layer was built with.
 - DSpark runs with a loop: a verify chunk goes through `runLayers` as a step does, every pass writing its rows into its
   own rings at the chunk's positions. A ring is addressed by position (`ringSlot`) and every ring, a pass's too, holds
   `ringRows` = window + `ring_slack`, so `finishVerify` gives rejected rows back by `st.n` alone; its store bookkeeping
@@ -1518,7 +1524,10 @@ drives it in place of the plain layer walk of `extendAhead` and `extendLazy` (`e
   trainer's bits (`src/fixtures/dsv41_loop_ref.safetensors`, kforge `tools/loop_v0_dump.py`); an identity export at T
   = 2 and 3 is the stock model bit for bit through a CED prefill and decode steps; open gates with every site bound
   give the same rows in one wide prefill as in a prefill followed by a five-row and one-row steps (a shared ring fails
-  it by 2.5).
+  it by 2.5); a forward builds its layers in visit order at T = 1..3. Host: the visit schedule and the prefetch target
+  (a core shorter than the lead reads nothing ahead). `DSV41_STQ_TINY` (GPU): queued chains and the visit-ordered
+  prefetch give the waiting schedule's bytes at T = 2 and 3 with every site bound, LoopCD off and on, through rebuilt
+  layers and verify rounds.
 - LoopCD-Hidden (`--loopcd-omega w`, `--loopcd-ref first|prev`, inference only; looped-Qwen `_apply_loop_cd`, kforge
   `loop.loop_cd`): `runLayers` keeps the reference pass's output (pass 0, or pass T-2) for the pass's rows and hands
   the coda `loopCd(m, r)` = `rms_match(m + w (m - r), m)` in f32, rounded once, the RMS per (row, stream) over `dim`;
