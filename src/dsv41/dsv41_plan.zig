@@ -1031,10 +1031,18 @@ pub const GroupTicks = struct {
         return @min(groupVerifyMax(self.m), self.reach, self.joined -| 1);
     }
 
-    /// The draft a tick hands each of `k` drafting requests at most (`dsv41_sched.groupDraftWidth`, and a row left
-    /// to every request); 0 when that many requests leave no row to draft for.
+    /// The draft a tick hands each of `k` drafting requests at most (`dsv41_sched.allocateDraftWidths`, leaving a
+    /// verify base row to every request); 0 when that many requests leave no row to draft for.
     pub fn draftMax(self: *const GroupTicks, k: usize) usize {
-        return @min(@as(usize, self.m.cfg.dspark.block), @max(1, self.joined / k), self.joined -| k);
+        return @min(@as(usize, self.m.cfg.dspark.block), self.joined -| k);
+    }
+
+    fn frontDraftSplit(max_w: usize, total: usize, out: []u32) void {
+        var left = total;
+        for (out, 0..) |*d, i| {
+            d.* = @intCast(@min(max_w, left - (out.len - i - 1)));
+            left -= d.*;
+        }
     }
 
     /// The positions a tick is probed at: where a request's pending rows are the most a group holds, and the
@@ -1137,9 +1145,12 @@ pub const GroupTicks = struct {
             }
             k = 1;
             while (k < self.joined and k <= 16) : (k += 1) {
-                var widths: [16]u32 = @splat(@intCast(self.draftMax(k)));
+                const max_w = self.draftMax(k);
+                if (max_w == 0) continue;
+                const cap_total = @min(self.joined, k * max_w);
+                var widths: [16]u32 = undefined;
+                GroupTicks.frontDraftSplit(max_w, cap_total, widths[0..k]);
                 try self.drafts(widths[0..k], at, sink);
-                _ = &widths;
             }
         }
     }
@@ -1189,14 +1200,12 @@ pub const GroupTicks = struct {
             }
             k = 1;
             while (k < self.joined and k <= 16) : (k += 1) {
+                const max_w = self.draftMax(k);
+                if (max_w == 0) continue;
                 var total = k;
-                while (total <= k * self.draftMax(k)) : (total += 1) {
+                while (total <= @min(self.joined, k * max_w)) : (total += 1) {
                     var widths: [16]u32 = undefined;
-                    var left = total;
-                    for (widths[0..k], 0..) |*d, i| {
-                        d.* = @intCast(@min(self.draftMax(k), left - (k - i - 1)));
-                        left -= d.*;
-                    }
+                    GroupTicks.frontDraftSplit(max_w, total, widths[0..k]);
                     try self.drafts(widths[0..k], at, sink);
                 }
             }
