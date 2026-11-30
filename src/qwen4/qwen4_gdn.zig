@@ -2892,6 +2892,88 @@ pub fn gatedDeltaNetProjected(
                 return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
             }
         }
+        if (seq_len == 1 and !self.spec_capture_ssm and gdnDecodeFusedEnabled()) {
+            if (try gdn_decode.stepFoldDecode(geo, inputs, z_proj, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
+                var f = result;
+                defer f.deinit();
+                _ = mlx.mlx_array_free(ssm.conv_state);
+                ssm.conv_state = .{ .ctx = null };
+                if (ssm.conv_fixed[0] != null) {
+                    ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
+                } else {
+                    ssm.conv_state = f.conv_state;
+                    f.conv_state = .{ .ctx = null };
+                }
+                if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
+                ssm.ssm_state = .{ .ctx = null };
+                ssm.spec_replay.deinit();
+                if (ssm.ssm_fixed[0] != null) {
+                    ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
+                } else {
+                    ssm.ssm_state = f.ssm_state;
+                    f.ssm_state = .{ .ctx = null };
+                }
+                if (!gdn_decode_recur_engaged) {
+                    gdn_decode_recur_engaged = true;
+                    log.info("[gdn] decode fold engaged: Hk={d} Hv={d}\n", .{ num_k_heads, num_v_heads });
+                }
+                return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
+            }
+        }
+        if (self.spec_capture_ssm and seq_len >= 2 and gdnDecodeFusedEnabled()) {
+            if (try gdn_decode.stepFoldNocap(geo, seq_len, inputs, z_proj, la.norm_w, self.arch_state.qwen4.gdn_eps.?, !cfg.kda_sigmoid_out_gate, self.s)) |result| {
+                var f = result;
+                defer f.deinit();
+                if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
+                ssm.spec_conv_input = .{ .ctx = null };
+                if (ssm.spec_conv_fixed != null) {
+                    ssm.spec_conv_input = try ssm_cache.storeFixed(&ssm.spec_conv_fixed, f.conv_input, @intCast(mlx.mlx_array_size(f.conv_input)), self.s);
+                } else {
+                    ssm.spec_conv_input = f.conv_input;
+                    f.conv_input = .{ .ctx = null };
+                }
+                if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
+                ssm.spec_state_seq = .{ .ctx = null };
+                ssm.spec_replay.deinit();
+                if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
+                    const a_view = try ssm_cache.storeFixed(&ssm.spec_a_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                    defer _ = mlx.mlx_array_free(a_view);
+                    const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
+                    defer _ = mlx.mlx_array_free(b_view);
+                    var fixed_inputs = inputs;
+                    fixed_inputs.a = a_view;
+                    fixed_inputs.b = b_view;
+                    const pre_state = ssm.ssm_state;
+                    ssm.ssm_state = .{ .ctx = null };
+                    try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
+                } else {
+                    const pre_state = ssm.ssm_state;
+                    ssm.ssm_state = .{ .ctx = null };
+                    try ssm.spec_replay.hold(pre_state, geo, inputs);
+                }
+                _ = mlx.mlx_array_free(ssm.conv_state);
+                ssm.conv_state = .{ .ctx = null };
+                if (ssm.conv_fixed[0] != null) {
+                    ssm.conv_state = try ssm_cache.storeFixedPair(&ssm.conv_fixed, &ssm.conv_turn, f.conv_state, @intCast(mlx.mlx_array_size(f.conv_state)), self.s);
+                } else {
+                    ssm.conv_state = f.conv_state;
+                    f.conv_state = .{ .ctx = null };
+                }
+                if (ssm.ssm_state.ctx != null) _ = mlx.mlx_array_free(ssm.ssm_state);
+                ssm.ssm_state = .{ .ctx = null };
+                if (ssm.ssm_fixed[0] != null) {
+                    ssm.ssm_state = try ssm_cache.storeFixedPair(&ssm.ssm_fixed, &ssm.ssm_turn, f.ssm_state, @intCast(mlx.mlx_array_size(f.ssm_state)), self.s);
+                } else {
+                    ssm.ssm_state = f.ssm_state;
+                    f.ssm_state = .{ .ctx = null };
+                }
+                if (!gdn_verify_recur_engaged) {
+                    gdn_verify_recur_engaged = true;
+                    log.info("[gdn] verify nocap fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
+                }
+                return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);
+            }
+        }
         var r = (try gdn_decode.step(geo, seq_len, inputs, false, self.s)) orelse break :recur;
         defer r.deinit();
         if (self.arch_state.qwen4.gdn_eps == null) self.arch_state.qwen4.gdn_eps = try mlx.newFloat(cfg.rms_norm_eps);
