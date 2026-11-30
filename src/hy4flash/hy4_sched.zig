@@ -956,8 +956,7 @@ fn rowsIntoRequests(allocator: std.mem.Allocator, joined: mlx.mlx_array, segs: [
         var row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(row);
         try mlx.check(mlx.mlx_slice(&row, joined, &start, 2, &stop, 2, &step, 2, s));
-        const turn = sg.request.logits_turn;
-        sg.request.logits_turn +%= 1;
+        const turn = try hy4_model.pickSolePair(&sg.request.logits_fixed, &sg.request.logits_turn, s);
         const block = &sg.request.logits_fixed[turn];
         try hy4_model.writeFixed(block, row, &.{ block_rows, vocab }, s);
         var view = mlx.mlx_array_new();
@@ -1134,6 +1133,9 @@ pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
         if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
     }
     m.parkSeat(r);
+    const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
+    if (had_logits) r.freeLogits();
+    if (had_logits or mlx.engine.poolFree() > 0) syncAndTrim();
 }
 
 /// The request over the model's state finished with `tokens`: the live record's tokens and the tools and media they

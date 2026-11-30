@@ -345,6 +345,9 @@ pub const Slot = struct {
     cache_key: u64 = 0,
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
+    /// True when `restored_entry` was restored whole (`LookupResult.checked_out or LookupResult.whole_entry`),
+    /// so this slot's reservation covers `e.tokens.len` in the `max_kv_tokens` pool.
+    restored_whole: bool = false,
     /// The SSD entry and rows this request's prefix was read from (`LookupResult.disk_restore`).
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     skip_prefix_cache: bool = false,
@@ -964,6 +967,7 @@ pub const Slot = struct {
             .vision_key = 0,
             .cache_key = 0,
             .restored_entry = 0,
+            .restored_whole = false,
             .restored_disk = null,
             .skip_prefix_cache = false,
             .media_start = null,
@@ -3524,6 +3528,7 @@ fn discardRestore(slot: anytype) void {
     slot.restore_tier = null;
     slot.cached_tokens = 0;
     if (@hasField(@TypeOf(slot.*), "restored_entry")) slot.restored_entry = 0;
+    if (@hasField(@TypeOf(slot.*), "restored_whole")) slot.restored_whole = false;
     if (@hasField(@TypeOf(slot.*), "restored_disk")) slot.restored_disk = null;
     if (@hasField(@TypeOf(slot.*), "cache")) slot.cache.ring_marks = &.{};
     if (@hasField(@TypeOf(slot.*), "ring_cps")) slot.ring_cps.deinit();
@@ -3681,10 +3686,15 @@ pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
     const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
     defer turn.end();
     const static_bill = @import("static_bill.zig");
+    // Drop any pending decode lookahead logits/token views immediately so an ended slot awaiting
+    // `complete()` never pins a logits ring buffer (or MLX/Cooler array) past `releaseState`.
+    if (slot.legacy_gen) |*g| g.dropPending();
     // Drop any un-written restored shared views immediately so an ended prefiller awaiting `complete()`
     // never holds refcount +1 on a hot-cache snapshot after leaving `prefilling`.
     slot.cache.releaseSharedViews();
     const released_checkout = if (slot.model.prefix_cache) |*hc| hc.releaseCheckoutMoved(@intFromPtr(slot), why) else false;
+    slot.restored_entry = 0;
+    slot.restored_whole = false;
     const state_before = if (slot.request) |*r| r.residentBytes() else 0;
     sched.releaseState(slot);
     const state_after = if (slot.request) |*r| r.residentBytes() else 0;
@@ -4773,6 +4783,7 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
         hot_matched = @intCast(lookup.matched);
         hot_checked_out = lookup.ownsRestoredRows();
         slot.restored_entry = lookup.entry_id;
+        slot.restored_whole = lookup.entry_id != 0 and (lookup.checked_out or lookup.whole_entry);
         slot.restored_disk = lookup.disk_restore;
     }
     publishRestoredPrefill(sch, slot, hot_matched, if (hot_matched > 0) hc.lastRestoredTier() else .hot, watch_prefill);
@@ -9283,6 +9294,8 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     }
     releaseRequestState(slot_a, "test");
     try testing.expect(!slot_a.cache.hasSharedView());
+    try testing.expectEqual(@as(u64, 0), slot_a.restored_entry);
+    try testing.expect(!slot_a.restored_whole);
     {
         var live_shared: slot_admission.EntryIdSet = .{};
         defer live_shared.deinit(allocator);
@@ -9297,6 +9310,7 @@ test "interleaved prefills: prefillRestore declines up-front checkout while a si
     // a fresh prefillRestore by B CAN now check out E up front.
     slot_a.finished = false;
     _ = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null, null);
+    slot_a.restored_entry = id_e;
     try testing.expect(slot_a.cache.hasSharedView());
     try prefix_cache_mod.testFillCache(&slot_a.cache, s, 1, 1);
     try testing.expect(!slot_a.cache.hasSharedView());
@@ -9448,6 +9462,7 @@ test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_
     try prefix_cache_mod.testFillCache(&slot.cache, s, 1, 8);
     const sp = try SlotPrefill.of(&sch, slot);
     slot.restored_entry = 42;
+    slot.restored_whole = true;
     slot.restored_disk = .{ .id = 7, .rows = 256 };
     slot.restore_tier = .hot;
     slot.cached_tokens = 256;
@@ -9461,6 +9476,7 @@ test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_
     retryQsaHistoryGap(slot, sp);
 
     try testing.expectEqual(@as(u64, 0), slot.restored_entry);
+    try testing.expect(!slot.restored_whole);
     try testing.expect(slot.restored_disk == null);
     try testing.expect(slot.restore_tier == null);
     try testing.expectEqual(@as(u32, 0), slot.cached_tokens);

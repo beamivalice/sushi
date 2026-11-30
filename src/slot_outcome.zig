@@ -1183,6 +1183,7 @@ test "a finished slot's stop token is its generator's: a stop a round recorded o
     gen.dflash_attempted = 0;
     gen.eos_token_ids = &eos;
     gen.stop_token = null;
+    gen.pending = null;
 
     var slot = Slot.initForTest(testing.io, testing.allocator, &model);
     slot.bindCtxForTest();

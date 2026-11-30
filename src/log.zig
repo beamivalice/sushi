@@ -136,7 +136,8 @@ fn makeParentDirs(path: []const u8) void {
 /// `max_bytes` of 0 disables rotation. Errors are returned so the caller can
 /// warn — a failure here is never fatal to the server.
 pub fn openFile(path: []const u8, max_bytes: u64) !void {
-    if (path.len == 0 or path.len >= sink_path_buf.len) return error.InvalidLogPath;
+    // Leave room for the rotated ".1" suffix and NUL terminator in `rotateLocked`'s 1024-byte stack buffer.
+    if (path.len == 0 or path.len > sink_path_buf.len - 3) return error.InvalidLogPath;
 
     makeParentDirs(path);
 
@@ -180,9 +181,9 @@ pub fn filePath() ?[]const u8 {
 
 /// Caller holds `sink_mutex`.
 fn rotateLocked() void {
-    if (sink_path_len == 0) return;
     var live: [1024]u8 = undefined;
     var prev: [1024]u8 = undefined;
+    if (sink_path_len == 0 or sink_path_len > prev.len - 3) return;
     @memcpy(live[0..sink_path_len], sink_path_buf[0..sink_path_len]);
     live[sink_path_len] = 0;
     @memcpy(prev[0..sink_path_len], sink_path_buf[0..sink_path_len]);
@@ -704,5 +705,15 @@ test "warnYellow: ANSI yellow on TTY, plain text on non-TTY and in the log file 
     const text = file_buf[std.mem.indexOfScalar(u8, file_buf[0..n], ' ').? + 1 .. n];
     try testing.expectEqualStrings("warning: --ssd-budget-gb is deprecated; switch to --memory-budget-gb\n", text);
     try testing.expect(std.mem.indexOfScalar(u8, file_buf[0..n], '\x1b') == null);
+}
+
+test "openFile rejects empty paths and paths leaving no room for the .1 rotation suffix and NUL" {
+    try testing.expectError(error.InvalidLogPath, openFile("", 0));
+    var over: [sink_path_buf.len]u8 = @splat('a');
+    @memcpy(over[0..10], "/dev/null/");
+    try testing.expectError(error.OpenLogFileFailed, openFile(over[0 .. sink_path_buf.len - 3], 1024));
+    try testing.expectError(error.InvalidLogPath, openFile(over[0 .. sink_path_buf.len - 2], 1024));
+    try testing.expectError(error.InvalidLogPath, openFile(over[0 .. sink_path_buf.len - 1], 1024));
+    try testing.expectError(error.InvalidLogPath, openFile(&over, 1024));
 }
 

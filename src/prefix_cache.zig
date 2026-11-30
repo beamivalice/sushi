@@ -179,6 +179,9 @@ pub const LookupResult = struct {
     slot_owned: bool = false,
     /// `Entry.id` of the RAM entry restored from; 0 = none.
     entry_id: u64 = 0,
+    /// True iff this RAM restore covered the entire entry (`m.shared == e.tokens.len`, matching `restoreEntry`).
+    /// False for partial restores (`m.shared < e.tokens.len`), whose slot reservation does not cover `e.tokens.len`.
+    whole_entry: bool = false,
     /// The SSD entry and rows a disk restore read; null for every other source.
     disk_restore: ?kv_disk_cache.RestoredRows = null,
     /// The lookup planned a restore from SSD and read none of it (`DiskArm.stepped`): nothing is matched yet. The
