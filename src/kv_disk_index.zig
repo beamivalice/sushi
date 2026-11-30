@@ -215,14 +215,14 @@ pub fn refreshDiskBudget(self: *DiskTier) void {
     self.budget_probe_ms = io_util.nowMsMonotonic(self.io);
     self.budget_probe_cap = self.operator_cap;
     self.budget_probe_fn = self.space_probe;
-    // Our own entries are already counted in `used`; add what the tier holds back before subtracting logical bytes.
-    const budget = disk_placement.diskBudgetFromFreeSpace(self.operator_cap, self.fs.freeAsFilesWith(vs.free, self.total_bytes));
+    // The tier's own bytes are in the volume's `used`: what it may hold is what is free plus what it holds.
+    const budget = disk_placement.diskBudgetFromFreeSpace(self.operator_cap, vs.free +| self.diskBytes());
     if (budget) |b| {
         self.store_declined = false;
         if (b != self.max_bytes) self.max_bytes = b;
         // The cap may have moved under a resident that already holds more (a lowered `--prefix-cache-disk`,
         // `set_cap`); apply it now, not at the next allocation.
-        if (self.total_bytes > self.max_bytes) self.enforceBudget();
+        if (self.budgetBytes() > self.max_bytes) self.enforceBudget();
     } else if (!self.store_declined) {
         self.store_declined = true;
         log.warn("[disk-cache] {s}: {d} MB free leaves nothing after the {d} MB reserve — no NEW entries persist (already-persisted entries stay restorable)\n", .{
@@ -243,7 +243,7 @@ pub fn refreshDiskBudgetIfDue(self: *DiskTier) bool {
             self.max_bytes != 0 and
             self.operator_cap == self.budget_probe_cap and
             self.space_probe == self.budget_probe_fn and
-            (self.total_bytes +| BUDGET_PROBE_NEAR_CAP_BYTES) < self.max_bytes and
+            (self.budgetBytes() +| BUDGET_PROBE_NEAR_CAP_BYTES) < self.max_bytes and
             now_ms >= last_ms and (now_ms -| last_ms) < BUDGET_PROBE_TTL_MS)
         {
             return false;
@@ -334,17 +334,22 @@ pub fn bump(self: *DiskTier) u64 {
 pub fn removeAt(self: *DiskTier, idx: usize) void {
     var e = self.entries.swapRemove(idx);
     self.dropHeldOf(e.id);
+    // Fenced first: what its writer had staged for the directory is discarded, not counted.
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.fmt.bufPrint(&buf, "{s}/e{d}/", .{ self.root, e.id })) |dir_abs| {
+        if (self.writer) |w| w.fence(dir_abs);
+    } else |_| {}
     self.total_bytes -|= self.bytesFreedByRemoving(&e);
     self.deleteEntryDir(e.id);
     self.freeIndexEntryOwned(&e);
 }
 
 /// Bytes deleting `e`'s directory returns to the volume: its non-chunk files plus every
-/// chunk file nobody else links (`nlink == 1`). The filesystem is the refcount.
-pub fn bytesFreedByRemoving(self: *DiskTier, e: *const IndexEntry) u64 {
+/// chunk file nobody else links (`nlink == 1`). The filesystem is the refcount. Reads only: the eviction asks it of
+/// every entry to pick its victim (`evictionVictim`).
+pub fn bytesFreedByRemoving(self: *const DiskTier, e: *const IndexEntry) u64 {
     const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return e.bytes;
     defer self.allocator.free(dir_abs);
-    if (self.writer) |w| w.fence(dir_abs);
     var freed: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
     for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
         for (segs, 0..) |sg, j| {
@@ -402,6 +407,104 @@ pub fn bytesFreedByRemoving(self: *DiskTier, e: *const IndexEntry) u64 {
 }
 
 
+/// On-disk bytes deleting `e` would free (`freed`) alongside `e`'s full on-disk logical size (`logical`), excluding
+/// RAM-held restore points (which occupy 0 bytes on SSD). Used by `evictionVictim` so neither RAM-held points nor
+/// scan-order-dependent `e.bytes` can misclassify a linked donor.
+const DiskSizeReport = struct { freed: u64, logical: u64 };
+
+fn diskBytesFreedAndLogical(self: *const DiskTier, e: *const IndexEntry) DiskSizeReport {
+    const dir_abs = std.fmt.allocPrint(self.allocator, "{s}/e{d}/", .{ self.root, e.id }) catch return .{ .freed = e.bytes, .logical = e.bytes };
+    defer self.allocator.free(dir_abs);
+    const own_base: u64 = @as(u64, e.tokens.len) * 4 + e.spec_bytes;
+    var freed: u64 = own_base;
+    var logical: u64 = own_base;
+    for ([_][]const SideSeg{ e.spec_segs, e.qsa_segs }, [_]u32{ e.spec_segs_inherited, e.qsa_segs_inherited }, "pq") |segs, inh, letter| {
+        for (segs, 0..) |sg, j| {
+            const sp = std.fmt.allocPrint(self.allocator, "{s}{c}{d:0>5}.safetensors", .{ dir_abs, letter, j }) catch {
+                logical += sg.bytes;
+                if (j >= inh) freed += sg.bytes;
+                continue;
+            };
+            defer self.allocator.free(sp);
+            if (self.fs.stat(sp)) |st| {
+                logical += st.size;
+                if (st.nlink <= 1) freed += st.size;
+            } else {
+                logical += sg.bytes;
+                if (j >= inh) freed += sg.bytes;
+            }
+        }
+    }
+    for (e.ssm_positions, e.ssm_bytes) |pos, b| {
+        // A point held in RAM occupies no SSD bytes; removing `e` frees nothing on SSD for it.
+        if (self.heldIndex(e.id, pos) != null) continue;
+        const sp = std.fmt.allocPrint(self.allocator, "{s}s{d:0>7}.safetensors", .{ dir_abs, pos }) catch {
+            logical += b;
+            freed += b;
+            continue;
+        };
+        defer self.allocator.free(sp);
+        if (self.fs.stat(sp)) |st| {
+            logical += st.size;
+            if (st.nlink <= 1) freed += st.size;
+        } else {
+            logical += b;
+            freed += b;
+        }
+    }
+    for (e.grown, 0..) |gb, i| {
+        const gp = std.fmt.allocPrint(self.allocator, "{s}g{d:0>5}.safetensors", .{ dir_abs, i + 1 }) catch {
+            logical += gb;
+            if (i >= e.inherited_grown) freed += gb;
+            continue;
+        };
+        defer self.allocator.free(gp);
+        if (self.fs.stat(gp)) |st| {
+            logical += st.size;
+            if (st.nlink <= 1) freed += st.size;
+        } else {
+            logical += gb;
+            if (i >= e.inherited_grown) freed += gb;
+        }
+    }
+    for (e.rings) |r| {
+        logical += r.bytes;
+        freed += r.bytes;
+    }
+    if (e.qsa_history_bytes > 0) {
+        if (std.fmt.allocPrint(self.allocator, "{s}qsa.safetensors", .{dir_abs})) |qp| {
+            defer self.allocator.free(qp);
+            if (self.fs.stat(qp)) |st| {
+                logical += st.size;
+                if (st.nlink <= 1) freed += st.size;
+            } else {
+                logical += e.qsa_history_bytes;
+                if (!e.inherited_qsa) freed += e.qsa_history_bytes;
+            }
+        } else |_| {
+            logical += e.qsa_history_bytes;
+            if (!e.inherited_qsa) freed += e.qsa_history_bytes;
+        }
+    }
+    for (e.chunk_bytes, 0..) |cb, i| {
+        const cp = std.fmt.allocPrint(self.allocator, "{s}c{d:0>6}.safetensors", .{ dir_abs, i }) catch {
+            logical += cb;
+            if (i >= e.inherited_chunks) freed += cb;
+            continue;
+        };
+        defer self.allocator.free(cp);
+        if (self.fs.stat(cp)) |st| {
+            logical += st.size;
+            if (st.nlink <= 1) freed += st.size;
+        } else {
+            logical += cb;
+            if (i >= e.inherited_chunks) freed += cb;
+        }
+    }
+    return .{ .freed = freed, .logical = logical };
+}
+
+
 pub fn deleteEntryDir(self: *DiskTier, id: u64) void {
     // Epoch fence, the one removal site: staged bytes for this directory are discarded.
     // Format into a stack buffer so OOM can never degrade `w.fence(dir_abs)` into a global `w.fence(null)`.
@@ -419,12 +522,58 @@ pub fn diskBytes(self: *const DiskTier) u64 {
     return self.fs.heldBytes();
 }
 
+/// What the byte cap is measured against, the one reading every budget decision takes (`gcToBudget`,
+/// `enforceBudget`, `refreshDiskBudget`): the bytes the tier's live files hold on the volume plus those the writer
+/// has staged or in flight, capped by `total_bytes` (which bounds any brief overlap while an in-flight write lands
+/// before `inflight_bytes` clears). A deleted file's unpunched pages are excluded so evictions immediately see room.
+pub fn budgetBytes(self: *const DiskTier) u64 {
+    const on_volume = self.fs.liveBytes();
+    return @min(self.total_bytes, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
+}
+
+/// The record a tier over its cap by `need` bytes gives up: never the most recently used, which a commit in flight
+/// is writing. The least recently used whose removal makes room: one that frees `need`, or at least half of its
+/// own logical on-disk bytes. A record whose chunks an heir links frees little, and removing it costs a conversation
+/// for no room, so it goes only where no other makes room: then the one that frees most, then the least recently used,
+/// so the tier always comes down to one record (`enforceBudget` cuts that one). Null with one record or none.
+pub fn evictionVictim(self: *const DiskTier, need: u64) ?usize {
+    const items = self.entries.items;
+    if (items.len < 2) return null;
+    var newest: usize = 0;
+    for (items, 0..) |*e, i| {
+        if (e.last_used > items[newest].last_used) newest = i;
+    }
+    var roomy: ?usize = null;
+    var most: ?usize = null;
+    var most_freed: u64 = 0;
+    var oldest: ?usize = null;
+    for (items, 0..) |*e, i| {
+        if (i == newest) continue;
+        if (oldest == null or e.last_used < items[oldest.?].last_used) oldest = i;
+        const rep = diskBytesFreedAndLogical(self, e);
+        if (rep.freed == 0) continue;
+        if ((rep.freed >= need or rep.freed >= rep.logical / 2) and (roomy == null or e.last_used < items[roomy.?].last_used)) roomy = i;
+        if (most == null or rep.freed > most_freed or (rep.freed == most_freed and e.last_used < items[most.?].last_used)) {
+            most = i;
+            most_freed = rep.freed;
+        }
+    }
+    return roomy orelse most orelse oldest;
+}
+
 /// The one owner of the byte cap, called wherever a budget is applied (scan, `refreshDiskBudget`,
-/// a commit): evict LRU residents, then a sole resident over the cap is cut to the highest restore
-/// point that fits, or dropped whole when none does, so the tier is never left over its cap.
+/// a commit): points off the grid and then whole records go, then a sole resident over the cap sheds its own off-grid
+/// points and if still over is cut to the highest restore point that fits, or dropped whole when none does, so the
+/// tier is never left over its cap.
 pub fn enforceBudget(self: *DiskTier) void {
-    self.gcToBudget();
-    if (self.max_bytes == 0 or self.total_bytes <= self.max_bytes or self.entries.items.len == 0) return;
+    self.fs.reclaim();
+    if (self.max_bytes == 0) return;
+    if (self.entries.items.len > 1) {
+        thinOffGridPointsMode(self, false);
+        evictToBudgetMulti(self);
+    }
+    // `evictToBudgetMulti` always drains down to at most one entry while over budget; what follows handles a sole resident.
+    if (self.budgetBytes() <= self.max_bytes or self.entries.items.len != 1) return;
     const e = &self.entries.items[0];
     // A poisoned entry cannot be restored; honouring the cap means dropping it, not keeping a cut corpse.
     if (e.poisoned) {
@@ -434,6 +583,10 @@ pub fn enforceBudget(self: *DiskTier) void {
     }
     // Its own commit is still writing it; the store's pre-flight refresh applies the cap first.
     if (self.entryWritesPending(e.id)) return;
+    // Thin the sole survivor's off-grid points first (including a survivor spared while other entries existed);
+    // defer `meta.json` if still over budget so a newly staged `meta.json` never blocks the cut/eviction below.
+    thinOffGridPointsMode(self, true);
+    if (self.budgetBytes() <= self.max_bytes) return;
     const target = self.entryCutTarget(e) orelse {
         log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; no restore point fits)\n", .{mib(self.total_bytes)});
         cache_stats.process.recordEviction(.ssd, e.bytes);
@@ -442,7 +595,7 @@ pub fn enforceBudget(self: *DiskTier) void {
     };
     log.info("  [disk-cache] cut the last entry e{d} to {d} tokens for the {d:.1} MB byte budget\n", .{ e.id, target, mib(self.max_bytes) });
     self.cutEntryTo(0, target);
-    if (self.total_bytes <= self.max_bytes) return;
+    if (self.budgetBytes() <= self.max_bytes) return;
     log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; the cut left it over)\n", .{mib(self.total_bytes)});
     cache_stats.process.recordEviction(.ssd, self.entries.items[0].bytes);
     self.removeAt(0);
@@ -621,25 +774,101 @@ pub fn deleteCountFreed(self: *DiskTier, dir_abs: []const u8, name: []const u8) 
     return if (st.nlink <= 1) st.size else 0;
 }
 
+/// Before a whole record goes for room: every record gives up its restore points off the grid but its newest
+/// point, least recently used first, until the tier fits. A point there is one turn's fallback; a record is a
+/// conversation. A point held in RAM takes no room and stays.
+pub fn thinOffGridPoints(self: *DiskTier) void {
+    thinOffGridPointsMode(self, false);
+}
+
+fn thinOffGridPointsMode(self: *DiskTier, defer_sole_meta_if_over: bool) void {
+    if (self.entries.items.len == 0) return;
+    var freed: u64 = 0;
+    var points: usize = 0;
+    // The most recently used record (highest `(last_used, idx)`) is spared while older entries exist.
+    var newest_idx: usize = 0;
+    for (self.entries.items, 0..) |*e, i| {
+        if (e.last_used > self.entries.items[newest_idx].last_used or
+            (e.last_used == self.entries.items[newest_idx].last_used and i > newest_idx))
+        {
+            newest_idx = i;
+        }
+    }
+    var have_prev = false;
+    var prev_used: u64 = 0;
+    var prev_idx: usize = 0;
+    while (self.budgetBytes() > self.max_bytes) {
+        var next: ?usize = null;
+        for (self.entries.items, 0..) |*e, i| {
+            if (have_prev and (e.last_used < prev_used or (e.last_used == prev_used and i <= prev_idx))) continue;
+            if (next) |n| {
+                const ne = &self.entries.items[n];
+                if (e.last_used < ne.last_used or (e.last_used == ne.last_used and i < n)) next = i;
+            } else {
+                next = i;
+            }
+        }
+        const idx = next orelse break;
+        const e = &self.entries.items[idx];
+        have_prev = true;
+        prev_used = e.last_used;
+        prev_idx = idx;
+        // The most recently used record is the conversation being served: its points are the next turn's.
+        if (idx == newest_idx and self.entries.items.len > 1) continue;
+        if (e.poisoned or e.ssm_positions.len < 2 or self.entryWritesPending(e.id)) continue;
+        const grid = self.pointGridFor(e);
+        const id = e.id;
+        const newest = e.ssm_positions[e.ssm_positions.len - 1];
+        var at: usize = 0;
+        var dropped = false;
+        while (at < self.entries.items[idx].ssm_positions.len and self.budgetBytes() > self.max_bytes) {
+            const p = self.entries.items[idx].ssm_positions[at];
+            if (p == newest or p % grid == 0 or self.heldIndex(id, p) != null) {
+                at += 1;
+                continue;
+            }
+            freed += self.entries.items[idx].ssm_bytes[at];
+            points += 1;
+            dropped = true;
+            self.deleteSsmFile(id, p);
+            self.unlistPoint(id, p);
+        }
+        if (dropped) {
+            self.fs.reclaim();
+            // When `enforceBudget` is immediately about to cut or evict this still-over-budget sole entry, skip
+            // staging `meta.json` here (both `cutEntryTo` and `removeAt` write/delete it next).
+            const skip_meta = defer_sole_meta_if_over and self.entries.items.len == 1 and self.budgetBytes() > self.max_bytes;
+            if (!skip_meta) {
+                // The record on disk names its points: it follows the list at once, not at the entry's next commit.
+                self.writeMeta(self.entries.items[idx]) catch |err| {
+                    self.entries.items[idx].meta_dirty = true;
+                    log.warn("  [disk-cache] e{d}: the record of its thinned points was not written ({s})\n", .{ id, @errorName(err) });
+                };
+            }
+        }
+    }
+    if (points > 0) log.info("  [disk-cache] dropped {d} restore points off the grid ({d:.1} MB) before any record (byte budget)\n", .{ points, mib(freed) });
+}
+
+fn evictToBudgetMulti(self: *DiskTier) void {
+    while (self.entries.items.len > 1) {
+        const held = self.budgetBytes();
+        if (held <= self.max_bytes) break;
+        const idx = self.evictionVictim(held - self.max_bytes) orelse break;
+        const e = &self.entries.items[idx];
+        log.info("  [disk-cache] evicted e{d} (byte budget; {d:.1} MB of {d:.1} MB over)\n", .{ e.id, mib(diskBytesFreedAndLogical(self, e).freed), mib(held - self.max_bytes) });
+        cache_stats.process.recordEviction(.ssd, e.bytes);
+        self.bequeathPoint(idx);
+        self.removeAt(idx);
+    }
+}
+
 pub fn gcToBudget(self: *DiskTier) void {
     // Files the writer replaced since the last GC left dead bytes; an eviction reclaims its own.
     self.fs.reclaim();
     if (self.max_bytes == 0) return;
-    while (self.total_bytes > self.max_bytes and self.entries.items.len > 1) {
-        var lru_idx: usize = 0;
-        var lru_used: u64 = std.math.maxInt(u64);
-        for (self.entries.items, 0..) |*e, i| {
-            if (e.last_used < lru_used) {
-                lru_used = e.last_used;
-                lru_idx = i;
-            }
-        }
-        const mb = @as(f64, @floatFromInt(self.entries.items[lru_idx].bytes)) / (1024.0 * 1024.0);
-        log.info("  [disk-cache] evicted LRU entry (byte budget; {d:.1} MB)\n", .{mb});
-        cache_stats.process.recordEviction(.ssd, self.entries.items[lru_idx].bytes);
-        self.bequeathPoint(lru_idx);
-        self.removeAt(lru_idx);
-    }
+    self.thinOffGridPoints();
+    evictToBudgetMulti(self);
 }
 
 pub fn writeMeta(self: *DiskTier, e: IndexEntry) !void {

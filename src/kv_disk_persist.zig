@@ -32,8 +32,6 @@ const MIN_DISK_ADVANTAGE_TOKENS = disk.MIN_DISK_ADVANTAGE_TOKENS;
 const MIN_PERSIST_TOKENS = disk.MIN_PERSIST_TOKENS;
 const POINT_GRID = disk.POINT_GRID;
 const RING_DISK_MAX_PER_ENTRY = disk.RING_DISK_MAX_PER_ENTRY;
-const HELD_POINTS_MAX_BYTES = disk.HELD_POINTS_MAX_BYTES;
-const HELD_POINTS_PERMIT_DIVISOR = disk.HELD_POINTS_PERMIT_DIVISOR;
 const FILE_OVERHEAD_BYTES = disk.FILE_OVERHEAD_BYTES;
 const TENSOR_OVERHEAD_BYTES = disk.TENSOR_OVERHEAD_BYTES;
 const anyInitialized = disk.anyInitialized;
@@ -109,6 +107,12 @@ pub const CommitOpts = struct { whole: bool = false, flush_bound: ?u64 = null };
 
 /// The one commit entry point; the positional wrappers above and below forward to it.
 pub fn appendCommitWith(self: *DiskTier, p: CommitParams, s: mlx.mlx_stream, opts: CommitOpts) !PersistOutcome {
+    // The rows the request took as they stood: a stored entry's (`restored`), or a live state's rolled back
+    // (`rows_base`, which a live record's write names). Take the deeper of the two so a seat that restored from SSD
+    // on an earlier turn and then rolled back further in place still prunes superseded off-grid points up to `rows_base`.
+    const base = if (self.rows_base != std.math.maxInt(u32)) self.rows_base else 0;
+    self.landed = @max(if (p.restored) |r| r.rows else 0, base);
+    defer self.landed = 0;
     if (opts.flush_bound) |bound| return self.appendCommitWithSpecBounded(p, s, bound);
     // With the writer armed the commit lands whole, piece by piece: each piece stages at most
     // `max_flush_bytes`, and the writer's permit bounds the host bytes in flight. Without it a
@@ -374,7 +378,6 @@ pub fn entryBytesAt(
 }
 
 pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_stream, flush_bound: u64) !PersistOutcome {
-    self.lost_points.clearRetainingCapacity();
     const kv_entries = p.kv_entries;
     const step = p.step;
     const config = p.config;
@@ -577,8 +580,8 @@ pub fn appendCommitWithSpecBounded(self: *DiskTier, p: CommitParams, s: mlx.mlx_
     // chunks this flush reaches is still written (position-keyed,
     // immutable) and becomes restorable when a later flush extends
     // kv_len past it.
-    // Snapshot `old_ssm_pos`/`old_ssm_bytes` before any `saveNamed` call: `saveNamed` may call `flushHeldAt` ->
-    // `unlistPoint`, reallocating `self.entries.items[extend_idx].ssm_positions`/`ssm_bytes` out from under a view.
+    // Own copies of `old_ssm_pos`/`old_ssm_bytes`: the commit prunes held points (`unlistPoint`), which reallocates
+    // an entry's `ssm_positions`/`ssm_bytes` out from under a view.
     const old_ssm_pos = if (extend_idx) |i| try self.allocator.dupe(u32, self.entries.items[i].ssm_positions) else &[_]u32{};
     defer if (extend_idx != null) self.allocator.free(old_ssm_pos);
     const old_ssm_bytes = if (extend_idx) |i| try self.allocator.dupe(u64, self.entries.items[i].ssm_bytes) else &[_]u64{};
@@ -860,8 +863,8 @@ pub fn appendSsmOnly(
     const live = &self.entries.items[idx];
     var updated = live.*;
     const e = &updated;
-    // Own copies of `old_ssm_pos`/`old_ssm_bytes` so `saveNamed` -> `flushHeldAt` -> `unlistPoint`
-    // mutating `self.entries.items[idx]` cannot dangle slices passed to `persistSsmCheckpoints`.
+    // Own copies of `old_ssm_pos`/`old_ssm_bytes`: the commit prunes held points (`unlistPoint`), and a view into
+    // `self.entries.items[idx]` passed to `persistSsmCheckpoints` would dangle.
     const old_ssm_pos = try self.allocator.dupe(u32, live.ssm_positions);
     defer self.allocator.free(old_ssm_pos);
     const old_ssm_bytes = try self.allocator.dupe(u64, live.ssm_bytes);
@@ -912,8 +915,8 @@ pub fn appendSsmOnly(
         e.qsa_history_rows = qsa_res.rows;
         e.inherited_qsa = false;
     }
-    // Re-read the live entry before computing `delta`: `flushHeldAt` -> `unlistPoint` may have updated
-    // `live.bytes` and `self.total_bytes` while staging above.
+    // Re-read the live entry before computing `delta`: pruning held points (`unlistPoint`) may have updated
+    // `live.bytes` and `self.total_bytes` above.
     const live_now = &self.entries.items[idx];
     const delta: i64 = @as(i64, @intCast(nonChunkBytes(e))) - @as(i64, @intCast(nonChunkBytes(live_now)));
     e.bytes = clampAdd(live_now.bytes, delta);
@@ -1334,10 +1337,6 @@ pub fn saveNamed(self: *DiskTier, path: []u8, list: []NamedTensor, meta: []const
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
     if (self.writer) |w| {
-        // Held points give way to a staged write: they go to the writer first, so they never hold its permit.
-        while (self.held.items.len > 0 and w.pendingBytes() + self.held_bytes + dataLen(list) > w.permit_bytes) self.flushHeldAt(0, s) catch |err| {
-            log.warn("  [disk-cache] a held restore point could not be written: {s}; dropped\n", .{@errorName(err)});
-        };
         const views = self.tensorViews(list) catch |err| {
             self.allocator.free(path);
             return err;
@@ -1531,6 +1530,7 @@ pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []co
         if (std.mem.indexOfScalar(u32, set.items, p) == null) try set.append(self.allocator, p);
     }
     std.mem.sort(u32, set.items, {}, std.sort.asc(u32));
+    self.dropSuperseded(&set, self.landed);
     while (set.items.len > self.ssm_max_per_entry) {
         _ = set.orderedRemove(trunk.positionDropIndex(set.items, self.cp_thin));
     }
@@ -1551,6 +1551,37 @@ pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []co
         self.ssm_budget_drops += 1;
     }
     return set.toOwnedSlice(self.allocator);
+}
+
+/// The grid a tier's restore points sit on: its row segments', else the one its load's prefills checkpoint on
+/// (`hold_stride`). 1 where the tier was told neither: every point is then a grid point, and none is dropped as off it.
+pub fn pointGrid(self: *const DiskTier) u32 {
+    if (self.grown) |g| return g.span;
+    return @max(self.hold_stride, 1);
+}
+
+/// The grid for `e`: uses `self.grown.span`, falling back to `e.grown_span` persisted in `meta.json` (so a tier
+/// reopened before `setDiskGrownSpec` still knows the entry's row-segment grid), else `self.hold_stride`.
+pub fn pointGridFor(self: *const DiskTier, e: *const IndexEntry) u32 {
+    if (self.grown) |g| return g.span;
+    if (e.grown_span > 0) return e.grown_span;
+    return @max(self.hold_stride, 1);
+}
+
+/// Takes out of `positions` (ascending) the points off the grid a request that restored at `landed` has passed:
+/// below there an entry keeps its grid points and its highest point off the grid, the tip a later turn can still
+/// land on. A turn's prompt-end point so goes once the next turn restored at or past the reply's end, never before:
+/// until then it is the fallback of a reply that renders differently. Points past `landed` are the turn's own.
+pub fn dropSuperseded(self: *const DiskTier, positions: *std.ArrayList(u32), landed: u32) void {
+    const grid = self.pointGrid();
+    var tip: u32 = 0;
+    for (positions.items) |p| {
+        if (p <= landed and p % grid != 0) tip = @max(tip, p);
+    }
+    var i: usize = 0;
+    while (i < positions.items.len) {
+        if (positions.items[i] < tip and positions.items[i] % grid != 0) _ = positions.orderedRemove(i) else i += 1;
+    }
 }
 
 pub const StoreTarget = struct { superseded: bool = false, extend_idx: ?usize = null, ssm_only_idx: ?usize = null };
@@ -2099,11 +2130,11 @@ pub fn deleteRingFile(self: *DiskTier, id: u64, pos: u32) void {
 
 // ── Held restore points (docs/engine-prefix-cache.md#held-points) ──
 
-/// What the held points may take: the cap, or the permit's share when that is smaller; 0 without a writer.
+/// What the held points may take: the load's fixed budget (`held_cap`); 0 without a writer.
 pub fn heldCap(self: *const DiskTier) u64 {
-    const w = self.writer orelse return 0;
+    if (self.writer == null) return 0;
     if (@import("builtin").is_test) if (self.held_cap_for_test) |c| return c;
-    return @min(HELD_POINTS_MAX_BYTES, w.permit_bytes / HELD_POINTS_PERMIT_DIVISOR);
+    return self.held_cap;
 }
 
 pub fn holdsPosition(self: *const DiskTier, pos: u32) bool {
@@ -2115,13 +2146,16 @@ pub fn heldIndex(self: *const DiskTier, id: u64, pos: u32) ?usize {
     return null;
 }
 
-/// Keeps `cp`'s file bytes in RAM as entry `id`'s point; returns the file's size. A point past the cap is refused.
+/// Keeps `cp`'s file bytes in RAM as entry `id`'s point; returns the file's size. A point past the cap is refused,
+/// as is one that would take the held bytes past the cap and the one point a commit may hold beside it
+/// (`held_slack`): the bytes never pass what the load billed, and the caller writes the point as a file.
 pub fn holdPoint(self: *DiskTier, id: u64, dir_rel: []const u8, cp: *const trunk.SSMCheckpoint, s: mlx.mlx_stream) !u64 {
     var bytes: []u8 = &.{};
     const sz = try self.encodePoint(dir_rel, cp, s, 0, 0, &bytes);
     errdefer self.allocator.free(bytes);
-    if (sz > self.heldCap()) return error.HeldPointOverCap;
     const pos: u32 = @intCast(cp.pos);
+    const replaced: u64 = if (self.heldIndex(id, pos)) |i| self.held.items[i].bytes.len else 0;
+    if (sz > self.heldCap() or self.held_bytes - replaced + sz > self.heldCap() +| self.held_slack) return error.HeldPointOverCap;
     if (self.heldIndex(id, pos)) |i| self.dropHeldAt(i);
     try self.held.append(self.allocator, .{ .id = id, .pos = pos, .bytes = bytes });
     self.held_bytes += sz;
@@ -2226,11 +2260,9 @@ fn writeHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!u64 {
     const h = self.held.orderedRemove(i);
     self.held_bytes -|= h.bytes.len;
     defer self.allocator.free(h.bytes);
-    // A point that is neither held nor written is not listed, nor by the record a commit in flight installs.
-    errdefer {
-        self.unlistPoint(h.id, h.pos);
-        self.lost_points.append(self.allocator, .{ .id = h.id, .pos = h.pos }) catch {};
-    }
+    // A point that is neither held nor written is not listed. Every caller runs with the index holding the record
+    // that names it (`settleHeld`, a flush), never inside a commit.
+    errdefer self.unlistPoint(h.id, h.pos);
     if (@import("builtin").is_test and self.fail_held_flush_for_test) return error.InjectedHeldFlushFailure;
     const path = try std.fmt.allocPrint(self.allocator, "{s}/e{d}/s{d:0>7}.safetensors", .{ self.root, h.id, h.pos });
     const sz = if (self.writer) |w|
@@ -2249,16 +2281,14 @@ fn writeHeldAt(self: *DiskTier, i: usize, s: mlx.mlx_stream) anyerror!u64 {
     return sz;
 }
 
-/// Runs once the index holds a commit: the points that left RAM unwritten during it, and those `fitHeld` drops,
-/// are taken out of the record that names them, not the one it replaced.
+/// Runs once the index holds a commit: the held points are fitted under the cap, a point that cannot be written
+/// taken out of the record that names it, not the one it replaced.
 pub fn settleHeld(self: *DiskTier, s: mlx.mlx_stream) void {
-    for (self.lost_points.items) |k| if (self.heldIndex(k.id, k.pos) == null) self.unlistPoint(k.id, k.pos);
-    self.lost_points.clearRetainingCapacity();
     self.fitHeld(s);
 }
 
-/// Fits the held points under the cap and the writer's share of the permit by writing them: a spare first (the
-/// commit that made it holds the newer point after it), then the oldest.
+/// Fits the held points under the cap by writing them: a spare first (the commit that made it holds the newer point
+/// after it), then the oldest.
 pub fn fitHeld(self: *DiskTier, s: mlx.mlx_stream) void {
     while (self.held_bytes > self.heldCap()) {
         const j = for (self.held.items, 0..) |h, j| {

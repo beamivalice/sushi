@@ -348,12 +348,14 @@ fn restoreKey(s: *const Slot) @import("prefix_cache_index.zig").RestoreKey {
     };
 }
 
+/// The waiting requests one admission pass reads, in queue order.
+pub const CAND_MAX = 64;
+
 /// `queue_mu` held: this tick's admits and refusals from `sch.pending`, under each model's `max_concurrent` and
 /// `max_kv_tokens`. A candidate held only by retained entries first evicts them oldest-first (never one a live slot
 /// holds or has checked out) and is asked again; one over the cap alone is refused with the number it needs. Fills
 /// `to_prefill` and `refused` with slot pointers; the caller removes them from `pending`.
 pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) AdmitTick {
-    const CAND_MAX = 64;
     var cand_buf: [CAND_MAX]sched_policy.AdmitCand = undefined;
     var verdicts: [CAND_MAX]sched_policy.AdmitVerdict = undefined;
     var admit_idx: [16]usize = undefined;

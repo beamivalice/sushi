@@ -115,13 +115,10 @@ pub const GrownSpec = struct {
 
 pub const IndexEntry = disk_format.IndexEntry;
 
-/// The most a tier keeps of its off-grid restore points in RAM, as their files' bytes, instead of writing them
-/// (`DiskTier.hold_stride`; docs/engine-prefix-cache.md#held-points).
-/// 250 MB (owner): the newest two points of the STQ 4bpw pack (2 x 115.7 MB), a prompt end and the newer point over it.
-pub const HELD_POINTS_MAX_BYTES: u64 = 250_000_000;
-/// The held points take at most the writer's permit over this: they are pageable host bytes beside the writer's
-/// staged ones, and give way to a staged write first (docs/engine-memory-admission.md).
-pub const HELD_POINTS_PERMIT_DIVISOR: u64 = 2;
+/// The restore points off its grid a tier keeps in RAM for each conversation it serves at once, as their files'
+/// bytes, instead of writing them: a prompt's end and the newer point over it
+/// (`DiskTier.held_cap`; docs/engine-prefix-cache.md#held-points).
+pub const HELD_POINTS_PER_REQUEST: u64 = 2;
 
 /// One restore point kept in RAM as its file's bytes (`serializeSafetensors`), listed in entry `id`'s positions.
 /// `spare`: a point a newer one of its conversation extends, kept so a regenerate of its turn, or a prompt that
@@ -339,17 +336,20 @@ pub const DiskTier = struct {
     ssm_budget_drops: usize = 0,
     /// Bytes of restore-point and row-segment files staged so far, for the write-through log line.
     point_bytes_written: u64 = 0,
-    /// The restore-point grid: a point off it (a prompt end, a reply end) is held in RAM, not written, until a flush
-    /// or a newer point that extends it (Qwen under SSD-first). 0 writes every point.
+    /// The grid the load's prefills checkpoint on (`model_load.ssdHoldStride`): a point off it is a prompt's end or
+    /// a reply's. An arch with a budget for them (`held_cap`, Qwen under SSD-first) keeps those in RAM instead of
+    /// writing them, until the process's copy is about to go or a newer point extends them. 0: no grid was named.
     hold_stride: u32 = 0,
     /// Whether the last restore point `loadSsmFile` loaded was a held one (RAM), not a file (SSD).
     last_point_held: bool = false,
     /// The off-grid points held in RAM, oldest first, and their bytes.
     held: std.ArrayList(HeldPoint) = .empty,
     held_bytes: u64 = 0,
-    /// Held points a failed write took out of RAM during the current commit: its record may still name them, so they
-    /// are unlisted again once the index holds it (`settleHeld`).
-    lost_points: std.ArrayList(PointKey) = .empty,
+    /// What the held points may take, fixed at load and on the ledger's host line (`bills.heldPointsBudget`); 0
+    /// writes every point through.
+    held_cap: u64 = 0,
+    /// What a commit may hold past `held_cap` until `settleHeld` fits it: one point (`bills.heldPointBytes`).
+    held_slack: u64 = 0,
     /// Tests size the cap in points of a fixture (`heldCap`).
     held_cap_for_test: ?u64 = null,
     /// Tests fail every write of a held point (`flushHeldAt`) before it stages.
@@ -362,6 +362,9 @@ pub const DiskTier = struct {
     /// the rows past it it computed itself. A row segment is linked from another entry only when its span ends at or
     /// before it, so a restore of the heir is its own state's bytes.
     rows_base: u32 = std.math.maxInt(u32),
+    /// Where the request a commit in flight belongs to restored its rows (`appendCommitWith`); 0 for none. Below it
+    /// the entry keeps its grid points and one point off the grid (`dropSuperseded`).
+    landed: u32 = 0,
     /// Bytes this tier wrote, by kind. Heap-allocated: the background writer holds the pointer.
     stats: *write_stats.Stats,
     /// Background writer (heap-allocated so the mutex survives `init`'s by-value
@@ -401,6 +404,14 @@ pub const DiskTier = struct {
     /// Every file operation under `root`: the plain files or the content-addressed layer.
     fs: kv_disk_fs.Fs,
 
+    /// Optional startup knobs for `initWith`: `hold_stride` lets startup `enforceBudget()` thin off-grid points on the
+    /// tier's grid; `defer_budget` skips `enforceBudget()` in `initWith` when the caller configures `grown`/`hold_stride`
+    /// immediately after and calls `enforceBudget()` itself.
+    pub const InitOptions = struct {
+        hold_stride: u32 = 0,
+        defer_budget: bool = false,
+    };
+
     /// Create the tier rooted at `<base>/<fingerprint>` and scan whatever
     /// already exists there. Crash leftovers (no meta.json) are deleted. When another live tier
     /// (another process on the same pack) owns that root, this one keeps a private root under it.
@@ -411,6 +422,18 @@ pub const DiskTier = struct {
         fingerprint: []const u8,
         max_bytes: u64,
         chunk_tokens: u32,
+    ) !DiskTier {
+        return initWith(allocator, io, base_dir, fingerprint, max_bytes, chunk_tokens, .{});
+    }
+
+    pub fn initWith(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        base_dir: []const u8,
+        fingerprint: []const u8,
+        max_bytes: u64,
+        chunk_tokens: u32,
+        opts: InitOptions,
     ) !DiskTier {
         if (base_dir.len == 0 or !std.fs.path.isAbsolute(base_dir)) return error.BadDiskCacheDir;
         const shared = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ base_dir, fingerprint });
@@ -449,6 +472,7 @@ pub const DiskTier = struct {
             .stats = stats,
             .max_bytes = max_bytes,
             .operator_cap = max_bytes,
+            .hold_stride = opts.hold_stride,
             .chunk_tokens = if (chunk_tokens == 0) DEFAULT_CHUNK_TOKENS else chunk_tokens,
             .entries = std.ArrayList(IndexEntry).empty,
             .next_id = 1,
@@ -463,7 +487,7 @@ pub const DiskTier = struct {
         self.scan() catch |err| {
             log.warn("[disk-cache] scan failed: {s} — starting empty\n", .{@errorName(err)});
         };
-        self.enforceBudget();
+        if (!opts.defer_budget) self.enforceBudget();
         self.base_dir = allocator.dupe(u8, base_dir) catch null;
         return self;
     }
@@ -548,7 +572,6 @@ pub const DiskTier = struct {
     pub fn deinit(self: *DiskTier) void {
         for (self.held.items) |h| self.allocator.free(h.bytes);
         self.held.deinit(self.allocator);
-        self.lost_points.deinit(self.allocator);
         if (self.grown) |g| self.allocator.free(g.divs);
         if (self.base_dir) |b| self.allocator.free(b);
         self.base_dir = null;
@@ -787,6 +810,12 @@ pub const DiskTier = struct {
     pub const bump = kv_disk_index.bump;
     pub const removeAt = kv_disk_index.removeAt;
     pub const bytesFreedByRemoving = kv_disk_index.bytesFreedByRemoving;
+    pub const budgetBytes = kv_disk_index.budgetBytes;
+    pub const thinOffGridPoints = kv_disk_index.thinOffGridPoints;
+    pub const pointGrid = kv_disk_persist.pointGrid;
+    pub const pointGridFor = kv_disk_persist.pointGridFor;
+    pub const dropSuperseded = kv_disk_persist.dropSuperseded;
+    pub const evictionVictim = kv_disk_index.evictionVictim;
     pub const deleteEntryDir = kv_disk_index.deleteEntryDir;
     pub const diskBytes = kv_disk_index.diskBytes;
     pub const enforceBudget = kv_disk_index.enforceBudget;

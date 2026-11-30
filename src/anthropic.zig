@@ -715,7 +715,7 @@ pub fn handleAnthropicMessages(
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
     } else {
-        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, @intCast(prompt_ids.len), enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
+        handleAnthropicNonStreaming(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, stop_sequences.items, model_name, has_tools, tools_json, prompt.allow_parallel_tools, enable_thinking, surface_budget, enable_drafter, enable_mtp, allow_batch_mtp, sub_ve, req_media.chain, cache_key, sub_mrope, kv_quant_override, tokenize_ns, &thought, req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .anthropic) catch {};
         };
@@ -1040,7 +1040,6 @@ fn handleAnthropicNonStreaming(
     allow_parallel_tools: bool,
     enable_thinking: bool,
     reasoning_budget: i32,
-    prompt_token_count: u32,
     enable_drafter: bool,
     enable_mtp: bool,
     allow_batch_mtp: bool,
@@ -1184,7 +1183,7 @@ fn handleAnthropicNonStreaming(
     else
         try allocator.alloc(u8, 0);
     defer allocator.free(timings_field);
-    const usage = try formatAnthropicUsage(allocator, prompt_token_count, result.completion_tokens, result.cached_tokens);
+    const usage = try formatAnthropicUsage(allocator, result.prompt_tokens, result.completion_tokens, result.cached_tokens);
     defer allocator.free(usage);
 
     const stop_details = try reply_mod.detailsField(allocator, "stop_details", settled.declined, reply_mod.thoughtDetailsField("stop_details", result.finish_details));
@@ -1839,7 +1838,7 @@ fn handleAnthropicStreaming(
         // The prefix-cache hit count is only known after prefill, so message_delta
         // restates input_tokens; clients take its usage over message_start's.
         {
-            const usage = try formatAnthropicUsage(allocator, prompt_token_count, ts.completion_tokens, ts.cached_tokens);
+            const usage = try formatAnthropicUsage(allocator, total_prompt, ts.completion_tokens, ts.cached_tokens);
             defer allocator.free(usage);
             const md = try std.fmt.allocPrint(allocator,
                 \\{{"type":"message_delta","delta":{{"stop_reason":"{s}","stop_sequence":{s}{s}}},"usage":{s}}}
@@ -2251,6 +2250,97 @@ test "formatAnthropicUsage: input_tokens leaves out the cache read a client adds
     const cold = try formatAnthropicUsage(a, 3017, 1, 0);
     defer a.free(cold);
     try std.testing.expectEqualStrings("{\"input_tokens\":3017,\"output_tokens\":1,\"cache_read_input_tokens\":0}", cold);
+}
+
+test "Anthropic usage uses post-respell prompt_tokens so input_tokens does not clamp to 0" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.cleanup_queue.deinit(a);
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos: u32,
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            // Post-respell prompt lengthened from 100 -> 102 with 101 cached -> 1 uncached input token.
+            slot.prompt_tokens = 102;
+            slot.cached_tokens = 101;
+            slot.completion_tokens = 1;
+            slot.pushToken('o');
+            slot.pushToken(self.eos);
+            slot.markFinished("stop");
+        }
+    };
+    const prompt: [100]u32 = @splat('a');
+    const eos = [_]u32{eos_id};
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = false,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    for ([_]bool{ false, true }) |streaming| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        var driver = Driver{ .sch = &sch, .eos = eos_id };
+        const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        if (streaming) {
+            try handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, @intCast(prompt.len), false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 1);
+        } else {
+            try handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, &.{}, "m", false, null, false, false, -1, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 1);
+        }
+        _ = std.c.close(sv[0]);
+        t.join();
+        var buf: [4096]u8 = undefined;
+        const raw = readAllFromPair(sv[1], &buf);
+        errdefer std.debug.print("anthropic wire (streaming={}):\n{s}\n", .{ streaming, raw });
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"input_tokens\":1,\"output_tokens\":1,\"cache_read_input_tokens\":101") != null);
+    }
 }
 
 test "an Anthropic stream waiting in the queue gets the queue comment before each ping, and a plain ping otherwise" {

@@ -1248,8 +1248,9 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
     the seat it continues counts both until its lookup, so a prompt near the budget can give up its own seat and
     restore from SSD.
   - **A request that finds every seat held runs unseated** (`[dsv41-prefix] every live seat is held`): it keeps no
-    record, every point it takes goes to the SSD tier as it is taken (off the row-segment grid too), the point behind
-    the reply at its end (`writeEndPoint`), and its state is freed at its end (`Request.reset`). It keeps its restore position
+    record, its grid points go to the SSD tier as each chunk takes them, the prompt's end as its one point off the
+    grid (`live_points.Stage.tip`; a chunk's write takes none off it), the point behind the reply at its end
+    (`writeEndPoint`), and its state is freed at its end (`Request.reset`). It keeps its restore position
     (`Request.rows_base`), so its write-through links the stored entry's row segments below it. The tier keeps no
     point under `MIN_PERSIST_TOKENS` (512), so its next turn reuses nothing shorter than that.
   - **A state carries `point_slots` (12) point slots** at one row and on a seat alike, and the bill counts them

@@ -166,6 +166,36 @@ pub fn diskTierOn(config: *const model_mod.ModelConfig) bool {
     return diskAsk().bytes > 0 and !config.prefix_cache_disk_declined;
 }
 
+/// The most one held restore point's file takes on a load whose tier holds its points off the grid in RAM: the
+/// recurrent state of every linear layer, the n-gram layer's convolution window, the newest point's QSA leftover,
+/// each layer's token history (`l{d}.ple`, nine u32) and the file's headers.
+pub fn heldPointBytes(config: *const model_mod.ModelConfig) u64 {
+    const layers: u64 = config.num_hidden_layers;
+    const ple_window: u64 = if (config.ple_layer_idx >= 0)
+        (@as(u64, config.ple_conv_kernel) -| 1) *| config.ngram_size *| config.hc_count *| config.hidden_size *| 2
+    else
+        0;
+    return config.ssmCheckpointBytes() +| ple_window +| config.qsaRingBytes() +| kv_disk_cache.FILE_OVERHEAD_BYTES +|
+        layers *| (5 *| kv_disk_cache.TENSOR_OVERHEAD_BYTES +| 36);
+}
+
+/// The host RAM a load's SSD tier may hold as restore points off its grid (`DiskTier.held_cap`), fixed at load and
+/// on the ledger's host line: `HELD_POINTS_PER_REQUEST` points of the pack's own size for every request the load
+/// serves at once, so one conversation's points never push another's out to the SSD. 0 where the arch writes its
+/// points through, or the launch keeps no SSD-first tier.
+pub fn heldPointsBudget(config: *const model_mod.ModelConfig) u64 {
+    if (!@import("arch/prefix.zig").holdsOffGridPoints(config) or launchCheckpointStride(config) == 0) return 0;
+    if (!prefix_cache_mod.ssdFirstActive(config, diskTierOn(config), launch_state.prefix_cache_ram_enabled)) return 0;
+    return @as(u64, @max(1, config.max_concurrent)) *| kv_disk_cache.HELD_POINTS_PER_REQUEST *| heldPointBytes(config);
+}
+
+/// The most the held points take at any instant, the ledger's host line: the budget, and the one point a commit
+/// holds beside it until the commit is in the index and the budget is fitted (`DiskTier.held_slack`, `settleHeld`).
+pub fn heldPointsBill(config: *const model_mod.ModelConfig) u64 {
+    const budget = heldPointsBudget(config);
+    return if (budget == 0) 0 else budget +| heldPointBytes(config);
+}
+
 /// PURE: the boot line for a requested hot prefix cache that did not engage, naming the cause that applies.
 pub fn hotCacheDisabledLine(buf: []u8, ram_enabled: bool, disk_on: bool, full_attention: bool) []const u8 {
     const text = if (!ram_enabled and !disk_on)
@@ -1514,6 +1544,21 @@ pub fn chunkBoundsOf(config: *const model_mod.ModelConfig) ChunkBounds {
 pub fn checkpointStrideBase(config: *const model_mod.ModelConfig) u32 {
     const b = chunkBoundsOf(config);
     return if (b.max_given) b.max else settings_resolve.chunk_rung_top;
+}
+
+/// What a prefill's checkpoint stride covers at `chunk`: the chunk and the load's hold grid (`checkpointStrideBase`,
+/// `model_load.ssdHoldStride`), so a chunk narrower than the grid neither splits on its own boundaries nor takes a
+/// point the SSD tier would hold off its grid. Only a per-request loop that cannot widen (`widens` false) strides at
+/// its chunk alone.
+pub fn walkStrideBase(config: *const model_mod.ModelConfig, chunk: usize, widens: bool) usize {
+    if (perRequestPrefillChunkEnabled(config) and !widens) return chunk;
+    return @max(chunk, checkpointStrideBase(config));
+}
+
+/// The stride a prefill at `chunk` walks and checkpoints at from the launch's `stride` (`Generator.PrefillJob`), which
+/// every bill of its checkpoints mirrors; 0 when it takes none.
+pub fn walkStride(config: *const model_mod.ModelConfig, stride: usize, chunk: u64) u64 {
+    return prefill_plan.effectiveSsmCheckpointStride(stride, walkStrideBase(config, @intCast(chunk), adaptivePrefillChunkEnabled(config)));
 }
 
 /// An omitted `--prefill-chunk-min`: the narrowest rung, never above the max.
@@ -3134,9 +3179,7 @@ pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64
     const launch_stride = launchCheckpointStride(config);
     if (per_cp == 0 or launch_stride == 0) return 0;
     if (archHook("retainedCheckpoints", u64, config, .{ seq, matched })) |bytes| return bytes;
-    // Mirror the walk's stride (`generate`): the chunk, and the stride base only where the adaptive loop may widen to it.
-    const widen_cap: usize = if (adaptivePrefillChunkEnabled(config)) checkpointStrideBase(config) else 0;
-    const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(launch_stride, @max(@as(usize, @intCast(chunk)), widen_cap));
+    const stride: u64 = walkStride(config, launch_stride, chunk);
     if (stride == 0) return 0;
     // Stride-aligned capture positions in `(matched, seq]` plus the always-on end-of-prompt
     // snapshot, the only capture a warm append shorter than one stride makes.
@@ -4280,6 +4323,19 @@ pub fn pinWarms() [4]WarmPrefix {
 
 test "every enabled arch's bill is part of the build" {
     inline for (std.enums.values(arch_registry.Tag)) |tag| _ = arch_registry.Mod(tag).bill;
+}
+
+test "a load that fixed a chunk narrower than the SSD tier's hold grid walks and checkpoints at the grid, as an adaptive one does" {
+    for ([_]u32{ 512, 2048, 4096, 8192 }) |chunk| {
+        var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .static_prefill_chunk = chunk };
+        // No point is taken off the grid the tier holds its points on, and a chunk splits only on that grid.
+        try std.testing.expectEqual(@as(u64, model_load.ssdHoldStride(&cfg, 256)), walkStride(&cfg, 256, chunk));
+        try std.testing.expectEqual(@as(usize, 8192), walkStrideBase(&cfg, chunk, false));
+        // A named max is the grid the owner asked for.
+        cfg.overrides.prefill_chunk_max = 2048;
+        try std.testing.expectEqual(@as(u64, model_load.ssdHoldStride(&cfg, 256)), walkStride(&cfg, 256, @min(chunk, 2048)));
+        try std.testing.expectEqual(@as(u64, 0), walkStride(&cfg, 0, chunk));
+    }
 }
 
 test "effectiveSsmCheckpointStride: zero capacity disables both tiers, RAM-off preserves disk" {

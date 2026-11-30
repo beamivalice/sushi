@@ -1347,6 +1347,151 @@ test "DiskTier: a lowered cap on a restart cuts a sole hybrid entry, and the nex
     try testing.expect(again.total_bytes <= again.max_bytes);
 }
 
+test "DiskTier points: below where a request restored, an entry keeps its grid points and one point off the grid, the highest" {
+    var tier: DiskTier = undefined;
+    tier.grown = null;
+    tier.hold_stride = 8192;
+    const a = testing.allocator;
+    const all = [_]u32{ 512, 8192, 9000, 9500, 16384, 17000 };
+    const Case = struct { landed: u32, kept: []const u32 };
+    for ([_]Case{
+        // The next turn restored at the reply's end (9500): the prompt-end point under it (9000) is superseded.
+        .{ .landed = 9500, .kept = &.{ 8192, 9500, 16384, 17000 } },
+        // It restored at the prompt's end instead (the reply rendered differently): that point is the tip, and stays.
+        .{ .landed = 9000, .kept = &.{ 8192, 9000, 9500, 16384, 17000 } },
+        // A restore at a grid point passes the points off the grid below it, but the highest.
+        .{ .landed = 16384, .kept = &.{ 8192, 9500, 16384, 17000 } },
+        // A cold request passed nothing.
+        .{ .landed = 0, .kept = &all },
+    }) |c| {
+        var set: std.ArrayList(u32) = .empty;
+        defer set.deinit(a);
+        try set.appendSlice(a, &all);
+        tier.dropSuperseded(&set, c.landed);
+        try testing.expectEqualSlices(u32, c.kept, set.items);
+    }
+    // A tier that was told no grid has no point off it.
+    tier.hold_stride = 0;
+    var set: std.ArrayList(u32) = .empty;
+    defer set.deinit(a);
+    try set.appendSlice(a, &all);
+    tier.dropSuperseded(&set, 17000);
+    try testing.expectEqualSlices(u32, &all, set.items);
+}
+
+test "DiskTier points: a turn that restored at a point drops the entry's older points off the grid from disk, and room is made from points off the grid before any record" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 900, 8, 0.0, .float32);
+    var ta: [900]u32 = undefined;
+    for (&ta, 0..) |*t, i| t.* = @intCast(i + 7);
+    var other = try KVCache.init(testing.allocator, 2);
+    defer other.deinit();
+    try fillCache(&other, s, 2, 700, 8, 7000.0, .float32);
+    var tb: [700]u32 = undefined;
+    for (&tb, 0..) |*t, i| t.* = @intCast(i + 50_000);
+    // Each point its own state: the layer stores equal points once.
+    var srcs: [5][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-tip", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.hold_stride = 256;
+    tier.armTestSpace(1 << 40, 2 << 40);
+    // Turn 1: a grid point (512), its prompt's end (600) and its reply's end (700).
+    var first = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 512, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 600, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 700, s),
+    };
+    defer for (&first) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, 700, cache.config, ta[0..700], false, &first, s);
+    tier.drainWriter();
+    const id = tier.entries.items[0].id;
+    try testing.expectEqualSlices(u32, &.{ 512, 600, 700 }, tier.entries.items[0].ssm_positions);
+    // Turn 2 restored at the reply's end and adds its own prompt end (800): the prompt-end point under it goes.
+    var second = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 800, s)};
+    defer second[0].deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{ .kv_entries = cache.entries, .step = 900, .config = cache.config, .tokens = &ta, .has_tools = false, .ssm_checkpoints = &second, .restored = .{ .id = id, .rows = 700 } }, s, .{});
+    tier.drainWriter();
+    try testing.expectEqualSlices(u32, &.{ 512, 700, 800 }, tier.entries.items[0].ssm_positions);
+    try testing.expect(!tier.holdsPoint(id, 600));
+
+    // Another conversation's record, then a cap one point short: the older record gives up the point off the grid
+    // under its newest, and both records stay.
+    var third = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[4], 600, s)};
+    defer third[0].deinit(testing.allocator);
+    _ = try tier.appendCommit(other.entries, 700, other.config, &tb, false, &third, s);
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    tier.max_bytes = tier.budgetBytes() - 1;
+    tier.gcToBudget();
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    for (tier.entries.items) |e| {
+        if (e.id == id) try testing.expectEqualSlices(u32, &.{ 512, 800 }, e.ssm_positions);
+    }
+}
+
+test "DiskTier held points: a commit holds no more than the cap and its one point of headroom, and writes the point that would pass them" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 700, 8, 0.0, .float32);
+    var toks: [700]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 7);
+    var srcs: [3][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+    // The first pass holds all three and reads one point's size; the others bound the held bytes by it.
+    var one: u64 = 0;
+    for ([_]?bool{ null, false, true }) |bound| {
+        const headroom = bound orelse false;
+        var name_buf: [32]u8 = undefined;
+        var tier = try DiskTier.init(testing.allocator, io, base, try std.fmt.bufPrint(&name_buf, "fp-held-bound-{?}", .{bound}), 0, 128);
+        defer tier.deinit();
+        tier.ssd_first = true;
+        tier.hold_stride = 256;
+        tier.enableBackgroundWriter();
+        tier.armTestSpace(1 << 40, 2 << 40);
+        var cps = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 600, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 650, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 700, s),
+        };
+        defer for (&cps) |*cp| cp.deinit(testing.allocator);
+        // Room for two points; with the headroom a third is held until the commit settles.
+        tier.held_cap_for_test = if (bound == null) 1 << 30 else 2 * one;
+        tier.held_slack = if (headroom) one else 0;
+        _ = try tier.appendCommit(cache.entries, 700, cache.config, &toks, false, &cps, s);
+        tier.drainWriter();
+        try testing.expectEqual(@as(u64, 0), tier.writeErrors());
+        if (bound == null) {
+            one = tier.held.items[0].bytes.len;
+            for (tier.held.items) |h| try testing.expectEqual(one, h.bytes.len);
+            continue;
+        }
+        try testing.expect(tier.held_bytes <= 2 * one);
+        const id = tier.entries.items[0].id;
+        try testing.expect(tier.heldIndex(id, 700) != null and tier.heldIndex(id, 650) != null);
+        // Without the headroom the lowest point found no room and was written as a file, which the record names;
+        // with it the point was held, and the commit dropped it unwritten as one its newer points extend.
+        try testing.expectEqual(!headroom, tier.holdsPoint(id, 600));
+        try testing.expectEqual(!headroom, tier.point_bytes_written > 0);
+    }
+}
+
 test "DiskTier: a lowered budget on a restart cuts a sole hybrid entry to the checkpoint that fits" {
     const io = std.testing.io;
     const s = mlx.gpuStream();
@@ -1362,9 +1507,12 @@ test "DiskTier: a lowered budget on a restart cuts a sole hybrid entry to the ch
     for (&ta, 0..) |*t, i| t.* = @intCast(i + 7);
     var src = buildHybridEntries(s, 11.0, 22.0);
     defer freeHybridEntries(&src);
+    // Its own state at each point: the layer stores two equal points once, and the cap is in bytes on the volume.
+    var later = buildHybridEntries(s, 33.0, 44.0);
+    defer freeHybridEntries(&later);
     var cps = [_]trunk.SSMCheckpoint{
         try trunk.captureSsmCheckpoint(testing.allocator, &src, 512, s),
-        try trunk.captureSsmCheckpoint(testing.allocator, &src, 768, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &later, 768, s),
     };
     defer for (&cps) |*cp| cp.deinit(testing.allocator);
 
@@ -1731,7 +1879,7 @@ test "DiskTier: loadEntry deduplicates ssm/ring positions and clears inherited_q
     try testing.expect(tier.bestRingMatch(&disjoint, false, kv_quant.KVQuantConfig.dense, 256, 64, .{}) == null);
 }
 
-test "DiskTier: freeAsFilesWith avoids zero-clamp over-reporting on deduplicated VFS and deferred meta_dirty touch preserves cross-restart LRU" {
+test "DiskTier: two records the layer stores once are budgeted at their bytes on the volume, and a deferred meta_dirty touch preserves cross-restart LRU" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1781,14 +1929,10 @@ test "DiskTier: freeAsFilesWith avoids zero-clamp over-reporting on deduplicated
             try tier.entries.append(testing.allocator, entry);
             tier.total_bytes += entry.bytes;
         }
-        // With tiny `free` (1024), logical (~512 KiB) > free + physical (~70 KiB):
-        // old `freeAsFiles(free) +| total_bytes` clamped to 0 + 512 KiB = 512 KiB;
-        // `freeAsFilesWith(free, total_bytes)` computes exact `free + physical + total_bytes - logical`.
+        // The files hold ~512 KiB where the layer stores one payload: the budget reads the volume's bytes.
         const sp = tier.fs.vfs.spaceBytes();
         try testing.expect(sp.logical > sp.physical);
-        const old_buggy = tier.fs.freeAsFiles(1024) +| tier.total_bytes;
-        const fixed = tier.fs.freeAsFilesWith(1024, tier.total_bytes);
-        try testing.expect(fixed < old_buggy);
+        try testing.expect(tier.budgetBytes() <= sp.physical and tier.budgetBytes() < tier.total_bytes);
 
         // Simulate read-only hit on older entry e1 (last_used bumped above e2, meta_dirty = true):
         // deinit() must flush VFS `.touch` in ascending last_used order so reopen sees e1 newer than e2!
@@ -1807,4 +1951,402 @@ test "DiskTier: freeAsFilesWith avoids zero-clamp over-reporting on deduplicated
         if (e.id == 2) e2_used = e.last_used;
     }
     try testing.expect(e1_used > e2_used);
+}
+
+test "DiskTier: enforceBudget cuts/evicts over-budget sole entry with writer armed after thinning, and thins sole survivor after evicting older entries" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 700, 8, 0.0, .float32);
+    var other = try KVCache.init(testing.allocator, 2);
+    defer other.deinit();
+    try fillCache(&other, s, 2, 700, 8, 5000.0, .float32);
+    var ta: [700]u32 = undefined;
+    var tb: [700]u32 = undefined;
+    for (&ta, &tb, 0..) |*a, *b, i| {
+        a.* = @intCast(100 + i);
+        b.* = @intCast(5000 + i);
+    }
+    var srcs: [4][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+
+    // Part 1: sole entry over budget with writer armed. Dropping off-grid point 600 isn't enough;
+    // enforceBudget must NOT get fooled by thinOffGridPoints staging meta.json and must cut/evict to <= max_bytes.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-b1-sole", 0, 128);
+        defer tier.deinit();
+        tier.ssd_first = true;
+        tier.hold_stride = 256;
+        tier.enableBackgroundWriter();
+        var cps = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 512, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 600, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 700, s),
+        };
+        defer for (&cps) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommit(cache.entries, 700, cache.config, &ta, false, &cps, s);
+        tier.drainWriter();
+        try testing.expectEqual(@as(usize, 1), tier.entryCount());
+        try testing.expectEqualSlices(u32, &.{ 512, 600, 700 }, tier.entries.items[0].ssm_positions);
+        const pt_sz = tier.entries.items[0].ssm_bytes[1];
+        const before = tier.budgetBytes();
+        // A real in-flight write on the sole entry MUST still protect it from being cut/evicted.
+        tier.writer.?.setPaused(true);
+        const inflight_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/inflight.tmp", .{ tier.root, tier.entries.items[0].id });
+        try tier.fs.stageBytes(tier.writer.?, inflight_path, try testing.allocator.dupe(u8, "x"), .meta);
+        tier.max_bytes = before - pt_sz - 1024;
+        tier.enforceBudget();
+        try testing.expectEqual(@as(usize, 1), tier.entryCount());
+        try testing.expectEqual(@as(u32, 700), tier.entries.items[0].kv_len);
+        tier.writer.?.setPaused(false);
+        tier.drainWriter();
+        // Now with no real write pending, dropping 600 alone cannot satisfy max_bytes, so sole entry must be cut/evicted.
+        tier.enforceBudget();
+        tier.drainWriter();
+        try testing.expect(tier.budgetBytes() <= tier.max_bytes);
+    }
+
+    // Part 2: len == 2 -> evicting older e1 leaves MRU e2 as sole survivor still over budget by less than one off-grid point.
+    // enforceBudget must thin e2's off-grid point 600 instead of cutting e2!
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-b1-survivor", 0, 128);
+        defer tier.deinit();
+        tier.ssd_first = true;
+        tier.hold_stride = 256;
+        tier.enableBackgroundWriter();
+        var c1 = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 512, s)};
+        defer c1[0].deinit(testing.allocator);
+        _ = try tier.appendCommit(other.entries, 700, other.config, &tb, false, &c1, s);
+        tier.drainWriter();
+        const after_e1 = tier.budgetBytes();
+
+        var c2 = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 512, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 600, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 700, s),
+        };
+        defer for (&c2) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommit(cache.entries, 700, cache.config, &ta, false, &c2, s);
+        tier.drainWriter();
+        try testing.expectEqual(@as(usize, 2), tier.entryCount());
+        const e2_id = tier.entries.items[1].id;
+        const e2_pt600 = tier.entries.items[1].ssm_bytes[1];
+        const e2_only = tier.budgetBytes() - after_e1;
+        // Budget fits e2 WITHOUT its off-grid point 600, but does NOT fit e2 WITH 600 (nor both entries).
+        try testing.expect(e2_pt600 > 2);
+        tier.max_bytes = e2_only - 1;
+        tier.enforceBudget();
+        tier.drainWriter();
+        try testing.expectEqual(@as(usize, 1), tier.entryCount());
+        try testing.expectEqual(e2_id, tier.entries.items[0].id);
+        try testing.expectEqual(@as(u32, 700), tier.entries.items[0].kv_len);
+        try testing.expectEqualSlices(u32, &.{ 512, 700 }, tier.entries.items[0].ssm_positions);
+        try testing.expect(tier.budgetBytes() <= tier.max_bytes);
+    }
+}
+
+test "DiskTier: restart under a lowered cap thins off-grid points before evicting whole conversations" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // Build 2 entries with grown_span = 256: e1 (older) has grid 256, off-grid 300, newest 400; e2 (newer) has grid 256.
+    const pt_payload = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(pt_payload);
+    const g_payload = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(g_payload);
+    const c_payload: [64]u8 = @splat(0x77);
+    var total_before: u64 = 0;
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-b2-restart", 0, 512);
+        defer tier.deinit();
+        var toks1: [400]u32 = undefined;
+        var toks2: [400]u32 = undefined;
+        for (&toks1, &toks2, 0..) |*a, *b, i| {
+            a.* = @intCast(10 + i);
+            b.* = @intCast(1000 + i);
+        }
+        // e1 (older): grown_span = 256, ssm = [256, 300, 400]
+        {
+            const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+            defer testing.allocator.free(d1);
+            try tier.fs.mkdirExclusive(d1);
+            const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c000000.safetensors", .{d1});
+            defer testing.allocator.free(cp);
+            try tier.fs.writeInPlace(cp, &c_payload, .kv);
+            @memset(g_payload, 0x11);
+            const gp = try std.fmt.allocPrint(testing.allocator, "{s}/g00001.safetensors", .{d1});
+            defer testing.allocator.free(gp);
+            try tier.fs.writeInPlace(gp, g_payload, .kv);
+            for ([_]u32{ 256, 300, 400 }, 0..) |pos, k| {
+                @memset(pt_payload, @intCast(0x20 + k));
+                const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s{d:0>7}.safetensors", .{ d1, pos });
+                defer testing.allocator.free(sp);
+                try tier.fs.writeInPlace(sp, pt_payload, .ssm);
+            }
+            const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d1});
+            defer testing.allocator.free(tp);
+            try tier.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks1), toks1.len * 4);
+            const e1: disk.IndexEntry = .{
+                .id = 1,
+                .tokens = try testing.allocator.dupe(u32, &toks1),
+                .kv_len = 400,
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = toks1.len * 4 + c_payload.len + g_payload.len + 3 * pt_payload.len,
+                .chunk_bytes = try testing.allocator.dupe(u64, &.{c_payload.len}),
+                .ssm_positions = try testing.allocator.dupe(u32, &.{ 256, 300, 400 }),
+                .ssm_bytes = try testing.allocator.dupe(u64, &.{ pt_payload.len, pt_payload.len, pt_payload.len }),
+                .grown = try testing.allocator.dupe(u64, &.{g_payload.len}),
+                .grown_span = 256,
+                .last_used = 1,
+            };
+            try tier.writeMeta(e1);
+            try tier.entries.append(testing.allocator, e1);
+            tier.total_bytes += e1.bytes;
+        }
+        // e2 (newer): grown_span = 256, ssm = [256]
+        {
+            const d2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2", .{tier.root});
+            defer testing.allocator.free(d2);
+            try tier.fs.mkdirExclusive(d2);
+            const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c000000.safetensors", .{d2});
+            defer testing.allocator.free(cp);
+            try tier.fs.writeInPlace(cp, &c_payload, .kv);
+            @memset(g_payload, 0x55);
+            const gp = try std.fmt.allocPrint(testing.allocator, "{s}/g00001.safetensors", .{d2});
+            defer testing.allocator.free(gp);
+            try tier.fs.writeInPlace(gp, g_payload, .kv);
+            @memset(pt_payload, 0x66);
+            const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s0000256.safetensors", .{d2});
+            defer testing.allocator.free(sp);
+            try tier.fs.writeInPlace(sp, pt_payload, .ssm);
+            const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d2});
+            defer testing.allocator.free(tp);
+            try tier.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks2), toks2.len * 4);
+            const e2: disk.IndexEntry = .{
+                .id = 2,
+                .tokens = try testing.allocator.dupe(u32, &toks2),
+                .kv_len = 400,
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = toks2.len * 4 + c_payload.len + g_payload.len + pt_payload.len,
+                .chunk_bytes = try testing.allocator.dupe(u64, &.{c_payload.len}),
+                .ssm_positions = try testing.allocator.dupe(u32, &.{256}),
+                .ssm_bytes = try testing.allocator.dupe(u64, &.{pt_payload.len}),
+                .grown = try testing.allocator.dupe(u64, &.{g_payload.len}),
+                .grown_span = 256,
+                .last_used = 2,
+            };
+            try tier.writeMeta(e2);
+            try tier.entries.append(testing.allocator, e2);
+            tier.total_bytes += e2.bytes;
+        }
+        total_before = tier.budgetBytes();
+    }
+
+    // Reopen under a cap 1 byte short of total_before: thinning e1's off-grid point 300 frees 16 KiB,
+    // so BOTH conversations must survive instead of evicting e1!
+    {
+        var reopened = try DiskTier.init(testing.allocator, io, base, "fp-b2-restart", total_before - 1, 512);
+        defer reopened.deinit();
+        try testing.expectEqual(@as(usize, 2), reopened.entryCount());
+        for (reopened.entries.items) |e| {
+            if (e.id == 1) try testing.expectEqualSlices(u32, &.{ 256, 400 }, e.ssm_positions);
+        }
+    }
+
+    // Part 2 (non-grown Qwen-style tier with `hold_stride`): initWith passes hold_stride before startup enforceBudget.
+    var total_qwen: u64 = 0;
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-b2-qwen", 0, 512);
+        defer tier.deinit();
+        var toks1: [400]u32 = undefined;
+        var toks2: [400]u32 = undefined;
+        for (&toks1, &toks2, 0..) |*a, *b, i| {
+            a.* = @intCast(10 + i);
+            b.* = @intCast(1000 + i);
+        }
+        // e1 (older): no grown segments, ssm = [256, 300, 400]
+        {
+            const d1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+            defer testing.allocator.free(d1);
+            try tier.fs.mkdirExclusive(d1);
+            const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c000000.safetensors", .{d1});
+            defer testing.allocator.free(cp);
+            try tier.fs.writeInPlace(cp, &c_payload, .kv);
+            for ([_]u32{ 256, 300, 400 }, 0..) |pos, k| {
+                @memset(pt_payload, @intCast(0x30 + k));
+                const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s{d:0>7}.safetensors", .{ d1, pos });
+                defer testing.allocator.free(sp);
+                try tier.fs.writeInPlace(sp, pt_payload, .ssm);
+            }
+            const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d1});
+            defer testing.allocator.free(tp);
+            try tier.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks1), toks1.len * 4);
+            const e1: disk.IndexEntry = .{
+                .id = 1,
+                .tokens = try testing.allocator.dupe(u32, &toks1),
+                .kv_len = 400,
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = toks1.len * 4 + c_payload.len + 3 * pt_payload.len,
+                .chunk_bytes = try testing.allocator.dupe(u64, &.{c_payload.len}),
+                .ssm_positions = try testing.allocator.dupe(u32, &.{ 256, 300, 400 }),
+                .ssm_bytes = try testing.allocator.dupe(u64, &.{ pt_payload.len, pt_payload.len, pt_payload.len }),
+                .last_used = 1,
+            };
+            try tier.writeMeta(e1);
+            try tier.entries.append(testing.allocator, e1);
+            tier.total_bytes += e1.bytes;
+        }
+        // e2 (newer): no grown segments, ssm = [256]
+        {
+            const d2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2", .{tier.root});
+            defer testing.allocator.free(d2);
+            try tier.fs.mkdirExclusive(d2);
+            const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c000000.safetensors", .{d2});
+            defer testing.allocator.free(cp);
+            try tier.fs.writeInPlace(cp, &c_payload, .kv);
+            @memset(pt_payload, 0x77);
+            const sp = try std.fmt.allocPrint(testing.allocator, "{s}/s0000256.safetensors", .{d2});
+            defer testing.allocator.free(sp);
+            try tier.fs.writeInPlace(sp, pt_payload, .ssm);
+            const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d2});
+            defer testing.allocator.free(tp);
+            try tier.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks2), toks2.len * 4);
+            const e2: disk.IndexEntry = .{
+                .id = 2,
+                .tokens = try testing.allocator.dupe(u32, &toks2),
+                .kv_len = 400,
+                .has_tools = false,
+                .quant = .dense,
+                .bytes = toks2.len * 4 + c_payload.len + pt_payload.len,
+                .chunk_bytes = try testing.allocator.dupe(u64, &.{c_payload.len}),
+                .ssm_positions = try testing.allocator.dupe(u32, &.{256}),
+                .ssm_bytes = try testing.allocator.dupe(u64, &.{pt_payload.len}),
+                .last_used = 2,
+            };
+            try tier.writeMeta(e2);
+            try tier.entries.append(testing.allocator, e2);
+            tier.total_bytes += e2.bytes;
+        }
+        total_qwen = tier.budgetBytes();
+    }
+    {
+        var reopened = try DiskTier.initWith(testing.allocator, io, base, "fp-b2-qwen", total_qwen - 1, 512, .{ .hold_stride = 256 });
+        defer reopened.deinit();
+        try testing.expectEqual(@as(usize, 2), reopened.entryCount());
+        for (reopened.entries.items) |e| {
+            if (e.id == 1) try testing.expectEqualSlices(u32, &.{ 256, 400 }, e.ssm_positions);
+        }
+    }
+}
+
+test "DiskTier: evictionVictim ignores RAM-held points and uses logical SSD size rather than scan-order e.bytes" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-b3-victim", 0, 128);
+    defer tier.deinit();
+
+    const chunk_data = try testing.allocator.alloc(u8, 32 * 1024);
+    defer testing.allocator.free(chunk_data);
+    var toks: [512]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+
+    // Create e1 (donor, oldest) and e3 (heir, newest) sharing 4 hard-linked chunks (128 KiB total),
+    // and e2 (independent, middle age) with its own 4 chunks (128 KiB total).
+    for ([_]u64{ 1, 2, 3 }) |id| {
+        const d = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}", .{ tier.root, id });
+        defer testing.allocator.free(d);
+        try tier.fs.mkdirExclusive(d);
+        const tp = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{d});
+        defer testing.allocator.free(tp);
+        try tier.fs.writeAt(tp, true, 0, std.mem.sliceAsBytes(&toks), toks.len * 4);
+    }
+    for (0..4) |ci| {
+        @memset(chunk_data, @intCast(0x10 + ci));
+        const p1 = try std.fmt.allocPrint(testing.allocator, "{s}/e1/c{d:0>6}.safetensors", .{ tier.root, ci });
+        defer testing.allocator.free(p1);
+        try tier.fs.writeInPlace(p1, chunk_data, .kv);
+        const p3 = try std.fmt.allocPrint(testing.allocator, "{s}/e3/c{d:0>6}.safetensors", .{ tier.root, ci });
+        defer testing.allocator.free(p3);
+        try tier.fs.hardLink(p1, p3);
+
+        @memset(chunk_data, @intCast(0x80 + ci));
+        const p2 = try std.fmt.allocPrint(testing.allocator, "{s}/e2/c{d:0>6}.safetensors", .{ tier.root, ci });
+        defer testing.allocator.free(p2);
+        try tier.fs.writeInPlace(p2, chunk_data, .kv);
+    }
+
+    const cb = [_]u64{ chunk_data.len, chunk_data.len, chunk_data.len, chunk_data.len };
+    const held_sz: u64 = 128 * 1024;
+    const held_buf = try testing.allocator.alloc(u8, held_sz);
+    @memset(held_buf, 0xEE);
+    try tier.held.append(testing.allocator, .{ .id = 1, .pos = 300, .bytes = held_buf });
+    tier.held_bytes = held_sz;
+
+    // (a) Donor e1 has a large RAM-held point (0 SSD bytes!); independent e2 has 128 KiB on SSD.
+    // Requesting 64 KiB must pick e2 (idx 1), NOT donor e1 (idx 0)!
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = toks.len * 4 + 4 * chunk_data.len + held_sz,
+        .chunk_bytes = try testing.allocator.dupe(u64, &cb),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{300}),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{held_sz}),
+        .last_used = 1,
+    });
+    try tier.entries.append(testing.allocator, .{
+        .id = 2,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = toks.len * 4 + 4 * chunk_data.len,
+        .chunk_bytes = try testing.allocator.dupe(u64, &cb),
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 2,
+    });
+    try tier.entries.append(testing.allocator, .{
+        .id = 3,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 512,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = toks.len * 4,
+        .chunk_bytes = try testing.allocator.dupe(u64, &cb),
+        .inherited_chunks = 4,
+        .ssm_positions = &.{},
+        .ssm_bytes = &.{},
+        .last_used = 3,
+    });
+    try testing.expectEqual(@as(?usize, 1), tier.evictionVictim(64 * 1024));
+
+    // (b) Drop the held point and simulate post-restart scan-order mtime flip where e1.bytes was billed only tokens.bin (2048):
+    // e1 still frees only 2048 of 130 KiB logical SSD bytes, so it must NOT be classified as roomy ahead of e2!
+    tier.dropHeldOf(1);
+    tier.allocator.free(tier.entries.items[0].ssm_positions);
+    tier.allocator.free(tier.entries.items[0].ssm_bytes);
+    tier.entries.items[0].ssm_positions = &.{};
+    tier.entries.items[0].ssm_bytes = &.{};
+    tier.entries.items[0].bytes = toks.len * 4;
+    try testing.expectEqual(@as(?usize, 1), tier.evictionVictim(64 * 1024));
 }

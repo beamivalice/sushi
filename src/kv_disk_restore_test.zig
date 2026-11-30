@@ -256,11 +256,15 @@ test "DiskTier: byte budget evicts LRU entries, keeps newest" {
     var tokens_b: [520]u32 = undefined;
     for (&tokens_b, 0..) |*t, i| t.* = @intCast(i + 900_000);
 
+    // Another conversation's rows: the layer stores equal rows once, and the budget is in bytes on the volume.
+    var cache_b = try KVCache.init(testing.allocator, 1);
+    defer cache_b.deinit();
+    try fillCache(&cache_b, s, 1, 520, 8, 5000.0, .float32);
     _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens_a, false, null, s);
     // A budget that holds one entry but not two: the newest evicts the previous one.
-    tier.max_bytes = tier.total_bytes + tier.total_bytes / 2;
+    tier.max_bytes = tier.budgetBytes() + tier.budgetBytes() / 2;
     const evicted_before = cache_stats.process.snapshot();
-    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &tokens_b, false, null, s);
+    _ = try tier.appendCommit(cache_b.entries, cache_b.step, cache_b.config, &tokens_b, false, null, s);
     try testing.expectEqual(@as(usize, 1), tier.entryCount());
     const evicted_after = cache_stats.process.snapshot();
     try testing.expectEqual(evicted_before.evictions[1] + 1, evicted_after.evictions[1]);

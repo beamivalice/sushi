@@ -332,12 +332,13 @@ Other expert layouts of these archs bill the same terms; their warmup is not mea
 - **Admission does not bill the SSD writers' host bytes** (`admissionAvailable` = ceiling less MLX's bytes): they are
   pageable host memory, outside the wired limit a Metal OOM is measured against, and the ceiling's 1 GiB margin under
   that limit is the one reserve. Billing them too took 1 GiB of context off every request for no crash it prevented.
-- **A Qwen tier's held restore points are the same pageable host bytes** (`DiskTier.held`,
-  [engine-prefix-cache](engine-prefix-cache.md#held-points)): at most `HELD_POINTS_MAX_BYTES` (250 MB, the owner's bound: the
-  STQ 4bpw pack's newest two points, 2 x 115.7 MB) or the permit over `HELD_POINTS_PERMIT_DIVISOR` (2), whichever is
-  smaller: 64 MiB on a 16 GB Mac, 128 MiB on 32 GB, 250 MB from 64 GB. They give way to
-  any staged write, so writer and held bytes stay within the permit. Under memory pressure macOS may swap them, which
-  writes them to the SSD once anyway; at this size that is accepted.
+- **A Qwen tier's held restore points are a fixed budget on the ledger's host line** (`DiskTier.held`,
+  `bills.heldPointsBudget`, [engine-prefix-cache](engine-prefix-cache.md#held-points)): `max_concurrent` x 2 points x
+  one point's file bytes, set at load, and one more point a commit holds until it settles (`bills.heldPointsBill`),
+  which the held bytes never pass. A load on the static ledger takes the bill off the room it opens with and writes
+  it on the sealed bill's host line (`static_bill.open`, `seal`); they are pageable host memory, and no longer part
+  of the `.parked` line: admission never flushes them to make room, and a staged write never displaces them. A load
+  off the ledger holds the same bytes unbilled, as before.
 - **The writer's permit is a 128th of host RAM, 128 MiB to 1 GiB** (`kv_disk_writer.permitForRam`, set once at startup
   into `server.disk_writer_permit_bytes`, which arms every writer). A prefill stages one blob per chunk and the SSD
   drains it before the next, so a larger permit buys no speed and on a small Mac crowds macOS's share of RAM.
@@ -634,7 +635,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
   - **A load that runs several requests parks one conversation a request** (`arch/seats.zig`: DeepSeek's joined rows
     and every served Hy4 load keep `max_concurrent` seats, Qwen's RAM tier `session_floor` sessions), all on the
     `parked` line at the bytes held, which admission reads afresh before it decides (`syncParked`). `release_parked`
-    passes the shortfall and the waiting prompt (`sched.ParkedAsk`): the SSD-held points leave RAM first, then a parked seat's
+    passes the shortfall and the waiting prompt (`sched.ParkedAsk`): a parked seat's
     reserve past its rows (Hy4), then whole conversations least recently used first, the one the prompt continues
     last, and the rest stay once the shortfall is covered. A conversation a request takes over leaves the line when its lookup ends
     (`sched.restoreEnd` -> `syncParked`), so until then a request is weighed beside the state it continues; `restoreEnd` resets stale deep state on lookup miss (`step == 0`) and trims oversized reserves on shorter rollback before `syncParked`, and `parkSeat` drops an unrun state (`pos/n == 0`) so pre-forward cancel never parks unbilled buffers.

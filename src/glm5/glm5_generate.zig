@@ -775,7 +775,7 @@ test "the GLM prefill holds as many checkpoints as its schedule says, and ends o
 const GlmReleasing = struct {
     peak: usize = 0,
 
-    fn call(raw: *anyopaque, _: usize, cps: []SSMCheckpoint) void {
+    fn call(raw: *anyopaque, _: usize, cps: []SSMCheckpoint, _: bool) void {
         const self: *GlmReleasing = @ptrCast(@alignCast(raw));
         var held: usize = 0;
         var newest: ?usize = null;

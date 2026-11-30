@@ -6,7 +6,6 @@ const dsv41_borrow = @import("dsv41_borrow.zig");
 const dsv41_config = @import("dsv41_config.zig");
 const dsv41_prefix = @import("dsv41_prefix.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
-const prefill_plan = @import("../prefill_plan.zig");
 const prefix_cache_mod = @import("../prefix_cache.zig");
 const ledger = @import("../ledger.zig");
 const pool_class = @import("../tensor/pool_class.zig");
@@ -24,8 +23,7 @@ comptime {
 pub fn checkpointReserve(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
     const c = config.dsv41 orelse return 0;
     const base = bills.launchCheckpointStride(config);
-    const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
-    const stride = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
+    const stride = bills.walkStride(config, base, chunk);
     if (stride == 0) return 0;
     const one = c.stateFixedBytes(config.drafterOn()) +| seq *| c.stateBytesPerToken();
     // SSD-first, a point the tier takes shares the request's rows and leaves RAM as the writer copies it: what is in
@@ -238,8 +236,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
     const point_slot_bytes = live_rings +| pend_slot_bytes;
     const points = point_slots *| point_slot_bytes;
     const base = bills.launchCheckpointStride(config);
-    const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
-    const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
+    const stride: u64 = bills.walkStride(config, base, chunk);
     const copy_cap: u64 = if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) 0 else bills.launch_state.disk_writer_permit_bytes;
     return .{
         .per_token = rate,

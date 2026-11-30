@@ -985,6 +985,7 @@ pub fn writeThrough(
     prompt: []const u32,
     media: prefix_cache.MediaStamp,
     cps: []transformer.SSMCheckpoint,
+    prompt_end: bool,
     _: mlx.mlx_stream,
 ) bool {
     _ = entry_id;
@@ -993,7 +994,7 @@ pub fn writeThrough(
     defer if (lent) |l| l.end();
     hc.commit_restored = slot.restored_disk;
     hc.commit_media_chain = slot.media_chain;
-    dsv41_prefix.writeThroughDsv41(hc, dsv, &slot.cache, prompt, slot.has_tools, media, cps, "prefill");
+    dsv41_prefix.writeThroughDsv41(hc, dsv, &slot.cache, prompt, slot.has_tools, media, cps, if (prompt_end) .prompt_end else .chunk);
     return true;
 }
 

@@ -167,6 +167,96 @@ pub fn commonPrefixLen(a: []const u32, b: []const u32, max: usize) usize {
     return shared;
 }
 
+/// What respelling asks of a tokenizer: which ids are specials, and the bytes a run of ids decodes to.
+pub const Speller = struct {
+    ctx: *const anyopaque,
+    is_special: *const fn (ctx: *const anyopaque, id: u32) bool,
+    /// The bytes `ids` decode to, appended to `out`. Token by token: two sequences decode to the bytes of the first
+    /// then those of the second.
+    decode: *const fn (ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void,
+};
+
+/// How far a prompt follows a stored token record once its text is read by bytes: `record` tokens matched, the
+/// `prompt` tokens that match them, and whether any run was spelled differently.
+pub const Respelled = struct { record: usize = 0, prompt: usize = 0, changed: bool = false };
+
+/// Tokens decoded at a time as two runs are compared: another conversation's record parts within a few bytes.
+const respell_step: usize = 16;
+
+const RunEnd = struct { x: usize, y: usize };
+
+/// Whether the text runs starting at `x` and `y` (up to each side's next special or end) decode to the same bytes,
+/// read a step at a time on whichever side is behind, so two runs cost the bytes they share and no more.
+/// Returns the matched run lengths on each side, or null if they differ.
+fn sameTextRun(a: std.mem.Allocator, sp: Speller, x: []const u32, y: []const u32, left: *std.ArrayList(u8), right: *std.ArrayList(u8)) !?RunEnd {
+    left.clearRetainingCapacity();
+    right.clearRetainingCapacity();
+    var xi: usize = 0;
+    var yi: usize = 0;
+    var x_done = false;
+    var y_done = false;
+    var same: usize = 0;
+    while (!x_done or !y_done) {
+        if (!x_done and (left.items.len <= right.items.len or y_done)) {
+            const cap = @min(xi + respell_step, x.len);
+            var end = xi;
+            while (end < cap and !sp.is_special(sp.ctx, x[end])) end += 1;
+            if (end > xi) try sp.decode(sp.ctx, a, x[xi..end], left);
+            xi = end;
+            if (end < cap or xi == x.len) x_done = true;
+        } else {
+            const cap = @min(yi + respell_step, y.len);
+            var end = yi;
+            while (end < cap and !sp.is_special(sp.ctx, y[end])) end += 1;
+            if (end > yi) try sp.decode(sp.ctx, a, y[yi..end], right);
+            yi = end;
+            if (end < cap or yi == y.len) y_done = true;
+        }
+        const both = @min(left.items.len, right.items.len);
+        if (!std.mem.eql(u8, left.items[same..both], right.items[same..both])) return null;
+        same = both;
+        // A side that hit a special or ended cannot catch up with bytes the other already holds.
+        if (x_done and right.items.len > left.items.len) return null;
+        if (y_done and left.items.len > right.items.len) return null;
+    }
+    if (left.items.len != right.items.len) return null;
+    return .{ .x = xi, .y = yi };
+}
+
+/// Follows `prompt` along `record`, an entry's own tokens. Where the two stop agreeing token for token, the rest of
+/// the run of text (to the next special, or the sequence's end) is decoded on both sides: equal bytes are the same
+/// text spelled with other tokens (a model writes `.` then two newlines where the tokenizer merges them), and the
+/// match goes on past the run. A special is only ever matched as a token.
+pub fn respellMatch(a: std.mem.Allocator, prompt: []const u32, record: []const u32, sp: Speller) !Respelled {
+    var got: Respelled = .{};
+    var left: std.ArrayList(u8) = .empty;
+    defer left.deinit(a);
+    var right: std.ArrayList(u8) = .empty;
+    defer right.deinit(a);
+    while (true) {
+        while (got.prompt < prompt.len and got.record < record.len and prompt[got.prompt] == record[got.record]) {
+            got.prompt += 1;
+            got.record += 1;
+        }
+        if (got.prompt == prompt.len or got.record == record.len) return got;
+        if (sp.is_special(sp.ctx, prompt[got.prompt]) or sp.is_special(sp.ctx, record[got.record])) return got;
+        // The run's tokens before the stop are equal, so its bytes are: the rest decides.
+        const end = (try sameTextRun(a, sp, prompt[got.prompt..], record[got.record..], &left, &right)) orelse return got;
+        got.prompt += end.x;
+        got.record += end.y;
+        got.changed = true;
+    }
+}
+
+/// `prompt` with what it shares with `record` spelled as the record spells it (`respellMatch`'s `m`): the record's
+/// tokens, then the prompt's own from where the match ends. Caller owns the result.
+pub fn respelled(a: std.mem.Allocator, prompt: []const u32, record: []const u32, m: Respelled) ![]u32 {
+    const out = try a.alloc(u32, m.record + (prompt.len - m.prompt));
+    @memcpy(out[0..m.record], record[0..m.record]);
+    @memcpy(out[m.record..], prompt[m.prompt..]);
+    return out;
+}
+
 /// The lookup's running winner: the candidate with the highest EFFECTIVE restorable length, the
 /// longer raw match breaking a tie, the earlier entry breaking a full one.
 pub const BestMatch = struct {
@@ -553,4 +643,108 @@ test "lruIndexExcludingIds protects every listed entry id regardless of last_use
     };
     try testing.expectEqual(@as(?usize, 2), lruIndexExcludingIds(IdStub, &entries, &.{ 10, 20 }, null));
     try testing.expectEqual(@as(?usize, null), lruIndexExcludingIds(IdStub, &entries, &.{ 10, 20, 30 }, null));
+}
+
+const TestWords = struct {
+    // Ids 0-9 are specials; 10 + n spells the byte string `words[n]`.
+    const words = [_][]const u8{ ".", "\n\n", ".\n\n", "a", "b", "`", "``", "ab", " " };
+    fn special(_: *const anyopaque, id: u32) bool {
+        return id < 10;
+    }
+    fn decode(_: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
+        for (ids) |id| try out.appendSlice(a, if (id < 10) "<s>" else words[id - 10]);
+    }
+    const speller: Speller = .{ .ctx = undefined, .is_special = special, .decode = decode };
+};
+
+test "respelling: a reply the model wrote in two tokens where the tokenizer merges them is matched by its bytes, through to the reply's end" {
+    const t = std.testing;
+    const a = t.allocator;
+    // Record: <s> a <s> b . \n\n a (the reply as generated, its end the record's end).
+    const record = [_]u32{ 1, 13, 2, 14, 10, 11, 13 };
+    // Next prompt: the same turn re-tokenized (`.\n\n` merged), then the end-of-turn special and a new turn.
+    const prompt = [_]u32{ 1, 13, 2, 14, 12, 13, 3, 1, 14 };
+    try t.expectEqual(@as(usize, 4), commonPrefixLen(&prompt, &record, 7));
+    const m = try respellMatch(a, &prompt, &record, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = 7, .prompt = 6, .changed = true }, m);
+    const out = try respelled(a, &prompt, &record, m);
+    defer a.free(out);
+    try t.expectEqualSlices(u32, &.{ 1, 13, 2, 14, 10, 11, 13, 3, 1, 14 }, out);
+    // The respelled prompt now holds the record token for token.
+    try t.expectEqual(record.len, commonPrefixLen(out, &record, record.len));
+}
+
+test "respelling: one backtick token against two is the same text; other text, a special and a record cut inside a run stop the match where the tokens do" {
+    const t = std.testing;
+    const a = t.allocator;
+    // `` as one token against two single backticks: the same bytes.
+    const ticks = try respellMatch(a, &.{ 1, 13, 16, 14, 2 }, &.{ 1, 13, 15, 15, 14, 2 }, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = 6, .prompt = 5, .changed = true }, ticks);
+    // Other bytes in the run: the match is the plain token match, nothing changed.
+    const other = try respellMatch(a, &.{ 1, 13, 12, 14 }, &.{ 1, 13, 10, 11, 13 }, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = 2, .prompt = 2 }, other);
+    // A special is matched as a token only: the same bytes behind another special are another text.
+    const special = try respellMatch(a, &.{ 1, 13, 2, 12 }, &.{ 1, 13, 3, 10, 11 }, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = 2, .prompt = 2 }, special);
+    // Two runs respelled, a special between them matched as itself.
+    const two = try respellMatch(a, &.{ 1, 12, 2, 16, 3 }, &.{ 1, 10, 11, 2, 15, 15, 3 }, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = 7, .prompt = 5, .changed = true }, two);
+    // A record that ends inside a run the prompt goes on in says other bytes: no match past the tokens.
+    const cut = try respellMatch(a, &.{ 1, 12, 13 }, &.{ 1, 10, 11 }, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = 1, .prompt = 1 }, cut);
+    // Runs longer than the probe: one respelled at its last token, one that says other text from its start, and one
+    // spelled apart inside the probe whose bytes differ only past it.
+    var long_p: [43]u32 = @splat(13);
+    var long_r: [44]u32 = @splat(13);
+    long_p[0] = 1;
+    long_r[0] = 1;
+    long_p[2] = 12;
+    long_r[2] = 10;
+    long_r[3] = 11;
+    try t.expectEqual(Respelled{ .record = 44, .prompt = 43, .changed = true }, try respellMatch(a, &long_p, &long_r, TestWords.speller));
+    long_r[43] = 14;
+    try t.expectEqual(Respelled{ .record = 2, .prompt = 2 }, try respellMatch(a, &long_p, &long_r, TestWords.speller));
+    long_r[43] = 13;
+    long_r[3] = 14;
+    try t.expectEqual(Respelled{ .record = 2, .prompt = 2 }, try respellMatch(a, &long_p, &long_r, TestWords.speller));
+}
+
+test "respelling: a mismatch at token 0 stops within one step without pre-scanning the run" {
+    const t = std.testing;
+    const a = t.allocator;
+    const Counter = struct {
+        special_calls: *usize,
+        fn special(ctx: *const anyopaque, id: u32) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ctx));
+            self.special_calls.* += 1;
+            return id < 10;
+        }
+        fn decode(_: *const anyopaque, alloc: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
+            for (ids) |id| try out.appendSlice(alloc, if (id < 10) "<s>" else TestWords.words[id - 10]);
+        }
+    };
+    var special_calls: usize = 0;
+    const counter = Counter{ .special_calls = &special_calls };
+    const sp: Speller = .{ .ctx = &counter, .is_special = Counter.special, .decode = Counter.decode };
+
+    const prompt = try a.alloc(u32, 10_000);
+    defer a.free(prompt);
+    const record = try a.alloc(u32, 10_000);
+    defer a.free(record);
+    @memset(prompt, 13); // "a"
+    @memset(record, 14); // "b" — diverges at token 0
+    const m = try respellMatch(a, prompt, record, sp);
+    try t.expectEqual(Respelled{ .record = 0, .prompt = 0, .changed = false }, m);
+    try t.expect(special_calls <= 40);
+
+    // Special right on the respell_step boundary (index 16) on both sides matches cleanly.
+    var p_bound: [20]u32 = @splat(13);
+    var r_bound: [21]u32 = @splat(13);
+    p_bound[0] = 12; // ".\n\n"
+    r_bound[0] = 10; // "."
+    r_bound[1] = 11; // "\n\n"
+    p_bound[respell_step] = 1; // special at exact step boundary
+    r_bound[respell_step + 1] = 1;
+    const mb = try respellMatch(a, &p_bound, &r_bound, TestWords.speller);
+    try t.expectEqual(Respelled{ .record = r_bound.len, .prompt = p_bound.len, .changed = true }, mb);
 }

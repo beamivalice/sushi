@@ -144,6 +144,8 @@ pub const SubmitParams = struct {
     media_chain: []const prefix_cache_mod.MediaSpan = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
+    /// The client sent the prompt as token ids: they are the request, and are never respelled (`respellPrompt`).
+    keep_ids: bool = false,
     /// Qwen3-VL interleaved M-RoPE: server-computed flat [3 × mrope_total] i32
     /// position-id table + decode delta. Ownership of `mrope_pos` transfers to
     /// the slot; freed on slot.deinit. Null for non-image / non-Qwen requests.
@@ -270,6 +272,8 @@ pub const NextResult = union(enum) {
 /// `prompt_progress` chunk at most every `PROGRESS_INTERVAL_MS`. Atomic because the two threads meet here without any
 /// lock the prefill could wait on.
 pub const PrefillProgress = struct {
+    /// Prompt tokens to process (`slot.full_prompt.len`, updated atomically if `respellPrompt` rewrites it).
+    total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     /// Absolute prompt tokens processed: the restored prefix plus the tail
     /// forwarded so far, never below `cache`.
     processed: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
@@ -344,6 +348,11 @@ pub const Slot = struct {
     /// The SSD entry and rows this request's prefix was read from (`LookupResult.disk_restore`).
     restored_disk: ?kv_disk_cache.RestoredRows = null,
     skip_prefix_cache: bool = false,
+    /// The client named the prompt's token ids itself: `respellPrompt` leaves them.
+    keep_ids: bool = false,
+    /// The records `full_prompt` was last read against by `respellPrompt` (`HotPrefixCache.recordsStamp`; 0 before
+    /// the first read).
+    respell_stamp: u64 = 0,
     /// First dynamic image/audio/video placeholder in `full_prompt`. Cache
     /// state before this position is safe to share across media hashes.
     media_start: ?usize,
@@ -597,6 +606,7 @@ pub const Slot = struct {
             .deferred_media = params.deferred_media,
             .vision_key = params.vision_key,
             .cache_key = params.cache_key,
+            .keep_ids = params.keep_ids,
             .may_continue = params.may_continue,
             .continuation_of = params.continuation_of,
             .media_start = media_start,
@@ -648,6 +658,7 @@ pub const Slot = struct {
             .decode_ns = 0,
             .generated_ids = null,
             .was_pad_only = true,
+            .prefill_progress = .{ .total = std.atomic.Value(u64).init(full_prompt_owned.len) },
         };
 
         // ForwardCtx points at fields owned by `slot` — must outlive the
@@ -2921,6 +2932,59 @@ fn gpuWarmTick(sch: *Scheduler) void {
 
 const TO_PREFILL_MAX = 16;
 
+/// A waiting request's prompt as the conversation it continues spelled it (`HotPrefixCache.respelledPrompt`): a
+/// model writes tokens its tokenizer would merge, and the template renders its reply back as text. Run before
+/// admission reads the prompt, so the caps, the lookup, the live states and the commit read one token vector.
+/// Left as sent: a prompt the client sent as token ids, one with media (its rows are named by position), and one
+/// that bypasses the cache. Read again only when the cache's records moved (`stamp`): the one it needs may be a
+/// commit that had not landed.
+pub fn respellPrompt(slot: *Slot) void {
+    const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
+    respellAgainst(slot, hc, hc.recordsStamp());
+}
+
+fn respellAgainst(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, stamp: u64) void {
+    if (slot.respell_stamp == stamp | 1) return;
+    slot.respell_stamp = stamp | 1;
+    if (slot.keep_ids or slot.skip_prefix_cache) return;
+    if (slot.media_start != null or slot.vision_key != 0 or slot.media_chain.len > 0 or slot.vision_embeddings != null or slot.deferred_media != null or slot.mrope_pos != null) return;
+    const tok = slot.model.tokenizer orelse return;
+    const next = (hc.respelledPrompt(slot.allocator, slot.full_prompt, slot.has_tools, slot.cache.config, tok.speller()) catch return) orelse return;
+    // A longer spelling takes its tokens from `max_tokens` where the request already filled the context, so the
+    // request never asks for more than it was admitted with.
+    if (next.len > slot.full_prompt.len) {
+        const cfg = slot.model.config;
+        var limit: u64 = if (cfg) |c| bills.getEffectiveContextLength(c) else std.math.maxInt(u64);
+        if (cfg) |c| if (c.max_kv_tokens > 0) {
+            limit = @min(limit, c.max_kv_tokens);
+        };
+        const over = (@as(u64, next.len) +| slot.max_tokens) -| @max(limit, @as(u64, slot.full_prompt.len) +| slot.max_tokens);
+        if (over >= slot.max_tokens) {
+            slot.allocator.free(next);
+            return;
+        }
+        slot.max_tokens -= @intCast(over);
+    }
+    log.debug("[prefix] prompt respelled as its conversation's record: {d} -> {d} tokens req={d}\n", .{ slot.full_prompt.len, next.len, slot.request_id });
+    slot.allocator.free(slot.full_prompt);
+    slot.full_prompt = next;
+    slot.prefill_progress.total.store(next.len, .release);
+}
+
+/// `respellPrompt` for the requests admission reads this pass, the records' stamp read once a cache.
+fn respellPending(sch: *Scheduler) void {
+    var cache: ?*prefix_cache_mod.HotPrefixCache = null;
+    var stamp: u64 = 0;
+    for (sch.pending.items[0..@min(sch.pending.items.len, slot_admission.CAND_MAX)]) |slot| {
+        const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else continue;
+        if (cache != hc) {
+            cache = hc;
+            stamp = hc.recordsStamp();
+        }
+        respellAgainst(slot, hc, stamp);
+    }
+}
+
 /// Takes this pass's admits out of `pending` into `prefilling` and returns how many (queue_mu held).
 fn admitPendingLocked(sch: *Scheduler) usize {
     // Nothing waits: no candidate list to build and no decoding slot to scan.
@@ -2928,6 +2992,7 @@ fn admitPendingLocked(sch: *Scheduler) usize {
     // An admitted request takes its ledger lines and reserves its rows in its first unit, which the loop runs next:
     // until then the caps and the memory below would not see it.
     for (sch.prefilling.items) |s| if (s.prefill == null) return 0;
+    respellPending(sch);
     var planned: [TO_PREFILL_MAX]*Slot = undefined;
     var refused: [64]*Slot = undefined;
     const tick = slot_admission.admitWithinCaps(sch, &planned, &refused);
@@ -3414,8 +3479,8 @@ fn noteRestore(slot: anytype, matched: u32, source: cache_stats.Source) void {
 fn publishRestoredPrefill(sch: *Scheduler, slot: *Slot, matched: u32, source: cache_stats.Source, watch_prefill: bool) void {
     if (matched > 0) noteRestore(slot, matched, source);
     if (watch_prefill) {
-        slot.prefill_progress.processed.store(matched, .monotonic);
-        slot.prefill_progress.cache.store(matched, .monotonic);
+        slot.prefill_progress.processed.store(matched, .release);
+        slot.prefill_progress.cache.store(matched, .release);
     }
     if (matched > 0 and sch.metrics != null) {
         sch.queue_mu.lockUncancelable(sch.io);
@@ -4047,9 +4112,10 @@ pub fn prefillDecodeShare() f32 {
 }
 
 /// SSD-first write-through: persist each completed prefill chunk as the prefill produces it,
-/// so a cancelled or killed prefill leaves a restorable chunk-aligned prefix. Armed only with
-/// a live background writer, so the inference thread never pays the file write.
-fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize, cps: []trunk.SSMCheckpoint) void {
+/// so a cancelled or killed prefill leaves a restorable prefix, to its last point on the tier's grid.
+/// Armed only with a live background writer, so the inference thread never pays the file write.
+/// `prompt_end`: this call's position is the prompt's end, where a point off the grid may be the request's tip.
+fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize, cps: []trunk.SSMCheckpoint, prompt_end: bool) void {
     const wc: *WriteThroughCtx = @ptrCast(@alignCast(opaque_ctx));
     const slot = wc.slot;
     const hc: *prefix_cache_mod.HotPrefixCache = if (slot.model.prefix_cache) |*p| p else return;
@@ -4061,7 +4127,7 @@ fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize, cps: []trunk
     wc.chunks += 1;
     // A chunk record covers a prefix, so it may claim only the media blocks inside it.
     const media = prefix_cache_mod.truncatedMediaKey(slot.media_chain, slot.vision_key, slot.media_start, abs_kv_pos);
-    if (sched.writeThrough(hc, slot, &wc.entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, s)) return;
+    if (sched.writeThrough(hc, slot, &wc.entry_id, slot.full_prompt[0..abs_kv_pos], media, cps, prompt_end, s)) return;
     hc.commit_media_chain = slot.media_chain;
     // RAM-backed mode banks one chunk as crash salvage. SSD-only mode must keep pace with
     // prefill or the first completed turn can leave most of its prefix unavailable after restart.
@@ -4505,6 +4571,7 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
     }
     const watch_prefill = slot.return_progress or observe;
     if (watch_prefill) {
+        slot.prefill_progress.total.store(slot.full_prompt.len, .release);
         slot.prefill_progress.cache.store(0, .monotonic);
         slot.prefill_progress.processed.store(0, .monotonic);
         slot.prefill_progress.elapsed_ms.store(0, .monotonic);
@@ -6838,6 +6905,94 @@ test "a freed MiMo slot returns its KV to the OS, not to MLX's pool" {
         }
     }
     _ = mlx.mlx_clear_cache();
+}
+
+test "the admission pass respells a waiting prompt as its conversation's record before it is admitted, and leaves one sent as token ids, one that bypasses the cache and one run with other tools as sent; a longer spelling takes its tokens from a max_tokens that filled the context" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    // One merged token for `.` and two newlines, which the model wrote apart.
+    const merged: u32 = 300;
+    var name: std.ArrayList(u8) = .empty;
+    for (".\n\n") |b| {
+        var buf: [4]u8 = undefined;
+        try name.appendSlice(arena_state.allocator(), buf[0..try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf)]);
+    }
+    try tok.id_to_token.put(merged, name.items);
+    const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
+    const prompt = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', merged, 'd', 'o', 'n', 'e', 257, 256, 'n', 'e', 'x', 't' };
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    cfg.pinned_context = @intCast(prompt.len + 10);
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.tokenizer = &tok;
+    model.prefix_cache = prefix_cache_mod.HotPrefixCache.init(a, 4);
+    defer model.prefix_cache.?.deinit();
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
+    defer sch.prefilling.deinit(a);
+
+    const base: SubmitParams = .{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try sch.submit(base);
+    var p = base;
+    p.keep_ids = true;
+    const ids = try sch.submit(p);
+    const bypass = try sch.submit(base);
+    bypass.skip_prefix_cache = true;
+    p = base;
+    p.has_tools = true;
+    const tools = try sch.submit(p);
+    p = base;
+    p.max_tokens = 10;
+    const full = try sch.submit(p);
+    const vkey = try sch.submit(base);
+    vkey.vision_key = 0x1234;
+    p = base;
+    const mchain = [_]prefix_cache_mod.MediaSpan{.{ .start = 1, .key = 0x5678 }};
+    p.media_chain = &mchain;
+    const media = try sch.submit(p);
+    try model.prefix_cache.?.entries.append(a, .{
+        .tokens = try a.dupe(u32, &record),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk.KVCacheEntry, 0), .step = 0, .allocator = a, .config = plain.cache.config },
+        .last_used = 1,
+        .quant_config = plain.cache.config,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    sch.queue_mu.lockUncancelable(sch.io);
+    _ = admitPendingLocked(&sch);
+    var admitted: [TO_PREFILL_MAX]*Slot = undefined;
+    const n_admitted = sch.prefilling.items.len;
+    @memcpy(admitted[0..n_admitted], sch.prefilling.items);
+    sch.queue_mu.unlock(sch.io);
+    // Respelled: the record's tokens through the reply, then the prompt's own.
+    try testing.expectEqual(prompt.len + 2, plain.full_prompt.len);
+    try testing.expectEqual(@as(u64, prompt.len + 2), plain.prefill_progress.total.load(.acquire));
+    try testing.expectEqualSlices(u32, &record, plain.full_prompt[0..record.len]);
+    try testing.expectEqualSlices(u32, prompt[12..], plain.full_prompt[record.len..]);
+    try testing.expectEqual(@as(u32, 1), plain.max_tokens);
+    try testing.expectEqualSlices(u32, &prompt, ids.full_prompt);
+    try testing.expectEqualSlices(u32, &prompt, bypass.full_prompt);
+    try testing.expectEqualSlices(u32, &prompt, tools.full_prompt);
+    try testing.expectEqualSlices(u32, &prompt, vkey.full_prompt);
+    try testing.expectEqualSlices(u32, &prompt, media.full_prompt);
+    // Its max_tokens filled the context: the two tokens the spelling adds come out of it.
+    try testing.expectEqual(prompt.len + 2, full.full_prompt.len);
+    try testing.expectEqual(@as(u64, prompt.len + 2), full.prefill_progress.total.load(.acquire));
+    try testing.expectEqual(@as(u32, 8), full.max_tokens);
+
+    for (admitted[0..n_admitted]) |s| endPrefillPass(&sch, s);
+    for ([_]*Slot{ plain, ids, bypass, tools, full, vkey, media }) |s| sch.complete(s);
+    while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
 }
 
 test "shutdown cancels a slot whose prefill is running, so the prefill stops at its next chunk" {

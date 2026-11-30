@@ -123,6 +123,8 @@ pub const Tokenizer = struct {
     allocator: std.mem.Allocator,
     /// Special tokens (string -> id)
     special_tokens: std.StringHashMap(u32),
+    /// Ids of every added token (`added_tokens` in tokenizer.json), for single-lookup `isAddedId`.
+    added_ids: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Digits per pre-token for the byte-level path: 1 (`\p{N}`, Qwen/GPT-2)
     /// or 3 (`\p{N}{1,3}`, DeepSeek-V4/Llama-3) — parsed from tokenizer.json.
     digit_group: u8 = 1,
@@ -213,6 +215,7 @@ pub const Tokenizer = struct {
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
         self.flagged_specials = &.{};
         self.freeLoadIndexes();
+        self.added_ids.deinit(self.allocator);
         if (self.borrowed_strings or self.parsed_json != null) {
             self.vocab.deinit();
             self.id_to_token.deinit();
@@ -537,6 +540,54 @@ pub const Tokenizer = struct {
         }
 
         return all_ids.toOwnedSlice(allocator);
+    }
+
+    /// Whether `id` is an added token: one the encoder writes only for its own text, never inside a text segment.
+    pub fn isAddedId(self: *const Tokenizer, id: u32) bool {
+        if (self.added_ids.count() > 0) return self.added_ids.contains(id);
+        if (self.special_tokens.count() == 0) return false;
+        const text = self.id_to_token.get(id) orelse return false;
+        return if (self.special_tokens.get(text)) |sid| sid == id else false;
+    }
+
+    /// The tokenizer as a prompt is respelled by (`prefix_policy.respellMatch`): an added token bounds a run of text.
+    pub fn speller(self: *const Tokenizer) @import("prefix_policy.zig").Speller {
+        const S = struct {
+            fn special(ctx: *const anyopaque, id: u32) bool {
+                const tok: *const Tokenizer = @ptrCast(@alignCast(ctx));
+                return tok.isAddedId(id);
+            }
+            fn decodeInto(ctx: *const anyopaque, a: std.mem.Allocator, ids: []const u32, out: *std.ArrayList(u8)) anyerror!void {
+                const tok: *const Tokenizer = @ptrCast(@alignCast(ctx));
+                // `decode` skips an id it has no text for: two runs of such ids would read as the same bytes.
+                for (ids) |id| if (!tok.id_to_token.contains(id)) return error.TokenWithoutText;
+                const text = try tok.decode(a, ids);
+                defer a.free(text);
+                try out.appendSlice(a, text);
+            }
+        };
+        return .{ .ctx = self, .is_special = S.special, .decode = S.decodeInto };
+    }
+
+    /// Appends the decoded bytes of a single token `id` directly into `out` without intermediate allocations.
+    pub fn decodeAppend(self: *const Tokenizer, allocator: std.mem.Allocator, id: u32, out: *std.ArrayList(u8)) !void {
+        const token = self.id_to_token.get(id) orelse return;
+        var i: usize = 0;
+        while (i < token.len) {
+            const cp_len = std.unicode.utf8ByteSequenceLength(token[i]) catch 1;
+            const end = @min(i + cp_len, token.len);
+            const cp = utf8_seq.decode(token[i..end]) orelse {
+                try out.append(allocator, token[i]);
+                i += 1;
+                continue;
+            };
+            if (self.unicode_to_byte.get(cp)) |byte| {
+                try out.append(allocator, byte);
+            } else {
+                try out.appendSlice(allocator, token[i..end]);
+            }
+            i = end;
+        }
     }
 
     /// Decode token IDs to text.
@@ -1199,6 +1250,7 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
 
     var flagged = std.ArrayList(FlaggedSpecial).empty;
     defer flagged.deinit(allocator);
+    if (added_items.len > 0) try tok.added_ids.ensureTotalCapacity(allocator, @intCast(added_items.len));
     for (added_items) |token_val| {
         const obj = try objectAt(token_val, "an added_tokens item");
         const content_v = obj.get("content") orelse return badKey("an added_tokens content", "a string");
@@ -1208,6 +1260,7 @@ fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: []co
         // Include ALL added tokens (both special=true and special=false like <think>, <tool_call>)
         // so they are tokenized as single atomic units.
         try tok.special_tokens.put(content_str, id);
+        try tok.added_ids.put(allocator, id, {});
         // `special: true` entries additionally feed reserved-output suppression (see `reservedOutputIds`).
         if (obj.get("special")) |sv| {
             if (sv == .bool and sv.bool) try flagged.append(allocator, .{ .id = id, .content = content_str });
@@ -1378,6 +1431,7 @@ pub fn packTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, pac
         const content = row.array.items[0].string;
         const id: u32 = @intCast(row.array.items[1].integer + 256);
         try tok.special_tokens.put(content, id);
+        try tok.added_ids.put(a, id, {});
         try tok.id_to_token.put(id, content);
         if (row.array.items[2].bool) try flagged.append(arena, .{ .id = id, .content = content });
     }
@@ -1401,6 +1455,7 @@ pub fn byteTokenizerForTests(a: std.mem.Allocator, arena: std.mem.Allocator, spe
     for (specials, 0..) |sp, i| {
         const id: u32 = @intCast(256 + i);
         try tok.special_tokens.put(sp, id);
+        try tok.added_ids.put(a, id, {});
         try tok.id_to_token.put(id, sp);
     }
     try tok.indexSpecials();
@@ -1411,6 +1466,7 @@ pub fn deinitTestTokenizer(tok: *Tokenizer) void {
     // A pack tokenizer's flagged list lives in the caller's arena.
     tok.flagged_specials = &.{};
     tok.freeLoadIndexes();
+    tok.added_ids.deinit(tok.allocator);
     tok.vocab.deinit();
     tok.id_to_token.deinit();
     tok.merge_ranks.deinit();
@@ -1419,6 +1475,40 @@ pub fn deinitTestTokenizer(tok: *Tokenizer) void {
 }
 
 const testing = std.testing;
+
+test "speller: a run decodes to its bytes, an added token bounds it, and an id with no text is refused, never read as nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(std.testing.allocator, arena_state.allocator(), &.{"<|im_end|>"});
+    defer deinitTestTokenizer(&tok);
+    const sp = tok.speller();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    try sp.decode(sp.ctx, std.testing.allocator, &.{ 'o', 'k', '\n' }, &out);
+    try std.testing.expectEqualStrings("ok\n", out.items);
+    try std.testing.expect(sp.is_special(sp.ctx, 256) and !sp.is_special(sp.ctx, 'o') and !sp.is_special(sp.ctx, 9999));
+    try std.testing.expectError(error.TokenWithoutText, sp.decode(sp.ctx, std.testing.allocator, &.{ 'o', 9999 }, &out));
+}
+
+test "isAddedId: tracks every added token id directly, even with duplicate content strings" {
+    const a = testing.allocator;
+    const raw =
+        \\{"model": {"type": "BPE", "vocab": {"a": 0, "b": 1}, "merges": []},
+        \\ "added_tokens": [
+        \\   {"id": 100, "content": "<dup>", "special": true},
+        \\   {"id": 101, "content": "<dup>", "special": true},
+        \\   {"id": 102, "content": "<think>", "special": false}
+        \\ ],
+        \\ "pre_tokenizer": {"type": "ByteLevel"}}
+    ;
+    var tok = try parseTokenizerContent(testing.io, a, raw);
+    defer tok.deinit();
+    try testing.expect(!tok.isAddedId(0));
+    try testing.expect(!tok.isAddedId(1));
+    try testing.expect(tok.isAddedId(100));
+    try testing.expect(tok.isAddedId(101));
+    try testing.expect(tok.isAddedId(102));
+}
 
 test "tokenHasNewline: byte-level spells the line break as U+010A" {
     var bl = Tokenizer.initEmpty(std.testing.allocator);

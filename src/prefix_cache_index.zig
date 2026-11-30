@@ -961,3 +961,94 @@ pub fn reclaimableBytesFor(self: *const HotPrefixCache, prompt_tokens: []const u
     }
     return self.current_kv_bytes -| checked_out -| pinned;
 }
+
+/// Tokens of a stored record a text-only prompt may follow: a record with media shares only the text before its
+/// first media placeholder (`media_start`); one with no recorded start shares nothing.
+fn textOnlyRecordTokens(tokens: []const u32, vision_key: u64, media_start: ?usize) []const u32 {
+    if (vision_key == 0) return tokens;
+    return tokens[0..@min(media_start orelse 0, tokens.len)];
+}
+
+/// A stamp of the token records `respelledPrompt` reads: it moves when one is added, extended, replaced, rewritten
+/// in place, dropped, or flips eligibility (`checkout`, `poisoned`, `ready`, `has_tools`, `quant`, media boundary).
+pub fn recordsStamp(self: *const HotPrefixCache) u64 {
+    var h = std.hash.Wyhash.init(0);
+    const add = struct {
+        fn run(
+            w: *std.hash.Wyhash,
+            tokens: []const u32,
+            eligible: bool,
+            has_tools: bool,
+            quant: kv_quant.KVQuantConfig,
+            vision_key: u64,
+            media_start: ?usize,
+        ) void {
+            const flags: u8 = (@as(u8, @intFromBool(eligible)) << 0) |
+                (@as(u8, @intFromBool(has_tools)) << 1) |
+                (@as(u8, @intFromBool(media_start != null)) << 2);
+            w.update(&.{flags});
+            const q_scheme = @intFromEnum(quant.scheme);
+            w.update(std.mem.asBytes(&q_scheme));
+            w.update(std.mem.asBytes(&quant.bits));
+            w.update(std.mem.asBytes(&quant.group_size));
+            w.update(std.mem.asBytes(&vision_key));
+            const ms: usize = media_start orelse 0;
+            w.update(std.mem.asBytes(&ms));
+            const usable = textOnlyRecordTokens(tokens, vision_key, media_start);
+            w.update(std.mem.asBytes(&@intFromPtr(usable.ptr)));
+            w.update(std.mem.asBytes(&usable.len));
+            w.update(std.mem.sliceAsBytes(usable[usable.len -| 8 ..]));
+        }
+    }.run;
+    for (self.entries.items) |*e| add(&h, e.tokens, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start);
+    if (self.pending_disk) |*p| add(&h, p.tokens, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null);
+    if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null);
+    var i: usize = 0;
+    while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start);
+    return h.final();
+}
+
+/// `prompt` as the record it follows furthest spells it (`prefix_policy.respellMatch`), over every token record the
+/// cache keeps that a text-only request under `has_tools` and `quant` can restore from: its non-checked-out RAM entries,
+/// a commit waiting for the SSD tier, the tier's entries and the arch's ready live records. Null where no record reaches
+/// further by its bytes than one does token for token: the prompt is then already the spelling every match site
+/// (admission, the RAM index, the SSD tier, the live states, the commit) should read. Caller owns the result.
+pub fn respelledPrompt(self: *const HotPrefixCache, a: std.mem.Allocator, prompt: []const u32, has_tools: bool, quant: kv_quant.KVQuantConfig, sp: prefix_policy.Speller) !?[]u32 {
+    const Best = struct { m: prefix_policy.Respelled = .{}, record: []const u32 = &.{} };
+    var best: Best = .{};
+    const consider = struct {
+        fn run(b: *Best, al: std.mem.Allocator, p: []const u32, record: []const u32, s: prefix_policy.Speller) !void {
+            if (record.len == 0) return;
+            // A record the speller cannot read (an id with no text) is no record to follow; the others still are.
+            const m = prefix_policy.respellMatch(al, p, record, s) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return,
+            };
+            // The furthest reach wins; of two that reach as far, the one that needs no respelling.
+            if (m.prompt > b.m.prompt or (m.prompt == b.m.prompt and b.m.changed and !m.changed)) b.* = .{ .m = m, .record = record };
+        }
+    }.run;
+    for (self.entries.items) |*e| {
+        if (e.checkout == null and e.has_tools == has_tools and std.meta.eql(e.quant_config, quant)) {
+            try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, e.media_start), sp);
+        }
+    }
+    if (self.pending_disk) |*p| {
+        if (p.has_tools == has_tools and std.meta.eql(p.snapshot.config, quant)) {
+            try consider(&best, a, prompt, textOnlyRecordTokens(p.tokens, p.media.key, if (p.media.start) |m| @as(usize, m) else null), sp);
+        }
+    }
+    if (self.disk) |*d| for (d.entries.items) |*e| {
+        if (!e.poisoned and e.has_tools == has_tools and std.meta.eql(e.quant, quant)) {
+            try consider(&best, a, prompt, textOnlyRecordTokens(e.tokens, e.vision_key, if (e.media_start) |m| @as(usize, m) else null), sp);
+        }
+    };
+    var i: usize = 0;
+    while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) {
+        if (r.ready and r.has_tools == has_tools and std.meta.eql(r.quant, quant)) {
+            try consider(&best, a, prompt, textOnlyRecordTokens(r.tokens, r.vision_key, r.media_start), sp);
+        }
+    }
+    if (!best.m.changed) return null;
+    return try prefix_policy.respelled(a, prompt, best.record, best.m);
+}

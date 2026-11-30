@@ -2105,7 +2105,9 @@ test "cooler contract: a prefill cancelled between two chunks commits the rows i
                 sch.cleanup_queue.clearRetainingCapacity();
             }
             _ = sch.pending.orderedRemove(0);
-            scheduler.cancel_after_chunks_for_test = 1;
+            // Past the first restore point: the load's 4096-row chunks checkpoint on the 8192 grid, and rows under it
+            // are no entry a request could restore.
+            scheduler.cancel_after_chunks_for_test = 2;
             defer scheduler.cancel_after_chunks_for_test = null;
             try testing.expectError(error.Cancelled, scheduler.runPrefill(sch, slot));
             scheduler.commitCancelledAtCleanup(sch, slot, scheduler.commitSlotIfApplicable);

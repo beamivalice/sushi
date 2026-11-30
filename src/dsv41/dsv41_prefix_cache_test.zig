@@ -393,7 +393,7 @@ test "DeepSeek SSD tier: restore points a prefill writes through leave RAM as th
             _ = mlx.mlx_get_active_memory(&before);
             try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, at));
             cache.step = at;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, .chunk);
             try testing.expect(cps.items[0].isReleased());
             _ = mlx.mlx_synchronize(s);
             var after: usize = 0;
@@ -575,7 +575,7 @@ test "DeepSeek SSD tier split: a write-through prefill stages the points on the 
         try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, at));
         cache.step = at;
         const before = hc.disk.?.point_bytes_written;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, cps.items, .chunk);
         hc.disk.?.drainWriter();
         try testing.expect(cps.items[cps.items.len - 1].isReleased());
         // Every point is kept for the next turn's rollback, staged or not.
@@ -599,6 +599,50 @@ test "DeepSeek SSD tier split: a write-through prefill stages the points on the 
     const e = &hc.disk.?.entries.items[0];
     try testing.expectEqualSlices(u32, &.{ 512, 768 }, e.ssm_positions);
     try testing.expectEqual(e.ssm_bytes[0], e.ssm_bytes[1]);
+}
+
+test "DeepSeek SSD tier split: a request with no record stages its prompt's end off the grid and no chunk's point off it (DSV41_TINY)" {
+    if (comptime !prefix_arch.has("dsv41")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const a = testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    var net: Dsv41Net = undefined;
+    try net.load();
+    defer net.deinit();
+    var first_buf: [800]u32 = undefined;
+    const first = dsv41LongPrompt(&net, &first_buf, null, 0);
+    var hc = try dsv41SplitCache(io, base, "dsv41-split-tip", &net, 128);
+    defer hc.deinit();
+    // A load that joins rows with no seat set: the request keeps no record.
+    net.m.serves_rows = true;
+    defer net.m.serves_rows = false;
+    var req: dsv41_model.Request = .{};
+    defer req.deinit();
+    const lent = dsv41_model.lend(net.m, &req);
+    defer lent.end();
+    var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
+    defer cache.deinit();
+    var at: usize = 0;
+    const Step = struct { rows: usize, stage: @import("../live_points.zig").Stage, written: bool };
+    // 512 is on the 128-token grid, 700 off it: a chunk that ends there writes nothing, the prompt's end its tip.
+    for ([_]Step{ .{ .rows = 512, .stage = .chunk, .written = true }, .{ .rows = 188, .stage = .chunk, .written = false }, .{ .rows = 0, .stage = .prompt_end, .written = true } }) |step| {
+        if (step.rows > 0) _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[at .. at + step.rows], .last));
+        at += step.rows;
+        var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, at)};
+        defer cps[0].deinit(a);
+        cache.step = at;
+        const before = hc.disk.?.point_bytes_written;
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..at], false, .{}, &cps, step.stage);
+        hc.disk.?.drainWriter();
+        try testing.expect(cps[0].isReleased());
+        try testing.expectEqual(step.written, hc.disk.?.point_bytes_written != before);
+        try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
+    }
+    try testing.expectEqualSlices(u32, &.{ 512, 700 }, hc.disk.?.entries.items[0].ssm_positions);
 }
 
 test "DeepSeek SSD tier: a write-through whose rows cannot be marked drops its shared points, so the next forward copies no store (DSV41_TINY)" {
@@ -625,7 +669,7 @@ test "DeepSeek SSD tier: a write-through whose rows cannot be marked drops its s
     defer cps[0].deinit(testing.allocator);
     cache.step = 512;
     mlx.fault.arm(1);
-    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, &cps, "prefill");
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, &cps, .chunk);
     const fired = mlx.fault.didFire();
     mlx.fault.disarm();
     try testing.expect(fired);
@@ -685,7 +729,7 @@ test "DeepSeek SSD tier split: an heir that restored from its donor links the do
             var one = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, at)};
             defer one[0].deinit(testing.allocator);
             cache.step = at;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, .chunk);
         }
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -768,7 +812,7 @@ test "DeepSeek SSD tier split: an heir that restored mid-span and recomputed row
             var one = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, at)};
             defer one[0].deinit(testing.allocator);
             cache.step = at;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, .chunk);
         }
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
@@ -828,7 +872,7 @@ test "DeepSeek decode point: a restore point taken mid-decode serves the next tu
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[0..512], .last));
         try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, 512));
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, cps.items, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..512], false, .{}, cps.items, .chunk);
         try testing.expect(cps.items[0].isReleased());
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[512..], .last));
         for (gen[0..24]) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
@@ -918,7 +962,7 @@ fn flushTurn(net: *Dsv41Net, hc: *pc.HotPrefixCache, first: []const u32, gen: []
         if (point == flush_prompt_end) want_end.* = try dsv41_prefix.capture(testing.allocator, net.m, point);
         try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, point));
         cache.step = point;
-        dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, first[0..point], false, .{}, cps.items, "prefill");
+        dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, first[0..point], false, .{}, cps.items, .chunk);
     }
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[at..], .last));
     for (gen[0..24]) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
@@ -1145,7 +1189,7 @@ test "DeepSeek live flush: an image conversation's live points reach SSD under i
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, flush_prompt_end)};
         defer cps[0].deinit(testing.allocator);
         cache.step = flush_prompt_end;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..flush_prompt_end], false, image, &cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..flush_prompt_end], false, image, &cps, .chunk);
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, ids[flush_prompt_end..], .last));
         _ = try dsv41_prefix.publishLiveDsv41(&hc, net.m, ids, false, image, cache.config);
         dsv41_prefix.flushLiveDsv41(&hc, net.m, "shutdown");
@@ -1244,7 +1288,7 @@ test "DeepSeek live rollback: a prompt under the SSD tier's floor keeps its poin
     }
     try net.prefill(turn, &.{ 30, 30 }, 0, &.{0}, &cps);
     cache.step = turn.len;
-    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, turn, false, .{}, cps.items, "prefill");
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, turn, false, .{}, cps.items, .chunk);
     // Under the floor nothing reaches the tier: the point stays for the commit.
     try testing.expect(!cps.items[0].isReleased());
     try testing.expectEqual(@as(usize, 0), hc.disk.?.entries.items.len);
@@ -1361,7 +1405,7 @@ test "DeepSeek live rollback: a turn that diverges inside the last turn's genera
             at = point;
             try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, net.m, point));
             cache.step = point;
-            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..point], false, .{}, cps.items, "prefill");
+            dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, first[0..point], false, .{}, cps.items, .chunk);
         }
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, first[at..], .last));
         for (gen) |t| _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, &.{t}, .last));
@@ -1442,7 +1486,7 @@ test "DeepSeek live rollback: another conversation, a replaced state or a point 
             _ = mlx.mlx_array_free(try dsv41_model.extend(n.m, tokens[0..512], .last));
             try cps.append(testing.allocator, try dsv41_prefix.captureShared(testing.allocator, n.m, 512));
             cache.step = 512;
-            dsv41_prefix.writeThroughDsv41(h, n.m, &cache, tokens[0..512], false, .{}, cps.items, "prefill");
+            dsv41_prefix.writeThroughDsv41(h, n.m, &cache, tokens[0..512], false, .{}, cps.items, .chunk);
             _ = mlx.mlx_array_free(try dsv41_model.extend(n.m, tokens[512..], .last));
             cache.step = tokens.len;
             try dsv41_prefix.markRows(&cache, mlx.gpuStream());
@@ -1529,7 +1573,8 @@ test "DeepSeek live rollback: a follow-up cancelled in its prefill after rolling
         _ = try dsv41Lookup(&hc, &net, &other);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
-        try testing.expectEqualSlices(u32, &.{ 512, flush_prompt_end, flush_thought }, hc.disk.?.entries.items[0].ssm_positions);
+        // The follow-up landed on the thought point, so the prompt-end point under it is superseded and not stored.
+        try testing.expectEqualSlices(u32, &.{ 512, flush_thought }, hc.disk.?.entries.items[0].ssm_positions);
         try expectPointOnDisk(&hc, &net, &want_thought);
     }
 }
@@ -1771,7 +1816,7 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 512)};
         defer cps[0].deinit(testing.allocator);
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = ka, .start = image_at }, &cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = ka, .start = image_at }, &cps, .chunk);
     }
 
     // Image B: a cold prefill (A's record holds other pixels), writing its points through at 512 and 640.
@@ -1783,7 +1828,7 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 512)};
         defer cps[0].deinit(testing.allocator);
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = kb, .start = image_at }, &cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..512], false, .{ .key = kb, .start = image_at }, &cps, .chunk);
     }
     _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, ids[512..640], .last));
     var b_640 = try dsv41_prefix.capture(testing.allocator, net.m, 640);
@@ -1792,7 +1837,7 @@ test "DeepSeek SSD tier: an image's restore points never land in, or come from, 
         var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(testing.allocator, net.m, 640)};
         defer cps[0].deinit(testing.allocator);
         cache.step = 640;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..640], false, .{ .key = kb, .start = image_at }, &cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, ids[0..640], false, .{ .key = kb, .start = image_at }, &cps, .chunk);
     }
     hc.disk.?.drainWriter();
 
@@ -1911,7 +1956,7 @@ test "DeepSeek joined rows: each request's points reach the SSD tier and none st
         want_512[i] = try dsv41_prefix.capture(a, net.m, 512);
         try cpss[i].append(a, try dsv41_prefix.captureShared(a, net.m, 512));
         caches[i].step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, caches[i], turns[i][0..512], false, .{}, cpss[i].items, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, caches[i], turns[i][0..512], false, .{}, cpss[i].items, .chunk);
         try testing.expect(cpss[i].items[0].isReleased());
         try testing.expectEqual(@as(usize, 0), dsv41_prefix.liveOf(&hc).points.items.len);
     }
@@ -2006,7 +2051,7 @@ const SeatTurn = struct {
             var cps = [1]SSMCheckpoint{try dsv41_prefix.captureShared(al, net.m, cut)};
             defer cps[0].deinit(al);
             cache.step = cut;
-            dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, prompt[0..cut], false, .{}, &cps, "prefill");
+            dsv41_prefix.writeThroughDsv41(hc, net.m, &cache, prompt[0..cut], false, .{}, &cps, .chunk);
             at = cut;
         }
         _ = mlx.mlx_array_free(try dsv41_model.extend(net.m, prompt[at..], .last));
@@ -2277,7 +2322,7 @@ test "DeepSeek joined rows: a request that restored from a stored entry links th
         var one = [1]SSMCheckpoint{try dsv41_prefix.captureShared(a, net.m, at)};
         defer one[0].deinit(a);
         cache.step = at;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, next[0..at], false, .{}, &one, .chunk);
     }
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
@@ -2335,7 +2380,7 @@ test "DeepSeek SSD tier: restoring from SSD reports disk_restore so a follow-up 
         defer cache.deinit();
         cache.step = 512;
         hc.commit_media_chain = chain[0..1];
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, tokens[0..512], false, .{ .key = k1, .start = img1_at }, cps.items, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, tokens[0..512], false, .{ .key = k1, .start = img1_at }, cps.items, .chunk);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
         donor_id = hc.disk.?.entries.items[0].id;
@@ -2364,7 +2409,7 @@ test "DeepSeek SSD tier: restoring from SSD reports disk_restore so a follow-up 
     cache2.step = 640;
     hc.commit_restored = dr;
     hc.commit_media_chain = &chain;
-    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache2, tokens[0..640], false, .{ .key = k2, .start = img1_at }, &cp640, "prefill");
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache2, tokens[0..640], false, .{ .key = k2, .start = img1_at }, &cp640, .chunk);
     hc.disk.?.drainWriter();
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
     const heir = &hc.disk.?.entries.items[1];
@@ -2450,7 +2495,7 @@ test "DeepSeek write-through and decode point: one that stops before writing lea
     defer cache.deinit();
     // No SSD tier: the write-through has nothing to write to.
     hc.commit_media_chain = &chain;
-    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, net.ids[0..16], false, .{}, &.{}, "prefill");
+    dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, net.ids[0..16], false, .{}, &.{}, .chunk);
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
     // The model stands at no position, so the point cannot be captured.
     hc.commit_media_chain = &chain;
@@ -2505,7 +2550,7 @@ test "DeepSeek seats: a short turn restored from a shared SSD system prompt does
         var cache = try KVCache.initWithConfig(a, net.m.cfg.layers, kv_quant.KVQuantConfig.dense);
         defer cache.deinit();
         cache.step = 512;
-        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, prompt_b[0..512], false, .{}, &cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, net.m, &cache, prompt_b[0..512], false, .{}, &cps, .chunk);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     }

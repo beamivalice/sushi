@@ -2830,13 +2830,14 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
             resolve(config, base, disk_placement.tierBytes(io, base, fp), mode == .rearm) orelse break :attach
         else
             .{ .bytes = disk_bytes, .bound = .flag, .cap = disk_bytes };
-        disk_tier = kv_disk_cache.DiskTier.init(
+        disk_tier = kv_disk_cache.DiskTier.initWith(
             allocator,
             io,
             base,
             fp,
             plan.bytes,
             kv_disk_cache.DEFAULT_CHUNK_TOKENS,
+            .{ .defer_budget = true },
         ) catch |err| {
             log.atLevel(failed, "[disk-cache] init failed: {s} — persistence off for this model\n", .{@errorName(err)});
             break :attach;
@@ -2865,6 +2866,12 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
     if (disk_tier) |*tier| {
         tier.cp_thin = traits.disk_cp_thin;
         tier.ssm_max_per_entry = traits.disk_ssm_max_per_entry;
+        if (prefix_cache_mod.ssdFirstActive(config, true, ram_prefix_cache)) {
+            tier.hold_stride = ssdHoldStride(config, p.ssm_checkpoint_stride);
+        }
+        // Now that `grown` (`setDiskGrownSpec`) and `hold_stride` are configured, enforce the startup cap so
+        // off-grid points are thinned on the true grid before any whole conversation is evicted.
+        tier.enforceBudget();
     }
     if (cache_applies and (ram_prefix_cache or disk_prefix_cache)) {
         if (entry.prefix_cache == null) {
@@ -2929,8 +2936,13 @@ pub fn attachPrefixCache(allocator: std.mem.Allocator, io: std.Io, entry: *Loade
         }
         if (entry.prefix_cache.?.ssd_first) {
             entry.prefix_cache.?.disk.?.ssd_first = true;
-            if (traits.holds_off_grid_points)
-                entry.prefix_cache.?.disk.?.hold_stride = ssdHoldStride(config, p.ssm_checkpoint_stride);
+            // The grid its prefills checkpoint on (`bills.walkStrideBase`); only an arch that holds its points off
+            // it in RAM has a budget for them.
+            entry.prefix_cache.?.disk.?.hold_stride = ssdHoldStride(config, p.ssm_checkpoint_stride);
+            if (traits.holds_off_grid_points) {
+                entry.prefix_cache.?.disk.?.held_cap = @import("bills.zig").heldPointsBudget(config);
+                entry.prefix_cache.?.disk.?.held_slack = @import("bills.zig").heldPointBytes(config);
+            }
             // Startup sweep of strays + root-wide LRU across sibling fingerprints.
             entry.prefix_cache.?.disk.?.sweepSiblings();
         }

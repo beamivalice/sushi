@@ -127,6 +127,7 @@ pub fn writeThrough(
     prompt: []const u32,
     media: prefix_cache.MediaStamp,
     cps: []trunk_mod.SSMCheckpoint,
+    _: bool,
     s: mlx.mlx_stream,
 ) bool {
     const request = slotRequest(slot) orelse return false;

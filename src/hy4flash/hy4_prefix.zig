@@ -49,6 +49,20 @@ pub const Lives = struct {
     }
 };
 
+/// Record `i`'s tokens, null past the last (`prefix_arch.liveRecord`).
+pub fn liveRecord(cs: *const CacheState, i: usize) ?@import("../arch/prefix.zig").LiveRecord {
+    if (i >= cs.recs.len) return null;
+    const r = &cs.recs[i];
+    return .{
+        .tokens = r.tokens.items,
+        .has_tools = r.has_tools,
+        .quant = r.kv,
+        .vision_key = r.vision_key,
+        .media_start = if (r.media_start) |m| @as(usize, m) else null,
+        .ready = r.epoch != null,
+    };
+}
+
 /// Points the live record keeps: the conversation's newest, beside the running request's own (`Model.live_point_cap`).
 pub const record_point_cap = 8;
 
@@ -61,6 +75,7 @@ pub const Live = struct {
     tokens: std.ArrayList(u32) = .empty,
     /// What the record's rows were computed under: the next turn is held to it (`rollbackLive`).
     has_tools: bool = false,
+    kv: kv_quant.KVQuantConfig = .dense,
     vision_key: u64 = 0,
     media_start: ?u32 = null,
     media_chain: std.ArrayList(pc.MediaSpan) = .empty,
@@ -89,6 +104,7 @@ pub const Live = struct {
         self.points.clearRetainingCapacity();
         self.tokens.clearRetainingCapacity();
         self.media_chain.clearRetainingCapacity();
+        self.kv = .dense;
         self.vision_key = 0;
         self.media_start = null;
         self.restored_disk = null;
@@ -139,6 +155,7 @@ pub const Live = struct {
         self.media_chain.appendSlice(gpa, chain) catch return self.clear(m);
         const stamped = pc.truncatedMediaKey(self.media_chain.items, media.key, if (media.start) |v| @as(usize, v) else null, tokens.len);
         self.has_tools = has_tools;
+        self.kv = r.kv;
         self.vision_key = stamped.key;
         self.media_start = stamped.start;
         self.version = r.version;
@@ -471,24 +488,19 @@ pub fn captureCheckpoint(allocator: std.mem.Allocator, xfm: *trunk.Trunk, ctx: *
 /// Hy4's write-through: the request's points on the SSD tier's row-segment grid are written, their rows into the
 /// entry's segments once a conversation (`setDiskGrownSpec`), and every point leaves RAM at once, the writer having
 /// copied what it stages: one that outlived this call would make the next forward copy every store. A point off the
-/// grid is its live point only, and reaches the tier at the handover (`flushLive`).
-pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, s: mlx.mlx_stream) void {
-    writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, s);
+/// grid is its live point only, and reaches the tier at the handover (`flushLive`); a request with no seat keeps no
+/// record, so its tip goes to the tier as it is taken (`live_points.Stage.tip`).
+pub fn writeThrough(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
+    writeThroughChain(hc, m, cache, prompt, has_tools, media, hc.takeCommitMeta().media_chain, restored, cps, stage, s);
 }
 
-fn writeThroughChain(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, s: mlx.mlx_stream) void {
+fn writeThroughChain(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []ssm_cache.SSMCheckpoint, stage: live_points.Stage, s: mlx.mlx_stream) void {
     defer for (cps) |*cp| cp.release();
-    // A served request with no seat keeps no record: its live points go once the tier has them, off the grid too.
+    // A served request with no seat keeps no record: its live points go once the tier has what it takes of them.
     const live = liveFor(hc, m);
     defer if (live == null) m.dropLive();
     const d = if (hc.disk) |*dd| dd else return;
-    if (live != null) {
-        if (!live_points.releaseOffGrid(d, cps)) return;
-    } else {
-        var any = false;
-        for (cps) |*cp| any = any or !cp.isReleased();
-        if (!any) return;
-    }
+    if (!live_points.releaseOffGrid(live_points.gridSpan(d), cps, stage.tip(live != null, prompt.len))) return;
     const base = if (live) |l| l.base else m.reqConst().rows_base;
     const w = live_points.write(hc, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, base, s);
     if (live) |l| if (w.id) |id| for ([_][]hy4_model.Model.Point{ l.points.items, m.req().live_points.items }) |list| live_points.markOnDisk(list, d, id);
@@ -510,7 +522,7 @@ pub fn writeEndPoint(hc: *pc.HotPrefixCache, m: State, cache: *const trunk.KVCac
         return;
     }};
     defer cps[0].deinit(hc.allocator);
-    writeThroughChain(hc, m, cache, tokens, has_tools, media, chain, restored, &cps, m.s);
+    writeThroughChain(hc, m, cache, tokens, has_tools, media, chain, restored, &cps, .decode, m.s);
 }
 
 /// Writes the live record's points that are not on SSD yet, while the rows they stand on are still the state's own:

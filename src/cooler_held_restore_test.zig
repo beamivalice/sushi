@@ -797,7 +797,7 @@ test "cooler contract: a Qwen prompt that re-renders an earlier reply restores f
     }.run);
 }
 
-test "cooler contract: a held Qwen restore point whose write fails as it gives way to a staged write mid-commit leaves no listed point without bytes" {
+test "cooler contract: held Qwen restore points are the load's own budget: a commit that fills the writer's permit writes none of them, and a point whose write fails as the cap sheds it is not listed" {
     try qwenTinyServed(struct {
         fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
             const a = testing.allocator;
@@ -806,50 +806,33 @@ test "cooler contract: a held Qwen restore point whose write fails as it gives w
             try sv.init(ld, dir);
             defer sv.deinit();
             const disk = &sv.entry.prefix_cache.?.disk.?;
-            var conv = try heldPrompt(a, ids, 3000, 51);
-            defer conv.deinit(a);
-            var f: u32 = 0;
-            var first = try sv.request(conv.items, 16, &f);
-            try conv.appendSlice(a, first.items);
-            first.deinit(a);
-            try expectListedPointsLive(disk);
-            const one = disk.held_bytes;
-            try testing.expect(one > 0);
-            // The next turn's commit stages its chunks with too little permit beside the held points, and their writes fail.
-            const permit = disk.writer.?.permit_bytes;
-            defer disk.writer.?.permit_bytes = permit;
-            disk.writer.?.permit_bytes = one + (1 << 20);
-            disk.fail_held_flush_for_test = true;
-            defer disk.fail_held_flush_for_test = false;
-            for (0..1500) |i| try conv.append(a, ids[(i * 13 + 7) % ids.len]);
-            var next = try sv.request(conv.items, 16, &f);
-            next.deinit(a);
-            try testing.expectEqual(@as(usize, 0), disk.held.items.len);
-            try expectListedPointsLive(disk);
-        }
-    }.run);
-}
-
-test "cooler contract: held Qwen restore points give way to a staged write that needs the writer's permit" {
-    try qwenTinyServed(struct {
-        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
-            const a = testing.allocator;
-            const ld = try heldLoad(Q, dir);
-            var sv: Served = undefined;
-            try sv.init(ld, dir);
-            defer sv.deinit();
-            const disk = &sv.entry.prefix_cache.?.disk.?;
+            // The load fixed room for two points of the pack a request it serves at once.
+            const bills = @import("bills.zig");
+            const config = sv.entry.config.?;
+            try testing.expectEqual(bills.heldPointsBudget(config), disk.held_cap);
+            try testing.expect(disk.held_cap > 0);
+            try testing.expectEqual(bills.heldPointBytes(config), disk.held_slack);
+            try testing.expectEqual(disk.held_cap + disk.held_slack, bills.heldPointsBill(config));
+            var wider = config.*;
+            wider.max_concurrent = 2 * @max(1, config.max_concurrent);
+            try testing.expectEqual(2 * disk.held_cap, bills.heldPointsBudget(&wider));
+            if (config.static_ledger) |l| try testing.expectEqual(bills.heldPointsBill(config), l.of(.host));
             var p0 = try heldPrompt(a, ids, 3000, 11);
             defer p0.deinit(a);
             var p1 = try heldPrompt(a, ids, 3000, 12);
             defer p1.deinit(a);
             var f: u32 = 0;
+            const cold = ssmWritten();
             var r0 = try sv.request(p0.items, 8, &f);
             r0.deinit(a);
             disk.drainWriter();
+            // The turn's points off the grid fit the load's own cap: none was written.
             const one = disk.held_bytes;
-            try testing.expect(one > 0);
-            // Room for the held points, but not beside the next conversation's chunk writes.
+            try testing.expect(disk.held.items.len > 0);
+            try testing.expect(disk.held_bytes <= disk.held_cap);
+            try testing.expectEqual(cold, ssmWritten());
+            for (disk.held.items) |h| try testing.expect(h.bytes.len <= bills.heldPointBytes(config));
+            // Another conversation's chunk writes need the whole permit: the held points stay where they are.
             disk.held_cap_for_test = 4 * one;
             const permit = disk.writer.?.permit_bytes;
             defer disk.writer.?.permit_bytes = permit;
@@ -858,8 +841,16 @@ test "cooler contract: held Qwen restore points give way to a staged write that 
             var r1 = try sv.request(p1.items, 8, &f);
             r1.deinit(a);
             disk.drainWriter();
-            try testing.expectEqual(@as(usize, 0), disk.held.items.len);
-            try testing.expect(ssmWritten() - before >= one);
+            try testing.expect(disk.held_bytes > one);
+            try testing.expectEqual(before, ssmWritten());
+            try expectListedPointsLive(disk);
+            // The cap sheds a point and its write fails: no record names a point with neither bytes nor a file.
+            disk.held_cap_for_test = one;
+            disk.fail_held_flush_for_test = true;
+            defer disk.fail_held_flush_for_test = false;
+            disk.settleHeld(arch_handle.trunk(sv.entry.handle.?).s);
+            try testing.expect(disk.held_bytes <= one);
+            try expectListedPointsLive(disk);
         }
     }.run);
 }

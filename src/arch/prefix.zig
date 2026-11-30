@@ -15,6 +15,7 @@ const mlx = @import("../mlx.zig");
 const model = @import("../model.zig");
 const registry = @import("registry.zig");
 const pc = @import("../prefix_cache.zig");
+const kv_quant = @import("../kv_quant.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const ssm_cache = @import("../ssm_cache.zig");
 const trunk = @import("../trunk.zig");
@@ -165,6 +166,32 @@ pub const CacheState = blk: {
     }
     break :blk @Struct(.auto, null, &names, &types, &attrs);
 };
+
+/// A record an arch keeps beside the cache's entries (a live state's): its tokens, readiness, tools flag, KV width,
+/// and media boundary.
+pub const LiveRecord = struct {
+    tokens: []const u32,
+    has_tools: bool,
+    quant: kv_quant.KVQuantConfig = .dense,
+    vision_key: u64 = 0,
+    media_start: ?usize = null,
+    ready: bool = true,
+};
+
+/// The `i`th such record over every enabled arch; null past the last. An arch that keeps none has no `liveRecord`.
+pub fn liveRecord(cs: *const CacheState, i: usize) ?LiveRecord {
+    var at = i;
+    inline for (tags) |t| {
+        if (comptime !isVoid(Payload(t, "CacheState")) and @hasDecl(P(t), "liveRecord")) {
+            var n: usize = 0;
+            while (P(t).liveRecord(&@field(cs, @tagName(t)), n)) |r| : (n += 1) {
+                if (n == at) return r;
+            }
+            at -= n;
+        }
+    }
+    return null;
+}
 
 pub fn deinitCacheState(cs: *CacheState, allocator: std.mem.Allocator) void {
     inline for (tags) |t| {

@@ -332,7 +332,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
     execution state and never counts, so no QSA switch moves it. DFlash2's window and MiMo's ring files are fixed per
     entry, not per token; the 2 GB slack is all the formula leaves them.
   - **The tier's own bytes on disk count as free** (`disk_placement.tierBytes` is added to the volume's free space at
-    resolution, as `refreshDiskBudget` adds `total_bytes` live), and `DiskTier.operator_cap` is only the flag or the
+    resolution, as `refreshDiskBudget` adds `DiskTier.diskBytes` live), and `DiskTier.operator_cap` is only the flag or the
     formula / 20 GB cap, never a free-space number; else a restart on a full volume evicts what the last boot stored.
   - A result of zero or less turns the tier off and one line says why. `--prefix-cache-disk <n>` is the budget as
     given (an operator's cap: the tier still stores no more than the volume leaves) and `0`/`off` disables.
@@ -500,14 +500,53 @@ restores at the previous prompt less 31).
   main 0.0034 / 0.0019; the only top-1 splits are exact first-token ties in story, which main splits too. Turn 2
   prefilled 16,154 fewer tokens (29,909 -> 13,755): code 2,650, math 3,814, reasoning 4,021, design 2,043, story
   2,246, stem 1,380, wikitext and multilingual 0.
-- **A reply the model tokenized off the tokenizer's own split is not repeated**: the next prompt re-tokenizes the
-  rendered text, so a Thai or Devanagari reply diverges a few tokens in and restores at the prompt end
-  (`lost N: no-point`), as before; its end point is stored and never used.
+- **A reply the model tokenized off the tokenizer's own split is matched by its bytes**
+  ([respelling](#respelling)): the next prompt is respelled as the record that holds the reply before any lookup, so
+  it restores at the reply's end. A reply whose rendered text differs from what was generated (a template that
+  rewrites it) still diverges and restores at the prompt end (`lost N: no-point`).
 - Diagnostics: `[prefix] decode-end restore point at N` or `[prefix] no decode-end restore point: <why>` at the
   commit; a RAM restore logs `lost L: <why>` (the entry's own reason, or `no-point` when the prompt diverges inside the
   entry), an SSD one `matched M, lost L`. Guards: `qwen4 decode-end point` (qwen4_generate_test.zig, pack),
   `handOverSsmCheckpoint` (ssm_cache.zig), `endPointStands`/`replyEdgesSurvive` (mtp_plan.zig),
   `tests/qwen4/test_qwen4_decode_end_point.sh` (RAM-only and SSD-only).
+
+<a id="respelling"></a>
+### A prompt is respelled as its conversation's record spells it
+
+A model writes tokens its tokenizer would merge: `.` then two newlines where the encoder has one token, two single
+backticks where it has a pair. The next prompt renders the reply as text and encodes it, so token for token it left
+the stored record inside the reply: the turn missed its reply-end point, restored at the prompt end and forked a new
+SSD entry (seen most on Hy4 tool loops, and on DeepSeek at a pair of backticks).
+
+- **The rule is bytes, never tokens re-derived and never hashes** (`prefix_policy.respellMatch`, host tier): where
+  prompt and record differ, the run of text tokens between the added tokens on each side is decoded on both, and
+  equal bytes continue the match. An added token (`Tokenizer.isAddedId`: a role marker, a think tag, a tool tag) is
+  only ever matched as a token and bounds every run. A record that ends inside a run stops the match where the
+  tokens do: the run's end is not known.
+- **It is applied once, before admission** (`scheduler.respellPrompt` in `admitPendingLocked`, on the inference
+  thread, for the requests the pass reads): `HotPrefixCache.respelledPrompt` takes the record the prompt follows
+  furthest among those the request can restore from (same `has_tools` and KV width): the RAM entries, a commit
+  waiting for the SSD tier, the tier's entries and the arch's live records (`prefix_arch.liveRecord`). The slot's
+  prompt becomes the record's tokens up to the match and its own from there. Admission, the lookup, the
+  live states and the commit then read one token vector, and every `commonPrefixLen` site matches as if the client
+  had sent the generated ids. No cache is added: the records are the tier's own `tokens.bin` and the entries'
+  tokens, so a restart changes nothing, and `SegmentCache` stays a pure function of the text.
+- **The model then reads the ids it generated**, not the encoder's, for that span: the same context a client that
+  returned the ids would give, and the one the restored state was computed from.
+- **Left as sent**: a prompt the client sent as token ids (`SubmitParams.keep_ids`: `/v1/completions` with an id
+  array, `completeIds`), a request with media (its rows are named by prompt position) and a cache-bypassing request.
+- **A longer spelling never asks for more**: where the request's `max_tokens` already filled the context (or
+  `max_kv_tokens`), the tokens the spelling adds come out of `max_tokens`; a spelling that would leave none is not
+  applied.
+- **`usage.prompt_tokens` is the count of the prompt as forwarded**, the respelled one: a token or two off the
+  tokenizer's count where a reply was respelled, and so dependent on what the cache holds. `prompt_progress.total`
+  is the count as sent.
+- **Its cost is what the records share with the prompt**: two runs are decoded in step and the compare stops at the
+  first byte that differs (`sameText`), and a waiting prompt is read again only when the cache's records moved
+  (`HotPrefixCache.recordsStamp`), since the record it needs may be a commit that had not landed.
+- Guards: `respelling: a reply the model wrote in two tokens`, `respelling: one backtick token against two`
+  (prefix_policy.zig), `speller:` (tokenizer.zig), `a prompt that renders the last reply in the tokenizer's merged
+  tokens` (prefix_cache_index_test.zig), `hy4 request: a next turn whose history came back through the tokenizer`.
 
 <a id="held-points"></a>
 ### A Qwen conversation keeps its newest restore points in RAM
@@ -520,10 +559,16 @@ that sets `holds_off_grid_points` (Qwen) keeps its off-grid points (a prompt end
 - **The tier lists the point and holds its file's bytes** (`DiskTier.held`, the `serializeSafetensors` encoding a staged
   write would land). A restore decodes those bytes (`prefix_vfs_tensors.loadBytes`), so it loads what the file would
   hold; a flush stages them as the file. Grid points (`hold_stride`, the checkpoint grid) are written through as before.
-- **The cap is `HELD_POINTS_MAX_BYTES` (250 MB), or the writer's permit over `HELD_POINTS_PERMIT_DIVISOR` (2) when
-  that is smaller** ([engine-memory-admission](engine-memory-admission.md)): the newest two points of the STQ 4bpw pack
-  (2 x 115.7 MB) fit from a 64 GB Mac. Past it held points are written, never dropped: a spare first, then the oldest;
-  a staged write that needs the permit's room writes held points first, so they never hold the writer up.
+- **The cap is fixed at load: `max_concurrent` x `HELD_POINTS_PER_REQUEST` (2) x one point's file bytes**
+  (`bills.heldPointsBudget`, `DiskTier.held_cap`; `bills.heldPointBytes` is the pack's GDN state, its n-gram
+  window, its QSA leftover rows and the file's headers): a prompt end and a reply end for each conversation the load
+  serves at once. It moves with nothing at run time: not the writer's permit, not a staged write, not admission.
+  Past it held points are written, never dropped: a spare first, then the oldest.
+- **A commit holds at most one point past the cap** (`DiskTier.held_slack`), until the commit is in the index and
+  the cap is fitted (`settleHeld`); a point that would pass both is written as a file (`holdPoint`). The static
+  ledger's host line is the cap and that point (`bills.heldPointsBill`,
+  [engine-memory-admission](engine-memory-admission.md)), so the held bytes never pass what the load billed. Guard:
+  `DiskTier held points: a commit holds no more than the cap and its one point of headroom`.
 - **A point a newer one extends is kept as a spare, the newest such point only**: a commit whose points extend held
   ones (one whose entry's tokens contain them) keeps the newest of them, so a regenerate of the turn restores from its
   own prompt end, live and after a flush, which writes the spare like any other; the older ones go unwritten. A spare
@@ -534,12 +579,11 @@ that sets `holds_off_grid_points` (Qwen) keeps its off-grid points (a prompt end
   restores from the last written point (a grid point, at most 8,191 tokens back) and re-prefills the gap. Guard: `a
   regenerated Qwen turn restores from its own prompt end, live and after a flush`.
 - **Every point the index names restores from where it lives, its held bytes or its file**: the cap is fitted
-  (`fitHeld`) only once the index holds the commit, so a point whose write fails leaves the record that names it.
-  Fitted inside the commit, it left the record the commit replaced, and the commit listed a point with no bytes: a
-  prompt that re-rendered the reply after it restored nothing (`DiskCacheNoCheckpoint`, a cold 40k-token prefill). A
-  held point whose write fails while it gives way to a staged write mid-commit is unlisted again once the commit is in
-  the index (`lost_points`, `settleHeld`). Guards: `a Qwen prompt that re-renders an earlier reply restores from that
-  turn's own point`, `a held Qwen restore point whose write fails as it gives way to a staged write`.
+  (`fitHeld`) only once the index holds the commit (`settleHeld`), so a point whose write fails leaves the record that
+  names it. Fitted inside the commit, it left the record the commit replaced, and the commit listed a point with no
+  bytes: a prompt that re-rendered the reply after it restored nothing (`DiskCacheNoCheckpoint`, a cold 40k-token
+  prefill). Guards: `a Qwen prompt that re-renders an earlier reply restores from that turn's own point`, `held Qwen
+  restore points are the load's own budget`.
 - **They are written where the process's copy is about to go**, on DeepSeek's triggers (`sched.flushResident`):
   another model's load or an unload (`retire`), 300 s idle (`live_unflushed`), shutdown. A crash or `kill -9` loses
   them: the manifest names the point with no file, and the next scan drops it, as it drops any point whose file is
@@ -551,7 +595,7 @@ that sets `holds_off_grid_points` (Qwen) keeps its off-grid points (a prompt end
   which is no longer stored, so they are stored once under the QSA kind instead of inside the point. Guards:
   `cooler contract: a served Qwen conversation keeps its newest off-grid restore points in RAM ...`, `... another
   conversation pushes out of RAM is written, not dropped`, `... restores the same tokens as its file after a flush`,
-  `... give way to a staged write`, `a rewind past a Qwen conversation's held restore points ...`.
+  `... are the load's own budget`, `a rewind past a Qwen conversation's held restore points ...`.
 
 <a id="checkpoints-on-ssd"></a>
 ### Qwen's GDN checkpoints live on the SSD
@@ -576,8 +620,27 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   tier keeps 160 per entry (`SSM_DISK_MAX_PER_ENTRY`), so no count thins a conversation below 1M tokens.
   `--ssm-checkpoint-max` (16) caps only the states held in memory (`prefill_plan.thinHeldCheckpoints` skips released ones);
   it never thins what a write-through has put on disk.
-- **One conversation over the SSD budget drops its oldest points first.** Other conversations go whole, least recently
-  used first (`gcToBudget`). When one entry alone outgrows the tier, `DiskTier.pointBudget` prices the rows plus the
+- **An entry holds its grid points and one point off the grid below where its last request restored**
+  (`DiskTier.dropSuperseded`, in `ssmTargetPositions`): a turn that restored at its conversation's reply end has
+  passed the prompt-end point under it, which no later prompt restores from, so the commit drops that point's file. A
+  turn that restored at the prompt end (its reply re-rendered) keeps it: it is the tip. Points at or above the
+  restore stay, as does every point of a cold request. The grid is `DiskTier.pointGrid`: a row-segment tier's span,
+  else the load's checkpoint stride. Guard: `DiskTier points: below where a request restored`.
+- **Mid-prefill writes are grid-only on every arch and in every mode** (`live_points.Stage.tip`,
+  `live_points.releaseOffGrid`): a chunk's write-through takes no point off the grid to the tier, whether or not the
+  request holds a live record, and a load that fixed a chunk narrower than the grid still walks and checkpoints at
+  the grid (`bills.walkStrideBase`), so no arch splits its row segments below 8192. A request with no live record
+  writes one point off the grid, its tip (the prompt's end, then the reply's). Guards: `a write-through takes a point
+  off the row-segment grid to the tier only as the tip`, `a load that fixed a chunk narrower than the SSD tier's hold
+  grid`, `DeepSeek SSD tier split: a request with no record`.
+- **A tier over its budget gives up points off the grid before any record** (`DiskTier.thinOffGridPoints`): least
+  recently used first, every point off the grid but an entry's newest and those held in RAM, until the budget is met;
+  the most recently used record, the conversation being served, is left whole, and a thinned record's `meta.json`
+  follows at once. A conversation thinned this way restores from its newest point or a grid point, at most 8,191
+  tokens back. Guard: `DiskTier points:
+  a turn that restored at a point`.
+- **One conversation over the SSD budget drops its oldest points first.** Other conversations go whole
+  (`gcToBudget`, [the budget](#disk-budget)). When one entry alone outgrows the tier, `DiskTier.pointBudget` prices the rows plus the
   newest point and the newest grid point; if those fit, `ssmTargetPositions` drops the oldest other points until the
   rest fit and logs one line naming `--prefix-cache-disk`. If the rows alone overflow, the old rule applies: the record
   is cut back to the highest restore point that fits (`budgetTarget`).
@@ -701,8 +764,8 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   non-plain JSON ASCII `__metadata__` pairs, reserved (`__metadata__`) or duplicate tensor and metadata keys, and
   offset overflow (`DiskCacheBadMetadata`). `prefix_vfs_tensors.rowLayout` refuses zero-byte or overflowing
   row-tagged blocks as `VfsCorrupt`.
-- **The budget sees physical CAS space accurately**: `refreshDiskBudget` reads free + physical -
-  logical (`Fs.freeAsFiles`); `tierBytes` counts a layer's pack, journal and snapshot bytes; the sibling sweep reads a
+- **The budget sees physical CAS space accurately**: `refreshDiskBudget` reads the volume's free bytes plus the
+  layer's own (`DiskTier.diskBytes`) and compares the cap with `budgetBytes` ([the budget](#disk-budget)); `tierBytes` counts a layer's pack, journal and snapshot bytes; the sibling sweep reads a
   layer's entries (manifest mtime, a shared inode once) and deletes through it. The admin listing reads a layer
   read-only (`Options.read_only`: it replays the journal, attaches packs read-only so data reads/pins and physical
   accounting work without mutating or deleting any file, and refuses mutations/compactions with `AccessDenied`) and
@@ -728,6 +791,24 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
   usage line (`DiskTier.diskBytes`) and `tierBytes` (allocated blocks) count. Guards: `DiskTier budget:`
   (`kv_disk_index_test.zig`), `reclaim gives the volume`, `a crash before, between or after a reclaim`, `a block that dies
   just before a dead run` (`prefix_vfs.zig`).
+<a id="disk-budget"></a>
+- **The byte budget is measured in bytes on the volume, by one reading** (`DiskTier.budgetBytes`, read by
+  `gcToBudget`, `enforceBudget` and `refreshDiskBudget`): what the tier's live files hold in the layer
+  (`Vfs.liveBytesBeyondEmpty`) plus what the writer has staged, and never more than the files' own sizes. The files'
+  sizes (`total_bytes`) count a block two records share once per record, so a fork was billed twice and a tier of
+  forks evicted at half its budget. Free space is credited with `diskBytes`, which still counts a deleted file's
+  pages until they are punched.
+- **Room is made by the least recently used record whose removal makes room** (`DiskTier.evictionVictim`,
+  `bytesFreedByRemoving`): one that frees the shortfall, or at least half of its own bytes. A donor whose chunks an
+  heir links frees little, so evicting it first cost a conversation and made no room: it goes only where no other
+  record makes room (then the one that frees most, then plain least recently used). The most recently used record
+  is never the victim: a commit in flight is writing it, and its unlanded files would read as room. With one record
+  left, `enforceBudget` cuts it. Guards: `DiskTier budget: the cap is measured in bytes on the volume`, `DiskTier budget: room
+  is made by the least recently used record whose removal frees it`, `DiskTier budget: a commit that takes the tier
+  over its cap by more than any older record frees keeps the record it wrote`.
+- **Not counted**: a deleted file's pages the volume has not taken back yet (holes queued, or a volume that refuses
+  them) are outside `budgetBytes` while `refreshDiskBudget` credits them as room, as the files' sizes did before;
+  staged writes count at their full size, before the layer stores a shared block once.
 - **An emptied tier reports zero on every count** (`DiskTier.invalidateAll`, the model-scope clear): it compacts the
   layer, so the journal of the deletes goes and only the snapshot's state record stays (`prefix_vfs.state_record_bytes`,
   45 bytes: next inode, last mtime, last sequence, so a reopened layer reuses neither). `DiskTier.diskBytes` leaves that
@@ -860,7 +941,8 @@ added to its packs and journal to hold them (0 on plain files), so on that layer
 - **The `[disk-cache] persisted ... MB` line is the commit's own writes** (`DiskTier.last_persist_bytes`): its chunks,
   points, QSA history and spec sidecar, all but `meta.json` and `tokens.bin`. It used to leave out the history and the
   sidecar, which at 100k+ tokens were most of a Qwen turn's write.
-  Its trailing `on SSD=` is the tier's total stored bytes (`total_bytes`, what the budget compares to free space), never RAM.
+  Its trailing `on SSD=` is the sum of the records' file sizes (`total_bytes`), never RAM; the budget is measured in
+  bytes on the volume (`budgetBytes`), which is smaller wherever records share blocks.
 - **`failed` is apart from `written`**: a blob the writer could not write (a failed `open`/`write`/`rename`), dropped for
   a broken multi-part file or a stale epoch, discarded by a fence (the entry was deleted before it landed), or refused
   at `submit`; a synchronous write that raised counts its tensor payload. A part that landed before its file broke stays
