@@ -1099,7 +1099,8 @@ test "shared event signals from a concurrent pass and gates a dependent pass wit
     p1.buffer(a, 0, 0);
     p1.constant(@as(f32, 3), 1);
     p1.buffer(b, 0, 2);
-    p1.dispatch(.{ .x = n }, .{ .x = 64 });
+    p1.constant(@as(u32, n), 3);
+    p1.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 16 });
     _ = p1.replay();
     const c1 = p1.commitSignal(.{ .ev = gpu_done, .val = 1 });
 
@@ -1109,7 +1110,8 @@ test "shared event signals from a concurrent pass and gates a dependent pass wit
     p2.buffer(b, 0, 0);
     p2.constant(@as(f32, 2), 1);
     p2.buffer(c, 0, 2);
-    p2.dispatch(.{ .x = n }, .{ .x = 64 });
+    p2.constant(@as(u32, n), 3);
+    p2.dispatch(.{ .x = (n + 3) / 4 }, .{ .x = 16 });
     _ = p2.replay();
     const c2 = p2.commit();
 

@@ -561,7 +561,7 @@ const test_domains = [_]TestDomain{
     .{
         .name = "deepseek",
         .folders = &.{"dsv41"},
-        .compile_gib = 8,
+        .compile_gib = 10,
         .run_gib = 9,
         .steps = &.{
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3 },

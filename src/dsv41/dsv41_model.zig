@@ -4124,13 +4124,23 @@ pub const Request = struct {
     logits_turn: u1 = 0,
     pick_fixed: [2]?A = .{ null, null },
     pick_turn: u1 = 0,
+    tp_led: bool = false,
 
     pub fn init(_: std.mem.Allocator, _: usize) !Request {
         return .{};
     }
 
+    fn dropRemote(self: *Request) void {
+        if (!self.tp_led) return;
+        self.tp_led = false;
+        if (!tp.canLeadLive()) return;
+        const rid: u64 = @intFromPtr(self);
+        if (rid != 0) tp.lead(.drop_req, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32) }, &.{}) catch {};
+    }
+
     /// Parks the state on the model it came from; a request never bound frees its own.
     pub fn deinit(self: *Request) void {
+        self.dropRemote();
         self.trimReserve();
         if (self.seat) |i| if (self.model) |m| if (i < m.seats.len and m.seats[i].holder == self) self.parkSeat(m);
         self.park();
@@ -4164,6 +4174,7 @@ pub const Request = struct {
         if (self.model) |m| if (m.serves_rows) self.parkSeat(m);
         self.pending_turn = .{};
         self.park();
+        self.dropRemote();
     }
 
     /// Gives the state back to the seat it was taken from, for the conversation's next turn.

@@ -744,6 +744,10 @@ pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: 
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        for (segs) |sg| {
+            const cur_n: usize = if (sg.request.state) |st| st.n else 0;
+            try syncReqStateIfNeeded(m, sg.request, cur_n + sg.ids.len + 64);
+        }
         try leadForwardRows(m.gpa, segs, lazy_head, true);
     }
     m.s = self.s;
@@ -763,6 +767,10 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: bool)
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoModel;
     if (!m.serves_rows) return error.Dsv41RowsStreamed;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        for (segs) |sg| {
+            const cur_n: usize = if (sg.request.state) |st| st.n else 0;
+            try syncReqStateIfNeeded(m, sg.request, cur_n + sg.ids.len + 64);
+        }
         try leadForwardRows(m.gpa, segs, lazy_head, false);
     }
     m.s = self.s;
@@ -805,6 +813,10 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: bool)
 pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_model.Draft, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        for (reqs, widths) |r, w| {
+            const cur_n: usize = if (r.state) |st| st.n else 0;
+            try syncReqStateIfNeeded(m, r, cur_n + w + 64);
+        }
         try leadDraftBatch(m.gpa, reqs, t1s, widths, planned);
     }
     m.s = self.s;
@@ -823,6 +835,8 @@ pub fn dsv41BeginGroupVerify(self: *Trunk, ctx: *ForwardCtx, rows: usize) !void 
     const st = req.state orelse return error.Dsv41NoLiveState;
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try syncReqStateIfNeeded(m, req, st.n + rows + 64);
+        req.tp_led = true;
         const rid: u64 = @intFromPtr(req);
         try tp.lead(.begin_group, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(rows) }, &.{});
     }
@@ -873,6 +887,8 @@ pub fn dsv41DraftMeasured(self: *Trunk, ctx: *ForwardCtx, t1: u32, limit: ?u32, 
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try syncReqStateIfNeeded(m, req, 0);
+        if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
         try tp.lead(.draft, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = limit orelse 0, .flags = @intFromBool(limit != null) }, &.{t1});
     }
@@ -897,6 +913,8 @@ pub fn dsv41VerifyImpl(self: *Trunk, ctx: *ForwardCtx, ids: []const u32) !mlx.ml
     if (st.n != ctx.cache.step) return error.Dsv41CachePositionMismatch;
     if (st.reach < st.n + ids.len) try dsv41_model.reserveNew(m, st.n + ids.len);
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try syncReqStateIfNeeded(m, req, st.n + ids.len + 64);
+        if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
         try tp.lead(.verify, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .rows = @intCast(ids.len) }, ids);
     }
@@ -934,6 +952,7 @@ pub fn dsv41FinishImpl(self: *Trunk, ctx: *ForwardCtx, accepted: usize) !void {
     const scope = try dsv41_model.enterForward(m, req);
     defer scope.endForward();
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        if (req) |r| r.tp_led = true;
         const rid: u64 = if (req) |r| @intFromPtr(r) else 0;
         try tp.lead(.end, .{ .pos = @truncate(rid), .arg = @truncate(rid >> 32), .prev_accepted = @intCast(accepted) }, &.{});
     }
@@ -957,7 +976,16 @@ fn reqIdOf(req: ?*dsv41_model.Request) u64 {
     return if (req) |r| @intFromPtr(r) else 0;
 }
 
+fn syncReqStateIfNeeded(m: *dsv41_model.Model, req: ?*dsv41_model.Request, goal: usize) !void {
+    const r = req orelse return;
+    const st = &(r.state orelse return);
+    if (!st.tp_sync_needed or st.n == 0) return;
+    try leadRestoreState(m, r, st, @max(goal, st.reach));
+    st.tp_sync_needed = false;
+}
+
 fn leadRestoreState(m: *dsv41_model.Model, req: ?*dsv41_model.Request, st: *const dsv41_model.State, goal: usize) !void {
+    if (req) |r| r.tp_led = true;
     const rid = reqIdOf(req);
     const bytes = try dsv41_model.packRestoredState(m.gpa, m, st);
     defer m.gpa.free(bytes);
@@ -994,6 +1022,7 @@ fn leadForward(
     vis_opt: ?mlx.mlx_array,
     vis_offset: usize,
 ) !void {
+    if (req) |r| r.tp_led = true;
     const rid = reqIdOf(req);
     var vis_words: usize = 0;
     var vis_bytes: []const u8 = &.{};
@@ -1056,6 +1085,7 @@ fn leadForwardRows(gpa: std.mem.Allocator, segs: []const dsv41_model.Seg, lazy_h
     body[2] = @intFromBool(views_mode);
     var at: usize = 3;
     for (segs) |sg| {
+        sg.request.tp_led = true;
         const rid: u64 = @intFromPtr(sg.request);
         body[at] = @truncate(rid);
         body[at + 1] = @truncate(rid >> 32);
@@ -1072,6 +1102,7 @@ fn leadDraftBatch(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, t1
     body[0] = @intCast(reqs.len);
     var at: usize = 1;
     for (reqs, t1s, widths) |r, t1, w| {
+        r.tp_led = true;
         const rid: u64 = @intFromPtr(r);
         body[at] = @truncate(rid);
         body[at + 1] = @truncate(rid >> 32);
@@ -1088,6 +1119,7 @@ fn leadFinishGroup(gpa: std.mem.Allocator, reqs: []const *dsv41_model.Request, a
     body[0] = @intCast(reqs.len);
     var at: usize = 1;
     for (reqs, accepteds) |r, acc| {
+        r.tp_led = true;
         const rid: u64 = @intFromPtr(r);
         body[at] = @truncate(rid);
         body[at + 1] = @truncate(rid >> 32);

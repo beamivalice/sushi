@@ -4669,7 +4669,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    const int rr = i / E, ee = i % E;
     \\    const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
     \\    tgm[i] = s;
-    \\    tgm[R * E + i] = b == b ? b : -3.4e38f;
+    \\    tgm[R * E + i] = b > -3.4e38f ? b : -3.4e38f;
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
     \\  if (sg < R) {
@@ -4683,7 +4683,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\      int be = 0x7fffffff;
     \\      for (int ex = int(lane); ex < E; ex += 32) {
     \\        const float xv = vt[ex];
-    \\        if (xv > bv) { bv = xv; be = ex; }
+    \\        if (xv > bv || (xv == bv && ex < be)) { bv = xv; be = ex; }
     \\      }
     \\      const float gv = metal::simd_max(bv);
     \\      const int pick = metal::simd_min(bv == gv ? be : 0x7fffffff);
@@ -8098,6 +8098,100 @@ test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogi
                 const bad_bias = try trialValues(&sc, &.{ 1, ci(E - 1) }, .float32, 0x7b0 + R, 0.05);
                 try testing.expectError(error.TensorShape, segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bad_bias, TOPK, true, route_scale, ITERS, eps, map));
             }
+        }
+    }
+}
+
+test "dsv41 segFfnIn: -inf and NaN bias keep all top-k picks valid, distinct, and finite without 0x7fffffff OOB" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const D: usize = 512;
+    const HC: usize = 4;
+    const MIX: usize = (2 + HC) * HC;
+    const E: usize = 64;
+    const TOPK: usize = 8;
+    const ITERS: usize = 4;
+    const route_scale: f32 = 1.75;
+
+    const Case = struct { r: usize, expand: bool };
+    for ([_]Case{
+        .{ .r = 1, .expand = true },
+        .{ .r = 2, .expand = true },
+        .{ .r = 1, .expand = false },
+    }) |c| {
+        var sc = Scope.plain(testing.allocator, s);
+        defer sc.deinit();
+
+        const x = try trialValues(&sc, &.{ ci(c.r), ci(HC), ci(D) }, .bfloat16, 0x910 + c.r, 0.5);
+        const y_val = try trialValues(&sc, &.{ ci(c.r), ci(D) }, .bfloat16, 0x920 + c.r, 0.5);
+        const y_opt: ?A = if (c.expand) y_val else null;
+
+        const pre = try trialValues(&sc, &.{ ci(c.r), ci(HC) }, .float32, 0x930 + c.r, 0.4);
+        const post = try trialValues(&sc, &.{ ci(c.r), ci(HC) }, .float32, 0x940 + c.r, 0.4);
+        const comb = try trialValues(&sc, &.{ ci(c.r), ci(HC), ci(HC) }, .float32, 0x950 + c.r, 0.2);
+
+        const fn_w = try trialValues(&sc, &.{ ci(MIX), ci(HC * D) }, .float32, 0x960 + c.r, 0.02);
+        const scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 });
+        const base = try trialValues(&sc, &.{ci(MIX)}, .float32, 0x970 + c.r, 0.25);
+        const norm_w = try trialValues(&sc, &.{ci(D)}, .bfloat16, 0x980 + c.r, 0.5);
+        const gate_w = try trialValues(&sc, &.{ ci(E), ci(D) }, .bfloat16, 0x990 + c.r, 0.15);
+        const eps = try hcEps(&sc, 1e-6, 1e-6);
+
+        var map_vals: [E]i32 = undefined;
+        for (&map_vals, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % E);
+        const map = try sc.ints(&map_vals, &.{ci(E)});
+        const sa: HcSplit = .{ .pre = pre, .post = post, .comb = comb };
+        const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+
+        // 1. All-(-inf) bias: every pick must be < E, distinct (tie-broken 0..TOPK-1), with finite weights.
+        var all_inf: [E]f32 = @splat(-std.math.inf(f32));
+        const bias_inf = try sc.floats(&all_inf, &.{ 1, ci(E) });
+        const got_inf = try segFfnIn(&sc, x, y_opt, sa, hw, norm_w, gate_w, bias_inf, TOPK, true, route_scale, ITERS, eps, map);
+        const idx_inf = try sc_mod.hostI32(try sc.view(got_inf.routes.idx, .int32));
+        const loc_inf = try sc_mod.hostI32(got_inf.routes.local);
+        const wts_inf = try sc_mod.hostF32(got_inf.routes.wts);
+        for (0..c.r) |r| {
+            var seen: [E]bool = @splat(false);
+            for (0..TOPK) |t| {
+                const idx_u: u32 = @bitCast(idx_inf[r * TOPK + t]);
+                try testing.expect(idx_u < E);
+                try testing.expectEqual(@as(u32, @intCast(t)), idx_u);
+                try testing.expect(!seen[idx_u]);
+                seen[idx_u] = true;
+                try testing.expectEqual(map_vals[idx_u], loc_inf[r * TOPK + t]);
+                try testing.expect(std.math.isFinite(wts_inf[r * TOPK + t]));
+            }
+        }
+
+        // 2. 57 -inf + 2 NaN + 5 finite (+10.0) experts: 5 finite picked first, remaining 3 < E, distinct, finite wts.
+        var mix_bias: [E]f32 = @splat(-std.math.inf(f32));
+        mix_bias[1] = std.math.nan(f32);
+        mix_bias[2] = std.math.nan(f32);
+        const fin_experts = [_]usize{ 10, 20, 30, 40, 50 };
+        for (fin_experts) |fe| mix_bias[fe] = 10.0;
+        const bias_mix = try sc.floats(&mix_bias, &.{ 1, ci(E) });
+        const got_mix = try segFfnIn(&sc, x, y_opt, sa, hw, norm_w, gate_w, bias_mix, TOPK, true, route_scale, ITERS, eps, map);
+        const idx_mix = try sc_mod.hostI32(try sc.view(got_mix.routes.idx, .int32));
+        const loc_mix = try sc_mod.hostI32(got_mix.routes.local);
+        const wts_mix = try sc_mod.hostF32(got_mix.routes.wts);
+        for (0..c.r) |r| {
+            var seen: [E]bool = @splat(false);
+            for (0..TOPK) |t| {
+                const idx_u: u32 = @bitCast(idx_mix[r * TOPK + t]);
+                try testing.expect(idx_u < E);
+                try testing.expect(!seen[idx_u]);
+                seen[idx_u] = true;
+                try testing.expectEqual(map_vals[idx_u], loc_mix[r * TOPK + t]);
+                try testing.expect(std.math.isFinite(wts_mix[r * TOPK + t]));
+            }
+            for (fin_experts) |fe| try testing.expect(seen[fe]);
         }
     }
 }

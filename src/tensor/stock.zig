@@ -4356,6 +4356,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     const redf_ok = [_]catalog.RuntimeTarg{
         .{ .name = "T", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ST", .value = .{ .dtype = .bfloat16 } },
+        .{ .name = "OutT", .value = .{ .dtype = .bfloat16 } },
         .{ .name = "ODIM", .value = .{ .int = 512 } },
         .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused } },
         .{ .name = "S_DOWN_NSPLIT", .value = .{ .int = 1 } },
@@ -4363,7 +4364,7 @@ test "stock metallib: EXL3 tg_caps, rg_mid FC defaults, idxSlot int32, and share
     try testing.expect(catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_ok, &res));
     try testing.expect((try specializeMaxThreads(dev, l, &res)) >= 128);
     var redf_bad = redf_ok;
-    redf_bad[3] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused + 1 } };
+    redf_bad[4] = .{ .name = "TOPK", .value = .{ .int = exl3_mod.tg_caps.topk_fused + 1 } };
     try testing.expect(!catalog.resolve("sushi_exl3_down_reduce_fused_shared", &redf_ins, &.{.bfloat16}, &redf_bad, &res));
 
     // 3. tg_caps.experts (512 vs 513) on sushi_exl3_gpu_windows.

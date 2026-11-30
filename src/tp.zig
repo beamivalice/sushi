@@ -39,6 +39,8 @@ pub var sums: std.atomic.Value(u64) = .init(0);
 pub var sum_bytes: std.atomic.Value(u64) = .init(0);
 pub var lost: bool = false;
 var tp_sum_off: bool = false;
+var shutting_down: bool = false;
+var lead_tid: ?std.Thread.Id = null;
 
 var grp: ?jaccl.JacclGroup = null;
 var grp_alloc: ?std.mem.Allocator = null;
@@ -267,6 +269,8 @@ pub fn init(allocator: std.mem.Allocator) !void {
     size = rs.size;
     planned_size = rs.size;
     lost = false;
+    shutting_down = false;
+    lead_tid = std.Thread.getCurrentId();
     log.info("[tp] initialized rank {d}/{d} via direct Zig JACCL (ordered_rs={}, coherent_fence_worker=true, cb_stride={d}, input_coherent={})\n", .{ rank, size, ordered_rs, core.rdma_cb_stride, core.use_input_coherent });
 }
 
@@ -320,6 +324,16 @@ pub fn deinit() void {
     planned_size = 1;
     lost = false;
     tp_sum_off = false;
+    shutting_down = false;
+    lead_tid = null;
+}
+
+pub fn markShutdown() void {
+    shutting_down = true;
+}
+
+pub fn canLeadLive() bool {
+    return size > 1 and grp != null and !lost and !shutting_down and !core.dryOn() and isLead() and !leadSuppressed() and lead_tid == std.Thread.getCurrentId();
 }
 
 fn workerMain() void {
@@ -655,4 +669,13 @@ test "tp: dryOn sum and allGather record host asks and split passes without hard
     ended_rec = true;
     var trace = try rec.end();
     defer trace.deinit();
+}
+
+test "tp: canLeadLive and markShutdown guard drop_req lifecycle" {
+    const t = std.testing;
+    try t.expect(!canLeadLive());
+    markShutdown();
+    try t.expect(!canLeadLive());
+    shutting_down = false;
+    try t.expect(!canLeadLive());
 }

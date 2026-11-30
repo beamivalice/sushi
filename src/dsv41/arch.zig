@@ -193,6 +193,7 @@ pub fn coolerGap(_: *const Config) ?[]const u8 {
 pub fn deinit(xfm: Model) void {
     const held = if (xfm.arch_state.dsv41.model) |m| m.onEngine() else false;
     if (tp.on() and tp.isLead()) {
+        tp.markShutdown();
         tp.lead(.shutdown, .{}, &.{}) catch {};
     }
     xfm.arch_state.dsv41.deinit(xfm.allocator);
