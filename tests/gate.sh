@@ -3,9 +3,9 @@
 # The local release gate: every check a local run can prove, run once on one commit in a clean worktree of it.
 #   tests/gate.sh [--test-budget-gib N] [--continue <prior-ref>] [<ref>]
 #                             the ref as this repo has it (default origin/main: fetch first); N is the build and test
-#                             step's memory budget (zig build --maxrss), by default the box's row: 144 GiB on 192 GiB
-#                             or more (the 256 GiB M5 Ultra), 72 GiB on 96 GiB or more (the M5 Max), 20 GiB and -j8 on
-#                             32 GiB or more (the M1 Max); a smaller box names N itself
+#                             step's memory budget (zig build --maxrss), by default the box's row: 192 GiB on 256 GiB
+#                             or more (the 256 GiB M5 Ultra), 144 GiB on 192 GiB or more, 72 GiB on 96 GiB or more
+#                             (the M5 Max), 20 GiB and -j8 on 32 GiB or more (the M1 Max); a smaller box names N itself
 #   --continue <prior-ref>    reuses a prior gate run's per-test results for every test run step whose key is the
 #                             same (tests/lib/test_keys.py: its binary's code and data, its env, sushi.metallib when
 #                             the step uses it, the box, lib/mlx, the tracked files that are not Zig, Metal or docs,
@@ -82,6 +82,8 @@ BUDGET_FROM="hw.memsize $MEM_GIB GiB"
 JOBS=()
 if [ -n "$BUDGET_GIB" ]; then
   BUDGET_FROM="--test-budget-gib; $BUDGET_FROM"
+elif [ "$MEM_GIB" -ge 256 ]; then
+  BUDGET_GIB=192
 elif [ "$MEM_GIB" -ge 192 ]; then
   BUDGET_GIB=144
 elif [ "$MEM_GIB" -ge 96 ]; then
