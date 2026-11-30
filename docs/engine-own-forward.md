@@ -646,14 +646,18 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   warming (`warmSamplerPipelines`) with greedy and filtered sampled checks and one sampled request per drafter arm.
   Where the loaded arch declares `warmDryPipelines` (Hy4-Flash's `hy4_plan.makeWarmPipelines` over `coveringProbes`),
   `warmServed` runs dry pipeline discovery with `core.dry_makes = true` (`dry` stage) across every narrow width
-  `1..narrow_max`, verifier/replay depth, group/window/threshold/straddle boundary, and wide chunk/span/tail edge
+  `1..narrow_cap`, verifier/replay depth, group/window/threshold/straddle boundary, and wide chunk/span/tail edge
   without running throwaway GPU forwards or SSD expert fills, skipping the redundant `narrow`, `wide`, `beside`, and
   `narrow_after` real forward sweeps while still running `longest` (`warm_cache_only = false` for `WarmOverBill`) and
-  `warmPackedGather`; all other architectures keep their full real-forward sweeps unchanged. Directly in shared sampler
+  `archWarmPackedGather`; all other architectures keep their full real-forward sweeps unchanged. Directly in shared sampler
   warming, `cooler_warm.warmSamplerPipelines` exercises step, sync, `seq_len > 1`, grammar, penalty (`shiftRows` on
-  both `int32` and `int64` `verify_input` ids), `sampleRows`, and `verdict`/`glue` pipelines over synthetic logits in
-  the architecture's native output dtype(s) (`logitsDtypesForArchName`), gating `sampler_draw` (`verifyDraws`) to
-  engine streams (`mlx.engine.isStream`) and using `probsAllPositions` on MLX GPU streams (`mimo2`, `glm5`). On
+  both `int32` and `int64` `verify_input` ids across `2..max_v_rows`, bounded by `sampler_draw.max_rows`), `sampleRows`,
+  `probsAtLastPos` / `logitsStepProposal` (including `mtpDraftSamplingFor` over penalized targets at `seq_len == 1`), and
+  `verdict`/`glue` pipelines over synthetic logits in the architecture's native output dtype(s) (`logitsDtypesForArchName`),
+  gating `sampler_draw` (`verifyDraws`) to engine streams (`mlx.engine.isStream`), running `probsAllPositions` /
+  `probsAtLastPos` unconditionally for `filter_list` on `!spec.drafter_on` (`warmGlueVerdict`), and using
+  `probsAllPositions` across the full `sp_list` filter set as the `!mlx.engine.isStream(s)` fallback in
+  `warmVerdictOnce` (`spec.drafter_on`) and `warmGlueShiftOnce`. On
   streamed expert loads, `warmServed` enables `Engine.setWarmCacheOnly(true)` across every remaining non-`longest` stage
   so uncached routed ids clamp to ready cached slots within the same rate group, avoiding throwaway SSD reads while
   keeping real fills and `WarmOverBill` accounting on `longest`; a `[warm] stages:` line reports per-stage duration,

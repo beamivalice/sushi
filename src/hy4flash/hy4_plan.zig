@@ -617,7 +617,7 @@ fn appendUniqueWarmSpec(list: *std.ArrayList(WarmSpec), gpa: std.mem.Allocator, 
     try list.append(gpa, spec);
 }
 
-/// Builds the minimal deduplicated set of dry probes covering every narrow template width (`1..narrow_max`),
+/// Builds the minimal deduplicated set of dry probes covering every narrow template width (`1..narrow_cap`),
 /// verifier/replay depth, group/window/sparse-threshold/straddle boundary, and wide prefill/DECODED boundary.
 pub fn coveringProbes(
     gpa: std.mem.Allocator,
@@ -690,13 +690,13 @@ pub fn coveringProbes(
         }
         try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = g - 1, .readout = .all, .keep_hidden = keep_hidden });
     }
-    if (w > 1) {
-        for ([_]usize{ w - 1, w, w + 1 }) |d| {
+    if (w > 0) {
+        for ([_]usize{ w -| 1, w, w + 1 }) |d| {
             try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
         }
         if (verify_max >= 2) {
             for (2..verify_max + 1) |vr| {
-                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w - 1, .readout = .all, .keep_hidden = keep_hidden });
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w -| 1, .readout = .all, .keep_hidden = keep_hidden });
                 if (w < thr or thr == 0) {
                     try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w, .readout = .all, .keep_hidden = keep_hidden });
                 }
@@ -765,6 +765,13 @@ pub fn coveringProbes(
         }
         if (straddleDepth(c, reach, rw)) |ns| {
             try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = ns, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+        if (w > 1 and (thr == 0 or w < thr) and wide_chunk <= w) {
+            const half_straddle = @max(@as(usize, 1), w -| (rw / 2));
+            const win_straddle = if (half_straddle + rw <= reach) half_straddle else @max(@as(usize, 1), (w + 1) -| rw);
+            if (win_straddle < w and win_straddle + rw > w) {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = win_straddle, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            }
         }
         try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = reach - rw, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
     }
@@ -1462,7 +1469,7 @@ test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty
     }
 }
 
-test "hy4 plan: coveringProbes covers shallow boundaries, narrow 1..narrow_max depths, straddles, decoded wide edges, and deduplicates" {
+test "hy4 plan: coveringProbes covers shallow boundaries, narrow 1..narrow_cap depths, straddles, decoded wide edges, and deduplicates" {
     const t = std.testing;
     const a = t.allocator;
     const rel_cfg = try hy4_config.parseText(hy4_config.release_file);
@@ -1539,6 +1546,30 @@ test "hy4 plan: coveringProbes covers shallow boundaries, narrow 1..narrow_max d
     const tiny = try coveringProbes(a, &tiny_cfg, 128, 64, 32, false, false);
     defer a.free(tiny);
     for (tiny) |p| if (p.phase == .forward) try t.expect(p.readout != .none);
+
+    // 3. Boundary nuances: synthetic w == 1 keeps decode_max at n = 1, and w < thr with wide_chunk <= w straddles w.
+    var w1_cfg = rel_cfg;
+    w1_cfg.window = 1;
+    const w1 = try coveringProbes(a, &w1_cfg, reach, 4096, 2048, true, true);
+    defer a.free(w1);
+    const decode_max: usize = @intCast(@import("sushi_exl3").kernels.DECODE_ROWS_MAX);
+    try t.expect(hasProbe.find(w1, 1, 2, .last, .forward));
+    if (decode_max > verify_max) {
+        try t.expect(hasProbe.find(w1, decode_max, 1, .last, .wide));
+    }
+
+    const w512 = try coveringProbes(a, &rel_cfg, reach, 512, 256, true, true);
+    defer a.free(w512);
+    for ([_]usize{ 64, 512 }) |rw| {
+        var straddles_w = false;
+        for (w512) |p| {
+            if (p.rows == rw and p.phase == .wide and p.readout == .last and p.n > 0 and p.n < rel_w and p.n + p.rows > rel_w) {
+                straddles_w = true;
+                break;
+            }
+        }
+        try t.expect(straddles_w);
+    }
 
     const empty = try coveringProbes(a, &rel_cfg, 0, 4096, 2048, false, false);
     defer a.free(empty);

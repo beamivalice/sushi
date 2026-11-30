@@ -792,11 +792,11 @@ fn warmGlueVerdict(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_
     }
     for (pen_list) |sp| {
         try warmGlueShiftOnce(xfm, s, logits_r, row_ids, committed, rows, sp);
+        // Concatenating i32 target token with u32 sampled/argmax draft tokens yields i64 `verify_input`.
+        if (row_ids_i64) |ids64| {
+            try warmGlueShiftOnce(xfm, s, logits_r, ids64, committed, rows, sp);
+        }
     }
-    // Concatenating i32 target token with u32 sampled/argmax draft tokens yields i64 `verify_input`.
-    if (row_ids_i64) |ids64| if (pen_list.len > 0) {
-        try warmGlueShiftOnce(xfm, s, logits_r, ids64, committed, rows, pen_list[0]);
-    };
 }
 
 /// Directly exercises every sampler, filter, penalty, grammar mask, and verify-verdict kernel over synthetic
@@ -804,6 +804,7 @@ fn warmGlueVerdict(xfm: *Trunk, s: mlx.mlx_stream, logits_r: mlx.mlx_array, row_
 pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void {
     const seen_penalty = @import("seen_penalty.zig");
     const arch_sched = @import("arch/sched.zig");
+    const sampler_draw = @import("sampler_draw.zig");
     const s = xfm.outStream();
     const vocab = xfm.config.vocab_size;
     if (vocab == 0) return;
@@ -811,7 +812,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
 
     const has_draft = spec.drafter != null or spec.drafter_on;
     const raw_max = @import("generate.zig").Generator.mtpVerifyDraftsMax(&xfm.config) + 1;
-    const max_v_rows: usize = if (has_draft) @max(@as(usize, 2), @min(@max(raw_max, if (spec.drafter_on) @as(usize, 8) else 2), 8)) else 2;
+    const max_v_rows: usize = if (has_draft) @max(@as(usize, 2), @min(@max(raw_max, if (spec.drafter_on) @as(usize, 8) else 2), sampler_draw.max_rows)) else 2;
 
     var seen_ids: [4]u32 = .{ 1, 2, 2, 7 };
     for (&seen_ids, 0..) |*id, i| id.* = @intCast((i + 1) % vocab);
@@ -887,7 +888,7 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
             try warmSampleStepOnce(a, xfm, s, logits_1, sp, &seen_ids, grammar);
         }
         // Multi-row seq_len > 1 slice branches in sampleStep / sampleToken.
-        for ([_]sampler.SamplingParams{ sp_list[0], sp_list[4], sp_list[8] }) |sp| {
+        for ([_]sampler.SamplingParams{ sp_list[0], sp_list[4], sp_list[8], sp_list[9], sp_list[10] }) |sp| {
             try warmSampleSeq2(a, s, logits_2, sp, &seen_ids);
         }
 
@@ -908,6 +909,38 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
         }
 
         if (!has_draft) continue;
+        // Exercise `probsAtLastPos` (`seq_len == 1`) and `logitsStepProposal` across `mtpDraftSamplingFor`
+        // (including penalized targets) and `min_p`/`temp=1.0`.
+        {
+            const mtp_round = @import("mtp_round.zig");
+            const arch_cooler = @import("arch/cooler.zig");
+            const draft_temp = mtp_round.mtpDraftTempFor(&xfm.config);
+            const draft_pen = mtp_round.mtpDraftSamplingFor(sp_list[10], false, draft_temp);
+            const draft_minp = mtp_round.mtpDraftSamplingFor(sp_list[6], false, draft_temp);
+            for ([_]sampler.SamplingParams{ draft_pen, draft_minp, sp_list[7] }) |dsp| {
+                const glue = try arch_cooler.beginGlue(xfm);
+                errdefer glue.abort();
+                if (!spec.drafter_on) {
+                    var prop = try sampler.logitsStepProposal(logits_1, dsp, s);
+                    defer {
+                        _ = mlx.mlx_array_free(prop.id);
+                        _ = mlx.mlx_array_free(prop.q);
+                    }
+                    try glue.keep(&prop.id);
+                    try glue.keep(&prop.q);
+                    try glue.end();
+                    try mlx.check(mlx.mlx_array_eval(prop.id));
+                    try mlx.check(mlx.mlx_array_eval(prop.q));
+                } else {
+                    var probs = try sampler.probsAtLastPos(logits_1, dsp, s);
+                    defer _ = mlx.mlx_array_free(probs);
+                    try glue.keep(&probs);
+                    try glue.end();
+                    try mlx.check(mlx.mlx_array_eval(probs));
+                }
+            }
+        }
+
         const min_v_rows: usize = if (spec.drafter_on) 1 else 2;
         for (min_v_rows..max_v_rows + 1) |rows| {
             var logits_r = mlx.mlx_array_new();
@@ -922,8 +955,8 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
             defer if (row_ids_i64.ctx != null) {
                 _ = mlx.mlx_array_free(row_ids_i64);
             };
-            var row_ids_buf: [8]i32 = undefined;
-            var row_ids_i64_buf: [8]i64 = undefined;
+            var row_ids_buf: [sampler_draw.max_rows]i32 = undefined;
+            var row_ids_i64_buf: [sampler_draw.max_rows]i64 = undefined;
             for (row_ids_buf[0..rows], row_ids_i64_buf[0..rows], 0..) |*dst, *dst64, idx| {
                 dst.* = @intCast((idx + 1) % vocab);
                 dst64.* = dst.*;
@@ -935,18 +968,22 @@ pub fn warmSamplerPipelines(a: std.mem.Allocator, xfm: *Trunk, spec: Spec) !void
                 defer host.end();
                 logits_r = try warmSlice3d(logits_block, 0, @intCast(rows), vocab_c, s);
                 row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, @intCast(rows) }, .int32);
-                if (!spec.drafter_on and rows == 2) {
+                if (!spec.drafter_on) {
                     row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, @intCast(rows) }, .int64);
                 }
             }
 
             if (spec.drafter_on) {
                 try warmVerdictOnce(s, xfm, logits_r, row_ids, null, null, sp_list[0], rows, vocab);
-                try warmVerdictOnce(s, xfm, logits_r, row_ids, null, null, sp_list[4], rows, vocab);
+                const is_edge = rows == 1 or rows == 2 or rows == max_v_rows;
+                const filter_slice = if (!mlx.engine.isStream(s) and is_edge) sp_list[1..8] else sp_list[4..5];
+                for (filter_slice) |flt_sp| {
+                    try warmVerdictOnce(s, xfm, logits_r, row_ids, null, null, flt_sp, rows, vocab);
+                }
                 for (sp_list[8..11]) |pen_sp| {
                     try warmVerdictOnce(s, xfm, logits_r, row_ids, committed, null, pen_sp, rows, vocab);
                 }
-                if (rows == 1 or rows == 2 or rows == max_v_rows) {
+                if (is_edge) {
                     const rm = row_masks.?[0 .. rows * vocab];
                     try warmVerdictOnce(s, xfm, logits_r, row_ids, null, rm, sp_list[0], rows, vocab);
                     try warmVerdictOnce(s, xfm, logits_r, row_ids, committed, rm, sp_list[10], rows, vocab);
@@ -1066,12 +1103,13 @@ test "cooler warm: archWarmDryPipelines returns false on non-hy4 trunks" {
     }
 }
 
-test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, filtered, penalized, grammar, and verdict paths cleanly on CPU, MLX GPU, and engine streams" {
+test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, filtered, penalized, grammar, and 9-row verdict paths cleanly on CPU, MLX GPU, and engine streams" {
     const t = std.testing;
     const registry = @import("arch/registry.zig");
     const sampler_draw = @import("sampler_draw.zig");
     const seen_penalty = @import("seen_penalty.zig");
     const tag = registry.ofModelType("hy_v4_flash") orelse return;
+    const q_tag = registry.ofModelType("qwen4_exp") orelse return;
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
 
@@ -1089,6 +1127,16 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
     try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = true, .chunk = 64 });
     try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = false, .chunk = 64 });
 
+    var xfm9 = @import("test_support.zig").testTrunk("qwen4_exp");
+    xfm9.arch = q_tag;
+    xfm9.allocator = t.allocator;
+    xfm9.config.vocab_size = 64;
+    xfm9.s = cpu;
+    xfm9.suppress_mask = mask_arr;
+    try t.expectEqual(@as(u32, 8), generate.Generator.mtpVerifyDraftsMax(&xfm9.config));
+    const draft9: ?generate.MtpHeadRef = if (comptime generate.MtpHeadRef.has("qwen4")) generate.MtpHeadRef.of("qwen4", &xfm9) else null;
+    if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
+
     try mlx.requireGpu();
     var flt = [_]sampler.SamplingParams{ sampled[0], sampled[3], .{ .temperature = 0.7, .min_p = 0.05 } };
     for (&flt) |*sp| {
@@ -1104,21 +1152,23 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
     // Non-engine MLX GPU stream (e.g., glm5 / mimo2).
     const gpu = mlx.gpuStream();
     xfm.s = gpu;
+    xfm9.s = gpu;
     try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = true, .chunk = 64 });
+    if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
     {
         var logits_r = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logits_r);
-        try mlx.check(mlx.mlx_zeros(&logits_r, &[_]c_int{ 1, 3, 64 }, 3, .bfloat16, gpu));
+        try mlx.check(mlx.mlx_zeros(&logits_r, &[_]c_int{ 1, 9, 64 }, 3, .bfloat16, gpu));
         try mlx.check(mlx.mlx_array_eval(logits_r));
-        const row_ids_buf = [_]i32{ 1, 2, 3 };
-        const row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, 3 }, .int32);
+        const row_ids_buf = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, 9 }, .int32);
         defer _ = mlx.mlx_array_free(row_ids);
-        const row_ids_i64_buf = [_]i64{ 1, 2, 3 };
-        const row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, 3 }, .int64);
+        const row_ids_i64_buf = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, 9 }, .int64);
         defer _ = mlx.mlx_array_free(row_ids_i64);
         const committed = try seen_penalty.buildCounts(t.allocator, &.{ 1, 2, 2 }, 64);
         defer _ = mlx.mlx_array_free(committed);
-        try warmGlueVerdict(&xfm, gpu, logits_r, row_ids, row_ids_i64, committed, 3, &flt, &pens);
+        try warmGlueVerdict(&xfm, gpu, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
     }
 
     // Engine GPU stream (e.g., hy4flash / dsv41 / qwen4) after settling `sampler_draw`.
@@ -1128,7 +1178,9 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
     defer sampler_draw.ladderForTest(std.math.maxInt(usize));
     const eng = mlx.engine.stream();
     try sampler_draw.settle(64, .float32, eng);
+    try sampler_draw.settle(64, .bfloat16, eng);
     xfm.s = eng;
+    xfm9.s = eng;
     {
         const wp = mlx.engine.widePhase();
         defer wp.end();
@@ -1137,21 +1189,23 @@ test "cooler warm: warmSamplerPipelines and warmGlueVerdict exercise greedy, fil
         const mask_eng = try mlx.newData(&mask_host, &.{64}, .bool_);
         defer _ = mlx.mlx_array_free(mask_eng);
         xfm.suppress_mask = mask_eng;
+        xfm9.suppress_mask = mask_eng;
         for (&flt) |*sp| sp.suppress_mask = mask_eng;
         for (&pens) |*sp| sp.suppress_mask = mask_eng;
         try warmSamplerPipelines(t.allocator, &xfm, .{ .drafter_on = true, .chunk = 64 });
+        if (draft9 != null) try warmSamplerPipelines(t.allocator, &xfm9, .{ .drafter = draft9, .drafter_on = false, .chunk = 64 });
         var logits_r = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(logits_r);
-        try mlx.check(mlx.mlx_zeros(&logits_r, &[_]c_int{ 1, 3, 64 }, 3, .float32, eng));
+        try mlx.check(mlx.mlx_zeros(&logits_r, &[_]c_int{ 1, 9, 64 }, 3, .float32, eng));
         try mlx.check(mlx.mlx_array_eval(logits_r));
-        const row_ids_buf = [_]i32{ 1, 2, 3 };
-        const row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, 3 }, .int32);
+        const row_ids_buf = [_]i32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids = try mlx.newData(&row_ids_buf, &[_]c_int{ 1, 9 }, .int32);
         defer _ = mlx.mlx_array_free(row_ids);
-        const row_ids_i64_buf = [_]i64{ 1, 2, 3 };
-        const row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, 3 }, .int64);
+        const row_ids_i64_buf = [_]i64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+        const row_ids_i64 = try mlx.newData(&row_ids_i64_buf, &[_]c_int{ 1, 9 }, .int64);
         defer _ = mlx.mlx_array_free(row_ids_i64);
         const committed = try seen_penalty.buildCounts(t.allocator, &.{ 1, 2, 2 }, 64);
         defer _ = mlx.mlx_array_free(committed);
-        try warmGlueVerdict(&xfm, eng, logits_r, row_ids, row_ids_i64, committed, 3, &flt, &pens);
+        try warmGlueVerdict(&xfm, eng, logits_r, row_ids, row_ids_i64, committed, 9, &flt, &pens);
     }
 }
