@@ -50,6 +50,10 @@ pub const ArenaHost = Host(core, plan_api, expert_stream.Engine);
 pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type) type {
     return struct {
         const Self = @This();
+        /// Process-wide active tail-alias borrower on the shared wide arena, if any. When a co-resident unaliased
+        /// model shares a tail-aliased wide arena, its `beginWide` / `releaseAliasLease` automatically leases and
+        /// returns this owner's aliased expert tail so cached expert slabs are never overwritten.
+        var shared_tail_owner: ?*AliasEngine = null;
 
         has_arena: bool = false,
         narrow_arena: ?*Core.NarrowArena = null,
@@ -172,7 +176,11 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             }
 
             const base_l = self.layoutFor(narrow, wide, alignment, guard);
-            if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
+            // Skip tail aliasing when an unaliased wide arena is already mounted (a second streamed load shares or
+            // grows it unaliased). If an existing wide arena already has a bound tail, an incoming borrower still
+            // hits `Core.arenaBindTail()` so double-aliasing is refused explicitly.
+            const allow_alias = self.wide_baseline == null or self.wide_baseline.?.keep != null;
+            if (allow_alias) if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
                 const narrow_g = region.withNarrowHeadroom(narrow, alignment).scratch;
                 const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
                 const h_bytes = base_l.h * base_l.replicas;
@@ -204,6 +212,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
                     };
                     if (installed > 0) {
                         self.alias_engine = eng;
+                        shared_tail_owner = eng;
                         return;
                     }
                     // No layer was aliased: unbind and drop the keep-mapped arena, then fall back to an unaliased
@@ -224,6 +233,7 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
         /// Safe to call on an unmounted host and idempotent.
         pub fn deinit(self: *Self) void {
             if (self.alias_engine) |eng| {
+                if (shared_tail_owner == eng) shared_tail_owner = null;
                 eng.releaseAliasedLayers();
                 Core.arenaUnbindTail();
                 self.alias_engine = null;
@@ -246,14 +256,14 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             self.alias_bytes = 0;
         }
 
-        /// Acquires the wide-arena tail lease when aliased; no-op when unaliased.
+        /// Acquires the wide-arena tail lease when aliased (either owned by this host or by a co-resident tail owner).
         pub fn acquireAliasLease(self: *const Self) !void {
-            if (self.alias_engine) |eng| try eng.acquireAliasLease();
+            if (self.alias_engine orelse shared_tail_owner) |eng| try eng.acquireAliasLease();
         }
 
         /// Returns the wide-arena tail lease and refills aliased expert layers when aliased; no-op when unaliased.
         pub fn releaseAliasLease(self: *const Self) !void {
-            if (self.alias_engine) |eng| try eng.releaseAliasLease();
+            if (self.alias_engine orelse shared_tail_owner) |eng| try eng.releaseAliasLease();
         }
 
         fn beginNarrowCore(self: *const Self) !void {

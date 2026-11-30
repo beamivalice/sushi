@@ -279,8 +279,15 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             const pg: u64 = @max(@import("../pool_class.zig").page_bytes, std.heap.pageSize());
             if (fail_arena_for) return error.OutOfMemory;
             if (last_layout) |cur| {
-                if (l.alignment != cur.alignment or l.keep != cur.keep or l.guard != cur.guard)
+                if (l.alignment != cur.alignment or l.guard != cur.guard)
                     return refusing("arena layout mismatch", error.TensorUnsupported);
+                if (l.keep != cur.keep) {
+                    if (l.keep == null and cur.keep != null and l.g <= cur.g and l.h <= cur.h) {
+                        holders += 1;
+                        return;
+                    }
+                    return refusing("arena layout mismatch", error.TensorUnsupported);
+                }
                 if (l.g <= cur.g and l.h <= cur.h) {
                     holders += 1;
                     return;
@@ -642,4 +649,38 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
     try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
     try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
+
+    // 12. Co-resident tail-alias sharing:
+    //     (a) Unaliased peer mounting beside tail-aliased owner shares its wide arena and guards its tail lease on beginWide.
+    //     (b) Tail-alias candidate mounting beside an existing unaliased wide arena skips tail aliasing cleanly.
+    var owner: TestHost = .{};
+    try owner.mount(.{ .scratch = page, .host = page }, .{ .scratch = 8 * page, .host = 2 * page }, 256, 0, &eng, .within_wide);
+    try t.expect(owner.aliased());
+    var peer: TestHost = .{};
+    try peer.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, null, .within_wide);
+    try t.expect(!peer.aliased());
+    {
+        var w = try peer.beginWide();
+        defer w.deinit();
+        try t.expect(MockCore.tail_leased);
+        try w.finish();
+    }
+    try t.expect(MockCore.tail_leased);
+    {
+        var n = try peer.beginNarrow();
+        defer n.deinit();
+        try t.expect(!MockCore.tail_leased);
+        try n.finish();
+    }
+    peer.deinit();
+    owner.deinit();
+
+    var unaliased_first: TestHost = .{};
+    try unaliased_first.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, null, .within_wide);
+    var streamed_second: TestHost = .{};
+    try streamed_second.mount(.{ .scratch = page, .host = page }, .{ .scratch = 8 * page, .host = page }, 256, 0, &eng, .within_wide);
+    try t.expect(!streamed_second.aliased());
+    streamed_second.deinit();
+    unaliased_first.deinit();
+    try t.expectEqual(@as(u32, 0), MockCore.holders);
 }
