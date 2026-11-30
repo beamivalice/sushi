@@ -10,7 +10,6 @@ const generate_mod = @import("generate.zig");
 const chat_mod = @import("chat.zig");
 const tool_calls_mod = @import("tool_calls.zig");
 const think_tags = @import("think_tags.zig");
-const stop_seq_mod = @import("stop_sequences.zig");
 const rp_mod = @import("reasoning_protocol.zig");
 const expert_stream_mod = @import("expert_stream.zig");
 const model_mod = @import("model.zig");
@@ -32,7 +31,6 @@ const handleResponses = responses_api.handleResponses;
 const generation_stream = @import("generation_stream.zig");
 const sendGenerationError = generation_stream.sendGenerationError;
 const nonStreamingViaScheduler = generation_stream.nonStreamingViaScheduler;
-const StreamingTokenStream = generation_stream.StreamingTokenStream;
 const requestSpecModes = generation_stream.requestSpecModes;
 const noteMtpRefused = generation_stream.noteMtpRefused;
 const pickStreamMode = generation_stream.pickStreamMode;
@@ -76,6 +74,8 @@ const byteTokenizerForTests = tokenizer_mod.byteTokenizerForTests;
 const deinitTestTokenizer = tokenizer_mod.deinitTestTokenizer;
 const server_mod = @import("server.zig");
 const reply_mod = @import("reply.zig");
+const reply_stream = @import("reply_stream.zig");
+const stream_pump = @import("stream_pump.zig");
 const tool_progress = @import("tool_progress.zig");
 const tool_schema = @import("tool_schema.zig");
 const server_state = @import("server_state.zig");
@@ -86,7 +86,6 @@ const TOOL_CHOICE_UNDECLARED = server_mod.TOOL_CHOICE_UNDECLARED;
 const WireMessages = server_mod.WireMessages;
 const WirePos = server_mod.WirePos;
 const admitMtpForCtx = server_mod.admitMtpForCtx;
-const appendRawToolDump = server_mod.appendRawToolDump;
 const armCallForce = server_mod.armCallForce;
 const armThinkBound = server_mod.armThinkBound;
 const buildOpenAIToolsJson = request_parse.buildOpenAIToolsJson;
@@ -163,36 +162,6 @@ fn parseAnthropicOutputConfig(root: std.json.ObjectMap) AnthropicOutputConfig {
         }
     }
     return out;
-}
-
-fn emitConstrainedAnthropic(a: std.mem.Allocator, stream: *Conn, index: *u32, thinking_open: *bool, text_open: *bool, d: *rp_mod.Delivery) !void {
-    if (d.reasoning.items.len > 0) {
-        if (!thinking_open.*) {
-            const data = try std.fmt.allocPrint(a,
-                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"thinking","thinking":"","signature":""}}}}
-            , .{index.*});
-            defer a.free(data);
-            try sendAnthropicEvent(stream, "content_block_start", data);
-            thinking_open.* = true;
-        }
-        try emitAnthropicThinkingDelta(a, stream, index.*, d.reasoning.items);
-    }
-    if (d.content.items.len > 0) {
-        if (thinking_open.*) {
-            try closeAnthropicThinkingBlock(a, stream, index.*);
-            thinking_open.* = false;
-            index.* += 1;
-        }
-        if (!text_open.*) {
-            const data = try std.fmt.allocPrint(a,
-                \\{{"type":"content_block_start","index":{d},"content_block":{{"type":"text","text":""}}}}
-            , .{index.*});
-            defer a.free(data);
-            try sendAnthropicEvent(stream, "content_block_start", data);
-            text_open.* = true;
-        }
-        try emitAnthropicTextDelta(a, stream, index.*, d.content.items);
-    }
 }
 
 const SSE_ALLOW_HEADERS_ANTHROPIC = "Content-Type, Authorization, x-api-key, anthropic-version";
@@ -458,7 +427,7 @@ pub fn sendAnthropicError(allocator: std.mem.Allocator, stream: *Conn, err_type:
 }
 
 /// The Anthropic surface's idle event: its ping, preceded by the queue comment while the request waits.
-fn sendAnthropicIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
+pub fn sendAnthropicIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
     if (queued) |w| try sendStreamIdle(stream, w);
     try sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
 }
@@ -1076,9 +1045,6 @@ fn handleAnthropicNonStreaming(
         ve_local = null;
         break :blk v;
     };
-    // M-RoPE: Anthropic path uses scalar-RoPE fallback for now (faithful M-RoPE
-    // wired for /v1/chat/completions; see computeQwenMrope). Qwen image requests
-    // still decode correctly — M-RoPE refines spatial grounding only.
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
     const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media_chain, cache_key, mrope, kv_quant_override, stream, .{ .stops = stop_sequences }, thought, req_id);
     defer result.deinit(allocator);
@@ -1273,22 +1239,19 @@ fn handleAnthropicStreaming(
     var ve_local = deferred_media;
     defer if (ve_local) |d| d.deinit();
 
-    // Pick speculative-decoding mode (regular / drafter / MTP). The token-
-    // stream adapter below feeds the per-token Anthropic state machine the
-    // same way for all three modes.
+    // Pick speculative-decoding mode (regular / drafter / MTP). `stream_pump.run`
+    // drives `reply_stream.ReplyStream` and `AnthropicSink` the same way for all
+    // three modes.
     const stream_mode = pickStreamMode(enable_drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
     if (stream_mode == .drafter) log.info("  drafter=enabled (streaming, block_size={d}) req={d}\n", .{ lm.drafter_block_size, req_id });
     if (stream_mode == .mtp) log.info("  {s}=enabled (streaming, depth={d}) req={d}\n", .{ server_mod.headDrafterName(lm), lm.mtp_depth, req_id });
     noteMtpRefused(enable_mtp, mtpCapable(lm), sampling);
 
-    var slot_handle: ?*scheduler_mod.Slot = null;
-    defer if (slot_handle) |s| server_state.global_scheduler.?.complete(s);
-
     // Transfer vision ownership into the slot.
     const slot_ve_anth = ve_local;
     ve_local = null;
     const sch = server_state.global_scheduler.?;
-    const params: scheduler_mod.SubmitParams = .{
+    var submitted = try stream_pump.submitStreamSlot(sch, tok, .{
         .request_id = req_id,
         .model = lm,
         .prompt_ids = prompt_ids,
@@ -1315,11 +1278,8 @@ fn handleAnthropicStreaming(
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
         .kv_quant_config = kv_quant_override,
-    };
-    slot_handle = try sch.submit(params);
-    var ts = StreamingTokenStream.initFromSlot(slot_handle.?, stream_mode, eos_token_ids);
-    defer ts.deinit(allocator);
-    ts.armThought(sch, tok, thought, params);
+    }, stream_mode, eos_token_ids, thought);
+    defer submitted.deinit(allocator, sch);
 
     // SSE headers
     try sendSseHeaders(stream, "anthropic.messages", SSE_ALLOW_HEADERS_ANTHROPIC);
@@ -1334,623 +1294,64 @@ fn handleAnthropicStreaming(
     }
     try sendAnthropicEvent(stream, "ping", "{\"type\":\"ping\"}");
 
-    // State
-    var block_index: u32 = 0;
-    var text_block_open = false;
-    var thinking_block_open = false;
-    // Template-opened think (Qwen 3.5/3.6 render `…assistant\n<think>\n` into
-    // the generation prompt): the output's thinking carries NO opener tag.
-    // Needed up front by the tools branch — by the time the close tag is the
-    // only evidence, visible-text flushing has already leaked the thoughts.
-    // See the streaming chat site for why the prompt fact is NOT ANDed with
-    // enable_thinking (LFM2.5's unconditional pre-opened `<think>`).
     const prompt_opened_think = promptOpensThink(allocator, tok, prompt_ids);
-    const opens_think = prompt_opened_think;
     const reading = generation_stream.replyReading(tok, sampling);
-    // Prompt-opened reasoning is DELIVERED as thinking blocks even when the
-    // request didn't ask for thinking — generated tokens are never dropped.
-    // A stream starts inside a think block only when the RENDERED PROMPT ends
-    // inside one — never because the request asked for thinking. Qwen/Gemma
-    // templates render the opener when thinking is on, so `promptOpensThink`
-    // sees it; LFM2-VL's generation prompt is a bare `<|im_start|>assistant`
-    // and its model answers directly, so seeding from the flag routed the whole
-    // answer into reasoning_content and left `content` empty (live 2026-08-13).
-    // A model that opens the block itself is picked up by `saw_think_open`.
-    var channel_armed = false; // the `<|channel>` marker that may open a Gemma 4 thought
-    const gated_stream = has_tools;
-    // The call the stream opens to the client while it is still being written (`tool_progress`), and its block.
-    var tool_stream: tool_progress.Progress = .{};
-    defer tool_stream.deinit(allocator);
-    var tool_block: u32 = 0;
-    // Constrained requests route through the protocol, not the response-side
-    // close scan. The stream seeds the think arm while the payload has not
-    // begun (a generated opener must strip, not leak), and flips straight to
-    // the content arm when the generator reports a DIRECT answer — the whole
-    // point is that no reasoning block exists to scan for.
     const constrained_proto = generate_mod.payloadRouted(sampling.constraint);
-    // A stream starts in a think block from the rendered prompt, never from the request flag.
-    var in_think_block = prompt_opened_think and !constrained_proto;
-    var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;
-    defer if (delivery) |*d| d.deinit(allocator);
-    // Set once the buffered think block has been split + emitted (tools
-    // branch). Releases the buffer hold AND tells the end-of-stream split
-    // that the remaining text has no template-opened semantics.
-    var think_closed = false;
-    var content: think_tags.ContentStream = .{ .reading = reading, .mark = .{ .on = !gated_stream }, .opens_thoughts = !gated_stream };
-    defer content.deinit(allocator);
-    var thought_mark: think_tags.MarkupCut = .{ .on = !gated_stream };
-    var join: think_tags.ThoughtJoin = .{};
-    var think_buf = std.ArrayList(u8).empty;
-    defer think_buf.deinit(allocator);
-    var thought_shipped = false; // this thought has streamed a delta (`think_tags.openThoughtFlush`)
-    var think_close_tag: []const u8 = "</think>";
-    var skipped_think_open = false;
-    var think_tokens: i32 = 0;
-    var budget_exhausted = false;
-    var reasoning_streamed: usize = 0; // bytes of the held thought already sent (tools path)
+    const dialect: ?tool_calls_mod.Dialect = if (has_tools) (if (lm.chat_config) |cc| try chat_mod.callDialect(allocator, cc) else null) else null;
 
-    var text_buf = std.ArrayList(u8).empty;
-    defer text_buf.deinit(allocator);
-    // The buffer keeps whole text (the tool gate scans it), so a split reads only what the client has
-    // NOT received: a thought the model opens after visible text is its own bytes, not that text again.
-    var text_delivered: usize = 0;
-    // Memoized marker scan for the think gate. Owned BESIDE text_buf and reset
-    // with it — the gate is otherwise O(buffer) per token for as long as a
-    // think block is open and unclosed (47.99 us/token at 113 KB).
-    var think_scan: think_tags.ThinkScan = .{ .reading = reading };
-    // Gate through streamThinkGateScan only, and reset the scan wherever the buffer is cleared.
-    // The tool gate and the held thought are memoized the same way; the thought scan also resets
-    // whenever `text_delivered` moves, for it reads only the undelivered rest.
-    var tool_scan: think_tags.ToolHoldScan = .{ .reading = reading };
-    var thought_scan: think_tags.ThoughtScan = .{ .think = .{ .reading = reading } };
-    var token_texts = std.ArrayList([]const u8).empty;
-    defer {
-        for (token_texts.items) |t| allocator.free(t);
-        token_texts.deinit(allocator);
-    }
-    var stopped = false;
-    var stop_gate = stop_seq_mod.Gate{ .stops = stop_sequences };
-    defer stop_gate.deinit(allocator);
-    var reply_dec: think_tags.ReplyDecoder = .{ .reading = reading };
-    var tail_flush = false; // the generation ended: this turn delivers the gate's held tail
-    // The reply ended: one more turn, with no token, reads what the arms held for bytes that decide it (`think_tags.ContentStream.ready`).
-    var reply_over = false;
-    var client_gone = false;
+    var rs = reply_stream.ReplyStream.init(.{
+        .reading = reading,
+        .prompt_opened_think = prompt_opened_think,
+        .enable_thinking = enable_thinking,
+        .surface_budget = reasoning_budget,
+        .constrained_proto = if (constrained_proto) sampling.constraint.?.proto.? else null,
+        .has_tools = has_tools,
+        .tools_json = tools_json,
+        .allow_parallel_tools = allow_parallel_tools,
+        .dialect = dialect,
+        .tool_progress_policy = .{ .id_prefix = "toolu" },
+        .stop_sequences = stop_sequences,
+    });
+    defer rs.deinit(allocator);
 
-    while (true) {
-        const arms_wait = !gated_stream and delivery == null and (content.waiting() or (in_think_block and think_buf.items.len > 0));
-        // A stop cut resolved on the previous token ends the turn here, once the arms have read what they held.
-        if (reply_over or (stopped and !arms_wait)) break;
-        if (stopped) reply_over = true;
-        const token_id: u32 = if (reply_over) 0 else switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
-            .token => |t| t,
-            .done => if (stop_gate.hasHeld() or reply_dec.hasHeld()) flush: {
-                tail_flush = true;
-                break :flush 0;
-            } else if (arms_wait) flush: {
-                reply_over = true;
-                break :flush 0;
-            } else break,
-            .idle => {
-                // No tokens yet (long prefill). Probe the peer: an abandoned
-                // request must cancel instead of grinding a ghost prefill
-                // (Claude Code retries pile up serially otherwise), and the
-                // keepalive stops clients timing out on stream silence.
-                if (stream.peerClosed()) {
-                    generation_stream.logClientCancel("client disconnected while waiting for tokens", req_id);
-                    ts.slot.?.cancel();
-                    client_gone = true;
-                    break;
-                }
-                sendAnthropicIdle(stream, slot_admission.queueWait(server_state.global_scheduler.?, ts.slot.?)) catch {
-                    generation_stream.logClientCancel("keepalive write failed (client disconnected)", req_id);
-                    ts.slot.?.cancel();
-                    client_gone = true;
-                    break;
-                };
-                continue;
-            },
-        };
-        if (stream.peerClosed()) {
-            ts.slot.?.cancel();
-            client_gone = true;
-            break;
-        }
-        // The gate remembers WHICH stop matched (reported as stop_reason "stop_sequence" + the
-        // echoed `stop_sequence` field in message_delta).
-        const token_text = if (reply_over) try allocator.alloc(u8, 0) else if (tail_flush) try stop_gate.finishWith(allocator, reply_dec.flush()) else blk: {
-            const raw_decoded = try reply_dec.decode(allocator, tok, token_id);
-            defer allocator.free(raw_decoded);
-            if (delivery) |*d| d.noteToken(raw_decoded.len, ts.slot.?.constraintPayloadStart());
-            break :blk try stop_gate.push(allocator, raw_decoded);
-        };
-        stopped = stop_gate.matched != null;
-        if (stopped) ts.slot.?.stop_hit.store(true, .release);
-        if (token_text.len == 0 and !reply_over) {
-            allocator.free(token_text);
-            continue;
-        }
+    var sink = AnthropicSink{
+        .allocator = allocator,
+        .stream = stream,
+        .rs = &rs,
+    };
 
-        if (gated_stream) {
-            try text_buf.appendSlice(allocator, token_text);
-        }
+    var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs, .{
+        .request_id = req_id,
+        .tok = tok,
+        .sch = sch,
+        .keepalive_style = .anthropic_ping,
+    }, &sink);
+    defer pr.deinit(allocator);
 
-        if (delivery) |*d| {
-            defer allocator.free(token_text);
-            try d.feed(allocator, token_text);
-            try emitConstrainedAnthropic(allocator, stream, &block_index, &thinking_block_open, &text_block_open, d);
-            try beatStreamKeepalive(stream, .anthropic_ping);
-            continue;
-        }
-        defer if (!gated_stream) allocator.free(token_text);
-        // The thought holds the token already when it opened here: it took the tokens that followed its opener.
-        var think_has_token = false;
-
-        if (gated_stream) {
-            // Buffer for tool detection. Detection rules live in
-            // `think_tags.streamShouldBufferForTools` — the SAME predicate as the
-            // chat-completions stream (this path once carried its own inline
-            // subset, which drifted: the class the think gate was unified for).
-            try token_texts.append(allocator, token_text);
-            const buf = text_buf.items;
-            const undelivered = buf[text_delivered..];
-            const maybe_tool = think_tags.streamShouldBufferForToolsScan(buf, &tool_scan);
-
-            if (!maybe_tool) {
-                // Shared gate with the chat-completions stream (the two paths
-                // drifted once: this one only recognized think openers present
-                // in the OUTPUT, so Qwen-family template-opened thinking
-                // streamed as visible text_deltas and a raw `</think>` leaked
-                // into Claude Code transcripts). Hermetically pinned per
-                // recorded model family by the corpus streaming-gate test.
-                switch (think_tags.streamThinkGateScan(buf, enable_thinking, think_closed, prompt_opened_think, &think_scan)) {
-                    .hold_thinking => {
-                        // Safe to stream: the tool gate just returned false, so these bytes
-                        // are reasoning. Each iteration is one token, so the budget counts them.
-                        if (!budget_exhausted and !think_scan.unresolved) if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
-                            if (think_tags.unstreamedReasoning(settled, reasoning_streamed)) |fresh| {
-                                try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, fresh);
-                                reasoning_streamed = settled.len;
-                                think_tokens += 1;
-                                if (reasoning_budget >= 0 and think_tokens >= reasoning_budget) {
-                                    budget_exhausted = true;
-                                    log.info("  reasoning budget exhausted ({d}/{d} tokens, streamed)\n", .{ think_tokens, reasoning_budget });
-                                }
-                            }
-                        };
-                    },
-                    .split_think => {
-                        // Complete think block — split once: pre-thought prose,
-                        // closed thoughts, and live post-thought tail.
-                        const ctx = try think_tags.spanContextSlice(reading, allocator, buf, text_delivered);
-                        defer ctx.deinit(allocator);
-                        const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
-                        defer if (stripped) |s| allocator.free(s);
-                        const split_src = stripped orelse ctx.text;
-                        const cut_at = think_tags.lastClosedThoughtEnd(reading, split_src, opens_think and !think_closed) orelse split_src.len;
-                        const head = split_src[0..cut_at];
-                        const tail = split_src[cut_at..];
-                        const opened = opens_think and !think_closed;
-                        const prefix_len = think_tags.firstThoughtPrefixLen(reading, head, opened);
-                        const pre_raw = if (prefix_len > ctx.pad_len) head[ctx.pad_len..prefix_len] else "";
-                        const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
-                        if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
-                            .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                            else => {},
-                        };
-                        const pre_held = try content.finish(allocator, true);
-                        if (pre_held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, pre_held);
-
-                        const post = head[prefix_len..];
-                        const split_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
-                        defer if (split_norm) |n| allocator.free(n);
-                        const split = think_tags.splitThinkBlock(reading, split_norm orelse post, true, opened);
-                        if (!budget_exhausted) if (split.reasoning_content) |rc| {
-                            const r_tail = try unstreamedBudgetedReasoning(allocator, tok, rc, reasoning_streamed, reasoning_budget);
-                            defer if (r_tail.capped.owned) allocator.free(r_tail.capped.text);
-                            if (r_tail.rest) |rest| {
-                                try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
-                            }
-                        };
-                        join.close();
-                        if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
-                        reasoning_streamed = 0;
-                        content.endPart();
-                        if (split.content.len > 0) {
-                            switch (try content.deliver(allocator, split.content)) {
-                                .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                                else => {},
-                            }
-                            content.endPart();
-                        }
-                        if (tail.len > 0) {
-                            const tail_stripped = try think_tags.stripLeadingOrphanClosers(reading, allocator, tail);
-                            defer if (tail_stripped) |ts_buf| allocator.free(ts_buf);
-                            const tail_clean = think_tags.trimLeakedToolMarkup(reading, tail_stripped orelse tail);
-                            if (tail_clean.len > 0) switch (try content.deliver(allocator, tail_clean)) {
-                                .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                                else => {},
-                            };
-                        }
-                        for (token_texts.items) |tt| allocator.free(tt);
-                        token_texts.clearRetainingCapacity();
-                        text_buf.clearRetainingCapacity();
-                        text_delivered = 0;
-                        think_scan.reset();
-                        tool_scan.reset();
-                        thought_scan.reset();
-                        think_closed = true;
-                    },
-                    .flush_text => {
-                        var moved = token_texts;
-                        token_texts = .empty;
-                        defer {
-                            for (moved.items) |tt| allocator.free(tt);
-                            moved.deinit(allocator);
-                        }
-                        for (moved.items) |tt| try content.arrive(allocator, tt);
-                        // The gate flushes no think tag that waits on a backtick's partner: what it flushed is read as it stands.
-                        while (try content.ready(allocator, false, true)) |r| switch (r) {
-                            .opens => unreachable,
-                            .step => |st| switch (st.step) {
-                                .send => |bytes| try emitAnthropicText(allocator, stream, block_index, &text_block_open, bytes),
-                                else => {},
-                            },
-                        };
-                        text_delivered = text_buf.items.len;
-                        thought_scan.reset();
-                    },
-                }
-            }
-        }
-
-        // A think block the MODEL opens, first or after content: seeded like a template-injected one, and holds the tokens
-        // that followed its opener while the content arm waited on the tag.
-        if (!gated_stream and !in_think_block) {
-            if (token_text.len > 0) try content.arrive(allocator, token_text);
-            while (try content.ready(allocator, channel_armed, reply_over)) |r| switch (r) {
-                .opens => |opener| {
-                    const part_tail = try content.finish(allocator, true);
-                    if (part_tail.len > 0) try emitAnthropicText(allocator, stream, block_index, &text_block_open, part_tail);
-                    content.endPart();
-                    channel_armed = false;
-                    in_think_block = true;
-                    skipped_think_open = false;
-                    try think_buf.appendSlice(allocator, opener);
-                    const rest = content.takeWaiting();
-                    try think_buf.appendSlice(allocator, rest.bytes);
-                    think_tokens += @intCast(rest.tokens);
-                    think_has_token = true;
-                    break;
-                },
-                .step => |st| {
-                    channel_armed = st.step == .marker and std.mem.eql(u8, st.text, "<|channel>");
-                    switch (st.step) {
-                        .send => |bytes| try emitAnthropicText(allocator, stream, block_index, &text_block_open, bytes),
-                        else => {},
-                    }
-                },
-            };
-        }
-        if (!gated_stream and in_think_block) {
-            // Thinking block handling. Also covers thinking-off +
-            // template-opened (LFM2.5 class): the block streams as thinking
-            // deltas instead of being paid for and dropped.
-            if (!think_has_token) {
-                try think_buf.appendSlice(allocator, token_text);
-                think_tokens += @intFromBool(token_text.len > 0);
-            }
-
-            if (!skipped_think_open and (think_buf.items.len >= reading.open().len or !think_tags.thinkOpenerPossible(reading, think_buf.items))) {
-                if (think_tags.thinkOpenLenAt(reading, think_buf.items)) |olen| {
-                    var skip: usize = olen;
-                    while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
-                    skipped_think_open = true;
-                } else if (reading.readsChannel() and think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
-                    think_close_tag = "<channel|>";
-                    var skip: usize = 17;
-                    while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                    const remaining = try allocator.dupe(u8, think_buf.items[skip..]);
-                    think_buf.clearAndFree(allocator);
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
-                    skipped_think_open = true;
-                } else if (reading.readsChannel() and think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
-                    // Partial prefix of `<|channel>thought` — wait for more tokens.
-                } else if (think_buf.items.len < 32 and think_tags.endsWithPartialThinkOpen(reading, think_buf.items)) {
-                    // Still a growing opener (`…<thi`) — wait.
-                } else {
-                    // No opener in the model's output — template injected one.
-                    // Stay in the think block; close tag is detected dynamically.
-                    skipped_think_open = true;
-                }
-            }
-
-            // A spent budget closes the DELIVERED thinking block; the tail is withheld, never text.
-            if (!budget_exhausted and reasoning_budget >= 0 and think_tokens >= reasoning_budget and skipped_think_open) {
-                budget_exhausted = true;
-                if (!thinking_block_open) try openAnthropicThinkingBlock(allocator, stream, block_index);
-                try closeAnthropicThinkingBlock(allocator, stream, block_index);
-                thinking_block_open = false;
-                block_index += 1;
-            }
-
-            // Check for the close tag — accept whichever appears first.
-            // A think close that waits on a backtick's partner is no close yet; the reply's end settles it.
-            if (thought_mark.thoughtClose(reading, think_buf.items, reply_over)) |m| {
-                const closed = think_tags.closedThoughtDelta(think_buf.items[0..m.pos], thought_shipped);
-                const last = closed[0..thought_mark.closedThought(reading, closed)];
-                thought_shipped = false;
-                if (!budget_exhausted) try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, last);
-                join.close();
-                if (thinking_block_open) {
-                    try closeAnthropicThinkingBlock(allocator, stream, block_index);
-                    thinking_block_open = false;
-                    block_index += 1;
-                }
-                const after = m.pos + m.len;
-                var close_tail = try think_tags.parseCloseTail(reading, allocator, think_buf.items[after..]);
-                defer close_tail.deinit(allocator);
-                if (close_tail.pre_content.len > 0) switch (try content.deliver(allocator, close_tail.pre_content)) {
-                    .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                    else => {},
-                };
-                if (close_tail.had_closed_thought) {
-                    const pre_tail = try content.finish(allocator, true);
-                    if (pre_tail.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, pre_tail);
-                    if (!budget_exhausted and close_tail.closed_reasoning.len > 0) {
-                        try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, close_tail.closed_reasoning);
-                    }
-                    join.close();
-                    if (thinking_block_open) {
-                        try closeAnthropicThinkingBlock(allocator, stream, block_index);
-                        thinking_block_open = false;
-                        block_index += 1;
-                    }
-                    content.endPart();
-                    if (close_tail.post_content.len > 0) {
-                        switch (try content.deliver(allocator, close_tail.post_content)) {
-                            .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                            else => {},
-                        }
-                        content.endPart();
-                    }
-                }
-                if (close_tail.content.len > 0) switch (try content.deliver(allocator, close_tail.content)) {
-                    .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                    else => {},
-                };
-                const next_think: ?[]u8 = if (close_tail.open_thought.len > 0) try allocator.dupe(u8, close_tail.open_thought) else null;
-                defer if (next_think) |nt| allocator.free(nt);
-                if (next_think != null) {
-                    const part_tail = try content.finish(allocator, true);
-                    if (part_tail.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, part_tail);
-                    content.endPart();
-                }
-                think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
-                think_buf.clearRetainingCapacity();
-                if (next_think) |nt| {
-                    try think_buf.appendSlice(allocator, nt);
-                    in_think_block = true;
-                    skipped_think_open = false;
-                } else {
-                    in_think_block = false;
-                }
-            } else if (skipped_think_open) {
-                // Flush what the closed thought will certainly deliver: a partial
-                // close tag, a trailing "\n " run and a split code point wait.
-                const flush = think_tags.openThoughtFlush(reading, think_buf.items, thought_shipped);
-                const ship = thought_mark.thoughtSendable(reading, think_buf.items[flush.skip..][0..flush.ship]);
-                const safe_len = flush.skip + ship;
-                if (safe_len > 0) {
-                    if (!budget_exhausted) try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, think_buf.items[flush.skip..safe_len]);
-                    if (ship > 0) thought_shipped = true;
-                    const remaining = try allocator.dupe(u8, think_buf.items[safe_len..]);
-                    think_buf.clearRetainingCapacity();
-                    try think_buf.appendSlice(allocator, remaining);
-                    allocator.free(remaining);
-                }
-            }
-        }
-
-        // See the chat-completions loop: a buffered tool call / thinking block
-        // emits no events at all, so liveness must be driven off socket
-        // silence, not off token arrival.
-        const beaten = if (gated_stream and stream.keepaliveDue())
-            beatToolUse(allocator, stream, &tool_stream, &tool_block, &block_index, &text_block_open, &thinking_block_open, text_buf.items, .{
-                .reading = reading,
-                .dialect = try chat_mod.callDialect(allocator, lm.chat_config.?),
-                .opens_think = opens_think and !think_closed,
-            }, tools_json)
-        else
-            beatStreamKeepalive(stream, .anthropic_ping);
-        beaten catch {
-            generation_stream.logClientCancel("keepalive write failed (client disconnected)", req_id);
-            ts.slot.?.cancel();
-            client_gone = true;
-            break;
-        };
-    }
-
-    if (!client_gone) {
-        if (delivery) |*d| {
-            d.clearOutput();
-            try d.finish(allocator);
-            try emitConstrainedAnthropic(allocator, stream, &block_index, &thinking_block_open, &text_block_open, d);
-        }
-    }
-
-    // Whitespace the content arm withheld ships unless the non-stream reply trims it: after a closed
-    // thought, or before tool markup (a tools request decides below).
-    if (!client_gone and !gated_stream) {
-        const held = try content.finish(allocator, join.closed);
-        if (held.len > 0) try emitAnthropicText(allocator, stream, block_index, &text_block_open, held);
-    }
-
-    // Flush remaining think buffer
-    const think_rest = join.cutTail(think_tags.cutThoughtDelta(reading, think_buf.items, skipped_think_open, thought_shipped));
-    const think_tail = think_rest[0..thought_mark.final(reading, think_rest)];
-    if (!client_gone and !budget_exhausted) {
-        try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, think_tail);
-    }
-
-    // Post-generation: snapshot stats from whichever source was active.
-    if (stopped) ts.finalizeStopped(server_state.global_scheduler.?) else ts.finalize(server_state.global_scheduler.?);
-
-    // Handle tool calls
-    var finish_reason: []const u8 = if (client_gone) "client_disconnect" else if (stopped) "stop" else ts.finish_reason;
-    // The `stop_details` field naming a call the reply declined, set where the end is settled.
+    var finish_reason = pr.finish_reason;
     var stop_details: []const u8 = "";
     defer allocator.free(stop_details);
 
-    if (gated_stream and !client_gone) {
-        if (log.isDebug() and text_buf.items.len > 0) {
-            log.debug("  raw generated text before tool parse ({d}b): {s}\n", .{ text_buf.items.len, text_buf.items[0..@min(text_buf.items.len, 4000)] });
-            if (std.c.getenv("SUSHI_RAW_DUMP_FILE")) |dump_path| {
-                appendRawToolDump(std.mem.span(dump_path), tools_json, text_buf.items);
-            }
-        }
-        // The text is what the gate delivered; its match is the stop that ended the stream (`reply.settle`).
-        const settled = try reply_mod.settle(allocator, .{
-            .text = text_buf.items,
-            .source = .{ .gated = stop_gate.matched },
-            .finish_reason = finish_reason,
-            .finish_details = ts.finish_details,
-        }, .{
-            .reading = reading,
-            .stops = stop_sequences,
-            .normalize = !constrained_proto,
-            .has_tools = has_tools,
-            .tools_json = tools_json,
-            .allow_parallel = allow_parallel_tools,
-            .dialect = if (has_tools) try chat_mod.callDialect(allocator, lm.chat_config.?) else null,
-            .opens_think = opens_think and !think_closed,
-        });
-        defer settled.deinit(allocator);
-        stop_details = try reply_mod.detailsField(allocator, "stop_details", settled.declined, "");
-        const gen_text = settled.text;
-        if (settled.reply) |tool_reply| {
-            const tool_calls = tool_reply.calls;
-
-            // Emit thinking from buffered text if present — delivery does not
-            // key on the request's thinking flag. Once the in-loop split
-            // already emitted it, the remaining buffer has no template-opened
-            // semantics — passing `opens_think` unguarded would misfile the
-            // visible tail as reasoning.
-            const think_split = think_tags.splitThinkBlock(reading, gen_text, true, opens_think and !think_closed);
-            if (!budget_exhausted) if (think_split.reasoning_content) |reasoning| {
-                const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
-                defer if (tail.capped.owned) allocator.free(tail.capped.text);
-                if (tail.rest) |rest| {
-                    try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
-                }
-            };
-            try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
-
-            tool_stream.settle(if (tool_calls.len > 0) tool_calls[0] else null);
-            try endCutToolUse(stream, &tool_stream, tool_block, &block_index);
-            try sendToolUseBlocks(allocator, stream, &tool_stream, &block_index, tool_calls);
-            finish_reason = toolCallFinishReason(finish_reason);
-        } else {
-            tool_stream.settle(null);
-            try endCutToolUse(stream, &tool_stream, tool_block, &block_index);
-            // No tool calls — flush buffered tokens, splitting thinking from
-            // content regardless of the request's thinking flag (split.content
-            // passes trimLeakedToolMarkup, so the unparsed-markup cut the old
-            // thinking-off arm did still happens).
-            {
-                const ctx = try think_tags.spanContextSlice(reading, allocator, text_buf.items, text_delivered);
-                defer ctx.deinit(allocator);
-                const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
-                defer if (stripped) |s| allocator.free(s);
-                const flush_src = stripped orelse ctx.text;
-                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, flush_src, opens_think and !think_closed);
-                defer if (flush_norm) |n| allocator.free(n);
-                const flush_text: []const u8 = flush_norm orelse flush_src;
-                const think_split = think_tags.splitThinkBlock(reading, flush_text, true, opens_think and !think_closed);
-                if (think_split.closed) {
-                    const opened = opens_think and !think_closed;
-                    const prefix_len = think_tags.firstThoughtPrefixLen(reading, flush_src, opened);
-                    const pre_raw = if (prefix_len > ctx.pad_len) flush_src[ctx.pad_len..prefix_len] else "";
-                    const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
-                    if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
-                        .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                        else => {},
-                    };
-                    const held = try content.finish(allocator, true);
-                    if (held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, held);
-
-                    const post = flush_src[prefix_len..];
-                    const post_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
-                    defer if (post_norm) |n| allocator.free(n);
-                    const post_split = think_tags.splitThinkBlock(reading, post_norm orelse post, true, opened);
-                    if (!budget_exhausted) if (post_split.reasoning_content) |reasoning| {
-                        const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
-                        defer if (tail.capped.owned) allocator.free(tail.capped.text);
-                        if (tail.rest) |rest| {
-                            try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
-                        }
-                    };
-                    if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
-                    join.close();
-                    content.endPart();
-                    if (post_split.content.len > 0) switch (try content.deliver(allocator, post_split.content)) {
-                        .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                        else => {},
-                    };
-                    const tail = try content.finish(allocator, join.closed);
-                    if (tail.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, tail);
-                } else if (think_split.reasoning_content != null or think_tags.nextThinkOpen(reading, flush_src, 0) != null or (opens_think and !think_closed)) {
-                    if (think_split.content.len > ctx.pad_len) {
-                        const pre_content = if (!content.lead and flush_norm == null)
-                            flush_src[ctx.pad_len .. (@intFromPtr(think_split.content.ptr) - @intFromPtr(flush_src.ptr)) + think_split.content.len]
-                        else
-                            think_split.content[ctx.pad_len..];
-                        switch (try content.deliver(allocator, pre_content)) {
-                            .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                            else => {},
-                        }
-                    }
-                    const held = try content.finish(allocator, true);
-                    if (held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, held);
-                    if (!budget_exhausted) if (think_split.reasoning_content) |raw_r| {
-                        const reasoning = join.cutTail(raw_r);
-                        const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
-                        defer if (tail.capped.owned) allocator.free(tail.capped.text);
-                        if (tail.rest) |rest| {
-                            try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
-                        }
-                    };
-                    if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
-                    content.endPart();
-                } else {
-                    const tail_content = if (!content.lead) think_tags.trimLeakedToolMarkup(reading, flush_src[ctx.pad_len..]) else think_split.content[ctx.pad_len..];
-                    if (tail_content.len > 0) switch (try content.deliver(allocator, tail_content)) {
-                        .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
-                        else => {},
-                    };
-                    const held = try content.finish(allocator, join.closed);
-                    if (held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, held);
-                }
-            }
-        }
+    if (has_tools and !pr.client_gone) {
+        var gs = try rs.settleGated(allocator, tok, pr.stop_matched, finish_reason, pr.finish_details);
+        defer gs.deinit(allocator);
+        finish_reason = gs.finish_reason;
+        const declined = if (gs.settled) |s| s.declined else null;
+        stop_details = try reply_mod.detailsField(allocator, "stop_details", declined, "");
+        try sink.emitGatedSettlement(&gs);
     }
 
-    const total_prompt = ts.prompt_tokens;
-    const stop_reason = anthropicStopReason(finish_reason, stop_gate.matched);
+    const total_prompt = pr.prompt_tokens;
+    const stop_reason = anthropicStopReason(finish_reason, pr.stop_matched);
     const echo_stop_seq = std.mem.eql(u8, stop_reason, "stop_sequence");
-    const stop_seq_json: []const u8 = if (echo_stop_seq) try jsonEscape(allocator, stop_gate.matched.?) else "null";
+    const stop_seq_json: []const u8 = if (echo_stop_seq) try jsonEscape(allocator, pr.stop_matched.?) else "null";
     defer if (echo_stop_seq) allocator.free(stop_seq_json);
 
-    if (!client_gone) {
-        try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
+    if (!pr.client_gone) {
+        try closeAnthropicBlock(allocator, stream, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
 
         // Ensure at least one content block
-        if (block_index == 0) {
+        if (sink.block_index == 0) {
             const sd = try std.fmt.allocPrint(allocator,
                 \\{{"type":"content_block_start","index":0,"content_block":{{"type":"text","text":""}}}}
             , .{});
@@ -1963,11 +1364,11 @@ fn handleAnthropicStreaming(
         // The prefix-cache hit count is only known after prefill, so message_delta
         // restates input_tokens; clients take its usage over message_start's.
         {
-            const usage = try formatAnthropicUsage(allocator, total_prompt, ts.completion_tokens, ts.cached_tokens);
+            const usage = try formatAnthropicUsage(allocator, total_prompt, pr.completion_tokens, pr.cached_tokens);
             defer allocator.free(usage);
             const md = try std.fmt.allocPrint(allocator,
                 \\{{"type":"message_delta","delta":{{"stop_reason":"{s}","stop_sequence":{s}{s}}},"usage":{s}}}
-            , .{ stop_reason, stop_seq_json, if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", ts.finish_details), usage });
+            , .{ stop_reason, stop_seq_json, if (stop_details.len > 0) stop_details else reply_mod.thoughtDetailsField("stop_details", pr.finish_details), usage });
             defer allocator.free(md);
             try sendAnthropicEvent(stream, "message_delta", md);
         }
@@ -1975,61 +1376,91 @@ fn handleAnthropicStreaming(
     }
 
     var perf_buf: [160]u8 = undefined;
-    const perf = formatPerfBracket(&perf_buf, ts.prompt_tokens, ts.cached_tokens, ts.completion_tokens, ts.prefill_ns, ts.decode_ns);
+    const perf = formatPerfBracket(&perf_buf, pr.prompt_tokens, pr.cached_tokens, pr.completion_tokens, pr.prefill_ns, pr.decode_ns);
     log.info("  <- {d}+{d} tokens streamed [{s}] [{s}] req={d}\n", .{
-        total_prompt, ts.completion_tokens, perf, stop_reason,
+        total_prompt, pr.completion_tokens, perf, stop_reason,
         req_id,
     });
 }
 
-/// The keepalive of a stream that is buffering tool markup: while a call is being written, its `tool_use` block, open,
-/// and an `input_json_delta` that adds nothing to its input (`tool_progress`), which a client that watches block
-/// deltas, not `ping`, sees as progress. The call is the next block, so the one before it ends first.
-fn beatToolUse(
+/// Event sink translating `reply_stream.Event`s and post-settlement tool output into Anthropic SSE blocks.
+const AnthropicSink = struct {
     allocator: std.mem.Allocator,
     stream: *Conn,
-    progress: *tool_progress.Progress,
-    tool_block: *u32,
-    block_index: *u32,
-    text_open: *bool,
-    thinking_open: *bool,
-    buffered: []const u8,
-    origin: reply_mod.Origin,
-    tools_json: ?[]const u8,
-) !void {
-    // A WebSocket has liveness of its own.
-    if (stream.ws_mode == null) {
-        if (try progress.beat(allocator, stream.io, buffered, origin, tools_json, .{ .id_prefix = "toolu" })) |beat| {
-            switch (beat) {
+    rs: *const reply_stream.ReplyStream,
+    block_index: u32 = 0,
+    text_block_open: bool = false,
+    thinking_block_open: bool = false,
+    tool_block: u32 = 0,
+
+    pub fn emitEvents(self: *AnthropicSink, evs: []const reply_stream.Event) !void {
+        for (evs) |ev| switch (ev) {
+            .reasoning_delta => |d| if (d.len > 0) {
+                try emitAnthropicThinkingAfterText(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open, d);
+            },
+            .reasoning_close => if (self.thinking_block_open) {
+                try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
+            },
+            // Bug #4: only close an already-open thinking block; never open an empty one on 0 / pre-delta exhaustion.
+            .budget_exhausted => {
+                if (self.thinking_block_open) {
+                    try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
+                }
+                log.info("  reasoning budget exhausted ({d})\n", .{self.rs.cfg.surface_budget});
+            },
+            .content_delta => |d| if (d.len > 0) {
+                try emitAnthropicTextClosingThink(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open, d);
+            },
+            .tool_beat => |tb| switch (tb.beat) {
                 .open => {
-                    try closeAnthropicBlock(allocator, stream, block_index, text_open, thinking_open);
-                    tool_block.* = block_index.*;
-                    const o = progress.opened.?;
-                    try sendToolUseStart(allocator, stream, tool_block.*, o.id, o.name);
+                    try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
+                    self.tool_block = self.block_index;
+                    try sendToolUseStart(self.allocator, self.stream, self.tool_block, tb.opened.id, tb.opened.name);
                 },
-                .tick => try sendInputJsonDelta(allocator, stream, tool_block.*, ""),
-            }
-            return;
+                .tick => try sendInputJsonDelta(self.allocator, self.stream, self.tool_block, ""),
+            },
+        };
+    }
+
+    /// Emit post-stream gated settlement: close any cut tool_use block, complete any kept-open first call,
+    /// flush `gs.events` without block-index collisions, and emit any remaining whole tool_use blocks.
+    pub fn emitGatedSettlement(self: *AnthropicSink, gs: *const reply_stream.GatedSettlement) !void {
+        try endCutToolUse(self.stream, &self.rs.tool_stream, self.tool_block, &self.block_index);
+        if (self.rs.tool_stream.opened != null and !self.rs.tool_stream.detached and gs.events.len > 0) {
+            const calls = gs.settled.?.reply.?.calls;
+            try sendToolUseBlock(self.allocator, self.stream, &self.block_index, calls[0], .arguments);
+            try self.emitEvents(gs.events);
+            try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
+            for (calls[1..]) |tc| try sendToolUseBlock(self.allocator, self.stream, &self.block_index, tc, .whole);
+        } else {
+            try self.emitEvents(gs.events);
+            if (gs.settled) |s| if (s.reply) |tool_reply| {
+                try closeAnthropicBlock(self.allocator, self.stream, &self.block_index, &self.text_block_open, &self.thinking_block_open);
+                try sendToolUseBlocks(self.allocator, self.stream, &self.rs.tool_stream, &self.block_index, tool_reply.calls);
+            };
         }
     }
-    try beatStreamKeepalive(stream, .anthropic_ping);
-}
+};
 
 /// The reply's calls as `tool_use` blocks from `block_index`: the call the stream opened gets its input whole and its
 /// block ends; any other is a whole block.
+fn sendToolUseBlock(allocator: std.mem.Allocator, stream: *Conn, block_index: *u32, tc: tool_schema.ParsedToolCall, owed: tool_progress.Owed) !void {
+    switch (owed) {
+        .arguments => {},
+        .whole => {
+            const tc_id = try io_util.callId(stream.io, allocator, "toolu");
+            defer allocator.free(tc_id);
+            try sendToolUseStart(allocator, stream, block_index.*, tc_id, tc.name);
+        },
+    }
+    try sendInputJsonDelta(allocator, stream, block_index.*, tc.arguments);
+    try sendBlockStop(allocator, stream, block_index.*);
+    block_index.* += 1;
+}
+
 fn sendToolUseBlocks(allocator: std.mem.Allocator, stream: *Conn, progress: *const tool_progress.Progress, block_index: *u32, calls: []const tool_schema.ParsedToolCall) !void {
     for (calls, 0..) |tc, i| {
-        switch (progress.owed(i)) {
-            .arguments => {},
-            .whole => {
-                const tc_id = try io_util.callId(stream.io, allocator, "toolu");
-                defer allocator.free(tc_id);
-                try sendToolUseStart(allocator, stream, block_index.*, tc_id, tc.name);
-            },
-        }
-        try sendInputJsonDelta(allocator, stream, block_index.*, tc.arguments);
-        try sendBlockStop(allocator, stream, block_index.*);
-        block_index.* += 1;
+        try sendToolUseBlock(allocator, stream, block_index, tc, progress.owed(i));
     }
 }
 
@@ -2161,15 +1592,6 @@ fn emitAnthropicTextClosingThink(
 ) !void {
     if (thinking_block_open.*) try closeAnthropicBlock(allocator, stream, block_index, text_block_open, thinking_block_open);
     try emitAnthropicText(allocator, stream, block_index.*, text_block_open, text);
-}
-
-/// A thinking delta, led by the blank line that joins a later thought to an earlier one (`ThoughtJoin`).
-/// A thought after visible text gets its own block: a block once stopped takes no more deltas.
-fn emitAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u32, text_open: *bool, thinking_open: *bool, join: *think_tags.ThoughtJoin, delta: []const u8) !void {
-    if (delta.len == 0) return;
-    const sep = join.lead(delta);
-    if (sep.len > 0) try emitAnthropicThinkingAfterText(allocator, stream, index, text_open, thinking_open, sep);
-    try emitAnthropicThinkingAfterText(allocator, stream, index, text_open, thinking_open, delta);
 }
 
 /// A thought may follow visible text: the text block ends before the thinking block opens.
@@ -2986,42 +2408,66 @@ test "an Anthropic tools array with a non-object entry converts to a JSON array 
     try std.testing.expectEqualStrings("[{\"type\":\"function\",\"function\":{\"name\":\"f\",\"description\":\"\",\"parameters\":{\"type\":\"object\"}}}]", tools);
 }
 
+const write_file_tails = [_][]const u8{
+    "\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=write_file>\n<parameter=path>\nb.md\n</parameter>\n<parameter=content>\ny\n</parameter>\n</function>\n</tool_call>",
+    "</arg_value></tool_call><tool_call>write_file<arg_key>path</arg_key><arg_value>b.md</arg_value><arg_key>content</arg_key><arg_value>y</arg_value></tool_call></tool_calls:opensource>",
+    "</arg_value:opensource></tool_call:opensource><tool_call:opensource>write_file<arg_key:opensource>path</arg_key:opensource><arg_value:opensource>b.md</arg_value:opensource><arg_key:opensource>content</arg_key:opensource><arg_value:opensource>y</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+};
+
+const write_file_tools =
+    \\[{"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]
+;
+
+fn writeFileReplyStream() reply_stream.ReplyStream {
+    return reply_stream.ReplyStream.init(.{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .has_tools = true,
+        .tools_json = write_file_tools,
+        .tool_progress_policy = .{ .id_prefix = "toolu" },
+    });
+}
+
 test "tool stream: an Anthropic call that buffers for 23 s opens its tool_use block and sends an input_json_delta within every beat interval, never only a ping, in every dialect" {
-    for (tool_progress.write_file_heads) |head| {
+    comptime std.debug.assert(write_file_tails.len == tool_progress.write_file_heads.len);
+    for (tool_progress.write_file_heads, write_file_tails) |head, tail| {
         errdefer std.debug.print("head: {f}\n", .{std.zig.fmtString(head)});
-        try anthropicCallBuffers(head);
+        try anthropicCallBuffers(head, tail);
     }
 }
 
-fn anthropicCallBuffers(call_head: []const u8) !void {
+fn anthropicCallBuffers(call_head: []const u8, tail_and_second: []const u8) !void {
     const a = std.testing.allocator;
-    const head = try std.mem.concat(a, u8, &.{ "Writing it.\n", call_head });
-    defer a.free(head);
     var wire: http_conn.TestWire = undefined;
     try wire.init();
     defer wire.deinit();
-    var progress: tool_progress.Progress = .{};
-    defer progress.deinit(a);
-    const tools =
-        \\[{"type":"function","function":{"name":"write_file","description":"Write a file","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}]
-    ;
-    var buffered = std.ArrayList(u8).empty;
-    defer buffered.deinit(a);
+    var rs = writeFileReplyStream();
+    defer rs.deinit(a);
+    var sink = AnthropicSink{
+        .allocator = a,
+        .stream = &wire.conn,
+        .rs = &rs,
+    };
+
     // The preamble is a text block already open: the call is the next block.
-    var block_index: u32 = 0;
-    var text_open = true;
-    var thinking_open = false;
-    var tool_block: u32 = 0;
+    try sink.emitEvents(try rs.pushChunk(a, null, "Writing it.\n", false));
+    try std.testing.expect(sink.text_block_open);
+
     var since: i64 = 0;
     var worst: i64 = 0;
     for (0..230) |i| {
         wire.advance(100);
         since += 100;
-        try buffered.appendSlice(a, if (i == 0) head else "- item: pending review\n");
+        try sink.emitEvents(try rs.pushChunk(a, null, if (i == 0) call_head else "- item\n", false));
         if (!wire.conn.keepaliveDue()) continue;
         worst = @max(worst, since);
         since = 0;
-        try beatToolUse(a, &wire.conn, &progress, &tool_block, &block_index, &text_open, &thinking_open, buffered.items, .{ .reading = .text, .dialect = null }, tools);
+        const beat_evs = try rs.onKeepalive(a, std.testing.io, null);
+        if (beat_evs.len > 0) {
+            try sink.emitEvents(beat_evs);
+        } else {
+            try beatStreamKeepalive(&wire.conn, .anthropic_ping);
+        }
     }
     var buf: [8192]u8 = undefined;
     const raw = wire.read(&buf);
@@ -3034,24 +2480,171 @@ fn anthropicCallBuffers(call_head: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"name\":\"write_file\""));
     try std.testing.expectEqual(@as(usize, 3), std.mem.count(u8, raw, "\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\"}"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, raw, "\"type\":\"content_block_stop\""));
-    try std.testing.expectEqual(@as(u32, 1), tool_block);
+    try std.testing.expectEqual(@as(u32, 1), sink.tool_block);
 
     // The end completes that block with the whole input, and a second call is a block of its own.
-    const calls = [_]tool_schema.ParsedToolCall{
-        .{ .name = "write_file", .arguments = "{\"path\":\"report.md\",\"content\":\"x\"}" },
-        .{ .name = "write_file", .arguments = "{\"path\":\"b.md\",\"content\":\"y\"}" },
-    };
-    progress.settle(calls[0]);
-    try sendToolUseBlocks(a, &wire.conn, &progress, &block_index, &calls);
+    try sink.emitEvents(try rs.pushChunk(a, null, tail_and_second, false));
+    try sink.emitEvents(try rs.drainTail(a, null));
+    var gs = try rs.settleGated(a, null, null, "stop", null);
+    defer gs.deinit(a);
+    try sink.emitGatedSettlement(&gs);
+    try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
+
     const rest = wire.read(&buf);
+    try std.testing.expectEqualStrings("tool_calls", gs.finish_reason);
+    try std.testing.expect(rs.tool_stream.cut() == null);
+    const calls = gs.settled.?.reply.?.calls;
+    try std.testing.expectEqual(@as(usize, 2), calls.len);
+    const esc_args0 = try jsonEscape(a, calls[0].arguments);
+    defer a.free(esc_args0);
+    const expected_frag = try std.fmt.allocPrint(a, "\"index\":1,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{s}\"}}", .{esc_args0[1 .. esc_args0.len - 1]});
+    defer a.free(expected_frag);
+
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rest, "\"type\":\"tool_use\""));
-    try std.testing.expect(std.mem.indexOf(u8, rest, "\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"report.md\\\",\\\"content\\\":\\\"x\\\"}\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rest, expected_frag) != null);
     try std.testing.expect(std.mem.indexOf(u8, rest, "\"index\":2,\"content_block\":{\"type\":\"tool_use\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rest, "\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"b.md\\\",\\\"content\\\":\\\"y\\\"}\"}") != null);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, rest, "\"type\":\"content_block_stop\""));
-    try std.testing.expectEqual(@as(u32, 3), block_index);
+    try std.testing.expectEqual(@as(u32, 3), sink.block_index);
 }
 
-const unstreamedBudgetedReasoning = think_tags.unstreamedBudgetedReasoning;
+test "tool stream: AnthropicSink closes a cut tool_use block via endCutToolUse and keeps non-tool finish reason" {
+    const a = std.testing.allocator;
+    for (tool_progress.write_file_heads) |call_head| {
+        errdefer std.debug.print("head: {f}\n", .{std.zig.fmtString(call_head)});
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var rs = writeFileReplyStream();
+        defer rs.deinit(a);
+        var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
+
+        try sink.emitEvents(try rs.pushChunk(a, null, "Writing it.\n", false));
+        try sink.emitEvents(try rs.pushChunk(a, null, call_head, false));
+        try sink.emitEvents(try rs.pushChunk(a, null, "partial", false));
+        wire.advance(Conn.STREAM_KEEPALIVE_MS);
+        try sink.emitEvents(try rs.onKeepalive(a, std.testing.io, null));
+        try std.testing.expectEqual(@as(u32, 1), sink.tool_block);
+
+        try sink.emitEvents(try rs.drainTail(a, null));
+        var gs = try rs.settleGated(a, null, null, "length", null);
+        defer gs.deinit(a);
+        try sink.emitGatedSettlement(&gs);
+        try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
+
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        try std.testing.expect(gs.settled.?.reply == null);
+        try std.testing.expectEqualStrings("write_file", gs.settled.?.declined.?.name.?);
+        try std.testing.expect(rs.tool_stream.detached);
+        try std.testing.expectEqualStrings("write_file", rs.tool_stream.cut().?.name);
+        try std.testing.expectEqualStrings("max_tokens", anthropicStopReason(gs.finish_reason, null));
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}") != null);
+        try std.testing.expectEqual(@as(u32, 2), sink.block_index);
+    }
+}
+
+test "tool stream: AnthropicSink emits post-settlement gs.events without block-index collisions" {
+    const a = std.testing.allocator;
+    // Branch 1: opened call stays kept-open (`!detached`) and `gs.events` (post-call thought) ships between calls[0] and calls[1].
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var rs = writeFileReplyStream();
+        defer rs.deinit(a);
+        var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
+
+        try sink.emitEvents(try rs.pushChunk(a, null, tool_progress.write_file_heads[0], false));
+        wire.advance(Conn.STREAM_KEEPALIVE_MS);
+        try sink.emitEvents(try rs.onKeepalive(a, std.testing.io, null));
+        try sink.emitEvents(try rs.pushChunk(a, null, "x\n</parameter>\n</function>\n</tool_call>\n<think>verify</think>\n<tool_call>\n<function=write_file>\n<parameter=path>\nb.md\n</parameter>\n<parameter=content>\ny\n</parameter>\n</function>\n</tool_call>", false));
+        try sink.emitEvents(try rs.drainTail(a, null));
+
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        try std.testing.expect(rs.tool_stream.opened != null and !rs.tool_stream.detached);
+        try std.testing.expect(gs.events.len > 0);
+        try sink.emitGatedSettlement(&gs);
+        try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
+
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        const tool0_open = std.mem.indexOf(u8, raw, "\"index\":0,\"content_block\":{\"type\":\"tool_use\"").?;
+        const tool0_args = std.mem.indexOf(u8, raw, "\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"report.md\\\",\\\"content\\\":\\\"x\\\"}\"}").?;
+        const tool0_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":0}").?;
+        const think_open = std.mem.indexOf(u8, raw, "\"index\":1,\"content_block\":{\"type\":\"thinking\"").?;
+        const think_delta = std.mem.indexOf(u8, raw, "\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"verify\"}").?;
+        const think_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":1}").?;
+        const tool1_open = std.mem.indexOf(u8, raw, "\"index\":2,\"content_block\":{\"type\":\"tool_use\"").?;
+        const tool1_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":2}").?;
+        try std.testing.expect(tool0_open < tool0_args and tool0_args < tool0_stop and tool0_stop < think_open and think_open < think_delta and think_delta < think_stop and think_stop < tool1_open and tool1_open < tool1_stop);
+        try std.testing.expectEqual(@as(u32, 3), sink.block_index);
+    }
+
+    // Branch 2: `else` arm with `endCutToolUse` + post-settlement `gs.events` (repetition_loop drops tool reply after keepalive open).
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var rs = writeFileReplyStream();
+        defer rs.deinit(a);
+        var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
+
+        try sink.emitEvents(try rs.pushChunk(a, null, tool_progress.write_file_heads[0], false));
+        wire.advance(Conn.STREAM_KEEPALIVE_MS);
+        try sink.emitEvents(try rs.onKeepalive(a, std.testing.io, null));
+        try sink.emitEvents(try rs.pushChunk(a, null, "x\n</parameter>\n</function>\n</tool_call>\n<think>verify</think>", false));
+        try sink.emitEvents(try rs.drainTail(a, null));
+
+        var gs = try rs.settleGated(a, null, null, "length", "repetition_loop");
+        defer gs.deinit(a);
+        try std.testing.expect(rs.tool_stream.opened != null and rs.tool_stream.detached);
+        try std.testing.expect(gs.events.len > 0);
+        try sink.emitGatedSettlement(&gs);
+        try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
+
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        const tool0_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":0}").?;
+        const think_open = std.mem.indexOf(u8, raw, "\"index\":1,\"content_block\":{\"type\":\"thinking\"").?;
+        const think_delta = std.mem.indexOf(u8, raw, "\"index\":1,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"verify\"}").?;
+        const think_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":1}").?;
+        try std.testing.expect(tool0_stop < think_open and think_open < think_delta and think_delta < think_stop);
+        try std.testing.expectEqual(@as(u32, 2), sink.block_index);
+    }
+
+    // Branch 3: `else` arm without prior tool_beat — buffered preamble (`gs.events`) flushes ahead of whole tool_use block.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var rs = writeFileReplyStream();
+        defer rs.deinit(a);
+        var sink = AnthropicSink{ .allocator = a, .stream = &wire.conn, .rs = &rs };
+
+        try sink.emitEvents(try rs.pushChunk(a, null, "Sure <tool_call>\n<function=write_file>\n<parameter=path>\nb.md\n</parameter>\n<parameter=content>\ny\n</parameter>\n</function>\n</tool_call>", false));
+        try sink.emitEvents(try rs.drainTail(a, null));
+
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        try std.testing.expect(rs.tool_stream.opened == null);
+        try std.testing.expect(gs.events.len > 0);
+        try sink.emitGatedSettlement(&gs);
+        try closeAnthropicBlock(a, &wire.conn, &sink.block_index, &sink.text_block_open, &sink.thinking_block_open);
+
+        var buf: [8192]u8 = undefined;
+        const raw = wire.read(&buf);
+        const text_open = std.mem.indexOf(u8, raw, "\"index\":0,\"content_block\":{\"type\":\"text\"").?;
+        const text_delta = std.mem.indexOf(u8, raw, "\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Sure\"}").?;
+        const text_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":0}").?;
+        const tool_open = std.mem.indexOf(u8, raw, "\"index\":1,\"content_block\":{\"type\":\"tool_use\"").?;
+        const tool_stop = std.mem.indexOf(u8, raw, "{\"type\":\"content_block_stop\",\"index\":1}").?;
+        try std.testing.expect(text_open < text_delta and text_delta < text_stop and text_stop < tool_open and tool_open < tool_stop);
+        try std.testing.expectEqual(@as(u32, 2), sink.block_index);
+    }
+}
 
 test "anthropic SSE characterization: message_start, thinking, text, tool_use, message_delta, message_stop" {
     const a = std.testing.allocator;
@@ -3202,4 +2795,551 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
     try std.testing.expectEqualStrings("hi.", text_out.items);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"name\":\"get_time\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, raw, "\"stop_reason\":\"tool_use\"") != null);
+}
+
+test "anthropic stream flushes unstreamed preamble before tool_use blocks (Bug #1)" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "sure<tool_call>" });
+    defer deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const sure_call_id = tok.specialTokenId("sure<tool_call>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        tokens: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 8;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+    const call_tail = "{\"name\":\"get_time\",\"arguments\":{}}</tool_call>";
+    var seq = std.ArrayList(u32).empty;
+    defer seq.deinit(a);
+    try seq.appendSlice(a, &.{ 'O', 'k', ' ', sure_call_id });
+    for (call_tail) |b| try seq.append(a, b);
+
+    const prompt = [_]u32{ 'h', 'i' };
+    const eos = [_]u32{eos_id};
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{},
+        .tools_json = tools,
+        .tool_choice_instruction = null,
+        .enable_thinking = false,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = true,
+        .allow_parallel = true,
+        .tool_choice = .auto,
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    var driver = Driver{ .sch = &sch, .tokens = seq.items };
+    const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, false, -1, 8, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 202) catch |err| {
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        t.join();
+        return err;
+    };
+    driver.shutdown();
+    _ = std.c.close(sv[0]);
+    t.join();
+
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+    const raw = wire_buf.items;
+    errdefer std.debug.print("anthropic bug1 wire:\n{s}\n", .{raw});
+
+    var text_out = std.ArrayList(u8).empty;
+    defer text_out.deinit(a);
+    var text_deltas: usize = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
+        const p = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+        defer p.deinit();
+        if (p.value.object.get("delta")) |dv| if (dv == .object) {
+            if (dv.object.get("text")) |xv| if (xv == .string) {
+                try text_out.appendSlice(a, xv.string);
+                text_deltas += 1;
+            };
+        };
+    }
+    try std.testing.expectEqualStrings("Ok sure", text_out.items);
+    try std.testing.expect(text_deltas > 1);
+    const text_pos = std.mem.indexOf(u8, raw, "\"text\":\" sure\"").?;
+    const tool_pos = std.mem.indexOf(u8, raw, "\"type\":\"tool_use\"").?;
+    try std.testing.expect(text_pos < tool_pos);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"stop_reason\":\"tool_use\"") != null);
+}
+
+fn collectAnthropicSseDeltas(a: std.mem.Allocator, raw: []const u8) !struct { thinking: []u8, text: []u8, text_deltas: usize } {
+    var thinking = std.ArrayList(u8).empty;
+    errdefer thinking.deinit(a);
+    var text = std.ArrayList(u8).empty;
+    errdefer text.deinit(a);
+    var text_deltas: usize = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
+        const p = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+        defer p.deinit();
+        if (p.value.object.get("delta")) |dv| if (dv == .object) {
+            if (dv.object.get("thinking")) |tv| if (tv == .string) try thinking.appendSlice(a, tv.string);
+            if (dv.object.get("text")) |xv| if (xv == .string) {
+                try text.appendSlice(a, xv.string);
+                text_deltas += 1;
+            };
+        };
+    }
+    return .{
+        .thinking = try thinking.toOwnedSlice(a),
+        .text = try text.toOwnedSlice(a),
+        .text_deltas = text_deltas,
+    };
+}
+
+test "anthropic stream arms may_continue and single-counts metrics across continued thought (Bug #2)" {
+    const a = std.testing.allocator;
+    const metrics_mod = @import("metrics.zig");
+    const slot_outcome = @import("slot_outcome.zig");
+    const trunk_mod = @import("trunk.zig");
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "test-model";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    var m = metrics_mod.Metrics.init();
+    sch.metrics = &m;
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const eos = [_]u32{eos_id};
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    var xfm: trunk_mod.Trunk = undefined;
+    xfm.spec = .{};
+    var gen1: generate_mod.Generator = undefined;
+    gen1.xfm = &xfm;
+    gen1.prompt_ids_owned = &.{};
+    gen1.generated_ids = .empty;
+    gen1.drafter_on = false;
+    gen1.mtp = null;
+    gen1.dflash = null;
+    gen1.mtp_attempted = 0;
+    gen1.mtp_lookup_rounds = 0;
+    gen1.dflash_attempted = 0;
+    gen1.eos_token_ids = &eos;
+    gen1.stop_token = eos_id;
+    gen1.pending = null;
+
+    var first_slot_ref: ?*scheduler_mod.Slot = null;
+    defer if (first_slot_ref) |s| {
+        s.legacy_gen = null;
+    };
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        gen1: *generate_mod.Generator,
+        first_ref: *?*scheduler_mod.Slot,
+        think_tokens: []const u32,
+        saw_may_continue: bool = false,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const first = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            self.first_ref.* = first;
+            self.saw_may_continue = first.may_continue;
+            self.gen1.ctx = first.ctx;
+            self.gen1.ctx.arch_ctx = .{};
+            first.legacy_gen = self.gen1.*;
+            first.prompt_tokens = 10;
+            first.cached_tokens = 0;
+            first.completion_tokens = @intCast(self.think_tokens.len);
+            for (self.think_tokens) |t| first.pushToken(t);
+            slot_outcome.finishSlot(self.sch, first, "stop");
+
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            var second: ?*scheduler_mod.Slot = null;
+            while (second == null) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                for (self.sch.pending.items) |s| if (s != first) {
+                    second = s;
+                    break;
+                };
+                if (second == null) self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            self.sch.queue_mu.unlock(self.sch.io);
+            second.?.prompt_tokens = 15;
+            second.?.cached_tokens = 10;
+            second.?.completion_tokens = 2;
+            for ("42") |ch| second.?.pushToken(ch);
+            slot_outcome.finishSlot(self.sch, second.?, "stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    const think_seq = [_]u32{ open_id, 'h', 'm', 'm', close_id };
+    var driver = Driver{ .sch = &sch, .gen1 = &gen1, .first_ref = &first_slot_ref, .think_tokens = &think_seq };
+    const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    handleAnthropicStreaming(a, &conn, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 203) catch |err| {
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+        return err;
+    };
+    driver.shutdown();
+    _ = std.c.close(sv[0]);
+    th.join();
+
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+    const raw = wire_buf.items;
+    errdefer std.debug.print("anthropic bug2 wire:\n{s}\n", .{raw});
+
+    try std.testing.expect(driver.saw_may_continue);
+    try std.testing.expectEqual(@as(u64, 1), m.requests_success_total.load());
+    try std.testing.expectEqual(@as(u64, 7), m.generation_tokens_total.load());
+    const deltas = try collectAnthropicSseDeltas(a, raw);
+    defer a.free(deltas.thinking);
+    defer a.free(deltas.text);
+    try std.testing.expectEqualStrings("hmm", deltas.thinking);
+    try std.testing.expectEqualStrings("42", deltas.text);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"stop_details\":{\"type\":\"continued_after_thought\"") != null);
+
+    // Non-continued turn with may_continue=true holds at finishSlot and settles once via finalize.
+    const NoContDriver = struct {
+        sch: *scheduler_mod.Scheduler,
+        gen2: *generate_mod.Generator,
+        second_ref: *?*scheduler_mod.Slot,
+        tokens: []const u32,
+        saw_may_continue: bool = false,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            self.second_ref.* = slot;
+            self.saw_may_continue = slot.may_continue;
+            self.gen2.ctx = slot.ctx;
+            self.gen2.ctx.arch_ctx = .{};
+            slot.legacy_gen = self.gen2.*;
+            slot.prompt_tokens = 10;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot_outcome.finishSlot(self.sch, slot, "stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    var gen2 = gen1;
+    var second_slot_ref: ?*scheduler_mod.Slot = null;
+    defer if (second_slot_ref) |s| {
+        s.legacy_gen = null;
+    };
+    const normal_seq = [_]u32{ open_id, 'h', 'm', 'm', close_id, 'o', 'k' };
+    var sv2: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv2) == 0);
+    defer _ = std.c.close(sv2[1]);
+    var conn2: Conn = undefined;
+    Conn.init(&conn2, .{ .socket = .{ .handle = sv2[0], .address = undefined } }, std.testing.io);
+    var drv2 = NoContDriver{ .sch = &sch, .gen2 = &gen2, .second_ref = &second_slot_ref, .tokens = &normal_seq };
+    const th2 = try std.Thread.spawn(.{}, NoContDriver.run, .{&drv2});
+    handleAnthropicStreaming(a, &conn2, &lm, &tok, head_prompt, 64, .{}, &eos, &.{}, "m", false, null, false, true, -1, @intCast(head_prompt.len), false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 204) catch |err| {
+        drv2.shutdown();
+        _ = std.c.close(sv2[0]);
+        th2.join();
+        return err;
+    };
+    drv2.shutdown();
+    _ = std.c.close(sv2[0]);
+    th2.join();
+
+    var buf2: [4096]u8 = undefined;
+    const raw2 = readAllFromPair(sv2[1], &buf2);
+    try std.testing.expect(drv2.saw_may_continue);
+    try std.testing.expectEqual(@as(u64, 2), m.requests_success_total.load());
+    try std.testing.expectEqual(@as(u64, 14), m.generation_tokens_total.load());
+    const deltas2 = try collectAnthropicSseDeltas(a, raw2);
+    defer a.free(deltas2.thinking);
+    defer a.free(deltas2.text);
+    try std.testing.expectEqualStrings("hmm", deltas2.thinking);
+    try std.testing.expectEqualStrings("ok", deltas2.text);
+}
+
+test "anthropic stream emits zero empty thinking blocks on pre-delta budget exhaustion (Bug #4)" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        tokens: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 8;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const prompt = [_]u32{ 'h', 'i' };
+    const eos = [_]u32{eos_id};
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+    const Case = struct { has_tools: bool, budget: i32, seq: []const u32 };
+    const cases = [_]Case{
+        .{ .has_tools = false, .budget = 0, .seq = &.{ open_id, 'a', 'b', close_id, 'o', 'k' } },
+        .{ .has_tools = false, .budget = 1, .seq = &.{ open_id, ' ', 'a', close_id, 'o', 'k' } },
+        .{ .has_tools = true, .budget = 0, .seq = &.{ open_id, 'a', 'b', close_id, 'o', 'k' } },
+    };
+    for (cases, 0..) |c, idx| {
+        const thought: generation_stream.ThoughtResume = .{
+            .chat_config = &chat_cfg,
+            .messages = &.{},
+            .tools_json = if (c.has_tools) tools else null,
+            .tool_choice_instruction = null,
+            .enable_thinking = true,
+            .effort = null,
+            .stops = &.{},
+            .has_tools = c.has_tools,
+            .allow_parallel = true,
+            .tool_choice = .auto,
+        };
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        var driver = Driver{ .sch = &sch, .tokens = c.seq };
+        const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", c.has_tools, if (c.has_tools) tools else null, true, true, c.budget, 8, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, @intCast(204 + idx)) catch |err| {
+            driver.shutdown();
+            _ = std.c.close(sv[0]);
+            th.join();
+            return err;
+        };
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+
+        var wire_buf = std.ArrayList(u8).empty;
+        defer wire_buf.deinit(a);
+        var tmp: [2048]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &tmp, tmp.len);
+            if (n <= 0) break;
+            try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+        }
+        const raw = wire_buf.items;
+        errdefer std.debug.print("anthropic bug4 case {d} wire:\n{s}\n", .{ idx, raw });
+
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"thinking\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"signature_delta\"") == null);
+        try std.testing.expect(std.mem.indexOf(u8, raw, "\"index\":0,\"content_block\":{\"type\":\"text\"") != null);
+        const deltas = try collectAnthropicSseDeltas(a, raw);
+        defer a.free(deltas.thinking);
+        defer a.free(deltas.text);
+        try std.testing.expectEqualStrings("", deltas.thinking);
+        try std.testing.expectEqualStrings("ok", deltas.text);
+    }
 }
