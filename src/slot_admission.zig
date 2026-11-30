@@ -1300,22 +1300,12 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
     var prompt = [_]u32{1};
     var slots: [2]Slot = undefined;
     for (&slots, 0..) |*s, i| {
-        s.model = &model;
+        s.* = Slot.initForTest(std.testing.io, a, &model);
         s.full_prompt = prompt[0..];
         s.max_tokens = 1;
         s.cache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = trunk.KVQuantConfig.dense };
-        s.request = null;
-        s.vision_embeddings = null;
-        s.deferred_media = null;
-        s.enable_mtp = false;
-        s.enable_drafter = false;
-        s.dflash = null;
-        s.legacy_gen = null;
         s.memory_hold_logged = true;
         s.queue_logged = true;
-        s.cancelled = std.atomic.Value(bool).init(false);
-        s.finished = false;
-        s.error_code = null;
         s.growth_commit = 0;
         s.admitted_held = 0;
         s.restored_entry = 0;
