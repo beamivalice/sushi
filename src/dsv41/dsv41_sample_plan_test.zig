@@ -4,14 +4,19 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
+const plan = @import("../tensor/plan/plan_api.zig");
 const contract = @import("../cooler_contract_test.zig");
 const sampler = @import("../sampler.zig");
+const scheduler = @import("../scheduler.zig");
+const generate = @import("../generate.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const dsv41_store = @import("dsv41_store.zig");
 const dsv41_contract = @import("dsv41_contract.zig");
 const dsv41_plan = @import("dsv41_plan.zig");
+const dsv41_dspark = @import("dsv41_dspark.zig");
+const dsv41_sched = @import("dsv41_sched.zig");
 const sample_plan = @import("dsv41_sample_plan.zig");
 const exl3 = @import("sushi_exl3");
 
@@ -170,4 +175,234 @@ test "dsv41 sample plan: forced tokens write in place under closed pool asking n
         try testing.expectEqual(id, (try mlx.hostResult(u32, t, 1))[0]);
     }
     try testing.expectEqual(before, core.stats().closed_asks);
+}
+
+fn sliceLogitsView(m: *dsv41_model.Model, row_off: usize, rows: usize) !mlx.mlx_array {
+    const s = dsv41_model.stateStream(m);
+    const vocab: c_int = @intCast(m.cfg.vocab);
+    var head = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head);
+    try mlx.check(mlx.mlx_slice(
+        &head,
+        m.logits_fixed[0].?,
+        &[_]c_int{ @intCast(row_off), 0 },
+        2,
+        &[_]c_int{ @intCast(row_off + rows), vocab },
+        2,
+        &[_]c_int{ 1, 1 },
+        2,
+        s,
+    ));
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_reshape(&view, head, &[_]c_int{ 1, @intCast(rows), vocab }, 3, s));
+    return view;
+}
+
+test "dsv41 sample plan: multi-slot batched verdicts run as ONE narrow execution with zero PlanEscape, clean canaries, and greedy/seeded parity (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const joined = m.servedJoinedRows();
+    if (joined < 4) return error.SkipZigTest;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 64);
+
+    const s = dsv41_model.stateStream(m);
+    const suppress = try sampler.buildSuppressMask(&.{ 5, 9 }, 0, m.cfg.vocab, s);
+    defer _ = mlx.mlx_array_free(suppress);
+
+    const p = try dsv41_plan.record(m, a, reach, @min(24, reach), joined);
+    m.plans = p;
+    try sample_plan.record(m, p, .{ .suppress = suppress });
+    try dsv41_plan.makeArena(m, p);
+
+    const st = &p.sample;
+    try testing.expect(st.planned);
+    try testing.expect(st.rows_max >= joined);
+    try fillLogits(a, m);
+
+    const Case = struct {
+        cuts: [cfg_mod.ring_slack]usize,
+        n: usize,
+    };
+    var cases: [2]Case = undefined;
+    var n_cases: usize = 0;
+
+    // Case 0: max verifying slots (joined / 2 slots x 2 rows = 8 slots on 16-row GPU).
+    const n_max = joined / 2;
+    @memset(cases[0].cuts[0..n_max], 2);
+    cases[0].n = n_max;
+    n_cases = 1;
+
+    // Case 1: strictly ascending widths [2, 3, 4, ...] up to v_max.
+    const v_max = @min(@as(usize, m.cfg.dspark.block) + 1, @min(joined, @as(usize, @intCast(@max(m.logits_rows, 0)))));
+    const n_asc = sample_plan.fillAscendingCuts(joined, v_max, &cases[1].cuts);
+    if (n_asc >= 2) {
+        cases[1].n = n_asc;
+        n_cases = 2;
+    } else if (v_max > 2 and 2 + v_max <= joined) {
+        cases[1].cuts[0] = 2;
+        cases[1].cuts[1] = v_max;
+        cases[1].n = 2;
+        n_cases = 2;
+    }
+
+    var ids_buf: [cfg_mod.ring_slack]u32 = undefined;
+    for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
+
+    for (cases[0..n_cases]) |cs| {
+        var views: [cfg_mod.ring_slack]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (views[0..cs.n]) |v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v);
+        };
+        var slots: [cfg_mod.ring_slack]scheduler.Slot = undefined;
+        var batch: [cfg_mod.ring_slack]*scheduler.Slot = undefined;
+        var segs: [cfg_mod.ring_slack]dsv41_model.Seg = undefined;
+        var verify_idx: [cfg_mod.ring_slack]usize = undefined;
+        var row_off: usize = 0;
+        for (cs.cuts[0..cs.n], 0..) |cut, si| {
+            views[si] = try sliceLogitsView(m, row_off, cut);
+            row_off = (row_off + cut) % @as(usize, @intCast(m.logits_rows));
+            slots[si] = scheduler.Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+            var g: generate.Generator = undefined;
+            g.xfm = pack.loaded.xfm;
+            g.generated_ids = .empty;
+            g.sampling = if (si % 2 == 0)
+                .{ .temperature = 0.0, .suppress_mask = suppress, .draw_root = 100 + si }
+            else
+                .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .min_p = 0.05, .seed = 7, .suppress_mask = suppress, .draw_root = 200 + si };
+            slots[si].legacy_gen = g;
+            batch[si] = &slots[si];
+            segs[si] = .{ .request = undefined, .ids = ids_buf[0..cut] };
+            verify_idx[si] = si;
+        }
+
+        // Reference pool verdicts.
+        var want: [cfg_mod.ring_slack]dsv41_dspark.Verdict = undefined;
+        for (0..cs.n) |si| {
+            want[si] = try dsv41_dspark.verdictOf(dsv41_dspark.verdictInFor(&slots[si].legacy_gen.?, views[si], segs[si].ids, null));
+        }
+
+        // Planned batched verdicts: ONE narrow execution, zero wide fallbacks, zero pool asks, clean canaries.
+        const pool_was = core.poolGate();
+        try core.closePool(.census);
+        defer core.closePool(pool_was) catch {};
+        core.arena_check.byte = 0xFF;
+        defer core.arena_check.byte = null;
+        const hits = core.arena_check.hits;
+        const before = core.stats();
+
+        var got: [cfg_mod.ring_slack]dsv41_dspark.Verdict = undefined;
+        var accepteds: [cfg_mod.ring_slack]usize = undefined;
+        try dsv41_sched.evalGroupVerdicts(
+            pack.loaded.xfm,
+            batch[0..cs.n],
+            views[0..cs.n],
+            segs[0..cs.n],
+            verify_idx[0..cs.n],
+            true,
+            got[0..cs.n],
+            accepteds[0..cs.n],
+        );
+
+        const after = core.stats();
+        try testing.expect(!plan.arenaActive());
+        try testing.expectEqual(@as(u64, 1), after.executions - before.executions);
+        try testing.expectEqual(before.wide_executions, after.wide_executions);
+        try testing.expectEqual(before.closed_asks, after.closed_asks);
+        try testing.expectEqual(before.asks, after.asks);
+        try testing.expectEqual(hits, core.arena_check.hits);
+        for (0..cs.n) |si| {
+            try testing.expectEqual(want[si], got[si]);
+            try testing.expectEqual(@as(usize, want[si].accepted), accepteds[si]);
+        }
+    }
+}
+
+test "dsv41 sample plan: batched verdict error before run.end cleans LazyVerdict and aborts narrow arena cleanly (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    const joined = m.servedJoinedRows();
+    if (joined < 4) return error.SkipZigTest;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 64);
+
+    const s = dsv41_model.stateStream(m);
+    const suppress = try sampler.buildSuppressMask(&.{ 5, 9 }, 0, m.cfg.vocab, s);
+    defer _ = mlx.mlx_array_free(suppress);
+
+    const p = try dsv41_plan.record(m, a, reach, @min(24, reach), joined);
+    m.plans = p;
+    try sample_plan.record(m, p, .{ .suppress = suppress });
+    try dsv41_plan.makeArena(m, p);
+    try fillLogits(a, m);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.census);
+    defer core.closePool(pool_was) catch {};
+    core.arena_check.byte = 0xFF;
+    defer core.arena_check.byte = null;
+    const hits = core.arena_check.hits;
+
+    var views: [3]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (&views) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    var slots: [3]scheduler.Slot = undefined;
+    var batch: [3]*scheduler.Slot = undefined;
+    var segs: [3]dsv41_model.Seg = undefined;
+    const verify_idx = [_]usize{ 0, 1, 2 };
+    const ids = [_]u32{ 1, 2 };
+    for (0..3) |si| {
+        // Slot 2 has only 1 logits row for 2 draft+t1 ids so verdictBegin fails with MtpVerifyBlockShape
+        // after slots 0 and 1 already allocated LazyVerdict on the narrow arena.
+        views[si] = try sliceLogitsView(m, si * 2, if (si == 2) 1 else 2);
+        slots[si] = scheduler.Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+        var g: generate.Generator = undefined;
+        g.xfm = pack.loaded.xfm;
+        g.generated_ids = .empty;
+        g.sampling = switch (si) {
+            0 => .{ .temperature = 0.0, .suppress_mask = suppress, .draw_root = 10 },
+            1 => .{ .temperature = 0.8, .top_p = 0.95, .seed = 7, .suppress_mask = suppress, .draw_root = 20 },
+            else => .{ .temperature = 0.8, .top_p = 0.95, .suppress_mask = suppress, .draw_root = 30 },
+        };
+        slots[si].legacy_gen = g;
+        batch[si] = &slots[si];
+        segs[si] = .{ .request = undefined, .ids = &ids };
+    }
+
+    var verdicts: [3]dsv41_dspark.Verdict = undefined;
+    var accepteds: [3]usize = undefined;
+    try testing.expectError(
+        error.MtpVerifyBlockShape,
+        dsv41_sched.evalGroupVerdicts(pack.loaded.xfm, &batch, &views, &segs, &verify_idx, true, &verdicts, &accepteds),
+    );
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
+
+    // Fix slot 2 and verify the narrow arena recovers with zero PlanEscape on the next planned batched execution.
+    _ = mlx.mlx_array_free(views[2]);
+    views[2] = try sliceLogitsView(m, 4, 2);
+    try dsv41_sched.evalGroupVerdicts(pack.loaded.xfm, &batch, &views, &segs, &verify_idx, true, &verdicts, &accepteds);
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
+
+    // Also verify explicit sample_plan.begin -> LazyVerdict.deinit() -> sample_plan.fail() cleanup before end().
+    try testing.expect(try sample_plan.begin(m, .{ .entry = .verdict, .rows = 4, .suppress = true, .greedy = false }));
+    var lv = try dsv41_dspark.verdictBegin(dsv41_dspark.verdictInFor(&slots[1].legacy_gen.?, views[1], segs[1].ids, null));
+    lv.deinit();
+    sample_plan.fail(m);
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
+
+    try testing.expect(try sample_plan.begin(m, .{ .entry = .verdict, .rows = 2, .suppress = true, .greedy = true }));
+    try sample_plan.end(m);
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
 }

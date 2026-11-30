@@ -234,8 +234,7 @@ fn ticksAfterDeepSeek(qsv: *Served, dsv: *Served, qids: []const u32, dids: []con
     var made: usize = 0;
     defer {
         for (slots[0..made]) |slot| sch.complete(slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     sch.queue_cap = 3;
     for (lens) |n| {
@@ -321,8 +320,7 @@ fn dsparkCompanyWith(ld: *Load, dir: []const u8, prompts: []const []const u32, m
     var slots: [3]?*scheduler.Slot = .{ null, null, null };
     defer {
         for (slots) |s| if (s) |x| sch.complete(x);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     const head = @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null);
     for (prompts, max, samplings, mtp_on, 0..) |p, m, sampling, drafter_on, i| {
@@ -556,8 +554,7 @@ pub const Group = struct {
         errdefer out.deinit();
         defer {
             for (slots[0..made]) |slot| sch.complete(slot);
-            for (sch.cleanup_queue.items) |s| s.deinit();
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.deinitCleanupQueueForTest();
         }
         var tick: u32 = 0;
         while (true) : (tick += 1) {
@@ -735,8 +732,7 @@ test "cooler contract: a served Hy4 STQ request with DFly2 says its serial token
             const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = sp, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = true, .mtp = head });
             defer {
                 sch.complete(slot);
-                for (sch.cleanup_queue.items) |s| s.deinit();
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.deinitCleanupQueueForTest();
             }
             _ = sch.pending.orderedRemove(0);
             try scheduler.runPrefill(sch, slot);
@@ -786,4 +782,528 @@ test "cooler contract: a served Hy4 STQ request with DFly2 says its serial token
             }
         }
     }.run);
+}
+
+test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to a co-resident Qwen4 during both prefill and decode fill waits with bit-identical tokens, zero PlanEscape, and exact timing isolation" {
+    const registry = @import("arch/registry.zig");
+    if (comptime !@hasField(registry.Tag, "hy4flash") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const hy4_dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    const qwen_dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+
+    contract.unloadHeldOnLedger();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const scheduler = @import("scheduler.zig");
+    const registry_mod = @import("model_registry.zig");
+    const Tokenizer = @import("tokenizer.zig").Tokenizer;
+    const expert_io = @import("expert_io.zig");
+    const Hy4C = registry.Mod(.hy4flash).cooler_contract;
+    const QwenC = registry.Mod(.qwen4).cooler_contract;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+
+    const hy4_ids = try Hy4C.prompt(a, hy4_dir);
+    defer a.free(hy4_ids);
+    const qwen_ids = try QwenC.prompt(a, qwen_dir);
+    defer a.free(qwen_ids);
+
+    // 1. Load streamed Hy4 (1 slot/layer so every prefill chunk and every decode step streams from SSD)
+    //    alongside resident Qwen4, each with its own disjoint NarrowArena and budgeted ledger.
+    var hy4: Load = undefined;
+    try hy4.prepare(Hy4C, hy4_dir, true);
+    hy4.config.expert_cache_bytes = 200_000;
+    hy4.config.expert_memory_budget_tenths = 20;
+    try hy4.loadServed(hy4_dir);
+    defer _ = hy4.close();
+
+    var qwen: Load = undefined;
+    try qwen.prepare(QwenC, qwen_dir, true);
+    qwen.config.expert_memory_budget_tenths = 20;
+    qwen.config.max_concurrent = 2;
+    try qwen.loadServed(qwen_dir);
+    defer _ = qwen.close();
+
+    const hy4_eng = hy4.xfm.expert_stream orelse return error.TestExpectedExpertStream;
+    try testing.expect(!hy4_eng.allResident());
+    if (qwen.xfm.expert_stream) |qe| try testing.expect(qe.allResident());
+    const hy4_narrow = hy4.xfm.arch_state.hy4flash.model.?.plans.?.host.narrowBytes();
+    const qwen_narrow = qwen.xfm.arch_state.qwen4.plans.?.host.narrowBytes();
+    try testing.expectEqual(hy4_narrow + qwen_narrow, mlx.engine.narrowArenaTotal());
+
+    // 2. Capture solo greedy baselines for Hy4 and Qwen4 prompts (Phase A batched pair + Phase B decode partner).
+    const hy4_prompt = hy4_ids[0..@min(hy4_ids.len, 32)];
+    const qwen_prompt_a = qwen_ids[0..@min(qwen_ids.len, 16)];
+    const qwen_prompt_b = qwen_ids[0..@min(qwen_ids.len, 22)];
+    const qwen_prompt_c = qwen_ids[0..@min(qwen_ids.len, 18)];
+    const hy4_max: u32 = 8;
+    const qwen_max_a: u32 = 12;
+    const qwen_max_b: u32 = 20;
+    const qwen_max_c: u32 = 24;
+
+    var hy4_want = try greedy(&hy4, hy4_prompt, hy4_max);
+    defer hy4_want.deinit(a);
+    var qwen_want_a = try greedy(&qwen, qwen_prompt_a, qwen_max_a);
+    defer qwen_want_a.deinit(a);
+    var qwen_want_b = try greedy(&qwen, qwen_prompt_b, qwen_max_b);
+    defer qwen_want_b.deinit(a);
+    var qwen_want_c = try greedy(&qwen, qwen_prompt_c, qwen_max_c);
+    defer qwen_want_c.deinit(a);
+
+    // 3. Wire a single Scheduler serving both co-resident models.
+    const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const hy4_entry = try reg.registerStub("hy4-streamed", hy4_dir, 1);
+    const qwen_entry = try reg.registerStub("qwen-resident", qwen_dir, 1);
+    var hy4_tok = Tokenizer.initEmpty(a);
+    defer hy4_tok.deinit();
+    var qwen_tok = Tokenizer.initEmpty(a);
+    defer qwen_tok.deinit();
+    hy4_entry.config = &hy4.config;
+    hy4_entry.handle = hy4.h;
+    hy4_entry.tokenizer = &hy4_tok;
+    qwen_entry.config = &qwen.config;
+    qwen_entry.handle = qwen.h;
+    qwen_entry.tokenizer = &qwen_tok;
+    defer {
+        hy4_entry.config = null;
+        hy4_entry.handle = null;
+        hy4_entry.tokenizer = null;
+        qwen_entry.config = null;
+        qwen_entry.handle = null;
+        qwen_entry.tokenizer = null;
+    }
+
+    var sch = scheduler.submitTestScheduler(a, 4);
+    sch.kv_quant = null;
+    sch.metrics = null;
+    sch.inflight_prefill_tokens = .init(0);
+    sch.inflight_prefill_expected = .init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    sch.live_session_count = 0;
+    sch.registry = reg;
+    sch.digest_mu = .init;
+    sch.tiers_declined = .init(0);
+    sch.force_batched = false;
+    defer {
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+        sch.cleanup_queue.deinit(a);
+    }
+
+    var loop: scheduler.LoopState = .{};
+    defer loop.active.deinit(a);
+
+    var slots: [4]?*scheduler.Slot = .{ null, null, null, null };
+    defer {
+        scheduler.endPrefilling(&sch);
+        for (slots) |s| if (s) |x| sch.complete(x);
+        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+
+    var phase: []const u8 = "init";
+    errdefer std.debug.print("hosted yield e2e failed at phase={s}: hy4={s}/{?s} qa={s}/{?s} qb={s}/{?s} qc={s}/{?s} eng_ticks={d} sch_ticks={d} fill_bytes={d} fill_ns={d}\n", .{
+        phase,
+        if (slots[2]) |s| @tagName(s.state) else "none",
+        if (slots[2]) |s| s.error_code else null,
+        if (slots[0]) |s| @tagName(s.state) else "none",
+        if (slots[0]) |s| s.error_code else null,
+        if (slots[1]) |s| @tagName(s.state) else "none",
+        if (slots[1]) |s| s.error_code else null,
+        if (slots[3]) |s| @tagName(s.state) else "none",
+        if (slots[3]) |s| s.error_code else null,
+        hy4_eng.hosted_ticks_total.load(.acquire),
+        sch.hosted_ticks_total,
+        hy4_eng.fill_bytes_total,
+        hy4_eng.fill_ns_total,
+    });
+
+    // Hold job 0 briefly while hosted ticks are below `target_ticks` so tiny-fixture SSD reads
+    // deterministically stay in flight long enough for hosted Qwen4 ticks on both prefill and decode.
+    const Hold = struct {
+        var eng: ?*@import("expert_stream.zig").Engine = null;
+        var target_ticks: std.atomic.Value(u64) = .init(0);
+
+        fn jobHook(_: *expert_io.FillPool, idx: usize) void {
+            if (idx != 0) return;
+            const e = eng orelse return;
+            const goal = target_ticks.load(.acquire);
+            if (goal == 0) return;
+            var spins: usize = 0;
+            while (e.hosted_ticks_total.load(.acquire) < goal and spins < 400) : (spins += 1) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    };
+    Hold.eng = hy4_eng;
+    Hold.target_ticks.store(0, .release);
+    hy4_eng.io_pool.?.job_hook = Hold.jobHook;
+    defer {
+        hy4_eng.io_pool.?.job_hook = null;
+        Hold.eng = null;
+    }
+
+    // 4. Prefill both Qwen4 requests so two concurrent Qwen4 slots are actively decoding.
+    phase = "qwen_prefill";
+    const qwen_slot_a = try sch.submit(.{
+        .model = qwen_entry,
+        .prompt_ids = qwen_prompt_a,
+        .sampling = .{ .temperature = 0.0 },
+        .eos_token_ids = &.{},
+        .max_tokens = qwen_max_a,
+        .enable_mtp = false,
+    });
+    slots[0] = qwen_slot_a;
+    var guard_iters: usize = 0;
+    while (qwen_slot_a.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
+        _ = scheduler.admitPending(&sch);
+        if (!scheduler.loopUnit(&sch, &loop)) break;
+    }
+    loop.share = .{};
+    const qwen_slot_b = try sch.submit(.{
+        .model = qwen_entry,
+        .prompt_ids = qwen_prompt_b,
+        .sampling = .{ .temperature = 0.0 },
+        .eos_token_ids = &.{},
+        .max_tokens = qwen_max_b,
+        .enable_mtp = false,
+    });
+    slots[1] = qwen_slot_b;
+    guard_iters = 0;
+    while (qwen_slot_b.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
+        _ = scheduler.admitPending(&sch);
+        if (!scheduler.loopUnit(&sch, &loop)) break;
+    }
+    loop.share = .{};
+    try testing.expect(qwen_slot_a.state == .decoding);
+    try testing.expect(qwen_slot_b.state == .decoding);
+    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_a.error_code);
+    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_b.error_code);
+
+    // 5. Submit streamed Hy4 request and run Phase A (prefill fill-wait hosted yield) and
+    //    Phase B (decode fill-wait hosted yield) while Qwen4 decodes concurrently.
+    const late_before = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    hy4_eng.hosted_ticks_total.store(0, .release);
+    hy4_eng.hosted_ns_total = 0;
+    sch.hosted_ticks_total = 0;
+    sch.hosted_ns_total = 0;
+
+    const hy4_slot = try sch.submit(.{
+        .model = hy4_entry,
+        .prompt_ids = hy4_prompt,
+        .sampling = .{ .temperature = 0.0 },
+        .eos_token_ids = &.{},
+        .max_tokens = hy4_max,
+        .enable_mtp = false,
+    });
+    slots[2] = hy4_slot;
+
+    // Phase A: require >= 2 hosted Qwen4 ticks during Hy4's wide prefill fill wait.
+    phase = "hy4_prefill";
+    Hold.target_ticks.store(2, .release);
+    guard_iters = 0;
+    while (hy4_slot.state != .decoding and hy4_slot.error_code == null and guard_iters < 512) : (guard_iters += 1) {
+        _ = scheduler.admitPending(&sch);
+        if (!scheduler.loopUnit(&sch, &loop)) break;
+    }
+    try testing.expectEqual(@as(?[]const u8, null), hy4_slot.error_code);
+    try testing.expect(hy4_slot.state == .decoding);
+    const prefill_hosted_ticks = hy4_eng.hosted_ticks_total.load(.acquire);
+    const prefill_hosted_ns = hy4_eng.hosted_ns_total;
+    try testing.expect(prefill_hosted_ticks >= 2);
+    try testing.expect(prefill_hosted_ns > 0);
+    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_a.error_code);
+    try testing.expectEqual(@as(?[]const u8, null), qwen_slot_b.error_code);
+
+    // Snapshot and reclaim any Phase A Qwen4 slots that already finished inside Hy4's prefill fill wait,
+    // then prefill a fresh Qwen4 slot `qwen_slot_c` so Phase B deterministically exercises decode fill-wait
+    // hosting while Hy4 is suspended inside Hy4's own NarrowArena.
+    Hold.target_ticks.store(0, .release);
+    var qwen_a_verified = false;
+    var qwen_b_verified = false;
+    var qwen_a_ns: u64 = 0;
+    var qwen_b_ns: u64 = 0;
+    if (qwen_slot_a.finished) {
+        try testing.expectEqualSlices(u32, qwen_want_a.items, qwen_slot_a.legacy_gen.?.generated_ids.items);
+        qwen_a_ns = qwen_slot_a.decode_ns;
+        qwen_a_verified = true;
+        sch.complete(qwen_slot_a);
+        slots[0] = null;
+        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+    if (qwen_slot_b.finished) {
+        try testing.expectEqualSlices(u32, qwen_want_b.items, qwen_slot_b.legacy_gen.?.generated_ids.items);
+        qwen_b_ns = qwen_slot_b.decode_ns;
+        qwen_b_verified = true;
+        sch.complete(qwen_slot_b);
+        slots[1] = null;
+        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+
+    var qwen_slot_c: ?*scheduler.Slot = null;
+    if (slots[0] == null or slots[1] == null) {
+        loop.share = .{};
+        const qc = try sch.submit(.{
+            .model = qwen_entry,
+            .prompt_ids = qwen_prompt_c,
+            .sampling = .{ .temperature = 0.0 },
+            .eos_token_ids = &.{},
+            .max_tokens = qwen_max_c,
+            .enable_mtp = false,
+        });
+        slots[3] = qc;
+        qwen_slot_c = qc;
+        guard_iters = 0;
+        while (qc.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
+            _ = scheduler.admitPending(&sch);
+            if (!scheduler.loopUnit(&sch, &loop)) break;
+        }
+        try testing.expect(qc.state == .decoding);
+        try testing.expectEqual(@as(?[]const u8, null), qc.error_code);
+    }
+
+    // Phase B: require >= 2 MORE hosted Qwen4 ticks during Hy4's narrow decode fill wait!
+    phase = "hy4_decode";
+    const ticks_before_decode = hy4_eng.hosted_ticks_total.load(.acquire);
+    Hold.target_ticks.store(ticks_before_decode + 2, .release);
+    guard_iters = 0;
+    while ((hy4_slot.joinsTick() or
+        (slots[0] != null and slots[0].?.joinsTick()) or
+        (slots[1] != null and slots[1].?.joinsTick()) or
+        (qwen_slot_c != null and qwen_slot_c.?.joinsTick())) and guard_iters < 4096) : (guard_iters += 1)
+    {
+        if (!scheduler.loopUnit(&sch, &loop)) break;
+    }
+    Hold.target_ticks.store(0, .release);
+
+    const decode_hosted_ticks = hy4_eng.hosted_ticks_total.load(.acquire) - ticks_before_decode;
+    try testing.expect(decode_hosted_ticks >= 2);
+    try testing.expectEqual(@as(?[]const u8, null), hy4_slot.error_code);
+    try testing.expect(hy4_slot.finished);
+    if (slots[0]) |qa| {
+        try testing.expectEqual(@as(?[]const u8, null), qa.error_code);
+        try testing.expect(qa.finished);
+        qwen_a_ns = qa.decode_ns;
+    }
+    if (slots[1]) |qb| {
+        try testing.expectEqual(@as(?[]const u8, null), qb.error_code);
+        try testing.expect(qb.finished);
+        qwen_b_ns = qb.decode_ns;
+    }
+    if (qwen_slot_c) |qc| {
+        try testing.expectEqual(@as(?[]const u8, null), qc.error_code);
+        try testing.expect(qc.finished);
+    }
+    try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+
+    // 6. Bit-identical token parity across all requests, zero late pipelines, and exact timing isolation!
+    phase = "verify";
+    try testing.expectEqualSlices(u32, hy4_want.items, hy4_slot.legacy_gen.?.generated_ids.items);
+    if (!qwen_a_verified) try testing.expectEqualSlices(u32, qwen_want_a.items, qwen_slot_a.legacy_gen.?.generated_ids.items);
+    if (!qwen_b_verified) try testing.expectEqualSlices(u32, qwen_want_b.items, qwen_slot_b.legacy_gen.?.generated_ids.items);
+    if (qwen_slot_c) |qc| try testing.expectEqualSlices(u32, qwen_want_c.items, qc.legacy_gen.?.generated_ids.items);
+    try testing.expectEqual(late_before, mlx.engine.latePipelines());
+    try testing.expectEqual(hy4_eng.hosted_ticks_total.load(.acquire), sch.hosted_ticks_total);
+    try testing.expectEqual(hy4_eng.hosted_ns_total, sch.hosted_ns_total);
+    const qwen_c_ns: u64 = if (qwen_slot_c) |qc| qc.decode_ns else 0;
+    try testing.expect(qwen_a_ns + qwen_b_ns + qwen_c_ns >= sch.hosted_ns_total);
+    try testing.expect(hy4_eng.fill_ns_total > 0);
+}
+
+test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait hosting armed beside a co-resident Qwen4 with bit-identical tokens and zero PlanEscape" {
+    const registry = @import("arch/registry.zig");
+    if (comptime !@hasField(registry.Tag, "dsv41") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const ds_dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const qwen_dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+
+    contract.unloadHeldOnLedger();
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const scheduler = @import("scheduler.zig");
+    const registry_mod = @import("model_registry.zig");
+    const Tokenizer = @import("tokenizer.zig").Tokenizer;
+    const expert_io = @import("expert_io.zig");
+    const DsC = registry.Mod(.dsv41).cooler_contract;
+    const QwenC = registry.Mod(.qwen4).cooler_contract;
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+
+    const ds_ids = try DsC.prompt(a, ds_dir);
+    defer a.free(ds_ids);
+    const qwen_ids = try QwenC.prompt(a, qwen_dir);
+    defer a.free(qwen_ids);
+
+    // Resident Qwen4 beside streamed DeepSeek-V4.1, each with its own NarrowArena and budgeted ledger.
+    var qwen: Load = undefined;
+    try qwen.prepare(QwenC, qwen_dir, true);
+    qwen.config.expert_memory_budget_tenths = 20;
+    try qwen.loadServed(qwen_dir);
+    defer _ = qwen.close();
+
+    var ds: Load = undefined;
+    try ds.prepare(DsC, ds_dir, true);
+    ds.config.expert_resident = false;
+    ds.config.expert_cache_bytes = 1_179_648;
+    ds.config.expert_memory_budget_tenths = 20;
+    try ds.loadServed(ds_dir);
+    defer _ = ds.close();
+
+    const ds_eng = ds.xfm.expert_stream orelse return error.TestExpectedExpertStream;
+    try testing.expect(!ds_eng.allResident());
+
+    const ds_prompt = ds_ids[0..@min(ds_ids.len, 24)];
+    const qwen_prompt = qwen_ids[0..@min(qwen_ids.len, 16)];
+    const ds_max: u32 = 6;
+    const qwen_max: u32 = 20;
+
+    var ds_want = try greedy(&ds, ds_prompt, ds_max);
+    defer ds_want.deinit(a);
+    var qwen_want = try greedy(&qwen, qwen_prompt, qwen_max);
+    defer qwen_want.deinit(a);
+
+    const reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
+    defer reg.deinit();
+    const ds_entry = try reg.registerStub("dsv41-streamed", ds_dir, 1);
+    const qwen_entry = try reg.registerStub("qwen-resident", qwen_dir, 1);
+    var ds_tok = Tokenizer.initEmpty(a);
+    defer ds_tok.deinit();
+    var qwen_tok = Tokenizer.initEmpty(a);
+    defer qwen_tok.deinit();
+    ds_entry.config = &ds.config;
+    ds_entry.handle = ds.h;
+    ds_entry.tokenizer = &ds_tok;
+    qwen_entry.config = &qwen.config;
+    qwen_entry.handle = qwen.h;
+    qwen_entry.tokenizer = &qwen_tok;
+    defer {
+        ds_entry.config = null;
+        ds_entry.handle = null;
+        ds_entry.tokenizer = null;
+        qwen_entry.config = null;
+        qwen_entry.handle = null;
+        qwen_entry.tokenizer = null;
+    }
+
+    var sch = scheduler.submitTestScheduler(a, 4);
+    sch.kv_quant = null;
+    sch.metrics = null;
+    sch.inflight_prefill_tokens = .init(0);
+    sch.inflight_prefill_expected = .init(0);
+    sch.resident_live_kv_bytes = .init(0);
+    sch.live_session_count = 0;
+    sch.registry = reg;
+    sch.digest_mu = .init;
+    sch.tiers_declined = .init(0);
+    sch.force_batched = false;
+    defer {
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+        sch.cleanup_queue.deinit(a);
+    }
+
+    var loop: scheduler.LoopState = .{};
+    defer loop.active.deinit(a);
+    var slots: [2]?*scheduler.Slot = .{ null, null };
+    defer {
+        scheduler.endPrefilling(&sch);
+        for (slots) |s| if (s) |x| sch.complete(x);
+        scheduler.drainSlots(&sch, sch.cleanup_queue.items);
+        sch.cleanup_queue.clearRetainingCapacity();
+    }
+
+    // Hold job 0 briefly so DSv4.1 prefill/decode fill waits give Qwen4 a chance to run hosted narrow ticks
+    // whenever DSv4.1 is at a suspend-safe boundary (`core.canSuspendExecution()`).
+    const Hold = struct {
+        var eng: ?*@import("expert_stream.zig").Engine = null;
+        var target_ticks: std.atomic.Value(u64) = .init(0);
+        fn jobHook(_: *expert_io.FillPool, idx: usize) void {
+            if (idx != 0) return;
+            const e = eng orelse return;
+            const goal = target_ticks.load(.acquire);
+            if (goal == 0) return;
+            var spins: usize = 0;
+            while (e.hosted_ticks_total.load(.acquire) < goal and spins < 40) : (spins += 1) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    };
+    Hold.eng = ds_eng;
+    Hold.target_ticks.store(0, .release);
+    ds_eng.io_pool.?.job_hook = Hold.jobHook;
+    defer {
+        ds_eng.io_pool.?.job_hook = null;
+        Hold.eng = null;
+    }
+
+    // Prefill Qwen4 so it is actively decoding.
+    const qwen_slot = try sch.submit(.{
+        .model = qwen_entry,
+        .prompt_ids = qwen_prompt,
+        .sampling = .{ .temperature = 0.0 },
+        .eos_token_ids = &.{},
+        .max_tokens = qwen_max,
+        .enable_mtp = false,
+    });
+    slots[0] = qwen_slot;
+    var guard_iters: usize = 0;
+    while (qwen_slot.state == .pending_prefill and guard_iters < 64) : (guard_iters += 1) {
+        _ = scheduler.admitPending(&sch);
+        if (!scheduler.loopUnit(&sch, &loop)) break;
+    }
+    loop.share = .{};
+    try testing.expect(qwen_slot.state == .decoding);
+
+    const late_before = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    ds_eng.hosted_ticks_total.store(0, .release);
+    ds_eng.hosted_ns_total = 0;
+    sch.hosted_ticks_total = 0;
+    sch.hosted_ns_total = 0;
+
+    const ds_slot = try sch.submit(.{
+        .model = ds_entry,
+        .prompt_ids = ds_prompt,
+        .sampling = .{ .temperature = 0.0 },
+        .eos_token_ids = &.{},
+        .max_tokens = ds_max,
+        .enable_mtp = false,
+    });
+    slots[1] = ds_slot;
+
+    Hold.target_ticks.store(2, .release);
+    guard_iters = 0;
+    while ((ds_slot.state == .pending_prefill or ds_slot.joinsTick() or qwen_slot.joinsTick()) and guard_iters < 4096) : (guard_iters += 1) {
+        _ = scheduler.admitPending(&sch);
+        if (!scheduler.loopUnit(&sch, &loop)) break;
+    }
+    Hold.target_ticks.store(0, .release);
+
+    errdefer std.debug.print("dsv41+qwen hosted yield: ds_err={?s} qwen_err={?s} hosted_ticks={d} late={d}\n", .{
+        ds_slot.error_code,
+        qwen_slot.error_code,
+        ds_eng.hosted_ticks_total.load(.acquire),
+        mlx.engine.latePipelines() - late_before,
+    });
+    try testing.expectEqual(@as(?[]const u8, null), ds_slot.error_code);
+    try testing.expectEqual(@as(?[]const u8, null), qwen_slot.error_code);
+    try testing.expect(ds_slot.finished and qwen_slot.finished);
+    try testing.expect(ds_eng.hosted_ticks_total.load(.acquire) > 0);
+    try testing.expectEqualSlices(u32, ds_want.items, ds_slot.legacy_gen.?.generated_ids.items);
+    try testing.expectEqualSlices(u32, qwen_want.items, qwen_slot.legacy_gen.?.generated_ids.items);
+    try testing.expectEqual(late_before, mlx.engine.latePipelines());
+    try testing.expectEqual(ds_eng.hosted_ticks_total.load(.acquire), sch.hosted_ticks_total);
+    try testing.expectEqual(ds_eng.hosted_ns_total, sch.hosted_ns_total);
 }

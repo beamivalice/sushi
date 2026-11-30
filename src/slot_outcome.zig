@@ -400,6 +400,16 @@ pub fn finishSpecAtCleanup(slot: anytype) void {
 
 pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     const reason = if (comptime @import("builtin").is_test) endTurnAtCapForTest(slot, cap_reason) else cap_reason;
+    // Hosted narrow ticks inside another model's fill wait must never run prefix commit, native-state release,
+    // parked eviction, SSD disk flush, or mlx_clear_cache. Mark the slot deferred so it stops joining further
+    // hosted ticks and is finalized cleanly by `cullDecodingWith` in the top-level inference loop.
+    if (sch.in_hosted_tick) {
+        // Peek only — never clear the global MLX error latch here, so sibling slots in the same hosted tick
+        // still see the error via `runHostedNarrowTick`'s `mlx.checkLatch()` / `mlx.dropLatchedErrorUnless`.
+        slot.deferred_finish_reason = reason;
+        slot.deferred_finish_error = mlx.peekErrorName();
+        return;
+    }
     if (restore_dump.tapeOn()) restore_dump.tapeGen(slot.request_id, if (slot.legacy_gen) |*g| g.generated_ids.items else &.{}, reason);
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots

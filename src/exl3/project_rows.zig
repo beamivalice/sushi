@@ -1400,13 +1400,14 @@ fn isLmHead(in_dim: c_int, out_dim: c_int, groups: c_int) bool {
     return groups == 1 and in_dim == 5120 and out_dim == 129280;
 }
 
-/// DeepSeek's trunk linears on the NAX arm: `kph` simdgroups split a threadgroup's k range and sum in threadgroup
-/// memory, so a launch needs fewer k-split partials (none, and no finish dispatch, at `nsplit` 1). The geometry never
-/// depends on the row count, which keeps a row's bytes equal at every width.
+/// DeepSeek and Flash-Next trunk linears on the NAX arm: `kph` simdgroups split a threadgroup's k range and sum in
+/// threadgroup memory, so a launch needs fewer k-split partials (none, and no finish dispatch, at `nsplit` 1). The
+/// geometry never depends on the row count, which keeps a row's bytes equal at every width.
 const NaxSplit = struct { kph: c_int, nsplit: c_int };
 /// `ultra_k5` / `ultra_k6`: the split a K5 (`n == 80`) or K6 (`n == 96`) bank takes on the widest desktop class (an M5
 /// Ultra); every other box and rate keeps `kph`/`nsplit`. A different split sums in another order, so the bytes differ by GPU class.
-const NaxTuned = struct { in_dim: c_int, out_dim: c_int, groups: c_int, kph: c_int, nsplit: c_int, ultra_k5: ?NaxSplit = null, ultra_k6: ?NaxSplit = null };
+/// `skip_ultra`: leave the shape on the fallback heuristic on `Class.d` until measured on Ultra.
+const NaxTuned = struct { in_dim: c_int, out_dim: c_int, groups: c_int, kph: c_int, nsplit: c_int, ultra_k5: ?NaxSplit = null, ultra_k6: ?NaxSplit = null, skip_ultra: bool = false };
 
 const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 5120, .out_dim = 1792, .groups = 1, .kph = 4, .nsplit = 5, .ultra_k5 = .{ .kph = 1, .nsplit = 20 } },
@@ -1415,6 +1416,12 @@ const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
+    // Flash-Next trunk projections: gdn_out / attn_o, gdn_qkvz, attn_qkv, and lm_head (skipped on Class.d until measured on Ultra).
+    // Shared-expert shapes (2560 -> 1280, 640 -> 2560) stay off this table: `shared_trellis.geometry` requires kph == 1 and nsplit >= 2.
+    .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
+    .{ .in_dim = 2560, .out_dim = 16384, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
+    .{ .in_dim = 2560, .out_dim = 13312, .groups = 1, .kph = 4, .nsplit = 5, .skip_ultra = true },
+    .{ .in_dim = 2560, .out_dim = 248320, .groups = 1, .kph = 2, .nsplit = 1, .skip_ultra = true },
 };
 
 /// Hy4-Flash K6 (`n == 96`) trunk projections on M5 Ultra (`class == .d`): folds `sliding q_b` (`1024 -> 16384`)
@@ -1452,6 +1459,7 @@ fn rowsLaunch(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n: c_in
     if (nax) if (nax_geom_force) |f| return .{ .tgrp = 4, .kph = f.kph, .nsplit = f.nsplit, .chunk = rowsChunk(in_dim, rows, f.nsplit), .nax = true };
     if (nax) for (NAX_TUNED) |t| {
         if (t.in_dim == in_dim and t.out_dim == out_dim and t.groups == groups) {
+            if (t.skip_ultra and device.current().class == .d) break;
             const base: NaxSplit = .{ .kph = t.kph, .nsplit = t.nsplit };
             const g = if (device.current().class == .d)
                 (if (n == 80) t.ultra_k5 else if (n == 96) t.ultra_k6 else null) orelse base
@@ -2698,6 +2706,253 @@ test "exl3 multi-row mode: lm_head_nax keeps 1..8 rows on SIMD and switches 9..1
                 try t.expectEqualSlices(f32, nax_f32, got_f32);
                 try expectLmHeadClose(ref_f32, got_f32, rows, n, dt);
             }
+        }
+    }
+}
+
+fn bf16FromF32(v: f32) u16 {
+    const b: u32 = @bitCast(v);
+    return @intCast((b + 0x7fff + ((b >> 16) & 1)) >> 16);
+}
+
+fn evalU16Bits(alloc: std.mem.Allocator, s: mlx.mlx_stream, arr: mlx.mlx_array, count: usize, dt: mlx.mlx_dtype) ![]const u16 {
+    var yc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(yc);
+    try mlx.check(mlx.mlx_contiguous(&yc, arr, false, s));
+    try mlx.check(mlx.mlx_array_eval(yc));
+    const ptr: [*]const u16 = switch (dt) {
+        .float16 => @ptrCast(mlx.mlx_array_data_float16(yc) orelse return error.F16Unreadable),
+        .bfloat16 => mlx.mlx_array_data_bfloat16(yc) orelse return error.Unreadable,
+        else => unreachable,
+    };
+    return alloc.dupe(u16, ptr[0..count]);
+}
+
+fn expectRowsMatch(alone: []const []const u16, got: []const u16, rows: usize, out_dim: usize, bounds: ?[3]c_int, segs: usize) !void {
+    const t = std.testing;
+    if (bounds) |b| {
+        const starts: [4]usize = .{ 0, @intCast(b[0]), @intCast(b[1]), @intCast(b[2]) };
+        for (0..segs) |seg| {
+            const lo = starts[seg];
+            const hi = starts[seg + 1];
+            const w = hi - lo;
+            for (0..rows) |r| {
+                try t.expectEqualSlices(u16, alone[r][lo..hi], got[lo * rows + r * w ..][0..w]);
+            }
+        }
+    } else {
+        for (0..rows) |r| try t.expectEqualSlices(u16, alone[r], got[r * out_dim ..][0..out_dim]);
+    }
+}
+
+fn checkFlashNextParity(
+    gpa: std.mem.Allocator,
+    s: mlx.mlx_stream,
+    in_dim: usize,
+    out_dim: usize,
+    n: u32,
+    dt: mlx.mlx_dtype,
+    bounds: ?[3]c_int,
+    segs: usize,
+    seed: u64,
+    check_dyn: bool,
+) !void {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    const max_rows: usize = @intCast(NAX_ROWS_MAX);
+    const tr_h = try alloc.alloc(u16, (in_dim / 16) * (out_dim / 16) * n);
+    rnd.bytes(std.mem.sliceAsBytes(tr_h));
+    const su_h = try alloc.alloc(u16, segs * in_dim);
+    const sv_h = try alloc.alloc(u16, out_dim);
+    for ([2][]u16{ su_h, sv_h }) |v| for (v) |*e| {
+        const mag = std.math.exp2(rnd.float(f32) * 4 - 2);
+        e.* = exl3.f32ToF16Bits(if (rnd.boolean()) mag else -mag);
+    };
+    const x_h = try alloc.alloc(u16, max_rows * in_dim);
+    for (x_h) |*v| {
+        const f = rnd.float(f32) * 2 - 1;
+        v.* = if (dt == .bfloat16) bf16FromF32(f) else exl3.f32ToF16Bits(f);
+    }
+
+    const exact_wide: Mode = .{ .exact = true, .wide = true };
+    const tr_shape = [_]c_int{ 1, @divExact(@as(c_int, @intCast(in_dim)), 16), @divExact(@as(c_int, @intCast(out_dim)), 16), @intCast(n) };
+    const su_shape = [_]c_int{ @intCast(segs), @intCast(in_dim) };
+    const sv_shape = [_]c_int{ 1, @intCast(out_dim) };
+
+    const tr = try host_side.made(mlx.mlx_array_new_data(tr_h.ptr, &tr_shape, 4, .uint16));
+    defer _ = mlx.mlx_array_free(tr);
+    const suh = try host_side.made(mlx.mlx_array_new_data(su_h.ptr, &su_shape, 2, .float16));
+    defer _ = mlx.mlx_array_free(suh);
+    const svh = try host_side.made(mlx.mlx_array_new_data(sv_h.ptr, &sv_shape, 2, .float16));
+    defer _ = mlx.mlx_array_free(svh);
+
+    var alone: [max_rows][]const u16 = undefined;
+    for (&alone, 0..) |*a, r| {
+        const x1 = try host_side.made(mlx.mlx_array_new_data(x_h[r * in_dim ..].ptr, &.{ 1, @intCast(in_dim) }, 2, dt));
+        defer _ = mlx.mlx_array_free(x1);
+        const y1 = if (bounds) |b|
+            try projectRowsSegmented(s, x1, tr, suh, svh, b, exact_wide)
+        else
+            try projectRows(s, x1, tr, suh, svh, exact_wide);
+        defer _ = mlx.mlx_array_free(y1);
+        a.* = try evalU16Bits(alloc, s, y1, out_dim, dt);
+    }
+
+    for ([_]usize{ 2, 4, 9, max_rows }) |rows| {
+        const xm = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, dt));
+        defer _ = mlx.mlx_array_free(xm);
+        const ym = if (bounds) |b|
+            try projectRowsSegmented(s, xm, tr, suh, svh, b, exact_wide)
+        else
+            try projectRows(s, xm, tr, suh, svh, exact_wide);
+        defer _ = mlx.mlx_array_free(ym);
+        const got = try evalU16Bits(alloc, s, ym, rows * out_dim, dt);
+        try expectRowsMatch(&alone, got, rows, out_dim, bounds, segs);
+    }
+
+    if (check_dyn) {
+        dyn_rows = true;
+        defer dyn_rows = false;
+        for ([_]usize{ 1, 2, 9, max_rows }) |rows| {
+            const xm = try host_side.made(mlx.mlx_array_new_data(x_h.ptr, &.{ @intCast(rows), @intCast(in_dim) }, 2, dt));
+            defer _ = mlx.mlx_array_free(xm);
+            const ym = if (bounds) |b|
+                try projectRowsSegmented(s, xm, tr, suh, svh, b, exact_wide)
+            else
+                try projectRows(s, xm, tr, suh, svh, exact_wide);
+            defer _ = mlx.mlx_array_free(ym);
+            const got = try evalU16Bits(alloc, s, ym, rows * out_dim, dt);
+            try expectRowsMatch(&alone, got, rows, out_dim, bounds, segs);
+        }
+    }
+}
+
+test "exl3 NAX_TUNED Flash-Next shapes keep UNR=2, guard Ultra and shared-expert shapes, and hold per-row byte identity across rows 1..16" {
+    const t = std.testing;
+    const exact_wide: Mode = .{ .exact = true, .wide = true };
+    const tuned = [_]struct { in: c_int, out: c_int, kph: c_int, nsplit: c_int, ultra_kph: c_int, ultra_nsplit: c_int }{
+        .{ .in = 6144, .out = 2560, .kph = 4, .nsplit = 6, .ultra_kph = 1, .ultra_nsplit = 16 },
+        .{ .in = 2560, .out = 16384, .kph = 4, .nsplit = 5, .ultra_kph = 1, .ultra_nsplit = 5 },
+        .{ .in = 2560, .out = 13312, .kph = 4, .nsplit = 5, .ultra_kph = 1, .ultra_nsplit = 5 },
+        .{ .in = 2560, .out = 248320, .kph = 2, .nsplit = 1, .ultra_kph = 1, .ultra_nsplit = 1 },
+    };
+    const shared_shapes = [_][2]c_int{ .{ 2560, 1280 }, .{ 640, 2560 } };
+
+    // 1. Host geometry contract on M5 Max (g17s): tuned splits, NAX on (including 2560 -> 248320), UNR=2, tgrp=4,
+    //    chunk=256 at rows=16; groups > 1 does not match; shared-expert shapes stay on kph == 1, nsplit >= 2 across rows 1..16.
+    {
+        const prof = device.withProfile(device.Profile.from("g17s", .{ .major = 26, .minor = 2 }, false));
+        defer prof.end();
+        for ([_]c_int{ 64, 96 }) |n| {
+            for (tuned) |c| {
+                for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |rows| {
+                    const g = rowsGeometry(c.in, c.out, @intCast(rows), 1, n, exact_wide);
+                    try t.expect(g.nax);
+                    try t.expectEqual(@as(c_int, 4), g.tgrp);
+                    try t.expectEqual(c.kph, g.kph);
+                    try t.expectEqual(c.nsplit, g.nsplit);
+                    try t.expectEqual(@as(c_int, 2), g.unr);
+                    try t.expectEqual(c.nsplit == 1, rowsFolds(g));
+                    try t.expectEqual(@as(c_int, 0), @rem(g.chunk, 128));
+                    if (rows == @as(usize, @intCast(NAX_ROWS_MAX))) try t.expectEqual(@as(c_int, 256), g.chunk);
+                }
+                const g2 = rowsGeometry(c.in, c.out, 1, 2, n, exact_wide);
+                try t.expect(g2.nax);
+                try t.expectEqual(@as(c_int, 1), g2.kph);
+            }
+            for (shared_shapes) |sh| {
+                for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |rows| {
+                    const g = rowsGeometry(sh[0], sh[1], @intCast(rows), 1, n, exact_wide);
+                    try t.expect(g.nax);
+                    try t.expectEqual(@as(c_int, 4), g.tgrp);
+                    try t.expectEqual(@as(c_int, 2), g.unr);
+                    try t.expectEqual(@as(c_int, 1), g.kph);
+                    try t.expect(g.nsplit >= 2);
+                    try t.expect(!rowsFolds(g));
+                }
+            }
+        }
+    }
+
+    // 2. Host geometry contract on M5 Ultra (g17d): unmeasured Flash-Next shapes keep the fallback heuristic splits.
+    {
+        const prof = device.withProfile(device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
+        defer prof.end();
+        for ([_]c_int{ 64, 96 }) |n| {
+            for (tuned) |c| {
+                for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |rows| {
+                    const g = rowsGeometry(c.in, c.out, @intCast(rows), 1, n, exact_wide);
+                    try t.expect(g.nax);
+                    try t.expectEqual(c.ultra_kph, g.kph);
+                    try t.expectEqual(c.ultra_nsplit, g.nsplit);
+                    try t.expectEqual(c.ultra_nsplit == 1, rowsFolds(g));
+                }
+            }
+            for (shared_shapes) |sh| {
+                const g = rowsGeometry(sh[0], sh[1], 1, 1, n, exact_wide);
+                try t.expect(g.nax);
+                try t.expectEqual(@as(c_int, 1), g.kph);
+                try t.expect(g.nsplit >= 2);
+            }
+        }
+    }
+
+    // 3. SIMD-only profile: NAX stays off across all Flash-Next and shared-expert shapes.
+    {
+        const prof = device.withProfile(device.simdOnly());
+        defer prof.end();
+        for ([_]c_int{ 64, 96 }) |n| {
+            for (tuned) |c| {
+                for ([_]c_int{ 1, 8, NAX_ROWS_MAX }) |rows| {
+                    const g = rowsGeometry(c.in, c.out, rows, 1, n, exact_wide);
+                    try t.expect(!g.nax);
+                }
+            }
+            for (shared_shapes) |sh| {
+                const g = rowsGeometry(sh[0], sh[1], 1, 1, n, exact_wide);
+                try t.expect(!g.nax);
+            }
+        }
+    }
+
+    // 4. GPU per-row byte identity across rows 1..16 (including chunk=256 and 32,768 B PART_F SRAM cap),
+    //    K6/K4, bf16/f16, static + dyn_rows, and Cooler mlx.engine.stream() (ROW_CAP=16 metallib FC path).
+    const s = mlx.gpuStream();
+    if (!mlx.streamIsGpu(s) or !kernels.gemmNaxOn()) return error.SkipZigTest;
+    defer kernels.setDecodeParams(.mul1);
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+    try dec.requireTable();
+    kernels.setDecodeParams(dec);
+
+    // Unsegmented, segmented, and folded shapes on both MLX's stream and Cooler's engine stream.
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+    for ([_]bool{ false, true }) |on_engine| {
+        mlx.engine.enabled = on_engine;
+        const es = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+        const scope = mlx.engine.enter(es);
+        defer scope.end();
+
+        // Unsegmented gdn_out / attn_o (6144 -> 2560, 4:6).
+        try checkFlashNextParity(t.allocator, es, 6144, 2560, 96, .bfloat16, null, 1, 0x9401, !on_engine);
+        try checkFlashNextParity(t.allocator, es, 6144, 2560, 64, .float16, null, 1, 0x9411, !on_engine);
+
+        // Segmented gdn_qkvz (2560 -> 16384, 4:5) and attn_qkv (2560 -> 13312, 4:5).
+        try checkFlashNextParity(t.allocator, es, 2560, 16384, 96, .bfloat16, .{ 10240, 16384, 16384 }, 2, 0x9402, !on_engine);
+        if (!on_engine) try checkFlashNextParity(t.allocator, es, 2560, 16384, 64, .float16, .{ 10240, 16384, 16384 }, 2, 0x9412, false);
+        try checkFlashNextParity(t.allocator, es, 2560, 13312, 96, .bfloat16, .{ 12288, 12800, 13312 }, 3, 0x9403, !on_engine);
+        if (!on_engine) try checkFlashNextParity(t.allocator, es, 2560, 13312, 64, .float16, .{ 12288, 12800, 13312 }, 3, 0x9413, false);
+
+        // Folded kph=2, nsplit=1 (lm_head geometry class).
+        {
+            nax_geom_force = .{ .kph = 2, .nsplit = 1 };
+            defer nax_geom_force = null;
+            try checkFlashNextParity(t.allocator, es, 2560, 256, 96, .bfloat16, null, 1, 0x9404, !on_engine);
+            try checkFlashNextParity(t.allocator, es, 2560, 256, 64, .float16, null, 1, 0x9414, !on_engine);
         }
     }
 }

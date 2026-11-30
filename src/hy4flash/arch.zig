@@ -339,7 +339,7 @@ pub fn planRecord(xfm: Model, loaded_tower: ?*@import("../arch/media.zig").Tower
 pub fn planArena(xfm: Model, chunk: u32) !?u64 {
     const m = xfm.arch_state.hy4flash.model orelse return null;
     const p = m.recorded orelse m.plans orelse return null;
-    return p.layoutWith(try @import("hy4_plan.zig").regionAt(m, p, @min(chunk, p.reach))).arenaBytes();
+    return p.billedArenaBytesWith(try @import("hy4_plan.zig").regionAt(m, p, @min(chunk, p.reach)));
 }
 
 /// The load's plans, at its warm's end (`arch/cooler.zig` `planLoad`): those recorded before the warm (`planRecord`),

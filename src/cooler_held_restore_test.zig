@@ -150,8 +150,7 @@ test "cooler contract: a served request cancelled at its prefill leaves the pool
             try Served.scheduler.runPrefill(sch, slot);
             slot.cancel();
             sch.complete(slot);
-            Served.scheduler.drainSlots(sch, sch.cleanup_queue.items);
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.drainCleanupQueue();
             const after_cancel = gpu_mem.engineFree();
             errdefer std.debug.print("cooler contract: free pool {d} B after a request that ended, {d} B after one cancelled at its prefill; resting cap {d} B\n", .{ after_end, after_cancel, rest });
             try testing.expect(after_end <= rest);
@@ -495,8 +494,7 @@ test "cooler contract: a served Qwen takeover turn cancelled as its prefill ends
                 slot.cancelled.store(true, .release);
                 try testing.expect(scheduler.postPrefillTerminal(sch, slot));
                 sch.complete(slot);
-                scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.drainCleanupQueue();
                 const hc = &sv.entry.prefix_cache.?;
                 hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
                 hc.disk.?.drainWriter();

@@ -721,7 +721,7 @@ fn servedStqSaid(slots: ?u64, bar: f32) !void {
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nserved stq: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }

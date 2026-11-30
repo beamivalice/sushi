@@ -65,6 +65,24 @@ pub fn batches(config: *const ModelConfig) bool {
     return joinedRows(config) > 1;
 }
 
+pub fn allowsHostedNarrow(slot: *const Slot) bool {
+    const h = slot.model.handle orelse return false;
+    if (!arch_handle.onEngine(h, slot.model.config)) return true;
+    const xfm = arch_handle.trunk(h);
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    const p = m.plans orelse return false;
+    if (p.host.narrow_arena == null) return false;
+    if (slot.legacy_gen) |*g| {
+        if (g.drafter_on) {
+            if (!dsv41_plan.groupPlanned(m)) return false;
+            const verify_max = dsv41_plan.groupVerifyMax(m);
+            if (g.drafter_diag != .off) return false;
+            if (g.drafter_copy_rows) |cr| if (cr > verify_max) return false;
+        }
+    }
+    return true;
+}
+
 pub fn sampleJoinedRows(
     xfm: *Trunk,
     gens: []const *Generator,
@@ -686,8 +704,15 @@ fn groupForward(
     // are views of the one joined array.
     if (planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
     forwarded = true;
-    if (planned) try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, views[0..n]);
-    const joined = if (planned) mlx.mlx_array_new() else try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
+    const joined = blk: {
+        const push_nax = if (batchAllowsLmHeadNax(m, batch.*, total_verify_rows)) m.pushRowsLmHeadNax(true) else null;
+        defer if (push_nax) |p| p.end();
+        if (planned) {
+            try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, views[0..n]);
+            break :blk mlx.mlx_array_new();
+        }
+        break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
+    };
     defer _ = mlx.mlx_array_free(joined);
 
     const vs = dsv41_serving.verdictStream(xfm, xfm.s);
@@ -712,7 +737,7 @@ fn groupForward(
         const verify_ns = verify_timer.read();
         if (comptime !@import("builtin").is_test) {
             const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-            observeGroupPlain(&group_cost, &group_gates[n], n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved);
+            observeGroupPlain(&group_cost, &group_gates[n], n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved or anyEpochMoved(batch.*));
         }
         const out = try allocator.alloc(mlx.mlx_array, n);
         for (batch.*, ctxs, segs[0..n], 0..) |slot, ctx, sg, i| {
@@ -733,42 +758,16 @@ fn groupForward(
 
     var verdicts: [max_rows]dspark.Verdict = undefined;
     var accepteds: [max_rows]usize = undefined;
-    var lvs: [max_rows]dspark.LazyVerdict = @splat(.{});
-    var lv_made: usize = 0;
-    defer for (lvs[0..lv_made]) |*lv| lv.deinit();
-    if (planned) {
-        // Each verdict is one execution of the sample plan its mix names, as a serial round's is; the first waits
-        // on the forward.
-        for (0..n_verifying) |vi| {
-            const si = verify_slot_idx[vi];
-            const in = dspark.verdictInFor(&batch.*[si].legacy_gen.?, views[si], segs[si].ids, null);
-            const run = try @import("../arch/cooler.zig").beginSample(xfm, in.mix());
-            verdicts[vi] = dspark.verdictOf(in) catch |e| {
-                run.fail();
-                return e;
-            };
-            try run.end();
-            accepteds[vi] = verdicts[vi].accepted;
-        }
-    } else {
-        // Encode ALL verifying slots' verdicts lazily, then wait ONCE across the whole group.
-        var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
-        for (0..n_verifying) |vi| {
-            const si = verify_slot_idx[vi];
-            const gen = &batch.*[si].legacy_gen.?;
-            lvs[vi] = try dspark.verdictBegin(dspark.verdictInFor(gen, views[si], segs[si].ids, null));
-            lv_made = vi + 1;
-            lazy_arrs[vi] = lvs[vi].lazy();
-        }
-        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
-        defer _ = mlx.mlx_vector_array_free(eval_vec);
-        try mlx.check(mlx.mlx_eval(eval_vec));
-        for (0..n_verifying) |vi| {
-            const si = verify_slot_idx[vi];
-            verdicts[vi] = try lvs[vi].read(segs[si].ids[1..]);
-            accepteds[vi] = verdicts[vi].accepted;
-        }
-    }
+    try evalGroupVerdicts(
+        xfm,
+        batch.*,
+        views[0..n],
+        segs[0..n],
+        verify_slot_idx[0..n_verifying],
+        planned,
+        verdicts[0..n_verifying],
+        accepteds[0..n_verifying],
+    );
     const verify_eval_ns = verify_timer.read();
 
     // Allocate the exact output slice before committing verify state so OOM rolls back cleanly while snapshots are open.
@@ -786,7 +785,7 @@ fn groupForward(
         const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_total_ns -| verify_eval_ns)) / 1e6);
         var total_tokens: u32 = @intCast(plain_n);
         for (accepteds[0..n_verifying]) |acc| total_tokens += @intCast(1 + acc);
-        observeGroupVerify(&group_cost, &group_gates[n], n, total_verify_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved);
+        observeGroupVerify(&group_cost, &group_gates[n], n, total_verify_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved or anyEpochMoved(batch.*));
     }
 
     // Complete all fallible verdict commits before any irreversible publish or `batch.*` compaction.
@@ -839,6 +838,88 @@ fn groupForward(
     }
     batch.* = batch.*[0..kept];
     return out;
+}
+
+fn allSlotsUnseededNonGreedy(batch: []const *Slot) bool {
+    const sampler = @import("../sampler.zig");
+    if (batch.len == 0) return false;
+    for (batch) |slot| {
+        const sp = if (slot.legacy_gen) |*gen| gen.sampling else slot.sampling;
+        if (sampler.isGreedyTemperature(sp.temperature) or sp.seed != null) return false;
+        if (sp.top_k == 1 or sp.top_p <= 0.0 or sp.min_p >= 1.0) return false;
+    }
+    return true;
+}
+
+fn batchAllowsLmHeadNax(m: *const dsv41_model.Model, batch: []const *Slot, total_rows: usize) bool {
+    const exl3 = @import("sushi_exl3");
+    if (!m.dspark_exact or !exl3.kernels.gemmNaxOn()) return false;
+    if (total_rows <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) return false;
+    return allSlotsUnseededNonGreedy(batch);
+}
+
+/// Encodes all verifying slots' verdicts lazily inside at most ONE `cooler.beginSample` scope, waits ONCE via
+/// `mlx_eval`, reads all verdicts, frees every `LazyVerdict` (releasing narrow-arena allocations) before `run.end()`,
+/// and aborts `run` cleanly after `LazyVerdict` teardown on any error.
+pub fn evalGroupVerdicts(
+    xfm: *Trunk,
+    batch: []const *Slot,
+    views: []const mlx.mlx_array,
+    segs: []const dsv41_model.Seg,
+    verify_slot_idx: []const usize,
+    planned: bool,
+    verdicts_out: []@import("dsv41_dspark.zig").Verdict,
+    accepteds_out: []usize,
+) !void {
+    const dspark = @import("dsv41_dspark.zig");
+    const sampler = @import("../sampler.zig");
+    const cooler = @import("../arch/cooler.zig");
+    const n_verifying = verify_slot_idx.len;
+    if (n_verifying == 0) return;
+    if (n_verifying > max_rows or verdicts_out.len < n_verifying or accepteds_out.len < n_verifying) return error.Dsv41RowsWidth;
+
+    const run: cooler.Sample = if (planned) blk: {
+        var verifying_rows: usize = 0;
+        var any_sampled = false;
+        var any_suppress = false;
+        for (verify_slot_idx) |si| {
+            const gen = &batch[si].legacy_gen.?;
+            verifying_rows += segs[si].ids.len;
+            if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
+            if (gen.sampling.suppress_mask != null) any_suppress = true;
+        }
+        break :blk try cooler.beginSample(xfm, .{
+            .entry = .verdict,
+            .rows = @intCast(verifying_rows),
+            .suppress = any_suppress,
+            .greedy = !any_sampled,
+        });
+    } else .{ .xfm = xfm, .on = false };
+    var run_done = !run.on;
+    errdefer if (!run_done) run.fail();
+    {
+        var lvs: [max_rows]dspark.LazyVerdict = @splat(.{});
+        var lv_made: usize = 0;
+        defer for (lvs[0..lv_made]) |*lv| lv.deinit();
+        var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
+        for (verify_slot_idx, 0..) |si, vi| {
+            const gen = &batch[si].legacy_gen.?;
+            lvs[vi] = try dspark.verdictBegin(dspark.verdictInFor(gen, views[si], segs[si].ids, null));
+            lv_made = vi + 1;
+            lazy_arrs[vi] = lvs[vi].lazy();
+        }
+        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        for (verify_slot_idx, 0..) |si, vi| {
+            verdicts_out[vi] = try lvs[vi].read(segs[si].ids[1..]);
+            accepteds_out[vi] = verdicts_out[vi].accepted;
+        }
+    }
+    if (!run_done) {
+        run_done = true;
+        try run.end();
+    }
 }
 
 fn classifyGroupPlain(draft_idx: ?usize, slot_max_rows: usize, cap_blocked: bool) PlainReason {
@@ -921,14 +1002,18 @@ fn plainBatchedForward(
             _ = mlx.mlx_array_free(v);
         };
         forwarded = true;
-        try dsv41_serving.forwardRowsViews(xfm, segs[0..ctxs.len], true, raw_views[0..ctxs.len]);
+        {
+            const push_nax = if (batchAllowsLmHeadNax(m, batch, ctxs.len)) m.pushRowsLmHeadNax(true) else null;
+            defer if (push_nax) |p| p.end();
+            try dsv41_serving.forwardRowsViews(xfm, segs[0..ctxs.len], true, raw_views[0..ctxs.len]);
+        }
         var plain_ns: u64 = 0;
         if (observe) {
             try mlx.check(mlx.mlx_array_eval(raw_views[0]));
             plain_ns = timer.read();
             if (comptime !@import("builtin").is_test) {
                 const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved);
+                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved or anyEpochMoved(batch));
             }
         } else {
             plain_ns = estimatedPlainNs(ctxs.len);
@@ -950,7 +1035,11 @@ fn plainBatchedForward(
     var forwarded = false;
     errdefer if (forwarded) resetAllSlotsOnError(m, ctxs, segs[0..ctxs.len]);
     forwarded = true;
-    const joined = try dsv41_serving.forwardRowsDeferred(xfm, segs[0..ctxs.len]);
+    const joined = blk: {
+        const push_nax = if (batchAllowsLmHeadNax(m, batch, ctxs.len)) m.pushRowsLmHeadNax(true) else null;
+        defer if (push_nax) |p| p.end();
+        break :blk try dsv41_serving.forwardRowsDeferred(xfm, segs[0..ctxs.len]);
+    };
     defer _ = mlx.mlx_array_free(joined);
     var plain_ns: u64 = 0;
     if (observe) {
@@ -958,7 +1047,7 @@ fn plainBatchedForward(
         plain_ns = timer.read();
         if (comptime !@import("builtin").is_test) {
             const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved);
+            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved or anyEpochMoved(batch));
         }
     } else {
         plain_ns = estimatedPlainNs(ctxs.len);
@@ -2126,4 +2215,151 @@ test "allocateDraftWidths handles non-finite and extreme priors and guard cases 
     const zero_maxs = [4]usize{ 3, 0, 3, 3 };
     allocateDraftWidths(4, 12, &mins, &zero_maxs, &priors, 0, &guarded);
     try std.testing.expectEqual([4]u32{ 0, 0, 0, 0 }, guarded);
+}
+
+test "dsv41 grouped .rows pushRowsLmHeadNax eligibility predicate requires unseeded non-greedy slots and > 8 rows" {
+    const testing = std.testing;
+    const exl3 = @import("sushi_exl3");
+    const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
+    defer prof.end();
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4 },
+        .on_engine = false,
+        .serves_rows = true,
+        .dspark_exact = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    var s_unseeded0 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var s_unseeded1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var s_greedy = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var s_seeded = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var g_unseeded: Generator = undefined;
+    g_unseeded.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = null };
+    var g_greedy = g_unseeded;
+    g_greedy.sampling = .{ .temperature = 0.0, .seed = null };
+    var g_seeded = g_unseeded;
+    g_seeded.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = 7 };
+    s_unseeded0.legacy_gen = g_unseeded;
+    s_unseeded1.legacy_gen = g_unseeded;
+    s_greedy.legacy_gen = g_greedy;
+    s_seeded.legacy_gen = g_seeded;
+
+    const all_unseeded = [_]*Slot{ &s_unseeded0, &s_unseeded1 };
+    const with_greedy = [_]*Slot{ &s_unseeded0, &s_greedy };
+    const with_seeded = [_]*Slot{ &s_unseeded0, &s_seeded };
+
+    try testing.expect(allSlotsUnseededNonGreedy(&all_unseeded));
+    try testing.expect(!allSlotsUnseededNonGreedy(&with_greedy));
+    try testing.expect(!allSlotsUnseededNonGreedy(&with_seeded));
+    try testing.expect(!allSlotsUnseededNonGreedy(&.{}));
+
+    // Enabled only when dspark_exact == true, > 8 total rows, and every slot is unseeded non-greedy.
+    try testing.expect(batchAllowsLmHeadNax(m, &all_unseeded, 9));
+    try testing.expect(batchAllowsLmHeadNax(m, &all_unseeded, 16));
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 8));
+    try testing.expect(!batchAllowsLmHeadNax(m, &with_greedy, 16));
+    try testing.expect(!batchAllowsLmHeadNax(m, &with_seeded, 16));
+
+    // When dspark_exact == false, rowsOf(.rows).lm_head_nax is already true by default; override is unneeded.
+    m.dspark_exact = false;
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 16));
+    m.dspark_exact = true;
+
+    // Also checks fallback to slot.sampling when legacy_gen is null and deterministic argmax configs.
+    s_unseeded0.legacy_gen = null;
+    s_unseeded0.sampling = .{ .temperature = 0.8, .seed = null };
+    try testing.expect(batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    s_unseeded0.sampling.top_k = 1;
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .top_p = 0.0, .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .min_p = 1.0, .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .seed = 42 };
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.0, .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(m, &all_unseeded, 12));
+}
+
+test "dsv41 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded parity" {
+    const testing = std.testing;
+    const dspark = @import("dsv41_dspark.zig");
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+
+    var xfm = testTrunk("deepseek_v41");
+    xfm.s = s;
+    xfm.arch = .dsv41;
+
+    const vocab: usize = 16;
+    const n_slots: usize = 3;
+    const id0 = [_]u32{ 1, 2, 3 };
+    const id1 = [_]u32{ 4, 5 };
+    const id2 = [_]u32{ 6, 7, 8, 9 };
+    const ids_list = [n_slots][]const u32{ &id0, &id1, &id2 };
+
+    var views: [n_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (&views) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    for (ids_list, 0..) |ids, si| {
+        var data: [4 * 16]f32 = @splat(-5.0);
+        for (0..ids.len) |r| {
+            const target: usize = if (r + 1 < ids.len) ids[r + 1] else (10 + si);
+            data[r * vocab + target] = 12.0;
+        }
+        const shape = [_]c_int{ 1, @intCast(ids.len), @intCast(vocab) };
+        const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+        defer _ = mlx.mlx_array_free(raw);
+        try mlx.check(mlx.mlx_astype(&views[si], raw, .float32, s));
+    }
+
+    var slots: [n_slots]Slot = undefined;
+    for (&slots, 0..) |*sl, si| {
+        sl.* = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+        var g: Generator = undefined;
+        g.xfm = &xfm;
+        g.generated_ids = .empty;
+        g.sampling = switch (si) {
+            0 => .{ .temperature = 0.0, .draw_root = 101 },
+            1 => .{ .temperature = 0.7, .top_p = 0.95, .seed = 7, .draw_root = 202 },
+            else => .{ .temperature = 0.0, .draw_root = 303 },
+        };
+        sl.legacy_gen = g;
+    }
+    const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2] };
+    const segs = [_]dsv41_model.Seg{
+        .{ .request = undefined, .ids = &id0 },
+        .{ .request = undefined, .ids = &id1 },
+        .{ .request = undefined, .ids = &id2 },
+    };
+    const verify_idx = [_]usize{ 0, 1, 2 };
+
+    var want: [n_slots]dspark.Verdict = undefined;
+    for (0..n_slots) |si| {
+        want[si] = try dspark.verdictOf(dspark.verdictInFor(&batch[si].legacy_gen.?, views[si], segs[si].ids, null));
+    }
+
+    var got: [n_slots]dspark.Verdict = undefined;
+    var accepteds: [n_slots]usize = undefined;
+    try evalGroupVerdicts(&xfm, &batch, &views, &segs, &verify_idx, false, &got, &accepteds);
+    for (0..n_slots) |si| {
+        try testing.expectEqual(want[si], got[si]);
+        try testing.expectEqual(@as(usize, want[si].accepted), accepteds[si]);
+    }
 }

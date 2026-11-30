@@ -230,8 +230,7 @@ test "dsv41 ledger: static ledger admits, releases at end, clears parked state, 
     try testing.expectEqual(need, l.of(.state));
     try testing.expectEqual(before + need, l.committed());
     sv.sch.complete(slot);
-    contract.Served.scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-    sv.sch.cleanup_queue.clearRetainingCapacity();
+    sv.sch.drainCleanupQueue();
     try testing.expectEqual(@as(u64, 0), l.of(.state));
 
     dsv41_sched.releaseParked(sv.entry, .{});
@@ -286,8 +285,7 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     {
         errdefer {
             sv.sch.complete(slot);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try scheduler.runPrefill(&sv.sch, slot);
         try testing.expect(seat.holder != null and seat.req.state == null);
@@ -297,8 +295,7 @@ test "dsv41 ledger: a joined request's end parks its state on its seat at the by
     // Its client leaves: the state parks again.
     slot.cancelled.store(true, .release);
     sv.sch.complete(slot);
-    scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-    sv.sch.cleanup_queue.clearRetainingCapacity();
+    sv.sch.drainCleanupQueue();
     try testing.expect(seat.holder == null and seat.req.state != null);
     try testing.expectEqual(@as(u64, 0), l.of(.state));
 
@@ -344,7 +341,6 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
     var sv: contract.Served = undefined;
     try sv.init(&ld, dir);
     defer sv.deinit();
-    const scheduler = contract.Served.scheduler;
 
     const prompt_a = try a.alloc(u32, 600);
     defer a.free(prompt_a);
@@ -365,8 +361,7 @@ test "dsv41 ledger: cold miss on a taken larger LRU seat resets the evicted stat
     {
         defer {
             sv.sch.complete(slot_b);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_b);
         try testing.expect(arch_sched.restoreTarget(slot_b, xfm) != null);
@@ -433,8 +428,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot);
         try testing.expect(arch_sched.restoreTarget(slot, xfm) != null);
@@ -461,8 +455,7 @@ test "dsv41 seats: empty st.n==0 and unpublished or short SSD-only requests park
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try scheduler.runPrefill(&sv.sch, slot);
         try testing.expectEqual(@as(?u8, 1), slot.request.?.as(.dsv41).?.seat);
@@ -542,8 +535,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot_b);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_b);
         const b_bill = slot_b.ledger.?.state();
@@ -627,8 +619,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot_c);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_c);
         const c_bill = slot_c.ledger.?.state();
@@ -714,7 +705,6 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
     try sv.init(&ld, dir);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
-    const scheduler = contract.Served.scheduler;
     const store = @import("dsv41_store.zig");
     const bills = @import("../bills.zig");
     const trunk = @import("../trunk.zig");
@@ -740,8 +730,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot_b);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_b);
         const target = arch_sched.restoreTarget(slot_b, xfm) orelse return error.TestUnexpectedResult;
@@ -771,8 +760,7 @@ test "dsv41 ledger: restoreEnd shrinks shorter live in-place rollbacks and drops
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot_c);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
@@ -822,8 +810,7 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
     _ = sv.sch.pending.orderedRemove(0);
     defer {
         sv.sch.complete(slot);
-        scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-        sv.sch.cleanup_queue.clearRetainingCapacity();
+        sv.sch.drainCleanupQueue();
     }
     try scheduler.runPrefill(&sv.sch, slot);
     const r = slot.request.?.as(.dsv41).?;
@@ -877,7 +864,6 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
     try sv.init(&ld, dir);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
-    const scheduler = contract.Served.scheduler;
     const prefix_arch = @import("../arch/prefix.zig");
 
     const prompt_a = try a.alloc(u32, 620);
@@ -900,8 +886,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot_m);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_m);
         const target = arch_sched.restoreTarget(slot_m, xfm) orelse return error.TestUnexpectedResult;
@@ -922,8 +907,7 @@ test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clea
         _ = sv.sch.pending.orderedRemove(0);
         defer {
             sv.sch.complete(slot_c);
-            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-            sv.sch.cleanup_queue.clearRetainingCapacity();
+            sv.sch.drainCleanupQueue();
         }
         try static_bill.admit(slot_c);
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
@@ -968,7 +952,6 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
     try sv.init(&ld, dir);
     defer sv.deinit();
     const hc = &sv.entry.prefix_cache.?;
-    const scheduler = contract.Served.scheduler;
     const prefix_arch = @import("../arch/prefix.zig");
     const dsv41_store = @import("dsv41_store.zig");
 
@@ -991,8 +974,7 @@ test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even whe
     _ = sv.sch.pending.orderedRemove(0);
     defer {
         sv.sch.complete(slot_c);
-        scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-        sv.sch.cleanup_queue.clearRetainingCapacity();
+        sv.sch.drainCleanupQueue();
     }
     try testing.expect(slot_c.request != null);
     try static_bill.admit(slot_c);

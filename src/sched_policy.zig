@@ -669,6 +669,48 @@ pub const ModelDecodeShare = struct {
         return best_model;
     }
 
+    /// Picks one hosted model from `eligible_models` (already excluding the suspended host model) without
+    /// pruning or resetting existing entries in `self`, preserving the suspended host model's wall-time balance.
+    /// Inserts unseen eligible models when tracking multiple models (`self.len > 0 or eligible_models.len > 1`)
+    /// so `record(chosen, h_ns)` tracks every candidate and unseen models cannot starve seen ones.
+    /// Returns null when `eligible_models` is empty.
+    pub fn pickHosted(self: *ModelDecodeShare, eligible_models: []const usize) ?usize {
+        if (eligible_models.len == 0) return null;
+        if (self.len > 0 or eligible_models.len > 1) {
+            for (eligible_models) |m| {
+                if (self.find(m) == null and self.len < self.entries.len) {
+                    self.entries[self.len] = .{ .model = m, .spent_ns = 0 };
+                    self.len += 1;
+                }
+            }
+        }
+        if (eligible_models.len == 1) {
+            self.last_picked = eligible_models[0];
+            return eligible_models[0];
+        }
+        var start_idx: usize = 0;
+        if (self.last_picked != 0) {
+            for (eligible_models, 0..) |m, i| {
+                if (m == self.last_picked) {
+                    start_idx = (i + 1) % eligible_models.len;
+                    break;
+                }
+            }
+        }
+        var best_model: usize = eligible_models[start_idx];
+        var best_spent: u64 = std.math.maxInt(u64);
+        for (0..eligible_models.len) |offset| {
+            const m = eligible_models[(start_idx + offset) % eligible_models.len];
+            const spent: u64 = if (self.find(m)) |idx| self.entries[idx].spent_ns else 0;
+            if (spent < best_spent) {
+                best_spent = spent;
+                best_model = m;
+            }
+        }
+        self.last_picked = best_model;
+        return best_model;
+    }
+
     /// Charges `tick_ns` of decode wall time to `model` and rebases active entries by `min(spent_ns)`.
     pub fn record(self: *ModelDecodeShare, model: usize, tick_ns: u64) void {
         if (self.find(model)) |idx| {
@@ -1758,4 +1800,97 @@ test "DecodeShare: per-model clean_tick_ns isolates fast and slow co-resident mo
     try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
     try testing.expectEqual(slow_ns, share.spent_ns);
     try testing.expectEqual(100 * ms, share.unit_ns);
+}
+
+test "ModelDecodeShare.pickHosted balances hosted models without pruning or resetting the suspended host model" {
+    const ms = std.time.ns_per_ms;
+    const host: usize = 0x1000;
+    const qwen: usize = 0x2000;
+    const mlx_m: usize = 0x3000;
+
+    var ms_share: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(?usize, null), ms_share.pickHosted(&.{}));
+
+    // Seed balance with host ahead of qwen (e.g. host ran 50ms, qwen 0ms).
+    try testing.expectEqual(@as(?usize, host), ms_share.pick(&.{ host, qwen }));
+    ms_share.record(host, 50 * ms);
+    try testing.expectEqual(@as(usize, 2), ms_share.len);
+
+    // Single eligible hosted model must NOT reset `ms_share` or prune `host`.
+    try testing.expectEqual(@as(?usize, qwen), ms_share.pickHosted(&.{qwen}));
+    try testing.expectEqual(@as(usize, 2), ms_share.len);
+    ms_share.record(qwen, 70 * ms);
+    // Rebased: host has 0ms, qwen now has 20ms -> top-level pick chooses host next!
+    try testing.expectEqual(@as(?usize, host), ms_share.pick(&.{ host, qwen }));
+
+    // Two eligible hosted models beside suspended host: minimum spent_ns wins, tie round-robins, host stays tracked.
+    ms_share.reset();
+    _ = ms_share.pick(&.{ host, qwen, mlx_m });
+    ms_share.record(host, 40 * ms);
+    ms_share.record(qwen, 30 * ms);
+    ms_share.record(mlx_m, 10 * ms);
+    // mlx_m (0ms after rebase) beats qwen (20ms); host (30ms) remains intact.
+    try testing.expectEqual(@as(?usize, mlx_m), ms_share.pickHosted(&.{ qwen, mlx_m }));
+    ms_share.record(mlx_m, 20 * ms);
+    try testing.expectEqual(@as(usize, 3), ms_share.len);
+    // Now qwen (20ms) and mlx_m (20ms) are tied -> rotates past last_picked (mlx_m) to qwen.
+    try testing.expectEqual(@as(?usize, qwen), ms_share.pickHosted(&.{ qwen, mlx_m }));
+    try testing.expect(ms_share.find(host) != null);
+}
+
+test "ModelDecodeShare.pickHosted inserts unseen models to prevent starvation and ensure empty-share wall-time fairness" {
+    const ms = std.time.ns_per_ms;
+    const model_a: usize = 0x1000;
+    const model_b: usize = 0x2000;
+    const model_c: usize = 0x3000;
+
+    // (a) 3-model [A suspended, B seen, C unseen]: C must be inserted so record(C, h_ns) increments its spent_ns
+    //     and C cannot starve B forever while A's balance stays preserved.
+    var share: ModelDecodeShare = .{};
+    _ = share.pick(&.{ model_a, model_b });
+    share.record(model_a, 60 * ms);
+    share.record(model_b, 20 * ms); // after rebase: A=40ms, B=0ms
+    try testing.expectEqual(@as(usize, 2), share.len);
+
+    // First hosted pick sees [B, C]: C is inserted at 0ms, B is at 0ms (last_picked was A -> starts at B).
+    const p1 = share.pickHosted(&.{ model_b, model_c }).?;
+    try testing.expectEqual(@as(usize, 3), share.len);
+    try testing.expect(share.find(model_a) != null);
+    try testing.expect(share.find(model_c) != null);
+    share.record(p1, 15 * ms);
+
+    // Second hosted pick MUST choose the other model (0ms < 15ms), and recording 30ms puts it ahead!
+    const p2 = share.pickHosted(&.{ model_b, model_c }).?;
+    try testing.expect(p2 != p1);
+    share.record(p2, 30 * ms);
+
+    // Third hosted pick MUST return to p1 (15ms < 30ms) -> zero starvation!
+    const p3 = share.pickHosted(&.{ model_b, model_c }).?;
+    try testing.expectEqual(p1, p3);
+    try testing.expect(share.find(model_a) != null);
+
+    // (b) Empty share (e.g. runPrefill) with fast B (10ms) and slow C (40ms): converges to wall-time fairness.
+    var prefill_share: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(usize, 0), prefill_share.len);
+    var b_ns: u64 = 0;
+    var c_ns: u64 = 0;
+    for (0..10) |_| {
+        const chosen = prefill_share.pickHosted(&.{ model_b, model_c }).?;
+        const tick_ns: u64 = if (chosen == model_b) 10 * ms else 40 * ms;
+        prefill_share.record(chosen, tick_ns);
+        if (chosen == model_b) b_ns += tick_ns else c_ns += tick_ns;
+    }
+    try testing.expectEqual(@as(usize, 2), prefill_share.len);
+    // 8 ticks of B (80ms) + 2 ticks of C (80ms) = exact 50/50 wall-time share!
+    try testing.expectEqual(80 * ms, b_ns);
+    try testing.expectEqual(80 * ms, c_ns);
+
+    // (c) Single unseen eligible model while share already tracks host A: inserts B so host A's balance tracks against B.
+    var two_share: ModelDecodeShare = .{};
+    two_share.entries[0] = .{ .model = model_a, .spent_ns = 30 * ms };
+    two_share.len = 1;
+    try testing.expectEqual(@as(?usize, model_b), two_share.pickHosted(&.{model_b}));
+    try testing.expectEqual(@as(usize, 2), two_share.len);
+    two_share.record(model_b, 50 * ms);
+    try testing.expectEqual(@as(?usize, model_a), two_share.pick(&.{ model_a, model_b }));
 }

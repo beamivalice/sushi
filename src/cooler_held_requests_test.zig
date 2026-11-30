@@ -963,8 +963,7 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
             defer {
                 scheduler.endPrefilling(sch);
                 for (slots) |s| if (s) |x| sch.complete(x);
-                scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.drainCleanupQueue();
             }
             const first = try sch.submit(.{ .model = sv.entry, .prompt_ids = long, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = replies[0] });
             slots[0] = first;
@@ -1109,8 +1108,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
             defer {
                 scheduler.endPrefilling(sch);
                 for (slots) |s| if (s) |x| sch.complete(x);
-                scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.drainCleanupQueue();
             }
             var passes: usize = 0;
             var units: usize = 0;
@@ -1200,8 +1198,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                     sch.complete(s.*.?);
                     s.* = null;
                 }
-                scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.drainCleanupQueue();
                 hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
                 hc.disk.?.drainWriter();
                 if (arm == 2) {
@@ -1254,8 +1251,7 @@ test "cooler contract: a prefill chunk runs the load's interleave width beside a
             defer {
                 scheduler.endPrefilling(sch);
                 for (slots) |s| if (s) |x| sch.complete(x);
-                scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.drainCleanupQueue();
             }
             const first = try sch.submit(.{ .model = sv.entry, .prompt_ids = long, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 2 });
             slots[0] = first;
@@ -1327,8 +1323,7 @@ test "cooler contract: a prefill unit that fails leaves the request before its f
             defer {
                 scheduler.closePrefill(slot);
                 sch.complete(slot);
-                scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.drainCleanupQueue();
             }
             _ = sch.pending.orderedRemove(0);
             try testing.expectEqual(scheduler.PrefillStep.more, try scheduler.prefillUnit(sch, slot));
@@ -2005,8 +2000,7 @@ fn groupedAfterPrefill(sv: *Served, long: []const u32, mtp: bool) !void {
     var made: usize = 0;
     defer {
         for (slots[0..made]) |slot| sch.complete(slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     const uncapped = std.math.maxInt(u64);
     for ([_][]const u32{ long[0..40], long }) |p| {
@@ -2064,8 +2058,7 @@ fn joinedAfterPrefill(sv: *Served, prompts: []const []const u32, mtp: []const bo
     var made: usize = 0;
     defer {
         for (slots[0..made]) |slot| sch.complete(slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     const refusals = mlx.engine.poolRefusals();
     var ticks: u32 = 0;

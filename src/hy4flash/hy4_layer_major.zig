@@ -949,7 +949,7 @@ fn readSums(a: std.mem.Allocator, io: std.Io, path: []const u8, name: []const u8
 test "hy4 layer-major calib writer: two batches give the rows, routes and head rows in window order and the sums of every row, and a resume truncates an interrupted batch" {
     writerCase() catch |e| {
         std.debug.print("\nwriter: {t}\n", .{e});
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
@@ -1111,7 +1111,7 @@ test "hy4 layer-major capture equals the window-major forward byte for byte at s
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nlayer-major: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
@@ -1332,7 +1332,7 @@ test "hy4 layer-major batched FFN: a capture is the per-piece FFN's byte for byt
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nbatched parity: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
@@ -1427,7 +1427,7 @@ test "hy4 layer-major head rows: head-in.f32 is the head's input of every token 
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nhead rows: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
@@ -1526,7 +1526,7 @@ test "hy4 layer-major lean: a lean run without head rows is refused, and each mo
 test "hy4 layer-major lean writer: only the head rows are written, and no sum is built for any other input" {
     leanWriterCase() catch |e| {
         std.debug.print("\nlean writer: {t}\n", .{e});
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
@@ -1598,7 +1598,7 @@ test "hy4 layer-major lean: head-in.f32, the tokens, the windows and every logit
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nlean: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
@@ -1648,7 +1648,7 @@ test "hy4 layer-major lean resume: a lean run interrupted and resumed gives the 
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nlean resume: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }

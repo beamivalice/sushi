@@ -542,7 +542,12 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
         count += 1;
     }
     if (count != active.len) {
-        if (count > 0) try decodeTickRows(sch, live[0..count]);
+        if (count > 0) {
+            if (sch.in_hosted_tick)
+                try scheduler_mod.runHostedSideTick(sch, live[0..count], scheduler_mod.slotOnEngine(live[0]))
+            else
+                try decodeTickRows(sch, live[0..count]);
+        }
         return true;
     }
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {

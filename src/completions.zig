@@ -887,8 +887,7 @@ test "completions return_progress keeps cache <= processed <= total and stays mo
 
     var sch = scheduler_mod.submitTestScheduler(a, 2);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);

@@ -1,18 +1,21 @@
-//! Unified D97 static-arena lifecycle, tail-aliasing mount, and RAII narrow/wide execution guards.
+//! Unified D97 static-arena lifecycle (per-model narrow arena + shared wide arena), tail-aliasing mount, and RAII
+//! narrow/wide execution guards.
 //!
 //! Eliminates the per-architecture copy-paste bug class across DS41, Qwen4, and Hy4-Flash:
-//! - `mount` performs the single canonical D97 arena allocation + optional resident-gated tail-aliasing with full
-//!   errdefer rollback (`releaseAliasedLayers` + `arenaRelease`).
-//! - `deinit` ALWAYS unaliases expert layers and releases the arena holder refcount when `has_arena` is set.
+//! - `mount` allocates this load's dedicated per-model narrow arena AND mounts the shared wide arena + optional
+//!   resident-gated tail-aliasing with full errdefer rollback (`releaseAliasedLayers` + `narrowArenaDestroy` + `arenaRelease`).
+//! - `deinit` ALWAYS unaliases expert layers, destroys the per-model narrow arena, and releases the shared wide arena
+//!   holder refcount when `has_arena` is set.
 //! - `beginWide()` returns an RAII `WideGuard` whose `deinit()` calls `abortWide()` AND `releaseAliasLease()` on
 //!   any early error/abort, and whose `finish()` unwinds the lease if `endWide()` fails while keeping it held across
 //!   consecutive successful wide chunks/encodes.
-//! - `beginNarrow()` ALWAYS releases any held tail alias lease before calling `beginNarrow()`, and returns an RAII
-//!   `NarrowGuard` that aborts on early exit.
+//! - `beginNarrow()` runs on this load's dedicated per-model narrow arena (`beginNarrowOn`), releasing any held tail
+//!   alias lease first when not suspended, and returns an RAII `NarrowGuard` that aborts on early exit.
 const std = @import("std");
 const builtin = @import("builtin");
 const log = @import("../../log.zig");
 const core = @import("../core.zig");
+const pool_class = @import("../pool_class.zig");
 const expert_stream = @import("../../expert_stream.zig");
 const plan_api = @import("plan_api.zig");
 const region = @import("plan_region.zig");
@@ -47,13 +50,48 @@ pub const ArenaHost = Host(core, plan_api, expert_stream.Engine);
 pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type) type {
     return struct {
         const Self = @This();
+        /// Process-wide active tail-alias borrower on the shared wide arena, if any. When a co-resident unaliased
+        /// model shares a tail-aliased wide arena, its `beginWide` / `releaseAliasLease` automatically leases and
+        /// returns this owner's aliased expert tail so cached expert slabs are never overwritten.
+        var shared_tail_owner: ?*AliasEngine = null;
+        /// The owning `Host` instance that bound `shared_tail_owner`, cleared if a co-resident load unaliases the
+        /// shared wide arena to grow it.
+        var shared_tail_host: ?*Self = null;
+
+        fn unaliasSharedTail() void {
+            const owner_eng = shared_tail_owner orelse return;
+            shared_tail_owner = null;
+            if (shared_tail_host) |owner_host| {
+                owner_host.alias_engine = null;
+                owner_host.keep_g = null;
+                owner_host.alias_bytes = 0;
+                shared_tail_host = null;
+            }
+            owner_eng.releaseAliasedLayers();
+            Core.arenaUnbindTail();
+        }
 
         has_arena: bool = false,
+        narrow_arena: ?*Core.NarrowArena = null,
+        wide_baseline: ?region.Layout = null,
+        wide_baseline_bytes: u64 = 0,
         alias_engine: ?*AliasEngine = null,
         keep_g: ?u64 = null,
         alias_bytes: u64 = 0,
 
-        /// Combined arena layout for narrow + wide/encode envelopes, including any mounted tail-alias reservation.
+        /// Dedicated per-model narrow arena layout (`[narrow_host_ring x 2 | narrow_scratch]`).
+        pub fn narrowLayoutFor(narrow: region.Need, alignment: u64, guard: u64) region.Layout {
+            const n = region.withNarrowHeadroom(narrow, alignment);
+            return .{
+                .g = n.scratch,
+                .h = n.host,
+                .replicas = 2,
+                .alignment = alignment,
+                .guard = guard,
+            };
+        }
+
+        /// Combined shared wide arena layout for narrow + wide/encode envelopes, including any mounted tail-alias reservation.
         pub fn layoutFor(
             self: *const Self,
             narrow: region.Need,
@@ -77,6 +115,38 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             return l;
         }
 
+        /// Exact Metal bytes this load adds to `gpu_mem.engineHeld().arena` for `(narrow, wide)`:
+        /// its own per-model narrow arena (page-rounded) plus the exact delta on the shared wide arena
+        /// relative to what was already held before this load mounted (0 when an already-resident model's
+        /// shared wide arena covers `wide`).
+        pub fn billedArenaBytes(
+            self: *const Self,
+            narrow: region.Need,
+            wide: region.Need,
+            alignment: u64,
+            guard: u64,
+        ) u64 {
+            const page: u64 = @max(pool_class.page_bytes, std.heap.pageSize());
+            const nl = narrowLayoutFor(narrow, alignment, guard);
+            const narrow_bytes: u64 = if (nl.arenaBytes() > 0) std.mem.alignForward(u64, nl.arenaBytes(), page) else 0;
+            const wl = self.layoutFor(narrow, wide, alignment, guard);
+            const base_wide: ?region.Layout = if (self.has_arena) self.wide_baseline else Core.arenaLayout();
+            const base_bytes: u64 = if (self.has_arena) self.wide_baseline_bytes else Core.wideArenaTotal();
+            const wide_delta: u64 = if (base_wide) |bw| blk: {
+                if (wl.g <= bw.g and wl.h <= bw.h) break :blk 0;
+                var merged = wl;
+                merged.g = @max(wl.g, bw.g);
+                merged.h = @max(wl.h, bw.h);
+                break :blk std.mem.alignForward(u64, @max(merged.arenaBytes(), 1), page) -| base_bytes;
+            } else std.mem.alignForward(u64, @max(wl.arenaBytes(), 1), page);
+            return narrow_bytes + wide_delta;
+        }
+
+        /// Exact Metal bytes held by this load's per-model narrow arena (0 if unmounted).
+        pub fn narrowBytes(self: *const Self) u64 {
+            return if (self.narrow_arena) |na| Core.narrowArenaBytes(na) else 0;
+        }
+
         /// True when at least one expert layer is aliased into the arena's page-aligned tail.
         pub fn aliased(self: *const Self) bool {
             return self.alias_engine != null;
@@ -87,10 +157,11 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             return Core.arenaLeaseHeld();
         }
 
-        /// Allocates the shared static arena covering `narrow` and `wide` envelopes, optionally aliasing eligible
-        /// expert stream layers (`borrow_from..`) into a page-aligned tail past narrow scratch (`Layout.keep`).
-        /// `.within_wide` only aliases layers that fit inside `wide_g - keep` without growing the arena.
-        /// Any failure rolls back both aliased layers and the arena refcount cleanly.
+        /// Allocates this load's dedicated per-model narrow arena and mounts the shared wide static arena covering
+        /// `narrow` and `wide` envelopes, optionally aliasing eligible expert stream layers (`borrow_from..`) into a
+        /// page-aligned tail past narrow scratch (`Layout.keep`). `.within_wide` only aliases layers that fit inside
+        /// `wide_g - keep` without growing the arena. Any failure rolls back narrow arena, aliased layers, and the
+        /// shared wide arena refcount cleanly.
         pub fn mount(
             self: *Self,
             narrow: region.Need,
@@ -100,12 +171,32 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             engine: ?*AliasEngine,
             mode: BorrowMode,
         ) !void {
-            if (self.has_arena or self.alias_engine != null) self.deinit();
+            if (self.has_arena or self.narrow_arena != null or self.alias_engine != null) self.deinit();
             self.keep_g = null;
             self.alias_bytes = 0;
             self.alias_engine = null;
+            self.wide_baseline = Core.arenaLayout();
+            self.wide_baseline_bytes = Core.wideArenaTotal();
+
+            const narrow_l = narrowLayoutFor(narrow, alignment, guard);
+            if (narrow_l.arenaBytes() > 0) {
+                self.narrow_arena = try Core.narrowArenaCreate(narrow_l);
+            }
+            errdefer {
+                if (self.narrow_arena) |na| {
+                    Core.narrowArenaDestroy(na) catch {};
+                    self.narrow_arena = null;
+                }
+                self.wide_baseline = null;
+                self.wide_baseline_bytes = 0;
+            }
+
             const base_l = self.layoutFor(narrow, wide, alignment, guard);
-            if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
+            // Tail aliasing is only claimed by the first load creating the shared wide arena. Any second load
+            // (streamed or resident) beside an already-mounted wide arena falls back cleanly to unaliased sharing
+            // (or unaliases the existing tail owner first if it needs to grow the shared wide arena).
+            const allow_alias = self.wide_baseline == null;
+            if (allow_alias) if (engine) |eng| if (eng.borrow_from < eng.layers.len) {
                 const narrow_g = region.withNarrowHeadroom(narrow, alignment).scratch;
                 const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
                 const h_bytes = base_l.h * base_l.replicas;
@@ -137,6 +228,8 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
                     };
                     if (installed > 0) {
                         self.alias_engine = eng;
+                        shared_tail_owner = eng;
+                        shared_tail_host = self;
                         return;
                     }
                     // No layer was aliased: unbind and drop the keep-mapped arena, then fall back to an unaliased
@@ -148,17 +241,33 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
                     self.alias_bytes = 0;
                 }
             };
+            if (self.wide_baseline) |bw| {
+                if (bw.keep != null and (base_l.g > bw.g or base_l.h > bw.h)) {
+                    unaliasSharedTail();
+                }
+            }
             try Core.arenaFor(base_l);
             self.has_arena = true;
         }
 
-        /// Unaliases any tail-aliased expert layers (returning any held lease and unbinding the tail claim first)
-        /// and releases this host's arena holder refcount. Safe to call on an unmounted host and idempotent.
+        /// Unaliases any tail-aliased expert layers (returning any held lease and unbinding the tail claim first),
+        /// destroys this host's per-model narrow arena, and releases this host's shared wide arena holder refcount.
+        /// Safe to call on an unmounted host and idempotent.
         pub fn deinit(self: *Self) void {
             if (self.alias_engine) |eng| {
+                if (shared_tail_owner == eng) shared_tail_owner = null;
+                if (shared_tail_host == self) shared_tail_host = null;
                 eng.releaseAliasedLayers();
                 Core.arenaUnbindTail();
                 self.alias_engine = null;
+            } else if (shared_tail_host == self) {
+                shared_tail_host = null;
+            }
+            if (self.narrow_arena) |na| {
+                Core.narrowArenaDestroy(na) catch |e| {
+                    if (Core == core) log.warn("[plan] the narrow arena stays: {t}\n", .{e});
+                };
+                self.narrow_arena = null;
             }
             if (self.has_arena) {
                 Core.arenaRelease() catch |e| {
@@ -166,25 +275,33 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
                 };
                 self.has_arena = false;
             }
+            self.wide_baseline = null;
+            self.wide_baseline_bytes = 0;
             self.keep_g = null;
             self.alias_bytes = 0;
         }
 
-        /// Acquires the wide-arena tail lease when aliased; no-op when unaliased.
+        /// Acquires the wide-arena tail lease when aliased (either owned by this host or by a co-resident tail owner).
         pub fn acquireAliasLease(self: *const Self) !void {
-            if (self.alias_engine) |eng| try eng.acquireAliasLease();
+            if (self.alias_engine orelse shared_tail_owner) |eng| try eng.acquireAliasLease();
         }
 
         /// Returns the wide-arena tail lease and refills aliased expert layers when aliased; no-op when unaliased.
         pub fn releaseAliasLease(self: *const Self) !void {
-            if (self.alias_engine) |eng| try eng.releaseAliasLease();
+            if (self.alias_engine orelse shared_tail_owner) |eng| try eng.releaseAliasLease();
         }
 
-        /// Begins a planned wide execution on the arena, acquiring the tail alias lease if aliased.
+        fn beginNarrowCore(self: *const Self) !void {
+            if (self.narrow_arena) |na| return Core.beginNarrowOn(na);
+            return Core.beginNarrow();
+        }
+
+        /// Begins a planned wide execution on the shared wide arena, acquiring the tail alias lease if aliased.
+        /// Refused immediately (without touching any tail lease) if another execution is active or suspended.
         /// Always pair with `defer wide.deinit();` and call `try wide.finish();` on the success path:
         /// any early exit automatically runs `abortWide()` followed by `releaseAliasLease()`.
         pub fn beginWide(self: *const Self) !WideGuard {
-            if (Plan.session.mode != .off) {
+            if (Plan.session.mode != .off or Core.isSuspended()) {
                 try Core.beginWide();
                 return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
@@ -194,15 +311,16 @@ pub fn Host(comptime Core: type, comptime Plan: type, comptime AliasEngine: type
             return .{ .host = self, .active = true };
         }
 
-        /// Begins a planned narrow execution on the arena, ALWAYS releasing any held tail alias lease first.
+        /// Begins a planned narrow execution on this host's dedicated per-model narrow arena, ALWAYS releasing any
+        /// held tail alias lease first when no outer execution is suspended.
         /// Always pair with `defer narrow.deinit();` and call `try narrow.finish();` on the success path.
         pub fn beginNarrow(self: *const Self) !NarrowGuard {
             if (Plan.session.mode != .off) {
-                try Core.beginNarrow();
+                try self.beginNarrowCore();
                 return Core.refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
             }
-            try self.releaseAliasLease();
-            try Core.beginNarrow();
+            if (!Core.isSuspended()) try self.releaseAliasLease();
+            try self.beginNarrowCore();
             return .{ .active = true };
         }
 

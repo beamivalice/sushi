@@ -3291,7 +3291,7 @@ fn expectSettledAfterEarlyStop(published: u32) !void {
     slot.decode_ns = 0;
     slot.in_pass = .init(1);
 
-    var player = TickPlayer{ .slot = &slot, .n = published, .gap_ms = 2 };
+    var player = TickPlayer{ .sch = &sch, .slot = &slot, .n = published, .gap_ms = 2 };
     const t = try std.Thread.spawn(.{}, TickPlayer.run, .{&player});
     const stops = [_][]const u8{"S"};
     var early = EarlyStop{ .tok = &tok, .gate = .{ .stops = &stops }, .completion_skip_special = null };
@@ -3340,7 +3340,7 @@ test "a streamed stop reports the tokens it delivered, not the speculative block
     slot.decode_ns = 0;
     slot.in_pass = .init(1);
 
-    var player = TickPlayer{ .slot = &slot, .n = 4, .gap_ms = 2 };
+    var player = TickPlayer{ .sch = &sch, .slot = &slot, .n = 4, .gap_ms = 2 };
     const t = try std.Thread.spawn(.{}, TickPlayer.run, .{&player});
     var ts = StreamingTokenStream.initFromSlot(&slot, .regular, &.{});
     switch (try ts.nextOrIdle(a, 1000)) {
@@ -3356,13 +3356,15 @@ test "a streamed stop reports the tokens it delivered, not the speculative block
 /// The inference pass still holding a slot the cancel API ended: it writes the prompt count, two tokens decoded past
 /// what the reader took and the decode time, then lets go.
 const LatePass = struct {
+    sch: *scheduler_mod.Scheduler,
     slot: *scheduler_mod.Slot,
     fn run(self: *LatePass) void {
         std.Io.sleep(self.slot.io, .fromMilliseconds(5), .real) catch {};
         self.slot.prompt_tokens = 12;
-        self.slot.completion_tokens += 2;
-        self.slot.decode_ns = 777;
-        _ = self.slot.in_pass.fetchSub(1, .acq_rel);
+        self.slot.incCompletionTokens();
+        self.slot.incCompletionTokens();
+        self.slot.addDecodeNs(777);
+        self.sch.leavePass(self.slot);
     }
 };
 
@@ -3401,7 +3403,7 @@ test "a reply the cancel API ends mid-decode says cancelled and counts the token
         for (0..3) |i| slot.pushToken(@intCast(i + 1));
         // POST /v1/slots/cancel, from another connection, while a pass holds the slot.
         slot.cancel();
-        var pass = LatePass{ .slot = &slot };
+        var pass = LatePass{ .sch = &sch, .slot = &slot };
         const t = try std.Thread.spawn(.{}, LatePass.run, .{&pass});
         defer t.join();
         if (streamed) {
@@ -3507,8 +3509,7 @@ test "nonStreamingViaScheduler clears cached_tokens when cancelled mid-prefill b
     for (cases) |c| {
         var sch = scheduler_mod.submitTestScheduler(a, 2);
         defer {
-            for (sch.cleanup_queue.items) |s| s.deinit();
-            sch.cleanup_queue.deinit(a);
+            sch.deinitCleanupQueueForTest();
             sch.pending.deinit(a);
             sch.prefilling.deinit(a);
             sch.decoding.deinit(a);
@@ -3732,8 +3733,7 @@ test "return_progress keeps cache <= processed <= total and stays monotonic when
 
     var sch = scheduler_mod.submitTestScheduler(a, 2);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
@@ -4169,8 +4169,7 @@ test "continueAfterThought inherits the head request_id and logs [thought] lines
 
     var sch = scheduler_mod.submitTestScheduler(a, 4);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);

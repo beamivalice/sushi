@@ -52,14 +52,13 @@ const CancelledAtPrefillEnd = struct {
     /// As the inference thread's cleanup drain does.
     fn drain(sv: *Served) void {
         const sch = &sv.sch;
-        for (sch.cleanup_queue.items) |s| {
+        while (sch.popCleanupLocked()) |s| {
             if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
                 scheduler.commitCancelledAtCleanup(sch, s, scheduler.commitSlotIfApplicable);
                 sv.entry.prefix_cache.?.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
             }
             s.deinit();
         }
-        sch.cleanup_queue.clearRetainingCapacity();
     }
 };
 
@@ -179,11 +178,10 @@ test "cooler contract: a one-row request cancelled in its decode and cleaned up 
             a.cancelled.store(true, .release);
             a_owned = false;
             sch.complete(a);
-            for (sch.cleanup_queue.items) |s| {
+            while (sch.popCleanupLocked()) |s| {
                 scheduler.cleanupSlot(sch, s);
                 s.deinit();
             }
-            sch.cleanup_queue.clearRetainingCapacity();
             const parked = static_bill.parkedBytes(sv.entry);
             try testing.expect(parked > 0);
             try testing.expectEqual(parked, l.of(.parked));
@@ -374,8 +372,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
             var made: usize = 0;
             defer {
                 for (slots[0..made]) |slot| sch.complete(slot);
-                for (sch.cleanup_queue.items) |s| s.deinit();
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.deinitCleanupQueueForTest();
             }
             var other: [2]std.ArrayList(u32) = undefined;
             for (&other, 0..) |*p, i| p.* = try heldPrompt(a, ids, 300, 3 + i);
@@ -537,8 +534,7 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
                 var made: usize = 0;
                 defer {
                     for (slots[0..made]) |slot| sch.complete(slot);
-                    for (sch.cleanup_queue.items) |s| s.deinit();
-                    sch.cleanup_queue.clearRetainingCapacity();
+                    sch.deinitCleanupQueueForTest();
                 }
                 for ([_][]const u32{ bufs[0][0..600], bufs[1][0..640] }) |p| {
                     const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = p, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 8 });

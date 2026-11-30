@@ -355,7 +355,7 @@ const SharedServer = struct {
             var busy = server.activeConnections() != 0 or !mlx.engine.turnIdle();
             if (!busy) if (server_state.global_scheduler) |sch| {
                 sch.queue_mu.lockUncancelable(sch.io);
-                busy = !sch.parked or sch.in_flight != 0 or sch.cleanup_queue.items.len != 0 or sch.decoding.items.len != 0 or sch.prefilling.items.len != 0 or sch.pending.items.len != 0;
+                busy = !sch.parked or sch.in_flight != 0 or sch.cleanup_head != null or sch.decoding.items.len != 0 or sch.prefilling.items.len != 0 or sch.pending.items.len != 0;
                 sch.queue_mu.unlock(sch.io);
             };
             if (!busy) return;
@@ -413,7 +413,7 @@ const SharedServer = struct {
         }
         if (server_state.global_scheduler) |sch| {
             sch.queue_mu.lockUncancelable(sch.io);
-            const busy = sch.in_flight != 0 or sch.pending.items.len != 0 or sch.prefilling.items.len != 0 or sch.decoding.items.len != 0 or sch.cleanup_queue.items.len != 0;
+            const busy = sch.in_flight != 0 or sch.pending.items.len != 0 or sch.prefilling.items.len != 0 or sch.decoding.items.len != 0 or sch.cleanup_head != null;
             sch.queue_mu.unlock(sch.io);
             if (busy) {
                 w.writeAll(" scheduler queues left non-empty;") catch {};

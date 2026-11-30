@@ -243,7 +243,7 @@ pub fn planArena(xfm: Model, chunk: u32) !?u64 {
     const qs = &xfm.arch_state.qwen4;
     const p = qs.recorded orelse qs.plans orelse return null;
     const need = try qwen4_plan.regionAt(xfm, p, @min(@as(usize, chunk), p.reach));
-    return p.layoutWith(need).arenaBytes();
+    return p.billedArenaBytesWith(need);
 }
 
 pub fn planBuild(xfm: Model) !void {

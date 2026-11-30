@@ -276,8 +276,7 @@ fn leaseRun(ld: *Load, dir: []const u8, a_prompt: []const u32, b_prompt: []const
     var slots: [2]?*scheduler.Slot = .{ null, null };
     defer {
         for (slots) |s| if (s) |x| sch.complete(x);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     if (b_spec) |spec| {
         const head = if (spec) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;
@@ -818,8 +817,7 @@ const LeasedDecode = struct {
         _ = sch.pending.orderedRemove(0);
         errdefer {
             sch.complete(self.slot);
-            for (sch.cleanup_queue.items) |x| x.deinit();
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.deinitCleanupQueueForTest();
         }
         try scheduler.runPrefill(sch, self.slot);
         if (!scheduler.postPrefillTerminal(sch, self.slot)) try sch.decoding.append(testing.allocator, self.slot);
@@ -834,8 +832,7 @@ const LeasedDecode = struct {
     fn end(self: *LeasedDecode) void {
         const sch = &self.sv.sch;
         sch.complete(self.slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
         self.sv.deinit();
     }
 };
@@ -1400,8 +1397,7 @@ test "cooler contract: a served request whose prefill meets a full pool fails al
                 var made: usize = 0;
                 defer {
                     for (slots[0..made]) |s| sv.sch.complete(s);
-                    for (sv.sch.cleanup_queue.items) |s| s.deinit();
-                    sv.sch.cleanup_queue.clearRetainingCapacity();
+                    sv.sch.deinitCleanupQueueForTest();
                 }
                 const other_first = ticks_before > 0;
                 if (other_first) {
@@ -2045,8 +2041,7 @@ test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, h
                     slot.finished = true;
                     scheduler.cullDecoding(sch);
                     sch.complete(slot);
-                    scheduler.drainSlots(sch, sch.cleanup_queue.items);
-                    sch.cleanup_queue.clearRetainingCapacity();
+                    sch.drainCleanupQueue();
                 }
                 _ = sch.pending.orderedRemove(0);
                 try scheduler.runPrefill(sch, slot);
@@ -2103,8 +2098,7 @@ fn stoppedAfterPrompt(sv: *Served, prompt: []const u32, n: u32, stop: u32, mtp: 
     const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{stop}, .max_tokens = n, .enable_mtp = mtp, .mtp = head });
     defer {
         sch.complete(slot);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
     _ = sch.pending.orderedRemove(0);
     try scheduler.runPrefill(sch, slot);
@@ -2201,8 +2195,7 @@ test "cooler contract: a prefill cancelled between two chunks commits the rows i
             const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 6000 });
             defer {
                 sch.complete(slot);
-                for (sch.cleanup_queue.items) |s| s.deinit();
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.deinitCleanupQueueForTest();
             }
             _ = sch.pending.orderedRemove(0);
             // Past the first restore point: the load's 4096-row chunks checkpoint on the 8192 grid, and rows under it

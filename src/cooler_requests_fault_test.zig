@@ -29,8 +29,7 @@ fn servedDraftsNoDisk(sv: *Served, prompt: []const u32, n: u32, sampling: @impor
     const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = head != null, .mtp = head });
     defer {
         sch.complete(slot);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
     _ = sch.pending.orderedRemove(0);
     scheduler.runPrefill(sch, slot) catch |e| {
@@ -64,8 +63,7 @@ fn servedRowsNoDisk(sv: *Served, prompts: [2][]const u32, n: u32, mtp: bool, out
     var made: usize = 0;
     defer {
         for (slots[0..made]) |s| sch.complete(s);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
     for (0..2) |i| {
         const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;

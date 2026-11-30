@@ -14,6 +14,7 @@ const io_util = @import("../io_util.zig");
 const mlx = @import("../mlx.zig");
 const fill_marks = @import("../fill_marks.zig");
 const plan = @import("plan/plan_api.zig");
+const matmul = @import("matmul.zig");
 
 pub const max_dims = 8;
 pub const Dtype = mlx.mlx_dtype;
@@ -135,9 +136,10 @@ pub const Store = struct {
         mapped: struct { payload: ?*anyopaque, release: MappedRelease, owned: bool = false, slab: ?*MappedSlab = null, aliased_metal: ?u64 = null },
         /// A buffer the engine holds for the process (`counterPage`): never released, never written in place.
         held,
-        /// A place in the arena's D97 region (`beginNarrow` / `beginWide`): scratch from the scratch region (`len` bytes
-        /// starting at `at`, given back to first-fit gaps on drop) or host-filled from the host ring's replica.
-        arena: struct { at: u64, len: u64, host: bool },
+        /// A place in an arena's D97 region (`beginNarrow` / `beginNarrowOn` / `beginWide`): scratch from the scratch
+        /// region (`len` bytes starting at `at`, given back to first-fit gaps on drop) or host-filled from the host
+        /// ring's replica, owned by `owner` (either the shared wide arena or a per-model `NarrowArena`).
+        arena: struct { owner: *Arena, at: u64, len: u64, host: bool },
     };
 };
 
@@ -1149,7 +1151,7 @@ fn dropStore(store: *Store) void {
             publishPool(s);
         },
         .held => {},
-        .arena => |a| dropArenaStore(store, a.at, a.len, a.host),
+        .arena => |a| dropArenaStore(store, a.owner, a.at, a.len, a.host),
         // The buffer aliases pages someone else keeps: the last pass that binds it runs before they may go.
         .mlx, .mapped => if (store.seq > s.done) {
             s.retired.append(gpa, store) catch {
@@ -1558,6 +1560,7 @@ pub const How = union(enum) {
 
 /// From here to `endRecording` every ask, death and dispatch is `recorder`'s.
 pub fn beginRecording(how: How, recorder: *plan.Recorder) Error!void {
+    if (suspended_depth > 0) return refusing("a recording while an execution is suspended", error.TensorUnsupported);
     if (plan.session.mode != .off) return refusing("a recording inside an execution", error.TensorUnsupported);
     if (into_next != null) return refusing("a recording begun with an `into` armed", error.TensorUnsupported);
     const s = try st();
@@ -1619,17 +1622,89 @@ const Arena = struct {
     /// Highest pass sequence that bound bytes reaching into `[h * replicas + keep ..)`: waited before returning lease.
     tail_end_seq: u64 = 0,
 };
-var arena: ?Arena = null;
-var arena_total = std.atomic.Value(u64).init(0);
 
-/// The arena's bytes, readable off the inference thread: memory a load holds from its end, as it holds its weights.
+/// A per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`) with its own Metal buffer,
+/// live-store list, host-ring replica fence tracking, and execution counter. Isolates hosted narrow executions
+/// while another model is suspended mid-wide or mid-narrow.
+pub const NarrowArena = Arena;
+
+var arena: ?Arena = null;
+var wide_arena_bytes: u64 = 0;
+var narrow_arena_bytes: u64 = 0;
+var arena_total = std.atomic.Value(u64).init(0);
+var wide_arena_total = std.atomic.Value(u64).init(0);
+var narrow_arena_total = std.atomic.Value(u64).init(0);
+
+fn publishArenaTotals() void {
+    wide_arena_total.store(wide_arena_bytes, .monotonic);
+    narrow_arena_total.store(narrow_arena_bytes, .monotonic);
+    arena_total.store(wide_arena_bytes + narrow_arena_bytes, .monotonic);
+}
+
+/// Exact Metal bytes held across the shared wide arena and all live per-model narrow arenas, readable off the
+/// inference thread.
 pub fn arenaTotal() u64 {
     return arena_total.load(.monotonic);
 }
 
-/// The arena's layout; null before the first planned load.
+/// Exact Metal bytes held by the shared wide arena alone, readable off the inference thread.
+pub fn wideArenaTotal() u64 {
+    return wide_arena_total.load(.monotonic);
+}
+
+/// Exact Metal bytes summed across all live per-model narrow arenas, readable off the inference thread.
+pub fn narrowArenaTotal() u64 {
+    return narrow_arena_total.load(.monotonic);
+}
+
+/// The shared wide arena's layout; null before the first planned load.
 pub fn arenaLayout() ?plan.region.Layout {
     return if (arena) |ar| ar.layout else null;
+}
+
+/// Exact Metal bytes held by `na`.
+pub fn narrowArenaBytes(na: *const NarrowArena) u64 {
+    return na.buffer.allocatedSize();
+}
+
+/// Layout of `na`.
+pub fn narrowArenaLayout(na: *const NarrowArena) plan.region.Layout {
+    return na.layout;
+}
+
+/// Allocates a dedicated per-model narrow arena (`[narrow_host_ring x ring_replicas | narrow_scratch]`).
+pub fn narrowArenaCreate(layout: plan.region.Layout) Error!*NarrowArena {
+    const s = try st();
+    if (suspended_depth > 0) return refusing("a narrow arena made while an execution is suspended", error.TensorUnsupported);
+    if (plan.session.mode != .off) return refusing("a narrow arena made inside a recording or an execution", error.TensorUnsupported);
+    if (layout.replicas != ring_replicas) return refusing("a narrow arena of another number of ring replicas than the engine's", error.TensorUnsupported);
+    if (layout.keep != null) return refusing("a per-model narrow arena does not support a mapped tail lease", error.TensorUnsupported);
+    const na = gpa.create(NarrowArena) catch return error.OutOfMemory;
+    errdefer gpa.destroy(na);
+    const buffer = try s.dev.allocArena(layout.arenaBytes());
+    na.* = .{ .buffer = buffer, .base = buffer.bytes().ptr, .layout = layout, .holders = 1 };
+    narrow_arena_bytes += buffer.allocatedSize();
+    publishArenaTotals();
+    return na;
+}
+
+/// Destroys a per-model narrow arena once none of its stores is alive, returning its exact bytes from `arenaTotal()`.
+pub fn narrowArenaDestroy(na: *NarrowArena) Error!void {
+    const s = try st();
+    if (suspended_depth > 0) return refusing("a narrow arena dropped while an execution is suspended", error.TensorUnsupported);
+    if (active_arena == na) return refusing("a narrow arena dropped inside its execution", error.TensorUnsupported);
+    if (na.live.items.len > 0 or na.escaped > 0) return refusing("a narrow arena dropped while a store of it is alive", error.TensorUnsupported);
+    syncState(s) catch {};
+    if (comptime builtin.is_test) arena_check.purge(na);
+    const bytes = na.buffer.allocatedSize();
+    na.buffer.release();
+    metal.commitResident();
+    for (na.spare.items) |store| gpa.destroy(store);
+    na.spare.deinit(gpa);
+    na.live.deinit(gpa);
+    gpa.destroy(na);
+    narrow_arena_bytes -= bytes;
+    publishArenaTotals();
 }
 
 /// Makes the arena `layout` asks for, at a planned load's end, which holds it until its `arenaRelease`; or keeps the one
@@ -1637,13 +1712,23 @@ pub fn arenaLayout() ?plan.region.Layout {
 /// executions, the new buffer made before the old goes, so a refusal leaves the arena held as it was.
 pub fn arenaFor(layout: plan.region.Layout) Error!void {
     const s = try st();
+    if (suspended_depth > 0) return refusing("an arena made while an execution is suspended", error.TensorUnsupported);
     if (plan.session.mode != .off) return refusing("an arena made inside a recording or an execution", error.TensorUnsupported);
     if (layout.replicas != ring_replicas) return refusing("an arena of another number of ring replicas than the engine's", error.TensorUnsupported);
     var want = layout;
     var holders: u32 = 1;
     if (arena) |*ar| {
-        if (ar.layout.alignment != layout.alignment or ar.layout.keep != layout.keep or ar.layout.guard != layout.guard)
+        if (ar.layout.alignment != layout.alignment or ar.layout.guard != layout.guard)
             return refusing("an arena of another alignment, lease, or guard than the one held", error.TensorUnsupported);
+        if (ar.layout.keep != layout.keep) {
+            // An unaliased second model that fits inside an already-mounted tail-aliased wide arena shares it
+            // without reallocating; `arena_host.shared_tail_owner` guards the tail lease around its wide forwards.
+            if (layout.keep == null and ar.layout.keep != null and layout.g <= ar.layout.g and layout.h <= ar.layout.h) {
+                ar.holders += 1;
+                return;
+            }
+            return refusing("an arena of another alignment, lease, or guard than the one held", error.TensorUnsupported);
+        }
         if (layout.g <= ar.layout.g and layout.h <= ar.layout.h) {
             ar.holders += 1;
             return;
@@ -1661,7 +1746,8 @@ pub fn arenaFor(layout: plan.region.Layout) Error!void {
     }
     if (arena != null) arenaDrop(s);
     arena = .{ .buffer = buffer, .base = buffer.bytes().ptr, .mapped = mapped_slice, .layout = want, .holders = holders };
-    arena_total.store(buffer.allocatedSize(), .monotonic);
+    wide_arena_bytes = buffer.allocatedSize();
+    publishArenaTotals();
 }
 
 fn allocArenaBuffer(s: *State, want: plan.region.Layout) Error!struct { metal.Buffer, ?[]align(std.heap.page_size_max) u8 } {
@@ -1680,6 +1766,7 @@ fn allocArenaBuffer(s: *State, want: plan.region.Layout) Error!struct { metal.Bu
 
 /// A planned load lets go of the arena: it goes with the last holder, when none of its stores is alive.
 pub fn arenaRelease() Error!void {
+    if (suspended_depth > 0) return refusing("the arena released while an execution is suspended", error.TensorUnsupported);
     const s = &(state orelse return);
     const ar = &(arena orelse return);
     if (ar.holders > 1) {
@@ -1691,7 +1778,8 @@ pub fn arenaRelease() Error!void {
 }
 
 fn arenaDroppable(ar: *const Arena) Error!void {
-    if (plan.arenaActive()) return refusing("the arena dropped inside an execution", error.TensorUnsupported);
+    if (suspended_depth > 0) return refusing("the arena dropped while an execution is suspended", error.TensorUnsupported);
+    if (plan.arenaActive() and active_arena == ar) return refusing("the arena dropped inside an execution", error.TensorUnsupported);
     if (ar.tail_bound) return refusing("the arena dropped while its tail is bound by a borrower", error.TensorUnsupported);
     if (ar.tail_leased) return refusing("the arena dropped while its tail lease is held", error.TensorUnsupported);
     if (ar.live.items.len > 0 or ar.escaped > 0) return refusing("the arena dropped while a store of it is alive", error.TensorUnsupported);
@@ -1701,6 +1789,7 @@ fn arenaDrop(s: *State) void {
     const ar = &arena.?;
     // The passes that bind it run before it goes; a pass that failed still ran.
     syncState(s) catch {};
+    if (comptime builtin.is_test) arena_check.purge(ar);
     ar.buffer.release();
     metal.commitResident();
     if (ar.mapped) |m| std.posix.munmap(m);
@@ -1708,7 +1797,8 @@ fn arenaDrop(s: *State) void {
     ar.spare.deinit(gpa);
     ar.live.deinit(gpa);
     arena = null;
-    arena_total.store(0, .monotonic);
+    wide_arena_bytes = 0;
+    publishArenaTotals();
 }
 
 /// The page-aligned tail past `Layout.keep` in a mapped arena, ready to alias as `PageSlab`s; null without a kept tail.
@@ -1724,6 +1814,7 @@ pub fn arenaTail() ?[]align(std.heap.page_size_max) u8 {
 /// Prevents another borrower from double-aliasing the same bytes and blocks `arenaFor`/`arenaRelease` from
 /// unmapping the backing memory until `arenaUnbindTail()` is called.
 pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
+    if (suspended_depth > 0) return refusing("arena tail bound while an execution is suspended", error.TensorUnsupported);
     const ar = &(arena orelse return refusing("no arena held to bind its tail", error.TensorUnsupported));
     if (ar.tail_bound) return refusing("the arena tail is already bound by another borrower", error.TensorUnsupported);
     const tail = arenaTail() orelse return refusing("the arena has no mapped tail to bind", error.TensorUnsupported);
@@ -1733,8 +1824,10 @@ pub fn arenaBindTail() Error![]align(std.heap.page_size_max) u8 {
 
 /// Releases the borrower's claim on the mapped arena tail after all aliased slabs have been destroyed.
 pub fn arenaUnbindTail() void {
+    std.debug.assert(suspended_depth == 0);
     const ar = &(arena orelse return);
     ar.tail_bound = false;
+    if (!ar.tail_leased) ar.layout.keep = null;
 }
 
 /// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
@@ -1745,6 +1838,7 @@ pub fn arenaLeaseHeld() bool {
 
 /// Leases the arena's tail past `Layout.keep` to the GPU after its borrower drains its aliased slabs.
 pub fn arenaTakeLease() Error!void {
+    if (suspended_depth > 0) return refusing("a tail lease taken while an execution is suspended", error.TensorUnsupported);
     const ar = &(arena orelse return refusing("a tail lease without an arena", error.TensorUnsupported));
     if (ar.layout.keep == null or ar.mapped == null)
         return refusing("a tail lease on an arena without Layout.keep", error.TensorUnsupported);
@@ -1760,6 +1854,7 @@ pub fn arenaTakeLease() Error!void {
 
 /// Waits for any pass touching the arena's tail to complete and returns the tail lease to the borrower.
 pub fn arenaReturnLease() Error!void {
+    if (suspended_depth > 0) return refusing("a tail lease returned while an execution is suspended", error.TensorUnsupported);
     const s = try st();
     const ar = &(arena orelse return);
     if (!ar.tail_leased) return;
@@ -1810,15 +1905,149 @@ const Region = struct {
     ring_ready: bool = false,
 };
 var region: Region = .{};
+/// Secondary region scratchpad swapped into `region` while an outer execution is suspended so hosted narrow
+/// executions keep a completely disjoint `Fit.gaps` buffer with zero steady-state heap allocation.
+var hosted_region: Region = .{};
+/// The arena serving the currently active narrow or wide execution (either `&arena.?` or a per-model `NarrowArena`).
+var active_arena: ?*Arena = null;
+/// The suspended execution's arena (used to reject re-entering it while suspended).
+var suspended_arena: ?*Arena = null;
+var suspended_depth: u32 = 0;
 
 pub const WideRefusal = struct { asked: u64, room: u64, host: bool };
 
 /// The first ask the open or last region execution was refused (`WideFull`): what it wanted and the room available.
 pub var refused_wide: ?WideRefusal = null;
 
-/// Begins a planned narrow execution (decode, verify, draft, joined, sample) on the D97 arena region.
+/// Saved execution context held on the caller's stack while a hosted narrow execution runs on another `NarrowArena`.
+pub const SavedExecution = struct {
+    session: plan.Session,
+    region: Region,
+    into_next: ?*Tensor,
+    into_taken: ?*const Store,
+    refused_wide: ?WideRefusal,
+    refused_why: ?[]const u8,
+    active_arena: *Arena,
+    phase: u8,
+    wide_phase: u32,
+    exact_f32: bool,
+};
+
+/// True while a Metal compute pass is currently open on the engine queue.
+pub fn hasOpenPass() bool {
+    const s = &(state orelse return false);
+    return s.pass != null;
+}
+
+/// True while an outer execution context is suspended via `suspendExecution()`.
+pub fn isSuspended() bool {
+    return suspended_depth > 0;
+}
+
+/// TEST-ONLY: resets leaked suspension state so a failing test does not poison subsequent tests.
+pub fn resetSuspendedForTest() void {
+    if (comptime !builtin.is_test) return;
+    if (suspended_depth == 0) return;
+    suspended_depth = 0;
+    suspended_arena = null;
+    active_arena = null;
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+    region.fit.gaps.clearRetainingCapacity();
+    hosted_region.fit.gaps.clearRetainingCapacity();
+    if (state) |*s| s.wide = 0;
+    _ = matmul.swapExactF32(false);
+}
+
+/// True when `suspendExecution()` preconditions hold (active narrow/wide execution, no open pass, no armed `into`,
+/// no nested suspension).
+pub fn canSuspendExecution() bool {
+    if (suspended_depth != 0) return false;
+    if (plan.session.mode != .narrow and plan.session.mode != .wide) return false;
+    if (active_arena == null) return false;
+    if (into_next != null or into_taken != null) return false;
+    const s = &(state orelse return false);
+    if (s.pass != null or s.next_in.count() != 0 or s.next_out.count() != 0) return false;
+    return true;
+}
+
+/// Suspends the active narrow or wide execution on the inference thread so another model's narrow execution can run
+/// on its own `NarrowArena`. Enforces the suspension contract: active `.narrow`/`.wide` mode, no open Metal pass,
+/// no armed `into`, and no nested suspension. Leaves `active_arena.live` untouched on the suspended arena.
+pub fn suspendExecution() Error!SavedExecution {
+    if (suspended_depth != 0) return refusing("nested execution suspension", error.TensorUnsupported);
+    if (plan.session.mode != .narrow and plan.session.mode != .wide)
+        return refusing("suspendExecution outside a narrow or wide execution", error.TensorUnsupported);
+    const ar = active_arena orelse return refusing("suspendExecution without an active arena", error.TensorUnsupported);
+    if (into_next != null or into_taken != null)
+        return refusing("suspendExecution with an armed `into`", error.TensorUnsupported);
+    const s = try st();
+    if (s.pass != null or s.next_in.count() != 0 or s.next_out.count() != 0)
+        return refusing("suspendExecution with an open Metal compute pass", error.TensorUnsupported);
+
+    const saved: SavedExecution = .{
+        .session = plan.session,
+        .region = region,
+        .into_next = into_next,
+        .into_taken = into_taken,
+        .refused_wide = refused_wide,
+        .refused_why = refused_why,
+        .active_arena = ar,
+        .phase = phase,
+        .wide_phase = s.wide,
+        .exact_f32 = matmul.swapExactF32(false),
+    };
+    region = hosted_region;
+    hosted_region = .{};
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+    refused_wide = null;
+    refused_why = null;
+    suspended_arena = ar;
+    active_arena = null;
+    suspended_depth = 1;
+    s.wide = 0;
+    return saved;
+}
+
+/// Resumes a suspended execution context once hosted work has finished and closed any Metal pass.
+pub fn resumeExecution(saved: SavedExecution) void {
+    const s = &state.?;
+    std.debug.assert(suspended_depth == 1);
+    std.debug.assert(s.pass == null);
+    std.debug.assert(s.next_in.count() == 0 and s.next_out.count() == 0);
+    std.debug.assert(plan.session.mode == .off);
+    std.debug.assert(into_next == null and into_taken == null);
+    std.debug.assert(active_arena == null);
+    std.debug.assert(suspended_arena == saved.active_arena);
+
+    hosted_region = region;
+    region = saved.region;
+    plan.session = saved.session;
+    into_next = saved.into_next;
+    into_taken = saved.into_taken;
+    refused_wide = saved.refused_wide;
+    refused_why = saved.refused_why;
+    active_arena = saved.active_arena;
+    phase = saved.phase;
+    s.wide = saved.wide_phase;
+    _ = matmul.swapExactF32(saved.exact_f32);
+    suspended_arena = null;
+    suspended_depth = 0;
+}
+
+/// Begins a planned narrow execution (decode, verify, draft, joined, sample) on the shared D97 arena region.
+/// Refused while another execution is suspended (use `beginNarrowOn` with a dedicated `NarrowArena`).
 pub fn beginNarrow() Error!void {
-    return beginRegion(.narrow);
+    return beginRegion(.narrow, null);
+}
+
+/// Begins a planned narrow execution on a dedicated per-model `NarrowArena`.
+/// Safe while another execution is suspended provided `target != suspended_arena`.
+pub fn beginNarrowOn(target: *NarrowArena) Error!void {
+    return beginRegion(.narrow, target);
 }
 
 /// Ends a planned narrow execution; refuses with `PlanEscape` if any store of it remains alive.
@@ -1831,9 +2060,10 @@ pub fn abortNarrow() void {
     abortRegion();
 }
 
-/// Begins a planned wide execution (prefill chunk, vision encode) on the D97 arena region.
+/// Begins a planned wide execution (prefill chunk, vision encode) on the shared D97 arena region.
+/// Always refused while another execution is suspended.
 pub fn beginWide() Error!void {
-    return beginRegion(.wide);
+    return beginRegion(.wide, null);
 }
 
 /// Ends a planned wide execution; refuses with `PlanEscape` if any store of it remains alive.
@@ -1846,12 +2076,17 @@ pub fn abortWide() void {
     abortRegion();
 }
 
-fn beginRegion(mode: plan.Mode) Error!void {
+fn beginRegion(mode: plan.Mode, target: ?*NarrowArena) Error!void {
     std.debug.assert(mode == .narrow or mode == .wide);
     if (plan.session.mode != .off) return refusing("an execution begun inside a recording or another execution", error.TensorUnsupported);
     if (into_next != null) return refusing("an execution begun with an `into` armed", error.TensorUnsupported);
+    if (suspended_depth > 0) {
+        if (mode == .wide) return refusing("a wide execution while another execution is suspended", error.TensorUnsupported);
+        const na = target orelse return refusing("a narrow execution without a dedicated NarrowArena while suspended", error.TensorUnsupported);
+        if (na == suspended_arena) return refusing("re-entering the suspended arena", error.TensorUnsupported);
+    }
     const s = try st();
-    const ar = &(arena orelse return refusing("an execution with no arena made", error.TensorUnsupported));
+    const ar: *Arena = if (target) |na| na else &(arena orelse return refusing("an execution with no arena made", error.TensorUnsupported));
     region.fit.gaps.clearRetainingCapacity();
     region.fit.top = 0;
     region.fit.top_mark = 0;
@@ -1863,19 +2098,21 @@ fn beginRegion(mode: plan.Mode) Error!void {
     ar.executions += 1;
     region.ring_ready = false;
     refused_wide = null;
+    active_arena = ar;
     plan.session = .{ .mode = mode };
     if (mode == .narrow) s.stats.executions += 1 else s.stats.wide_executions += 1;
 }
 
 fn endRegion() Error!void {
-    const ar = &arena.?;
+    const ar = active_arena.?;
     const alive = ar.live.items.len;
     leaveRegion(ar);
     if (alive > 0) return refusing("an execution ended with a store of it still alive", error.PlanEscape);
 }
 
 fn abortRegion() void {
-    leaveRegion(&arena.?);
+    const ar = active_arena orelse return;
+    leaveRegion(ar);
 }
 
 fn leaveRegion(ar: *Arena) void {
@@ -1891,6 +2128,7 @@ fn leaveRegion(ar: *Arena) void {
     for (ar.live.items) |store| store.escaped = true;
     ar.escaped += @intCast(ar.live.items.len);
     ar.live.clearRetainingCapacity();
+    active_arena = null;
     plan.session = .{};
     into_next = null;
     into_taken = null;
@@ -1898,7 +2136,7 @@ fn leaveRegion(ar: *Arena) void {
 
 fn arenaStore(len: usize, for_host: bool) Error!*Store {
     const s = &state.?;
-    const ar = &arena.?;
+    const ar = active_arena.?;
     const aligned = std.mem.alignForward(u64, @max(len, 1), ar.layout.alignment);
     const place_len = if (for_host) aligned else aligned + (if (comptime builtin.is_test) ar.layout.guard else 0);
     var at: u64 = undefined;
@@ -1946,7 +2184,7 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
     try ar.live.ensureUnusedCapacity(gpa, 1);
     const store = ar.spare.pop() orelse (gpa.create(Store) catch return error.OutOfMemory);
     errdefer ar.spare.append(gpa, store) catch gpa.destroy(store);
-    store.* = .{ .buffer = ar.buffer, .at = at, .ptr = ar.base + at, .len = len, .origin = .{ .arena = .{ .at = at, .len = place_len, .host = for_host } } };
+    store.* = .{ .buffer = ar.buffer, .at = at, .ptr = ar.base + at, .len = len, .origin = .{ .arena = .{ .owner = ar, .at = at, .len = place_len, .host = for_host } } };
     const floor: u32 = @truncate(after);
     if (after >> 32 == s.seq and floor > 0) {
         store.lev_seq = s.seq;
@@ -1971,8 +2209,8 @@ pub const arena_check = struct {
     /// Places handed out unpoisoned: a tenant before them is still in the open pass, which an op may be encoding.
     pub var skipped: u64 = 0;
     const canary: u8 = 0xA5;
-    /// A guard's bytes in the arena, and its store while that is alive.
-    const Guard = struct { lo: u64, hi: u64, store: ?*const Store };
+    /// A guard's bytes in `ar`, and its store while that is alive.
+    const Guard = struct { ar: *const Arena, lo: u64, hi: u64, store: ?*const Store };
     var guards: std.ArrayList(Guard) = .empty;
 
     fn handOut(s: *State, ar: *Arena, store: *const Store, place_bytes: u64, after: u64) Error!void {
@@ -1986,7 +2224,7 @@ pub const arena_check = struct {
         var i: usize = 0;
         while (i < guards.items.len) {
             const g = guards.items[i];
-            if (g.store == null and g.lo < hi and lo < g.hi) {
+            if (g.ar == ar and g.store == null and g.lo < hi and lo < g.hi) {
                 if (ran) check(ar, g);
                 _ = guards.swapRemove(i);
             } else i += 1;
@@ -1997,7 +2235,7 @@ pub const arena_check = struct {
         }
         @memset(ar.base[lo..][0..store.len], b);
         @memset(ar.base[lo + store.len .. hi], canary);
-        guards.append(gpa, .{ .lo = lo + store.len, .hi = hi, .store = store }) catch return error.OutOfMemory;
+        guards.append(gpa, .{ .ar = ar, .lo = lo + store.len, .hi = hi, .store = store }) catch return error.OutOfMemory;
     }
 
     fn check(ar: *const Arena, g: Guard) void {
@@ -2013,20 +2251,38 @@ pub const arena_check = struct {
         };
     }
 
+    fn purge(ar: *const Arena) void {
+        var i: usize = 0;
+        while (i < guards.items.len) {
+            if (guards.items[i].ar == ar) {
+                _ = guards.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
     fn ended(s: *State, ar: *const Arena) void {
-        if (byte == null) return;
+        if (byte == null) {
+            purge(ar);
+            return;
+        }
         syncState(s) catch {};
-        for (guards.items) |g| check(ar, g);
-        guards.clearRetainingCapacity();
+        var i: usize = 0;
+        while (i < guards.items.len) {
+            const g = guards.items[i];
+            if (g.ar == ar) {
+                check(ar, g);
+                _ = guards.swapRemove(i);
+            } else i += 1;
+        }
     }
 };
 
-fn dropArenaStore(store: *Store, at: u64, len: u64, host: bool) void {
-    const ar = &arena.?;
+fn dropArenaStore(store: *Store, ar: *Arena, at: u64, len: u64, host: bool) void {
     if (comptime builtin.is_test) if (!host) arena_check.died(store);
     if (store.escaped) {
         ar.escaped -= 1;
     } else {
+        std.debug.assert(active_arena == ar);
         if (!host) region.fit.give(gpa, at - ar.layout.h * ar.layout.replicas, at - ar.layout.h * ar.layout.replicas + len, markOf(store)) catch {};
         const last = ar.live.pop().?;
         if (last != store) {
@@ -2497,7 +2753,8 @@ fn bindBuffer(s: *State, p: metal.Pass, t: *const Tensor, index: usize) void {
     if (t.store.origin == .mapped) {
         appendPassMapped(s, @intFromPtr(t.store.ptr) + t.offset, t.reach());
     } else if (t.store.origin == .arena) {
-        if (arena) |*ar| if (ar.layout.keep) |keep| {
+        const ar = t.store.origin.arena.owner;
+        if (ar.layout.keep) |keep| {
             const tail_off = ar.layout.h * ar.layout.replicas + keep;
             const start = t.store.at + t.offset;
             const end = start + t.reach();
@@ -2505,7 +2762,7 @@ fn bindBuffer(s: *State, p: metal.Pass, t: *const Tensor, index: usize) void {
                 ar.tail_end_seq = @max(ar.tail_end_seq, s.seq);
                 if (ar.mapped != null) appendPassMapped(s, @intFromPtr(t.store.ptr) + t.offset, t.reach());
             }
-        };
+        }
     }
     p.buffer(t.store.buffer, t.store.at + t.offset, index);
 }
@@ -3001,7 +3258,7 @@ pub fn evalPoint() Error!void {
     if (recordingOn()) plan.session.recorder.?.wait() catch return error.OutOfMemory;
     if (!plan.arenaActive()) return;
     try syncState(try st());
-    const ar = &arena.?;
+    const ar = active_arena.?;
     const base = region.replica * ar.layout.h;
     var top: u64 = 0;
     for (ar.live.items) |store| switch (store.origin) {
@@ -4802,4 +5059,408 @@ test "core: fault.armEvery refuses every ask until disarmed and stays mutually e
     try t.expect(!fault.armed());
     try Probe.run(&out);
     try t.expectEqualSlices(bool, &.{ false, false, false, false }, out.hits[0..out.len]);
+}
+
+test "suspend/resume: mid-wide execution with live scratch and host-ring tensors hosts narrow executions on NarrowArena with bit-identical results" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try sync();
+
+    const vals_a = [_]f32{ 1, 2, 3, 4, 5, 6, 7, 8 };
+    const vals_a2 = [_]f32{ 10, 20, 30, 40, 50, 60, 70, 80 };
+    // Reference result computed on pool: ((a + a) * a) + a2 = 2*a^2 + a2.
+    var ref_wide: [8]f32 = undefined;
+    for (vals_a, vals_a2, &ref_wide) |a, a2, *dst| dst.* = (2.0 * a * a) + a2;
+    var ref_narrow: [8]f32 = undefined;
+    try (SmallForward{ .n = 8, .out = &ref_narrow }).go();
+    try sync();
+
+    try arenaFor(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer arenaRelease() catch {};
+    const na_b = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer narrowArenaDestroy(na_b) catch {};
+
+    arena_check.byte = 0xFF;
+    defer arena_check.byte = null;
+    const hits0 = arena_check.hits;
+    const before = stats();
+
+    try beginWide();
+    var wide_open = true;
+    errdefer if (wide_open) abortWide();
+
+    {
+        // Live host-ring tensor + scratch gap + live scratch tensor across suspension.
+        const w_host = try fromHost(std.mem.sliceAsBytes(&vals_a), .float32, &.{8});
+        defer release(w_host);
+        const w_gap = try ops.binary(.add, w_host, w_host);
+        const w_mid = try ops.binary(.multiply, w_gap, w_host);
+        defer release(w_mid);
+        release(w_gap); // leaves a live first-fit gap inside suspended `region.fit.gaps`
+        // Close open Metal pass (matching route readback / submit before suspension).
+        try submit();
+        try t.expect(canSuspendExecution());
+
+        {
+            const saved = try suspendExecution();
+            defer resumeExecution(saved);
+            try t.expect(isSuspended());
+            try t.expectEqual(plan.Mode.off, plan.session.mode);
+
+            // Run 5 hosted narrow executions on `na_b`, cycling host-ring replicas multiple times.
+            for (0..5) |_| {
+                var hosted_out: [8]f32 = undefined;
+                try beginNarrowOn(na_b);
+                var n_open = true;
+                errdefer if (n_open) abortNarrow();
+                try (SmallForward{ .n = 8, .out = &hosted_out }).go();
+                try endNarrow();
+                n_open = false;
+                try t.expectEqualSlices(f32, &ref_narrow, &hosted_out);
+                try submit();
+            }
+            try t.expect(!hasOpenPass());
+        }
+
+        try t.expect(!isSuspended());
+        try t.expectEqual(plan.Mode.wide, plan.session.mode);
+        // Resume wide execution: allocate more host + scratch tensors and read back final result.
+        const w_host2 = try fromHost(std.mem.sliceAsBytes(&vals_a2), .float32, &.{8});
+        defer release(w_host2);
+        const w_final = try ops.binary(.add, w_mid, w_host2);
+        defer release(w_final);
+        const got = std.mem.bytesAsSlice(f32, try hostResult(w_final, null));
+        try t.expectEqualSlices(f32, &ref_wide, @alignCast(got));
+    }
+    wide_open = false;
+    try endWide();
+    try t.expectEqual(hits0, arena_check.hits);
+    try t.expectEqual(before.asks, stats().asks);
+    try t.expectEqual(before.pool_bytes, stats().pool_bytes);
+}
+
+test "suspend/resume: mid-narrow execution on NarrowArena A hosts narrow executions on NarrowArena B with bit-identical results" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try sync();
+
+    const vals_a = [_]f32{ 2, 4, 6, 8, 10, 12, 14, 16 };
+    const vals_a2 = [_]f32{ 1, 3, 5, 7, 9, 11, 13, 15 };
+    var ref_a: [8]f32 = undefined;
+    for (vals_a, vals_a2, &ref_a) |a, a2, *dst| dst.* = (2.0 * a * a) + a2;
+    var ref_b: [8]f32 = undefined;
+    try (SmallForward{ .n = 8, .out = &ref_b }).go();
+    try sync();
+
+    const na_a = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer narrowArenaDestroy(na_a) catch {};
+    const na_b = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer narrowArenaDestroy(na_b) catch {};
+
+    arena_check.byte = 0xFF;
+    defer arena_check.byte = null;
+    const hits0 = arena_check.hits;
+    const before = stats();
+
+    try beginNarrowOn(na_a);
+    var a_open = true;
+    errdefer if (a_open) abortNarrow();
+    const a_exec_before = na_a.executions;
+    {
+        const a_host = try fromHost(std.mem.sliceAsBytes(&vals_a), .float32, &.{8});
+        defer release(a_host);
+        const a_gap = try ops.binary(.add, a_host, a_host);
+        const a_mid = try ops.binary(.multiply, a_gap, a_host);
+        defer release(a_mid);
+        release(a_gap);
+        try submit();
+
+        {
+            const saved = try suspendExecution();
+            defer resumeExecution(saved);
+            for (0..5) |_| {
+                var hosted_out: [8]f32 = undefined;
+                try beginNarrowOn(na_b);
+                var b_open = true;
+                errdefer if (b_open) abortNarrow();
+                try (SmallForward{ .n = 8, .out = &hosted_out }).go();
+                try endNarrow();
+                b_open = false;
+                try t.expectEqualSlices(f32, &ref_b, &hosted_out);
+                try submit();
+            }
+        }
+
+        // `na_a`'s execution counter & host-ring replica were untouched by `na_b`'s 5 hosted ticks.
+        try t.expectEqual(a_exec_before, na_a.executions);
+        try t.expectEqual(@as(u64, 5), na_b.executions);
+        const a_host2 = try fromHost(std.mem.sliceAsBytes(&vals_a2), .float32, &.{8});
+        defer release(a_host2);
+        const a_final = try ops.binary(.add, a_mid, a_host2);
+        defer release(a_final);
+        const got = std.mem.bytesAsSlice(f32, try hostResult(a_final, null));
+        try t.expectEqualSlices(f32, &ref_a, @alignCast(got));
+    }
+    a_open = false;
+    try endNarrow();
+    try t.expectEqual(hits0, arena_check.hits);
+    try t.expectEqual(before.asks, stats().asks);
+    try t.expectEqual(before.pool_bytes, stats().pool_bytes);
+}
+
+test "suspend/resume: contract failures refuse cleanly" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const ops = @import("ops.zig");
+    try sync();
+
+    try arenaFor(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer arenaRelease() catch {};
+    const na_a = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer narrowArenaDestroy(na_a) catch {};
+    const na_b = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer narrowArenaDestroy(na_b) catch {};
+
+    // 1. Suspend outside an active narrow/wide execution fails.
+    try t.expect(!canSuspendExecution());
+    try t.expectError(error.TensorUnsupported, suspendExecution());
+
+    const dst = try fresh(.float32, &.{4});
+    defer release(dst);
+
+    try beginNarrowOn(na_a);
+    var a_open = true;
+    errdefer if (a_open) abortNarrow();
+    {
+        const vals = [_]f32{ 1, 2, 3, 4 };
+        const x = try fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{4});
+        defer release(x);
+
+        // 2. Suspend with an open Metal compute pass fails.
+        const y = try ops.binary(.add, x, x);
+        defer release(y);
+        try t.expect(hasOpenPass());
+        try t.expect(!canSuspendExecution());
+        try t.expectError(error.TensorUnsupported, suspendExecution());
+        try submit();
+        try t.expect(!hasOpenPass());
+
+        // 3. Suspend with armed `into_next` fails.
+        {
+            const armed = try into(dst);
+            defer armed.end();
+            try t.expect(!canSuspendExecution());
+            try t.expectError(error.TensorUnsupported, suspendExecution());
+        }
+
+        // 4. Valid suspend: verify all forbidden operations while suspended.
+        try t.expect(canSuspendExecution());
+        const saved = try suspendExecution();
+        defer resumeExecution(saved);
+        try t.expect(isSuspended());
+
+        // 4a. Nested suspend fails.
+        try t.expectError(error.TensorUnsupported, suspendExecution());
+        // 4b. beginWide while suspended fails.
+        try t.expectError(error.TensorUnsupported, beginWide());
+        // 4c. beginNarrow without a dedicated NarrowArena fails while suspended.
+        try t.expectError(error.TensorUnsupported, beginNarrow());
+        // 4d. Re-entering the suspended arena (`na_a`) fails.
+        try t.expectError(error.TensorUnsupported, beginNarrowOn(na_a));
+        // 4e. Mutating or destroying arenas while suspended fails.
+        try t.expectError(error.TensorUnsupported, arenaRelease());
+        try t.expectError(error.TensorUnsupported, narrowArenaDestroy(na_a));
+        try t.expectError(error.TensorUnsupported, narrowArenaDestroy(na_b));
+
+        // 4f. Nested suspend inside a hosted narrow execution on `na_b` also fails.
+        try beginNarrowOn(na_b);
+        try t.expectError(error.TensorUnsupported, suspendExecution());
+        try endNarrow();
+    }
+    a_open = false;
+    try endNarrow();
+    refused_why = null;
+}
+
+test "narrow arena: exact arenaTotal, gpu_mem.activeBytes, and static_bill.Before.modelBill parity across multi-model mount and unload" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    const gpu_mem = @import("../gpu_mem.zig");
+    const static_bill = @import("../static_bill.zig");
+    try sync();
+    trim();
+
+    if (arenaLayout() != null or arenaTotal() != 0) return error.SkipZigTest;
+
+    const before1 = static_bill.Before.now();
+    // Model 1: shared wide arena (256 KB + 2*16 KB) + NarrowArena 1 (64 KB + 2*16 KB).
+    try arenaFor(.{ .g = 256 << 10, .h = 16 << 10 });
+    var wide1 = true;
+    errdefer if (wide1) arenaRelease() catch {};
+    const na1 = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10 });
+    var na1_live = true;
+    errdefer if (na1_live) narrowArenaDestroy(na1) catch {};
+
+    const w1 = wideArenaTotal();
+    const n1 = narrowArenaBytes(na1);
+    try t.expectEqual(w1 + n1, arenaTotal());
+    try t.expectEqual(n1, narrowArenaTotal());
+    try t.expectEqual(before1.active + w1 + n1, gpu_mem.activeBytes());
+    const bill1 = before1.modelBill();
+    try t.expectEqual(w1 + n1, bill1.arena);
+    try t.expectEqual(@as(u64, 0), bill1.pipelines);
+
+    // Model 2 beside Model 1: fits inside shared wide arena (0 wide delta!) + own NarrowArena 2 (96 KB + 2*16 KB).
+    const before2 = static_bill.Before.now();
+    try arenaFor(.{ .g = 128 << 10, .h = 16 << 10 });
+    var wide2 = true;
+    errdefer if (wide2) arenaRelease() catch {};
+    const na2 = try narrowArenaCreate(.{ .g = 96 << 10, .h = 16 << 10 });
+    var na2_live = true;
+    errdefer if (na2_live) narrowArenaDestroy(na2) catch {};
+
+    const n2 = narrowArenaBytes(na2);
+    try t.expectEqual(w1, wideArenaTotal());
+    try t.expectEqual(n1 + n2, narrowArenaTotal());
+    try t.expectEqual(w1 + n1 + n2, arenaTotal());
+    const bill2 = before2.modelBill();
+    try t.expectEqual(n2, bill2.arena);
+    try t.expectEqual(@as(u64, 0), bill2.pipelines);
+    try t.expectEqual(before2.active + n2, gpu_mem.activeBytes());
+
+    // Unload Model 2: returns exact `n2` bytes without disturbing shared wide arena or Model 1's NarrowArena.
+    try narrowArenaDestroy(na2);
+    na2_live = false;
+    try arenaRelease();
+    wide2 = false;
+    try t.expectEqual(w1, wideArenaTotal());
+    try t.expectEqual(n1, narrowArenaTotal());
+    try t.expectEqual(w1 + n1, arenaTotal());
+    try t.expectEqual(before1.active + w1 + n1, gpu_mem.activeBytes());
+
+    // Unload Model 1: returns exact remaining bytes -> 0.
+    try narrowArenaDestroy(na1);
+    na1_live = false;
+    try arenaRelease();
+    wide1 = false;
+    try t.expectEqual(@as(u64, 0), wideArenaTotal());
+    try t.expectEqual(@as(u64, 0), narrowArenaTotal());
+    try t.expectEqual(@as(u64, 0), arenaTotal());
+    try t.expectEqual(before1.active, gpu_mem.activeBytes());
+}
+
+test "suspend/resume: matmul.exact_f32 is cleared while suspended and restored on resume" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+
+    try arenaFor(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer arenaRelease() catch {};
+
+    const exact = matmul.exactF32();
+    defer exact.end();
+    // Verify outer scope has exact_f32 enabled.
+    try t.expect(matmul.swapExactF32(true));
+
+    try beginWide();
+    var wide_open = true;
+    errdefer if (wide_open) abortWide();
+    {
+        const saved = try suspendExecution();
+        defer resumeExecution(saved);
+        // Suspended: exact_f32 MUST be false so hosted models keep their own TF32 mode.
+        try t.expect(!matmul.swapExactF32(false));
+        // Even if hosted code temporarily toggles exact_f32, resume restores the outer value.
+        _ = matmul.swapExactF32(true);
+        _ = matmul.swapExactF32(false);
+    }
+    // Resumed: outer exact_f32 == true is restored.
+    try t.expect(matmul.swapExactF32(true));
+    wide_open = false;
+    try endWide();
+}
+
+test "arenaUnbindTail: clears Layout.keep so unaliased peer allocates past old keep and larger load resizes cleanly" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+    if (arenaLayout() != null) return error.SkipZigTest;
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    // 1. Tail-aliased owner mounts [keep = page, g = 2*page], binds tail.
+    try arenaFor(.{ .g = 2 * page, .h = page, .keep = page });
+    var owner_held = true;
+    errdefer if (owner_held) arenaRelease() catch {};
+    _ = try arenaBindTail();
+    var tail_bound = true;
+    errdefer if (tail_bound) arenaUnbindTail();
+
+    // 2. Unaliased peer mounts beside owner (fits inside g = 2*page, h = page).
+    try arenaFor(.{ .g = 2 * page, .h = page });
+    var peer_held = true;
+    errdefer if (peer_held) arenaRelease() catch {};
+
+    // 3. Unload owner BEFORE peer: unbind tail + release owner refcount.
+    arenaUnbindTail();
+    tail_bound = false;
+    try arenaRelease();
+    owner_held = false;
+    try t.expect(arenaLayout().?.keep == null);
+
+    // 4. Peer's wide forward allocates past old `keep` (2 * page) without PlanNeedsLease!
+    try beginWide();
+    var w_open = true;
+    errdefer if (w_open) abortWide();
+    {
+        const a1 = try fresh(.uint8, &.{page});
+        defer release(a1);
+        const a2 = try fresh(.uint8, &.{page});
+        defer release(a2);
+        try t.expectEqual(@as(usize, 2 * page + page), a2.store.at);
+    }
+    w_open = false;
+    try endWide();
+
+    // 5. Larger unaliased m3 mounts beside peer and resizes the wide arena cleanly (no TensorUnsupported).
+    try arenaFor(.{ .g = 4 * page, .h = page });
+    defer arenaRelease() catch {};
+    try t.expectEqual(@as(u64, 4 * page), arenaLayout().?.g);
+    try t.expect(arenaLayout().?.keep == null);
+
+    try arenaRelease();
+    peer_held = false;
+}
+
+test "arena_check: guards are purged on ended with byte==null and on narrowArenaDestroy" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+
+    const na = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    var na_live = true;
+    errdefer if (na_live) narrowArenaDestroy(na) catch {};
+
+    arena_check.byte = 0xFF;
+    defer arena_check.byte = null;
+    const guards_before = arena_check.guards.items.len;
+
+    try beginNarrowOn(na);
+    var n_open = true;
+    errdefer if (n_open) abortNarrow();
+    const x = try fresh(.float32, &.{4});
+    release(x);
+    try t.expect(arena_check.guards.items.len > guards_before);
+    // Clearing arena_check.byte before endNarrow must still purge `na`'s guards on leaveRegion!
+    arena_check.byte = null;
+    n_open = false;
+    try endNarrow();
+    try t.expectEqual(guards_before, arena_check.guards.items.len);
+
+    // Destroying na also purges any guards belonging to it.
+    try arena_check.guards.append(gpa, .{ .ar = na, .lo = 0, .hi = 16, .store = null });
+    try narrowArenaDestroy(na);
+    na_live = false;
+    for (arena_check.guards.items) |g| try t.expect(g.ar != na);
 }

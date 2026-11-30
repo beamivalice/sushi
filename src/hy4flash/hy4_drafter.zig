@@ -245,6 +245,12 @@ const Hooks = struct {
         if (!Hooks.widthExact(xfm)) return null;
         return .{ .exact_rows = @intCast(@import("hy4_forward.zig").verify_rows_max), .block = m.config.dfly.draft };
     }
+
+    pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
+        const m = xfm.arch_state.hy4flash.model orelse return null;
+        const p = m.plans orelse return null;
+        return if (p.drafter != null) @intCast(@import("hy4_forward.zig").verify_rows_max) else 1;
+    }
 };
 
 pub const rounds = drafter_round.Rounds(Hooks);
