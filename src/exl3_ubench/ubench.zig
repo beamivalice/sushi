@@ -1876,6 +1876,22 @@ fn stqBanks(a: std.mem.Allocator, s: mlx.mlx_stream, rnd: std.Random, sh: TrunkS
     return stq;
 }
 
+fn parseNaxGeomOpt(v: []const u8) error{BadOpt}!struct { kph: c_int, nsplit: c_int } {
+    var it = std.mem.splitScalar(u8, v, ':');
+    const kph = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
+    const nsplit = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
+    if (it.next() != null) return error.BadOpt;
+    if ((kph != 1 and kph != 2 and kph != 4) or nsplit <= 0) return error.BadOpt;
+    return .{ .kph = kph, .nsplit = nsplit };
+}
+
+fn validateNaxGeomForIn(in_dim: usize, kph: c_int, nsplit: c_int) error{BadOpt}!void {
+    const dim: c_int = @intCast(in_dim);
+    if (@rem(dim, 128) != 0) return error.BadOpt;
+    if (@rem(@divExact(dim, 128), nsplit) != 0) return error.BadOpt;
+    if (@rem(@divExact(dim, nsplit), kph * 16) != 0) return error.BadOpt;
+}
+
 fn runTrunkRows(run: *report.Run) anyerror!void {
     const s = mlx.gpuStream();
     defer {
@@ -1886,10 +1902,12 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
     const rnd = prng.random();
     try kernels.SPEC1_W15.requireTable();
     if (run.opt("geom")) |v| {
-        var it = std.mem.splitScalar(u8, v, ':');
-        const kph = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
-        const nsplit = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
-        project_rows.nax_geom_force = .{ .kph = kph, .nsplit = nsplit };
+        const g = try parseNaxGeomOpt(v);
+        for (TRUNK_SHAPES) |shape| {
+            if (!listed(run.axis("shape"), shape.name)) continue;
+            try validateNaxGeomForIn(shape.in, g.kph, g.nsplit);
+        }
+        project_rows.nax_geom_force = .{ .kph = g.kph, .nsplit = g.nsplit };
     }
     defer project_rows.nax_geom_force = null;
     const trunk_n: ?u32 = if (run.opt("k")) |v| 16 * (std.fmt.parseInt(u32, v, 10) catch return error.BadOpt) else null;
@@ -2244,6 +2262,7 @@ pub const trunk_launches: report.Bench = .{
     },
     .arms = &trunk_launch_arms,
     .ref = "affine8",
+    .opts = &.{.{ .name = "geom", .help = "kph:nsplit forced on the NAX arm at every shape (the tuned table by default)" }},
     .run = runTrunkLaunches,
 };
 
@@ -2494,10 +2513,12 @@ fn runLaunchTable(run: *report.Run, table: []const TrunkLaunch) anyerror!void {
     const s = mlx.gpuStream();
     defer kernels.setDecodeParams(.mul1);
     if (run.opt("geom")) |v| {
-        var it = std.mem.splitScalar(u8, v, ':');
-        const kph = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
-        const nsplit = std.fmt.parseInt(c_int, it.next() orelse return error.BadOpt, 10) catch return error.BadOpt;
-        project_rows.nax_geom_force = .{ .kph = kph, .nsplit = nsplit };
+        const g = try parseNaxGeomOpt(v);
+        for (table) |sh| {
+            if (!listed(run.axis("shape"), sh.name)) continue;
+            try validateNaxGeomForIn(sh.in, g.kph, g.nsplit);
+        }
+        project_rows.nax_geom_force = .{ .kph = g.kph, .nsplit = g.nsplit };
     }
     defer project_rows.nax_geom_force = null;
     var prng = std.Random.DefaultPrng.init(0x51);
