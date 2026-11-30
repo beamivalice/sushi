@@ -131,6 +131,10 @@ pub const LinearAttnWeights = struct {
     b_w: mlx.mlx_array,
     b_s: mlx.mlx_array,
     b_b: mlx.mlx_array,
+    /// Stacked `in_proj_a` + `in_proj_b` along the output axis (`[2*Hv, ...]`), when both share layout & shape.
+    ab_w: mlx.mlx_array = .{ .ctx = null },
+    ab_s: mlx.mlx_array = .{ .ctx = null },
+    ab_b: mlx.mlx_array = .{ .ctx = null },
     conv1d_w: mlx.mlx_array,
     A_log: mlx.mlx_array,
     dt_bias: mlx.mlx_array,
@@ -144,6 +148,7 @@ pub const LinearAttnWeights = struct {
     z: Linear = .absent,
     a: Linear = .absent,
     b: Linear = .absent,
+    ab: Linear = .absent,
     out: Linear = .absent,
 };
 

@@ -295,6 +295,12 @@ pub fn reserveFor(
                         try ensureRingSlot(&e.spec_conv_fixed, ci((kernel - 1 + max_verify) * conv_dim), .bfloat16, s);
                         try ensureRingSlot(&e.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
                         try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                        if (lw.attn.linear.ab != .absent) {
+                            try ensureRingSlot(&e.spec_ab_fixed, ci(2 * max_verify * hv), .bfloat16, s);
+                        } else if (e.spec_ab_fixed) |old| {
+                            _ = mlx.mlx_array_free(old);
+                            e.spec_ab_fixed = null;
+                        }
                     }
                     if (lw.ple != null) {
                         const ple_state_len = (cfg.ple_conv_kernel -| 1) * cfg.ngram_size;

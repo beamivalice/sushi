@@ -3110,6 +3110,19 @@ pub fn verifyRowsJoined(
             projections.z = pair[1];
         },
     };
+    if (kind == .gdn) {
+        if (w.ab != .absent) {
+            const ab_opt: ?mlx.mlx_array = if (w.ab == .trellis)
+                try self.qmatmul(joined, &w.ab)
+            else
+                try projectRows(self.s, decode, .gdn, joined, &w.ab, widths[0..inputs.len]);
+            if (ab_opt) |ab| {
+                projections.a = ab;
+                projections.b = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&projections.b, ab));
+            }
+        }
+    }
     inline for (switch (kind) {
         .attention => .{ "q", "k", "v" },
         .gdn => .{ "qkv", "z", "a", "b" },
