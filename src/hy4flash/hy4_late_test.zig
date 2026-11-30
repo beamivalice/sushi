@@ -22,8 +22,7 @@ const ResidentHy4 = struct {
 
 fn endSlot(sv: *contract.Served, slot: *contract.Served.scheduler.Slot) void {
     sv.sch.complete(slot);
-    contract.Served.scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-    sv.sch.cleanup_queue.clearRetainingCapacity();
+    sv.sch.drainCleanupQueue();
 }
 
 fn submitPending(sv: *contract.Served, prompt: []const u32, n: u32, mtp: bool) !*contract.Served.scheduler.Slot {

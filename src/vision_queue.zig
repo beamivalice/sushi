@@ -688,9 +688,8 @@ test "a cleanup allocation failure never frees MLX on the connection thread" {
     var sch = submitTestScheduler(allocator, 2);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
-    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
-    defer for (sch.cleanup_queue.items) |slot| slot.deinit();
     for (0..12) |_| {
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
@@ -711,8 +710,11 @@ test "a cleanup allocation failure never frees MLX on the connection thread" {
         try testing.expectEqual(@as(usize, 0), Probe.frees);
         try testing.expectEqual(@as(usize, 0), sch.in_flight);
     }
-    try testing.expectEqual(@as(usize, 24), sch.cleanup_queue.items.len);
-    while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
+    var queued_count: usize = 0;
+    var cur = sch.cleanup_head;
+    while (cur) |s| : (cur = s.cleanup_next) queued_count += 1;
+    try testing.expectEqual(@as(usize, 24), queued_count);
+    sch.deinitCleanupQueueForTest();
     try testing.expectEqual(@as(usize, 24), Probe.frees);
     try testing.expectEqual(@as(usize, 0), Probe.off_thread_frees);
 }
@@ -729,7 +731,6 @@ test "an image request keeps its drafter: verify carries the M-RoPE positions, t
     model.handle = null;
     var sch = submitTestScheduler(testing.allocator, 2);
     defer sch.pending.deinit(testing.allocator);
-    defer sch.cleanup_queue.deinit(testing.allocator);
     defer sch.prefilling.deinit(testing.allocator);
     const slot = try sch.submit(.{
         .model = &model,
@@ -785,7 +786,6 @@ test "a submit that fails once its slot is built hands the slot to the inference
         const allocator = failing.allocator();
         var sch = submitTestScheduler(allocator, 2);
         defer sch.pending.deinit(allocator);
-        defer sch.cleanup_queue.deinit(allocator);
         defer sch.prefilling.deinit(allocator);
         Probe.frees = 0;
         Probe.off_thread_frees = 0;
@@ -805,8 +805,8 @@ test "a submit that fails once its slot is built hands the slot to the inference
         try testing.expectEqual(@as(usize, if (built) 1 else 0), Probe.frees);
         try testing.expectEqual(@as(usize, 0), Probe.off_thread_frees);
     }
-    // cleanup_queue, prefilling and pending each grow once after the slot is built.
-    try testing.expect(handed_over >= 3);
+    // prefilling and pending each grow once after the slot is built.
+    try testing.expect(handed_over >= 2);
 
     var shut = submitTestScheduler(testing.allocator, 2);
     shut.shutdown.store(true, .release);
@@ -857,11 +857,11 @@ test "a submit that fails before its slot exists hands the vision array to the i
             sch.in_flight = 0;
             sch.req_seq = .init(scheduler_mod.first_request_id);
             sch.pending = .empty;
-            sch.cleanup_queue = .empty;
+            sch.cleanup_head = null;
+            sch.cleanup_tail = null;
             sch.prefilling = .empty;
             sch.orphan_vision_n = 0;
             defer sch.pending.deinit(allocator);
-            defer sch.cleanup_queue.deinit(allocator);
             defer sch.prefilling.deinit(allocator);
             frees = 0;
             off_thread_frees = 0;

@@ -178,11 +178,42 @@ pub fn slotExclusiveDecode(slot: *const Slot) bool {
 }
 
 /// A cancel can land after the tick's cull, and `complete()` moves a slot from `decoding` to
-/// `cleanup_queue` without a cull in between: until the inference thread has released it, the slot
+/// `cleanup_head` without a cull in between: until the inference thread has released it, the slot
 /// still owns its native state and keeps blocking exclusive admission.
 fn slotHoldsAdmission(slot: *const Slot) bool {
     return sched_policy.holdsAdmission(slot.finished, slot.error_code != null);
 }
+
+/// Walks `decoding`, `prefilling`, and the intrusive `cleanup_head` list (`queue_mu` held).
+const ActiveSlotIter = struct {
+    lists: [2][]const *Slot,
+    list_idx: usize = 0,
+    item_idx: usize = 0,
+    cleanup: ?*Slot,
+
+    fn init(sch: *const Scheduler) ActiveSlotIter {
+        return .{
+            .lists = .{ sch.decoding.items, sch.prefilling.items },
+            .cleanup = sch.cleanup_head,
+        };
+    }
+
+    fn next(self: *ActiveSlotIter) ?*Slot {
+        while (self.list_idx < self.lists.len) {
+            const list = self.lists[self.list_idx];
+            if (self.item_idx < list.len) {
+                const s = list[self.item_idx];
+                self.item_idx += 1;
+                return s;
+            }
+            self.list_idx += 1;
+            self.item_idx = 0;
+        }
+        const s = self.cleanup orelse return null;
+        self.cleanup = s.cleanup_next;
+        return s;
+    }
+};
 
 /// The prompts plus `max_tokens` a live slot reserved.
 pub fn slotReservation(s: *const Slot) u64 {
@@ -194,19 +225,21 @@ pub const ModelLive = struct { slots: u32 = 0, reserved: u64 = 0 };
 
 pub fn liveCountFor(sch: *Scheduler, model: usize) u32 {
     var n: u32 = 0;
-    for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+    var it = ActiveSlotIter.init(sch);
+    while (it.next()) |s| {
         if (@intFromPtr(s.model) == model and slotHoldsAdmission(s)) n +|= 1;
-    };
+    }
     return n;
 }
 
 pub fn liveFor(sch: *Scheduler, model: usize) ModelLive {
     var live: ModelLive = .{};
-    for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+    var it = ActiveSlotIter.init(sch);
+    while (it.next()) |s| {
         if (@intFromPtr(s.model) != model or !slotHoldsAdmission(s)) continue;
         live.slots +|= 1;
         live.reserved +|= slotReservation(s);
-    };
+    }
     return live;
 }
 
@@ -228,9 +261,10 @@ pub fn sharesRestoredEntry(s: *const Slot) bool {
 /// (`!s.restored_whole`) do not satisfy this because the slot's reservation does not cover `e.tokens.len`.
 pub fn hasLiveEntryId(sch: *Scheduler, model: usize, entry_id: u64) bool {
     if (entry_id == 0) return false;
-    for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+    var it = ActiveSlotIter.init(sch);
+    while (it.next()) |s| {
         if (@intFromPtr(s.model) == model and slotHoldsAdmission(s) and s.restored_whole and s.restored_entry == entry_id) return true;
-    };
+    }
     return false;
 }
 
@@ -275,20 +309,22 @@ pub const EntryIdSet = struct {
     /// covers the entry) plus any slot still sharing buffers of its restored entry (including partial restores
     /// before COW). Once a partial restore has COW'd (`!sharesRestoredEntry`), its donor is evictable again.
     pub fn addLiveExcluding(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: ?*const Slot) !void {
-        for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+        var it = ActiveSlotIter.init(sch);
+        while (it.next()) |s| {
             if (s == exclude or @intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
             if (!s.restored_whole and !sharesRestoredEntry(s)) continue;
             try self.add(a, s.restored_entry);
-        };
+        }
     }
 
     /// Entry ids whose buffers another slot of `model` (excluding `exclude`) still shares across
-    /// `decoding`, `prefilling`, and `cleanup_queue` (even if finished/errored while awaiting `deinit`).
+    /// `decoding`, `prefilling`, and `cleanup_head` (even if finished/errored while awaiting `deinit`).
     pub fn addLiveShared(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: *const Slot) !void {
-        for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+        var it = ActiveSlotIter.init(sch);
+        while (it.next()) |s| {
             if (s == exclude or @intFromPtr(s.model) != model or !sharesRestoredEntry(s)) continue;
             try self.add(a, s.restored_entry);
-        };
+        }
     }
 };
 
@@ -369,7 +405,7 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
     var pass: u8 = 0;
     while (true) : (pass += 1) {
         var live_buf: [32]sched_policy.AdmitCand = undefined;
-        const n_live = heldExclusive(&live_buf, &.{ sch.prefilling.items, sch.decoding.items, sch.cleanup_queue.items }, slotExclusiveDecode);
+        const n_live = heldExclusive(&live_buf, &.{ sch.prefilling.items, sch.decoding.items }, sch.cleanup_head, slotExclusiveDecode);
         for (sch.pending.items[0..n_cands], 0..) |s, i| {
             const model = @as(usize, @intFromPtr(s.model));
             const cfg = s.model.config;
@@ -502,15 +538,31 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
     return tick;
 }
 
-/// Exclusive slots in `lists` (prefilling, decoding, then queued for cleanup) that still hold admission.
-pub fn heldExclusive(out: []sched_policy.AdmitCand, lists: []const []const *Slot, exclusive: *const fn (*const Slot) bool) usize {
+/// Exclusive slots in `lists` (prefilling, decoding) and intrusive `cleanup_head` that still hold admission.
+pub fn heldExclusive(
+    out: []sched_policy.AdmitCand,
+    lists: []const []const *Slot,
+    cleanup_head: ?*const Slot,
+    exclusive: *const fn (*const Slot) bool,
+) usize {
     var n: usize = 0;
+    const record = struct {
+        fn add(dst: []sched_policy.AdmitCand, count: *usize, s: *const Slot, excl: *const fn (*const Slot) bool) bool {
+            if (count.* >= dst.len) return false;
+            if (slotHoldsAdmission(s) and excl(s)) {
+                dst[count.*] = .{ .model = @intFromPtr(s.model), .exclusive = true };
+                count.* += 1;
+            }
+            return true;
+        }
+    }.add;
     for (lists) |list| for (list) |s| {
-        if (n >= out.len) return n;
-        if (!slotHoldsAdmission(s) or !exclusive(s)) continue;
-        out[n] = .{ .model = @intFromPtr(s.model), .exclusive = true };
-        n += 1;
+        if (!record(out, &n, s, exclusive)) return n;
     };
+    var cur = cleanup_head;
+    while (cur) |s| : (cur = s.cleanup_next) {
+        if (!record(out, &n, s, exclusive)) return n;
+    }
     return n;
 }
 
@@ -871,9 +923,11 @@ test "a cancelled or queued-for-cleanup slot still blocks exclusive admission un
     cancelled.bindCtxForTest();
     var queued = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
     queued.bindCtxForTest();
+    var queued2 = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
+    queued2.bindCtxForTest();
     var finished = Slot.initForTest(std.testing.io, std.testing.allocator, &model);
     finished.bindCtxForTest();
-    for ([_]*Slot{ &live, &cancelled, &queued, &finished }) |s| {
+    for ([_]*Slot{ &live, &cancelled, &queued, &queued2, &finished }) |s| {
         s.model = &model;
         s.finished = false;
         s.error_code = null;
@@ -883,9 +937,10 @@ test "a cancelled or queued-for-cleanup slot still blocks exclusive admission un
     finished.finished = true;
     var out: [8]sched_policy.AdmitCand = undefined;
     const decoding = [_]*Slot{ &live, &cancelled, &finished };
-    const cleanup = [_]*Slot{&queued};
-    try testing.expectEqual(@as(usize, 3), heldExclusive(&out, &.{ &decoding, &cleanup }, Fake.exclusive));
-    try testing.expectEqual(@as(usize, 0), heldExclusive(&out, &.{ &.{}, &.{} }, Fake.exclusive));
+    queued.cleanup_next = &queued2;
+    queued2.cleanup_next = null;
+    try testing.expectEqual(@as(usize, 4), heldExclusive(&out, &.{&decoding}, &queued, Fake.exclusive));
+    try testing.expectEqual(@as(usize, 0), heldExclusive(&out, &.{&.{}}, null, Fake.exclusive));
 }
 
 test "postEvictionPrefillChunk: the re-asked width is the one that runs, in BOTH directions" {
@@ -1089,9 +1144,9 @@ test "a commitment is released as the cache allocates it" {
 fn queueTestSlot(prompt_len: usize, generated: u32, max: u32, decode_s: u64) Slot {
     var s = Slot.initForTest(std.testing.io, std.testing.allocator, scheduler_mod.testSlotModel());
     s.full_prompt = scheduler_mod.queue_test_prompt[0..prompt_len];
-    s.completion_tokens = generated;
+    s.setCompletionTokens(generated);
     s.max_tokens = max;
-    s.decode_ns = decode_s * std.time.ns_per_s;
+    s.setDecodeNs(decode_s * std.time.ns_per_s);
     s.finished = false;
     s.error_code = null;
     s.cancelled = .init(false);
@@ -1229,14 +1284,14 @@ test "with max_kv_tokens set, a candidate evicts the oldest retained entry and a
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(a);
     var prompt: [80]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 1);
     const slot = try sch.submit(.{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 70 });
     defer {
         sch.complete(slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.deinitCleanupQueueForTest();
     }
     var planned: [16]*Slot = undefined;
     var refused: [16]*Slot = undefined;
@@ -1259,14 +1314,14 @@ test "a candidate over max_kv_tokens alone is refused once, naming the cap and i
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(a);
     var prompt: [120]u32 = undefined;
     for (&prompt, 0..) |*p, i| p.* = @intCast(i + 1);
     const slot = try sch.submit(.{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 100 });
     defer {
         sch.complete(slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.deinitCleanupQueueForTest();
     }
     var planned: [16]*Slot = undefined;
     var refused: [16]*Slot = undefined;
@@ -1314,7 +1369,6 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.pending.append(a, &slots[0]);
     try sch.pending.append(a, &slots[1]);
@@ -1380,7 +1434,6 @@ test "a stale last-restored entry never blocks eviction: nothing live, the candi
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.pending.append(a, &slot);
     var planned: [16]*Slot = undefined;
@@ -1409,7 +1462,6 @@ test "the candidate's own restore match is the last entry evicted, never the fir
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.pending.append(a, &slot);
     var planned: [16]*Slot = undefined;
@@ -1442,7 +1494,6 @@ test "a later candidate's reclaim never evicts the entry a candidate admitted in
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.pending.append(a, &slot_a);
     try sch.pending.append(a, &slot_b);
@@ -1479,7 +1530,6 @@ test "an entry a live slot restored from counts once and is never evicted" {
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.decoding.append(a, &live);
     try sch.pending.append(a, &slot);
@@ -1507,7 +1557,6 @@ test "the reserved-token gauge is what /props reads, published without touching 
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.decoding.append(a, &slot);
     publishModelReserved(&sch, &model);
@@ -1528,7 +1577,6 @@ test "live entry protection and retained token accounting handle more than 64 di
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
 
     for (0..N_LIVE) |i| {
@@ -1620,7 +1668,6 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
 
     try sch.prefilling.append(a, &slot_a);
@@ -1663,7 +1710,6 @@ test "hybrid admission neither credits nor protects an entry with shed checkpoin
         var sch = submitTestScheduler(a, 8);
         defer sch.pending.deinit(a);
         defer sch.decoding.deinit(a);
-        defer sch.cleanup_queue.deinit(a);
         defer sch.prefilling.deinit(a);
         try sch.pending.append(a, &slot);
         var planned: [16]*Slot = undefined;
@@ -1696,7 +1742,6 @@ test "hybrid admission neither credits nor protects an entry with shed checkpoin
         var sch = submitTestScheduler(a, 8);
         defer sch.pending.deinit(a);
         defer sch.decoding.deinit(a);
-        defer sch.cleanup_queue.deinit(a);
         defer sch.prefilling.deinit(a);
         try sch.pending.append(a, &slot);
         var planned: [16]*Slot = undefined;
@@ -1729,7 +1774,6 @@ test "partial RAM restore does not undercount retainedTokensFor or block reclaim
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
     try sch.decoding.append(a, &live);
 
@@ -1810,16 +1854,15 @@ test "releaseRequestState clears restored_entry and restored_whole so culled slo
     try hc.entries.append(a, try admissionTestEntry(a, &toks, 1));
     hc.entries.items[0].id = 42;
 
-    // A mid-decode cancelled slot sitting in `cleanup_queue` awaiting `drainSlots` (`finished == false, error_code == null`).
+    // A mid-decode cancelled slot sitting in `cleanup_head` awaiting `drainSlots` (`finished == false, error_code == null`).
     var culled = kvCapSlot(&model, &toks, 20, 42);
     culled.ledger = null;
 
     var sch = submitTestScheduler(a, 8);
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     defer sch.prefilling.deinit(a);
-    try sch.cleanup_queue.append(a, &culled);
+    sch.pushCleanupLocked(&culled);
 
     const model_id = @intFromPtr(&model);
     try testing.expect(hasLiveEntryId(&sch, model_id, 42));
