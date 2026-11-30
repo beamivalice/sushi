@@ -28,6 +28,5 @@ fn afterEach() callconv(.c) ?[*:0]const u8 {
 }
 
 comptime {
-    _ = @import("test_note.zig");
     @export(&afterEach, .{ .name = "sushi_after_each" });
 }

@@ -33,7 +33,7 @@ LC_DYLD_INFO, LC_DYLD_INFO_ONLY = 0x22, 0x80000022
 LINKEDIT_DATA = (0x26, 0x29, 0x80000033, 0x80000034)
 # S_ZEROFILL, S_GB_ZEROFILL, S_THREAD_LOCAL_ZEROFILL: no bytes in the file.
 ZEROFILL = (0x1, 0xC, 0x12)
-ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "GLM", "MIMO")
+ENV_PREFIXES = ("SUSHI_", "MLX_", "QWEN", "DSV41", "GLM", "MIMO", "HY4")
 # Per-run paths and the gate's own switches, which no test reads.
 ENV_SKIP = re.compile(r"^(SUSHI_TEST_LOG|SUSHI_GATE_.*)$")
 
@@ -110,23 +110,30 @@ def is_metallib_header(path):
     return path.startswith("src/tensor/metallib/") and path.endswith(".h")
 
 
-def metallib_headers(repo):
-    out = subprocess.run(["git", "-C", repo, "ls-files", "-s"], capture_output=True, text=True, check=True).stdout
+def _tracked_files(repo):
+    return subprocess.run(
+        ["git", "-C", repo, "ls-files", "-s"], capture_output=True, text=True, check=True
+    ).stdout.splitlines()
+
+
+def metallib_headers(repo, tracked_lines=None):
+    lines = _tracked_files(repo) if tracked_lines is None else tracked_lines
     h = hashlib.sha256()
-    for line in out.splitlines():
+    for line in lines:
         path = line.split("\t", 1)[1]
         if is_metallib_header(path):
             h.update(line.encode() + b"\n")
     return h.hexdigest()
 
 
-def shared(repo):
+def shared(repo, tracked_lines=None):
     h = hashlib.sha256()
     out = lambda *cmd: subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     h.update(f"macos {platform.mac_ver()[0]} {out('sw_vers', '-buildVersion').strip()}\n".encode())
     h.update(f"chip {out('sysctl', '-n', 'machdep.cpu.brand_string').strip()}\n".encode())
     h.update(f"mlx {tree_sha(os.path.join(repo, 'lib', 'mlx', 'lib'))}\n".encode())
-    for line in out("git", "-C", repo, "ls-files", "-s").splitlines():
+    lines = _tracked_files(repo) if tracked_lines is None else tracked_lines
+    for line in lines:
         path = line.split("\t", 1)[1]
         if not is_runtime_fixture(path):
             continue
@@ -143,10 +150,12 @@ def keys(plan_path, repo):
     """The plan's binaries sit beside it (`tests/<binary>`) once `zig build test-build` has installed them."""
     plan = json.load(open(plan_path, encoding="utf-8"))
     out_dir = os.path.dirname(os.path.abspath(plan_path))
-    base = shared(repo)
-    mlib_hdrs = metallib_headers(repo)
+    tracked = _tracked_files(repo)
+    base = shared(repo, tracked)
+    mlib_hdrs = metallib_headers(repo, tracked)
     sushi_metallib = os.path.join(out_dir, "lib", "sushi.metallib")
     metallib_sha = file_sha(sushi_metallib) if os.path.isfile(sushi_metallib) else None
+    norm_cache = {}
     for step in plan:
         h = hashlib.sha256()
         h.update(f"{base}\n{step['step']}\n".encode())
@@ -154,7 +163,10 @@ def keys(plan_path, repo):
             if metallib_sha is not None:
                 h.update(f"sushi.metallib {metallib_sha}\n".encode())
             h.update(f"metallib.h {mlib_hdrs}\n".encode())
-        h.update(normalized(os.path.join(out_dir, step["binary"])).encode())
+        bin_path = os.path.join(out_dir, step["binary"])
+        if bin_path not in norm_cache:
+            norm_cache[bin_path] = normalized(bin_path)
+        h.update(norm_cache[bin_path].encode())
         h.update(json.dumps(step["env"], sort_keys=True).encode())
         print(f"{step['step']}\t{h.hexdigest()}")
 

@@ -46,7 +46,7 @@ mkdir -p "$REPO/lib/mlx/lib" "$REPO/src/tensor/metallib" "$REPO/zig-out/tests" "
 git -C "$REPO" init -q
 printf 'mlx' > "$REPO/lib/mlx/lib/libmlx.dylib"
 printf 'kernel void k() {}\n' > "$REPO/src/tensor/metallib/k.metal"
-git -C "$REPO" -c user.name=t -c user.email=t@t add -A
+git -C "$REPO" -c user.name=t -c user.email=t@t add lib/mlx/lib/libmlx.dylib src/tensor/metallib/k.metal
 git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm init
 cp "$TMP/base" "$REPO/zig-out/tests/t"
 printf 'mlib-v1' > "$REPO/zig-out/lib/sushi.metallib"
@@ -78,7 +78,7 @@ printf '#!/bin/bash\n' > "$REPO/release.sh"
 printf 'name: release\n' > "$REPO/.github/workflows/release.yml"
 printf '#!/bin/bash\n' > "$REPO/tests/gate.sh"
 printf '.{ .version = "1.0.0" }\n' > "$REPO/build.zig.zon"
-git -C "$REPO" -c user.name=t -c user.email=t@t add -A
+git -C "$REPO" -c user.name=t -c user.email=t@t add scripts/release.sh release.sh .github/workflows/release.yml tests/gate.sh build.zig.zon
 git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm "add non-fixture files"
 SUSHI_FIXTURE_ENVS="" python3 -I tests/lib/test_keys.py keys "$REPO/zig-out/test-plan.json" "$REPO" > "$TMP/k3.tsv"
 for s in step-no-mlib step-uses-mlib step-default-mlib; do
