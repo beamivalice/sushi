@@ -1525,6 +1525,7 @@ pub fn handleStreamingGeneration(
     var rs = reply_stream.ReplyStream.init(.{
         .reading = reading,
         .prompt_opened_think = prompt_opened_think,
+        .enable_thinking = enable_thinking,
         .surface_budget = reasoning_budget,
         .constrained_proto = if (constrained_proto) sampling.constraint.?.proto.? else null,
         .has_tools = has_tools,
@@ -3644,8 +3645,7 @@ test "chat SSE characterization: reasoning, content, usage, and tool_calls wire 
 
     var sch = scheduler_mod.submitTestScheduler(a, 2);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
@@ -3822,8 +3822,7 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
 
     var sch = scheduler_mod.submitTestScheduler(a, 2);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
@@ -3893,6 +3892,7 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
 
     var content_out = std.ArrayList(u8).empty;
     defer content_out.deinit(a);
+    var content_chunks: usize = 0;
     var first_tool_idx: ?usize = null;
     var last_content_idx: ?usize = null;
     var chunk_idx: usize = 0;
@@ -3906,12 +3906,14 @@ test "chat stream flushes unstreamed preamble before tool_calls (Bug #1)" {
         const delta = choices[0].object.get("delta").?.object;
         if (delta.get("content")) |ct| if (ct == .string) {
             try content_out.appendSlice(a, ct.string);
+            if (ct.string.len > 0) content_chunks += 1;
             last_content_idx = chunk_idx;
         };
         if (delta.get("tool_calls") != null and first_tool_idx == null) first_tool_idx = chunk_idx;
         chunk_idx += 1;
     }
     try std.testing.expectEqualStrings("Ok sure", content_out.items);
+    try std.testing.expect(content_chunks > 1);
     try std.testing.expect(first_tool_idx != null);
     try std.testing.expect(last_content_idx.? < first_tool_idx.?);
 }
@@ -3949,8 +3951,7 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
 
     var sch = scheduler_mod.submitTestScheduler(a, 2);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);

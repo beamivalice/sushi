@@ -3082,8 +3082,7 @@ test "anthropic SSE characterization: message_start, thinking, text, tool_use, m
 
     var sch = scheduler_mod.submitTestScheduler(a, 2);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);

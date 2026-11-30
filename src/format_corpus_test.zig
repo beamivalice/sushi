@@ -3472,7 +3472,7 @@ fn streamByteTokens(allocator: std.mem.Allocator, cfg: reply_stream.Config, open
 fn streamThought(allocator: std.mem.Allocator, raw: []const u8, opened: bool) ![2][]u8 {
     const close_at = think_tags.indexOfThinkCloseTag(.text, raw, 0).?.pos;
     const through_close = raw[0 .. close_at + "</think>".len];
-    const tools = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .has_tools = true }, null, through_close);
+    const tools = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .enable_thinking = !opened, .has_tools = true }, null, through_close);
     defer allocator.free(tools[1]);
     errdefer allocator.free(tools[0]);
 
@@ -3765,7 +3765,7 @@ test "r174-f-stream-channel-midreply: a Gemma thought opened after content is re
 fn streamCutThought(allocator: std.mem.Allocator, raw: []const u8, cut: usize, opened: bool) ![2][]u8 {
     const first: usize = if (opened) 0 else "<think>".len;
     const opener: ?[]const u8 = if (first > 0) raw[0..first] else null;
-    const tools = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .has_tools = true }, opener, raw[first..cut]);
+    const tools = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .enable_thinking = !opened, .has_tools = true }, opener, raw[first..cut]);
     defer allocator.free(tools[1]);
     errdefer allocator.free(tools[0]);
     const plain = try streamByteTokens(allocator, .{ .reading = .text, .prompt_opened_think = opened, .has_tools = false }, opener, raw[first..cut]);
@@ -4798,7 +4798,7 @@ test "format corpus: a stream and the whole reply agree at every cut of two arg_
 /// text whole, streams an open thought through `heldThoughtSoFarScan`, splits at a close the gate sees, flushes prose
 /// through the content arm, and splits what is left once the reply ends.
 fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator, tokens: []const []const u8, opens_think: bool) ![2][]u8 {
-    return driveReplyStream(allocator, .{ .reading = reading, .prompt_opened_think = opens_think, .has_tools = true }, tokens);
+    return driveReplyStream(allocator, .{ .reading = reading, .prompt_opened_think = opens_think, .enable_thinking = true, .has_tools = true }, tokens);
 }
 
 const tk_open = think_tags.Reading.token.open();

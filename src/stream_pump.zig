@@ -246,8 +246,7 @@ test "submitStreamSlot sets may_continue only when thought and continueAfterThou
 
     var sch = scheduler_mod.submitTestScheduler(a, 4);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
@@ -322,8 +321,7 @@ test "StreamPump.run handles null ts.slot, stop sequence truncation, and client 
 
     var sch = scheduler_mod.submitTestScheduler(a, 4);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
@@ -462,8 +460,7 @@ test "StreamPump.run dynamically follows ts.slot across thought continuation" {
 
     var sch = scheduler_mod.submitTestScheduler(a, 4);
     defer {
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.deinit(a);
+        sch.deinitCleanupQueueForTest();
         sch.pending.deinit(a);
         sch.prefilling.deinit(a);
         sch.decoding.deinit(a);
