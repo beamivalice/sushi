@@ -1996,7 +1996,9 @@ pub fn topkRows(sc: *Scope, m: *const Model, x: A, k: usize) !A {
 /// block is kept.
 pub fn candidateBlocks(sc: *Scope, m: *const Model, li: usize, scores: A, lens: A, bs: usize, kb: usize) !A {
     if ((dim(scores, 1) + bs - 1) / bs <= kb) return none;
-    return candidateMask(sc, m, li, try blockMax(sc, scores, bs), lens, bs, kb);
+    const pinned = fusedOn(sc, m) and m.trace == null;
+    const blocks = if (pinned) try kernels.blockMaxPin(sc, scores, lens, bs) else try blockMax(sc, scores, bs);
+    return candidateMask(sc, m, li, blocks, lens, bs, kb, pinned);
 }
 
 /// The highest score of each block of `bs` keys of `scores` `[L, nb]`: `[L, ceil(nb / bs)]`.
@@ -2013,13 +2015,21 @@ fn blockMax(sc: *Scope, scores: A, bs: usize) !A {
 /// every block is kept.
 pub fn candidateBlockIds(sc: *Scope, m: *const Model, li: usize, scores: A, lens: A, bs: usize, kb: usize) !A {
     if ((dim(scores, 1) + bs - 1) / bs <= kb) return none;
-    const p = try candidatePicks(sc, m, li, try blockMax(sc, scores, bs), lens, bs, kb);
+    const pinned = fusedOn(sc, m) and m.trace == null;
+    const blocks = if (pinned) try kernels.blockMaxPin(sc, scores, lens, bs) else try blockMax(sc, scores, bs);
+    const p = try candidatePicks(sc, m, li, blocks, lens, bs, kb, pinned);
     return sc.where(p.reach, p.chosen, try sc.i(-1));
 }
 
+fn candidateBlockIdsKnownReach(sc: *Scope, m: *const Model, scores: A, lens: A, bs: usize, kb: usize) !A {
+    if ((dim(scores, 1) + bs - 1) / bs <= kb) return none;
+    const blocks = try kernels.blockMaxPin(sc, scores, lens, bs);
+    return topkRows(sc, m, blocks, kb);
+}
+
 /// `candidateBlocks` from the block maxima `blocks_in` `[L, n_blocks]`, more than `kb` of them.
-fn candidateMask(sc: *Scope, m: *const Model, li: usize, blocks_in: A, lens: A, bs: usize, kb: usize) !A {
-    const p = try candidatePicks(sc, m, li, blocks_in, lens, bs, kb);
+fn candidateMask(sc: *Scope, m: *const Model, li: usize, blocks_in: A, lens: A, bs: usize, kb: usize, pinned: bool) !A {
+    const p = try candidatePicks(sc, m, li, blocks_in, lens, bs, kb, pinned);
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_put_along_axis(&o, try sc.zeros(&.{ ci(dim(blocks_in, 0)), ci(dim(blocks_in, 1)) }, .bool_), p.chosen, p.reach, -1, sc.s), &o);
 }
@@ -2028,13 +2038,15 @@ const CandPicks = struct { chosen: A, reach: A };
 
 /// The `kb` blocks of the maxima `blocks_in` `[L, n_blocks]` a query keeps (the one holding its newest group pinned), and
 /// which of them it reaches.
-fn candidatePicks(sc: *Scope, m: *const Model, li: usize, blocks_in: A, lens: A, bs: usize, kb: usize) !CandPicks {
+fn candidatePicks(sc: *Scope, m: *const Model, li: usize, blocks_in: A, lens: A, bs: usize, kb: usize, pinned: bool) !CandPicks {
     const n_blocks = dim(blocks_in, 1);
     const ninf = try sc.f(-std.math.inf(f32));
     var blocks = blocks_in;
-    const last = try sc.op1(mlx.mlx_floor, try sc.div(try sc.astype(try sc.sub(lens, try sc.i(1)), .float32), try sc.f(@floatFromInt(bs))));
-    const bidx = try sc.astype(try sc.reshape(try sc.arange(0, n_blocks), &.{ 1, ci(n_blocks) }), .float32);
-    blocks = try sc.where(try sc.op2(mlx.mlx_equal, bidx, last), try sc.f(std.math.inf(f32)), blocks);
+    if (!pinned) {
+        const last = try sc.op1(mlx.mlx_floor, try sc.div(try sc.astype(try sc.sub(lens, try sc.i(1)), .float32), try sc.f(@floatFromInt(bs))));
+        const bidx = try sc.astype(try sc.reshape(try sc.arange(0, n_blocks), &.{ 1, ci(n_blocks) }), .float32);
+        blocks = try sc.where(try sc.op2(mlx.mlx_equal, bidx, last), try sc.f(std.math.inf(f32)), blocks);
+    }
     const chosen = try topkRows(sc, m, blocks, kb);
     if (m.trace) |t| {
         try t.put("cand_scores_{d}", .{li}, blocks);
@@ -2235,7 +2247,10 @@ fn indexer(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, qr: A, p0: 
             // A decode block's later layers score only the picked blocks' keys, so they get the ids; the picks are the
             // masked whole scan's while the blocks hold more reachable keys than a query keeps.
             const picks = if (packed_scan and m.trace == null and (c.cand_blocks -| 1) * bs >= c.index_topk)
-                try candidateBlockIds(sc, m, li, scores, lens, bs, c.cand_blocks)
+                (if ((p0 + 1) / r >= c.cand_blocks * bs)
+                    try candidateBlockIdsKnownReach(sc, m, scores, lens, bs, c.cand_blocks)
+                else
+                    try candidateBlockIds(sc, m, li, scores, lens, bs, c.cand_blocks))
             else
                 try candidateBlocks(sc, m, li, scores, lens, bs, c.cand_blocks);
             if (cand.ctx != null) {

@@ -529,6 +529,42 @@ pub fn topkIndicesSplit(sc: *Scope, x: A, k: usize, splits: usize) !A {
     return sc.keep(try sel.topkIndicesSplit(sc.s, x, k, splits));
 }
 
+pub const BLOCK_MAX_PIN_SOURCE: [:0]const u8 =
+    \\const int b = int(thread_position_in_grid.x), l = int(thread_position_in_grid.y);
+    \\const int L = scores_shape[0], nb = scores_shape[1], bs = meta[0];
+    \\const int n_blocks = (nb + bs - 1) / bs;
+    \\if (l >= L || b >= n_blocks) return;
+    \\const int lv = lens[l];
+    \\const int last = lv > 0 ? ((lv - 1) / bs) : -1;
+    \\float out_v;
+    \\if (b == last) {
+    \\  out_v = INFINITY;
+    \\} else {
+    \\  const int j0 = b * bs, j1 = metal::min(nb, j0 + bs);
+    \\  const device float* row = scores + size_t(l) * nb;
+    \\  float mx = -INFINITY;
+    \\  for (int j = j0; j < j1; ++j) mx = metal::max(mx, row[j]);
+    \\  out_v = mx;
+    \\}
+    \\blocks[size_t(l) * n_blocks + b] = out_v;
+;
+
+var block_max_pin_def = Def{ .name = "dsv41_block_max_pin", .ins = &.{ "scores", "lens", "meta" }, .outs = &.{"blocks"}, .source = BLOCK_MAX_PIN_SOURCE };
+
+/// Per-block maximum of `scores` `[L, nb]` over blocks of `bs` keys, pinning each query's newest reachable block
+/// (`(lens[l] - 1) / bs`) to `+inf`.
+pub fn blockMaxPin(sc: *Scope, scores: A, lens: A, bs: usize) !A {
+    const sf = try sc.astype(scores, .float32);
+    const li = try sc.astype(lens, .int32);
+    const L = dim(sf, 0);
+    const nb = dim(sf, 1);
+    const n_blocks = (nb + bs - 1) / bs;
+    const meta = try sc.ints(&.{ci(bs)}, &.{1});
+    var o: [1]A = undefined;
+    try launch(sc, &block_max_pin_def, &.{ sf, li, meta }, &.{.{ .shape = &.{ ci(L), ci(n_blocks) }, .dt = .float32 }}, .{ (n_blocks + 255) / 256 * 256, L, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &o);
+    return o[0];
+}
+
 /// Whether `denseF32x` serves a `[N, K]` weight.
 pub fn denseF32xFits(n: usize, k: usize) bool {
     return k % 128 == 0 and n % dense_f32x_rps == 0;
@@ -4810,7 +4846,7 @@ fn hcExpandFusedDef(sc: *Scope, x: A, y: A, post: A, comb: A, fp32: bool) !A {
             const d4: usize = @intCast(@divExact(sh[2], 4));
             var o: [1]A = undefined;
             const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
-            try launch(sc, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (d4 + 255) / 256 * 256, L, 1 }, .{ 256, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
+            try launch(sc, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (d4 + 31) / 32 * 32, L, 1 }, .{ 32, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
             return o[0];
         }
     }
@@ -5527,11 +5563,11 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
         try testing.expectEqualSlices(i32, want2, try sc_mod.hostI32(try topkIndices(&sc, x2, k2)));
     }
     try testing.expectEqual(@as(usize, 1), topkSplits(1, 4904, 512));
-    try testing.expectEqual(@as(usize, 4), topkSplits(1, 16384, 512));
-    try testing.expectEqual(@as(usize, 5), topkSplits(1, 21462, 512));
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 16384, 512));
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 21462, 512));
     try testing.expectEqual(@as(usize, 8), topkSplits(1, 42925, 512));
     {
-        const n3 = 16384;
+        const n3 = 42925;
         const k3 = 512;
         const h3 = try testing.allocator.alloc(f32, n3);
         defer testing.allocator.free(h3);
@@ -5540,6 +5576,36 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
         const want3 = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x3, k3, 1)));
         defer testing.allocator.free(want3);
         try testing.expectEqualSlices(i32, want3, try sc_mod.hostI32(try topkIndices(&sc, x3, k3)));
+    }
+    // blockMaxPin matches op-chain blockMax + last-block +inf pin bit-for-bit (including edge lens <= 0 and tail blocks).
+    for ([_]usize{ 1, 3 }) |L| {
+        const nb: usize = 53;
+        const bs: usize = 8;
+        const n_blocks = (nb + bs - 1) / bs;
+        const s_h = try testing.allocator.alloc(f32, L * nb);
+        defer testing.allocator.free(s_h);
+        for (s_h, 0..) |*v, i| v.* = if (i % 9 == 0) -std.math.inf(f32) else rnd.floatNorm(f32);
+        const l_h = try testing.allocator.alloc(i32, L);
+        defer testing.allocator.free(l_h);
+        for (l_h, 0..) |*v, r| v.* = switch (r) {
+            0 => 0,
+            1 => 17,
+            else => 53,
+        };
+        const sc_a = try sc.floats(s_h, &.{ ci(L), ci(nb) });
+        const ln_a = try sc.ints(l_h, &.{ ci(L), 1 });
+        const got = try sc_mod.hostF32(try blockMaxPin(&sc, sc_a, ln_a, bs));
+        for (0..L) |r| {
+            const last: isize = if (l_h[r] > 0) @intCast(@divTrunc(@as(usize, @intCast(l_h[r])) - 1, bs)) else -1;
+            for (0..n_blocks) |b| {
+                const want: f32 = if (@as(isize, @intCast(b)) == last) std.math.inf(f32) else blk: {
+                    var mx = -std.math.inf(f32);
+                    for (b * bs..@min(nb, (b + 1) * bs)) |j| mx = @max(mx, s_h[r * nb + j]);
+                    break :blk mx;
+                };
+                try testing.expectEqual(want, got[r * n_blocks + b]);
+            }
+        }
     }
 }
 

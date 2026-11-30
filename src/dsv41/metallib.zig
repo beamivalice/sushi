@@ -1560,6 +1560,16 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "pick", .ty = fix(.uint32) }},
     },
     .{
+        .name = "dsv41_block_max_pin",
+        .source = k.BLOCK_MAX_PIN_SOURCE,
+        .inputs = &.{
+            .{ .name = "scores", .ty = fix(.float32) },
+            .{ .name = "lens", .ty = fix(.int32) },
+            .{ .name = "meta", .ty = fix(.int32) },
+        },
+        .outputs = &.{.{ .name = "blocks", .ty = fix(.float32) }},
+    },
+    .{
         .name = "dsv41_stitch_vocab",
         .source = k.STITCH_VOCAB_SOURCE,
         .inputs = &.{
