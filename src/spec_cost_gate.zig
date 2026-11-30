@@ -35,6 +35,7 @@ pub const Gate = struct {
     since_probe: u32 = 0,
     plain_tokens: u32 = 0,
     retrial: u32 = retrial_tokens,
+    reprobe_scale: u32 = 1,
     trial: bool = false,
     strike: bool = false,
 
@@ -51,7 +52,7 @@ pub const Gate = struct {
                 return .round;
             },
             .rounds => {
-                if (self.window >= window_rounds and (self.serial_ms == null or self.since_probe >= reprobe_tokens)) {
+                if (self.window >= window_rounds and (self.serial_ms == null or self.since_probe >= reprobe_tokens *| @max(self.reprobe_scale, 1))) {
                     self.mode = .probe;
                     self.probe_seen = 0;
                     self.probe_sum = 0;
@@ -278,4 +279,41 @@ test "spec cost gate: one losing window among paying ones does not send a reques
     try drive(&g, 8, .{ .round = 53.0, .tokens = 1.0, .serial = 28.08 }, &log);
     try drive(&g, 40, prose, &log);
     try std.testing.expectEqual(@as(usize, 0), longestPlainRun(log.items));
+}
+
+test "spec cost gate: reprobe_scale scales reprobe_tokens before re-probing" {
+    var g1 = Gate{};
+    var g8 = Gate{ .reprobe_scale = 8 };
+    var log: std.ArrayList(bool) = .empty;
+    defer log.deinit(std.testing.allocator);
+
+    // Warm up 8 rounds + 3 probe ticks so serial_ms is set and since_probe starts at 0.
+    try drive(&g1, 11, prose, &log);
+    try drive(&g8, 11, prose, &log);
+    try std.testing.expectEqual(@as(u32, 0), g1.since_probe);
+    try std.testing.expectEqual(@as(u32, 0), g8.since_probe);
+
+    // After 512 tokens, default reprobe_scale = 1 triggers a re-probe while reprobe_scale = 8 stays in .rounds.
+    for (0..64) |_| {
+        try std.testing.expectEqual(Action.round, g1.next());
+        g1.observeRound(prose.round, 8);
+        try std.testing.expectEqual(Action.round, g8.next());
+        g8.observeRound(prose.round, 8);
+    }
+    try std.testing.expectEqual(Action.plain, g1.next());
+    try std.testing.expect(g1.probing());
+    try std.testing.expectEqual(Action.round, g8.next());
+    try std.testing.expect(!g8.probing());
+
+    // Continue g8 up to 8 * 512 - 8 = 4088 tokens: still .round.
+    for (64..511) |_| {
+        try std.testing.expectEqual(Action.round, g8.next());
+        g8.observeRound(prose.round, 8);
+    }
+    try std.testing.expectEqual(Action.round, g8.next());
+    g8.observeRound(prose.round, 8);
+
+    // At 8 * 512 = 4096 tokens, g8 triggers its re-probe.
+    try std.testing.expectEqual(Action.plain, g8.next());
+    try std.testing.expect(g8.probing());
 }
