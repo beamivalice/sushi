@@ -1,5 +1,10 @@
 # Performance baselines: MiMo-V2.6-Flash (`mimo_v2`)
 
+> [!WARNING]
+> **Unsupported from 1.5.1 / legacy MLX only (`cutoff in 2.0`):** `mimo_v2` has `guest = false` (`src/arch/registry.zig`),
+> is excluded from `guest.json` (`src/version.zig`), receives no ongoing tests/benches/tuning, and executes on **legacy MLX**
+> only (slated for cutoff in Sushi 2.0). All measurements below are preserved historical baselines.
+
 The recorded speed numbers for MiMo-V2.6-Flash (`mimo_v2`) on this box. Method, roofline, shared EXL3 kernel timings and
 release ladders: [perf-baselines](perf-baselines.md); the rules there (inherit the recorded baseline, name
 commit, binary stamp, QoS and lock beside every number) apply to every section here. Architecture: [mimo2-arch](mimo2-arch.md).
@@ -179,7 +184,8 @@ they beat it.
 <a id="mimo-crowded-mtp"></a>
 **Crowded MTP (7bc8e280, 2026-10-01).** Two consecutive boots of the same ReleaseFast binary, with
 the crowd policy off then on, `SUSHI_ROUND_COST_PERSIST=0`, `--mtp --no-pld --kv-quant 8 --prefill-chunk 2048
---ctx-size 8192 --prefix-cache-entries 0 --max-concurrent 4 --metrics`. Greedy, thinking off, 256 output tokens,
+--ctx-size 8192 --prefix-cache-entries 0 --max-concurrent 4 --metrics` (historical flags: `--no-pld`, `--prefill-chunk`,
+and `--prefix-cache-entries` have since been removed; `--prefill-chunk-max`/`--prefill-chunk-min` replaced `--prefill-chunk`). Greedy, thinking off, 256 output tokens,
 identical prompts and warmup, `taskpolicy -a`, exclusive GPU lock per arm, fans max. The arm-boundary maximum sensor
 reading was 75.6 C. Warm serial rates were 46.8 and 46.7 tok/s. All 14 response pairs were byte-identical; metrics
 reported batch width zero with the policy off and widths three/four with it on.
@@ -220,7 +226,7 @@ adaptive serial switch takes MiMo from 64k ([engine-mtp](engine-mtp.md#adaptive-
 <a id="mimo-adaptive-serial"></a>
 **Adaptive serial at 211k keys (0cfb70f2, 2026-10-01).** The frozen 256k-bucket requests above were replayed with
 `SUSHI_MTP_ADAPTIVE_SERIAL=1 SUSHI_ROUND_COST_PERSIST=0`, `--mtp --kv-quant 8 --prefill-chunk 4096 --ctx-size 581632
---prefix-cache-entries 32 --prefix-cache-mem 5840MB --max-concurrent 1`; PLD on, greedy, thinking off, 256 output
+--prefix-cache-entries 32 --prefix-cache-mem 5840MB --max-concurrent 1` (historical CLI; `--prefill-chunk` and `--prefix-cache-entries` have since been removed); PLD on, greedy, thinking off, 256 output
 tokens. Actual admission width was 4096. One boot, `taskpolicy -a`, exclusive GPU lock, fans max. All eight responses
 matched the recorded baseline's bytes, prompt lengths, restored-prefix lengths and output-token counts.
 
@@ -321,7 +327,7 @@ Decode forward meter on this change (`SUSHI_DECODE_FWD_UBENCH=40`, `_S=1..8`, 10
 30.1 / 38.0 / 46.4 / 54.6 / 62.1 / 72.0 / 80.0 ms at 1-8 rows, ~8.2 ms per extra row; a fully accepted 8-row round is
 10.0 ms per token against 11.6 at 4 rows.
 
-`tests/bench_mtp_lookup.sh`, greedy, thinking off, `--kv-quant 8 --prefix-cache-entries 0`, 2 reps per boot, quiet box
+`tests/bench_mtp_lookup.sh`, greedy, thinking off, `--kv-quant 8 --prefix-cache-entries 0` (historical flag; `--prefix-cache-entries` has since been removed), 2 reps per boot, quiet box
 (other workers frozen), fans at max, 3 min idle first, lock per boot, A B B A (A = main 27e81cfc, B = this change), mean
 tok/s over the four runs per arm:
 
@@ -578,7 +584,7 @@ off), MiMo-V2.6-Flash-Sushi-2.3bpw, `--kv-quant 8 --mtp --ctx-size 1048576`, bin
 <a id="mimo-stream-pick"></a>
 ## Streamed MiMo: the sigmoid-probability lossy pick
 
-MiMo-V2.6-Flash-MOPD (MXFP4 experts) streamed, `--ssd-budget-gb 60 --no-mtp --kv-quant 8 --ctx-size 65536`, M5 Max,
+MiMo-V2.6-Flash-MOPD (MXFP4 experts) streamed, `--ssd-budget-gb 60 --no-mtp --kv-quant 8 --ctx-size 65536` (historical `--ssd-budget-gb` flag; deprecated/removed in 2.0 in favor of `--memory-budget-gb`), M5 Max,
 llmprobe 0.6.12 `--bench-only --rungs 4k`, one boot per arm on the same binary (built at cf23043d, the landed change's
 pick code), `taskpolicy -a`, GPU lock per boot, fans max + 10 s, 2026-10-01:
 

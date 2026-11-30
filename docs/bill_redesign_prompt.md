@@ -1,5 +1,8 @@
 # Brief: continue the static bill
 
+> [!NOTE]
+> **Status: Completed / Historical Prompt (Superseded).** This Stage 0–1 agent brief is preserved as a historical reference. Stages 1–5 (Hy4-Flash), Stage 6 (DeepSeek-V4.1 Cooler, `1055b11d`), and Stage 7 (Qwen3.8 STQ/BF16 Cooler, `1442db7e` / `6c18dbc6`) have all shipped onto `static_bill` (`src/static_bill.zig`, `bills.ledgerArch`) + unified D97 measured regions (`src/tensor/plan/plan_region.zig`, `plan_trace.zig`, `plan_api.zig`, `sample_arena.zig`, `encode_media.zig`) + `ArenaHost` (`src/tensor/plan/arena_host.zig`: shared wide arena + PR #185 per-model `NarrowArena` + PR #220 `Fit.takePreferCold`), with `.plan.bin` cached envelopes beside `manifest.bin` (`src/pipeline_manifest.zig`, `src/arch/cooler_pipelines.zig`). The exact-trace packer and old Hy4 estimator (`plan_frame.zig`, `plan_shape.zig`, `plan_pack.zig`, `plan_binder.zig`, `plan_book.zig`, `plan_soundness_test.zig`, `hy4_bill.zig`) were deleted. Of Stage 8, `LOAD_SAFETY_NET_BYTES` was removed (`a3f2f8da`), while `sushi memory-bill <pack>` and S6 per-GPU `BILL_MARGIN_BYTES` measurement remain unbuilt/deferred. See [bill_redesign.md](bill_redesign.md) and [engine-memory-admission.md](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill).
+
 You are taking over the static Cooler bill. The design is settled and its pure core is written and tested; the
 engine is not wired to it yet. Your job is to wire it, in the order below, without redesigning what exists.
 

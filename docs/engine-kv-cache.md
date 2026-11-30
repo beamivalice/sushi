@@ -50,8 +50,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-prefix-cache](engi
   4096-key floor) and Flash-Next's QSA arms read packed (next bullet); every other path reads the dense view.
 - Arch-specific packed readers: QSA on qwen4_exp ([qwen4-qsa-long-context](qwen4-qsa-long-context.md)); the
   matmul2d decode kernel and the fused prefill on MiMo's global layers ([mimo2-arch](mimo2-arch.md#attention-kernels)).
-- `server.kvDequantScratchBytes` bills a dense rebuild as ONE layer at the rows that layer stores (per forward width
-  on QSA).
+- `bills.kvDequantScratchBytes` (`src/bills.zig`) bills a dense rebuild as ONE layer at the rows that layer stores (per forward width
+  on QSA) for MLX / off-ledger loads (`glm5`, `mimo2`, `--qwen-mlx-engine`, affine/MXFP4/DFlash2). On static-bill Cooler Qwen4 (`ledgerArch`: STQ & BF16), per-forward dequant scratch is sized by D97 dry probes into the shared wide arena (`qwen4_plan.zig`) rather than `bills.kvDequantScratchBytes`.
 
 ## Growth and lifetime
 
@@ -59,8 +59,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-prefix-cache](engi
 
 - KV growth is PROPORTIONAL (`nextCapacity` +25%, capped 8192). **On Sushi Cooler every request reserves its last row up
   front** (`prefill_plan.reservedPrefillTokens`: `KVCache.requestEnd`, the prompt, `min(max_tokens, ctx - prompt)` and the
-  speculative rows past it, whatever the prompt, no chunk of slack), so its decode never grows a buffer, and a commit
-  cuts the cache to the rows it holds (`KVCache.shrinkToRows`, so a hot-cache entry bills its rows, not its reservation).
+  speculative rows past it, whatever the prompt, no chunk of slack), so its decode never grows a buffer, and when RAM prefix retention is enabled (`hc.ram_enabled`), a commit
+  cuts the cache to the rows it holds via `prefix_ops.shrinkForCommit` (`KVCache.shrinkToRows`, so a hot-cache entry bills its rows, not its reservation; skipped under the default SSD-only setting `!hc.ram_enabled`).
   On MLX a prompt past 32k reserves its whole cache up front (`KVCache.reservedTokens`: prompt, `min(max_tokens, ctx -
   prompt)` and a chunk), so its decode never grows it; a ringed arch reserves always (`ModelConfig.reservesKvCapacity`). A
   shorter prompt of several chunks reserves its own length (`prefill_plan.reservedPrefillTokens`, as the bill floors it), so
@@ -152,6 +152,5 @@ slot's `moe_seq_offset`; the pad-waste cap reads `KVCache.kvLenForBatching`. Bat
 - INT4 long-greedy divergence is legit (the AR/verify INT4 kernel float-noise tail).
 - Byte-stable greedy ⇒ no spec + `--kv-quant off/8` + `--prefix-cache-mem off --prefix-cache-disk off`.
 - A prompt longer than one chunk is byte-stable only at a fixed prefill width: MiMo at 64k gives a first-token
-  logprob of -1.0685 at 4096 and -1.0807 at 2048 (each width repeats exactly), and the per-request ladder narrows
-  the width when memory is short. `--prefill-chunk-max N` caps it and `--prefill-chunk-min` floors it.
+  logprob of -1.0685 at 4096 and -1.0807 at 2048 (each width repeats exactly). Static-bill Cooler loads (`bills.ledgerArch`: `hy4flash`, `dsv41`, `qwen4` STQ/BF16) fix `static_prefill_chunk` once at load within `--prefill-chunk-min`..`--prefill-chunk-max` (D4) with no per-request ladder narrowing while serving; MLX / off-ledger loads (`glm5`, `mimo2`, `--qwen-mlx-engine`, `--ds41-mlx-engine`, affine/MXFP4/DFlash2) keep the per-request ladder narrowing when memory is short, bounded by `--prefill-chunk-max` and `--prefill-chunk-min`.
 - A restore is not bit-identical on a hybrid ([engine-prefix-cache](engine-prefix-cache.md)).

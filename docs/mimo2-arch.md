@@ -1,5 +1,11 @@
 # Architecture: MiMo-V2.6-Flash (`mimo_v2`)
 
+> [!WARNING]
+> **Unsupported from 1.5.1 / legacy MLX only (`cutoff in 2.0`):** `mimo_v2` has `guest = false` in `src/arch/registry.zig`
+> and is excluded from the host `guest.json` manifest (`src/version.zig`), with no active tests, benchmarks, or tuning.
+> `src/mimo2/arch.zig` declares no `cooler` hook, so it runs on the **legacy MLX** backend only (slated for cutoff in
+> Sushi 2.0).
+
 How the engine serves MiMo-V2.6-Flash (the served pack is quantized from the MOPD release; the RL release shares its
 layout): the source checkpoint's layout, the resident trunk, the MXFP4 and EXL3
 expert paths, the hybrid global/sliding attention with its ring, the vision tower, and the bills that follow the
@@ -13,10 +19,14 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 ## Product policy
 
+- **Unsupported from 1.5.1; legacy MLX cutoff in 2.0.** `mimo_v2` is built with `guest = false` (`src/arch/registry.zig`),
+  omitted from `guest.json` (`src/version.zig`), unmaintained (no tests/benches/tuning), and not ported to Sushi Cooler
+  (legacy MLX only until removal in Sushi 2.0).
 - **MCG EXL3 only.** The served MiMo target is the MCG EXL3 pack `MiMo-V2.6-Flash-Sushi-2.3bpw` (K2.25 experts,
   the last layer K4).
-- **Thinking defaults ON** (the vendor template's default; `generation_config.json` declares none); effort words
-  only set the thinking budget (see [server-http-apis](server-http-apis.md)).
+- **Thinking defaults ON** (the vendor template's default; `generation_config.json` declares none); `mimo_chat.zig`
+  (`effort.Offer`) and `mimo2_flags.zig` only toggle `.off` and `.on` (`off` disables thinking; any other word maps to
+  `.on`, with no tiered budget levels).
 
 ## The checkpoint
 
@@ -42,7 +52,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   tile scales, served by `fp8_block.zig` (f32 decode GEMV for 1-8 rows, staged x for 9-16, one linear dequantized to
   billed bf16 scratch + MLX matmul for wider forwards). That is the checkpoint's exact math, so the KLD teacher
   carries no quantization of its own ([quality-kld](quality-kld.md#teacher-path)); sources are read-only, MTP/media
-  excluded, residency billed as stored plus `server.fp8DequantScratchBytes` at prefill. Those kernels are plain
+  excluded, residency billed as stored plus `bills.fp8DequantScratchBytes` (`src/bills.zig`) at prefill. Those kernels are plain
   SIMD Metal (no NAX/matmul2d), so M4 runs the same code. On NAX a serving forward of 9-128 rows takes the
   matrix-unit tile instead ([engine-kernels](engine-kernels.md#prefill-kernels)); `kld capture` never does.
 - **Converted MXFP4 pack**: the private MiMo pack converter optionally restacks the same
@@ -52,7 +62,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   Q/K/V (`[Q_rank | K_rank | V_rank]` regrouped without dequantizing). Extra scale rows belong to partial
   rank-local tiles, not trailing padding on the full tensor. Tensor-parallel 4 is solved from geometry.
 - **A MiMo EXL3 pack serves RESIDENT**: see [engine-exl3-experts](engine-exl3-experts.md#mimo). The trunk takes
-  the source loader (`mimo_config.usesSourceTrunk`, `mimo2_load.weights`), billed as stored by `mimo2_load.sourceResidentBytes`.
+  the source loader (`mimo_config.usesSourceTrunk`, `mimo2_load.weights`), billed as stored by `mimo2_load.sourceResidentBytes(io, allocator, model_dir, vision)`.
 - **A load holds ONE 2-bit coarse copy of the lm_head** (~0.19 GB, billed with or without MTP,
   `bills.coarseHeadBytes`): the heads draft on it and the trunk's greedy readout shortlists on it, so a greedy
   argmax is the same with MTP or without ([engine-mtp](engine-mtp.md#greedy-shortlist)). A streamed load keeps it too,
@@ -112,7 +122,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 - **A compaction lets go of the pre-compaction buffer when the forward that read it is evaluated**
   (`KVCache.handOffRingViews`, `ringCompact`): the forward takes the entry's views, the entry re-points at its ring,
   and the ring is evaluated at once. Left lazy, the ring and the views pinned every sliding layer's staged chunk until
-  the next forward, 39 layers where `swaStreamBytesPerToken` bills the eval cadence's 5.
+  the next forward, 39 layers where `ModelConfig.swaStreamBytesPerToken` bills the eval cadence's 5.
 - **A ringed entry's `offset` is LOCAL**; absolute = `base + offset` (`absSeqLen`). A clamp below the retained
   window declines by NAME (`SlidingRingRewindPastWindow`) and the hot-cache restore cold-prefills; a byte-budget trim
   lands only at the entry's end or a ring checkpoint ([engine-prefix-cache](engine-prefix-cache.md#candidate-ranking-and-trimming)).
@@ -126,10 +136,10 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   entry). The content-only reply re-prefills at its new positions; the restore keeps the conversation before it
   ([engine-prefix-cache](engine-prefix-cache.md#basics)). `swaRingCheckpointBytes` bills each of the slot's
   `SLOT_RING_CHECKPOINTS` = 6 copies beside the ring (its restore, up to four message marks, its prompt end; 158
-  rows: 30 MiB bf16, 16 MiB kv8, `server.slotRingBytes`); each entry bills its own in `kv_bytes`, up to eight with
+  rows: 30 MiB bf16, 16 MiB kv8, `bills.slotRingBytes`); each entry bills its own in `kv_bytes`, up to eight with
   those it inherits from the entry it forked off (`bestRingDonor`) until its flush; with an SSD tier it then keeps the
   newest two and `kv_bytes` drops by the rest (`RING_CHECKPOINT_RAM_KEEP`). One is 16 MiB at kv8, so the entry holds
-  at most 128 MiB for eight and 32 MiB for two. `slotRingBytes` also bills the global-layer
+  at most 128 MiB for eight and 32 MiB for two. `bills.slotRingBytes` also bills the global-layer
   decode rebuilds the other rows of a batched decode hold below the packed arms' floor (`batchedDecodeRowsBytes`).
   On MLX at kv8 or kv4 it also bills each append's copy of the rings' scale and bias rows, off the page grid at 640
   rows (`ringAppendCopyBytes`: every sliding layer's, each part at its pages and one more, 7.3 MiB a slot at Flash).
@@ -141,7 +151,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 - **Every layer PREFILLS FUSED** (`sushi_attn_pd`, qk 192 / v 128). A sliding layer's learned sink joins the online
   max and sum with no value row (template flag `SINK`; `SINK=0` compiles the global layers' code unchanged, proven
-  byte-identical); `slidingPrefillFused` gates the dispatch AND `server.slidingBandScoreBytes`, so the band sheet is
+  byte-identical); `slidingPrefillFused` gates the dispatch AND `bills.slidingBandScoreBytes`, so the band sheet is
   billed where it still composes (chunks under 16 rows) and, at a fused width, at the 15-row sheet those build, so the
   bill never falls as the prompt grows. A quantized cache is read one
   DISPATCH at a time (`fusedSdpaPrefillKv`; `kr` = {begin, end, koff, kL_abs} puts every causal comparison in CACHE
@@ -214,14 +224,15 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   `mimo2_state.Ctx.batch_rows`), so ring compaction and marks happen per slot as in a solo tick, and each row is read out
   as its tick reads it (the shortlist under `argmax_only`). Byte-identical to the solo ticks (`mimo batched decode
   rows` on the real pack; `tests/mimo2/test_mimo_batched_equivalence.sh`).
-- A group holds at most four slots (`batchGroupCap`, independently of the MTP verify width); the rest decode serial by name
-  (`row_cap`). Nothing pads: rows never share a key tensor. Groups of three or four eligible MTP slots take
-  plain batched ticks and retain each row's hidden state so solo rounds can resume; smaller groups keep solo MTP.
+- A group holds at most four slots (`mimo2_sched.rowCap` / `batchGroupCap`, independently of the MTP verify width); the rest decode serial by name
+  (`.row_cap`). Nothing pads: rows never share a key tensor. `mimo2_sched.tickClass` returns `.mtp_group` for eligible MTP slots,
+  so `scheduler.zig` / `mtp_tick.runMtpGroups` drops groups at or above `mtp_tick.mtpCrowdThresholdFor` (3 or 4 slots) to plain batched
+  ticks and retains each row's hidden state so solo rounds can resume; smaller groups keep solo MTP.
 - Measured against interleaved MTP streams: [perf-baselines](mimo2-perf.md#mimo-batched-decode).
 
 ## Prompt lookup decoding
 
-- **A lookup verify is MTP's verify** (`ctx.verify_rows`, drafts capped at `MIMO_VERIFY_ROWS_MAX` - 1 = 7): every
+- **A lookup verify is MTP's verify** (`ctx.arch_ctx.mimo2.verify_rows`, `mimo2_state.Ctx.verify_rows`, drafts capped at `MIMO_VERIFY_ROWS_MAX` - 1 = 7): every
   row reads the packed cache as its own decode tick would, a partial accept truncates, and no `KVCache.snapshot` is
   taken, so a greedy lookup round is serial byte for byte. An MTP request copies its context through prompt lookup
   inside the round ([engine-mtp](engine-mtp.md#lookup)). The standalone PLD decoder is gone with its `--pld` flags.
@@ -259,25 +270,26 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   | 68x120, a 1920x1080 screenshot (2040) | 383 ms | 498 ms | +30% |
   | 96x96, the 1536² cap (2304) | 502 ms | 570 ms | +14% |
 
-- **Bills**: `mimo2_load.sourceResidentBytes(dir, vision)` adds the tower as stored (1,457,188,864 bytes) when it loads.
+- **Bills**: `mimo2_load.sourceResidentBytes(io, allocator, model_dir, vision)` adds the tower as stored (1,457,188,864 bytes) when it loads.
   The encode's scratch is the media path's fit check (`server.towerFitFault` -> `visionScratchBytes`, which takes
   `mimo_vision.encodeScratchBytes` for this tower instead of the N² score-sheet formula): a request whose largest
   image does not fit is a named 400. The stream is evaluated per block so one block's buffers are the peak:
   measured 57 / 1645 / 1686 MB at 196 / 8160 / 9216 patches against bills of 111 / 1905 / 2143 MB. Without the
   per-block eval the lazy graph held 508 MB even at 196 patches.
-- A streamed load carries the tower only under `--vision`, billed in the ssd budget
+- A streamed load carries the tower only under `--vision`, billed in the memory budget (`--memory-budget-gb`;
+  legacy `--ssd-budget-gb` is deprecated and removed in 2.0)
   ([engine-expert-streaming](engine-expert-streaming.md#vision)).
 - Video (MM:SS timestamp text between 2-frame groups) and audio are not wired.
 
 ## Bills (the bill follows the storage in the SAME commit)
 
 - `kvBytesPerToken` counts the 9 global layers per token (spread over `kvPerTokenLayerCount`, never every caching
-  layer), `swaRingBytes` the ring once per slot (`server.slotRingBytes`, at `kv_bits`), `swaStreamBytesPerToken` the
+  layer), `swaRingBytes` the ring once per slot (`bills.slotRingBytes`, at `kv_bits`), `ModelConfig.swaStreamBytesPerToken` the
   chunk a prefill stages before compaction, for the layers one eval-cadence window lets coexist.
-  `server.kvDequantScratchBytes` bills the kv-quant dense rebuild as ONE layer at the rows that layer stores.
-- `mimo_source.countResidentBytes` bills each MoE router twice: as stored (bf16) and as the f32 copy the
+  `bills.kvDequantScratchBytes` bills the kv-quant dense rebuild as ONE layer at the rows that layer stores.
+- Internal `mimo_source.countResidentBytes` (called via public `splitBytesFromCatalog` and `residentBytesWithConfig`) bills each MoE router twice: as stored (bf16) and as the f32 copy the
   transformer loader keeps (~0.2 GB on the Flash pack).
-- **With a disk tier, a request bills a restored global layer beside its first grow** (`server.growCoexistBytes`): an
+- **With a disk tier, a request bills a restored global layer beside its first grow** (`bills.growCoexistBytes`): an
   SSD restore installs each global layer at exactly the restored rows, and the first append grows it while the
   restored buffer is alive. The admission never sees the restore, so it bills one eval window of that at the prompt's
   length (one global layer: 0.54 GB at 400k, kv8).

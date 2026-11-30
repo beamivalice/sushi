@@ -2,7 +2,7 @@
 
 How prompts are rendered and how model output is split into reasoning, content and tool calls: the Jinja render and
 its silent fallback, the tool-call parse chain and its one chokepoint, think-tag handling, loop stops, and the
-replay-pinned invariants. Read this before touching `src/chat.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/think_tags.zig`, the tool paths in `src/server.zig`, or
+replay-pinned invariants. Read this before touching `src/chat.zig`, `src/tool_calls.zig`, `src/tool_schema.zig`, `src/think_tags.zig`, `src/tool_reading.zig`, `src/reply.zig`, `src/reply_stream.zig`, `src/stream_pump.zig`, the tool paths in `src/server.zig`, or
 `src/format_corpus_test.zig`.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-http-apis.md),
@@ -18,14 +18,14 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 - **A call is a call wherever the generation puts it, on every surface** (`reply.toolReply`, `reply.Origin`): one the
   model wrote inside a prompt-opened thought it never closed ships, its markup cut out of `reasoning_content`
   (`splitThinkBlock`), since dropping it turns an agent turn into a bare `stop`; a call inside a thought that closed
-  stays skipped. A call a generation leaves open (`think_tags.openToolCallStart`: the last opener has no
+  stays skipped. A call a generation leaves open (`tool_reading.openCallStart`, alongside `reply.declinedBareCall`: the last opener has no
   closer) is declined however the generation ended (a stop sequence, the length cap, a cancel, the model's own end) and
   the reply NAMES it: `finish_details` (`stop_details` on `/v1/messages`, the response object's `finish_details` on
   Responses) is `{"type":"tool_call_cut","name":"<tool>"}`, `name` left out when the markup stopped before it
   (`Settled.declined`, `reply.detailsField`; the name is the parser's salvage of the open tail, else the opener's own `name="…"` attribute). It outranks a thought's
   note in that slot, and the finish stays the end's own (`stop`, `length`, `cancelled`; Anthropic's `stop_sequence`
   stays set); a loop cut names its own cause and parses no call. A call the model finished before the end ships as it
-  is. Every dialect the parse chain reads has a family in `think_tags.tool_markup_families`; one whose opener alone is
+  is. Every dialect the parse chain reads has a family in `tool_reading.families`; one whose opener alone is
   prose (MiniCPM5 `<function name=`, bare `<function=`, `<invoke`, `<tool name=`, `<tool_request`) opens a call only
   where the parser would read one (a name attribute and a `<param`, a `<parameter=`, a JSON body), so text that
   mentions the markup stays text. Bare JSON with no marker follows the same rule (`tool_calls.parseToolCallsOpen`): an object, or an array element, that runs to the end of the text unclosed is declined and named once its `"name"` is whole and
@@ -36,7 +36,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   `reply-bypass`: a surface never calls the raw `parseToolCalls`, never builds a `GenerationResult` literal outside
   `generation_stream.zig`, never calls raw stream think/tool helpers (`streamThinkGate*`,
   `streamShouldBufferForTools*`, `heldThoughtSoFar*`, `openThoughtFlush`, `parseCloseTail`) outside `reply_stream.zig` /
-  `stream_pump.zig`, and an `Ask`'s `normalize` is `!generate.payloadRouted(constraint)`, never a literal: a span-routed
+  `stream_pump.zig` (surfaces drive streaming through `ReplyStream` and `StreamPump`), and an `Ask`'s `normalize` is `!generate.payloadRouted(constraint)`, never a literal: a span-routed
   constrained reply keeps marker text in its payload as data, streamed or not.
 - Template input `chat.templateMessages`: role "tool" native, a call's `arguments` the client's JSON object (`{}` for
   anything else), every string valid UTF-8 (U+FFFD for a bad sequence, as `appendJsonString` writes). Streaming: full args in ONE SSE delta, thinking → `reasoning_content`.
@@ -181,7 +181,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   (`arch_fixtures_test.qwenChatConfig` does): `ChatConfig.facts` panics on a template never compiled or swapped in
   after its compile (`compiledFacts` returns `TemplateNotCompiled`), so no question answers from empty facts.
   One render of a tool-calling conversation, the same bytes from both engines (the engine as landed on `54e1aef3`,
-  ReleaseFast test binary, M5 Max, best of three, the four served templates): 400 turns (0.8 MB) 2.2 to 3.8 ms where
+  ReleaseFast test binary, M5 Max, best of three, the four oracle templates in `servedTemplates` — `qwen38_flash_next`, `glm53`, `mimo_v26`, `dsv41`, excluding the fifth served arch `hy_v4_flash`): 400 turns (0.8 MB) 2.2 to 3.8 ms where
   jinja.cpp took 90 to 597 ms; 4,000 turns (8.1 MB) 21 to 36 ms where jinja.cpp took 6.4 to 51 s (GLM-5.3 the slowest).
   Known approximations, each pinned in `src/template_oracle_test.zig`: case mapping is ASCII-only, `wordcount`'s `\w`
   and `repr`'s isprintable past ASCII, `sameas` as identity of the engine's values, integers past 64 bits printed
@@ -204,7 +204,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   that line first. A new template ships its fixture and a no-fallback case in the `format corpus` tool-traffic test.
   Cross-check suspect templates against Python Jinja2 on the same JSON before blaming the model.
 - **The template oracle holds the engine to Python Jinja2**: `src/template_oracle_test.zig` captures every engine call
-  `formatChat` makes (probes too) over a request corpus through the four served templates, as each pack serves them,
+  `formatChat` makes (probes too) over a request corpus through the four oracle templates (`qwen38_flash_next`, `glm53`, `mimo_v26`, `dsv41` — `servedTemplates` in `src/template_oracle_test.zig`; `hy_v4_flash` is a fifth served arch without an oracle entry there yet), as each pack serves them,
   and requires the Zig engine to give `src/fixtures/template_oracle.json` on every case (transformers' chat-template
   environment, written by `tests/dump_template_oracle.py`). A change to what formatChat hands the engine fails the corpus test until the fixture is
   regenerated (`SUSHI_TEMPLATE_ORACLE_DUMP`, then the dumper's `render`). The builtin table
@@ -320,7 +320,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   (`BARE_INVOKE`; qwen4_exp writes it after Claude transcripts). It is
   `inferred`, so an undeclared name stays prose. The stream gate holds `<function_calls>` and `<invoke ` with every
   growing prefix (`invokeOpenerHoldsForTools`); the scrubber cuts it only beside a `<parameter ` or `</invoke>`
-  (`bareInvokeMarkupCut`), and the parser reads it only beside one of them too (`parseInvokeToolCalls`), so prose
+  (`tool_reading.families` `BARE_INVOKE` with `invokeReadsAsCall`), and the parser reads it only beside one of them too (`parseInvokeToolCalls`), so prose
   naming the tag survives even when the name it shows is a declared tool. Corpus families `qwen4_exp`, `dsv41-dsml`.
 - **Inferred `<invoke>` is the LAST tag family tried**: a native `<tool_call>` can carry invoke-shaped text in a value. An
   inferred opener with no `<parameter ` or close before the next opener is prose and never borrows the next call's body.
@@ -351,7 +351,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
 ## tool_choice
 
 - **One parser, every wire shape** (`tool_calls.parseToolChoice`): chat nests the name under `function`, Responses and
-  Anthropic carry it flat, Anthropic spells required `any`. A Responses string other than auto, none or required, a Responses object that is not a function and an Anthropic `tool_choice` that is not an object typed auto, any, tool or none (`tool` naming a function) is a 400 by name (`request_parse.responsesToolChoiceFault`, `anthropicToolFault`), never read as `auto`; chat reads any object as before. A Messages `tool_result` flagged `is_error` reaches the prompt as `Error: ` before its text (`markToolError`).
+  Anthropic carry it flat, Anthropic spells required `any`. A Responses string other than auto, none or required, a Responses object that is not a function and an Anthropic `tool_choice` that is not an object typed auto, any, tool or none (`tool` naming a function) is a 400 by name (`request_parse.responsesToolChoiceShape`, `request_parse.anthropicToolChoiceFault`), never read as `auto`; chat validates `tool_choice` via `request_parse.chatToolChoiceFault`. A Messages `tool_result` flagged `is_error` reaches the prompt as `Error: ` before its text (`markToolError`).
 - **`none` withholds the tools, skips the parser, and on chat, Messages and Responses ends the turn at the call opener**: a model that sees
   earlier calls in the history writes one anyway, as raw text in the answer. `request_policy.noneEnd` through `server.noneEndFor` (the one place, every surface, both stream modes) appends
   the template's opener tag (`chat.callOpener`, `<tool_call>` on all three families) to `eos_ids` when it is one token, and leaves
@@ -399,14 +399,18 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   start, its length, and how many calls parsed before it, `reply.unparsedOf`). A read of a buffer still growing
   (`pendingCall`, which a stream's keepalive repeats) holds `tool_calls.PartialRead` and writes no `[tool-parse]` note (every site goes through `tool_calls.note`); any other line it raises still writes.
 - Whether a prompt ends inside a think block is a property of the RENDERED BYTES (`promptOpensThink`), never ANDed
-  with `enable_thinking`; `in_think_block` seeds from `prompt_opened_think` ALONE at every stream site; a model can
+  with `enable_thinking`; `ReplyStream.in_think_block` seeds from `prompt_opened_think` ALONE (when unconstrained) across
+  all three surfaces (`generation_stream.zig`, `anthropic.zig`, and `responses_api.zig` with `live_tool_gate = true`); a model can
   open its OWN block (`modelThinkOpener`).
-- **Streaming + tools + thinking**: buffer until pattern resolution; reasoning streams INCREMENTALLY on the tools
-  path (`.hold_thinking` + `unstreamedReasoning`, never a resend); the think gate scans with a CURSOR (`ThinkScan`).
-  `/v1/messages` streams a held thought only while its start cannot move (`heldThoughtSoFar`: prompt-opened or opener
-  first); a thought reopened after visible text arrives whole at its close.
-- **The tools-path buffer keeps whole text; a split reads only the undelivered tail** (`text_delivered`, both
-  stream paths): the tool gate needs the turn from its start, so the buffer is never cleared on a text flush. A
+- **Unified Track B streaming (`src/reply_stream.zig`, `src/stream_pump.zig`)**: Chat (`generation_stream.zig`),
+  `/v1/messages` (`anthropic.zig`), and `/v1/responses` (`responses_api.zig`, `live_tool_gate = true`) all instantiate
+  `ReplyStream` and run through `stream_pump.run`. Under `has_tools` (and unconstrained, `gated_stream`), `stepGatedLive`
+  buffers until `streamShouldBufferForToolsScan` clears; `.hold_thinking` streams reasoning incrementally across all
+  three surfaces (`heldThoughtSoFarScan` + `unstreamedReasoning`, never a resend) only while its start cannot move
+  (prompt-opened or opener first), while a thought reopened after visible text arrives whole at its close; `ThinkScan`
+  scans with a cursor.
+- **The tools-path buffer keeps whole text; a split reads only the undelivered tail** (`text_delivered` in
+  `ReplyStream`): the tool gate needs the turn from its start, so `text_buf` is never cleared on a text flush. A
   thought the model opens after visible text then split over the WHOLE buffer and shipped that text again as
   reasoning (the block read `Done\n<think>plan` after `Done` had streamed). The end-of-stream path already had this
   shape, since it rebuilds from the pending tokens only.
@@ -414,9 +418,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   reply); each has a whole-buffer twin kept as its oracle, and reset wherever its buffer starts anew (split, flush).
   Guards: the `incremental` tests in `think_tags.zig`, the format corpus and the tool-traffic replay.
 - Thinking-off is enforced in the PROMPT; generated reasoning is ALWAYS delivered (every site splits via
-  `splitThinkBlock(text, true, …)`).
+  `splitThinkBlock(reading, text, true, …)`).
 - **A thought is decided at its first byte when no opener can start it** (`think_tags.thinkOpenerPossible`: every opener
-  starts with `<`); otherwise the three stream sites wait for 7 bytes. On the
+  starts with `<`); otherwise `ReplyStream` (`stepUngated`, `src/reply_stream.zig`) waits for the opener length (`reading.open().len`, 7 bytes for `<think>`). On the
   surface budget path (`armThinkBound` declined) the budget then counts from that earlier consumption.
 - **An open thought streams only what its closed split delivers** (`trim(thought, "\n ")`): a trailing `"\n "` run and
   a close tag still arriving wait (`think_tags.settledReasoning` on the tools path, `think_tags.openThoughtFlush` /
@@ -432,7 +436,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   The lead never reaches a
   client, stored history, continuation prompt, budget encoder or token counter: every JSON string the server writes
   (`http.jsonEscape`, `responses.jsonEscape`), every parsed call (`tool_calls.dropLeads`), and every non-JSON exit
-  (`responses_api.storeResponse`, `reply.soleThought`, `server.reasoningWithinBudget`, `formatReasoningDetails`,
+  (`responses_api.storeResponse`, `reply.soleThought`, `think_tags.reasoningWithinBudget`, `formatReasoningDetails`,
   `responsesReasoningTokenCount`) takes `think_tags.withoutLead`, `stop_sequences` matches client stops across `tag_lead`
   and cuts before any immediately preceding lead (`EarlyStop`, `reply.settle` and every streaming `Gate` agree byte for
   byte), and lint
@@ -498,7 +502,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   is the engine's boundary. A KLD run keeps the config's own eos set.
 - **A closer in content is dropped wherever it lands, on every surface**: a stream drops the marker token
   (`isChannelMarkerToken`), so `normalizeEmbeddedThinkBlocks` cuts closers out of the content between and after blocks
-  (`contentWithoutClosers`; a closer inside a code span is text) and `trimTrailingThinkClosers` keeps the tail.
+  (`think_tags.spansWithoutClosers`; `stripLeadingOrphanClosers` handles leading orphan closers; a closer inside a code span is text) and `trimTrailingThinkClosers` keeps the tail.
   `<think>t</think>391</think>391` is content `391391` stream and non-stream.
 - **Every stream's content arm is `think_tags.ContentStream`**: in the text reading a think tag token inside a code span is text
   (`CodeSpan` parity plus the bytes to the closing run, which `arrive`/`ready` queue the tokens behind it for); a `<think>` outside one re-opens a thought,

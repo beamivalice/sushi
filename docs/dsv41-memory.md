@@ -4,16 +4,25 @@ How `deepseek_v41` spends memory under CED prefill: the ledger, the per-layer ca
 prefill that borrows decoder pools and the fully resident load. Index: [CLAUDE.md](../CLAUDE.md#docs-index); related:
 [dsv41-arch](dsv41-arch.md), [engine-expert-streaming](engine-expert-streaming.md).
 
-## The ledger (an STQ pack, `--ssd-budget-gb 96` = 103.08 GB, no vision tower; the [tower](#vision-requant) adds 0.50 GB)
+## The ledger (historical pre-Cooler-static-ledger snapshot: STQ pack, `--ssd-budget-gb 96` = 103.08 GB, no vision tower; the [tower](#vision-requant) adds 0.50 GB)
+
+> [!NOTE]
+> On current `main`, DeepSeek-V4.1 defaults to **Sushi Cooler** (`static_ledger != null`), running on **`static_bill`**
+> (`dsv41_bill.ledgerTerms`, `restCap = 0`, `billedParkedBytes = 0`, D97 `ArenaHost` with `.within_wide` tail-aliasing of
+> streamed decoder layers via `aliasEngineForServing` / `makeArenaWithBorrowBudget`) and `--memory-budget-gb` (total
+> unified RAM budget; `--ssd-budget-gb` is deprecated and removed in 2.0). Live `dsv41_source.dsparkBytes` bills
+> resident DSpark at **~7.9 GB** (not the earlier `3.92 GB` pre-`dsparkHeldBytes` figure in the historical snapshot below),
+> and runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` plus `dsv41_pool_bytes` (1 GiB) apply only on the
+> legacy **`--ds41-mlx-engine` (`ds41_cooler: false`)** opt-out, which is cut in Sushi 2.0.
 
 | term | GB |
 |---|---|
 | trunk (resident STQ banks, head, the 384-expert routers as stored in bf16, the 0.37 GB embedding) | 4.62 |
-| DSpark stages (resident) | 3.92 |
+| DSpark stages (resident; pre-`dsparkHeldBytes` snapshot — live `dsv41_source.dsparkBytes` is ~7.9 GB) | 3.92 |
 | union workspace (one layer's 384 experts at the widest layer) | 3.70 |
 | bounce + selected | 0.60 |
-| MLX buffer pool, decode cap (`dsv41_pool_bytes`, 1 GiB) | 1.07 |
-| expert cache (what is left; whole slots a layer) | 89.2 |
+| MLX buffer pool, decode cap (`dsv41_pool_bytes`, 1 GiB; legacy MLX opt-out only — `0` on Cooler `static_bill`) | 1.07 |
+| expert cache (what is left; whole slots a layer — ~4 GB less on live builds once ~7.9 GB DSpark is counted) | 89.2 |
 
 Routed experts by layer, rate-sized (shard headers): the encoder (layers 0-19) holds 57.13 GB (6.8-9.6 MB an
 expert), the decoder (20-39) holds 62.46 GB (7.1-9.2 MB), 119.6 GB in all. The cache holds 75% of it.
@@ -37,31 +46,27 @@ expert), the decoder (20-39) holds 62.46 GB (7.1-9.2 MB), 119.6 GB in all. The c
   reads lower from 16k on (1,463 and 1,513 MHz against 1,495 and 1,540): a sustained prefill is bound by the heat of
   its GPU work, so idle time won back is paid in clock ([perf-gpu-power](perf-gpu-power.md)). What speeds a long
   prefill is less GPU work per token, not fewer waits.
-- **The MLX buffer pool is a ledger term, in two phases.** `server.applyMlxCacheLimit` caps freed buffers at RAM/16
+- **The MLX buffer pool (`--ds41-mlx-engine` legacy opt-out / pre-static-ledger) vs. Cooler `static_bill`.** On legacy MLX, `server.applyMlxCacheLimit` caps freed buffers at RAM/16
   (8 GiB here), and that pool sat outside the plan: a bench went 118 to 126 GB against a 125 GB wired limit. Measured
   (`--ssd-budget-gb 96`, 4k to 128k code and prose, 150 ms samples of `/props`): every 8k prefill window and the cold
   4k prefill fill the pool to 7.2-8.0 GB at every depth, so the peak is the cap, not a demand below it; decode and a
   DSpark round keep it under 1.1 GB, and 0.3 MB between turns. Active bytes run 94.0 GB at rest, 97.3-98.0 GB in a
-  prefill window. So the cap follows the forward's rows (`dsv41_borrow.enterForward`, on the inference thread, from
-  `beforeForward`; `poolCap` is the pure rule):
-  - **Decode** (a forward of up to 17 rows, DSpark's widest verify is 16): `dsv41_pool_bytes`, 1 GiB, billed in the
-    ledger as the `mlx pool` term (`capMlxPool` at load, `[mem] MLX buffer-pool cap ... from the ssd-budget ledger`), so
-    the cache gives up ~3 slots a layer instead of ~24.
+  prefill window. On **`--ds41-mlx-engine`** (`ds41_cooler: false`, removed in 2.0), the cap follows the forward's rows
+  (`dsv41_borrow.enterForward`, on the inference thread, from `beforeForward`; `poolCap` is the pure rule):
+  - **Decode** (a forward of up to 17 rows, DSpark's widest verify is 16): `dsv41_pool_bytes`, 1 GiB, billed on MLX as the `mlx pool` term (`capMlxPool` at load, `[mem] MLX buffer-pool cap ... from the ssd-budget ledger`), so
+    the cache gives up ~3 slots a layer instead of ~24. On default **Sushi Cooler** (`static_ledger != null`), `dsv41_bill.billedParkedBytes` is `0` and `arch/cooler.zig` `restCap` is `0`.
   - **Kept scales** (an STQ pack on Sushi Cooler): host memory, not Metal's, 0.68 GB on the 1.75bpw pack, the ledger's
     `kept scales` term ([engine-expert-streaming](engine-expert-streaming.md#budget)): two slots a layer at 108 GiB.
-  - **Prefill** (a wider forward): the RAM-wide cap, with no cap of its own. The transient cap
+  - **Prefill** (a wider forward on legacy MLX): the RAM-wide cap, with no cap of its own. The transient cap
     ([below](#transient-caps)) bounds the pool together with the forward's allocations, so MLX trims the pool on demand
-    at it and the parked pool never passes what was billed. The decode cap is a standing term of the live headroom
-    (`server.dsv41Headroom` takes it off ceiling less active, since the parked pool sits in MLX's cache, not its active
-    bytes; on a Cooler load it is the engine's free buffers under the cap, taken off once, at the larger of the two);
-    a lower cap clears the pool. On MLX admission (`prefillNeededAtChunk`) bills the decode cap beside every request;
-    on Cooler the bill holds no pool term, so admission adds none back (`billedParkedBytes`), and the borrow counts the
-    engine's free buffers under a forward's cap as the forward's (`borrowHeadroomFrom`), since the forward reuses them;
-    at load `expertStreamingServingBytes` leaves it out, the ledger's staging term already holds it.
+    at it and the parked pool never passes what was billed. On Cooler (`static_bill`), forwards execute inside the load-measured
+    D97 `ArenaHost` (`dsv41_plan.Plans`: per-model narrow arena + shared wide arena with `.within_wide` tail-aliasing via
+    `aliasEngineForServing` / `makeArenaWithBorrowBudget`), skipping `dsv41_borrow.beforeForward` and `beforeRowsForward`.
+    On MLX admission, `bills.prefillNeededAtChunk` bills the decode cap beside every request;
+    on Cooler the bill holds no pool term, so admission adds none back (`billedParkedBytes` = `0`).
   - Unloading a DeepSeek model gives the next model the process-wide cap `applyMlxCacheLimit` installed, MLX's and the
-    engine's free cap both (`gpu_mem.restoreMlxPool`), forgets the raised cap and lifts the transient cap
-    (`dsv41_borrow.unloadModel`, in the scheduler's unload and eviction paths). A load that fails after its plan capped
-    the pool runs the same hook from its own errdefer: a failed load runs no unload (`failLoadRequest`).
+    engine's free cap both (`gpu_mem.restoreMlxPool`); `dsv41_flags.zig` skips `unloadModelMlx`, `enterVisionMlx`, and
+    `leaveVisionMlx` whenever `bills.ledgerArch(config)` is true (default Cooler), running them only on legacy MLX.
   - A request that ends, by finish, cancel or error, drops the pool cap to the decode cap and lifts the transient cap
     (`endRequest`, in the scheduler's slot cleanup), so a prefill with no decode forward after it does not leave the
     raised pool parked, and the next request's restore allocates its state uncapped.
@@ -85,13 +90,14 @@ expert), the decoder (20-39) holds 62.46 GB (7.1-9.2 MB), 119.6 GB in all. The c
   (`sched.parkedStateBytes`).
 
 <a id="transient-caps"></a>
-## Transient caps
+## Transient caps (legacy `--ds41-mlx-engine` / pre-static-ledger)
 
-MLX allocates through a patched allocator that can refuse a buffer ([engine-mlx-gotchas](engine-mlx-gotchas.md#transient-cap)).
-Every DeepSeek phase runs under a cap on the bytes MLX allocates itself beyond what it holds when the phase starts: the
+On legacy MLX (`--ds41-mlx-engine` / `ds41_cooler: false`, removed in 2.0), MLX allocates through a patched allocator that can refuse a buffer ([engine-mlx-gotchas](engine-mlx-gotchas.md#transient-cap)).
+Every DeepSeek MLX phase runs under a cap on the bytes MLX allocates itself beyond what it holds when the phase starts: the
 cap is `limit = active - imported + (the phase's bytes + the decode pool)`, set on the inference thread by
 `dsv41_borrow.enterForward` before each forward (prefill chunk, decode, DSpark verify; the draft runs under the cap of
-the forward before it) and by `enterVision` around an image encode. The pool counts in it, so the allocator trims the
+the forward before it) and by `enterVision` around an image encode. On default **Sushi Cooler** (`static_ledger != null`),
+forwards run inside the pre-allocated D97 static `ArenaHost` (`restCap = 0`, `dsv41_bill.ledgerTerms`) rather than per-phase `TransientCapExceeded` caps. The pool counts in the MLX cap, so the allocator trims the
 pool on demand and the phase's bytes plus the pool never pass the limit. A request that reaches it fails as
 `TransientCapExceeded` (503) and the server keeps serving. A request's end lifts the cap. There is no flag.
 
@@ -196,7 +202,7 @@ fall short (by 74 MB, inside the margin). Extrapolated to 1M tokens: a decode or
 tail-merged one (2559 rows) 7.1 GB. The decode slope the measurements give beyond the state's 890 B a token is 204 B; the
 cap carries 603 B.
 
-**What the bill is now** (`prefillNeededAtChunk`, the borrow's `prefillNeed`; the old bill was
+**What the bill is on MLX** (`bills.prefillNeededAtChunk`, the borrow's `prefillNeed`; the earlier pre-refit bill was
 `transientBytes x 5/4 + (8 GiB - 1 GiB)` pool growth for a prefill and `decodeTransientBytes(17) x 5/4` for a decode):
 
 | term | context | old, GB | new, GB |
@@ -206,13 +212,15 @@ cap carries 603 B.
 | decode or verify block | 9k / 225k / 1M | 0.55 / 0.71 / 1.33 | 0.40 / 0.53 / 1.03 |
 | image encode | any | unchanged: the bill already covered the measured peak by a quarter | |
 
-Those are MLX's; on a Cooler load (the shape sum) a 2048-row chunk needs 2.97 / 3.06 / 3.38 GB at 2k / 225k / 1M streamed, 2.60 / 2.69 / 3.01 GB resident.
+Those are MLX's; on a pre-D97 Cooler load (the shape sum) a 2048-row chunk needed 2.97 / 3.06 / 3.38 GB at 2k / 225k / 1M streamed, 2.60 / 2.69 / 3.01 GB resident.
 
-On a Cooler load (an STQ pack, [engine-own-forward](engine-own-forward.md#memory)) the request
-bill is the state and one forward's cap: the engine's pool is that cap (its free buffers are inside it), a prefill chunk
-gives its cap whole to the pool (the state rows it appends grow there too), and MLX allocates nothing, so MLX's parked
-decode pool (1 GiB on the MLX route) is not billed. The ledger's pool line of a Cooler load is what the engine parks
-between requests, about 0.26 GB (`arch_config.expertPoolBytes`, the arch's own answer for the config).
+On current **Sushi Cooler** ([engine-own-forward](engine-own-forward.md#load), [engine-memory-admission](engine-memory-admission.md#the-ledger-a-load-on-the-static-bill)),
+requests bill on **`static_bill`** (`dsv41_bill.ledgerTerms`) with a load-fixed static prefill chunk (`bills.fixStaticPrefillChunk`, `perRequestPrefillChunk` = `false`):
+forwards run in the measured D97 `ArenaHost` (with `.within_wide` tail-aliasing of streamed decoder layers via
+`aliasEngineForServing` / `makeArenaWithBorrowBudget`), `restCap = 0` (`arch/cooler.zig`), `billedParkedBytes = 0`,
+and runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer-unwiring is skipped. In historical pre-D97 Cooler
+and legacy `--ds41-mlx-engine` builds, the request bill was the state plus one forward's cap (with `0.26 GB` parked
+under `arch_config.expertPoolBytes`), described below:
 - **The caps belong to a side** (`dsv41_borrow`): a request's end or a forward of a model on MLX moves MLX's caps
   only, a Cooler model's the engine's budget only, so one model's request end never takes the other's room
   (`a Cooler model beside a model on MLX, in phases`, its pool-room phase).
@@ -254,7 +262,7 @@ tokens where it was under 262,144.
 **Gates** (09977e23 vs main b66f36a8, budget 108, DSpark): greedy code, prose and image answers and their SSD-restore
 follow-ups are byte-identical; a 225,674-token cold prefill runs 764.7 tok/s against 753.1 (AC, fans max, both started
 under 50 °C, one run each); no `TransientCapExceeded` over that prefill, an image, or 445 chunks at `--prefill-chunk
-512`. The peak diagnostic slows a cold prefill by itself (a diag run read 414 tok/s on the same prompt): never time
+512` (the flag used in that `09977e23` run; `--prefill-chunk` was later removed in favor of `--prefill-chunk-max` and `--prefill-chunk-min`). The peak diagnostic slows a cold prefill by itself (a diag run read 414 tok/s on the same prompt): never time
 with it on.
 
 **A larger budget slows prefill past 108.** The same 225,674-token cold prefill (09977e23, AC, fans max, each run
@@ -276,7 +284,7 @@ the load's own rule (`dsv41_vision.quantizesAtLoad`) to the shard headers. The c
 sushi-owned mappings: the engine's pool buffers on a Sushi Cooler load, MLX's on the MLX route. `[dsv41-mem]` does not
 count them and `active_bytes` does.
 
-| STQ-1.75bpw, `--ssd-budget-gb` | vision term | slots/layer without tower | with tower | stored bf16 tower would give |
+| STQ-1.75bpw, `--ssd-budget-gb` (deprecated; now `--memory-budget-gb`) | vision term | slots/layer without tower | with tower | stored bf16 tower would give |
 |---|---|---|---|---|
 | 96 | 0.50 GB | 239 | 238 (-1) | 237 (-2) |
 | 108 | 0.50 GB | 273 | 272 (-1) | 270 (-3) |
@@ -347,9 +355,9 @@ An auto boot serves 1,000,000 tokens (`ModelConfig.defaultContext`) whenever the
 1.08M tokens) reaches it, and the checkpoint's window caps it. A box whose margined context falls short keeps that
 margined value and logs one warning naming both numbers. A request that omits
 `max_tokens` gets 256,000 (`defaultMaxTokens`); admission reserves 8192 of it, so the budget bills nothing more up front.
-`--ctx-size` and `--max-tokens` outrank both, and `model-settings.json` has no `max_tokens` key.
+`--ctx-size` and `--max-tokens` outrank both, and `model-settings.json` also supports `max_tokens`.
 
-With no `--ssd-budget-gb` and no `ssd_budget_gb` setting the load picks one from physical RAM (`ramDefaultBudget`): 80 GiB on 96 GB, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), resident on 192 and 256 GB. The step-down bound is the lower of the residency limit (the declared wired limit, else Metal's working set) and `vm.global_user_wire_limit` / `vm.user_wire_limit`, each less its margin, beside the 1M request bill (`dsv41DefaultRequestBill`) and the image encode. The load then bounds it by every check it runs, on the readings at the load (`ramDefaultAtLoad`, the one planner `LoadPlanner` its refusals name budgets from): a default the budget check, the fit or the preflight refuses there (another model's buffers on the GPU, or free RAM short) takes the largest budget all of them admit, the one its refusal would name, so the default loads. The `/v1/load-model` registry gate bills the default before that bound (`ramDefaultFor` without `at_load`, never less than the load's), not a budget of 0.
+With no `--memory-budget-gb` (or deprecated `--ssd-budget-gb`, removed in 2.0) and no `memory_budget_gb` / `ssd_budget_gb` setting, the load picks one from physical RAM (`model_load.RamTier`: `.gb48`, `.gb64`, `.gb96`, `.gb128`, `.gb192`, `.gb256`, via `solveMemoryBudgetForPack`): 80 GiB on 96 GB, 96 on 128 GB (108 with `iogpu.wired_limit_mb` at 120000 or more), while `48`, `64`, `192`, and `256 GB` Macs try resident first and otherwise take the largest streamed budget their limits and free RAM admit. The step-down bound is the lower of the residency limit (the declared wired limit, else Metal's working set) and `vm.global_user_wire_limit` / `vm.user_wire_limit`, each less its margin, beside the 1M request terms (`dsv41_bill.ledgerTerms` on Cooler, dynamic request bill on legacy MLX) and the image encode. The load then bounds it by every check it runs, on the readings at the load (`ramDefaultAtLoad`, using `LoadPlannerOf` whose refusals name budgets from): a default the budget check, the fit or the preflight refuses there (another model's buffers on the GPU, or free RAM short) takes the largest budget all of them admit, the one its refusal would name, so the default loads. The `/v1/load-model` registry gate bills the default before that bound (`ramDefaultFor` without `at_load`, never less than the load's), not a budget of 0.
 
 The state (0.93 GB at 1M) is billed per request in admission. The SSD budget is fixed at load, so the expert cache
 never squeezes the state.
@@ -362,11 +370,17 @@ growth slack and old copy, which stores made at the request's last row never tak
 hold RAM ([below](#borrow)), so a 1M request bills 3.4 GB.
 
 <a id="borrow"></a>
-## Admission bills the state: the prefill borrows the decoder pools, restore points go to SSD
+## Admission bills the state: the prefill borrows the decoder pools (legacy MLX / pre-D97), restore points go to SSD
+
+> [!NOTE]
+> On default **Sushi Cooler** (`static_bill`), admission uses `dsv41_bill.ledgerTerms` + `fixStaticPrefillChunk` + D97
+> `ArenaHost` with optional `.within_wide` tail-aliasing of streamed decoder layers (`makeArenaWithBorrowBudget`),
+> skipping runtime `dsv41_borrow.beforeForward` / `beforeRowsForward`. The runtime layer-borrow narrative below applies
+> to legacy **`--ds41-mlx-engine` (`ds41_cooler: false`)** (cut in 2.0) and historical pre-D97 builds.
 
 Rules: a prompt's prefill working set must not limit the admitted context, and the prefix cache is SSD with RAM 0.
 
-**What admission bills** (`server.prefillNeededAtChunk`, x 5/4): the request's state (`(seq + max_tokens) x 890 B` and
+**What admission bills on MLX** (`bills.prefillNeededAtChunk`, x 5/4): the request's state (`(seq + max_tokens) x 890 B` and
 the rings), the restore points in flight to SSD (below), and a decode or verify forward's working set
 (`Config.forwardCap(17, seq)`, the transient cap of a verify block; 1.06 GB at 1M). The prefill working set is its cap
 (`Config.chunkCap`, [below](#transient-caps)), billed only where the decoder pools a prefill may still release
@@ -466,7 +480,7 @@ Pools held are the profile split after each pool's floor rounding (0.65-0.75 GB 
   of a prompt past a few thousand tokens borrows two layers: ~+0.15 s a chunk and ~0.6 s of refill a turn. Decode gains
   little for it: the simulated misses at 108-112 GB of cache are ~0.4-0.6 a token (~0.3% of a token's time).
 
-- **A 32 GB Mac** (no RAM tier: `--ssd-budget-gb` is required) serves the STQ 1.75bpw pack at 18: trunk 5.20, MTP 3.85,
+- **A 32 GB Mac** (historical `--ssd-budget-gb 18`, pre-`dsparkHeldBytes` snapshot; live builds use `--memory-budget-gb` and `dsv41_source.dsparkBytes` bills resident DSpark at `~7.9 GB` instead of `3.85 GB`) serves the STQ 1.75bpw pack at 18: trunk 5.20, MTP 3.85,
   vision 0.50, workspace 3.70, bounce 0.54, pool 0.27, kept scales 0.68 GB, an expert cache of 4.23 GB (11 slots a layer).
 
 <a id="resident"></a>

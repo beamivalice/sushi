@@ -1,6 +1,9 @@
 # Flash-Next: KLD of the served packs
 
 Flash-Next KLD tables, split out of [quality-kld](quality-kld.md); everything shared by the served architectures stays there.
+While STQ and BF16 Flash-Next serving loads now default to **Sushi Cooler** (`static_bill`), offline `sushi kld` loads
+uncapped (`LoadUse.offline`, `loadTrunkCore` -> `offline.afterLoad`, with no serving static ledger; `src/static_bill.zig`,
+`src/bills.zig:1716`, `src/kld.zig:396-415`).
 
 
 ## Flash-Next (16x512, first EOS, 7186 positions, kv8)

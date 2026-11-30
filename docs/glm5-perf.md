@@ -1,8 +1,9 @@
 # Performance baselines: GLM-5.3-Flash (`glm5_next`)
 
-The recorded speed numbers for GLM-5.3-Flash (`glm5_next`) on this box. Method, roofline, shared EXL3 kernel timings and
-release ladders: [perf-baselines](perf-baselines.md); the rules there (inherit the recorded baseline, name
-commit, binary stamp, QoS and lock beside every number) apply to every section here. Architecture: [glm5-arch](glm5-arch.md).
+The recorded speed numbers for GLM-5.3-Flash (`glm5_next`) on this box (executing on the **legacy MLX** backend slated
+for cutoff/migration in Sushi 2.0). Method, roofline, shared EXL3 kernel timings and release ladders:
+[perf-baselines](perf-baselines.md); the rules there (inherit the recorded baseline, name commit, binary stamp, QoS and
+lock beside every number) apply to every section here. Architecture: [glm5-arch](glm5-arch.md).
 
 <a id="glm-eight-row-verify"></a>
 ## GLM DFlash2: verifying two to eight rows, bit-exact
@@ -482,7 +483,7 @@ stacked gate/up GEMM with a packed-row activation kernel, 12.5 ms of it) but its
 plus 16 MiB for down, per pending layer) moves the Sushi-2.5bpw 1M-context default from a 2048-row to a 1024-row prefill
 chunk (`GLM release defaults advertise the full context`: 16 MiB per layer still keeps 2048, 32 MiB does not), which also
 turns dense-once off. Kept off; the code is on branch `a6-shared-expert-held`. Model level for that arm, one boot,
-6,756-token prompt, `--no-drafter --prefix-cache-entries 0`, fans max, AC, old/new/new/old six times: paired `prompt_ms`
+6,756-token prompt, `--no-drafter --prefix-cache-entries 0` (historical CLI; `--prefix-cache-entries` has since been removed), fans max, AC, old/new/new/old six times: paired `prompt_ms`
 −0.4% median (−1.1 to +2.3% per block against a 3% thermal drift), greedy text identical in all 24 requests.
 
 <a id="glm-prefill-pool-clear"></a>
@@ -490,7 +491,7 @@ turns dense-once off. Kept off; the code is on branch `a6-shared-expert-held`. M
 
 The prefill chunk loop returns MLX's buffer pool after every chunk (`mlx_clear_cache` in `generate.zig`). Handing the
 pool to the next chunk instead lost on speed and on memory. Seam binary `d0d3216a` (main `e8c9c47e` plus PR #41 and a
-throwaway env arm), Sushi-2bpw at release defaults (kv8 latent, DFlash2), `--prefix-cache-entries 0`,
+throwaway env arm), Sushi-2bpw at release defaults (kv8 latent, DFlash2), `--prefix-cache-entries 0` (historical removed flag),
 `--prefill-trace`, llmprobe's prefill prompt builder at 8,210 and 16,505 tokens, a warmup then three timed requests per
 cell, `taskpolicy -a`, GPU lock per boot, fans at max, quiet window, boots A B B A, 2026-10-11 (another worker's benches
 ran between boots). Greedy output was equal in all 28 requests.
@@ -567,7 +568,7 @@ serial ms/token, arms alternated every round in one boot (12 rounds each), GPU l
 8K 172 → 157, 32K 187 → 177, 128K 230 → 218.
 
 Quiet bench, binary `b8267038` (carries the four wins), llmprobe 0.6.13 `--bench-only --rungs 2k,8k,32k,128k --runs 1`,
-`--prefill-chunk 2048` on every arm, fans at max (die 54 °C), load ~1.2, no compiles, GPU lock per arm, 2026-10-04:
+`--prefill-chunk 2048` (historical flag, now removed; superseded by `--prefill-chunk-max` / `--prefill-chunk-min`) on every arm, fans at max (die 54 °C), load ~1.2, no compiles, GPU lock per arm, 2026-10-04:
 
 | arm | decode tok/s | TTFT | prefill, 9.4K prompt | ladder decode 2K / 8K / 32K / 128K | speculation |
 |---|---:|---:|---:|---|---|

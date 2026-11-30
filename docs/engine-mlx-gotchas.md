@@ -1,5 +1,11 @@
 # Engine: MLX and Zig gotchas
 
+> **Legacy backend (frozen in 1.x; scheduled for removal in Sushi 2.0):** MLX (`lib/mlx/`, `src/mlx.zig`, and the
+> transition patches under `patches/`) is retained only for architectures not yet on [Sushi Cooler](engine-own-forward.md)
+> (`glm5`, unsupported `mimo2`), `--drafter`/non-STQ/BF16 gaps on Qwen3.8, the encoder, and the temporary `1.x` opt-outs
+> (`--ds41-mlx-engine`, `--qwen-mlx-engine`; removed in **Sushi 2.0**, see [hy4-parity](hy4-parity.md#matrix) and
+> [flags](flags.md)). No new patches go onto MLX or mlx-c.
+
 The ways MLX, mlx-c and Zig have bitten this engine: dtype promotion, lazy evaluation and barriers, view vs copy
 semantics, error handling, the allocator pool, and a few Zig and tokenizer traps. Read this before writing graph-
 building code or anything that crosses the mlx-c boundary.
@@ -9,13 +15,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kernels](engine-ke
 
 ## Runtime revision and C wrapper
 
-Sushi follows mlx-serve's MLX0.32.3 pin `64ea011c` and mlx-c `56b2d39`.
+Sushi follows mlx-serve's MLX 0.32.3 pin `64ea011c` and mlx-c `56b2d39`.
 The C wrapper patch supplies the new optional global-scale argument in its
 C++ `gather_qmm` call; the C ABI stays unchanged. The build stamp includes
 both source revisions and the hash of every patch. `tests/test_mlx_staged_nax.sh`
 checks those fields against the source, along with NAX symbols and min-OS.
 An older staged library can load successfully while retaining a sorted-row
-overflow bug above32K; library presence alone does not qualify the runtime.
+overflow bug above 32K; library presence alone does not qualify the runtime.
 Sorted `gather_qmm` requires ascending expert IDs in that bank's own ID space.
 After slab remapping, sort each reference arm separately and invert its output
 permutation before comparing bytes; grouping by the other arm's IDs is invalid.
@@ -48,17 +54,19 @@ what MLX allocates itself (graph intermediates, custom-kernel outputs, the freed
 `patches/mlxc-metal-buffer.patch` adds two reads to mlx-c for the [engine of our own](engine-own-forward.md):
 `_mlx_array_metal_buffer` (an evaluated array's `MTLBuffer` and the offset of its data in it) and
 `_mlx_array_is_donatable` (whether a handle is the only holder of the array and its buffer). Neither changes what
-MLX computes. They exist while a decode forward of ours still reads state and weights that MLX holds, and go when it
-no longer does (owner, 2026-11-10: allowed as an aid of the move off MLX, decode first).
+MLX computes. Today DeepSeek-V4.1, Qwen3.8 (STQ/BF16 without `--drafter`), and Hy4-Flash own their weights
+(`wrapRegion` / `ownBuiltWeights`) and run decode, prefill, vision, and sampling on Sushi Cooler, so these
+accessors serve transition/import and remaining MLX-fallback paths and go when MLX is removed in Sushi 2.0
+(owner, 2026-11-10: allowed as an aid of the move off MLX, decode first).
 
 <a id="host-overhead"></a>
 ## The host overhead patch (temporary)
 
 `patches/mlx-host-overhead.patch` (mlx) and `patches/mlxc-host-overhead.patch` (mlx-c) cut the host work per GPU
-op. The GPU gets the same commands and writes the same bytes; numbers: [qwen4-perf](qwen4-perf.md#host-cpu).
-It is temporary (owner, 2026-11-10): the pin moves often and the patch has to be carried across every bump, so a
-decode forward of our own outside MLX replaces it once that forward beats these numbers. No other new patch goes on
-mlx or mlx-c.
+op on the legacy MLX backend. The GPU gets the same commands and writes the same bytes; numbers:
+[qwen4-perf](qwen4-perf.md#host-cpu). It is temporary (owner, 2026-11-10): the pin moves often and the patch had to be
+carried across bumps, and it stays frozen alongside MLX for legacy paths (`glm5`, `mimo2`, and `1.x` opt-out/gap
+fallbacks) until MLX removal in Sushi 2.0. No other new patch goes on mlx or mlx-c.
 - Stock `gpu::eval` adds one completion handler (a block holding a hash set of the op's buffers) to the command buffer
   for every evaluated array. The patch collects those buffers in the encoder (`CommandEncoder::hold`) and the commit's
   one handler releases them; a buffer is still held until the command buffer that reads it completes.
@@ -179,7 +187,7 @@ Found while holding the engine of our own to MLX's bytes ([engine-own-forward](e
   COPIES shape-worth of bytes.
 - **A refcount-shared snapshot makes every later write copy the whole buffer** (MLX donates only a sole owner's
   buffer): a spec rollback that can truncate by offset takes no `KVCache.snapshot`. Speculative branches that share
-  a reserved buffer keep their new rows in a small array beside it (GLM `State.pool_tail`).
+  a reserved buffer keep their new rows in a small array beside it (`glm5_attention.zig` `State.pool_tail`).
 - **`mlx_eval` returns before its command buffer lets go of the outputs**, so a write right after one can find its
   buffer shared and copy it: a chain of in-place writes drains the stream (`mlx_synchronize`) between evals.
 - MLX releases an IMPORTED host buffer asynchronously ([engine-expert-streaming](engine-expert-streaming.md#io)).

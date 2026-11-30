@@ -1,20 +1,29 @@
-# DeepSeek-V4.1 serving memory plan (proposal)
+# DeepSeek-V4.1 serving memory plan (historical proposal)
+
+> [!NOTE]
+> **Status: Completed / Partially Implemented on Cooler D97.** Items 1–6 in the ranked table below shipped and have
+> since been superseded on the default **Sushi Cooler** backend (`static_ledger != null`) by `dsv41_bill.ledgerTerms`
+> (`src/dsv41/dsv41_bill.zig`) and D97 static arenas with `.within_wide` tail-aliasing (`src/dsv41/dsv41_plan.zig`);
+> `--memory-budget-gb` replaced `--ssd-budget-gb` (deprecated, removed in 2.0), and live `dsv41_source.dsparkBytes`
+> bills resident DSpark at `~7.9 GB` (not the historical `3.92 GB` / `fixed 13.0 GB` figures below). Current numbers and
+> design: [dsv41-memory](dsv41-memory.md) and [dsv41-arch](dsv41-arch.md).
 
 A phase-aware memory plan for `deepseek_v41` STQ packs under CED prefill. Owner outline:
 1. A KV reserve for a 1M context at all times.
 2. The encoder's routed experts fully resident for a prefill turn.
 3. The decoder's experts swapped in for decode turns.
 
-This doc does the arithmetic, models the hit rates from real routing, and ranks the pieces. Nothing here is built
-yet. Index: [CLAUDE.md](../CLAUDE.md#docs-index); related: [dsv41-arch](dsv41-arch.md),
-[engine-expert-streaming](engine-expert-streaming.md). What is built and its current numbers: [dsv41-memory](dsv41-memory.md).
+This doc does the arithmetic, models the hit rates from real routing, and ranks the pieces. It is preserved as the
+original design/analysis record; current shipping behavior and numbers live in [dsv41-memory](dsv41-memory.md) and
+[dsv41-arch](dsv41-arch.md). Index: [CLAUDE.md](../CLAUDE.md#docs-index); related:
+[engine-expert-streaming](engine-expert-streaming.md).
 
-## The pack and the ledger today (`dsv41-stq-d4`, `--ssd-budget-gb 96` = 103.08 GB)
+## The pack and the ledger at proposal time (`dsv41-stq-d4`, `--ssd-budget-gb 96` = 103.08 GB, pre-`dsparkHeldBytes`)
 
 | term | GB |
 |---|---|
 | trunk (resident STQ banks, embedding, head) | 4.78 |
-| DSpark stages (resident) | 3.92 |
+| DSpark stages (resident; historical snapshot — live `dsv41_source.dsparkBytes` is ~7.9 GB) | 3.92 |
 | union workspace (one layer's 384 experts at the widest layer) | 3.70 |
 | bounce + selected | 0.60 |
 | expert cache | 90.09 |
@@ -143,11 +152,11 @@ Same 12 turns. The table gives steady decode misses per token, A then O, and O's
 - A 4k-16k prompt and a 1024-token decode warm too few experts for O's split to matter at 90 GB. The sim's gain
   comes from long decodes over changing documents.
 
-## Budget per phase at 96 GiB (B, static; kept for the arithmetic, B is dropped)
+## Budget per phase at 96 GiB (B, static proposal; historical `dsv41-stq-d4` numbers, B is dropped)
 
 | term | GB | note |
 |---|---|---|
-| fixed (trunk, DSpark, workspace, bounce) | 13.0 | unchanged |
+| fixed (trunk, DSpark, workspace, bounce; historical pre-`dsparkHeldBytes` 3.92 GB DSpark — live `dsv41_source.dsparkBytes` is ~7.9 GB) | 13.0 | historical snapshot |
 | encoder experts, all resident | 57.13 | pinned after the warm load; never evicted |
 | decoder experts, LRU | 32.96 | 53% of 62.46 GB, ~202 slots a layer, rate-sized pools as today |
 | KV reserve (outside the SSD budget) | 1.0 | state for 1M (0.93) plus rings: billed in admission as today, always admitted (see below) |
@@ -171,17 +180,17 @@ layer's old rows during a growth 356 B) on top of the state's 0.89 KB. The prefi
 hold RAM ([below](#borrow)), so a 1M request bills 3.69 GB.
 
 <a id="borrow"></a>
-## Admission bills the state: the prefill borrows the decoder pools, restore points go to SSD (built)
+## Admission bills the state: the prefill borrows the decoder pools, restore points go to SSD (built on legacy MLX; superseded by `static_bill` / D97 on Cooler)
 
 Owner rules: a prompt's prefill working set must not limit the admitted context; the prefix cache is SSD with RAM 0.
 
-**What admission bills** (`server.prefillNeededAtChunk`, x 5/4): the request's state (`(seq + max_tokens) x 890 B` and
+**What admission billed on legacy MLX / pre-D97** (`bills.prefillNeededAtChunk`, x 5/4; superseded on Cooler by `dsv41_bill.ledgerTerms` and `static_bill`): the request's state (`(seq + max_tokens) x 890 B` and
 the rings), the restore points in flight to SSD (below), and a decode or verify forward's working set
-(`Config.decodeTransientBytes(17, seq)`, the prefill formula at 17 rows; 1.06 GB at 1M). The prefill working set is billed
+(`Config.decodeTransientBytes(17, seq)`, later replaced by `Config.forwardCap(17, seq)` on MLX and `dsv41_bill.ledgerTerms` on Cooler; 1.06 GB at 1M). The prefill working set is billed
 only where the decoder pools a prefill may still release (`ModelConfig.expert_borrow_bytes`, published live by the
 engine) do not cover it. At 1M: 3.69 GB in all.
 
-**The borrow** (`src/dsv41_borrow.zig`, `Engine.borrowLayer`/`restoreLayer`):
+**The borrow** (`src/dsv41/dsv41_borrow.zig`, `Engine.borrowLayer`/`restoreLayer`; active only on the legacy `--ds41-mlx-engine` opt-out, while default Cooler uses D97 static arenas with `.within_wide` tail-aliasing via `dsv41_plan.makeArenaWithBorrowBudget`):
 - Before every forward wider than 17 rows, its need, `(transientBytes(rows - 511, seq) + rows x 890) x 5/4`, is checked
   against the live headroom (ceiling less MLX's active bytes). Short of it, whole decoder pools go, latest layer first
   (39 down to the CED split, 20): the plan is made from the pools' bytes before anything is released, a forward the
@@ -203,7 +212,9 @@ engine) do not cover it. At 1M: 3.69 GB in all.
   unwired in T ms` and `[dsv41-borrow] restored n layers (X GB) in T ms before decode`.
 
 Why it never over-commits: admission proved `state + max(decode, prefill - lendable) <= available` against live
-memory, and the request runs alone (`exclusive`). During the prefill each forward runs only once `headroom >= need`,
+memory; in the original exclusive proposal the request ran alone (`exclusive`). Today, resident and `>= 2 * top_k`-slot
+streamed Cooler loads batch decode and Grouped DSpark concurrently (`dsv41_sched.coolerRows`), while exclusive decode
+applies only to tighter streamed caches, non-width-exact layouts, or the legacy MLX opt-out. During the prefill each forward runs only once `headroom >= need`,
 counting the bytes just released; its transient is freed before the next, so the state it promised later still fits.
 A restore gives back exactly the bytes released, so the decode finds what admission promised it.
 
@@ -218,9 +229,9 @@ Restores are bit-identical (tested: a point staged mid-prefill restores the same
 like cold).
 
 **What it unlocks** (wired 124000, DSpark, SSD tier on; the budget-100 boot's 122,170 MiB ceiling and 100,328 MiB active,
-1 GiB more active a GiB of budget; lendable = half the cache; bill arithmetic, no boot):
+1 GiB more active a GiB of budget; lendable = half the cache; historical `--ssd-budget-gb` bill arithmetic, no boot; `--memory-budget-gb` replaced `--ssd-budget-gb` on current `main`):
 
-| `--ssd-budget-gb` | pools held (profile split) | of 119.6 GB | memory context, borrow | without the borrow |
+| `--ssd-budget-gb` (deprecated; now `--memory-budget-gb`) | pools held (profile split) | of 119.6 GB | memory context, borrow | without the borrow |
 |---|---|---|---|---|
 | 113 | 106.7 GB | 89.2% | 1M | 1M |
 | 114 | 107.9 GB | 90.2% | 1M | 997,638 |
@@ -245,7 +256,7 @@ every expert read at load, and each layer's picks mapped to slots on the GPU, so
 of the picks. The borrow stays: a prefill past the headroom releases decoder pools, its first release paying for a
 union workspace (3.54 GB, the widest decoder layer) that the last restore drops.
 
-MLX bytes at idle: trunk 4.78 GB, DSpark 3.92 GB (the fit124 boots' active bytes less their pools and union), experts as
+MLX bytes at idle (historical pre-`dsparkHeldBytes` snapshot): trunk 4.78 GB, DSpark 3.92 GB (live `dsv41_source.dsparkBytes` is ~7.9 GB; the fit124 boots' active bytes less their pools and union), experts as
 the pack's headers sum them (119.59 GB at 1.75 bpw). The 1M bill with the prefill borrowed is 3.69 GB (state 0.93, writer
 in flight 0.93, rings, decode floor 1.09, x5/4). Ceiling at 125000: 129.15 GB with the 1,317 MB GPU floor the
 budget-100 boot saw, 130.00 GB on an idle GPU. Budget = the smallest GiB count that holds trunk bill (5.35, its
@@ -292,4 +303,4 @@ host Engram rows included) + DSpark + experts.
 | - | B: encoder pinned | +11% prefill at 2048-token prompts, -1.8% decode | ledger split | dropped: loses at 2k-20k decode tokens a turn |
 | - | C: phase swap, bulk or background | none | loader, slot publication | dropped: decode reads all 40 layers, so C loses at every decode length |
 
-Build order: 1 now, then the routed-expert prefill and 2. The workspace shrink waits until its non-CED paths are sized.
+*(Historical note: pieces 1–6 above were built for the pre-Cooler dynamic path and are superseded on default Sushi Cooler by `dsv41_bill.ledgerTerms` and D97 static arenas; see [dsv41-memory](dsv41-memory.md) and [dsv41-arch](dsv41-arch.md).)*

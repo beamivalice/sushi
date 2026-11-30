@@ -2,7 +2,7 @@
 
 The numerical core and the writers in `src/encoder/`. The command, the pack it writes, calibration and resume are
 [encoder](encoder.md); the format the engine reads is [pack-format](pack-format.md). The module imports `sushi_exl3` for the
-codebooks and decoders and the host root (`mlx_host`) for MLX, the tokenizer, the KLD loader and the MoE tap.
+codebooks and decoders and the host root (`mlx_host`) for legacy MLX (the encoder still uses MLX in `1.x` for GPU search, factor, and shard/source ops), the tokenizer, the KLD loader and the MoE tap.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md).
 
@@ -99,9 +99,9 @@ and index.
 
 ## Fixtures
 
-`src/encoder/fixtures/` holds four small safetensors files. `exl3_encode_pinpass` holds twelve tiles and, for 21 configs, the codes a Metal search with a shortened pin pass chose (`tests/dump_encoder_pinpass_fixture.py`). `exl3_encode_tiles` has eight tiles per config (MCG and MUL1,
+`src/encoder/fixtures/` holds six small safetensors files and two PAIR1 binary fixtures (eight files total). `exl3_encode_pinpass` holds twelve tiles and, for 21 configs, the codes a Metal search with a shortened pin pass chose (`tests/dump_encoder_pinpass_fixture.py`). `exl3_encode_tiles` has eight tiles per config (MCG and MUL1,
 windows 12, 15, 16, rates K1.5 to K4); each tile's packed codes and cost are the plain Metal search's output on the
 tensor-core-permuted tile, so the CPU oracle must match them. `exl3_encode_tensor` is one 256x128 weight, one SPD Hessian
 and the regularized scales, global scale and packed codes at five points. `exl3_encode_sources` holds a BF16, an FP8-block
-and an MXFP4 tensor with their reference dequant. `dsv41_expert` is one DeepSeek-V4.1 expert in the release's own layout with its
-numpy dequant (`tests/dump_dsv41_expert_fixture.py`). The other dumpers stay outside this repo.
+and an MXFP4 tensor with their reference dequant. `gptq_affine8.safetensors` holds the reference affine-8 GPTQ rounding fixture tested in `gptq.zig`. `dsv41_expert` is one DeepSeek-V4.1 expert in the release's own layout with its
+numpy dequant (`tests/dump_dsv41_expert_fixture.py`). The two binary fixtures `pair1_search_pin32.bin` and `pair1_search_pin64.bin` (`pair_search.zig`, [above](#pair1-search)) pin PAIR1 search codewords and decoded weights at all 21 rates (`tests/dump_pair1_search_fixtures.py`). The other dumpers stay outside this repo.

@@ -2,12 +2,12 @@ The engine is your own code base and you will keep working on this, any defect y
 
 # Sushi — project context for AI
 
-A native Zig inference engine for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
-DeepSeek-V4.1-Flash (`deepseek_v41`) and, from 1.8.0, Hy4-Flash (`hy_v4_flash`). MiMo-V2.6-Flash (`mimo_v2`) is unsupported from 1.5.1: still served, never
-release-gated (no test, bench or tuning for a release). Qwen and MiMo use native MTP and affine8 KV by
-default. GLM batches up to four requests over an affine8 MLA latent and FP32 KDA state, with DFlash2; its MTP stays off.
-DeepSeek serves one request at a time with streamed experts and DSpark. OpenAI/Anthropic-compatible HTTP, no Python at
-serve time. Fork of ddalcu's mlx-serve.
+A native Zig engine (`1.9.0-dev1` in `build.zig.zon`) for Apple Silicon serving Qwen3.8-Flash-Next (`qwen4_exp`), GLM-5.3-Flash (`glm5_next`),
+DeepSeek-V4.1-Flash (`deepseek_v41`), and Hy4-Flash (`hy_v4_flash`, from 1.8.0); MiMo-V2.6-Flash (`mimo_v2`) is unsupported from 1.5.1 (never
+release-gated). **Sushi Cooler** is the primary Metal engine: Hy4-Flash (`DFly2`, `kv8`, `16`/`8` NAX/SIMD rows or `streamedRowsCap`) is
+Cooler-only; Qwen (`rowCap 8`, MTP, `kv8`) and DeepSeek (`DSpark`, `16`/`8` resident or `streamedRowsCap` when `slots >= 2 * top_k`)
+default to Cooler. Legacy MLX opt-outs on Qwen/DeepSeek plus GLM (batch `4`, `kv8` MLA, FP32 KDA, DFlash2), MiMo (`4`, MTP, `kv8`),
+and the encoder stay in `1.x` only; **MLX will be cut off in Sushi 2.0**. OpenAI/Anthropic HTTP, no serve-time Python; fork of `ddalcu/mlx-serve`.
 
 - **sushi** is public code: every change ships with its license, NOTICE and docs story.
 - **sashimi** is the PRIVATE quant-creation stack. This repo keeps only the CONSUMER contract (`docs/pack-format.md`,
@@ -24,11 +24,13 @@ serve time. Fork of ddalcu's mlx-serve.
 
 This file holds rules and the map. Knowledge, measurements and lessons live in `docs/<category>-<topic>.md`; read the
 doc for the area before changing it, and update it in the same landing. A doc about ONE served architecture takes
-that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`); `engine-`, `server-` and the rest are shared.
+that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`, `hy4-`); `engine-`, `server-` and the rest are shared.
 
 | doc | what it holds |
 |---|---|
 | [docs/source-map.md](docs/source-map.md) | which `src/` file holds what, and the doc for each |
+| [docs/usage.md](docs/usage.md) | install, `sushibar`, `pull`/`list`, WebUI downloads, per-Mac launches, flags, coding agents |
+| [docs/usage-streaming.md](docs/usage-streaming.md) | pack choice, GPU/user-wire `sysctl` limits, `--memory-budget-gb`, streaming benchmarks |
 | [docs/engine-arch-seam.md](docs/engine-arch-seam.md) | the arch seam: registry, `arch.zig`, `-Darchs`, adding and dropping an arch, the drop test |
 | [docs/qwen4-arch.md](docs/qwen4-arch.md) | Flash-Next trunk, hyper-connections, n-gram PLE, oracle and ties, packs |
 | [docs/qwen4-perf.md](docs/qwen4-perf.md) | Flash-Next tok/s: decode/MTP ladders, GDN/QSA/HC kernel A/Bs, M1/M2 Max |
@@ -46,6 +48,7 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`); `engine
 | [docs/glm5-clamped-experts.md](docs/glm5-clamped-experts.md) | GLM clamped EXL3 experts |
 | [docs/dsv41-arch.md](docs/dsv41-arch.md) | DeepSeek-V4.1-Flash: geometry, FP8 trunk + streamed experts, Engram, CED prefill, oracle, kernels, DSpark, STQ, `--drop-expert`, prefix cache, images |
 | [docs/dsv41-memory.md](docs/dsv41-memory.md) | DeepSeek-V4.1 ledger, per-layer cache split, 1M-token state, prefill borrow, resident load |
+| [docs/dsv41-memory-plan.md](docs/dsv41-memory-plan.md) | DeepSeek-V4.1 STQ phase-aware memory plan: ranked tradeoffs, landed pieces (1–6), dropped phase swaps |
 | [docs/dsv41-64gb-mac.md](docs/dsv41-64gb-mac.md) | DeepSeek-V4.1 STQ 2.7bpw on 64 / 96 / 48 GB Macs: build, wired limits, launch profiles, KLD and speed (Samuel Reed's guide) |
 | [docs/dsv41-parity.md](docs/dsv41-parity.md) | DeepSeek-V4.1 against Qwen: feature matrix, larger gaps, live checks |
 | [docs/hy4-flash-arch.md](docs/hy4-flash-arch.md) | Hy4-Flash (served from 1.8.0): forward on Sushi Cooler, seams, bills, pack, parity, 1.8.0 parts |
@@ -53,69 +56,66 @@ that architecture as its prefix (`qwen4-`, `mimo2-`, `glm5-`, `dsv41-`); `engine
 | [docs/engine-exl3-experts.md](docs/engine-exl3-experts.md) | EXL3 rate/codebook/window, prefill GEMM, decode chain, f32 SwiGLU, parity bars |
 | [docs/encoder.md](docs/encoder.md) | `sushi convert exl3`: flags, what a pack holds, trunk rules, calibration, Hessians, resume, stamps |
 | [docs/engine-exl3-encoder.md](docs/engine-exl3-encoder.md) | EXL3 encoder core: trellis search, LDLQ, signs, shard writer, Qwen BF16 reader |
-| [docs/mlx-serve-integration.md](docs/mlx-serve-integration.md) | how mlx-serve vendors `sushi_exl3`, the API it calls, what the host owes |
-| [docs/mlx-serve-sync.md](docs/mlx-serve-sync.md) | upstream mlx-serve review ledger: cursor, verdicts, how to run the next pass |
+| [docs/mlx-serve-integration.md](docs/mlx-serve-integration.md) | how legacy `mlx-serve` vendors `sushi_exl3`, the API it calls, what the MLX host owes |
+| [docs/mlx-serve-sync.md](docs/mlx-serve-sync.md) | upstream `mlx-serve` review ledger (legacy MLX reference): cursor, verdicts, next pass |
 | [docs/engine-expert-streaming.md](docs/engine-expert-streaming.md) | SSD budget ledger, per-layer LRU, slab I/O, imatrix capture, discovery |
 | [docs/engine-mtp.md](docs/engine-mtp.md) | MTP head, verify invariant, draft re-scoring, round-cost table |
 | [docs/engine-kv-cache.md](docs/engine-kv-cache.md) | kv8 default, kv-quant contract, growth, GDN step, byte-stability settings |
 | [docs/engine-prefix-cache.md](docs/engine-prefix-cache.md) | hot cache, hybrid restore, trimming, SSD tier, SSD-first, checkouts, spec state |
 | [docs/engine-kernels.md](docs/engine-kernels.md) | decode/MoE/prefill/verify kernels, NAX/MPP pitfalls, proving and timing a kernel |
-| [docs/engine-own-forward.md](docs/engine-own-forward.md) | the engine of our own (`src/tensor/`): the stream seam, lending and importing, in-place appends, Metal rules, the kernel table against MLX, load warm |
-| [docs/engine-mlx-gotchas.md](docs/engine-mlx-gotchas.md) | MLX errors, dtype promotion, barriers, views vs copies, allocator, Zig/tokenizer traps |
+| [docs/engine-own-forward.md](docs/engine-own-forward.md) | Sushi Cooler (`src/tensor/`): Metal queue/arenas, dry pipelines & warm reload, metallib, stock kernels |
+| [docs/engine-mlx-gotchas.md](docs/engine-mlx-gotchas.md) | legacy MLX (cut in 2.0), mlx-c, and Zig traps: dtypes, barriers, views, allocator, tokenizer |
+| [docs/metallib-trim-plan.md](docs/metallib-trim-plan.md) | `sushi.metallib` audit and completed trim record (88.54 → 49.28 MiB, 5,362 → 2,831 funcs incl. affine FC fold) |
 | [docs/engine-memory-admission.md](docs/engine-memory-admission.md) | Metal OOM, preflight, auto-context, prefill chunk, admission |
-| [docs/bill_redesign.md](docs/bill_redesign.md) | the static Cooler bill's masterplan: plans recorded from the forward, one arena at offsets, storage-owned state, the ledger, the build order and spikes; Hy4 pilot for 1.8.0 |
-| [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | the brief for the engineer who continues the static bill: where it stands, the first assignment, what is fixed, the traps |
-| [docs/stage3prompt.md](docs/stage3prompt.md) | the brief for stage 3 of the static bill (Hy4's narrow phases on the arena): what stage 2 left, what is decided, the traps, the tests |
+| [docs/bill_redesign.md](docs/bill_redesign.md) | static Cooler bill masterplan: recorded plans, D97 arena, storage-owned state, ledger, build order |
+| [docs/bill_redesign_prompt.md](docs/bill_redesign_prompt.md) | static bill continuation brief: status, assignment, fixed decisions, traps |
+| [docs/stage3prompt.md](docs/stage3prompt.md) | stage 3 brief (Hy4 narrow phases on arena): stage 2 handoff, decisions, traps, tests |
 | [docs/server-http-apis.md](docs/server-http-apis.md) | API contracts, streaming, sampling, reasoning budget, constrained JSON, launcher |
 | [docs/server-webui.md](docs/server-webui.md) | web UI design: tokens and contrast, salmon accent, motion, logo, tooltips |
 | [docs/server-tool-calling.md](docs/server-tool-calling.md) | templates, tool-call parse chain and invariants, think tags, loop stops |
 | [docs/server-lifecycle.md](docs/server-lifecycle.md) | arch gate, weight loader, settings precedence, scheduler/batching, threads, media, sushibar |
-| [docs/envvar.md](docs/envvar.md) | every env var the engine reads, by kind: read site and cost, docs, flag twins, reads to fix, removed list |
-| [docs/flags.md](docs/flags.md) | every launch flag: default, who it is for, keep/cut recommendation, cut list, owner calls |
+| [docs/envvar.md](docs/envvar.md) | env vars by kind: read site and cost, docs, flag twins, reads to fix, removed list |
+| [docs/flags.md](docs/flags.md) | launch flags: defaults, audience, keep/cut calls (incl. 2.0 MLX/flag cuts), owner calls |
 | [docs/pack-format.md](docs/pack-format.md) | what a pack owes the engine: tensors, `expert_quant`, metadata stamp, window, loader rules |
 | [docs/perf-baselines.md](docs/perf-baselines.md) | method, roofline, shared EXL3 kernel timings, release ladders |
 | [docs/perf-gpu-power.md](docs/perf-gpu-power.md) | GPU efficiency against clock, the power ceiling macOS moves, a 60 W limit walk; sushi never limits the GPU |
-| [docs/bench/v1.4.0/summary.md](docs/bench/v1.4.0/summary.md) | release context ladder and per-model benchmark reports |
+| [docs/bench/v1.8.0/summary.md](docs/bench/v1.8.0/summary.md) | release context ladders (`v1.4.0–v1.8.0`) and per-model benchmark reports |
 | [docs/quality-kld.md](docs/quality-kld.md) | `kld` tool, teacher fixtures, the 16x512 reading, lossless teacher rule |
 | [docs/process-ubench.md](docs/process-ubench.md) | `sushi-ubench`: microbench registry, CLI, rungs x arms tables, JSON and compare, the quiet-box steps it takes |
-| [docs/process-measurement.md](docs/process-measurement.md) | GPU lock, binary stamp, QoS, cooling, waiting, baseline lookup, recording a number, the release bench, build environment |
-| [docs/process-bug-hunt.md](docs/process-bug-hunt.md) | the bug hunt: surfaces, hunters and their scratch tests, the report, synthesis (refactor or normal fix), closing a finding |
+| [docs/process-measurement.md](docs/process-measurement.md) | GPU lock, binary stamp, QoS, cooling, waiting, baseline lookup, recording, release bench, build environment |
+| [docs/process-bug-hunt.md](docs/process-bug-hunt.md) | bug hunt: surfaces, hunters and scratch tests, report, synthesis (refactor vs normal fix), closing findings |
 | [docs/testsuite.md](docs/testsuite.md) | what a test may be, tiers (`test-host`, gpu, pack, bench), placement, how a test is built, what a change runs |
 | [tests/CLAUDE.md](tests/CLAUDE.md) | the integration-test matrix (auto-loads in `tests/`) |
 
-**Private, local-only** (`docs/private/`, gitignored, main checkout only: a worktree reads them from there). Never
-link to or quote them from a committed file.
+**Private, local-only** (`docs/private/`, gitignored, main checkout only; converter/upload notes moved to private `sashimi` repo). Never link to or quote them from a committed file.
 
 | doc | what it holds |
 |---|---|
-| `docs/private/sashimi-workflow.md` | converting with sashimi: venv, subcommands, served-pack recipes, imatrix files, stamps, lessons |
-| `docs/private/sashimi-codebooks.md` | MCG decision, decoder dead ends, fractional-rate trellis |
 | `docs/private/quality-kld-research.md` | KLD of every intermediate and experimental pack, sweeps, how packs were made |
-| `docs/private/measurement-raw.md` | the raw-file path behind every committed measurement, keyed by doc and section |
-| `docs/private/future.md` | future repo work; read at each release; an entry leaves when it starts or lands |
+| `docs/private/measurement-raw.md` | raw-file paths behind committed measurements, keyed by doc and section |
+| `docs/private/future.md` | future repo work; read at each release; entries leave when started or landed |
+| `docs/private/webui-audit.md` | web UI (`src/webui/index.html`) audit and optimization report |
 | `docs/private/fail/` | one file per failed experiment: the numbers that killed it, where its code lives |
-| `docs/private/hf-upload.md` | publishing a pack to Hugging Face: staging, card, upload, verification |
 
 Skills: `/release` (release order, gates, CHANGELOG, contributor credit), `/bench` (methodology, claim etiquette),
 `/splithunt` (split hunter -> stash -> fresh fixer cycle using `.claude/agents/`), `/deephunt` (parallel file-disjoint hunter-fixer PRs with gated static-first refactor license and independent review-fixer/merger).
 
 ## Stack and building
 
-Zig 0.17.1 (`scripts/fetch-zig.sh` stages it at `.zig-toolchain/`); mlx + mlx-c are pinned submodules built NAX-enabled
-by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx.zig`); chat templates render in Zig (`src/template/`). Min
-macOS 26.2. Boxes, macOS 27: M5 Max 128 GB (40-core GPU) and M5 Ultra 256 GB (64-core GPU, about twice the bandwidth,
-holds a DeepSeek STQ pack resident, never throttles). A number names its box and compares only with that box's. Bumping
-mlx: [process-measurement](docs/process-measurement.md#build-environment-notes).
+Zig 0.17.1 (`scripts/fetch-zig.sh` -> `.zig-toolchain/`) + **Sushi Cooler** (`src/tensor/`, `zig-out/lib/sushi.metallib`,
+`MTLBinaryArchive` `archive.bin`), Zig chat templates (`src/template/`), min macOS 26.2. Boxes, macOS 27: M5 Max 128 GB
+(40-core GPU) and M5 Ultra 256 GB (64-core GPU, ~2x bandwidth, holds DeepSeek STQ resident, never throttles); numbers compare only per box.
 
 - **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug is 2–4× slower ⇒ fake regressions).
   `zig build test` does NOT refresh `zig-out/bin/sushi`: rebuild before any live A/B.
-- `zig build` builds `sushi` and `zig-out/lib/sushi.metallib` in parallel (`zig build sushi-metallib` builds the library
-  alone). `sushi.metallib` precompiles every Sushi Cooler kernel (stock MLX, `ops`/chains, and all custom EXL3/shared/arch
-  kernels); Cooler never compiles Metal source at runtime and never falls back to `mlx.metallib`.
-- The MLX host overhead patch and the Metal-buffer accessor are temporary aids of the move off MLX, decode first;
-  no other new patch goes on mlx or mlx-c ([engine-mlx-gotchas](docs/engine-mlx-gotchas.md#host-overhead)).
-- A git worktree lacks `.zig-toolchain/`, `lib/mlx/` and `lib/mlx-src/`: symlink them from the main checkout. After
-  a toolchain/SDK change `rm -rf .zig-cache` (configure-time output is cached).
+- `zig build` builds `sushi`, `sushibar`, and `zig-out/lib/sushi.metallib` in parallel (`zig build sushi-metallib` builds the library
+  alone). `sushi.metallib` precompiles every Cooler kernel (stock MLX, `ops`/chains, EXL3/shared/arch); Cooler never compiles Metal source at runtime or falls back to `mlx.metallib`.
+- Dry pipeline discovery (`manifest.bin`, `archive.bin`, `<key>.plan.bin` via `cooler_pipelines.zig` / `pipeline_manifest.zig`)
+  overlaps pipeline loading with weight I/O (`beginPipelinesAsync`) and reloads D97 plan envelopes (`loadPlanEnvelope` /
+  `readPlanEnvelope`); `cooler_warm.zig` runs served warm sweeps (`warmServed`) and `plan_api.zig` drives `choose`/`bound` probes.
+- **Legacy MLX (cut off in Sushi 2.0):** `mlx + mlx-c` (`lib/mlx/` built NAX-enabled by `scripts/build-mlx.sh`, FFI `src/mlx.zig`, patches in `patches/`) are frozen `1.x` transition aids only (GLM, MiMo, encoder, Qwen/DeepSeek opt-outs); no new MLX patches or features ([engine-mlx-gotchas](docs/engine-mlx-gotchas.md#host-overhead), [process-measurement](docs/process-measurement.md#build-environment-notes)).
+- Worktrees lack `.zig-toolchain/`, `lib/mlx/`, and `lib/mlx-src/` (required by `build.zig` for `sushi.metallib` headers and
+  whole-file MLX units): symlink them from the main checkout (`lib/mlxc-src/` only if rebuilding legacy `lib/mlx/`). After a toolchain/SDK change `rm -rf .zig-cache`.
 
 ## Testing — TDD is mandatory
 
@@ -156,7 +156,7 @@ corpus entry or invariant in `src/format_corpus_test.zig` plus a rule in the mat
 `/release` holds the process; the perf gate is `tests/bench.sh` on the FINAL tree, on the M5 Ultra, STQ packs only
 (from 1.7.4: Qwen STQ 4bpw, DeepSeek STQ 2.7bpw; Hy4 STQ 4bpw from 1.8.0). An EXL3-class pack is benched only for a PR or
 release item about it. Deferred repo work goes to `docs/private/future.md`, never agent memory.
-- A pack reaches Hugging Face only as the staged, checked copy that `docs/private/hf-upload.md` describes, with an
+- A pack reaches Hugging Face only as the staged, checked copy described in the private `sashimi` repo (`hf-upload`), with an
   owner-approved card.
 - **Pair-major only** ([tile order](docs/pack-format.md#tile-order)): every pack we make, convert, re-quantize or repack
   stores its routed experts pair-major, and every serving and streaming path we add or change reads them so; legacy
@@ -184,7 +184,7 @@ release item about it. Deferred repo work goes to `docs/private/future.md`, neve
 
 ## Engine invariants (never break; the doc has the why)
 
-- The inference thread is the SOLE mlx caller, even for frees ([engine-mlx-gotchas](docs/engine-mlx-gotchas.md)).
+- The inference thread owns **Sushi Cooler** execution and, until **MLX is cut off in Sushi 2.0**, remains the sole caller of legacy MLX, even for frees ([engine-mlx-gotchas](docs/engine-mlx-gotchas.md)).
 - The weight loader is ONE decision, `model.loadWeightsForConfig` ([server-lifecycle](docs/server-lifecycle.md)).
 - An explicit launch flag outranks `model-settings.json`, which outranks the default
   ([server-lifecycle](docs/server-lifecycle.md#settings)).
@@ -200,23 +200,20 @@ release item about it. Deferred repo work goes to `docs/private/future.md`, neve
 - No lower precision than the reference: a product the model's reference computes in f32 (router, indexer,
   mixes, attention scores where it keeps them f32) stays f32 on every path; no bf16, f16 or split-bf16 arm for it.
 - A new or changed Cooler kernel is registered in `src/tensor/metallib_{shared,exl3}.zig` or `src/<arch>/metallib.zig`;
-  an unregistered one is refused by name, and `stock metallib` checks completeness. **Function-constant-first by default:**
-  parameterize numeric/mode knobs (rates, dimensions, row counts, threadgroup/partition counts, flags) with Metal function
-  constants (`fc_int` / `fc_bool`) rather than `.ct_int` / `.ct_bool` sweeps; reserve `.ct_int` / `.ct_bool` strictly for
-  buffer/dtype signatures, `constexpr` tile/MPP descriptors, or small static threadgroup capacity buckets required for
-  occupancy ([engine-own-forward](docs/engine-own-forward.md#sushi-metallib),
-  [engine-kernels](docs/engine-kernels.md#function-constant-design)).
+  an unregistered one is refused by name, and `stock metallib` checks completeness ([engine-own-forward](docs/engine-own-forward.md#sushi-metallib)).
+- **Function-constant-first:** parameterize numeric/mode knobs (rates, dims, rows, partitions, flags) with `fc_int`/`fc_bool`
+  over `.ct_int`/`.ct_bool`; reserve `.ct_*` for buffer/dtype signatures, `constexpr` tile/MPP descriptors, or static
+  threadgroup capacity buckets ([engine-kernels](docs/engine-kernels.md#function-constant-design)).
 - The engine reads only aggregate machine load and its own I/O timings, states them only in a visible log line, and
   never names another program ([server-lifecycle](docs/server-lifecycle.md#machine-state)).
 
 ## Debugging
 
 Server log `~/.sushi/logs/sushi-<port>.log` is THE post-mortem file (`--log-level debug`). Grep its tags:
-`jinja render failed`, `[load] chat template:`, `<- N+M tokens`, `tool_msgs=`, `[cache]`, `[spec-stats]`, `[mtp-planner]`,
-`[loop-stop]`, `[tool-parse]`, `[admission]`, `[kv-cache]`, `[expert-stream]`, `[disk-cache]`, `[hot-cache]`, `[prefill-trace]`, `[engine]`, `[load]`, `[pipelines]`. Capture traffic: `SUSHI_RAW_DUMP_FILE=<abs>` →
+`jinja render failed`, `[load] chat template:`, `<- N+M tokens`, `tool_msgs=`, `[plan]`, `[warm]`, `[spec-stats]`, `[mtp-planner]`,
+`[loop-stop]`, `[tool-parse]`, `[admission]`, `[kv-cache]`, `[expert-stream]`, `[disk-cache]`, `[hot-cache]`, `[prefill-trace]`, `[engine]`, `[ledger]`, `[pipelines]`, `[batched]`, `[grammar]`. Capture traffic: `SUSHI_RAW_DUMP_FILE=<abs>` →
 `tests/harvest_tool_traffic.py`. Reproduce tool bugs `stream:false` first; stop your own server by PID, never
-`pkill`. `/props` reports `active_bytes`,
-`memory.cache_bytes`, `batching`; RSS is blind to Metal.
+`pkill`. `/props` reports `memory.active_bytes`, `memory.cache_bytes`, `memory.process_metal_bytes`, `memory.ledger`, and `batching`; RSS is blind to Metal.
 
 <a id="team-process"></a>
 ## Team process
@@ -238,52 +235,35 @@ number (within a session, inherit the previous one); run an old baseline only in
 for that setting, and say which. Existing pack shards are a converter's byte-identity baseline. Committed docs cite
 commit + settings beside every new number; raw-file paths go to `docs/private/measurement-raw.md`.
 
-**Landing perf.** A speedup is real when it is outside run-to-run noise with arms interleaved in one session.
-- A real speedup that leaves output bit-identical lands whatever its size.
-- A prefill, decode or batching lever worth 2.5% or more is built and tested, never only noted, serial decode and
-  spec verify first; one that changes output goes through the KLD gate ([quality-kld](docs/quality-kld.md)).
-- A lever is sized as the combined gain of its set (every fusion of one forward, every step of one chain), never one
-  step at a time: a set over the bar is built even when no single step is.
-- At the gate, lower KLD (closer to the teacher) is always welcome, and KLD need not be exact: shifts up to 3%
-  further from the teacher are allowed (under 1% passes; 1–3% needs its own speed-gain justification, not instant
-  rejection); a rise past 3% goes to the owner with its speed gain to decide.
-- The parity test proves a lot and is trusted for structural exactness; if KLD proves exact on the real pack, no
-  separate real-pack exactness rerun is needed to re-verify.
-- Exactness is judged on one hardware path: a NAX arm whose bytes differ from the SIMD arm's (new vs old hardware) is
-  not an output change. Bytes that diverge by GPU class or generation are hardware divergence: we never chase identical
-  bits across GPUs, and a byte pin holds on the GPU class it was proven on.
-- An output-changing tweak whose whole set is worth about 1% of a token or less is dropped, not queued.
-- Judge a tweak on top of the change it builds on, not alone against the old code.
-- An optimization lever is decided by a micro indicator (bytes, a count, `sushi-ubench` arms in one process), confirmed
-  by the fast bench (`tests/bench.sh --rungs 4k,8k`, once per landing) and recorded by the release bench (once per
-  series; fans at max, no wait for thermal parity): [three tiers](docs/process-measurement.md#optimization-tiers).
-- Less work at equal speed is a win: a change that lowers host CPU joules or work counts per token at the same bytes
-  and tok/s lands like a speedup ([energy per token](docs/process-measurement.md#energy-per-token)). GPU joules per
-  token are a record, never a verdict: a higher clock always costs more per token ([gpu power](docs/perf-gpu-power.md)).
+**Landing perf.** A speedup is real when outside run-to-run noise with arms interleaved in one session.
+- A real bit-identical speedup lands whatever its size.
+- A prefill, decode or batching lever >= 2.5% is built and tested, never only noted, serial decode and spec verify
+  first; output-changing levers pass the KLD gate ([quality-kld](docs/quality-kld.md)).
+- Size a lever as the combined gain of its set (all fusions/steps of one forward/chain), not one step at a time.
+- KLD gate: lower KLD is always welcome; rises < 1% pass, 1–3% need speed-gain justification, > 3% go to owner with speed gain to decide.
+- Parity tests prove structural exactness; if KLD is exact on the real pack, skip redundant real-pack exactness reruns.
+- Exactness is per hardware path: NAX vs SIMD divergence is hardware divergence, never chased across GPU classes;
+  byte pins hold on the GPU class they were proven on.
+- Drop an output-changing tweak whose whole set saves <= ~1% of a token; judge tweaks on top of what they build on.
+- Decide optimization levers by micro indicator (bytes, counts, `sushi-ubench` in one process), confirm with fast bench
+  (`tests/bench.sh --rungs 4k,8k`, per landing), record with release bench (per series, fans max): [three tiers](docs/process-measurement.md#optimization-tiers).
+- Less work at equal speed wins: lower host CPU joules/work at equal bytes and tok/s lands like a speedup ([energy per token](docs/process-measurement.md#energy-per-token)).
+  GPU joules/token are a record only, never a verdict ([gpu power](docs/perf-gpu-power.md)).
 
 **Measurement hygiene.**
-- Rebuild ReleaseFast from the head under test right before any live number; stamp commit + binary mtime beside it.
-- Run every CPU-heavy agent job (builds, tests, conversions, timings) under `taskpolicy -a`, and state the QoS, lock
-  and baseline beside every number.
-- Quiet window: a timed run first touches `~/.sushi/runs/QUIET` and waits until no `zig`/`clang` runs; no worker
-  starts a build or test while that file exists. The GPU lock does not stop compiles.
-- `QUIET` stalls every worker on the box, so it is requested from the coordinator first, who judges the run before
-  granting it: needed, redundant, too much or too little. A reading that load cannot move (bytes, counts, instructions)
-  takes the lock, not `QUIET`.
-- Once granted, whoever sets `QUIET` broadcasts it at once to the coordinator and every live worker (who, what for, how
-  long), writes the same notice into the marker file, and says so again when it clears; workers check the file before
-  every build or test, not once per session.
-- Measure only what the diff touches: no arm whose code path is unchanged, no metric the change cannot move.
-- Bench thermal (M5 Max): [cool the box](docs/process-measurement.md#4b-cool-the-box-before-a-bench) before each server
-  and between arms; never slot a GPU job into a bench's cooldown idle. The M5 Ultra needs no cooldown.
-- Wait on END markers, PIDs or `pgrep -x`, never `pgrep -f <string>` (the waiting shell matches itself).
-- Detach a long job with `nohup perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' zsh <script> > <log> 2>&1 < /dev/null &`
-  (macOS has no `setsid`; plain `nohup … &` dies with the tool's session); END marker from an EXIT trap.
-- An agent never leaves `sushibar` or a server running for the owner's use: agent shells run reniced, children
-  inherit it, and the GPU clocks down ([QoS](docs/process-measurement.md#4-restore-qos-for-agent-launched-jobs)).
-- Confirm the load lines (`[kv-cache]`, `[mtp]`, engagement lines) show the intended arm.
-- Reported KLD: the eight-category 16x512 fixture to first EOS; a prose-only fixture is a gate, never reported. The
-  teacher carries no lossy step of its own.
+- Rebuild ReleaseFast right before any live number; stamp commit + binary mtime beside it.
+- Run CPU-heavy agent jobs (builds, tests, conversions, timings) under `taskpolicy -a`; state QoS, lock, baseline.
+- `QUIET`: timed runs touch `~/.sushi/runs/QUIET` and wait for `zig`/`clang` to drain; no worker builds/tests while set.
+  Request `QUIET` from coordinator first; reads load cannot move (bytes, counts, instructions) take lock only, not `QUIET`.
+- Broadcast `QUIET` (who, what, duration) to coordinator + live workers when set/cleared, write notice to marker, and
+  check `~/.sushi/runs/QUIET` before every build or test.
+- Measure only what the diff touches; on M5 Max [cool the box](docs/process-measurement.md#4b-cool-the-box-before-a-bench)
+  before each server and between arms (never slot GPU work into cooldown; M5 Ultra needs no cooldown).
+- Wait on END markers, PIDs or `pgrep -x`, never `pgrep -f <string>`. Detach long jobs via
+  `nohup perl -e 'use POSIX; POSIX::setsid(); exec @ARGV' zsh <script> > <log> 2>&1 < /dev/null &`; EXIT trap writes END.
+- Never leave `sushibar` or servers running for owner's use (agent shells are reniced, GPU clocks down: [QoS](docs/process-measurement.md#4-restore-qos-for-agent-launched-jobs)).
+- Confirm load lines (`[kv-cache]`, `[mtp]`, engagement lines) match the arm. Report 8-cat 16x512 KLD to first EOS
+  (prose-only is gate only); teachers carry no lossy step.
 
 **Coordinator.** Reports partial work to the owner every :00 and :30 while work runs; relays owner decisions and rule
 changes to ALL live workers at once; checks each landing updated its matching doc, and this index when a doc appears.

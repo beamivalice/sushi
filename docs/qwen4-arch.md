@@ -13,7 +13,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 125B-A6B MoE + 51B n-gram table + 4B MTP head. Dispatch is on `config.json` `model_type`; a qwen4_exp checkpoint
 is NOT a qwen3_5 pack: three blocks sit around the qwen3_5 GDN+MoE trunk. 48 layers, 512 routed experts, top-k 10,
-hidden 2560, expert intermediate 640.
+hidden 2560, expert intermediate 640. Served STQ packs and the BF16 checkpoint default to **Sushi Cooler**
+(`static_bill` + `bills.ledgerArch`, [On Sushi Cooler](#on-sushi-cooler)), with legacy `--qwen-mlx-engine` /
+`qwen_cooler: false` (cut in Sushi 2.0) and `--drafter` DFlash2 gaps falling back to MLX via `qwen4_cooler.coolerGap`.
 
 ## Code map
 
@@ -44,13 +46,17 @@ hidden 2560, expert intermediate 640.
 - **The deferred PLE leaf is filled before anything evaluates the build**: see [engine-mtp](engine-mtp.md#ple-defer).
   A host token read inside the graph build serialized the build with the GPU.
 - **Decode kernels**: the fused hc read is LATENCY-bound (`hcWrite` DEFERS into the next
-  read); HC + GDN prefill fusions take the chunk WIDTH as a scalar input. Each of the 36 GDN layers decodes and
-  verifies (S <= 8) in two dispatches: `gdn_decode.step` (`src/qwen4/gdn_decode.zig`), then the norm-gate. A
+  read); HC + GDN prefill fusions take the chunk WIDTH as a scalar input. Each of the 36 GDN layers folds the norm-gate
+  (and `conv_in` for verify) into a single recurrence dispatch across `S = 1..9` (`gdn_decode.MAX_SEQ = 9`): `S = 1`
+  non-speculative decode runs `gdn_decode.stepFoldDecode` (`sushi_gdn_decode_fold`), `S = 2` (default `gdnVerifyFoldFor`
+  capture) runs `gdn_decode.stepFold` (`sushi_gdn_verify_fold` with `state_seq`), and `S = 3..9` runs
+  `gdn_decode.stepFoldNocap` (`sushi_gdn_verify_fold_nocap` with `spec_replay`), while `gdn_decode.step` plus a
+  separate norm-gate remains as legacy/fallback. A
   full-attention layer's q/k norm and RoPE are one kernel at every width (`fusedQkNormRope256` reads S from q's shape:
   one pipeline, the composed chain's bytes); only M-RoPE image chunks compose. Details in [engine-kernels](engine-kernels.md).
 - **Trunk storage is per tensor** ([pack-format](pack-format.md#qwen4-stq)): a projection is the affine/dense `(w, s, b)`
   triple or a trellis bank carried in the same three slots (`w` the U16 trellis `[1, in/16, out/16, n]`, `s` and `b` the
-  F16 scales), and `Transformer.qmatmul` tells them apart by `w`'s dtype, so every call site serves a mixed pack. Tensors
+  F16 scales), and `Trunk.qmatmul` tells them apart by `w`'s dtype, so every call site serves a mixed pack. Tensors
   too narrow for a 16x16 tile grid (GDN a/b, the router, HC mixes) stay affine; the embedding stays affine (a row gather).
   - **A row rounds the same beside others as alone**: trellis projections run with `project_rows.Mode.exact` passed
     (one arm per machine at every width up to eight: NAX where the box has it, else SIMD,
@@ -59,13 +65,16 @@ hidden 2560, expert intermediate 640.
     decode`); NAX and SIMD boxes may differ from each other. A chunk past eight rows runs the sorted GEMM, as the affine
     trunk's qmm differs from its qmv.
   - **Stacked launches**: q/k/v, GDN qkv/z, the shared expert's gate/up and a dense layer's gate/up load as one bank each
-    (`stackProjs`), up to eight rows one launch, the parts views of it for a wider chunk. `Transformer.init` consumes the
-    stored banks of a stack from the weight map (held once), so a second `init` on the same map needs a fresh load. A
+    (`stackProjs`), up to eight rows one launch, the parts views of it for a wider chunk. `Trunk.initTrunk` consumes the
+    stored banks of a stack from the weight map (held once), so a second `initTrunk` on the same map needs a fresh load. A
     stacked row is not bitwise a separate launch's, but it is the same row at every width.
-  - **The joined slot rows decline a trellis projection** (`decodeRowsProjection`, `verifyJoinedProjection` need affine8):
-    concurrent slots and cross-slot verify run those projections per slot, bytes unchanged. The shared-expert fold
-    takes a trellis shared expert too ([qwen4-perf](qwen4-perf.md#shared-fold-trellis)), on a NAX box; elsewhere the
-    separate chain runs. The trellis lm_head is read whole by the draft (`fullReadoutArgmax`), with no coarse rerank copy.
+  - **Joined trellis slot rows**: joined attention, GDN (`qwen4_forward.verifyRowsJoined` backing `attnDecodeRows`,
+    `attnVerifyRows`, `gdnDecodeRows`, `gdnVerifyRows`), and `.verify_rows` shared-expert projections (`trunk_moe.moeSharedDown`)
+    execute `.trellis` batches together (setting `joinedRows` where needed, [qwen4-perf](qwen4-perf.md#cooler-joined-trellis);
+    shared-expert fold runs on NAX, elsewhere separate chain), falling back per slot only if `gemmRows` or stack limits apply.
+    Only **LM-head** joined projections (`decodeRowsProjection`, `verifyLmHeadProjection` / `verifyJoinedProjection`) still
+    require affine-8 and fall back per slot on STQ heads; the trellis lm_head is read whole by the draft (`fullReadoutArgmax`),
+    with no coarse rerank copy.
   - Load logs `[trunk-stq] N trellis projections (M stacked), lm_head trellis|affine; <codebook> window W`.
 - **A GDN trunk's `KVCache.step` is 0 forever**: see [engine-kv-cache](engine-kv-cache.md#gdn).
 
@@ -94,9 +103,11 @@ hidden 2560, expert intermediate 640.
   temporaries); the served-widths test pins it to the byte. The bill is the attention step plus the MLP's own buffers
   plus `BILL_MARGIN_BYTES`: a cap at either peak alone evicts the other's buffers every block and makes them again,
   and the test pins that a second encode evicts nothing. A 1536² image (9,216 patches) bills 1.90 GB, down from
-  22.8 GB of whole sheets, and holds 0.91 GB in use, down from 11.6 GB. The encode runs under `engine.budget` of its
-  bill, so an over-run is `PoolOverBudget`, never a Metal OOM; the vision queue installs it before the first patch
-  array (`qwen4_flags.serve.enterVision`), so the patches never land on free buffers past it.
+  22.8 GB of whole sheets, and holds 0.91 GB in use, down from 11.6 GB. On static-bill Cooler loads (`qwen4_encode_plan`),
+  vision encodes run in the pre-sized static arena; off-arena/unplanned Cooler encodes install `mlx.engine.budget(scratchOf(...))`
+  directly in `QwenVision.forward` (`src/qwen4/qwen_vision.zig`, when `self.own and !encode_billed and !planned`), so an
+  over-run is `PoolOverBudget`, never a Metal OOM (`qwen4_flags.serve` defines no `enterVision` hook, so `vision_queue`'s
+  `arch_serve.enterVision` is a no-op for `qwen4`).
 - A 1536² encode on the 4bpw-v2.0 tower on Cooler: 2,498 ms whole sheets, 2,280 ms by chunks, same bytes (base
   `80f21021` plus this change, M5 Max, one encode after one warm each, GPU lock held, `taskpolicy -a`, idle box).
 - **On MLX the bill stays fitted to the whole sheet**: the lazy graph keeps many chunks' sheets until the block's
@@ -154,13 +165,16 @@ hidden 2560, expert intermediate 640.
   isolates the PLE table's cost.
 
 <a id="dflash2"></a>
-## DFlash2 drafter (opt-in)
+## DFlash2 drafter (opt-in; legacy MLX only)
 
 `incoai/Qwen3.8-Flash-Next-DFlash2` (Apache-2.0, 5 layers, block 8) drafts a block per round from five trunk taps; the
-trunk verifies it in one forward. MTP is the default. The drafter runs only when `--drafter <dir>` names it and the
+trunk verifies it in one forward. MTP is the default. On the default **Sushi Cooler** backend, `--drafter` is refused
+(`src/arch/flags.zig` `coolerRefusal`: `DFlash2 runs on MLX only`, and `qwen4_cooler.coolerGap` routes `config.dflash.loaded`
+off Cooler), so enabling DFlash2 requires opting out to legacy MLX via `--qwen-mlx-engine` or `qwen_cooler: false` (cut in
+Sushi 2.0). The drafter runs only when `--drafter <dir>` names it and the
 request does not opt out (`--no-drafter`, `enable_drafter:false`); a drafter beside the pack is never loaded and costs no
 memory. The boot log says which decodes (`[spec] Qwen3.8-Flash-Next decodes with MTP (DFlash2: --drafter <path>)` or
-`... with DFlash2 (2..8 rows per round; ...)`). Fetch it with
+`(--no-drafter)`, and `... with DFlash2 (2..N rows per round; --drafter outranks MTP, --no-drafter selects it)` per `qwen4_load.zig`). Fetch it with
 `hf download incoai/Qwen3.8-Flash-Next-DFlash2 --local-dir <dir>`. It is the generic `Generator.nextDflash` path, not GLM's
 native tree.
 
@@ -174,7 +188,7 @@ native tree.
   QSA state back through `ssmRollbackFromCapture`, shared with the MTP verify (rows are decode-identical up to 9).
   Greedy DFlash2 output equals greedy serial output byte for byte (`tests/qwen4/test_dflash2_qwen.sh`: seven prompts incl. an image, stream ==
   non-stream, opt-out, a sampled bank at T1.0 / top_p 0.95 / top_k 20, and that a drafter beside the pack is ignored; run on Sushi-2bpw, 2.6bpw, 4bpw and an STQ SPEC1
-  pack, and streamed at `--ssd-budget-gb 32` on 2.6bpw).
+  pack, and streamed at historical `--ssd-budget-gb 32` — now `--memory-budget-gb` — on 2.6bpw).
 - **Rows**: a verify row is bytes, not dispatches (about 3.3 ms per row on Sushi-2.6bpw). The drafter drafts a block of
   `--drafter-max-depth` - 1 (default 8 rows) and the round verifies only as many rows as `dflash_policy.zig` finds worth
   their cost: acceptance of each draft is learned online from the selector's confidence, and the rows are the argmax of
@@ -239,17 +253,18 @@ A quantized pack whose experts stream takes `--drop-expert n` as DeepSeek does
   order by router rows. Its counts are flat: 16 kept experts a layer hold about a tenth of the routed rows, so such a drop
   reads decode speed at the served shapes on a box the whole pack does not fit, never quality.
 - The contract's drop cell holds a Cooler load dropping three quarters of the tiny STQ pack's experts to the MLX load's tokens.
-- **M1 Max 32 GB decode** (STQ 2.75, `--drop-expert 496 --ssd-budget-gb 12`, 4k code rung, 256 tokens, no MTP, one
+- **M1 Max 32 GB decode** (STQ 2.75, `--drop-expert 496 --ssd-budget-gb 12` — historical flag, live loads use `--memory-budget-gb`, 4k code rung, 256 tokens, no MTP, one
   load an arm): MLX 30.3 tok/s, Cooler 28.2 on eba96e6d and 29.3 once the resident route stopped handing each layer's
   pass over (52 command buffers a forward to 12, GPU idle 2.2 to 1.2 ms, host CPU 8.7 to 6.2 ms a token).
 
 ## On Sushi Cooler
 
-- **Which loads**: an STQ pack (STQ experts, an affine or STQ trunk) and the BF16 checkpoint run on Sushi Cooler by
-  default; any other pack runs on MLX with the reason in its `[qwen4] forwards:` load line (`qwen4_cooler.coolerGap`,
-  asked by `cooler_side.sideOf`). `--qwen-mlx-engine` and the model's `qwen_cooler` setting keep it on MLX.
+- **Which loads**: an STQ pack (STQ experts, an affine or STQ trunk) and the BF16 checkpoint run on **Sushi Cooler** by
+  default on **`static_bill`** (`bills.ledgerArch`, load-fixed `static_prefill_chunk`); any other pack runs on MLX with
+  the reason in its `[qwen4] forwards:` load line (`qwen4_cooler.coolerGap`, asked by `cooler_side.sideOf`). Legacy
+  `--qwen-mlx-engine` and the model's `qwen_cooler: false` setting keep it on MLX (opt-out removed in Sushi 2.0).
 - **What it refuses by name**: `--drafter` (DFlash2 runs on MLX only), as every Cooler load does
-  (`arch_flags.archFlagRefusal`, after the arch's own refusals).
+  (`src/arch/flags.zig` `archFlagRefusal` / `coolerRefusal`, after the arch's own refusals).
 - **Vision**: the tower runs on the load's side (`QwenVision.own`): on Sushi Cooler every op takes the engine's stream
   and gives MLX's bytes (requantized and bf16, asking nothing of MLX), its requantize kernels made under the load's
   lifted seal; the patch arrays and spans take its stream (`ownStream`).

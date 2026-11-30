@@ -2,19 +2,19 @@
 
 # SUSHI
 
-A local AI server for low-bit, very high quality Sushi quants, using custom Sushi Trellis Quant (STQ) or EXL3-Affine hybrid converter. It is a detached fork of [ddalcu's mlx-serve](https://github.com/ddalcu/mlx-serve). Sushi runs stand-alone and also as a guest engine inside mlx-serve, Apple Silicon M1+ and macOS 26.2 or later are required.
+A local AI server for low-bit, very high quality Sushi quants, using custom Sushi Trellis Quant (STQ) or EXL3-Affine hybrid converter. It generates on **Sushi Cooler** (its native Metal engine; legacy MLX stays only in `1.x` and is cut in Sushi `2.0`). It is a detached fork of [ddalcu's mlx-serve](https://github.com/ddalcu/mlx-serve). Sushi runs stand-alone and also as a guest engine inside mlx-serve; Apple Silicon M1+ and macOS 26.2 or later are required.
 
 ## Model support list
 
 Usage see [recommended launch commands and coding agent usage](docs/usage.md).
 Which pack suits your Mac, and running a bigger one from the SSD: [Choosing a pack and streaming](docs/usage-streaming.md).
 
-* [DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw) (pack revision 2.0, requires 96 GB+ and sushi 1.5.0 or later, experts [streamed](#streaming), text and image input; on M5 Macs it generates on Sushi Cooler, sushi's own engine, and `--ds41-mlx-engine` or the model's settings page go back to MLX)
-* [DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw) (requires 64 GB+ and sushi 1.8.1 or later, every expert resident on 256 GB, [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias` on 64 and 96 GB, 13-20% faster decode from 1.7.4 on an M5 Ultra, KLD 0.0607 against the 1.75bpw pack's 0.1525, text and image input; generates on Sushi Cooler)
-* [Hy4-Flash-Sushi-STQ-4bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-4bpw) (requires 96 GB+ and sushi 1.8.0 or later, up to a 1M context on 128 GB, KLD 0.0194, text and image input; generates on Sushi Cooler, `sushi pull hy4-flash`)
-* [Hy4-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-2.25bpw) (requires 64 GB+ and sushi 1.8.1 or later, resident on a 64 GB Mac with about 46 GB free, [streamed](#streaming) otherwise and on 48 GB, KLD 0.1022, text and image input; generates on Sushi Cooler, `sushi pull hy4-flash:2.25bpw`)
+* [DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw) (pack revision 2.0, requires 96 GB+ and sushi 1.5.0 or later, experts [streamed](#streaming), text and image input; generates on Sushi Cooler across all Apple Silicon GPUs, and `--ds41-mlx-engine` or the model's settings page go back to legacy MLX in `1.x` before MLX is cut in `2.0`)
+* [DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw](https://huggingface.co/beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw) (requires 64 GB+ and sushi 1.8.1 or later, every expert resident on 256 GB, [streamed](docs/dsv41-64gb-mac.md) with `--expert-cache-bias` on 64 and 96 GB, 13-20% faster decode from 1.7.4 on an M5 Ultra, 8-category Cooler KLD 0.0607 against the 1.75bpw pack's 0.1525 on the same fixture, text and image input; generates on Sushi Cooler)
+* [Hy4-Flash-Sushi-STQ-4bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-4bpw) (requires 96 GB+ and sushi 1.8.0 or later, up to a 1M context on 128 GB, KLD 0.0194, text and image input; Cooler-only, `sushi pull hy4-flash`)
+* [Hy4-Flash-Sushi-STQ-2.25bpw](https://huggingface.co/beamster/Hy4-Flash-Sushi-STQ-2.25bpw) (requires 64 GB+ and sushi 1.8.1 or later, resident on a 64 GB Mac with about 46 GB free, [streamed](#streaming) otherwise and on 48 GB, KLD 0.1022, text and image input; Cooler-only, `sushi pull hy4-flash:2.25bpw`)
 * [Qwen3.8-Flash-Next-Sushi-2bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-2bpw) (requires 48 GB+, or 32 GB [streamed](#streaming))
-* [Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw) (pack revision 2.0, requires 64 GB+ and sushi 1.5.1 or later)
+* [Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-STQ-2.75bpw) (pack revision 2.0, requires 64 GB+ and sushi 1.5.1 or later; generates on Sushi Cooler by default, `--qwen-mlx-engine` legacy MLX opt-out in `1.x`)
 * [Qwen3.8-Flash-Next-Sushi-4bpw](https://huggingface.co/beamster/Qwen3.8-Flash-Next-Sushi-4bpw) (requires 96 GB+, or 64 GB [streamed](#streaming))
 * [GLM-5.3-Flash-Sushi-2bpw](https://huggingface.co/beamster/GLM-5.3-Flash-Sushi-2bpw) (requires 96 GB+, text, image and video input)
 * [GLM-5.3-Flash-Sushi-2.4bpw](https://huggingface.co/beamster/GLM-5.3-Flash-Sushi-2.4bpw) (requires 128 GB, text, image and video input)
@@ -29,7 +29,7 @@ loads, but from 1.5.1 releases do not test, benchmark or tune it. 1.5.0 is the l
 <p align="center"><img src="docs/assets/kld-chart.png" alt="KLD vs size" width="100%"></p>
 
 * DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw, pack revision 2.0, scores KLD 0.1576 (top-1 agreement 89.13%) on the
-  eight-category reading, down from 0.1843 in revision 1.0 and below oQ2.5e's 0.1717 at 2.96 bits per weight
+  eight-category MLX reading (`75996eda`; 0.1525 on Cooler), down from 0.1843 in revision 1.0 and below oQ2.5e's 0.1717 at 2.96 bits per weight; DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw scores 0.0607 (93.72%) on Cooler
 * MiMo-V2.6-Flash-Sushi-2.3bpw scores KLD 0.0860 (top-1 agreement 91.95%)
 * GLM-5.3-Flash-Sushi-2.4bpw scores KLD 0.0742 (top-1 agreement 90.33%)
 * GLM-5.3-Flash-Sushi-2bpw scores KLD 0.1037 (top-1 agreement 88.18%)
@@ -66,6 +66,9 @@ The Qwen rows are at the default f32 GatedDeltaNet state; `--qwen-gdn 16` (bf16)
 | GLM-5.3-Flash-Sushi-2.4bpw | 89.8 | 94.1 | 95.2 | 97.5 | 102.0 |
 | MiMo-V2.6-Flash-Sushi-2.3bpw | 89.7 | 93.7 | 95.8 | 99.9 | 108.2 |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ‡ | 108.0 | 110.0 | 110.3 | 111.0 | 112.5 |
+| DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw ‡ | ~197 GB (resident; streamed below 256 GB) | · | · | · | +0.93 GB state |
+| Hy4-Flash-Sushi-STQ-2.25bpw § | ~44.5 GiB (`--no-vision --no-mtp`, ~46.2 GB free) | · | · | · | +9.4 GiB (10.1 GB) state |
+| Hy4-Flash-Sushi-STQ-4bpw § | ~81 GB (~74.68 GB experts) | · | · | · | +9.4 GiB (10.1 GB) state |
 
 A context fits when its number is below the GPU limit you set with `sudo sysctl iogpu.wired_limit_mb=<N>
 vm.global_user_wire_limit=<N × 1048576> vm.user_wire_limit=<N × 1048576>` (all three, always: [why](docs/usage-streaming.md#the-two-memory-numbers)). Max context is
@@ -81,13 +84,14 @@ the largest multiple of 8192 tokens that fits, at 8-bit / 4-bit KV, with 256 MiB
 | GLM-5.3-Flash-Sushi-2.4bpw | — | — | — | 1M / — |
 | MiMo-V2.6-Flash-Sushi-2.3bpw | — | — | — | 1M / 1M |
 | DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw ‡ | — | — | 1M / — | 1M / — |
+| DeepSeek-V4.1-Flash-1017-Sushi-STQ-2.7bpw ‡ | — | 64k+ (streamed) / — | 256k–1M (streamed) / — | 1M (streamed) / — |
 | Hy4-Flash-Sushi-STQ-2.25bpw § | 200k / — | 500k / — | · | · |
 | Hy4-Flash-Sushi-STQ-4bpw § | — | — | 500k / — | 1M / — |
 
 † At `--qwen-gdn 16` (bf16 GatedDeltaNet state), which the 32, 48 and 64 GB launch lines use. The f32 default gives
 less: 192k / 288k at 48 GB, and 968k / 1M (Sushi-2bpw) and 480k / 800k (Sushi-STQ-2.75bpw) at 64 GB.
 
-‡ DeepSeek-V4.1-Flash streams its routed experts from the SSD on 96 and 128 GB Macs. It runs 1M at `--ssd-budget-gb 108` on a 128 GB Mac with `sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000` and at `80` on a 96 GB Mac with `sudo sysctl iogpu.wired_limit_mb=93000 vm.global_user_wire_limit=97517568000 vm.user_wire_limit=97517568000` ([usage](docs/usage.md#deepseek-launch)). Always raise the two user-wire limits with the GPU limit: without them the system slows down and can become unresponsive.
+‡ DeepSeek-V4.1-Flash streams its routed experts from the SSD on 64, 96 and 128 GB Macs (`2.7bpw` loads resident on 256 GB Macs at up to 1M context). `1.75bpw` runs 1M by default on a 128 GB Mac (108 GiB weights-only default; pass `--memory-budget-gb <n[.d]>` to set a total RAM cap, or legacy weights-only `--ssd-budget-gb 108`) with `sudo sysctl iogpu.wired_limit_mb=125000 vm.global_user_wire_limit=131072000000 vm.user_wire_limit=131072000000` and on a 96 GB Mac (80 GiB weights-only default) with `sudo sysctl iogpu.wired_limit_mb=93000 vm.global_user_wire_limit=97517568000 vm.user_wire_limit=97517568000` ([usage](docs/usage.md#deepseek-launch)). Always raise the two user-wire limits with the GPU limit: without them the system slows down and can become unresponsive.
 
 On 64 GB and 96 GB Macs, DeepSeek-V4.1-Flash STQ 2.7bpw streams with `--expert-cache-bias`: see [Running DeepSeek-V4.1-Flash on 64 GB and 96 GB Macs](docs/dsv41-64gb-mac.md), a guide by [Samuel Reed (@STRML)](https://github.com/STRML), who also contributed the DeepSeek prefetch fixes in [PR #128](https://github.com/beamivalice/sushi/pull/128).
 
@@ -99,10 +103,11 @@ Its Engram tables stay on the SSD.
 
 ## Streaming
 
-A pack bigger than your Mac's GPU memory can still run: `--ssd-budget-gb N` keeps N GiB of the model on the GPU and
-reads the rest from the SSD as it runs, with the same answers and lower speed. Which pack to pick for your Mac, what
-the GPU limit is, how to size the budget and when streaming is worth it, with measured examples:
-[Choosing a pack and streaming](docs/usage-streaming.md).
+A pack bigger than your Mac's GPU memory can still run: `--memory-budget-gb N[.d]` keeps total RAM (resident weights,
+expert cache, streaming scratch, and planned serving/KV overhead) within `N` GiB and reads the rest from the SSD as it
+runs, with the same answers and lower speed (the older weights-only `--ssd-budget-gb` flag is deprecated and removed in
+Sushi 2.0). Which pack to pick for your Mac, what the GPU limit is, how to size the budget and when streaming is worth
+it, with measured examples: [Choosing a pack and streaming](docs/usage-streaming.md).
 
 ## Serve on your network
 

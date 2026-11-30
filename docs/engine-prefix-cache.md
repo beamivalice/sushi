@@ -14,20 +14,25 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 |---|---|
 | `src/prefix_cache.zig` | Hot prefix cache struct, public types, lifecycle, and method delegations (`--prefix-cache-mem`, `max_kv_tokens` eviction) |
 | `src/prefix_cache_index.zig`, `src/prefix_cache_evict.zig`, `src/prefix_cache_commit.zig` | Hot prefix cache focused modules: RAM lookup/restore (resetting target cache on failed spec clamp or `QsaHistoryGap`) & digests; takeover/checkout, trim math (skipping released checkpoints on all arms, strict reclaim progress) & eviction; commit, SSD spill/flush & checkpoint donors |
+| `src/scheduler/prefix_ops.zig` | Scheduler-level commit, SSD-only/Cooler `shrinkForCommit` guard (`hc.ram_enabled`), `finalizeSlotStateOnce`, and state release orchestration |
+| `src/ssm_cache.zig` | GDN/SSM checkpoint capture, RAM/disk checkpoint retention, and Qwen4 QSA history auxiliary helpers |
+| `src/live_points.zig` | Live restore-point tracking (`onDisk`, `markOnDisk`, `anyUnflushed`, `write`, `releaseOffGrid`, `flush`) shared by DeepSeek-V4.1 and Hy4-Flash |
 | `src/kv_disk_cache.zig` | SSD tier struct, public types, lifecycle, and method delegations (`--prefix-cache-disk`) |
 | `src/kv_disk_restore.zig`, `src/kv_disk_persist.zig`, `src/kv_disk_index.zig` | SSD tier focused modules: lookup & restore; commit/chunk/sidecar/ring/held persistence & donor linking; manifest/scan, poisoning & budget/GC/cut |
-| `src/safetensors.zig` | Native Zig safetensors header/tensor reader and writer directly to/from Cooler Metal buffers or MLX arrays |
+| `src/safetensors.zig` | Native Zig safetensors header/tensor reader and writer directly to/from Cooler Metal buffers (`arraysOn` primary) or legacy MLX arrays |
 | `src/prefix_policy.zig` | The cache's rules on positions, lengths and byte counts, host tier: the checkpoint drop index and `ThinPolicy`, `specAdoptPlan`, the ring mark positions, the shed simulation, the lookup's `BestMatch`, the eviction victim (`lruIndexExcluding`), the shared-return stop and the restore lien. [Policy and format](#policy-format) |
-| `src/disk_format.zig` | The SSD record's wire format, host tier: the safetensors header, `IndexEntry` and the `meta.json` manifest (render, version stamp, parse). [Policy and format](#policy-format) |
+| `src/disk_format.zig` | The SSD record's wire format, host tier (`META_VERSION_MAX = 12`): the safetensors header, `IndexEntry` and the `meta.json` manifest (render, version stamp, parse). [Policy and format](#policy-format) |
 | `src/disk_placement.zig` | The SSD tier's default budget (`resolveDiskBudget`), cache roots and model fingerprint, and the startup/usage lines |
 | `src/kv_disk_writer.zig` | Background CAS op writer thread (FIFO queue, byte permit, path fencing, allocation-free broken multi-part ticket tracking) |
 | `src/kv_disk_fs.zig` | Every file operation of the SSD tier on the content-addressed CAS layer ([file layer](#file-layer)) |
 | `src/prefix_vfs.zig`, `src/prefix_vfs_tensors.zig` | The content-addressed layer: blocks, packs, journal, snapshot; tensor files as row-group blocks decoded directly through `safetensors.zig` ([file layer](#file-layer)) |
 | `src/arch/prefix.zig` | The seam: dispatch over the arch's `prefix` module (restore target `State`, per-entry `Rows`, per-cache `CacheState`, the hooks below, the QSA-history `disk` section, the SSM-entry `aux` accelerators). The three files above name no arch. [Arch seam](#arch-seam) |
+| `src/cache_stats.zig` | Process-wide relaxed atomics for tier hits (`hot`/`ssd`/`held`), evictions, hot residency, and token cache counters |
 | `src/disk_write_stats.zig` | Cumulative write bytes by file kind, per tier and per process ([write counters](#write-counters)) |
-| `src/restore_dump.zig` | Prefix-cache restore diagnostics (`tests/diff_restore_dump.py`) |
+| `src/restore_dump.zig`, `src/restore_tape.zig` | Prefix-cache restore diagnostics (`tests/diff_restore_dump.py`) and deterministic JSONL restore/tier/gen tape (`SUSHI_RESTORE_TAPE`, `tests/diff_restore_tape.py`) |
 | `src/glm5/glm5_prefix.zig` | GLM restore points and the `HotPrefixCache` arms and tests that serve them: KDA checkpoints, MLA rows, their SSD layout ([GLM](glm5-prefix-cache.md#glm)) |
 | `src/dsv41/dsv41_prefix.zig` | DeepSeek-V4.1 restore points and the `HotPrefixCache` arms and tests that serve them: the whole request state as one checkpoint, both tiers ([DeepSeek](dsv41-arch.md#prefix-cache)) |
+| `src/hy4flash/hy4_prefix.zig` | Hy4-Flash restore points (`row_span = 8192`, `setDiskGrownSpec`), per-seat `Lives` / `rollbackLive`, `ramHoldsNoState`, and direct-to-`Rows` SSD restore (`[hy4-prefix]`) |
 | `src/qwen4/qwen4_prefix.zig` | Flash-Next: the QSA-history section of a hybrid SSD record (`qwen4_disk_qsa.zig`), the QSA / GDN-replay accelerators of an SSM entry, the in-checkpoint MTP head's adoption |
 | `src/mimo2/mimo2_prefix.zig` | MiMo: no state of its own; the sliding ring is a cache kind the hot cache and the SSD tier serve ([ring](#basics)) |
 
@@ -47,8 +52,7 @@ and golden strings (`zig build test-host`, no GPU, no lock).
   `encodeHeader` writes the 8-byte length and the header JSON in one buffer; `renderMeta` and `metaVersionFor` write the
   manifest and stamp the lowest version that describes the entry; `parseManifest` reads a manifest into scalars and
   borrowed lists, and `loadEntry` then checks files against it (a record whose `media` block names no boundary is
-  refused before any file is read). The golden strings in the file's tests are the manifest of a plain and of a fully
-  loaded (v11) entry; the SHA-256 pins of the three entry directories stay in `kv_disk_cache.zig`.
+  refused before any file is read). `META_VERSION_MAX = 12` (`disk_format.zig`): the golden strings in the file's tests pin a plain entry and a v11 entry (`full_manifest`), while v12 segment manifests (`spec.segs`, `qsa_history.segs`) are pinned separately; the SHA-256 pins of the three entry directories stay in `kv_disk_cache.zig`.
   `HEAD_MARKS_MAX` (the marks a head sidecar records) is the format's constant; the QSA code takes `QSA_HEAD_MARKS_MAX`
   from it, so the file imports no arch.
 - Entry walks in `HotPrefixCache` are bounded by the entries its memory holds and none grows with the context, so
@@ -68,19 +72,18 @@ and golden strings (`zig build test-host`, no GPU, no lock).
 The hot cache, the SSD tier and `ssm_cache.zig` name no arch. What is an arch's own is declared by its
 `src/<arch>/<arch>_prefix.zig` (the arch's `prefix` declaration) and reached through `src/arch/prefix.zig`, `inline else`
 over the enabled archs:
-- **`State`** (GLM: the request; DeepSeek: the model): `Recurrent.arch`. A lookup with one restores through the hooks
-  `rollbackLive` (DeepSeek only), `restoreDisk` (the SSD arm; null is a cold prefill, never the dense chunks),
+- **`State`** (GLM: the request; DeepSeek, Hy4-Flash: the model): `Recurrent.arch`. A lookup with one restores through the hooks
+  `rollbackLive` (DeepSeek-V4.1 and Hy4-Flash), `restoreDisk` (the SSD arm; null is a cold prefill, never the dense chunks),
   `restoreEntry` (the RAM arm; returns the position installed) and `handover` (the state is about to be replaced),
   and `reset`.
 - **`Rows`** (GLM's MLA rows): `Entry.rows` / `PendingDiskFlush.rows`, billed in `rows_bytes`. The commit hands each tier
   its own (`TierRows`), trims and shares them through the wrapper, and the SSD flush writes them with the arch's own
   layout (`persistRows`); `keepThrough` drops the checkpoints past the rows.
-- **`CacheState`**: `HotPrefixCache.arch.<arch>` (DeepSeek's live-state record).
+- **`CacheState`**: `HotPrefixCache.arch.<arch>` (DeepSeek's `dsv41_prefix.Lives` and Hy4-Flash's `hy4_prefix.Lives` live-state records).
 - **`arraysOn(config)`**: the stream a load's cached state lives on when it is not MLX's: a Sushi Cooler load's
   (`cooler_side.stream`), the engine's. The load sets it on the hot cache and the SSD tier as it arms them (`arrays_on`); from then it
-  outranks the stream a caller passes, and the tier's reads build directly on it via `safetensors.zig` and
-  `prefix_vfs_tensors.loadTensors` straight from verified CAS blocks into Cooler Metal buffers (or MLX arrays on MLX
-  loads), with zero `mlx_{load,save}_safetensors` calls.
+  outranks the stream a caller passes, and the tier's reads build directly on it via `safetensors.zig` (`makeArrayFilled`) and
+  `prefix_vfs_tensors.loadTensors` straight from verified CAS blocks into Cooler Metal buffers (primary Cooler path) or legacy MLX arrays (`mlx.newData`), with zero `mlx_{load,save}_safetensors` calls.
 - **`checkpointsRequired(config)`**: `shouldUse` is off without SSM checkpoints for an arch whose request state is one.
 - **`adoptSpecHead`**: the in-checkpoint MTP head's snapshot adopted by the model's own head (Flash-Next), with its log lines.
 - **`disk`** and **`aux`** (Flash-Next): the `qsa.safetensors` section of a hybrid record (`DiskTier.persistQsaHistory`
@@ -180,7 +183,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   `RING_DISK_MAX_PER_ENTRY` = 8 kept, thinned as in RAM, salvaged per file at scan; manifest v9, which an older reader
   drops; a media-bearing record stamps v10 for the same reason) ([mimo2-arch](mimo2-arch.md#sliding-layers-the-ring)).
 - **A tier can split a restore point's growing rows into one store per entry** (`DiskTier.setGrownSpec`, armed for
-  DeepSeek only; [dsv41-arch](dsv41-arch.md#prefix-cache)): every `span` tokens of rows go once into `g<n>.safetensors`
+  DeepSeek-V4.1 and Hy4-Flash via `setDiskGrownSpec` with `row_span = 8192`; [dsv41-arch](dsv41-arch.md#prefix-cache)): every `span` tokens of rows go once into `g<n>.safetensors`
   (append-only, never rewritten), and a point's `s<pos>.safetensors` holds its fixed arrays plus the rows past its last
   whole span, naming the segments it leans on in its `grown` metadata. A point written whole (no spec, or no growing
   array) keeps the layout every other arch reads. Retention and a thinned point never delete a segment; the store stays
@@ -287,7 +290,7 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   segment hashes below it, and has no point as high there. An heir keeps points only past where it diverged, so once
   the oldest record went, a client that changed an early image (the newest-24-images window) found no point below it
   and prefilled about 300k tokens cold.
-- **A Sushi Cooler commit holds the rows a request used, not its reservation**: the slot's cache (and the MTP head's history: its KV, and its pooled QSA bank by `qwen4MtpShrinkToRows` in the head's commit hook) is cut to its rows and settled before `handoffHistory` copies the trunk's pooled QSA banks and before the commit snapshots it (`KVCache.shrinkToRows`, from `scheduler.shrinkForCommit`), so the head's cuts never coexist with the trunk's QSA handoff copies; the peak is billed by `bills.commitTrimBytes`.
+- **A Sushi Cooler commit with RAM retention enabled holds the rows a request used, not its reservation**: when `hc.ram_enabled` is true (`prefix_ops.shrinkForCommit` in `src/scheduler/prefix_ops.zig` and `commitSlotIfApplicable` / `finalizeSlotStateOnce`), the slot's cache (and the MTP head's history: its KV via `head_kv.shrinkToRows`, and its pooled QSA bank by `qwen4MtpShrinkToRows` in the head's commit hook) is cut to its rows and settled before `handoffHistory` copies the trunk's pooled QSA banks and before the commit snapshots it (`KVCache.shrinkToRows`), so the head's cuts never coexist with the trunk's QSA handoff copies; the peak is billed by `bills.commitTrimBytes`. Under the default SSD-only setting (`!hc.ram_enabled`), `prefix_ops.shrinkForCommit` and the MTP head's `own_rows` shrink are skipped and commits slice `0..step` directly.
 - **QSA history handoff is all-or-nothing**: `attachQsaHistoryToLatestMode` checks `mlx_eval` and rolls back every pooled bank on the latest checkpoint on any copy or eval failure (preserving older checkpoints' history), and its best-effort callers (`qwen4_sched.handoffHistory`, cancelled-prefill salvage) settle the MLX error latch before committing history-less.
 - An oversized candidate is TRIMMED to the longest restorable prefix that fits (`trimLenForBudget`,
   `KVCacheSnapshot.trimmedCopy` is a REAL copy); a QSA trim bills the bank on the final retained checkpoint.
@@ -416,11 +419,8 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
 `--prefix-cache-mem off --prefix-cache-disk 10GB` (the default arrangement, with a sized budget) keeps reusable text
 prefixes on SSD without retaining idle KV snapshots in the RAM cache. The live request still needs KV memory, and queued disk writes can hold
 buffers temporarily. No reuse at all is `--prefix-cache-mem off --prefix-cache-disk off`.
-A served restore-point model whose RAM points hold no state (Hy4-Flash: `captureCheckpoint` keeps a point's state only
-for the SSD write-through, and a served load keeps no live record) restores only from the SSD tier and keeps no RAM
-prefix entries (`prefix_arch.ramHoldsNoState`); with the SSD tier off, the load says
-`[prefix-cache] <model> restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries`.
-DeepSeek's RAM points copy their state, so it reuses from RAM alone.
+A served restore-point model whose `HotPrefixCache.entries` hold no RAM snapshots (Hy4-Flash: `prefix_arch.ramHoldsNoState` returns `m.serves_requests`, so `captureCheckpoint` keeps a point's state only for the SSD write-through and keeps no `HotPrefixCache.entries` RAM snapshots; with the SSD tier off, the load logs
+`[prefix-cache] <model> restores a prompt only from the SSD tier, which is off: it keeps no RAM prefix entries`) still retains per-seat `Live` records in RAM (`hy4_prefix.Lives`, `record_point_cap = 8`, `Model.live_point_cap = 4`) to serve in-place continuation/rollback (`rollbackLive`), flushing off-grid points to SSD on seat handover/eviction (`flushLive`). DeepSeek's RAM points copy their state, so it reuses from RAM alone.
 With RAM and disk disabled, SSM checkpoint capture is disabled too. `/props` reports
 `settings.prefix_cache.ram_enabled=false` and `mem_bytes=0` when RAM retention is off.
 Context and prefill-chunk sizing also reserve zero idle-cache bytes in this mode, regardless
@@ -956,8 +956,8 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
 Cumulative bytes the SSD tier wrote to the filesystem, by file kind (`src/disk_write_stats.zig`): one `Stats` per tier
 (`/props` per model) chained into the process total (`/metrics`, `/metrics.json`; [server-http-apis](server-http-apis.md)).
 They count what the filesystem accepted, never what was submitted, and run from process start whatever turns `--metrics` on.
-`written` is the files' bytes, the same on either [file layer](#file-layer); `stored` is what the content-addressed layer
-added to its packs and journal to hold them (0 on plain files), so on that layer `stored` is what the SSD took.
+`written` is the files' bytes; `stored` is what the active content-addressed CAS VFS layer (`<root>/v/`, the sole SSD file layer)
+added to its packs and journal to hold them (`0` on plain files only historically/structurally), so `stored` is what the SSD took.
 
 | kind | counts | written by |
 |---|---|---|

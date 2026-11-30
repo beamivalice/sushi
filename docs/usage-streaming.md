@@ -9,10 +9,10 @@ at each context see [README, Memory](../README.md#memory).
 | Your Mac | Pick | Also possible |
 |---|---|---|
 | 32 GB | Qwen Sushi-2bpw, streamed | |
-| 48 GB | Qwen Sushi-2bpw | |
-| 64 GB | **Qwen Sushi-STQ-2.75bpw** | Qwen Sushi-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
-| 96 GB | Qwen Sushi-4bpw, GLM Sushi-2bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
-| 128 GB | any pack; GLM Sushi-2.4bpw and DeepSeek are the largest | |
+| 48 GB | Qwen Sushi-2bpw | Hy4 Sushi-STQ-2.25bpw, streamed |
+| 64 GB | **Qwen Sushi-STQ-2.75bpw**, Hy4 Sushi-STQ-2.25bpw | Qwen Sushi-4bpw, streamed: closer to the original model, about half the speed; DeepSeek Sushi-STQ-2.7bpw, streamed ([guide](dsv41-64gb-mac.md)) |
+| 96 GB | Qwen Sushi-4bpw, GLM Sushi-2bpw, Hy4 Sushi-STQ-4bpw, DeepSeek (streamed) | DeepSeek Sushi-STQ-2.7bpw with `--expert-cache-bias` ([guide](dsv41-64gb-mac.md)) |
+| 128 GB | any pack; Hy4 Sushi-STQ-4bpw, GLM Sushi-2.4bpw, and DeepSeek are the largest | |
 | 256 GB | **DeepSeek Sushi-STQ-2.7bpw**, every expert resident | DeepSeek Sushi-STQ-1.75bpw: smaller, lower quality |
 
 A pack that fits in memory is always the faster choice. Stream only when you want a pack that does not fit and you
@@ -69,7 +69,7 @@ When it does not, sushi refuses to load and prints the `sudo sysctl` command, al
 
 ## What streaming does
 
-The Qwen, GLM and DeepSeek models are mixture-of-experts models: each layer holds hundreds of "experts", and each
+The Qwen, GLM, DeepSeek and Hy4-Flash models are mixture-of-experts models: each layer holds hundreds of "experts", and each
 token uses only a few of them. Most of a pack's size is experts.
 
 With `--memory-budget-gb N[.d]` (e.g. `46` or `45.5`), sushi keeps the entire model load within N GiB of total RAM:
@@ -83,7 +83,7 @@ it from the SSD. The answers are byte-for-byte the same as with the whole pack i
   weights-only `--ssd-budget-gb` flag is deprecated and will be removed in Sushi 2.0.)
 - **A fast internal SSD matters.** Every cache miss is an SSD read; an external drive is slower.
 - **On Qwen and GLM, image input is off while streaming** (it would take room from the expert cache). Add `--vision` to
-  keep it: on Qwen Sushi-4bpw it costs 0.6 GB of the budget. DeepSeek keeps it on.
+  keep it: on Qwen Sushi-4bpw it costs 0.6 GB of the budget. DeepSeek and Hy4-Flash keep it on.
 - Streaming only reads from the SSD; it does not write to it.
 
 When a budget does not fit, sushi refuses the load and names the largest `--memory-budget-gb` that loads with the GPU
@@ -94,14 +94,14 @@ model, and set "Memory budget (GiB)" in its Settings. It applies at the next loa
 
 ## Example setups
 
-| Mac | Pack | `--ssd-budget-gb` | GPU limit (MB) | Context | Generation speed at 4k tokens |
+| Mac | Pack | Legacy `--ssd-budget-gb` (v1.5.1, weights-only) | GPU limit (MB) | Context | Generation speed at 4k tokens |
 |---|---|---:|---:|---|---|
 | 32 GB | Qwen Sushi-2bpw | 18 | 27,000 | 66k | about 20 tok/s ¹ |
 | 64 GB | Qwen Sushi-4bpw | 48 | 59,000 | what fits (auto) | 72 code / 74 prose ² |
 | 96 GB | DeepSeek Sushi-STQ-1.75bpw | 80 | 93,000 | 1M | 45 code / 45 prose ² |
 | 128 GB | DeepSeek Sushi-STQ-1.75bpw | 108 (or 96) | 125,000 | 1M | 77 code / 49 prose ² |
 
-- **`--ssd-budget-gb`**: GiB of GPU memory for the model's weights (see above).
+- **Legacy `--ssd-budget-gb`**: GiB of GPU memory for the model's weights only in these historical `1.5.1` setups (deprecated; use `--memory-budget-gb` for total RAM budgeting).
 - **GPU limit**: the value for `iogpu.wired_limit_mb`, in megabytes; set the two user-wire limits with it ([above](#the-two-memory-numbers)).
 - **Context**: the longest conversation, in tokens, that fits beside that budget.
 - ¹ measured on an M1 Max. ² measured on an M5 Max with sushi 1.5.1; an M4 or M5 Pro reads its SSD and computes more
@@ -131,7 +131,7 @@ Stream when:
 
 Do not stream when:
 - a pack you are happy with fits in memory: it is always faster;
-- you need image input at no extra cost (on Qwen and GLM, streaming turns it off unless you pass `--vision`);
+- you need image input at no extra cost (on Qwen and GLM, streaming turns it off unless you pass `--vision`; DeepSeek and Hy4-Flash keep it on);
 - the SSD is external or slow.
 
 How it works inside: [engine-expert-streaming](engine-expert-streaming.md).

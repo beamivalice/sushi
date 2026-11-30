@@ -9,8 +9,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related:
 [encoder](encoder.md), [engine-exl3-experts](engine-exl3-experts.md), [quality-kld](quality-kld.md),
 [qwen4-arch](qwen4-arch.md), [mimo2-arch](mimo2-arch.md).
 
-Readers in this repo: `src/expert_store.zig` and `src/exl3/pack.zig` (layout), `src/exl3/root.zig`
-(`expert_quant` parse), `src/exl3/codebook_tables.zig` (STQ tables), `src/exl3/expert_exl3.zig` (decode), `src/mimo2/mimo_source.zig` (`validateShardStamps`),
+Readers in this repo: `src/expert_store.zig`, `src/pack_index.zig` (`validateShardStamps`, `validateExl3Catalog`, `validateTileOrderCatalog`), `src/pack_stamp.zig` (pack revision), and `src/exl3/pack.zig` (layout), `src/exl3/root.zig`
+(`expert_quant` parse), `src/exl3/codebook_tables.zig` (STQ tables), `src/exl3/expert_exl3.zig` (decode), `src/mimo2/mimo_source.zig` (`validateShardStamps` delegation), `src/dsv41/dsv41_source.zig`, `src/qwen4/qwen4_load.zig`, `src/hy4flash/hy4_load.zig` / `hy4_census.zig` / `hy4_stq.zig`,
 `src/model_weights.zig` (weight loading).
 
 ## Routed-expert tensors
@@ -154,25 +154,26 @@ converter's per-expert global codebook scale is **folded into `suh`** — it is
 divided out there and never stored as a separate field, so the engine applies
 one scale vector per side and nothing else.
 
+<a id="rate-groups"></a>
 ### Rate groups (per-expert rates, uneven expert counts)
 
 A layer's routed experts may be split into **rate groups**: contiguous runs of experts, each group an ordinary
 stacked bank per projection with its own rate, read from its own trellis shape.
-- Names: `<prefix>.<gate|up|down>_proj.gN.<trellis|suh|svh>`, `N` from 0 with no gaps, at most 32 groups;
+- Names: `<prefix>.<gate|up|down>_proj.gN.<trellis|trellis_pm|suh|svh>`, `N` from 0 with no gaps, at most 32 groups;
   `<prefix>` is `language_model.model.layers.L.mlp.switch_mlp` (Qwen), `language_model.mtp.layers.0.mlp.switch_mlp`
-  (Qwen MTP) or `model.layers.L.mlp.switch_mlp` (MiMo). A layer without `.gN` names is one group, as before; a layer
+  (Qwen MTP), `model.layers.L.mlp.switch_mlp` (MiMo, DeepSeek-V4.1, Hy4-Flash), or `mtp.i.mlp.switch_mlp` (DSpark). A layer without `.gN` names is one group, as before; a layer
   never mixes the two.
-- Each group holds all nine tensors: U16 trellis `[E_g, in/16, out/16, n]`, F16 `suh` `[E_g, in]`, F16 `svh`
+- Each group holds all nine tensors: U16 trellis `[E_g, in/16, out/16, n]` (or `[E_g, OT/2, IT, 2, n]` `trellis_pm`), F16 `suh` `[E_g, in]`, F16 `svh`
   `[E_g, out]`. Gate, up and down may each have their own n.
-- The layer's expert count is the sum of its group sizes and must equal the router's rows; router rows (and MiMo's
+- The layer's expert count is the sum of its group sizes and must equal the router's rows; router rows (and MiMo's / Hy4's
   correction bias) follow the concatenated group order, so router index e is (group, local) by cumulative sizes.
   Pruned experts are simply absent. Top-k must fit the layer.
 - No new config field: `expert_quant.k` stays the ceiling every group's rate must fit under.
 - Refused by name: `Exl3GroupNameInvalid`, `Exl3GroupMissing`, `Exl3GroupGeometry`, `Exl3GroupDtype`,
   `Exl3MixedGroupLayout`, `Exl3TrellisGeometry` (a rate this build cannot decode), `Exl3RouterWidthMismatch`,
-  `Exl3TopKExceedsExperts`, `Exl3RaggedStreamingUnsupported` (SSD streaming of a rate-grouped layer is Flash-Next only,
+  `Exl3TopKExceedsExperts`, `Exl3RaggedStreamingUnsupported` (SSD streaming of a rate-grouped layer is supported on Flash-Next, DeepSeek-V4.1, and Hy4-Flash; pruned expert layers and other archs' rate groups require resident loading,
   [engine-expert-streaming](engine-expert-streaming.md#rate-groups)) and `Exl3RateGroupsUnsupported` (a GLM layer cannot
-  be grouped: Qwen and MiMo serve groups resident).
+  be grouped: Qwen, MiMo, DeepSeek-V4.1, and Hy4-Flash serve groups).
 - A group's rates are checked against the pack's codebook table like any bank (`Exl3CodebookTableRateMissing`).
 - The engine serves any group count with one decode dispatch per projection stage and each GEMM once per group at
   prefill ([engine-exl3-experts](engine-exl3-experts.md#rate-groups)): the decode cost is the rate mix, not the count.
@@ -311,10 +312,9 @@ A pack without `trunk_quant` is read exactly as before.
 <a id="hy4-stq"></a>
 ### Hy4-Flash STQ packs (`hy_v4_flash`)
 
-Written by `sushi convert exl3` ([encoder](encoder.md#hy4-flash)); the engine's reader is part 1w of the Hy4 plan and not built
-yet. Every tensor keeps the release's own name unless a line below renames it.
+Written by `sushi convert exl3` ([encoder](encoder.md#hy4-flash)) and loaded by `src/hy4flash/hy4_load.zig`, `hy4_census.zig`, `hy4_stq.zig`, `hy4_model.zig`, and `hy4_vision.zig`. Every tensor keeps the release's own name unless a line below renames it.
 - **Routed experts**, `model-layer-LL.safetensors` per MoE layer: rate groups under the routed nesting,
-  `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis,suh,svh}`, `expert_quant` an STQ PAIR1 block
+  `model.layers.{L}.mlp.switch_mlp.{gate,up,down}_proj.gN.{trellis_pm,suh,svh}` (pair-major `[E_g, OT/2, IT, 2, n]`; `hy4_census.zig` refuses pack-order `.trellis`), `expert_quant` an STQ PAIR1 block
   (`pair1-w16-v1`, window 16). The fused `mlp.experts.gate_up_proj` `[E, 2I, L]` is split: gate is rows `0..I`, up rows
   `I..2I`, each a bank `[E_g, L/16, I/16, n]` (in = the 1,536-wide latent `L`, out = `I`); down is `[E_g, I/16, L/16, n]`. The
   fused source names are not in the pack. The router's `mlp.gate.weight` and `mlp.gate.e_score_correction_bias` rows follow group
@@ -346,8 +346,7 @@ yet. Every tensor keeps the release's own name unless a line below renames it.
 - **`config.json`**: the release's config plus top-level `expert_quant`, `trunk_quant` and, with a drafter, `drafter_quant`
   (the same SPEC1 block at the drafter's `k`; each naming its `hessian`),
   `engram_tables`, `synthetic` (true for a `--synthetic-codes` pack, whose codes are random: the format is real, the weights
-  are not) and `pack_revision` (`{"id": "synthetic-<12 hex>"` or `"identity-<12 hex>", "unstamped": [the clones]}`). A loader that reads `"synthetic": true` says so in a log line
-  (part 1w).
+  are not) and `pack_revision` (`{"id": "synthetic-<12 hex>"` or `"identity-<12 hex>", "unstamped": [the clones]}`). `hy4_model.zig` logs a warning when reading `"synthetic": true`.
 
 <a id="hy4-vision-affine8"></a>
 #### Hy4-Flash vision tower at affine 8
@@ -455,7 +454,7 @@ A stored-affine trunk shard stamps `format: affine` with its `bits` and
 `group_size`, and carries no `k`, `codebook` or `window`, so the load check
 below has nothing to compare on it.
 
-**Load (`mimo_source.validateShardStamps`, the MiMo loader only — Flash-Next packs are not stamp-checked today).**
+**Load (`pack_index.validateShardStamps`, called via `mimo_source.validateShardStamps` and `pack_index.validateExl3Catalog` for `PackLayout.stamped` architectures `mimo_v2` and `glm5_next`; `pack_index.validateTileOrderCatalog` runs for all `.exl3_k4` packs, while `qwen4_exp`, `hy_v4_flash`, and `deepseek_v41` validate tile order/census/revision instead of legacy EXL3 shard stamps).**
 Before any bytes are uploaded, a stamped shard's `codebook`, `window` and `k` are checked against `expert_quant`.
 A disagreement is `Exl3ShardStampMismatch` — a named refusal, never garbage
 weights. An **unstamped** shard is legacy and is admitted. `k` is compared as
