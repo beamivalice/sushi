@@ -163,7 +163,8 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   A cell that names a tick unit builds it and checks it (`tickClass`): a request joins another's unit by the scheduler's rule (DeepSeek's drafting request rides the joined rows from three slots), so a request meant to tick alone is made unjoinable, not left to a slot count.
   Its no-late-kernel tests prove their property only on a fresh pipeline cache, which is the process's: they run alone.
 - **A pipeline compiled after a load's seal fails the test that made it**, by its name, whatever the test checks
-  (`route.leftByTest`; [engine-own-forward](engine-own-forward.md#dry-makes)). A light load (`test_skip_warm`) is
+  (`route.leftByTest`, infallible so a full report buffer still clears every leaked flag;
+  [engine-own-forward](engine-own-forward.md#dry-makes)). A light load (`test_skip_warm`) is
   exempt by its own flag while it lives; a test that means to compile late says `mlx.engine.allowLatePipelines(why)`.
 - **A bill test pins every probed arm its bill reads** (`qsaScoreFusedOffGuard` and its kin): a kernel trial runs once a
   process, so an unpinned bill reads whatever arm an earlier test's forward tried.

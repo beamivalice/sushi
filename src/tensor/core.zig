@@ -2773,11 +2773,34 @@ pub const late_names = struct {
         len += line.len + 1;
     }
 
-    pub fn text() []const u8 {
+    pub const Snapshot = struct {
+        buf: [16384]u8,
+        len: usize,
+
+        pub fn slice(self: *const Snapshot) []const u8 {
+            return self.buf[0..self.len];
+        }
+
+        pub fn format(self: Snapshot, w: *std.Io.Writer) std.Io.Writer.Error!void {
+            try w.writeAll(self.buf[0..self.len]);
+        }
+    };
+
+    /// Copies up to `out.len` bytes of the recorded late pipeline names into `out` while holding `late_mu`.
+    pub fn copy(out: []u8) []const u8 {
         if (comptime !builtin.is_test) return "";
         _ = std.c.pthread_mutex_lock(&late_mu);
         defer _ = std.c.pthread_mutex_unlock(&late_mu);
-        return buf[0..len];
+        const n = @min(len, out.len);
+        @memcpy(out[0..n], buf[0..n]);
+        return out[0..n];
+    }
+
+    /// An owned value copy of the recorded late pipeline names snapshotted while holding `late_mu`.
+    pub fn snapshot() Snapshot {
+        var out: Snapshot = .{ .buf = undefined, .len = 0 };
+        out.len = copy(&out.buf).len;
+        return out;
     }
 
     pub fn clear() void {

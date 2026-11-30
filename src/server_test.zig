@@ -425,7 +425,7 @@ const SharedServer = struct {
 
     fn sharedClose(w: *std.Io.Writer) bool {
         stop();
-        return mlx.engine.leftByTest(w, 0, 0) catch true;
+        return mlx.engine.leftByTest(w, 0, 0);
     }
 };
 

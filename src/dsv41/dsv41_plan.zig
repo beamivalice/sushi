@@ -4,6 +4,7 @@
 //! through `core.beginNarrow` / `core.beginWide`.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const mlx_pages = @import("../mlx_pages.zig");
 const core = @import("../tensor/core.zig");
 const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
@@ -155,10 +156,52 @@ pub fn dryState(m: *Model, n: usize, reach: usize) !void {
     try store_mod.reserveState(st, &m.cfg, m.act, m.dspark != null, m.onEngine(), reach, dsv41_model.stateStream(m));
     st.n = n;
     try dryPend(m, st, n);
-    if (m.hash != null) {
-        try st.hist.resize(m.gpa, n);
+    if (m.hash) |hs| {
+        const keep = @min(n, @as(usize, hs.max_ngram));
+        try st.hist.resize(m.gpa, keep);
         @memset(st.hist.items, 0);
     }
+}
+
+/// Seeds `st` and its open `st.verify` snapshot directly from dry fixed owners after `rows` verify tokens starting
+/// at `st.n`, avoiding a full 40-layer forward inside `recordOnePass`'s setup pass.
+fn seedDryVerify(m: *const Model, st: *dsv41_model.State, rows: usize) !void {
+    const s = dsv41_model.stateStream(m);
+    const c = &m.cfg;
+    const n0 = st.n;
+    const end = n0 + rows;
+    if (st.verify) |*v| {
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
+        for (st.layers, 0..) |_, li| {
+            const ly = &m.layers[li];
+            const r = ly.ratio;
+            if (ly.comp == null or r <= 1) continue;
+            const total = (n0 % r) + rows;
+            if (v.pend_kv[li].ctx != null) _ = mlx.mlx_array_free(v.pend_kv[li]);
+            if (v.pend_gate[li].ctx != null) _ = mlx.mlx_array_free(v.pend_gate[li]);
+            v.pend_kv[li] = .{ .ctx = null };
+            v.pend_gate[li] = .{ .ctx = null };
+            if (st.verify_pend_kv[li] == null) {
+                st.verify_pend_kv[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+            }
+            if (st.verify_pend_gate[li] == null) {
+                st.verify_pend_gate[li] = (try mlx_pages.ringBuffer(&.{ @intCast(r - 1 + cfg_mod.ring_slack), @intCast(c.head_dim) }, .float32, s)).array;
+            }
+            v.pend_kv[li] = try store_mod.headRows(st.verify_pend_kv[li].?, total, s);
+            v.pend_gate[li] = try store_mod.headRows(st.verify_pend_gate[li].?, total, s);
+        }
+        if (st.ds.len > 0) {
+            if (v.mh.ctx != null) _ = mlx.mlx_array_free(v.mh);
+            v.mh = .{ .ctx = null };
+            if (st.verify_mh == null) {
+                st.verify_mh = (try mlx_pages.ringBuffer(&.{ @intCast(cfg_mod.ring_slack), @intCast(c.dspark.n_targets * c.dim) }, m.act, s)).array;
+            }
+            v.mh = try store_mod.headRows(st.verify_mh.?, rows, s);
+        }
+    }
+    st.n = end;
+    try dryPend(m, st, end);
 }
 
 fn ensureSpecFixed(m: *Model) !void {
@@ -189,6 +232,9 @@ fn freeJoinedViewsAndFree(joined: mlx.mlx_array, reqs: []dsv41_model.Request, se
         start += sg.ids.len;
     }
 }
+
+/// Tests: transient tensor frees (`prep_rec.deaths`) recorded during `recordOnePass`'s setup pass.
+pub var last_prep_deaths_for_test: u32 = 0;
 
 pub fn recordPasses(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fill: core.Fill, ids_kind: Ids) !Passes {
     var driver: plan.Driver = .{ .gpa = gpa };
@@ -281,8 +327,9 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
             .forward, .wide, .draft => try dryState(m, probe.n, reach),
             .finish_verify => {
                 try dryState(m, probe.n, reach);
-                const vlg = try dsv41_model.verify(m, ids_buf[0..probe.rows]);
-                _ = mlx.mlx_array_free(vlg);
+                const st = try dsv41_model.ensureState(m);
+                if (probe.rows > 1) try dsv41_model.beginVerifyState(m, st, probe.rows);
+                try seedDryVerify(m, st, probe.rows);
             },
             .joined, .draft_batch, .finish_verify_joined => {
                 for (0..probe.groups.len) |i| {
@@ -302,15 +349,13 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
                         if (w > 1) try dsv41_model.beginVerifyReq(m, &reqs[i], w);
                         accepteds_buf[i] = if (i < probe.accepteds.len) probe.accepteds[i] else 0;
                     }
-                }
-                if (probe.phase == .finish_verify_joined) {
-                    const armed = m.arm(.rows);
-                    defer armed.end();
-                    const jlg = try dsv41_model.extendRows(m, segs[0..probe.groups.len]);
-                    try freeJoinedViewsAndFree(jlg, reqs[0..probe.groups.len], segs[0..probe.groups.len], m);
+                    if (probe.phase == .finish_verify_joined) {
+                        try seedDryVerify(m, &reqs[i].state.?, w);
+                    }
                 }
             },
         }
+        if (comptime @import("builtin").is_test) last_prep_deaths_for_test = prep_rec.deaths;
     }
 
     var rec = plan.Recorder.begin(gpa);

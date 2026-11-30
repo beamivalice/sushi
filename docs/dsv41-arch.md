@@ -780,6 +780,10 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
     both depths and at a window not yet full. The load logs it: `[dsv41-plan] grouped DSpark warm: N pipelines from
     M dry executions in T ms`. It replaced a hand-written warm of one two-request verify, which left the first
     served grouped tick to compile inside a request.
+  - **Dry probes do no SSD Engram prefetch, cap `st.hist` to `max_ngram`, and seed verify finish state directly**
+    (`prefetchEngram`/`prefetchJoinedEngram`/`aheadEngram` return early in `.dry`, `dryState` sizes `st.hist` to
+    `@min(n, max_ngram)`, and `seedDryVerify` binds `v.pend_*`/`v.mh` from dry fixed owners instead of running a
+    full trunk forward in `prep_rec`).
   - Guards: `a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing
     in them`; `three DeepSeek DSpark requests decoding at once` (tokens equal solo's, every tick on the plans);
     `dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits` (every

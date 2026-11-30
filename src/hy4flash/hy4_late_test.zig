@@ -94,7 +94,7 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span and
             };
         }
     }
-    errdefer if (first_tail) |ft| std.debug.print("hy4 late: from layer {d}, span {d}, tail {d} on, a chunk's last span compiled:\n{s}", .{ ft.layer, ft.span, ft.tail, mlx.engine.late_names.text() });
+    errdefer if (first_tail) |ft| std.debug.print("hy4 late: from layer {d}, span {d}, tail {d} on, a chunk's last span compiled:\n{f}", .{ ft.layer, ft.span, ft.tail, mlx.engine.late_names.snapshot() });
 
     const v = cooler.config.hy4flash.?.vision.?;
     const merge = v.merge;
@@ -128,7 +128,7 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span and
         got.deinit(a);
         if (first_grid == null and mlx.engine.latePipelines() != late) first_grid = g;
     }
-    errdefer if (first_grid) |fg| std.debug.print("hy4 late: from the grid of {d} x {d} merge cells on, an image request compiled:\n{s}", .{ fg[0], fg[1], mlx.engine.late_names.text() });
+    errdefer if (first_grid) |fg| std.debug.print("hy4 late: from the grid of {d} x {d} merge cells on, an image request compiled:\n{f}", .{ fg[0], fg[1], mlx.engine.late_names.snapshot() });
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 
@@ -180,7 +180,7 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span, an
             }
         };
     }
-    errdefer if (first_tail) |ft| std.debug.print("hy4 late: from span {d}, tail {d} on, a chunk's last span compiled:\n{s}", .{ ft.span, ft.tail, mlx.engine.late_names.text() });
+    errdefer if (first_tail) |ft| std.debug.print("hy4 late: from span {d}, tail {d} on, a chunk's last span compiled:\n{f}", .{ ft.span, ft.tail, mlx.engine.late_names.snapshot() });
 
     // 2. Spliced image prompts across 3 boundary grids.
     const dim: usize = cooler.config.hidden_size;
@@ -208,7 +208,7 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span, an
         got.deinit(a);
         if (first_grid == null and mlx.engine.latePipelines() != late) first_grid = g;
     }
-    errdefer if (first_grid) |fg| std.debug.print("hy4 late: from the grid of {d} x {d} merge cells on, an image prompt compiled:\n{s}", .{ fg[0], fg[1], mlx.engine.late_names.text() });
+    errdefer if (first_grid) |fg| std.debug.print("hy4 late: from the grid of {d} x {d} merge cells on, an image prompt compiled:\n{f}", .{ fg[0], fg[1], mlx.engine.late_names.snapshot() });
 
     // 3. 2..8-row verify blocks after prefill.
     var first_verify: ?struct { pre: usize, block: usize } = null;
@@ -231,7 +231,7 @@ test "hy4 late: after a Cooler load's served warm, a chunk's short last span, an
             }
         }
     }
-    errdefer if (first_verify) |fv| std.debug.print("hy4 late: from pre={d}, block={d} on, a verify compiled:\n{s}", .{ fv.pre, fv.block, mlx.engine.late_names.text() });
+    errdefer if (first_verify) |fv| std.debug.print("hy4 late: from pre={d}, block={d} on, a verify compiled:\n{f}", .{ fv.pre, fv.block, mlx.engine.late_names.snapshot() });
 
     // 4. Joined ticks narrowing across every joined width (moved from hy4_request_test).
     const rows = @import("hy4_plan.zig").joinedRows(&cooler.config);

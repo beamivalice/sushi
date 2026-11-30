@@ -874,7 +874,7 @@ fn towerAfterWarm(quantized: bool) !void {
         try mlx.check(mlx.mlx_array_eval(rows));
         if (first == null and mlx.engine.latePipelines() != late) first = g;
     }
-    errdefer std.debug.print("hy4 vision: from the grid of {d} x {d} patches on, an encode compiled:\n{s}", .{ first.?[0], first.?[1], mlx.engine.late_names.text() });
+    errdefer std.debug.print("hy4 vision: from the grid of {d} x {d} patches on, an encode compiled:\n{f}", .{ first.?[0], first.?[1], mlx.engine.late_names.snapshot() });
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 

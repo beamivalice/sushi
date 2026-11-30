@@ -6134,6 +6134,7 @@ const JoinedRows = struct {
 /// Starts a background `engram.Prefetch` on `m.engram_pool` for all joined rows before layer 0 whenever any joined
 /// Engram row misses `RowCache`, hiding SSD reads behind layer 0 (for layer 1) and layers 0..13 (for layer 14).
 fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
+    if (plan_api.session.mode == .dry) return;
     const hs = &(m.hash orelse return);
     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
         m.tap != null or m.profile != null or total_rows == 0 or total_rows > NARROW_ROWS) return;
@@ -6430,6 +6431,7 @@ fn reportEngramWait(m: *Model, L: usize) void {
 /// A chunk's Engram rows start reading now, one grid of one span per table, so each table's reads hide behind the
 /// layers before it (a decode token's: layer 0 for layer 1, layers 0-13 for layer 14).
 fn prefetchEngram(m: *Model, p: *Pass) !void {
+    if (plan_api.session.mode == .dry) return;
     const carried = m.engram_ahead;
     m.engram_ahead = null;
     var adopted = false;
@@ -6475,6 +6477,7 @@ fn prefetchEngram(m: *Model, p: *Pass) !void {
 /// arrive while its layers run and the SSD is not shared. Host memory: one chunk's rows, 264 B for each of the
 /// 24 row ids of 2 tables a token. A failure leaves the next pass to read its own.
 fn aheadEngram(m: *Model, p: *Pass) !void {
+    if (plan_api.session.mode == .dry) return;
     if (p.ahead_started or p.ahead.len == 0) return;
     p.ahead_started = true;
     const hs = &(m.hash orelse return);
@@ -7046,13 +7049,18 @@ fn initVerify(gpa: std.mem.Allocator, st: *const State, nl: usize, rows: usize) 
     };
 }
 
-/// Opens a verify snapshot on `req`'s state before a grouped multi-row `extendRows` (no-op when `rows == 1`).
-pub fn beginVerifyReq(m: *Model, req: *Request, rows: usize) !void {
-    const st = &(req.state orelse return error.Dsv41NoLiveState);
+/// Opens a verify snapshot on `st` before a multi-row verify forward (no-op when `rows <= 1`).
+pub fn beginVerifyState(m: *Model, st: *State, rows: usize) !void {
     if (st.verify != null) return error.Dsv41VerifyOpen;
     if (rows <= 1) return;
     if (rows > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + rows - 1)) return error.Dsv41VerifyTooWide;
     st.verify = try initVerify(m.gpa, st, m.cfg.layers, rows);
+}
+
+/// Opens a verify snapshot on `req`'s state before a grouped multi-row `extendRows` (no-op when `rows == 1`).
+pub fn beginVerifyReq(m: *Model, req: *Request, rows: usize) !void {
+    const st = &(req.state orelse return error.Dsv41NoLiveState);
+    return beginVerifyState(m, st, rows);
 }
 
 /// Aborts an open verify snapshot on `req` (on error before `finishVerifyJoined`).
@@ -7306,8 +7314,7 @@ pub fn verify(m: *Model, ids: []const u32) !A {
     defer armed.end();
     armed.lazyHead(true);
     if (ids.len == 1) return extend(m, ids, .all);
-    if (ids.len > cfg_mod.ring_slack or (st.layers.len > 0 and st.layers[0].win.cap < m.cfg.window + ids.len - 1)) return error.Dsv41VerifyTooWide;
-    st.verify = try initVerify(m.gpa, st, m.cfg.layers, ids.len);
+    try beginVerifyState(m, st, ids.len);
     errdefer st.dropVerify();
     return extend(m, ids, .all);
 }

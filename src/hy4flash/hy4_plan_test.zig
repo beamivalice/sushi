@@ -2281,3 +2281,39 @@ test "hy4 plan: streamed STQ wide and narrow forwards reclaim host ring per laye
         }
     }
 }
+
+test "hy4 plan: dry probes perform zero disk Engram shard reads and zero prefetches across forward, joined, and wide phases (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const engram = @import("../engram.zig");
+    const h = try hy4_held.acquire(.stq_openLight);
+    const ld = h.ld;
+    const turn = hy4_contract.openTurn(ld.h, &ld.config);
+    defer turn.end();
+    defer @import("../arch/sched.zig").endRequest(&ld.config);
+
+    const m = ld.xfm.arch_state.hy4flash.model.?;
+    var reads = std.atomic.Value(u64).init(0);
+    var tables: usize = 0;
+    for (m.engram_store) |*e| if (e.disk) |*d| {
+        d.rows_read = &reads;
+        tables += 1;
+    };
+    defer for (m.engram_store) |*e| if (e.disk) |*d| {
+        d.rows_read = null;
+    };
+    try testing.expect(tables > 0);
+
+    const starts0 = engram.Prefetch.starts_for_test.load(.monotonic);
+    const kv = m.req().kv;
+    const reach: usize = 64;
+
+    var p_fwd = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 1, .readout = .last, .keep_hidden = false, .kv = kv, .n = 4, .phase = .forward }, reach);
+    defer p_fwd.deinit();
+    var p_joined = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 2, .readout = .last, .keep_hidden = false, .kv = kv, .n = 4, .phase = .joined }, reach);
+    defer p_joined.deinit();
+    var p_wide = try hy4_plan.recordChecked(m, testing.allocator, .{ .rows = 24, .readout = .last, .keep_hidden = false, .kv = kv, .n = 0, .phase = .wide }, reach);
+    defer p_wide.deinit();
+
+    try testing.expectEqual(@as(u64, 0), engram.Prefetch.starts_for_test.load(.monotonic) - starts0);
+    try testing.expectEqual(@as(u64, 0), reads.load(.monotonic));
+}

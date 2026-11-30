@@ -678,3 +678,299 @@ test "dsv41 plan: cached plan envelope matches cold probe bit-for-bit and runs f
         try testing.expectEqualSlices(f32, cold_logits, try evalSlice(lg));
     }
 }
+
+/// Reference `.finish_verify_joined` trace whose prep runs a full `extendRows` forward, used to pin exact trace
+/// and narrow-envelope parity against `dsv41_plan.recordPasses`'s direct dry verify seeding.
+fn recordFinishVerifyJoinedViaExtendRows(
+    m: *dsv41_model.Model,
+    gpa: std.mem.Allocator,
+    groups: []const u32,
+    accepteds: []const usize,
+    n: usize,
+    reach: usize,
+) !@import("../tensor/plan/plan_trace.zig").Trace {
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const cfg_mod = @import("dsv41_config.zig");
+    const store_mod = @import("dsv41_store.zig");
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const serves_was = m.serves_rows;
+    defer m.serves_rows = serves_was;
+    m.serves_rows = true;
+
+    const held_logits = m.logits_fixed;
+    const held_turn = m.logits_turn;
+    const held_ids = m.ids_fixed;
+    const held_pf = m.pass_fixed;
+    m.logits_fixed = .{ null, null };
+    m.ids_fixed = null;
+    m.pass_fixed = null;
+    defer {
+        m.freeLogitsBlocks();
+        if (m.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+        m.freePassFixed();
+        m.logits_fixed = held_logits;
+        m.logits_turn = held_turn;
+        m.ids_fixed = held_ids;
+        m.pass_fixed = held_pf;
+    }
+
+    var reqs: [16]dsv41_model.Request = undefined;
+    var req_made: usize = 0;
+    defer for (reqs[0..req_made]) |*r| {
+        r.model = null;
+        r.deinit();
+    };
+    var seg_ids: [16][cfg_mod.ring_slack]u32 = @splat(@splat(0));
+    var segs: [16]dsv41_model.Seg = undefined;
+    var rptrs: [16]*dsv41_model.Request = undefined;
+
+    dsv41_model.resetState(m);
+    defer dsv41_model.resetState(m);
+
+    {
+        var prep_rec = plan.Recorder.begin(gpa);
+        defer prep_rec.deinit();
+        var prep_driver: plan.Driver = .{ .gpa = gpa };
+        defer prep_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
+        defer core.endRecording() catch {};
+
+        try m.makeLogitsBlocks();
+        try m.makeIdsBlock();
+        for (groups, 0..) |w, i| {
+            reqs[i] = try dsv41_model.Request.init(gpa, 0);
+            req_made = i + 1;
+            const gl = dsv41_model.lend(m, &reqs[i]);
+            defer gl.end();
+            try dsv41_plan.dryState(m, n, reach);
+            try m.makeRequestLogits(&reqs[i]);
+            rptrs[i] = &reqs[i];
+            segs[i] = .{ .request = &reqs[i], .ids = seg_ids[i][0..w] };
+            if (w > 1) try dsv41_model.beginVerifyReq(m, &reqs[i], w);
+        }
+        const armed = m.arm(.rows);
+        defer armed.end();
+        const jlg = try dsv41_model.extendRows(m, segs[0..groups.len]);
+        defer _ = mlx.mlx_array_free(jlg);
+        const s = dsv41_model.stateStream(m);
+        var start: usize = 0;
+        for (segs[0..groups.len], 0..) |sg, i| {
+            const v = try store_mod.writeGroupBlock(&reqs[i].logits_fixed, &reqs[i].logits_turn, jlg, @intCast(start), @intCast(start + sg.ids.len), m.logits_rows, s);
+            _ = mlx.mlx_array_free(v);
+            start += sg.ids.len;
+        }
+    }
+
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+        defer core.endRecording() catch {};
+        try dsv41_model.finishVerifyJoined(m, rptrs[0..groups.len], accepteds);
+    }
+    return rec.end();
+}
+
+/// Reference `.finish_verify` trace whose prep runs a full `verify` forward.
+fn recordFinishVerifyViaVerify(
+    m: *dsv41_model.Model,
+    gpa: std.mem.Allocator,
+    rows: usize,
+    keep: usize,
+    n: usize,
+    reach: usize,
+) !@import("../tensor/plan/plan_trace.zig").Trace {
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const cfg_mod = @import("dsv41_config.zig");
+    const own = dsv41_model.ownBegin(m);
+    defer dsv41_model.ownEnd(m, own);
+    const lent = dsv41_model.lendOwn(m);
+    defer lent.end();
+
+    const held_logits = m.logits_fixed;
+    const held_turn = m.logits_turn;
+    const held_ids = m.ids_fixed;
+    const held_pf = m.pass_fixed;
+    m.logits_fixed = .{ null, null };
+    m.ids_fixed = null;
+    m.pass_fixed = null;
+    defer {
+        m.freeLogitsBlocks();
+        if (m.ids_fixed) |a| _ = mlx.mlx_array_free(a);
+        m.freePassFixed();
+        m.logits_fixed = held_logits;
+        m.logits_turn = held_turn;
+        m.ids_fixed = held_ids;
+        m.pass_fixed = held_pf;
+    }
+
+    var ids: [cfg_mod.ring_slack]u32 = @splat(0);
+    dsv41_model.resetState(m);
+    defer dsv41_model.resetState(m);
+
+    {
+        var prep_rec = plan.Recorder.begin(gpa);
+        defer prep_rec.deinit();
+        var prep_driver: plan.Driver = .{ .gpa = gpa };
+        defer prep_driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &prep_driver } }, &prep_rec);
+        defer core.endRecording() catch {};
+
+        try m.makeLogitsBlocks();
+        try m.makeIdsBlock();
+        try dsv41_plan.dryState(m, n, reach);
+        const vlg = try dsv41_model.verify(m, ids[0..rows]);
+        _ = mlx.mlx_array_free(vlg);
+    }
+
+    var rec = plan.Recorder.begin(gpa);
+    defer rec.deinit();
+    var driver: plan.Driver = .{ .gpa = gpa };
+    defer driver.deinit();
+    {
+        try core.beginRecording(.{ .dry = .{ .driver = &driver, .fill = .zeros } }, &rec);
+        defer core.endRecording() catch {};
+        try dsv41_model.finishVerify(m, keep - 1);
+    }
+    return rec.end();
+}
+
+test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, cap dryState hist to max_ngram, and seed finish_verify without running extendRows (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!exl3.kernels.gemmNaxOn()) return error.SkipZigTest;
+    const engram = @import("../engram.zig");
+    const plan = @import("../tensor/plan/plan_api.zig");
+    const plan_trace = @import("../tensor/plan/plan_trace.zig");
+
+    var pack = try Packed.open("DSV41_STQ_TINY", true);
+    defer pack.deinit();
+    const m = pack.mdl;
+    if (m.engrams.len == 0 or m.hash == null or m.dspark == null) return error.SkipZigTest;
+    const reach: usize = @min(@as(usize, m.cfg.max_pos), 128);
+
+    // 1. Dry probes with uncached Engram tables must start 0 engram.Prefetch jobs and 0 shard reads.
+    {
+        const ahead_was = m.decode_engram_ahead;
+        defer m.decode_engram_ahead = ahead_was;
+        m.decode_engram_ahead = true;
+
+        var saved_caches: [engram.max_modules]?*engram.RowCache = @splat(null);
+        var reads = std.atomic.Value(u64).init(0);
+        for (m.engrams, 0..) |*e, i| {
+            saved_caches[i] = e.table.cache;
+            e.table.cache = null;
+            e.table.rows_read = &reads;
+        }
+        defer for (m.engrams, 0..) |*e, i| {
+            e.table.cache = saved_caches[i];
+            e.table.rows_read = null;
+        };
+
+        const starts0 = engram.Prefetch.starts_for_test.load(.monotonic);
+        var p_fwd1 = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .forward, .rows = 1, .n = 8, .want = .last, .route_spec = m.route_spec }, reach, .zeros, .zeros);
+        defer p_fwd1.deinit();
+        var p_fwd4 = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .forward, .rows = 4, .n = 8, .want = .last, .route_spec = m.route_spec }, reach, .zeros, .zeros);
+        defer p_fwd4.deinit();
+        const jgroups = [_]u32{ 3, 2 };
+        const jns = [_]usize{ 8, 8 };
+        var p_joined = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .joined, .rows = 5, .groups = &jgroups, .ns = &jns, .lazy_head = m.lazy_head, .route_spec = m.route_spec }, reach, .zeros, .zeros);
+        defer p_joined.deinit();
+        var p_wide = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .wide, .rows = 24, .n = 0, .want = .last, .route_spec = false }, reach, .zeros, .zeros);
+        defer p_wide.deinit();
+
+        try testing.expectEqual(@as(u64, 0), engram.Prefetch.starts_for_test.load(.monotonic) - starts0);
+        try testing.expectEqual(@as(u64, 0), reads.load(.monotonic));
+    }
+
+    // 2. dryState caps st.hist to @min(n, max_ngram) even at large n = 100_000.
+    {
+        const own = dsv41_model.ownBegin(m);
+        defer dsv41_model.ownEnd(m, own);
+        const lent = dsv41_model.lendOwn(m);
+        defer lent.end();
+        dsv41_model.resetState(m);
+        defer dsv41_model.resetState(m);
+
+        var rec = plan.Recorder.begin(testing.allocator);
+        defer rec.deinit();
+        var driver: plan.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &rec);
+        defer core.endRecording() catch {};
+
+        try dsv41_plan.dryState(m, 100_000, 100_000);
+        const st = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, 100_000), st.n);
+        try testing.expect(st.hist.items.len <= m.cfg.engram.max_ngram);
+        try testing.expectEqual(@as(usize, m.cfg.engram.max_ngram), st.hist.items.len);
+
+        dsv41_model.resetState(m);
+        try dsv41_plan.dryState(m, 2, 128);
+        const st_small = try dsv41_model.ensureState(m);
+        try testing.expectEqual(@as(usize, 2), st_small.hist.items.len);
+        dsv41_model.resetState(m);
+    }
+
+    // 3. finish_verify_joined and finish_verify seed dry state with 0 prep dispatches AND match full-forward prep bit-for-bit.
+    const joined_cases = [_]struct { groups: []const u32, accepteds: []const usize, n: usize }{
+        .{ .groups = &.{4}, .accepteds = &.{0}, .n = 6 },
+        .{ .groups = &.{4}, .accepteds = &.{3}, .n = 7 },
+        .{ .groups = &.{ 3, 2 }, .accepteds = &.{ 0, 0 }, .n = 6 },
+        .{ .groups = &.{ 3, 2 }, .accepteds = &.{ 1, 1 }, .n = 7 },
+        .{ .groups = &.{ 3, 2 }, .accepteds = &.{ 2, 1 }, .n = 7 },
+        .{ .groups = &.{ 2, 2, 2 }, .accepteds = &.{ 0, 1, 0 }, .n = 7 },
+    };
+    for (joined_cases) |tc| {
+        var total: usize = 0;
+        for (tc.groups) |w| total += w;
+        var ns: [16]usize = @splat(tc.n);
+        var got = try dsv41_plan.recordPasses(m, testing.allocator, .{
+            .phase = .finish_verify_joined,
+            .rows = total,
+            .groups = tc.groups,
+            .ns = ns[0..tc.groups.len],
+            .accepteds = tc.accepteds,
+        }, reach, .zeros, .zeros);
+        defer got.deinit();
+        try testing.expectEqual(@as(u32, 0), dsv41_plan.last_prep_deaths_for_test);
+        try testing.expectEqual(@as(usize, 1), got.traces.len);
+
+        var ref = try recordFinishVerifyJoinedViaExtendRows(m, testing.allocator, tc.groups, tc.accepteds, tc.n, reach);
+        defer ref.deinit();
+        try testing.expect(plan_trace.firstDifference(got.traces[0].view(), ref.view()) == null);
+        const got_need = try plan.region.needWithGuard(testing.allocator, &got.traces[0], plan.region.default_alignment, plan.region.test_guard);
+        const ref_need = try plan.region.needWithGuard(testing.allocator, &ref, plan.region.default_alignment, plan.region.test_guard);
+        try testing.expectEqual(ref_need, got_need);
+    }
+
+    const solo_cases = [_]struct { rows: usize, keep: usize, n: usize }{
+        .{ .rows = 4, .keep = 1, .n = 6 },
+        .{ .rows = 4, .keep = 2, .n = 7 },
+        .{ .rows = 4, .keep = 4, .n = 7 },
+    };
+    for (solo_cases) |tc| {
+        var got = try dsv41_plan.recordPasses(m, testing.allocator, .{
+            .phase = .finish_verify,
+            .rows = tc.rows,
+            .n = tc.n,
+            .keep = tc.keep,
+            .verify = true,
+        }, reach, .zeros, .zeros);
+        defer got.deinit();
+        try testing.expectEqual(@as(u32, 0), dsv41_plan.last_prep_deaths_for_test);
+        try testing.expectEqual(@as(usize, 1), got.traces.len);
+
+        var ref = try recordFinishVerifyViaVerify(m, testing.allocator, tc.rows, tc.keep, tc.n, reach);
+        defer ref.deinit();
+        try testing.expect(plan_trace.firstDifference(got.traces[0].view(), ref.view()) == null);
+        const got_need = try plan.region.needWithGuard(testing.allocator, &got.traces[0], plan.region.default_alignment, plan.region.test_guard);
+        const ref_need = try plan.region.needWithGuard(testing.allocator, &ref, plan.region.default_alignment, plan.region.test_guard);
+        try testing.expectEqual(ref_need, got_need);
+    }
+}
