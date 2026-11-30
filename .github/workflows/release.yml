@@ -10,7 +10,7 @@ on:
         type: boolean
         default: false
       pre_release:
-        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-pre-release.<n> instead of v<MAJOR.MINOR.PATCH>"
+        description: "Cut this as a pre-release: tag v<MAJOR.MINOR.PATCH>-dev[N] when build.zig.zon names one, else v<MAJOR.MINOR.PATCH>-pre-release.<n>"
         type: boolean
         default: false
       gate_sha:
@@ -85,22 +85,27 @@ jobs:
 
       - name: Extract version
         id: version
-        # SemVer MAJOR.MINOR.PATCH from build.zig.zon, checked by the same
-        # release.sh functions a local dispatch runs.
+        # SemVer MAJOR.MINOR.PATCH (or MAJOR.MINOR.PATCH-dev[N] for a pre-release) from build.zig.zon,
+        # checked by the same release.sh functions a local dispatch runs.
         run: |
           source ./release.sh
           BASE="$(zon_version build.zig.zon)"
-          is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH"; exit 1; }
           if [ "${{ inputs.pre_release }}" = "true" ]; then
-            # A pre-release does NOT consume the version: it tags
-            # v<BASE>-pre-release.<P>, P counting this version's pre-releases
-            # from 1 off the existing tags, so a sequence reads
-            # v1.0.0-pre-release.1, .2 and then v1.0.0.
-            LAST_P=$(git ls-remote --tags origin "v${BASE}-pre-release.*" \
-              | sed -n "s#.*refs/tags/v${BASE}-pre-release\\.\\([0-9][0-9]*\\)\$#\\1#p" \
-              | sort -n | tail -1)
-            VERSION="${BASE}-pre-release.$(( ${LAST_P:-0} + 1 ))"
+            if is_dev_semver "$BASE"; then
+              VERSION="$BASE"
+            else
+              is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev[N]"; exit 1; }
+              # A pre-release does NOT consume the version: it tags
+              # v<BASE>-pre-release.<P>, P counting this version's pre-releases
+              # from 1 off the existing tags, so a sequence reads
+              # v1.0.0-pre-release.1, .2 and then v1.0.0.
+              LAST_P=$(git ls-remote --tags origin "v${BASE}-pre-release.*" \
+                | sed -n "s#.*refs/tags/v${BASE}-pre-release\\.\\([0-9][0-9]*\\)\$#\\1#p" \
+                | sort -n | tail -1)
+              VERSION="${BASE}-pre-release.$(( ${LAST_P:-0} + 1 ))"
+            fi
           else
+            is_semver "$BASE" || { echo "::error::build.zig.zon version '$BASE' is not MAJOR.MINOR.PATCH"; exit 1; }
             VERSION="$(release_version CHANGELOG.md build.zig.zon)"
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"

@@ -64,6 +64,8 @@ check("inputs.pre_release" in str(version_step.get("run", "")),
       "the pre-release suffix is applied where the tag is minted")
 check("-pre-release" in str(version_step.get("run", "")),
       "the pre-release tag suffix is spelled in the version step")
+check("is_dev_semver" in str(version_step.get("run", "")),
+      "the version step accepts -dev[N] under pre_release")
 rel_with = steps.get("Create Release", {}).get("with", {})
 check(rel_with.get("draft") in (True, "true"),
       "the release is still created as a draft")
@@ -153,6 +155,18 @@ with tempfile.TemporaryDirectory() as d:
           "an Unreleased top entry is refused even with an older version below it")
     check(release_version("## v1.1.0 — Next", "1.0.0")[0] != 0,
           "a heading that disagrees with build.zig.zon is refused")
+    check(release_version("## v1.9.0-dev1 — Dev", "1.9.0-dev1")[0] != 0,
+          "a -dev1 version is refused for a final release")
+    def prerelease_ver(zon_version):
+        zf = os.path.join(d, "build.zig.zon")
+        open(zf, "w").write(f'.{{\n    .name = .sushi,\n    .version = "{zon_version}",\n}}\n')
+        return sh('remote_prerelease_tags() { :; }; prerelease_version "$1"', zf)
+    check(prerelease_ver("1.9.0-dev1") == (0, "1.9.0-dev1"),
+          "prerelease_version keeps a -dev1 version verbatim")
+    check(prerelease_ver("1.9.0") == (0, "1.9.0-pre-release.1"),
+          "prerelease_version appends -pre-release.1 to bare SemVer")
+    check(prerelease_ver("1.9.0-dev0")[0] != 0,
+          "prerelease_version refuses -dev0")
 
 # ── Third-party attribution must travel WITH the binary. The shipped binary
 # links Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels, a port of jinja.cpp), and

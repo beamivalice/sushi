@@ -30,6 +30,8 @@ DISPATCH_LOG="$TMP/dispatched.log"
 #  - gh → record the dispatch instead of calling GitHub
 EXISTING_TAGS=""
 tag_exists() { case " $EXISTING_TAGS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+REMOTE_PRERELEASE_TAGS=""
+remote_prerelease_tags() { printf '%s\n' "$REMOTE_PRERELEASE_TAGS"; }
 SHA_A=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 SHA_B=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 REMOTE_SHA=$SHA_A
@@ -63,6 +65,12 @@ ok "empty when the top entry is Unreleased" "$(changelog_top_version "$TMP/unrel
 is_semver 1.0.0;   ok "1.0.0 is SemVer"            "$?" "0"
 is_semver 26.9;    ok "26.9 is not SemVer"         "$?" "1"
 is_semver 01.0.0;  ok "a leading zero is not SemVer" "$?" "1"
+is_dev_semver 1.9.0-dev1;  ok "1.9.0-dev1 is dev SemVer"     "$?" "0"
+is_dev_semver 1.9.0-dev;   ok "1.9.0-dev is dev SemVer"      "$?" "0"
+is_dev_semver 1.9.0;       ok "1.9.0 is not dev SemVer"      "$?" "1"
+is_dev_semver 1.9.0-dev0;  ok "1.9.0-dev0 is not dev SemVer" "$?" "1"
+is_dev_semver 1.9.0-dev01; ok "leading zero dev rejected"    "$?" "1"
+is_dev_semver 1.9.0-rc1;   ok "non-dev suffix rejected"      "$?" "1"
 
 echo "── dispatch gate ──"
 printf '## v26.9.1 — CalVer\n' > "$TMP/calver.md"
@@ -138,6 +146,33 @@ out="$( ( CHANGELOG="$TMP/match.md"; main ) 2>&1 < /dev/null )"; rc=$?
 ok "no terminal without --yes doesn't dispatch" "$(dispatched)" "no"
 ok "  exit 1"                                   "$rc"           "1"
 has "  naming --yes"                            "$out"          "needs --yes"
+
+echo "── pre-release dispatch ──"
+printf '.{\n    .name = .sushi,\n    .version = "1.9.0-dev1",\n}\n' > "$TMP/dev.zon"
+reset_dispatch; reset_records; record "$SHA_A" "$SHA_A"
+( ZON="$TMP/dev.zon"; CHANGELOG="$TMP/unreleased.md"; main -y ) >/dev/null 2>&1; rc=$?
+ok "normal release refuses -dev1"               "$(dispatched)" "no"
+ok "  exit 1"                                   "$rc"           "1"
+
+reset_dispatch
+out="$( ( ZON="$TMP/dev.zon"; CHANGELOG="$TMP/unreleased.md"; main --pre-release -y ) 2>&1 )"; rc=$?
+ok "--pre-release dispatches -dev1 with Unreleased CHANGELOG" "$(dispatched)" "yes"
+ok "  exit 0"                                   "$rc"           "0"
+has "  printing v1.9.0-dev1"                    "$out"          "v1.9.0-dev1"
+has "  passing pre_release=true"                "$(cat "$DISPATCH_LOG" 2>/dev/null)" "-f pre_release=true"
+has "  passing gate_sha"                        "$(cat "$DISPATCH_LOG" 2>/dev/null)" "-f gate_sha=$SHA_A"
+
+reset_dispatch
+( ZON="$TMP/dev.zon"; CHANGELOG="$TMP/unreleased.md"; EXISTING_TAGS="v1.9.0-dev1"; main --pre-release -y ) >/dev/null 2>&1; rc=$?
+ok "--pre-release refuses existing -dev1 tag"   "$(dispatched)" "no"
+ok "  exit 1"                                   "$rc"           "1"
+
+reset_dispatch
+out="$( ( ZON="$TMP/build.zig.zon"; CHANGELOG="$TMP/unreleased.md"; REMOTE_PRERELEASE_TAGS="abc refs/tags/v1.0.0-pre-release.2"; main --pre-release --dry-run ) 2>&1 )"; rc=$?
+ok "--pre-release --dry-run on bare SemVer never dispatches" "$(dispatched)" "no"
+ok "  exit 0"                                   "$rc"           "0"
+has "  increments to pre-release.3"             "$out"          "v1.0.0-pre-release.3"
+has "  reports pre_release=true"                "$out"          "pre_release=true"
 
 echo ""
 TOTAL=$((PASS + FAIL))
