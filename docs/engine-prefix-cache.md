@@ -584,7 +584,11 @@ that sets `holds_off_grid_points` (Qwen) keeps its off-grid points (a prompt end
   serves at once. It moves with nothing at run time: not the writer's permit, not a staged write, not admission.
   Past it held points are written, never dropped: a spare first, then the oldest.
 - **A commit holds at most one point past the cap** (`DiskTier.held_slack`), until the commit is in the index and
-  the cap is fitted (`settleHeld`); a point that would pass both is written as a file (`holdPoint`). The static
+  the cap is fitted (`settleHeld`); a point that would pass both is written as a file (`holdPoint`). Before holding
+  new points, `persistSsmCheckpoints` prunes orphan and superseded extended held points (skipping lower off-grid points
+  superseded within the same commit) and flushes other already-installed entries' oldest spares then oldest non-spares
+  when room is still needed (sparing any point protected by `restoringPos` across prune, hold, and `fitHeld`), so
+  multi-point commits stay in RAM without exceeding the bill. The static
   ledger's host line is the cap and that point (`bills.heldPointsBill`,
   [engine-memory-admission](engine-memory-admission.md)), so the held bytes never pass what the load billed. Guard:
   `DiskTier held points: a commit holds no more than the cap and its one point of headroom`.
@@ -824,7 +828,8 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
 <a id="disk-budget"></a>
 - **The byte budget is measured in bytes on the volume, by one reading** (`DiskTier.budgetBytes`, read by
   `gcToBudget`, `enforceBudget` and `refreshDiskBudget`): what the tier's live files hold in the layer
-  (`Vfs.liveBytesBeyondEmpty`) plus what the writer has staged, and never more than the files' own sizes. The files'
+  (`Vfs.liveBytesBeyondEmpty`) plus what the writer has staged, and never more than the on-disk files' own sizes
+  (`total_bytes` minus RAM-held points; `cutBytes` excludes RAM-held points likewise so a sole survivor cuts cleanly). The files'
   sizes (`total_bytes`) count a block two records share once per record, so a fork was billed twice and a tier of
   forks evicted at half its budget. Free space is credited with `diskBytes`, which still counts a deleted file's
   pages until they are punched.

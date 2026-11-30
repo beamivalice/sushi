@@ -186,7 +186,7 @@ answers while the weights load:
 
 ## Streaming
 
-- Chat usage reports `completion_tokens_details.reasoning_tokens` as the generated tokens the delivered reasoning is made of (`reasoningTokens`), never a re-encoding of its text, which merges tokens the model wrote apart; a reasoning the generation does not hold byte for byte is counted by its encoding. Streaming includes it only with `stream_options.include_usage`.
+- Chat and Responses usage report `reasoning_tokens` (`completion_tokens_details.reasoning_tokens` / `output_tokens_details.reasoning_tokens`) as the generated tokens backing the delivered thought bodies (`think_tags.reasoningTokenCount`, exported as `generation_stream.reasoningTokens`), never re-encoding via `tok.encode`: delivered reasoning not matched byte for byte in the generated decode returns `0`. Chat streaming includes it only with `stream_options.include_usage`.
 
 - **A stream and a non-stream answer are the SAME BYTES**; whitespace is the one thing a stream may withhold: a
   leading run of a content part, inside its first token too (`streamContentLead`, `ContentStream`), and a token's trailing whitespace until text follows (`ContentStream`). The held

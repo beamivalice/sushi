@@ -1454,7 +1454,8 @@ test "DiskTier held points: a commit holds no more than the cap and its one poin
     var srcs: [3][3]trunk.SSMCacheEntry = undefined;
     for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
     defer for (&srcs) |*sr| freeHybridEntries(sr);
-    // The first pass holds all three and reads one point's size; the others bound the held bytes by it.
+    // The first pass measures one point's size; the others bound held_cap to one point while extending the same entry
+    // from 650 to 700, so 650 is the entry's own spare and cannot be flushed before install.
     var one: u64 = 0;
     for ([_]?bool{ null, false, true }) |bound| {
         const headroom = bound orelse false;
@@ -1465,30 +1466,34 @@ test "DiskTier held points: a commit holds no more than the cap and its one poin
         tier.hold_stride = 256;
         tier.enableBackgroundWriter();
         tier.armTestSpace(1 << 40, 2 << 40);
-        var cps = [_]trunk.SSMCheckpoint{
-            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 600, s),
-            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 650, s),
-            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 700, s),
-        };
-        defer for (&cps) |*cp| cp.deinit(testing.allocator);
-        // Room for two points; with the headroom a third is held until the commit settles.
-        tier.held_cap_for_test = if (bound == null) 1 << 30 else 2 * one;
+        var cp1 = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 650, s)};
+        defer cp1[0].deinit(testing.allocator);
+        tier.held_cap_for_test = if (bound == null) 1 << 30 else one;
         tier.held_slack = if (headroom) one else 0;
-        _ = try tier.appendCommit(cache.entries, 700, cache.config, &toks, false, &cps, s);
+        _ = try tier.appendCommit(cache.entries, 650, cache.config, toks[0..650], false, &cp1, s);
         tier.drainWriter();
         try testing.expectEqual(@as(u64, 0), tier.writeErrors());
         if (bound == null) {
             one = tier.held.items[0].bytes.len;
-            for (tier.held.items) |h| try testing.expectEqual(one, h.bytes.len);
+            try testing.expect(one > 0);
             continue;
         }
-        try testing.expect(tier.held_bytes <= 2 * one);
+        try testing.expectEqual(one, tier.held_bytes);
+        try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+
+        var cp2 = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 700, s)};
+        defer cp2[0].deinit(testing.allocator);
+        _ = try tier.appendCommit(cache.entries, 700, cache.config, &toks, false, &cp2, s);
+        tier.drainWriter();
+        try testing.expectEqual(@as(u64, 0), tier.writeErrors());
+        try testing.expect(tier.held_bytes <= one);
         const id = tier.entries.items[0].id;
-        try testing.expect(tier.heldIndex(id, 700) != null and tier.heldIndex(id, 650) != null);
-        // Without the headroom the lowest point found no room and was written as a file, which the record names;
-        // with it the point was held, and the commit dropped it unwritten as one its newer points extend.
-        try testing.expectEqual(!headroom, tier.holdsPoint(id, 600));
-        try testing.expectEqual(!headroom, tier.point_bytes_written > 0);
+        try testing.expect(tier.holdsPoint(id, 650) and tier.holdsPoint(id, 700));
+        try testing.expectEqual(one, tier.point_bytes_written);
+        // Without headroom 700 would pass held_cap beside 650 and is written as a file while 650 stays held;
+        // with one point of headroom 700 is held during the commit and `settleHeld` writes spare 650 instead.
+        try testing.expectEqual(headroom, tier.heldIndex(id, 700) != null);
+        try testing.expectEqual(!headroom, tier.heldIndex(id, 650) != null);
     }
 }
 
@@ -1815,13 +1820,14 @@ test "DiskTier: cutEntryTo preserves kept held points, matches cutBytes on grown
     const est = tier.cutBytes(&tier.entries.items[0], 384);
     tier.cutEntryTo(0, 384);
     const e = &tier.entries.items[0];
-    // Kept held point 256 survives; dropped held point 448 is gone; total_bytes matches cutBytes!
+    // Kept held point 256 survives; dropped held point 448 is gone; logical on-disk bytes match cutBytes!
     try testing.expect(tier.heldIndex(1, 256) != null);
     try testing.expect(tier.heldIndex(1, 448) == null);
     try testing.expectEqual(@as(u64, 32), tier.held_bytes);
     try testing.expectEqualSlices(u32, &.{256}, e.ssm_positions);
     try testing.expectEqual(@as(usize, 2), e.grown.len);
-    try testing.expectEqual(est, tier.total_bytes);
+    try testing.expectEqual(est, tier.total_bytes - tier.held_bytes);
+    try testing.expectEqual(est, tier.budgetBytes());
     try testing.expectEqual(tier.total_bytes, e.bytes);
 }
 
@@ -2611,4 +2617,81 @@ test "DiskTier: thinOffGridPoints spares restoring entry in both multi-entry and
     tier.thinOffGridPoints();
     try testing.expectEqualSlices(u32, &.{ 256, 400 }, tier.entries.items[0].ssm_positions);
     try testing.expect(tier.fs.stat(s300_path) == null);
+}
+
+test "DiskTier: cutBytes excludes RAM-held points so enforceBudget cuts a sole survivor to p1 instead of evicting it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    // 3 SSD chunks of 512 tokens each (1536 tokens total) + 2 RAM-held off-grid points p1=700 (2 chunks) and p2=1200 (3 chunks).
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-cutbytes-held", 0, 512);
+    defer tier.deinit();
+    tier.hold_stride = 512;
+
+    const dir = try std.fmt.allocPrint(testing.allocator, "{s}/e1", .{tier.root});
+    defer testing.allocator.free(dir);
+    try tier.fs.mkdirExclusive(dir);
+
+    var toks: [1536]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const tpath = try std.fmt.allocPrint(testing.allocator, "{s}/tokens.bin", .{dir});
+    defer testing.allocator.free(tpath);
+    try tier.fs.writeAt(tpath, true, 0, std.mem.sliceAsBytes(&toks), toks.len * 4);
+
+    const chunk_bytes: u64 = 32 * 1024;
+    const chunk_data = try testing.allocator.alloc(u8, chunk_bytes);
+    defer testing.allocator.free(chunk_data);
+    var prng = std.Random.DefaultPrng.init(0x5551_0002);
+    const rng = prng.random();
+    for (0..3) |ci| {
+        rng.bytes(chunk_data);
+        const cp = try std.fmt.allocPrint(testing.allocator, "{s}/c{d:0>6}.safetensors", .{ dir, ci });
+        defer testing.allocator.free(cp);
+        try tier.fs.writeInPlace(cp, chunk_data, .kv);
+    }
+
+    const p1: u32 = 700;
+    const p2: u32 = 1200;
+    const held_sz: u64 = 64 * 1024;
+    const h1 = try testing.allocator.alloc(u8, held_sz);
+    @memset(h1, 0xAA);
+    try tier.held.append(testing.allocator, .{ .id = 1, .pos = p1, .bytes = h1 });
+    const h2 = try testing.allocator.alloc(u8, held_sz);
+    @memset(h2, 0xBB);
+    try tier.held.append(testing.allocator, .{ .id = 1, .pos = p2, .bytes = h2 });
+    tier.held_bytes = 2 * held_sz;
+
+    const entry_bytes: u64 = toks.len * 4 + 3 * chunk_bytes + 2 * held_sz;
+    try tier.entries.append(testing.allocator, .{
+        .id = 1,
+        .tokens = try testing.allocator.dupe(u32, &toks),
+        .kv_len = 1536,
+        .has_tools = false,
+        .quant = .dense,
+        .bytes = entry_bytes,
+        .chunk_bytes = try testing.allocator.dupe(u64, &.{ chunk_bytes, chunk_bytes, chunk_bytes }),
+        .ssm_positions = try testing.allocator.dupe(u32, &.{ p1, p2 }),
+        .ssm_bytes = try testing.allocator.dupe(u64, &.{ held_sz, held_sz }),
+        .last_used = 1,
+    });
+    tier.total_bytes = entry_bytes;
+
+    // Budget sits strictly between 2 * chunk_bytes + p1*4 and 2 * chunk_bytes + held_sz:
+    // 3 chunks exceed it, cutting to p1 fits on SSD (2 chunks + p1*4) because p1 lives in RAM, not on SSD.
+    tier.max_bytes = 2 * chunk_bytes + @as(u64, p1) * 4;
+    try testing.expect(tier.max_bytes > 2 * chunk_bytes);
+    try testing.expect(tier.max_bytes < 2 * chunk_bytes + held_sz);
+    try testing.expect(tier.budgetBytes() > tier.max_bytes);
+
+    tier.enforceBudget();
+
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(p1, tier.entries.items[0].kv_len);
+    try testing.expect(tier.budgetBytes() <= tier.max_bytes);
+    try testing.expect(tier.heldIndex(1, p1) != null);
+    try testing.expect(tier.heldIndex(1, p2) == null);
+    try testing.expectEqual(held_sz, tier.held_bytes);
 }

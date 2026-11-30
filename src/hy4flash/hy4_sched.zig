@@ -1060,7 +1060,7 @@ pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../tru
     if (slot.cache.step == 0) {
         // Cold miss: drop any evicted seat state (or pre-lookup reserve) before `syncParked` lets `.parked` drop it,
         // so evicted multi-GB buffers never survive unbilled into media encode or early cancel.
-        if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+        if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
         m.reset();
         dropped = true;
     } else {
@@ -1069,9 +1069,9 @@ pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../tru
         reserveSlot(m, slot, xfm) catch |e| {
             @import("../log.zig").warn("[hy4-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it\n", .{e});
             const bill = if (slot.ledger) |lg| lg.state() else 0;
-            const held = if (slotRequest(slot)) |r| hy4_prefix.requestHeldBytes(r) else if (!m.serves_requests) hy4_prefix.requestHeldBytes(m.reqConst()) else 0;
+            const held = if (m.liveReqConst() catch null) |r| hy4_prefix.requestHeldBytes(r) else 0;
             if ((bill > 0 and held > bill) or m.storesExceed(slotEnd(slot, xfm))) {
-                if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+                if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
                 m.reset();
                 slot.cache.step = 0;
                 slot.moe_seq_offset = 0;
