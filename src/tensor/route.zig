@@ -315,6 +315,16 @@ pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload
     return core.handle(t);
 }
 
+/// Like `wrapMapped`, for pages already backed by another Metal buffer (`core.wrapMappedAliased`); a null handle, the
+/// reason latched, when it cannot be wrapped.
+pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+    const t = core.wrapMappedAliased(ptr, dtype, dims, payload, release) catch |e| {
+        _ = fail("wrap_mapped_aliased", e);
+        return .{};
+    };
+    return core.handle(t);
+}
+
 /// `core.wrapOwned`: a state owner's mapping, written in place while it is sole; a null handle, the reason latched, when
 /// it cannot be wrapped.
 pub fn wrapOwned(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
@@ -726,6 +736,7 @@ pub fn refusedBudget() @TypeOf(core.refused_budget) {
     return core.refused_budget;
 }
 pub const mappedTotal = core.mappedTotal;
+pub const aliasedMappedTotal = core.aliasedMappedTotal;
 pub const arenaTotal = core.arenaTotal;
 pub const touch = core.touch;
 pub const touchSync = core.touchSync;

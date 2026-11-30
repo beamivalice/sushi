@@ -129,7 +129,10 @@ pub const Store = struct {
         /// Memory its maker mapped and the engine wrapped (`wrapMapped`): `release(payload)` gives it back. `owned`: a
         /// state owner's buffer (`wrapOwned`), written in place while it is sole; else its maker's (a weight), never.
         /// When `slab` is non-null, `buffer` is owned by `slab` and released when the slab's last store dies.
-        mapped: struct { payload: ?*anyopaque, release: MappedRelease, owned: bool = false, slab: ?*MappedSlab = null },
+        /// When `aliased_metal` is non-null (`wrapMappedAliased`), the pages are already owned and counted under
+        /// another Metal buffer (e.g., the static arena's mapped tail); `aliased_metal` holds `buffer.allocatedSize()`
+        /// so `aliasedMappedTotal()` tracks Metal's duplicate allocation without adding it to `mapped_bytes`.
+        mapped: struct { payload: ?*anyopaque, release: MappedRelease, owned: bool = false, slab: ?*MappedSlab = null, aliased_metal: ?u64 = null },
         /// A buffer the engine holds for the process (`counterPage`): never released, never written in place.
         held,
         /// A place in the arena's D97 region (`beginNarrow` / `beginWide`): scratch from the scratch region (`len` bytes
@@ -363,6 +366,9 @@ pub const Stats = struct {
     gpu_gap_phase: [phases]u64 = @splat(0),
     /// Bytes of the mappings the engine wraps as buffers of its own (`wrapMapped`).
     mapped_bytes: u64 = 0,
+    /// Bytes of live `wrapMappedAliased` buffers as Metal counts them (`MTLBuffer.allocatedSize`), over pages already
+    /// accounted for by another Metal buffer (such as the static arena's mapped tail).
+    aliased_mapped_bytes: u64 = 0,
     /// MLX arrays read by an op of ours.
     imports: u64 = 0,
     /// Tensors handed to MLX as arrays over their own bytes.
@@ -469,24 +475,30 @@ pub fn poolFree() u64 {
 }
 
 var mapped_total: std.atomic.Value(u64) = .init(0);
+var aliased_mapped_total: std.atomic.Value(u64) = .init(0);
 
 /// `Stats.mapped_bytes`, readable off the inference thread.
 pub fn mappedTotal() u64 {
     return mapped_total.load(.monotonic);
 }
 
+/// `Stats.aliased_mapped_bytes`, readable off the inference thread.
+pub fn aliasedMappedTotal() u64 {
+    return aliased_mapped_total.load(.monotonic);
+}
+
 /// A pass on our queue when it keeps mappings resident (`metal.Device.touch`); nothing otherwise.
 pub fn touch() void {
     const s = &(state orelse return);
     // With nothing wrapped there is no residency to keep, only a release since the last pass to tell the driver of.
-    if (s.stats.mapped_bytes == 0) return metal.commitResident();
+    if (s.stats.mapped_bytes == 0 and s.stats.aliased_mapped_bytes == 0) return metal.commitResident();
     (metal.device() catch return).touch();
 }
 
 /// Like `touch`, waiting for Metal to finish wiring the committed residency sets before returning.
 pub fn touchSync() void {
     const s = &(state orelse return);
-    if (s.stats.mapped_bytes == 0) return metal.commitResident();
+    if (s.stats.mapped_bytes == 0 and s.stats.aliased_mapped_bytes == 0) return metal.commitResident();
     (metal.device() catch return).touchSync();
 }
 
@@ -1159,8 +1171,13 @@ fn freeAlias(s: *State, store: *Store) void {
                 releaseMappedSlab(slab);
             } else {
                 store.buffer.release();
-                s.stats.mapped_bytes -= store.len;
-                mapped_total.store(s.stats.mapped_bytes, .monotonic);
+                if (m.aliased_metal) |aliased_bytes| {
+                    s.stats.aliased_mapped_bytes -= aliased_bytes;
+                    aliased_mapped_total.store(s.stats.aliased_mapped_bytes, .monotonic);
+                } else {
+                    s.stats.mapped_bytes -= store.len;
+                    mapped_total.store(s.stats.mapped_bytes, .monotonic);
+                }
                 m.release(m.payload);
             }
         },
@@ -2085,6 +2102,17 @@ pub fn fromHost(bytes: []const u8, dtype: Dtype, shape: []const c_int) Error!*Te
 /// A tensor over `ptr`, page-aligned memory its maker mapped and filled: no copy, and the pages are wired once, under
 /// a buffer of ours. `release(payload)` runs once the tensor is released and the last pass that binds it has run.
 pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    return wrapMappedInner(ptr, dtype, shape, payload, release_fn, false);
+}
+
+/// Like `wrapMapped`, for pages already owned and accounted for under another Metal buffer (such as the static arena's
+/// mapped tail). Records the duplicate `MTLBuffer.allocatedSize()` in `aliasedMappedTotal()` instead of `mapped_bytes`
+/// so `gpu_mem.activeBytes()`, `gpu_mem.peakBytes()`, and `static_bill.Before.pipelinesSince()` do not double-count.
+pub fn wrapMappedAliased(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease) Error!*Tensor {
+    return wrapMappedInner(ptr, dtype, shape, payload, release_fn, true);
+}
+
+fn wrapMappedInner(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*anyopaque, release_fn: MappedRelease, aliased: bool) Error!*Tensor {
     const s = try st();
     const t = try box();
     errdefer unbox(t);
@@ -2096,10 +2124,20 @@ pub fn wrapMapped(ptr: [*]u8, dtype: Dtype, shape: []const c_int, payload: ?*any
     const store = gpa.create(Store) catch return error.OutOfMemory;
     errdefer gpa.destroy(store);
     const buffer = try (try metal.device()).wrap(ptr, len);
-    store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .origin = .{ .mapped = .{ .payload = payload, .release = release_fn } } };
+    const aliased_metal: ?u64 = if (aliased) @as(u64, @intCast(buffer.allocatedSize())) else null;
+    store.* = .{ .buffer = buffer, .at = 0, .ptr = ptr, .len = len, .origin = .{ .mapped = .{
+        .payload = payload,
+        .release = release_fn,
+        .aliased_metal = aliased_metal,
+    } } };
     t.store = store;
-    s.stats.mapped_bytes += len;
-    mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    if (aliased_metal) |aliased_bytes| {
+        s.stats.aliased_mapped_bytes += aliased_bytes;
+        aliased_mapped_total.store(s.stats.aliased_mapped_bytes, .monotonic);
+    } else {
+        s.stats.mapped_bytes += len;
+        mapped_total.store(s.stats.mapped_bytes, .monotonic);
+    }
     return t;
 }
 

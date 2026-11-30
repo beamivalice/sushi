@@ -1395,3 +1395,102 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
     try testing.expectEqual(@as(u64, 2), lm.prefix_cache.?.entries.items[0].id);
     try testing.expectEqual(@as(u64, 25 << 20), l.of(.parked));
 }
+
+test "static bill: aliased PageSlabs over a static arena tail are excluded from pipelinesSince and activeBytes, and roll back cleanly on teardown" {
+    const core = @import("tensor/core.zig");
+    const expert_io = @import("expert_io.zig");
+    const gpu_mem = @import("gpu_mem.zig");
+    const metal = @import("metal.zig");
+    const mlx = @import("mlx.zig");
+    const static_bill = @import("static_bill.zig");
+    try mlx.requireGpu();
+    _ = metal.device() catch return error.SkipZigTest;
+    if (core.arenaLayout() != null) return error.SkipZigTest;
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    _ = mlx.mlx_synchronize(gpu);
+    core.close();
+
+    const page: u64 = @max(std.heap.pageSize(), std.heap.page_size_max);
+    const keep_bytes: u64 = page;
+    const part0_len: usize = 10 << 20;
+    const part1_len: usize = 6 << 20;
+    const part1_needed: usize = part1_len - 1024; // non-page-multiple payload: Metal rounds allocatedSize up to part1_len
+    const tail_bytes: u64 = @as(u64, part0_len) + @as(u64, part1_len);
+
+    const before = static_bill.Before.now();
+    const mapped_before = core.mappedTotal();
+    const aliased_before = core.aliasedMappedTotal();
+    const slabs_before = expert_io.slab_bytes.load(.monotonic);
+
+    // 1. Mount a mapped static arena with a 16 MiB page-aligned tail past `Layout.keep`.
+    try core.arenaFor(.{ .g = keep_bytes + tail_bytes, .h = page, .replicas = 2, .alignment = 256, .keep = keep_bytes });
+    defer {
+        core.close();
+        core.arenaRelease() catch {};
+    }
+    const tail = try core.arenaBindTail();
+    defer core.arenaUnbindTail();
+    try testing.expect(tail.len >= tail_bytes);
+
+    // 2. Alias two PageSlabs over the arena tail and import them via the engine path (`wrapMappedAliased`).
+    const slab0 = try expert_io.PageSlab.createAliased(testing.allocator, @alignCast(tail[0..part0_len]));
+    defer slab0.destroy();
+    const slab1 = try expert_io.PageSlab.createAliased(testing.allocator, @alignCast(tail[part0_len..][0..part1_len]));
+    defer slab1.destroy();
+
+    var payload0: expert_io.ImportPayload = .{};
+    var payload1: expert_io.ImportPayload = .{};
+    const op0 = try expert_io.importSlab(slab0, &[_]c_int{@intCast(part0_len)}, .uint8, &payload0, .{ .engine = true });
+    var op0_live = true;
+    defer if (op0_live) {
+        _ = mlx.mlx_array_free(op0.array);
+        core.close();
+    };
+    const op1 = try expert_io.importSlab(slab1, &[_]c_int{@intCast(part1_needed)}, .uint8, &payload1, .{ .engine = true });
+    var op1_live = true;
+    defer if (op1_live) {
+        _ = mlx.mlx_array_free(op1.array);
+        core.close();
+    };
+    try testing.expect(op0.aliased and op1.aliased);
+    core.close();
+
+    // 3. While aliased slabs are live, Metal counts both the arena buffer and the two aliased buffers,
+    //    but `slab_bytes`, `mappedTotal`, `activeBytes`, and `pipelinesSince` must NOT double-count them.
+    const expected_aliased: u64 = @as(u64, part0_len) + expert_io.pageRoundUp(@as(u64, part1_needed));
+    try testing.expectEqual(tail_bytes, expected_aliased);
+    try testing.expectEqual(slabs_before, expert_io.slab_bytes.load(.monotonic));
+    try testing.expectEqual(mapped_before, core.mappedTotal());
+    try testing.expectEqual(aliased_before + expected_aliased, core.aliasedMappedTotal());
+    try testing.expectEqual(aliased_before + expected_aliased, gpu_mem.engineHeld().aliased);
+    try testing.expectEqual(core.arenaTotal(), @as(u64, gpu_mem.activeBytes()) -| before.active);
+
+    const bill = before.modelBill();
+    errdefer std.debug.print("aliased static bill: arena={d} slots={d} pipelines={d} aliased={d}\n", .{ bill.arena, bill.slots, bill.pipelines, core.aliasedMappedTotal() });
+    try testing.expectEqual(core.arenaTotal(), bill.arena);
+    try testing.expectEqual(@as(u64, 0), bill.slots);
+    try testing.expectEqual(bill.pipelines, before.pipelinesSince());
+    // Regression gate: before the fix, Metal's double-count inflated `pipelines` by >= `tail_bytes` (16 MiB).
+    try testing.expect(bill.pipelines < (1 << 20));
+
+    // 4. Multi-model baseline taken while aliased slabs are live, followed by partial rollback and full teardown.
+    const mid = static_bill.Before.now();
+    try testing.expectEqual(@as(u64, 0), mid.pipelinesSince());
+
+    _ = mlx.mlx_array_free(op1.array);
+    op1_live = false;
+    core.close();
+    try testing.expectEqual(@as(u32, 1), payload1.released.load(.acquire));
+    try testing.expectEqual(aliased_before + @as(u64, part0_len), core.aliasedMappedTotal());
+    try testing.expectEqual(mapped_before, core.mappedTotal());
+    try testing.expect(before.pipelinesSince() < (1 << 20));
+    try testing.expect(mid.pipelinesSince() < (1 << 20));
+
+    _ = mlx.mlx_array_free(op0.array);
+    op0_live = false;
+    core.close();
+    try testing.expectEqual(@as(u32, 1), payload0.released.load(.acquire));
+    try testing.expectEqual(aliased_before, core.aliasedMappedTotal());
+    try testing.expectEqual(mapped_before, core.mappedTotal());
+}
