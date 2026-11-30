@@ -4388,16 +4388,17 @@ pub fn hcNorm(sc: *Scope, z: A, x: A, cpre: A, norm_w: A, iters: usize, eps: A) 
 
 /// Whether `hcExpandFused` reproduces this GPU's `hcExpandOps` byte for byte; set by `probeHc`.
 var hc_expand_tf32 = false;
+var hc_expand_fp32 = false;
 
 /// Tests only: the probe's verdict, so a test that counts work pins both expand arms on any GPU.
 pub var hc_expand_probe_override: ?bool = null;
 
 pub fn hcExpandProbed() bool {
-    return hc_expand_tf32;
+    return hc_expand_tf32 or hc_expand_fp32;
 }
 
 pub fn hcExpandServes(x: A) bool {
-    return hc_expand_tf32 and dim(x, 1) == 4;
+    return (hc_expand_tf32 or hc_expand_fp32) and dim(x, 1) == 4;
 }
 
 /// Vectorized 4-copy hyper-connection expand (`D % 4 == 0`, `HC == 4`): reads each `vec<T, 4>` of `x[0..3]` and `y`
@@ -4437,8 +4438,46 @@ pub const HC_EXPAND_V4_SOURCE: [:0]const u8 =
 
 var hc_expand_v4_def = Def{ .name = "dsv41_hc_expand_v4", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_V4_SOURCE, .header = VEC_LOAD_HEADER };
 
+pub const HC_EXPAND_V4_FP32_SOURCE: [:0]const u8 =
+    \\#pragma clang fp contract(off)
+    \\const int d0 = int(thread_position_in_grid.x) * 4, l = int(thread_position_in_grid.y);
+    \\const int D = x_shape[2];
+    \\if (d0 >= D) return;
+    \\const size_t xo = size_t(l) * 4 * D + d0;
+    \\const auto x0 = dsv41_ld4(x + xo);
+    \\const auto x1 = dsv41_ld4(x + xo + D);
+    \\const auto x2 = dsv41_ld4(x + xo + 2 * D);
+    \\const auto x3 = dsv41_ld4(x + xo + 3 * D);
+    \\const auto yv = dsv41_ld4(y + size_t(l) * D + d0);
+    \\const float4 fx0 = float4(float(x0[0]), float(x0[1]), float(x0[2]), float(x0[3]));
+    \\const float4 fx1 = float4(float(x1[0]), float(x1[1]), float(x1[2]), float(x1[3]));
+    \\const float4 fx2 = float4(float(x2[0]), float(x2[1]), float(x2[2]), float(x2[3]));
+    \\const float4 fx3 = float4(float(x3[0]), float(x3[1]), float(x3[2]), float(x3[3]));
+    \\const float4 fy  = float4(float(yv[0]), float(yv[1]), float(yv[2]), float(yv[3]));
+    \\const float4 pv  = dsv41_ld4(post + size_t(l) * 4);
+    \\const float4 c0  = dsv41_ld4(comb + size_t(l) * 16 + 0);
+    \\const float4 c1  = dsv41_ld4(comb + size_t(l) * 16 + 4);
+    \\const float4 c2  = dsv41_ld4(comb + size_t(l) * 16 + 8);
+    \\const float4 c3  = dsv41_ld4(comb + size_t(l) * 16 + 12);
+    \\#pragma clang loop unroll(full)
+    \\for (int k = 0; k < 4; ++k) {
+    \\  const float4 p0 = c0[k] * fx0;
+    \\  const float4 p1 = c1[k] * fx1;
+    \\  const float4 p2 = c2[k] * fx2;
+    \\  const float4 p3 = c3[k] * fx3;
+    \\  const float4 res = pv[k] * fy + ((p0 + p1) + (p2 + p3));
+    \\  *(device metal::vec<T, 4>*)(out + xo + size_t(k) * D) = metal::vec<T, 4>(T(res.x), T(res.y), T(res.z), T(res.w));
+    \\}
+;
+
+var hc_expand_v4_fp32_def = Def{ .name = "dsv41_hc_expand_v4_fp32", .ins = &.{ "x", "y", "post", "comb" }, .outs = &.{"out"}, .source = HC_EXPAND_V4_FP32_SOURCE, .header = VEC_LOAD_HEADER };
+
 /// `hcExpand` of four copies in one kernel, in `x`'s dtype; valid only where `hcExpandServes`.
 pub fn hcExpandFused(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
+    return hcExpandFusedDef(sc, x, y, post, comb, !hc_expand_tf32 and hc_expand_fp32);
+}
+
+fn hcExpandFusedDef(sc: *Scope, x: A, y: A, post: A, comb: A, fp32: bool) !A {
     const sh = mlx.getShape(x);
     if (sh.len == 3 and sh[1] == 4 and sh[0] > 0 and sh[2] > 0 and @rem(sh[2], 4) == 0) {
         const dt = mlx.mlx_array_dtype(x);
@@ -4446,7 +4485,8 @@ pub fn hcExpandFused(sc: *Scope, x: A, y: A, post: A, comb: A) !A {
             const L: usize = @intCast(sh[0]);
             const d4: usize = @intCast(@divExact(sh[2], 4));
             var o: [1]A = undefined;
-            try launch(sc, &hc_expand_v4_def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (d4 + 255) / 256 * 256, L, 1 }, .{ 256, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
+            const def = if (fp32) &hc_expand_v4_fp32_def else &hc_expand_v4_def;
+            try launch(sc, def, &.{ x, y, post, comb }, &.{.{ .shape = sh, .dt = dt }}, .{ (d4 + 255) / 256 * 256, L, 1 }, .{ 256, 1, 1 }, &.{}, &.{.{ .name = "T", .dt = dt }}, &o);
             return o[0];
         }
     }
@@ -4480,7 +4520,16 @@ pub fn probeHc(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize, i
     // GPU that granted fewer than the widest group is held to it (the widest is the bytes every pack was made on).
     while (hck.hc_tg < hc_tg_widest and hck.hc_tg > 32 and !try hcStageAgrees(gpa, s, hc, D, iters)) hck.hc_tg /= 2;
     if (hck.hc_tg < hc_tg_widest) log.info("[dsv41] hyper-connection kernels run {d} threads a group on this GPU (widest {d})\n", .{ hck.hc_tg, hc_tg_widest });
-    hc_expand_tf32 = hc_expand_probe_override orelse (hc == 4 and probeHcExpand(gpa, s, D));
+    if (hc_expand_probe_override) |ov| {
+        hc_expand_tf32 = ov;
+        hc_expand_fp32 = false;
+    } else if (hc == 4) {
+        hc_expand_tf32 = probeHcExpand(gpa, s, D, false);
+        hc_expand_fp32 = !hc_expand_tf32 and probeHcExpand(gpa, s, D, true);
+    } else {
+        hc_expand_tf32 = false;
+        hc_expand_fp32 = false;
+    }
 }
 
 /// An f32 array of the shape, uniform in [-scale, scale] (or [0, scale]) from a fixed generator.
@@ -4525,10 +4574,10 @@ fn hcStageAgrees(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize,
 }
 
 /// The fused expand against the chain on random streams of both dtypes at a wide and a narrow row count.
-fn probeHcExpand(gpa: std.mem.Allocator, s: mlx.mlx_stream, D: usize) bool {
+fn probeHcExpand(gpa: std.mem.Allocator, s: mlx.mlx_stream, D: usize, fp32: bool) bool {
     var sc = Scope.plain(gpa, s);
     defer sc.deinit();
-    return probeHcExpandIn(&sc, D) catch |e| blk: {
+    return probeHcExpandIn(&sc, D, fp32) catch |e| blk: {
         // A probe that could not run is not a GPU whose matmul differs: the reason is said, never swallowed.
         var buf: [512]u8 = undefined;
         @import("../log.zig").warn("[dsv41] the hc expand probe did not run ({s}: {s}); the op chain serves\n", .{ @errorName(e), mlx.takeError(&buf) orelse "no reason given" });
@@ -4547,7 +4596,7 @@ fn probeValues(sc: *Scope, shape: []const c_int, seed: u64, std_dev: f32) !A {
     return sc.floats(values, shape);
 }
 
-fn probeHcExpandIn(sc: *Scope, D: usize) !bool {
+fn probeHcExpandIn(sc: *Scope, D: usize, fp32: bool) !bool {
     for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| for ([_]c_int{ 5, 48 }) |L| {
         const d: c_int = ci(D);
         const x = try sc.astype(try probeValues(sc, &.{ L, 4, d }, 171, 1.5), dt);
@@ -4555,7 +4604,7 @@ fn probeHcExpandIn(sc: *Scope, D: usize) !bool {
         const post = try probeValues(sc, &.{ L, 4 }, 173, 0.7);
         const comb = try probeValues(sc, &.{ L, 4, 4 }, 174, 0.5);
         const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(sc, x, y, post, comb), .float32));
-        const got = try sc_mod.hostF32(try sc.astype(try hcExpandFused(sc, x, y, post, comb), .float32));
+        const got = try sc_mod.hostF32(try sc.astype(try hcExpandFusedDef(sc, x, y, post, comb, fp32), .float32));
         if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return false;
     };
     return true;

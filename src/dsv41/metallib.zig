@@ -1584,6 +1584,21 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_hc_expand_v4_fp32",
+        .header = if (custom.is_codegen) k.VEC_LOAD_HEADER else "",
+        .source = if (custom.is_codegen) k.HC_EXPAND_V4_FP32_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+        },
+    },
+    .{
         .name = "dsv41_seg_ffn_in_exp",
         .header = if (custom.is_codegen) k.SEG_FFN_IN_HEADER else "",
         .source = if (custom.is_codegen) k.SEG_FFN_IN_EXP_SOURCE else "",
