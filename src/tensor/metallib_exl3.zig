@@ -1371,10 +1371,11 @@ fn transformRowsSource(a: std.mem.Allocator, base: []const u8, is_nax: bool, is_
 
 /// Builds a mixed-rate `rate_groups` kernel body with unrolled `proj = 0u` / `proj = 1u` rate switches,
 /// `FC_B13` (`EXL3_TILE_MAJOR`) retile, and `FC_I41` (`EXL3_CLAMP_LIMIT`) SwiGLU clamp.
-const RgKind = enum { pair, down, pair_prepared, down_prepared };
+const RgKind = enum { pair, down, pair_prepared, down_prepared, pair_split };
 
 fn buildMixedRateBody(a: std.mem.Allocator, kind: RgKind, group: u32, is_pair1: bool) ![]u8 {
     const down = (kind == .down or kind == .down_prepared);
+    const split_proj = (kind == .pair_prepared or kind == .pair_split);
     const rates: []const i32 = if (is_pair1) &pair1_rates else &served_scalar_rates;
 
     const raw_base: []const u8 = if (group > 0) switch (kind) {
@@ -1394,13 +1395,40 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: RgKind, group: u32, is_pair1: 
         },
         else => unreachable,
     } else switch (kind) {
-        .pair => kernels.PAIR_GEMV_SOURCE,
+        .pair, .pair_split => kernels.PAIR_GEMV_SOURCE,
         .down => kernels.DOWN_FUSED_SOURCE,
         .pair_prepared => kernels.PAIR_GEMV_PREPARED_SOURCE,
         .down_prepared => kernels.DOWN_PREPARED_SOURCE,
     };
 
-    var base = try fcCleanSource(a, raw_base);
+    var pre_clean: []const u8 = raw_base;
+    if (kind == .pair_split) {
+        // `pair_split` holds one projection's KSPAN halves (half the `2 * KSPAN` budget of `pair`).
+        // FC-bucketed into a small 1280-half (320 half4) Flash-Next tier (KSPAN = 2560/2) and a
+        // full `tg_caps.pair_prepared / 2`-half (`tg_caps.pair_prepared / 8` half4) tier so Metal
+        // specialization DCEs the unused buffer without overflowing `capPairPrepared`.
+        const small_kspan_halves: usize = 1280;
+        const small_half4s: usize = @divExact(small_kspan_halves, 4);
+        const large_half4s: usize = @divExact(tg_caps.pair_prepared, 8);
+        var s0 = try replaceOnceAlloc(
+            a,
+            raw_base,
+            "threadgroup half prepared[2u * KSPAN];",
+            std.fmt.comptimePrint(
+                "threadgroup half4 prep_s[{d}];\nthreadgroup half4 prep_l[{d}];\nthreadgroup half *prepared = (threadgroup half *)((KSPAN <= {d}u) ? prep_s : prep_l);",
+                .{ small_half4s, large_half4s, small_kspan_halves },
+            ),
+        );
+        s0 = try replaceOnceAlloc(a, s0, "for (uint pj = 0u; pj < 2u; pj++) {", "{\nconst uint pj = proj;");
+        s0 = try replaceOnceAlloc(a, s0, "const uint pw = pj * KSPAN + b * 128u;", "const uint pw = b * 128u + " ++ kernels.LANE_ORDER_SLOT ++ ";");
+        s0 = try replaceOnceAlloc(a, s0, "prepared[pw + lane] = half((s0 + s2) * psc);\n      prepared[pw + lane + 32u] = half((s1 + s3) * psc);\n      prepared[pw + lane + 64u] = half((s0 - s2) * psc);\n      prepared[pw + lane + 96u] = half((s1 - s3) * psc);", "prepared[pw] = half((s0 + s2) * psc);\n      prepared[pw + 32u] = half((s1 + s3) * psc);\n      prepared[pw + 64u] = half((s0 - s2) * psc);\n      prepared[pw + 96u] = half((s1 - s3) * psc);");
+        s0 = try replaceOnceAlloc(a, s0, "const uint xb = proj * KSPAN;", "const uint xb = 0u;");
+        s0 = try replaceOnceAlloc(a, s0, "const float in0 = float(pp[u * SGS * TILE + row0]);\n        const float in1 = float(pp[u * SGS * TILE + row1]);\n        const float in2 = float(pp[u * SGS * TILE + row2]);\n        const float in3 = float(pp[u * SGS * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + (lane & 3u) * 4u)));\n        const float in0 = in4.x;\n        const float in1 = in4.y;\n        const float in2 = in4.z;\n        const float in3 = in4.w;");
+        s0 = try replaceOnceAlloc(a, s0, "const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);\n      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);\n      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);\n      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u)));\n      const float in0 = in4.x;\n      const float in1 = in4.y;\n      const float in2 = in4.z;\n      const float in3 = in4.w;");
+        pre_clean = s0;
+    }
+
+    var base = try fcCleanSource(a, pre_clean);
     if (kind == .down) {
         base = try addFcClamp(a, base);
     }
@@ -1452,7 +1480,7 @@ fn buildMixedRateBody(a: std.mem.Allocator, kind: RgKind, group: u32, is_pair1: 
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(a);
-    if (kind == .pair_prepared) {
+    if (split_proj) {
         if (group == 0) {
             const pre = try replaceOnceAlloc(a, base[0..d], "uint split = uint(threadgroup_position_in_grid.z);", "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\nuint split = uint(threadgroup_position_in_grid.z) >> 1u;");
             try out.appendSlice(a, pre);
@@ -1854,12 +1882,13 @@ fn hdrFoldAffine(comptime mixed: bool, comptime a_pair1: bool) ?custom.SourceFn 
     }.f;
 }
 
-fn srcFoldAffine(comptime mixed: bool, comptime is_down: bool, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
+fn srcFoldAffine(comptime mixed: bool, comptime kind: RgKind, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
+    const is_down = (kind == .down or kind == .down_prepared);
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_body: []const u8 = if (mixed)
-                try buildMixedRateBody(a, if (is_down) .down else .pair, 0, a_pair1)
+                try buildMixedRateBody(a, kind, 0, a_pair1)
             else blk: {
                 const raw = try fcCleanSource(a, if (is_down) kernels.DOWN_FUSED_SOURCE else kernels.PAIR_GEMV_SOURCE);
                 break :blk try fcSingleRateNhw(a, raw);
@@ -1912,12 +1941,13 @@ fn hdrFoldTrellis(comptime mixed: bool, comptime is_down: bool, comptime with_lo
     }.f;
 }
 
-fn srcFoldTrellis(comptime mixed: bool, comptime is_down: bool, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
+fn srcFoldTrellis(comptime mixed: bool, comptime kind: RgKind, comptime with_logit: bool, comptime a_pair1: bool) ?custom.SourceFn {
     if (!custom.is_codegen) return null;
+    const is_down = (kind == .down or kind == .down_prepared);
     return struct {
         fn f(a: std.mem.Allocator, _: usize) ![]const u8 {
             const a_body: []const u8 = if (mixed)
-                try buildMixedRateBody(a, if (is_down) .down else .pair, 0, a_pair1)
+                try buildMixedRateBody(a, kind, 0, a_pair1)
             else blk: {
                 const raw = try fcCleanSource(a, if (is_down) kernels.DOWN_FUSED_SOURCE else kernels.PAIR_GEMV_SOURCE);
                 break :blk try fcSingleRateNhw(a, raw);
@@ -2870,16 +2900,26 @@ fn fzDownSpec(comptime group: u32, comptime a_pair1: bool) KernelSpec {
     };
 }
 
-fn foldAffineSpec(comptime mixed: bool, comptime is_down: bool, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
+fn foldAffineSpec(comptime mixed: bool, comptime kind: RgKind, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
+    const is_down = (kind == .down or kind == .down_prepared);
     const nm = (if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_") ++
-        (if (is_down) "down" else "pair") ++
+        @tagName(kind) ++
         (if (with_logit) "_logit" else "") ++
         (if (a_pair1) "_ap1" else "_asc");
 
     const a_ins_pair_rg = [_]InputSlot{ inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
+    const a_ins_pair_prep_rg = [_]InputSlot{ inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
     const a_ins_pair_gt = [_]InputSlot{ inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) };
     const a_ins_down_rg = [_]InputSlot{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
+    const a_ins_down_prep_rg = [_]InputSlot{ inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
     const a_ins_down_gt = [_]InputSlot{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) };
+
+    const a_ins = switch (kind) {
+        .pair, .pair_split => if (mixed) &a_ins_pair_rg else &a_ins_pair_gt,
+        .pair_prepared => &a_ins_pair_prep_rg,
+        .down => if (mixed) &a_ins_down_rg else &a_ins_down_gt,
+        .down_prepared => &a_ins_down_prep_rg,
+    };
 
     const b_ins_gu = [_]InputSlot{ inSlot("s_x", fix(.bfloat16)), inSlot("s_wg", fix(.uint32)), inSlot("s_sg", fix(.bfloat16)), inSlot("s_bg", fix(.bfloat16)), inSlot("s_wu", fix(.uint32)), inSlot("s_su", fix(.bfloat16)), inSlot("s_bu", fix(.bfloat16)), inSlot("s_sigmoid", fix(.bfloat16)) };
     const b_ins_logit = [_]InputSlot{ inSlot("s_lw", fix(.uint32)), inSlot("s_ls", fix(.bfloat16)), inSlot("s_lb", fix(.bfloat16)) };
@@ -2897,13 +2937,13 @@ fn foldAffineSpec(comptime mixed: bool, comptime is_down: bool, comptime with_lo
     return .{
         .name = nm,
         .header_fn = hdrFoldAffine(mixed, a_pair1),
-        .source_fn = srcFoldAffine(mixed, is_down, with_logit, a_pair1),
+        .source_fn = srcFoldAffine(mixed, kind, with_logit, a_pair1),
         .inputs = if (is_down)
-            (if (mixed) &a_ins_down_rg else &a_ins_down_gt) ++ &b_ins_dn
+            a_ins ++ &b_ins_dn
         else if (with_logit)
-            (if (mixed) &a_ins_pair_rg else &a_ins_pair_gt) ++ &b_ins_gu ++ &b_ins_logit
+            a_ins ++ &b_ins_gu ++ &b_ins_logit
         else
-            (if (mixed) &a_ins_pair_rg else &a_ins_pair_gt) ++ &b_ins_gu,
+            a_ins ++ &b_ins_gu,
         .outputs = if (is_down)
             &.{ outSlot("y", fix(.float16)), outSlot("s_y", fix(.bfloat16)) }
         else if (with_logit)
@@ -2969,18 +3009,28 @@ const fz_simd_specs = blk: {
         fzDownSpec(2, false),
         fzDownSpec(2, true),
         // 3. Qwen4 affine folded (rg_fold & gated_fold)
-        foldAffineSpec(true, false, false, false),
-        foldAffineSpec(true, false, false, true),
-        foldAffineSpec(true, false, true, false),
-        foldAffineSpec(true, false, true, true),
-        foldAffineSpec(true, true, false, false),
-        foldAffineSpec(true, true, false, true),
-        foldAffineSpec(false, false, false, false),
-        foldAffineSpec(false, false, false, true),
-        foldAffineSpec(false, false, true, false),
-        foldAffineSpec(false, false, true, true),
-        foldAffineSpec(false, true, false, false),
-        foldAffineSpec(false, true, false, true),
+        foldAffineSpec(true, .pair, false, false),
+        foldAffineSpec(true, .pair, false, true),
+        foldAffineSpec(true, .pair, true, false),
+        foldAffineSpec(true, .pair, true, true),
+        foldAffineSpec(true, .pair_prepared, false, false),
+        foldAffineSpec(true, .pair_prepared, false, true),
+        foldAffineSpec(true, .pair_prepared, true, false),
+        foldAffineSpec(true, .pair_prepared, true, true),
+        foldAffineSpec(true, .pair_split, false, false),
+        foldAffineSpec(true, .pair_split, false, true),
+        foldAffineSpec(true, .pair_split, true, false),
+        foldAffineSpec(true, .pair_split, true, true),
+        foldAffineSpec(true, .down, false, false),
+        foldAffineSpec(true, .down, false, true),
+        foldAffineSpec(true, .down_prepared, false, false),
+        foldAffineSpec(true, .down_prepared, false, true),
+        foldAffineSpec(false, .pair, false, false),
+        foldAffineSpec(false, .pair, false, true),
+        foldAffineSpec(false, .pair, true, false),
+        foldAffineSpec(false, .pair, true, true),
+        foldAffineSpec(false, .down, false, false),
+        foldAffineSpec(false, .down, false, true),
     };
 };
 
@@ -3375,17 +3425,27 @@ const rows_nax_specs = [_]KernelSpec{
 
 // ── Unit 7: `exl3_fz_nax` Spec Tables ──
 
-fn foldTrellisSpec(comptime mixed: bool, comptime is_down: bool, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
+fn foldTrellisSpec(comptime mixed: bool, comptime kind: RgKind, comptime with_logit: bool, comptime a_pair1: bool) KernelSpec {
+    const is_down = (kind == .down or kind == .down_prepared);
     const nm = (if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_") ++
-        (if (is_down) "down" else "pair") ++
+        @tagName(kind) ++
         (if (with_logit) "_logit" else "") ++
         "_tr" ++
         (if (a_pair1) "_ap1" else "_asc");
 
     const a_ins_pair_rg = [_]InputSlot{ inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
+    const a_ins_pair_prep_rg = [_]InputSlot{ inSlot("prep", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
     const a_ins_pair_gt = [_]InputSlot{ inSlot("x", fix(.bfloat16)), inSlot("suhg", fix(.float16)), inSlot("suhu", fix(.float16)), inSlot("tg", fix(.uint16)), inSlot("tu", fix(.uint16)), inSlot("slots", fix(.uint32)) };
     const a_ins_down_rg = [_]InputSlot{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
+    const a_ins_down_prep_rg = [_]InputSlot{ inSlot("middle", fix(.float16)), inSlot("trellis", fix(.uint16)), inSlot("slots", fix(.uint32)), inSlot("meta", fix(.uint32)) };
     const a_ins_down_gt = [_]InputSlot{ inSlot("ig", fix(.float32)), inSlot("iu", fix(.float32)), inSlot("trellis", fix(.uint16)), inSlot("svhg", fix(.float16)), inSlot("svhu", fix(.float16)), inSlot("suhd", fix(.float16)), inSlot("slots", fix(.uint32)) };
+
+    const a_ins = switch (kind) {
+        .pair, .pair_split => if (mixed) &a_ins_pair_rg else &a_ins_pair_gt,
+        .pair_prepared => &a_ins_pair_prep_rg,
+        .down => if (mixed) &a_ins_down_rg else &a_ins_down_gt,
+        .down_prepared => &a_ins_down_prep_rg,
+    };
 
     const b_ins_gu = [_]InputSlot{ inSlot("s_x", fix(.bfloat16)), inSlot("s_trellis", fix(.uint16)), inSlot("s_suh", fix(.float16)), inSlot("s_svh", fix(.float16)) };
     const b_ins_logit = [_]InputSlot{ inSlot("s_lw", fix(.uint32)), inSlot("s_ls", fix(.bfloat16)), inSlot("s_lb", fix(.bfloat16)) };
@@ -3410,13 +3470,13 @@ fn foldTrellisSpec(comptime mixed: bool, comptime is_down: bool, comptime with_l
         .name = nm,
         .nax = true,
         .header_fn = hdrFoldTrellis(mixed, is_down, with_logit, a_pair1),
-        .source_fn = srcFoldTrellis(mixed, is_down, with_logit, a_pair1),
+        .source_fn = srcFoldTrellis(mixed, kind, with_logit, a_pair1),
         .inputs = if (is_down)
-            (if (mixed) &a_ins_down_rg else &a_ins_down_gt) ++ &b_ins_dn
+            a_ins ++ &b_ins_dn
         else if (with_logit)
-            (if (mixed) &a_ins_pair_rg else &a_ins_pair_gt) ++ &b_ins_gu ++ &b_ins_logit
+            a_ins ++ &b_ins_gu ++ &b_ins_logit
         else
-            (if (mixed) &a_ins_pair_rg else &a_ins_pair_gt) ++ &b_ins_gu,
+            a_ins ++ &b_ins_gu,
         .outputs = if (is_down)
             &.{ outSlot("y", fix(.float16)), outSlot("s_y", fix(.float32)) }
         else if (with_logit)
@@ -3487,13 +3547,18 @@ const fz_nax_specs = blk: {
         fzDownSnaxSpec(0, false),                    fzDownSnaxSpec(0, true),
         fzDownSnaxSpec(2, false),                    fzDownSnaxSpec(2, true),
         // rg_fold with trellis shared expert (A={scalar,pair1}; B scalar/pair1 via FC_B15)
-        foldTrellisSpec(true, false, false, false),  foldTrellisSpec(true, false, false, true),
-        foldTrellisSpec(true, false, true, false),   foldTrellisSpec(true, false, true, true),
-        foldTrellisSpec(true, true, false, false),   foldTrellisSpec(true, true, false, true),
+        foldTrellisSpec(true, .pair, false, false),          foldTrellisSpec(true, .pair, false, true),
+        foldTrellisSpec(true, .pair, true, false),           foldTrellisSpec(true, .pair, true, true),
+        foldTrellisSpec(true, .pair_prepared, false, false), foldTrellisSpec(true, .pair_prepared, false, true),
+        foldTrellisSpec(true, .pair_prepared, true, false),  foldTrellisSpec(true, .pair_prepared, true, true),
+        foldTrellisSpec(true, .pair_split, false, false),    foldTrellisSpec(true, .pair_split, false, true),
+        foldTrellisSpec(true, .pair_split, true, false),     foldTrellisSpec(true, .pair_split, true, true),
+        foldTrellisSpec(true, .down, false, false),          foldTrellisSpec(true, .down, false, true),
+        foldTrellisSpec(true, .down_prepared, false, false), foldTrellisSpec(true, .down_prepared, false, true),
         // gated_fold with trellis shared expert (A={scalar,pair1}; B scalar/pair1 via FC_B15)
-        foldTrellisSpec(false, false, false, false), foldTrellisSpec(false, false, false, true),
-        foldTrellisSpec(false, false, true, false),  foldTrellisSpec(false, false, true, true),
-        foldTrellisSpec(false, true, false, false),  foldTrellisSpec(false, true, false, true),
+        foldTrellisSpec(false, .pair, false, false),         foldTrellisSpec(false, .pair, false, true),
+        foldTrellisSpec(false, .pair, true, false),          foldTrellisSpec(false, .pair, true, true),
+        foldTrellisSpec(false, .down, false, false),         foldTrellisSpec(false, .down, false, true),
     };
 };
 
@@ -4056,13 +4121,23 @@ fn resolveFoldGatedOrRg(
 ) bool {
     const prefix = if (mixed) "sushi_rg_fold_" else "sushi_gated_fold_";
     var rest = name[prefix.len..];
-    const is_down = if (std.mem.startsWith(u8, rest, "pair_")) blk: {
+    const kind: RgKind = if (mixed and std.mem.startsWith(u8, rest, "pair_prepared_")) blk: {
+        rest = rest["pair_prepared_".len..];
+        break :blk .pair_prepared;
+    } else if (mixed and std.mem.startsWith(u8, rest, "down_prepared_")) blk: {
+        rest = rest["down_prepared_".len..];
+        break :blk .down_prepared;
+    } else if (mixed and std.mem.startsWith(u8, rest, "pair_split_")) blk: {
+        rest = rest["pair_split_".len..];
+        break :blk .pair_split;
+    } else if (std.mem.startsWith(u8, rest, "pair_")) blk: {
         rest = rest["pair_".len..];
-        break :blk false;
+        break :blk .pair;
     } else if (std.mem.startsWith(u8, rest, "down_")) blk: {
         rest = rest["down_".len..];
-        break :blk true;
+        break :blk .down;
     } else return false;
+    const is_down = (kind == .down or kind == .down_prepared);
 
     var a_meta: CodecMeta = .{};
     const a_len = parseCbWinPrefix(rest, &a_meta) orelse return false;
@@ -4147,7 +4222,7 @@ fn resolveFoldGatedOrRg(
         if (findIntTarg(targs, "S_NHW") != @as(i32, @intCast(b_n))) return false;
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_tr_{s}", .{
             prefix,
-            if (is_down) "down" else "pair",
+            @tagName(kind),
             if (with_logit) "_logit" else "",
             if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false;
@@ -4156,7 +4231,7 @@ fn resolveFoldGatedOrRg(
     } else {
         const spec_name = std.fmt.bufPrint(&spec_buf, "{s}{s}{s}_{s}", .{
             prefix,
-            if (is_down) "down" else "pair",
+            @tagName(kind),
             if (with_logit) "_logit" else "",
             if (a_meta.cb == .pair1) "ap1" else "asc",
         }) catch return false;
@@ -4188,7 +4263,7 @@ fn resolveFoldGatedOrRg(
         if (!is_down) {
             if (!appendFcU32(out, fc_rate_mask_u, rate_masks.u)) return false;
         }
-        if (is_down) {
+        if (kind == .down) {
             if (!appendFcInt(out, fc_clamp_limit, 0)) return false;
         }
     }

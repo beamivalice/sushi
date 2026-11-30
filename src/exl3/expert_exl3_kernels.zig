@@ -3272,10 +3272,11 @@ pub fn moeSwigluFused(
     return moeSwigluFusedWithShared(s, x, gate_t, gate_suh, gate_svh, up_t, up_suh, up_svh, down_t, down_suh, down_svh, slots, scores, out_dtype, null, null);
 }
 
-/// Only MiMo's verify rows share enough experts for grouping to pay.
-fn decodeGroupFor(prepared: bool, rows: c_int, nslots: c_int) c_int {
+/// Only MiMo's verify rows share enough experts for grouping to pay; Flash-Next's 512-expert pool does not.
+fn decodeGroupFor(prepared: bool, hidden: c_int, inter: c_int, rows: c_int, nslots: c_int) c_int {
     if (rows < 2 or nslots > DECODE_GROUP_MAX_SLOTS or grouped_off_for_test) return 0;
     if (group_force) |g| return g;
+    if (hidden == 2560 and inter == 640) return 0;
     return if (prepared) DECODE_GROUP_MEMBERS else 0;
 }
 
@@ -3306,7 +3307,7 @@ pub fn moeSwigluFusedWithShared(
     const topk = @divExact(nslots, rows);
     const inter = tsh[2] * 16;
     const prepared = preparedMidOn(hidden, inter, tsh[0], topk, rows, out_dtype) and mlx.mlx_array_dtype(x) == .bfloat16;
-    const group = decodeGroupFor(prepared, rows, nslots);
+    const group = decodeGroupFor(prepared, hidden, inter, rows, nslots);
     // A one-row pair keeps preparing its own K span: the extra prepare dispatch costs it more than it saves.
     const inners = if (prepared and rows >= 2 and !pair_selfprep_for_test) blk: {
         const prep = try pairPrepare(s, x, gate_suh, up_suh, slots, hidden, nslots, topk);
@@ -7238,15 +7239,22 @@ fn downGemvPreparedMid(s: mlx.mlx_stream, ig: mlx.mlx_array, iu: mlx.mlx_array, 
 
 fn preparedMidOn(hidden: c_int, inter: c_int, experts: c_int, topk: c_int, rows: c_int, dtype: mlx.mlx_dtype) bool {
     if (prepared_mid_force) |v| return v;
-    return hidden == 4096 and inter == 2048 and experts > 0 and experts <= 256 and topk == 8 and rows >= 1 and rows <= 8 and dtype == .bfloat16;
+    if (dtype != .bfloat16) return false;
+    const mimo = hidden == 4096 and inter == 2048 and experts > 0 and experts <= 256 and topk == 8 and rows >= 1 and rows <= 8;
+    const flash = hidden == 2560 and inter == 640 and experts > 0 and experts <= 512 and topk == 10 and rows >= 2 and rows <= 9;
+    return mimo or flash;
 }
 
-test "exl3 prepared mid keys on MiMo geometry, never on the rate, and excludes qwen and unmeasured widths" {
+test "exl3 prepared mid keys on MiMo and multi-row Flash-Next geometry, never on the rate" {
     try std.testing.expect(preparedMidOn(4096, 2048, 256, 8, 1, .bfloat16));
     try std.testing.expect(preparedMidOn(4096, 2048, 256, 8, 8, .bfloat16));
     try std.testing.expect(!preparedMidOn(4096, 2048, 256, 8, 9, .bfloat16));
     try std.testing.expect(!preparedMidOn(4096, 2048, 256, 8, 1, .float16));
     try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 1, .bfloat16));
+    try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 2, .bfloat16));
+    try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 9, .bfloat16));
+    try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 10, .bfloat16));
+    try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 4, .float16));
 }
 
 fn n48FunnelCase(cb: exl3.Codebook, rows: usize, seed: u64, decode: bool, prepared: ?bool) !void {
@@ -7744,13 +7752,14 @@ test "exl3 grouped decode rows are bit-identical to their one-row ticks under PA
 }
 
 test "exl3 the served grouping stays the MiMo pair: prepared multi-row blocks only" {
-    try std.testing.expectEqual(@as(c_int, 2), decodeGroupFor(true, 4, 32));
-    try std.testing.expectEqual(@as(c_int, 2), decodeGroupFor(true, 8, 64));
-    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(true, 1, 8));
-    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(false, 4, 40));
+    try std.testing.expectEqual(@as(c_int, 2), decodeGroupFor(true, 4096, 2048, 4, 32));
+    try std.testing.expectEqual(@as(c_int, 2), decodeGroupFor(true, 4096, 2048, 8, 64));
+    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(true, 4096, 2048, 1, 8));
+    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(false, 4096, 2048, 4, 40));
+    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(true, 2560, 640, 4, 40));
     grouped_off_for_test = true;
     defer grouped_off_for_test = false;
-    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(true, 4, 32));
+    try std.testing.expectEqual(@as(c_int, 0), decodeGroupFor(true, 4096, 2048, 4, 32));
 }
 
 var group_select_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -7986,6 +7995,8 @@ test "MiMo EXL3 streaming CPU slab capacities preserve resident kernel arms" {
     try t.expect(!preparedMidOn(4096, 2048, 16, 8, 1, .float16));
     try t.expect(sorted_windows.gpuWindowPrefillOn(2560, 640, 16, 10));
     try t.expect(!preparedMidOn(2560, 640, 16, 10, 1, .bfloat16));
+    for (2..10) |rows| try t.expect(preparedMidOn(2560, 640, 16, 10, @intCast(rows), .bfloat16));
+    try t.expect(!preparedMidOn(2560, 640, 16, 10, 10, .bfloat16));
 }
 
 test "exl3 shared reduction preserves the routed output rounding before addition" {
