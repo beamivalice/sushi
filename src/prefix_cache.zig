@@ -290,6 +290,9 @@ pub const Entry = struct {
     cache_key: u64 = 0,
     /// Stable identity for observers; `last_used` moves on every touch.
     id: u64 = 0,
+    /// Monotonic generation of `snapshot`; advances on in-place replace and `trimVictim` so a stale
+    /// `Restored` record cannot check out or drop a newer snapshot occupying the same `id`.
+    snapshot_gen: u64 = 0,
     /// Snapshot of the live KVCache at end of generation. Owns refcount-shared
     /// handles to the GPU buffers backing positions 0..tokens.len.
     snapshot: KVCacheSnapshot,
@@ -630,6 +633,8 @@ pub const HotPrefixCache = struct {
     disk_dirty: bool = false,
     /// Immutable `Entry.id` of the entry the current request restored from (0 = none); `evictLruToAdmit` refuses to evict it.
     last_restored_entry_id: u64 = 0,
+    /// `Entry.snapshot_gen` at the time of that restore; checkout/drop decline if the entry's snapshot was replaced.
+    last_restored_snapshot_gen: u64 = 0,
     /// The raw prefix that restore matched, before a hybrid clamp (`checkoutRestored`).
     last_restored_shared: usize = 0,
     last_restored_disk_id: ?u64 = null,
@@ -860,14 +865,15 @@ pub const HotPrefixCache = struct {
 
     /// The `last_restored_*` record of the lookup that just ran. Several requests of one model prefill at once, so a
     /// request that reads the record after another's lookup may have run puts its own back first (`setLastRestored`).
-    pub const Restored = struct { entry_id: u64 = 0, shared: usize = 0, disk_id: ?u64 = null, held: bool = false, live: bool = false };
+    pub const Restored = struct { entry_id: u64 = 0, snapshot_gen: u64 = 0, shared: usize = 0, disk_id: ?u64 = null, held: bool = false, live: bool = false };
 
     pub fn lastRestored(self: *const HotPrefixCache) Restored {
-        return .{ .entry_id = self.last_restored_entry_id, .shared = self.last_restored_shared, .disk_id = self.last_restored_disk_id, .held = self.last_restored_held, .live = self.last_restored_live };
+        return .{ .entry_id = self.last_restored_entry_id, .snapshot_gen = self.last_restored_snapshot_gen, .shared = self.last_restored_shared, .disk_id = self.last_restored_disk_id, .held = self.last_restored_held, .live = self.last_restored_live };
     }
 
     pub fn setLastRestored(self: *HotPrefixCache, r: Restored) void {
         self.last_restored_entry_id = r.entry_id;
+        self.last_restored_snapshot_gen = r.snapshot_gen;
         self.last_restored_shared = r.shared;
         self.last_restored_disk_id = r.disk_id;
         self.last_restored_held = r.held;
@@ -985,6 +991,7 @@ pub const HotPrefixCache = struct {
     pub const shedRingCheckpoints = prefix_cache_evict.shedRingCheckpoints;
     pub const setBudget = prefix_cache_evict.setBudget;
     pub const setMaxEntries = prefix_cache_evict.setMaxEntries;
+    pub const setMaxEntriesProtecting = prefix_cache_evict.setMaxEntriesProtecting;
     pub const evictOneLru = prefix_cache_evict.evictOneLru;
     pub const reclaimFromLru = prefix_cache_evict.reclaimFromLru;
     pub const reclaimFromLruProtecting = prefix_cache_evict.reclaimFromLruProtecting;

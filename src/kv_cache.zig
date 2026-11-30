@@ -1255,6 +1255,24 @@ pub const KVCache = struct {
         for (self.entries) |*e| e.shared_view = false;
     }
 
+    /// True while any layer still holds refcount-shared handles restored from a hot-cache snapshot.
+    pub fn hasSharedView(self: *const KVCache) bool {
+        for (self.entries) |e| {
+            if (e.initialized and e.shared_view) return true;
+        }
+        return false;
+    }
+
+    /// Drop any remaining refcount-shared restored layer handles before `Slot.deinit` so an ended
+    /// slot cannot pin a hot-cache snapshot while awaiting cleanup.
+    pub fn releaseSharedViews(self: *KVCache) void {
+        for (self.entries) |*e| {
+            if (!e.initialized or !e.shared_view) continue;
+            freeKVEntry(e);
+            e.* = newEmptyKVEntry();
+        }
+    }
+
     fn cowAffineBuffers(s: mlx.mlx_stream, entry: *KVCacheEntry) !void {
         const bufs = [_]*mlx_pages.InPlace{
             &entry.keys,
@@ -1704,6 +1722,7 @@ pub const KVCache = struct {
                     entry.values_biases.deinit();
                 }
                 entry.initialized = false;
+                entry.shared_view = false;
                 entry.offset = 0;
                 entry.base = 0;
                 continue;

@@ -139,6 +139,7 @@ test {
     _ = @import("dflash.zig");
     _ = @import("dflash_policy.zig");
     _ = @import("dflash_round.zig");
+    _ = @import("drafter_round.zig");
     _ = @import("dflash_conv.zig");
     _ = @import("sampler_draw.zig");
     _ = @import("transient_peak.zig");

@@ -356,11 +356,13 @@ pub fn endCheckout(e: *Entry) void {
 }
 
 /// Take the checkout: mark the entry as this slot's; `donateCheckout` releases the handles
-/// at the last moment before the slot's first write. Returns whether it was taken (the
-/// admission bill's input).
-pub fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, slot_id: ?usize) bool {
+/// at the last moment before the slot's first write. Declines whenever another live slot still
+/// holds shared views of this entry (`live_shared_ids`), since donation requires sole ownership.
+/// Returns whether it was taken (the admission bill's input).
+pub fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, slot_id: ?usize, live_shared_ids: []const u64) bool {
     const e = &self.entries.items[idx];
     if (!upFrontTakeEligible(self.ssd_first, slot_id != null, restoreMoveEnabled(), self.pending_disk != null, e.tokens.len, shared)) return false;
+    if (e.id != 0 and std.mem.indexOfScalar(u64, live_shared_ids, e.id) != null) return false;
     beginCheckout(e, slot_id.?, .whole);
     log.info("  [hot-cache] checked out {d}-token entry to the slot (restore by move; the append donates in place)\n", .{e.tokens.len});
     return true;
@@ -368,16 +370,19 @@ pub fn checkoutIfEligible(self: *HotPrefixCache, idx: usize, shared: usize, slot
 
 /// Restore by move on demand: the admission pass found this slot's share does not fit (its first
 /// append copies the prefix). Takes, on the entry the slot just restored, the checkout
-/// `checkoutIfEligible` takes up front in SSD-first mode.
+/// `checkoutIfEligible` takes up front in SSD-first mode. Declines if any sibling slot still
+/// shares this entry's buffers (`live_shared_ids`) or if the entry's snapshot was replaced/trimmed.
 /// With `partial_ok` a partial share qualifies too, keeping only the shared prefix at donation (#109): the caller
 /// asks for it only once evicting the other entries left no room, since it drops what the entry held past the share.
-pub fn checkoutRestored(self: *HotPrefixCache, slot_id: usize, partial_ok: bool) bool {
+pub fn checkoutRestored(self: *HotPrefixCache, slot_id: usize, partial_ok: bool, live_shared_ids: []const u64) bool {
     const entry_id = self.last_restored_entry_id;
     if (entry_id == 0) return false;
+    if (std.mem.indexOfScalar(u64, live_shared_ids, entry_id) != null) return false;
     if (!movable(restoreMoveEnabled(), self.pending_disk != null)) return false;
     for (self.entries.items) |*e| {
         if (e.id != entry_id) continue;
         if (e.checkout != null) return false;
+        if (e.snapshot_gen != self.last_restored_snapshot_gen) return false;
         const shared = @min(self.last_restored_shared, e.tokens.len);
         const kind: Checkout.Kind = if (wholeTakeEligible(e.tokens.len, shared))
             .whole
@@ -656,11 +661,15 @@ pub fn setBudget(self: *HotPrefixCache, max_kv_bytes: u64) void {
 
 /// A shrink evicts now, not at the next retention; a live slot's checkout or restore keeps its entry until release.
 pub fn setMaxEntries(self: *HotPrefixCache, max_entries: u32) void {
+    const protect: []const u64 = if (self.last_restored_entry_id != 0) &.{self.last_restored_entry_id} else &.{};
+    self.setMaxEntriesProtecting(max_entries, protect);
+}
+
+pub fn setMaxEntriesProtecting(self: *HotPrefixCache, max_entries: u32, protect_ids: []const u64) void {
     self.max_entries = max_entries;
     if (max_entries == unlimited_entries or self.entries.items.len <= max_entries) return;
-    const protect: []const u64 = if (self.last_restored_entry_id != 0) &.{self.last_restored_entry_id} else &.{};
     while (self.entries.items.len > max_entries) {
-        const idx = self.lruIndexExcludingIds(protect, null) orelse break;
+        const idx = self.lruIndexExcludingIds(protect_ids, null) orelse break;
         self.evictForSpace(idx, "count cap revised");
     }
     self.logResident();
@@ -760,6 +769,7 @@ pub fn trimVictim(self: *HotPrefixCache, idx: usize, reason: []const u8, need: u
     e.tokens = tokens;
     e.snapshot.deinit();
     e.snapshot = snap;
+    e.snapshot_gen = self.bumpCounter();
     e.ssm_checkpoints = new_cps;
     e.ssm_checkpoints_cap = 0;
     e.ssm_bytes = ssm;
@@ -861,10 +871,14 @@ pub fn dropLastRestored(self: *HotPrefixCache) bool {
         }
     }
     const entry_id = self.last_restored_entry_id;
+    const snap_gen = self.last_restored_snapshot_gen;
     if (entry_id == 0) return dropped;
     self.last_restored_entry_id = 0;
+    self.last_restored_snapshot_gen = 0;
     for (self.entries.items, 0..) |*e, i| {
         if (e.id != entry_id) continue;
+        // Never evict an entry currently checked out by another slot or superseded by a newer snapshot.
+        if (e.checkout != null or e.snapshot_gen != snap_gen) return dropped;
         self.evictAt(i, "QSA history check");
         return true;
     }

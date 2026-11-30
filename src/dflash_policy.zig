@@ -228,11 +228,17 @@ pub const DflashGateWindow = struct {
     attempted: u64 = 0,
     accepted: u64 = 0,
     wall_ms: f64 = 0,
+    /// Rounds and accepted tokens from rounds without an intervening epoch move (matching `dflash_wall_ms`).
+    clean_attempted: u64 = 0,
+    clean_accepted: u64 = 0,
 
     pub fn shouldDisable(self: *DflashGateWindow, attempted: u64, accepted: u64, wall_ms: f64, rows: f32, serial_ms_tok: ?f32) bool {
         if (attempted < DFLASH_GATE_WARMUP) return false;
         if (!self.open) {
-            self.* = .{ .open = true, .attempted = attempted, .accepted = accepted, .wall_ms = wall_ms };
+            self.open = true;
+            self.attempted = attempted;
+            self.accepted = accepted;
+            self.wall_ms = wall_ms;
             return false;
         }
         return dflashGateShouldDisable(attempted - self.attempted, accepted - self.accepted, wall_ms - self.wall_ms, rows, serial_ms_tok);

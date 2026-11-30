@@ -907,7 +907,9 @@ process start whatever turns `--metrics` on.
   (`HotPrefixCache.lastRestoredTier`). Every disk arm of `lookupImpl` that restores rows sets it, the plain-KV arm included.
   A hit is counted when the prefill completes (`recordKeptRestore`, beside `slot.cached_tokens`), so a restore thrown
   away (a `QsaHistoryGap` retry that re-prefills cold, a cancelled or failed prefill) is no hit: hits never exceed the
-  request-log rows with `cached_tokens > 0`.
+  request-log rows with `cached_tokens > 0`. On a `QsaHistoryGap` cold retry, `discardRestore` and `retryQsaHistoryGap`
+  also clear `slot.restored_entry`, `slot.restored_disk`, `sp.restored`, `slot.prefill_progress`, `slot.cache.ring_marks`,
+  and free `slot.ring_cps` (`fork`/`marks`) so nothing from the dropped restore leaks into the cold commit or sibling checks.
 - **Evictions by tier** (`..._evictions_total`, `..._evicted_bytes_total`): entries a tier dropped for room. The RAM
   tier counts every drop through `evictForSpace`: its budget or entry cap (`evictOneLru`), a prefill being admitted
   (`evictLruToAdmit`) and an SSD-first idle-allowance drop of an entry with no SSD copy; the SSD tier counts `gcToBudget`.
@@ -960,6 +962,10 @@ process start whatever turns `--metrics` on.
   bytes donated): a take begins it (`beginCheckout`), only `donateCheckout` advances it, and only the release, the
   replacing commit or eviction ends it, so no piece of one take outlives it; lint `entry-checkout` refuses any other
   writer. A whole take and a partial one keep separate rules (`wholeTakeEligible`, `partialTakeEligible`).
+  Both `checkoutIfEligible` and `checkoutRestored` decline whenever a sibling slot still holds shared views of the
+  entry (`EntryIdSet.addLiveShared`) or `Entry.snapshot_gen` moved (in-place replace or `trimVictim`), and
+  `dropLastRestored` skips any checked-out or superseded entry; ended slots drop un-written `shared_view` handles in
+  `releaseRequestState`.
 - **A full-entry hit is taken whole whatever the prompt's length**, up front or on demand: a prompt that is exactly the
   entry (a cut reply continued) re-forwards its last token from below the share, and its commit extends the entry.
 - **The record of the last restore is per model, read only by the request that made it** (`last_restored_*`): a

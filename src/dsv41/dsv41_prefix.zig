@@ -624,7 +624,7 @@ pub fn lookupAndRestoreDsv41(
     slot_id: ?usize,
     skip: bool,
 ) !pc.LookupResult {
-    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("dsv41", dsv), s, prompt_ids, has_tools, vision_key, media_start, media_chain, null, null, slot_id, skip);
+    return self.lookupImpl(target_cache, target_moe_seq_offset, prefix_arch.recurrent("dsv41", dsv), s, prompt_ids, has_tools, vision_key, media_start, media_chain, null, null, slot_id, skip, &.{});
 }
 
 /// DeepSeek: the live state rolled back in place to the deepest point of the slot's last request that this prompt

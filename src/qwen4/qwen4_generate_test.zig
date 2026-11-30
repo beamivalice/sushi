@@ -2062,3 +2062,90 @@ test "qwen4: qwen4MtpShrinkToRows settles and evicts oversized stores under a ti
         try testing.expectEqual(@as(c_int, 0), live_entry.qsa_pooled_blocks);
     }
 }
+
+test "thoughtPointTake activates the owning slot MTP state before marking head checkpoints" {
+    if (comptime !@import("../arch/drafter.zig").Drafter.has("qwen4")) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const q4f = @import("qwen4_forward.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.arch = .qwen4;
+    xfm.s = s;
+    xfm.allocator = allocator;
+    const q4 = &xfm.arch_state.qwen4;
+    q4.plans = null;
+    var head: q4f.Qwen4Mtp = undefined;
+    head.cache = try KVCache.init(allocator, 1);
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = 0;
+    q4.mtp = head;
+    defer {
+        const hm = &q4.mtp.?;
+        @import("qwen4_qsa_state.zig").ssmFreeQsaState(&hm.entry);
+        hm.qsa_marks.deinit();
+        hm.cache.deinit();
+    }
+
+    var zeros_a = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&zeros_a, &[_]c_int{ 1, 5, 4 }, 3, .float32, s));
+    var zeros_b = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&zeros_b, &[_]c_int{ 1, 5, 4 }, 3, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(zeros_a));
+    try mlx.check(mlx.mlx_array_eval(zeros_b));
+
+    var st_a: q4f.Qwen4MtpState = .{
+        .cache = try KVCache.init(allocator, 1),
+        .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .aux_state = zeros_a, .qsa_ratio = 4, .qsa_hist_rows = 5, .initialized = true },
+        .seq_offset = 5,
+        .pos_base = 0,
+    };
+    defer {
+        q4f.qwen4MtpRelease(&xfm, &st_a);
+        st_a.deinit();
+    }
+    var st_b: q4f.Qwen4MtpState = .{
+        .cache = try KVCache.init(allocator, 1),
+        .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .aux_state = zeros_b, .qsa_ratio = 4, .qsa_hist_rows = 5, .initialized = true },
+        .seq_offset = 5,
+        .pos_base = 0,
+    };
+    defer {
+        q4f.qwen4MtpRelease(&xfm, &st_b);
+        st_b.deinit();
+    }
+
+    // Slot B is currently active on the shared MTP module when Slot A takes its thought point.
+    q4f.qwen4MtpActivate(&xfm, &st_b);
+    try testing.expectEqual(@intFromPtr(&st_b), @intFromPtr(q4.mtp_owner.?));
+
+    var cache_a = try KVCache.init(allocator, 0);
+    defer cache_a.deinit();
+    var off_a: usize = 5;
+    var ssm_a = [_]@import("../trunk.zig").SSMCacheEntry{.{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true }};
+
+    var gen_a: Generator = undefined;
+    gen_a.xfm = &xfm;
+    gen_a.ctx = .{ .cache = &cache_a, .moe_seq_offset = &off_a, .ssm_entries = &ssm_a, .capture_hidden = null, .vision_embeddings = null };
+    gen_a.mtp_cache = MtpCacheRef.of("qwen4", .{ .t = &xfm, .st = &st_a, .allocator = allocator });
+    gen_a.mtp_position_base = 0;
+    gen_a.ssm_checkpoint_alloc = allocator;
+    gen_a.ssm_checkpoints = .empty;
+    defer {
+        for (gen_a.ssm_checkpoints.items) |*cp| cp.deinit(allocator);
+        gen_a.ssm_checkpoints.deinit(allocator);
+    }
+    gen_a.thought_point = .{ .closer = 1, .grid = 1, .min_tokens = 1, .base = 0, .state = .cut, .at = 5 };
+
+    gen_a.thoughtPointTake();
+
+    // Release both back off the module so each state struct holds its own marks cleanly.
+    q4f.qwen4MtpRelease(&xfm, &st_a);
+    q4f.qwen4MtpRelease(&xfm, &st_b);
+    try testing.expectEqual(@as(usize, 1), st_a.qsa_marks.slice().len);
+    try testing.expectEqual(@as(c_int, 5), st_a.qsa_marks.slice()[0].pos);
+    try testing.expectEqual(@as(usize, 0), st_b.qsa_marks.slice().len);
+}
