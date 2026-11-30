@@ -640,18 +640,25 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **A kernel reached only past a threshold of context is found by a bench at that context**, not by the tiny
   fixture: the 128k rung showed three compiles (0.26 s) inside its first decode step.
 - **Every Cooler load ends its warm with served requests** (`cooler_warm.warmServed`): the Generator as the scheduler
-  runs it, at every chunk width to 33 rows (kernels take a narrow width as a template value), 100 and 128 rows (off
-  and on the GEMM tiles), and one prompt of a short request's whole chunk, past a sparse indexer's budget when it has
-  one (a module's path chosen from a row count, as EXL3's decoded trunk GEMM from 1024 rows, runs only there), then
-  every narrow width appended after it (a prompt restored from the prefix cache prefills its tail there), and the
-  the arch's gather of the cached keys in their stored form (`warmPackedGather`; Flash-Next: the packed gather a
-  restored tail past the budget takes, `packedGatherTail` its width, called over the keys `narrowAfter` left), which
-  no cold chunk reads and whose kernel a GPU without NAX makes nowhere else, greedy and each sampler filter mix, with
-  the load's drafter and without. On streamed expert loads, `warmServed` enables `Engine.setWarmCacheOnly(true)` across
-  every stage except the billed `longest` request so uncached routed ids are clamped on the host to ready cached slots
-  within the same rate group (and background prefetch fills are suppressed), avoiding throwaway SSD reads while keeping
-  real fills and `WarmOverBill` accounting on `longest`; a `[warm] stages:` line reports per-stage duration, pipelines,
-  forwards, and SSD GB read. The contract holds it: after the warm no prompt of 1 to 40 tokens compiles a pipeline.
+  runs it across narrow widths (`1..narrow_max` to 33 rows), wide edges (`100` and `128` rows), optional interleave
+  `beside` width, a real billed `longest` request (`WarmOverBill`) that allocates/grows caches and exercises real SSD
+  expert fills, post-budget narrow widths (`narrowAfterOn`), and `archWarmPackedGather`, plus sampling/verdict
+  warming (`warmSamplerPipelines`) with greedy and filtered sampled checks and one sampled request per drafter arm.
+  Where the loaded arch declares `warmDryPipelines` (Hy4-Flash's `hy4_plan.makeWarmPipelines` over `coveringProbes`),
+  `warmServed` runs dry pipeline discovery with `core.dry_makes = true` (`dry` stage) across every narrow width
+  `1..narrow_max`, verifier/replay depth, group/window/threshold/straddle boundary, and wide chunk/span/tail edge
+  without running throwaway GPU forwards or SSD expert fills, skipping the redundant `narrow`, `wide`, `beside`, and
+  `narrow_after` real forward sweeps while still running `longest` (`warm_cache_only = false` for `WarmOverBill`) and
+  `warmPackedGather`; all other architectures keep their full real-forward sweeps unchanged. Directly in shared sampler
+  warming, `cooler_warm.warmSamplerPipelines` exercises step, sync, `seq_len > 1`, grammar, penalty (`shiftRows` on
+  both `int32` and `int64` `verify_input` ids), `sampleRows`, and `verdict`/`glue` pipelines over synthetic logits in
+  the architecture's native output dtype(s) (`logitsDtypesForArchName`), gating `sampler_draw` (`verifyDraws`) to
+  engine streams (`mlx.engine.isStream`) and using `probsAllPositions` on MLX GPU streams (`mimo2`, `glm5`). On
+  streamed expert loads, `warmServed` enables `Engine.setWarmCacheOnly(true)` across every remaining non-`longest` stage
+  so uncached routed ids clamp to ready cached slots within the same rate group, avoiding throwaway SSD reads while
+  keeping real fills and `WarmOverBill` accounting on `longest`; a `[warm] stages:` line reports per-stage duration,
+  pipelines, forwards, and SSD GB read. The contract holds it: after the warm no prompt of 1 to 40 tokens compiles a
+  pipeline.
 - **A path no text request takes is made ahead by the warm** (`cooler_warm`): each penalty kind, greedy and sampled,
   with the drafter and without; every concatenate part count and the contiguous copy at each state dtype
   (`makeCopiesAhead`); one small image splice (`spliceAhead`), whose kernels follow the dtypes, not the rows; and on an
@@ -706,8 +713,9 @@ Each one cost a wrong result or a large slowdown before it was a rule.
 - **A dry execution can make its pipelines** (`core.dry_makes`): a dry recording looks no pipeline up and caches none
   (`core.dry_pipeline`); with the flag each kernel site makes the pipeline a real launch would (`kernel.launchPipeline`,
   `stock.kernel*`, the `ops` kernels, a matmul dtype's family) and the dispatch is still dropped. A warm can then be
-  read off recorded plans with no forward run: DeepSeek's grouped DSpark ticks are warmed so
-  ([dsv41-arch](dsv41-arch.md)). A cache that keeps a pipeline takes the made one, never the dry one
+  read off recorded plans with no forward run: DeepSeek's grouped DSpark ticks (`dsv41_plan.makeGroupPipelines`,
+  [dsv41-arch](dsv41-arch.md)) and Hy4-Flash's covering warm (`hy4_plan.makeWarmPipelines` over `coveringProbes`,
+  [hy4-flash-arch](hy4-flash-arch.md)) are warmed so. A cache that keeps a pipeline takes the made one, never the dry one
   (`stock.kernelMade` into `kernel.instanceOf`): a kept dry pipeline is a null state at the next real launch. Guards:
   `a dry pass told to make its pipelines`, `kernel: a dry pass that makes its pipelines leaves a real launch`.
 
