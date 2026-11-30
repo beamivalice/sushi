@@ -4226,6 +4226,65 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\if (is_mix) {
     \\  const int d = tg * W + 4 * int(lane);
     \\  const int m0 = sg * (MIX / 8);
+    \\#if SEG_EXPAND && defined(SEG_RG_CAP)
+    \\  if (sg == 0) {
+    \\    const auto po = spost;
+    \\    const auto cb = scomb;
+    \\    float sv[4][4];
+    \\    for (int j = 0; j < 4; ++j) {
+    \\      const uint2 v = *(const device uint2*)(x + (size_t)j * D + d);
+    \\      sv[j][0] = as_type<float>(v.x << 16);
+    \\      sv[j][1] = as_type<float>(v.x & 0xffff0000u);
+    \\      sv[j][2] = as_type<float>(v.y << 16);
+    \\      sv[j][3] = as_type<float>(v.y & 0xffff0000u);
+    \\    }
+    \\    const uint2 yw = *(const device uint2*)(y + d);
+    \\    const float yv[4] = {as_type<float>(yw.x << 16), as_type<float>(yw.x & 0xffff0000u), as_type<float>(yw.y << 16), as_type<float>(yw.y & 0xffff0000u)};
+    \\    uint2 packed[4];
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      uint bits[4];
+    \\      for (int c = 0; c < 4; ++c) {
+    \\        float a = 0.0f;
+    \\        for (int j = 0; j < 4; ++j) a = metal::fma(cb[j * 4 + i], sv[j][c], a);
+    \\        const T o = T(metal::fma(po[i], yv[c], a));
+    \\        tgm[(4 * i + c) * 32 + lane] = float(o);
+    \\        bits[c] = uint(as_type<ushort>(o));
+    \\      }
+    \\      packed[i] = uint2(bits[0] | (bits[1] << 16), bits[2] | (bits[3] << 16));
+    \\    }
+    \\    for (int i = 0; i < 4; ++i) *(device uint2*)(x1 + (size_t)i * D + d) = packed[i];
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  float dd[3] = {0.0f, 0.0f, 0.0f};
+    \\  float s2 = 0.0f;
+    \\  for (int i = 0; i < 4; ++i) {
+    \\    const float x0 = tgm[(4 * i + 0) * 32 + lane];
+    \\    const float x1v = tgm[(4 * i + 1) * 32 + lane];
+    \\    const float x2 = tgm[(4 * i + 2) * 32 + lane];
+    \\    const float x3 = tgm[(4 * i + 3) * 32 + lane];
+    \\    if (sg == 0) {
+    \\      s2 = metal::fma(x0, x0, s2);
+    \\      s2 = metal::fma(x1v, x1v, s2);
+    \\      s2 = metal::fma(x2, x2, s2);
+    \\      s2 = metal::fma(x3, x3, s2);
+    \\    }
+    \\    for (int a = 0; a < 3; ++a) {
+    \\      const float4 fv = *(const device float4*)(fn + (size_t)(m0 + a) * (4 * D) + i * D + d);
+    \\      dd[a] = metal::fma(x0, fv.x, dd[a]);
+    \\      dd[a] = metal::fma(x1v, fv.y, dd[a]);
+    \\      dd[a] = metal::fma(x2, fv.z, dd[a]);
+    \\      dd[a] = metal::fma(x3, fv.w, dd[a]);
+    \\    }
+    \\  }
+    \\  for (int a = 0; a < 3; ++a) {
+    \\    const float t = metal::simd_sum(dd[a]);
+    \\    if (lane == 0) dsv41_seg_write_f32(parts, uint((size_t)tg * PL + m0 + a), t);
+    \\  }
+    \\  if (sg == 0) {
+    \\    const float t = metal::simd_sum(s2);
+    \\    if (lane == 0) dsv41_seg_write_f32(parts, uint((size_t)tg * PL + MIX), t);
+    \\  }
+    \\#else
     \\#ifdef SUSHI_METALLIB
     \\  float4 f[3][4];
     \\#else
@@ -4303,6 +4362,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\      if (lane == 0) dsv41_seg_write_f32(parts, uint(((size_t)r * P + tg) * PL + MIX), t);
     \\    }
     \\  }
+    \\#endif
     \\} else {
     \\  threadgroup uint4* h2s = (threadgroup uint4*)tgm4;
     \\  threadgroup float* red = tgm + TH;
@@ -4311,6 +4371,108 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\  const int r0 = (rt / G) * RG;
     \\  const int e = gi * 4 + sg / 2;
     \\  const int half_c = (sg & 1) * NC;
+    \\#if SEG_EXPAND && defined(SEG_RG_CAP)
+    \\  float ss0 = 0.0f;
+    \\  const float4 pr = *(const device float4*)spre;
+    \\  const float4 po = *(const device float4*)spost;
+    \\  const float4 cb0 = *(const device float4*)(scomb + 0);
+    \\  const float4 cb1 = *(const device float4*)(scomb + 4);
+    \\  const float4 cb2 = *(const device float4*)(scomb + 8);
+    \\  const float4 cb3 = *(const device float4*)(scomb + 12);
+    \\  for (int j = 0; j < 3; ++j) {
+    \\    const int q = tid + 256 * j;
+    \\    if (q < NCH) {
+    \\      const uint4 x0 = *(const device uint4*)(x + 0 * D + 8 * q);
+    \\      const uint4 x1q = *(const device uint4*)(x + 1 * D + 8 * q);
+    \\      const uint4 x2q = *(const device uint4*)(x + 2 * D + 8 * q);
+    \\      const uint4 x3q = *(const device uint4*)(x + 3 * D + 8 * q);
+    \\      const uint4 yq = *(const device uint4*)(y + 8 * q);
+    \\      const uint x0w[4] = {x0.x, x0.y, x0.z, x0.w};
+    \\      const uint x1w[4] = {x1q.x, x1q.y, x1q.z, x1q.w};
+    \\      const uint x2w[4] = {x2q.x, x2q.y, x2q.z, x2q.w};
+    \\      const uint x3w[4] = {x3q.x, x3q.y, x3q.z, x3q.w};
+    \\      const uint yd[4] = {yq.x, yq.y, yq.z, yq.w};
+    \\      uint hw[4];
+    \\      for (int i = 0; i < 4; ++i) {
+    \\        const float4 c0 = float4(as_type<float>(x0w[i] << 16), as_type<float>(x1w[i] << 16), as_type<float>(x2w[i] << 16), as_type<float>(x3w[i] << 16));
+    \\        const float4 c1 = float4(as_type<float>(x0w[i] & 0xffff0000u), as_type<float>(x1w[i] & 0xffff0000u), as_type<float>(x2w[i] & 0xffff0000u), as_type<float>(x3w[i] & 0xffff0000u));
+    \\        const float y0 = as_type<float>(yd[i] << 16), y1 = as_type<float>(yd[i] & 0xffff0000u);
+    \\        const float4 o0v = float4(
+    \\          float(T(metal::fma(po.x, y0, metal::fma(cb3.x, c0.w, metal::fma(cb2.x, c0.z, metal::fma(cb1.x, c0.y, cb0.x * c0.x)))))),
+    \\          float(T(metal::fma(po.y, y0, metal::fma(cb3.y, c0.w, metal::fma(cb2.y, c0.z, metal::fma(cb1.y, c0.y, cb0.y * c0.x)))))),
+    \\          float(T(metal::fma(po.z, y0, metal::fma(cb3.z, c0.w, metal::fma(cb2.z, c0.z, metal::fma(cb1.z, c0.y, cb0.z * c0.x)))))),
+    \\          float(T(metal::fma(po.w, y0, metal::fma(cb3.w, c0.w, metal::fma(cb2.w, c0.z, metal::fma(cb1.w, c0.y, cb0.w * c0.x))))))
+    \\        );
+    \\        const float4 o1v = float4(
+    \\          float(T(metal::fma(po.x, y1, metal::fma(cb3.x, c1.w, metal::fma(cb2.x, c1.z, metal::fma(cb1.x, c1.y, cb0.x * c1.x)))))),
+    \\          float(T(metal::fma(po.y, y1, metal::fma(cb3.y, c1.w, metal::fma(cb2.y, c1.z, metal::fma(cb1.y, c1.y, cb0.y * c1.x)))))),
+    \\          float(T(metal::fma(po.z, y1, metal::fma(cb3.z, c1.w, metal::fma(cb2.z, c1.z, metal::fma(cb1.z, c1.y, cb0.z * c1.x)))))),
+    \\          float(T(metal::fma(po.w, y1, metal::fma(cb3.w, c1.w, metal::fma(cb2.w, c1.z, metal::fma(cb1.w, c1.y, cb0.w * c1.x))))))
+    \\        );
+    \\        const T hv0 = T(metal::dot(pr, o0v));
+    \\        const T hv1 = T(metal::dot(pr, o1v));
+    \\        const float hf0 = float(hv0), hf1 = float(hv1);
+    \\        ss0 = metal::fma(hf0, hf0, ss0);
+    \\        ss0 = metal::fma(hf1, hf1, ss0);
+    \\        hw[i] = uint(as_type<ushort>(hv0)) | (uint(as_type<ushort>(hv1)) << 16);
+    \\      }
+    \\      h2s[q] = uint4(hw[0], hw[1], hw[2], hw[3]);
+    \\    }
+    \\  }
+    \\  {
+    \\    const float t = metal::simd_sum(ss0);
+    \\    if (lane == 0) red[sg] = t;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  float inv0;
+    \\  {
+    \\    float tot = 0.0f;
+    \\    for (int g = 0; g < 8; ++g) tot += red[g];
+    \\    inv0 = metal::precise::rsqrt(tot / float(D) + eps[0]);
+    \\  }
+    \\  for (int j = 0; j < 3; ++j) {
+    \\    const int q = tid + 256 * j;
+    \\    if (q < NCH) {
+    \\      const uint4 wq = ((const device uint4*)w)[q];
+    \\      const uint wn[4] = {wq.x, wq.y, wq.z, wq.w};
+    \\      const uint4 h = h2s[q];
+    \\      const uint wd[4] = {h.x, h.y, h.z, h.w};
+    \\      uint o[4];
+    \\      for (int i = 0; i < 4; ++i) {
+    \\        const float a = as_type<float>(wd[i] << 16), b = as_type<float>(wd[i] & 0xffff0000u);
+    \\        const float wa = as_type<float>(wn[i] << 16), wb = as_type<float>(wn[i] & 0xffff0000u);
+    \\        const T ha = T(wa) * T(a * inv0), hb = T(wb) * T(b * inv0);
+    \\        o[i] = (uint(as_type<ushort>(hb)) << 16) | uint(as_type<ushort>(ha));
+    \\      }
+    \\      const uint4 ov = uint4(o[0], o[1], o[2], o[3]);
+    \\      h2s[q] = ov;
+    \\      if (q % G == gi) ((device uint4*)h2)[q] = ov;
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  float acc0 = 0.0f;
+    \\  for (int c = 0; c < NC; ++c) {
+    \\    const uint4 gwc = e < E ? ((const device uint4*)(gate_w + (size_t)e * D))[(half_c + c) * 32 + lane] : uint4(0u);
+    \\    const uint4 hx = h2s[(half_c + c) * 32 + lane];
+    \\    const uint gv[4] = {gwc.x, gwc.y, gwc.z, gwc.w};
+    \\    const uint hw[4] = {hx.x, hx.y, hx.z, hx.w};
+    \\    for (int i = 0; i < 4; ++i) {
+    \\      acc0 = metal::fma(as_type<float>(hw[i] << 16), as_type<float>(gv[i] << 16), acc0);
+    \\      acc0 = metal::fma(as_type<float>(hw[i] & 0xffff0000u), as_type<float>(gv[i] & 0xffff0000u), acc0);
+    \\    }
+    \\  }
+    \\  {
+    \\    const float t = metal::simd_sum(acc0);
+    \\    if (lane == 0) red[8 + sg] = t;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (lane == 0 && (sg & 1) == 0 && e < E) {
+    \\    const float z = red[8 + sg] + red[8 + sg + 1];
+    \\    const float ey = metal::exp(-metal::abs(z)), yp = 1.0f + ey;
+    \\    const float lp = yp == 1.0f ? ey : ey * (metal::log(yp) / (yp - 1.0f));
+    \\    dsv41_seg_write_f32(scores, uint(e), metal::sqrt(metal::max(z, 0.0f) + lp));
+    \\  }
+    \\#else
     \\#ifdef SUSHI_METALLIB
     \\  uint4 gw[12];
     \\  float ss[3];
@@ -4440,6 +4602,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    const float lp = yp == 1.0f ? ey : ey * (metal::log(yp) / (yp - 1.0f));
     \\    dsv41_seg_write_f32(scores, uint((size_t)(r0 + rr) * E + e), metal::sqrt(metal::max(z, 0.0f) + lp));
     \\  }
+    \\#endif
     \\}
     \\
     \\dsv41_seg_release();
