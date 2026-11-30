@@ -591,7 +591,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - A handler frees no embeddings array itself: a request refused after its media was encoded (`PreparedMedia.deinit`, the
   sub-handlers' early returns) parks it through `Scheduler.orphanVision` in the same `orphan_vision` list.
 - A request's sampling state (`think_bound`, `constraint`) lives in its handler's frame: `complete` waits out any
-  inference pass holding the slot (`Slot.in_pass`, taken under `queue_mu`, woken via `pass_cond`) before the handler may free it.
+  inference pass holding the slot (`Slot.in_pass`, taken under `queue_mu` across decode ticks, `endPrefillPass`, and `cullDecodingWith`, woken via `pass_cond`) before the handler may free it.
   Guard: `tests/test_cancel_mid_tick.sh`.
 - **A request the admission tick holds (single-flight arch, memory) logs `[queue] waiting behind N request(s); running: P+G of
   max M tokens (~S s at R tok/s)` once, and `[queue] started after X s` when it starts**; the ETA is the running request's
@@ -604,8 +604,8 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `beginShutdown` stops it at the next chunk; it ran a MiMo 512k prefill on past 120 s until SIGKILL.
 - **A shutdown is a gate, not a sweep**: `beginShutdown` sets `draining` under `queue_mu` in the same hold that cancels
   the slots, so a submit (one waiting for room too), a cold load, an image encode, an unload and a cache job after it
-  are refused with `error.Shutdown`, and queued loads and encodes fail then, not at `deinit`; with a connection thread
-  still alive past the drain bound `serve` skips the teardown that would free what it holds and returns
+  are refused with `error.Shutdown`, and queued loads and encodes fail then, not at `deinit`; `arch_serve.uninstall` runs only after `stopServing` and `scheduler.deinit` finish; with a connection thread
+  still alive past the drain bound `serve` skips the teardown (`scheduler.deinit`, `arch_serve.uninstall`, response store) that would free what it holds and returns
   `error.ConnectionsOutliveShutdown` (the CLI exits 1 on it before its own defers free anything). Every wait a connection
   thread can hold wakes on the shutdown: a send to a full socket (`SocketWriter.sendWithin`), and `close` skips the flush
   after a failed write; the registry's wait for a model's last user; queued unloads and cache clears; the vision orphan
