@@ -994,6 +994,7 @@ fn handleResponsesInner(
             .tool_progress_policy = .{ .closed_thought_first = true },
             .stop_sequences = stop_sequences.items,
             .capture_raw_text = true,
+            .capture_delivered_reasoning = true,
         });
 
         var pr = try stream_pump.run(allocator, stream, &submitted.ts, &rs_opt.?, .{
@@ -1073,14 +1074,19 @@ fn handleResponsesInner(
     const think_split = try splitConstrainedResponse(reading, allocator, &routed, sampling, final_text, result.constraint_payload_byte, false, opens_think);
     var reasoning_capped: ?[]const u8 = null;
     defer if (reasoning_capped) |rc| allocator.free(rc);
-    const reasoning_text: ?[]const u8 = if (think_split.reasoning_content) |rt| blk: {
-        if (routed == null and surface_budget >= 0) {
-            const capped = try think_tags.reasoningWithinBudget(allocator, tok, rt, surface_budget);
-            if (capped.owned) reasoning_capped = capped.text;
-            break :blk if (capped.text.len > 0) capped.text else null;
-        }
-        break :blk rt;
-    } else null;
+    const reasoning_text = try resolvedStreamReasoningText(
+        allocator,
+        tok,
+        stream,
+        seq_num,
+        is_stream,
+        if (routed) |*d| d else null,
+        surface_budget,
+        &sink,
+        if (rs_opt) |*rs| rs.delivered_reasoning.items else null,
+        think_split.reasoning_content,
+        &reasoning_capped,
+    );
     const visible_text: []const u8 = think_split.content;
 
     const tool_calls: ?[]tool_schema.ParsedToolCall = if (ended.reply) |r| r.calls else null;
@@ -1101,53 +1107,18 @@ fn handleResponsesInner(
     const message_item = responsesMessageText(reading, opens_think, allocator, root.get("tools"), tool_calls, final_text, visible_text);
     const message_text = message_item orelse "";
 
-    const reasoning_first = responsesReasoningFirst(
-        if (is_stream and sink.streamed_reasoning_started) sink.streamed_reasoning_index else null,
-        if (is_stream and sink.streamed_message_started) sink.streamed_message_index else null,
+    try emitResponsesThoughtAndMessage(
+        allocator,
+        stream,
+        seq_num,
+        &out_buf,
+        &emitted,
+        &output_index,
+        is_stream,
+        &sink,
+        reasoning_text,
+        message_item,
     );
-    if (!reasoning_first) {
-        try responses_mod.appendOutputTextMessage(allocator, &out_buf, sink.streamed_message_id.?, message_text);
-        try emitResponsesMessageEnd(allocator, stream, seq_num, sink.streamed_message_index.?, sink.streamed_message_id.?, message_text);
-        emitted += 1;
-        output_index += 1;
-    }
-
-    if (reasoning_text) |rt| if (rt.len > 0) {
-        if (emitted > 0) try out_buf.append(allocator, ',');
-        if (is_stream and sink.streamed_reasoning_started) {
-            // Live deltas already streamed; emit just the closing events with
-            // the canonical reasoning text from splitThinkBlock.
-            try responses_mod.appendReasoningItem(allocator, &out_buf, sink.streamed_reasoning_id.?, rt);
-            try emitResponsesReasoningEnd(allocator, stream, seq_num, sink.streamed_reasoning_index.?, sink.streamed_reasoning_id.?, rt);
-        } else {
-            const rid = try responses_mod.makeId(stream.io, allocator, "rs");
-            defer allocator.free(rid);
-            try responses_mod.appendReasoningItem(allocator, &out_buf, rid, rt);
-            if (is_stream) {
-                try emitResponsesReasoningEvents(allocator, stream, seq_num, output_index, rid, rt);
-            }
-        }
-        emitted += 1;
-        output_index += 1;
-    };
-
-    if (reasoning_first and message_item != null) {
-        if (emitted > 0) try out_buf.append(allocator, ',');
-        if (is_stream and sink.streamed_message_started) {
-            // Live deltas already streamed; emit just the closing events.
-            try responses_mod.appendOutputTextMessage(allocator, &out_buf, sink.streamed_message_id.?, message_text);
-            try emitResponsesMessageEnd(allocator, stream, seq_num, sink.streamed_message_index.?, sink.streamed_message_id.?, message_text);
-        } else {
-            const mid = try responses_mod.makeId(stream.io, allocator, "msg");
-            defer allocator.free(mid);
-            try responses_mod.appendOutputTextMessage(allocator, &out_buf, mid, message_text);
-            if (is_stream) {
-                try emitResponsesMessageEvents(allocator, stream, seq_num, output_index, mid, message_text);
-            }
-        }
-        emitted += 1;
-        output_index += 1;
-    }
 
     // The reply's first call that ships: the call the stream opened early is that one, or it is cut.
     const reply_calls: []const tool_schema.ParsedToolCall = tool_calls orelse &.{};
@@ -1726,6 +1697,109 @@ fn responsesReasoningFirst(streamed_reasoning_index: ?u32, streamed_message_inde
     }
     if (streamed_message_index) |m| return m > 0;
     return true;
+}
+
+/// Resolve post-loop reasoning text so streaming `.done` and `output[]` never diverge from deltas already
+/// emitted on the wire (under `surface_budget >= 0`, `routed != null`, or partial keepalive flushes), while
+/// still extending uncapped `live_tool_gate = false` streams or capping non-stream/unstarted replies.
+fn resolvedStreamReasoningText(
+    allocator: std.mem.Allocator,
+    tok: *const tokenizer_mod.Tokenizer,
+    stream: *Conn,
+    seq_num: *u64,
+    is_stream: bool,
+    routed: ?*const rp_mod.Delivery,
+    surface_budget: i32,
+    sink: *const ResponsesSink,
+    delivered_reasoning: ?[]const u8,
+    split_reasoning: ?[]const u8,
+    reasoning_capped: *?[]const u8,
+) !?[]const u8 {
+    if (is_stream and sink.streamed_reasoning_started) {
+        const delivered = delivered_reasoning orelse "";
+        if (routed == null and surface_budget < 0) {
+            if (split_reasoning) |rt| {
+                if (rt.len > 0 and std.mem.startsWith(u8, rt, delivered)) {
+                    if (rt.len > delivered.len) {
+                        try emitResponsesReasoningDelta(allocator, stream, seq_num, sink.streamed_reasoning_index.?, sink.streamed_reasoning_id.?, rt[delivered.len..]);
+                    }
+                    return rt;
+                }
+            }
+        }
+        return if (delivered.len > 0) delivered else null;
+    }
+    const rt = split_reasoning orelse return null;
+    if (routed == null and surface_budget >= 0) {
+        const capped = try think_tags.reasoningWithinBudget(allocator, tok, rt, surface_budget);
+        if (capped.owned) reasoning_capped.* = capped.text;
+        return if (capped.text.len > 0) capped.text else null;
+    }
+    return rt;
+}
+
+/// Append `reasoning` and `message` items into `out_buf` and close/emit their SSE events in wire order.
+/// Any item already opened on the wire (`streamed_reasoning_started` / `streamed_message_started`) is
+/// unconditionally closed and retained in `output[]` at its claimed `output_index`, even when empty.
+fn emitResponsesThoughtAndMessage(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    seq_num: *u64,
+    out_buf: *std.ArrayList(u8),
+    emitted: *usize,
+    output_index: *u32,
+    is_stream: bool,
+    sink: *const ResponsesSink,
+    reasoning_text: ?[]const u8,
+    message_item: ?[]const u8,
+) !void {
+    const message_text = message_item orelse "";
+    const reasoning_first = responsesReasoningFirst(
+        if (is_stream and sink.streamed_reasoning_started) sink.streamed_reasoning_index else null,
+        if (is_stream and sink.streamed_message_started) sink.streamed_message_index else null,
+    );
+    if (!reasoning_first) {
+        try responses_mod.appendOutputTextMessage(allocator, out_buf, sink.streamed_message_id.?, message_text);
+        try emitResponsesMessageEnd(allocator, stream, seq_num, sink.streamed_message_index.?, sink.streamed_message_id.?, message_text);
+        emitted.* += 1;
+        output_index.* += 1;
+    }
+
+    const emit_reasoning = (reasoning_text != null and reasoning_text.?.len > 0) or (is_stream and sink.streamed_reasoning_started);
+    if (emit_reasoning) {
+        const rt = reasoning_text orelse "";
+        if (emitted.* > 0) try out_buf.append(allocator, ',');
+        if (is_stream and sink.streamed_reasoning_started) {
+            try responses_mod.appendReasoningItem(allocator, out_buf, sink.streamed_reasoning_id.?, rt);
+            try emitResponsesReasoningEnd(allocator, stream, seq_num, sink.streamed_reasoning_index.?, sink.streamed_reasoning_id.?, rt);
+        } else {
+            const rid = try responses_mod.makeId(stream.io, allocator, "rs");
+            defer allocator.free(rid);
+            try responses_mod.appendReasoningItem(allocator, out_buf, rid, rt);
+            if (is_stream) {
+                try emitResponsesReasoningEvents(allocator, stream, seq_num, output_index.*, rid, rt);
+            }
+        }
+        emitted.* += 1;
+        output_index.* += 1;
+    }
+
+    if (reasoning_first and (message_item != null or (is_stream and sink.streamed_message_started))) {
+        if (emitted.* > 0) try out_buf.append(allocator, ',');
+        if (is_stream and sink.streamed_message_started) {
+            try responses_mod.appendOutputTextMessage(allocator, out_buf, sink.streamed_message_id.?, message_text);
+            try emitResponsesMessageEnd(allocator, stream, seq_num, sink.streamed_message_index.?, sink.streamed_message_id.?, message_text);
+        } else {
+            const mid = try responses_mod.makeId(stream.io, allocator, "msg");
+            defer allocator.free(mid);
+            try responses_mod.appendOutputTextMessage(allocator, out_buf, mid, message_text);
+            if (is_stream) {
+                try emitResponsesMessageEvents(allocator, stream, seq_num, output_index.*, mid, message_text);
+            }
+        }
+        emitted.* += 1;
+        output_index.* += 1;
+    }
 }
 
 /// Event sink translating `reply_stream.Event`s into `/v1/responses` SSE items (`rs_...`, `msg_...`, `fc_...`)
@@ -3305,6 +3379,7 @@ test "responses surface_budget enforces stream and non-stream parity without dec
             .tools_json = tools,
             .tool_progress_policy = .{ .closed_thought_first = true },
             .capture_raw_text = true,
+            .capture_delivered_reasoning = true,
         });
         defer rs.deinit(a);
         var sink = ResponsesSink{
@@ -3330,6 +3405,60 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         try testing.expectEqual(@as(?u32, 1), sink.streamed_message_index);
         try testing.expectEqual(@as(u32, 2), sink.call_item_index);
         try testing.expect(std.mem.indexOf(u8, raw, "\"output_index\":2,\"item\":{\"type\":\"function_call\"") != null);
+
+        // Finish the call and settle post-loop (Low #2): closes rs_, msg_, and completes fc_ at output_index=2.
+        try sink.emitEvents(try rs.pushChunk(a, &tok, "a.txt\n</parameter>\n</function>\n</tool_call>", false));
+        var ended = try reply_mod.settle(a, .{
+            .text = rs.raw_text.items,
+            .source = .{ .gated = null },
+            .finish_reason = "stop",
+            .finish_details = null,
+        }, .{
+            .reading = .text,
+            .stops = &.{},
+            .normalize = true,
+            .has_tools = true,
+            .tools_json = tools,
+            .allow_parallel = true,
+            .dialect = null,
+            .opens_think = false,
+        });
+        defer ended.deinit(a);
+        const calls = ended.reply.?.calls;
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        rs.tool_stream.settle(calls[0]);
+        try testing.expectEqual(tool_progress.Owed.arguments, rs.tool_stream.owed(0));
+
+        var out_buf = std.ArrayList(u8).empty;
+        defer out_buf.deinit(a);
+        try out_buf.append(a, '[');
+        var emitted: usize = 0;
+        var output_index: u32 = 0;
+        var reasoning_capped: ?[]const u8 = null;
+        defer if (reasoning_capped) |rc| a.free(rc);
+        const rt = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, rs.cfg.surface_budget, &sink, rs.delivered_reasoning.items, "abcd", &reasoning_capped);
+        try emitResponsesThoughtAndMessage(a, &wire.conn, &seq_num, &out_buf, &emitted, &output_index, true, &sink, rt, "Ok");
+        try testing.expectEqual(sink.call_item_index, output_index);
+        try emitResponsesFunctionCallRest(a, &wire.conn, &seq_num, output_index, .{
+            .id = sink.call_item_id.?,
+            .call_id = rs.tool_stream.opened.?.id,
+            .name = calls[0].name,
+            .arguments = calls[0].arguments,
+        });
+        try out_buf.append(a, ']');
+        const rest = wire.read(&buf);
+        const rest_sum = try collectResponsesSseSummary(a, rest);
+        defer a.free(rest_sum.reasoning_deltas);
+        defer if (rest_sum.reasoning_done) |rd| a.free(rd);
+        defer a.free(rest_sum.text_deltas);
+        defer if (rest_sum.text_done) |td| a.free(td);
+        defer if (rest_sum.completed_json) |cj| a.free(cj);
+        try testing.expectEqualStrings("ab", rest_sum.reasoning_done.?);
+        try testing.expectEqualStrings("Ok", rest_sum.text_done.?);
+        try testing.expectEqual(@as(usize, 0), std.mem.count(u8, rest, "response.output_item.added"));
+        try testing.expect(std.mem.indexOf(u8, rest, "\"type\":\"response.function_call_arguments.done\",\"item_id\":") != null);
+        try testing.expect(std.mem.indexOf(u8, rest, "\"output_index\":2,\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"") != null);
+        try testing.expect(std.mem.indexOf(u8, rest, "\"type\":\"response.output_item.done\",\"output_index\":2") != null);
     }
 }
 
@@ -3530,5 +3659,282 @@ test "responses stream orders late reasoning after message without output_index 
         try testing.expectEqual(@as(u32, 2), sink.call_item_index);
         try testing.expectEqual(@as(u32, 3), sink.next_item_index);
         try testing.expect(!responsesReasoningFirst(sink.streamed_reasoning_index, sink.streamed_message_index));
+    }
+}
+
+test "responses stream preserves delivered reasoning on UTF-8 truncation and BPE merge mismatch" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+    const euro_id: u32 = 300;
+    try tok.id_to_token.put(euro_id, "\u{20ac}");
+    try tok.vocab.put("ab", 301);
+    try tok.id_to_token.put(301, "ab");
+    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant\n",
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+    var lm = initResponsesTestModel("m", &cfg, &tok, &chat_cfg);
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    // Case 1 (Medium #1 + #2): multi-byte UTF-8 token (€) streamed at budget=1 where tok.encode splits into 3 bytes.
+    // Must close rs_ at output_index=0 with "€" and keep msg_ at output_index=1 in output[].
+    {
+        const seq = [_]u32{ open_id, euro_id, close_id, 'o', 'k' };
+        const raw = try runResponsesWireTest(a, &lm, &sch,
+            \\{"model":"m","input":"hi","stream":true,"store":false,"reasoning":{"effort":"high"},"reasoning_budget_tokens":1}
+        , &seq);
+        defer a.free(raw);
+        errdefer std.debug.print("utf8 budget=1 wire:\n{s}\n", .{raw});
+        const sum = try collectResponsesSseSummary(a, raw);
+        defer a.free(sum.reasoning_deltas);
+        defer if (sum.reasoning_done) |rd| a.free(rd);
+        defer a.free(sum.text_deltas);
+        defer if (sum.text_done) |td| a.free(td);
+        defer if (sum.completed_json) |cj| a.free(cj);
+
+        try testing.expectEqualStrings("\u{20ac}", sum.reasoning_deltas);
+        try testing.expect(sum.reasoning_done != null);
+        try testing.expectEqualStrings("\u{20ac}", sum.reasoning_done.?);
+        try testing.expectEqualStrings("ok", sum.text_deltas);
+        try testing.expectEqualStrings("ok", sum.text_done.?);
+        try testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\"") != null);
+        try testing.expect(std.mem.indexOf(u8, raw, "\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\"") != null);
+
+        const st_parsed = try std.json.parseFromSlice(std.json.Value, a, sum.completed_json.?, .{});
+        defer st_parsed.deinit();
+        const st_resp = st_parsed.value.object.get("response").?.object;
+        const st_output = st_resp.get("output").?.array.items;
+        try testing.expectEqual(@as(usize, 2), st_output.len);
+        try testing.expectEqualStrings("reasoning", st_output[0].object.get("type").?.string);
+        try testing.expectEqualStrings("\u{20ac}", st_output[0].object.get("summary").?.array.items[0].object.get("text").?.string);
+        try testing.expectEqualStrings("message", st_output[1].object.get("type").?.string);
+        try testing.expectEqualStrings("ok", st_output[1].object.get("content").?.array.items[0].object.get("text").?.string);
+        try testing.expectEqual(@as(i64, 1), st_resp.get("usage").?.object.get("output_tokens_details").?.object.get("reasoning_tokens").?.integer);
+    }
+
+    // Case 2 (Medium #2): BPE merge mismatch — model generated ['a', 'b'] with budget=1, streaming "a",
+    // while tok.encode("ab") merges into 1 token. .done and output[] must match streamed "a".
+    {
+        const seq = [_]u32{ open_id, 'a', 'b', close_id, 'o', 'k' };
+        const raw = try runResponsesWireTest(a, &lm, &sch,
+            \\{"model":"m","input":"hi","stream":true,"store":false,"reasoning":{"effort":"high"},"reasoning_budget_tokens":1}
+        , &seq);
+        defer a.free(raw);
+        errdefer std.debug.print("bpe budget=1 wire:\n{s}\n", .{raw});
+        const sum = try collectResponsesSseSummary(a, raw);
+        defer a.free(sum.reasoning_deltas);
+        defer if (sum.reasoning_done) |rd| a.free(rd);
+        defer a.free(sum.text_deltas);
+        defer if (sum.text_done) |td| a.free(td);
+        defer if (sum.completed_json) |cj| a.free(cj);
+
+        try testing.expectEqualStrings("a", sum.reasoning_deltas);
+        try testing.expectEqualStrings("a", sum.reasoning_done.?);
+        try testing.expectEqualStrings("ok", sum.text_deltas);
+        try testing.expectEqualStrings("ok", sum.text_done.?);
+
+        const st_parsed = try std.json.parseFromSlice(std.json.Value, a, sum.completed_json.?, .{});
+        defer st_parsed.deinit();
+        const st_resp = st_parsed.value.object.get("response").?.object;
+        const st_output = st_resp.get("output").?.array.items;
+        try testing.expectEqual(@as(usize, 2), st_output.len);
+        try testing.expectEqualStrings("a", st_output[0].object.get("summary").?.array.items[0].object.get("text").?.string);
+        try testing.expectEqual(@as(i64, 1), st_resp.get("usage").?.object.get("output_tokens_details").?.object.get("reasoning_tokens").?.integer);
+    }
+}
+
+test "emitResponsesThoughtAndMessage closes opened rs_ and msg_ items even when post-loop text is null/empty (Medium #1)" {
+    const a = testing.allocator;
+
+    // Case 1: rs_ opened at 0, msg_ opened at 1, fc_ opened at 2; post-loop reasoning_text becomes null.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var seq_num: u64 = 0;
+        var sink = ResponsesSink{
+            .allocator = a,
+            .stream = &wire.conn,
+            .seq = &seq_num,
+        };
+        defer sink.deinit();
+        const opened_id = try a.dupe(u8, "call_1");
+        defer a.free(opened_id);
+        const opened_name = try a.dupe(u8, "lookup");
+        defer a.free(opened_name);
+        try sink.emitEvents(&.{
+            .{ .reasoning_delta = " " },
+            .{ .content_delta = "ok" },
+            .{ .tool_beat = .{ .beat = .open, .opened = .{ .id = opened_id, .name = opened_name } } },
+        });
+        var buf: [8192]u8 = undefined;
+        _ = wire.read(&buf);
+
+        var out_buf = std.ArrayList(u8).empty;
+        defer out_buf.deinit(a);
+        try out_buf.append(a, '[');
+        var emitted: usize = 0;
+        var output_index: u32 = 0;
+        try emitResponsesThoughtAndMessage(a, &wire.conn, &seq_num, &out_buf, &emitted, &output_index, true, &sink, null, "ok");
+        try out_buf.append(a, ']');
+
+        try testing.expectEqual(@as(usize, 2), emitted);
+        try testing.expectEqual(@as(u32, 2), output_index);
+        try testing.expectEqual(sink.call_item_index, output_index);
+
+        const tail = wire.read(&buf);
+        const sum = try collectResponsesSseSummary(a, tail);
+        defer a.free(sum.reasoning_deltas);
+        defer if (sum.reasoning_done) |rd| a.free(rd);
+        defer a.free(sum.text_deltas);
+        defer if (sum.text_done) |td| a.free(td);
+        defer if (sum.completed_json) |cj| a.free(cj);
+        try testing.expectEqualStrings("", sum.reasoning_done.?);
+        try testing.expectEqualStrings("ok", sum.text_done.?);
+
+        const rs_done_needle = try std.fmt.allocPrint(a, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"reasoning\",\"id\":\"{s}\"", .{sink.streamed_reasoning_id.?});
+        defer a.free(rs_done_needle);
+        try testing.expect(std.mem.indexOf(u8, tail, rs_done_needle) != null);
+        const msg_done_needle = try std.fmt.allocPrint(a, "\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{{\"type\":\"message\",\"id\":\"{s}\"", .{sink.streamed_message_id.?});
+        defer a.free(msg_done_needle);
+        try testing.expect(std.mem.indexOf(u8, tail, msg_done_needle) != null);
+
+        const out_parsed = try std.json.parseFromSlice(std.json.Value, a, out_buf.items, .{});
+        defer out_parsed.deinit();
+        const items = out_parsed.value.array.items;
+        try testing.expectEqual(@as(usize, 2), items.len);
+        try testing.expectEqualStrings(sink.streamed_reasoning_id.?, items[0].object.get("id").?.string);
+        try testing.expectEqualStrings("", items[0].object.get("summary").?.array.items[0].object.get("text").?.string);
+        try testing.expectEqualStrings(sink.streamed_message_id.?, items[1].object.get("id").?.string);
+        try testing.expectEqualStrings("ok", items[1].object.get("content").?.array.items[0].object.get("text").?.string);
+    }
+
+    // Case 2: msg_ opened at 0, fc_ opened at 1; defensive post-loop message_item == null still closes msg_.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var seq_num: u64 = 0;
+        var sink = ResponsesSink{
+            .allocator = a,
+            .stream = &wire.conn,
+            .seq = &seq_num,
+        };
+        defer sink.deinit();
+        const opened_id = try a.dupe(u8, "call_2");
+        defer a.free(opened_id);
+        const opened_name = try a.dupe(u8, "lookup");
+        defer a.free(opened_name);
+        try sink.emitEvents(&.{
+            .{ .content_delta = " " },
+            .{ .tool_beat = .{ .beat = .open, .opened = .{ .id = opened_id, .name = opened_name } } },
+        });
+        var buf: [4096]u8 = undefined;
+        _ = wire.read(&buf);
+
+        var out_buf = std.ArrayList(u8).empty;
+        defer out_buf.deinit(a);
+        try out_buf.append(a, '[');
+        var emitted: usize = 0;
+        var output_index: u32 = 0;
+        try emitResponsesThoughtAndMessage(a, &wire.conn, &seq_num, &out_buf, &emitted, &output_index, true, &sink, null, null);
+        try out_buf.append(a, ']');
+
+        try testing.expectEqual(@as(usize, 1), emitted);
+        try testing.expectEqual(@as(u32, 1), output_index);
+        try testing.expectEqual(sink.call_item_index, output_index);
+        const tail = wire.read(&buf);
+        try testing.expect(std.mem.indexOf(u8, tail, "\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\"") != null);
+    }
+}
+
+test "resolvedStreamReasoningText keeps wire parity on keepalive second thought and constrained trailing whitespace" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    // Case 1: surface_budget >= 0 keeps streamed "ab" when unstreamed second thought exists.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var seq_num: u64 = 0;
+        var sink = ResponsesSink{ .allocator = a, .stream = &wire.conn, .seq = &seq_num, .surface_budget = 2 };
+        defer sink.deinit();
+        try sink.emitEvents(&.{.{ .reasoning_delta = "ab" }});
+        var buf: [4096]u8 = undefined;
+        _ = wire.read(&buf);
+        var capped: ?[]const u8 = null;
+        defer if (capped) |c| a.free(c);
+        const got = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, 2, &sink, "ab", "ab\n\ncd", &capped);
+        try testing.expectEqualStrings("ab", got.?);
+        try testing.expectEqual(@as(usize, 0), wire.read(&buf).len);
+    }
+
+    // Case 2: surface_budget < 0 emits missing tail delta "\n\nt2" so .delta == .done == output[].
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var seq_num: u64 = 0;
+        var sink = ResponsesSink{ .allocator = a, .stream = &wire.conn, .seq = &seq_num, .surface_budget = -1 };
+        defer sink.deinit();
+        try sink.emitEvents(&.{.{ .reasoning_delta = "t1" }});
+        var buf: [4096]u8 = undefined;
+        _ = wire.read(&buf);
+        var capped: ?[]const u8 = null;
+        defer if (capped) |c| a.free(c);
+        const got = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, -1, &sink, "t1", "t1\n\nt2", &capped);
+        try testing.expectEqualStrings("t1\n\nt2", got.?);
+        const sum = try collectResponsesSseSummary(a, wire.read(&buf));
+        defer a.free(sum.reasoning_deltas);
+        defer if (sum.reasoning_done) |rd| a.free(rd);
+        defer a.free(sum.text_deltas);
+        defer if (sum.text_done) |td| a.free(td);
+        defer if (sum.completed_json) |cj| a.free(cj);
+        try testing.expectEqualStrings("\n\nt2", sum.reasoning_deltas);
+    }
+
+    // Case 3: routed != null keeps exact streamed reasoning (including trailing whitespace) rather than trimmed split.
+    {
+        var wire: http_conn.TestWire = undefined;
+        try wire.init();
+        defer wire.deinit();
+        var seq_num: u64 = 0;
+        var sink = ResponsesSink{ .allocator = a, .stream = &wire.conn, .seq = &seq_num };
+        defer sink.deinit();
+        try sink.emitEvents(&.{.{ .reasoning_delta = "why \n" }});
+        var proto = rp_mod.Protocol.jsonOnly();
+        var delivery = rp_mod.Delivery.init(&proto);
+        defer delivery.deinit(a);
+        var capped: ?[]const u8 = null;
+        defer if (capped) |c| a.free(c);
+        const got = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, &delivery, -1, &sink, "why \n", "why", &capped);
+        try testing.expectEqualStrings("why \n", got.?);
     }
 }
