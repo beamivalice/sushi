@@ -33,8 +33,11 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   call the model finished, its own close tag after it. A closer a parameter value spells (`print("</function>")`, a `</tool_call>` in a JSON string) closes no call: `tool_calls.closerValueEnd` judges it by the
   dialect's own value end, the one the parser ends its call by (`<invoke>`'s `invokeCloserOutsideValue`, Gemma's `gemmaCloserOutsideValue`, MiniCPM5's `miniCpm5CallClose`: a call ends at its first closer outside every value, never at the first one in the text), so a call cut in such a value is open, and so is one whose last parameter lost its close (declined, never shipped without that parameter). The stop is read once, by `reply.settle` (`stop_sequences.cut`): a stream's reply carries
   its gate's match (`GenerationResult.stop_source`), never a stop searched for again in text the gate already cut. Lint
-  `reply-bypass`: a surface never calls the raw `parseToolCalls`, and an `Ask`'s `normalize` is `!generate.payloadRouted(constraint)`, never a
-  literal: a span-routed constrained reply keeps marker text in its payload as data, streamed or not.
+  `reply-bypass`: a surface never calls the raw `parseToolCalls`, never builds a `GenerationResult` literal outside
+  `generation_stream.zig`, never calls raw stream think/tool helpers (`streamThinkGate*`,
+  `streamShouldBufferForTools*`, `heldThoughtSoFar*`, `openThoughtFlush`, `parseCloseTail`) outside `reply_stream.zig` /
+  `stream_pump.zig`, and an `Ask`'s `normalize` is `!generate.payloadRouted(constraint)`, never a literal: a span-routed
+  constrained reply keeps marker text in its payload as data, streamed or not.
 - Template input `chat.templateMessages`: role "tool" native, a call's `arguments` the client's JSON object (`{}` for
   anything else), every string valid UTF-8 (U+FFFD for a bad sequence, as `appendJsonString` writes). Streaming: full args in ONE SSE delta, thinking → `reasoning_content`.
 - **A call's id comes from `io_util.callId`, on every surface** (`call_`, Anthropic `toolu_`): random digits beside a per-process count, never a clock tick, so two requests in one millisecond or one restart apart never share an id.

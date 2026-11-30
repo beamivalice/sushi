@@ -3481,7 +3481,7 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         try testing.expectEqual(@as(u32, 2), sink.call_item_index);
         try testing.expect(std.mem.indexOf(u8, raw, "\"output_index\":2,\"item\":{\"type\":\"function_call\"") != null);
 
-        // Finish the call and settle post-loop (Low #2): closes rs_, msg_, and completes fc_ at output_index=2.
+        // Finish the call and settle post-loop: closes rs_, msg_, and completes fc_ at output_index=2.
         try sink.emitEvents(try rs.pushChunk(a, &tok, "a.txt\n</parameter>\n</function>\n</tool_call>", false));
         var ended = try reply_mod.settle(a, .{
             .text = rs.raw_text.items,
@@ -3499,28 +3499,27 @@ test "responses surface_budget enforces stream and non-stream parity without dec
             .opens_think = false,
         });
         defer ended.deinit(a);
-        const calls = ended.reply.?.calls;
-        try testing.expectEqual(@as(usize, 1), calls.len);
-        rs.tool_stream.settle(calls[0]);
-        try testing.expectEqual(tool_progress.Owed.arguments, rs.tool_stream.owed(0));
+        const reply_calls = ended.reply.?.calls;
+        try testing.expectEqual(@as(usize, 1), reply_calls.len);
 
-        var out_buf = std.ArrayList(u8).empty;
-        defer out_buf.deinit(a);
-        try out_buf.append(a, '[');
-        var emitted: usize = 0;
-        var output_index: u32 = 0;
+        const parsed_tools = try std.json.parseFromSlice(std.json.Value, a, "[{\"type\":\"function\",\"name\":\"write_file\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}]", .{});
+        defer parsed_tools.deinit();
+        const split = think_tags.splitThinkBlock(.text, ended.text, true, false);
         var reasoning_capped: ?[]const u8 = null;
         defer if (reasoning_capped) |rc| a.free(rc);
-        const rt = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, rs.cfg.surface_budget, &sink, rs.delivered_reasoning.items, "abcd", &reasoning_capped);
-        try emitResponsesThoughtAndMessage(a, &wire.conn, &seq_num, &out_buf, &emitted, &output_index, true, &sink, rt, "Ok");
-        try testing.expectEqual(sink.call_item_index, output_index);
-        try emitResponsesFunctionCallRest(a, &wire.conn, &seq_num, output_index, .{
-            .id = sink.call_item_id.?,
-            .call_id = rs.tool_stream.opened.?.id,
-            .name = calls[0].name,
-            .arguments = calls[0].arguments,
-        });
-        try out_buf.append(a, ']');
+        const rt = try resolvedStreamReasoningText(a, &tok, &wire.conn, &seq_num, true, null, rs.cfg.surface_budget, &sink, rs.delivered_reasoning.items, split.reasoning_content, &reasoning_capped);
+        const raw_msg = responsesMessageText(.text, false, a, parsed_tools.value, reply_calls, ended.text, split.content);
+        const msg_item = try resolvedStreamMessageText(a, &wire.conn, &seq_num, true, &sink, raw_msg);
+        var out_buf = std.ArrayList(u8).empty;
+        defer out_buf.deinit(a);
+        var emitted_tcs = std.ArrayList(chat_mod.ToolCall).empty;
+        defer {
+            for (emitted_tcs.items) |tc| a.free(tc.id);
+            emitted_tcs.deinit(a);
+        }
+        try emitResponsesOutputItems(a, &wire.conn, &seq_num, true, parsed_tools.value, &sink, &rs.tool_stream, &out_buf, &emitted_tcs, rt, msg_item, reply_calls);
+        try testing.expectEqual(tool_progress.Owed.arguments, rs.tool_stream.owed(0));
+        try testing.expectEqual(@as(usize, 1), emitted_tcs.items.len);
         const rest = wire.read(&buf);
         const rest_sum = try collectResponsesSseSummary(a, rest);
         defer a.free(rest_sum.reasoning_deltas);
@@ -3528,7 +3527,9 @@ test "responses surface_budget enforces stream and non-stream parity without dec
         defer a.free(rest_sum.text_deltas);
         defer if (rest_sum.text_done) |td| a.free(td);
         defer if (rest_sum.completed_json) |cj| a.free(cj);
+        try testing.expectEqualStrings("", rest_sum.reasoning_deltas);
         try testing.expectEqualStrings("ab", rest_sum.reasoning_done.?);
+        try testing.expectEqualStrings("", rest_sum.text_deltas);
         try testing.expectEqualStrings("Ok", rest_sum.text_done.?);
         try testing.expectEqual(@as(usize, 0), std.mem.count(u8, rest, "response.output_item.added"));
         try testing.expect(std.mem.indexOf(u8, rest, "\"type\":\"response.function_call_arguments.done\",\"item_id\":") != null);

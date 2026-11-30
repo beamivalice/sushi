@@ -2,8 +2,10 @@
 //! `parseToolCalls` skips the chokepoint's thought rule and schema coercion, a `GenerationResult` literal (it names
 //! `.prefill_tps`) outside `generation_stream.zig` leaves the fields it forgets at their defaults, an `Ask`'s
 //! `.normalize` written as a literal lets a stream and a non-stream reply of one request settle by different rules, and
-//! raw stream scans (`streamThinkGateScan`, `streamShouldBufferForToolsScan`, `parseCloseTail`) outside
-//! `reply_stream.zig` / `stream_pump.zig` duplicate `ReplyStream`. Token scan.
+//! raw stream think/tool helpers (`streamThinkGate`, `streamThinkGate2`, `streamThinkGateScan`,
+//! `streamShouldBufferForTools`, `streamShouldBufferForToolsScan`, `heldThoughtSoFar`, `heldThoughtSoFarScan`,
+//! `openThoughtFlush`, `parseCloseTail`) outside `reply_stream.zig` / `stream_pump.zig` duplicate `ReplyStream`. Token
+//! scan.
 const std = @import("std");
 const Ast = std.zig.Ast;
 const rule = @import("rule.zig");
@@ -41,8 +43,21 @@ fn isBool(text: []const u8) bool {
     return std.mem.eql(u8, text, "true") or std.mem.eql(u8, text, "false");
 }
 
+const raw_stream_helpers = [_][]const u8{
+    "streamThinkGate",
+    "streamThinkGate2",
+    "streamThinkGateScan",
+    "streamShouldBufferForTools",
+    "streamShouldBufferForToolsScan",
+    "heldThoughtSoFar",
+    "heldThoughtSoFarScan",
+    "openThoughtFlush",
+    "parseCloseTail",
+};
+
 fn isRawStreamScan(text: []const u8) bool {
-    return std.mem.eql(u8, text, "streamThinkGateScan") or
-        std.mem.eql(u8, text, "streamShouldBufferForToolsScan") or
-        std.mem.eql(u8, text, "parseCloseTail");
+    for (raw_stream_helpers) |helper| {
+        if (std.mem.eql(u8, text, helper)) return true;
+    }
+    return false;
 }
