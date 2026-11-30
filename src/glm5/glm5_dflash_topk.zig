@@ -3,6 +3,7 @@
 //! higher index) and their logits widened to FP32.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_keys = @import("../metal_keys.zig");
 const Arr = mlx.mlx_array;
 
 // Keys order floats as unsigned integers (-0 joins +0, every NaN is the maximum; no value keys
@@ -43,8 +44,7 @@ const PASS1 =
     \\    keys[e] = 0u;
     \\    if (i < uint(V)) {
     \\        const float f = float(logits[size_t(row) * V + i]);
-    \\        const uint u = as_type<uint>(f == 0.0f ? 0.0f : f);
-    \\        keys[e] = isnan(f) ? 0xffffffffu : ((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+    \\        keys[e] = sushi_float_key_nan_high(f);
     \\    }
     \\}
     \\for (uint r = 0; r < K; ++r) {
@@ -89,7 +89,7 @@ fn kernel(slot: usize, name: [:0]const u8, ins: []const [*:0]const u8, outs: []c
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, source, "", true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, source, metal_keys.HEADER, true, false);
     if (k.ctx == null) return error.MetalKernelCompileFailed;
     kernels[slot] = k;
     return k;

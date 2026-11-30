@@ -1435,7 +1435,7 @@ test "GLM verifier rows select exactly what each row selects alone, at every tai
         try mlx.check(mlx.mlx_array_eval(grouped[i]));
         try std.testing.expectEqualSlices(c_int, mlx.getShape(alone), mlx.getShape(grouped[i]));
         const n = mlx.mlx_array_size(alone);
-        try std.testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(alone).?[0..n], mlx.mlx_array_data_int32(grouped[i]).?[0..n]);
+        if (n > 0) try std.testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(alone).?[0..n], mlx.mlx_array_data_int32(grouped[i]).?[0..n]);
     }
 }
 
@@ -1701,6 +1701,7 @@ pub fn expectSameBits(a: Arr, b: Arr) !void {
     try mlx.check(mlx.mlx_array_eval(x));
     try mlx.check(mlx.mlx_array_eval(y));
     const n = mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x);
+    if (n == 0) return;
     const left: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(x) orelse return error.MlxArrayDataNull);
     const right: [*]const u8 = @ptrCast(mlx.mlx_array_data_uint8(y) orelse return error.MlxArrayDataNull);
     try std.testing.expectEqualSlices(u8, left[0..n], right[0..n]);
@@ -2111,6 +2112,7 @@ fn expectSameBytes(a: Arr, b: Arr) !void {
     try mlx.check(mlx.mlx_array_eval(a));
     try mlx.check(mlx.mlx_array_eval(b));
     const n = mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
+    if (n == 0) return;
     try std.testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(a).?[0..n], mlx.mlx_array_data_uint8(b).?[0..n]);
 }
 

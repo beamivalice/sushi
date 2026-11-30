@@ -369,12 +369,14 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
     var it = dir.iterate();
     while (try it.next(io)) |entry| {
         switch (entry.kind) {
-            .file => try addShard(a, io, dir, "", entry.name, catalog, &shards),
-            .directory => {
-                var sub = dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-                defer sub.close(io);
-                var sit = sub.iterate();
-                while (try sit.next(io)) |se| if (se.kind == .file) try addShard(a, io, sub, entry.name, se.name, catalog, &shards);
+            .file => try addShard(a, io, dir, "", entry.name, false, catalog, &shards),
+            .directory => try addSubdirShards(a, io, dir, entry.name, catalog, &shards),
+            .sym_link => {
+                if (std.mem.endsWith(u8, entry.name, ".safetensors")) {
+                    try addShard(a, io, dir, "", entry.name, true, catalog, &shards);
+                } else {
+                    try addSubdirShards(a, io, dir, entry.name, catalog, &shards);
+                }
             },
             else => {},
         }
@@ -390,15 +392,41 @@ fn addPackImpl(d: *Digest, a: std.mem.Allocator, io: std.Io, dir_path: []const u
     }
 }
 
-fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, catalog: ?*const CheckpointCatalog, shards: anytype) !void {
+fn addSubdirShards(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, name: []const u8, catalog: ?*const CheckpointCatalog, shards: anytype) !void {
+    var sub = dir.openDir(io, name, .{ .iterate = true }) catch return;
+    defer sub.close(io);
+    var sit = sub.iterate();
+    while (try sit.next(io)) |se| switch (se.kind) {
+        .file => try addShard(a, io, sub, name, se.name, false, catalog, shards),
+        .sym_link => try addShard(a, io, sub, name, se.name, true, catalog, shards),
+        else => {},
+    };
+}
+
+fn addShard(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, parent: []const u8, name: []const u8, is_symlink: bool, catalog: ?*const CheckpointCatalog, shards: anytype) !void {
     if (!std.mem.endsWith(u8, name, ".safetensors")) return;
     const shown = if (parent.len == 0) try a.dupe(u8, name) else try std.fmt.allocPrint(a, "{s}/{s}", .{ parent, name });
     errdefer a.free(shown);
     const size = if (catalog) |cat|
-        catalogShardSize(cat, shown) orelse (try dir.statFile(io, name, .{})).size
+        catalogShardSize(cat, shown) orelse (try shardStatSize(io, dir, name, is_symlink) orelse {
+            a.free(shown);
+            return;
+        })
     else
-        (try dir.statFile(io, name, .{})).size;
+        (try shardStatSize(io, dir, name, is_symlink) orelse {
+            a.free(shown);
+            return;
+        });
     try shards.append(a, .{ .name = shown, .size = size });
+}
+
+fn shardStatSize(io: std.Io, dir: std.Io.Dir, name: []const u8, is_symlink: bool) !?u64 {
+    const st = dir.statFile(io, name, .{}) catch |e| {
+        if (is_symlink) return null;
+        return e;
+    };
+    if (is_symlink and st.kind != .file) return null;
+    return st.size;
 }
 
 /// `<home>/.sushi/cache/pipelines`.
@@ -1651,4 +1679,61 @@ test "pipeline manifest: plan envelope round-trips bit-exact and rejects corrupt
         try finalize(&raw, a);
         try testing.expectError(error.EnvelopeCorrupt, decodePlanEnvelope(a, raw.items, "test_arch", key));
     }
+}
+
+test "pipeline manifest: symlinked shard size changes pack key across root, subdir, symlinked subdir, and catalog parity" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "blobs");
+    try tmp.dir.createDirPath(io, "extdir");
+    try tmp.dir.createDirPath(io, "snap/sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "snap/config.json", .data = "{\"a\":1}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w1", .data = "12345" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w2", .data = "abcdef" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extdir/ext-1.safetensors", .data = "xyz" });
+    try tmp.dir.symLink(io, "../blobs/w1", "snap/model-1.safetensors", .{});
+    try tmp.dir.symLink(io, "../../blobs/w2", "snap/sub/sub-1.safetensors", .{});
+    try tmp.dir.symLink(io, "../extdir", "snap/linkdir", .{});
+    try tmp.dir.symLink(io, "../extdir", "snap/dirlink.safetensors", .{});
+    try tmp.dir.symLink(io, "../blobs/missing", "snap/dangling.safetensors", .{});
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    var snap_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const snap = try std.fmt.bufPrint(&snap_buf, "{s}/snap", .{root_buf[0..n]});
+    const first = try packKey(snap);
+
+    // Growing root symlinked shard changes packKey.
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w1", .data = "1234567890" });
+    const second = try packKey(snap);
+    try testing.expect(!std.mem.eql(u8, &first, &second));
+
+    // Growing depth-1 subdir symlinked shard changes packKey.
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w2", .data = "abcdefghijkl" });
+    const third = try packKey(snap);
+    try testing.expect(!std.mem.eql(u8, &second, &third));
+
+    // Growing shard inside a symlinked subdir changes packKey.
+    try tmp.dir.writeFile(io, .{ .sub_path = "extdir/ext-1.safetensors", .data = "xyz123" });
+    const fourth = try packKey(snap);
+    try testing.expect(!std.mem.eql(u8, &third, &fourth));
+
+    // addPackFromCatalog matches packKey bit-for-bit when symlinked shards carry valid safetensors headers.
+    try tmp.dir.deleteFile(io, "snap/dirlink.safetensors");
+    try tmp.dir.deleteFile(io, "snap/dangling.safetensors");
+    const hdr = "{\"w\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    var st_buf: [8 + hdr.len + 1]u8 = undefined;
+    std.mem.writeInt(u64, st_buf[0..8], hdr.len, .little);
+    @memcpy(st_buf[8..][0..hdr.len], hdr);
+    st_buf[8 + hdr.len] = 0;
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w1", .data = &st_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "blobs/w2", .data = &st_buf });
+    try tmp.dir.writeFile(io, .{ .sub_path = "extdir/ext-1.safetensors", .data = &st_buf });
+    const direct = try packKey(snap);
+    var cat = try CheckpointCatalog.open(a, io, snap);
+    defer cat.deinit();
+    var d_cat: Digest = .{};
+    try addPackFromCatalog(&d_cat, a, io, &cat);
+    try testing.expectEqualSlices(u8, &direct, &d_cat.hex());
 }

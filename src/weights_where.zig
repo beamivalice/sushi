@@ -97,6 +97,7 @@ pub fn loadWhereFromCatalogWithTransient(
         const tensors = catalog.shardTensors(@intCast(si));
         var fd_idx: ?u32 = null;
         for (tensors) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
             if (!keep(entry.name, ctx)) continue;
             if (fd_idx == null) {
                 const path = try std.fmt.allocPrintSentinel(allocator, "{s}/{s}", .{ catalog.dir_path, shard.name }, 0);

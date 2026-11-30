@@ -2717,3 +2717,56 @@ test "Weights.drop safely retires WeightArena and dedicated ownedRegion Cooler t
     try t.expectEqual(owned0, model.owned_bytes.load(.monotonic));
     try t.expectEqual(mapped0, mlx.engine.stats().mapped_bytes);
 }
+
+test "loadWeights keeps the later shard copy of a tensor two shards carry when unowned" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    const weights_where = @import("weights_where.zig");
+    const CheckpointCatalog = @import("checkpoint_catalog.zig").CheckpointCatalog;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_]struct { name: []const u8, hdr: []const u8, data_len: usize }{
+        .{ .name = "model-a.safetensors", .hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}", .data_len = 8 },
+        .{ .name = "model-b.safetensors", .hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"y\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}", .data_len = 12 },
+    }) |f| {
+        const st = try allocator.alloc(u8, 8 + f.hdr.len + f.data_len);
+        defer allocator.free(st);
+        std.mem.writeInt(u64, st[0..8], f.hdr.len, .little);
+        @memcpy(st[8 .. 8 + f.hdr.len], f.hdr);
+        @memset(st[8 + f.hdr.len ..], 0);
+        try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = st });
+    }
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    {
+        var w = try loadWeightsFromOpenDir(io, allocator, tmp.dir, dir, false);
+        defer w.deinit();
+        try std.testing.expectEqual(@as(u32, 3), w.count());
+        try std.testing.expectEqualSlices(c_int, &.{2}, mlx.getShape(w.get("w").?));
+    }
+    // Under a live index (`uses_index == true`) that owns neither copy of `w`, all three catalog readers
+    // (`loadWeightsFromOpenDir`, `weights_where.loadWhereFromCatalog`, `indexedResidentSplitFromCatalog`)
+    // resolve `w` to the later shard (`model-b.safetensors`, 8 bytes) and skip `model-a`'s shadowed copy.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"x\":\"model-a.safetensors\",\"y\":\"model-b.safetensors\"}}" });
+    {
+        var w = try loadWeightsFromOpenDir(io, allocator, tmp.dir, dir, false);
+        defer w.deinit();
+        try std.testing.expectEqual(@as(u32, 3), w.count());
+        try std.testing.expectEqualSlices(c_int, &.{2}, mlx.getShape(w.get("w").?));
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, dir);
+    defer cat.deinit();
+    try std.testing.expect(cat.uses_index);
+    const keepAll = struct {
+        fn k(_: []const u8, _: void) bool {
+            return true;
+        }
+    }.k;
+    var w_where = try weights_where.loadWhereFromCatalog("test", allocator, &cat, {}, keepAll);
+    defer w_where.deinit();
+    try std.testing.expectEqual(@as(u32, 3), w_where.count());
+    try std.testing.expectEqualSlices(c_int, &.{2}, mlx.getShape(w_where.get("w").?));
+
+    const split = try @import("model_weights.zig").indexedResidentSplitFromCatalog(&cat, null, true, false);
+    try std.testing.expectEqual(@as(u64, 16), split.trunk);
+}

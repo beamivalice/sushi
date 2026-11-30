@@ -95,6 +95,18 @@ pub fn kernel(name: []const u8) Error!metal.Pipeline {
     return if (core.dryOn()) core.dry_pipeline else made;
 }
 
+fn installPreloaded(key: []const u8, p: metal.Pipeline) Error!metal.Pipeline {
+    return installPreloadedInto(&pipelines, gpa, key, p);
+}
+
+fn installPreloadedInto(map: *std.StringHashMapUnmanaged(metal.Pipeline), alloc: std.mem.Allocator, key: []const u8, p: metal.Pipeline) Error!metal.Pipeline {
+    const owned = alloc.dupe(u8, key) catch return error.OutOfMemory;
+    errdefer alloc.free(owned);
+    map.put(alloc, owned, p) catch return error.OutOfMemory;
+    core.preloadedPipeline(key, p);
+    return p;
+}
+
 /// `kernel` for a caller that keeps what it is handed (`kernel.instanceOf`): the pipeline itself, never a dry one.
 pub fn kernelMade(name: []const u8) Error!metal.Pipeline {
     if (pipelines.get(name)) |p| return p;
@@ -103,15 +115,10 @@ pub fn kernelMade(name: []const u8) Error!metal.Pipeline {
         return core.dry_pipeline;
     }
     const dev = try metal.device();
+    if (registry.takeStock(name)) |p| return installPreloaded(name, p);
     const owned = gpa.allocSentinel(u8, name.len, 0) catch return error.OutOfMemory;
     errdefer gpa.free(owned);
     @memcpy(owned, name);
-    if (registry.takeStock(name)) |p| {
-        errdefer p.release();
-        core.preloadedPipeline(name, p);
-        pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
-        return p;
-    }
     const t0 = core.nowNs();
     const p = try dev.pipelineOf(try lib(dev), owned);
     errdefer p.release();
@@ -137,14 +144,7 @@ fn kernelFlagsMade(name: []const u8, hash: []const u8, flags: []const metal.Flag
     const dev = try metal.device();
     var buf: [512]u8 = undefined;
     const function = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.TensorShape;
-    if (registry.takeStock(hash)) |p| {
-        errdefer p.release();
-        core.preloadedPipeline(hash, p);
-        const owned = gpa.dupe(u8, hash) catch return error.OutOfMemory;
-        errdefer gpa.free(owned);
-        pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
-        return p;
-    }
+    if (registry.takeStock(hash)) |p| return installPreloaded(hash, p);
     const t0 = core.nowNs();
     const p = try dev.pipelineOfFlags(try lib(dev), function, flags);
     errdefer p.release();
@@ -173,14 +173,7 @@ pub fn kernelConstantsMade(name: []const u8, hash: []const u8, flags: []const me
     const dev = try metal.device();
     var buf: [512]u8 = undefined;
     const function = std.fmt.bufPrintSentinel(&buf, "{s}", .{name}, 0) catch return error.TensorShape;
-    if (registry.takeStock(hash)) |p| {
-        errdefer p.release();
-        core.preloadedPipeline(hash, p);
-        const owned = gpa.dupe(u8, hash) catch return error.OutOfMemory;
-        errdefer gpa.free(owned);
-        pipelines.put(gpa, owned, p) catch return error.OutOfMemory;
-        return p;
-    }
+    if (registry.takeStock(hash)) |p| return installPreloaded(hash, p);
     const t0 = core.nowNs();
     const p = try dev.pipelineOfConstants(try lib(dev), function, flags, ints);
     errdefer p.release();
@@ -5124,5 +5117,22 @@ test "stock metallib: affine FC PSO occupancy across all 1152 specializations an
         try testing.expectEqual(made_before, core.pipelines);
         try testing.expectEqual(late_before, core.pipelines_late);
         try testing.expectEqual(preloaded_before + target_keys.len, core.pipelines_preloaded);
+    }
+}
+
+test "stock installPreloadedInto does not release borrowed stock pipeline or bump preloaded count on OOM" {
+    const sentinel_p: metal.Pipeline = .{ .raw = @ptrFromInt(0x1234), .max_threads = 1024 };
+    const preloaded_before = core.pipelines_preloaded;
+    for ([_]usize{ 0, 1 }) |fail_index| {
+        var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var map: std.StringHashMapUnmanaged(metal.Pipeline) = .empty;
+        defer {
+            var it = map.keyIterator();
+            while (it.next()) |k| failing.allocator().free(k.*);
+            map.deinit(failing.allocator());
+        }
+        try testing.expectError(error.OutOfMemory, installPreloadedInto(&map, failing.allocator(), "preloaded_oom_test", sentinel_p));
+        try testing.expectEqual(@as(usize, 0), map.count());
+        try testing.expectEqual(preloaded_before, core.pipelines_preloaded);
     }
 }

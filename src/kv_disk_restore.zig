@@ -449,6 +449,7 @@ pub fn beginPoint(self: *DiskTier, idx: usize, cp_pos: u32, n_layers: usize, sin
     defer if (owned_wide) |w| w.end();
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
+    if (self.restoring != null) return error.RestoreBusy;
     self.drainEntry(self.entries.items[idx].id);
     const e = &self.entries.items[idx];
     if (cp_pos == 0 or cp_pos > e.kv_len) return error.DiskCacheNoCheckpoint;
@@ -460,7 +461,6 @@ pub fn beginPoint(self: *DiskTier, idx: usize, cp_pos: u32, n_layers: usize, sin
     errdefer job.reader.deinit();
     try self.planPoint(job, n_layers, sink);
     job.bytes = job.reader.left;
-    std.debug.assert(self.restoring == null);
     self.restoring = .{ .id = e.id, .pos = cp_pos };
     return job;
 }
@@ -468,7 +468,7 @@ pub fn beginPoint(self: *DiskTier, idx: usize, cp_pos: u32, n_layers: usize, sin
 /// The entry's rows under the point `job` read, and its use recorded. An entry that left the tier, was poisoned or
 /// lost the point since `beginPoint` fails here: its rows can no longer be checked against its record.
 pub fn endPoint(self: *DiskTier, job: *PointJob, cache: *KVCache, s: mlx.mlx_stream) !void {
-    std.debug.assert(job.bytesLeft() == 0);
+    if (job.bytesLeft() != 0) return error.RestoreIncomplete;
     const had_error = mlx.errorPending();
     errdefer mlx.dropLatchedErrorUnless(had_error);
     log.debug("  [disk-cache] e{d}@{d}: its point and row segments are {d} KB in {d} reads\n", .{ job.id, job.pos, job.bytes >> 10, job.reader.runs });
