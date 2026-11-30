@@ -974,7 +974,7 @@ pub fn loadDflashQuant(
         _ = mlx.mlx_vector_array_append_value(eval_vec, final_norm);
         for (layers) |*lw| lw.appendEval(eval_vec);
         if (selector) |*sel| sel.appendEval(eval_vec);
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
 
     if (fc.isQuantized()) {

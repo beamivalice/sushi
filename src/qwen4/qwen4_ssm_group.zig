@@ -177,6 +177,12 @@ pub fn ssmBumpMemberGen(ctx: *ForwardCtx) void {
     }
 }
 
+const LayerExport = struct {
+    conv: mlx.mlx_array = .{ .ctx = null },
+    ssm: mlx.mlx_array = .{ .ctx = null },
+    aux: mlx.mlx_array = .{ .ctx = null },
+};
+
 /// Hands a row back to its slot as an owned, evaluated array and bumps the
 /// slot's `member_gen`, so a later failed repack can never re-adopt it.
 fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void {
@@ -184,26 +190,26 @@ fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void
     defer if (owned_wide) |w| w.end();
     const entries = group.member_entries[row];
     if (entries.len > 0 and entries[0].group == null) return;
+    var staged: [256]LayerExport = @splat(.{});
     var exported: [3 * 256]mlx.mlx_array = undefined;
-    if (group.layers.len * 3 > exported.len) return error.SsmGroupLayerCount;
+    if (group.layers.len > staged.len) return error.SsmGroupLayerCount;
     var n_exp: usize = 0;
+    errdefer for (exported[0..n_exp]) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
     for (group.layers, 0..) |*m, l| {
-        var e = &entries[l];
         const kind = group.kinds[l];
         if (kind.linear and m.conv_state.ctx != null) {
             const view = try ssmRowView(s, m.conv_state, row);
             defer _ = mlx.mlx_array_free(view);
             const owned = try materializedOwnedCopy(s, view);
-            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
-            e.conv_state = owned;
+            staged[l].conv = owned;
             exported[n_exp] = owned;
             n_exp += 1;
             const view_s = try ssmRowView(s, m.ssm_state, row);
             defer _ = mlx.mlx_array_free(view_s);
             const owned_s = try materializedOwnedCopy(s, view_s);
-            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
-            e.ssm_state = owned_s;
-            e.initialized = true;
+            staged[l].ssm = owned_s;
             exported[n_exp] = owned_s;
             n_exp += 1;
         }
@@ -211,15 +217,28 @@ fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void
             const view = try ssmRowView(s, m.aux_state, row);
             defer _ = mlx.mlx_array_free(view);
             const owned = try materializedOwnedCopy(s, view);
-            if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
-            e.aux_state = owned;
+            staged[l].aux = owned;
             exported[n_exp] = owned;
             n_exp += 1;
+        }
+    }
+    try ssmEvalHandles(exported[0..n_exp]);
+    // Commit phase (infallible): swap evaluated arrays onto entries only after eval succeeds.
+    for (staged[0..group.layers.len], entries) |st, *e| {
+        if (st.conv.ctx != null) {
+            if (e.conv_state.ctx != null) _ = mlx.mlx_array_free(e.conv_state);
+            e.conv_state = st.conv;
+            if (e.ssm_state.ctx != null) _ = mlx.mlx_array_free(e.ssm_state);
+            e.ssm_state = st.ssm;
+            e.initialized = true;
+        }
+        if (st.aux.ctx != null) {
+            if (e.aux_state.ctx != null) _ = mlx.mlx_array_free(e.aux_state);
+            e.aux_state = st.aux;
         }
         e.group = null;
     }
     ssmBumpMemberGenEntries(entries);
-    ssmEvalHandles(exported[0..n_exp]);
 }
 
 fn ssmFindOldRow(group: *const PersistentSsmGroup, key: usize, gen: u64) ?usize {
@@ -416,7 +435,11 @@ pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *F
     }
     const r = row orelse return;
     if (group.n == 1) {
-        try ssmExportRow(s, group, r);
+        ssmExportRow(s, group, r) catch |err| {
+            ssmUnbindAll(group);
+            group.clear();
+            return err;
+        };
         if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
         group.clear();
         return;

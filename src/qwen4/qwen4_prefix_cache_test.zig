@@ -2108,3 +2108,81 @@ test "an image turn on a QSA hybrid persists the indexer history its checkpoint 
     const res = try hc2.lookupAndRestoreWithMedia(&dst, &moe, &ssm, s, &tokens, false, 0x1234, 600, &.{}, null, null, null, false);
     try testing.expectEqual(@as(usize, 512), res.matched);
 }
+
+test "sliceQsaHistoryOntoCheckpoint fails when any of its MLX calls fails" {
+    const s = mlx.gpuStream();
+    var live = pcBuildQsaHybrid(s, 25, 100.0);
+    defer pcFreeQsaHybrid(&live);
+    var src = [1]SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 25, s)};
+    defer src[0].deinit(testing.allocator);
+    try qwen4_qsa_state.attachQsaHistoryToLatest(&src, &live, s);
+
+    var rec: std.ArrayList(u64) = .empty;
+    defer rec.deinit(testing.allocator);
+    var probe_dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
+    defer probe_dst.deinit(testing.allocator);
+    mlx.fault.sites.list = &rec;
+    mlx.fault.sites.gpa = testing.allocator;
+    mlx.fault.sites.paused = false;
+    defer {
+        mlx.fault.sites.list = null;
+        mlx.fault.sites.paused = false;
+    }
+    try sliceQsaHistoryOntoCheckpoint(&probe_dst, &src[0], 17, s);
+    mlx.fault.sites.list = null;
+    const eval_call: u64 = rec.items.len;
+    try testing.expect(eval_call > 0);
+
+    var k: u64 = 1;
+    while (k < 400) : (k += 1) {
+        var dst = try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 17, s);
+        defer dst.deinit(testing.allocator);
+        mlx.fault.arm(k);
+        const r = sliceQsaHistoryOntoCheckpoint(&dst, &src[0], 17, s);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        mlx.dropLatchedErrorUnless(false);
+        if (!fired) {
+            try r;
+            try testing.expect(checkpointHasQsaPooled(&dst));
+            break;
+        }
+        try testing.expectError(error.MlxError, r);
+        try testing.expect(!checkpointHasQsaPooled(&dst));
+        try testing.expect(dst.layers[1].conv_state.ctx != null);
+        if (k == eval_call) {
+            try testing.expect(!qwen4_qsa_state.checkpointHasQsaHistory(&dst));
+            try testing.expectEqual(@as(c_int, 0), dst.layers[0].qsa_rows);
+        }
+    }
+}
+
+test "attach/handoff/commit QSA history fail whole when any of their MLX calls fails" {
+    const s = mlx.gpuStream();
+    var live = pcBuildQsaHybridUneven(s, 24, 6);
+    defer pcFreeQsaHybrid(&live);
+    const modes = .{
+        qwen4_qsa_state.attachQsaHistoryToLatest,
+        qwen4_qsa_state.handoffQsaHistoryToLatest,
+        qwen4_qsa_state.commitQsaHistoryToLatest,
+    };
+    inline for (modes) |f| {
+        var k: u64 = 1;
+        while (k < 400) : (k += 1) {
+            var cps = [1]SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 24, s)};
+            defer cps[0].deinit(testing.allocator);
+            mlx.fault.arm(k);
+            const r = f(&cps, &live, s);
+            const fired = mlx.fault.didFire();
+            mlx.fault.disarm();
+            mlx.dropLatchedErrorUnless(false);
+            if (!fired) {
+                try r;
+                try testing.expect(checkpointHasQsaPooled(&cps[0]));
+                break;
+            }
+            try testing.expectError(error.MlxError, r);
+            try testing.expect(!checkpointHasQsaPooled(&cps[0]));
+        }
+    }
+}

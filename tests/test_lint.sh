@@ -1086,6 +1086,23 @@ printf '%s\n' 'const std = @import("std");' 'const Split = struct { rc: []const 
   '    s = list.items;' '    use(s);' '    if (cond) { list.clearRetainingCapacity(); } else { use(s); }' '}' > "$TMP/t/src/p.zig"
 expect_green "reads before clear, copying helpers, scalar len/capacity, reassignment, and sibling branch clear"
 
+# rule unchecked-mlx-eval
+tree
+printf '%s\n' 'fn f(v: anytype) void {' '    _ = mlx.mlx_eval(v);' '}' \
+  'fn g(a: anytype) void {' '    _ = mlx.mlx_array_eval(a);' '}' \
+  'fn h(v: anytype) void {' '    _ = mlx_eval(v);' '}' > "$TMP/t/src/p.zig"
+expect_red "discarded mlx.mlx_eval" "src/p.zig:2:13 \[unchecked-mlx-eval\] f: discarded mlx_eval status"
+expect_red "discarded mlx.mlx_array_eval" "src/p.zig:5:13 \[unchecked-mlx-eval\] g: discarded mlx_array_eval status"
+expect_red "discarded bare mlx_eval" "src/p.zig:8:9 \[unchecked-mlx-eval\] h: discarded mlx_eval status"
+
+tree
+printf '%s\n' 'fn f(v: anytype, a: anytype) !void {' '    try mlx.check(mlx.mlx_eval(v));' '    try mlx.check(mlx.mlx_array_eval(a));' \
+  '    _ = mlx.mlx_async_eval(v);' '}' \
+  'fn testHelper(a: anytype) void {' '    _ = mlx.mlx_array_eval(a);' '}' \
+  'test "t" {' '    _ = mlx.mlx_eval(undefined);' '    testHelper(undefined);' '}' > "$TMP/t/src/p.zig"
+printf '%s\n' 'fn f(a: anytype) void {' '    _ = mlx.mlx_array_eval(a);' '}' > "$TMP/t/src/p_test.zig"
+expect_green "checked eval, mlx_async_eval, test blocks, test-only helpers, and *_test.zig"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \
