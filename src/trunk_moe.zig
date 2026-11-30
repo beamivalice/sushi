@@ -170,6 +170,7 @@ fn cachePenalizedRouting(self: *const Trunk, router_logits: mlx.mlx_array, penal
 /// Returns owned `inds` + `norm_scores` — caller must free both.
 fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?RouterGate) !MoeRouting {
     const k: c_int = @intCast(self.config.num_experts_per_tok);
+    const ldt = mlx.mlx_array_dtype(router_logits);
     if (try moeRouterTopKGate(
         self.s,
         router_logits,
@@ -178,11 +179,26 @@ fn computeMoeRouting(self: *const Trunk, router_logits: mlx.mlx_array, gate: ?Ro
         .softmax,
         true,
         1.0,
-        mlx.mlx_array_dtype(router_logits),
+        ldt,
         0,
         0,
         gate,
     )) |fused| return fused;
+    if (gate != null) {
+        if (try moeRouterTopKGate(
+            self.s,
+            router_logits,
+            .{ .ctx = null },
+            k,
+            .softmax,
+            true,
+            1.0,
+            ldt,
+            0,
+            0,
+            null,
+        )) |fused| return fused;
+    }
     if (self.closures.moe_routing) |compiled| {
         const in_arr = [_]mlx.mlx_array{router_logits};
         const in_vec = mlx.mlx_vector_array_new_data(&in_arr, 1);
@@ -1071,11 +1087,15 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
 
     // Top-K + softmax/renormalize as a single fused kernel (when compiled).
     // expert_bias bound: sigmoid+bias selection instead of softmax.
-    // At one decode row the shared-expert gate's logit rides the softmax router kernel.
+    // At decode and verify widths (1..16 rows) the shared-expert gate's logit rides the softmax router kernel.
     const gate_fold: ?RouterGate = blk: {
         if (routing_override != null or router_override != null or stream_ctx != null or skip_shared) break :blk null;
         if (mw.expert_bias != null or mw.shared_gate_vec.ctx == null or arch_kernels.moeStandin().moe_shared or arch_kernels.moeStandin().moe_router) break :blk null;
-        if (mlx.mlx_array_size(expert_x) != mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+        const wn = mlx.mlx_array_size(mw.shared_gate_vec);
+        const xs = mlx.getShape(expert_x);
+        if (wn == 0 or xs.len < 2 or xs[xs.len - 1] != @as(c_int, @intCast(wn))) break :blk null;
+        const rows = mlx.mlx_array_size(expert_x) / wn;
+        if (rows < 1 or rows > 16) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
     const routed: MoeRouting = if (routing_override) |given| blk: {
