@@ -385,6 +385,43 @@ pub fn noteAttributes() id {
     return attrs(msg(id, objc.class("NSFont"), "menuFontOfSize:", .{@as(f64, 0)}), color("systemOrangeColor"), clip, align_left);
 }
 
+/// Fits a single-line NSMenuItem title into `width` (accounting for AppKit's icon gutter and shortcut/submenu
+/// columns on `top_menu`) so neither `note_mi` nor `why_mi` can widen the NSMenu past the 300 pt custom views.
+pub fn fitMenuText(buf: []u8, s: []const u8) []const u8 {
+    if (s.len == 0) return "";
+    const f = msg(id, objc.class("NSFont"), "menuFontOfSize:", .{@as(f64, 0)});
+    const max_w = width - 112;
+    if (textWidth(s, f) <= max_w) return s;
+    const ellipsis = "…";
+    if (buf.len < ellipsis.len) return "";
+    const base = if (std.mem.endsWith(u8, s, ellipsis)) s[0 .. s.len - ellipsis.len] else s;
+    var lo: usize = 0;
+    var hi: usize = @min(base.len, buf.len - ellipsis.len);
+    var best: usize = 0;
+    while (lo <= hi) {
+        const mid = lo + (hi - lo) / 2;
+        const cut = utf8Cut(base, mid);
+        @memcpy(buf[0..cut], base[0..cut]);
+        @memcpy(buf[cut .. cut + ellipsis.len], ellipsis);
+        if (textWidth(buf[0 .. cut + ellipsis.len], f) <= max_w) {
+            best = cut;
+            lo = mid + 1;
+        } else {
+            if (mid == 0) break;
+            hi = mid - 1;
+        }
+    }
+    @memcpy(buf[0..best], base[0..best]);
+    @memcpy(buf[best .. best + ellipsis.len], ellipsis);
+    return buf[0 .. best + ellipsis.len];
+}
+
+fn utf8Cut(s: []const u8, max: usize) usize {
+    var cut = @min(s.len, max);
+    while (cut > 0 and (s[cut] & 0xC0) == 0x80) cut -= 1;
+    return cut;
+}
+
 /// The menu bar readout's caption and value fonts (diskglance's stacked readout: 7.6 pt medium over 11.5 pt semibold),
 /// the value with monospaced digits so its width does not jitter.
 pub fn readoutCaptionFont() id {

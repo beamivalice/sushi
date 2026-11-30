@@ -1645,8 +1645,8 @@ pub fn noteKept(problem: bool, at_ms: i64, open_ms: i64) bool {
     return problem or open_ms - at_ms < note_kept_ms;
 }
 
-/// Who owns a note: the update flow, a server that went away or did not start, or anything else.
-pub const NoteKind = enum { update, server, other };
+/// Who owns a note: the update flow, a server that went away or did not start, a failed model load/unload, or anything else.
+pub const NoteKind = enum { update, server, model_load, model_unload, other };
 
 /// A finished update check replaces the notes about updates and no other: a crash note stays.
 pub fn checkReplacesNote(kind: NoteKind) bool {
@@ -1656,6 +1656,24 @@ pub fn checkReplacesNote(kind: NoteKind) bool {
 /// A server-kind note on `note_port` goes when a server answers there again.
 pub fn recoveryClearsNote(kind: NoteKind, note_port: u16, recovered_port: u16) bool {
     return kind == .server and recovered_port != 0 and note_port == recovered_port;
+}
+
+/// A failed model-load note on `note_port` clears once that port is loading, has a model loaded, or went offline;
+/// a failed unload note clears once that port answers with no model loaded (and is not loading) or went offline.
+pub fn modelStateClearsNote(kind: NoteKind, note_port: u16, port: u16, link: Link, loading: bool, has_model: bool) bool {
+    if (note_port == 0 or note_port != port) return false;
+    const authed = link == .up or link == .metrics_off;
+    return switch (kind) {
+        .model_load => link == .offline or (authed and (loading or has_model)),
+        .model_unload => link == .offline or (authed and !loading and !has_model),
+        .update, .server, .other => false,
+    };
+}
+
+/// Starting or completing a model operation on `op_port` clears any prior model load/unload error on that port.
+pub fn modelOpClearsNote(kind: NoteKind, note_port: u16, op_port: u16) bool {
+    if (note_port == 0 or note_port != op_port) return false;
+    return kind == .model_load or kind == .model_unload;
 }
 
 /// The longest a note is drawn in the menu; the item's tooltip has the rest, so the menu keeps its width.
@@ -3675,4 +3693,35 @@ test "tracker: a backward wall-clock jump resets the baseline instead of freezin
     try std.testing.expectEqual(@as(?f64, null), tr.live);
     tr.observe(6_000, .{ .link = .up, .decoding = &r4 });
     try std.testing.expectEqual(@as(?f64, 20.0), tr.live);
+}
+
+test "model load/unload error notes clear once a new op starts or the port's model state resolves" {
+    // Failed load stays while the port is up with no model and not loading, or on a different port.
+    try std.testing.expect(!modelStateClearsNote(.model_load, 12345, 12345, .up, false, false));
+    try std.testing.expect(!modelStateClearsNote(.model_load, 12345, 12346, .up, true, true));
+    // Clears when that port starts loading (e.g. from Web UI or Load button), loads a model, or goes offline.
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .up, true, false));
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .up, false, true));
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .offline, false, false));
+
+    // Failed unload stays while the model is still loaded or when the server is not answering (.silent/.unauthorized);
+    // clears once answering (.up/.metrics_off) with no model, or offline.
+    try std.testing.expect(!modelStateClearsNote(.model_unload, 12345, 12345, .up, false, true));
+    try std.testing.expect(!modelStateClearsNote(.model_unload, 12345, 12345, .silent, false, false));
+    try std.testing.expect(!modelStateClearsNote(.model_unload, 12345, 12345, .unauthorized, false, false));
+    try std.testing.expect(modelStateClearsNote(.model_unload, 12345, 12345, .up, false, false));
+    try std.testing.expect(modelStateClearsNote(.model_unload, 12345, 12345, .metrics_off, false, false));
+    try std.testing.expect(modelStateClearsNote(.model_unload, 12345, 12345, .offline, false, true));
+    try std.testing.expect(modelStateClearsNote(.model_load, 12345, 12345, .metrics_off, false, true));
+    try std.testing.expect(!modelStateClearsNote(.model_load, 12345, 12345, .silent, true, true));
+
+    // Server and update notes are untouched by model state or model ops.
+    try std.testing.expect(!modelStateClearsNote(.server, 12345, 12345, .up, true, true));
+    try std.testing.expect(!modelStateClearsNote(.update, 12345, 12345, .up, true, true));
+    try std.testing.expect(modelOpClearsNote(.model_load, 12345, 12345));
+    try std.testing.expect(modelOpClearsNote(.model_unload, 12345, 12345));
+    try std.testing.expect(!modelOpClearsNote(.model_load, 12345, 12346));
+    try std.testing.expect(!modelOpClearsNote(.server, 12345, 12345));
+    try std.testing.expect(!checkReplacesNote(.model_load));
+    try std.testing.expect(!recoveryClearsNote(.model_load, 12345, 12345));
 }

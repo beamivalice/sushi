@@ -496,7 +496,7 @@ var tick_count: u32 = 0;
 var readout_buf: [2 * logic.readout_max + 8]u8 = undefined;
 
 var why_mi: objc.id = null;
-var shown_why: []const u8 = "";
+var shown_why_sig: ?u64 = null;
 /// What the Load/Unload button does at the next click, from the last refresh.
 var model_action: logic.ModelAction = .none;
 
@@ -582,14 +582,23 @@ fn sushiAlive(pid: i32) bool {
 
 /// The inert line under the two buttons that says why Load is off; hidden when nothing needs saying.
 fn showWhy(why: []const u8) void {
-    if (std.mem.eql(u8, why, shown_why)) return;
-    shown_why = why;
+    const sig = std.hash.Wyhash.hash(0, why);
+    if (shown_why_sig == sig) return;
+    shown_why_sig = sig;
     objc.msg(void, why_mi, "setHidden:", .{why.len == 0});
-    if (why.len > 0) setText(why_mi, "setTitle:", why);
+    if (why.len == 0) {
+        setText(why_mi, "setTitle:", "");
+        setText(why_mi, "setToolTip:", "");
+        return;
+    }
+    var fit_b: [256]u8 = undefined;
+    const drawn = header_view.fitMenuText(&fit_b, why);
+    setText(why_mi, "setTitle:", drawn);
+    setText(why_mi, "setToolTip:", if (std.mem.eql(u8, drawn, why)) "" else why);
 }
 
 /// The note item: grey and inert for news, orange and a click to the Log window for a problem. The menu keeps its
-/// width by drawing `title`; the tooltip has the whole `full` text.
+/// width by fitting `title` to `header_view.width`; the tooltip has the whole `full` text.
 fn showNote(title: []const u8, full: []const u8, problem: bool) void {
     var w = std.hash.Wyhash.init(0);
     w.update(title);
@@ -600,14 +609,23 @@ fn showNote(title: []const u8, full: []const u8, problem: bool) void {
     if (shown_note_sig == sig) return;
     shown_note_sig = sig;
     objc.msg(void, note_mi, "setHidden:", .{title.len == 0});
-    if (title.len == 0) return;
-    setText(note_mi, "setTitle:", title);
+    if (title.len == 0) {
+        setText(note_mi, "setTitle:", "");
+        setText(note_mi, "setToolTip:", "");
+        objc.msg(void, note_mi, "setEnabled:", .{false});
+        objc.msg(void, note_mi, "setAction:", .{@as(objc.SEL, null)});
+        objc.msg(void, note_mi, "setAttributedTitle:", .{@as(objc.id, null)});
+        return;
+    }
+    var fit_b: [logic.note_title_max + 8]u8 = undefined;
+    const drawn = header_view.fitMenuText(&fit_b, title);
+    setText(note_mi, "setTitle:", drawn);
     setText(note_mi, "setToolTip:", full);
     objc.msg(void, note_mi, "setEnabled:", .{problem});
     objc.msg(void, note_mi, "setAction:", .{if (problem) objc.sel("showLog:") else null});
     if (!problem) return objc.msg(void, note_mi, "setAttributedTitle:", .{@as(objc.id, null)});
     const attrs = header_view.noteAttributes();
-    const text = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSAttributedString"), "alloc", .{}), "initWithString:attributes:", .{ objc.nsText(title), attrs });
+    const text = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSAttributedString"), "alloc", .{}), "initWithString:attributes:", .{ objc.nsText(drawn), attrs });
     defer objc.release(text);
     objc.msg(void, note_mi, "setAttributedTitle:", .{text});
 }
@@ -735,7 +753,7 @@ fn refresh() void {
     const server_command = sh.props_command.len > 0;
     const cmd_len = sh.props_command.len;
     @memcpy(cmd_b[0..cmd_len], sh.props_command.get());
-    const uv_base: logic.UpdateView = .{
+    var uv_base: logic.UpdateView = .{
         .bar_version = bar_version,
         .server_version = server_version,
         .latest = take(&latest_b, &sh.latest),
@@ -746,7 +764,7 @@ fn refresh() void {
         .checked = sh.manual_result,
     };
     const relaunch = sh.relaunch;
-    const note_problem = sh.note_problem;
+    var note_problem = sh.note_problem;
     const model_full_len = if (fresh) sh.model_full_len else 0;
     poller.unlock();
 
@@ -771,7 +789,11 @@ fn refresh() void {
     const recovered = g_watch.takeRecovered();
     if (recovered != 0) {
         poller.lock();
-        if (logic.recoveryClearsNote(poller.shared.note_kind, poller.shared.note_port, recovered)) poller.clearNote();
+        if (logic.recoveryClearsNote(poller.shared.note_kind, poller.shared.note_port, recovered)) {
+            poller.clearNote();
+            uv_base.note = "";
+            note_problem = false;
+        }
         poller.unlock();
     }
     if (last_link != view.link) {
@@ -1532,6 +1554,69 @@ test "the note of a refused load keeps its whole text in the tooltip, a characte
     var fit_b: [logic.note_title_max + 4]u8 = undefined;
     showNote(logic.fitNote(&fit_b, full, logic.note_title_max), full, true);
     try std.testing.expectEqualStrings(full, testToolTip(note_mi));
+}
+
+test "a problem note or why line never widens the menu past header_view.width and clears its title when hidden" {
+    const m = objc.new(objc.class("NSMenu"));
+    defer objc.release(m);
+    const hdr_mi = objc.new(objc.class("NSMenuItem"));
+    defer objc.release(hdr_mi);
+    const hdr_v = objc.msg(objc.id, objc.msg(objc.id, objc.class("NSView"), "alloc", .{}), "initWithFrame:", .{objc.NSRect{ .x = 0, .y = 0, .w = header_view.width, .h = 20 }});
+    defer objc.release(hdr_v);
+    objc.msg(void, hdr_mi, "setView:", .{hdr_v});
+    objc.msg(void, m, "addItem:", .{hdr_mi});
+
+    // Include icon + submenu + key-equivalent items matching `top_menu`, so AppKit reserves full horizontal columns.
+    const pm = addItem(m, "Port 12345", null, 0, "", "network");
+    const sub = objc.new(objc.class("NSMenu"));
+    defer objc.release(sub);
+    objc.msg(void, pm, "setSubmenu:", .{sub});
+    _ = addItem(m, "Dashboard", null, 0, "1", "gauge.with.dots.needle.67percent");
+    _ = addItem(m, "Settings", null, 0, "4", "gearshape");
+
+    note_mi = objc.new(objc.class("NSMenuItem"));
+    why_mi = objc.new(objc.class("NSMenuItem"));
+    defer {
+        objc.release(note_mi);
+        objc.release(why_mi);
+        note_mi = null;
+        why_mi = null;
+        shown_note_sig = null;
+        shown_why_sig = null;
+    }
+    objc.msg(void, m, "addItem:", .{why_mi});
+    objc.msg(void, m, "addItem:", .{note_mi});
+
+    const full = "Port 12345: could not load Qwen3.8-Flash-Next-Sushi-2bpw: Not enough memory";
+    var fit_b: [logic.note_title_max + 4]u8 = undefined;
+    showNote(logic.fitNote(&fit_b, full, logic.note_title_max), full, true);
+    const sz_note = objc.msg(objc.NSSize, m, "size", .{});
+    try std.testing.expect(sz_note.width <= header_view.width);
+    try std.testing.expectEqualStrings(full, testToolTip(note_mi));
+
+    // A pre-truncated string ending in "…" that still overflows keeps its trailing "…".
+    var ell_b: [64]u8 = undefined;
+    const fitted_ell = header_view.fitMenuText(&ell_b, "WWWWWWWWWWWWWWWWWWWW…");
+    try std.testing.expect(std.mem.endsWith(u8, fitted_ell, "…"));
+
+    showNote("", "", false);
+    const cleared_title = objc.msg(objc.id, note_mi, "title", .{});
+    try std.testing.expectEqualStrings("", std.mem.span(objc.msg([*:0]const u8, cleared_title, "UTF8String", .{})));
+    try std.testing.expect(objc.msg(objc.id, note_mi, "attributedTitle", .{}) == null);
+
+    // Exercise `showWhy` with both a static string and a reused stack buffer (no dangling slice comparison).
+    showWhy("No model to load yet: pick one in Models");
+    try std.testing.expect(objc.msg(objc.NSSize, m, "size", .{}).width <= header_view.width);
+    var stack_why: [64]u8 = undefined;
+    const w1 = try std.fmt.bufPrint(&stack_why, "Loading AAAAAAAAAAAAA on port 12345…", .{});
+    showWhy(w1);
+    try std.testing.expect(objc.msg(objc.NSSize, m, "size", .{}).width <= header_view.width);
+    const w2 = try std.fmt.bufPrint(&stack_why, "Loading BBBBBBBBBBBBB on port 12345…", .{});
+    showWhy(w2);
+    try std.testing.expectEqualStrings(w2, testToolTip(why_mi));
+    showWhy("");
+    const cleared_why = objc.msg(objc.id, why_mi, "title", .{});
+    try std.testing.expectEqualStrings("", std.mem.span(objc.msg([*:0]const u8, cleared_why, "UTF8String", .{})));
 }
 
 test "the Load button tooltip keeps a long model name whole" {

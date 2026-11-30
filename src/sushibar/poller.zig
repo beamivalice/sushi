@@ -80,9 +80,11 @@ pub const Shared = struct {
     /// The note says something went wrong: it is drawn orange and opens the Log window.
     note_problem: bool = false,
     note_kind: logic.NoteKind = .other,
-    /// The port a `.server` note is about.
+    /// The port a `.server` or `.model_*` note is about.
     note_port: u16 = 0,
     note_at_ms: i64 = 0,
+    /// Monotonic counter incremented on every `putNote`; lets `pollLoop` avoid clearing a note written mid-poll.
+    note_seq: u64 = 0,
     props_url: Str(160) = .{},
     busy: logic.Busy = .none,
     /// A manual Check requested while a startup auto-check is already in flight runs immediately afterward.
@@ -210,11 +212,11 @@ fn urlFor(buf: []u8, p: u16, comptime path: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}" ++ path, .{originFor(&origin, p)}) catch unreachable;
 }
 
-fn modelsOf(a: std.mem.Allocator, p: u16) logic.ModelState {
+fn modelsOf(a: std.mem.Allocator, p: u16) ?logic.ModelState {
     var b: [url_cap]u8 = undefined;
-    const r = get(a, p, urlFor(&b, p, "/v1/models")) orelse return .{};
-    if (r.status != 200) return .{};
-    return logic.parseModelState(a, r.body) catch .{};
+    const r = get(a, p, urlFor(&b, p, "/v1/models")) orelse return null;
+    if (r.status != 200) return null;
+    return logic.parseModelState(a, r.body) catch null;
 }
 
 fn cacheSlot(p: u16) *ModelCache {
@@ -369,6 +371,14 @@ pub fn setServerProblem(text: []const u8, p: u16) void {
     putNote(text, true, .server, p);
 }
 
+/// A failed model load or unload on `p`: stays until a new model op starts or the port's model state resolves.
+fn setModelProblem(text: []const u8, p: u16, unload: bool) void {
+    lock();
+    putNote(text, true, if (unload) .model_unload else .model_load, p);
+    unlock();
+    notifyMain();
+}
+
 /// Holding the lock.
 fn putNote(text: []const u8, problem: bool, kind: logic.NoteKind, p: u16) void {
     shared.note.set(text);
@@ -376,6 +386,7 @@ fn putNote(text: []const u8, problem: bool, kind: logic.NoteKind, p: u16) void {
     shared.note_kind = kind;
     shared.note_port = p;
     shared.note_at_ms = io_util.nowMs(g_cfg.io);
+    shared.note_seq +%= 1;
 }
 
 /// Holding the lock.
@@ -629,6 +640,9 @@ pub fn startModelOp(unload: bool, model: []const u8) bool {
     if (slot.cmpxchgStrong(0, p, .acq_rel, .acquire) != null) return false;
     var job: ModelOp = .{ .port = p, .unload = unload, .model = .{} };
     job.model.set(model);
+    lock();
+    if (logic.modelOpClearsNote(shared.note_kind, shared.note_port, p)) clearNote();
+    unlock();
     const t = std.Thread.spawn(.{}, modelOpWorker, .{job}) catch {
         slot.store(0, .release);
         return false;
@@ -661,13 +675,14 @@ fn modelOpWorker(job: ModelOp) void {
             shared.model.set(if (job.unload) "" else job.model.get());
             shared.model_full_len = shared.model.len;
         }
+        if (logic.modelOpClearsNote(shared.note_kind, shared.note_port, job.port)) clearNote();
         unlock();
         return;
     };
     // A server that was stopped under the request is reported by its own exit note.
     if (get(a, job.port, urlFor(&url, job.port, "/health")) == null) return;
     const why = if (reply) |r| errorMessage(a, r.body) else "";
-    setProblem(std.fmt.allocPrint(a, "Port {d}: could not {s} {s}: {s}", .{ job.port, verb, job.model.get(), if (why.len > 0) why else if (reply == null) "no answer" else "the server refused" }) catch "Could not load or unload the model");
+    setModelProblem(std.fmt.allocPrint(a, "Port {d}: could not {s} {s}: {s}", .{ job.port, verb, job.model.get(), if (why.len > 0) why else if (reply == null) "no answer" else "the server refused" }) catch "Could not load or unload the model", job.port, job.unload);
 }
 
 // ── Poll thread ──
@@ -862,13 +877,20 @@ fn pollLoop() void {
 
         var models: logic.ModelState = .{};
         const answers = sample.link == .up or sample.link == .metrics_off;
+        lock();
+        const note_seq_before = shared.note_seq;
+        unlock();
         since_models += 1;
         const fetch_models = answers and logic.modelsDue(since_models, models_ready, models_loading);
+        var models_fetched = false;
         if (fetch_models) {
-            models = modelsOf(a, p);
-            since_models = 0;
-            models_ready = models.ready != null;
-            models_loading = models.loading != null;
+            if (modelsOf(a, p)) |ms| {
+                models = ms;
+                models_fetched = true;
+                since_models = 0;
+                models_ready = models.ready != null;
+                models_loading = models.loading != null;
+            }
         } else if (!answers) {
             models_ready = false;
             models_loading = false;
@@ -880,7 +902,7 @@ fn pollLoop() void {
             lock();
             shared.port = p;
             shared.view = tracker.view(sample.link);
-            if (fetch_models or !answers) {
+            if (models_fetched or !answers) {
                 shared.model.set(models.ready orelse "");
                 shared.model_full_len = if (models.ready) |m| m.len else 0;
                 shared.model_loading.set(models.loading orelse "");
@@ -888,6 +910,11 @@ fn pollLoop() void {
                 shared.pack_current.set(pu.current);
                 shared.pack_latest.set(pu.latest);
                 shared.pack_command.set(pu.command);
+            }
+            if (shared.note_seq == note_seq_before and (!answers or models_fetched or !fetch_models)) {
+                if (logic.modelStateClearsNote(shared.note_kind, shared.note_port, p, shared.view.link, shared.model_loading.len > 0, shared.model.len > 0)) {
+                    clearNote();
+                }
             }
             for (listings[0..n]) |*l| {
                 if (l.port != p) continue;
