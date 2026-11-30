@@ -2496,3 +2496,69 @@ test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while r
         if (case == .multi_cancel) try testing.expectEqual(@as(u64, 2), d.entries.items[0].id);
     }
 }
+
+test "HotPrefixCache: recordsStamp moves on mid-record rewrite before tail and on allocator address reuse" {
+    const a = testing.allocator;
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+
+    var toks: [32]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    const buf = try a.dupe(u32, &toks);
+    try cache.entries.append(a, .{
+        .tokens = buf,
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = trunk_mod.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+
+    // Mid-record rewrite strictly before the last 8 tokens.
+    const s0 = cache.recordsStamp();
+    cache.entries.items[0].tokens[4] = 9999;
+    const s1 = cache.recordsStamp();
+    try testing.expect(s0 != s1);
+
+    // Simulated allocator reuse at the exact same address, length, and last 8 tokens,
+    // plus an entry replacement with a bumped id/snapshot_gen even for identical tokens.
+    @memcpy(buf, &toks);
+    buf[10] = 7777;
+    const s2 = cache.recordsStamp();
+    try testing.expect(s1 != s2);
+
+    cache.entries.items[0].snapshot_gen += 1;
+    const s3 = cache.recordsStamp();
+    try testing.expect(s2 != s3);
+
+    cache.entries.items[0].id += 1;
+    try testing.expect(s3 != cache.recordsStamp());
+}
+
+test "HotPrefixCache: lookupImpl returns error.RestoreBusy while pending_restore is active" {
+    const a = testing.allocator;
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+
+    var dummy: u8 = 0;
+    const Hooks = struct {
+        fn step(_: *anyopaque, _: u64) anyerror!bool {
+            return false;
+        }
+        fn finish(_: *anyopaque, _: ?anyerror) ?pc.LookupResult {
+            return null;
+        }
+    };
+    cache.pending_restore = .{ .ctx = &dummy, .step = Hooks.step, .finish = Hooks.finish };
+    defer cache.pending_restore = null;
+
+    var kv = try KVCache.init(a, 0);
+    defer kv.deinit();
+    var moe_off: usize = 0;
+    try testing.expectError(
+        error.RestoreBusy,
+        cache.lookupImpl(&kv, &moe_off, .none, .{ .ctx = null }, &.{ 1, 2, 3 }, false, 0, null, &.{}, null, null, null, false, &.{}, .stepped),
+    );
+}

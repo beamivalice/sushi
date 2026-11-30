@@ -1784,4 +1784,70 @@ test "DiskTier: write-through whose chunk point was released off the grid keeps 
     try testing.expect(std.mem.indexOfScalar(u32, e.ssm_positions, len) != null);
 }
 
+test "DiskTier: beginPoint returns error.RestoreBusy while active and endPoint returns error.RestoreIncomplete before all bytes are read" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-restore-guards", 0, 128);
+    defer tier.deinit();
+    tier.points_hold_state = true;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    var src = buildHybridEntries(s, 7.0, 8.0);
+    defer freeHybridEntries(&src);
+    const len: u32 = 512;
+    var cp = try trunk.captureSsmCheckpoint(testing.allocator, &src, len, s);
+    defer cp.deinit(testing.allocator);
+    var toks: [len]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 10);
+    cache.step = len;
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks, false, &.{cp}, s) != .skipped);
+
+    const vt = @import("prefix_vfs_tensors.zig");
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const ScratchSink = struct {
+        arena: std.mem.Allocator,
+        fn dest(ctx: *anyopaque, _: usize, _: u1, _: usize, t: vt.Named) anyerror!?[]u8 {
+            const s_ptr: *@This() = @ptrCast(@alignCast(ctx));
+            var n: usize = switch (t.dtype) {
+                .bool_, .uint8, .int8 => 1,
+                .uint16, .int16, .float16, .bfloat16 => 2,
+                .uint32, .int32, .float32 => 4,
+                .uint64, .int64, .float64, .complex64 => 8,
+            };
+            for (t.shape) |d| n *= @intCast(d);
+            return try s_ptr.arena.alloc(u8, n);
+        }
+    };
+    var scratch: ScratchSink = .{ .arena = arena_state.allocator() };
+    const sink: @import("kv_disk_restore.zig").PointSink = .{ .ctx = &scratch, .dest = ScratchSink.dest };
+
+    const job = try tier.beginPoint(0, len, 3, sink, s);
+    var job_live = true;
+    defer if (job_live) job.deinit();
+
+    // A second concurrent beginPoint must fail cleanly with error.RestoreBusy.
+    try testing.expectError(error.RestoreBusy, tier.beginPoint(0, len, 3, sink, s));
+
+    // endPoint before draining all planned bytes must fail cleanly with error.RestoreIncomplete.
+    try testing.expect(job.bytesLeft() > 0);
+    var out_cache = try KVCache.init(testing.allocator, 3);
+    defer out_cache.deinit();
+    try testing.expectError(error.RestoreIncomplete, tier.endPoint(job, &out_cache, s));
+
+    // Once the active job is torn down, beginPoint succeeds again.
+    job.deinit();
+    job_live = false;
+    const job2 = try tier.beginPoint(0, len, 3, sink, s);
+    defer job2.deinit();
+    while (try job2.step(std.math.maxInt(u64))) {}
+    try tier.endPoint(job2, &out_cache, s);
+}
+
 

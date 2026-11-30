@@ -927,8 +927,10 @@ pub const Served = struct {
         errdefer got.deinit(a);
         try got.appendSlice(a, slot.legacy_gen.?.generated_ids.items);
         hc.flushPendingDisk(arch_handle.trunk(self.entry.handle.?).s);
-        hc.disk.?.drainWriter();
-        try testing.expectEqual(@as(u64, 0), hc.disk.?.writeErrors());
+        if (hc.disk) |*d| {
+            d.drainWriter();
+            try testing.expectEqual(@as(u64, 0), d.writeErrors());
+        }
         // Past the seal every ask of the pool is planned: the request, its finish and its commit made none it refused.
         try testing.expectEqual(refused, refusedAsks());
         return got;
@@ -999,7 +1001,7 @@ pub const Served = struct {
         if (out) |o| for (slots[0..made], o) |slot, *into| try into.appendSlice(a, slot.legacy_gen.?.generated_ids.items);
         const hc = &self.entry.prefix_cache.?;
         hc.flushPendingDisk(arch_handle.trunk(self.entry.handle.?).s);
-        hc.disk.?.drainWriter();
+        if (hc.disk) |*d| d.drainWriter();
     }
 
     /// A request asked for `n` tokens that its client cancels after `ticks` decode ticks, ended as a cancel ends it (the

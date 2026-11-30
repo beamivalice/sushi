@@ -428,7 +428,7 @@ pub fn lookupImpl(
     live_shared_ids: []const u64,
     disk_arm: DiskArm,
 ) !LookupResult {
-    std.debug.assert(self.pending_restore == null);
+    if (self.pending_restore != null) return error.RestoreBusy;
     const s = self.arrays_on orelse caller_stream;
     self.last_restored_entry_id = 0;
     self.last_restored_snapshot_gen = 0;
@@ -990,6 +990,8 @@ pub fn recordsStamp(self: *const HotPrefixCache) u64 {
             quant: kv_quant.KVQuantConfig,
             vision_key: u64,
             media_start: ?usize,
+            id: u64,
+            gen: u64,
         ) void {
             const flags: u8 = (@as(u8, @intFromBool(eligible)) << 0) |
                 (@as(u8, @intFromBool(has_tools)) << 1) |
@@ -1002,17 +1004,18 @@ pub fn recordsStamp(self: *const HotPrefixCache) u64 {
             w.update(std.mem.asBytes(&vision_key));
             const ms: usize = media_start orelse 0;
             w.update(std.mem.asBytes(&ms));
+            w.update(std.mem.asBytes(&id));
+            w.update(std.mem.asBytes(&gen));
             const usable = textOnlyRecordTokens(tokens, vision_key, media_start);
-            w.update(std.mem.asBytes(&@intFromPtr(usable.ptr)));
             w.update(std.mem.asBytes(&usable.len));
-            w.update(std.mem.sliceAsBytes(usable[usable.len -| 8 ..]));
+            w.update(std.mem.sliceAsBytes(usable));
         }
     }.run;
-    for (self.entries.items) |*e| add(&h, e.tokens, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start);
-    if (self.pending_disk) |*p| add(&h, p.tokens, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null);
-    if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null);
+    for (self.entries.items) |*e| add(&h, e.tokens, e.checkout == null, e.has_tools, e.quant_config, e.vision_key, e.media_start, e.id, e.snapshot_gen);
+    if (self.pending_disk) |*p| add(&h, p.tokens, true, p.has_tools, p.snapshot.config, p.media.key, if (p.media.start) |m| @as(usize, m) else null, 0, 0);
+    if (self.disk) |*d| for (d.entries.items) |*e| add(&h, e.tokens, !e.poisoned, e.has_tools, e.quant, e.vision_key, if (e.media_start) |m| @as(usize, m) else null, e.id, 0);
     var i: usize = 0;
-    while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start);
+    while (prefix_arch.liveRecord(&self.arch, i)) |r| : (i += 1) add(&h, r.tokens, r.ready, r.has_tools, r.quant, r.vision_key, r.media_start, 0, 0);
     return h.final();
 }
 

@@ -582,21 +582,8 @@ fn groupForward(
     var ids_perm: [max_rows][hy4_drafter.max_rows]u32 = undefined;
     var groups: [max_rows]hy4_model.Model.Group = undefined;
     var opened_ctxs: [max_rows]?*ForwardCtx = @splat(null);
-    var is_verify: [max_rows]bool = @splat(false);
     var rollback_reset = false;
-    errdefer {
-        for (opened_ctxs) |maybe_ctx| if (maybe_ctx) |ctx| dropVerify(xfm, ctx, rollback_reset);
-        if (rollback_reset) {
-            for (0..n) |orig| {
-                if (!is_verify[orig]) {
-                    const lent = m.lend(reqs[orig]);
-                    defer lent.end();
-                    m.reset();
-                    ctxs[orig].cache.step = 0;
-                }
-            }
-        }
-    }
+    errdefer unwindGroupForwardOnError(xfm, m, ctxs, reqs[0..n], opened_ctxs[0..n], rollback_reset);
 
     var total_rows: usize = 0;
     for (0..n) |k| {
@@ -607,7 +594,6 @@ fn groupForward(
             @memcpy(ids_perm[k][0..w_k], draft_out[di].ids[0..w_k]);
             try hy4_drafter.beginGroupVerify(xfm, ctxs[orig], ids_perm[k][0..w_k]);
             opened_ctxs[orig] = ctxs[orig];
-            is_verify[orig] = true;
         } else {
             ids_perm[k][0] = next_tokens[orig];
         }
@@ -814,6 +800,29 @@ fn dropVerify(xfm: *Trunk, ctx: *ForwardCtx, reset: bool) void {
     defer lent.end();
     @import("hy4_state.zig").dropVerifyReq(m, r, reset);
     if (reset) ctx.cache.step = 0;
+}
+
+/// Drops every verify mark still open on `groupForward` failure and, once `extendGroups` has touched state
+/// (`rollback_reset`), resets every slot in the batch uniformly (including verifying slots whose mark was already
+/// closed by `finishGroupVerify` or whose state is desynced).
+fn unwindGroupForwardOnError(
+    xfm: *Trunk,
+    m: *hy4_model.Model,
+    ctxs: []const *ForwardCtx,
+    reqs: []const *hy4_model.Request,
+    opened_ctxs: []const ?*ForwardCtx,
+    rollback_reset: bool,
+) void {
+    for (ctxs, reqs, opened_ctxs) |ctx, req, maybe_ctx| {
+        const had_verify = req.verify != null;
+        if (maybe_ctx) |open_ctx| dropVerify(xfm, open_ctx, rollback_reset);
+        if (rollback_reset and (maybe_ctx == null or !had_verify or req.pos != ctx.cache.step)) {
+            const lent = m.lend(req);
+            defer lent.end();
+            m.reset();
+            ctx.cache.step = 0;
+        }
+    }
 }
 
 fn resetPlainBatchedOnError(m: *hy4_model.Model, ctxs: []const *ForwardCtx, segs: []const hy4_model.Model.Seg) void {
@@ -1420,6 +1429,93 @@ test "hy4 plainBatchedForward error unwind resets every segment request and zero
     try testing.expectEqual(@as(usize, 0), req1.pos);
     try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
     try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
+}
+
+test "hy4 groupForward error unwind resets finished-verify, open-verify, and plain slots uniformly when rollback_reset is set" {
+    const testing = std.testing;
+    const KVCache = @import("../kv_cache.zig").KVCache;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = mlx.mlx_array_new(),
+        .lm_head = mlx.mlx_array_new(),
+        .final_norm = mlx.mlx_array_new(),
+        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+    };
+    var xfm = @import("../test_support.zig").testTrunk("hy_v4_flash");
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.arch_state.hy4flash.model = &m;
+    defer xfm.arch_state.hy4flash.model = null;
+
+    var req0: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 8 };
+    defer req0.deinit();
+    var req1: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 10 };
+    defer req1.deinit();
+    var req2: hy4_model.Request = .{ .gpa = testing.allocator, .model = &m, .pos = 5 };
+    defer req2.deinit();
+
+    var kv0 = try KVCache.init(testing.allocator, 0);
+    defer kv0.deinit();
+    kv0.step = 8;
+    var kv1 = try KVCache.init(testing.allocator, 0);
+    defer kv1.deinit();
+    kv1.step = 7;
+    var kv2 = try KVCache.init(testing.allocator, 0);
+    defer kv2.deinit();
+    kv2.step = 4;
+
+    var off0: usize = 0;
+    var off1: usize = 0;
+    var off2: usize = 0;
+    var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .arch_ctx = .{} };
+    ctx0.arch_ctx.hy4flash.request = &req0;
+    var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .arch_ctx = .{} };
+    ctx1.arch_ctx.hy4flash.request = &req1;
+    var ctx2 = ForwardCtx{ .cache = &kv2, .moe_seq_offset = &off2, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null, .arch_ctx = .{} };
+    ctx2.arch_ctx.hy4flash.request = &req2;
+
+    const ctxs = [_]*ForwardCtx{ &ctx0, &ctx1, &ctx2 };
+    const reqs = [_]*hy4_model.Request{ &req0, &req1, &req2 };
+
+    // Before extendGroups (`rollback_reset = false`): only open verify marks are dropped; state and step stay intact.
+    {
+        const lent = m.lend(&req1);
+        defer lent.end();
+        req1.verify = .{ .mark = try m.markSpan(2), .ids = .{ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .n = 2 };
+    }
+    const pre_opened = [_]?*ForwardCtx{ null, &ctx1, null };
+    unwindGroupForwardOnError(&xfm, &m, &ctxs, &reqs, &pre_opened, false);
+    try testing.expect(req1.verify == null);
+    try testing.expect(!req1.marked);
+    try testing.expectEqual(@as(usize, 8), req0.pos);
+    try testing.expectEqual(@as(usize, 10), req1.pos);
+    try testing.expectEqual(@as(usize, 5), req2.pos);
+    try testing.expectEqual(@as(usize, 8), ctx0.cache.step);
+    try testing.expectEqual(@as(usize, 7), ctx1.cache.step);
+    try testing.expectEqual(@as(usize, 4), ctx2.cache.step);
+
+    // After extendGroups (`rollback_reset = true`): finished-verify (ctx0, opened_ctxs[0] == null),
+    // open-verify (ctx1), and plain (ctx2) slots are all reset uniformly.
+    {
+        const lent = m.lend(&req1);
+        defer lent.end();
+        req1.verify = .{ .mark = try m.markSpan(2), .ids = .{ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 }, .n = 2 };
+    }
+    const mid_opened = [_]?*ForwardCtx{ null, &ctx1, null };
+    unwindGroupForwardOnError(&xfm, &m, &ctxs, &reqs, &mid_opened, true);
+    try testing.expect(req1.verify == null);
+    try testing.expect(!req1.marked);
+    try testing.expectEqual(@as(usize, 0), req0.pos);
+    try testing.expectEqual(@as(usize, 0), req1.pos);
+    try testing.expectEqual(@as(usize, 0), req2.pos);
+    try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
+    try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
+    try testing.expectEqual(@as(usize, 0), ctx2.cache.step);
 }
 
 test "hy4 parkSeat drops open verify and mark and resets the request instead of parking unaccepted draft state" {
