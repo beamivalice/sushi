@@ -107,6 +107,67 @@ printf '%s\n' 'pub fn f(c: u8) void {' '    _ = .{ .stops = 0, .normalize = !rou
 printf '%s\n' 'test "t" { _ = .{ .normalize = true }; }' > "$TMP/t/src/responses_api.zig"
 expect_green "a normalize that reads the one predicate, and a literal in a test"
 
+tree
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn f(b: []const u8, s: anytype) void {' '    _ = think_tags.streamThinkGateScan(b, true, false, false, s);' '}' > "$TMP/t/src/responses_api.zig"
+expect_red "a surface calling streamThinkGateScan directly" "src/responses_api.zig:3:20 \[reply-bypass\] f: streamThinkGateScan"
+
+tree
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn g(b: []const u8, s: anytype) void {' '    _ = think_tags.streamShouldBufferForToolsScan(b, s);' '}' > "$TMP/t/src/anthropic.zig"
+expect_red "a surface calling streamShouldBufferForToolsScan directly" "src/anthropic.zig:3:20 \[reply-bypass\] g: streamShouldBufferForToolsScan"
+
+tree
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn h(a: anytype, s: []const u8) !void {' '    _ = try think_tags.parseCloseTail(.text, a, s);' '}' > "$TMP/t/src/generation_stream.zig"
+expect_red "a surface calling parseCloseTail directly" "src/generation_stream.zig:3:24 \[reply-bypass\] h: parseCloseTail"
+
+tree
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' \
+  'pub fn s1(b: []const u8) void { _ = think_tags.streamThinkGate(.text, b, true, false); }' \
+  'pub fn s2(b: []const u8) void { _ = think_tags.streamThinkGate2(.text, b, true, false, false); }' \
+  'pub fn s3(b: []const u8) void { _ = think_tags.streamShouldBufferForTools(.text, b); }' > "$TMP/t/src/completions.zig"
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' \
+  'pub fn s4(b: []const u8) void { _ = think_tags.heldThoughtSoFar(.text, b, true, false); }' \
+  'pub fn s5(b: []const u8, h: anytype, t: anytype) void { _ = think_tags.heldThoughtSoFarScan(b, true, false, h, t); }' \
+  'pub fn s6(b: []const u8) void { _ = think_tags.openThoughtFlush(.text, b, false); }' > "$TMP/t/src/server.zig"
+expect_red "a surface calling streamThinkGate directly" "src/completions.zig:2:48 \[reply-bypass\] s1: streamThinkGate"
+expect_red "a surface calling streamThinkGate2 directly" "src/completions.zig:3:48 \[reply-bypass\] s2: streamThinkGate2"
+expect_red "a surface calling streamShouldBufferForTools directly" "src/completions.zig:4:48 \[reply-bypass\] s3: streamShouldBufferForTools"
+expect_red "a surface calling heldThoughtSoFar directly" "src/server.zig:2:48 \[reply-bypass\] s4: heldThoughtSoFar"
+expect_red "a surface calling heldThoughtSoFarScan directly" "src/server.zig:3:72 \[reply-bypass\] s5: heldThoughtSoFarScan"
+expect_red "a surface calling openThoughtFlush directly" "src/server.zig:4:48 \[reply-bypass\] s6: openThoughtFlush"
+
+tree
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn f(a: anytype, b: []const u8, s: anytype, h: anytype, t: anytype) !void {' \
+  '    _ = think_tags.streamThinkGate(.text, b, true, false);' \
+  '    _ = think_tags.streamThinkGate2(.text, b, true, false, false);' \
+  '    _ = think_tags.streamThinkGateScan(b, true, false, false, s);' \
+  '    _ = think_tags.streamShouldBufferForTools(.text, b);' \
+  '    _ = think_tags.streamShouldBufferForToolsScan(b, s);' \
+  '    _ = think_tags.heldThoughtSoFar(.text, b, true, false);' \
+  '    _ = think_tags.heldThoughtSoFarScan(b, true, false, h, t);' \
+  '    _ = think_tags.openThoughtFlush(.text, b, false);' \
+  '    _ = try think_tags.parseCloseTail(.text, a, b);' '}' > "$TMP/t/src/reply_stream.zig"
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'pub fn f(a: anytype, b: []const u8, s: anytype, h: anytype, t: anytype) !void {' \
+  '    _ = think_tags.streamThinkGate(.text, b, true, false);' \
+  '    _ = think_tags.streamThinkGate2(.text, b, true, false, false);' \
+  '    _ = think_tags.streamThinkGateScan(b, true, false, false, s);' \
+  '    _ = think_tags.streamShouldBufferForTools(.text, b);' \
+  '    _ = think_tags.streamShouldBufferForToolsScan(b, s);' \
+  '    _ = think_tags.heldThoughtSoFar(.text, b, true, false);' \
+  '    _ = think_tags.heldThoughtSoFarScan(b, true, false, h, t);' \
+  '    _ = think_tags.openThoughtFlush(.text, b, false);' \
+  '    _ = try think_tags.parseCloseTail(.text, a, b);' '}' > "$TMP/t/src/stream_pump.zig"
+printf '%s\n' 'const think_tags = @import("think_tags.zig");' 'test "t" {' \
+  '    _ = think_tags.streamThinkGate(.text, "", true, false);' \
+  '    _ = think_tags.streamThinkGate2(.text, "", true, false, false);' \
+  '    _ = think_tags.streamThinkGateScan("", true, false, false, undefined);' \
+  '    _ = think_tags.streamShouldBufferForTools(.text, "");' \
+  '    _ = think_tags.streamShouldBufferForToolsScan("", undefined);' \
+  '    _ = think_tags.heldThoughtSoFar(.text, "", true, false);' \
+  '    _ = think_tags.heldThoughtSoFarScan("", true, false, undefined, undefined);' \
+  '    _ = think_tags.openThoughtFlush(.text, "", false);' \
+  '    _ = try think_tags.parseCloseTail(.text, undefined, "");' '}' > "$TMP/t/src/responses_api.zig"
+expect_green "raw stream helpers in reply_stream.zig, stream_pump.zig, and tests"
+
 # rule request-bool-read
 tree
 printf '%s\n' 'fn f(root: Obj) bool {' '    return if (root.get("stream")) |v| v == .bool and v.bool else false;' '}' > "$TMP/t/src/server.zig"

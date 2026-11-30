@@ -304,8 +304,14 @@ pub const ReplyStream = struct {
             }
         }
 
-        const settled = try reply_mod.settle(allocator, .{
-            .text = self.text_buf.items,
+        var buf_stripped = if (self.buf_think_closed)
+            try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, self.text_buf.items)
+        else
+            null;
+        defer if (buf_stripped) |s| allocator.free(s);
+
+        var settled = try reply_mod.settle(allocator, .{
+            .text = buf_stripped orelse self.text_buf.items,
             .source = .{ .gated = stop_matched },
             .finish_reason = finish_reason,
             .finish_details = finish_details,
@@ -319,6 +325,10 @@ pub const ReplyStream = struct {
             .dialect = self.cfg.dialect,
             .opens_think = self.opens_think and !self.buf_think_closed,
         });
+        if (buf_stripped != null and settled.normalized == null) {
+            settled.normalized = buf_stripped;
+            buf_stripped = null;
+        }
         errdefer settled.deinit(allocator);
 
         if (settled.reply) |tool_reply| {
@@ -710,9 +720,12 @@ pub const ReplyStream = struct {
 
     fn flushPendingPrefix(self: *ReplyStream, allocator: std.mem.Allocator, tok: ?*const Tokenizer, prefix: []const u8) !void {
         const opened = self.opens_think and !self.think_closed;
-        const norm = try think_tags.normalizeEmbeddedThinkBlocks(self.cfg.reading, allocator, prefix, opened);
+        const stripped = if (self.think_closed) try think_tags.stripLeadingOrphanClosers(self.cfg.reading, allocator, prefix) else null;
+        defer if (stripped) |s| allocator.free(s);
+        const clean_prefix = stripped orelse prefix;
+        const norm = try think_tags.normalizeEmbeddedThinkBlocks(self.cfg.reading, allocator, clean_prefix, opened);
         defer if (norm) |n| allocator.free(n);
-        const src = norm orelse prefix;
+        const src = norm orelse clean_prefix;
         const split = think_tags.splitThinkBlock(self.cfg.reading, src, true, opened);
         const has_r = split.reasoning_content != null and split.reasoning_content.?.len > 0;
         if (has_r) {
@@ -729,11 +742,25 @@ pub const ReplyStream = struct {
             self.prefixed_closed_reasoning = true;
             self.prefixed_reasoning_len = if (has_r) split.reasoning_content.?.len else 0;
         }
-        if (has_r or split.closed) {
+        const pre_len = think_tags.firstThoughtPrefixLen(self.cfg.reading, clean_prefix, opened);
+        const had_pre_prose = std.mem.trim(u8, clean_prefix[0..pre_len], " \t\r\n").len > 0;
+        if ((has_r or split.closed) and self.buf_preamble_emitted == 0 and !had_pre_prose) {
             self.content.endPart();
         }
         const preamble = think_tags.visibleToolPreamble(split.content);
+        const trailing_thought = (has_r or split.closed) and !hasPostThoughtProse(self.cfg.reading, clean_prefix, opened);
         try self.flushUnstreamedToolPreamble(allocator, preamble, src);
+        if (trailing_thought) {
+            self.content.endPart();
+        }
+    }
+
+    fn hasPostThoughtProse(reading: think_tags.Reading, text: []const u8, opened: bool) bool {
+        const end = think_tags.lastClosedThoughtEnd(reading, text, opened) orelse return false;
+        const tail = text[end..];
+        if (think_tags.nextThinkOpen(reading, tail, 0) != null) return false;
+        const cleaned = think_tags.trimLeakedToolMarkup(reading, think_tags.trimTrailingThinkClosers(reading, std.mem.trim(u8, tail, " \t\r\n")));
+        return cleaned.len > 0;
     }
 
     fn flushUnstreamedToolPreamble(self: *ReplyStream, allocator: std.mem.Allocator, preamble: []const u8, full_src: []const u8) !void {
@@ -1591,5 +1618,265 @@ test "reply_stream: Finding #1 enable_thinking=false flushes live and preserves 
         defer a.free(out.reasoning);
         defer a.free(out.content);
         try testing.expectEqualStrings("A  x more", out.content);
+    }
+
+    // 1d: live-flushed prose (`buf_preamble_emitted > 0`) followed by `<think>plan</think><tool_call>...`
+    // flushes via `onKeepalive` without calling `endPart()` before `flushUnstreamedToolPreamble`.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+        });
+        defer rs.deinit(a);
+        var reasoning = std.ArrayList(u8).empty;
+        defer reasoning.deinit(a);
+        var content = std.ArrayList(u8).empty;
+        defer content.deinit(a);
+        var closes: usize = 0;
+
+        for (try rs.pushChunk(a, null, "Ok ", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        try testing.expectEqualStrings("Ok", content.items);
+        try testing.expect(rs.buf_preamble_emitted > 0);
+
+        for (try rs.pushChunk(a, null, "world<think>plan</think><tool_call>\n<function=get_time>\n<parameter=x>", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        var saw_open = false;
+        for (try rs.onKeepalive(a, testing.io, null)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            .tool_beat => |tb| {
+                try testing.expectEqual(tool_progress.Beat.open, tb.beat);
+                saw_open = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_open);
+        try testing.expect(rs.content.lead);
+        try testing.expectEqualStrings("Ok world", content.items);
+        try testing.expectEqualStrings("plan", reasoning.items);
+        try testing.expectEqual(@as(usize, 1), closes);
+
+        for (try rs.pushChunk(a, null, "\n1\n</parameter>\n</function>\n</tool_call>", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        try testing.expect(gs.settled != null and gs.settled.?.reply != null);
+        try testing.expectEqual(@as(usize, 1), gs.settled.?.reply.?.calls.len);
+        try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+        try testing.expectEqualStrings("Ok world", content.items);
+        try testing.expectEqualStrings("plan", reasoning.items);
+        try testing.expectEqual(@as(usize, 1), closes);
+    }
+
+    // 1e: `.split_think` with `tail_held_len > 0` followed by `more<think>t2</think><tool_call>...`
+    // flushes via `onKeepalive` preserving `"A more"` rather than breaking with `\n\n`.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+        });
+        defer rs.deinit(a);
+        var reasoning = std.ArrayList(u8).empty;
+        defer reasoning.deinit(a);
+        var content = std.ArrayList(u8).empty;
+        defer content.deinit(a);
+        var closes: usize = 0;
+
+        for (try rs.pushChunk(a, null, "<think>t1</think>A ", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        try testing.expectEqualStrings("t1", reasoning.items);
+        try testing.expectEqualStrings("A", content.items);
+        try testing.expect(rs.tail_held_len > 0);
+
+        for (try rs.pushChunk(a, null, "more<think>t2</think><tool_call>\n<function=get_time>\n<parameter=x>", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        var saw_open = false;
+        for (try rs.onKeepalive(a, testing.io, null)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            .tool_beat => |tb| {
+                try testing.expectEqual(tool_progress.Beat.open, tb.beat);
+                saw_open = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_open);
+        try testing.expect(rs.content.lead);
+        try testing.expectEqualStrings("A more", content.items);
+        try testing.expectEqualStrings("t1\n\nt2", reasoning.items);
+
+        for (try rs.pushChunk(a, null, "\n1\n</parameter>\n</function>\n</tool_call>", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        var gs = try rs.settleGated(a, null, null, "stop", null);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        try testing.expect(gs.settled != null and gs.settled.?.reply != null);
+        try testing.expectEqual(@as(usize, 1), gs.settled.?.reply.?.calls.len);
+        try testing.expectEqualStrings("A more", content.items);
+        try testing.expectEqualStrings("t1\n\nt2", reasoning.items);
+        try testing.expectEqual(@as(usize, 2), closes);
+    }
+
+    // 1f-1h: `.split_think` with `tail_held_len > 0` followed by an orphan closer (`</think>`) before a
+    // reopened thought + tool call preserves pre-thought prose, resets `content.lead` only when no post-thought
+    // prose follows, and settles cleanly across both tool-call and `repetition_loop` endings.
+    const OrphanCloserCase = struct {
+        mid: []const u8,
+        tail: []const u8,
+        settle_finish: []const u8,
+        settle_details: ?[]const u8,
+        expect_lead: bool,
+        expect_call: bool,
+        want_content: []const u8,
+        want_reasoning: []const u8,
+    };
+    for ([_]OrphanCloserCase{
+        .{
+            .mid = "more</think><think>t2</think><tool_call>\n<function=get_time>\n<parameter=x>",
+            .tail = "\n1\n</parameter>\n</function>\n</tool_call>",
+            .settle_finish = "stop",
+            .settle_details = null,
+            .expect_lead = true,
+            .expect_call = true,
+            .want_content = "A more",
+            .want_reasoning = "t1\n\nt2",
+        },
+        .{
+            .mid = "more</think><think>t2</think>post<tool_call>\n<function=get_time>\n<parameter=x>",
+            .tail = "\n1\n</parameter>\n</function>\n</tool_call>",
+            .settle_finish = "stop",
+            .settle_details = null,
+            .expect_lead = false,
+            .expect_call = true,
+            .want_content = "A more\npost",
+            .want_reasoning = "t1\n\nt2",
+        },
+        .{
+            .mid = "more</think><think>t2</think><tool_call>\n<function=get_time>\n<parameter=x>",
+            .tail = "\n1",
+            .settle_finish = "length",
+            .settle_details = "repetition_loop",
+            .expect_lead = true,
+            .expect_call = false,
+            .want_content = "A more",
+            .want_reasoning = "t1\n\nt2",
+        },
+    }) |tc| {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+            .tool_progress_policy = .{ .closed_thought_first = true },
+        });
+        defer rs.deinit(a);
+        var reasoning = std.ArrayList(u8).empty;
+        defer reasoning.deinit(a);
+        var content = std.ArrayList(u8).empty;
+        defer content.deinit(a);
+        var closes: usize = 0;
+
+        for (try rs.pushChunk(a, null, "<think>t1</think>A ", false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        try testing.expect(rs.tail_held_len > 0);
+
+        for (try rs.pushChunk(a, null, tc.mid, false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        var saw_open = false;
+        for (try rs.onKeepalive(a, testing.io, null)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            .tool_beat => |tb| {
+                try testing.expectEqual(tool_progress.Beat.open, tb.beat);
+                saw_open = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_open);
+        try testing.expectEqual(tc.expect_lead, rs.content.lead);
+        try testing.expectEqualStrings(tc.want_content, content.items);
+        try testing.expectEqualStrings(tc.want_reasoning, reasoning.items);
+
+        for (try rs.pushChunk(a, null, tc.tail, false)) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        var gs = try rs.settleGated(a, null, null, tc.settle_finish, tc.settle_details);
+        defer gs.deinit(a);
+        for (gs.events) |ev| switch (ev) {
+            .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+            .content_delta => |d| try content.appendSlice(a, d),
+            .reasoning_close => closes += 1,
+            else => {},
+        };
+        if (tc.expect_call) {
+            try testing.expect(gs.settled != null and gs.settled.?.reply != null);
+            try testing.expectEqual(@as(usize, 1), gs.settled.?.reply.?.calls.len);
+            try testing.expectEqualStrings("tool_calls", gs.finish_reason);
+        } else {
+            try testing.expect(gs.settled != null and gs.settled.?.reply == null);
+            try testing.expectEqualStrings(tc.settle_finish, gs.finish_reason);
+        }
+        try testing.expectEqualStrings(tc.want_content, content.items);
+        try testing.expectEqualStrings(tc.want_reasoning, reasoning.items);
+        try testing.expectEqual(@as(usize, 2), closes);
     }
 }
