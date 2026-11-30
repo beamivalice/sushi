@@ -3692,14 +3692,30 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
     // A slot's config outlives the slot; the drain's models, each once.
     var models: [16]*const ModelConfig = undefined;
     var n: usize = 0;
+    var extra: std.ArrayList(*const ModelConfig) = .empty;
+    defer extra.deinit(sch.allocator);
+    var overflow_rest_cfg: ?*const ModelConfig = null;
     for (slots) |s| if (s.model.config) |c| {
-        if (std.mem.indexOfScalar(*const ModelConfig, models[0..n], c) == null) {
-            models[n] = c;
-            n += 1;
+        const seen = std.mem.indexOfScalar(*const ModelConfig, models[0..n], c) != null or
+            std.mem.indexOfScalar(*const ModelConfig, extra.items, c) != null;
+        if (!seen) {
+            if (n < models.len) {
+                models[n] = c;
+                n += 1;
+            } else {
+                extra.append(sch.allocator, c) catch {
+                    if (overflow_rest_cfg == null and @import("cooler_side.zig").onEngine(c)) {
+                        overflow_rest_cfg = c;
+                    }
+                };
+            }
         }
     };
     deinitSlotsReturningPool(slots);
-    for (models[0..n]) |c| @import("arch/cooler.zig").rest(c);
+    const cooler = @import("arch/cooler.zig");
+    for (models[0..n]) |c| cooler.rest(c);
+    for (extra.items) |c| cooler.rest(c);
+    if (overflow_rest_cfg) |c| cooler.rest(c);
     sch.queue_mu.lockUncancelable(sch.io);
     defer sch.queue_mu.unlock(sch.io);
     slot_admission.releaseHoldLocked(sch, freed);
@@ -9592,23 +9608,9 @@ test "decodeTickWith: time-fair cross-model selection, untouched skipped in_pass
     var slots: [3]Slot = undefined;
     const models = [_]*LoadedModel{ &fast_model, &fast_model, &slow_model };
     for (&slots, models, 0..) |*slot, m, idx| {
-        slot.* = undefined;
-        slot.allocator = allocator;
+        slot.* = Slot.initForTest(std.testing.io, allocator, m);
         slot.request_id = idx + 1;
-        slot.model = m;
-        slot.cancelled = .init(false);
-        slot.in_pass = .init(0);
-        slot.out_mu = .init;
-        slot.out_cond = .init;
-        slot.out_event = .unset;
-        slot.finished = false;
         slot.state = .decoding;
-        slot.error_code = null;
-        slot.decode_ns = 0;
-        slot.completion_tokens = 0;
-        slot.live_published = 0;
-        slot.prefill = null;
-        slot.legacy_gen = null;
     }
     for (&slots) |*slot| try sch.decoding.append(allocator, slot);
 
@@ -9875,4 +9877,46 @@ test "decodeTickWith: interleaved prefill preserves per-model DecodeShare baseli
     try testing.expectEqual(sched_policy.MAX_DECODE_MODELS + 1, seen_len);
     try testing.expectEqual(@as(usize, 0), model_share.len);
     try testing.expectEqual(10 * ms, many_slots[sched_policy.MAX_DECODE_MODELS].decode_ns);
+}
+
+test "drainSlots handles more than 16 distinct model configs without OOB or UAF on overflow OOM" {
+    const allocator = testing.allocator;
+    const n_models = 20;
+    var sch = submitTestScheduler(allocator, n_models);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+
+    var cfgs: [n_models]ModelConfig = @splat(.{ .num_hidden_layers = 0 });
+    var models: [n_models]LoadedModel = @splat(testSlotModel().*);
+    for (&models, &cfgs, 0..) |*m, *cfg, i| {
+        // Exercise duplicate config deduplication alongside >16 distinct configs.
+        m.config = if (i == 17) &cfgs[0] else cfg;
+        m.vision_encoder = null;
+    }
+
+    var drained: [n_models]*Slot = undefined;
+    for (&models, &drained) |*m, *out| {
+        const slot = try sch.submit(.{ .model = m, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+        _ = sch.pending.orderedRemove(0);
+        sch.complete(slot);
+        out.* = slot;
+    }
+    sch.cleanup_queue.clearRetainingCapacity();
+    drainSlots(&sch, &drained);
+
+    // OOM on extra.append after the 16-entry stack buffer fills: must not UAF freed slots or leak.
+    for (&models, &drained) |*m, *out| {
+        const slot = try sch.submit(.{ .model = m, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+        _ = sch.pending.orderedRemove(0);
+        sch.complete(slot);
+        out.* = slot;
+    }
+    sch.cleanup_queue.clearRetainingCapacity();
+    var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = 0 });
+    sch.allocator = failing.allocator();
+    defer sch.allocator = allocator;
+    drainSlots(&sch, &drained);
+    try testing.expect(failing.has_induced_failure);
 }

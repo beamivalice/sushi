@@ -115,8 +115,10 @@ fn expectNear(label: []const u8, o: *Ops, got: Arr, want: Arr, bar: f64) !void {
 fn host(o: *Ops, a: Arr) ![]const f32 {
     const c = try o.contiguous(try o.cast(a, .float32));
     try mlx.check(mlx.mlx_array_eval(c));
+    const n = mlx.mlx_array_size(c);
+    if (n == 0) return &.{};
     const p = mlx.mlx_array_data_float32(c) orelse return error.HostRead;
-    return p[0..mlx.mlx_array_size(c)];
+    return p[0..n];
 }
 
 test "hy4 oracle: each layer's iHC mixes, the residual write-back and the head's collapse match transformers' (HY4_BF16_TINY)" {
@@ -574,7 +576,7 @@ test "hy4 state: a decode row appends its row into each sparse layer's store in 
     for (300..316) |i| {
         _ = try eo.own(try m.forwardReadout(ids[i .. i + 1], .last));
         mlx.engine.close();
-        for (m.req().state[0..t.config.layers], &track) |*st, *tr| {
+        for (m.req().state[0..t.config.layers], track[0..t.config.layers]) |*st, *tr| {
             const r = st.rows orelse continue;
             const ptr = @intFromPtr(core.storePointer(r.buf(0)));
             if (tr.ptr != 0 and ptr != tr.ptr) tr.moves += 1;
@@ -585,7 +587,7 @@ test "hy4 state: a decode row appends its row into each sparse layer's store in 
     }
     const after = core.stats();
     try testing.expectEqual(@as(u64, 0), after.updates_copied - before.updates_copied);
-    for (m.req().state[0..t.config.layers], track) |st, tr| if (st.rows != null) {
+    for (m.req().state[0..t.config.layers], track[0..t.config.layers]) |st, tr| if (st.rows != null) {
         try testing.expectEqual(@as(usize, 316), st.rows.?.used);
         try testing.expect(tr.moves <= tr.grows and tr.grows <= 1);
     };
@@ -844,11 +846,15 @@ fn rawF32(a: Arr) ![]const f32 {
         var c = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_astype(&c, a, .float32, cpu));
         try mlx.check(mlx.mlx_array_eval(c));
+        const n = mlx.mlx_array_size(c);
+        if (n == 0) return &.{};
         // Kept for the test's life: the tiny's few non-f32 arrays (ids) are small.
-        return (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..mlx.mlx_array_size(c)];
+        return (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..n];
     }
     try mlx.check(mlx.mlx_array_eval(a));
-    return (mlx.mlx_array_data_float32(a) orelse return error.HostRead)[0..mlx.mlx_array_size(a)];
+    const n = mlx.mlx_array_size(a);
+    if (n == 0) return &.{};
+    return (mlx.mlx_array_data_float32(a) orelse return error.HostRead)[0..n];
 }
 
 fn expectNearRows(label: []const u8, got: []const f32, want: []const f32, bar: f64) !void {
@@ -1047,7 +1053,9 @@ test "hy4 oracle: a prefill read out as none extends the state, and the next row
 fn hostOf(o: *Ops, a: Arr) ![]const f32 {
     const c = try o.contiguous(try o.cast(a, .float32));
     try mlx.check(mlx.mlx_array_eval(c));
-    return mlx.mlx_array_data_float32(c).?[0..mlx.mlx_array_size(c)];
+    const n = mlx.mlx_array_size(c);
+    if (n == 0) return &.{};
+    return (mlx.mlx_array_data_float32(c) orelse return error.HostRead)[0..n];
 }
 
 test "hy4 verify: a 6-row verify block rolled back to each accepted count (0 to 5) and continued gives the serial run's logits, its rows, rings, open groups and Engram history as the serial run left them (HY4_BF16_TINY)" {
