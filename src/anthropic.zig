@@ -1092,14 +1092,16 @@ fn handleAnthropicNonStreaming(
         if (split_reasoning) |reasoning| {
             const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
             defer if (capped.owned) allocator.free(capped.text);
-            const esc_r = try jsonEscape(allocator, capped.text);
-            defer allocator.free(esc_r);
-            const thinking_block = try std.fmt.allocPrint(allocator,
-                \\{{"type":"thinking","thinking":{s},"signature":"sushi-local"}}
-            , .{esc_r});
-            defer allocator.free(thinking_block);
-            try content.appendSlice(allocator, thinking_block);
-            block_count += 1;
+            if (capped.text.len > 0) {
+                const esc_r = try jsonEscape(allocator, capped.text);
+                defer allocator.free(esc_r);
+                const thinking_block = try std.fmt.allocPrint(allocator,
+                    \\{{"type":"thinking","thinking":{s},"signature":"sushi-local"}}
+                , .{esc_r});
+                defer allocator.free(thinking_block);
+                try content.appendSlice(allocator, thinking_block);
+                block_count += 1;
+            }
         }
         final_text = think_split.content;
     }
@@ -3341,5 +3343,125 @@ test "anthropic stream emits zero empty thinking blocks on pre-delta budget exha
         defer a.free(deltas.text);
         try std.testing.expectEqualStrings("", deltas.thinking);
         try std.testing.expectEqualStrings("ok", deltas.text);
+    }
+}
+
+test "anthropic non-stream emits zero empty thinking blocks on budget=0" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        tokens: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 8;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const prompt = [_]u32{ 'h', 'i' };
+    const eos = [_]u32{eos_id};
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = true,
+        .tool_choice = .auto,
+    };
+
+    for ([_][]const u32{
+        &.{ open_id, 'a', 'b', close_id, 'o', 'k' },
+        &.{ open_id, 'a', 'b', close_id },
+    }, 0..) |seq, idx| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        var driver = Driver{ .sch = &sch, .tokens = seq };
+        const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        handleAnthropicNonStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, true, 0, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, @intCast(300 + idx)) catch |err| {
+            driver.shutdown();
+            _ = std.c.close(sv[0]);
+            th.join();
+            return err;
+        };
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+
+        var wire_buf = std.ArrayList(u8).empty;
+        defer wire_buf.deinit(a);
+        var tmp: [2048]u8 = undefined;
+        while (true) {
+            const n = std.c.read(sv[1], &tmp, tmp.len);
+            if (n <= 0) break;
+            try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+        }
+        const raw = wire_buf.items;
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingHttpHeaders) + 4;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[body_start..], .{});
+        defer parsed.deinit();
+        const content = parsed.value.object.get("content").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), content.len);
+        try std.testing.expectEqualStrings("text", content[0].object.get("type").?.string);
+        try std.testing.expectEqualStrings(if (idx == 0) "ok" else "", content[0].object.get("text").?.string);
     }
 }

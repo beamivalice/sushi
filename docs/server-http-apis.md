@@ -191,7 +191,7 @@ answers while the weights load:
 - **A stream and a non-stream answer are the SAME BYTES**; whitespace is the one thing a stream may withhold: a
   leading run of a content part, inside its first token too (`streamContentLead`, `ContentStream`), and a token's trailing whitespace until text follows (`ContentStream`). The held
   tail ships at the end of the reply unless the non-stream reply trims it: after a closed thought, or before tool
-  markup (`ContentStream.finish`). The format corpus pins it for any token split. A spent reasoning budget WITHHOLDS the rest of the thought; a thought cut to a token budget after the fact ends on a whole character (`reasoningWithinBudget` drops the half a token cut); a tool-call reply, streamed or not,
+  markup (`ContentStream.finish`). The format corpus pins it for any token split. A spent reasoning budget WITHHOLDS the rest of the thought (and an exhausted zero budget emits no empty thinking block or `reasoning_content`, streamed or not); a thought cut to a token budget after the fact ends on a whole character (`reasoningWithinBudget` drops the half a token cut); a tool-call reply, streamed or not,
   carries the pre-markup text (`visibleToolPreamble`; Responses lists it as a message item ahead of its `function_call`s,
   and stores it, so an input replay and a `previous_response_id` chain render the same prompt); a Responses stream's
   `usage` and `timings` come from `StreamingTokenStream.result`, the one place a stream's stats become a result; its

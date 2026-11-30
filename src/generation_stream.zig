@@ -335,7 +335,8 @@ pub fn generatedOf(r: *const generate_mod.GenerationResult) reply_mod.Generated 
 pub const visibleToolPreamble = think_tags.visibleToolPreamble;
 
 fn deliveredReasoning(capped: ?[]const u8, raw: ?[]const u8) ?[]const u8 {
-    return capped orelse raw;
+    if (capped) |c| return if (c.len > 0) c else null;
+    return raw;
 }
 
 /// How a chat reply's text spells its think tags. A constrained reply's payload is data, so its text is the model's bytes
@@ -4077,4 +4078,101 @@ test "chat stream surface_budget never overshoots into split_think or post-loop 
         }
         try std.testing.expectEqualStrings("ab<", reasoning_out.items);
     }
+}
+
+test "chat non-stream omits reasoning_content on budget=0" {
+    const a = std.testing.allocator;
+    try std.testing.expect(deliveredReasoning("", "raw") == null);
+
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const think_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        tokens: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 8;
+            slot.cached_tokens = 0;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const prompt = [_]u32{ 'h', 'i' };
+    const eos = [_]u32{eos_id};
+    const seq = [_]u32{ think_id, 'a', 'b', close_id, 'o', 'k' };
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    var driver = Driver{ .sch = &sch, .tokens = &seq };
+    const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    handleNonStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, true, 0, false, false, false, null, &.{}, 0, .{}, null, 0, null, 106) catch |err| {
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        th.join();
+        return err;
+    };
+    driver.shutdown();
+    _ = std.c.close(sv[0]);
+    th.join();
+
+    const raw = try readPairToEnd(a, sv[1]);
+    defer a.free(raw);
+    const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingHttpHeaders) + 4;
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[body_start..], .{});
+    defer parsed.deinit();
+    const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+    try std.testing.expect(msg.get("reasoning_content") == null);
+    try std.testing.expectEqualStrings("ok", msg.get("content").?.string);
 }
