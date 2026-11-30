@@ -327,6 +327,18 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         }
         pub fn arenaUnbindTail() void {
             tail_bound = false;
+            if (!tail_leased) if (last_layout) |*l| {
+                l.keep = null;
+            };
+        }
+        pub fn wideAllocCheck(ask_bytes: u64) !void {
+            if (MockPlan.session.mode != .wide) return refusing("wideAllocCheck outside wide", error.TensorUnsupported);
+            const cur = last_layout orelse return refusing("no arena", error.TensorUnsupported);
+            const cap = if (tail_leased) cur.g else (cur.keep orelse cur.g);
+            if (ask_bytes > cap) {
+                if (!tail_leased and cur.keep != null and ask_bytes <= cur.g) return error.PlanNeedsLease;
+                return error.WideFull;
+            }
         }
         pub fn arenaLeaseHeld() bool {
             return tail_leased;
@@ -471,12 +483,21 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expect(MockCore.tail_bound);
     try t.expectEqual(@as(u32, 1), MockCore.holders);
 
-    // 5b. A second host cannot double-alias the bound tail, and leaves the first host's wide + narrow arenas intact.
+    // 5b. A second streamed host beside a tail-aliased wide arena falls back cleanly to unaliased sharing
+    //     without disturbing the first host's bound tail or wide/narrow arenas.
+    var eng2: MockEngine = .{ .layer_bytes = page };
     var host2: TestHost = .{};
-    try t.expectError(error.TensorUnsupported, host2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
-    try t.expect(!host2.has_arena);
-    try t.expect(host2.narrow_arena == null);
+    try host2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng2, .within_wide);
+    try t.expect(host2.has_arena);
+    try t.expect(host2.narrow_arena != null);
     try t.expect(!host2.aliased());
+    try t.expectEqual(@as(usize, 0), eng2.aliased_count);
+    try t.expect(host.aliased());
+    try t.expect(MockCore.tail_bound);
+    try t.expectEqual(@as(u32, 2), MockCore.holders);
+    try t.expectEqual(@as(u32, 2), MockCore.narrow_live);
+    host2.deinit();
+    try t.expect(host.aliased());
     try t.expect(MockCore.tail_bound);
     try t.expectEqual(@as(u32, 1), MockCore.holders);
     try t.expectEqual(@as(u32, 1), MockCore.narrow_live);
@@ -683,4 +704,100 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     streamed_second.deinit();
     unaliased_first.deinit();
     try t.expectEqual(@as(u32, 0), MockCore.holders);
+
+    // 13. Unloading tail-aliased owner BEFORE unaliased peer clears Layout.keep so peer's beginWide() allocates
+    //     past old keep without PlanNeedsLease AND a larger m3 resizes cleanly.
+    var owner2: TestHost = .{};
+    try owner2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 8 * page, .host = 2 * page }, 256, 0, &eng, .within_wide);
+    try t.expect(owner2.aliased());
+    const old_keep = MockCore.last_layout.?.keep.?;
+    try t.expect(old_keep < MockCore.last_layout.?.g);
+
+    var peer2: TestHost = .{};
+    try peer2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, null, .within_wide);
+    try t.expect(!peer2.aliased());
+
+    // Unload owner BEFORE peer.
+    owner2.deinit();
+    try t.expect(!MockCore.tail_bound);
+    try t.expect(!MockCore.tail_leased);
+    try t.expect(MockCore.last_layout.?.keep == null);
+    try t.expectEqual(@as(u32, 1), MockCore.holders);
+
+    // Peer's wide execution allocates past old_keep without PlanNeedsLease.
+    {
+        var w = try peer2.beginWide();
+        defer w.deinit();
+        try MockCore.wideAllocCheck(old_keep + page);
+        try w.finish();
+    }
+
+    // Larger m3 mounts beside peer2 and resizes the wide arena cleanly with exact billedArenaBytes.
+    var m3_after: TestHost = .{};
+    const m3a_n: region.Need = .{ .scratch = page, .host = page };
+    const m3a_w: region.Need = .{ .scratch = 16 * page, .host = 2 * page };
+    const m3a_billed = m3_after.billedArenaBytes(m3a_n, m3a_w, 256, 0);
+    const tot_before_m3a = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+    try m3_after.mount(m3a_n, m3a_w, 256, 0, null, .within_wide);
+    try t.expectEqual(m3a_billed, (MockCore.wide_total_bytes + MockCore.narrow_total_bytes) - tot_before_m3a);
+    try t.expectEqual(m3a_billed, m3_after.billedArenaBytes(m3a_n, m3a_w, 256, 0));
+    try t.expect(MockCore.last_layout.?.keep == null);
+    m3_after.deinit();
+    peer2.deinit();
+    try t.expectEqual(@as(u32, 0), MockCore.holders);
+
+    // 14. Co-resident load needing larger `g` OR larger `h` beside an active tail-aliased owner cleanly unaliases
+    //     the owner first, resizes the shared wide arena without TensorUnsupported, and preserves exact billing.
+    for ([_]region.Need{
+        .{ .scratch = 16 * page, .host = page }, // grows `g`
+        .{ .scratch = 4 * page, .host = 4 * page }, // grows `h`
+    }) |bigger_wide| {
+        var tail_owner: TestHost = .{};
+        try tail_owner.mount(.{ .scratch = page, .host = page }, .{ .scratch = 8 * page, .host = 2 * page }, 256, 0, &eng, .within_wide);
+        try t.expect(tail_owner.aliased());
+        try t.expect(MockCore.tail_bound);
+        // Even if the owner currently holds the tail lease from a prior wide forward, growing cleanly unwinds it.
+        {
+            var w = try tail_owner.beginWide();
+            defer w.deinit();
+            try w.finish();
+        }
+        try t.expect(MockCore.tail_leased);
+
+        var grower: TestHost = .{};
+        const g_n: region.Need = .{ .scratch = page, .host = page };
+        const g_billed_before = grower.billedArenaBytes(g_n, bigger_wide, 256, 0);
+        const tot_before = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+        try grower.mount(g_n, bigger_wide, 256, 0, null, .within_wide);
+        const tot_after = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+
+        try t.expectEqual(g_billed_before, tot_after - tot_before);
+        try t.expectEqual(g_billed_before, grower.billedArenaBytes(g_n, bigger_wide, 256, 0));
+        try t.expect(!tail_owner.aliased());
+        try t.expect(!grower.aliased());
+        try t.expect(!MockCore.tail_bound);
+        try t.expect(!MockCore.tail_leased);
+        try t.expect(MockCore.last_layout.?.keep == null);
+        try t.expectEqual(@as(u32, 2), MockCore.holders);
+
+        // Both models can now run wide and narrow executions cleanly without touching any tail lease.
+        {
+            var w1 = try tail_owner.beginWide();
+            defer w1.deinit();
+            try MockCore.wideAllocCheck(MockCore.last_layout.?.g);
+            try w1.finish();
+        }
+        {
+            var w2 = try grower.beginWide();
+            defer w2.deinit();
+            try MockCore.wideAllocCheck(MockCore.last_layout.?.g);
+            try w2.finish();
+        }
+        tail_owner.deinit();
+        grower.deinit();
+        try t.expectEqual(@as(u32, 0), MockCore.holders);
+        try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
+        try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
+        try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
+    }
 }

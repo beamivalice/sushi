@@ -100,14 +100,23 @@ pub fn Rounds(comptime A: type) type {
         /// Drafts of the widest pass that still queues its routed chains: a copy round past them pays a wait a layer.
         const copy_narrow: usize = A.copy_narrow;
 
+        /// Planned narrow verify row cap while an outer execution is suspended (`null` outside suspension or when
+        /// the arch declares no planned narrow verify cap).
+        fn suspendedNarrowCap(xfm: *Trunk) ?usize {
+            if (!mlx.engine.isSuspended()) return null;
+            if (comptime @hasDecl(A, "narrowVerifyMax")) return A.narrowVerifyMax(xfm);
+            return null;
+        }
+
         /// The copy arm: the context's continuation after `t1` into `drafts`, as many as a copy round verifies, or 0 for a stage
         /// round. Adaptive rounds only; a forced or seeded width keeps its rows.
         fn drafterCopyDrafts(self: *Generator, allocator: std.mem.Allocator, t1: u32, drafts: []u32) !usize {
             const arm = A.copyArm(self.xfm) orelse return 0;
             const remaining = self.max_tokens - self.completion_tokens;
             // A copy round is as wide as a verify whose rows are the serial step's; adaptive rounds stay inside the block.
-            const rows = self.drafter_copy_rows orelse @min(max_verify_rows, arm.exact_rows);
-            const cap = @min(drafts.len, remaining -| 1, rows - 1);
+            var rows = self.drafter_copy_rows orelse @min(max_verify_rows, arm.exact_rows);
+            if (suspendedNarrowCap(self.xfm)) |vmax| rows = @min(rows, vmax);
+            const cap = @min(drafts.len, remaining -| 1, rows -| 1);
             const block: usize = arm.block;
             if (cap <= block) return 0;
             const idx = try self.mtpLookupIndex(allocator);
@@ -127,7 +136,8 @@ pub fn Rounds(comptime A: type) type {
             if (!self.drafter_copy or self.spec_disabled_runtime or @import("mtp_depth_bounds.zig").active.explicit()) return rows;
             const arm = A.copyArm(self.xfm) orelse return rows;
             if (rows != arm.block + 1 or rows <= mtp_lookup.NGRAM) return rows;
-            const cap = @min(ids.len, self.drafter_copy_rows orelse max_verify_rows, arm.exact_rows, self.max_tokens - self.completion_tokens);
+            var cap = @min(ids.len, self.drafter_copy_rows orelse max_verify_rows, arm.exact_rows, self.max_tokens - self.completion_tokens);
+            if (suspendedNarrowCap(self.xfm)) |vmax| cap = @min(cap, vmax);
             const extra = @min(cap -| rows, rows - 1);
             if (extra == 0) return rows;
             const idx = try self.mtpLookupIndex(allocator);
@@ -326,6 +336,7 @@ pub fn Rounds(comptime A: type) type {
             const wanted = forced orelse try extendStage(self, allocator, &ids_buf, policy.rows(conf_buf[0 .. block_len - 1]));
             const turn = ids_buf[0..roundRows(self, &ids_buf, wanted)];
             var rows: usize = drafterRowsForRoom(mtp_plan.rowsThroughId(turn, self.drafter_round_ends_at), think_room);
+            if (suspendedNarrowCap(xfm)) |vmax| rows = @min(rows, @max(@as(usize, 1), vmax));
             const vocab: usize = A.vocab(xfm);
             var rows_masked = false;
             if (constraint) |c| {
@@ -925,4 +936,117 @@ test "epoch-move suppression: drafter_round skips timing updates on epoch_moved 
     gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
     if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
     try testing.expectEqual(@as(u32, 2), gen.drafter_policy.gate.window);
+}
+
+test "drafter_round: clamps copy and extendStage verify width to narrowVerifyMax while suspended" {
+    const core = @import("tensor/core.zig");
+    try mlx.requireGpu();
+
+    const State = struct {
+        var narrow_cap: usize = 5;
+    };
+    const StubAdapter = struct {
+        pub const max_verify_rows: u8 = 16;
+        pub const copy_narrow: usize = 8;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
+        pub const row_grammar = @import("row_grammar.zig");
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *Draft) void {}
+        };
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn verify(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: []const u32) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 32;
+        }
+        pub fn stageBlock(_: *const Trunk) usize {
+            return 4;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return .{ .exact_rows = 16, .block = 4 };
+        }
+        pub fn narrowVerifyMax(_: *Trunk) ?usize {
+            return State.narrow_cap;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var empty_tok = @import("tokenizer.zig").Tokenizer.initEmpty(testing.allocator);
+    defer empty_tok.deinit();
+    var xfm = @import("test_support.zig").testTrunk("");
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.tok = &empty_tok;
+    gen.drafter_copy = true;
+    gen.drafter_copy_rows = null;
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.spec_disabled_runtime = false;
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    // Repeating sequence with >= COPY_SUFFIX (16) matching prefix so both `drafterCopyDrafts` (>4 drafts)
+    // and `extendStage` (>5 rows, since `extendStage` requires `rows > NGRAM = 4`) widen when unsuspended.
+    var prompt = [_]u32{
+        1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15, 16,
+        17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30,
+    };
+    gen.prompt_ids_owned = &prompt;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    try gen.generated_ids.appendSlice(testing.allocator, &.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 });
+    gen.mtp_lookup_idx = null;
+    gen.mtp_lookup_gen = 0;
+    defer if (gen.mtp_lookup_idx) |*idx| idx.deinit();
+
+    // Unsuspended: copy drafts and extendStage both widen beyond narrowVerifyMax (5).
+    var drafts: [16]u32 = undefined;
+    const copied_unsusp = try R.drafterCopyDrafts(&gen, testing.allocator, 17, &drafts);
+    try testing.expect(copied_unsusp > 5);
+    var stage_ids: [16]u32 = @splat(0);
+    stage_ids[0..5].* = .{ 17, 18, 19, 20, 21 };
+    const ext_unsusp = try R.extendStage(&gen, testing.allocator, &stage_ids, 5);
+    try testing.expect(ext_unsusp > 6);
+
+    // Suspended: BOTH drafterCopyDrafts AND extendStage clamp to narrowVerifyMax!
+    try core.arenaFor(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer core.arenaRelease() catch {};
+    try core.beginWide();
+    var w_open = true;
+    errdefer if (w_open) core.abortWide();
+    {
+        const saved = try core.suspendExecution();
+        defer core.resumeExecution(saved);
+
+        // Case A: narrowVerifyMax == block + 1 (5) -> copy disabled (0), extendStage stays 5.
+        State.narrow_cap = 5;
+        const copied_susp5 = try R.drafterCopyDrafts(&gen, testing.allocator, 17, &drafts);
+        try testing.expectEqual(@as(usize, 0), copied_susp5);
+        stage_ids[0..5].* = .{ 17, 18, 19, 20, 21 };
+        const ext_susp5 = try R.extendStage(&gen, testing.allocator, &stage_ids, 5);
+        try testing.expectEqual(@as(usize, 5), ext_susp5);
+
+        // Case B: narrowVerifyMax == 6 -> copy capped to 5 drafts (1+5=6 rows), extendStage capped to 6 rows.
+        State.narrow_cap = 6;
+        const copied_susp6 = try R.drafterCopyDrafts(&gen, testing.allocator, 17, &drafts);
+        try testing.expectEqual(@as(usize, 5), copied_susp6);
+        stage_ids[0..5].* = .{ 17, 18, 19, 20, 21 };
+        const ext_susp6 = try R.extendStage(&gen, testing.allocator, &stage_ids, 5);
+        try testing.expectEqual(@as(usize, 6), ext_susp6);
+    }
+    w_open = false;
+    try core.endWide();
 }

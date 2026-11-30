@@ -87,6 +87,13 @@ pub const ThinkBound = struct {
         return !self.fired and self.in_think and self.count >= self.budget;
     }
 
+    /// Pure side-effect-free check of whether `due()` would hold after observing `ids` (used by hosted eligibility).
+    pub fn wouldBeDue(self: *const ThinkBound, ids: []const u32) bool {
+        var copy = self.*;
+        copy.observe(ids);
+        return copy.due();
+    }
+
     /// Thought tokens left before the bound is due; null once it cannot fire. `observe` first.
     pub fn room(self: *const ThinkBound) ?u32 {
         if (self.fired or !self.in_think) return null;

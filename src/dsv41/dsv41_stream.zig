@@ -505,8 +505,7 @@ pub const StqStream = struct {
         for (slots, prepared.remapped) |*o, r| o.* = r;
         const local = try sc.ints(slots, mlx.getShape(idx));
         _ = clock.lap();
-        const fill_before = self.engine.layers[@intCast(layer)].stats.fill_ns;
-        const hosted_before = self.engine.layers[@intCast(layer)].stats.hosted_ns;
+        const wait_before = self.engine.layers[@intCast(layer)].stats.fill_wait_ns;
         var early: exl3.rate_groups.EarlyPlanes = .{};
         defer early.deinit();
         const dry_gl = if (dry) (self.engine.layers[layer].grouped orelse return error.Dsv41StqLayerNotGrouped) else null;
@@ -577,10 +576,11 @@ pub const StqStream = struct {
             var start = Start{ .early = &early, .rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, .stall_ns = self.stall_ns };
             try self.engine.fillStaged(&prepared, &start, Start.ready);
         }
-        // The staged fill and any hosted decode ticks run inside this span; fill_ms and hosted_ns account for them separately.
+        // The staged fill and any hosted decode ticks run inside this span; `fill_wait_ns` records the exact
+        // inference-thread wall time spent waiting on fills (including any overlapped or overshooting hosted ticks).
         if (!dry) {
             const st_now = self.engine.layers[@intCast(layer)].stats;
-            self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_ns - fill_before) -| (st_now.hosted_ns - hosted_before));
+            self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_wait_ns - wait_before));
         }
         return out;
     }

@@ -42,6 +42,12 @@ const Hooks = struct {
         const m = dsv41_state.modelOf(xfm) orelse return null;
         return .{ .exact_rows = m.exactVerifyRows(), .block = m.cfg.dspark.block };
     }
+
+    pub fn narrowVerifyMax(xfm: *Trunk) ?usize {
+        const m = dsv41_state.modelOf(xfm) orelse return null;
+        if (m.plans == null) return null;
+        return @import("dsv41_plan.zig").groupVerifyMax(m);
+    }
 };
 
 const R = drafter_round.Rounds(Hooks);

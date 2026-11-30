@@ -74,11 +74,16 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     if (!arch_handle.onEngine(h, slot.model.config)) return true;
     const xfm = arch_handle.trunk(h);
     const m = xfm.arch_state.hy4flash.model orelse return false;
-    const p = m.plans orelse return true;
+    const p = m.plans orelse return false;
     if (p.host.narrow_arena == null) return false;
     if (!std.meta.eql(slot.cache.config, p.kv)) return false;
     if (slot.legacy_gen) |*g| {
-        if (g.drafter_on and p.drafter == null) return false;
+        if (g.drafter_on) {
+            if (p.drafter == null) return false;
+            const verify_max: usize = @intCast(@import("hy4_forward.zig").verify_rows_max);
+            if (g.drafter_diag != .off) return false;
+            if (g.drafter_copy_rows) |cr| if (cr > verify_max) return false;
+        }
     }
     return true;
 }
@@ -621,7 +626,7 @@ fn groupForward(
 
     // If confidence pruning kept every slot at 1 row, run a plain joined tick (no verify marks or rollbacks).
     if (sorted_w[0] < 2) {
-        const res = try plainBatchedForwardTimed(sch, allocator, xfm, next_tokens, ctxs, !@import("builtin").is_test and !any_forced, draft_ms, epoch_moved);
+        const res = try plainBatchedForwardTimed(sch, allocator, xfm, batch.*, next_tokens, ctxs, !@import("builtin").is_test and !any_forced, draft_ms, epoch_moved or anyEpochMoved(batch.*));
         recordGroupPlainPostDraft(batch.*, slot_draft_idx[0..n], max_rows_slot[0..n], desired_rows[0..n], &alloc_census, batch_draft_ns + res.plain_ns, false);
         return res.out;
     }
@@ -662,7 +667,7 @@ fn groupForward(
                     group_cost.row_ms,
                     false,
                 ) == null;
-                const res = try plainBatchedForwardTimed(sch, allocator, xfm, next_tokens, ctxs, allow_plain, draft_ms, epoch_moved);
+                const res = try plainBatchedForwardTimed(sch, allocator, xfm, batch.*, next_tokens, ctxs, allow_plain, draft_ms, epoch_moved or anyEpochMoved(batch.*));
                 recordGroupPlainPostDraft(batch.*, slot_draft_idx[0..n], max_rows_slot[0..n], desired_rows[0..n], &alloc_census, batch_draft_ns + res.plain_ns, no_template_fit);
                 return res.out;
             }
@@ -773,6 +778,8 @@ fn groupForward(
         opened_ctxs[orig] = null;
     }
     const finish_ns: u64 = timer.read();
+    // Snapshot epoch_moved AFTER the timed forward/eval and BEFORE the compaction loop below overwrites `batch.*`.
+    const post_epoch_moved = epoch_moved or anyEpochMoved(batch.*);
 
     // Phase 3: commit all verifying verdicts before any irreversible publish or `batch.*` compaction,
     // so an OOM mid-loop never leaves half-published slots or duplicated batch pointers.
@@ -841,7 +848,7 @@ fn groupForward(
     if (comptime !@import("builtin").is_test) {
         const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
         const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_ns -| verify_ns)) / 1e6);
-        observeGroupVerify(&group_cost, &group_gates[n], n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved);
+        observeGroupVerify(&group_cost, &group_gates[n], n, total_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, post_epoch_moved);
     }
     batch.* = batch.*[0..kept];
     return out;
@@ -1079,6 +1086,7 @@ fn plainBatchedForwardTimed(
     sch: *Scheduler,
     allocator: std.mem.Allocator,
     xfm: *Trunk,
+    batch: []const *Slot,
     next_tokens: []const u32,
     ctxs: []const *ForwardCtx,
     observe_plain_gate: bool,
@@ -1124,7 +1132,7 @@ fn plainBatchedForwardTimed(
             plain_ns = plain_timer.read();
             if (comptime !@import("builtin").is_test) {
                 const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, round_draft_ms, epoch_moved);
+                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, round_draft_ms, epoch_moved or anyEpochMoved(batch));
             }
         } else {
             plain_ns = estimatedPlainNs(ctxs.len);
@@ -1145,7 +1153,7 @@ fn plainBatchedForwardTimed(
         plain_ns = plain_timer.read();
         if (comptime !@import("builtin").is_test) {
             const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, round_draft_ms, epoch_moved);
+            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, round_draft_ms, epoch_moved or anyEpochMoved(batch));
         }
     } else {
         plain_ns = estimatedPlainNs(ctxs.len);
@@ -1167,7 +1175,7 @@ fn plainBatchedForward(
     epoch_moved: bool,
     reason: PlainReason,
 ) ![]mlx.mlx_array {
-    const res = try plainBatchedForwardTimed(sch, allocator, xfm, next_tokens, ctxs, observe_plain_gate, round_draft_ms, epoch_moved);
+    const res = try plainBatchedForwardTimed(sch, allocator, xfm, batch, next_tokens, ctxs, observe_plain_gate, round_draft_ms, epoch_moved);
     if (xfm.arch_state.hy4flash.drafter != null and reason != .none) {
         const m = xfm.arch_state.hy4flash.model;
         recordGroupPlainBatchChecked(batch, m, ctxs, res.plain_ns, reason);
