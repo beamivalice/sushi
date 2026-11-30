@@ -3361,8 +3361,9 @@ const LatePass = struct {
     fn run(self: *LatePass) void {
         std.Io.sleep(self.slot.io, .fromMilliseconds(5), .real) catch {};
         self.slot.prompt_tokens = 12;
-        self.slot.setCompletionTokens(self.slot.completion_tokens + 2);
-        self.slot.setDecodeNs(777);
+        self.slot.incCompletionTokens();
+        self.slot.incCompletionTokens();
+        self.slot.addDecodeNs(777);
         self.sch.leavePass(self.slot);
     }
 };

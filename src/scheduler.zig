@@ -733,7 +733,8 @@ pub const Slot = struct {
     }
 
     pub fn incCompletionTokens(self: *Slot) void {
-        @atomicStore(u32, &self.completion_tokens, self.completion_tokens + 1, .monotonic);
+        const cur = @atomicLoad(u32, &self.completion_tokens, .monotonic);
+        @atomicStore(u32, &self.completion_tokens, cur + 1, .monotonic);
     }
 
     pub fn setDecodeNs(self: *Slot, ns: u64) void {
@@ -741,7 +742,8 @@ pub const Slot = struct {
     }
 
     pub fn addDecodeNs(self: *Slot, ns: u64) void {
-        @atomicStore(u64, &self.decode_ns, self.decode_ns +| ns, .monotonic);
+        const cur = @atomicLoad(u64, &self.decode_ns, .monotonic);
+        @atomicStore(u64, &self.decode_ns, cur +| ns, .monotonic);
     }
 
     /// Inference thread: record the reasoning→payload boundary so it is
@@ -1830,7 +1832,7 @@ pub const Scheduler = struct {
 
     /// Appends `slot` to the FIFO cleanup list (queue_mu held).
     pub fn pushCleanupLocked(self: *Scheduler, slot: *Slot) void {
-        std.debug.assert(self.cleanup_tail != slot);
+        std.debug.assert(slot.cleanup_next == null and self.cleanup_tail != slot);
         slot.cleanup_next = null;
         if (self.cleanup_tail) |tail| {
             tail.cleanup_next = slot;
@@ -4529,7 +4531,7 @@ fn chunkWidthCb(
 fn waitPassesOut(sch: *Scheduler, in_pass: *std.atomic.Value(u32)) void {
     if (in_pass.load(.acquire) == 0) return;
     _ = sch.pass_waiters.fetchAdd(1, .seq_cst);
-    defer _ = sch.pass_waiters.fetchSub(1, .acq_rel);
+    defer _ = sch.pass_waiters.fetchSub(1, .seq_cst);
     while (in_pass.load(.seq_cst) != 0) {
         sch.pass_cond.waitUncancelable(sch.io, &sch.queue_mu);
     }
