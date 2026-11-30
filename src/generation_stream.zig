@@ -1797,7 +1797,7 @@ pub fn handleStreamingGeneration(
                         // iteration that produced fresh reasoning IS one
                         // reasoning token; at the cap the latch stops every
                         // later emitter from shipping the remainder.
-                        if (!budget_exhausted) {
+                        if (!budget_exhausted and !think_scan.unresolved) {
                             if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
                                 if (think_tags.unstreamedReasoning(settled, reasoning_streamed)) |fresh| {
                                     try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, fresh);
@@ -1812,16 +1812,30 @@ pub fn handleStreamingGeneration(
                         }
                     },
                     .split_think => {
-                        // Complete thinking block — split into reasoning + content
-                        const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think and !think_closed);
-                        for (token_texts.items) |tt| allocator.free(tt);
-                        token_texts.clearRetainingCapacity();
-                        text_buf.clearRetainingCapacity();
-                        text_delivered = 0;
-                        think_scan.reset();
-                        tool_scan.reset();
-                        thought_scan.reset();
-                        think_closed = true;
+                        // Complete thinking block — split into pre-thought prose, closed thoughts, and live post-thought tail
+                        const ctx = try think_tags.spanContextSlice(reading, allocator, buf, text_delivered);
+                        defer ctx.deinit(allocator);
+                        const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
+                        defer if (stripped) |s| allocator.free(s);
+                        const split_src = stripped orelse ctx.text;
+                        const cut_at = think_tags.lastClosedThoughtEnd(reading, split_src, opens_think and !think_closed) orelse split_src.len;
+                        const head = split_src[0..cut_at];
+                        const tail = split_src[cut_at..];
+                        const opened = opens_think and !think_closed;
+                        const prefix_len = think_tags.firstThoughtPrefixLen(reading, head, opened);
+                        const pre_raw = if (prefix_len > ctx.pad_len) head[ctx.pad_len..prefix_len] else "";
+                        const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+                        if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
+                            .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                            else => {},
+                        };
+                        const pre_held = try content.finish(allocator, true);
+                        if (pre_held.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, pre_held);
+
+                        const post = head[prefix_len..];
+                        const split_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
+                        defer if (split_norm) |n| allocator.free(n);
+                        const split = think_tags.splitThinkBlock(reading, split_norm orelse post, true, opened);
                         // Past the cap the tail is exactly what the budget
                         // exists to withhold. This arm applied no budget at all,
                         // so a capped request received the WHOLE thought the
@@ -1834,20 +1848,43 @@ pub fn handleStreamingGeneration(
                             }
                         }
                         join.close();
-                        // Block done and `text_buf` was just cleared — a thought
+                        // Block done and `text_buf` is cleared below — a thought
                         // re-opened later in the turn starts counting from zero.
                         reasoning_streamed = 0;
                         content.endPart();
-                        if (split.content.len > 0) switch (try content.deliver(allocator, split.content)) {
-                            .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
-                            else => {},
-                        };
+                        if (split.content.len > 0) {
+                            switch (try content.deliver(allocator, split.content)) {
+                                .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                                else => {},
+                            }
+                            content.endPart();
+                        }
+                        if (tail.len > 0) {
+                            const tail_stripped = try think_tags.stripLeadingOrphanClosers(reading, allocator, tail);
+                            defer if (tail_stripped) |ts_buf| allocator.free(ts_buf);
+                            const tail_clean = think_tags.trimLeakedToolMarkup(reading, tail_stripped orelse tail);
+                            if (tail_clean.len > 0) switch (try content.deliver(allocator, tail_clean)) {
+                                .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                                else => {},
+                            };
+                        }
+                        for (token_texts.items) |tt| allocator.free(tt);
+                        token_texts.clearRetainingCapacity();
+                        text_buf.clearRetainingCapacity();
+                        text_delivered = 0;
+                        think_scan.reset();
+                        tool_scan.reset();
+                        thought_scan.reset();
+                        think_closed = true;
                     },
                     .flush_text => {
-                        for (token_texts.items) |tt| {
-                            defer allocator.free(tt);
-                            try content.arrive(allocator, tt);
+                        var moved = token_texts;
+                        token_texts = .empty;
+                        defer {
+                            for (moved.items) |tt| allocator.free(tt);
+                            moved.deinit(allocator);
                         }
+                        for (moved.items) |tt| try content.arrive(allocator, tt);
                         // The gate flushes no think tag that waits on a backtick's partner: what it flushed is read as it stands.
                         while (try content.ready(allocator, false, true)) |r| switch (r) {
                             .opens => unreachable,
@@ -1858,7 +1895,6 @@ pub fn handleStreamingGeneration(
                                 }
                             },
                         };
-                        token_texts.clearRetainingCapacity();
                         text_delivered = text_buf.items.len;
                         thought_scan.reset();
                     },
@@ -1874,6 +1910,8 @@ pub fn handleStreamingGeneration(
             while (try content.ready(allocator, channel_armed, reply_over)) |r| switch (r) {
                 .opens => |opener| {
                     // The opener and any whitespace held before it never reach content.
+                    const part_tail = try content.finish(allocator, true);
+                    if (part_tail.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, part_tail);
                     content.endPart();
                     channel_armed = false;
                     in_think_block = true;
@@ -1965,23 +2003,49 @@ pub fn handleStreamingGeneration(
                 if (!budget_exhausted) try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, last);
                 join.close();
                 const after = m.pos + m.len;
-                var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
-                // Strip Gemma 4 content channel tag: <|channel>\n or <|channel>
-                if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>\n")) {
-                    content_after = content_after[11..];
-                } else if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>")) {
-                    content_after = content_after[10..];
-                }
-                content_after = std.mem.trimStart(u8, content_after, "\n ");
-                if (content_after.len > 0) {
-                    switch (try content.deliver(allocator, content_after)) {
-                        .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
-                        else => {},
+                var close_tail = try think_tags.parseCloseTail(reading, allocator, think_buf.items[after..]);
+                defer close_tail.deinit(allocator);
+                if (close_tail.pre_content.len > 0) switch (try content.deliver(allocator, close_tail.pre_content)) {
+                    .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                    else => {},
+                };
+                if (close_tail.had_closed_thought) {
+                    const pre_tail = try content.finish(allocator, true);
+                    if (pre_tail.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, pre_tail);
+                    if (!budget_exhausted and close_tail.closed_reasoning.len > 0) {
+                        try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, close_tail.closed_reasoning);
+                    }
+                    join.close();
+                    content.endPart();
+                    if (close_tail.post_content.len > 0) {
+                        switch (try content.deliver(allocator, close_tail.post_content)) {
+                            .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                            else => {},
+                        }
+                        content.endPart();
                     }
                 }
-                think_buf.clearRetainingCapacity();
-                in_think_block = false;
+                if (close_tail.content.len > 0) switch (try content.deliver(allocator, close_tail.content)) {
+                    .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                    else => {},
+                };
+                const next_think: ?[]u8 = if (close_tail.open_thought.len > 0) try allocator.dupe(u8, close_tail.open_thought) else null;
+                defer if (next_think) |nt| allocator.free(nt);
+                if (next_think != null) {
+                    const part_tail = try content.finish(allocator, true);
+                    if (part_tail.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, part_tail);
+                    content.endPart();
+                }
                 think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
+                think_buf.clearRetainingCapacity();
+                if (next_think) |nt| {
+                    try think_buf.appendSlice(allocator, nt);
+                    in_think_block = true;
+                    saw_think_open = true;
+                    skipped_think_open = false;
+                } else {
+                    in_think_block = false;
+                }
             } else if (skipped_think_open) {
                 // Flush what the closed thought will certainly deliver: a partial
                 // close tag, a trailing "\n " run and a split code point wait.
@@ -2134,26 +2198,75 @@ pub fn handleStreamingGeneration(
             // across tokens — live 2026-08-01, DSV4 `<` then `｜DSML｜`) is
             // still cut once, at the end.
             {
-                // Concatenate all buffered tokens and split thinking from content
-                var full_text = std.ArrayList(u8).empty;
-                defer full_text.deinit(allocator);
-                for (token_texts.items) |t| {
-                    try full_text.appendSlice(allocator, t);
-                }
-                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, full_text.items, opens_think and !think_closed);
+                const ctx = try think_tags.spanContextSlice(reading, allocator, text_buf.items, text_delivered);
+                defer ctx.deinit(allocator);
+                const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
+                defer if (stripped) |s| allocator.free(s);
+                const flush_src = stripped orelse ctx.text;
+                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, flush_src, opens_think and !think_closed);
                 defer if (flush_norm) |n| allocator.free(n);
-                const flush_text: []const u8 = flush_norm orelse full_text.items;
+                const flush_text: []const u8 = flush_norm orelse flush_src;
                 const think_split = think_tags.splitThinkBlock(reading, flush_text, true, opens_think and !think_closed);
-                const held = try content.finish(allocator, join.closed and think_split.content.len == 0);
-                if (held.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, held);
-                // `budget_exhausted` means the cap was already streamed in full.
-                if (think_tags.unstreamedReasoning(if (budget_exhausted) "" else think_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
-                    // Apply reasoning budget truncation if set
-                    const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
-                    defer if (capped.owned) allocator.free(capped.text);
-                    try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, capped.text);
+                if (think_split.closed) {
+                    const opened = opens_think and !think_closed;
+                    const prefix_len = think_tags.firstThoughtPrefixLen(reading, flush_src, opened);
+                    const pre_raw = if (prefix_len > ctx.pad_len) flush_src[ctx.pad_len..prefix_len] else "";
+                    const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+                    if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
+                        .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                        else => {},
+                    };
+                    const held = try content.finish(allocator, true);
+                    if (held.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, held);
+
+                    const post = flush_src[prefix_len..];
+                    const post_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
+                    defer if (post_norm) |n| allocator.free(n);
+                    const post_split = think_tags.splitThinkBlock(reading, post_norm orelse post, true, opened);
+                    // `budget_exhausted` means the cap was already streamed in full.
+                    if (think_tags.unstreamedReasoning(if (budget_exhausted) "" else post_split.reasoning_content orelse "", reasoning_streamed)) |reasoning| {
+                        // Apply reasoning budget truncation if set
+                        const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+                        defer if (capped.owned) allocator.free(capped.text);
+                        try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, capped.text);
+                    }
+                    join.close();
+                    content.endPart();
+                    if (post_split.content.len > 0) switch (try content.deliver(allocator, post_split.content)) {
+                        .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                        else => {},
+                    };
+                    const tail = try content.finish(allocator, join.closed);
+                    if (tail.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, tail);
+                } else if (think_split.reasoning_content != null or think_tags.nextThinkOpen(reading, flush_src, 0) != null or (opens_think and !think_closed)) {
+                    if (think_split.content.len > ctx.pad_len) {
+                        const pre_content = if (!content.lead and flush_norm == null)
+                            flush_src[ctx.pad_len .. (@intFromPtr(think_split.content.ptr) - @intFromPtr(flush_src.ptr)) + think_split.content.len]
+                        else
+                            think_split.content[ctx.pad_len..];
+                        switch (try content.deliver(allocator, pre_content)) {
+                            .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                            else => {},
+                        }
+                    }
+                    const held = try content.finish(allocator, true);
+                    if (held.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, held);
+                    const flush_r = join.cutTail(think_split.reasoning_content orelse "");
+                    if (think_tags.unstreamedReasoning(if (budget_exhausted) "" else flush_r, reasoning_streamed)) |reasoning| {
+                        const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
+                        defer if (capped.owned) allocator.free(capped.text);
+                        try sendReasoning(allocator, stream, chat_id, model_name, &join, if (include_usage) &delivered_reasoning else null, capped.text);
+                    }
+                    content.endPart();
+                } else {
+                    const tail_content = if (!content.lead) think_tags.trimLeakedToolMarkup(reading, flush_src[ctx.pad_len..]) else think_split.content[ctx.pad_len..];
+                    if (tail_content.len > 0) switch (try content.deliver(allocator, tail_content)) {
+                        .send => |bytes| try sendContentDelta(allocator, stream, chat_id, model_name, bytes),
+                        else => {},
+                    };
+                    const held = try content.finish(allocator, join.closed);
+                    if (held.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, held);
                 }
-                if (think_split.content.len > 0) try sendContentDelta(allocator, stream, chat_id, model_name, think_split.content);
             }
         }
     }

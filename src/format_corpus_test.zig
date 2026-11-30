@@ -3544,6 +3544,7 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
             if (tt.len > 0) try content.arrive(allocator, tt);
             while (try content.ready(allocator, channel_armed, over)) |r| switch (r) {
                 .opens => |opener| {
+                    try out.appendSlice(allocator, try content.finish(allocator, true));
                     content.endPart();
                     channel_armed = false;
                     in_think = true;
@@ -3582,13 +3583,43 @@ fn streamedReply(reading: think_tags.Reading, allocator: std.mem.Allocator, toke
             try appendReasoning(allocator, &reasoning, &join, closed[0..thought_mark.closedThought(reading, closed)]);
             join.close();
             shipped = false;
-            in_think = false;
-            const after = std.mem.trimStart(u8, think_buf.items[close.pos + close.len ..], "\n ");
-            if (after.len > 0) switch (try content.deliver(allocator, after)) {
+            var close_tail = try think_tags.parseCloseTail(reading, allocator, think_buf.items[close.pos + close.len ..]);
+            defer close_tail.deinit(allocator);
+            if (close_tail.pre_content.len > 0) switch (try content.deliver(allocator, close_tail.pre_content)) {
                 .send => |bytes| try out.appendSlice(allocator, bytes),
                 else => {},
             };
+            if (close_tail.had_closed_thought) {
+                try out.appendSlice(allocator, try content.finish(allocator, true));
+                if (close_tail.closed_reasoning.len > 0) try appendReasoning(allocator, &reasoning, &join, close_tail.closed_reasoning);
+                join.close();
+                content.endPart();
+                if (close_tail.post_content.len > 0) {
+                    switch (try content.deliver(allocator, close_tail.post_content)) {
+                        .send => |bytes| try out.appendSlice(allocator, bytes),
+                        else => {},
+                    }
+                    content.endPart();
+                }
+            }
+            if (close_tail.content.len > 0) switch (try content.deliver(allocator, close_tail.content)) {
+                .send => |bytes| try out.appendSlice(allocator, bytes),
+                else => {},
+            };
+            const next_think: ?[]u8 = if (close_tail.open_thought.len > 0) try allocator.dupe(u8, close_tail.open_thought) else null;
+            defer if (next_think) |nt| allocator.free(nt);
+            if (next_think != null) {
+                try out.appendSlice(allocator, try content.finish(allocator, true));
+                content.endPart();
+            }
             think_buf.clearRetainingCapacity();
+            if (next_think) |nt| {
+                try think_buf.appendSlice(allocator, nt);
+                in_think = true;
+                skipped = false;
+            } else {
+                in_think = false;
+            }
             continue;
         }
         const flush = think_tags.openThoughtFlush(reading, think_buf.items, shipped);
@@ -4936,14 +4967,55 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
         const undelivered = buf[delivered..];
         if (think_tags.streamShouldBufferForToolsScan(buf, &tool_scan)) continue;
         switch (think_tags.streamThinkGateScan(buf, true, think_closed, opens_think, &think_scan)) {
-            .hold_thinking => if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
+            .hold_thinking => if (!think_scan.unresolved) if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
                 if (think_tags.unstreamedReasoning(settled, streamed)) |fresh| {
                     try appendReasoning(allocator, &reasoning, &join, fresh);
                     streamed = settled.len;
                 }
             },
             .split_think => {
-                const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think and !think_closed);
+                const ctx = try think_tags.spanContextSlice(reading, allocator, buf, delivered);
+                defer ctx.deinit(allocator);
+                const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
+                defer if (stripped) |s| allocator.free(s);
+                const split_src = stripped orelse ctx.text;
+                const cut_at = think_tags.lastClosedThoughtEnd(reading, split_src, opens_think and !think_closed) orelse split_src.len;
+                const head = split_src[0..cut_at];
+                const tail = split_src[cut_at..];
+                const opened = opens_think and !think_closed;
+                const prefix_len = think_tags.firstThoughtPrefixLen(reading, head, opened);
+                const pre_raw = if (prefix_len > ctx.pad_len) head[ctx.pad_len..prefix_len] else "";
+                const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+                if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
+                    .send => |bytes| try out.appendSlice(allocator, bytes),
+                    else => {},
+                };
+                try out.appendSlice(allocator, try content.finish(allocator, true));
+
+                const post = head[prefix_len..];
+                const split_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
+                defer if (split_norm) |n| allocator.free(n);
+                const split = think_tags.splitThinkBlock(reading, split_norm orelse post, true, opened);
+                if (split.reasoning_content) |rc| if (think_tags.unstreamedReasoning(rc, streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
+                join.close();
+                streamed = 0;
+                content.endPart();
+                if (split.content.len > 0) {
+                    switch (try content.deliver(allocator, split.content)) {
+                        .send => |bytes| try out.appendSlice(allocator, bytes),
+                        else => {},
+                    }
+                    content.endPart();
+                }
+                if (tail.len > 0) {
+                    const tail_stripped = try think_tags.stripLeadingOrphanClosers(reading, allocator, tail);
+                    defer if (tail_stripped) |ts_buf| allocator.free(ts_buf);
+                    const tail_clean = think_tags.trimLeakedToolMarkup(reading, tail_stripped orelse tail);
+                    if (tail_clean.len > 0) switch (try content.deliver(allocator, tail_clean)) {
+                        .send => |bytes| try out.appendSlice(allocator, bytes),
+                        else => {},
+                    };
+                }
                 pending.clearRetainingCapacity();
                 text_buf.clearRetainingCapacity();
                 delivered = 0;
@@ -4951,14 +5023,6 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
                 tool_scan.reset();
                 thought_scan.reset();
                 think_closed = true;
-                if (split.reasoning_content) |rc| if (think_tags.unstreamedReasoning(rc, streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
-                join.close();
-                streamed = 0;
-                content.endPart();
-                if (split.content.len > 0) switch (try content.deliver(allocator, split.content)) {
-                    .send => |bytes| try out.appendSlice(allocator, bytes),
-                    else => {},
-                };
             },
             .flush_text => {
                 for (pending.items) |t| try content.arrive(allocator, t);
@@ -4975,15 +5039,60 @@ fn streamedToolsReply(reading: think_tags.Reading, allocator: std.mem.Allocator,
             },
         }
     }
-    var rest = std.ArrayList(u8).empty;
-    defer rest.deinit(allocator);
-    for (pending.items) |t| try rest.appendSlice(allocator, t);
-    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, rest.items, opens_think and !think_closed);
+    const ctx = try think_tags.spanContextSlice(reading, allocator, text_buf.items, delivered);
+    defer ctx.deinit(allocator);
+    const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
+    defer if (stripped) |s| allocator.free(s);
+    const flush_src = stripped orelse ctx.text;
+    const norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, flush_src, opens_think and !think_closed);
     defer if (norm) |n| allocator.free(n);
-    const split = think_tags.splitThinkBlock(reading, norm orelse rest.items, true, opens_think and !think_closed);
-    try out.appendSlice(allocator, try content.finish(allocator, join.closed and split.content.len == 0));
-    if (think_tags.unstreamedReasoning(split.reasoning_content orelse "", streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
-    try out.appendSlice(allocator, split.content);
+    const split = think_tags.splitThinkBlock(reading, norm orelse flush_src, true, opens_think and !think_closed);
+    if (split.closed) {
+        const opened = opens_think and !think_closed;
+        const prefix_len = think_tags.firstThoughtPrefixLen(reading, flush_src, opened);
+        const pre_raw = if (prefix_len > ctx.pad_len) flush_src[ctx.pad_len..prefix_len] else "";
+        const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+        if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
+            .send => |bytes| try out.appendSlice(allocator, bytes),
+            else => {},
+        };
+        try out.appendSlice(allocator, try content.finish(allocator, true));
+
+        const post = flush_src[prefix_len..];
+        const post_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
+        defer if (post_norm) |n| allocator.free(n);
+        const post_split = think_tags.splitThinkBlock(reading, post_norm orelse post, true, opened);
+        if (think_tags.unstreamedReasoning(post_split.reasoning_content orelse "", streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
+        join.close();
+        content.endPart();
+        if (post_split.content.len > 0) switch (try content.deliver(allocator, post_split.content)) {
+            .send => |bytes| try out.appendSlice(allocator, bytes),
+            else => {},
+        };
+        try out.appendSlice(allocator, try content.finish(allocator, join.closed));
+    } else if (split.reasoning_content != null or think_tags.nextThinkOpen(reading, flush_src, 0) != null or (opens_think and !think_closed)) {
+        if (split.content.len > ctx.pad_len) {
+            const pre_content = if (!content.lead and norm == null)
+                flush_src[ctx.pad_len .. (@intFromPtr(split.content.ptr) - @intFromPtr(flush_src.ptr)) + split.content.len]
+            else
+                split.content[ctx.pad_len..];
+            switch (try content.deliver(allocator, pre_content)) {
+                .send => |bytes| try out.appendSlice(allocator, bytes),
+                else => {},
+            }
+        }
+        try out.appendSlice(allocator, try content.finish(allocator, true));
+        const flush_r = join.cutTail(split.reasoning_content orelse "");
+        if (think_tags.unstreamedReasoning(flush_r, streamed)) |fresh| try appendReasoning(allocator, &reasoning, &join, fresh);
+        content.endPart();
+    } else {
+        const tail_content = if (!content.lead) think_tags.trimLeakedToolMarkup(reading, flush_src[ctx.pad_len..]) else split.content[ctx.pad_len..];
+        if (tail_content.len > 0) switch (try content.deliver(allocator, tail_content)) {
+            .send => |bytes| try out.appendSlice(allocator, bytes),
+            else => {},
+        };
+        try out.appendSlice(allocator, try content.finish(allocator, join.closed));
+    }
     const r = try reasoning.toOwnedSlice(allocator);
     errdefer allocator.free(r);
     return .{ r, try out.toOwnedSlice(allocator) };
@@ -5397,4 +5506,254 @@ test "format corpus: the lead of a think tag reaches no call and no stop-cut tai
     const reasoning = try http.jsonEscape(allocator, split.reasoning_content orelse "");
     defer allocator.free(reasoning);
     try testing.expectEqualStrings("\"reasoning\"", reasoning);
+}
+
+fn expectToolsStreamMatchesReply(reading: think_tags.Reading, allocator: std.mem.Allocator, raw: []const u8, tokens: []const []const u8, opened: bool) !void {
+    const whole = try wholeReply(reading, allocator, raw, opened);
+    defer for (whole) |g| allocator.free(g);
+    const tools = try streamedToolsReply(reading, allocator, tokens, opened);
+    defer for (tools) |g| allocator.free(g);
+    var stripped: [2][2][]const u8 = undefined;
+    for ([_][2][]u8{ whole, tools }, 0..) |a, i| for (a, 0..) |g, j| {
+        stripped[i][j] = (try think_tags.withoutLead(allocator, g)) orelse try allocator.dupe(u8, g);
+    };
+    defer for (stripped) |a| for (a) |g| allocator.free(g);
+    errdefer std.debug.print("\nraw={f} opened={}\n  whole r={f} c={f}\n  tools r={f} c={f}\n", .{ std.zig.fmtString(raw), opened, std.zig.fmtString(stripped[0][0]), std.zig.fmtString(stripped[0][1]), std.zig.fmtString(stripped[1][0]), std.zig.fmtString(stripped[1][1]) });
+    try testing.expectEqualStrings(stripped[0][0], stripped[1][0]);
+    try testing.expectEqualStrings(stripped[0][1], stripped[1][1]);
+}
+
+test "format corpus: three arms agree on a think-open token after text, space, or newline in a template-opened thought" {
+    const allocator = testing.allocator;
+    const L = tk_lead;
+    // .call_token stream vs whole reply when a think-open token follows a leading space.
+    {
+        const raw = " " ++ L ++ "<think>x\n" ++ L ++ "</think>a";
+        const tokens = [_][]const u8{ " ", L ++ "<think>", "x\n", L ++ "</think>", "a" };
+        try expectStreamMatchesReply(.call_token, allocator, raw, &tokens, true);
+        try expectToolsStreamMatchesReply(.call_token, allocator, raw, &tokens, true);
+    }
+    const cases = [_][]const []const u8{
+        &.{ " ", tk_open, "x\n", tk_close, "a" },
+        &.{ "b c", tk_open, tk_close, "a" },
+        &.{ "\n", tk_open, "plan", tk_close, "answer" },
+        &.{ "plan ", tk_open, "more", tk_close, "answer" },
+        &.{ "plan ", tk_open, "more" },
+    };
+    for (cases) |tokens| {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectStreamMatchesReply(.token, allocator, raw.items, tokens, true);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, tokens, true);
+    }
+}
+
+test "format corpus: a tools stream split at a thought's close delivers the whole reply's bytes" {
+    const allocator = testing.allocator;
+    const Case = struct { tokens: []const []const u8, opened: bool };
+    const cases = [_]Case{
+        .{ .tokens = &.{ tk_open, "plan", tk_close, "answer" }, .opened = false },
+        .{ .tokens = &.{ "plan", tk_close, "answer" }, .opened = false },
+        .{ .tokens = &.{ "```", tk_close, "``` x" }, .opened = false },
+        .{ .tokens = &.{ "b c\n", tk_open, "t", tk_close }, .opened = false },
+        .{ .tokens = &.{ "plan", tk_close, "answer" }, .opened = true },
+        .{ .tokens = &.{ "```", tk_close, "``` x" }, .opened = true },
+        .{ .tokens = &.{ "a `b", tk_close, "c" }, .opened = true },
+        .{ .tokens = &.{ "plan <", tk_close, "answer" }, .opened = true },
+        .{ .tokens = &.{ "plan", tk_close, "```\ncode\n```" }, .opened = true },
+        .{ .tokens = &.{ "use `x", tk_close, "\n\nok" }, .opened = true },
+    };
+    for (cases) |c| {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (c.tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, c.tokens, c.opened);
+    }
+}
+
+test "format corpus: a tools stream delivers the whole reply's answer bytes for trailing whitespace, code spans, and plain tags" {
+    const allocator = testing.allocator;
+    const cases = [_][]const []const u8{
+        &.{ "plan", tk_close, "Use:\n```\nx\n```\n" },
+        &.{ "plan", tk_close, "Use:\n```\nx\n```", "\n" },
+        &.{ "plan", tk_close, "See `foo", "\n" },
+        &.{ "plan", tk_close, "Open with ```", "\n\n" },
+        &.{ "plan", tk_close, "Write `<think>", "\n", "` here" },
+        &.{ "plan", tk_close, "a `", "<think>", "\n", "b`" },
+        &.{ "plan", tk_close, "answer <\n" },
+        &.{ "plan", tk_close, " <\n" },
+    };
+    for (cases) |tokens| {
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectStreamMatchesReply(.token, allocator, raw.items, tokens, true);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, tokens, true);
+    }
+}
+
+fn fuzzStreamParity(reading: think_tags.Reading, comptime tools: bool, seed: u64, iterations: usize, force_opened: ?bool) !void {
+    const allocator = testing.allocator;
+    const L = tk_lead;
+    const frags = [_][]const u8{ L ++ "<think>", L ++ "</think>", "<think>", "</think>", "`", "``", "```", "\n", " ", "a", "b c", "\n\n", "x\n" };
+    const whole_toks = [_][]const u8{ L ++ "<think>", L ++ "</think>" };
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rnd = prng.random();
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    for (0..iterations) |_| {
+        raw.clearRetainingCapacity();
+        const n = 1 + rnd.uintLessThan(usize, 8);
+        for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
+        const opened = force_opened orelse rnd.boolean();
+        if (!tools and !opened) {
+            // Non-stream/buffered paths treat a leading orphan closer as closing an implicit
+            // thought, whereas unbuffered plain streaming starts in content mode.
+            if (think_tags.indexOfThinkCloseTag(reading, raw.items, 0)) |lc| {
+                const open_pos = if (think_tags.nextThinkOpen(reading, raw.items, 0)) |o| o.pos else raw.items.len;
+                if (lc.pos < open_pos) continue;
+            }
+        }
+        const steps = [_]usize{ 1, 2, 3, 1000 };
+        const step = steps[rnd.uintLessThan(usize, steps.len)];
+        const tokens = try tokensOf(allocator, raw.items, &whole_toks, step);
+        defer allocator.free(tokens);
+        if (tools) {
+            try expectToolsStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+        } else {
+            try expectStreamMatchesReply(reading, allocator, raw.items, tokens, opened);
+        }
+    }
+}
+
+test "format corpus fuzz: tools stream (.token and .call_token, opened true/false)" {
+    try fuzzStreamParity(.token, true, 0x5eed191, 3000, null);
+    try fuzzStreamParity(.call_token, true, 0x5eed193, 3000, null);
+}
+
+test "format corpus fuzz: plain stream (.token and .call_token, opened=true)" {
+    try fuzzStreamParity(.token, false, 0x5eed190, 3000, true);
+    try fuzzStreamParity(.call_token, false, 0x5eed192, 3000, true);
+}
+
+test "format corpus fuzz: plain stream (.token and .call_token, opened=false)" {
+    try fuzzStreamParity(.token, false, 0x5eed194, 3000, false);
+    try fuzzStreamParity(.call_token, false, 0x5eed195, 3000, false);
+}
+
+test "format corpus: a tools stream strips a post-close orphan closer held behind a code fence" {
+    const allocator = testing.allocator;
+    {
+        const tokens = [_][]const u8{ "plan", tk_close, "Here:\n```\nfoo\n```", tk_close, "done" };
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, false);
+        try expectStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+    }
+    {
+        const tokens = [_][]const u8{ "</think>", tk_close, " ax\n```", tk_open, "x\n" };
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+        try expectStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+    }
+    {
+        const tokens = [_][]const u8{ "`", "`", "`", tk_close, tk_open, "\n", "`", "<", "t", "h", "i", "n", "k", ">", "`", "`" };
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+        try expectToolsStreamMatchesReply(.call_token, allocator, raw.items, &tokens, true);
+        try expectStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+    }
+    {
+        const tokens = [_][]const u8{ "x\n", tk_close, " </", "thi", "nk>", "\n``" };
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+        try expectStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+    }
+    {
+        const tokens = [_][]const u8{ "x\n", tk_close, "a", tk_close, "\n", tk_open, " " };
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, false);
+        try expectToolsStreamMatchesReply(.token, allocator, raw.items, &tokens, true);
+    }
+    {
+        const raw = tk_open ++ "\n```" ++ tk_close ++ "\n\nb cx\n\n";
+        const tokens = try tokensOf(allocator, raw, &.{ tk_open, tk_close }, 2);
+        defer allocator.free(tokens);
+        try expectToolsStreamMatchesReply(.token, allocator, raw, tokens, true);
+        try expectStreamMatchesReply(.token, allocator, raw, tokens, true);
+    }
+    // Case 1: thought-first multi-thought split while !content.lead preserves newline before mid.
+    {
+        const tokens_text = [_][]const u8{ "<think>", "t", "</think>", "A", " ", "<think>", "u", "</think>", "mid", "<think>", "v", "</think>" };
+        var raw_text = std.ArrayList(u8).empty;
+        defer raw_text.deinit(allocator);
+        for (tokens_text) |t| try raw_text.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.text, allocator, raw_text.items, &tokens_text, false);
+        try expectStreamMatchesReply(.text, allocator, raw_text.items, &tokens_text, false);
+
+        const glued_text = [_][]const u8{ "<think>", "t", "</think>", "A", " ", "<think>u</think>mid<think>v</think>" };
+        try expectToolsStreamMatchesReply(.text, allocator, raw_text.items, &glued_text, false);
+
+        const tokens_tok = [_][]const u8{ tk_open, "t", tk_close, "A", " ", tk_open ++ "u" ++ tk_close ++ "mid" ++ tk_open ++ "v" ++ tk_close };
+        var raw_tok = std.ArrayList(u8).empty;
+        defer raw_tok.deinit(allocator);
+        for (tokens_tok) |t| try raw_tok.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.token, allocator, raw_tok.items, &tokens_tok, false);
+
+        const split_tok = [_][]const u8{ tk_open, "t", tk_close, "A", " ", tk_open, "u", tk_close, "mid", tk_open, "v", tk_close };
+        try expectToolsStreamMatchesReply(.token, allocator, raw_tok.items, &split_tok, false);
+        try expectStreamMatchesReply(.token, allocator, raw_tok.items, &split_tok, false);
+    }
+    // Case 2: prose-first Case A end-of-reply flush joins pre-thought prose directly while separating post-thought content.
+    {
+        const tokens = [_][]const u8{ "<think>", "t", "</think>", "A", "pre<function foo>", "<think>", "u", "</think>", "B", "<tool_call>unclosed" };
+        var raw = std.ArrayList(u8).empty;
+        defer raw.deinit(allocator);
+        for (tokens) |t| try raw.appendSlice(allocator, t);
+        try expectToolsStreamMatchesReply(.text, allocator, raw.items, &tokens, false);
+        try expectStreamMatchesReply(.text, allocator, raw.items, &tokens, false);
+
+        const eos_tokens = [_][]const u8{ "<think>", "t", "</think>", "A", "pre<function foo><think>u</think>B<tool_call>unclosed" };
+        try expectToolsStreamMatchesReply(.text, allocator, raw.items, &eos_tokens, false);
+    }
+}
+
+test "format corpus fuzz: .text reading plain and tools streams match whole reply" {
+    const allocator = testing.allocator;
+    const frags = [_][]const u8{ "<think>", "</think>", "`", "``", "```", "\n", " ", "a", "b c", "\n\n", "x\n", "<function foo>" };
+    const whole_toks = [_][]const u8{ "<think>", "</think>" };
+    var prng = std.Random.DefaultPrng.init(0x5eed196);
+    const rnd = prng.random();
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    for (0..3000) |_| {
+        raw.clearRetainingCapacity();
+        const n = 1 + rnd.uintLessThan(usize, 8);
+        for (0..n) |_| try raw.appendSlice(allocator, frags[rnd.uintLessThan(usize, frags.len)]);
+        const opened = rnd.boolean();
+        const steps = [_]usize{ 1, 2, 3, 1000 };
+        const tokens = try tokensOf(allocator, raw.items, &whole_toks, steps[rnd.uintLessThan(usize, steps.len)]);
+        defer allocator.free(tokens);
+        try expectToolsStreamMatchesReply(.text, allocator, raw.items, tokens, opened);
+        if (opened) {
+            try expectStreamMatchesReply(.text, allocator, raw.items, tokens, true);
+        } else {
+            const lc = think_tags.indexOfThinkCloseTag(.text, raw.items, 0);
+            const open_pos = if (think_tags.nextThinkOpen(.text, raw.items, 0)) |o| o.pos else raw.items.len;
+            if (lc == null or lc.?.pos >= open_pos) {
+                try expectStreamMatchesReply(.text, allocator, raw.items, tokens, false);
+            }
+        }
+    }
 }

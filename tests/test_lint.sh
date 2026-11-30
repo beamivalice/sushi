@@ -1058,6 +1058,34 @@ expect_red "a const of the file declared after its use" "src/p.zig:2:14 \[min-na
 expect_red "a const of an enclosing block" "src/p.zig:8:[0-9]* \[min-narrowed-arith\] tail: '+'"
 expect_red "a const of the fn's own container" "src/p.zig:14:[0-9]* \[min-narrowed-arith\] shift: '<<'"
 
+# rule slice-after-clear
+tree
+printf '%s\n' 'const Split = struct { rc: []const u8 };' 'fn splitThink(s: []const u8) Split { return .{ .rc = s }; }' 'fn use(s: []const u8) void { _ = s; }' \
+  'fn threeHop(text_buf: anytype, delivered: usize) void {' '    const buf = text_buf.items;' '    const undelivered = buf[delivered..];' \
+  '    const split = splitThink(undelivered);' '    text_buf.clearRetainingCapacity();' '    use(split.rc);' '}' \
+  'fn clearFree(a: anytype, list: anytype) void {' '    const s = list.items;' '    list.clearAndFree(a);' '    use(s);' '}' \
+  'fn shrinkRetain(list: anytype) void {' '    const s = list.items[1..];' '    list.shrinkRetainingCapacity(0);' '    use(s);' '}' \
+  'fn shrinkFree(a: anytype, list: anytype) void {' '    const s = list.items;' '    list.shrinkAndFree(a, 0);' '    use(s);' '}' \
+  'fn optSplit(s: []const u8) ?[]const u8 { return s; }' \
+  'fn ifPayload(list: anytype) void {' '    if (optSplit(list.items)) |sub| {' '        list.clearRetainingCapacity();' '        use(sub);' '    }' '}' > "$TMP/t/src/p.zig"
+expect_red "3-hop slice chain read after clearRetainingCapacity" "src/p.zig:9:9 \[slice-after-clear\] threeHop: 'split' (derived from 'text_buf.items') read after 'text_buf' was cleared on line 8"
+expect_red "slice read after clearAndFree" "src/p.zig:14:9 \[slice-after-clear\] clearFree: 's' (derived from 'list.items') read after 'list' was cleared on line 13"
+expect_red "subslice read after shrinkRetainingCapacity" "src/p.zig:19:9 \[slice-after-clear\] shrinkRetain: 's' (derived from 'list.items') read after 'list' was cleared on line 18"
+expect_red "slice read after shrinkAndFree" "src/p.zig:24:9 \[slice-after-clear\] shrinkFree: 's' (derived from 'list.items') read after 'list' was cleared on line 23"
+expect_red "if payload derived from items read after clear" "src/p.zig:30:13 \[slice-after-clear\] ifPayload: 'sub' (derived from 'list.items') read after 'list' was cleared on line 29"
+
+tree
+printf '%s\n' 'const std = @import("std");' 'const Split = struct { rc: []const u8 };' 'fn splitThink(s: []const u8) Split { return .{ .rc = s }; }' 'fn use(x: anytype) void { _ = x; }' \
+  'fn readBeforeClear(text_buf: anytype, delivered: usize) void {' '    const buf = text_buf.items;' '    const undelivered = buf[delivered..];' \
+  '    const split = splitThink(undelivered);' '    use(split.rc);' '    text_buf.clearRetainingCapacity();' '}' \
+  'fn copiedAndScalars(a: std.mem.Allocator, list: anytype) !void {' '    const d = try a.dupe(u8, list.items);' '    const dz = try a.dupeZ(u8, list.items);' \
+  '    const owned = try list.toOwnedSlice(a);' '    const printed = try std.fmt.allocPrint(a, "{s}", .{list.items});' \
+  '    const buf = try a.alloc(u8, list.items.len);' '    const n = list.items.len;' '    const cap = list.capacity;' \
+  '    list.clearRetainingCapacity();' '    use(d); use(dz); use(owned); use(printed); use(buf); use(n); use(cap);' '}' \
+  'fn reassignedAndBranches(list: anytype, cond: bool) void {' '    var s = list.items;' '    list.clearRetainingCapacity();' \
+  '    s = list.items;' '    use(s);' '    if (cond) { list.clearRetainingCapacity(); } else { use(s); }' '}' > "$TMP/t/src/p.zig"
+expect_green "reads before clear, copying helpers, scalar len/capacity, reassignment, and sibling branch clear"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \
