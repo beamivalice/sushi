@@ -59,7 +59,6 @@ pub fn build(b: *std.Build) void {
     const tool = toolRoot(b, build_roots);
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "tool", tool orelse "");
-    build_options.addOption([]const u8, "version", version);
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
     build_options.addOption([]const u8, "mlx_sha", mlx_sha);
     const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
@@ -69,9 +68,14 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const []const u8, "archs", archs);
     build_options.addOption(bool, "host_tier", false);
     build_options.addOption(bool, "metallib_codegen", false);
+    // Keep `.version` in a dedicated 1-field options module imported only by `src/version.zig` (and attached
+    // only to targets that reach it: `sushi`, `test-host`, `test-server`), so bumping `.version` in
+    // `build.zig.zon` keeps all other test binaries cache-warm and `--continue`-reusable.
+    const version_options = b.addOptions();
+    version_options.addOption([]const u8, "version", version);
+    const version_options_mod = version_options.createModule();
     // The host test root links no MLX, so gpu_mem.zig refuses a live GPU read under it.
     const host_options = b.addOptions();
-    host_options.addOption([]const u8, "version", version);
     host_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
     host_options.addOption([]const u8, "mlx_sha", mlx_sha);
     host_options.addOption([]const u8, "git_sha", git_sha);
@@ -89,6 +93,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "version_options", .module = version_options_mod },
             .{ .name = "stb", .module = stb_mod },
             .{ .name = "webp", .module = webp_mod },
         },
@@ -144,10 +149,11 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .macos_sdk_frameworks = macos_sdk_frameworks,
         .build_options_mod = build_options_mod,
+        .version_options_mod = version_options_mod,
         .stb_mod = stb_mod,
         .webp_mod = webp_mod,
     };
-    const base_test_bundle = makeMlxTestModule(test_env, "none");
+    const base_test_bundle = makeMlxTestModule(test_env, "none", false);
     const exl3_test_mod = base_test_bundle.exl3;
     const encoder_mod = base_test_bundle.encoder;
 
@@ -182,6 +188,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "build_options", .module = host_options.createModule() },
+            .{ .name = "version_options", .module = version_options_mod },
         },
     });
     // bills.zig reaches the transformer's and the model's pure helpers, which import these three modules; no MLX symbol is linked.
@@ -653,7 +660,7 @@ const test_domains = [_]TestDomain{
         "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
-    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .weight = 20, .files = &.{
+    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .files = &.{
         "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
         "http_conn",     "http_head",      "launch",      "main",          "metrics",     "model_settings", "models_api",
         "request_media", "request_policy", "responses",   "responses_api", "server",      "server_test",    "settings_api",
@@ -722,6 +729,8 @@ const TestDomain = struct {
     cut: bool = false,
     /// True when any test in the domain may load `sushi.metallib` (false disables `SUSHI_METALLIB` and skips hashing it in `test_keys.py`).
     metallib: bool = true,
+    /// True only when tests in this domain read `version.current` (`version_options`).
+    needs_version: bool = false,
     /// What every step of the domain runs under, where the step names none of its own.
     env: ?[2][]const u8 = null,
     /// Approximate wall-time weight (seconds) for longest-pole-first scheduling when `.steps` is empty.
@@ -974,6 +983,7 @@ const MlxTestEnv = struct {
     optimize: std.builtin.OptimizeMode,
     macos_sdk_frameworks: ?[]const u8,
     build_options_mod: *std.Build.Module,
+    version_options_mod: *std.Build.Module,
     stb_mod: *std.Build.Module,
     webp_mod: *std.Build.Module,
 };
@@ -985,8 +995,9 @@ const MlxTestBundle = struct {
 };
 
 /// Creates a per-domain `src/tests.zig` module graph carrying a 1-field `domain_options` module so
-/// `src/tests.zig` only `@import`s that domain's test files.
-fn makeMlxTestModule(env: MlxTestEnv, domain_name: []const u8) MlxTestBundle {
+/// `src/tests.zig` only `@import`s that domain's test files. Only domains with `needs_version` receive
+/// `version_options`, keeping all other binaries cache-warm when `.version` bumps in `build.zig.zon`.
+fn makeMlxTestModule(env: MlxTestEnv, domain_name: []const u8, needs_version: bool) MlxTestBundle {
     const b = env.b;
     const domain_options = b.addOptions();
     domain_options.addOption([]const u8, "domain", domain_name);
@@ -1002,6 +1013,7 @@ fn makeMlxTestModule(env: MlxTestEnv, domain_name: []const u8) MlxTestBundle {
             .{ .name = "webp", .module = env.webp_mod },
         },
     });
+    if (needs_version) m.addImport("version_options", env.version_options_mod);
     m.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     m.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
     m.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
@@ -1157,7 +1169,7 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
                 filters.append(b.allocator, if (user) |u| nameFilter(n.full, all_names.items, u) else domainFilter(n.full, others.items)) catch @panic("OOM");
             }
         }
-        const domain_root = makeMlxTestModule(test_env, d.name).root;
+        const domain_root = makeMlxTestModule(test_env, d.name, d.needs_version).root;
         const compile = b.addTest(.{ .name = b.fmt("test-{s}", .{d.name}), .root_module = domain_root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = d.compile_gib * gib });
         out.append(b.allocator, .{ .compile = compile, .domain = d, .steps = steps.items }) catch @panic("OOM");
     }

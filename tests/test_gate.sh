@@ -331,11 +331,17 @@ ok "a continue onto the same commit reuses its own last run" "$(skips)" "test-ho
 echo changed >> "$QWEN_TINY/weights"
 gate -- --continue "$SHA4" HEAD
 ok "a fixture whose files changed reruns every step" "$(skips)" ""
-echo data > "$REPO/data.txt"
-g -C "$REPO" add data.txt
-g -C "$REPO" commit -qm "a tracked data file"
+echo '.{ .version = "1.0.1" }' > "$REPO/build.zig.zon"
+g -C "$REPO" add build.zig.zon
+g -C "$REPO" commit -qm "a non-fixture manifest edit"
 gate -- --continue "$SHA4" HEAD
-ok "a tracked file that is not Zig or docs reruns every step" "$(skips)" ""
+ok "a tracked non-fixture file (build.zig.zon) still reuses unchanged binaries" "$(skips)" "test-host,test-rest,"
+mkdir -p "$REPO/tests/fixtures"
+echo data > "$REPO/tests/fixtures/data.txt"
+g -C "$REPO" add tests/fixtures/data.txt
+g -C "$REPO" commit -qm "a tracked runtime fixture"
+gate -- --continue "$SHA4" HEAD
+ok "a tracked runtime fixture under tests/fixtures/ reruns every step" "$(skips)" ""
 gate -- --continue no-such-ref HEAD
 ok "a --continue ref that names no commit refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
 has "  naming it" "$OUT" "no-such-ref"
