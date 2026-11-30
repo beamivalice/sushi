@@ -108,9 +108,8 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     const h = slot.model.handle orelse return false;
     if (!arch_handle.onEngine(h, slot.model.config)) return true;
     const xfm = arch_handle.trunk(h);
-    if (xfm.arch_state.qwen4.plans) |p| {
-        if (p.host.narrow_arena == null) return false;
-    }
+    const p = xfm.arch_state.qwen4.plans orelse return false;
+    if (p.host.narrow_arena == null) return false;
     const verify_max: usize = @min(@import("../mtp.zig").MAX_DEPTH + 1, 17);
     if (slot.legacy_gen) |*g| {
         if (g.mtp_hist_stash) |stash| if (1 + stash.n > verify_max) return false;

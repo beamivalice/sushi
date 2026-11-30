@@ -474,6 +474,9 @@ pub const Slot = struct {
     /// admitting it to further hosted ticks and `cullDecodingWith` completes `finishSlot` in the top-level loop.
     deferred_finish_reason: ?[]const u8 = null,
     deferred_finish_error: ?[]const u8 = null,
+    /// Set during a hosted narrow tick when `loopGuardTick` defers forced-token injection (`closeThoughtOnLoop` /
+    /// `thinkBoundTick`) to the next top-level tick so `commitForcedTokens` never enters `beginWide()` while suspended.
+    hosted_needs_toplevel: bool = false,
     /// Reasoning-protocol payload boundary, published by the inference thread
     /// BEFORE the token that carries it is pushed (single-writer atomics, so
     /// the conn thread reading token i already sees its span). `token_index`
@@ -3522,6 +3525,7 @@ fn decodeTickWithHosted(
         const tick_ns = blk: {
             if (fill_ctx_opt) |fc| {
                 fc.hosted_ns = 0;
+                fc.hosted_overshoot_ns = 0;
                 fc.hosted_ticks = 0;
                 fc.host_slots = active.items;
             }
@@ -3536,10 +3540,13 @@ fn decodeTickWithHosted(
             break :blk run_fn(runner_ctx, sch, active.items);
         };
         const hosted_ns: u64 = if (fill_ctx_opt) |fc| fc.hosted_ns else 0;
-        const own_tick_ns = tick_ns -| hosted_ns;
+        const hosted_overshoot_ns: u64 = if (fill_ctx_opt) |fc| fc.hosted_overshoot_ns else 0;
+        // Only subtract wall-clock overshoot past the SSD fill wait: overlapped hosted work ran concurrently with
+        // this model's own SSD read and did not shorten its real wall-clock decode tick.
+        const own_tick_ns = tick_ns -| hosted_overshoot_ns;
         // The first tick after a prefill unit may have waited out GPU work the unit left: that part is the unit's,
         // while its prefill still runs to take it. Keyed by `tick_model` so fast/slow models keep independent baselines,
-        // and excluding any `hosted_ns` spent running another model during this tick's SSD fill waits.
+        // and excluding only any `hosted_overshoot_ns` that extended this tick past its SSD fill waits.
         const share_key: usize = tick_model orelse 0;
         const paying: ?*SlotPrefill = if (paid_for) |p| p.prefill else null;
         const unit_ns = if (paying != null) share.decodeRanFor(share_key, own_tick_ns) else blk: {
@@ -3722,6 +3729,8 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
             if (deferred_err) |name| {
                 s.markError(name);
                 releaseNativeState(s);
+            } else if (s.error_code != null) {
+                releaseNativeState(s);
             } else if (s.cancelled.load(.acquire)) {
                 if (commitsAtCull(s)) {
                     commit(sch, s);
@@ -3799,10 +3808,13 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
 pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
     const turn = arch_handle.turnFor(s.model.handle, s.model.config);
     defer turn.end();
-    // If a hosted tick deferred this slot's finish and the connection cancelled before `cullDecodingWith` ran,
-    // clear the deferred markers so the normal cancel commit/release path handles it cleanly.
+    // If a hosted tick deferred this slot's finish with a latched error and the connection cancelled before
+    // `cullDecodingWith` ran, preserve and apply the error BEFORE checking `s.error_code == null` so corrupted
+    // KV is never committed by `commitCancelledAtCleanup`.
+    const deferred_err = s.deferred_finish_error;
     s.deferred_finish_reason = null;
     s.deferred_finish_error = null;
+    if (deferred_err) |name| s.markError(name);
     // Decode-phase cancel: `complete()` pulled this slot straight
     // into the cleanup queue, so it never went through finishSlot
     // and its committed KV (prompt + every emitted token) would die
@@ -4661,12 +4673,17 @@ fn isStreamedModel(model: *const LoadedModel) bool {
 }
 
 /// Whether `s` can safely run inside a hosted narrow decode tick while `host_model` is suspended in a fill wait:
-/// strictly another model, resident (never blocking on SSD), no vision splice, and strictly narrow.
+/// strictly another model, resident (never blocking on SSD), no vision splice, no deferred top-level forced-token
+/// transition pending, and strictly narrow.
 pub fn isHostedSlotEligible(s: *const Slot, host_model: usize) bool {
     if (!s.joinsTick()) return false;
+    if (s.hosted_needs_toplevel) return false;
     if (@intFromPtr(s.model) == host_model) return false;
     const h = s.model.handle orelse return false;
     if (s.ctx.vision_embeddings != null) return false;
+    if (s.legacy_gen) |*g| {
+        if (g.sampling.think_bound) |tb| if (tb.wouldBeDue(g.generated_ids.items)) return false;
+    }
     if (arch_handle.trunk(h).expert_stream) |eng| {
         if (!eng.allResident()) return false;
     }
@@ -4688,6 +4705,7 @@ const FillWaitCtx = struct {
     model_share: *sched_policy.ModelDecodeShare,
     host_slots: []const *Slot = &.{},
     hosted_ns: u64 = 0,
+    hosted_overshoot_ns: u64 = 0,
     hosted_ticks: u64 = 0,
 
     fn hasReady(ctx_: *anyopaque, host_model: usize) bool {
@@ -4708,6 +4726,11 @@ const FillWaitCtx = struct {
         };
         return ns;
     }
+
+    fn noteOvershoot(ctx_: *anyopaque, overshoot_ns: u64) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_));
+        self.hosted_overshoot_ns +|= overshoot_ns;
+    }
 };
 
 fn armFillWaitFor(ctx: *FillWaitCtx, model: *const LoadedModel) ?expert_stream_mod.FillWaitGuard {
@@ -4717,6 +4740,7 @@ fn armFillWaitFor(ctx: *FillWaitCtx, model: *const LoadedModel) ?expert_stream_m
         .host_model = @intFromPtr(model),
         .has_ready = FillWaitCtx.hasReady,
         .yield_tick = FillWaitCtx.yieldTick,
+        .note_overshoot = FillWaitCtx.noteOvershoot,
     });
 }
 
@@ -4738,7 +4762,17 @@ pub fn runHostedNarrowTick(
             s.in_hosted_tick = true;
             defer s.in_hosted_tick = was_hosted;
             const had_err = mlx.errorPending();
+            s.beginTickJoined();
+            defer s.publishTickJoined();
+            defer for (slots) |slot| if (slot.legacy_gen) |*g| {
+                g.epoch_moved = false;
+            };
             runHostedSideTick(s, slots, slotOnEngine(slots[0])) catch |err| failTick(slots, err, "[hosted]");
+            // Flush any open Cooler pass before `turn.end()` leaves the hosted model's turn.
+            if (mlx.engine.hasOpenPass()) mlx.engine.submit() catch |err| {
+                mlx.engine.close();
+                failTick(slots, err, "[hosted]");
+            };
             mlx.checkLatch() catch |err| failTick(slots, err, "[hosted]");
             mlx.dropLatchedErrorUnless(had_err);
             return decode_sw.read();
@@ -4746,14 +4780,9 @@ pub fn runHostedNarrowTick(
     }.run);
 }
 
-fn runHostedSideTick(sch: *Scheduler, active: []*Slot, own: bool) !void {
+pub fn runHostedSideTick(sch: *Scheduler, active: []*Slot, own: bool) !void {
     if (active.len == 0) return;
-    sch.beginTickJoined();
-    defer sch.publishTickJoined();
     defer publishLiveTokens(sch.metrics, active);
-    defer for (active) |s| if (s.legacy_gen) |*g| {
-        g.epoch_moved = false;
-    };
     for (active) |s| {
         if (s.legacy_gen) |*g| g.enterEpoch(sch.work_epoch);
         if (s.legacy_gen) |*g| g.spec_cost_solo = false;
@@ -4836,7 +4865,10 @@ fn prefillUnitWithHosted(
     defer {
         const wall_ns = sw.read();
         const h_ns = fill_ctx.hosted_ns;
-        sp.ns +|= wall_ns -| h_ns;
+        const overshoot_ns = fill_ctx.hosted_overshoot_ns;
+        // Only subtract wall-clock overshoot past the SSD fill wait from `sp.ns`; keep full `h_ns` for
+        // `sp.hosted_ns` and `DecodeShare.prefillRan` interleave accounting.
+        sp.ns +|= wall_ns -| overshoot_ns;
         sp.hosted_ns +|= h_ns;
         if (fill_ctx.hosted_ticks > 0) sp.interleaved = true;
         if (hosted_ns_out) |out| out.* = h_ns;
@@ -4874,12 +4906,19 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     while (true) {
         var sw = io_util.Stopwatch.init(sch.io);
         var hosted_ns: u64 = 0;
-        const step = try prefillUnitWithHosted(sch, slot, &model_share, &hosted_ns);
-        ranOther(sch);
-        cullDecoding(sch);
+        const step = blk: {
+            defer {
+                ranOther(sch);
+                cullDecoding(sch);
+            }
+            break :blk try prefillUnitWithHosted(sch, slot, &model_share, &hosted_ns);
+        };
         if (step == .done) return;
         share.prefillRan(sw.read() -| hosted_ns);
-        if (slot.prefill.?.looked_up) continue;
+        // `runPrefill` honors its harness contract: interleave decode ticks only after an encode step or a non-last
+        // chunk, not after lookup or the pre-`finish()` yield on `.prefix_done` (which `loopUnit` pays for).
+        const at_last_chunk = if (slot.prefill.?.job) |*j| j.phase == .prefix_done else false;
+        if (slot.prefill.?.looked_up or at_last_chunk) continue;
         while (prefillInterleaveEnabled() and share.owed(prefillDecodeShare()) and !slot.cancelled.load(.acquire)) {
             if (!decodeTick(sch, &active, &share, &model_share, &last_decode_model, slot)) break;
         }
@@ -5618,7 +5657,7 @@ fn recordDrained(metrics: ?*metrics_mod.Metrics, drained: anytype) void {
     publishLiveTokens(metrics, drained);
 }
 
-fn slotOnEngine(s: *Slot) bool {
+pub fn slotOnEngine(s: *Slot) bool {
     return arch_handle.onEngine(s.model.handle, s.model.config);
 }
 
@@ -5877,6 +5916,7 @@ fn publishBlockTokens(slot: *Slot, gen: *Generator, tokens: []const u32) ?[]cons
 /// attributed to the slot whose forward raised it instead of the next request's prefill.
 /// The repetition-loop guard every decode tick runs first. True = the slot was finished here.
 pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
+    if (!sch.in_hosted_tick) slot.hosted_needs_toplevel = false;
     // Stop a runaway repetition loop before generating more. Some models
     // collapse after a large/confusing tool result into spamming
     // one short cycle — e.g. the thinking opener — forever;
@@ -5945,6 +5985,12 @@ fn closeThoughtOnLoop(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
         break :blk &lazy.?;
     };
     if (loopRecoveryAction(tb, gen.generated_ids.items, gen.completion_tokens, gen.max_tokens, gen.think_closed_by_loop) == .cut) return false;
+    if (sch.in_hosted_tick) {
+        // Defer forced-token thought close to the next top-level tick so `commitForcedTokens` never runs a
+        // multi-token `beginWide()` forward while another execution is suspended.
+        slot.hosted_needs_toplevel = true;
+        return true;
+    }
     log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; closing it req={d}\n", .{ gen.generated_ids.items.len, slot.request_id });
     tb.fired = true;
     gen.think_closed_by_loop = true;
@@ -5959,6 +6005,10 @@ fn thinkBoundTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     const tb = gen.sampling.think_bound orelse return false;
     tb.observe(gen.generated_ids.items);
     if (!tb.due()) return false;
+    if (sch.in_hosted_tick) {
+        slot.hosted_needs_toplevel = true;
+        return true;
+    }
     tb.fired = true;
     if (!generate_mod.forcedBoundaryCanContinue(gen.completion_tokens, gen.max_tokens, tb.forced.len + 1)) {
         log.warn("[think-bound] budget {d} reached with no room to close the thought (max_tokens {d}) req={d}\n", .{ tb.budget, gen.max_tokens, slot.request_id });
@@ -10293,7 +10343,7 @@ test "hosted narrow tick: eligibility, cross-model isolation, deferred finishSlo
     try testing.expectEqual(@as(?[]const u8, null), other_slot.deferred_finish_reason);
 }
 
-test "decodeTickWithHosted: decode fill-wait hosted_ns is excluded from suspended decode_ns, DecodeShare, and credited to hosted ModelDecodeShare" {
+test "decodeTickWithHosted: overlapped hosted_ns has 0 overshoot while overshooting hosted_ns subtracts only overshoot from host accounting" {
     const allocator = testing.allocator;
     const ms = std.time.ns_per_ms;
 
@@ -10344,9 +10394,9 @@ test "decodeTickWithHosted: decode fill-wait hosted_ns is excluded from suspende
         fill_ctx: *FillWaitCtx,
         model_share: *sched_policy.ModelDecodeShare,
         host_id: usize,
+        overshoot_ns: u64,
         ran_model: usize = 0,
     };
-    var rctx: Ctx = .{ .fill_ctx = &fill_ctx, .model_share = &model_share, .host_id = host_id };
     const runner = struct {
         fn run(c: *Ctx, s: *Scheduler, batch: []*Slot) u64 {
             c.ran_model = @intFromPtr(batch[0].model);
@@ -10360,21 +10410,299 @@ test "decodeTickWithHosted: decode fill-wait hosted_ns is excluded from suspende
                 c.fill_ctx.hosted_ns +|= h_ns;
                 c.fill_ctx.hosted_ticks += 1;
             }
+            if (c.overshoot_ns > 0) FillWaitCtx.noteOvershoot(c.fill_ctx, c.overshoot_ns);
             return 220 * ms;
         }
     }.run;
 
-    try testing.expect(decodeTickWithHosted(&sch, &active, &share, &model_share, &last_decode_model, null, &fill_ctx, &rctx, runner));
-    try testing.expectEqual(host_id, rctx.ran_model);
-    // Suspended host slot gets 220ms - 150ms = 70ms (NOT 220ms!).
-    try testing.expectEqual(70 * ms, host_slot.decode_ns);
-    // Hosted other slot gets the full 150ms of hosted ticks!
+    // 1. Overlapped case (`hosted_ns <= fill_ns`, 0 overshoot): host keeps full 220ms (NO double-subtraction!).
+    var rctx_overlap: Ctx = .{ .fill_ctx = &fill_ctx, .model_share = &model_share, .host_id = host_id, .overshoot_ns = 0 };
+    try testing.expect(decodeTickWithHosted(&sch, &active, &share, &model_share, &last_decode_model, null, &fill_ctx, &rctx_overlap, runner));
+    try testing.expectEqual(host_id, rctx_overlap.ran_model);
+    try testing.expectEqual(220 * ms, host_slot.decode_ns);
     try testing.expectEqual(150 * ms, other_slot.decode_ns);
-    // ModelDecodeShare credited other_model 150ms and host_model 70ms -> host_model is 80ms behind -> picked next!
-    try testing.expectEqual(@as(?usize, host_id), model_share.pick(&.{ host_id, other_id }));
-    // DecodeShare recorded host_model's clean baseline as 70ms (not 220ms!).
+    // ModelDecodeShare: host=220ms, other=150ms -> other is behind by 70ms -> picked next!
+    try testing.expectEqual(@as(?usize, other_id), model_share.pick(&.{ host_id, other_id }));
+    // DecodeShare recorded host's true 220ms clean baseline (not falsely shrunk to 70ms).
     share.prefillRan(100 * ms);
-    const tail = share.decodeRanFor(host_id, 200 * ms);
-    // Against 70ms baseline: cap = 2 * 70ms = 140ms -> tail = 60ms! (Would have been 0ms if polluted with 220ms!)
-    try testing.expectEqual(60 * ms, tail);
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(host_id, 220 * ms));
+
+    // 2. Overshot case (`hosted_ns > fill_ns`, 150ms hosted with 100ms overshoot past SSD read):
+    //    host gets 220ms - 100ms = 120ms; hosted slot gets full 150ms.
+    host_slot.decode_ns = 0;
+    other_slot.decode_ns = 0;
+    share = .{};
+    model_share = .{};
+    last_decode_model = null;
+    var rctx_over: Ctx = .{ .fill_ctx = &fill_ctx, .model_share = &model_share, .host_id = host_id, .overshoot_ns = 100 * ms };
+    try testing.expect(decodeTickWithHosted(&sch, &active, &share, &model_share, &last_decode_model, null, &fill_ctx, &rctx_over, runner));
+    try testing.expectEqual(host_id, rctx_over.ran_model);
+    try testing.expectEqual(120 * ms, host_slot.decode_ns);
+    try testing.expectEqual(150 * ms, other_slot.decode_ns);
+    // ModelDecodeShare: other=150ms, host=120ms -> host is 30ms behind -> picked next!
+    try testing.expectEqual(@as(?usize, host_id), model_share.pick(&.{ host_id, other_id }));
+    // DecodeShare recorded host's clean baseline as 120ms -> 2 * 120ms = 240ms cap -> 300ms tick yields 60ms tail!
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(60 * ms, share.decodeRanFor(host_id, 300 * ms));
+}
+
+test "hosted finishSlot preserves MLX error latch for sibling slots and cleanupSlot applies deferred_finish_error before cancel commit" {
+    const allocator = testing.allocator;
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    var cfg: ModelConfig = .{ .model_type = "qwen3" };
+    var t_mod = testTrunk("qwen3");
+    var m: LoadedModel = undefined;
+    m.config = &cfg;
+    m.handle = arch_handle.fixtureHandle(&t_mod);
+    m.prefix_cache = null;
+    m.vision_encoder = null;
+
+    // 1. Hosted finishSlot peeks the global MLX error latch WITHOUT clearing it, so sibling slots still see the
+    //    latched error at `mlx.checkLatch()` / `failTick`.
+    var s0 = Slot.initForTest(std.testing.io, allocator, &m);
+    defer if (s0.error_code) |e| allocator.free(e);
+    s0.request_id = 1;
+    s0.state = .decoding;
+    var s1 = Slot.initForTest(std.testing.io, allocator, &m);
+    defer if (s1.error_code) |e| allocator.free(e);
+    s1.request_id = 2;
+    s1.state = .decoding;
+
+    const had_err = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had_err);
+    mlx.latchError("[test] simulated metal error during hosted tick");
+    try testing.expect(mlx.errorPending());
+
+    {
+        const was_hosted = sch.in_hosted_tick;
+        sch.in_hosted_tick = true;
+        defer sch.in_hosted_tick = was_hosted;
+        slot_outcome.finishSlot(&sch, &s0, "stop");
+        // Latch MUST remain pending so sibling `s1` and `runHostedNarrowTick`'s `mlx.checkLatch()` still fail!
+        try testing.expect(mlx.errorPending());
+        try testing.expectEqualStrings("stop", s0.deferred_finish_reason.?);
+        try testing.expect(s0.deferred_finish_error != null);
+    }
+    var batch = [_]*Slot{ &s0, &s1 };
+    mlx.checkLatch() catch |err| failTick(&batch, err, "[hosted-test]");
+    mlx.dropLatchedErrorUnless(had_err);
+    try testing.expect(!mlx.errorPending());
+    try testing.expect(s0.error_code != null);
+    try testing.expect(s1.error_code != null);
+
+    // 2. Cancel race before `cullDecodingWith`: cleanupSlot must preserve `deferred_finish_error` and mark the
+    //    slot errored BEFORE checking `s.error_code == null` so corrupted KV is never committed.
+    var s_race = Slot.initForTest(std.testing.io, allocator, &m);
+    defer if (s_race.error_code) |e| allocator.free(e);
+    s_race.request_id = 3;
+    s_race.state = .decoding;
+    s_race.cancelled.store(true, .release);
+    s_race.deferred_finish_reason = "stop";
+    s_race.deferred_finish_error = "MlxError";
+    try testing.expect(s_race.error_code == null);
+
+    cleanupSlot(&sch, &s_race);
+    try testing.expectEqualStrings("MlxError", s_race.error_code.?);
+    try testing.expectEqual(@as(?[]const u8, null), s_race.deferred_finish_reason);
+    try testing.expectEqual(@as(?[]const u8, null), s_race.deferred_finish_error);
+    try testing.expect(!s_race.committed_at_cull);
+    try testing.expect(!s_race.finished);
+}
+
+test "loopGuardTick defers thinkBoundTick and closeThoughtOnLoop during hosted ticks without firing commitForcedTokens" {
+    const allocator = testing.allocator;
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    var cfg: ModelConfig = .{ .model_type = "qwen3" };
+    var t_mod = testTrunk("qwen3");
+    var m: LoadedModel = undefined;
+    m.config = &cfg;
+    m.handle = arch_handle.fixtureHandle(&t_mod);
+    m.prefix_cache = null;
+    m.vision_encoder = null;
+
+    var slot = Slot.initForTest(std.testing.io, allocator, &m);
+    slot.request_id = 42;
+    slot.state = .decoding;
+
+    const forced = [_]u32{ 99, 100 };
+    var tb: mtp_plan.ThinkBound = .{
+        .budget = 4,
+        .opener_id = 10,
+        .closer_id = 100,
+        .forced = &forced,
+        .in_think = true,
+    };
+
+    var gen: Generator = undefined;
+    gen.generated_ids = .empty;
+    gen.loop_guard = .{};
+    gen.loop_guard_start = 0;
+    gen.completion_tokens = 4;
+    gen.max_tokens = 64;
+    gen.think_closed_by_loop = false;
+    gen.sampling = .{ .think_bound = &tb };
+    slot.legacy_gen = gen;
+    defer {
+        slot.legacy_gen.?.generated_ids.deinit(allocator);
+        slot.legacy_gen = null;
+    }
+    try slot.legacy_gen.?.generated_ids.appendSlice(allocator, &.{ 1, 2, 3, 4 });
+
+    // `isHostedSlotEligible` sees `tb.wouldBeDue` and refuses before even entering a hosted tick.
+    try testing.expect(!isHostedSlotEligible(&slot, 0x9999));
+
+    // Direct `loopGuardTick` while `in_hosted_tick` defers without firing `tb` or calling `commitForcedTokens`!
+    sch.in_hosted_tick = true;
+    try testing.expect(try loopGuardTick(&sch, &slot, &slot.legacy_gen.?));
+    sch.in_hosted_tick = false;
+    try testing.expect(!tb.fired);
+    try testing.expect(slot.hosted_needs_toplevel);
+    try testing.expect(!slot.finished);
+    try testing.expectEqual(@as(?[]const u8, null), slot.deferred_finish_reason);
+
+    // Repetition loop inside an open think block during a hosted tick also defers without cutting or calling commitForcedTokens.
+    tb.budget = 1000;
+    tb.cursor = 0;
+    tb.count = 0;
+    tb.fired = false;
+    slot.hosted_needs_toplevel = false;
+    slot.legacy_gen.?.generated_ids.clearRetainingCapacity();
+    for (0..50) |_| try slot.legacy_gen.?.generated_ids.appendSlice(allocator, &.{ 7, 8, 9 });
+    slot.legacy_gen.?.completion_tokens = @intCast(slot.legacy_gen.?.generated_ids.items.len);
+    slot.legacy_gen.?.max_tokens = 512;
+    slot.legacy_gen.?.loop_guard = .{};
+
+    sch.in_hosted_tick = true;
+    try testing.expect(try loopGuardTick(&sch, &slot, &slot.legacy_gen.?));
+    sch.in_hosted_tick = false;
+    try testing.expect(!tb.fired);
+    try testing.expect(!slot.legacy_gen.?.think_closed_by_loop);
+    try testing.expect(slot.hosted_needs_toplevel);
+    try testing.expectEqual(@as(?[]const u8, null), slot.deferred_finish_reason);
+    try testing.expect(!isHostedSlotEligible(&slot, 0x9999));
+}
+
+test "allowsHostedNarrow rejects Cooler loads without plans and rejects drafter diag or oversized copy rows" {
+    const allocator = testing.allocator;
+    const cooler_side = @import("cooler_side.zig");
+    const registry = @import("arch/registry.zig");
+
+    if (comptime @hasField(registry.Tag, "qwen4")) {
+        var cfg: ModelConfig = .{ .model_type = "qwen4_exp" };
+        cooler_side.forTest(&cfg, true);
+        var trunk_q = testTrunk("qwen4_exp");
+        trunk_q.config = cfg;
+        trunk_q.s = mlx.engine.stream();
+        trunk_q.arch_state.qwen4.plans = null;
+        var m: LoadedModel = undefined;
+        m.config = &cfg;
+        m.handle = arch_handle.fixtureHandle(&trunk_q);
+        m.prefix_cache = null;
+        m.vision_encoder = null;
+        var s = Slot.initForTest(std.testing.io, allocator, &m);
+        s.state = .decoding;
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+    }
+    if (comptime @hasField(registry.Tag, "hy4flash")) {
+        const hy4_model = @import("hy4flash/hy4_model.zig");
+        const hy4_plan = @import("hy4flash/hy4_plan.zig");
+        const hy4_fwd = @import("hy4flash/hy4_forward.zig");
+        const core = @import("tensor/core.zig");
+        var cfg: ModelConfig = .{ .model_type = "hy_v4_flash" };
+        cooler_side.forTest(&cfg, true);
+        var trunk_h = testTrunk("hy_v4_flash");
+        trunk_h.config = cfg;
+        trunk_h.s = mlx.engine.stream();
+        var hm: hy4_model.Model = undefined;
+        hm.plans = null;
+        trunk_h.arch_state.hy4flash.model = &hm;
+        var m: LoadedModel = undefined;
+        m.config = &cfg;
+        m.handle = arch_handle.fixtureHandle(&trunk_h);
+        m.prefix_cache = null;
+        m.vision_encoder = null;
+        var s = Slot.initForTest(std.testing.io, allocator, &m);
+        s.state = .decoding;
+        // plans == null on Cooler load -> refused!
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+
+        var fake_na: core.NarrowArena = undefined;
+        var fake_drafter: @import("hy4flash/hy4_dfly.zig").Drafter = undefined;
+        var fake_plans: hy4_plan.Plans = .{ .gpa = allocator, .reach = 1, .kv = s.cache.config, .drafter = &fake_drafter };
+        fake_plans.host.narrow_arena = &fake_na;
+        hm.plans = &fake_plans;
+        var g: Generator = undefined;
+        g.drafter_on = true;
+        g.drafter_diag = .off;
+        g.drafter_copy_rows = null;
+        s.legacy_gen = g;
+        defer s.legacy_gen = null;
+        // Default drafter_copy (copy_rows == null, diag == .off) -> allowed!
+        try testing.expect(sched.allowsHostedNarrow(&s));
+        // drafter_diag != .off -> refused!
+        s.legacy_gen.?.drafter_diag = .{ .rows = 12 };
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+        s.legacy_gen.?.drafter_diag = .sweep;
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+        s.legacy_gen.?.drafter_diag = .off;
+        // Oversized drafter_copy_rows -> refused!
+        s.legacy_gen.?.drafter_copy_rows = @as(usize, @intCast(hy4_fwd.verify_rows_max)) + 1;
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+        s.legacy_gen.?.drafter_copy_rows = @as(usize, @intCast(hy4_fwd.verify_rows_max));
+        try testing.expect(sched.allowsHostedNarrow(&s));
+    }
+    if (comptime @hasField(registry.Tag, "dsv41")) {
+        const dsv41_model = @import("dsv41/dsv41_model.zig");
+        const dsv41_plan = @import("dsv41/dsv41_plan.zig");
+        const core = @import("tensor/core.zig");
+        var cfg: ModelConfig = .{ .model_type = "deepseek_v41" };
+        cooler_side.forTest(&cfg, true);
+        var trunk_d = testTrunk("deepseek_v41");
+        trunk_d.config = cfg;
+        trunk_d.s = mlx.engine.stream();
+        var dm: dsv41_model.Model = undefined;
+        dm.plans = null;
+        dm.dspark = null;
+        dm.serves_rows = false;
+        dm.joined_rows_cap = 0;
+        dm.logits_rows = 8;
+        dm.cfg = .{ .dspark = .{ .block = 3 } };
+        trunk_d.arch_state.dsv41.model = &dm;
+        var m: LoadedModel = undefined;
+        m.config = &cfg;
+        m.handle = arch_handle.fixtureHandle(&trunk_d);
+        m.prefix_cache = null;
+        m.vision_encoder = null;
+        var s = Slot.initForTest(std.testing.io, allocator, &m);
+        s.state = .decoding;
+        // plans == null on Cooler load -> refused!
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+
+        var fake_na: core.NarrowArena = undefined;
+        var fake_plans: dsv41_plan.Plans = .{ .gpa = allocator, .reach = 1, .joined = dm.servedJoinedRows() };
+        fake_plans.sample.planned = true;
+        fake_plans.host.narrow_arena = &fake_na;
+        dm.plans = &fake_plans;
+        const fake_dspark: @TypeOf(dm.dspark.?) = undefined;
+        dm.dspark = fake_dspark;
+        var g: Generator = undefined;
+        g.drafter_on = true;
+        g.drafter_diag = .off;
+        g.drafter_copy_rows = null;
+        s.legacy_gen = g;
+        defer s.legacy_gen = null;
+        const vmax = dsv41_plan.groupVerifyMax(&dm);
+        try testing.expect(sched.allowsHostedNarrow(&s));
+        s.legacy_gen.?.drafter_diag = .{ .rows = 12 };
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+        s.legacy_gen.?.drafter_diag = .off;
+        s.legacy_gen.?.drafter_copy_rows = vmax + 1;
+        try testing.expect(!sched.allowsHostedNarrow(&s));
+        s.legacy_gen.?.drafter_copy_rows = vmax;
+        try testing.expect(sched.allowsHostedNarrow(&s));
+    }
 }

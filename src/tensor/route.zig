@@ -186,6 +186,7 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
     }
     if (core.isSuspended()) {
         w.writeAll(" an execution left suspended;") catch {};
+        core.resetSuspendedForTest();
         left = true;
     }
     if (core.takeLateUnallowed()) |late| {

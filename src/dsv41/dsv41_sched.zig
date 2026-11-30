@@ -70,10 +70,15 @@ pub fn allowsHostedNarrow(slot: *const Slot) bool {
     if (!arch_handle.onEngine(h, slot.model.config)) return true;
     const xfm = arch_handle.trunk(h);
     const m = xfm.arch_state.dsv41.model orelse return false;
-    const p = m.plans orelse return true;
+    const p = m.plans orelse return false;
     if (p.host.narrow_arena == null) return false;
     if (slot.legacy_gen) |*g| {
-        if (g.drafter_on and !dsv41_plan.groupPlanned(m)) return false;
+        if (g.drafter_on) {
+            if (!dsv41_plan.groupPlanned(m)) return false;
+            const verify_max = dsv41_plan.groupVerifyMax(m);
+            if (g.drafter_diag != .off) return false;
+            if (g.drafter_copy_rows) |cr| if (cr > verify_max) return false;
+        }
     }
     return true;
 }
@@ -732,7 +737,7 @@ fn groupForward(
         const verify_ns = verify_timer.read();
         if (comptime !@import("builtin").is_test) {
             const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
-            observeGroupPlain(&group_cost, &group_gates[n], n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved);
+            observeGroupPlain(&group_cost, &group_gates[n], n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved or anyEpochMoved(batch.*));
         }
         const out = try allocator.alloc(mlx.mlx_array, n);
         for (batch.*, ctxs, segs[0..n], 0..) |slot, ctx, sg, i| {
@@ -780,7 +785,7 @@ fn groupForward(
         const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_total_ns -| verify_eval_ns)) / 1e6);
         var total_tokens: u32 = @intCast(plain_n);
         for (accepteds[0..n_verifying]) |acc| total_tokens += @intCast(1 + acc);
-        observeGroupVerify(&group_cost, &group_gates[n], n, total_verify_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved);
+        observeGroupVerify(&group_cost, &group_gates[n], n, total_verify_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved or anyEpochMoved(batch.*));
     }
 
     // Complete all fallible verdict commits before any irreversible publish or `batch.*` compaction.
@@ -1008,7 +1013,7 @@ fn plainBatchedForward(
             plain_ns = timer.read();
             if (comptime !@import("builtin").is_test) {
                 const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved);
+                observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved or anyEpochMoved(batch));
             }
         } else {
             plain_ns = estimatedPlainNs(ctxs.len);
@@ -1042,7 +1047,7 @@ fn plainBatchedForward(
         plain_ns = timer.read();
         if (comptime !@import("builtin").is_test) {
             const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
-            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved);
+            observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved or anyEpochMoved(batch));
         }
     } else {
         plain_ns = estimatedPlainNs(ctxs.len);

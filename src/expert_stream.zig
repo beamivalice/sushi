@@ -548,6 +548,8 @@ pub const FillWaitHook = struct {
     /// Runs one hosted narrow decode tick of another model and returns its wall-clock duration in nanoseconds,
     /// or null if no eligible hosted slot ran.
     yield_tick: *const fn (*anyopaque, usize) ?u64,
+    /// Reports wall-clock nanoseconds by which hosted ticks extended a fill wait past the background SSD read.
+    note_overshoot: ?*const fn (*anyopaque, u64) void = null,
 };
 
 pub const FillWaitGuard = struct {
@@ -558,7 +560,7 @@ pub const FillWaitGuard = struct {
     }
 };
 
-var active_fill_wait_hook: ?FillWaitHook = null;
+threadlocal var active_fill_wait_hook: ?FillWaitHook = null;
 
 pub fn armFillWaitHook(hook: FillWaitHook) FillWaitGuard {
     const prev = active_fill_wait_hook;
@@ -1830,6 +1832,8 @@ const LayerStats = struct {
     /// Routes whose picks the host read before the experts ran.
     host_routes: u64 = 0,
     fill_ns: u64 = 0,
+    /// Inference-thread wall time spent waiting on fills (including any overlapped or overshooting hosted ticks).
+    fill_wait_ns: u64 = 0,
     compute_ns: u64 = 0,
     hosted_ns: u64 = 0,
 };
@@ -2742,8 +2746,9 @@ pub const Engine = struct {
     bulk_bytes_read: u64 = 0,
     fill_ns_total: u64 = 0,
     hosted_ns_forward: u64 = 0,
+    hosted_overshoot_ns_forward: u64 = 0,
     hosted_ns_total: u64 = 0,
-    hosted_ticks_total: u64 = 0,
+    hosted_ticks_total: std.atomic.Value(u64) = .init(0),
     /// Full cache copies a route took to be able to undo itself (`CacheUndo`).
     cache_snapshots: u64 = 0,
     /// The ages a hit-only resolve overwrote, kept between routes.
@@ -3200,6 +3205,7 @@ pub const Engine = struct {
         self.route_linear = .{};
         self.route_full = .{};
         self.hosted_ns_forward = 0;
+        self.hosted_overshoot_ns_forward = 0;
         self.forward_clock = Clock.init();
     }
 
@@ -3223,7 +3229,7 @@ pub const Engine = struct {
 
     pub fn finishForward(self: *Engine, rows: usize) void {
         self.forward_count += 1;
-        const wall_ns = self.forward_clock.lap() -| self.hosted_ns_forward;
+        const wall_ns = self.forward_clock.lap() -| self.hosted_overshoot_ns_forward;
         var acc = Breakdown{
             .forward = self.forward_count,
             .rows = rows,
@@ -3697,12 +3703,14 @@ pub const Engine = struct {
 
     const TaskWaitResult = struct {
         elapsed_ns: u64,
+        wait_wall_ns: u64,
+        overshoot_ns: u64,
         err: ?anyerror,
     };
 
-    fn yieldWhileTaskRuns(self: *Engine, task: *PrefillTask, hook: FillWaitHook, layer_index: ?u16) void {
-        if (mlx.errorPending()) return;
-        const saved_exec = core.suspendExecution() catch return;
+    fn yieldWhileTaskRuns(self: *Engine, task: *PrefillTask, hook: FillWaitHook, layer_index: ?u16) u64 {
+        if (mlx.errorPending()) return 0;
+        const saved_exec = core.suspendExecution() catch return 0;
         const saved_gemm = sushi_exl3.linear.GemmScope.suspendScope();
         const saved_decode = sushi_exl3.kernels.activeDecode();
         const saved_hook = active_fill_wait_hook;
@@ -3716,37 +3724,54 @@ pub const Engine = struct {
         }
 
         var hosted_ns: u64 = 0;
+        var hosted_ticks: u64 = 0;
         while (!task.done.load(.acquire) and hook.has_ready(hook.ctx, hook.host_model)) {
             const tick_ns = hook.yield_tick(hook.ctx, hook.host_model) orelse break;
             hosted_ns +|= tick_ns;
-            _ = @atomicRmw(u64, &self.hosted_ticks_total, .Add, 1, .release);
+            hosted_ticks += 1;
+            _ = self.hosted_ticks_total.fetchAdd(1, .release);
         }
         self.hosted_ns_forward +|= hosted_ns;
         self.hosted_ns_total +|= hosted_ns;
         if (layer_index) |li| if (li < self.layers.len) {
             self.layers[li].stats.hosted_ns +|= hosted_ns;
         };
+        return hosted_ticks;
     }
 
     fn waitPrefillTaskWithYield(self: *Engine, task: *PrefillTask, layer_index: ?u16) TaskWaitResult {
+        var wait_clock = Clock.init();
+        var yielded_hook: ?FillWaitHook = null;
         if (!task.done.load(.acquire)) {
             if (active_fill_wait_hook) |hook| {
                 if (core.canSuspendExecution() and hook.has_ready(hook.ctx, hook.host_model)) {
-                    self.yieldWhileTaskRuns(task, hook, layer_index);
+                    if (self.yieldWhileTaskRuns(task, hook, layer_index) > 0) yielded_hook = hook;
                 }
             }
         }
         const io = std.Io.Threaded.global_single_threaded.io();
         task.mu.lockUncancelable(io);
-        while (!task.done.load(.acquire)) task.cv.wait(io, &task.mu) catch {};
+        var waited_after_yield = false;
+        while (!task.done.load(.acquire)) {
+            waited_after_yield = true;
+            task.cv.wait(io, &task.mu) catch {};
+        }
         var plan = task.plan;
         task.plan = null;
         const fill_err = task.err;
         task.err = null;
         const elapsed = task.elapsed_ns;
         task.mu.unlock(io);
+        const wait_wall_ns = wait_clock.lap();
         if (plan) |*p| p.deinit();
-        return .{ .elapsed_ns = elapsed, .err = fill_err };
+        // Only the wall-clock extension past the background SSD read counts as overshoot; completely overlapped
+        // hosted ticks that finished before the SSD read (`waited_after_yield`) add 0 ns of wall-clock extension.
+        const overshoot_ns: u64 = if (yielded_hook != null and !waited_after_yield) wait_wall_ns -| elapsed else 0;
+        self.hosted_overshoot_ns_forward +|= overshoot_ns;
+        if (overshoot_ns > 0) {
+            if (yielded_hook) |hook| if (hook.note_overshoot) |cb| cb(hook.ctx, overshoot_ns);
+        }
+        return .{ .elapsed_ns = elapsed, .wait_wall_ns = wait_wall_ns, .overshoot_ns = overshoot_ns, .err = fill_err };
     }
 
     /// Joins an active `startPrefillSplit`, publishes filled slabs, and remaps `occurrences` via the split map.
@@ -3760,6 +3785,7 @@ pub const Engine = struct {
                 self.fill_ns_total += res.elapsed_ns;
                 if (layer_idx) |li| {
                     self.layers[li].stats.fill_ns += res.elapsed_ns;
+                    self.layers[li].stats.fill_wait_ns += res.wait_wall_ns;
                 }
                 self.fill_bytes_total += bytes;
                 self.allocator.free(spans);
@@ -3846,6 +3872,7 @@ pub const Engine = struct {
                     const res = self.waitPrefillTaskWithYield(task, layer_index);
                     self.fill_ns_total += res.elapsed_ns;
                     self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
+                    self.layers[layer_index].stats.fill_wait_ns += res.wait_wall_ns;
                     if (res.err) |e| return e;
                     self.fill_bytes_total += bytes;
                     return;
@@ -3858,6 +3885,7 @@ pub const Engine = struct {
         const elapsed = clock.lap();
         self.fill_ns_total += elapsed;
         self.layers[layer_index].stats.fill_ns += elapsed;
+        self.layers[layer_index].stats.fill_wait_ns += elapsed;
         try outcome;
         self.fill_bytes_total += bytes;
     }
@@ -9233,14 +9261,19 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
         prep.deinit();
         try t.expect(idle.has_calls > 0);
         try t.expectEqual(@as(u64, 0), idle.yield_calls);
-        try t.expectEqual(@as(u64, 0), eng.hosted_ticks_total);
+        try t.expectEqual(@as(u64, 0), eng.hosted_ticks_total.load(.acquire));
     }
     try t.expectEqual(@as(?FillWaitHook, null), activeFillWaitHook());
 
-    // 2. Hook armed with has_ready == true and FillPool.job_hook holding the read open until 2 hosted ticks run.
+    // 2. Hook armed with has_ready == true and FillPool.job_hook holding the read open until 2 hosted ticks run,
+    //    then waiting an extra 15ms so hosted work is strictly overlapped (`hosted_ns <= fill_ns`, 0 overshoot).
     const ActiveCtx = struct {
         var gate_release: std.atomic.Value(bool) = .init(false);
+        var post_release_sleep_ms: std.atomic.Value(u64) = .init(0);
+        var tick_sleep_ms: u64 = 0;
         ticks: u64 = 0,
+        max_ticks: u64 = 2,
+        overshoot_ns: u64 = 0,
         saw_suspended: bool = true,
         saw_hook_cleared: bool = true,
         saw_gemm_detached: bool = true,
@@ -9253,10 +9286,15 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
                 _ = std.c.nanosleep(&ts, null);
             }
+            const extra = post_release_sleep_ms.load(.acquire);
+            if (extra > 0) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(extra * std.time.ns_per_ms) };
+                _ = std.c.nanosleep(&ts, null);
+            }
         }
         fn hasReady(p: *anyopaque, _: usize) bool {
             const self: *@This() = @ptrCast(@alignCast(p));
-            return self.ticks < 2;
+            return self.ticks < self.max_ticks;
         }
         fn yieldTick(p: *anyopaque, host_model: usize) ?u64 {
             const self: *@This() = @ptrCast(@alignCast(p));
@@ -9272,12 +9310,23 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
             // Mutate decode params inside hosted tick; outer decode params must be restored on resume.
             sushi_exl3.kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
             self.ticks += 1;
-            if (self.ticks >= 2) gate_release.store(true, .release);
+            if (self.ticks >= self.max_ticks) gate_release.store(true, .release);
+            if (tick_sleep_ms > 0) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = @intCast(tick_sleep_ms * std.time.ns_per_ms) };
+                _ = std.c.nanosleep(&ts, null);
+                return tick_sleep_ms * std.time.ns_per_ms;
+            }
             // Report 5 ms hosted tick (independent of SSD fill_ns).
             return 5 * std.time.ns_per_ms;
         }
+        fn noteOvershoot(p: *anyopaque, ns: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.overshoot_ns +|= ns;
+        }
     };
     ActiveCtx.gate_release.store(false, .release);
+    ActiveCtx.post_release_sleep_ms.store(15, .release);
+    ActiveCtx.tick_sleep_ms = 0;
     eng.io_pool.?.job_hook = ActiveCtx.holdJob;
     defer eng.io_pool.?.job_hook = null;
 
@@ -9287,6 +9336,7 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
         .host_model = 0x2222,
         .has_ready = ActiveCtx.hasReady,
         .yield_tick = ActiveCtx.yieldTick,
+        .note_overshoot = ActiveCtx.noteOvershoot,
     });
     defer guard.end();
 
@@ -9315,8 +9365,36 @@ test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks dur
     try t.expect(active_ctx.saw_suspended);
     try t.expect(active_ctx.saw_hook_cleared);
     try t.expect(active_ctx.saw_gemm_detached);
-    try t.expectEqual(@as(u64, 2), eng.hosted_ticks_total);
+    try t.expectEqual(@as(u64, 2), eng.hosted_ticks_total.load(.acquire));
     try t.expectEqual(@as(u64, 10 * std.time.ns_per_ms), eng.hosted_ns_total);
     try t.expectEqual(@as(u64, 10 * std.time.ns_per_ms), eng.breakdown().hosted_ns);
+    // Overlapped case (`hosted_ns <= fill_ns`): 0 overshoot, wall_ns >= fill_ns, fill_wait_ns >= fill_ns.
+    try t.expectEqual(@as(u64, 0), active_ctx.overshoot_ns);
+    try t.expectEqual(@as(u64, 0), eng.hosted_overshoot_ns_forward);
+    try t.expect(eng.breakdown().wall_ns >= eng.breakdown().fill_ns);
+    try t.expect(eng.layers[1].stats.fill_wait_ns >= eng.layers[1].stats.fill_ns);
+
+    // 3. Overshot case (`hosted_ns > fill_ns`): hosted tick sleeps 25ms after releasing the fast SSD read.
+    //    Overshoot must be > 0, reported via `note_overshoot`, subtracted from `wall_ns`, while `wall_ns >= fill_ns`.
+    ActiveCtx.gate_release.store(false, .release);
+    ActiveCtx.post_release_sleep_ms.store(0, .release);
+    ActiveCtx.tick_sleep_ms = 25;
+    active_ctx = .{ .max_ticks = 1 };
+
+    eng.beginForward();
+    try core.beginWide();
+    {
+        defer core.abortWide();
+        var prep = try eng.prepareHost(1, &.{ 4, 5 });
+        prep.deinit();
+    }
+    eng.finishForward(4);
+
+    try t.expectEqual(@as(u64, 1), active_ctx.ticks);
+    try t.expect(active_ctx.overshoot_ns > 0);
+    try t.expectEqual(active_ctx.overshoot_ns, eng.hosted_overshoot_ns_forward);
+    try t.expect(eng.breakdown().wall_ns >= eng.breakdown().fill_ns);
+    try t.expect(eng.layers[1].stats.fill_wait_ns >= eng.layers[1].stats.fill_ns + active_ctx.overshoot_ns);
+    try t.expectEqual(@as(u64, 3), eng.hosted_ticks_total.load(.acquire));
     try expectReadySlotsHoldTheirExperts(&eng, source_file);
 }

@@ -292,6 +292,10 @@ pub fn unloadHeldOnLedger() void {
         rest.held.holds -= 1;
         if (ws) rest.held.warm_skipped -= 1;
     }
+    if (held_count == 0) rest.held = .{};
+    mlx.engine.close();
+    mlx.engine.trim();
+    if (held_count > 0) held_sheet = Sheet.now();
 }
 
 /// Unloads any held load for `dir`, freeing its memory before a cut test that opens its own configured load.

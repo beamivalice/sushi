@@ -14,6 +14,7 @@ const io_util = @import("../io_util.zig");
 const mlx = @import("../mlx.zig");
 const fill_marks = @import("../fill_marks.zig");
 const plan = @import("plan/plan_api.zig");
+const matmul = @import("matmul.zig");
 
 pub const max_dims = 8;
 pub const Dtype = mlx.mlx_dtype;
@@ -1694,6 +1695,7 @@ pub fn narrowArenaDestroy(na: *NarrowArena) Error!void {
     if (active_arena == na) return refusing("a narrow arena dropped inside its execution", error.TensorUnsupported);
     if (na.live.items.len > 0 or na.escaped > 0) return refusing("a narrow arena dropped while a store of it is alive", error.TensorUnsupported);
     syncState(s) catch {};
+    if (comptime builtin.is_test) arena_check.purge(na);
     const bytes = na.buffer.allocatedSize();
     na.buffer.release();
     metal.commitResident();
@@ -1787,6 +1789,7 @@ fn arenaDrop(s: *State) void {
     const ar = &arena.?;
     // The passes that bind it run before it goes; a pass that failed still ran.
     syncState(s) catch {};
+    if (comptime builtin.is_test) arena_check.purge(ar);
     ar.buffer.release();
     metal.commitResident();
     if (ar.mapped) |m| std.posix.munmap(m);
@@ -1824,6 +1827,7 @@ pub fn arenaUnbindTail() void {
     std.debug.assert(suspended_depth == 0);
     const ar = &(arena orelse return);
     ar.tail_bound = false;
+    if (!ar.tail_leased) ar.layout.keep = null;
 }
 
 /// True while the tail past `Layout.keep` is leased from its borrower for GPU use.
@@ -1926,6 +1930,7 @@ pub const SavedExecution = struct {
     active_arena: *Arena,
     phase: u8,
     wide_phase: u32,
+    exact_f32: bool,
 };
 
 /// True while a Metal compute pass is currently open on the engine queue.
@@ -1937,6 +1942,22 @@ pub fn hasOpenPass() bool {
 /// True while an outer execution context is suspended via `suspendExecution()`.
 pub fn isSuspended() bool {
     return suspended_depth > 0;
+}
+
+/// TEST-ONLY: resets leaked suspension state so a failing test does not poison subsequent tests.
+pub fn resetSuspendedForTest() void {
+    if (comptime !builtin.is_test) return;
+    if (suspended_depth == 0) return;
+    suspended_depth = 0;
+    suspended_arena = null;
+    active_arena = null;
+    plan.session = .{};
+    into_next = null;
+    into_taken = null;
+    region.fit.gaps.clearRetainingCapacity();
+    hosted_region.fit.gaps.clearRetainingCapacity();
+    if (state) |*s| s.wide = 0;
+    _ = matmul.swapExactF32(false);
 }
 
 /// True when `suspendExecution()` preconditions hold (active narrow/wide execution, no open pass, no armed `into`,
@@ -1975,6 +1996,7 @@ pub fn suspendExecution() Error!SavedExecution {
         .active_arena = ar,
         .phase = phase,
         .wide_phase = s.wide,
+        .exact_f32 = matmul.swapExactF32(false),
     };
     region = hosted_region;
     hosted_region = .{};
@@ -2011,6 +2033,7 @@ pub fn resumeExecution(saved: SavedExecution) void {
     active_arena = saved.active_arena;
     phase = saved.phase;
     s.wide = saved.wide_phase;
+    _ = matmul.swapExactF32(saved.exact_f32);
     suspended_arena = null;
     suspended_depth = 0;
 }
@@ -2228,8 +2251,20 @@ pub const arena_check = struct {
         };
     }
 
+    fn purge(ar: *const Arena) void {
+        var i: usize = 0;
+        while (i < guards.items.len) {
+            if (guards.items[i].ar == ar) {
+                _ = guards.swapRemove(i);
+            } else i += 1;
+        }
+    }
+
     fn ended(s: *State, ar: *const Arena) void {
-        if (byte == null) return;
+        if (byte == null) {
+            purge(ar);
+            return;
+        }
         syncState(s) catch {};
         var i: usize = 0;
         while (i < guards.items.len) {
@@ -5314,4 +5349,118 @@ test "narrow arena: exact arenaTotal, gpu_mem.activeBytes, and static_bill.Befor
     try t.expectEqual(@as(u64, 0), narrowArenaTotal());
     try t.expectEqual(@as(u64, 0), arenaTotal());
     try t.expectEqual(before1.active, gpu_mem.activeBytes());
+}
+
+test "suspend/resume: matmul.exact_f32 is cleared while suspended and restored on resume" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+
+    try arenaFor(.{ .g = 64 << 10, .h = 16 << 10 });
+    defer arenaRelease() catch {};
+
+    const exact = matmul.exactF32();
+    defer exact.end();
+    // Verify outer scope has exact_f32 enabled.
+    try t.expect(matmul.swapExactF32(true));
+
+    try beginWide();
+    var wide_open = true;
+    errdefer if (wide_open) abortWide();
+    {
+        const saved = try suspendExecution();
+        defer resumeExecution(saved);
+        // Suspended: exact_f32 MUST be false so hosted models keep their own TF32 mode.
+        try t.expect(!matmul.swapExactF32(false));
+        // Even if hosted code temporarily toggles exact_f32, resume restores the outer value.
+        _ = matmul.swapExactF32(true);
+        _ = matmul.swapExactF32(false);
+    }
+    // Resumed: outer exact_f32 == true is restored.
+    try t.expect(matmul.swapExactF32(true));
+    wide_open = false;
+    try endWide();
+}
+
+test "arenaUnbindTail: clears Layout.keep so unaliased peer allocates past old keep and larger load resizes cleanly" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+    if (arenaLayout() != null) return error.SkipZigTest;
+
+    const page: usize = @max(std.heap.pageSize(), std.heap.page_size_max);
+    // 1. Tail-aliased owner mounts [keep = page, g = 2*page], binds tail.
+    try arenaFor(.{ .g = 2 * page, .h = page, .keep = page });
+    var owner_held = true;
+    errdefer if (owner_held) arenaRelease() catch {};
+    _ = try arenaBindTail();
+    var tail_bound = true;
+    errdefer if (tail_bound) arenaUnbindTail();
+
+    // 2. Unaliased peer mounts beside owner (fits inside g = 2*page, h = page).
+    try arenaFor(.{ .g = 2 * page, .h = page });
+    var peer_held = true;
+    errdefer if (peer_held) arenaRelease() catch {};
+
+    // 3. Unload owner BEFORE peer: unbind tail + release owner refcount.
+    arenaUnbindTail();
+    tail_bound = false;
+    try arenaRelease();
+    owner_held = false;
+    try t.expect(arenaLayout().?.keep == null);
+
+    // 4. Peer's wide forward allocates past old `keep` (2 * page) without PlanNeedsLease!
+    try beginWide();
+    var w_open = true;
+    errdefer if (w_open) abortWide();
+    {
+        const a1 = try fresh(.uint8, &.{page});
+        defer release(a1);
+        const a2 = try fresh(.uint8, &.{page});
+        defer release(a2);
+        try t.expectEqual(@as(usize, 2 * page + page), a2.store.at);
+    }
+    w_open = false;
+    try endWide();
+
+    // 5. Larger unaliased m3 mounts beside peer and resizes the wide arena cleanly (no TensorUnsupported).
+    try arenaFor(.{ .g = 4 * page, .h = page });
+    defer arenaRelease() catch {};
+    try t.expectEqual(@as(u64, 4 * page), arenaLayout().?.g);
+    try t.expect(arenaLayout().?.keep == null);
+
+    try arenaRelease();
+    peer_held = false;
+}
+
+test "arena_check: guards are purged on ended with byte==null and on narrowArenaDestroy" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    try sync();
+
+    const na = try narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    var na_live = true;
+    errdefer if (na_live) narrowArenaDestroy(na) catch {};
+
+    arena_check.byte = 0xFF;
+    defer arena_check.byte = null;
+    const guards_before = arena_check.guards.items.len;
+
+    try beginNarrowOn(na);
+    var n_open = true;
+    errdefer if (n_open) abortNarrow();
+    const x = try fresh(.float32, &.{4});
+    release(x);
+    try t.expect(arena_check.guards.items.len > guards_before);
+    // Clearing arena_check.byte before endNarrow must still purge `na`'s guards on leaveRegion!
+    arena_check.byte = null;
+    n_open = false;
+    try endNarrow();
+    try t.expectEqual(guards_before, arena_check.guards.items.len);
+
+    // Destroying na also purges any guards belonging to it.
+    try arena_check.guards.append(gpa, .{ .ar = na, .lo = 0, .hi = 16, .store = null });
+    try narrowArenaDestroy(na);
+    na_live = false;
+    for (arena_check.guards.items) |g| try t.expect(g.ar != na);
 }

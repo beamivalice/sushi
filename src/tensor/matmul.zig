@@ -52,6 +52,14 @@ pub const ExactF32 = struct {
     }
 };
 
+/// Replaces `exact_f32` with `on` and returns its previous value (used by `core.suspendExecution`/`resumeExecution`
+/// so a suspended forward's `exactF32` scope never leaks into hosted narrow executions).
+pub fn swapExactF32(on: bool) bool {
+    const was = exact_f32;
+    exact_f32 = on;
+    return was;
+}
+
 /// The GPU as the profile gives it, so a withheld unit or a test's profile is the engine's too.
 pub fn gpu() Error!Gpu {
     const p = device.current();

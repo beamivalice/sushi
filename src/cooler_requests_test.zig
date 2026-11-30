@@ -920,7 +920,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
         if (slots[1]) |s| s.error_code else null,
         if (slots[3]) |s| @tagName(s.state) else "none",
         if (slots[3]) |s| s.error_code else null,
-        hy4_eng.hosted_ticks_total,
+        hy4_eng.hosted_ticks_total.load(.acquire),
         sch.hosted_ticks_total,
         hy4_eng.fill_bytes_total,
         hy4_eng.fill_ns_total,
@@ -938,7 +938,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
             const goal = target_ticks.load(.acquire);
             if (goal == 0) return;
             var spins: usize = 0;
-            while (@atomicLoad(u64, &e.hosted_ticks_total, .acquire) < goal and spins < 400) : (spins += 1) {
+            while (e.hosted_ticks_total.load(.acquire) < goal and spins < 400) : (spins += 1) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
                 _ = std.c.nanosleep(&ts, null);
             }
@@ -993,7 +993,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     //    Phase B (decode fill-wait hosted yield) while Qwen4 decodes concurrently.
     const late_before = mlx.engine.latePipelines();
     mlx.engine.late_names.clear();
-    hy4_eng.hosted_ticks_total = 0;
+    hy4_eng.hosted_ticks_total.store(0, .release);
     hy4_eng.hosted_ns_total = 0;
     sch.hosted_ticks_total = 0;
     sch.hosted_ns_total = 0;
@@ -1018,7 +1018,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     }
     try testing.expectEqual(@as(?[]const u8, null), hy4_slot.error_code);
     try testing.expect(hy4_slot.state == .decoding);
-    const prefill_hosted_ticks = hy4_eng.hosted_ticks_total;
+    const prefill_hosted_ticks = hy4_eng.hosted_ticks_total.load(.acquire);
     const prefill_hosted_ns = hy4_eng.hosted_ns_total;
     try testing.expect(prefill_hosted_ticks >= 2);
     try testing.expect(prefill_hosted_ns > 0);
@@ -1076,7 +1076,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
 
     // Phase B: require >= 2 MORE hosted Qwen4 ticks during Hy4's narrow decode fill wait!
     phase = "hy4_decode";
-    const ticks_before_decode = hy4_eng.hosted_ticks_total;
+    const ticks_before_decode = hy4_eng.hosted_ticks_total.load(.acquire);
     Hold.target_ticks.store(ticks_before_decode + 2, .release);
     guard_iters = 0;
     while ((hy4_slot.joinsTick() or
@@ -1088,7 +1088,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     }
     Hold.target_ticks.store(0, .release);
 
-    const decode_hosted_ticks = hy4_eng.hosted_ticks_total - ticks_before_decode;
+    const decode_hosted_ticks = hy4_eng.hosted_ticks_total.load(.acquire) - ticks_before_decode;
     try testing.expect(decode_hosted_ticks >= 2);
     try testing.expectEqual(@as(?[]const u8, null), hy4_slot.error_code);
     try testing.expect(hy4_slot.finished);
@@ -1115,7 +1115,7 @@ test "cooler contract: a streamed Hy4 load yields hosted narrow decode ticks to 
     if (!qwen_b_verified) try testing.expectEqualSlices(u32, qwen_want_b.items, qwen_slot_b.legacy_gen.?.generated_ids.items);
     if (qwen_slot_c) |qc| try testing.expectEqualSlices(u32, qwen_want_c.items, qc.legacy_gen.?.generated_ids.items);
     try testing.expectEqual(late_before, mlx.engine.latePipelines());
-    try testing.expectEqual(hy4_eng.hosted_ticks_total, sch.hosted_ticks_total);
+    try testing.expectEqual(hy4_eng.hosted_ticks_total.load(.acquire), sch.hosted_ticks_total);
     try testing.expectEqual(hy4_eng.hosted_ns_total, sch.hosted_ns_total);
     const qwen_c_ns: u64 = if (qwen_slot_c) |qc| qc.decode_ns else 0;
     try testing.expect(qwen_a_ns + qwen_b_ns + qwen_c_ns >= sch.hosted_ns_total);
@@ -1238,7 +1238,7 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
             const goal = target_ticks.load(.acquire);
             if (goal == 0) return;
             var spins: usize = 0;
-            while (@atomicLoad(u64, &e.hosted_ticks_total, .acquire) < goal and spins < 40) : (spins += 1) {
+            while (e.hosted_ticks_total.load(.acquire) < goal and spins < 40) : (spins += 1) {
                 var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
                 _ = std.c.nanosleep(&ts, null);
             }
@@ -1272,7 +1272,7 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
 
     const late_before = mlx.engine.latePipelines();
     mlx.engine.late_names.clear();
-    ds_eng.hosted_ticks_total = 0;
+    ds_eng.hosted_ticks_total.store(0, .release);
     ds_eng.hosted_ns_total = 0;
     sch.hosted_ticks_total = 0;
     sch.hosted_ns_total = 0;
@@ -1298,16 +1298,16 @@ test "cooler contract: a streamed DeepSeek-V4.1 load runs safely with fill-wait 
     errdefer std.debug.print("dsv41+qwen hosted yield: ds_err={?s} qwen_err={?s} hosted_ticks={d} late={d}\n", .{
         ds_slot.error_code,
         qwen_slot.error_code,
-        ds_eng.hosted_ticks_total,
+        ds_eng.hosted_ticks_total.load(.acquire),
         mlx.engine.latePipelines() - late_before,
     });
     try testing.expectEqual(@as(?[]const u8, null), ds_slot.error_code);
     try testing.expectEqual(@as(?[]const u8, null), qwen_slot.error_code);
     try testing.expect(ds_slot.finished and qwen_slot.finished);
-    try testing.expect(ds_eng.hosted_ticks_total > 0);
+    try testing.expect(ds_eng.hosted_ticks_total.load(.acquire) > 0);
     try testing.expectEqualSlices(u32, ds_want.items, ds_slot.legacy_gen.?.generated_ids.items);
     try testing.expectEqualSlices(u32, qwen_want.items, qwen_slot.legacy_gen.?.generated_ids.items);
     try testing.expectEqual(late_before, mlx.engine.latePipelines());
-    try testing.expectEqual(ds_eng.hosted_ticks_total, sch.hosted_ticks_total);
+    try testing.expectEqual(ds_eng.hosted_ticks_total.load(.acquire), sch.hosted_ticks_total);
     try testing.expectEqual(ds_eng.hosted_ns_total, sch.hosted_ns_total);
 }
