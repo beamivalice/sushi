@@ -2317,3 +2317,116 @@ test "prefix_cache_index: plain SSD restore sets slot_owned = true" {
     try testing.expect(hit.slot_owned);
     try testing.expect(hit.ownsRestoredRows());
 }
+
+test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while restoring on both cancel and success" {
+    try mlx.requireGpu();
+    const vt = @import("prefix_vfs_tensors.zig");
+    const s = mlx.gpuStream();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    const PendingJob = struct {
+        d: *kv_disk_cache.DiskTier,
+        cache: *KVCache,
+        point: *kv_disk_cache.DiskTier.PointJob,
+        stream: mlx.mlx_stream,
+
+        fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+            const j: *@This() = @ptrCast(@alignCast(ctx));
+            return j.point.step(max_bytes);
+        }
+
+        fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+            const j: *@This() = @ptrCast(@alignCast(ctx));
+            defer j.point.deinit();
+            if (failed != null) return null;
+            j.d.endPoint(j.point, j.cache, j.stream) catch return null;
+            return .{ .matched = j.point.pos, .full_match = false, .slot_owned = true };
+        }
+    };
+
+    const Case = enum { sole_cancel, sole_success, multi_cancel, multi_success };
+    for ([_]Case{ .sole_cancel, .sole_success, .multi_cancel, .multi_success }, 0..) |case, ci| {
+        const multi = case == .multi_cancel or case == .multi_success;
+        var fp_buf: [32]u8 = undefined;
+        const fp = try std.fmt.bufPrint(&fp_buf, "fp-deferred-cap-{d}", .{ci});
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+        defer hc.deinit();
+        hc.ssd_first = true;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, fp, 0, 128);
+        const d = &hc.disk.?;
+        d.ssd_first = true;
+        d.points_hold_state = true;
+        d.armTestSpace(256 << 30, 1 << 40);
+
+        var src_kv = try KVCache.init(testing.allocator, 3);
+        defer src_kv.deinit();
+        var ssm1 = util.pcBuildHybrid(s, 10.0, 20.0);
+        defer util.pcFreeHybrid(&ssm1);
+        var cp1 = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm1, 512, s);
+        defer cp1.deinit(testing.allocator);
+        var toks1: [512]u32 = undefined;
+        for (&toks1, 0..) |*t, i| t.* = @intCast(i + 100);
+        src_kv.step = 512;
+        try testing.expect(try d.appendCommit(src_kv.entries, src_kv.step, src_kv.config, &toks1, false, &.{cp1}, s) != .skipped);
+        const one_entry_bytes = d.budgetBytes();
+        try testing.expect(one_entry_bytes > 0);
+
+        if (multi) {
+            var ssm2 = util.pcBuildHybrid(s, 30.0, 40.0);
+            defer util.pcFreeHybrid(&ssm2);
+            var cp2 = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm2, 512, s);
+            defer cp2.deinit(testing.allocator);
+            var toks2: [512]u32 = undefined;
+            for (&toks2, 0..) |*t, i| t.* = @intCast(i + 900_000);
+            try testing.expect(try d.appendCommit(src_kv.entries, src_kv.step, src_kv.config, &toks2, false, &.{cp2}, s) != .skipped);
+            try testing.expectEqual(@as(usize, 2), d.entryCount());
+        }
+
+        var dummy: u8 = 0;
+        var out_kv = try KVCache.init(testing.allocator, 3);
+        defer out_kv.deinit();
+        const pt = try d.beginPoint(0, 512, 3, .{ .ctx = &dummy, .dest = NoopSink.dest }, s);
+        var job: PendingJob = .{ .d = d, .cache = &out_kv, .point = pt, .stream = s };
+        hc.pending_restore = .{ .ctx = &job, .step = PendingJob.step, .finish = PendingJob.finish };
+
+        // Lower cap mid-restore via operator_cap + refreshDiskBudget (same path as POST /v1/prefix-cache/disk/cap).
+        d.operator_cap = if (multi) one_entry_bytes + 1024 else 1;
+        d.refreshDiskBudget();
+        try testing.expect(hc.pending_restore != null);
+        try testing.expect(d.restoring != null);
+        try testing.expect(d.budget_deferred);
+        // Entry (or both entries in multi cases) must survive while restore is in flight.
+        try testing.expectEqual(@as(usize, if (multi) 2 else 1), d.entryCount());
+        try testing.expect(d.budgetBytes() > d.max_bytes);
+
+        var off: usize = 0;
+        switch (case) {
+            .sole_cancel, .multi_cancel => {
+                try testing.expect(hc.finishRestore(&off, error.Cancelled) == null);
+            },
+            .sole_success, .multi_success => {
+                while (try hc.stepRestore(std.math.maxInt(u64))) {}
+                const res = hc.finishRestore(&off, null) orelse return error.TestExpectedRestore;
+                try testing.expectEqual(@as(usize, 512), res.matched);
+                try testing.expectEqual(@as(usize, 512), off);
+            },
+        }
+        // Immediately after finishRestore, with zero subsequent commits, the deferred cap must be enforced.
+        try testing.expect(hc.pending_restore == null);
+        try testing.expect(d.restoring == null);
+        try testing.expect(!d.budget_deferred);
+        try testing.expect(d.budgetBytes() <= d.max_bytes);
+        try testing.expectEqual(@as(usize, if (multi) 1 else 0), d.entryCount());
+        if (case == .multi_success) try testing.expectEqual(@as(u64, 1), d.entries.items[0].id);
+        if (case == .multi_cancel) try testing.expectEqual(@as(u64, 2), d.entries.items[0].id);
+    }
+}

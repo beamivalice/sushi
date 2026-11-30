@@ -1577,3 +1577,73 @@ test "DiskTier: dropSuperseded and concurrent commit spare restoring off-grid po
     try testing.expect(std.mem.indexOfScalar(u32, tier.entries.items[0].ssm_positions, 600) == null);
 }
 
+test "DiskTier: endPoint on points_hold_state skips stub chunk reads, resets cache entries, and still enforces tokens.bin" {
+    try mlx.requireGpu();
+    const vt = @import("prefix_vfs_tensors.zig");
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    const chunk_tokens: u32 = 128;
+    const pos: u32 = 8 * chunk_tokens;
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-points-skip-chunks", 0, chunk_tokens);
+    defer tier.deinit();
+    tier.points_hold_state = true;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    var src = buildHybridEntries(s, 12.0, 34.0);
+    defer freeHybridEntries(&src);
+    var cp = try trunk.captureSsmCheckpoint(testing.allocator, &src, pos, s);
+    defer cp.deinit(testing.allocator);
+    var toks: [pos]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 17);
+    cache.step = pos;
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, &toks, false, &.{cp}, s) != .skipped);
+    try testing.expectEqual(@as(usize, 8), tier.entries.items[0].chunk_bytes.len);
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink: DiskTier.PointSink = .{ .ctx = &dummy, .dest = NoopSink.dest };
+
+    // Pre-populate out_cache with live KV arrays to confirm the fast path resets and frees them cleanly.
+    var out_cache = try KVCache.init(testing.allocator, 3);
+    defer out_cache.deinit();
+    try fillCache(&out_cache, s, 3, 16, 8, 1.0, .float32);
+    try testing.expect(out_cache.entries[0].initialized);
+
+    {
+        const job = try tier.beginPoint(0, pos, 3, sink, s);
+        defer job.deinit();
+        while (try job.step(std.math.maxInt(u64))) {}
+
+        const reads_before = tier.fs.vfs.pinned_reads.load(.monotonic);
+        try tier.endPoint(job, &out_cache, s);
+        try testing.expectEqual(reads_before, tier.fs.vfs.pinned_reads.load(.monotonic));
+        try testing.expectEqual(@as(u32, 0), tier.chunks_loaded_last);
+        try testing.expectEqual(@as(usize, pos), out_cache.step);
+        for (out_cache.entries) |*ce| try testing.expect(!ce.initialized);
+    }
+
+    // Corrupting tokens.bin must still fail with DiskCacheTokenMismatch and poison the entry.
+    var bad_toks: [pos * 4]u8 = undefined;
+    for (0..pos) |i| std.mem.writeInt(u32, bad_toks[i * 4 ..][0..4], @intCast(i + 900_000), .little);
+    try kv_disk_fs.testWriteAt(io, base, "fp-points-skip-chunks/e1/tokens.bin", &bad_toks);
+
+    var out_cache2 = try KVCache.init(testing.allocator, 3);
+    defer out_cache2.deinit();
+    const job2 = try tier.beginPoint(0, pos, 3, sink, s);
+    defer job2.deinit();
+    while (try job2.step(std.math.maxInt(u64))) {}
+    try testing.expectError(error.DiskCacheTokenMismatch, tier.endPoint(job2, &out_cache2, s));
+    try testing.expect(tier.entries.items[0].poisoned);
+}
+
+

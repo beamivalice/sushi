@@ -4396,8 +4396,10 @@ pub const SlotPrefill = struct {
             // A restore left pending is this request's: it ends with nothing installed and its state empty.
             if (slot.model.prefix_cache) |*hc| if (hc.pending_restore != null) {
                 const xfm = arch_handle.trunk(slot.model.handle.?);
+                const had_deferred = if (hc.disk) |*d| d.budget_deferred else false;
                 if (lk.target != null) sched.restoreResume(slot, xfm);
                 _ = hc.finishRestore(&slot.moe_seq_offset, error.Cancelled);
+                if (had_deferred) publishDiskStats(sp.sch);
                 if (lk.target != null) sched.restoreEnd(slot, xfm);
             };
             lk.deinit();
@@ -4705,9 +4707,12 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
             }
             break :blk null;
         } else |err| err;
+        const had_deferred = if (hc.disk) |*d| d.budget_deferred else false;
         if (lk.target != null) sched.restoreResume(slot, xfm_ptr);
+        const finished = hc.finishRestore(&slot.moe_seq_offset, failed);
+        if (had_deferred) publishDiskStats(sch);
         // A restore that would not install left the state empty: the lookup runs again past the SSD tier.
-        lookup_res = hc.finishRestore(&slot.moe_seq_offset, failed) orelse restoreLookup(sch, slot, hc, lk, xfm_ptr, .off);
+        lookup_res = finished orelse restoreLookup(sch, slot, hc, lk, xfm_ptr, .off);
     }
     const lk = &sp.lookup.?;
     defer {

@@ -221,14 +221,18 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   at a time ([server-lifecycle](server-lifecycle.md#restore-units)); `DiskArm.whole` runs the three in the lookup.
   - The files stay pinned from the plan to the end, so what was planned is read whatever the tier commits
     between two steps, and the byte budget neither evicts nor cuts the entry while it is read (`DiskTier.restoring`,
-    in `gcToBudget` and `enforceBudget`). The entry is found again by id at the end:
-    one a cap change or an invalidation still took, or one poisoned meanwhile, does not install
-    (`DiskCacheNoCheckpoint`), and the lookup runs again past the SSD tier (`DiskArm.off`).
+    in `gcToBudget` and `enforceBudget`): any over-budget cap change or commit deferred by `restoring` sets
+    `DiskTier.budget_deferred`, and `HotPrefixCache.finishRestore` re-runs `enforceBudget` as soon as the restore ends
+    or cancels. The entry is found again by id at the end: one an invalidation still took, or one poisoned meanwhile,
+    does not install (`DiskCacheNoCheckpoint`), and the lookup runs again past the SSD tier (`DiskArm.off`).
+  - On a `points_hold_state` tier (Hy4-Flash, DeepSeek on Cooler), `restoreKvInto` validates config, range, and
+    `tokens.bin` (still poisoning on mismatch), resets `cache.entries`, sets `cache.step = limit` and
+    `chunks_loaded_last = 0`, and returns without reading the empty `c*.safetensors` stub chunks or opening a wide phase.
   - A restore that does not install leaves the state empty, as a whole one that fails does; one its request left
     (`error.Cancelled`) blames no entry.
   - Guards: `a restore from SSD reads the point's files straight into the request's state` (whole, stepped and
-    left, `hy4_points_test.zig`), `a turn restored from the SSD tier beside a decoding request`
-    (`cooler_held_requests_test.zig`).
+    left, `hy4_points_test.zig`), `a turn restored from the SSD tier beside a decoding request` (including mid-step
+    bit-rot poisoning and cold fallback, `cooler_held_requests_test.zig`).
 - **With both tiers on, a flushed ringed entry keeps only its newest two ring checkpoints in RAM**
   (`RING_CHECKPOINT_RAM_KEEP`, `releaseRingCpsToDisk` at the end of every `flushPendingDisk`): each older one the SSD
   tier holds a ring file for (`DiskTier.ringPointsHeld`: an unpoisoned entry whose tokens agree through the point) leaves

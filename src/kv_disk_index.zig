@@ -222,7 +222,7 @@ pub fn refreshDiskBudget(self: *DiskTier) void {
         if (b != self.max_bytes) self.max_bytes = b;
         // The cap may have moved under a resident that already holds more (a lowered `--prefix-cache-disk`,
         // `set_cap`); apply it now, not at the next allocation.
-        if (self.budgetBytes() > self.max_bytes) self.enforceBudget();
+        if (self.budgetBytes() > self.max_bytes) self.enforceBudget() else self.budget_deferred = false;
     } else if (!self.store_declined) {
         self.store_declined = true;
         log.warn("[disk-cache] {s}: {d} MB free leaves nothing after the {d} MB reserve — no NEW entries persist (already-persisted entries stay restorable)\n", .{
@@ -306,6 +306,7 @@ pub fn invalidateAll(self: *DiskTier) void {
     }
     self.entries.clearRetainingCapacity();
     self.total_bytes = 0;
+    self.budget_deferred = false;
     // An empty layer keeps only its snapshot's state record, not the journal of every delete.
     self.fs.compact();
 }
@@ -581,40 +582,63 @@ pub fn evictionVictim(self: *const DiskTier, need: u64) ?usize {
 /// tier is never left over its cap.
 pub fn enforceBudget(self: *DiskTier) void {
     self.fs.reclaim();
-    if (self.max_bytes == 0) return;
+    if (self.max_bytes == 0) {
+        self.budget_deferred = false;
+        return;
+    }
     if (self.entries.items.len > 1) {
         thinOffGridPointsMode(self, false);
         evictToBudgetMulti(self);
     }
     // `evictToBudgetMulti` drains down to at most one entry (or two if one is restoring) while over budget;
     // what follows handles a sole resident.
-    if (self.budgetBytes() <= self.max_bytes or self.entries.items.len != 1) return;
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+        return;
+    }
+    if (self.entries.items.len != 1) {
+        if (self.restoring != null) self.budget_deferred = true;
+        return;
+    }
     const e = &self.entries.items[0];
     // A poisoned entry cannot be restored; honouring the cap means dropping it, not keeping a cut corpse.
     if (e.poisoned) {
         log.info("  [disk-cache] dropped the last entry e{d} (byte budget; it is invalid)\n", .{e.id});
         self.removeAt(0);
+        self.budget_deferred = false;
         return;
     }
-    // Its own commit is still writing it; the store's pre-flight refresh applies the cap first. A restore is
-    // reading it (`restoring`): the next commit applies the cap.
-    if (self.entryWritesPending(e.id) or self.isRestoringEntry(e.id)) return;
+    // A restore is reading it (`restoring`): `HotPrefixCache.finishRestore` re-applies the cap when it ends.
+    if (self.isRestoringEntry(e.id)) {
+        self.budget_deferred = true;
+        return;
+    }
+    // Its own commit is still writing it; the store's pre-flight refresh applies the cap first.
+    if (self.entryWritesPending(e.id)) return;
     // Thin the sole survivor's off-grid points first (including a survivor spared while other entries existed);
     // defer `meta.json` if still over budget so a newly staged `meta.json` never blocks the cut/eviction below.
     thinOffGridPointsMode(self, true);
-    if (self.budgetBytes() <= self.max_bytes) return;
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+        return;
+    }
     const target = self.entryCutTarget(e) orelse {
         log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; no restore point fits)\n", .{mib(self.total_bytes)});
         cache_stats.process.recordEviction(.ssd, e.bytes);
         self.removeAt(0);
+        self.budget_deferred = false;
         return;
     };
     log.info("  [disk-cache] cut the last entry e{d} to {d} tokens for the {d:.1} MB byte budget\n", .{ e.id, target, mib(self.max_bytes) });
     self.cutEntryTo(0, target);
-    if (self.budgetBytes() <= self.max_bytes) return;
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+        return;
+    }
     log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; the cut left it over)\n", .{mib(self.total_bytes)});
     cache_stats.process.recordEviction(.ssd, self.entries.items[0].bytes);
     self.removeAt(0);
+    self.budget_deferred = false;
 }
 
 /// The highest restore point of `e` whose kept files fit `max_bytes`: a ring or checkpoint point, or a
@@ -883,9 +907,17 @@ fn evictToBudgetMulti(self: *DiskTier) void {
 pub fn gcToBudget(self: *DiskTier) void {
     // Files the writer replaced since the last GC left dead bytes; an eviction reclaims its own.
     self.fs.reclaim();
-    if (self.max_bytes == 0) return;
+    if (self.max_bytes == 0) {
+        self.budget_deferred = false;
+        return;
+    }
     self.thinOffGridPoints();
     evictToBudgetMulti(self);
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+    } else if (self.restoring != null) {
+        self.budget_deferred = true;
+    }
 }
 
 pub fn writeMeta(self: *DiskTier, e: IndexEntry) !void {

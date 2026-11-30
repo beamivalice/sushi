@@ -592,8 +592,6 @@ pub fn tokenRecordMatches(self: *DiskTier, e: *const IndexEntry, n: u32) !bool {
 /// checkpoint position for the hybrid path — the final chunk is sliced
 /// down so KV lands exactly at the checkpoint).
 pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u32, s: mlx.mlx_stream) !void {
-    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
-    defer if (owned_wide) |w| w.end();
     const quant = e.quant;
     if (!std.meta.eql(cache.config, quant)) return error.DiskCacheConfigMismatch;
     if (limit == 0 or limit > e.kv_len or self.chunk_tokens == 0) return error.DiskCacheEmptyEntry;
@@ -601,6 +599,15 @@ pub fn restoreKvInto(self: *DiskTier, cache: *KVCache, e: *IndexEntry, limit: u3
         self.poisonEntry(e, "token record differs from the index");
         return error.DiskCacheTokenMismatch;
     }
+    // When points hold the whole request state, `c*.safetensors` are empty stubs: skip reading them.
+    if (self.points_hold_state) {
+        self.chunks_loaded_last = 0;
+        for (cache.entries) |*dst| trunk.resetKVEntry(dst);
+        cache.step = limit;
+        return;
+    }
+    const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
+    defer if (owned_wide) |w| w.end();
     const n_chunks: u32 = @intCast((@as(u64, limit) + self.chunk_tokens - 1) / self.chunk_tokens);
     if (n_chunks == 0) return error.DiskCacheEmptyEntry;
     self.chunks_loaded_last = n_chunks;
