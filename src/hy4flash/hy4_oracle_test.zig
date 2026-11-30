@@ -471,7 +471,7 @@ test "hy4 cooler: the whole model on Sushi Cooler's stream prefills and decodes 
         if (e == error.SkipZigTest) return e;
         var said: [512]u8 = undefined;
         std.debug.print("\nthe Cooler run failed ({t}): {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |trace| std.debug.dumpStackTrace(trace.*);
+        if (@errorReturnTrace()) |trace| std.debug.dumpErrorReturnTrace(trace);
         return e;
     };
 }
@@ -891,7 +891,7 @@ fn servedTinySaid(streamed: bool) !void {
     servedTiny(streamed) catch |e| {
         var said: [512]u8 = undefined;
         std.debug.print("\nserved: {t}: {s}\n", .{ e, mlx.takeError(&said) orelse "(no message)" });
-        if (@errorReturnTrace()) |tr| std.debug.dumpStackTrace(tr.*);
+        if (@errorReturnTrace()) |tr| std.debug.dumpErrorReturnTrace(tr);
         return e;
     };
 }
