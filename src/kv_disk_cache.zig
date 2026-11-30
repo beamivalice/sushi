@@ -345,6 +345,9 @@ pub const DiskTier = struct {
     /// The entry and restore point a `PointJob` is reading, from its plan to its end: the byte budget does not evict
     /// or cut the entry, and a concurrent commit on it does not thin or prune that point.
     restoring: ?PointKey = null,
+    /// `enforceBudget` or `gcToBudget` left the tier over `max_bytes` because `restoring` spared an entry:
+    /// `HotPrefixCache.finishRestore` re-applies the cap as soon as the restore ends.
+    budget_deferred: bool = false,
     /// The off-grid points held in RAM, oldest first, and their bytes.
     held: std.ArrayList(HeldPoint) = .empty,
     held_bytes: u64 = 0,

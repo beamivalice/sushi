@@ -273,7 +273,7 @@ fn hostF32(a: std.mem.Allocator, x: mlx.mlx_array, s: mlx.mlx_stream) ![]f32 {
 }
 
 /// The worst |got - want| over a row, as a fraction of the row's peak.
-fn rowError(got: []const f32, want: []const f32) f64 {
+fn rowError(got: []align(1) const f32, want: []const f32) f64 {
     var peak: f64 = 1e-30;
     var worst: f64 = 0;
     for (got, want) |x, y| {
@@ -343,8 +343,7 @@ test "kld: a hy_v4_flash teacher captured streamed holds the oracle's logits, a 
     const rows = std.mem.bytesAsSlice(f32, @as([]align(1) const u8, logits));
     try testing.expectEqual(8 * oracle.vocab, rows.len);
     for (0..8) |r| {
-        const got: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, logits[r * oracle.vocab * 4 ..][0 .. oracle.vocab * 4]));
-        const err = rowError(got, oracle.logits[(39 + r) * oracle.vocab ..][0..oracle.vocab]);
+        const err = rowError(rows[r * oracle.vocab ..][0..oracle.vocab], oracle.logits[(39 + r) * oracle.vocab ..][0..oracle.vocab]);
         if (!(err <= 2e-3)) {
             std.debug.print("captured row at {d}: {e} of the oracle's peak\n", .{ 39 + r, err });
             return error.OutsideBar;

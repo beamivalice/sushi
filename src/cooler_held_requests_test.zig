@@ -1024,6 +1024,19 @@ test "cooler contract: requests that arrive while a long one prefills are admitt
     }.run);
 }
 
+fn expectModelsUnbound(xfm: anytype) !void {
+    const registry = @import("arch/registry.zig");
+    inline for (std.enums.values(registry.Tag)) |t| {
+        const st = @field(xfm.arch_state, @tagName(t));
+        const T = @TypeOf(st);
+        if (comptime @typeInfo(T) == .@"struct" and @hasField(T, "model")) {
+            if (st.model) |m| if (comptime @hasField(@TypeOf(m.*), "bound")) {
+                try testing.expect(m.bound == null);
+            };
+        }
+    }
+}
+
 test "cooler contract: a turn restored from the SSD tier beside a decoding request says what it says restored alone; where the restore reads in units the request decodes between them, the byte budget leaves its entry, and a turn cancelled between two leaves the tier as it was" {
     try eachArch(struct {
         fn run(comptime C: type, dir: []const u8, ids: []const u32) !void {
@@ -1049,6 +1062,8 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
             defer reply.deinit(a);
             var want: [2]std.ArrayList(u32) = .{ .empty, .empty };
             defer for (&want) |*w| w.deinit(a);
+            var want_cold: std.ArrayList(u32) = .empty;
+            defer want_cold.deinit(a);
             // What each of the two takes from the tier or from a point the tier holds in RAM.
             var reused: [2]u32 = .{ 0, 0 };
             {
@@ -1065,6 +1080,12 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                     w.* = try solo.request(next.items, 12, &f);
                     r.* = solo.reused;
                     try testing.expect(r.* > 0);
+                }
+                if (solo.entry.prefix_cache.?.disk.?.points_hold_state) {
+                    solo.releaseParked();
+                    solo.entry.prefix_cache.?.clearDisk();
+                    want_cold = try solo.request(next.items, 12, &f);
+                    try testing.expectEqual(@as(u32, 0), solo.reused);
                 }
             }
 
@@ -1084,7 +1105,7 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
             }
             var loop: scheduler.LoopState = .{};
             defer loop.active.deinit(sch.allocator);
-            var slots: [4]?*scheduler.Slot = @splat(null);
+            var slots: [6]?*scheduler.Slot = @splat(null);
             defer {
                 scheduler.endPrefilling(sch);
                 for (slots) |s| if (s) |x| sch.complete(x);
@@ -1095,9 +1116,12 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
             var units: usize = 0;
             var between: usize = 0;
             errdefer std.debug.print("cooler contract: after {d} passes, {d} with the restore pending and {d} of them a tick of the other request\n", .{ passes, units, between });
-            for (0..2) |arm| {
+            for (0..3) |arm| {
+                const stepped = hc.disk.?.points_hold_state;
+                if (arm == 2 and !stepped) break;
                 passes = 0;
                 sv.releaseParked();
+                if (arm == 2) @import("kv_disk_fs.zig").testClearVerified(&hc.disk.?.fs);
                 const beside = try sch.submit(.{ .model = sv.entry, .prompt_ids = &other, .sampling = .{ .temperature = 0.0 }, .eos_token_ids = &.{}, .max_tokens = 200 });
                 slots[2 * arm] = beside;
                 try testing.expectEqual(@as(usize, 1), scheduler.admitPending(sch));
@@ -1112,11 +1136,13 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                 units = 0;
                 between = 0;
                 var cancelled = false;
+                var rotted = false;
+                var rot_id: ?u64 = null;
                 while ((turn.prefill != null or turn.state == .pending_prefill) and turn.error_code == null and passes < 8192) : (passes += 1) {
                     const pending = hc.pending_restore != null;
                     const said = beside.completion_tokens;
                     // The byte budget falls under what the tier holds while the restore reads: its entry stays.
-                    if (pending and units == 0) {
+                    if (arm < 2 and pending and units == 0) {
                         const d = &hc.disk.?;
                         const cap = d.max_bytes;
                         d.max_bytes = 1;
@@ -1128,6 +1154,16 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                         turn.cancelled.store(true, .release);
                         cancelled = true;
                     }
+                    // The third arm rots a tensor block mid-restore: stepRestore fails, poisons the entry, and falls back cold.
+                    if (arm == 2 and pending and !rotted) {
+                        const d = &hc.disk.?;
+                        const key = d.restoring.?;
+                        rot_id = key.id;
+                        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+                        const rpath = try std.fmt.bufPrint(&pbuf, "{s}/e{d}/s{d:0>7}.safetensors", .{ d.root, key.id, key.pos });
+                        try @import("kv_disk_fs.zig").testFlipLastTensorByte(&d.fs, rpath);
+                        rotted = true;
+                    }
                     const asks = @import("tensor/core.zig").stats().asks;
                     _ = scheduler.loopUnit(sch, &loop);
                     if (!pending) continue;
@@ -1137,12 +1173,20 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                     if (beside.completion_tokens > said) between += 1;
                 }
                 // The tier's state points are read in place, in units; any other restore is one unit.
-                const stepped = hc.disk.?.points_hold_state;
                 try testing.expectEqual(stepped, units > 0);
                 try testing.expect(hc.pending_restore == null);
+                try testing.expect(hc.disk.?.restoring == null);
+                try expectModelsUnbound(ld.xfm);
                 const left = arm == 1 and stepped;
                 if (left) {
                     try testing.expect(turn.state == .finished and turn.legacy_gen == null);
+                } else if (arm == 2) {
+                    try testing.expect(rotted);
+                    try testing.expect(hc.disk.?.entryPoisoned(rot_id.?));
+                    while (turn.error_code == null and turn.joinsTick() and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
+                    try testing.expect(turn.error_code == null and !turn.joinsTick());
+                    try testing.expectEqual(@as(u32, 0), turn.cached_tokens);
+                    try testing.expectEqualSlices(u32, want_cold.items, turn.legacy_gen.?.generated_ids.items);
                 } else {
                     if (stepped) try testing.expect(between >= 2);
                     while (turn.error_code == null and turn.joinsTick() and passes < 8192) : (passes += 1) _ = scheduler.loopUnit(sch, &loop);
@@ -1160,6 +1204,11 @@ test "cooler contract: a turn restored from the SSD tier beside a decoding reque
                 sch.cleanup_queue.clearRetainingCapacity();
                 hc.flushPendingDisk(arch_handle.trunk(sv.entry.handle.?).s);
                 hc.disk.?.drainWriter();
+                if (arm == 2) {
+                    try testing.expect(hc.pending_restore == null);
+                    try testing.expect(hc.disk.?.restoring == null);
+                    try expectModelsUnbound(ld.xfm);
+                }
                 if (!left) continue;
                 // The turn again: the tier and the model are as the restore that was left found them.
                 sv.releaseParked();

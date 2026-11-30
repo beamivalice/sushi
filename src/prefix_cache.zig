@@ -906,6 +906,10 @@ pub const HotPrefixCache = struct {
         self.pending_restore = null;
         // As the lookup that planned it left the record: other requests' commits ran since.
         self.setLastRestored(.{});
+        defer if (self.disk) |*d| if (d.budget_deferred) {
+            d.budget_deferred = false;
+            d.enforceBudget();
+        };
         const res = p.finish(p.ctx, failed) orelse return null;
         target_moe_seq_offset.* = res.matched;
         return res;
