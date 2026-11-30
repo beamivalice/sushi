@@ -4700,7 +4700,7 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     try sch.pending.append(a, &s0);
     try sch.pending.append(a, &s1);
     try sch.decoding.append(a, &s2);
-    sampleGauges(.{ .metrics = &m, .scheduler = &sch });
+    try std.testing.expect(sampleGauges(.{ .metrics = &m, .scheduler = &sch }, false));
     const p1 = m.loadPhases();
     try std.testing.expectEqual(@as(u64, 1), p1.running());
     try std.testing.expectEqual(@as(u64, 2), p1.pending);
@@ -4708,7 +4708,7 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
 
     // All requests waiting in pending => 0 running, 2 waiting.
     sch.decoding.clearRetainingCapacity();
-    sampleGauges(.{ .metrics = &m, .scheduler = &sch });
+    try std.testing.expect(sampleGauges(.{ .metrics = &m, .scheduler = &sch }, false));
     const p2 = m.loadPhases();
     try std.testing.expectEqual(@as(u64, 0), p2.running());
     try std.testing.expectEqual(@as(u64, 2), p2.pending);
