@@ -1,0 +1,579 @@
+//! Shared server-tier streaming pump driving scheduler token delivery, stop gates, idle/progress keepalives,
+//! client-disconnect cancellation, and two-phase `ReplyStream` teardown (`drainTail` BEFORE `finalize*`).
+const std = @import("std");
+const tokenizer_mod = @import("tokenizer.zig");
+const Tokenizer = tokenizer_mod.Tokenizer;
+const think_tags = @import("think_tags.zig");
+const stop_seq_mod = @import("stop_sequences.zig");
+const scheduler_mod = @import("scheduler.zig");
+const slot_admission = @import("slot_admission.zig");
+const server_state = @import("server_state.zig");
+const http_conn = @import("http_conn.zig");
+const Conn = http_conn.Conn;
+const generation_stream = @import("generation_stream.zig");
+const StreamingTokenStream = generation_stream.StreamingTokenStream;
+const reply_stream = @import("reply_stream.zig");
+const ReplyStream = reply_stream.ReplyStream;
+
+pub const Submitted = struct {
+    slot: *scheduler_mod.Slot,
+    ts: StreamingTokenStream,
+
+    pub fn deinit(self: *Submitted, allocator: std.mem.Allocator, sch: *scheduler_mod.Scheduler) void {
+        self.ts.deinit(allocator);
+        sch.complete(self.slot);
+    }
+};
+
+/// Submit a streaming slot with `.may_continue` enabled when a `ThoughtResume` is present and server continuation is on,
+/// and arm the token stream's thought continuation handle.
+pub fn submitStreamSlot(
+    sch: *scheduler_mod.Scheduler,
+    tok: *const Tokenizer,
+    params_in: scheduler_mod.SubmitParams,
+    stream_mode: generation_stream.StreamMode,
+    eos_token_ids: []const u32,
+    thought: ?*const generation_stream.ThoughtResume,
+) !Submitted {
+    var params = params_in;
+    params.may_continue = thought != null and server_state.continueAfterThought();
+    const slot = try sch.submit(params);
+    var ts = StreamingTokenStream.initFromSlot(slot, stream_mode, eos_token_ids);
+    ts.armThought(sch, tok, thought, params);
+    return .{ .slot = slot, .ts = ts };
+}
+
+pub const PumpConfig = struct {
+    request_id: u64,
+    tok: *const Tokenizer,
+    sch: *scheduler_mod.Scheduler,
+    keepalive_style: generation_stream.KeepaliveStyle = .sse_comment,
+    capture_token_ids: bool = false,
+};
+
+pub const PumpResult = struct {
+    client_gone: bool = false,
+    stopped: bool = false,
+    stop_matched: ?[]const u8 = null,
+    generated_ids: std.ArrayList(u32) = .empty,
+    finish_reason: []const u8,
+    finish_details: ?[]const u8,
+    prompt_tokens: u32,
+    cached_tokens: u32,
+    completion_tokens: u32,
+    prefill_ns: u64,
+    decode_ns: u64,
+
+    pub fn deinit(self: *PumpResult, allocator: std.mem.Allocator) void {
+        self.generated_ids.deinit(allocator);
+    }
+};
+
+/// Run the shared streaming pump loop over `ts` and `rs`, forwarding surface events to `sink`, flushing `drainTail`
+/// before `finalize*`, and never caching `ts.slot` across `nextOrIdle` (`resumeThought` may replace it in place).
+pub fn run(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    ts: *StreamingTokenStream,
+    rs: *ReplyStream,
+    cfg: PumpConfig,
+    sink: anytype,
+) !PumpResult {
+    const SinkT = @TypeOf(sink.*);
+    const has_idle_progress = comptime @hasDecl(SinkT, "onIdleProgress");
+    const has_token_progress = comptime @hasDecl(SinkT, "onTokenProgress");
+
+    var stop_gate = stop_seq_mod.Gate{ .stops = rs.cfg.stop_sequences };
+    defer stop_gate.deinit(allocator);
+    var reply_dec: think_tags.ReplyDecoder = .{ .reading = rs.cfg.reading };
+    var stopped = false;
+    var tail_flush = false;
+    var reply_over = false;
+    var client_gone = false;
+    var progress_final = false;
+    var generated_ids = std.ArrayList(u32).empty;
+    errdefer generated_ids.deinit(allocator);
+
+    while (true) {
+        const arms_wait = rs.armsWait();
+        if (reply_over or (stopped and !arms_wait)) break;
+        if (stopped) reply_over = true;
+        const token_id: u32 = if (reply_over) 0 else switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
+            .token => |t| got: {
+                if (cfg.capture_token_ids) try generated_ids.append(allocator, t);
+                break :got t;
+            },
+            .done => if (stop_gate.hasHeld() or reply_dec.hasHeld()) flush: {
+                tail_flush = true;
+                break :flush 0;
+            } else if (arms_wait) flush: {
+                reply_over = true;
+                break :flush 0;
+            } else break,
+            .idle => {
+                if (stream.peerClosed()) {
+                    generation_stream.logClientCancel("client disconnected while waiting for tokens", cfg.request_id);
+                    if (ts.slot) |s| s.cancel();
+                    client_gone = true;
+                    break;
+                }
+                if (has_idle_progress and !progress_final and ts.delivered == 0) {
+                    if (ts.slot) |s| {
+                        const sent = sink.onIdleProgress(s) catch {
+                            generation_stream.logClientCancel("progress write failed (client disconnected)", cfg.request_id);
+                            s.cancel();
+                            client_gone = true;
+                            break;
+                        };
+                        if (sent) continue;
+                    }
+                }
+                const queued = if (ts.slot) |s| slot_admission.queueWait(cfg.sch, s) else null;
+                generation_stream.sendStreamIdle(stream, queued) catch {
+                    generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
+                    if (ts.slot) |s| s.cancel();
+                    client_gone = true;
+                    break;
+                };
+                continue;
+            },
+        };
+        if (has_token_progress and !progress_final) {
+            progress_final = true;
+            if (ts.slot) |s| {
+                sink.onTokenProgress(s) catch {
+                    generation_stream.logClientCancel("progress write failed (client disconnected)", cfg.request_id);
+                    s.cancel();
+                    client_gone = true;
+                    break;
+                };
+            }
+        }
+        if (stream.peerClosed()) {
+            if (ts.slot) |s| s.cancel();
+            client_gone = true;
+            break;
+        }
+        const token_text = if (reply_over)
+            try allocator.alloc(u8, 0)
+        else if (tail_flush)
+            try stop_gate.finishWith(allocator, reply_dec.flush())
+        else blk: {
+            const raw_decoded = try reply_dec.decode(allocator, cfg.tok, token_id);
+            defer allocator.free(raw_decoded);
+            const span = if (ts.slot) |s| s.constraintPayloadStart() else null;
+            rs.noteToken(raw_decoded.len, span);
+            break :blk try stop_gate.push(allocator, raw_decoded);
+        };
+        defer allocator.free(token_text);
+
+        stopped = stop_gate.matched != null;
+        if (stopped) {
+            if (ts.slot) |s| s.stop_hit.store(true, .release);
+        }
+        if (token_text.len == 0 and !reply_over) continue;
+
+        const evs = try rs.pushChunk(allocator, cfg.tok, token_text, reply_over);
+        if (evs.len > 0) try sink.emitEvents(evs);
+
+        if (stream.ws_mode == null and rs.gated_stream and stream.keepaliveDue()) {
+            const beat_evs = try rs.onKeepalive(allocator, stream.io, cfg.tok);
+            if (beat_evs.len > 0) {
+                sink.emitEvents(beat_evs) catch {
+                    generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
+                    if (ts.slot) |s| s.cancel();
+                    client_gone = true;
+                    break;
+                };
+                continue;
+            }
+        }
+        generation_stream.beatStreamKeepalive(stream, cfg.keepalive_style) catch {
+            generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
+            if (ts.slot) |s| s.cancel();
+            client_gone = true;
+            break;
+        };
+    }
+
+    if (!client_gone) {
+        const tail_evs = try rs.drainTail(allocator, cfg.tok);
+        if (tail_evs.len > 0) try sink.emitEvents(tail_evs);
+    }
+
+    if (stopped) ts.finalizeStopped(cfg.sch) else ts.finalize(cfg.sch);
+    const finish_reason: []const u8 = if (client_gone) "client_disconnect" else if (stopped) "stop" else ts.finish_reason;
+
+    return .{
+        .client_gone = client_gone,
+        .stopped = stopped,
+        .stop_matched = stop_gate.matched,
+        .generated_ids = generated_ids,
+        .finish_reason = finish_reason,
+        .finish_details = ts.finish_details,
+        .prompt_tokens = ts.prompt_tokens,
+        .cached_tokens = ts.cached_tokens,
+        .completion_tokens = ts.completion_tokens,
+        .prefill_ns = ts.prefill_ns,
+        .decode_ns = ts.decode_ns,
+    };
+}
+
+const testing = std.testing;
+const model_mod = @import("model.zig");
+const model_registry_mod = @import("model_registry.zig");
+const chat_mod = @import("chat.zig");
+
+test "submitStreamSlot sets may_continue only when thought and continueAfterThought are active" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const prompt = [_]u32{'a'};
+    const eos = [_]u32{tok.specialTokenId("<|im_end|>").?};
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = false,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    const saved_cont = server_state.continueAfterThought();
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const base_params: scheduler_mod.SubmitParams = .{
+        .model = &lm,
+        .prompt_ids = &prompt,
+        .sampling = .{},
+        .eos_token_ids = &eos,
+        .max_tokens = 8,
+    };
+
+    server_state.setContinueAfterThought(true);
+    {
+        var sub = try submitStreamSlot(&sch, &tok, base_params, .regular, &eos, &thought);
+        defer sub.deinit(a, &sch);
+        try testing.expect(sub.slot.may_continue);
+        try testing.expect(sub.ts.thought != null);
+    }
+    {
+        var sub = try submitStreamSlot(&sch, &tok, base_params, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        try testing.expect(!sub.slot.may_continue);
+        try testing.expect(sub.ts.thought == null);
+    }
+    server_state.setContinueAfterThought(false);
+    {
+        var sub = try submitStreamSlot(&sch, &tok, base_params, .regular, &eos, &thought);
+        defer sub.deinit(a, &sch);
+        try testing.expect(!sub.slot.may_continue);
+    }
+}
+
+test "StreamPump.run handles null ts.slot, stop sequence truncation, and client disconnect cancellation" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos = [_]u32{tok.specialTokenId("<|im_end|>").?};
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const Sink = struct {
+        a: std.mem.Allocator,
+        content: std.ArrayList(u8) = .empty,
+        reasoning: std.ArrayList(u8) = .empty,
+        fn emitEvents(self: *@This(), evs: []const reply_stream.Event) !void {
+            for (evs) |ev| switch (ev) {
+                .reasoning_delta => |d| try self.reasoning.appendSlice(self.a, d),
+                .content_delta => |d| try self.content.appendSlice(self.a, d),
+                else => {},
+            };
+        }
+    };
+
+    // Case 1: ts.slot == null driven from pending_buf.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        var ts = StreamingTokenStream{ .mode = .regular, .eos_token_ids = &.{} };
+        defer ts.deinit(a);
+        try ts.pending_buf.appendSlice(a, &.{ 'h', 'i', '!' });
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = Sink{ .a = a };
+        defer sink.content.deinit(a);
+        defer sink.reasoning.deinit(a);
+        var pr = try run(a, &conn, &ts, &rs, .{ .request_id = 1, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(a);
+        try testing.expect(!pr.client_gone);
+        try testing.expect(!pr.stopped);
+        try testing.expectEqualStrings("hi!", sink.content.items);
+    }
+
+    // Case 2: stop sequence fires, marks slot.stop_hit, and sets completion_tokens = delivered.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer {
+            _ = std.c.close(sv[0]);
+            _ = std.c.close(sv[1]);
+        }
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 16 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        sub.slot.completion_tokens = 99;
+        for ("alphaSTOPbeta") |ch| sub.slot.pushToken(ch);
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false, .stop_sequences = &.{"STOP"} });
+        defer rs.deinit(a);
+        var sink = Sink{ .a = a };
+        defer sink.content.deinit(a);
+        defer sink.reasoning.deinit(a);
+        var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 2, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(a);
+        try testing.expect(pr.stopped);
+        try testing.expectEqualStrings("STOP", pr.stop_matched.?);
+        try testing.expect(sub.slot.stop_hit.load(.acquire));
+        try testing.expectEqualStrings("alpha", sink.content.items);
+        try testing.expectEqualStrings("stop", pr.finish_reason);
+        try testing.expectEqual(sub.ts.delivered, pr.completion_tokens);
+    }
+
+    // Case 3: peer disconnect cancels slot and avoids drainTail.
+    {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[0]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        _ = std.c.close(sv[1]); // Peer closes after Conn init.
+        const prompt = [_]u32{'a'};
+        var sub = try submitStreamSlot(&sch, &tok, .{ .model = &lm, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &eos, .max_tokens = 16 }, .regular, &eos, null);
+        defer sub.deinit(a, &sch);
+        sub.slot.pushToken('x');
+        sub.slot.markFinished("stop");
+
+        var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+        defer rs.deinit(a);
+        var sink = Sink{ .a = a };
+        defer sink.content.deinit(a);
+        defer sink.reasoning.deinit(a);
+        var pr = try run(a, &conn, &sub.ts, &rs, .{ .request_id = 3, .tok = &tok, .sch = &sch }, &sink);
+        defer pr.deinit(a);
+        try testing.expect(pr.client_gone);
+        try testing.expect(sub.slot.cancelled.load(.acquire));
+        try testing.expectEqualStrings("client_disconnect", pr.finish_reason);
+    }
+}
+
+test "StreamPump.run dynamically follows ts.slot across thought continuation" {
+    const a = testing.allocator;
+    const generate_mod = @import("generate.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const eos = [_]u32{eos_id};
+    const think_open_id: u32 = 300;
+    const think_close_id: u32 = 301;
+    try tok.vocab.put("<think>", think_open_id);
+    try tok.id_to_token.put(think_open_id, "<think>");
+    try tok.vocab.put("</think>", think_close_id);
+    try tok.id_to_token.put(think_close_id, "</think>");
+
+    const tpl = "{% for m in messages %}{{ m.role }}:{% if m.reasoning_content %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% endfor %}";
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    try chat_cfg.compile();
+    defer chat_cfg.dropCompiled();
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.tokenize_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 4);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+
+    const saved_cont = server_state.continueAfterThought();
+    server_state.setContinueAfterThought(true);
+    defer server_state.setContinueAfterThought(saved_cont);
+
+    const user: chat_mod.Message = .{ .role = "user", .content = "hi" };
+    const head_prompt = try tok.encode(a, "user:hi");
+    defer a.free(head_prompt);
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{user},
+        .tools_json = null,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = false,
+        .allow_parallel = false,
+        .tool_choice = .auto,
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer {
+        _ = std.c.close(sv[0]);
+        _ = std.c.close(sv[1]);
+    }
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+
+    var sub = try submitStreamSlot(&sch, &tok, .{
+        .model = &lm,
+        .prompt_ids = head_prompt,
+        .full_prompt = head_prompt,
+        .sampling = .{},
+        .eos_token_ids = &eos,
+        .max_tokens = 64,
+    }, .regular, &eos, &thought);
+    defer sub.deinit(a, &sch);
+    const first_slot = sub.slot;
+    var gen: generate_mod.Generator = undefined;
+    gen.stop_token = eos_id;
+    first_slot.legacy_gen = gen;
+    defer first_slot.legacy_gen = null;
+    for ([_]u32{ think_open_id, 'h', 'm', 'm', think_close_id }) |t| first_slot.pushToken(t);
+    first_slot.completion_tokens = 5;
+    first_slot.markFinished("stop");
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        first: *scheduler_mod.Slot,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            var second: ?*scheduler_mod.Slot = null;
+            while (second == null) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                for (self.sch.pending.items) |s| if (s != self.first) {
+                    second = s;
+                    break;
+                };
+                if (second == null) self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            self.sch.queue_mu.unlock(self.sch.io);
+            for ("42") |ch| second.?.pushToken(ch);
+            second.?.completion_tokens = 2;
+            second.?.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+    var driver = Driver{ .sch = &sch, .first = first_slot };
+    const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+
+    const Sink = struct {
+        a: std.mem.Allocator,
+        content: std.ArrayList(u8) = .empty,
+        reasoning: std.ArrayList(u8) = .empty,
+        fn emitEvents(self: *@This(), evs: []const reply_stream.Event) !void {
+            for (evs) |ev| switch (ev) {
+                .reasoning_delta => |d| try self.reasoning.appendSlice(self.a, d),
+                .content_delta => |d| try self.content.appendSlice(self.a, d),
+                else => {},
+            };
+        }
+    };
+    var sink = Sink{ .a = a };
+    defer sink.content.deinit(a);
+    defer sink.reasoning.deinit(a);
+
+    var rs = ReplyStream.init(.{ .reading = .text, .prompt_opened_think = false });
+    defer rs.deinit(a);
+    var pr = run(a, &conn, &sub.ts, &rs, .{ .request_id = 4, .tok = &tok, .sch = &sch }, &sink) catch |err| {
+        driver.shutdown();
+        th.join();
+        return err;
+    };
+    driver.shutdown();
+    th.join();
+    defer pr.deinit(a);
+
+    try testing.expect(sub.ts.slot != null and sub.ts.slot.? != first_slot);
+    try testing.expectEqualStrings("hmm", sink.reasoning.items);
+    try testing.expectEqualStrings("42", sink.content.items);
+}

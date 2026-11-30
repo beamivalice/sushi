@@ -2943,3 +2943,150 @@ test "storeResponse OOM in store.put and every earlier allocation frees once wit
     }
     try testing.expect(idx > 1 and idx < 64);
 }
+
+test "responses SSE characterization: created, reasoning, message, function_call, completed framing" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    _ = eos_id;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+    const call_open_id = tok.specialTokenId("<tool_call>").?;
+    const call_close_id = tok.specialTokenId("</tool_call>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}assistant\n",
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm: LoadedModel = undefined;
+    lm.id = "m";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.vision_encoder = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+    lm.hot_gauge = .{};
+    lm.disk_stats = .{};
+    lm.tokenize_cache = null;
+    lm.token_bytes = null;
+    lm.token_bytes_mutex = .init;
+    lm.reasoning_markers = .empty;
+    lm.reserved_tokens = std.atomic.Value(u64).init(0);
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        sch.deinitCleanupQueueForTest();
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const call_json = "{\"name\":\"get_time\",\"arguments\":{}}";
+    var seq_tokens = std.ArrayList(u32).empty;
+    defer seq_tokens.deinit(a);
+    try seq_tokens.appendSlice(a, &.{ open_id, 'r', close_id, 'h', 'i', '.', call_open_id });
+    for (call_json) |b| try seq_tokens.append(a, b);
+    try seq_tokens.append(a, call_close_id);
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        tokens: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 18;
+            slot.cached_tokens = 2;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+    var driver = Driver{ .sch = &sch, .tokens = seq_tokens.items };
+    const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    const req_body =
+        \\{"model":"m","input":"hi","stream":true,"store":false,"tools":[{"type":"function","name":"get_time","parameters":{"type":"object"}}]}
+    ;
+    handleResponses(a, &conn, req_body, &lm, .{}) catch |err| {
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        t.join();
+        return err;
+    };
+    driver.shutdown();
+    _ = std.c.close(sv[0]);
+    t.join();
+
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+    const raw = wire_buf.items;
+    errdefer std.debug.print("responses wire:\n{s}\n", .{raw});
+
+    try testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+    const created = std.mem.indexOf(u8, raw, "event: response.created\n").?;
+    const in_prog = std.mem.indexOf(u8, raw, "event: response.in_progress\n").?;
+    const rs = std.mem.indexOf(u8, raw, "\"type\":\"reasoning\"").?;
+    const msg = std.mem.indexOf(u8, raw, "\"type\":\"message\"").?;
+    const fc = std.mem.indexOf(u8, raw, "\"type\":\"function_call\",\"id\":").?;
+    const fc_delta = std.mem.indexOf(u8, raw, "event: response.function_call_arguments.delta\n").?;
+    const completed = std.mem.indexOf(u8, raw, "event: response.completed\n").?;
+    try testing.expect(created < in_prog and in_prog < rs and rs < msg and msg < fc and fc < fc_delta and fc_delta < completed);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"name\":\"get_time\"") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"text\":\"hi.\"") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"text\":\"r\"") != null);
+
+    var expected_seq: i64 = 0;
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
+        const p = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+        defer p.deinit();
+        if (p.value.object.get("sequence_number")) |sn| {
+            try testing.expectEqual(expected_seq, sn.integer);
+            expected_seq += 1;
+        }
+    }
+    try testing.expect(expected_seq > 5);
+}

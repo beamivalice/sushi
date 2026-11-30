@@ -102,6 +102,28 @@ pub fn soleThought(allocator: std.mem.Allocator, text: []const u8, ask: Ask) !?[
     return try allocator.dupe(u8, thought);
 }
 
+/// Framing is by byte COUNT, never a delimiter: both payloads are arbitrary bytes
+/// and any sentinel can occur inside them. libc `write(2)` like log.zig's sink
+/// (callers here carry no `Io`); O_APPEND keeps conn threads from interleaving.
+pub fn appendRawToolDump(path: []const u8, tools_json: ?[]const u8, text: []const u8) void {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (path.len == 0 or path.len >= path_buf.len) return;
+    @memcpy(path_buf[0..path.len], path);
+    path_buf[path.len] = 0;
+    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+
+    const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+
+    const tools = tools_json orelse "";
+    var hdr: [96]u8 = undefined;
+    const h = std.fmt.bufPrint(&hdr, "\n===MLX_RAW_DUMP tools={d} raw={d}===\n", .{ tools.len, text.len }) catch return;
+    _ = std.c.write(fd, h.ptr, h.len);
+    if (tools.len > 0) _ = std.c.write(fd, tools.ptr, tools.len);
+    if (text.len > 0) _ = std.c.write(fd, text.ptr, text.len);
+}
+
 /// How the text came to be.
 pub const Origin = struct {
     /// How the text spells its think tags (`think_tags.readingOf`).

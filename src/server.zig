@@ -742,27 +742,7 @@ fn thoughtFinishDetails(d: []const u8) ?[]const u8 {
 /// request body never re-parses, and a harvester silently pairs a model output
 /// with some EARLIER request's schema), and concurrent requests interleave.
 ///
-/// Framing is by byte COUNT, never a delimiter: both payloads are arbitrary bytes
-/// and any sentinel can occur inside them. libc `write(2)` like log.zig's sink
-/// (callers here carry no `Io`); O_APPEND keeps conn threads from interleaving.
-pub fn appendRawToolDump(path: []const u8, tools_json: ?[]const u8, text: []const u8) void {
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    if (path.len == 0 or path.len >= path_buf.len) return;
-    @memcpy(path_buf[0..path.len], path);
-    path_buf[path.len] = 0;
-    const path_z: [*:0]const u8 = @ptrCast(&path_buf);
-
-    const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644));
-    if (fd < 0) return;
-    defer _ = std.c.close(fd);
-
-    const tools = tools_json orelse "";
-    var hdr: [96]u8 = undefined;
-    const h = std.fmt.bufPrint(&hdr, "\n===MLX_RAW_DUMP tools={d} raw={d}===\n", .{ tools.len, text.len }) catch return;
-    _ = std.c.write(fd, h.ptr, h.len);
-    if (tools.len > 0) _ = std.c.write(fd, tools.ptr, tools.len);
-    if (text.len > 0) _ = std.c.write(fd, text.ptr, text.len);
-}
+pub const appendRawToolDump = reply_mod.appendRawToolDump;
 
 /// Installs the load gate and says why the launch folder cannot load, or null: a `--model` folder the gate refuses ends
 /// the boot, as a failed startup load does.
@@ -2962,48 +2942,8 @@ pub fn handleChatCompletions(
     }
 }
 
-pub const BudgetedReasoning = struct {
-    text: []const u8,
-    owned: bool,
-    truncated: bool = false,
-    total_tokens: usize = 0,
-};
-
-pub fn reasoningWithinBudget(allocator: std.mem.Allocator, tok: *const Tokenizer, reasoning: []const u8, budget: i32) !BudgetedReasoning {
-    if (budget < 0) return .{ .text = reasoning, .owned = false };
-    const bare = try think_tags.withoutLead(allocator, reasoning);
-    const clean = bare orelse reasoning;
-    const ids = tok.encode(allocator, clean) catch |err| {
-        if (bare) |b| allocator.free(b);
-        return err;
-    };
-    defer allocator.free(ids);
-    const n: usize = @intCast(budget);
-    if (ids.len <= n) {
-        return if (bare) |b|
-            .{ .text = b, .owned = true, .truncated = false, .total_tokens = ids.len }
-        else
-            .{ .text = reasoning, .owned = false, .truncated = false, .total_tokens = ids.len };
-    }
-    if (bare) |b| allocator.free(b);
-    const cut = try tok.decode(allocator, ids[0..n]);
-    const whole = wholeCharsLen(cut);
-    if (whole == cut.len) return .{ .text = cut, .owned = true, .truncated = true, .total_tokens = ids.len };
-    defer allocator.free(cut);
-    return .{ .text = try allocator.dupe(u8, cut[0..whole]), .owned = true, .truncated = true, .total_tokens = ids.len };
-}
-
-/// The length of `text` without a trailing character a token cut left half-written.
-fn wholeCharsLen(text: []const u8) usize {
-    var i = text.len;
-    while (i > text.len -| 3) {
-        i -= 1;
-        if (text[i] & 0xC0 == 0x80) continue;
-        const want = std.unicode.utf8ByteSequenceLength(text[i]) catch return text.len;
-        return if (i + want > text.len) i else text.len;
-    }
-    return text.len;
-}
+pub const BudgetedReasoning = think_tags.BudgetedReasoning;
+pub const reasoningWithinBudget = think_tags.reasoningWithinBudget;
 
 /// Will this request build the MTP head's cache? The admission bill prices the head's KV, state and QSA ring
 /// only then: a request a DFlash2 drafter serves never allocates them.
@@ -3821,30 +3761,6 @@ test "defaultEnableMtp: a served MoE pack with its head loaded defaults ON; stre
     try t.expect(model_mod.isServedArch("qwen4_exp") and model_mod.isServedArch("mimo_v2"));
 }
 
-test "reasoningWithinBudget cuts a thought at the budget and keeps a shorter one whole" {
-    const a = std.testing.allocator;
-    var tok = Tokenizer.initEmpty(a);
-    defer tok.vocab.deinit();
-    defer tok.id_to_token.deinit();
-    defer tok.merge_ranks.deinit();
-    defer tok.special_tokens.deinit();
-    defer tok.unicode_to_byte.deinit();
-    try tok.special_tokens.put("aa", 1);
-    try tok.special_tokens.put("bb", 2);
-    try tok.special_tokens.put("cc", 3);
-    try tok.id_to_token.put(1, "aa");
-    try tok.id_to_token.put(2, "bb");
-    try tok.id_to_token.put(3, "cc");
-    const thought = "aabbcc";
-    const under = try reasoningWithinBudget(a, &tok, thought, 3);
-    defer if (under.owned) a.free(under.text);
-    try std.testing.expect(!under.owned);
-    try std.testing.expectEqualStrings(thought, under.text);
-    const over = try reasoningWithinBudget(a, &tok, thought, 2);
-    defer if (over.owned) a.free(over.text);
-    try std.testing.expectEqualStrings("aabb", over.text);
-}
-
 test "a budget-closed thought commits the separator its template writes before an answer" {
     const a = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -3894,49 +3810,6 @@ test "a reasoning budget closes a thought with the :opensource closer token the 
     defer a.free(early);
     try std.testing.expectEqualSlices(u32, early, forced[0..early.len]);
     try std.testing.expectEqualSlices(u32, &.{closer_id}, forced[early.len..]);
-}
-
-test "reasoningWithinBudget never cuts inside a character" {
-    const a = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{});
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const thought = "a\u{e9}\u{4e2d}\u{1F600}b";
-    const ids = try tok.encode(a, thought);
-    defer a.free(ids);
-    for (0..ids.len) |n| {
-        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
-        defer if (cut.owned) a.free(cut.text);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
-        try std.testing.expect(std.mem.startsWith(u8, thought, cut.text));
-    }
-}
-
-test "reasoningWithinBudget strips structural tag leads before encoding and never splits them" {
-    const a = std.testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
-    var arena_state = std.heap.ArenaAllocator.init(a);
-    defer arena_state.deinit();
-    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
-    defer tokenizer_mod.deinitTestTokenizer(&tok);
-    const bare = "ab<tool_call>cd";
-    const thought = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>cd" });
-    defer a.free(thought);
-    const bare_ids = try tok.encode(a, bare);
-    defer a.free(bare_ids);
-    try std.testing.expectEqual(@as(usize, 5), bare_ids.len);
-    const full = try reasoningWithinBudget(a, &tok, thought, @intCast(bare_ids.len));
-    defer if (full.owned) a.free(full.text);
-    try std.testing.expectEqualStrings(bare, full.text);
-    for (0..bare_ids.len + 1) |n| {
-        const cut = try reasoningWithinBudget(a, &tok, thought, @intCast(n));
-        defer if (cut.owned) a.free(cut.text);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(cut.text));
-        try std.testing.expect(std.mem.indexOf(u8, cut.text, lead) == null);
-        try std.testing.expect(std.mem.indexOf(u8, cut.text, "\u{fffd}") == null);
-        try std.testing.expect(std.mem.startsWith(u8, bare, cut.text));
-    }
 }
 
 test "the out-of-memory 503 names the cap's flag and never blames concurrency" {
