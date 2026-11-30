@@ -32,6 +32,11 @@ fn launch(sc: *Scope, def: *Def, inputs: []const A, outs: []const OutSpec, grid:
     try keepAll(sc, result);
 }
 
+fn launchCounted(sc: *Scope, def: *Def, inputs: []const A, outs: []const OutSpec, grid: Grid, tg: Grid, ints: []const Tmpl, dts: []const TDtype, result: []A) !void {
+    try metal_def.launchCounted(sc.s, def, inputs, outs, grid, tg, ints, dts, result);
+    try keepAll(sc, result);
+}
+
 fn f32Const(sc: *Scope, vals: []const f32) !A {
     return sc.floats(vals, &.{ci(vals.len)});
 }
@@ -2513,7 +2518,10 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
     const tile_k: usize = 16;
     if (D == 0 or D % (nsg * 32) != 0 or D > 512 or H == 0 or H % hb != 0) return error.TensorShape;
     if (ride) |r| if (r.hc == 0 or r.hc > 5 or r.iters == 0) return error.TensorShape;
-    const grid: Grid = .{ (H / hb + @intFromBool(ride != null)) * nsg * 32, L, splits };
+    const head_blocks = H / hb;
+    // Keep at least ~32 active NAX threadgroups when splitting narrow-head TP slices (`splits > 1`).
+    const eff_splits: usize = if (splits > 1) @max(splits, @min(@as(usize, 16), (@as(usize, 32) + head_blocks - 1) / head_blocks)) else splits;
+    const grid: Grid = .{ (head_blocks + @intFromBool(ride != null)) * nsg * 32, L, eff_splits };
     const tg: Grid = .{ nsg * 32, 1, 1 };
     const common = [_]Tmpl{ .{ .name = "D", .v = ci(D) }, .{ .name = "HB", .v = ci(hb) }, .{ .name = "NSG", .v = ci(nsg) }, .{ .name = "KT", .v = ci(tile_k) } };
     const pack_tm = [_]Tmpl{ .{ .name = "G", .v = ci(a.pack_group) }, .{ .name = "MODE", .v = qat_mod.packMode(a.pack_mode) } };
@@ -2524,7 +2532,7 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
         .{ .shape = &.{ ci(L), ci(hc) }, .dt = .float32 },
         .{ .shape = &.{ ci(L), ci(hc), ci(hc) }, .dt = .float32 },
     };
-    if (splits == 1) {
+    if (eff_splits == 1) {
         const tm = common ++ [_]Tmpl{ .{ .name = "RD", .v = ci(a.rd) }, .{ .name = "QAT", .v = @intFromBool(a.qat_fp8) }, .{ .name = "OG", .v = ci(og) } };
         const dts: []const TDtype = &.{ .{ .name = "T", .dt = kt }, .{ .name = "OT", .dt = a.out_dt } };
         const out = [_]OutSpec{.{ .shape = out_shape, .dt = a.out_dt }};
@@ -2541,9 +2549,9 @@ fn attnDecodeNaxSplit(sc: *Scope, a: DecodeArgs, splits: usize, L: usize, H: usi
         return o[0];
     }
     const part_outs = [_]OutSpec{
-        .{ .shape = &.{ ci(L), ci(H), ci(splits), ci(D) }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), ci(H), ci(splits) }, .dt = .float32 },
-        .{ .shape = &.{ ci(L), ci(H), ci(splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits), ci(D) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
+        .{ .shape = &.{ ci(L), ci(H), ci(eff_splits) }, .dt = .float32 },
     };
     var parts: [6]A = undefined;
     if (packed_comp) {
@@ -3391,6 +3399,171 @@ pub fn markovStepWith(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
     return .{ .row = o[0], .pick = pick[0], .conf = o[3] };
 }
 
+/// Local `(max_val_f32_bits, global_idx)` packed as `[L, 2]` uint32 (`8 B/row`) over a vocab-sharded logits slice.
+pub const LOCAL_ARGMAX_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    \\const int l = threadgroup_position_in_grid.y;
+    \\const int V = logits_shape[1];
+    \\const device float* xr = logits + size_t(l) * size_t(V);
+    \\float bv = -INFINITY; int bi = 0x7fffffff;
+    \\for (int i = int(tid); i < V; i += TG) {
+    \\  const float v = xr[i];
+    \\  if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    \\}
+    \\for (ushort off = 16; off > 0; off >>= 1) {
+    \\  const float ov = metal::simd_shuffle_down(bv, off);
+    \\  const int oi = metal::simd_shuffle_down(bi, off);
+    \\  if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    \\}
+    \\threadgroup float tv[TG / 32];
+    \\threadgroup int ti[TG / 32];
+    \\if (lane == 0u) { tv[sg] = bv; ti[sg] = bi; }
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane == 0u) {
+    \\  float fv = tv[0]; int fi = ti[0];
+    \\  for (int g = 1; g < TG / 32; ++g) if (tv[g] > fv || (tv[g] == fv && ti[g] < fi)) { fv = tv[g]; fi = ti[g]; }
+    \\  out[l * 2 + 0] = as_type<uint>(fv);
+    \\  out[l * 2 + 1] = uint(fi) + v_off[0];
+    \\}
+;
+
+pub const MARKOV_PACK_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    \\const int n = part_val_shape[0];
+    \\float bv = -INFINITY; int bi = 0x7fffffff;
+    \\for (int i = int(tid); i < n; i += 256) {
+    \\  const float v = part_val[i];
+    \\  const int idx = part_idx[i];
+    \\  if (v > bv || (v == bv && idx < bi)) { bv = v; bi = idx; }
+    \\}
+    \\for (ushort off = 16; off > 0; off >>= 1) {
+    \\  const float ov = metal::simd_shuffle_down(bv, off);
+    \\  const int oi = metal::simd_shuffle_down(bi, off);
+    \\  if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    \\}
+    \\threadgroup float sv[8]; threadgroup int si[8];
+    \\if (lane == 0u) { sv[sg] = bv; si[sg] = bi; }
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane == 0u) {
+    \\  float fv = sv[0]; int fi = si[0];
+    \\  for (int g = 1; g < 8; ++g) if (sv[g] > fv || (sv[g] == fv && si[g] < fi)) { fv = sv[g]; fi = si[g]; }
+    \\  out[0] = as_type<uint>(fv);
+    \\  out[1] = uint(fi) + v_off[0];
+    \\}
+;
+
+pub const MARKOV_GLOBAL_PICK_SOURCE =
+    \\const int n = gathered_shape[0];
+    \\float fv = -INFINITY; uint fi = 0xffffffffu;
+    \\for (int r = 0; r < n; ++r) {
+    \\  const float v = as_type<float>(gathered[r * 2 + 0]);
+    \\  const uint idx = gathered[r * 2 + 1];
+    \\  if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+    \\}
+    \\pick[0] = int(fi);
+;
+
+pub const STITCH_VOCAB_SOURCE =
+    \\const int idx = int(thread_position_in_grid.x), l = int(thread_position_in_grid.y);
+    \\const int total_u4 = HG * U4G;
+    \\if (idx >= total_u4) return;
+    \\const int L = gathered_shape[0] / SZ;
+    \\const int base_g = HG / SZ, extra = HG % SZ;
+    \\const int pad_g = base_g + (extra > 0 ? 1 : 0);
+    \\const int split_g = extra * (base_g + 1);
+    \\const int g = idx / U4G, u = idx % U4G;
+    \\const int rk = g < split_g ? g / (base_g + 1) : extra + (g - split_g) / base_g;
+    \\const int g_in_rk = g < split_g ? g % (base_g + 1) : (g - split_g) % base_g;
+    \\const device metal::uint4* src = (const device metal::uint4*)gathered;
+    \\device metal::uint4* dst = (device metal::uint4*)out;
+    \\dst[size_t(l) * total_u4 + idx] = src[(size_t(rk) * L + l) * (pad_g * U4G) + g_in_rk * U4G + u];
+;
+
+var local_argmax_def = Def{ .name = "dsv41_local_argmax", .ins = &.{ "logits", "v_off" }, .outs = &.{"out"}, .source = LOCAL_ARGMAX_SOURCE };
+var stitch_vocab_def = Def{ .name = "dsv41_stitch_vocab", .ins = &.{"gathered"}, .outs = &.{"out"}, .source = STITCH_VOCAB_SOURCE };
+var markov_pack_def = Def{ .name = "dsv41_markov_pack", .ins = &.{ "part_val", "part_idx", "v_off" }, .outs = &.{"out"}, .source = MARKOV_PACK_SOURCE };
+var markov_global_pick_def = Def{ .name = "dsv41_markov_global_pick", .ins = &.{"gathered"}, .outs = &.{"pick"}, .source = MARKOV_GLOBAL_PICK_SOURCE };
+
+/// Single-dispatch 128-bit `uint4` stitch of `[size * L, pad_vocab]` `all_gather` shards into `[L, head_grains * 128]`.
+pub fn stitchVocab(sc: *Scope, gathered: A, L: usize, head_grains: u32, size: u32) !A {
+    const dt = mlx.mlx_array_dtype(gathered);
+    const u4_per_grain: usize = switch (dt) {
+        .float32 => 32,
+        .bfloat16, .float16 => 16,
+        else => return error.Dsv41StitchDtype,
+    };
+    const total_u4 = @as(usize, head_grains) * u4_per_grain;
+    const tg: usize = 256;
+    const grid_x = (total_u4 + tg - 1) / tg * tg;
+    const src = try sc.contiguous(gathered);
+    var out: [1]A = undefined;
+    try launch(
+        sc,
+        &stitch_vocab_def,
+        &.{src},
+        &.{.{ .shape = &.{ ci(L), ci(@as(usize, head_grains) * 128) }, .dt = dt }},
+        .{ grid_x, L, 1 },
+        .{ tg, 1, 1 },
+        &.{ .{ .name = "HG", .v = ci(head_grains) }, .{ .name = "SZ", .v = ci(size) }, .{ .name = "U4G", .v = ci(u4_per_grain) } },
+        &.{.{ .name = "T", .dt = dt }},
+        &out,
+    );
+    return out[0];
+}
+
+/// Local `(max_val_f32_bits, global_idx)` packed as `[L, 2]` uint32 (`8 B/row`) over a vocab-sharded logits slice.
+pub fn localMaxIdx(sc: *Scope, logits: A, vocab_lo: u32) !A {
+    const L = dim(logits, 0);
+    const tg: usize = 512;
+    const off_i: i32 = @bitCast(vocab_lo);
+    var out: [1]A = undefined;
+    try launch(sc, &local_argmax_def, &.{ logits, try sc.astype(try sc.ints(&.{off_i}, &.{1}), .uint32) }, &.{.{ .shape = &.{ ci(L), 2 }, .dt = .uint32 }}, .{ tg, L, 1 }, .{ tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(tg) }}, &.{}, &out);
+    return out[0];
+}
+
+/// Reduces `all_gather`'d `[size * rows, 2]` uint32 pairs `(f32_bits, global_idx)` into `out_tokens[0..rows]`.
+pub fn reduceGatheredMax(gathered: []const u32, size: usize, rows: usize, out_tokens: []u32) void {
+    for (0..rows) |r| {
+        var best_v: f32 = -std.math.inf(f32);
+        var best_i: u32 = std.math.maxInt(u32);
+        for (0..size) |rk| {
+            const off = (rk * rows + r) * 2;
+            const v: f32 = @bitCast(gathered[off]);
+            const idx = gathered[off + 1];
+            if (v > best_v or (v == best_v and idx < best_i)) {
+                best_v = v;
+                best_i = idx;
+            }
+        }
+        out_tokens[r] = best_i;
+    }
+}
+
+pub const MarkovPacked = struct { packed_pair: A, conf: A };
+
+/// Sharded Markov step: computes local `(max_val_f32_bits, global_idx)` `[1, 2]` uint32 and `conf` `[1]` f32 without
+/// materializing `[1, local_vocab]`. Caller gathers `packed_pair` across ranks and calls `markovPickGlobal`.
+pub fn markovStepPack(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A, cw: A, k: usize, vocab_lo: u32) !MarkovPacked {
+    const tg: usize = 256;
+    const v = dim(logits, 1);
+    const groups = (v + tg - 1) / tg;
+    var o: [4]A = undefined;
+    try launch(sc, &markov_row_def, &.{ logits, head, embed, prev, hout, cw, try sc.ints(&.{ci(k)}, &.{1}) }, &.{
+        .{ .shape = &.{ 1, 1 }, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .float32 }, .{ .shape = &.{ci(groups)}, .dt = .int32 }, .{ .shape = &.{1}, .dt = .float32 },
+    }, .{ groups * tg, 1, 1 }, .{ tg, 1, 1 }, &.{ .{ .name = "R", .v = ci(dim(head, 1)) }, .{ .name = "TG", .v = ci(tg) }, .{ .name = "WRITE_ROW", .v = 0 } }, &.{ .{ .name = "T", .dt = mlx.mlx_array_dtype(head) }, .{ .name = "HT", .dt = mlx.mlx_array_dtype(hout) } }, &o);
+    const off_i: i32 = @bitCast(vocab_lo);
+    var packed_out: [1]A = undefined;
+    try launch(sc, &markov_pack_def, &.{ o[1], o[2], try sc.astype(try sc.ints(&.{off_i}, &.{1}), .uint32) }, &.{.{ .shape = &.{ 1, 2 }, .dt = .uint32 }}, .{ 256, 1, 1 }, .{ 256, 1, 1 }, &.{}, &.{}, &packed_out);
+    return .{ .packed_pair = packed_out[0], .conf = o[3] };
+}
+
+/// Reduces `[size, 2]` uint32 `(f32_bits, global_idx)` gathered across ranks to the winning `[1]` int32 token id.
+pub fn markovPickGlobal(sc: *Scope, gathered: A) !A {
+    var pick: [1]A = undefined;
+    try launch(sc, &markov_global_pick_def, &.{gathered}, &.{.{ .shape = &.{1}, .dt = .int32 }}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{}, &.{}, &pick);
+    return pick[0];
+}
+
 // ── hyper-connections ────────────────────────────────────────────────────
 
 /// The split of row `l` of `z` into the output arrays. Accepts either materialized mixes `[L, (2+HC)*HC]` or
@@ -3645,6 +3818,524 @@ pub fn hcSplitZ(sc: *Scope, z: A, hc: usize, iters: usize, eps: A) !HcSplit {
     const r = try hck.splitZ(sc.s, z, hc, iters, eps);
     try keepAll(sc, &.{ r.pre, r.post, r.comb });
     return r;
+}
+
+pub const SEG_FFN_IN_HEADER: [:0]const u8 =
+    \\inline void dsv41_seg_release() {
+    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\  threadgroup_barrier(metal::mem_flags::mem_device);
+    \\}
+    \\inline void dsv41_seg_acquire() {
+    \\  metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
+    \\}
+    \\#if __METAL_VERSION__ >= 320
+    \\inline uint dsv41_seg_read_u32(const device uint* p, uint i) {
+    \\  return ((const device coherent(device) uint*)p)[i];
+    \\}
+    \\inline void dsv41_seg_write_u32(device uint* p, uint i, uint v) {
+    \\  ((device coherent(device) uint*)p)[i] = v;
+    \\}
+    \\#else
+    \\inline uint dsv41_seg_read_u32(const device uint* p, uint i) {
+    \\  return atomic_load_explicit((device atomic_uint*)(p + i), metal::memory_order_relaxed);
+    \\}
+    \\inline void dsv41_seg_write_u32(device uint* p, uint i, uint v) {
+    \\  atomic_store_explicit((device atomic_uint*)(p + i), v, metal::memory_order_relaxed);
+    \\}
+    \\#endif
+    \\inline float dsv41_seg_read_f32(const device float* p, uint i) {
+    \\  return as_type<float>(dsv41_seg_read_u32((const device uint*)p, i));
+    \\}
+    \\inline void dsv41_seg_write_f32(device float* p, uint i, float v) {
+    \\  dsv41_seg_write_u32((device uint*)p, i, as_type<uint>(v));
+    \\}
+;
+
+const SEG_FFN_IN_BODY: [:0]const u8 =
+    \\const int MIX = (2 + HC) * HC;
+    \\const int PL = MIX + 1;
+    \\const int NCH = D / 8;
+    \\const int NC = D / 512;
+    \\const int W = D / P;
+    \\const int NRT = G * ((R + RG - 1) / RG);
+    \\const int TH = RG * NCH * 4;
+    \\const int tg = int(threadgroup_position_in_grid.x);
+    \\const int tid = int(thread_index_in_threadgroup);
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const int sg = int(simdgroup_index_in_threadgroup);
+    \\#ifdef SUSHI_METALLIB
+    \\threadgroup float4 tgm4[2040];
+    \\#else
+    \\const int T0 = TH + 16 * RG;
+    \\const int T1 = R * PL;
+    \\const int T2 = 2 * R * E;
+    \\const int TGM = (T0 > T1 ? (T0 > T2 ? T0 : T2) : (T1 > T2 ? T1 : T2));
+    \\threadgroup float4 tgm4[(TGM + 3) / 4];
+    \\#endif
+    \\threadgroup float* tgm = (threadgroup float*)tgm4;
+    \\threadgroup uint last;
+    \\const bool is_mix = tg < P;
+    \\
+    \\if (is_mix) {
+    \\  const int d = tg * W + 4 * int(lane);
+    \\  const int m0 = sg * (MIX / 8);
+    \\#ifdef SUSHI_METALLIB
+    \\  float4 f[3][4];
+    \\#else
+    \\  float4 f[MIX / 8][HC];
+    \\#endif
+    \\  for (int a = 0; a < MIX / 8; ++a) for (int i = 0; i < HC; ++i)
+    \\    f[a][i] = *(const device float4*)(fn + (size_t)(m0 + a) * (HC * D) + i * D + d);
+    \\  #pragma clang loop unroll(disable)
+    \\  for (int r = 0; r < R; ++r) {
+    \\#ifdef SUSHI_METALLIB
+    \\    float xs[16];
+    \\#else
+    \\    float xs[HC * 4];
+    \\#endif
+    \\#if SEG_EXPAND
+    \\    const auto po = spost + r * HC;
+    \\    const auto cb = scomb + r * HC * HC;
+    \\#ifdef SUSHI_METALLIB
+    \\    float sv[4][4];
+    \\#else
+    \\    float sv[HC][4];
+    \\#endif
+    \\    for (int j = 0; j < HC; ++j) {
+    \\      const uint2 v = *(const device uint2*)(x + ((size_t)r * HC + j) * D + d);
+    \\      sv[j][0] = as_type<float>(v.x << 16);
+    \\      sv[j][1] = as_type<float>(v.x & 0xffff0000u);
+    \\      sv[j][2] = as_type<float>(v.y << 16);
+    \\      sv[j][3] = as_type<float>(v.y & 0xffff0000u);
+    \\    }
+    \\    const uint2 yw = *(const device uint2*)(y + (size_t)r * D + d);
+    \\    const float yv[4] = {as_type<float>(yw.x << 16), as_type<float>(yw.x & 0xffff0000u), as_type<float>(yw.y << 16), as_type<float>(yw.y & 0xffff0000u)};
+    \\#ifdef SUSHI_METALLIB
+    \\    uint2 packed[4];
+    \\#else
+    \\    uint2 packed[HC];
+    \\#endif
+    \\    for (int i = 0; i < HC; ++i) {
+    \\      uint bits[4];
+    \\      for (int c = 0; c < 4; ++c) {
+    \\        float a = 0.0f;
+    \\        for (int j = 0; j < HC; ++j) a = metal::fma(cb[j * HC + i], sv[j][c], a);
+    \\        const T o = T(metal::fma(po[i], yv[c], a));
+    \\        xs[4 * i + c] = float(o);
+    \\        bits[c] = uint(as_type<ushort>(o));
+    \\      }
+    \\      packed[i] = uint2(bits[0] | (bits[1] << 16), bits[2] | (bits[3] << 16));
+    \\    }
+    \\    if (sg == 0) for (int i = 0; i < HC; ++i) *(device uint2*)(x1 + ((size_t)r * HC + i) * D + d) = packed[i];
+    \\#else
+    \\    for (int i = 0; i < HC; ++i) {
+    \\      const uint2 v = *(const device uint2*)(x + ((size_t)r * HC + i) * D + d);
+    \\      xs[4 * i + 0] = as_type<float>(v.x << 16);
+    \\      xs[4 * i + 1] = as_type<float>(v.x & 0xffff0000u);
+    \\      xs[4 * i + 2] = as_type<float>(v.y << 16);
+    \\      xs[4 * i + 3] = as_type<float>(v.y & 0xffff0000u);
+    \\    }
+    \\#endif
+    \\#ifdef SUSHI_METALLIB
+    \\    float dd[3] = {0.0f, 0.0f, 0.0f};
+    \\#else
+    \\    float dd[MIX / 8] = {0.0f, 0.0f, 0.0f};
+    \\#endif
+    \\    float s2 = 0.0f;
+    \\    for (int k = 0; k < HC * 4; ++k) {
+    \\      const float v = xs[k];
+    \\      s2 = metal::fma(v, v, s2);
+    \\      for (int a = 0; a < MIX / 8; ++a) dd[a] = metal::fma(v, f[a][k / 4][k % 4], dd[a]);
+    \\    }
+    \\    for (int a = 0; a < MIX / 8; ++a) {
+    \\      const float t = metal::simd_sum(dd[a]);
+    \\      if (lane == 0) dsv41_seg_write_f32(parts, uint(((size_t)r * P + tg) * PL + m0 + a), t);
+    \\    }
+    \\    if (sg == 0) {
+    \\      const float t = metal::simd_sum(s2);
+    \\      if (lane == 0) dsv41_seg_write_f32(parts, uint(((size_t)r * P + tg) * PL + MIX), t);
+    \\    }
+    \\  }
+    \\} else {
+    \\  threadgroup uint4* h2s = (threadgroup uint4*)tgm4;
+    \\  threadgroup float* red = tgm + TH;
+    \\  const int rt = tg - P;
+    \\  const int gi = rt % G;
+    \\  const int r0 = (rt / G) * RG;
+    \\  const int e = gi * 4 + sg / 2;
+    \\  const int half_c = (sg & 1) * NC;
+    \\#ifdef SUSHI_METALLIB
+    \\  uint4 gw[12];
+    \\  float ss[3];
+    \\#else
+    \\  uint4 gw[NC];
+    \\  float ss[RG];
+    \\#endif
+    \\  for (int c = 0; c < NC; ++c) gw[c] = e < E ? ((const device uint4*)(gate_w + (size_t)e * D))[(half_c + c) * 32 + lane] : uint4(0u);
+    \\  for (int rr = 0; rr < RG; ++rr) ss[rr] = 0.0f;
+    \\  for (int j = 0; j < 3; ++j) {
+    \\    const int q = tid + 256 * j;
+    \\    if (q < NCH) for (int rr = 0; rr < RG; ++rr) if (r0 + rr < R) {
+    \\      const int r = r0 + rr;
+    \\      const auto pr = spre + r * HC;
+    \\#ifdef SUSHI_METALLIB
+    \\      float sv[4][8];
+    \\#else
+    \\      float sv[HC][8];
+    \\#endif
+    \\      for (int s = 0; s < HC; ++s) {
+    \\        const uint4 v = *(const device uint4*)(x + ((size_t)r * HC + s) * D + 8 * q);
+    \\        const uint wd[4] = {v.x, v.y, v.z, v.w};
+    \\        for (int i = 0; i < 4; ++i) {
+    \\          sv[s][2 * i] = as_type<float>(wd[i] << 16);
+    \\          sv[s][2 * i + 1] = as_type<float>(wd[i] & 0xffff0000u);
+    \\        }
+    \\      }
+    \\#if SEG_EXPAND
+    \\      const auto po = spost + r * HC;
+    \\      const auto cb = scomb + r * HC * HC;
+    \\      const uint4 yq = *(const device uint4*)(y + (size_t)r * D + 8 * q);
+    \\      const uint yd[4] = {yq.x, yq.y, yq.z, yq.w};
+    \\#endif
+    \\      uint hw[4];
+    \\      for (int i = 0; i < 4; ++i) {
+    \\        uint hb[2];
+    \\        for (int c = 0; c < 2; ++c) {
+    \\          const int col = 2 * i + c;
+    \\          float h = 0.0f;
+    \\#if SEG_EXPAND
+    \\          const float yv = c == 0 ? as_type<float>(yd[i] << 16) : as_type<float>(yd[i] & 0xffff0000u);
+    \\          for (int s = 0; s < HC; ++s) {
+    \\            float a = 0.0f;
+    \\            for (int k = 0; k < HC; ++k) a = metal::fma(cb[k * HC + s], sv[k][col], a);
+    \\            const T o = T(metal::fma(po[s], yv, a));
+    \\            h = metal::fma(pr[s], float(o), h);
+    \\          }
+    \\#else
+    \\          for (int s = 0; s < HC; ++s) h = metal::fma(pr[s], sv[s][col], h);
+    \\#endif
+    \\          const T hv = T(h);
+    \\          const float hf = float(hv);
+    \\          ss[rr] = metal::fma(hf, hf, ss[rr]);
+    \\          hb[c] = uint(as_type<ushort>(hv));
+    \\        }
+    \\        hw[i] = hb[0] | (hb[1] << 16);
+    \\      }
+    \\      h2s[rr * NCH + q] = uint4(hw[0], hw[1], hw[2], hw[3]);
+    \\    }
+    \\  }
+    \\  for (int rr = 0; rr < RG; ++rr) {
+    \\    const float t = metal::simd_sum(ss[rr]);
+    \\    if (lane == 0) red[sg * RG + rr] = t;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\#ifdef SUSHI_METALLIB
+    \\  float inv[3];
+    \\#else
+    \\  float inv[RG];
+    \\#endif
+    \\  for (int rr = 0; rr < RG; ++rr) {
+    \\    float tot = 0.0f;
+    \\    for (int g = 0; g < 8; ++g) tot += red[g * RG + rr];
+    \\    inv[rr] = metal::precise::rsqrt(tot / float(D) + eps[0]);
+    \\  }
+    \\  for (int j = 0; j < 3; ++j) {
+    \\    const int q = tid + 256 * j;
+    \\    if (q < NCH) {
+    \\      const uint4 wq = ((const device uint4*)w)[q];
+    \\      const uint wn[4] = {wq.x, wq.y, wq.z, wq.w};
+    \\      for (int rr = 0; rr < RG; ++rr) if (r0 + rr < R) {
+    \\        const uint4 h = h2s[rr * NCH + q];
+    \\        const uint wd[4] = {h.x, h.y, h.z, h.w};
+    \\        uint o[4];
+    \\        for (int i = 0; i < 4; ++i) {
+    \\          const float a = as_type<float>(wd[i] << 16), b = as_type<float>(wd[i] & 0xffff0000u);
+    \\          const float wa = as_type<float>(wn[i] << 16), wb = as_type<float>(wn[i] & 0xffff0000u);
+    \\          const T ha = T(wa) * T(a * inv[rr]), hb = T(wb) * T(b * inv[rr]);
+    \\          o[i] = (uint(as_type<ushort>(hb)) << 16) | uint(as_type<ushort>(ha));
+    \\        }
+    \\        const uint4 ov = uint4(o[0], o[1], o[2], o[3]);
+    \\        h2s[rr * NCH + q] = ov;
+    \\        if (q % G == gi) ((device uint4*)(h2 + (size_t)(r0 + rr) * D))[q] = ov;
+    \\      }
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\#ifdef SUSHI_METALLIB
+    \\  float acc[3];
+    \\#else
+    \\  float acc[RG];
+    \\#endif
+    \\  for (int rr = 0; rr < RG; ++rr) acc[rr] = 0.0f;
+    \\  for (int c = 0; c < NC; ++c) {
+    \\    const uint gv[4] = {gw[c].x, gw[c].y, gw[c].z, gw[c].w};
+    \\    for (int rr = 0; rr < RG; ++rr) {
+    \\      const uint4 hx = h2s[rr * NCH + (half_c + c) * 32 + lane];
+    \\      const uint hw[4] = {hx.x, hx.y, hx.z, hx.w};
+    \\      for (int i = 0; i < 4; ++i) {
+    \\        acc[rr] = metal::fma(as_type<float>(hw[i] << 16), as_type<float>(gv[i] << 16), acc[rr]);
+    \\        acc[rr] = metal::fma(as_type<float>(hw[i] & 0xffff0000u), as_type<float>(gv[i] & 0xffff0000u), acc[rr]);
+    \\      }
+    \\    }
+    \\  }
+    \\  for (int rr = 0; rr < RG; ++rr) {
+    \\    const float t = metal::simd_sum(acc[rr]);
+    \\    if (lane == 0) red[8 * RG + sg * RG + rr] = t;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (lane == 0 && (sg & 1) == 0 && e < E) for (int rr = 0; rr < RG; ++rr) if (r0 + rr < R) {
+    \\    const float z = red[8 * RG + sg * RG + rr] + red[8 * RG + (sg + 1) * RG + rr];
+    \\    const float ey = metal::exp(-metal::abs(z)), yp = 1.0f + ey;
+    \\    const float lp = yp == 1.0f ? ey : ey * (metal::log(yp) / (yp - 1.0f));
+    \\    dsv41_seg_write_f32(scores, uint((size_t)(r0 + rr) * E + e), metal::sqrt(metal::max(z, 0.0f) + lp));
+    \\  }
+    \\}
+    \\
+    \\dsv41_seg_release();
+    \\if (tid == 0) {
+    \\  device atomic_uint* c = (device atomic_uint*)ctr + (is_mix ? 0 : 1);
+    \\  const uint prev = atomic_fetch_add_explicit(c, 1u, metal::memory_order_relaxed);
+    \\  const uint need = is_mix ? uint(P) : uint(NRT);
+    \\  last = (prev + 1u == need) ? 1u : 0u;
+    \\  if (last != 0u) atomic_store_explicit(c, 0u, metal::memory_order_relaxed);
+    \\}
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (last == 0u) return;
+    \\dsv41_seg_acquire();
+    \\
+    \\if (is_mix) {
+    \\  threadgroup float* zr = tgm;
+    \\  #pragma clang loop unroll(disable)
+    \\  for (int pair = sg; pair < R * PL; pair += 8) {
+    \\    const int r = pair / PL, m = pair % PL;
+    \\    float v = 0.0f;
+    \\    for (int p = int(lane); p < P; p += 32) v += dsv41_seg_read_f32(parts, uint(((size_t)r * P + p) * PL + m));
+    \\    v = metal::simd_sum(v);
+    \\    if (lane == 0) zr[pair] = v;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (sg == 0 && int(lane) < 4 * R) {
+    \\    const int r = int(lane) / 4, i = int(lane) % 4;
+    \\    const threadgroup float* zz = zr + r * PL;
+    \\    const float inv = metal::precise::rsqrt(zz[MIX] / float(HC * D) + eps[0]);
+    \\    const float e1 = eps[1];
+    \\    pre[r * HC + i] = 1.0f / (1.0f + metal::precise::exp(-(zz[i] * inv * scale[0] + base[i]))) + e1;
+    \\    post[r * HC + i] = 2.0f / (1.0f + metal::precise::exp(-(zz[HC + i] * inv * scale[1] + base[HC + i])));
+    \\#ifdef SUSHI_METALLIB
+    \\    float v[4];
+    \\#else
+    \\    float v[HC];
+    \\#endif
+    \\    float mx = -INFINITY;
+    \\    for (int j = 0; j < HC; ++j) {
+    \\      const int m = 2 * HC + i * HC + j;
+    \\      v[j] = zz[m] * inv * scale[2] + base[m];
+    \\      mx = metal::max(mx, v[j]);
+    \\    }
+    \\    float sm = 0.0f;
+    \\    for (int j = 0; j < HC; ++j) {
+    \\      v[j] = metal::precise::exp(v[j] - mx);
+    \\      sm += v[j];
+    \\    }
+    \\    for (int j = 0; j < HC; ++j) v[j] = v[j] / sm + e1;
+    \\    #pragma clang loop unroll(disable)
+    \\    for (int t = 0; t < 2 * ITERS - 1; ++t) {
+    \\      if (t % 2 == 0) {
+    \\        for (int j = 0; j < HC; ++j) v[j] = v[j] / (metal::quad_sum(v[j]) + e1);
+    \\      } else {
+    \\        const float rs = v[0] + v[1] + v[2] + v[3];
+    \\        for (int j = 0; j < HC; ++j) v[j] = v[j] / (rs + e1);
+    \\      }
+    \\    }
+    \\    *(device float4*)(comb + (r * HC + i) * HC) = float4(v[0], v[1], v[2], v[3]);
+    \\  }
+    \\} else {
+    \\  for (int i = tid; i < R * E; i += 256) {
+    \\    const float s = dsv41_seg_read_f32(scores, uint(i));
+    \\    const int rr = i / E, ee = i % E;
+    \\    const float b = s + bias[(bias_ndim == 1 || bias_shape[0] == 1 ? 0 : rr) * E + ee];
+    \\    tgm[i] = s;
+    \\    tgm[R * E + i] = b == b ? b : -3.4e38f;
+    \\  }
+    \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\  if (sg < R) {
+    \\    const int r = sg;
+    \\    threadgroup float* vt = tgm + R * E + r * E;
+    \\    float sum = 0.0f, mine_s = 0.0f;
+    \\    int mine_e = 0;
+    \\    #pragma clang loop unroll(disable)
+    \\    for (int t = 0; t < TOPK; ++t) {
+    \\      float bv = -INFINITY;
+    \\      int be = 0x7fffffff;
+    \\      for (int ex = int(lane); ex < E; ex += 32) {
+    \\        const float xv = vt[ex];
+    \\        if (xv > bv) { bv = xv; be = ex; }
+    \\      }
+    \\      const float gv = metal::simd_max(bv);
+    \\      const int pick = metal::simd_min(bv == gv ? be : 0x7fffffff);
+    \\      const float s = tgm[r * E + pick];
+    \\      if (int(lane) == t) { mine_s = s; mine_e = pick; }
+    \\      if (lane == 0) vt[pick] = -INFINITY;
+    \\      sum += s;
+    \\      metal::simdgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\    }
+    \\    if (int(lane) < TOPK) {
+    \\      const float div = NORM ? sum + 1e-20f : 1.0f;
+    \\      idx[r * TOPK + lane] = uint(mine_e);
+    \\      wts[r * TOPK + lane] = mine_s / div * scal[0];
+    \\      local[r * TOPK + lane] = HAS_MAP ? map[mine_e] : mine_e;
+    \\    }
+    \\  }
+    \\}
+;
+
+pub const SEG_FFN_IN_EXP_SOURCE: [:0]const u8 = "#define SEG_EXPAND 1\n" ++ SEG_FFN_IN_BODY;
+pub const SEG_FFN_IN_PLAIN_SOURCE: [:0]const u8 = "#define SEG_EXPAND 0\n" ++ SEG_FFN_IN_BODY;
+
+var seg_ffn_in_exp_def = Def{
+    .name = "dsv41_seg_ffn_in_exp",
+    .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .outs = &.{ "x1", "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
+    .source = SEG_FFN_IN_EXP_SOURCE,
+    .header = SEG_FFN_IN_HEADER,
+};
+var seg_ffn_in_plain_def = Def{
+    .name = "dsv41_seg_ffn_in_plain",
+    .ins = &.{ "x", "spre", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .outs = &.{ "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
+    .source = SEG_FFN_IN_PLAIN_SOURCE,
+    .header = SEG_FFN_IN_HEADER,
+};
+
+pub var seg_ffn_in_off: bool = false;
+pub var seg_ffn_rg_max: usize = 3;
+
+pub const SegFfnOut = struct {
+    x1: A,
+    h2: A,
+    split: HcSplit,
+    routes: Routes,
+};
+
+fn segFfnRg(rows: usize, d: usize) usize {
+    const rg_cap = @as(usize, 8160) / (d / 2 + 16);
+    return @min(rows, @max(@as(usize, 1), @min(seg_ffn_rg_max, rg_cap)));
+}
+
+/// Whether `segFfnIn` serves this bf16 decode FFN entry on Cooler's engine stream (`R <= 8`, `HC == 4`, `D % 512 == 0`, TG mem <= 32 KB).
+pub fn segFfnInServes(s: mlx.mlx_stream, rows: usize, d: usize, e: usize, top_k: usize, hc: usize, mix: usize, x: A, norm_w: A, gate_w: A) bool {
+    if (seg_ffn_in_off or !mlx.engine.enabled or !mlx.engine.isStream(s)) return false;
+    if (rows < 1 or rows > 8 or hc != 4 or mix != 24) return false;
+    if (d < 512 or d > 6144 or d % 512 != 0) return false;
+    if (top_k < 1 or top_k > 32 or e < top_k or e > 1024) return false;
+    if (mlx.mlx_array_ndim(x) != 3 or dim(x, 0) != rows or dim(x, 1) != hc or dim(x, 2) != d) return false;
+    if (mlx.mlx_array_ndim(norm_w) != 1 or dim(norm_w, 0) != d) return false;
+    if (mlx.mlx_array_ndim(gate_w) != 2 or dim(gate_w, 0) != e or dim(gate_w, 1) != d) return false;
+    if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(norm_w) != .bfloat16 or mlx.mlx_array_dtype(gate_w) != .bfloat16) return false;
+    const rg = segFfnRg(rows, d);
+    const t0 = rg * (d / 2 + 16);
+    const t1 = rows * (mix + 1);
+    const t2 = 2 * rows * e;
+    return 4 * @max(@max(t0, t1), t2) <= 2040 * 16;
+}
+
+/// Fused FFN entry in one counted launch (`hcStage` + `gateLogits` + `routeSplitSlots`) on Cooler's engine stream:
+/// when `y` is non-null, expands `(x, y, sa.post, sa.comb)` into `x1`; when `y` is null, reads `x` as `x1` directly.
+pub fn segFfnIn(
+    sc: *Scope,
+    x: A,
+    y: ?A,
+    sa: HcSplit,
+    hw: HcWeights,
+    norm_w: A,
+    gate_w: A,
+    bias: A,
+    top_k: usize,
+    norm: bool,
+    route_scale: f32,
+    iters: usize,
+    eps: A,
+    map: A,
+) !SegFfnOut {
+    const R = dim(x, 0);
+    const HC = dim(x, 1);
+    const D = dim(x, 2);
+    const E = dim(gate_w, 0);
+    std.debug.assert(segFfnInServes(sc.s, R, D, E, top_k, HC, (2 + HC) * HC, x, norm_w, gate_w));
+    const b_ndim = mlx.mlx_array_ndim(bias);
+    const b_ok = mlx.mlx_array_dtype(bias) == .float32 and switch (b_ndim) {
+        1 => dim(bias, 0) == E,
+        2 => (dim(bias, 0) == 1 or dim(bias, 0) == R) and dim(bias, 1) == E,
+        else => false,
+    };
+    if (!b_ok) return error.TensorShape;
+    const P = D / 128;
+    const G = (E + 3) / 4;
+    const RG = segFfnRg(R, D);
+    const NRT = G * ((R + RG - 1) / RG);
+    const has_map = map.ctx != null;
+    const map_in = if (has_map) map else try sc.ints(&.{0}, &.{1});
+    const scal = try f32Const(sc, &.{route_scale});
+    const grid: Grid = .{ (P + NRT) * 256, 1, 1 };
+    const tg: Grid = .{ 256, 1, 1 };
+    const ints = [_]Tmpl{
+        .{ .name = "R", .v = ci(R) },
+        .{ .name = "D", .v = ci(D) },
+        .{ .name = "HC", .v = ci(HC) },
+        .{ .name = "E", .v = ci(E) },
+        .{ .name = "TOPK", .v = ci(top_k) },
+        .{ .name = "ITERS", .v = ci(iters) },
+        .{ .name = "NORM", .v = @intFromBool(norm) },
+        .{ .name = "P", .v = ci(P) },
+        .{ .name = "G", .v = ci(G) },
+        .{ .name = "RG", .v = ci(RG) },
+        .{ .name = "HAS_MAP", .v = @intFromBool(has_map) },
+    };
+    const dts = [_]TDtype{.{ .name = "T", .dt = .bfloat16 }};
+    const parts_len = R * P * ((2 + HC) * HC + 1);
+    const ctr_words = mlx.engine.counter_page_words;
+    if (y) |yv| {
+        const y_bf = if (mlx.mlx_array_dtype(yv) == .bfloat16) yv else try sc.astype(yv, .bfloat16);
+        var o: [11]A = undefined;
+        try launchCounted(sc, &seg_ffn_in_exp_def, &.{ x, y_bf, sa.pre, sa.post, sa.comb, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
+            .{ .shape = &.{ ci(R), ci(HC), ci(D) }, .dt = .bfloat16 },
+            .{ .shape = &.{ ci(R), ci(D) }, .dt = .bfloat16 },
+            .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
+            .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
+            .{ .shape = &.{ ci(R), ci(HC), ci(HC) }, .dt = .float32 },
+            .{ .shape = &.{ ci(R), ci(top_k) }, .dt = .uint32 },
+            .{ .shape = &.{ ci(R), ci(top_k) }, .dt = .float32 },
+            .{ .shape = &.{ ci(R), ci(top_k) }, .dt = .int32 },
+            .{ .shape = &.{ci(parts_len)}, .dt = .float32 },
+            .{ .shape = &.{ ci(R), ci(E) }, .dt = .float32 },
+            .{ .shape = &.{ctr_words}, .dt = .uint32 },
+        }, grid, tg, &ints, &dts, &o);
+        return .{
+            .x1 = o[0],
+            .h2 = o[1],
+            .split = .{ .pre = o[2], .post = o[3], .comb = o[4] },
+            .routes = .{ .idx = o[5], .wts = o[6], .local = if (has_map) o[7] else .{ .ctx = null } },
+        };
+    }
+    var o: [10]A = undefined;
+    try launchCounted(sc, &seg_ffn_in_plain_def, &.{ x, sa.pre, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
+        .{ .shape = &.{ ci(R), ci(D) }, .dt = .bfloat16 },
+        .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(HC), ci(HC) }, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(top_k) }, .dt = .uint32 },
+        .{ .shape = &.{ ci(R), ci(top_k) }, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(top_k) }, .dt = .int32 },
+        .{ .shape = &.{ci(parts_len)}, .dt = .float32 },
+        .{ .shape = &.{ ci(R), ci(E) }, .dt = .float32 },
+        .{ .shape = &.{ctr_words}, .dt = .uint32 },
+    }, grid, tg, &ints, &dts, &o);
+    return .{
+        .x1 = x,
+        .h2 = o[0],
+        .split = .{ .pre = o[1], .post = o[2], .comb = o[3] },
+        .routes = .{ .idx = o[4], .wts = o[5], .local = if (has_map) o[6] else .{ .ctx = null } },
+    };
 }
 
 /// The mixes `z` `[L, mix]` of the stream `x` `[L, hc, D]`, a tile of rows and mixes a threadgroup (wide blocks).
@@ -6689,4 +7380,83 @@ test "dsv41 kernels: guardrails reject unsupported dtypes, zero dims, invalid ro
     const pick = try sc_mod.hostI32(step.pick);
     try testing.expectEqual(@as(usize, 1), pick.len);
     try testing.expect(pick[0] >= 0 and pick[0] < @as(i32, @intCast(V)));
+}
+
+test "dsv41 segFfnIn: counted fused launch matches hcStage + hcSplitZ + gateLogits + routeSplitSlots (plain & expand)" {
+    try mlx.requireGpu();
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer mlx.engine.enabled = was_enabled;
+
+    const s = mlx.engine.stream();
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const D: usize = 1024;
+    const HC: usize = 4;
+    const MIX: usize = (2 + HC) * HC;
+    const E: usize = 64;
+    const TOPK: usize = 8;
+    const ITERS: usize = 4;
+    const route_scale: f32 = 1.75;
+
+    for ([_]usize{ 1, 2, 6 }) |R| {
+        for ([_]bool{ false, true }) |with_expand| {
+            var sc = Scope.plain(testing.allocator, s);
+            defer sc.deinit();
+
+            const x = try trialValues(&sc, &.{ ci(R), ci(HC), ci(D) }, .bfloat16, 0x710 + R, 0.5);
+            const y_val = try trialValues(&sc, &.{ ci(R), ci(D) }, .bfloat16, 0x720 + R, 0.5);
+            const y_opt: ?A = if (with_expand) y_val else null;
+
+            const pre = try trialValues(&sc, &.{ ci(R), ci(HC) }, .float32, 0x730 + R, 0.4);
+            const post = try trialValues(&sc, &.{ ci(R), ci(HC) }, .float32, 0x740 + R, 0.4);
+            const comb = try trialValues(&sc, &.{ ci(R), ci(HC), ci(HC) }, .float32, 0x750 + R, 0.2);
+
+            const fn_w = try trialValues(&sc, &.{ ci(MIX), ci(HC * D) }, .float32, 0x760 + R, 0.02);
+            const scale = try f32Const(&sc, &.{ 0.3, 0.5, 0.7 });
+            const base = try trialValues(&sc, &.{ci(MIX)}, .float32, 0x770 + R, 0.25);
+            const norm_w = try trialValues(&sc, &.{ci(D)}, .bfloat16, 0x780 + R, 0.5);
+            const gate_w = try trialValues(&sc, &.{ ci(E), ci(D) }, .bfloat16, 0x790 + R, 0.15);
+            const bias = try trialValues(&sc, &.{ 1, ci(E) }, .float32, 0x7a0 + R, 0.05);
+            const eps = try hcEps(&sc, 1e-6, 1e-6);
+
+            var map_vals: [E]i32 = undefined;
+            for (&map_vals, 0..) |*v, i| v.* = @intCast((i * 7 + 3) % E);
+            const map = try sc.ints(&map_vals, &.{ci(E)});
+
+            try testing.expect(!segFfnInServes(mlx.gpuStream(), R, D, E, TOPK, HC, MIX, x, norm_w, gate_w));
+            try testing.expect(segFfnInServes(s, R, D, E, TOPK, HC, MIX, x, norm_w, gate_w));
+
+            const sa: HcSplit = .{ .pre = pre, .post = post, .comb = comb };
+            const hw: HcWeights = .{ .fn_w = fn_w, .scale = scale, .base = base };
+
+            // Reference composed path on same stream
+            const ex_ref: ?HcExpand = if (y_opt) |yv| .{ .y = yv, .prev = .{ .split = sa } } else null;
+            const stg = try hcStage(&sc, x, ex_ref, pre, norm_w, hw, eps);
+            const logits = try gateLogits(&sc, stg.h, gate_w);
+            const rs = try routeSplitSlots(&sc, logits, bias, TOPK, true, route_scale, stg.z, HC, ITERS, eps, map);
+
+            // Counted fused path
+            const got = try segFfnIn(&sc, x, y_opt, sa, hw, norm_w, gate_w, bias, TOPK, true, route_scale, ITERS, eps, map);
+
+            try testing.expect(bitsEqual(try hostOf(&sc, stg.x1), try hostOf(&sc, got.x1)));
+            try testing.expect(maxRelDiff(try hostOf(&sc, stg.h), try hostOf(&sc, got.h2)) < 2e-2);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.pre), try sc_mod.hostF32(got.split.pre)) < 1e-3);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.post), try sc_mod.hostF32(got.split.post)) < 1e-3);
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.split.comb), try sc_mod.hostF32(got.split.comb)) < 1e-3);
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(got.routes.idx, .float32))));
+            try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(rs.routes.local, .float32)), try sc_mod.hostF32(try sc.astype(got.routes.local, .float32))));
+            try testing.expect(maxRelDiff(try sc_mod.hostF32(rs.routes.wts), try sc_mod.hostF32(got.routes.wts)) < 1e-3);
+
+            // 1D [E] bias produces identical routes for multi-row batches, and bad bias shape is rejected.
+            if (!with_expand and R > 1) {
+                const bias_1d = try sc.reshape(bias, &.{ci(E)});
+                const got_1d = try segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bias_1d, TOPK, true, route_scale, ITERS, eps, map);
+                try testing.expect(bitsEqual(try sc_mod.hostF32(try sc.astype(got.routes.idx, .float32)), try sc_mod.hostF32(try sc.astype(got_1d.routes.idx, .float32))));
+                const bad_bias = try trialValues(&sc, &.{ 1, ci(E - 1) }, .float32, 0x7b0 + R, 0.05);
+                try testing.expectError(error.TensorShape, segFfnIn(&sc, x, null, sa, hw, norm_w, gate_w, bad_bias, TOPK, true, route_scale, ITERS, eps, map));
+            }
+        }
+    }
 }

@@ -1074,6 +1074,11 @@ pub fn sync() !void {
     if (enabled) try core.sync();
 }
 
+/// Hands the open pass to the GPU signaling `gpu_done_ev` for RDMA overlap without draining the host thread.
+pub fn submitForRdma(src: *const core.Tensor, dst: *core.Tensor, rdma_seq: u64) !void {
+    if (enabled) try core.submitForRdma(src, dst, rdma_seq);
+}
+
 /// Waits only until the submitted pass that last wrote `a` completes, leaving later submitted passes running.
 pub fn waitWritten(a: A) !void {
     if (!enabled) return;

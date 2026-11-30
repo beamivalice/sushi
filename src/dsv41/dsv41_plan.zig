@@ -10,6 +10,7 @@ const plan = @import("../tensor/plan/plan_api.zig");
 const plan_trace = @import("../tensor/plan/plan_trace.zig");
 const log = @import("../log.zig");
 const model = @import("../model.zig");
+const tp = @import("../tp.zig");
 const cfg_mod = @import("dsv41_config.zig");
 const dsv41_model = @import("dsv41_model.zig");
 const store_mod = @import("dsv41_store.zig");
@@ -1301,6 +1302,13 @@ pub const EnvelopeKeyInput = struct {
     borrow_from: usize = std.math.maxInt(usize),
     has_engram: bool = false,
     stq_experts: bool = false,
+    tp_rank: u32 = 0,
+    tp_size: u32 = 1,
+    tp_heads: u32 = 0,
+    tp_o_groups: u32 = 0,
+    tp_moe_inter: u32 = 0,
+    tp_vocab_lo: u32 = 0,
+    tp_vocab_hi: u32 = 0,
 };
 
 fn modelFlagsMask(m: *const Model) u32 {
@@ -1375,6 +1383,15 @@ pub fn envelopeKey(in: EnvelopeKeyInput) [32]u8 {
     d.addInt("borrow from", in.borrow_from);
     d.addInt("has engram", @intFromBool(in.has_engram));
     d.addInt("stq experts", @intFromBool(in.stq_experts));
+    if (in.tp_size > 1) {
+        d.addInt("tp rank", in.tp_rank);
+        d.addInt("tp size", in.tp_size);
+        d.addInt("tp heads", in.tp_heads);
+        d.addInt("tp o_groups", in.tp_o_groups);
+        d.addInt("tp moe_inter", in.tp_moe_inter);
+        d.addInt("tp vocab_lo", in.tp_vocab_lo);
+        d.addInt("tp vocab_hi", in.tp_vocab_hi);
+    }
     return d.final();
 }
 
@@ -1438,6 +1455,13 @@ pub fn envelopeKeyFor(
         .borrow_from = if (engine) |e| e.borrow_from else std.math.maxInt(usize),
         .has_engram = m.hash != null,
         .stq_experts = m.cfg.expert_dec != null,
+        .tp_rank = if (tp.on()) tp.rank else 0,
+        .tp_size = if (tp.on()) tp.size else 1,
+        .tp_heads = m.cfg.heads,
+        .tp_o_groups = m.cfg.o_groups,
+        .tp_moe_inter = m.cfg.moe_inter,
+        .tp_vocab_lo = m.vocab_lo,
+        .tp_vocab_hi = m.vocab_hi,
     });
 }
 

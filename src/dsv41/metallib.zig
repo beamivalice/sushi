@@ -15,6 +15,7 @@ const CtVal = custom.CtVal;
 const Dtype = custom.Dtype;
 
 const bf_f32 = [_]Dtype{ .bfloat16, .float32 };
+const bf_f16_f32 = [_]Dtype{ .bfloat16, .float16, .float32 };
 const i32_u32 = [_]Dtype{ .uint32, .int32 };
 
 fn fix(d: Dtype) custom.TypeRef {
@@ -45,6 +46,25 @@ fn denseF32xFcFilter(targs: []const custom.RuntimeTarg) bool {
 fn hcStageFastFcFilter(targs: []const custom.RuntimeTarg) bool {
     const rblk = findIntTarg(targs, "RBLK") orelse return false;
     return rblk >= 1 and rblk <= 8;
+}
+
+fn segFfnInFcFilter(targs: []const custom.RuntimeTarg) bool {
+    const r = findIntTarg(targs, "R") orelse return false;
+    const d = findIntTarg(targs, "D") orelse return false;
+    const hc = findIntTarg(targs, "HC") orelse return false;
+    const e = findIntTarg(targs, "E") orelse return false;
+    const topk = findIntTarg(targs, "TOPK") orelse return false;
+    const iters = findIntTarg(targs, "ITERS") orelse return false;
+    const p = findIntTarg(targs, "P") orelse return false;
+    const g = findIntTarg(targs, "G") orelse return false;
+    const rg = findIntTarg(targs, "RG") orelse return false;
+    if (!(r >= 1 and r <= 8 and hc == 4 and d >= 512 and d <= 6144 and @rem(d, 512) == 0 and
+        topk >= 1 and topk <= 32 and e >= topk and e <= 1024 and iters >= 1 and
+        p == @divExact(d, 128) and g == @divFloor(e + 3, 4) and rg >= 1 and rg <= 3)) return false;
+    const t0 = rg * (@divExact(d, 2) + 16);
+    const t1 = r * ((2 + hc) * hc + 1);
+    const t2 = 2 * r * e;
+    return 4 * @max(@max(t0, t1), t2) <= 2040 * 16;
 }
 
 fn sameFirstTwoDtypes(vals: []const CtVal) bool {
@@ -1466,6 +1486,50 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
     },
     .{
+        .name = "dsv41_local_argmax",
+        .source = k.LOCAL_ARGMAX_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "v_off", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
+        .params = &.{
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{512} },
+        },
+    },
+    .{
+        .name = "dsv41_markov_pack",
+        .source = k.MARKOV_PACK_SOURCE,
+        .inputs = &.{
+            .{ .name = "part_val", .ty = fix(.float32) },
+            .{ .name = "part_idx", .ty = fix(.int32) },
+            .{ .name = "v_off", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
+    },
+    .{
+        .name = "dsv41_markov_global_pick",
+        .source = k.MARKOV_GLOBAL_PICK_SOURCE,
+        .inputs = &.{
+            .{ .name = "gathered", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
+    },
+    .{
+        .name = "dsv41_stitch_vocab",
+        .source = k.STITCH_VOCAB_SOURCE,
+        .inputs = &.{
+            .{ .name = "gathered", .ty = par("T") },
+        },
+        .outputs = &.{.{ .name = "out", .ty = par("T") }},
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f16_f32 },
+            .{ .name = "HG", .kind = .fc_int },
+            .{ .name = "SZ", .kind = .fc_int },
+            .{ .name = "U4G", .kind = .fc_int },
+        },
+    },
+    .{
         .name = "dsv41_hc_stage_fast",
         .source = if (custom.is_codegen) k.HC_STAGE_FAST_SOURCE else "",
         .inputs = &.{
@@ -1518,6 +1582,100 @@ pub const specs: []const KernelSpec = &.{
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
         },
+    },
+    .{
+        .name = "dsv41_seg_ffn_in_exp",
+        .header = if (custom.is_codegen) k.SEG_FFN_IN_HEADER else "",
+        .source = if (custom.is_codegen) k.SEG_FFN_IN_EXP_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "spre", .ty = fix(.float32) },
+            .{ .name = "spost", .ty = fix(.float32) },
+            .{ .name = "scomb", .ty = fix(.float32) },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "gate_w", .ty = par("T") },
+            .{ .name = "bias", .ty = fix(.float32) },
+            .{ .name = "scal", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "map", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "x1", .ty = par("T") },
+            .{ .name = "h2", .ty = par("T") },
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "idx", .ty = fix(.uint32) },
+            .{ .name = "wts", .ty = fix(.float32) },
+            .{ .name = "local", .ty = fix(.int32) },
+            .{ .name = "parts", .ty = fix(.float32) },
+            .{ .name = "scores", .ty = fix(.float32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "E", .kind = .fc_int },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "NORM", .kind = .fc_int },
+            .{ .name = "P", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "RG", .kind = .fc_int },
+            .{ .name = "HAS_MAP", .kind = .fc_int },
+        },
+        .fc_filter = segFfnInFcFilter,
+    },
+    .{
+        .name = "dsv41_seg_ffn_in_plain",
+        .header = if (custom.is_codegen) k.SEG_FFN_IN_HEADER else "",
+        .source = if (custom.is_codegen) k.SEG_FFN_IN_PLAIN_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "spre", .ty = fix(.float32) },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "gate_w", .ty = par("T") },
+            .{ .name = "bias", .ty = fix(.float32) },
+            .{ .name = "scal", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+            .{ .name = "map", .ty = fix(.int32) },
+        },
+        .outputs = &.{
+            .{ .name = "h2", .ty = par("T") },
+            .{ .name = "pre", .ty = fix(.float32) },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "idx", .ty = fix(.uint32) },
+            .{ .name = "wts", .ty = fix(.float32) },
+            .{ .name = "local", .ty = fix(.int32) },
+            .{ .name = "parts", .ty = fix(.float32) },
+            .{ .name = "scores", .ty = fix(.float32) },
+            .{ .name = "ctr", .ty = fix(.uint32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &.{.bfloat16} },
+            .{ .name = "R", .kind = .fc_int },
+            .{ .name = "D", .kind = .fc_int },
+            .{ .name = "HC", .kind = .fc_int },
+            .{ .name = "E", .kind = .fc_int },
+            .{ .name = "TOPK", .kind = .fc_int },
+            .{ .name = "ITERS", .kind = .fc_int },
+            .{ .name = "NORM", .kind = .fc_int },
+            .{ .name = "P", .kind = .fc_int },
+            .{ .name = "G", .kind = .fc_int },
+            .{ .name = "RG", .kind = .fc_int },
+            .{ .name = "HAS_MAP", .kind = .fc_int },
+        },
+        .fc_filter = segFfnInFcFilter,
     },
     .{
         .name = "dsv41_engram",

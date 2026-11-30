@@ -13,6 +13,7 @@ const cooler_side = @import("../cooler_side.zig");
 const serving = @import("dsv41_serving.zig");
 const admission = @import("../arch/admission.zig");
 const registry = @import("../arch/registry.zig");
+const tp = @import("../tp.zig");
 const Trunk = trunk.Trunk;
 
 pub const model_types = chat.model_types;
@@ -63,9 +64,15 @@ pub fn expertKeepsScales(config: *const Config) bool {
     return @import("dsv41_borrow.zig").keepsScales(config);
 }
 
+/// Base backoff for completion prompts (`dsv41_prefix.snapshotBackoff` returns null without `<｜Assistant｜>`).
+/// Matches `r21e-clean`: only 1 token is held back for decode instead of 30, avoiding both a ~73 ms wide-tail
+/// prefill and the KLD numerical drift from routing the final 30 prompt tokens through prefill kernels.
+pub const completion_backoff: usize = 1;
+
 /// Where a prompt's last forward starts (`dsv41_prefix.snapshotBackoff`); `tok` names the assistant opener.
 pub fn snapshotBackoff(tok: anytype, prompt_ids: []const u32) ?usize {
-    return dsv41_prefix.snapshotBackoff(tok.specialTokenId("<｜Assistant｜>") orelse return null, prompt_ids);
+    const opener = tok.specialTokenId("<｜Assistant｜>") orelse return completion_backoff;
+    return dsv41_prefix.snapshotBackoff(opener, prompt_ids) orelse completion_backoff;
 }
 
 pub const config_facts: arch_config.Facts = .{
@@ -145,7 +152,7 @@ pub const parseConfig = config_file.parseFamily;
 pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *const Config) !?@import("../model.zig").ResidentSplit {
     const source = @import("dsv41_source.zig");
     const engine = cooler_side.onEngine(config);
-    return try source.streamedSplit(
+    return try source.streamedSplitWithPlan(
         io,
         allocator,
         model_dir,
@@ -153,6 +160,7 @@ pub fn streamedResidentSplit(io: std.Io, allocator: std.mem.Allocator, model_dir
         config.has_vision,
         @import("../vision_common.zig").vision_bf16,
         engine,
+        config.tpSlicePlan(),
     );
 }
 
@@ -184,8 +192,12 @@ pub fn coolerGap(_: *const Config) ?[]const u8 {
 
 pub fn deinit(xfm: Model) void {
     const held = if (xfm.arch_state.dsv41.model) |m| m.onEngine() else false;
+    if (tp.on() and tp.isLead()) {
+        tp.lead(.shutdown, .{}, &.{}) catch {};
+    }
     xfm.arch_state.dsv41.deinit(xfm.allocator);
     xfm.deinitTrunk();
+    if (tp.on()) tp.deinit();
     if (!held) return;
     const breaks = mlx.rest_breaks.load(.monotonic);
     const swallows = mlx.rest_swallows.load(.monotonic);
@@ -193,6 +205,9 @@ pub fn deinit(xfm: Model) void {
 }
 
 pub fn resetCache(xfm: Model) !void {
+    if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
+        try tp.lead(.reset_cache, .{}, &.{});
+    }
     xfm.arch_state.dsv41.reset();
     return xfm.resetTrunk();
 }
@@ -270,17 +285,27 @@ fn archWarmMarker(
         0xff);
     d.addInt("expert cache", config.expert_cache_bytes);
     d.addInt("ssd budget", config.expert_ssd_budget_bytes);
+    if (tp.on()) {
+        d.addInt("tp rank", tp.rank);
+        d.addInt("tp world_size", tp.size);
+    }
     return d.hex();
 }
 
 pub fn warmup(xfm: Model) !void {
+    const was_suppressed = tp.leadSuppressed();
+    if (tp.on()) tp.setSuppressLead(true);
+    defer if (tp.on()) tp.setSuppressLead(was_suppressed);
     if (!cooler_side.onEngine(&xfm.config)) return xfm.warmupTrunk();
     const ds = &xfm.arch_state.dsv41;
     const m = ds.model orelse return xfm.warmupTrunk();
     const load_clock = @import("../load_clock.zig");
     const w: usize = if (xfm.config.static_prefill_chunk > 0) @intCast(xfm.config.static_prefill_chunk) else config_file.warm_width;
-    const marker: ?[16]u8 = if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
-        archWarmMarker(scope, &xfm.config, m, xfm.expert_stream, ds.stq_experts, w)
+    const marker: ?[16]u8 = if (!tp.on())
+        (if (@import("../arch/cooler_pipelines.zig").settledScope()) |scope|
+            archWarmMarker(scope, &xfm.config, m, xfm.expert_stream, ds.stq_experts, w)
+        else
+            null)
     else
         null;
     if (marker) |mk| if (mlx.engine.pipeline_registry.takeMarker(&mk)) {

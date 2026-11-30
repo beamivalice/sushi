@@ -4,6 +4,7 @@ const store = @import("expert_store.zig");
 pub const expert_exl3 = store.expert_exl3;
 pub const rateGroupMetaBytes = store.rateGroupMetaBytes;
 pub const StoreShape = store.StoreShape;
+pub const TpMoeSlice = store.TpMoeSlice;
 pub const Geometry = store.Geometry;
 pub const SourceSpan = store.SourceSpan;
 pub const QuantGeom = store.QuantGeom;

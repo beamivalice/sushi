@@ -171,6 +171,8 @@ pub const SubmitParams = struct {
     may_continue: bool = false,
     /// Set on the continuation's slot: the reply it carries on, whose request it counts and logs as.
     continuation_of: ?slot_outcome.Head = null,
+    /// Per-token top-k logprobs requested (`/v1/completions` `logprobs`); null = disabled.
+    top_logprobs: ?u32 = null,
 };
 
 /// The KDA checkpoints a GLM request keeps for the prefix cache, as admission bills them: how many it
@@ -426,6 +428,8 @@ pub const Slot = struct {
     /// prefills instead of blocking until the first token.
     out_event: std.Io.Event,
     out_buf: std.ArrayList(u32),
+    out_logprobs: std.ArrayList(generate_mod.TokenLogprob) = .empty,
+    top_logprobs: ?u32 = null,
     out_idx: usize,
     finished: bool,
     error_code: ?[]const u8,
@@ -638,6 +642,8 @@ pub const Slot = struct {
             .out_cond = .init,
             .out_event = .unset,
             .out_buf = std.ArrayList(u32).empty,
+            .out_logprobs = std.ArrayList(generate_mod.TokenLogprob).empty,
+            .top_logprobs = params.top_logprobs,
             .out_idx = 0,
             .finished = false,
             .error_code = null,
@@ -715,6 +721,8 @@ pub const Slot = struct {
             if (code.ptr != static_error_name.ptr) self.allocator.free(code);
         }
         if (self.generated_ids) |g| self.allocator.free(g);
+        for (self.out_logprobs.items) |lp| lp.deinit(self.allocator);
+        self.out_logprobs.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
         self.allocator.destroy(self);
     }
@@ -747,10 +755,27 @@ pub const Slot = struct {
 
     /// Inference thread: enqueue a generated token for the consumer.
     pub fn pushToken(self: *Slot, t: u32) void {
-        if (self.takeHandoverEcho(t)) return;
+        self.pushTokenWithLogprob(t, null);
+    }
+
+    /// Inference thread: enqueue a generated token and optional aligned logprob for the consumer.
+    pub fn pushTokenWithLogprob(self: *Slot, t: u32, lp_opt: ?generate_mod.TokenLogprob) void {
+        if (self.takeHandoverEcho(t)) {
+            if (lp_opt) |lp| lp.deinit(self.allocator);
+            return;
+        }
         self.out_mu.lockUncancelable(self.io);
         defer self.out_mu.unlock(self.io);
-        self.out_buf.append(self.allocator, t) catch |err| self.latchErrorLocked(@errorName(err));
+        if (lp_opt) |lp| {
+            self.out_logprobs.append(self.allocator, lp) catch {
+                lp.deinit(self.allocator);
+                self.latchErrorLocked("OutOfMemory");
+                self.out_cond.broadcast(self.io);
+                self.out_event.set(self.io);
+                return;
+            };
+        }
+        self.out_buf.append(self.allocator, t) catch self.latchErrorLocked("OutOfMemory");
         self.out_cond.broadcast(self.io);
         self.out_event.set(self.io);
     }
@@ -759,6 +784,19 @@ pub const Slot = struct {
     /// (`Generator.rowStop`), which the `[stop]` line and the reply's reader take from here.
     pub fn stopToken(self: *const Slot) ?u32 {
         return if (self.legacy_gen) |*g| g.stop_token else null;
+    }
+
+    /// Connection thread: take ownership of logprob at `idx` (0-based token index). Caller frees with `slot.allocator`.
+    pub fn takeLogprob(self: *Slot, idx: usize, dst_alloc: std.mem.Allocator) !?generate_mod.TokenLogprob {
+        self.out_mu.lockUncancelable(self.io);
+        defer self.out_mu.unlock(self.io);
+        if (idx >= self.out_logprobs.items.len) return null;
+        const src = self.out_logprobs.items[idx];
+        if (src.top.len == 0 and src.token_id == std.math.maxInt(u32)) return null;
+        const dup = try dst_alloc.dupe(generate_mod.LogprobEntry, src.top);
+        src.deinit(self.allocator);
+        self.out_logprobs.items[idx] = .{ .token_id = std.math.maxInt(u32), .logprob = 0.0, .top = &.{} };
+        return .{ .token_id = src.token_id, .logprob = src.logprob, .top = dup };
     }
 
     /// The tick loop still drives this slot: not cancelled, finished or errored.
@@ -2505,7 +2543,7 @@ pub const Scheduler = struct {
             .release_pending = slotReleasePending(slot),
             .grammar = slot.sampling.constraint != null,
             .forced_call_pending = if (slot.sampling.call_force) |cf| cf.pending() else false,
-            .penalty = sampler.penaltyActive(slot.sampling),
+            .penalty = sampler.penaltyActive(slot.sampling) or slot.top_logprobs != null,
             .model_batches = if (slot.model.handle) |h| sched.modelBatches(arch_handle.trunk(h)) else null,
         });
     }
@@ -3066,6 +3104,19 @@ fn inferenceLoop(ctx: ThreadCtx) void {
         if (model_load.doLoadOnInferenceThread(sch, params)) |_| {
             log.info("Model ready (loaded on inference thread).\n", .{});
             model_load.signalStarted(sch);
+            const tp = @import("tp.zig");
+            if (tp.isFollower()) {
+                if (comptime @hasField(@import("arch/registry.zig").Arch, "dsv41")) {
+                    if (params.entry.handle) |h| switch (h) {
+                        .dsv41 => |xfm_ptr| @import("dsv41/dsv41_serving.zig").followLoop(xfm_ptr) catch |err| {
+                            log.err("[tp] follower loop exited with error: {s}\n", .{mlx.settledErrorName(err)});
+                        },
+                        else => {},
+                    };
+                }
+                @import("server_state.zig").wakeShutdown();
+                return;
+            }
         } else |err| {
             model_load.recordLoadError(sch, @errorName(err));
             sch.registry.mutex.lockUncancelable(sch.io);
@@ -5144,6 +5195,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
             .width_priced = pricing != null,
             // The pricing above is process-wide, so it is not the arch gate.
             .adaptive_chunk_width = slot_admission.adaptiveChunkWidthFor(sp.width.cfg),
+            .top_logprobs = slot.top_logprobs,
         },
     );
 }
@@ -5860,7 +5912,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot, guards: Guards) !void 
     if (gen.takeConstraintSpan()) |span| {
         slot.publishConstraintSpan(span.token_index, span.byte_offset);
     }
-    slot.pushToken(t);
+    slot.pushTokenWithLogprob(t, gen.takeLastLogprob());
     if (t != 0) slot.was_pad_only = false;
     slot.completion_tokens = gen.completion_tokens;
     if (tick_on) {

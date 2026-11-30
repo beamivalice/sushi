@@ -23,7 +23,7 @@ pub fn build(b: *std.Build) void {
 
     // Setting any non-default target field disables Zig's native macOS SDK detection,
     // so we resolve the SDK path ourselves and surface its frameworks dir.
-    const macos_sdk_frameworks: ?[]const u8 = blk: {
+    const macos_sdk: ?[]const u8 = blk: {
         if (target.result.os.tag != .macos) break :blk null;
         var code: u8 = undefined;
         const stdout = b.runAllowFail(
@@ -33,8 +33,9 @@ pub fn build(b: *std.Build) void {
         ) catch break :blk null;
         const sdk = std.mem.trim(u8, stdout, " \n\r\t");
         if (sdk.len == 0) break :blk null;
-        break :blk b.fmt("{s}/System/Library/Frameworks", .{sdk});
+        break :blk b.dupe(sdk);
     };
+    const macos_sdk_frameworks: ?[]const u8 = if (macos_sdk) |sdk| b.fmt("{s}/System/Library/Frameworks", .{sdk}) else null;
 
     if (target.result.os.tag == .macos) {
         verifyBrewDeps(b);
@@ -106,6 +107,7 @@ pub fn build(b: *std.Build) void {
     mod.linkSystemLibrary("webp", .{});
 
     linkApple(mod, macos_sdk_frameworks);
+    addTpShim(b, mod, target, optimize, macos_sdk);
 
     const exe = b.addExecutable(.{
         .name = "sushi",
@@ -159,6 +161,7 @@ pub fn build(b: *std.Build) void {
     test_mod.linkSystemLibrary("webp", .{});
 
     linkApple(test_mod, macos_sdk_frameworks);
+    addTpShim(b, test_mod, target, optimize, macos_sdk);
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -201,6 +204,7 @@ pub fn build(b: *std.Build) void {
     host_mod.addIncludePath(b.path("lib"));
     host_mod.addImport("webp", addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize));
     linkApple(host_mod, macos_sdk_frameworks);
+    addTpShim(b, host_mod, target, optimize, macos_sdk);
     // A user's filter narrows the host tier to its own tests that the filter selects: a bare substring would also select the
     // MLX-tier tests of the files the host files reach, and those do not link. A filter that selects none builds no binary.
     const host_filters = if (test_filter) |user| hostUserFilters(b, user) else hostFilters(b);
@@ -307,7 +311,7 @@ pub fn build(b: *std.Build) void {
     guardBenchFiles(b, build_roots);
     const ubench_step = b.step("ubench", "Build zig-out/bin/sushi-ubench (always ReleaseFast): the microbenches, which no test step builds");
     ubench_step.dependOn(&install_metallib.step);
-    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, target, macos_sdk_frameworks), .{}).step);
+    ubench_step.dependOn(&b.addInstallArtifact(addUbench(b, build_options, target, macos_sdk, macos_sdk_frameworks), .{}).step);
 
     const host_check_step = b.step("exl3-host-check", "Compile the sushi_exl3 module and its tests against the minimal host root src/exl3/host_min.zig (nothing links or runs)");
     for (addExl3HostCheck(b, target, build_options)) |check| host_check_step.dependOn(&check.step);
@@ -371,7 +375,7 @@ fn sushibarFilters(b: *std.Build, user: ?[]const []const u8) ?[]const []const u8
 
 /// `sushi-ubench`: the microbench harness and the bench bodies, a binary of its own. It stamps the commit it was
 /// built from so a stale or dirty binary refuses to take a number.
-fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
+fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.Build.ResolvedTarget, macos_sdk: ?[]const u8, macos_sdk_frameworks: ?[]const u8) *std.Build.Step.Compile {
     // A run step that always runs: a configure-time read would stay cached across commits.
     const stamp_run = b.addSystemCommand(&.{ "sh", "-c", stamp_script });
     stamp_run.setCwd(b.path("."));
@@ -400,6 +404,7 @@ fn addUbench(b: *std.Build, build_options: *std.Build.Step.Options, target: std.
         },
     }));
     linkApple(mod, macos_sdk_frameworks);
+    addTpShim(b, mod, target, .ReleaseFast, macos_sdk);
     return b.addExecutable(.{ .name = "sushi-ubench", .root_module = mod });
 }
 
@@ -596,7 +601,7 @@ const test_domains = [_]TestDomain{
     .{ .name = "load", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .files = &.{
         "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram", "exl3_flat_layout_test", "expert_io",     "expert_store", "expert_stream",
         "hidden_capture", "imatrix",         "kld",                   "layer_weights", "model_test",   "model_discovery",
-        "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
+        "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "tp",             "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
     .{ .name = "server", .compile_gib = 10, .run_gib = 5, .files = &.{
@@ -698,7 +703,7 @@ const alone_run_gib: u64 = 2;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/arch", "src/tensor", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
+const test_dirs = [_][]const u8{ "src", "src/arch", "src/tensor", "src/tp", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
 
 /// A test's model is its file's folder; the src root is shared.
 const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, exl3, enc };
@@ -1583,6 +1588,20 @@ fn addEncoderModule(b: *std.Build, host: *std.Build.Module, exl3: *std.Build.Mod
     return encoder;
 }
 
+/// Zero-MLX IBVerbs C shim for direct JACCL TB5 RDMA.
+fn addTpShim(b: *std.Build, module: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, macos_sdk: ?[]const u8) void {
+    const translate = b.addTranslateC(.{
+        .root_source_file = b.path("src/tp/tp_c.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    translate.addIncludePath(b.path("src/tp"));
+    module.addImport("ibv_shim", translate.createModule());
+    module.addIncludePath(b.path("src/tp"));
+    module.addCSourceFile(.{ .file = b.path("src/tp/ibv_shim.c"), .flags = &.{"-O2"} });
+    if (macos_sdk) |sdk| module.addSystemIncludePath(.{ .cwd_relative = b.fmt("{s}/usr/include", .{sdk}) });
+}
+
 /// Link the NAX-enabled libraries staged by scripts/build-mlx.sh.
 /// Release packaging rewrites their @rpath install names to @executable_path.
 fn addMlxLib(b: *std.Build, module: *std.Build.Module) void {
@@ -1635,6 +1654,7 @@ fn addSushiMetallib(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.L
     };
     const mlx_whole_files = [_][]const u8{
         "dot",
+        "fence",
         "gather_mm_offsets",
         "logsumexp",
         "softmax",

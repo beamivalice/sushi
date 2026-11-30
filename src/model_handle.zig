@@ -96,6 +96,8 @@ pub const ForwardCtx = struct {
     /// The caller's next act is to evaluate a value computed from the returned logits, so the forward may hand them
     /// back unevaluated (DeepSeek's one-row decode). Nothing else may read the logits' bytes first.
     lazy_logits: bool = false,
+    /// Client asked for per-token logprobs (`logprobs != null`): disable greedy_head / argmax-only shortcuts so full [vocab] f32 logits are returned.
+    want_logprobs: bool = false,
     /// Batched decode over a GatedDeltaNet trunk (`forwardMoeBatchedDecode`).
     /// Non-null means: this forward runs at `batch == batch_slots.len`,
     /// `seq_len == 1`, and every per-slot KV cache lives on the slot ctxs

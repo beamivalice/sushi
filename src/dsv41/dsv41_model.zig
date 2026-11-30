@@ -26,6 +26,7 @@ const expert_usage = @import("../expert_usage.zig");
 const transient_peak = @import("../transient_peak.zig");
 const store_mod = @import("dsv41_store.zig");
 const plan_api = @import("../tensor/plan/plan_api.zig");
+const tp = @import("../tp.zig");
 
 const A = sc_mod.A;
 const S = sc_mod.S;
@@ -364,6 +365,8 @@ pub const Opts = struct {
     drop: ?*const expert_usage.Drop = null,
     /// The side the load decided (`cooler_side`): the engine of our own for its whole life.
     on_engine: bool = false,
+    /// Optional load-time tensor parallel slicing plan (zero MLX distributed).
+    tp_plan: ?tp.SlicePlan = null,
 };
 
 pub const Want = enum { last, all };
@@ -644,6 +647,13 @@ pub const Model = struct {
     recorded: ?*@import("dsv41_plan.zig").Plans = null,
     /// Transient batching/indexing state alive only during `init` (null once `init` returns).
     init_batch: ?*InitBatch = null,
+    /// Tensor-parallel head sharding and greedy argmax/logprobs state.
+    skip_head: bool = false,
+    vocab_lo: u32 = 0,
+    vocab_hi: u32 = 0,
+    head_plan: ?tp.SlicePlan = null,
+    greedy_head: bool = false,
+    want_logprobs: bool = false,
 
     const InitBatch = struct {
         const max_count: usize = 256;
@@ -699,6 +709,14 @@ pub const Model = struct {
             }
         }
     };
+
+    pub fn vocabSharded(self: *const Model) bool {
+        return self.head_plan != null and self.head_plan.?.headShardActive();
+    }
+
+    pub fn localVocab(self: *const Model) usize {
+        return @intCast(self.vocab_hi - self.vocab_lo);
+    }
 
     /// What a forward is for: it alone picks the arm the trellis linears launch on (`rowsOf`).
     pub const Forward = enum {
@@ -1500,11 +1518,27 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_mod.Weights, di
         batch.deinit(gpa);
     }
     const c = &m.cfg;
+    if (opts.tp_plan) |pl| {
+        if (pl.headShardActive()) {
+            const hr = try pl.headRange();
+            m.vocab_lo = hr.lo * 128;
+            m.vocab_hi = hr.hi * 128;
+            m.head_plan = pl;
+        } else {
+            m.vocab_lo = 0;
+            m.vocab_hi = c.vocab;
+        }
+        m.route_spec = false;
+    } else {
+        m.vocab_lo = 0;
+        m.vocab_hi = c.vocab;
+    }
     m.embed = try loadEmbed(m, weights);
     m.head = if (try loadStq(m, weights, "head")) |q| .{ .w = none, .stq = q } else .{ .w = try loadDense(m, weights, "head.weight", .float32) };
     m.norm = try loadDense(m, weights, "norm.weight", m.act);
-    if (m.embed.vocab() != c.vocab or m.head.outDim() != c.vocab) {
-        log.err("deepseek_v41: embed/head have {d} / {d} rows, config says vocab {d}\n", .{ m.embed.vocab(), m.head.outDim(), c.vocab });
+    const expected_head = if (m.vocabSharded()) m.localVocab() else c.vocab;
+    if (m.embed.vocab() != c.vocab or m.head.outDim() != expected_head) {
+        log.err("deepseek_v41: embed/head have {d} / {d} rows, expected {d} / {d}\n", .{ m.embed.vocab(), m.head.outDim(), c.vocab, expected_head });
         return error.Dsv41WeightLayout;
     }
     var freqs: [256]f32 = undefined;
@@ -2780,7 +2814,7 @@ fn decodeOut(sc: *Scope, m: *const Model, li: usize, dh: DecodeHeads, ride: ?Rid
     if (ride) |rs| if (dh.split) |sp| {
         rs.out.* = .{ .pre = sp.pre, .post = sp.post, .comb = sp.comb };
     };
-    if (ride) |rs| if (rs.out.*) |sp| if (ly.wo_b.stq != null and m.trace == null and width_probe == null) {
+    if (ride) |rs| if (rs.out.*) |sp| if (!tp.on() and ly.wo_b.stq != null and m.trace == null and width_probe == null) {
         var req: ExpandReq = .{ .e = .{ .x = rs.x, .post = sp.post, .comb = sp.comb } };
         const y = if (dh.grouped) try attnOutGrouped(sc, m, li, ly, dh.o, &req) else try attnOut(sc, m, li, ly, dh.o, m.qat_on, &req);
         rs.expanded.* = req.done;
@@ -3036,7 +3070,7 @@ fn dsparkAttention(sc: *Scope, m: *const Model, li: usize, h: A, ds: DsKeys, p0:
         const mixes: ?kernels.StageMixes = if (ride) |rs| .{ .z = rs.z, .hc = c.hc_mult, .iters = c.hc_iters, .eps = try kernels.hcEps(sc, c.eps, c.hc_eps) } else null;
         var sp: ?kernels.HcSplit = null;
         const heads_g = try kernels.attnDsparkNax(sc, q, ds.keys, kv_blk, ly.sink, p0, scale, rope, c.rope_dim, m.qat_on, c.o_groups, mixes, &sp);
-        if (ride) |rs| if (sp) |s| {
+        if (!tp.on()) if (ride) |rs| if (sp) |s| {
             rs.out.* = .{ .pre = s.pre, .post = s.post, .comb = s.comb };
             var exp: ExpandReq = .{ .e = .{ .x = rs.x, .post = s.post, .comb = s.comb } };
             const y = try attnOutGrouped(sc, m, li, ly, heads_g, &exp);
@@ -3262,7 +3296,7 @@ fn sharedQuant(ly: *const Layer) ?kernels.SharedLins {
 /// into `x1` by `sf`): the new stream, or null where they do not apply.
 fn ffnDecode(sc: *Scope, m: *const Model, li: usize, h: A, x1: A, mix: *HcMix) !?A {
     const c = &m.cfg;
-    if (c.expert_dec != null or m.tap != null or !fusedOn(sc, m) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter)) return null;
+    if (tp.on() or c.expert_dec != null or m.tap != null or !fusedOn(sc, m) or dim(h, 0) != 1 or !kernels.moeDecodeFits(c.dim, c.moe_inter)) return null;
     const sh = sharedQuant(&m.layers[li]) orelse return null;
     const r = try router(sc, m, li, h, none, mix, false);
     const sf = try mix.splitOnce(sc, m);
@@ -3342,10 +3376,10 @@ fn sharedBank(ly: *const Layer) ?exl3.rate_groups.SharedExpert {
     return .{ .bank = .{ .gate = q[0].p, .up = q[1].p, .down = q[2].p }, .dec = q[0].dec, .lane = if (ly.shared_lane) |*l| l else null };
 }
 
-fn routedWithShared(sc: *Scope, ly: *const Layer, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept) !?A {
+fn routedWithShared(sc: *Scope, ly: *const Layer, out_dt: mlx.mlx_dtype, limit: c_int, rb: *const exl3.Ragged, x: A, flat: A, scores: A, k: c_int, expand: ?Expand, keep: ?*exl3.rate_groups.Kept) !?A {
     const se = sharedBank(ly) orelse return null;
     const epi: ?exl3.rate_groups.StreamExpand = if (expand) |e| .{ .x = e.x, .post = e.post, .comb = e.comb } else null;
-    const y = try exl3.rate_groups.moeDecodeClampedSharedFusedKeep(sc.s, x, rb, flat, scores, k, .float32, se, limit, epi, keep) orelse return null;
+    const y = try exl3.rate_groups.moeDecodeClampedSharedFusedKeep(sc.s, x, rb, flat, scores, k, out_dt, se, limit, epi, keep) orelse return null;
     shared_rides += 1;
     return try sc.keep(y);
 }
@@ -3379,7 +3413,7 @@ pub fn stqRoutedRedo(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *con
     const scores = try sc.reshape(try sc.astype(wts, .float32), &.{ci(L) * k});
     try dec.requireTable();
     exl3.kernels.setDecodeParams(dec);
-    const y = try exl3.rate_groups.moeDecodeClampedSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, .float32, se, limit, kept, bad) orelse return null;
+    const y = try exl3.rate_groups.moeDecodeClampedSharedRedo(sc.s, x, rb, flat, host_slots, scores, k, shared.layer.m.act, se, limit, kept, bad) orelse return null;
     return try sc.reshape(try sc.keep(y), &.{ ci(L), ci(dim(x, 1)) });
 }
 
@@ -3396,7 +3430,7 @@ pub fn stqRoutedEarly(sc: *Scope, dec: exl3.format.Decode, limit: c_int, rb: *co
     // The decode reduce returns one row as `[dim]`.
     if (L <= exl3.kernels.DECODE_ROWS_MAX) {
         if (shared == .layer) {
-            if (try routedWithShared(sc, &shared.layer.m.layers[shared.layer.li], limit, rb, x, flat, scores, k, expand, keep)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
+            if (try routedWithShared(sc, &shared.layer.m.layers[shared.layer.li], shared.layer.m.act, limit, rb, x, flat, scores, k, expand, keep)) |y| return sc.reshape(y, if (expand) |e| mlx.getShape(e.x) else &.{ ci(L), ci(dim(x, 1)) });
         }
         const sy = try shared.value(sc, x);
         // The shared chain left its own codec active.
@@ -3595,7 +3629,7 @@ fn foldsExpand(m: *const Model, sh: *const Shared, li: usize, x1: A) bool {
         (sh.spec_on or (residentLayer(m, li) and m.layers[li].shared[0].stq != null)) and m.experts == .hook
     else
         m.dspark != null and m.layers[li].shared[0].stq != null;
-    return m.fused and mlx.streamIsGpu(m.s) and resident_or_dspark and sh.img.ctx == null and m.cfg.expert_dec != null and
+    return !tp.on() and m.fused and mlx.streamIsGpu(m.s) and resident_or_dspark and sh.img.ctx == null and m.cfg.expert_dec != null and
         rows <= exl3.kernels.DECODE_ROWS_MAX and m.trace == null and m.tap == null and prof(m, rows) == null and
         kernels.hcExpandServes(x1) and mlx.mlx_array_dtype(x1) == m.act;
 }
@@ -3848,32 +3882,99 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
             try attentionRows(&asc, m, li, h, segs, ride)
         else
             try attention(&asc, m, st, li, h, p0, sh, span, ride);
+        const o_sum = try tp.sum(&asc, o);
         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
-        break :blk try sc.keep(asc.out(o));
+        break :blk try sc.keep(asc.out(o_sum));
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
     if (width_probe) |t| try t.put("attn_{d}", .{li}, a);
-    const pf = if (expanded) try hcPre(sc, m, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm) else try hcPre(sc, m, x, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
-    var mix = pf.mix;
-    const x1 = pf.x1;
-    const h2 = pf.h;
-    if (prof(m, dim(x, 0))) |p| {
-        const s = try mix.splitOnce(sc, m);
-        try p.mark(.hc_ffn, &.{ h2, x1, s.pre, s.post, s.comb });
-    }
-    try tapInput(m, li, .ffn_in, h2);
-    if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2);
-    if (width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2);
-    if (sh.img.ctx == null) if (try ffnDecode(sc, m, li, h2, x1, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
-    const r = try router(sc, m, li, h2, sh.img, &mix, sh.spec_on);
-    const sf = try mix.splitOnce(sc, m);
+    const rows = dim(x, 0);
+    const c = &m.cfg;
+    const K = ly.top_k;
+    const seg_max_rows: usize = if (expanded) 4 else 6;
+    const seg_ok = fusedOn(sc, m) and sh.img.ctx == null and rows <= seg_max_rows and
+        m.trace == null and m.tap == null and width_probe == null and prof(m, rows) == null and
+        pa.mix.sp != null and (li >= c.layers or residentLayer(m, li)) and
+        !(c.expert_dec == null and !tp.on() and rows == 1 and kernels.moeDecodeFits(c.dim, c.moe_inter)) and
+        kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x, ly.ffn_norm, ly.gate_w);
+    const ffn_in: struct { x1: A, h2: A, r: kernels.Routes, sf: qat_mod.Split } = if (seg_ok) blk: {
+        const sa = pa.mix.sp.?;
+        var bias = ly.gate_bias;
+        if (li < c.layers and rows <= exl3.kernels.DECODE_ROWS_MAX) switch (m.experts) {
+            .hook => |hk| if (hk.penalty_host) |pen_host| {
+                const want = if (plan_api.session.mode == .dry) (if (hk.has_penalty) |f| f(hk.ctx, li) else false) else true;
+                if (want) {
+                    const pen_buf = try sc.a.alloc(f32, c.experts);
+                    defer sc.a.free(pen_buf);
+                    const applied = if (plan_api.session.mode == .dry) pen: {
+                        @memset(pen_buf, 0);
+                        break :pen true;
+                    } else try pen_host(hk.ctx, li, pen_buf);
+                    if (applied) bias = try sc.add(bias, try sc.floats(pen_buf, &.{ci(c.experts)}));
+                }
+            } else if (hk.penalty) |pen_fn| {
+                if (plan_api.session.mode != .dry) if (try pen_fn(hk.ctx, li)) |pen| {
+                    bias = try sc.add(bias, pen);
+                };
+            },
+            .resident => {},
+        };
+        const map = if (li < c.layers) switch (m.experts) {
+            .hook => |hk| if (hk.slot_map) |f| f(hk.ctx, li, sh.spec_on) else none,
+            .resident => none,
+        } else none;
+        const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
+        const sfi = try kernels.segFfnIn(
+            sc,
+            if (expanded) a else x,
+            if (expanded) null else a,
+            .{ .pre = sa.pre, .post = sa.post, .comb = sa.comb },
+            .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base },
+            ly.ffn_norm,
+            ly.gate_w,
+            bias,
+            K,
+            c.norm_topk and K > 1,
+            c.route_scale,
+            c.hc_iters,
+            eps,
+            map,
+        );
+        break :blk .{
+            .x1 = sfi.x1,
+            .h2 = sfi.h2,
+            .r = sfi.routes,
+            .sf = .{ .pre = sfi.split.pre, .post = sfi.split.post, .comb = sfi.split.comb },
+        };
+    } else blk: {
+        const pf = if (expanded) try hcPre(sc, m, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm) else try hcPre(sc, m, x, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
+        var mix = pf.mix;
+        const x1_p = pf.x1;
+        const h2_p = pf.h;
+        if (prof(m, rows)) |p| {
+            const s = try mix.splitOnce(sc, m);
+            try p.mark(.hc_ffn, &.{ h2_p, x1_p, s.pre, s.post, s.comb });
+        }
+        try tapInput(m, li, .ffn_in, h2_p);
+        if (m.trace) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
+        if (width_probe) |t| try t.put("ffn_in_{d}", .{li}, h2_p);
+        if (sh.img.ctx == null) if (try ffnDecode(sc, m, li, h2_p, x1_p, &mix)) |x2| return .{ .x = sc.out(x2), .pre = sc.out(mix.sp.?.pre) };
+        const r_p = try router(sc, m, li, h2_p, sh.img, &mix, sh.spec_on);
+        const sf_p = try mix.splitOnce(sc, m);
+        break :blk .{ .x1 = x1_p, .h2 = h2_p, .r = r_p, .sf = sf_p };
+    };
+    const x1 = ffn_in.x1;
+    const h2 = ffn_in.h2;
+    const r = ffn_in.r;
+    const sf = ffn_in.sf;
     const folded = foldsExpand(m, sh, li, x1);
     expands_folded += @intFromBool(folded);
     const y = blk: {
         var fsc = sc.child();
         defer fsc.deinit();
         const expand: ?Expand = if (folded) .{ .x = x1, .post = sf.post, .comb = sf.comb } else null;
-        break :blk try sc.keep(fsc.out(try moe(&fsc, m, li, h2, sh, r, &.{ sf.pre, sf.post, sf.comb }, expand)));
+        const y_raw = try moe(&fsc, m, li, h2, sh, r, &.{ sf.pre, sf.post, sf.comb }, expand);
+        break :blk try sc.keep(fsc.out(try tp.sum(&fsc, y_raw)));
     };
     if (sh.spec) |*u| {
         u.x1 = sc.out(x1);
@@ -4079,7 +4180,10 @@ pub fn takeSeat(m: *Model, r: *Request, i: usize) void {
     r.pending_turn = .{};
     r.state = seat.req.state;
     seat.req.state = null;
-    if (r.state) |*st| st.reach = 0;
+    if (r.state) |*st| {
+        st.reach = 0;
+        if (tp.on() and st.n > 0) st.tp_sync_needed = true;
+    }
 }
 
 /// Frees the state seat `i` parks; a held seat's state is its request's, and stays.
@@ -4868,6 +4972,7 @@ pub fn restoreState(m: *Model, slots: []const Slot, n: usize, ids: []const u32) 
         if (m.onEngine()) try ring.writeAll(a, s) else try store_mod.shareBuf(&ring.buf, a, .ring);
     }
     st.n = n;
+    st.tp_sync_needed = true;
     if (m.hash != null) {
         try st.hist.ensureTotalCapacity(m.gpa, n);
         for (ids[0..n]) |t| st.hist.appendAssumeCapacity(m.compressedId(t));
@@ -4898,6 +5003,113 @@ pub fn restoreEnd(m: *Model, pos: usize, ids: []const u32, counts: []const [2]us
         }
     };
     try store_mod.restoreEnd(st, &m.cfg, m.hash != null, Ctx{ .m = m }, Ctx.map, pos, ids, counts, stateStream(m));
+    st.tp_sync_needed = true;
+}
+
+fn appendHostBytes(gpa: std.mem.Allocator, out: *std.ArrayList(u8), arr: A, nbytes: usize) !void {
+    if (nbytes == 0) return;
+    const raw = try mlx.engine.hostWritable(arr);
+    if (raw.len < nbytes) return error.Dsv41CheckpointMismatch;
+    try out.appendSlice(gpa, raw[0..nbytes]);
+}
+
+fn copyHostBytes(dst_arr: A, src: []const u8, at: *usize, nbytes: usize) !void {
+    if (nbytes == 0) return;
+    if (at.* + nbytes > src.len) return error.Dsv41CheckpointMismatch;
+    const raw = try mlx.engine.hostWritable(dst_arr);
+    if (raw.len < nbytes) return error.Dsv41CheckpointMismatch;
+    @memcpy(raw[0..nbytes], src[at.*..][0..nbytes]);
+    at.* += nbytes;
+}
+
+/// Packs Rank 0's restored/rolled-back Cooler `State` into a flat host byte buffer for TP broadcast.
+/// Caller frees the returned slice with `gpa`.
+pub fn packRestoredState(gpa: std.mem.Allocator, m: *Model, st: *const State) ![]u8 {
+    if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
+    try pipeDrain(m);
+    try mlx.engine.submit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    const pos = st.n;
+    for (st.layers, 0..) |*ls, li| {
+        const r = m.cfg.ratios[li];
+        const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
+        const used_rows: usize = if (r > 0) pos / r else 0;
+        try appendHostBytes(gpa, &out, ls.win.buf.array, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
+        if (open_want > 0) {
+            const kv_src = ls.pend_kv_buf orelse ls.pend_kv;
+            const gate_src = ls.pend_gate_buf orelse ls.pend_gate;
+            try appendHostBytes(gpa, &out, kv_src, store_mod.rowBytes(kv_src, open_want));
+            try appendHostBytes(gpa, &out, gate_src, store_mod.rowBytes(gate_src, open_want));
+        }
+        if (ls.comp) |rows| if (used_rows > 0) {
+            try appendHostBytes(gpa, &out, rows.buf.array, store_mod.rowBytes(rows.buf.array, used_rows));
+            if (rows.pack != null) try appendHostBytes(gpa, &out, rows.sbuf.array, store_mod.rowBytes(rows.sbuf.array, used_rows));
+        };
+        if (ls.idx_k) |rows| if (used_rows > 0) {
+            try appendHostBytes(gpa, &out, rows.buf.array, store_mod.rowBytes(rows.buf.array, used_rows));
+            if (rows.pack != null) try appendHostBytes(gpa, &out, rows.sbuf.array, store_mod.rowBytes(rows.sbuf.array, used_rows));
+        };
+    }
+    for (st.ds) |ring| {
+        try appendHostBytes(gpa, &out, ring.buf.array, @intCast(store_mod.arrayBytes(ring.buf.array)));
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Unpacks a broadcast state buffer from `packRestoredState` into Rank > 0's `State` at `pos`.
+pub fn unpackRestoredState(m: *Model, pos: usize, goal: usize, hist: []const u32, src: []const u8) !void {
+    if (!m.onEngine()) return error.Dsv41RestoreOffEngine;
+    try pipeDrain(m);
+    const s = stateStream(m);
+    const owned = mlx.engine.widePhase();
+    defer owned.end();
+    errdefer resetState(m);
+    const st = try ensureState(m);
+    try store_mod.emptyForRestore(st, &m.cfg, m.act, m.dspark != null, true, @max(pos, goal), s);
+    if (m.bound) |r| if (m.logits_fixed[0] != null) try m.makeRequestLogits(r);
+    var at: usize = 0;
+    for (st.layers, 0..) |*ls, li| {
+        const r = m.cfg.ratios[li];
+        const open_want: usize = if (ls.comp != null and r > 1) pos % r else 0;
+        const used_rows: usize = if (r > 0) pos / r else 0;
+        try copyHostBytes(ls.win.buf.array, src, &at, @intCast(store_mod.arrayBytes(ls.win.buf.array)));
+        ls.win.dt = m.act;
+        if (open_want > 0) {
+            const kv_dst = ls.pend_kv_buf orelse return error.Dsv41CheckpointMismatch;
+            const gate_dst = ls.pend_gate_buf orelse return error.Dsv41CheckpointMismatch;
+            try copyHostBytes(kv_dst, src, &at, store_mod.rowBytes(kv_dst, open_want));
+            try copyHostBytes(gate_dst, src, &at, store_mod.rowBytes(gate_dst, open_want));
+            ls.pend_kv = try store_mod.headRows(kv_dst, open_want, s);
+            ls.pend_gate = try store_mod.headRows(gate_dst, open_want, s);
+        }
+        if (ls.comp) |*rows| {
+            if (used_rows > 0) {
+                try copyHostBytes(rows.buf.array, src, &at, store_mod.rowBytes(rows.buf.array, used_rows));
+                if (rows.pack != null) try copyHostBytes(rows.sbuf.array, src, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
+            }
+            rows.used = used_rows;
+        }
+        if (ls.idx_k) |*rows| {
+            if (used_rows > 0) {
+                try copyHostBytes(rows.buf.array, src, &at, store_mod.rowBytes(rows.buf.array, used_rows));
+                if (rows.pack != null) try copyHostBytes(rows.sbuf.array, src, &at, store_mod.rowBytes(rows.sbuf.array, used_rows));
+            }
+            rows.used = used_rows;
+        }
+    }
+    for (st.ds) |ring| {
+        try copyHostBytes(ring.buf.array, src, &at, @intCast(store_mod.arrayBytes(ring.buf.array)));
+    }
+    if (at != src.len) return error.Dsv41CheckpointMismatch;
+    if (m.hash != null) {
+        try st.hist.ensureTotalCapacity(m.gpa, hist.len);
+        st.hist.appendSliceAssumeCapacity(hist);
+    }
+    st.n = pos;
+    st.main_lazy = false;
+    st.tp_sync_needed = false;
+    st.owner = 0;
 }
 
 /// Whether any layer's row store holds more capacity than a request of `reach` tokens reserves (`storeRows`).
@@ -4985,6 +5197,7 @@ pub fn rollbackState(m: *Model, slots: []const Slot, n: usize, ids: []const u32)
     }
     st.n = n;
     st.main_lazy = false;
+    st.tp_sync_needed = true;
     if (m.hash != null) st.hist.shrinkRetainingCapacity(n);
     // A buffer sized for the reply rolled back from, past what the `ids.len`-token request bills, is cut to the state's
     // own as a restore makes it, as the state's room and not a forward's.
@@ -5805,8 +6018,9 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
     if (piped) return pipeSubmit(m, ev.items, p.x);
     if (wait) return evalAll(ev.items);
     // Submit layer 0 immediately (overlaps with `extendLazy`/Engram) and flush every 4 resident layers so the GPU stays
-    // fed without per-layer CB split overhead or 20-layer tail stalls.
-    if (li > 0 and (li & 3) != 3 and mlx.engine.isStream(m.s) and residentLayer(m, li) and p.unresolved == null) return;
+    // fed without per-layer CB split overhead or 20-layer tail stalls. When `tp.on()`, `tp.sum` already commits at
+    // Attention and MoE, so skip the trailing `asyncEval` to coalesce `hcExpand` into the next layer's Attention CB.
+    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and residentLayer(m, li) and p.unresolved == null) return;
     const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try asyncEval(vec);
@@ -5897,13 +6111,67 @@ fn waitHead(m: *Model, logits: A, rows: usize) !void {
     reportReads(rows);
 }
 
+fn allGatherLogitsDtype() mlx.mlx_dtype {
+    const raw = std.c.getenv("SUSHI_DS41_TP_LOGITS_DTYPE") orelse return .float32;
+    const s = std.mem.span(raw);
+    if (std.mem.eql(u8, s, "bf16") or std.mem.eql(u8, s, "bfloat16")) return .bfloat16;
+    if (std.mem.eql(u8, s, "f16") or std.mem.eql(u8, s, "float16")) return .float16;
+    return .float32;
+}
+
+/// Stitches `[size * L, pad_vocab]` `all_gather` output back into `[L, vocab]`, trimming right-padding on uneven ranks.
+pub fn stitchVocabShards(sc: *Scope, gathered: A, L: usize, plan: tp.SlicePlan) !A {
+    const sz = plan.size;
+    if (plan.head_grains % sz == 0) {
+        if (L == 1) return sc.reshape(gathered, &.{ 1, ci(plan.head_grains * 128) });
+        const max_gr = (try tp.grainRange(plan.head_grains, 0, sz)).hi;
+        const g3 = try sc.reshape(gathered, &.{ ci(sz), ci(L), ci(max_gr * 128) });
+        return sc.reshape(try sc.transpose(g3, &.{ 1, 0, 2 }), &.{ ci(L), ci(plan.head_grains * 128) });
+    }
+    const dt = mlx.mlx_array_dtype(gathered);
+    if (mlx.streamIsGpu(sc.s) and (dt == .float32 or dt == .bfloat16 or dt == .float16)) {
+        return kernels.stitchVocab(sc, gathered, L, plan.head_grains, sz);
+    }
+    const max_gr = (try tp.grainRange(plan.head_grains, 0, sz)).hi;
+    const pad_vocab = max_gr * 128;
+    const g3 = try sc.reshape(gathered, &.{ ci(sz), ci(L), ci(pad_vocab) });
+    var parts: [16]A = undefined;
+    for (0..sz) |rk| {
+        const gr = try tp.grainRange(plan.head_grains, @intCast(rk), sz);
+        const w = (gr.hi - gr.lo) * 128;
+        const row = try sc.reshape(try sc.slice(g3, 0, rk, rk + 1), &.{ ci(L), ci(pad_vocab) });
+        parts[rk] = if (w == pad_vocab) row else try sc.slice(row, 1, 0, w);
+    }
+    return sc.concat(parts[0..sz], 1);
+}
+
+fn allGatherVocab(sc: *Scope, local_logits: A, plan: tp.SlicePlan) !A {
+    const L = dim(local_logits, 0);
+    const loc_v = dim(local_logits, 1);
+    const comm_dt = allGatherLogitsDtype();
+    const wire_local = if (comm_dt != mlx.mlx_array_dtype(local_logits)) try sc.astype(local_logits, comm_dt) else local_logits;
+    const pad_vocab = (try tp.grainRange(plan.head_grains, 0, plan.size)).hi * 128;
+    const padded = if (loc_v < pad_vocab)
+        try sc.concat(&.{ wire_local, try sc.zeros(&.{ ci(L), ci(pad_vocab - loc_v) }, comm_dt) }, 1)
+    else
+        wire_local;
+    const gathered = try tp.allGather(sc, padded);
+    const stitched = try stitchVocabShards(sc, gathered, L, plan);
+    return if (mlx.mlx_array_dtype(stitched) != .float32) sc.astype(stitched, .float32) else stitched;
+}
+
 fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const L = p.ids.len;
     var sc = m.scope();
     defer sc.deinit();
     const xs = if (want == .last) try sc.slice(p.x, 0, L - 1, L) else p.x;
     const ps = if (want == .last) try sc.slice(p.cpre, 0, L - 1, L) else p.cpre;
-    const raw = sc.out(try projectHead(&sc, m, xs, ps));
+    const local = try projectHead(&sc, m, xs, ps);
+    if (m.vocabSharded() and m.greedy_head and !m.want_logprobs) {
+        const packed_local = try kernels.localMaxIdx(&sc, local, m.vocab_lo);
+        return sc.out(try tp.allGather(&sc, packed_local));
+    }
+    const raw = sc.out(if (m.vocabSharded()) try allGatherVocab(&sc, local, m.head_plan.?) else local);
     const rows: usize = if (want == .last) 1 else L;
     if (m.logits_fixed[0] != null and rows <= @as(usize, @intCast(m.logits_rows))) {
         defer _ = mlx.mlx_array_free(raw);
@@ -6010,7 +6278,8 @@ pub fn extendRows(m: *Model, segs: []const Seg) !A {
         if (!try commitMainJoined(&sc, m, passes)) {
             for (passes) |*p| try advancePass(m, p);
         }
-        const out = try projectHead(&sc, m, rows.x, rows.pre);
+        const local = try projectHead(&sc, m, rows.x, rows.pre);
+        const out = if (m.vocabSharded()) try allGatherVocab(&sc, local, m.head_plan.?) else local;
         if (m.defer_head) {
             try submit(out);
             m.heads_deferred += 1;
@@ -6362,7 +6631,7 @@ fn buildLayerRows(m: *Model, ps: []Pass, joined: *Shared, li: usize, rows: *Join
         joined.spec = null;
     }
     if (rows.unresolved) |u| try ev.append(gpa, u.idx);
-    if (li > 0 and (li & 3) != 3 and mlx.engine.isStream(m.s) and residentLayer(m, li) and rows.unresolved == null) return;
+    if (li > 0 and (tp.on() or (li & 3) != 3) and mlx.engine.isStream(m.s) and residentLayer(m, li) and rows.unresolved == null) return;
     try ev.append(gpa, rows.x);
     try ev.append(gpa, rows.pre);
     for (ps) |*p| {
@@ -6836,8 +7105,22 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
             timing.mark(.stage);
         }
     }
+    if (m.skip_head and !m.vocabSharded()) {
+        try evalAll(&.{ x, pre });
+        return .{ .gpa = gpa, .ids = &.{}, .logits = &.{}, .conf = &.{} };
+    }
     const hout = try hcCollapse(&sc, x, pre); // [B, dim]
-    const logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [B, vocab] f32
+    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [B, local_vocab] f32
+    const sharded = m.vocabSharded();
+    const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
+    const fused = fusedOn(&sc, m);
+    const use_packed = sharded and markov_sharded and !with_heads and fused;
+    const logits = if (sharded and !use_packed) try allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
+    const mhead = if (markov_sharded and !use_packed) blk: {
+        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+        const mh_all = try allGatherVocab(&sc, mh_t, m.head_plan.?);
+        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
+    } else ds.markov_head;
     if (meter) |timing| {
         if (timing.fence_draft) try evalAll(&.{logits});
         timing.mark(.head);
@@ -6846,10 +7129,17 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
     var picks: [cfg_mod.max_block]A = undefined;
     var rows: [cfg_mod.max_block]A = undefined;
     var confs: [cfg_mod.max_block]A = undefined;
-    const fused = fusedOn(&sc, m);
     for (0..B) |k| {
+        if (use_packed) {
+            const step = try kernels.markovStepPack(&sc, logits, ds.markov_head, ds.markov_embed, cur, hout, ds.conf, k, m.vocab_lo);
+            const gathered = try tp.allGather(&sc, step.packed_pair);
+            cur = try kernels.markovPickGlobal(&sc, gathered);
+            if (with_conf) confs[k] = step.conf;
+            picks[k] = cur;
+            continue;
+        }
         if (fused) {
-            const step = try kernels.markovStepWith(&sc, logits, ds.markov_head, ds.markov_embed, cur, hout, ds.conf, k, with_heads);
+            const step = try kernels.markovStepWith(&sc, logits, mhead, ds.markov_embed, cur, hout, ds.conf, k, with_heads);
             rows[k] = step.row;
             if (with_conf) confs[k] = step.conf;
             cur = step.pick;
@@ -6857,7 +7147,7 @@ fn draftPass(m: *Model, t1: u32, heads_wanted: Heads, B: u32, meter: ?*@import("
             continue;
         }
         const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32); // [1, rank]
-        const row = try sc.add(try sc.slice(logits, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(ds.markov_head, .float32))));
+        const row = try sc.add(try sc.slice(logits, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
         rows[k] = row;
         if (with_conf) confs[k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(hout, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
         var am = mlx.mlx_array_new();
@@ -6914,7 +7204,7 @@ pub fn draftBatch(
         rows_usize[i] = b;
         total_b += b;
     }
-    if (total_b == 0 or total_b > cap) return error.Dsv41RowsWidth;
+    if (total_b == 0 or total_b > cap or total_b > 16) return error.Dsv41RowsWidth;
 
     const gpa = m.gpa;
     const saved_profile = m.profile;
@@ -6964,13 +7254,26 @@ pub fn draftBatch(
         pre = try sc.keep(out.pre);
     }
 
+    if (m.skip_head and !m.vocabSharded()) {
+        try evalAll(&.{ x, pre });
+        return;
+    }
     const hout = try hcCollapse(&sc, x, pre); // [total_b, dim]
-    const logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [total_b, vocab] f32
+    const local_logits = try m.head.apply(&sc, try sc.astype(try sc.rms(hout, ds.norm, c.eps), .float32)); // [total_b, local_vocab] f32
+    const sharded = m.vocabSharded();
+    const markov_sharded = sharded and dim(ds.markov_head, 0) == m.localVocab();
+    const fused = fusedOn(&sc, m);
+    const use_packed = sharded and markov_sharded and !with_heads and fused;
+    const logits = if (sharded and !use_packed) try allGatherVocab(&sc, local_logits, m.head_plan.?) else local_logits;
+    const mhead = if (markov_sharded and !use_packed) blk: {
+        const mh_t = try sc.transpose(ds.markov_head, &.{ 1, 0 });
+        const mh_all = try allGatherVocab(&sc, mh_t, m.head_plan.?);
+        break :blk try sc.transpose(mh_all, &.{ 1, 0 });
+    } else ds.markov_head;
 
     var picks_all: [16]A = undefined;
     var rows_all: [16]A = undefined;
     var confs_all: [16]A = undefined;
-    const fused = fusedOn(&sc, m);
     var r0: usize = 0;
     for (t1s, widths) |t1, b| {
         const r1 = r0 + b;
@@ -6978,15 +7281,23 @@ pub fn draftBatch(
         const h_i = try sc.slice(hout, 0, r0, r1);
         var cur = try sc.reshape(try sc.i(@intCast(t1)), &.{1});
         for (0..b) |k| {
+            if (use_packed) {
+                const step = try kernels.markovStepPack(&sc, lg_i, ds.markov_head, ds.markov_embed, cur, h_i, ds.conf, k, m.vocab_lo);
+                const gathered = try tp.allGather(&sc, step.packed_pair);
+                cur = try kernels.markovPickGlobal(&sc, gathered);
+                if (with_conf) confs_all[r0 + k] = step.conf;
+                picks_all[r0 + k] = cur;
+                continue;
+            }
             if (fused) {
-                const step = try kernels.markovStepWith(&sc, lg_i, ds.markov_head, ds.markov_embed, cur, h_i, ds.conf, k, with_heads);
+                const step = try kernels.markovStepWith(&sc, lg_i, mhead, ds.markov_embed, cur, h_i, ds.conf, k, with_heads);
                 rows_all[r0 + k] = step.row;
                 if (with_conf) confs_all[r0 + k] = step.conf;
                 cur = step.pick;
                 picks_all[r0 + k] = cur;
             } else {
                 const me = try sc.astype(try sc.take(ds.markov_embed, cur, 0), .float32);
-                const row = try sc.add(try sc.slice(lg_i, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(ds.markov_head, .float32))));
+                const row = try sc.add(try sc.slice(lg_i, 0, k, k + 1), try sc.matmul(me, try sc.t2(try sc.astype(mhead, .float32))));
                 rows_all[r0 + k] = row;
                 if (with_conf) confs_all[r0 + k] = try sc.matmul(try sc.concat(&.{ try sc.slice(try sc.astype(h_i, .float32), 0, k, k + 1), me }, -1), try sc.t2(ds.conf));
                 var am = mlx.mlx_array_new();

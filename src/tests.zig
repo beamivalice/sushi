@@ -232,4 +232,5 @@ test {
     _ = @import("arch/offline.zig");
     _ = @import("arch/prefix.zig");
     _ = @import("arch/cooler_pipelines.zig");
+    _ = @import("tp.zig");
 }

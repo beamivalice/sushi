@@ -1945,7 +1945,7 @@ const GroupedLayer = struct {
     /// The fill of component `ci` of one expert of group `g` from `source` into `dst`; a trellis lands tile-major
     /// when the layer is, by a reshuffle unless the source already is.
     fn fillSpan(self: *const GroupedLayer, source: SourceSpan, dst: []u8, g: usize, ci: usize) io_mod.FillSpan {
-        var span: io_mod.FillSpan = .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr };
+        var span: io_mod.FillSpan = .{ .file = source.file, .offset = source.offset, .len = source.len, .dst = dst.ptr, .strided = source.strided };
         if (self.tile_major and !self.source_tile_major and ci % 3 == 0) {
             const pi = ci / 3;
             const it: u32 = (if (pi == 2) self.inter else self.hidden) / 16;
@@ -4112,10 +4112,10 @@ pub const Engine = struct {
         return out;
     }
 
-    /// True when every active layer is rate-grouped, not borrowed, and needs no CPU tile reshuffle, so `bulkFillGrouped`
-    /// can read every layer's experts straight into its `PageSlab`s in one coalesced `preadBatch` pass (0 bounce copy,
-    /// 1 barrier across all layers).
+    /// True when every active layer is rate-grouped, not borrowed, needs no CPU tile reshuffle, and uses contiguous
+    /// un-sliced spans (no intra-expert `strided` TP slices), so `bulkFillGrouped` can read straight into `PageSlab`s.
     fn canBulkFillGrouped(self: *const Engine) bool {
+        if (self.geometry.tp_moe_slice != null) return false;
         var any = false;
         for (self.layers) |*layer| {
             if (!layer.active) continue;

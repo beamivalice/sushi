@@ -251,7 +251,7 @@ pub const Device = struct {
 
     fn open() Error!Device {
         const raw = MTLCreateSystemDefaultDevice() orelse return error.MetalUnavailable;
-        const queue = send(id, raw, "newCommandQueue", .{}) orelse return error.MetalUnavailable;
+        const queue = send(id, raw, "newCommandQueueWithMaxCommandBufferCount:", .{@as(usize, 256)}) orelse return error.MetalUnavailable;
         const dev: Device = .{ .raw = raw, .queue = queue };
         // Every buffer of ours is in a set: a command buffer then finds its buffers resident instead of making each
         // one so at commit. The first set is made now, so a refusal is the open's.
@@ -426,6 +426,10 @@ pub const Device = struct {
         return .{ .raw = send(id, dev.raw, "newFence", .{}) orelse return error.MetalUnavailable };
     }
 
+    pub fn sharedEvent(dev: *const Device) Error!SharedEvent {
+        return .{ .raw = send(id, dev.raw, "newSharedEvent", .{}) orelse return error.MetalUnavailable };
+    }
+
     fn keepResident(dev: *const Device, buffer: id, kind: Kind) u8 {
         const len = send(usize, buffer, "length", .{});
         const at = chooseSet(dev, kind, len);
@@ -444,12 +448,12 @@ pub const Device = struct {
     }
 
     /// A command buffer with one compute encoder whose dispatches may overlap, held in `rec` until `Pass.replay`
-    /// encodes them by level.
+    /// encodes them by level. The encoder is opened lazily in `replay` so `waitSharedEvent` can be encoded beforehand.
     pub fn beginConcurrent(dev: *const Device, rec: *Recorder) Pass {
         const pool = objc_autoreleasePoolPush();
         const cmd = send(id, dev.queue, "commandBuffer", .{});
         rec.clear();
-        return .{ .pool = pool, .cmd = cmd, .encoder = send(id, cmd, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)}), .rec = rec };
+        return .{ .pool = pool, .cmd = cmd, .encoder = null, .rec = rec };
     }
 };
 
@@ -490,6 +494,29 @@ pub const Fence = struct {
         send(void, f.raw, "release", .{});
     }
 };
+
+/// GPU <-> CPU shared counter event (`MTLSharedEvent`), polled directly without listener callbacks.
+pub const SharedEvent = struct {
+    raw: id,
+
+    pub fn release(e: SharedEvent) void {
+        send(void, e.raw, "release", .{});
+    }
+
+    pub fn signaledValue(e: SharedEvent) u64 {
+        return send(u64, e.raw, "signaledValue", .{});
+    }
+
+    pub fn setSignaledValue(e: SharedEvent, val: u64) void {
+        send(void, e.raw, "setSignaledValue:", .{val});
+    }
+
+    pub fn waitUntilSignaledValue(e: SharedEvent, val: u64, timeout_ms: u64) bool {
+        return send(u8, e.raw, "waitUntilSignaledValue:timeoutMS:", .{ val, timeout_ms }) != 0;
+    }
+};
+
+pub const EventPoint = struct { ev: SharedEvent, val: u64 };
 
 pub const Pipeline = struct {
     raw: id,
@@ -701,9 +728,30 @@ pub const Pass = struct {
         send(void, p.encoder, "dispatchThreads:threadsPerThreadgroup:", .{ grid, group });
     }
 
+    /// Opens the compute encoder if it was deferred (e.g. `beginConcurrent`).
+    pub fn ensureEncoder(p: *Pass) void {
+        if (p.encoder == null) {
+            p.encoder = if (p.rec != null)
+                send(id, p.cmd, "computeCommandEncoderWithDispatchType:", .{@as(usize, 1)})
+            else
+                send(id, p.cmd, "computeCommandEncoder", .{});
+        }
+    }
+
+    /// Encodes a command-buffer wait for `ev >= val`; must be called before an encoder is opened (`p.encoder == null`).
+    pub fn waitSharedEvent(p: *const Pass, ev: SharedEvent, val: u64) void {
+        std.debug.assert(p.encoder == null);
+        send(void, p.cmd, "encodeWaitForEvent:value:", .{ ev.raw, val });
+    }
+
     /// The pass does not start before the pass that updates `fence` has run.
     pub fn waitFence(p: Pass, fence: Fence) void {
         send(void, p.encoder, "waitForFence:", .{fence.raw});
+    }
+
+    /// Inserts a device-buffer memory barrier inside the open compute encoder.
+    pub fn memoryBarrier(p: Pass) void {
+        send(void, p.encoder, "memoryBarrierWithScope:", .{@as(usize, 1)});
     }
 
     /// `fence` is reached when this pass has run.
@@ -712,9 +760,10 @@ pub const Pass = struct {
     }
 
     /// Encodes the held dispatches by level (`Recorder.replay`); returns the barriers put between levels.
-    pub fn replay(p: Pass) u64 {
+    pub fn replay(p: *Pass) u64 {
         const r = p.rec orelse return 0;
-        return r.replay(p);
+        p.ensureEncoder();
+        return r.replay(p.*);
     }
 
     /// `grid` counts threadgroups, not threads.
@@ -726,14 +775,20 @@ pub const Pass = struct {
     /// Ends the encoding and drops the command buffer without running it.
     pub fn discard(p: Pass) void {
         if (p.rec) |r| r.clear();
-        send(void, p.encoder, "endEncoding", .{});
+        if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
         objc_autoreleasePoolPop(p.pool);
     }
 
     /// Hands the command buffer to the GPU. Every buffer it binds lives until the pass has run (`Committed.wait`,
-    /// `waitDone`). No shared event is signaled: one costs about 8 us of CPU per command buffer on Metal's threads.
+    /// `waitDone`).
     pub fn commit(p: Pass) Committed {
-        send(void, p.encoder, "endEncoding", .{});
+        return p.commitSignal(null);
+    }
+
+    /// Hands the command buffer to the GPU, optionally signaling `sig` after encoding ends.
+    pub fn commitSignal(p: Pass, sig: ?EventPoint) Committed {
+        if (p.encoder) |enc| send(void, enc, "endEncoding", .{});
+        if (sig) |s| send(void, p.cmd, "encodeSignalEvent:value:", .{ s.ev.raw, s.val });
         commitSets();
         _ = send(id, p.cmd, "retain", .{});
         send(void, p.cmd, "commit", .{});
@@ -1007,4 +1062,64 @@ test "Recorder rejects buffer and bytes indices at or past max_buffer_slots with
     try t.expectEqual(arena_before, r.arena.items.len);
     try t.expectEqual(@as(u32, 0), r.buf_set);
     try t.expectEqual(@as(u32, 1) << @intCast(last), r.bytes_set);
+}
+
+test "shared event signals from a concurrent pass and gates a dependent pass without a host drain" {
+    const t = std.testing;
+    const dev = device() catch return error.SkipZigTest;
+    const state = try loadTestScale(dev);
+    defer state.release();
+    const gpu_done = try dev.sharedEvent();
+    defer gpu_done.release();
+    const cpu_done = try dev.sharedEvent();
+    defer cpu_done.release();
+
+    const n = 64;
+    const a = try dev.alloc(n * 4);
+    defer a.release();
+    const b = try dev.alloc(n * 4);
+    defer b.release();
+    const c = try dev.alloc(n * 4);
+    defer c.release();
+    const as: []f32 = @alignCast(std.mem.bytesAsSlice(f32, a.bytes()[0 .. n * 4]));
+    for (as, 0..) |*v, i| v.* = @floatFromInt(i + 1);
+
+    var rec: Recorder = .{};
+    defer {
+        rec.cmds.deinit(std.heap.c_allocator);
+        rec.binds.deinit(std.heap.c_allocator);
+        rec.byte_recs.deinit(std.heap.c_allocator);
+        rec.arena.deinit(std.heap.c_allocator);
+        rec.order.deinit(std.heap.c_allocator);
+        rec.counts.deinit(std.heap.c_allocator);
+    }
+
+    var p1 = dev.beginConcurrent(&rec);
+    p1.pipeline(state);
+    p1.buffer(a, 0, 0);
+    p1.constant(@as(f32, 3), 1);
+    p1.buffer(b, 0, 2);
+    p1.dispatch(.{ .x = n }, .{ .x = 64 });
+    _ = p1.replay();
+    const c1 = p1.commitSignal(.{ .ev = gpu_done, .val = 1 });
+
+    var p2 = dev.beginConcurrent(&rec);
+    p2.waitSharedEvent(cpu_done, 1);
+    p2.pipeline(state);
+    p2.buffer(b, 0, 0);
+    p2.constant(@as(f32, 2), 1);
+    p2.buffer(c, 0, 2);
+    p2.dispatch(.{ .x = n }, .{ .x = 64 });
+    _ = p2.replay();
+    const c2 = p2.commit();
+
+    try t.expect(gpu_done.waitUntilSignaledValue(1, 5000));
+    const bs: []f32 = @alignCast(std.mem.bytesAsSlice(f32, b.bytes()[0 .. n * 4]));
+    for (bs) |*v| v.* += 1.0;
+    cpu_done.setSignaledValue(1);
+
+    try c1.wait();
+    try c2.wait();
+    const cs: []const f32 = @alignCast(std.mem.bytesAsSlice(f32, c.bytes()[0 .. n * 4]));
+    for (cs, 0..) |v, i| try t.expectEqual((@as(f32, @floatFromInt(i + 1)) * 3.0 + 1.0) * 2.0, v);
 }
