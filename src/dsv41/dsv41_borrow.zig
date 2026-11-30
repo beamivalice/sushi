@@ -1339,12 +1339,17 @@ test "dsv41 borrow: a DeepSeek load on MLX that fails after its plan capped the 
             model_mod.cooler_off = .full;
             var config = try model_mod.parseConfig(io, a, dir);
             defer config.deinit(a);
+            const registry_mod = @import("../model_registry.zig");
+            var reg = try registry_mod.ModelRegistry.init(a, io, null, 3, 0, null);
+            defer reg.deinit();
+            const entry = try reg.registerStub("dsv41-borrow-test", dir, 1);
             var sch = @import("../scheduler.zig").Scheduler.initForTest(io, a);
             sch.io = io;
             sch.allocator = a;
+            sch.registry = reg;
             sch.ctx_size_flag = 0;
             RefusingFit.free_cap_seen = null;
-            const params: model_load.LoadParams = .{ .registry = undefined, .entry = undefined, .config = &config, .tok = undefined, .chat_config = undefined, .model_dir = dir, .ssd_budget_bytes = 16 << 30, .expert_cache_fit_resolver = &RefusingFit.fit };
+            const params: model_load.LoadParams = .{ .registry = reg, .entry = entry, .config = &config, .tok = undefined, .chat_config = undefined, .model_dir = dir, .ssd_budget_bytes = 16 << 30, .expert_cache_fit_resolver = &RefusingFit.fit };
             try testing.expectError(error.ExpertCacheDoesNotFit, model_load.doLoadOnInferenceThread(&sch, params));
             try testing.expect(RefusingFit.free_cap_seen.? < ram);
             var now: usize = 0;
