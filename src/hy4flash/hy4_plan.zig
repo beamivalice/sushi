@@ -170,7 +170,7 @@ fn recordPass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, fil
     const ids = try gpa.alloc(u32, probe.rows);
     defer gpa.free(ids);
     spreadIds(&m.config, ids, ids_kind);
-    const wide_ok = probe.phase == .wide;
+    const wide_ok = probe.phase == .wide or probe.rows > @as(usize, @intCast(fwd.verify_rows_max));
     var rec = plan.Recorder.begin(gpa);
     defer rec.deinit();
     {
@@ -599,6 +599,218 @@ pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
     try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
     const layout = p.layoutWith(wide_need);
     log.info("[plan] arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{ layout.g >> 10, layout.h >> 10, layout.replicas, p.host.narrowBytes() >> 10, wide_rows });
+}
+
+/// Deterministic shape specification for dry pipeline discovery across all served boundaries.
+pub const WarmSpec = struct {
+    rows: usize,
+    n: usize,
+    readout: Readout,
+    phase: Phase = .forward,
+    keep_hidden: bool = false,
+};
+
+fn appendUniqueWarmSpec(list: *std.ArrayList(WarmSpec), gpa: std.mem.Allocator, reach: usize, spec: WarmSpec) !void {
+    if (spec.rows == 0 or spec.rows > reach or spec.n + spec.rows > reach) return;
+    if (spec.readout == .all and spec.rows > @as(usize, @intCast(fwd.verify_rows_max))) return;
+    for (list.items) |existing| if (std.meta.eql(existing, spec)) return;
+    try list.append(gpa, spec);
+}
+
+/// Builds the minimal deduplicated set of dry probes covering every narrow template width (`1..narrow_cap`),
+/// verifier/replay depth, group/window/sparse-threshold/straddle boundary, and wide prefill/DECODED boundary.
+pub fn coveringProbes(
+    gpa: std.mem.Allocator,
+    c: *const hy4_config.Config,
+    reach: usize,
+    chunk: usize,
+    beside: usize,
+    keep_hidden: bool,
+    drafts: bool,
+) ![]WarmSpec {
+    if (reach == 0) return gpa.alloc(WarmSpec, 0);
+    var list: std.ArrayList(WarmSpec) = .empty;
+    errdefer list.deinit(gpa);
+
+    const narrow_cap: usize = @min(@import("../sampler_draw.zig").max_rows * 2 + 1, reach);
+    const verify_max: usize = @min(@as(usize, @intCast(fwd.verify_rows_max)), reach);
+    const decode_max: usize = @min(@as(usize, @import("sushi_exl3").kernels.DECODE_ROWS_MAX), reach);
+    const g: usize = c.indexer.group;
+    const thr: usize = @as(usize, c.indexer.group_topk) * g;
+    const w: usize = c.window;
+    const full_span: usize = @min(@as(usize, @intCast(hy4_model.attn_span)), reach);
+    const g_span: usize = @min(full_span, @as(usize, @intCast(hy4_model.gathered_span)));
+    const wide_chunk: usize = @min(@max(chunk, 1), reach);
+
+    // 1. Shallow depths (n = 0 and n = 1) before sliding window and sparse indexer thresholds engage.
+    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last, .keep_hidden = keep_hidden });
+    if (drafts) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .all, .keep_hidden = keep_hidden });
+    if (keep_hidden) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 0, .readout = .last, .keep_hidden = false });
+    if (verify_max >= 2) {
+        for (2..verify_max + 1) |vr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = 0, .readout = .all, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = 0, .readout = .last, .keep_hidden = keep_hidden });
+        }
+    }
+    if (g > 1) {
+        for ([_]usize{ g - 1, g, g + 1 }) |gw| {
+            const ph: Phase = if (gw <= verify_max) .forward else .wide;
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = gw, .n = 0, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+        }
+    }
+    if (decode_max > verify_max) {
+        for (verify_max + 1..decode_max + 1) |dr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = dr, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+    }
+    if (decode_max + 1 <= narrow_cap) {
+        const ph: Phase = if (decode_max + 1 <= verify_max) .forward else .wide;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max + 1, .n = 0, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+    }
+    if (narrow_cap > verify_max) {
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = narrow_cap, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+    }
+
+    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = 1, .readout = .last, .keep_hidden = keep_hidden });
+    if (verify_max >= 2) {
+        for (2..verify_max + 1) |vr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = 1, .readout = .all, .keep_hidden = keep_hidden });
+        }
+    }
+    if (drafts and verify_max >= 2) {
+        for (1..verify_max) |rr| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rr, .n = 1, .readout = .none, .keep_hidden = true });
+        }
+    }
+
+    // 2. Group close, sliding window, and sparse threshold / straddle boundaries.
+    if (g > 2) {
+        for ([_]usize{ g - 1, g, g + 1 }) |d| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+        }
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = g - 1, .readout = .all, .keep_hidden = keep_hidden });
+    }
+    if (w > 0) {
+        for ([_]usize{ w -| 1, w, w + 1 }) |d| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+        }
+        if (verify_max >= 2) {
+            for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w -| 1, .readout = .all, .keep_hidden = keep_hidden });
+                if (w < thr or thr == 0) {
+                    try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = w, .readout = .all, .keep_hidden = keep_hidden });
+                }
+            }
+        }
+        if (decode_max > verify_max and (w < thr or thr == 0)) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max, .n = w, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+    }
+    if (thr > 1) {
+        for ([_]usize{ thr - 1, thr, thr + 1 }) |d| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = d, .readout = .last, .keep_hidden = keep_hidden });
+        }
+        if (verify_max >= 2) {
+            for (2..verify_max + 1) |vr| {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = thr - 1, .readout = .all, .keep_hidden = keep_hidden });
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = vr, .n = thr, .readout = .all, .keep_hidden = keep_hidden });
+            }
+        }
+        if (decode_max > verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max, .n = thr - 1, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = decode_max, .n = thr, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+    }
+
+    // 3. Every narrow chunk width 1..narrow_cap at deep context past sliding window and sparse threshold.
+    for (1..narrow_cap + 1) |r| {
+        const n_deep = reach - r;
+        const ph: Phase = if (r <= verify_max) .forward else .wide;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .last, .phase = ph, .keep_hidden = keep_hidden });
+        if (r <= verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .all, .phase = .forward, .keep_hidden = keep_hidden });
+        }
+        if (drafts and r < verify_max) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = r, .n = n_deep, .readout = .none, .phase = .forward, .keep_hidden = true });
+        }
+    }
+    if (keep_hidden) {
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 1, .n = reach - 1, .readout = .last, .keep_hidden = false });
+        if (reach >= 2) try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = 2, .n = reach - 2, .readout = .last, .keep_hidden = false });
+    }
+
+    // 4. Wide prefill widths covering unaligned tails, pooled/dense span switches, DECODED_MIN_ROWS, beside, and chunk.
+    const decoded_min: usize = @intCast(@import("sushi_exl3").trunk_gemm.DECODED_MIN_ROWS);
+    const wide_cands = [_]usize{
+        narrow_cap + 1,
+        64,
+        100,
+        128,
+        full_span -| 1,
+        full_span,
+        full_span + 1,
+        full_span + g_span,
+        512,
+        decoded_min,
+        decoded_min + 1,
+        beside,
+        wide_chunk -| 1,
+        wide_chunk,
+    };
+    for (wide_cands) |rw| {
+        if (rw <= narrow_cap or rw > wide_chunk) continue;
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        if (rw == wide_chunk) {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = 0, .readout = .none, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+        if (straddleDepth(c, reach, rw)) |ns| {
+            try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = ns, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+        }
+        if (w > 1 and (thr == 0 or w < thr) and wide_chunk <= w) {
+            const half_straddle = @max(@as(usize, 1), w -| (rw / 2));
+            const win_straddle = if (half_straddle + rw <= reach) half_straddle else @max(@as(usize, 1), (w + 1) -| rw);
+            if (win_straddle < w and win_straddle + rw > w) {
+                try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = win_straddle, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+            }
+        }
+        try appendUniqueWarmSpec(&list, gpa, reach, .{ .rows = rw, .n = reach - rw, .readout = .last, .phase = .wide, .keep_hidden = keep_hidden });
+    }
+
+    return list.toOwnedSlice(gpa);
+}
+
+/// Discovers and compiles all served Metal pipelines across `coveringProbes` with `core.dry_makes = true`
+/// without executing GPU forwards or reading streamed SSD experts. Returns false when no plans exist or sealed.
+pub fn makeWarmPipelines(m: *Model, gpa: std.mem.Allocator, chunk: usize, beside: usize) !bool {
+    const p = m.plans orelse m.recorded orelse return false;
+    if (core.sealed) return false;
+    const drafts = p.drafter != null;
+    const keep_h = drafts or m.keep_hidden;
+    const specs = try coveringProbes(gpa, &m.config, p.reach, chunk, beside, keep_h, drafts);
+    defer gpa.free(specs);
+
+    const was_dry = core.dry_makes;
+    core.dry_makes = true;
+    defer core.dry_makes = was_dry;
+
+    const made0 = core.pipelines;
+    const t0 = @import("../load_clock.zig").now();
+    var passes_ran: usize = 0;
+    for (specs) |sp| {
+        var passes = try recordPasses(m, gpa, .{
+            .rows = sp.rows,
+            .readout = sp.readout,
+            .keep_hidden = sp.keep_hidden,
+            .kv = p.kv,
+            .n = sp.n,
+            .phase = sp.phase,
+        }, p.reach, .zeros, .spread);
+        passes_ran += passes.traces.len;
+        passes.deinit();
+    }
+    const ms = (@import("../load_clock.zig").now() - t0) / std.time.ns_per_ms;
+    log.info("[hy4-plan] dry warm: {d} pipelines from {d} probes ({d} passes) in {d} ms\n", .{ core.pipelines - made0, specs.len, passes_ran, ms });
+    return true;
 }
 
 fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, req_: *const hy4_model.Request) bool {
@@ -1255,4 +1467,128 @@ test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty
             try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
         }
     }
+}
+
+test "hy4 plan: coveringProbes covers shallow boundaries, narrow 1..narrow_cap depths, straddles, decoded wide edges, and deduplicates" {
+    const t = std.testing;
+    const a = t.allocator;
+    const rel_cfg = try hy4_config.parseText(hy4_config.release_file);
+
+    const hasProbe = struct {
+        fn find(list: []const WarmSpec, rows: usize, n: usize, readout: Readout, phase: Phase) bool {
+            for (list) |p| if (p.rows == rows and p.n == n and p.readout == readout and p.phase == phase) return true;
+            return false;
+        }
+        fn findAnyDepth(list: []const WarmSpec, rows: usize, readout: Readout, phase: Phase) bool {
+            for (list) |p| if (p.rows == rows and p.readout == readout and p.phase == phase) return true;
+            return false;
+        }
+    };
+
+    // 1. Release geometry: reach=100000, chunk=4096, beside=2048, drafts=true.
+    const reach: usize = 100_000;
+    const rel = try coveringProbes(a, &rel_cfg, reach, 4096, 2048, true, true);
+    defer a.free(rel);
+    try t.expect(rel.len > 0);
+
+    // Every entry must be unique (deduplicated).
+    for (rel, 0..) |p0, i| {
+        for (rel[i + 1 ..]) |p1| try t.expect(!std.meta.eql(p0, p1));
+    }
+
+    // Every narrow width 1..narrow_cap at deep past-threshold context, plus .all/.none on verify widths.
+    const narrow_cap: usize = @import("../sampler_draw.zig").max_rows * 2 + 1;
+    const verify_max: usize = @intCast(fwd.verify_rows_max);
+    for (1..narrow_cap + 1) |r| {
+        const ph: Phase = if (r <= verify_max) .forward else .wide;
+        try t.expect(hasProbe.find(rel, r, reach - r, .last, ph));
+        if (r <= verify_max) try t.expect(hasProbe.find(rel, r, reach - r, .all, .forward));
+        if (r >= 1 and r < verify_max) try t.expect(hasProbe.find(rel, r, reach - r, .none, .forward));
+    }
+
+    // Shallow/boundary checks: n = 0, n = 1, indexer group edge, sliding window, sparse threshold.
+    try t.expect(hasProbe.find(rel, 1, 0, .last, .forward));
+    try t.expect(hasProbe.find(rel, 1, 1, .last, .forward));
+    const rel_g: usize = rel_cfg.indexer.group;
+    const rel_w: usize = rel_cfg.window;
+    const rel_thr: usize = @as(usize, rel_cfg.indexer.group_topk) * rel_g;
+    for ([_]usize{ rel_g - 1, rel_g, rel_g + 1, rel_w - 1, rel_w, rel_w + 1, rel_thr - 1, rel_thr, rel_thr + 1 }) |boundary| {
+        try t.expect(hasProbe.find(rel, 1, boundary, .last, .forward));
+    }
+    var wide_group_cfg = rel_cfg;
+    wide_group_cfg.indexer.group = 32;
+    wide_group_cfg.indexer.group_topk = 64;
+    const wg = try coveringProbes(a, &wide_group_cfg, reach, 4096, 2048, true, true);
+    defer a.free(wg);
+    for ([_]usize{ 31, 32, 33, 511, 512, 513, 2047, 2048, 2049 }) |boundary| {
+        try t.expect(hasProbe.find(wg, 1, boundary, .last, .forward));
+    }
+    // Pre-threshold and straddle verify widths (window < thr, straddle thr - 1, direct_sparse at thr).
+    for (2..verify_max + 1) |vr| {
+        try t.expect(hasProbe.find(rel, vr, 0, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 1, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 512, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 2047, .all, .forward));
+        try t.expect(hasProbe.find(rel, vr, 2048, .all, .forward));
+    }
+
+    // Wide edges: unaligned tail, full_span + 1, DECODED_MIN_ROWS, beside, chunk - 1, chunk.
+    for ([_]usize{ narrow_cap + 1, 64, 100, 128, 255, 256, 257, 288, 512, 1024, 1025, 2048, 4095, 4096 }) |w_width| {
+        try t.expect(hasProbe.find(rel, w_width, reach - w_width, .last, .wide));
+        try t.expect(hasProbe.findAnyDepth(rel, w_width, .last, .wide));
+    }
+
+    // 2. Non-drafter tiny geometry: replays (.none) must not be emitted; degenerate reach == 0 empty.
+    var tiny_cfg = rel_cfg;
+    tiny_cfg.window = 8;
+    tiny_cfg.indexer.group = 4;
+    tiny_cfg.indexer.group_topk = 4;
+    const tiny = try coveringProbes(a, &tiny_cfg, 128, 64, 32, false, false);
+    defer a.free(tiny);
+    for (tiny) |p| if (p.phase == .forward) try t.expect(p.readout != .none);
+
+    // 3. Boundary nuances: synthetic w == 1 keeps decode_max at n = 1, and w < thr with wide_chunk <= w straddles w.
+    var w1_cfg = rel_cfg;
+    w1_cfg.window = 1;
+    const w1 = try coveringProbes(a, &w1_cfg, reach, 4096, 2048, true, true);
+    defer a.free(w1);
+    const decode_max: usize = @intCast(@import("sushi_exl3").kernels.DECODE_ROWS_MAX);
+    try t.expect(hasProbe.find(w1, 1, 2, .last, .forward));
+    if (decode_max > verify_max) {
+        try t.expect(hasProbe.find(w1, decode_max, 1, .last, .wide));
+    }
+
+    const w512 = try coveringProbes(a, &rel_cfg, reach, 512, 256, true, true);
+    defer a.free(w512);
+    for ([_]usize{ 64, 512 }) |rw| {
+        var straddles_w = false;
+        for (w512) |p| {
+            if (p.rows == rw and p.phase == .wide and p.readout == .last and p.n > 0 and p.n < rel_w and p.n + p.rows > rel_w) {
+                straddles_w = true;
+                break;
+            }
+        }
+        try t.expect(straddles_w);
+    }
+
+    const empty = try coveringProbes(a, &rel_cfg, 0, 4096, 2048, false, false);
+    defer a.free(empty);
+    try t.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "hy4 plan: makeWarmPipelines declines sealed engine and model without plans cleanly" {
+    const t = std.testing;
+    var m: Model = undefined;
+    m.plans = null;
+    m.recorded = null;
+    try t.expectEqual(false, try makeWarmPipelines(&m, t.allocator, 512, 0));
+
+    var p: Plans = .{ .gpa = t.allocator, .reach = 32, .kv = KVQuantConfig.engine_default };
+    m.plans = &p;
+    const was_sealed = core.sealed;
+    core.sealed = true;
+    defer core.sealed = was_sealed;
+    const dry_before = core.dry_makes;
+    try t.expectEqual(false, try makeWarmPipelines(&m, t.allocator, 512, 0));
+    try t.expectEqual(dry_before, core.dry_makes);
 }
