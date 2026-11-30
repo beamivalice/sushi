@@ -856,6 +856,10 @@ pub fn serve(
     var params = load_params;
     params.services = params.services.withDefaults(serverServices());
     var drained = true;
+    var arch_hooks_installed = false;
+    // Uninstalled AFTER `stopServing` and `scheduler.deinit` finish so active connections and the
+    // inference thread never observe zeroed arch hooks (and skipped when `!drained`, like `deinit`).
+    defer if (drained and arch_hooks_installed) arch_serve.uninstall();
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
@@ -900,7 +904,7 @@ pub fn serve(
     try scheduler.awaitStartupLoad();
 
     arch_serve.install(mlxCacheLimitBytes(metrics.getTotalMemBytes()));
-    defer arch_serve.uninstall();
+    arch_hooks_installed = true;
     post_load_hooks_ready = true;
     if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler, post_load_hooks_ready);
 
@@ -4631,4 +4635,71 @@ test "requestHooksReady requires services, startup completion, arch_serve.instal
     defer arch_serve.uninstall();
     try std.testing.expect(!requestHooksReady(&sch, false));
     try std.testing.expect(requestHooksReady(&sch, true));
+}
+
+test "serve keeps arch_serve installed until stopServing and scheduler.deinit finish" {
+    const a = std.testing.allocator;
+    const prev_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
+    const prev_cfg = server_state.server_config;
+    const prev_host = server_state.listen_host;
+    const prev_port = server_state.listen_port;
+    const prev_hook = after_drain_loop_for_test;
+    defer {
+        after_drain_loop_for_test = prev_hook;
+        server_state.server_config = prev_cfg;
+        server_state.listen_host = prev_host;
+        server_state.listen_port = prev_port;
+        server_state.shutdown_requested.store(prev_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+        if (arch_serve.isInstalled()) arch_serve.uninstall();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
+
+    const Probe = struct {
+        var installed_during_stop: bool = false;
+        var scheduler_live_during_stop: bool = false;
+
+        fn dummyClient() anyerror!std.Thread {
+            return error.ShouldNotStartClient;
+        }
+        fn failOnReady(_: u16) anyerror!std.Thread {
+            return error.TestAbortAfterInstall;
+        }
+        fn afterDrain() void {
+            installed_during_stop = arch_serve.isInstalled();
+            scheduler_live_during_stop = server_state.global_scheduler != null;
+        }
+    };
+    Probe.installed_during_stop = false;
+    Probe.scheduler_live_during_stop = false;
+    after_drain_loop_for_test = Probe.afterDrain;
+
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    var stub = try model_load.headlessStubCpuState(a);
+    defer model_load.freeCpuState(a, &stub);
+    const entry = try reg.registerStub("tiny", "serve-uninstall-stub", 64 << 20);
+    try reg.setDefault("tiny");
+
+    const load_params = model_load.LoadParams{
+        .registry = reg,
+        .entry = entry,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .load_vision = false,
+        .warmup_eager = false,
+    };
+    const cfg = server_state.ServerConfig{
+        .embedded_client = &Probe.dummyClient,
+        .on_ready = &Probe.failOnReady,
+        .test_skip_warm = true,
+    };
+
+    try std.testing.expectError(error.TestAbortAfterInstall, serve(std.testing.io, a, load_params, stub.config, "127.0.0.1", 0, cfg));
+    try std.testing.expect(Probe.scheduler_live_during_stop);
+    try std.testing.expect(Probe.installed_during_stop);
+    try std.testing.expect(!arch_serve.isInstalled());
 }
