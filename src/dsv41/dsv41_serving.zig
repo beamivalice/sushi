@@ -620,20 +620,12 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     defer mlx.engine.phase(0);
     const forwarded = if (lazy) dsv41_model.extendLazy(m, flat, &one) else dsv41_model.extendAhead(m, host, .last, dsv41_model.SPAN, vision, ahead);
     if (own) dsv41_model.ownEnd(m, self.s);
-    const last = forwarded catch |e| {
-        if (e == error.PlanEscape) {
-            const c = @import("../tensor/core.zig");
-            log.err("[escape-diag] n={d} ahead={d} greedy={any} pick0={any} count={d} len={d} host={any} mode={t}\n", .{
-                host.len, ahead.len, m.greedy_head, m.pick_fixed[0] != null, c.diag_escape_count, c.diag_escape_len, c.diag_escape_host, c.diag_escape_mode,
-            });
-        }
-        return e;
-    };
+    const last = try forwarded;
     defer _ = mlx.mlx_array_free(last);
     ctx.cache.step = st.n;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    const is_picked = mlx.mlx_array_dtype(last) == .int32 and mlx.mlx_array_size(last) == 1;
+    const is_picked = mlx.mlx_array_dtype(last) == .uint32 and mlx.mlx_array_size(last) == 1;
     const out_shape = if (is_picked) [_]c_int{ 1, 1, 1 } else [_]c_int{ 1, 1, @intCast(m.cfg.vocab) };
     try mlx.check(mlx.mlx_reshape(&out, last, &out_shape, 3, if (own) mlx.engine.stream() else self.s));
     return out;
@@ -693,20 +685,12 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     else
         dsv41_plan.run(m, host, .last, vision);
     dsv41_model.ownEnd(m, self.s);
-    const last = forwarded catch |e| {
-        if (e == error.PlanEscape) {
-            const c = @import("../tensor/core.zig");
-            log.err("[escape-diag] n={d} ahead={d} greedy={any} pick0={any} count={d} len={d} host={any} mode={t}\n", .{
-                host.len, ahead.len, m.greedy_head, m.pick_fixed[0] != null, c.diag_escape_count, c.diag_escape_len, c.diag_escape_host, c.diag_escape_mode,
-            });
-        }
-        return e;
-    };
+    const last = try forwarded;
     defer _ = mlx.mlx_array_free(last);
     ctx.cache.step = st.n;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    const is_picked = mlx.mlx_array_dtype(last) == .int32 and mlx.mlx_array_size(last) == 1;
+    const is_picked = mlx.mlx_array_dtype(last) == .uint32 and mlx.mlx_array_size(last) == 1;
     const out_shape = if (is_picked) [_]c_int{ 1, 1, 1 } else [_]c_int{ 1, 1, @intCast(m.cfg.vocab) };
     try mlx.check(mlx.mlx_reshape(&out, last, &out_shape, 3, mlx.engine.stream()));
     return out;

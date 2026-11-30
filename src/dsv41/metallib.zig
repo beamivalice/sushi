@@ -1529,6 +1529,14 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{.{ .name = "pick", .ty = fix(.int32) }},
     },
     .{
+        .name = "dsv41_global_pick_u32",
+        .source = k.GLOBAL_PICK_U32_SOURCE,
+        .inputs = &.{
+            .{ .name = "gathered", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "pick", .ty = fix(.uint32) }},
+    },
+    .{
         .name = "dsv41_stitch_vocab",
         .source = k.STITCH_VOCAB_SOURCE,
         .inputs = &.{

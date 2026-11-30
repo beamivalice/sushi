@@ -3491,6 +3491,17 @@ pub const MARKOV_GLOBAL_PICK_SOURCE =
     \\pick[0] = int(fi);
 ;
 
+pub const GLOBAL_PICK_U32_SOURCE =
+    \\const int n = gathered_shape[0];
+    \\float fv = -INFINITY; uint fi = 0xffffffffu;
+    \\for (int r = 0; r < n; ++r) {
+    \\  const float v = as_type<float>(gathered[r * 2 + 0]);
+    \\  const uint idx = gathered[r * 2 + 1];
+    \\  if (v > fv || (v == fv && idx < fi)) { fv = v; fi = idx; }
+    \\}
+    \\pick[0] = fi;
+;
+
 pub const STITCH_VOCAB_SOURCE =
     \\const int idx = int(thread_position_in_grid.x), l = int(thread_position_in_grid.y);
     \\const int total_u4 = HG * U4G;
@@ -3512,6 +3523,7 @@ var local_argmax_masked_def = Def{ .name = "dsv41_local_argmax_masked", .ins = &
 var stitch_vocab_def = Def{ .name = "dsv41_stitch_vocab", .ins = &.{"gathered"}, .outs = &.{"out"}, .source = STITCH_VOCAB_SOURCE };
 var markov_pack_def = Def{ .name = "dsv41_markov_pack", .ins = &.{ "part_val", "part_idx", "v_off" }, .outs = &.{"out"}, .source = MARKOV_PACK_SOURCE };
 var markov_global_pick_def = Def{ .name = "dsv41_markov_global_pick", .ins = &.{"gathered"}, .outs = &.{"pick"}, .source = MARKOV_GLOBAL_PICK_SOURCE };
+var global_pick_u32_def = Def{ .name = "dsv41_global_pick_u32", .ins = &.{"gathered"}, .outs = &.{"pick"}, .source = GLOBAL_PICK_U32_SOURCE };
 
 /// Single-dispatch 128-bit `uint4` stitch of `[size * L, pad_vocab]` `all_gather` shards into `[L, head_grains * 128]`.
 pub fn stitchVocab(sc: *Scope, gathered: A, L: usize, head_grains: u32, size: u32) !A {
@@ -3600,6 +3612,13 @@ pub fn markovStepPack(sc: *Scope, logits: A, head: A, embed: A, prev: A, hout: A
 pub fn markovPickGlobal(sc: *Scope, gathered: A) !A {
     var pick: [1]A = undefined;
     try launch(sc, &markov_global_pick_def, &.{gathered}, &.{.{ .shape = &.{1}, .dt = .int32 }}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{}, &.{}, &pick);
+    return pick[0];
+}
+
+/// Reduces `[size, 2]` uint32 `(f32_bits, global_idx)` gathered across ranks to the winning `[1]` uint32 token id.
+pub fn globalPickU32(sc: *Scope, gathered: A) !A {
+    var pick: [1]A = undefined;
+    try launch(sc, &global_pick_u32_def, &.{gathered}, &.{.{ .shape = &.{1}, .dt = .uint32 }}, .{ 1, 1, 1 }, .{ 1, 1, 1 }, &.{}, &.{}, &pick);
     return pick[0];
 }
 

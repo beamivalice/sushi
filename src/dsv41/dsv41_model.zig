@@ -946,7 +946,7 @@ pub const Model = struct {
             b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
         };
         for (&self.pick_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{1}, .int32, stateStream(self))).array;
+            b.* = (try mlx_pages.ringBuffer(&.{1}, .uint32, stateStream(self))).array;
         };
         self.logits_turn = 0;
         self.pick_turn = 0;
@@ -970,7 +970,7 @@ pub const Model = struct {
             b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
         };
         for (&r.pick_fixed) |*b| if (b.* == null) {
-            b.* = (try mlx_pages.ringBuffer(&.{1}, .int32, stateStream(self))).array;
+            b.* = (try mlx_pages.ringBuffer(&.{1}, .uint32, stateStream(self))).array;
         };
     }
 
@@ -6231,7 +6231,7 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);
-        const pick = sc.out(try kernels.markovPickGlobal(&sc, gathered));
+        const pick = sc.out(try kernels.globalPickU32(&sc, gathered));
         if (m.pick_fixed[0] != null) {
             defer _ = mlx.mlx_array_free(pick);
             const blocks: *[2]?A = if (m.bound) |r| &r.pick_fixed else &m.pick_fixed;

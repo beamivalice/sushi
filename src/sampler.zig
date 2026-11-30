@@ -792,7 +792,7 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     const host = mlx.engine.enter(s);
     defer host.end();
     const in_sh = mlx.getShape(logits_in);
-    if (in_sh.len == 3 and in_sh[1] == 1 and in_sh[2] == 1 and mlx.mlx_array_dtype(logits_in) == .int32) {
+    if (in_sh.len == 3 and in_sh[1] == 1 and in_sh[2] == 1 and mlx.mlx_array_dtype(logits_in) == .uint32) {
         var result = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(result);
         const sq = [_]c_int{ 1, 1 };

@@ -1937,24 +1937,9 @@ fn beginRegion(mode: plan.Mode) Error!void {
     if (mode == .narrow) s.stats.executions += 1 else s.stats.wide_executions += 1;
 }
 
-pub var diag_escape_count: u32 = 0;
-pub var diag_escape_len: u64 = 0;
-pub var diag_escape_host: bool = false;
-pub var diag_escape_mode: plan.Mode = .off;
-
 fn endRegion() Error!void {
     const ar = &arena.?;
     const alive = ar.live.items.len;
-    if (alive > 0) {
-        diag_escape_count = @intCast(alive);
-        diag_escape_len = ar.live.items[0].len;
-        diag_escape_host = switch (ar.live.items[0].origin) {
-            .arena => |o| o.host,
-            else => false,
-        };
-        diag_escape_mode = plan.session.mode;
-        std.debug.print("[escape-diag-core] mode={t} alive={d} len0={d} host0={any}\n", .{ diag_escape_mode, alive, diag_escape_len, diag_escape_host });
-    }
     leaveRegion(ar);
     if (alive > 0) return refusing("an execution ended with a store of it still alive", error.PlanEscape);
 }
