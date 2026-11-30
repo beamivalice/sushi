@@ -2301,6 +2301,14 @@ pub fn sendStreamIdle(stream: *Conn, queued: ?slot_admission.QueueWait) !void {
     try stream.writeAll(buf[0 .. line.len + 2]);
 }
 
+/// Emit an idle keepalive matching the surface's keepalive style (`StreamPump`).
+pub fn sendStreamIdleFor(stream: *Conn, queued: ?slot_admission.QueueWait, style: KeepaliveStyle) !void {
+    switch (style) {
+        .sse_comment => try sendStreamIdle(stream, queued),
+        .anthropic_ping => try anthropic.sendAnthropicIdle(stream, queued),
+    }
+}
+
 /// Which no-op event a surface uses to prove liveness.
 pub const KeepaliveStyle = enum { sse_comment, anthropic_ping };
 

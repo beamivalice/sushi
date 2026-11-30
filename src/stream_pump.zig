@@ -129,7 +129,7 @@ pub fn run(
                     }
                 }
                 const queued = if (ts.slot) |s| slot_admission.queueWait(cfg.sch, s) else null;
-                generation_stream.sendStreamIdle(stream, queued) catch {
+                generation_stream.sendStreamIdleFor(stream, queued, cfg.keepalive_style) catch {
                     generation_stream.logClientCancel("keepalive write failed (client disconnected)", cfg.request_id);
                     if (ts.slot) |s| s.cancel();
                     client_gone = true;
@@ -576,4 +576,34 @@ test "StreamPump.run dynamically follows ts.slot across thought continuation" {
     try testing.expect(sub.ts.slot != null and sub.ts.slot.? != first_slot);
     try testing.expectEqualStrings("hmm", sink.reasoning.items);
     try testing.expectEqualStrings("42", sink.content.items);
+}
+
+test "sendStreamIdleFor dispatches sse_comment and anthropic_ping styles cleanly" {
+    const wait = slot_admission.QueueWait{ .ahead = 1, .running_prompt = 100, .running_generated = 50, .running_max = 1000, .tps = 0 };
+
+    for ([_]generation_stream.KeepaliveStyle{ .sse_comment, .anthropic_ping }) |style| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+        try generation_stream.sendStreamIdleFor(&conn, wait, style);
+        try generation_stream.sendStreamIdleFor(&conn, null, style);
+        _ = std.c.close(sv[0]);
+        var buf: [2048]u8 = undefined;
+        var len: usize = 0;
+        while (len < buf.len) {
+            const n = std.c.read(sv[1], buf[len..].ptr, buf.len - len);
+            if (n <= 0) break;
+            len += @intCast(n);
+        }
+        const raw = buf[0..len];
+        switch (style) {
+            .sse_comment => try testing.expectEqualStrings(": queued behind 1 request(s); running 50 of 1000 tokens\n\n: keepalive\n\n", raw),
+            .anthropic_ping => {
+                const ping = "event: ping\ndata: {\"type\":\"ping\"}\n\n";
+                try testing.expectEqualStrings(": queued behind 1 request(s); running 50 of 1000 tokens\n\n" ++ ping ++ ping, raw);
+            },
+        }
+    }
 }
