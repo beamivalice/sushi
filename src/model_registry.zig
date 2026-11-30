@@ -331,6 +331,9 @@ pub const LoadedModel = struct {
     /// pending allocation in the budget gate so two loads can't both pass and
     /// oversubscribe GPU memory. Released (zeroed) at markReady/Error/Unloaded.
     load_estimate: u64 = 0,
+    /// True while this entry is `.loading` a static-ledger model (exact fit governed by its static ledger, not the
+    /// auto 75% registry cap when `mem_cap_binds_alone == false`). Cleared when the reservation releases.
+    load_on_ledger: bool = false,
     state: LoadState,
     /// Allocator-owned error name when state == .error_state. Echoed in
     /// the `/v1/models` snapshot so clients can see why a load failed
@@ -579,11 +582,21 @@ pub const LoadedModel = struct {
     }
 };
 
-/// What a resident model on the ledger adds to a reading outside it; 0 for any other model.
+/// True when `entry` is governed by a static ledger (either already `.ready` with `static_ledger != null`, or
+/// `.loading` with `load_on_ledger == true`).
+fn isLedgerEntry(entry: *const LoadedModel) bool {
+    if (entry.state == .loading) return entry.load_on_ledger;
+    const config = entry.config orelse return false;
+    return config.static_ledger != null;
+}
+
+/// What a resident model on the ledger adds to a reading outside it past its resident bytes (D90 amendment):
+/// its unseen budget minus what it can cede above its seal floor once parked state is flushed (`cedableAfterParked`),
+/// matching preflight so explicit `--max-resident-mem` never evicts a donor that can cede to fit. 0 for non-ledger models.
 fn ledgerUnseenOf(entry: *const LoadedModel) u64 {
     const config = entry.config orelse return 0;
     const l = config.static_ledger orelse return 0;
-    return l.unseenNow();
+    return l.unseenNow() -| l.cedableAfterParked();
 }
 
 /// Snapshot of a single entry, returned by `ModelRegistry.snapshot` for
@@ -1721,6 +1734,10 @@ pub const ModelRegistry = struct {
     /// load — never evict ourselves). Returns null if no evictable entry
     /// exists. Caller holds `mutex`.
     pub fn pickLruEvictable(self: *ModelRegistry, exclude_id: []const u8) ?*LoadedModel {
+        return self.pickLruEvictableFiltered(exclude_id, false);
+    }
+
+    fn pickLruEvictableFiltered(self: *ModelRegistry, exclude_id: []const u8, skip_ledger: bool) ?*LoadedModel {
         var best: ?*LoadedModel = null;
         var best_used: i64 = std.math.maxInt(i64);
         var it = self.entries.valueIterator();
@@ -1729,6 +1746,7 @@ pub const ModelRegistry = struct {
             if (entry.state != .ready) continue;
             if (entry.refcount.load(.acquire) != 0) continue;
             if (std.mem.eql(u8, entry.id, exclude_id)) continue;
+            if (skip_ledger and isLedgerEntry(entry)) continue;
             if (entry.last_used_ns < best_used) {
                 best_used = entry.last_used_ns;
                 best = entry;
@@ -1830,15 +1848,23 @@ pub const ModelRegistry = struct {
     /// loads see this pending allocation. Released by markReady/Error/Unloaded.
     /// Caller holds `mutex`.
     pub fn reserveLoadLocked(self: *ModelRegistry, entry: *LoadedModel, estimated: u64) void {
+        self.reserveLoadWithLedgerLocked(entry, estimated, false);
+    }
+
+    /// Reserves `estimated` bytes for an in-flight load of `entry`, recording whether the incoming load will
+    /// be governed by a static ledger (`on_ledger`). Caller holds `mutex`.
+    pub fn reserveLoadWithLedgerLocked(self: *ModelRegistry, entry: *LoadedModel, estimated: u64, on_ledger: bool) void {
         // Release any stale prior reservation first (defensive; should be 0).
         self.releaseReservationLocked(entry);
         entry.load_estimate = estimated;
+        entry.load_on_ledger = on_ledger;
         self.reserved_bytes += estimated;
     }
 
     /// Drop an entry's in-flight load reservation (no-op if it never reserved).
     /// Caller holds `mutex`.
     fn releaseReservationLocked(self: *ModelRegistry, entry: *LoadedModel) void {
+        entry.load_on_ledger = false;
         if (entry.load_estimate == 0) return;
         if (self.reserved_bytes >= entry.load_estimate) {
             self.reserved_bytes -= entry.load_estimate;
@@ -1864,15 +1890,25 @@ pub const ModelRegistry = struct {
     /// too small) — in which case any victims marked here are rolled back so
     /// the registry is left untouched. Caller holds `mutex` and must drain each
     /// returned victim's refcount, then hand them to the load request to free.
+    ///
+    /// D90/D91 amendment:
+    /// - When `mem_cap_binds_alone == false` (auto 75% cap, no explicit `--max-resident-mem`),
+    ///   ledger loads are not counted against the auto memory cap (their fit is exact on the
+    ///   static ledger); `max_resident_models` count cap still applies to every model.
+    /// - When `mem_cap_binds_alone == true` (explicit `--max-resident-mem`), the flag binds
+    ///   everything, and `ledgerUnseenOf` reads the post-cede floor figure (`unseenNow -| cedableAfterParked`)
+    ///   matching preflight so a donor that can cede to fit is never evicted.
     pub fn planEvictionsLocked(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) ?usize {
         var n: usize = 0;
         var freed: u64 = 0;
+        var freed_non_ledger: u64 = 0;
         var unseen = self.ledgerUnseenLocked(exclude_id);
+        const non_ledger = self.nonLedgerBytesLocked();
         while (true) {
-            // Resident-after-plan = current minus what these victims free, plus
-            // every in-flight reservation (including this load's own estimate), plus what a load's fit counts of
-            // the resident loads on the ledger past their bytes.
-            const projected_mem = (self.current_resident_bytes -| freed) + self.reserved_bytes + unseen;
+            const projected_mem = if (self.mem_cap_binds_alone)
+                (self.current_resident_bytes -| freed) + self.reserved_bytes + unseen
+            else
+                (non_ledger.resident -| freed_non_ledger) + non_ledger.reserved;
             // Count: every model held now, minus the victims we'll drop, plus
             // this load (currently `.loading`, becomes resident).
             const projected_count = self.countHeldLocked(exclude_id) - @as(u32, @intCast(n)) + 1;
@@ -1880,8 +1916,11 @@ pub const ModelRegistry = struct {
             const count_ok = projected_count <= self.max_resident_models;
             if (mem_ok and count_ok) return n;
 
-            const victim = self.pickLruEvictable(exclude_id) orelse {
-                if (count_ok and self.loadsAloneLocked(exclude_id, freed)) return n;
+            // Under the auto cap, if only the memory cap is unsatisfied, skip ledger models (they do not count
+            // toward `non_ledger`). When the count cap is unsatisfied, any LRU model may be evicted.
+            const skip_ledger = !self.mem_cap_binds_alone and count_ok and !mem_ok;
+            const victim = self.pickLruEvictableFiltered(exclude_id, skip_ledger) orelse {
+                if (count_ok and self.loadsAloneLocked(exclude_id, freed_non_ledger, non_ledger)) return n;
                 // Can't satisfy the caps — roll back every marking we made.
                 for (out[0..n]) |v| self.unmarkEvictingLocked(v);
                 return null;
@@ -1892,14 +1931,46 @@ pub const ModelRegistry = struct {
             }
             self.markEvictingLocked(victim); // now `.evicting` → pickLru won't repick
             freed += victim.bytes_resident;
+            if (!isLedgerEntry(victim)) freed_non_ledger += victim.bytes_resident;
             unseen -|= ledgerUnseenOf(victim);
             out[n] = victim;
             n += 1;
         }
     }
 
-    /// What every resident load on the ledger adds to a reading past its bytes: its budget less the model bill the
-    /// engine's count shows (`ledger.unseenBeside`), the figure a load's fit counts beside it. Caller holds `mutex`.
+    const NonLedgerBytes = struct { resident: u64, reserved: u64 };
+
+    fn nonLedgerBytesLocked(self: *const ModelRegistry) NonLedgerBytes {
+        var out: NonLedgerBytes = .{ .resident = 0, .reserved = 0 };
+        var it = self.entries.valueIterator();
+        while (@constCast(&it).next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            switch (entry.state) {
+                .ready => if (!isLedgerEntry(entry)) {
+                    out.resident +|= entry.bytes_resident;
+                },
+                .loading => if (!entry.load_on_ledger) {
+                    out.reserved +|= entry.load_estimate;
+                },
+                else => {},
+            }
+        }
+        return out;
+    }
+
+    /// Resident + in-flight bytes counted by `planEvictionsLocked` beside `exclude_id` (excluding `exclude_id`'s own
+    /// reservation), for refusal text that names the exact same figure `planEvictionsLocked` checked. Caller holds `mutex`.
+    pub fn heldMemBesideLocked(self: *const ModelRegistry, exclude_id: []const u8, incoming_estimate: u64) u64 {
+        if (self.mem_cap_binds_alone) {
+            return self.current_resident_bytes +| self.ledgerUnseenLocked(exclude_id) +| (self.reserved_bytes -| incoming_estimate);
+        }
+        const nl = self.nonLedgerBytesLocked();
+        const inc = if (self.entries.get(exclude_id)) |e| (if (e.load_on_ledger) @as(u64, 0) else incoming_estimate) else incoming_estimate;
+        return nl.resident +| (nl.reserved -| inc);
+    }
+
+    /// What every resident load on the ledger adds to a reading past its bytes: its post-cede floor figure
+    /// (`unseenNow -| cedableAfterParked`), matching preflight. Caller holds `mutex`.
     pub fn ledgerUnseenLocked(self: *const ModelRegistry, exclude_id: []const u8) u64 {
         var total: u64 = 0;
         var it = self.entries.valueIterator();
@@ -1910,11 +1981,61 @@ pub const ModelRegistry = struct {
         return total;
     }
 
-    /// Past the planned evictions nothing else is resident or reserved, and the cap allows a sole model.
-    fn loadsAloneLocked(self: *ModelRegistry, id: []const u8, freed: u64) bool {
+    /// Total bytes ready ledger donors (excluding `exclude_id`) can cede above their seal floors once parked state is
+    /// flushed (`cedableAfterParked`). Caller must NOT hold `mutex`.
+    pub fn cedableLedgerBytes(self: *ModelRegistry, exclude_id: []const u8) u64 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var total: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready or std.mem.eql(u8, entry.id, exclude_id)) continue;
+            const cfg = entry.config orelse continue;
+            const l = cfg.static_ledger orelse continue;
+            total +|= l.cedableAfterParked();
+        }
+        return total;
+    }
+
+    /// Collects ready ledger donors (excluding `exclude_id`) with `cedableAfterParked() > 0`, ordered largest cedable
+    /// first. Inference thread only (so returned `*LoadedModel` pointers remain `.ready` across the load).
+    pub fn collectLedgerDonors(self: *ModelRegistry, exclude_id: []const u8, out: []*LoadedModel) []*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var count: usize = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            if (count >= out.len) break;
+            const entry = entry_ptr.*;
+            if (entry.state != .ready or std.mem.eql(u8, entry.id, exclude_id)) continue;
+            const cfg = entry.config orelse continue;
+            const l = cfg.static_ledger orelse continue;
+            if (l.cedableAfterParked() == 0) continue;
+            out[count] = entry;
+            count += 1;
+        }
+        // Sort descending by `cedableAfterParked()` so the largest unbudgeted donor cedes first.
+        var i: usize = 1;
+        while (i < count) : (i += 1) {
+            const key = out[i];
+            const key_c = key.config.?.static_ledger.?.cedableAfterParked();
+            var j = i;
+            while (j > 0 and out[j - 1].config.?.static_ledger.?.cedableAfterParked() < key_c) : (j -= 1) {
+                out[j] = out[j - 1];
+            }
+            out[j] = key;
+        }
+        return out[0..count];
+    }
+
+    /// Past the planned evictions nothing else (that counts under the auto cap) is resident or reserved, and the cap
+    /// allows a sole model.
+    fn loadsAloneLocked(self: *ModelRegistry, id: []const u8, freed_non_ledger: u64, non_ledger: NonLedgerBytes) bool {
         if (self.mem_cap_binds_alone) return false;
         const entry = self.entries.get(id) orelse return false;
-        return (self.current_resident_bytes -| freed) == 0 and self.reserved_bytes == entry.load_estimate;
+        const own_reserved: u64 = if (entry.load_on_ledger) 0 else entry.load_estimate;
+        return (non_ledger.resident -| freed_non_ledger) == 0 and non_ledger.reserved == own_reserved;
     }
 
     /// Map a stored load-failure name back to the typed error `ensureLoaded`
@@ -3112,6 +3233,71 @@ test "planEvictions: a resident model off the ledger plans as its bytes, beside 
     defer reg.mutex.unlock(io);
     var buf: [16]*LoadedModel = undefined;
     try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(c.id, &buf));
+}
+
+test "planEvictions: auto cap (mem_cap_binds_alone=false) stops counting ledger loads while keeping max_resident_models count cap" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // 96-unit auto cap (representing 96 GB default on 128 GB Mac); two 50-unit ledger loads exceed 96 together.
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 2, 96, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = false;
+
+    const qwen = try LedgerStub.make(reg, "qwen", 50, 121);
+    defer qwen.release();
+    qwen.ledger.sealFloor(50, 262_144, 262_144, 60);
+
+    // Incoming ledger load ("hy4", 58 units): 50 + 58 > 96 auto cap, but BOTH are ledger loads, so auto cap
+    // does not evict `qwen` — their exact fit is decided on the static ledger.
+    const hy4 = try reg.registerStub("hy4", "/tmp/hy4", 58);
+    reg.mutex.lockUncancelable(io);
+    try testing.expect(reg.tryBeginLoadLocked(hy4));
+    reg.reserveLoadWithLedgerLocked(hy4, 58, true);
+    var buf: [16]*LoadedModel = undefined;
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(hy4.id, &buf));
+
+    // Count cap (`max_resident_models = 1`) STILL applies to ledger loads and evicts LRU `qwen`.
+    reg.max_resident_models = 1;
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqualStrings("qwen", buf[0].id);
+    reg.unmarkEvictingLocked(buf[0]);
+    reg.markUnloadedLocked(hy4);
+    reg.mutex.unlock(io);
+}
+
+test "planEvictions: explicit --max-resident-mem (mem_cap_binds_alone=true) uses post-cede floor so a donor that can cede is not evicted" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // Explicit 120-unit cap: donor Qwen has bill=50, budget=121, floor=60 (cedable=61); incoming Hy4 needs 58.
+    // Post-cede projected = 50 + (71 - 61) + 58 = 118 <= 120 -> MUST NOT evict Qwen!
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 10, 120, null);
+    defer reg.deinit();
+    reg.mem_cap_binds_alone = true;
+
+    const qwen = try LedgerStub.make(reg, "qwen", 50, 121);
+    defer qwen.release();
+    qwen.ledger.sealFloor(50, 262_144, 262_144, 60);
+
+    // Confirm cedable helper & donor collection.
+    try testing.expectEqual(@as(u64, 61), reg.cedableLedgerBytes("hy4"));
+    try testing.expectEqual(@as(u64, 0), reg.cedableLedgerBytes("qwen"));
+    var donors_buf: [8]*LoadedModel = undefined;
+    const donors = reg.collectLedgerDonors("hy4", &donors_buf);
+    try testing.expectEqual(@as(usize, 1), donors.len);
+    try testing.expectEqualStrings("qwen", donors[0].id);
+
+    const hy4 = try reg.registerStub("hy4", "/tmp/hy4", 58);
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    try testing.expect(reg.tryBeginLoadLocked(hy4));
+    reg.reserveLoadWithLedgerLocked(hy4, 58, true);
+    var buf: [16]*LoadedModel = undefined;
+    try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(hy4.id, &buf));
+
+    // Tighten explicit cap to 110 (< post-cede floor 60 + incoming 58 = 118): now MUST evict Qwen.
+    reg.max_resident_mem = 110;
+    try testing.expectEqual(@as(?usize, 1), reg.planEvictionsLocked(hy4.id, &buf));
+    try testing.expectEqualStrings("qwen", buf[0].id);
+    reg.unmarkEvictingLocked(buf[0]);
+    reg.markUnloadedLocked(hy4);
 }
 
 test "reservation: released back to zero on markReady / markUnloaded" {

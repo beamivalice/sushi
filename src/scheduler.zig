@@ -2205,7 +2205,7 @@ pub const Scheduler = struct {
             // Without this, two loads can both read a stale resident total
             // (one's bytes not yet committed at markReady), both skip eviction,
             // and oversubscribe GPU memory → Metal OOM → process crash.
-            self.registry.reserveLoadLocked(entry, estimated);
+            self.registry.reserveLoadWithLedgerLocked(entry, estimated, @import("static_bill.zig").onLedger(owned.config, true));
 
             // Evict LRU victims until both caps hold for this reservation
             // (multi-victim). On failure — every other resident model is pinned
@@ -2223,7 +2223,7 @@ pub const Scheduler = struct {
                     });
                 } else {
                     var text_buf: [768]u8 = undefined;
-                    const text = bills.residentBudgetRefusalText(&text_buf, estimated, self.registry.max_resident_mem, self.registry.current_resident_bytes +| self.registry.ledgerUnseenLocked(entry.id) +| (self.registry.reserved_bytes -| estimated), self.registry.countLoadedLocked());
+                    const text = bills.residentBudgetRefusalText(&text_buf, estimated, self.registry.max_resident_mem, self.registry.heldMemBesideLocked(entry.id, estimated), self.registry.countLoadedLocked());
                     log.err("Refusing to load {s}: {s}\n", .{ entry.id, text });
                     rep.record(text);
                 }
