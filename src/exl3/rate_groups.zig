@@ -428,13 +428,14 @@ fn rowsView(s: mlx.mlx_stream, a: mlx.mlx_array, lo: c_int, hi: c_int, shape: []
 const N_DECL = "constexpr uint N = uint(NHW);\nconstexpr uint PACKED_HW = N;\nconstexpr uint PACKED_W = N / 2u;\n";
 const PAIR_LOOP = "for (uint proj = 0u; proj < 2u; proj++) {\n";
 
-/// The four decode kernels: the pair and the fused-mid down that prepare their own inputs, and the pair and down that
-/// read the inputs `pairPrepare` and `midMixed` made once per slot.
+/// The decode kernels: pair and fused-mid down that prepare their own inputs, pair_split (proj split across grid.z),
+/// and the pair and down that read the inputs `pairPrepare` and `midMixed` made once per slot.
 const Kind = enum {
     pair,
     down,
     pair_prepared,
     down_prepared,
+    pair_split,
 
     fn isDown(self: Kind) bool {
         return self == .down or self == .down_prepared;
@@ -488,7 +489,7 @@ fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass,
     const clamped = if (kind == .down and limit > 0) try clampSwiglu(alloc, kernels.DOWN_FUSED_SOURCE, limit) else null;
     defer if (clamped) |c| alloc.free(c);
     const base: []const u8 = clamped orelse switch (kind) {
-        .pair => kernels.PAIR_GEMV_SOURCE,
+        .pair, .pair_split => kernels.PAIR_GEMV_SOURCE,
         .down => kernels.DOWN_FUSED_SOURCE,
         .pair_prepared => kernels.PAIR_GEMV_PREPARED_SOURCE,
         .down_prepared => kernels.DOWN_PREPARED_SOURCE,
@@ -503,17 +504,37 @@ fn mixedSource(alloc: std.mem.Allocator, kind: Kind, classes: []const RateClass,
     else
         "(const device uint *)(trellis + ((size_t)eid * (size_t)IT * (size_t)OT) * PACKED_HW)";
     const new_t = if (down) "((const device uint *)trellis + (size_t)meta[eid * 8u + 6u])" else "((const device uint *)trellis + (size_t)meta[eid * 8u + 4u + proj])";
-    const located = try replaceOnce(alloc, base[if (down) a else a + PAIR_LOOP.len..z], old_t, new_t);
-    defer alloc.free(located);
+    const located_raw = try replaceOnce(alloc, base[if (down) a else a + PAIR_LOOP.len .. z], old_t, new_t);
+    defer alloc.free(located_raw);
+    const located = if (kind == .pair_split) blk: {
+        const l0 = try replaceOnce(alloc, located_raw, "const uint xb = proj * KSPAN;", "const uint xb = 0u;");
+        defer alloc.free(l0);
+        const l1 = try replaceOnce(alloc, l0, "const float in0 = float(pp[u * SGS * TILE + row0]);\n        const float in1 = float(pp[u * SGS * TILE + row1]);\n        const float in2 = float(pp[u * SGS * TILE + row2]);\n        const float in3 = float(pp[u * SGS * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(pp + u * SGS * TILE + (lane & 3u) * 4u)));\n        const float in0 = in4.x;\n        const float in1 = in4.y;\n        const float in2 = in4.z;\n        const float in3 = in4.w;");
+        defer alloc.free(l1);
+        break :blk try replaceOnce(alloc, l1, "const float in0 = float(prepared[xb + (tk - tk0) * TILE + row0]);\n      const float in1 = float(prepared[xb + (tk - tk0) * TILE + row1]);\n      const float in2 = float(prepared[xb + (tk - tk0) * TILE + row2]);\n      const float in3 = float(prepared[xb + (tk - tk0) * TILE + row3]);", "const float4 in4 = float4(*((const threadgroup half4 *)(prepared + xb + (tk - tk0) * TILE + (lane & 3u) * 4u)));\n      const float in0 = in4.x;\n      const float in1 = in4.y;\n      const float in2 = in4.z;\n      const float in3 = in4.w;");
+    } else located_raw;
+    defer if (kind == .pair_split) alloc.free(located);
     const body = if (tile_major) try retile(alloc, located) else located;
     defer if (tile_major) alloc.free(body);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    if (kind == .pair_prepared) {
+    if (kind == .pair_prepared or kind == .pair_split) {
         const pre = try replaceOnce(alloc, base[0..d], "uint split = uint(threadgroup_position_in_grid.z);", "const uint proj = uint(threadgroup_position_in_grid.z) & 1u;\nuint split = uint(threadgroup_position_in_grid.z) >> 1u;");
         defer alloc.free(pre);
         try out.appendSlice(alloc, pre);
-        try out.appendSlice(alloc, base[d + N_DECL.len .. a]);
+        if (kind == .pair_split) {
+            const m0 = try replaceOnce(alloc, base[d + N_DECL.len .. a], "threadgroup half prepared[2u * KSPAN];", "threadgroup half4 prepared_v[KSPAN / 4u];\nthreadgroup half *prepared = (threadgroup half *)prepared_v;");
+            defer alloc.free(m0);
+            const m1 = try replaceOnce(alloc, m0, "for (uint pj = 0u; pj < 2u; pj++) {", "{\nconst uint pj = proj;");
+            defer alloc.free(m1);
+            const m2 = try replaceOnce(alloc, m1, "const uint pw = pj * KSPAN + b * 128u;", "const uint pw = b * 128u + " ++ kernels.LANE_ORDER_SLOT ++ ";");
+            defer alloc.free(m2);
+            const m3 = try replaceOnce(alloc, m2, "prepared[pw + lane] = half((s0 + s2) * psc);\n      prepared[pw + lane + 32u] = half((s1 + s3) * psc);\n      prepared[pw + lane + 64u] = half((s0 - s2) * psc);\n      prepared[pw + lane + 96u] = half((s1 - s3) * psc);", "prepared[pw] = half((s0 + s2) * psc);\n      prepared[pw + 32u] = half((s1 + s3) * psc);\n      prepared[pw + 64u] = half((s0 - s2) * psc);\n      prepared[pw + 96u] = half((s1 - s3) * psc);");
+            defer alloc.free(m3);
+            try out.appendSlice(alloc, m3);
+        } else {
+            try out.appendSlice(alloc, base[d + N_DECL.len .. a]);
+        }
         try out.appendSlice(alloc, "switch (meta[eid * 8u + proj]) {\n");
         var seen: [max_groups * 2]u32 = undefined;
         var n_seen: usize = 0;
@@ -697,7 +718,7 @@ fn mixedKernel(kind: Kind, classes: []const RateClass, limit: c_int, group: c_in
     if (tile_major) try name.appendSlice(alloc, "_tm");
     try name.append(alloc, 0);
     const ins: []const [*:0]const u8 = switch (kind) {
-        .pair => &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
+        .pair, .pair_split => &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
         .down => &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots", "meta" },
         .pair_prepared => &.{ "prep", "tg", "tu", "slots", "meta" },
         .down_prepared => &.{ "middle", "trellis", "slots", "meta" },
@@ -810,7 +831,10 @@ var mid_kernels: [4]struct { limit: c_int = -1, kernel: ?mlx.mlx_fast_metal_kern
 /// The SwiGLU mid and the down input's Hadamard once per slot, `[nslots, inter]` f16: what the fused-mid down
 /// otherwise re-derives in every threadgroup of the slot.
 fn midMixed(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, limit: c_int) !mlx.mlx_array {
-    const nslots: c_int = @intCast(mlx.mlx_array_size(slots));
+    return midMixedSlots(s, inner, rb, slots, @intCast(mlx.mlx_array_size(slots)), limit);
+}
+
+fn midMixedSlots(s: mlx.mlx_stream, inner: [2]mlx.mlx_array, rb: *const Ragged, slots: mlx.mlx_array, nslots: c_int, limit: c_int) !mlx.mlx_array {
     const nsplit: c_int = @intCast(kernels.pairSplitCountFor(rb.hidden));
     const key: MidKey = .{ .dim = rb.inter, .nslots = nslots, .nsplit = nsplit };
     const cfg = mid_cfgs.get(key) orelse blk: {
@@ -1601,10 +1625,21 @@ pub fn moeDecodeClampedSharedRedo(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *cons
     return try reduceFused(s, kept.down, rb, slots, scores, kept.shared, se, rows, topk, out_dtype, null, .{ .part = part, .at = redo_at }, kept.shared_nsplit);
 }
 
-// ---- Qwen's shared expert inside the unprepared decode chain ----
+// ---- Qwen's shared expert inside the decode chain ----
+
+pub const GatedFoldMode = enum { fused, down_prep, both_prep, split_down_prep };
+pub var gated_fold_mode_override: ?GatedFoldMode = null;
+
+fn gatedFoldModeFor(rb: *const Ragged, rows: c_int) GatedFoldMode {
+    if (@rem(rb.hidden, 128) != 0 or @rem(rb.inter, 128) != 0) return .fused;
+    if (gated_fold_mode_override) |m| return m;
+    // At rows == 1, splitting gate/up onto grid.z inside the pair kernel saves the extra pair_prepare barrier;
+    // at rows >= 2, preparing once per slot in pair_prepare beats self-prep on every verify width.
+    return if (rows == 1) .split_down_prep else .both_prep;
+}
 
 const GatedFoldKey = struct {
-    down: bool,
+    kind: Kind,
     rows: c_int,
     topk: c_int,
     nsplit: c_int = 0,
@@ -1638,7 +1673,8 @@ pub fn foldLaunchCount() usize {
 fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     var k = k_in;
     if (k.nsplit <= 0) k.nsplit = @intCast(kernels.pairSplitCountFor(k.hidden));
-    if (k.down) k.logit = false;
+    const down = k.kind.isDown();
+    if (down) k.logit = false;
     if (gated_stages.getPtr(k)) |f| return f;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
@@ -1648,27 +1684,51 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     const layout: kernels.GemvLayout = .{ .funnel = k.funnel, .tiles = k.tiles };
     const geo: riders.Geometry = .{ .hidden = k.hidden, .width = k.width, .group = k.group, .logit_group = k.logit_group, .tr = k.tr };
     const head = try headerOf(alloc, k.dec);
-    const a: fuse.Part = if (k.down) .{
-        .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .nsplit = k.nsplit }),
-        .body = try mixedText(alloc, .down, classes, 0, 0, k.tile_major),
-        .ins = &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots", "meta" },
-        .outs = &.{"y"},
-        .header = head,
-    } else .{
-        .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .nsplit = k.nsplit }),
-        .body = try mixedText(alloc, .pair, classes, 0, 0, k.tile_major),
-        .ins = &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
-        .outs = &.{ "yg", "yu" },
-        .header = head,
+    const a: fuse.Part = switch (k.kind) {
+        .down => .{
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .nsplit = k.nsplit }),
+            .body = try mixedText(alloc, .down, classes, 0, 0, k.tile_major),
+            .ins = &.{ "ig", "iu", "trellis", "svhg", "svhu", "suhd", "slots", "meta" },
+            .outs = &.{"y"},
+            .header = head,
+        },
+        .down_prepared => .{
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.inter, .out_dim = k.hidden, .nslots = nslots, .topk = 0, .down = true, .layout = layout, .nsplit = k.nsplit }),
+            .body = try mixedText(alloc, .down_prepared, classes, 0, 0, k.tile_major),
+            .ins = &.{ "middle", "trellis", "slots", "meta" },
+            .outs = &.{"y"},
+            .header = head,
+        },
+        .pair => .{
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .nsplit = k.nsplit }),
+            .body = try mixedText(alloc, .pair, classes, 0, 0, k.tile_major),
+            .ins = &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
+            .outs = &.{ "yg", "yu" },
+            .header = head,
+        },
+        .pair_prepared => .{
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .split_proj = true, .nsplit = k.nsplit }),
+            .body = try mixedText(alloc, .pair_prepared, classes, 0, 0, k.tile_major),
+            .ins = &.{ "prep", "tg", "tu", "slots", "meta" },
+            .outs = &.{ "yg", "yu" },
+            .header = head,
+        },
+        .pair_split => .{
+            .launch = try decodeLaunch(alloc, .{ .in_dim = k.hidden, .out_dim = k.inter, .nslots = nslots, .topk = k.topk, .down = false, .layout = layout, .split_proj = true, .nsplit = k.nsplit }),
+            .body = try mixedText(alloc, .pair_split, classes, 0, 0, k.tile_major),
+            .ins = &.{ "x", "suhg", "suhu", "tg", "tu", "slots", "meta" },
+            .outs = &.{ "yg", "yu" },
+            .header = head,
+        },
     };
-    const b = if (k.down) try riders.downPart(alloc, geo, k.rows) else try riders.gateUpPart(alloc, geo, k.rows, k.logit);
+    const b = if (down) try riders.downPart(alloc, geo, k.rows) else try riders.gateUpPart(alloc, geo, k.rows, k.logit);
     const src = try fuse.source(alloc, a, b);
     const header_text = try fuse.header(alloc, a, b);
     var name: std.ArrayList(u8) = .empty;
-    try name.print(alloc, "sushi_rg_fold_{s}_{s}_w{d}", .{ if (k.down) "down" else "pair", @tagName(k.dec.codebook), k.dec.window.bits() });
+    try name.print(alloc, "sushi_rg_fold_{s}_{s}_w{d}", .{ @tagName(k.kind), @tagName(k.dec.codebook), k.dec.window.bits() });
     if (k.dec.codebook.tabledHashMask()) try name.print(alloc, "_t{s}", .{codebook_tables.tables[k.dec.table.?].digest});
     for (classes) |c| try name.print(alloc, "_{d}x{d}", .{ c.gate, c.up });
-    if (!k.down and k.logit) try name.appendSlice(alloc, "_logit");
+    if (!down and k.logit) try name.appendSlice(alloc, "_logit");
     if (k.tile_major) try name.appendSlice(alloc, "_tm");
     if (k.tr) |t| {
         try name.print(alloc, "_tr_{s}_w{d}_n{d}_{d}", .{ @tagName(t.dec.codebook), t.dec.window.bits(), t.n_gu, t.n_dn });
@@ -1739,9 +1799,21 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     defer _ = mlx.mlx_array_free(sc);
     try mlx.check(mlx.mlx_reshape(&sc, scores, &[_]c_int{nslots}, 1, s));
 
+    const mode = gatedFoldModeFor(rb, rows);
+    const pair_kind: Kind = switch (mode) {
+        .fused, .down_prep => .pair,
+        .both_prep => .pair_prepared,
+        .split_down_prep => .pair_split,
+    };
+    const down_kind: Kind = switch (mode) {
+        .fused => .down,
+        .down_prep, .both_prep, .split_down_prep => .down_prepared,
+    };
+    var launches: usize = 3;
+
     const pair_layout = kernels.gemvLayout(@divExact(rb.inter, 16));
     var key: GatedFoldKey = .{
-        .down = false,
+        .kind = pair_kind,
         .rows = rows,
         .topk = topk,
         .width = geo.width,
@@ -1760,12 +1832,25 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
         .b_first = fused_shared_first orelse false,
     };
     @memcpy(key.classes[0..pair_classes.len], pair_classes);
+    const pair_stage = try gatedStage(key);
     var buf: [11]mlx.mlx_array = undefined;
     const rider_in = riders.gateUpInputs(sh, x2, &buf);
     var pair_in: [18]mlx.mlx_array = undefined;
-    pair_in[0..7].* = .{ x2, rb.suh[0], rb.suh[1], rb.trellis[0], rb.trellis[1], slots, rb.meta };
-    @memcpy(pair_in[7..][0..rider_in.len], rider_in);
-    const pair_ov = try kernels.applyOuts(s, (try gatedStage(key)).kernel, pair_in[0 .. 7 + rider_in.len], (try gatedStage(key)).cfg, if (want_logit) 4 else 3);
+    var prep_arr: ?mlx.mlx_array = null;
+    defer if (prep_arr) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const pair_a_len: usize = if (pair_kind == .pair_prepared) blk: {
+        prep_arr = try kernels.pairPrepare(s, x2, rb.suh[0], rb.suh[1], slots, rb.hidden, nslots, topk);
+        launches += 1;
+        pair_in[0..5].* = .{ prep_arr.?, rb.trellis[0], rb.trellis[1], slots, rb.meta };
+        break :blk 5;
+    } else blk: {
+        pair_in[0..7].* = .{ x2, rb.suh[0], rb.suh[1], rb.trellis[0], rb.trellis[1], slots, rb.meta };
+        break :blk 7;
+    };
+    @memcpy(pair_in[pair_a_len..][0..rider_in.len], rider_in);
+    const pair_ov = try kernels.applyOuts(s, pair_stage.kernel, pair_in[0 .. pair_a_len + rider_in.len], pair_stage.cfg, if (want_logit) 4 else 3);
     defer _ = mlx.mlx_vector_array_free(pair_ov);
     const ig = try getOut(pair_ov, 0);
     defer _ = mlx.mlx_array_free(ig);
@@ -1779,7 +1864,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     };
 
     const down_layout = kernels.gemvLayout(@divExact(rb.hidden, 16));
-    key.down = true;
+    key.kind = down_kind;
     key.logit = false;
     key.funnel = down_layout.funnel;
     key.tiles = down_layout.tiles;
@@ -1790,9 +1875,21 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     var down_buf: [7]mlx.mlx_array = undefined;
     const rider_down = riders.downInputs(sh, x2, mid, &down_buf);
     var down_in: [15]mlx.mlx_array = undefined;
-    down_in[0..8].* = .{ ig, iu, rb.trellis[2], rb.svh[0], rb.svh[1], rb.suh[2], slots, rb.meta };
-    @memcpy(down_in[8..][0..rider_down.len], rider_down);
-    const down_ov = try kernels.applyOuts(s, down_stage.kernel, down_in[0 .. 8 + rider_down.len], down_stage.cfg, 2);
+    var middle_arr: ?mlx.mlx_array = null;
+    defer if (middle_arr) |m| {
+        _ = mlx.mlx_array_free(m);
+    };
+    const down_a_len: usize = if (down_kind == .down_prepared) blk: {
+        middle_arr = try midMixedSlots(s, .{ ig, iu }, rb, slots, nslots, 0);
+        launches += 1;
+        down_in[0..4].* = .{ middle_arr.?, rb.trellis[2], slots, rb.meta };
+        break :blk 4;
+    } else blk: {
+        down_in[0..8].* = .{ ig, iu, rb.trellis[2], rb.svh[0], rb.svh[1], rb.suh[2], slots, rb.meta };
+        break :blk 8;
+    };
+    @memcpy(down_in[down_a_len..][0..rider_down.len], rider_down);
+    const down_ov = try kernels.applyOuts(s, down_stage.kernel, down_in[0 .. down_a_len + rider_down.len], down_stage.cfg, 2);
     defer _ = mlx.mlx_vector_array_free(down_ov);
     const down = try getOut(down_ov, 0);
     defer _ = mlx.mlx_array_free(down);
@@ -1800,8 +1897,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
     defer _ = mlx.mlx_array_free(shared_out);
 
     folded_layers += 1;
-    // Pair, down, reduce.
-    fold_launches += 3;
+    fold_launches += launches;
     const y = try riders.reduce(s, sh, geo, down, rb.svh[2], slots, sc, rb.hidden, rows, topk, shared_out, logit_out orelse gate.?);
     defer _ = mlx.mlx_array_free(y);
     var out = mlx.mlx_array_new();
@@ -1813,18 +1909,27 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
 
 /// Whether a decode chain prepares its inputs once per slot, at DeepSeek's geometry: a threadgroup of the fused chain
 /// otherwise re-derives its slice of the input and of the SwiGLU mid, which the two extra dispatches cost less than.
+/// Kept false for Flash-Next (2560, 640) so Qwen's `moeGatedSharedFolded` stays engaged and runs its prepared chain
+/// inside `gatedFold` with the shared expert riding.
 fn preparedOn(rb: *const Ragged) bool {
     if (prepared_force) |v| return v;
     return rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0;
 }
 
-/// `preparedOn` for standalone `moeDecodeClamped`: also enables prepared + expert-grouped decode for multi-row
-/// Hy4-scale MoEs (`hidden >= 1536, inter >= 1536`, multiples of 128) where Hadamard reuse and `group = 2` expert
-/// deduplication across concurrent/speculative rows cut routed expert memory traffic.
+/// `preparedOn` for standalone `moeDecodeClamped`: enables prepared decode for DeepSeek (including TP2-sharded
+/// `inter >= 512`), Flash-Next (2560x640, where preparing `pair` + `mid` once per slot eliminates 80x redundant mid
+/// work and splits gate/up onto `grid.z`), and multi-row Hy4-scale MoEs (`hidden >= 1536, inter >= 1536`, multiples of 128).
 fn preparedOnRows(rb: *const Ragged, rows: c_int) bool {
     if (prepared_force) |v| return v;
     if (rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0) return true;
+    if (rb.hidden == 2560 and rb.inter == 640) return true;
     return rows >= 2 and rb.hidden >= 1536 and rb.inter >= 1536 and @rem(rb.hidden, 128) == 0 and @rem(rb.inter, 128) == 0;
+}
+
+/// Whether a prepared multi-row decode chain engages `group = 2` expert deduplication.
+/// Flash-Next's 512-expert pool has too little overlap across rows for grouping to pay.
+fn groupedOn(rb: *const Ragged) bool {
+    return !(rb.hidden == 2560 and rb.inter == 640);
 }
 
 var engaged: [2]bool = @splat(false);
@@ -1877,7 +1982,7 @@ pub fn moeDecodeClamped(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, 
     const downs = classesOf(rb, true, &dc);
     logEngaged(.decode, rb, pair.len, downs.len);
     const prepared = preparedOnRows(rb, rows);
-    const group = if (prepared) groupFor(@intCast(rows), @intCast(mlx.mlx_array_size(slots))) else 0;
+    const group = if (prepared and (groupedOn(rb) or group_force != null)) groupFor(@intCast(rows), @intCast(mlx.mlx_array_size(slots))) else 0;
     if (group > 0) kernels.logGroupedEngaged(group);
     const inner = if (prepared) blk: {
         const prep = try kernels.pairPrepare(s, x, rb.suh[0], rb.suh[1], slots, rb.hidden, @intCast(mlx.mlx_array_size(slots)), topk);
@@ -5540,4 +5645,183 @@ test "exl3 fold_gated and rate_groups gatedFold run with shared logit on engine"
     }
     try t.expectEqualSlices(u8, single_bytes[0], single_bytes[1]);
     try t.expectEqualSlices(u8, ragged_bytes[0], ragged_bytes[1]);
+}
+
+test "exl3 rate groups: gated fold prepared modes are bit-identical to fused on MLX and Cooler" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const hidden: c_int = 256;
+    const inter: c_int = 128;
+    const width: c_int = 128;
+    const topk: c_int = 2;
+    const gs: c_int = 64;
+    const rates = [_][3]u32{ .{ 32, 32, 32 }, .{ 48, 48, 48 } };
+    const experts = [_]u32{ 2, 2 };
+    const dec = exl3.Decode.tabled(.spec1, .w15);
+
+    var prng = std.Random.DefaultPrng.init(0x51a7_2026);
+    const rnd = prng.random();
+    const gw_h = try alloc.alloc(u32, @intCast(@divExact(width * hidden, 4)));
+    for (gw_h) |*v| v.* = rnd.int(u32);
+    const gsc_h = try alloc.alloc(u16, @intCast(@divExact(width * hidden, gs)));
+    const gbi_h = try alloc.alloc(u16, gsc_h.len);
+    for (gsc_h, gbi_h) |*sc, *bi| {
+        sc.* = exl3.f32ToF16Bits((rnd.float(f32) + 0.125) / 128.0);
+        bi.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.5);
+    }
+    const dw_h = try alloc.alloc(u32, @intCast(@divExact(hidden * width, 4)));
+    for (dw_h) |*v| v.* = rnd.int(u32);
+    const dsc_h = try alloc.alloc(u16, @intCast(@divExact(hidden * width, gs)));
+    const dbi_h = try alloc.alloc(u16, dsc_h.len);
+    for (dsc_h, dbi_h) |*sc, *bi| {
+        sc.* = exl3.f32ToF16Bits((rnd.float(f32) + 0.125) / 128.0);
+        bi.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.5);
+    }
+    const lw_h = try alloc.alloc(u32, @intCast(@divExact(hidden, 4)));
+    for (lw_h) |*v| v.* = rnd.int(u32);
+    const lsc_h = try alloc.alloc(u16, @intCast(@divExact(hidden, gs)));
+    const lbi_h = try alloc.alloc(u16, lsc_h.len);
+    for (lsc_h, lbi_h) |*sc, *bi| {
+        sc.* = exl3.f32ToF16Bits((rnd.float(f32) + 0.125) / 128.0);
+        bi.* = exl3.f32ToF16Bits((rnd.float(f32) - 0.5) * 0.5);
+    }
+    const sig_h = try alloc.alloc(u16, 65536);
+    for (sig_h, 0..) |*v, i| {
+        const x_f: f32 = @bitCast(@as(u32, @intCast(i)) << 16);
+        const y_f: f32 = if (std.math.isFinite(x_f)) 1.0 / (1.0 + @exp(-x_f)) else 0.0;
+        v.* = @truncate(@as(u32, @bitCast(y_f)) >> 16);
+    }
+
+    const mkBf = struct {
+        fn f16ToBf(st: mlx.mlx_stream, src: []const u16, shape: []const c_int) !mlx.mlx_array {
+            const h = try host_side.made(mlx.mlx_array_new_data(src.ptr, shape.ptr, @intCast(shape.len), .float16));
+            defer _ = mlx.mlx_array_free(h);
+            return cast(st, h, .bfloat16);
+        }
+    }.f16ToBf;
+
+    const was = mlx.engine.enabled;
+    defer mlx.engine.enabled = was;
+    defer gated_fold_mode_override = null;
+
+    for ([_]c_int{ 1, 2 }) |rows| {
+        var ref_bytes: ?[]u8 = null;
+        for ([_]bool{ false, true }) |on_engine| {
+            mlx.engine.enabled = on_engine;
+            const s = if (on_engine) mlx.engine.stream() else mlx.gpuStream();
+            kernels.setDecodeParams(dec);
+            defer kernels.setDecodeParams(.mul1);
+
+            var f = try Fixture.init(alloc, s, .{
+                .hidden = @intCast(hidden),
+                .inter = @intCast(inter),
+                .rates = &rates,
+                .experts = &experts,
+                .rows = @intCast(rows),
+                .topk = @intCast(topk),
+                .banks = .{ 0.0126, 1.03, 0.0083, 1.009 },
+                .x_scale = 8,
+            });
+            defer f.deinit();
+
+            const x_bf = try cast(s, f.x, .bfloat16);
+            defer _ = mlx.mlx_array_free(x_bf);
+            var x3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x3);
+            try mlx.check(mlx.mlx_reshape(&x3, x_bf, &[_]c_int{ 1, rows, hidden }, 3, s));
+            var inds3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(inds3);
+            try mlx.check(mlx.mlx_reshape(&inds3, f.slots, &[_]c_int{ 1, rows, topk }, 3, s));
+            var scores3 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(scores3);
+            try mlx.check(mlx.mlx_reshape(&scores3, f.scores, &[_]c_int{ 1, rows, topk }, 3, s));
+
+            const gw = try host_side.made(mlx.mlx_array_new_data(gw_h.ptr, &.{ width, @divExact(hidden, 4) }, 2, .uint32));
+            defer _ = mlx.mlx_array_free(gw);
+            const gsc = try mkBf(s, gsc_h, &.{ width, @divExact(hidden, gs) });
+            defer _ = mlx.mlx_array_free(gsc);
+            const gbi = try mkBf(s, gbi_h, &.{ width, @divExact(hidden, gs) });
+            defer _ = mlx.mlx_array_free(gbi);
+            const dw = try host_side.made(mlx.mlx_array_new_data(dw_h.ptr, &.{ hidden, @divExact(width, 4) }, 2, .uint32));
+            defer _ = mlx.mlx_array_free(dw);
+            const dsc = try mkBf(s, dsc_h, &.{ hidden, @divExact(width, gs) });
+            defer _ = mlx.mlx_array_free(dsc);
+            const dbi = try mkBf(s, dbi_h, &.{ hidden, @divExact(width, gs) });
+            defer _ = mlx.mlx_array_free(dbi);
+            const lw = try host_side.made(mlx.mlx_array_new_data(lw_h.ptr, &.{ 1, @divExact(hidden, 4) }, 2, .uint32));
+            defer _ = mlx.mlx_array_free(lw);
+            const lsc = try mkBf(s, lsc_h, &.{ 1, @divExact(hidden, gs) });
+            defer _ = mlx.mlx_array_free(lsc);
+            const lbi = try mkBf(s, lbi_h, &.{ 1, @divExact(hidden, gs) });
+            defer _ = mlx.mlx_array_free(lbi);
+            const sig = try host_side.made(mlx.mlx_array_new_data(sig_h.ptr, &.{65536}, 1, .bfloat16));
+            defer _ = mlx.mlx_array_free(sig);
+
+            const sh: riders.Shared = .{
+                .gate = .{ .weight = gw, .scales = gsc, .biases = gbi },
+                .up = .{ .weight = gw, .scales = gsc, .biases = gbi },
+                .down = .{ .weight = dw, .scales = dsc, .biases = dbi },
+                .sigmoid = sig,
+                .logit = .{ .weight = lw, .scales = lsc, .biases = lbi },
+            };
+
+            const modes = [_]GatedFoldMode{ .fused, .down_prep, .both_prep, .split_down_prep };
+            for (modes) |mode| {
+                gated_fold_mode_override = mode;
+                const y = (try moeGatedSharedFolded(s, x3, &f.rb, inds3, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
+                defer _ = mlx.mlx_array_free(y);
+                var c = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(c);
+                const got = try bytesOf(s, y, &c);
+                if (ref_bytes) |want| {
+                    try t.expectEqualSlices(u8, want, got);
+                } else {
+                    ref_bytes = try alloc.dupe(u8, got);
+                }
+            }
+            if (on_engine) {
+                mlx.engine.seal(true);
+                defer mlx.engine.seal(false);
+                const late_before = mlx.engine.latePipelines();
+                for (modes) |mode| {
+                    gated_fold_mode_override = mode;
+                    const y = (try moeGatedSharedFolded(s, x3, &f.rb, inds3, scores3, dec, sh, null)) orelse return error.TestUnexpectedResult;
+                    defer _ = mlx.mlx_array_free(y);
+                    var c = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(c);
+                    try t.expectEqualSlices(u8, ref_bytes.?, try bytesOf(s, y, &c));
+                }
+                try t.expectEqual(late_before, mlx.engine.latePipelines());
+            }
+        }
+    }
+}
+
+test "exl3 rate groups: Flash-Next standalone prepared policy keeps gatedFold active and skips group=2" {
+    const t = std.testing;
+    const flash = std.mem.zeroInit(Ragged, .{ .hidden = 2560, .inter = 640 });
+    const deepseek = std.mem.zeroInit(Ragged, .{ .hidden = 5120, .inter = 2304 });
+    const deepseek_tp2 = std.mem.zeroInit(Ragged, .{ .hidden = 5120, .inter = 1152 });
+    const hy4 = std.mem.zeroInit(Ragged, .{ .hidden = 1536, .inter = 1536 });
+    try t.expect(!preparedOn(&flash));
+    try t.expect(preparedOnRows(&flash, 1));
+    try t.expect(preparedOnRows(&flash, 4));
+    try t.expect(!groupedOn(&flash));
+    try t.expectEqual(GatedFoldMode.split_down_prep, gatedFoldModeFor(&flash, 1));
+    try t.expectEqual(GatedFoldMode.both_prep, gatedFoldModeFor(&flash, 2));
+    try t.expectEqual(GatedFoldMode.both_prep, gatedFoldModeFor(&flash, 4));
+    try t.expect(preparedOn(&deepseek));
+    try t.expect(preparedOnRows(&deepseek, 1));
+    try t.expect(groupedOn(&deepseek));
+    try t.expect(preparedOn(&deepseek_tp2));
+    try t.expect(preparedOnRows(&deepseek_tp2, 1));
+    try t.expect(groupedOn(&deepseek_tp2));
+    try t.expect(!preparedOn(&hy4));
+    try t.expect(!preparedOnRows(&hy4, 1));
+    try t.expect(preparedOnRows(&hy4, 2));
+    try t.expect(groupedOn(&hy4));
 }

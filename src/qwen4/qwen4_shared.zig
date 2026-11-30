@@ -257,10 +257,11 @@ test "Qwen shared expert folded into the rate-grouped routed launches is bit exa
                 const folded_before = api.rate_groups.foldedCount();
                 const launches_before = api.rate_groups.foldLaunchCount();
                 const dispatches_before = api.kernels.fusedDispatchCount();
+                const expected_launches: usize = if (rows == 1) 4 else 5;
                 const got = try ops.own((try api.rate_groups.moeGatedSharedFolded(s, x, &rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
                 try std.testing.expectEqual(folded_before + 1, api.rate_groups.foldedCount());
-                try std.testing.expectEqual(launches_before + 3, api.rate_groups.foldLaunchCount());
-                try std.testing.expectEqual(dispatches_before + 3, api.kernels.fusedDispatchCount());
+                try std.testing.expectEqual(launches_before + expected_launches, api.rate_groups.foldLaunchCount());
+                try std.testing.expectEqual(dispatches_before + expected_launches, api.kernels.fusedDispatchCount());
                 try expectSameBits(want, got);
             }
         }
@@ -398,11 +399,12 @@ test "Qwen trellis shared expert folded into the routed launches is bit exact to
                     gate = try ops.own(try trunk_mod.qmatmulBits(x, w.logit.weight, w.logit.scales, w.logit.biases, 8, 64, .affine, s));
                 } else sh.logit = w.logit;
                 const dispatches_before = api.kernels.fusedDispatchCount();
+                const expected_dispatches: usize = if (chain_kind == 0) 3 else if (rows == 1) 4 else 5;
                 const got = try ops.own((if (chain_kind == 0)
                     try api.fold_gated.moeGatedSharedFolded(s, x, bank, route.ids, route.scores, dec, sh, gate)
                 else
                     try api.rate_groups.moeGatedSharedFolded(s, x, &rb, route.ids, route.scores, dec, sh, gate)) orelse return error.TestExpectedFold);
-                try std.testing.expectEqual(dispatches_before + 3, api.kernels.fusedDispatchCount());
+                try std.testing.expectEqual(dispatches_before + expected_dispatches, api.kernels.fusedDispatchCount());
                 try expectSameBits(want, got);
             }
         }
