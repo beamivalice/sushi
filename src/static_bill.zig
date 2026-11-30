@@ -130,6 +130,14 @@ pub fn budgetFor(b: Before) u64 {
     return bills.ceilingNowStatic().planning() -| others;
 }
 
+/// Exact unsigned bytes donors must cede so `budgetFor(b) >= target`, preserving any saturation deficit
+/// when `others > ceilingNowStatic().planning()`.
+pub fn budgetShortfall(b: Before, target: u64) u64 {
+    const mlx_cache = gpu_mem.cacheBytes() -| gpu_mem.engineFree();
+    const others = (bills.promisedActive(gpu_mem.activeBytes(), null) -| b.activeSince()) +| mlx_cache +| b.held.free;
+    return (others +| target) -| bills.ceilingNowStatic().planning();
+}
+
 /// The budget of a load's ledger inside `room` (`budgetFor`): `--memory-budget-gb`, the whole of what the user gave this
 /// model, bounds it where given, so the load's bill and its requests together stay under it. The machine's room bounds
 /// it otherwise, and always from above.
@@ -345,8 +353,12 @@ fn hotCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
 }
 
 /// All parked state bytes a model holds on the static ledger: arch-owned parked state plus unpinned hot-cache RAM.
+/// While a request holds `.state > 0`, queries `sched.parkedBesideLive` so single-row models (`!serves_rows` /
+/// `!serves_requests`) never double-count their live request's sole state onto `.parked`.
 pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
-    return sched.parkedStateBytes(entry) +| hotCacheParkedBytes(entry);
+    const live = if (entry.config) |c| if (c.static_ledger) |l| l.of(.state) > 0 else false else false;
+    const arch_parked = if (live) sched.parkedBesideLive(entry) else sched.parkedStateBytes(entry);
+    return arch_parked +| hotCacheParkedBytes(entry);
 }
 
 /// Admission reclaims `.parked` memory until `ask.bytes` went: what the arch parks, then the RAM tier's sessions,
@@ -379,36 +391,64 @@ pub fn postReleaseRefusal(after: ledger.Snapshot, need: u64) ?[]const u8 {
     return too_big;
 }
 
+/// Outcome of donor ceding (`cedeFromDonorWith` / `cedeFromDonor`): exact bytes ceded and whether parked-state
+/// flush ran (so callers refresh `Before.now()` whenever `flush_fn` touched Metal/pool state, even if `.parked`
+/// lagged before `syncParked`).
+pub const CedeDonorResult = struct {
+    given: u64 = 0,
+    flushed: bool = false,
+};
+
+fn logDonorCede(id: []const u8, given: u64, l: *const ledger.Ledger) void {
+    log.info("[ledger] donor {s} ceded {d} MB (budget now {d} MB, floor {d} MB, context {d} tokens)\n", .{
+        id,
+        given / mb,
+        l.budget() / mb,
+        l.floorBytes() / mb,
+        l.context.load(.acquire),
+    });
+}
+
 /// Pure core of donor ceding with parked-state flush (D90 amendment): if `l.cedableNow() < want` while
 /// `l.cedableAfterParked() > l.cedableNow()`, invokes `flush_fn(flush_ctx, flush_bytes)` first (releasing parked
-/// state above the seal floor via D86), then atomically calls `l.cede(want)`. Returns exact bytes ceded.
+/// state above the seal floor via D86), then atomically calls `l.cede(want)`. Returns exact bytes ceded and
+/// whether `flush_fn` ran.
 pub fn cedeFromDonorWith(
     l: *ledger.Ledger,
     want: u64,
     flush_ctx: anytype,
     comptime flush_fn: fn (@TypeOf(flush_ctx), u64) void,
-) u64 {
-    if (want == 0) return 0;
+) CedeDonorResult {
+    if (want == 0) return .{};
+    var flushed = false;
     const now = l.cedableNow();
     if (now < want) {
         const after = l.cedableAfterParked();
         if (after > now) {
             flush_fn(flush_ctx, @min(want - now, after - now));
+            flushed = true;
         }
     }
-    return l.cede(want);
+    return .{ .given = l.cede(want), .flushed = flushed };
 }
 
 /// Flushes `donor`'s parked state above its seal floor (D86) if needed, then atomically cedes up to `want` bytes
 /// from `donor`'s static ledger. Inference thread only (switches engine turn to `donor` while releasing parked state).
-/// Returns the exact bytes ceded (`0` when `donor` has no static ledger or no cedable room).
-pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids: []const u64) u64 {
-    if (want == 0) return 0;
-    const config = donor.config orelse return 0;
-    const l = config.static_ledger orelse return 0;
-    if (donor.handle != null or donor.prefix_cache != null) syncParked(donor);
+/// Guards single-row donors with an active request (`l.of(.state) > 0` and nothing parked beside live) so live
+/// state is never synced onto `.parked` or wiped, while idle headroom above `@max(floor, committed)` still cedes.
+pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids: []const u64) CedeDonorResult {
+    if (want == 0) return .{};
+    const config = donor.config orelse return .{};
+    const l = config.static_ledger orelse return .{};
+    const has_backing = donor.handle != null or donor.prefix_cache != null;
+    if (has_backing) syncParked(donor);
+    if (has_backing and l.of(.state) > 0 and sched.parkedBesideLive(donor) == 0 and hotCacheParkedBytes(donor) == 0) {
+        const given = l.cede(want);
+        if (given > 0) logDonorCede(donor.id, given, l);
+        return .{ .given = given, .flushed = false };
+    }
     const Ctx = struct { donor: *model_registry.LoadedModel, protect_ids: []const u64 };
-    const given = cedeFromDonorWith(l, want, Ctx{ .donor = donor, .protect_ids = protect_ids }, struct {
+    const res = cedeFromDonorWith(l, want, Ctx{ .donor = donor, .protect_ids = protect_ids }, struct {
         fn flush(ctx: Ctx, bytes: u64) void {
             const turn = @import("arch/handle.zig").turnFor(ctx.donor.handle, ctx.donor.config);
             defer turn.end();
@@ -419,16 +459,8 @@ pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids:
             syncParked(ctx.donor);
         }
     }.flush);
-    if (given > 0) {
-        log.info("[ledger] donor {s} ceded {d} MB (budget now {d} MB, floor {d} MB, context {d} tokens)\n", .{
-            donor.id,
-            given / mb,
-            l.budget() / mb,
-            l.floorBytes() / mb,
-            l.context.load(.acquire),
-        });
-    }
-    return given;
+    if (res.given > 0) logDonorCede(donor.id, res.given, l);
+    return res;
 }
 
 /// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
@@ -510,7 +542,15 @@ pub fn requestEnded(slot: *scheduler_mod.Slot) void {
     const r = slot.ledger orelse return;
     slot.ledger = null;
     const was = l.of(.parked);
-    const held = parkedBytes(slot.model);
+    const remaining_state = l.of(.state) -| r.state();
+    // Single-row loads (`!serves_rows` / `!serves_requests`) still hold `.state = r.state()` until `replaceLine`
+    // drops it atomically below, so when the last request ends (`remaining_state == 0`), fall back to
+    // `modelStateBytes` so the newly-parked single-row state is recorded on `.parked`.
+    const arch_parked = if (remaining_state > 0)
+        sched.parkedBesideLive(slot.model)
+    else
+        @max(sched.parkedStateBytes(slot.model), sched.modelStateBytes(slot));
+    const held = arch_parked +| hotCacheParkedBytes(slot.model);
     if (held > r.state() +| was) log.err("[ledger] the model parks {d} MB, past the {d} MB its request and the state it took over were billed\n", .{ held / mb, (r.state() +| was) / mb });
     l.replaceLine(&.{ .{ .state, r.state() }, .{ .media, r.media } }, .parked, held);
     const committed = l.snapshot().committed;
@@ -721,16 +761,18 @@ test "cedeFromDonorWith: flushes parked state above seal floor before atomic ced
 
     // 1. Asking 30_000 <= cedableNow (45_700): cedes immediately without flushing parked cache.
     var p = Probe{ .l = &l };
-    const g1 = cedeFromDonorWith(&l, 30_000, &p, Probe.flush);
-    try testing.expectEqual(@as(u64, 30_000), g1);
+    const r1 = cedeFromDonorWith(&l, 30_000, &p, Probe.flush);
+    try testing.expectEqual(@as(u64, 30_000), r1.given);
+    try testing.expect(!r1.flushed);
     try testing.expectEqual(@as(u32, 0), p.flushes);
     try testing.expectEqual(@as(u64, 90_000), l.budget());
     try testing.expectEqual(@as(u64, 15_700), l.cedableNow());
     try testing.expectEqual(@as(u64, 28_700), l.cedableAfterParked());
 
     // 2. Asking 28_000 > cedableNow (15_700), <= cedableAfterParked (28_700): flushes exact 12_300 shortfall first, then cedes 28_000.
-    const g2 = cedeFromDonorWith(&l, 28_000, &p, Probe.flush);
-    try testing.expectEqual(@as(u64, 28_000), g2);
+    const r2 = cedeFromDonorWith(&l, 28_000, &p, Probe.flush);
+    try testing.expectEqual(@as(u64, 28_000), r2.given);
+    try testing.expect(r2.flushed);
     try testing.expectEqual(@as(u32, 1), p.flushes);
     try testing.expectEqual(@as(u64, 12_300), p.asked_bytes);
     try testing.expectEqual(@as(u64, 62_000), l.budget());
@@ -738,7 +780,22 @@ test "cedeFromDonorWith: flushes parked state above seal floor before atomic ced
     try testing.expect(l.context.load(.acquire) >= 500);
 
     // 3. Rollback restores all ceded bytes cleanly.
-    l.restoreCeded(g1 + g2);
+    l.restoreCeded(r1.given + r2.given);
+    try testing.expectEqual(@as(u64, 120_000), l.budget());
+
+    // 4. Even if `flush_fn` runs while parked bytes are protected/unchanged, `res.flushed` reports true so
+    //    callers refresh `Before.now()` whenever `flush_fn` ran.
+    const NoopFlush = struct {
+        ran: bool = false,
+        fn flush(self: *@This(), _: u64) void {
+            self.ran = true;
+        }
+    };
+    var nf: NoopFlush = .{};
+    const r3 = cedeFromDonorWith(&l, 58_700, &nf, NoopFlush.flush);
+    try testing.expect(nf.ran);
+    try testing.expect(r3.flushed);
+    l.restoreCeded(r3.given);
     try testing.expectEqual(@as(u64, 120_000), l.budget());
     l.letGo();
     try testing.expectEqual(base_unseen, ledger.unseenBeside(null));

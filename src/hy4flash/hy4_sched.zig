@@ -1154,6 +1154,11 @@ pub fn publishLive(sch: *@import("../scheduler.zig").Scheduler, slot: *@import("
     if (live.unflushed(if (hc.disk) |*d| d else null)) sch.live_unflushed.store(true, .release);
 }
 
+fn entryLedger(entry: *const @import("../model_registry.zig").LoadedModel, xfm: *const Trunk) ?*const @import("../ledger.zig").Ledger {
+    if (entry.config) |c| if (c.static_ledger) |l| return l;
+    return xfm.config.static_ledger;
+}
+
 /// The state the model holds outside its hot cache's entries, which a running request's slot bills (the request's own
 /// is the model's): the state, its running points and the live record's (`hy4_prefix.heldBytes`).
 pub fn modelStateBytes(slot: *const @import("../scheduler.zig").Slot) u64 {
@@ -1161,7 +1166,7 @@ pub fn modelStateBytes(slot: *const @import("../scheduler.zig").Slot) u64 {
     const m = xfm.arch_state.hy4flash.model orelse return 0;
     // A served slot's request holds its own state (`sched.requestBytes`); the seats are other conversations'.
     if (m.serves_requests) return 0;
-    return parkedStateBytes(slot.model);
+    return hy4_prefix.heldBytes(m, if (slot.model.prefix_cache) |*hc| hc else null);
 }
 
 /// Admission needs the room of the state the model parks: the live record's points reach SSD and go, and the state
@@ -1175,6 +1180,8 @@ pub fn releaseParked(entry: *@import("../model_registry.zig").LoadedModel, ask: 
         if (hy4_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) syncAndTrim();
         return;
     }
+    // Single-row load with an active request owning the sole state: never reset or release it as parked.
+    if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return;
     if (entry.prefix_cache) |*hc| hy4_prefix.releaseLive(hc, m, "admission");
     m.reset();
     syncAndTrim();
@@ -1184,6 +1191,9 @@ pub fn releaseParked(entry: *@import("../model_registry.zig").LoadedModel, ask: 
 pub fn parkedStateBytes(entry: *@import("../model_registry.zig").LoadedModel) u64 {
     const xfm = @import("../arch/handle.zig").trunk(entry.handle orelse return 0);
     const m = xfm.arch_state.hy4flash.model orelse return 0;
+    if (!m.serves_requests) {
+        if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return 0;
+    }
     return hy4_prefix.parkedBytes(m, if (entry.prefix_cache) |*hc| hc else null);
 }
 
@@ -1508,4 +1518,67 @@ test "epoch-move suppression: hy4 grouped cost and gate skip samples when any ba
     observeGroupPlain(&cost, &gate, 2, 500.0, 0.0, anyEpochMoved(&batch));
     try testing.expectEqual(@as(f64, 0), cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 0), gate.plain_tokens);
+}
+
+test "hy4 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
+    const testing = std.testing;
+    const ledger_mod = @import("../ledger.zig");
+    const static_bill = @import("../static_bill.zig");
+    const testTrunk = @import("../test_support.zig").testTrunk;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    var m = hy4_model.Model{
+        .gpa = testing.allocator,
+        .config = .{ .layers = 0, .window = 4 },
+        .s = s,
+        .embed = mlx.mlx_array_new(),
+        .lm_head = mlx.mlx_array_new(),
+        .final_norm = mlx.mlx_array_new(),
+        .head_mix = .{ .fn_ = mlx.mlx_array_new(), .base = mlx.mlx_array_new(), .scale = mlx.mlx_array_new() },
+        .serves_requests = false,
+        .own = .{ .gpa = testing.allocator, .pos = 42 },
+    };
+    defer m.own.deinit();
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 10 };
+    l.terms = terms;
+    // Budget 100_000: weights 50_000, active request .state 15_000 (committed = 65_000), floor 60_000 -> idle cedable = 35_000.
+    l.setBudget(100_000);
+    try l.reserve(.weights, 50_000, null);
+    l.context.store(ledger_mod.contextFor(50_000, terms, 100), .release);
+    l.sealFloor(50_000, 100, 100, 60_000);
+    l.holdWhole(50_000);
+    try l.reserve(.state, 15_000, null);
+
+    var cfg: model.ModelConfig = .{ .model_type = "hy_v4_flash", .static_ledger = &l };
+    var xfm = testTrunk("hy_v4_flash");
+    xfm.config = cfg;
+    xfm.arch_state.hy4flash.model = &m;
+    var lm: @import("../model_registry.zig").LoadedModel = undefined;
+    lm.id = "hy4-single";
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&xfm);
+    lm.prefix_cache = null;
+
+    // While a single-row request owns `.state`, `parkedStateBytes` returns 0 and `releaseParked` is a no-op (`m.own.pos` preserved).
+    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
+    releaseParked(&lm, .{});
+    try testing.expectEqual(@as(usize, 42), m.own.pos);
+
+    // `cedeFromDonor` asking 50_000 cedes only the 35_000 idle headroom, never wipes `m.own.pos`, and keeps `.parked == 0`.
+    const res = static_bill.cedeFromDonor(&lm, 50_000, &.{});
+    try testing.expectEqual(@as(u64, 35_000), res.given);
+    try testing.expect(!res.flushed);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 15_000), l.of(.state));
+    try testing.expectEqual(@as(u64, 65_000), l.budget());
+    try testing.expectEqual(@as(usize, 42), m.own.pos);
+
+    // Once idle (`l.of(.state) == 0`), `releaseParked` resets the parked single-row state cleanly.
+    l.release(.state, 15_000);
+    releaseParked(&lm, .{});
+    try testing.expectEqual(@as(usize, 0), m.own.pos);
 }

@@ -478,16 +478,26 @@ pub fn decodeShareBudgetNs(chunk_ns: u64, share: f32) u64 {
     return @intFromFloat(budget);
 }
 
+/// Maximum number of distinct concurrently decoding models tracked by `ModelDecodeShare` and `DecodeShare`.
+pub const MAX_DECODE_MODELS: usize = 16;
+
 /// What the loop owes the decoding streams after a prefill unit: one tick at any share, then ticks until their time
 /// reaches `unit * S / (1 - S)`. A unit may leave GPU work in flight, which the first tick after it waits out: the part
 /// of that tick past `TAIL_TICKS` clean ticks is the unit's, so no synchronize is needed to split the two.
+/// Clean-tick baselines are keyed per model so fast and slow co-resident models never corrupt each other's tail split.
 pub const DecodeShare = struct {
+    pub const CleanTick = struct {
+        model: usize,
+        ns: u64,
+    };
+
     unit_ns: u64 = 0,
     spent_ns: u64 = 0,
     /// Ticks since the unit; null when no unit is being paid for.
     ticks: ?u32 = null,
-    /// The last tick that did not follow a unit directly; 0 until one ran.
-    clean_tick_ns: u64 = 0,
+    /// Per-model last tick that did not follow a unit directly (keyed by `@intFromPtr(slot.model)`, or `0` unkeyed).
+    clean_ticks: [MAX_DECODE_MODELS]CleanTick = undefined,
+    clean_ticks_len: usize = 0,
 
     pub const TAIL_TICKS = 2;
 
@@ -497,22 +507,53 @@ pub const DecodeShare = struct {
         self.ticks = 0;
     }
 
-    /// Counts a decode tick. Returns the part of it that was the unit's (0 for a clean tick).
-    pub fn decodeRan(self: *DecodeShare, tick_ns: u64) u64 {
+    fn cleanTickFor(self: *const DecodeShare, model: usize) u64 {
+        for (self.clean_ticks[0..self.clean_ticks_len]) |e| {
+            if (e.model == model) return e.ns;
+        }
+        return 0;
+    }
+
+    fn recordCleanTick(self: *DecodeShare, model: usize, ns: u64) void {
+        for (self.clean_ticks[0..self.clean_ticks_len]) |*e| {
+            if (e.model == model) {
+                e.ns = ns;
+                return;
+            }
+        }
+        if (self.clean_ticks_len < self.clean_ticks.len) {
+            self.clean_ticks[self.clean_ticks_len] = .{ .model = model, .ns = ns };
+            self.clean_ticks_len += 1;
+        } else {
+            // Evict oldest entry when more than MAX_DECODE_MODELS distinct models have been seen.
+            std.mem.copyForwards(CleanTick, self.clean_ticks[0 .. self.clean_ticks.len - 1], self.clean_ticks[1..]);
+            self.clean_ticks[self.clean_ticks.len - 1] = .{ .model = model, .ns = ns };
+        }
+    }
+
+    /// Counts a decode tick for `model` (`@intFromPtr(slot.model)`, or `0` for unkeyed callers).
+    /// Returns the part of it that was the unit's GPU tail (0 for a clean tick or an unseen model).
+    pub fn decodeRanFor(self: *DecodeShare, model: usize, tick_ns: u64) u64 {
         const n = self.ticks orelse {
-            self.clean_tick_ns = tick_ns;
+            self.recordCleanTick(model, tick_ns);
             return 0;
         };
         self.ticks = n +| 1;
         if (n > 0) {
-            self.clean_tick_ns = tick_ns;
+            self.recordCleanTick(model, tick_ns);
             self.spent_ns +|= tick_ns;
             return 0;
         }
-        const own = if (self.clean_tick_ns == 0) tick_ns else @min(tick_ns, TAIL_TICKS *| self.clean_tick_ns);
+        const clean = self.cleanTickFor(model);
+        const own = if (clean == 0) tick_ns else @min(tick_ns, TAIL_TICKS *| clean);
         self.spent_ns = own;
         self.unit_ns +|= tick_ns - own;
         return tick_ns - own;
+    }
+
+    /// Counts a decode tick on the default unkeyed model (0).
+    pub fn decodeRan(self: *DecodeShare, tick_ns: u64) u64 {
+        return self.decodeRanFor(0, tick_ns);
     }
 
     /// Whether the decoding streams tick before the next prefill unit.
@@ -521,9 +562,6 @@ pub const DecodeShare = struct {
         return n == 0 or self.spent_ns < decodeShareBudgetNs(self.unit_ns, share);
     }
 };
-
-/// Maximum number of distinct concurrently decoding models tracked by `ModelDecodeShare`.
-pub const MAX_DECODE_MODELS: usize = 16;
 
 /// Zero-allocation wall-time deficit scheduler across concurrently decoding models.
 ///
@@ -1685,4 +1723,39 @@ test "yieldBeforePrefillFinish requires interleave, a real chunk, and active dec
     try testing.expect(!yieldBeforePrefillFinish(false, true, true));
     try testing.expect(!yieldBeforePrefillFinish(true, false, true));
     try testing.expect(!yieldBeforePrefillFinish(true, true, false));
+}
+
+test "DecodeShare: per-model clean_tick_ns isolates fast and slow co-resident models in both directions" {
+    const ms = std.time.ns_per_ms;
+    const fast: usize = 0x1000;
+    const slow: usize = 0x2000;
+    const fast_ns: u64 = 35 * ms;
+    const slow_ns: u64 = 229 * ms;
+
+    var share: DecodeShare = .{};
+    // 1. Fast model sets its 35ms clean baseline.
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(fast, fast_ns));
+
+    // Prefill runs (100ms), then first post-prefill tick runs slow model (unseen -> no clamp!).
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
+    try testing.expectEqual(slow_ns, share.spent_ns);
+    try testing.expectEqual(100 * ms, share.unit_ns);
+
+    // Second tick (n == 1) on slow model establishes slow's 229ms clean baseline without overwriting fast's 35ms!
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
+
+    // 2. Slow -> fast direction: prefill leaves 200ms GPU tail on fast's first post-prefill tick (235ms total).
+    //    Must split against fast's own 35ms baseline (TAIL_TICKS * 35ms = 70ms), NOT slow's 229ms baseline!
+    share.prefillRan(100 * ms);
+    const tail_on_fast = share.decodeRanFor(fast, fast_ns + 200 * ms);
+    try testing.expectEqual((235 - 70) * ms, tail_on_fast);
+    try testing.expectEqual(70 * ms, share.spent_ns);
+    try testing.expectEqual((100 + 165) * ms, share.unit_ns);
+
+    // 3. Fast -> slow direction with both baselines established: clean 229ms slow tick after prefill is NOT clamped!
+    share.prefillRan(100 * ms);
+    try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
+    try testing.expectEqual(slow_ns, share.spent_ns);
+    try testing.expectEqual(100 * ms, share.unit_ns);
 }

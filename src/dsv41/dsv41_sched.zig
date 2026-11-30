@@ -884,7 +884,17 @@ pub fn modelStateBytes(slot: *const Slot) u64 {
     return thought_point.dsv41StateBytes(slot);
 }
 
+fn entryLedger(entry: *const model_registry.LoadedModel, xfm: *const Trunk) ?*const @import("../ledger.zig").Ledger {
+    if (entry.config) |c| if (c.static_ledger) |l| return l;
+    return xfm.config.static_ledger;
+}
+
 pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
+    const xfm = arch_handle.trunk(entry.handle orelse return 0);
+    const m = xfm.arch_state.dsv41.model orelse return 0;
+    if (!m.serves_rows) {
+        if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return 0;
+    }
     return thought_point.dsv41ModelStateBytes(entry);
 }
 
@@ -900,6 +910,8 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
         }
         return;
     }
+    // Single-row load with an active request owning the sole state: never reset or release it as parked.
+    if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return;
     if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
     if (m.onEngine()) syncAndTrim();
@@ -1573,4 +1585,89 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     observeGroupPlain(&cost, &gate, 2, 500.0, 10.0, anyEpochMoved(&batch));
     try testing.expectEqual(@as(f64, 0), cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gate.window);
+}
+
+test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
+    const testing = std.testing;
+    const store = @import("dsv41_store.zig");
+    const ledger_mod = @import("../ledger.zig");
+    const static_bill = @import("../static_bill.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 1, .window = 4 },
+        .on_engine = false,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    const layers = try testing.allocator.alloc(store.LState, 1);
+    var comp: store.Rows = .{ .width = 16, .dtype = .float32 };
+    try comp.bind(32, s);
+    comp.used = 16;
+    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s), .comp = comp };
+    m.dec_state = .{ .gpa = testing.allocator, .n = 16, .reach = 32, .layers = layers };
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 10 };
+    l.terms = terms;
+    // Budget 100_000: weights 50_000, active request .state 15_000 (committed = 65_000), floor 60_000 -> idle cedable = 35_000.
+    l.setBudget(100_000);
+    try l.reserve(.weights, 50_000, null);
+    l.context.store(ledger_mod.contextFor(50_000, terms, 100), .release);
+    l.sealFloor(50_000, 100, 100, 60_000);
+    l.holdWhole(50_000);
+    try l.reserve(.state, 15_000, null);
+
+    var cfg: ModelConfig = .{ .model_type = "deepseek_v41", .static_ledger = &l };
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = cfg;
+    xfm.arch_state.dsv41.model = m;
+    var lm: model_registry.LoadedModel = undefined;
+    lm.id = "dsv41-single";
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&xfm);
+    lm.prefix_cache = null;
+
+    // While a single-row request owns `.state`, `parkedStateBytes` MUST return 0 and `releaseParked` MUST be a no-op.
+    const live_bytes = thought_point.dsv41ModelStateBytes(&lm);
+    try testing.expect(live_bytes > 0);
+    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
+    releaseParked(&lm, .{});
+    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
+
+    // `cedeFromDonor` asking 50_000 (> idle headroom 35_000) MUST NOT double-count live state on `.parked` or wipe
+    // `m.dec_state`, while still ceding the exact 35_000 idle headroom above `@max(floor, committed)`.
+    const res = static_bill.cedeFromDonor(&lm, 50_000, &.{});
+    try testing.expectEqual(@as(u64, 35_000), res.given);
+    try testing.expect(!res.flushed);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 15_000), l.of(.state));
+    try testing.expectEqual(@as(u64, 65_000), l.budget());
+    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
+
+    // Once the sole request ends, `requestEnded` moves `.state -> .parked` with the actual newly-parked state bytes.
+    var slot = Slot.initForTest(testing.io, testing.allocator, &lm);
+    slot.ledger = .{ .reach = 15_000 };
+    static_bill.requestEnded(&slot);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+    try testing.expectEqual(live_bytes, l.of(.parked));
+    try testing.expectEqual(live_bytes, parkedStateBytes(&lm));
+
+    // Now idle (`l.of(.state) == 0`), `releaseParked` releases the parked state cleanly.
+    releaseParked(&lm, .{});
+    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
 }
