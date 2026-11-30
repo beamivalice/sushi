@@ -251,24 +251,35 @@ pub fn build(b: *std.Build) void {
     }
 
     // Zig collects tests from an artifact's root module only, so src/exl3 is its own.
-    const exl3_tests: []const *std.Build.Step.Compile = if (test_model != null and test_model != .exl3)
+    const exl3_builds: []const Exl3Build = if (test_model != null and test_model != .exl3)
         &.{}
     else
         addExl3TestBins(b, exl3_test_mod, test_filter);
-    for (exl3_tests) |exl3_test| {
-        test_build.dependOn(&b.addInstallArtifact(exl3_test, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        const area = for (exl3_test_bins) |area| {
-            if (std.mem.eql(u8, exl3_test.name, b.fmt("test-exl3-{s}", .{area.area}))) break area;
-        } else unreachable;
-        if (runs.add(exl3_test, exl3_test.name, &.{}, area.cut, area.run_gib, area.metallib, .{ null, null })) |run_exl3| {
-            if (area.metallib) {
+    for (exl3_builds) |exl3| {
+        test_build.dependOn(&b.addInstallArtifact(exl3.compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        var runs_any = false;
+        for (exl3.steps) |step| {
+            var env: std.ArrayList([2][]const u8) = .empty;
+            if (step.select.len > 0) env.append(b.allocator, .{ "SUSHI_TEST_SELECT", step.select }) catch @panic("OOM");
+            if (step.env) |kv| env.append(b.allocator, kv) catch @panic("OOM");
+            const run_exl3 = runs.add(
+                exl3.compile,
+                step.name,
+                env.items,
+                step.holds_cut orelse exl3.area.cut,
+                step.run_gib orelse exl3.area.run_gib,
+                exl3.area.metallib,
+                .{ step.group, step.domain_group },
+            ) orelse continue;
+            if (exl3.area.metallib) {
                 run_exl3.addFileArg2(sushi_metallib, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
             } else {
                 run_exl3.addArg("--env=SUSHI_METALLIB=/dev/null");
             }
             test_step.dependOn(&run_exl3.step);
-            test_step.dependOn(countGuard(b, count_guard, exl3_test));
+            runs_any = true;
         }
+        if (runs_any) test_step.dependOn(countGuard(b, count_guard, exl3.compile));
     }
 
     const encoder_tests = b.addTest(.{
@@ -513,6 +524,16 @@ const cooler_requests_fault_spec_tests = [_]TestRef{
     .{ .file = "cooler_requests_fault_test", .name = "cooler contract: a Cooler request failed at any of its checked MLX call sites leaves the engine as a whole request does, and the next says the same tokens" },
 };
 
+/// Heavy affine FC full-matrix sweeps split out of `tensor/route.zig` into parallel `test-kernels-affine-*`
+/// run steps (sibling step `test-kernels-route` excludes both so every test runs once).
+const kernels_affine_f16_tests = [_]TestRef{
+    .{ .file = "tensor/route", .name = "engine affine FC full matrix matches MLX (f16, f32 quant/dequant, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
+};
+const kernels_affine_bf16_tests = [_]TestRef{
+    .{ .file = "tensor/route", .name = "engine affine FC full matrix matches MLX (bf16, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
+};
+const kernels_affine_all_tests = kernels_affine_f16_tests ++ kernels_affine_bf16_tests;
+
 /// The MLX tests compile as one binary per domain, `test-<name>`, named by what its tests prove. A domain holds every
 /// test file of its `folders` (`src/<folder>/`) and the files it lists (`src/`-relative, without `.zig`); a listed file
 /// leaves its folder's domain. A test file that no domain holds, or that two list, fails the configure by name.
@@ -581,11 +602,22 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-hy4-core", .rest = true },
         },
     },
-    .{ .name = "kernels", .folders = &.{"tensor"}, .run_gib = 6, .files = &.{
-        "attn_kernels",       "dflash_conv",    "dflash_qmv",      "expert_bf16_kernels", "fp8_block",    "hc_kernels", "linear",     "metal",
-        "metal_mlx",          "mlx",            "mlx_kernel_keys", "mlx_pages",           "mlx_util",     "moe_gqmv",   "moe_router",
-        "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
-    } },
+    .{
+        .name = "kernels",
+        .folders = &.{"tensor"},
+        .run_gib = 6,
+        .files = &.{
+            "attn_kernels",       "dflash_conv",    "dflash_qmv",      "expert_bf16_kernels", "fp8_block",    "hc_kernels", "linear",     "metal",
+            "metal_mlx",          "mlx",            "mlx_kernel_keys", "mlx_pages",           "mlx_util",     "moe_gqmv",   "moe_router",
+            "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
+        },
+        .steps = &.{
+            .{ .name = "test-kernels-core", .rest = true, .run_gib = 6 },
+            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route"}, .tests = &kernels_affine_f16_tests, .run_gib = 4 },
+            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4 },
+        },
+    },
     .{ .name = "generate", .compile_gib = 8, .run_gib = 2, .files = &.{
         "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
@@ -1233,12 +1265,35 @@ fn isHostFile(host_paths: []const []const u8, dir_path: []const u8, stem: []cons
 /// its compile's and its run's RSS bounds in GiB (as `test_domains`). Every file that holds a test is listed once, and
 /// every listed file holds one.
 const exl3_test_bins = [_]Exl3Bin{
-    .{ .area = "experts", .compile_gib = 4, .run_gib = 8, .files = &.{ "expert_exl3_kernels", "expert_exl3", "rate_groups", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" } },
+    .{
+        .area = "experts",
+        .compile_gib = 4,
+        .run_gib = 6,
+        .files = &.{ "expert_exl3_kernels", "expert_exl3", "rate_groups", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
+        .steps = &.{
+            .{ .name = "test-exl3-experts-groups", .rest = true, .run_gib = 6 },
+            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels"}, .run_gib = 6 },
+        },
+    },
     .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .files = &.{ "linear", "trunk", "trunk_gemm" } },
     .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
 
-const Exl3Bin = struct { area: []const u8, compile_gib: u64, run_gib: u64, cut: bool = false, metallib: bool = true, files: []const []const u8 };
+const Exl3Bin = struct {
+    area: []const u8,
+    compile_gib: u64,
+    run_gib: u64,
+    cut: bool = false,
+    metallib: bool = true,
+    files: []const []const u8,
+    steps: []const RunStep = &.{},
+};
+
+const Exl3Build = struct {
+    compile: *std.Build.Step.Compile,
+    area: Exl3Bin,
+    steps: []const PlannedStep,
+};
 
 /// The binary `exl3_test_bins` lists the file `stem` under.
 fn exl3Bin(stem: []const u8) usize {
@@ -1250,11 +1305,12 @@ fn exl3Bin(stem: []const u8) usize {
     return bin orelse std.debug.panic("src/exl3/{s}.zig holds tests that exl3_test_bins lists under no binary", .{stem});
 }
 
-const Exl3Test = struct { filter: []const u8, bin: usize };
+const Exl3Test = struct { full: []const u8, filter: []const u8, bin: usize };
 
 /// The exl3 tests compile and run as the binaries of `exl3_test_bins`. A filter matches `<file stem>.test.<name>`,
-/// so each test is a filter of its own, found by scanning src/exl3.
-fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []const u8) []const *std.Build.Step.Compile {
+/// so each test is a filter of its own, found by scanning src/exl3. An area with `.steps` splits its single binary
+/// across parallel `SUSHI_TEST_SELECT` processes while verifying every selected test runs exactly once.
+fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []const u8) []const Exl3Build {
     const io = b.graph.io;
     var tests: std.ArrayList(Exl3Test) = .empty;
     var all_names: std.ArrayList([]const u8) = .empty;
@@ -1286,7 +1342,7 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
             const full = b.fmt("{s}.test.{s}", .{ stem, name });
             all_names.append(b.allocator, full) catch @panic("OOM");
             all_bins.append(b.allocator, bin.?) catch @panic("OOM");
-            if (selectedByUser(user, full)) tests.append(b.allocator, .{ .filter = full, .bin = bin.? }) catch @panic("OOM");
+            if (selectedByUser(user, full)) tests.append(b.allocator, .{ .full = full, .filter = full, .bin = bin.? }) catch @panic("OOM");
         }
     }
     for (exl3_test_bins) |area| for (area.files) |listed| {
@@ -1302,12 +1358,60 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
         if (bin != t.bin and std.mem.indexOf(u8, other, t.filter) != null)
             std.debug.panic("the exl3 filter '{s}' also selects '{s}' of another binary in exl3_test_bins", .{ t.filter, other });
     };
-    var out: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    var out: std.ArrayList(Exl3Build) = .empty;
     for (exl3_test_bins, 0..) |area, i| {
         var filters: std.ArrayList([]const u8) = .empty;
         for (tests.items) |t| if (t.bin == i) filters.append(b.allocator, t.filter) catch @panic("OOM");
         if (filters.items.len == 0) continue;
-        out.append(b.allocator, b.addTest(.{ .name = b.fmt("test-exl3-{s}", .{area.area}), .root_module = root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = area.compile_gib * gib })) catch @panic("OOM");
+
+        const bin_name = b.fmt("test-exl3-{s}", .{area.area});
+        var planned: std.ArrayList(PlannedStep) = .empty;
+        if (area.steps.len == 0) {
+            planned.append(b.allocator, .{
+                .name = bin_name,
+                .select = "",
+                .env = null,
+            }) catch @panic("OOM");
+        } else {
+            var rest_count: usize = 0;
+            for (area.steps) |s| {
+                if (s.rest) rest_count += 1;
+                for (s.files) |sf| if (exl3Bin(sf) != i)
+                    std.debug.panic("{s}'s step {s} names {s}, a file of another exl3 binary", .{ bin_name, s.name, sf });
+                var select: std.ArrayList(u8) = .empty;
+                for (area.files) |stem| {
+                    if (!stepHolds(area.steps, s, stem)) continue;
+                    select.print(b.allocator, "{s}.\n", .{stem}) catch @panic("OOM");
+                }
+                var runs_one = false;
+                for (tests.items) |t| {
+                    if (t.bin == i and selects(select.items, t.full)) {
+                        runs_one = true;
+                        break;
+                    }
+                }
+                if (runs_one) planned.append(b.allocator, .{
+                    .name = s.name,
+                    .select = select.items,
+                    .env = s.env,
+                    .holds_cut = s.holds_cut,
+                    .run_gib = s.run_gib,
+                    .group = s.group,
+                    .domain_group = bin_name,
+                }) catch @panic("OOM");
+            }
+            if (rest_count > 1) std.debug.panic("{s} has {d} .rest steps, at most one is allowed", .{ bin_name, rest_count });
+            for (tests.items) |t| {
+                if (t.bin != i) continue;
+                var runs: usize = 0;
+                for (planned.items) |p| if (selects(p.select, t.full)) {
+                    runs += 1;
+                };
+                if (runs != 1) std.debug.panic("the exl3 test '{s}' runs in {d} steps of {s}, not one", .{ t.full, runs, bin_name });
+            }
+        }
+        const compile = b.addTest(.{ .name = bin_name, .root_module = root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = area.compile_gib * gib });
+        out.append(b.allocator, .{ .compile = compile, .area = area, .steps = planned.items }) catch @panic("OOM");
     }
     return out.items;
 }

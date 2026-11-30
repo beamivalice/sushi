@@ -50,6 +50,8 @@ plan = {r["step"]: r for r in json.load(open("zig-out/test-plan.json"))}
 need = [
     "test-deepseek-stream", "test-deepseek-generate", "test-deepseek-core",
     "test-hy4-plan", "test-hy4-request", "test-hy4-stq", "test-hy4-core",
+    "test-kernels-core", "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
+    "test-exl3-experts-kernels", "test-exl3-experts-groups",
     "cooler-requests-fault-spec", "cooler-requests-fault-rows",
     "cooler-load-fault-mlx", "cooler-load-fault-pool",
 ]
@@ -62,7 +64,9 @@ bad_no = [s for s in no_mlib if plan[s].get("metallib") is not False]
 if bad_no:
     print(f"  FAIL: expected metallib=false for {bad_no}")
     sys.exit(1)
-yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-hy4-plan", "test-exl3-experts", "test-exl3-trunk"]
+yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-hy4-plan",
+            "test-kernels-core", "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
+            "test-exl3-experts-kernels", "test-exl3-experts-groups", "test-exl3-trunk"]
 bad_yes = [s for s in yes_mlib if plan[s].get("metallib") is not True]
 if bad_yes:
     print(f"  FAIL: expected metallib=true for {bad_yes}")
@@ -80,6 +84,8 @@ PY
 for args in \
   "-Dmodel=dsv41 -Dtest-step=test-deepseek" \
   "-Dmodel=hy4flash -Dtest-step=test-hy4" \
+  "-Dtest-step=test-kernels" \
+  "-Dmodel=exl3 -Dtest-step=test-exl3-experts" \
   "-Dtest-step=cooler-requests-fault" \
   "-Dtest-step=cooler-load-fault"; do
   # shellcheck disable=SC2086
