@@ -568,7 +568,7 @@ fn openFilteredDirImpl(
                 .indexed = is_indexed,
             });
             const gop = cat.by_name.getOrPutAssumeCapacity(name_copy);
-            if (!gop.found_existing or (is_indexed and !tensors_list.items[gop.value_ptr.*].indexed)) {
+            if (!gop.found_existing or !cat.uses_index or is_indexed or !tensors_list.items[gop.value_ptr.*].indexed) {
                 gop.value_ptr.* = tensor_idx;
             }
         }
@@ -1047,5 +1047,46 @@ test "checkpoint catalog: safetensors parser boundary matrix, 0D/0-len tensors, 
         try testing.expect(tolerated.index_raw != null);
         try testing.expectEqual(@as(usize, 1), tolerated.shards.len);
         try testing.expectEqualStrings("model.safetensors", tolerated.shards[0].name);
+    }
+}
+
+test "checkpoint catalog: unowned duplicate tensor resolves to the later shard while indexed owner wins" {
+    const z8: [8]u8 = @splat(0);
+    const z12: [12]u8 = @splat(0);
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try writeRawShard(tmp.dir, "model-a.safetensors", "{\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"x\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}", &z8);
+    try writeRawShard(tmp.dir, "model-b.safetensors", "{\"w\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"y\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}", &z12);
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try tmpDirPath(&tmp, &pbuf);
+    {
+        var cat = try CheckpointCatalog.open(a, io, root);
+        defer cat.deinit();
+        try testing.expectEqual(@as(usize, 2), cat.shards.len);
+        const e = cat.get("w") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("model-b.safetensors", cat.shardOf(e).name);
+    }
+    // With an index that owns neither copy of `w`, both shards are opened and the later shard still wins.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"x\":\"model-a.safetensors\",\"y\":\"model-b.safetensors\"}}" });
+    {
+        var cat = try CheckpointCatalog.open(a, io, root);
+        defer cat.deinit();
+        try testing.expectEqual(@as(usize, 2), cat.shards.len);
+        try testing.expectEqual(@as(usize, 4), cat.tensors.len);
+        const e = cat.get("w") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("model-b.safetensors", cat.shardOf(e).name);
+    }
+    // When the earlier shard is the indexed owner and the later shard is also opened (`y` mapped to `model-b`),
+    // `model-b`'s copy of `w` is shadowed and the indexed owner wins.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"w\":\"model-a.safetensors\",\"x\":\"model-a.safetensors\",\"y\":\"model-b.safetensors\"}}" });
+    {
+        var cat = try CheckpointCatalog.open(a, io, root);
+        defer cat.deinit();
+        try testing.expectEqual(@as(usize, 2), cat.shards.len);
+        try testing.expectEqual(@as(usize, 3), cat.tensors.len);
+        const e = cat.get("w") orelse return error.TestUnexpectedResult;
+        try testing.expectEqualStrings("model-a.safetensors", cat.shardOf(e).name);
     }
 }
