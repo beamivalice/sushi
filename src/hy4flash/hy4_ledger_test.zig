@@ -97,8 +97,7 @@ fn pendingSlot(sv: *Served, prompt: []const u32, n: u32, deferred: ?*@import("..
 
 fn ended(sv: *Served, slot: *Served.scheduler.Slot) void {
     sv.sch.complete(slot);
-    Served.scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-    sv.sch.cleanup_queue.clearRetainingCapacity();
+    sv.sch.drainCleanupQueue();
 }
 
 test "hy4 ledger: an image request reserves its Media and its pixels with its state, is refused before it encodes when they do not fit, and its end gives both back (HY4_BF16_TINY)" {
@@ -321,8 +320,7 @@ test "hy4 ledger: a request restored whole from its load's cache reports the pro
     var second = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 8, .return_progress = true });
     defer {
         sv.sch.complete(second);
-        for (sv.sch.cleanup_queue.items) |s| s.deinit();
-        sv.sch.cleanup_queue.clearRetainingCapacity();
+        sv.sch.deinitCleanupQueueForTest();
     }
     _ = sv.sch.pending.orderedRemove(0);
     try Served.scheduler.runPrefill(&sv.sch, second);
@@ -845,8 +843,7 @@ test "hy4 ledger: a cold prompt that spans chunks reports the whole prompt proce
             var slot = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 8, .return_progress = true });
             defer {
                 sv.sch.complete(slot);
-                for (sv.sch.cleanup_queue.items) |s| s.deinit();
-                sv.sch.cleanup_queue.clearRetainingCapacity();
+                sv.sch.deinitCleanupQueueForTest();
             }
             _ = sv.sch.pending.orderedRemove(0);
             try Served.scheduler.runPrefill(&sv.sch, slot);

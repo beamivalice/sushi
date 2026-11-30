@@ -4755,7 +4755,7 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
     defer job.end();
     // Step 1: evict victims (if any) BEFORE the load, so peak GPU residency
     // never holds the old + new model at once. unloadResident() drops
-    // mlx_arrays — same thread-stream invariant as cleanup_queue drain.
+    // mlx_arrays — same thread-stream invariant as cleanup_head drain.
     const wired_before = if (req.evict_entries.len > 0) status.getWiredMemBytes() else 0;
     var evicted_bytes: u64 = 0;
     for (req.evict_entries) |victim| {

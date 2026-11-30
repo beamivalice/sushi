@@ -234,8 +234,7 @@ fn ticksAfterDeepSeek(qsv: *Served, dsv: *Served, qids: []const u32, dids: []con
     var made: usize = 0;
     defer {
         for (slots[0..made]) |slot| sch.complete(slot);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     sch.queue_cap = 3;
     for (lens) |n| {
@@ -321,8 +320,7 @@ fn dsparkCompanyWith(ld: *Load, dir: []const u8, prompts: []const []const u32, m
     var slots: [3]?*scheduler.Slot = .{ null, null, null };
     defer {
         for (slots) |s| if (s) |x| sch.complete(x);
-        for (sch.cleanup_queue.items) |s| s.deinit();
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.deinitCleanupQueueForTest();
     }
     const head = @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null);
     for (prompts, max, samplings, mtp_on, 0..) |p, m, sampling, drafter_on, i| {
@@ -556,8 +554,7 @@ pub const Group = struct {
         errdefer out.deinit();
         defer {
             for (slots[0..made]) |slot| sch.complete(slot);
-            for (sch.cleanup_queue.items) |s| s.deinit();
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.deinitCleanupQueueForTest();
         }
         var tick: u32 = 0;
         while (true) : (tick += 1) {
@@ -735,8 +732,7 @@ test "cooler contract: a served Hy4 STQ request with DFly2 says its serial token
             const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = sp, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = true, .mtp = head });
             defer {
                 sch.complete(slot);
-                for (sch.cleanup_queue.items) |s| s.deinit();
-                sch.cleanup_queue.clearRetainingCapacity();
+                sch.deinitCleanupQueueForTest();
             }
             _ = sch.pending.orderedRemove(0);
             try scheduler.runPrefill(sch, slot);

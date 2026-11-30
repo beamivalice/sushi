@@ -39,8 +39,7 @@ fn captureRequestBytes(a: std.mem.Allocator, m: *const hy4_model.Model, r: *cons
 
 fn endSlot(sv: *Served, slot: *scheduler.Slot) void {
     sv.sch.complete(slot);
-    scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
-    sv.sch.cleanup_queue.clearRetainingCapacity();
+    sv.sch.drainCleanupQueue();
 }
 
 fn submitPending(sv: *Served, prompt: []const u32, n: u32, mtp: bool) !*scheduler.Slot {
@@ -1249,8 +1248,7 @@ test "hy4 request: two conversations that share a prompt prefix park on a seat e
         _ = sch.pending.orderedRemove(0);
         defer {
             sch.complete(slot);
-            Served.scheduler.drainSlots(sch, sch.cleanup_queue.items);
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.drainCleanupQueue();
         }
         try Served.scheduler.runPrefill(sch, slot);
         try sch.decoding.append(a, slot);

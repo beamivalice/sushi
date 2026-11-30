@@ -485,7 +485,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   `min(hw_max, slots / top_k)` rows so each tick fits in the cache without intra-tick eviction; tighter streamed
   budgets stay exclusive. The boot line and `/props batching.reason` (`ok` vs `exclusive`) say which.
 - **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `prefilling`,
-  `decoding` and `cleanup_queue`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
+  `decoding` and `cleanup_head`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
   request prefill while the slot still owns the stream (`GlmStreamRequestBusy`).
 - **A cancelled slot commits at the cull when its state is not the slot's own** (`commitsAtCull`: GLM's native request,
   DeepSeek's live record), and its cleanup drain skips the commit (`committed_at_cull`). The cull drops the slot from
@@ -566,8 +566,9 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - `Slot.deinit` runs on conn threads: it stores marks, the inference thread frees.
 - **A `submit` that fails after its slot is built hands the slot to the inference thread** (`Scheduler.abandoned`, an
   intrusive list, so the handoff cannot fail for memory): its vision array is freed there, never on the conn thread.
-- **A model load or unload runs only once `cleanup_queue` is empty**: a queued slot's generator points into its
-  model's transformer, and the inference thread drains 16 entries per pass.
+- **A model load or unload runs only once `cleanup_head == null && abandoned == null`**: a queued slot's generator points into its
+  model's transformer, and the inference thread drains 16 cleanup entries per pass (`complete()` appends to the
+  intrusive FIFO `cleanup_head`/`cleanup_tail` list with zero allocation, so handoff never frees MLX state off-thread).
 - **A slot's error is latched with a static name when the name cannot be copied** (`Slot.latchErrorLocked`):
   `error_code != null` is the terminal predicate for the consumers and the cull, so it must never be lost.
 - **A decode tick's failure fails the unit that raised it, not the tick** (`scheduler.tickUnit`): a row, a joined
@@ -579,7 +580,7 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - A handler frees no embeddings array itself: a request refused after its media was encoded (`PreparedMedia.deinit`, the
   sub-handlers' early returns) parks it through `Scheduler.orphanVision` in the same `orphan_vision` list.
 - A request's sampling state (`think_bound`, `constraint`) lives in its handler's frame: `complete` waits out any
-  inference pass holding the slot (`Slot.in_pass`, taken under `queue_mu`) before the handler may free it.
+  inference pass holding the slot (`Slot.in_pass`, taken under `queue_mu`, woken via `pass_cond`) before the handler may free it.
   Guard: `tests/test_cancel_mid_tick.sh`.
 - **A request the admission tick holds (single-flight arch, memory) logs `[queue] waiting behind N request(s); running: P+G of
   max M tokens (~S s at R tok/s)` once, and `[queue] started after X s` when it starts**; the ETA is the running request's

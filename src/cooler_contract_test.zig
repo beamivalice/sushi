@@ -876,7 +876,7 @@ pub const Served = struct {
     pub fn deinit(self: *Served) void {
         self.sch.pending.deinit(testing.allocator);
         self.sch.decoding.deinit(testing.allocator);
-        self.sch.cleanup_queue.deinit(testing.allocator);
+        self.sch.deinitCleanupQueueForTest();
         self.sch.prefilling.deinit(testing.allocator);
         self.release();
         self.reg.deinit();
@@ -905,8 +905,7 @@ pub const Served = struct {
         const slot = try sch.submit(.{ .model = self.entry, .prompt_ids = prompt, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = mtp, .mtp = head });
         defer {
             sch.complete(slot);
-            scheduler.drainSlots(sch, sch.cleanup_queue.items);
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.drainCleanupQueue();
         }
         // As admission reads a waiting prompt (`admitPendingLocked`).
         scheduler.respellPrompt(slot);
@@ -955,8 +954,7 @@ pub const Served = struct {
             scheduler.cullDecoding(sch);
         }
         sch.complete(slot);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
         return mlx.engine.openDispatches();
     }
 
@@ -974,8 +972,7 @@ pub const Served = struct {
         var made: usize = 0;
         defer {
             for (slots[0..made]) |slot| sch.complete(slot);
-            scheduler.drainSlots(sch, sch.cleanup_queue.items);
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.drainCleanupQueue();
         }
         for (prompts) |p| {
             const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(self.entry.handle.?), true, null) else null;
@@ -1016,8 +1013,7 @@ pub const Served = struct {
         const slot = try sch.submit(.{ .model = self.entry, .prompt_ids = prompt, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = n });
         defer {
             sch.complete(slot);
-            scheduler.drainSlots(sch, sch.cleanup_queue.items);
-            sch.cleanup_queue.clearRetainingCapacity();
+            sch.drainCleanupQueue();
         }
         _ = sch.pending.orderedRemove(0);
         try scheduler.runPrefill(sch, slot);
@@ -1085,8 +1081,7 @@ pub fn servedDrafts(sv: *Served, prompt: []const u32, n: u32, sampling: @import(
     const slot = try sch.submit(.{ .model = sv.entry, .prompt_ids = prompt, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = n, .enable_mtp = head != null, .mtp = head });
     defer {
         sch.complete(slot);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
     _ = sch.pending.orderedRemove(0);
     scheduler.runPrefill(sch, slot) catch |e| {
@@ -1125,8 +1120,7 @@ pub fn servedRows(sv: *Served, prompts: [2][]const u32, n: u32, mtp: bool, out: 
     var made: usize = 0;
     defer {
         for (slots[0..made]) |s| sch.complete(s);
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
     for (0..2) |i| {
         const head = if (mtp) @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null) else null;
@@ -1214,8 +1208,7 @@ pub const MixedTick = struct {
     }
 
     pub fn drain(sch: *scheduler.Scheduler) void {
-        scheduler.drainSlots(sch, sch.cleanup_queue.items);
-        sch.cleanup_queue.clearRetainingCapacity();
+        sch.drainCleanupQueue();
     }
 
     fn run(sv: *Served, specs: []const Spec, out: []Out) !void {

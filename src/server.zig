@@ -4315,6 +4315,7 @@ test "the concurrency verdict: a resident GLM and qwen4 batch, an exclusive mode
 /// Plays the inference thread's decode tick: publishes `n` tokens, then accounts them one by one
 /// with `gap_ms` between steps, all inside one `in_pass`.
 pub const TickPlayer = struct {
+    sch: *scheduler_mod.Scheduler,
     slot: *scheduler_mod.Slot,
     n: u32,
     gap_ms: i64,
@@ -4326,11 +4327,11 @@ pub const TickPlayer = struct {
         std.Io.sleep(io, .fromMilliseconds(self.gap_ms), .real) catch {};
         i = 0;
         while (i < self.n) : (i += 1) {
-            self.slot.completion_tokens += 1;
+            self.slot.incCompletionTokens();
             std.Io.sleep(io, .fromMilliseconds(self.gap_ms), .real) catch {};
         }
-        self.slot.decode_ns +|= 777;
-        _ = self.slot.in_pass.fetchSub(1, .acq_rel);
+        self.slot.addDecodeNs(777);
+        self.sch.leavePass(self.slot);
     }
 };
 
@@ -4685,7 +4686,6 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     defer sch.pending.deinit(a);
     defer sch.prefilling.deinit(a);
     defer sch.decoding.deinit(a);
-    defer sch.cleanup_queue.deinit(a);
     var m = instr.Metrics.init();
     var lm: LoadedModel = undefined;
     lm.config = null;

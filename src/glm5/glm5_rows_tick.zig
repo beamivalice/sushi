@@ -454,7 +454,7 @@ test "every GLM slot owns its native request and hands it to its forward context
     var sch = scheduler_mod.submitTestScheduler(allocator, 2);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
-    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
     var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
@@ -471,7 +471,7 @@ test "every GLM slot owns its native request and hands it to its forward context
     }
     try testing.expect(glm5_state.requestOf(&slots[0].ctx).? != glm5_state.requestOf(&slots[1].ctx).?);
     for (slots) |slot| sch.complete(slot);
-    while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
+    sch.deinitCleanupQueueForTest();
 }
 
 test "a GLM slot submitted with a kv4 override is refused by the same name admission uses elsewhere" {
@@ -479,7 +479,7 @@ test "a GLM slot submitted with a kv4 override is refused by the same name admis
     var sch = scheduler_mod.submitTestScheduler(allocator, 2);
     defer sch.pending.deinit(allocator);
     defer sch.decoding.deinit(allocator);
-    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(allocator);
     var cfg = try model_mod.parseConfigFromJson(allocator, @embedFile("../fixtures/glm5_config.json"));
     var model: LoadedModel = undefined;
