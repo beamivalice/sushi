@@ -3906,24 +3906,14 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         publishHotCacheResidency(sch);
         return;
     }
-    if (ssm_cps_opt) |cps| sched.handoffHistory(slot, cps);
-    // A runtime fallback leaves the dormant assistant context at its last
-    // speculative boundary while serial decode continues growing the trunk.
-    // Only pair the assistant payload with this prefix when both end at the
-    // exact same absolute position; otherwise the next turn must rebuild it.
-    const dflash_commit: ?prefix_cache_mod.DflashCommit = if (gen_ptr.dflash_ctx) |*dc|
-        if (dflashContextCoversPrefix(dc.absLen(), total_len))
-            .{ .cache = &dc.cache, .base_pos = dc.base_pos }
-        else
-            null
-    else
-        null;
     // MTP committed history: unlike dflash there is no exact-coverage
     // requirement — the restore clamps to the matched length and declines a
     // history that ends short, so a partial history (the deferred-stash lag,
     // a runtime disable) is still worth committing. What MUST hold is that
     // only COMMITTED entries are snapshotted: truncate off the speculative
-    // draft tail first (offset-only, cheap).
+    // draft tail first (offset-only, cheap). Cut and settle the head's KV and
+    // QSA bank BEFORE `handoffHistory` copies the trunk's pooled QSA banks so
+    // the two never coexist in the pool (`bills.commitTrimBytes`).
     const mtp_commit: ?prefix_cache_mod.DflashCommit = blk: {
         const mc = if (gen_ptr.mtp_cache) |*m| m else break :blk null;
         // A released module head is another slot's to read now; the history stopped
@@ -3952,6 +3942,18 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             .head_marks = parts.marks,
         };
     };
+    if (ssm_cps_opt) |cps| sched.handoffHistory(slot, cps);
+    // A runtime fallback leaves the dormant assistant context at its last
+    // speculative boundary while serial decode continues growing the trunk.
+    // Only pair the assistant payload with this prefix when both end at the
+    // exact same absolute position; otherwise the next turn must rebuild it.
+    const dflash_commit: ?prefix_cache_mod.DflashCommit = if (gen_ptr.dflash_ctx) |*dc|
+        if (dflashContextCoversPrefix(dc.absLen(), total_len))
+            .{ .cache = &dc.cache, .base_pos = dc.base_pos }
+        else
+            null
+    else
+        null;
     // Ownership transfers to the cache on every outcome, like the checkpoints.
     const ring_cps = slot.ring_cps;
     slot.ring_cps = .{};

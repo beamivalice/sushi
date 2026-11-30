@@ -1994,6 +1994,106 @@ test "cooler contract: a commit hands its checkpoint the QSA history's own rows,
     };
 }
 
+test "cooler contract: a speculative commit peak across trunk KV, MTP head KV, head QSA, and trunk QSA handoff stays within commitTrimBytes" {
+    try qwenTinyServed(struct {
+        fn run(comptime Q: type, dir: []const u8, ids: []const u32) !void {
+            const a = testing.allocator;
+            const bills = @import("bills.zig");
+            const trunk = @import("trunk.zig");
+            const mtp_depth_bounds = @import("mtp_depth_bounds.zig");
+            const qsa_state = @import("qwen4/qwen4_qsa_state.zig");
+            const scheduler = Served.scheduler;
+            const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
+            const saved_depth = mtp_depth_bounds.active;
+            defer {
+                trunk.Trunk.mtp_head_kv_quant_override = saved_head;
+                mtp_depth_bounds.active = saved_depth;
+            }
+            mtp_depth_bounds.active = .{ .min = 2, .max = 2 };
+
+            const prompt = try a.alloc(u32, 3000);
+            defer a.free(prompt);
+            for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + i / ids.len) % ids.len];
+            const n: u32 = 8;
+            // Release any held ledger load of `dir` before opening custom-configured head-quant loads.
+            contract.unloadHeldDir(dir);
+
+            for ([_]bool{ false, true }) |head_quant| {
+                trunk.Trunk.mtp_head_kv_quant_override = head_quant;
+                var ld: Load = undefined;
+                try ld.openLight(Q, dir, true);
+                defer _ = ld.close();
+                const kv = bills.kvCacheForLaunch(&ld.config, null).config;
+                try @import("arch/arch_state.zig").applyHeadKvQuant(ld.xfm, kv);
+
+                var sv: Served = undefined;
+                try sv.initTiers(&ld, dir, 1 << 30);
+                defer sv.deinit();
+
+                const sch = &sv.sch;
+                const head = @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null);
+                const slot = try sch.submit(.{
+                    .model = sv.entry,
+                    .prompt_ids = prompt,
+                    .sampling = .{ .temperature = 0.0 },
+                    .eos_token_ids = &.{},
+                    .max_tokens = n,
+                    .enable_mtp = true,
+                    .mtp = head,
+                });
+                defer {
+                    slot.finished = true;
+                    scheduler.cullDecoding(sch);
+                    sch.complete(slot);
+                    scheduler.drainSlots(sch, sch.cleanup_queue.items);
+                    sch.cleanup_queue.clearRetainingCapacity();
+                }
+                _ = sch.pending.orderedRemove(0);
+                try scheduler.runPrefill(sch, slot);
+                try testing.expect(!scheduler.postPrefillTerminal(sch, slot));
+                try sch.decoding.append(a, slot);
+                var one = [_]*scheduler.Slot{slot};
+                while (slot.joinsTick() and slot.legacy_gen.?.generated_ids.items.len + 3 < n) {
+                    try scheduler.runDecodeTick(sch, &one);
+                }
+                if (slot.error_code) |e| {
+                    std.debug.print("cooler contract: speculative commit test failed before commit ({s})\n", .{e});
+                    return error.RequestFailed;
+                }
+                try testing.expect(slot.joinsTick());
+                const gen_len = slot.legacy_gen.?.generated_ids.items.len;
+                try testing.expect(gen_len >= 2);
+
+                mlx.engine.close();
+                mlx.engine.trim();
+                const before = mlx.engine.poolTotal() - mlx.engine.poolFree();
+                mlx.engine.resetPoolPeak(.process);
+                scheduler.commitSlotIfApplicable(sch, slot);
+                mlx.engine.close();
+                const peak = mlx.engine.poolPeak(.process) -| before;
+
+                const hc = &sv.entry.prefix_cache.?;
+                try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+                const e = &hc.entries.items[0];
+                try testing.expect(e.mtp != null);
+                try testing.expectEqual(head_quant, e.mtp.?.snapshot.config.isQuant());
+                try testing.expect(e.mtp.?.head_aux != null and e.mtp.?.head_aux.?.qsa_pooled.ctx != null);
+                const cps = e.ssm_checkpoints orelse return error.MissingCheckpoints;
+                try testing.expect(cps.len > 0 and qsa_state.checkpointHasQsaPooled(&cps[cps.len - 1]));
+
+                const c = &ld.config;
+                const kv_bits: u64 = if (kv.scheme == .off) 16 else kv.bits;
+                const chunk = prefill_plan.requestPrefillChunk(c.prefillScoreHeadDim(), c.num_attention_heads, prompt.len, c.has_sliding_window, c.isMoe(), c.longCtxGated(), 0, bills.checkpointStrideBase(c), bills.chunkBoundsOf(c).max_given);
+                var wide = c.*;
+                wide.pinned_context = 1 << 20;
+                const billed = bills.commitTrimBytes(&wide, prompt.len, n, kv_bits, chunk, .{ .mtp_on = true });
+                errdefer std.debug.print("cooler contract: speculative commit (head_quant={}) at {d}+{d} tokens peaked {d} B past slot against {d} B billed\n", .{ head_quant, prompt.len, gen_len, peak, billed });
+                try testing.expect(peak <= billed);
+            }
+        }
+    }.run);
+}
+
 /// One served request that stops on `stop` after its prompt, asked for `n` tokens: it reserved its whole reply and used
 /// none of it. Its entry is committed to the RAM tier, the SSD record flushed.
 fn stoppedAfterPrompt(sv: *Served, prompt: []const u32, n: u32, stop: u32, mtp: bool) !void {

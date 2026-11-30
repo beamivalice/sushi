@@ -4617,3 +4617,128 @@ test "core: dropStore OOM fallback waits on flying passes even when commitPass f
     try t.expect(s.pass == null);
     try sync();
 }
+
+test "core: fault.armEvery refuses every ask until disarmed and stays mutually exclusive with arm and armAt" {
+    const t = std.testing;
+    defer fault.disarm();
+
+    const Probe = struct {
+        const Outcome = struct {
+            hits: [4]bool = .{ false, false, false, false },
+            len: usize = 0,
+        };
+        noinline fn viaTarget(out: *Outcome, tag: usize) void {
+            out.hits[out.len] = fault.hit();
+            out.len += 1;
+            std.mem.doNotOptimizeAway(tag +% 11);
+        }
+        noinline fn viaOther(out: *Outcome, tag: usize) void {
+            // Distinct body so ICF cannot fold viaOther into viaTarget.
+            out.hits[out.len] = fault.hit();
+            out.len += 1;
+            std.mem.doNotOptimizeAway(tag *% 37 +% 5);
+        }
+        noinline fn step(out: *Outcome, idx: usize) void {
+            viaTarget(out, idx);
+            std.mem.doNotOptimizeAway(idx +% 1);
+        }
+        fn run(out: *Outcome) anyerror!void {
+            out.* = .{};
+            viaOther(out, 0);
+            var i: usize = 0;
+            while (i < 2) : (i += 1) step(out, i);
+            viaOther(out, 9);
+        }
+    };
+
+    fault.disarm();
+    const count0 = fault.count();
+    try t.expect(!fault.armed());
+    try t.expect(!fault.hit());
+    try t.expectEqual(count0 + 1, fault.count());
+
+    // armEvery refuses every ask and remains armed until disarmed or superseded.
+    fault.armEvery();
+    try t.expect(fault.armed());
+    for (0..3) |_| {
+        try t.expect(fault.hit());
+        try t.expect(fault.armed());
+    }
+    try t.expectEqual(count0 + 4, fault.count());
+
+    // disarm clears armEvery.
+    fault.disarm();
+    try t.expect(!fault.armed());
+    try t.expect(!fault.hit());
+
+    // armEvery -> arm(k) clears `every` and fires once on the k-th ask.
+    fault.armEvery();
+    fault.arm(2);
+    try t.expect(fault.armed());
+    try t.expect(!fault.hit());
+    try t.expect(fault.armed());
+    try t.expect(fault.hit());
+    try t.expect(!fault.armed());
+    try t.expect(!fault.hit());
+
+    // armEvery -> arm(0) disarms cleanly.
+    fault.armEvery();
+    fault.arm(0);
+    try t.expect(!fault.armed());
+    try t.expect(!fault.hit());
+
+    // arm(k) -> armEvery clears `remaining` and refuses immediately on every ask.
+    fault.arm(3);
+    fault.armEvery();
+    try t.expect(fault.armed());
+    try t.expect(fault.hit());
+    try t.expect(fault.hit());
+    try t.expect(fault.armed());
+    fault.disarm();
+
+    // Record real site points through Probe.run: viaOther(0), viaTarget#1, viaTarget#2, viaOther(9).
+    var rec_out: Probe.Outcome = .{};
+    const pts = try mlx.sweepSites(t.allocator, &fault.sites, &rec_out, Probe.run);
+    defer t.allocator.free(pts);
+    var pt_target_1: ?mlx.FaultSites.SitePoint = null;
+    var pt_target_2: ?mlx.FaultSites.SitePoint = null;
+    for (pts) |p| if (p.n == 2) {
+        pt_target_2 = p;
+        pt_target_1 = .{ .site = p.site, .n = 1, .strict = p.strict };
+    };
+    const pt1 = pt_target_1 orelse return error.MissingSitePoint;
+    const pt2 = pt_target_2 orelse return error.MissingSitePoint;
+
+    // armEvery -> armAt(pt2) clears `every`: only the 2nd viaTarget call (index 2) fails, then disarms.
+    fault.armEvery();
+    fault.armAt(pt2);
+    try t.expect(fault.armed());
+    var out: Probe.Outcome = .{};
+    try Probe.run(&out);
+    try t.expectEqualSlices(bool, &.{ false, false, true, false }, out.hits[0..out.len]);
+    try t.expect(!fault.armed());
+
+    // armAt(pt1) -> armEvery clears `sites.target`: every call in Probe.run refuses, and stays armed.
+    fault.armAt(pt1);
+    fault.armEvery();
+    try t.expect(fault.armed());
+    try Probe.run(&out);
+    try t.expectEqualSlices(bool, &.{ true, true, true, true }, out.hits[0..out.len]);
+    try t.expect(fault.armed());
+
+    // armAt(pt1) -> arm(3) clears `sites.target`: fires on overall 3rd ask (index 2), NOT viaTarget#1 (index 1).
+    fault.armAt(pt1);
+    fault.arm(3);
+    try t.expect(fault.armed());
+    try Probe.run(&out);
+    try t.expectEqualSlices(bool, &.{ false, false, true, false }, out.hits[0..out.len]);
+    try t.expect(!fault.armed());
+
+    // armAt(pt1) -> disarm clears `sites.target`: nothing fires.
+    fault.armAt(pt1);
+    try t.expect(fault.armed());
+    fault.disarm();
+    try t.expect(!fault.armed());
+    try Probe.run(&out);
+    try t.expectEqualSlices(bool, &.{ false, false, false, false }, out.hits[0..out.len]);
+}

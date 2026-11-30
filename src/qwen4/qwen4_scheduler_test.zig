@@ -415,3 +415,59 @@ test "admission combines Qwen and MiMo reservations in either order" {
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{0}));
     try testing.expectEqual(@as(usize, 1), memoryAdmitCount(&sch, &.{1}));
 }
+
+test "handoffHistory settles the MLX error latch and leaves no partial QSA banks on failure" {
+    const mlx = @import("../mlx.zig");
+    const qwen4_sched = @import("qwen4_sched.zig");
+    const qsa_state = @import("qwen4_qsa_state.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const hd: c_int = 8;
+
+    var live: [2]trunk_mod.SSMCacheEntry = undefined;
+    for (&live) |*e| {
+        e.* = .{
+            .conv_state = mlx.mlx_array_new(),
+            .ssm_state = mlx.mlx_array_new(),
+            .initialized = true,
+            .qsa_ratio = 4,
+            .qsa_hist_rows = 16,
+            .qsa_key_rows = 0,
+            .qsa_pooled_blocks = 4,
+        };
+        e.qsa_pooled = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&e.qsa_pooled, &[_]c_int{ 1, 4, hd }, 3, .bfloat16, s));
+        try mlx.check(mlx.mlx_array_eval(e.qsa_pooled));
+    }
+    defer for (&live) |*e| {
+        _ = mlx.mlx_array_free(e.conv_state);
+        _ = mlx.mlx_array_free(e.ssm_state);
+        qsa_state.ssmFreeQsaState(e);
+    };
+
+    var cps = [_]trunk_mod.SSMCheckpoint{try trunk_mod.captureSsmCheckpoint(testing.allocator, &live, 16, s)};
+    defer cps[0].deinit(testing.allocator);
+
+    var cfg = ModelConfig{ .model_type = "qwen4_exp" };
+    var xfm = @import("../test_support.zig").testTrunk("qwen4_exp");
+    xfm.s = s;
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&xfm);
+    var slot = Slot.initForTest(std.testing.io, testing.allocator, &lm);
+    slot.ssm_entries = &live;
+
+    mlx.armLatchingFaultForTest(4);
+    defer {
+        mlx.armLatchingFaultForTest(0);
+        if (mlx.errorPending()) {
+            var buf: [128]u8 = undefined;
+            _ = mlx.takeError(&buf);
+        }
+    }
+    qwen4_sched.handoffHistory(&slot, &cps);
+    errdefer std.debug.print("handoffHistory failure: fired={} errorPending={} hasQsaPooled={}\n", .{ mlx.latchingFaultFiredForTest(), mlx.errorPending(), qsa_state.checkpointHasQsaPooled(&cps[0]) });
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    try testing.expect(!mlx.errorPending());
+    try testing.expect(!qsa_state.checkpointHasQsaPooled(&cps[0]));
+}
