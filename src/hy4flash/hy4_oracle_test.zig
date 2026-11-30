@@ -1947,7 +1947,7 @@ const SsdRig = struct {
         var target = try KVCache.initWithConfig(testing.allocator, r.m.config.layers, .engine_default);
         defer target.deinit();
         var off: usize = 0;
-        const res = try r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, prompt, false, 0, null, &.{}, null, null, null, false);
+        const res = try r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, prompt, false, 0, null, &.{}, null, null, null, false, &.{});
         if (res.matched == 0) {
             r.m.reset();
             r.m.req().kv = .engine_default;
@@ -2198,7 +2198,7 @@ test "hy4 prefix: RAM+SSD mode flushes live restore points to SSD on handover an
             var target = try @import("../kv_cache.zig").KVCache.initWithConfig(a, t.config.layers, .engine_default);
             defer target.deinit();
             var off: usize = 0;
-            const res = try r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, ids[0..610], false, 0, null, &.{}, null, null, null, false);
+            const res = try r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, ids[0..610], false, 0, null, &.{}, null, null, null, false, &.{});
             try testing.expectEqual(@as(usize, 600), res.matched);
             const got = try host(r.eo, try r.eo.own(try r.m.forwardReadout(ids[600..610], .last)));
             try testing.expectEqualSlices(f32, want, got);

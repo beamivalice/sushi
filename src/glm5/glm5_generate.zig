@@ -234,14 +234,24 @@ pub fn nextGlmDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterSt
     const result = try glmRoundEnd(self, allocator, &proposal, layerwise, draft_ns, verify_ns, lookup != null);
     const wall_ms = @as(f64, @floatFromInt(tick.read())) / @as(f64, std.time.ns_per_ms);
     const emitted: u32 = @intCast(result.tokens.len);
-    if (lookup != null) {
-        self.native_lookup.rounds += 1;
-        self.native_lookup.landed += result.accepted_tokens;
-        self.native_gate.observeLookup(emitted);
-    } else if (proposal.count == 1) {
-        self.native_gate.observePlain(wall_ms);
-    } else self.native_gate.observeRound(wall_ms, emitted);
+    observeGlmGate(self, wall_ms, emitted, proposal.count, lookup != null, result.accepted_tokens);
     return result;
+}
+
+pub fn observeGlmGate(self: *Generator, wall_ms: f64, emitted: u32, proposal_count: usize, is_lookup: bool, accepted_tokens: u32) void {
+    const epoch_moved = self.epoch_moved;
+    self.epoch_moved = false;
+    if (is_lookup) {
+        self.native_lookup.rounds += 1;
+        self.native_lookup.landed += accepted_tokens;
+        self.native_gate.observeLookup(emitted);
+    } else if (epoch_moved) {
+        return;
+    } else if (proposal_count == 1) {
+        self.native_gate.observePlain(wall_ms);
+    } else {
+        self.native_gate.observeRound(wall_ms, emitted);
+    }
 }
 
 /// The pending token alone: a plain one-row tick that still commits the assistant's taps, so
@@ -963,4 +973,45 @@ test "GLM thought point: the round that carries the closer is cut to a pool boun
     // The commit may drop the point; the checkpoints are what they were.
     gen.dropThoughtPoint();
     try testing.expectEqual(before, gen.ssm_checkpoints.items.len);
+}
+
+test "epoch-move suppression: GLM native_gate skips observePlain and observeRound when epoch_moved" {
+    var g: Generator = undefined;
+    g.native_gate = .{ .serial_ms = 10.0 };
+    g.native_lookup = .{};
+    g.work_epoch = 1;
+    g.epoch_moved = false;
+    g.mtp_regime_clock = .{};
+    g.mtp_serial_clock = .{};
+    g.mtp_serial_warm = 0;
+    g.spec_round_prev_width = null;
+    g.spec_round_prev_width2 = null;
+
+    // Clean baseline round updates native_gate.
+    observeGlmGate(&g, 15.0, 3, 4, false, 2);
+    try testing.expectEqual(@as(u32, 1), g.native_gate.window);
+    const ms_after_clean = g.native_gate.ms;
+
+    // Epoch move + 500 ms round must NOT update native_gate.
+    g.enterEpoch(2);
+    observeGlmGate(&g, 500.0, 3, 4, false, 2);
+    try testing.expectEqual(@as(u32, 1), g.native_gate.window);
+    try testing.expectEqual(ms_after_clean, g.native_gate.ms);
+    try testing.expect(!g.epoch_moved);
+
+    // Epoch move + 500 ms plain probe must NOT update native_gate.
+    g.native_gate.mode = .probe;
+    g.native_gate.probe_seen = 1;
+    g.native_gate.probe_sum = 0;
+    g.enterEpoch(3);
+    observeGlmGate(&g, 500.0, 1, 1, false, 0);
+    try testing.expectEqual(@as(u32, 1), g.native_gate.probe_seen);
+    try testing.expectEqual(@as(f64, 0), g.native_gate.probe_sum);
+    try testing.expect(!g.epoch_moved);
+
+    // Clean plain step in epoch 3 resumes normally.
+    g.enterEpoch(3);
+    observeGlmGate(&g, 10.0, 1, 1, false, 0);
+    try testing.expectEqual(@as(u32, 2), g.native_gate.probe_seen);
+    try testing.expectEqual(@as(f64, 10.0), g.native_gate.probe_sum);
 }

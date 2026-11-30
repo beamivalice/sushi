@@ -587,7 +587,7 @@ const test_domains = [_]TestDomain{
         "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
     } },
     .{ .name = "generate", .compile_gib = 8, .run_gib = 2, .files = &.{
-        "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "forward_diag", "generate",       "hc_prefill",   "kv_cache",
+        "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
         "ssm_cache",     "trunk_helpers_test", "trunk_stq", "trunk_test",

@@ -659,7 +659,7 @@ pub fn qwen4MtpReset(self: *Trunk) !void {
 }
 
 pub fn qwen4MtpResetOwned(self: *Trunk, enable_mtp: bool) void {
-    if (enable_mtp) qwen4MtpReset(self) catch {};
+    if (enable_mtp and self.arch_state.qwen4.mtp_owner == null) qwen4MtpReset(self) catch {};
 }
 
 pub fn mtpHeadKvQuantEnabled() bool {
@@ -6655,6 +6655,60 @@ test "qwen4MtpResetOwned: a non-MTP request leaves the head untouched" {
     qwen4MtpResetOwned(&xfm, false);
     try testing.expectEqual(@as(usize, 7), m.seq_offset);
     try testing.expectEqual(@as(i32, 3), m.pos_base);
+}
+
+test "qwen4MtpResetOwned: leaves a sibling active mtp_owner untouched during concurrent QSA-gap retry" {
+    var xfm: Trunk = undefined;
+    xfm.s = mlx.gpuStream();
+    xfm.allocator = testing.allocator;
+    xfm.config = .{ .num_hidden_layers = 0 };
+    xfm.arch_state = .{};
+    const head_cache = try KVCache.init(testing.allocator, 1);
+    var head: Qwen4Mtp = undefined;
+    head.cache = head_cache;
+    head.entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+    head.qsa_marks = .{};
+    head.seq_offset = 0;
+    head.pos_base = -1;
+    xfm.arch_state.qwen4.mtp = head;
+    const m = &xfm.arch_state.qwen4.mtp.?;
+    defer {
+        ssmFreeQsaState(&m.entry);
+        m.qsa_marks.deinit();
+        m.cache.deinit();
+    }
+
+    var sibling: Qwen4MtpState = .{
+        .cache = try KVCache.init(testing.allocator, 1),
+        .entry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true },
+        .seq_offset = 19,
+        .pos_base = 5,
+    };
+    defer {
+        qwen4MtpRelease(&xfm, &sibling);
+        sibling.deinit();
+    }
+
+    // Sibling slot currently owns the shared MTP module (interleaved decode/prefill).
+    qwen4MtpActivate(&xfm, &sibling);
+    try testing.expectEqual(@as(usize, 19), m.seq_offset);
+    try testing.expectEqual(@as(c_int, 5), m.pos_base);
+
+    // Retrying slot with enable_mtp=true must NOT wipe sibling's live MTP state!
+    qwen4MtpResetOwned(&xfm, true);
+    try testing.expectEqual(@intFromPtr(&sibling), @intFromPtr(xfm.arch_state.qwen4.mtp_owner.?));
+    try testing.expectEqual(@as(usize, 19), m.seq_offset);
+    try testing.expectEqual(@as(c_int, 5), m.pos_base);
+
+    // Once unowned, qwen4MtpResetOwned still clears module-resident leftover state.
+    qwen4MtpRelease(&xfm, &sibling);
+    try testing.expectEqual(@as(usize, 19), sibling.seq_offset);
+    try testing.expectEqual(@as(c_int, 5), sibling.pos_base);
+    m.seq_offset = 9;
+    m.pos_base = 2;
+    qwen4MtpResetOwned(&xfm, true);
+    try testing.expectEqual(@as(usize, 0), m.seq_offset);
+    try testing.expectEqual(@as(c_int, -1), m.pos_base);
 }
 
 test "batched rows refuse a trunk that holds no Flash-Next state" {

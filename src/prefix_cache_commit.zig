@@ -663,6 +663,7 @@ pub fn commitImpl(
         }
         e.tokens = tokens_owned;
         e.snapshot = new_snap;
+        e.snapshot_gen = self.bumpCounter();
         e.has_tools = has_tools;
         e.vision_key = eff_vision_key;
         e.cache_key = cache_key;
@@ -728,6 +729,7 @@ pub fn commitImpl(
         .media_start = eff_media_start,
         .snapshot = new_snap,
         .id = self.bumpCounter(),
+        .snapshot_gen = self.bumpCounter(),
         .last_used = self.bumpCounter(),
         .quant_config = quant_config,
         .end_note = end_note,

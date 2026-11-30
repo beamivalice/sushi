@@ -92,7 +92,7 @@ const Rig = struct {
         var target = try KVCache.initWithConfig(testing.allocator, r.m.config.layers, .engine_default);
         defer target.deinit();
         var off: usize = 0;
-        return r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, prompt, false, 0, null, &.{}, null, null, null, false);
+        return r.hc.lookupImpl(&target, &off, @import("../arch/prefix.zig").recurrent("hy4flash", r.m), r.es, prompt, false, 0, null, &.{}, null, null, null, false, &.{});
     }
 };
 

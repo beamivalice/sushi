@@ -57,8 +57,10 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [qwen4-arch](qwen4-arch.md
   `capture_hidden(_all)` = `[B,L,hc*hidden]`, never the mixed 2560; head row r = (stream at r, token r+1) at query
   position r+1, so QSA takes a `pos_base`. A verify's captures stay lazy (`Ctx.verify_rows`) and ride the lm_head's
   dispatch; only a prefill chunk's settle, to let the chunk go.
-- Per-request state is a `Qwen4MtpState` swapped onto the module (`qwen4MtpActivate` before EVERY head touch);
-  nothing is module-owned, so MTP slots are not exclusive.
+- Per-request state is a `Qwen4MtpState` swapped onto the module (`qwen4MtpActivate` before EVERY head touch,
+  including `Generator.thoughtPointTake` before `arch_state.markHeadCheckpoint`); nothing is module-owned, so MTP slots
+  are not exclusive, and `qwen4MtpResetOwned` (on `QsaHistoryGap` retry, after releasing the retrying slot's own
+  `legacy_gen`) leaves the shared module untouched whenever a sibling slot still owns `mtp_owner`.
 - `--no-mtp` gates the IN-CHECKPOINT head too (`entry.mtp` reads `mtpChoiceFor`, logged `[mtp] on|off (<source>)`);
   an explicit `--mtp`/`--no-mtp` beats `model-settings.json` `mtp`. A streamed Sushi EXL3 Qwen pack keeps the head resident by
   default ([engine-expert-streaming](engine-expert-streaming.md)); other streamed models resolve it off.
@@ -251,6 +253,12 @@ serve up to `SINGLE_VERIFY_ROWS_MAX` (9) rows. `dflash_policy.ladder()` is that 
 - **Round cost is MEASURED** per model/width/KV bucket from live single-chunk rounds (`round_cost.zig`;
   `SUSHI_MTP_COST_TABLE=0` = prior only); width trials m_lo then m_lo+1 never m_lo−1; the silicon depth row is a
   COLD-START cap.
+- **Epoch-moved ticks never feed timing gates or cost tables** (`Generator.epoch_moved`, set by `enterEpoch` whenever
+  another prefill unit or cleanup ran between decode ticks): MTP (`mtp_policy`, `mtp_tick`), drafter rounds
+  (`drafter_round`: DFly2/DSpark solo + grouped `hy4_sched`/`dsv41_sched`), GLM native DFlash2 (`glm5_generate`), and
+  generic DFlash2 (`dflash_round`, excluding `epoch_moved` rounds from both `dflash_wall_ms` and `DflashGateWindow`'s
+  clean round/accepted counters) drop timing observations on the first tick after an epoch move so async prefill GPU
+  tails cannot poison cost models or trip sticky runtime disables.
 - **The KV grid is per arch** (`round_cost.layoutFor`): qwen4 edges to 256k; MiMo on to 512k and 768k, since its global
   layers read every key. On one `32k+` cell MiMo dropped nearly every 64k-256k round as implausible against 32k cells.
 - **`[spec-stats] … stalls=N/max_ms`** counts this request's rounds slower than twice the median round at their width

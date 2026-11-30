@@ -151,6 +151,17 @@ pub fn Rounds(comptime A: type) type {
             };
         }
 
+        fn observePipelinedPlainTiming(self: *Generator, verify_ns: u64) void {
+            const epoch_moved = self.epoch_moved;
+            self.epoch_moved = false;
+            if (epoch_moved) return;
+            if (self.drafter_diag == .off or self.drafter_diag == .log) {
+                const ms: f32 = @floatCast(@as(f64, @floatFromInt(verify_ns)) / 1e6);
+                self.drafter_copy_backoff.observeStage(1, ms);
+                self.drafter_policy.observePipelinedPlain(ms);
+            }
+        }
+
         fn drafterPlainPipelineRun(
             self: *Generator,
             allocator: std.mem.Allocator,
@@ -181,11 +192,7 @@ pub fn Rounds(comptime A: type) type {
             st.plain += 1;
             st.rows_hist[1] += 1;
             st.verify_ns += verify_ns;
-            if (self.drafter_diag == .off or self.drafter_diag == .log) {
-                const ms: f32 = @floatCast(@as(f64, @floatFromInt(verify_ns)) / 1e6);
-                self.drafter_copy_backoff.observeStage(1, ms);
-                self.drafter_policy.observePipelinedPlain(ms);
-            }
+            observePipelinedPlainTiming(self, verify_ns);
             if (drafterDiag() != .off) log.info("  [drafter-round] ctx={d} rows=1 accepted=0 draft_ms=0.0 verify_ms={d:.1} gate={s} conf={{}}\n", .{
                 ctx_before,
                 @as(f64, @floatFromInt(verify_ns)) / 1e6,
@@ -378,6 +385,8 @@ pub fn Rounds(comptime A: type) type {
             st.copy_accepted += if (copied > 0) accepted else 0;
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            const epoch_moved = self.epoch_moved;
+            self.epoch_moved = false;
             if (diag == .off or diag == .log) {
                 const ms = struct {
                     fn of(ns: u64) f32 {
@@ -392,7 +401,11 @@ pub fn Rounds(comptime A: type) type {
                     if (self.drafter_timing) |c| c.verifyMs(@intCast(rows)) else ms(verify_ns)
                 else
                     ms(verify_ns);
-                if (copied > 0) {
+                if (epoch_moved) {
+                    if (copied == 0 and block != null) {
+                        policy.observeGroupedRound(conf_buf[0 .. block_len - 1], @intCast(rows), accepted);
+                    }
+                } else if (copied > 0) {
                     // The stage policy learns from stage blocks only: a wide copy verify would move its fitted row price.
                     self.drafter_copy_backoff.observeCopy(rows - 1, accepted, draft_ms + verify_ms, copy_narrow);
                 } else {
@@ -448,13 +461,17 @@ pub fn Rounds(comptime A: type) type {
             st.accepted += accepted;
             st.draft_ns += draft_ns;
             st.verify_ns += verify_ns;
+            const epoch_moved = self.epoch_moved;
+            self.epoch_moved = false;
             if (diag == .off or diag == .log) {
                 const ms = struct {
                     fn of(ns: u64) f32 {
                         return @floatCast(@as(f64, @floatFromInt(ns)) / 1e6);
                     }
                 }.of;
-                self.drafter_copy_backoff.observeStage(n_commit, ms(draft_ns) + ms(verify_ns));
+                if (!epoch_moved) {
+                    self.drafter_copy_backoff.observeStage(n_commit, ms(draft_ns) + ms(verify_ns));
+                }
                 self.drafter_policy.observeGroupedRound(conf, @intCast(rows), accepted);
             }
             if (diag != .off) log.info("  [drafter-round] grouped rows={d} accepted={d} draft_ms={d:.1} verify_ms={d:.1} t1={d} conf={any}\n", .{
@@ -756,4 +773,156 @@ pub fn Rounds(comptime A: type) type {
             }
         }
     };
+}
+
+const testing = std.testing;
+
+test "epoch-move suppression: drafter_round skips timing updates on epoch_moved across measuredRound, pipelined plain, and commitVerdict" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const StubAdapter = struct {
+        pub const max_verify_rows: usize = 4;
+        pub const copy_narrow: usize = 4;
+        pub const diag_env = "SUSHI_TEST_DRAFTER_DIAG";
+        pub const row_grammar = @import("row_grammar.zig");
+        pub const Draft = struct {
+            ids: []const u32,
+            conf: []const f32,
+            pub fn deinit(_: *Draft) void {}
+        };
+        const stub_ids = [_]u32{ 5, 6, 7 };
+        const stub_conf = [_]f32{ 2.0, 2.0 };
+        pub fn draft(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !Draft {
+            return .{ .ids = &stub_ids, .conf = &stub_conf };
+        }
+        pub fn verify(xfm: *Trunk, _: *@import("trunk.zig").ForwardCtx, ids: []const u32) !mlx.mlx_array {
+            const rows: usize = ids.len;
+            const n_vocab: usize = 16;
+            var data: [4 * 16]f32 = @splat(0);
+            for (0..rows) |r| {
+                const target: usize = if (r + 1 < rows) ids[r + 1] else 8;
+                data[r * n_vocab + target] = 10.0;
+            }
+            const shape = [_]c_int{ 1, @intCast(rows), @intCast(n_vocab) };
+            const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_astype(&out, raw, .float32, xfm.s));
+            return out;
+        }
+        pub fn finish(_: *Trunk, _: *@import("trunk.zig").ForwardCtx, _: u32) !void {}
+        pub fn verdictStream(_: *const Trunk, st: mlx.mlx_stream) mlx.mlx_stream {
+            return st;
+        }
+        pub fn sampledDraws(_: sampler.SamplingParams, _: mlx.mlx_array, _: usize, _: mlx.mlx_stream) !mlx.mlx_array {
+            return error.SpecDecodeUnsupported;
+        }
+        pub fn vocab(_: *const Trunk) usize {
+            return 16;
+        }
+        pub fn stageBlock(_: *const Trunk) usize {
+            return 2;
+        }
+        pub fn copyArm(_: *const Trunk) ?CopyArm {
+            return null;
+        }
+        pub fn widthExact(_: *const Trunk) bool {
+            return true;
+        }
+    };
+    const R = Rounds(StubAdapter);
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.s = s;
+    _ = @import("arch/handle.zig").fixtureHandle(&xfm);
+
+    var cache = try @import("trunk.zig").KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 64;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.done = false;
+    gen.drafter_on = true;
+    gen.drafter_diag = .off;
+    gen.drafter_copy = false;
+    gen.drafter_pending = false;
+    gen.drafter_round_ends_at = null;
+    gen.drafter_stats = .{};
+    gen.drafter_policy = .{};
+    gen.drafter_copy_backoff = .{ .stage_ms_per_token = 10.0 };
+    gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
+    gen.spec_disabled_runtime = false;
+    gen.spec_disable_reason = .none;
+    gen.opts = .{};
+    gen.sampling = .{ .temperature = 0.0 };
+    gen.eos_token_ids = &.{};
+    gen.prompt_ids_owned = &.{};
+    gen.drafter_masks = .empty;
+    gen.generated_ids = .empty;
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.completion_tokens = 0;
+    gen.max_tokens = 128;
+    gen.step = 0;
+    gen.last_cache_clear_step = 0;
+    gen.consecutive_pad = 0;
+    gen.timeout_ns = 0;
+    gen.stall = .{};
+    gen.finish_reason = "length";
+    gen.stop_token = null;
+    gen.next_token_id = 5;
+    gen.pending = null;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = null;
+    gen.spec_round_prev_width2 = null;
+
+    // 1. Clean baseline drafted round in epoch 1 updates gate, cost, and copy backoff.
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+    try testing.expectEqual(@as(u32, 1), gen.drafter_policy.gate.window);
+    const gate_ms_after_clean = gen.drafter_policy.gate.ms;
+    const cost_plain_after_clean = gen.drafter_policy.cost.plain_ms;
+    const cost_draft_after_clean = gen.drafter_policy.cost.draft_ms;
+    const stage_ms_after_clean = gen.drafter_copy_backoff.stage_ms_per_token;
+
+    // 2. Inflated 500 ms round immediately after an epoch move must NOT poison gate, cost, or copy backoff.
+    var expected_cost = gen.drafter_policy.cost;
+    expected_cost.tick();
+    gen.enterEpoch(2);
+    gen.drafter_timing = .{ .draft_ms = 500.0, .plain_ms = 500.0, .step_ms = 100.0 };
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+    try testing.expectEqual(@as(u32, 1), gen.drafter_policy.gate.window);
+    try testing.expectEqual(gate_ms_after_clean, gen.drafter_policy.gate.ms);
+    try testing.expectEqual(cost_plain_after_clean, gen.drafter_policy.cost.plain_ms);
+    try testing.expectEqual(expected_cost.step_ms, gen.drafter_policy.cost.step_ms);
+    try testing.expectEqual(cost_draft_after_clean, gen.drafter_policy.cost.draft_ms);
+    try testing.expectEqual(stage_ms_after_clean, gen.drafter_copy_backoff.stage_ms_per_token);
+    try testing.expect(!gen.epoch_moved);
+
+    // 3. Pipelined plain step after an epoch move must NOT poison policy or copy backoff.
+    gen.enterEpoch(3);
+    R.observePipelinedPlainTiming(&gen, 500 * std.time.ns_per_ms);
+    try testing.expectEqual(cost_plain_after_clean, gen.drafter_policy.cost.plain_ms);
+    try testing.expectEqual(stage_ms_after_clean, gen.drafter_copy_backoff.stage_ms_per_token);
+    try testing.expect(!gen.epoch_moved);
+
+    // 4. Grouped commitVerdict after an epoch move must NOT poison copy backoff.
+    gen.enterEpoch(4);
+    const res = try R.commitVerdict(&gen, testing.allocator, &.{ 5, 6, 7 }, &.{ 2.0, 2.0 }, .{ .accepted = 2, .pending = 8 }, 0, 500 * std.time.ns_per_ms);
+    testing.allocator.free(res.tokens);
+    try testing.expectEqual(stage_ms_after_clean, gen.drafter_copy_backoff.stage_ms_per_token);
+    try testing.expect(!gen.epoch_moved);
+
+    // 5. Next clean round in epoch 4 resumes observing normally.
+    gen.enterEpoch(4);
+    gen.drafter_timing = .{ .draft_ms = 2.0, .plain_ms = 10.0, .step_ms = 3.0 };
+    if (try R.measuredRound(&gen, testing.allocator, null)) |r| testing.allocator.free(r.tokens);
+    try testing.expectEqual(@as(u32, 2), gen.drafter_policy.gate.window);
 }

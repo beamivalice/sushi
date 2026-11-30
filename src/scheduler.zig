@@ -3175,14 +3175,20 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
         for (sch.prefilling.items) |s| left = left or s.cancelled.load(.acquire);
         break :blk .{ .any = sch.prefilling.items.len > 0, .left = left };
     };
-    if (!waiting.any) return decodeTick(sch, &loop.active, &loop.share, null);
+    if (!waiting.any) {
+        loop.paid_for = null;
+        return decodeTick(sch, &loop.active, &loop.share, null);
+    }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
     if (!waiting.left and loop.share.owed(prefillDecodeShare()) and decodeTick(sch, &loop.active, &loop.share, loop.paid_for)) return true;
-    loop.paid_for = null;
-    const slot = pickPrefillSlot(sch) orelse return false;
+    const slot = pickPrefillSlot(sch) orelse {
+        loop.paid_for = null;
+        return false;
+    };
     // A slot cancelled before its first unit: finishSlot (not raw markFinished) so the metrics sink counts the
     // cancellation; safe pre-prefill, since the commit no-ops with legacy_gen == null.
     if (slot.prefill == null and slot.cancelled.load(.acquire)) {
+        if (loop.paid_for == slot) loop.paid_for = null;
         {
             const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
             defer turn.end();
@@ -3195,12 +3201,22 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     var sw = io_util.Stopwatch.init(sch.io);
     const outcome = prefillUnitSettled(sch, slot);
     ranOther(sch);
-    // Preserve remaining owed decode ticks when a prefill unit exited immediately on cancellation.
+    // Preserve remaining owed decode ticks and GPU-tail attribution when a different prefill exited on cancellation.
     if (outcome != .cancelled) {
         // With the interleave off the streams tick once when a prefill has ended, never inside one.
         if (prefillInterleaveEnabled()) loop.share.prefillRan(sw.read()) else if (outcome == .done) loop.share.prefillRan(0);
     }
-    if (outcome == .more) loop.paid_for = slot else endPrefillPass(sch, slot);
+    switch (outcome) {
+        .more => loop.paid_for = slot,
+        .done => {
+            loop.paid_for = null;
+            endPrefillPass(sch, slot);
+        },
+        .cancelled => {
+            if (loop.paid_for == slot) loop.paid_for = null;
+            endPrefillPass(sch, slot);
+        },
+    }
     // A stream that ended outside a tick (cancelled, or finished by its connection) leaves `decoding` now.
     cullDecoding(sch);
     return true;
@@ -3254,30 +3270,7 @@ fn prefillUnitSettled(sch: *Scheduler, slot: *Slot) PrefillOutcome {
             return .done;
         };
         if (err == error.QsaHistoryGap and !sp.qsa_gap_retried) {
-            if (slot.model.prefix_cache) |*hc| {
-                hc.releaseCheckout(@intFromPtr(slot), "QSA history gap");
-                // The entry this request restored from, whatever another's lookup has named since.
-                hc.setLastRestored(sp.restored);
-                _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
-            }
-            @import("static_bill.zig").syncParked(slot.model);
-            if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
-            if (slot.model.handle) |h| {
-                const xf = arch_handle.trunk(h);
-                slot.cache.truncate(0, xf.s) catch |e| log.warn("[hot-cache] dropping the restored rows failed: {s}\n", .{mlx.settledErrorName(e)});
-                arch_state.resetTables(xf);
-                sched.resetForRetry(slot, xf);
-            }
-            if (slot.legacy_gen) |*g| {
-                g.deinit(slot.allocator);
-                slot.legacy_gen = null;
-            }
-            slot.moe_seq_offset = 0;
-            discardRestore(slot);
-            slot.prefill_computed = 0;
-            slot.skip_prefix_cache = true;
-            log.warn("[hot-cache] restored entry failed the QSA history check — dropped, cold prefill\n", .{});
-            sp.qsa_gap_retried = true;
+            retryQsaHistoryGap(slot, sp);
             return .more;
         }
         failPrefill(slot, err);
@@ -3354,7 +3347,40 @@ pub fn failPrefill(slot: *Slot, err: anyerror) void {
     const name = mlx.settledErrorName(err);
     log.err("[scheduler] prefill failed for slot: {s} req={d}\n", .{ name, slot.request_id });
     slot.markError(name);
+    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+    defer turn.end();
     releaseNativeState(slot);
+}
+
+/// Drops a restored prefix entry that tripped `QsaHistoryGap` and resets the slot for a cold prefill retry.
+fn retryQsaHistoryGap(slot: *Slot, sp: *SlotPrefill) void {
+    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+    defer turn.end();
+    if (slot.model.prefix_cache) |*hc| {
+        hc.releaseCheckout(@intFromPtr(slot), "QSA history gap");
+        // The entry this request restored from, whatever another's lookup has named since.
+        hc.setLastRestored(sp.restored);
+        _ = prefix_cache_mod.HotPrefixCache.dropQsaGapEntry(hc);
+    }
+    sp.restored = .{};
+    @import("static_bill.zig").syncParked(slot.model);
+    if (slot.ssm_entries) |ents| prefix_cache_mod.HotPrefixCache.resetSsmEntries(ents);
+    if (slot.legacy_gen) |*g| {
+        g.deinit(slot.allocator);
+        slot.legacy_gen = null;
+    }
+    if (slot.model.handle) |h| {
+        const xf = arch_handle.trunk(h);
+        slot.cache.truncate(0, xf.s) catch |e| log.warn("[hot-cache] dropping the restored rows failed: {s}\n", .{mlx.settledErrorName(e)});
+        arch_state.resetTables(xf);
+        sched.resetForRetry(slot, xf);
+    }
+    slot.moe_seq_offset = 0;
+    discardRestore(slot);
+    slot.prefill_computed = 0;
+    slot.skip_prefix_cache = true;
+    log.warn("[hot-cache] restored entry failed the QSA history check — dropped, cold prefill\n", .{});
+    sp.qsa_gap_retried = true;
 }
 
 /// A decode tick that failed fails the slots it ran, by its settled error's name.
@@ -3410,6 +3436,14 @@ fn recordKeptRestore(slot: anytype) void {
 fn discardRestore(slot: anytype) void {
     slot.restore_tier = null;
     slot.cached_tokens = 0;
+    if (@hasField(@TypeOf(slot.*), "restored_entry")) slot.restored_entry = 0;
+    if (@hasField(@TypeOf(slot.*), "restored_disk")) slot.restored_disk = null;
+    if (@hasField(@TypeOf(slot.*), "cache")) slot.cache.ring_marks = &.{};
+    if (@hasField(@TypeOf(slot.*), "ring_cps")) slot.ring_cps.deinit();
+    if (@hasField(@TypeOf(slot.*), "prefill_progress")) {
+        slot.prefill_progress.processed.store(0, .monotonic);
+        slot.prefill_progress.cache.store(0, .monotonic);
+    }
 }
 
 pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
@@ -3421,6 +3455,8 @@ pub fn postPrefillTerminal(sch: *Scheduler, slot: *Slot) bool {
 pub fn postPrefillTerminalWith(sch: *Scheduler, slot: *Slot, commit: *const fn (*Scheduler, *Slot) void) bool {
     if (slot.state == .errored) return true;
     if (!slot.cancelled.load(.acquire)) return false;
+    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+    defer turn.end();
     if (commitsAtCull(slot)) {
         commit(sch, slot);
         slot.committed_at_cull = true;
@@ -3456,6 +3492,8 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
     // A GLM decode-phase cancel commits before its native state is released; the cleanup drain's
     // commit would read a reset request and add nothing.
     for (dropped.items) |s| {
+        const turn = arch_handle.turnFor(s.model.handle, s.model.config);
+        defer turn.end();
         if (commitsAtCull(s)) {
             commit(sch, s);
             s.committed_at_cull = true;
@@ -3553,7 +3591,12 @@ pub fn commitCancelledAtCleanup(sch: *Scheduler, s: *Slot, commit: *const fn (*S
 /// a live ledger reservation). The bill reads the parked bytes after the state moved, never before. A no-op second call
 /// on an already-ended slot changes no ledger line.
 pub fn releaseRequestState(slot: *Slot, why: []const u8) void {
+    const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
+    defer turn.end();
     const static_bill = @import("static_bill.zig");
+    // Drop any un-written restored shared views immediately so an ended prefiller awaiting `complete()`
+    // never holds refcount +1 on a hot-cache snapshot after leaving `prefilling`.
+    slot.cache.releaseSharedViews();
     const released_checkout = if (slot.model.prefix_cache) |*hc| hc.releaseCheckoutMoved(@intFromPtr(slot), why) else false;
     const state_before = if (slot.request) |*r| r.residentBytes() else 0;
     sched.releaseState(slot);
@@ -4564,6 +4607,13 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
             const lookup_sw = io_util.Stopwatch.init(sch.io);
             const target = sched.restoreTarget(slot, xfm_ptr);
             const rec: prefix_cache_mod.Recurrent = if (target) |t| t.rec else if (slot.ssm_entries) |e| .{ .ssm = e } else .none;
+            var live_shared: slot_admission.EntryIdSet = .{};
+            defer live_shared.deinit(sch.allocator);
+            {
+                sch.queue_mu.lockUncancelable(sch.io);
+                defer sch.queue_mu.unlock(sch.io);
+                try live_shared.addLiveShared(sch.allocator, sch, @intFromPtr(slot.model), slot);
+            }
             const lookup_res = hc.lookupImpl(
                 &slot.cache,
                 &slot.moe_seq_offset,
@@ -4578,6 +4628,7 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 if (target == null or target.?.takes_mtp) (if (mtp_kv) |k| .{ .cache = k, .base_pos = &mtp_base, .head = mtp_head } else null) else null,
                 @intFromPtr(slot),
                 slot.skip_prefix_cache,
+                live_shared.items(),
             );
             const lookup_ns = lookup_sw.read();
             // A retried prefill looks up twice: accumulate before returning on retryable errors so failed lookup I/O
@@ -4743,9 +4794,17 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 .fits = fits_fn,
             };
             var fits = Probe.call(&probe);
-            // A shared restore is billed a whole second copy; taking the entry over moves it instead.
+            var live_shared: slot_admission.EntryIdSet = .{};
+            defer live_shared.deinit(sch.allocator);
+            if (!fits and !hot_checked_out and hot_matched > 0) {
+                sch.queue_mu.lockUncancelable(sch.io);
+                defer sch.queue_mu.unlock(sch.io);
+                try live_shared.addLiveShared(sch.allocator, sch, @intFromPtr(slot.model), slot);
+            }
+            // A shared restore is billed a whole second copy; taking the entry over moves it instead
+            // (declined while any sibling slot still shares the entry's buffers).
             if (!fits and !hot_checked_out and hot_matched > 0) if (slot.model.prefix_cache) |*hc| {
-                if (hc.checkoutRestored(@intFromPtr(slot), false)) {
+                if (hc.checkoutRestored(@intFromPtr(slot), false, live_shared.items())) {
                     hot_checked_out = true;
                     probe.warm_will_donate = true;
                     fits = Probe.call(&probe);
@@ -4765,6 +4824,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                     sch.queue_mu.lockUncancelable(sch.io);
                     defer sch.queue_mu.unlock(sch.io);
                     try protect.addLive(sch.allocator, sch, @intFromPtr(slot.model));
+                    try protect.addLiveShared(sch.allocator, sch, @intFromPtr(slot.model), slot);
                 }
                 var report = if (slot.model.prefix_cache) |*hc|
                     // Never evict the entry this request or any live sibling restored from: its buffers are shared.
@@ -4773,7 +4833,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                     prefix_cache_mod.EvictionReport{ .admitted = false };
                 // A partial share is taken over only when no eviction made room: the entry keeps just the shared prefix.
                 if (!report.admitted and !hot_checked_out and hot_matched > 0) if (slot.model.prefix_cache) |*hc| {
-                    if (hc.checkoutRestored(@intFromPtr(slot), true)) {
+                    if (hc.checkoutRestored(@intFromPtr(slot), true, live_shared.items())) {
                         hot_checked_out = true;
                         probe.warm_will_donate = true;
                         report.admitted = Probe.call(&probe);
@@ -7281,42 +7341,72 @@ test "loopUnit advances work_epoch on pre-start cancel and preserves owed decode
     try testing.expect(loopUnit(&sch, &loop));
     try testing.expect(sch.work_epoch != epoch0);
 
-    // 2. Cancelled mid-prefill: must NOT wipe loop.share's remaining owed decode budget!
-    const slot2 = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    // 2. Cancelled mid-prefill: sibling cancel preserves both loop.share and loop.paid_for == slotA;
+    // cancelling slotA itself clears loop.paid_for to null.
+    const slot_a = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    const slot_b = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    const slot_c = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
     sch.queue_mu.lockUncancelable(sch.io);
-    _ = admitForPrefillLocked(&sch, slot2);
-    _ = sch.pending.orderedRemove(0);
+    _ = admitForPrefillLocked(&sch, slot_a);
+    _ = admitForPrefillLocked(&sch, slot_b);
+    _ = admitForPrefillLocked(&sch, slot_c);
+    sch.pending.clearRetainingCapacity();
     sch.queue_mu.unlock(sch.io);
     defer {
         endPrefilling(&sch);
-        sch.complete(slot2);
+        for ([_]*Slot{ slot_a, slot_b, slot_c }) |sl| sch.complete(sl);
         while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
     }
-    const sp2 = try SlotPrefill.of(&sch, slot2);
-    sp2.phase = .chunks;
-    var fake_job: Generator.PrefillJob = undefined;
-    fake_job.allocator = allocator;
-    fake_job.phase = .stepping;
-    fake_job.prompt_ids = slot2.full_prompt;
-    fake_job.ids_i32 = &.{};
-    fake_job.prompt_owned = null;
-    fake_job.loop_end = 1;
-    fake_job.pos = 0;
-    fake_job.reprice_due = false;
-    fake_job.pending_widen = 0;
-    fake_job.ssm_cp_offset = 0;
-    fake_job.ssm_checkpoints = .empty;
-    fake_job.mtp_cache = null;
-    fake_job.dflash_ctx = null;
-    fake_job.dfl_out_buf = &.{};
-    fake_job.dfl_cl = .{ .ids = &.{}, .out = &.{} };
-    fake_job.options = .{ .cancel_flag = &slot2.cancelled, .cancelled_checkpoint_sink = &slot2.cancelled_prefill };
-    sp2.job = fake_job;
-    slot2.cancelled.store(true, .release);
+    const makeCancelledJob = struct {
+        fn init(alloc: std.mem.Allocator, sl: *Slot) Generator.PrefillJob {
+            var j: Generator.PrefillJob = undefined;
+            j.allocator = alloc;
+            j.phase = .stepping;
+            j.prompt_ids = sl.full_prompt;
+            j.ids_i32 = &.{};
+            j.prompt_owned = null;
+            j.loop_end = 1;
+            j.pos = 0;
+            j.reprice_due = false;
+            j.pending_widen = 0;
+            j.ssm_cp_offset = 0;
+            j.ssm_checkpoints = .empty;
+            j.mtp_cache = null;
+            j.dflash_ctx = null;
+            j.dfl_out_buf = &.{};
+            j.dfl_cl = .{ .ids = &.{}, .out = &.{} };
+            j.options = .{ .cancel_flag = &sl.cancelled, .cancelled_checkpoint_sink = &sl.cancelled_prefill };
+            return j;
+        }
+    }.init;
+    const sp_a = try SlotPrefill.of(&sch, slot_a);
+    sp_a.phase = .chunks;
+    sp_a.job = makeCancelledJob(allocator, slot_a);
+    const sp_b = try SlotPrefill.of(&sch, slot_b);
+    sp_b.phase = .chunks;
+    sp_b.job = makeCancelledJob(allocator, slot_b);
+
     loop.share.prefillRan(200 * std.time.ns_per_ms);
+    loop.paid_for = slot_a;
     const owed_before = loop.share.unit_ns;
+
+    // 2a. Pre-start cancel of sibling slot_c must preserve loop.paid_for == slot_a and owed share.
+    slot_c.cancelled.store(true, .release);
     try testing.expect(loopUnit(&sch, &loop));
     try testing.expectEqual(owed_before, loop.share.unit_ns);
+    try testing.expectEqual(@intFromPtr(slot_a), if (loop.paid_for) |p| @intFromPtr(p) else 0);
+
+    // 2b. Mid-prefill cancel of sibling slot_b must preserve loop.paid_for == slot_a and owed share.
+    slot_b.cancelled.store(true, .release);
+    try testing.expect(loopUnit(&sch, &loop));
+    try testing.expectEqual(owed_before, loop.share.unit_ns);
+    try testing.expectEqual(@intFromPtr(slot_a), if (loop.paid_for) |p| @intFromPtr(p) else 0);
+
+    // 2c. Mid-prefill cancel of slot_a itself must clear loop.paid_for to null (no dangling *Slot).
+    slot_a.cancelled.store(true, .release);
+    try testing.expect(loopUnit(&sch, &loop));
+    try testing.expectEqual(owed_before, loop.share.unit_ns);
+    try testing.expect(loop.paid_for == null);
 }
 
 test "pickPrefillSlot finds cancelled and unstarted slots past the candidate slice cap" {
@@ -8849,4 +8939,304 @@ test "failPrefill tags the prefill failure line with req=N" {
     defer testing.allocator.free(text);
     errdefer std.debug.print("failPrefill log: {s}\n", .{text});
     try testing.expect(std.mem.indexOf(u8, text, "[scheduler] prefill failed for slot: OutOfMemory req=42\n") != null);
+}
+
+test "interleaved prefills: prefillRestore declines up-front checkout while a sibling slot shares the entry" {
+    try test_note.needArchs(&.{"qwen4"});
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    prefix_cache_mod.restore_move_override = true;
+    defer prefix_cache_mod.restore_move_override = null;
+
+    var xfm = testTrunk("");
+    xfm.config.num_hidden_layers = 1;
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.arch = .qwen4;
+
+    var toks: [600]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 31);
+    var prompt: [608]u32 = undefined;
+    @memcpy(prompt[0..toks.len], &toks);
+    for (prompt[toks.len..], 0..) |*t, i| t.* = @intCast(9000 + i);
+
+    var hc = prefix_cache_mod.HotPrefixCache.initWithMem(allocator, 4, 0);
+    hc.ssd_first = true;
+    {
+        var seed = try KVCache.init(allocator, 1);
+        defer seed.deinit();
+        try prefix_cache_mod.testFillCache(&seed, s, 1, toks.len);
+        for (seed.entries) |*e| {
+            if (e.keys.array.ctx != null) _ = mlx.mlx_array_eval(e.keys.array);
+            if (e.values.array.ctx != null) _ = mlx.mlx_array_eval(e.values.array);
+        }
+        _ = try hc.commit(&seed, &toks, false);
+    }
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    const id_e = hc.entries.items[0].id;
+
+    var model: LoadedModel = undefined;
+    model.id = "test/interleaved-checkout";
+    model.config = &xfm.config;
+    model.handle = arch_handle.handleOf(&xfm);
+    model.prefix_cache = hc;
+    defer if (model.prefix_cache) |*p| p.deinit();
+    model.mtp = null;
+    model.dflash = null;
+    model.vision_encoder = null;
+    model.tokenizer = null;
+    model.ssm_checkpoint_stride = 0;
+    model.ssm_checkpoint_max = 0;
+    model.reserved_tokens = .init(0);
+
+    var sch = submitTestScheduler(allocator, 4);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+
+    // Slot A holds a shared view of entry E (e.g., restored a partial prefix or yielded into .encode).
+    const slot_a = try sch.submit(.{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    const slot_b = try sch.submit(.{ .model = &model, .prompt_ids = &prompt, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 });
+    sch.queue_mu.lockUncancelable(sch.io);
+    _ = admitForPrefillLocked(&sch, slot_a);
+    _ = admitForPrefillLocked(&sch, slot_b);
+    sch.pending.clearRetainingCapacity();
+    sch.queue_mu.unlock(sch.io);
+    defer {
+        for ([_]*Slot{ slot_a, slot_b }) |sl| {
+            endPrefillPass(&sch, sl);
+            sch.complete(sl);
+        }
+        while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
+    }
+
+    // Slot A restores E without checkout (shared_view = true on slot_a.cache).
+    var off_a: usize = 0;
+    const hit_a = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null, null);
+    try testing.expectEqual(toks.len, hit_a.matched);
+    try testing.expect(!hit_a.checked_out);
+    slot_a.restored_entry = id_e;
+    try testing.expect(slot_a.cache.entries[0].shared_view);
+
+    // Slot B runs prefillRestore while Slot A still holds shared_view on E:
+    // B MUST NOT check out E up front or via checkoutRestored!
+    const sp_b = try SlotPrefill.of(&sch, slot_b);
+    try prefillRestore(&sch, slot_b, sp_b);
+    try testing.expectEqual(@as(u32, toks.len), sp_b.hot_matched);
+    try testing.expect(!sp_b.hot_checked_out);
+    try testing.expect(model.prefix_cache.?.entries.items[0].checkout == null);
+    {
+        var live_shared: slot_admission.EntryIdSet = .{};
+        defer live_shared.deinit(allocator);
+        try live_shared.addLiveShared(allocator, &sch, @intFromPtr(&model), slot_b);
+        try testing.expect(live_shared.contains(id_e));
+        model.prefix_cache.?.setLastRestored(sp_b.restored);
+        try testing.expect(!model.prefix_cache.?.checkoutRestored(@intFromPtr(slot_b), false, live_shared.items()));
+    }
+
+    // Even if Slot A is marked finished and queued in cleanup_queue with shared_view still live,
+    // addLiveShared still blocks checkout until A releases its shared views.
+    slot_a.finished = true;
+    {
+        var live_shared: slot_admission.EntryIdSet = .{};
+        defer live_shared.deinit(allocator);
+        try live_shared.addLiveShared(allocator, &sch, @intFromPtr(&model), slot_b);
+        try testing.expect(live_shared.contains(id_e));
+    }
+    releaseRequestState(slot_a, "test");
+    try testing.expect(!slot_a.cache.hasSharedView());
+    {
+        var live_shared: slot_admission.EntryIdSet = .{};
+        defer live_shared.deinit(allocator);
+        try live_shared.addLiveShared(allocator, &sch, @intFromPtr(&model), slot_b);
+        try testing.expect(!live_shared.contains(id_e));
+        model.prefix_cache.?.setLastRestored(sp_b.restored);
+        try testing.expect(model.prefix_cache.?.checkoutRestored(@intFromPtr(slot_b), false, live_shared.items()));
+        model.prefix_cache.?.releaseCheckout(@intFromPtr(slot_b), "test");
+    }
+
+    // Re-restore A so it shares E again, then clear shared_view via first write:
+    // a fresh prefillRestore by B CAN now check out E up front.
+    slot_a.finished = false;
+    _ = try model.prefix_cache.?.lookupAndRestore(&slot_a.cache, &off_a, null, s, &prompt, false, 0, null, null);
+    try testing.expect(slot_a.cache.hasSharedView());
+    try prefix_cache_mod.testFillCache(&slot_a.cache, s, 1, 1);
+    try testing.expect(!slot_a.cache.hasSharedView());
+    sp_b.reset(slot_b);
+    try prefillRestore(&sch, slot_b, sp_b);
+    try testing.expect(sp_b.hot_checked_out);
+    try testing.expect(model.prefix_cache.?.entries.items[0].checkout != null);
+    model.prefix_cache.?.releaseCheckout(@intFromPtr(slot_b), "test");
+}
+
+test "turnFor: postPrefillTerminalWith, cullDecodingWith, failPrefill, and QSA-gap retry enter MLX turn beside a held Cooler scope" {
+    try test_note.needArchs(&.{"qwen4"});
+    if (comptime !@hasField(@import("arch/registry.zig").Tag, "qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.arch = .qwen4;
+    xfm.s = s;
+    xfm.expert_stream = null;
+    xfm.config.num_hidden_layers = 1;
+
+    var led = @import("ledger.zig").Ledger{};
+    var cfg = ModelConfig{ .num_hidden_layers = 1, .static_ledger = &led };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = arch_handle.handleOf(&xfm);
+    model.prefix_cache = null;
+    model.vision_encoder = null;
+
+    var sch = submitTestScheduler(allocator, 4);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+
+    const Hook = struct {
+        var calls: usize = 0;
+        var active: bool = true;
+        var rest: bool = true;
+
+        fn reset() void {
+            calls = 0;
+            active = true;
+            rest = true;
+        }
+
+        fn commit(_: *Scheduler, _: *Slot) void {
+            calls += 1;
+            active = mlx.engine.active;
+            rest = mlx.engine.mlx_at_rest.on.load(.acquire);
+        }
+    };
+
+    // Build MLX-side slot caches BEFORE holding the engine scope so setup itself is in MLX's turn.
+    const slot_term = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
+    const slot_cull = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
+    const slot_fail = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
+    const slot_retry = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
+    sch.pending.clearRetainingCapacity();
+    defer {
+        for ([_]*Slot{ slot_term, slot_cull, slot_fail, slot_retry }) |sl| {
+            closePrefill(sl);
+            sch.complete(sl);
+        }
+        while (sch.cleanup_queue.items.len > 0) {
+            const sl = sch.cleanup_queue.orderedRemove(0);
+            const turn = arch_handle.turnFor(sl.model.handle, sl.model.config);
+            defer turn.end();
+            sl.deinit();
+        }
+    }
+
+    for ([_]*Slot{ slot_term, slot_cull, slot_fail, slot_retry }) |sl| {
+        try prefix_cache_mod.testFillCache(&sl.cache, s, 1, 4);
+        sl.cache.entries[0].shared_view = true;
+    }
+    const sp_retry = try SlotPrefill.of(&sch, slot_retry);
+    slot_term.cancelled.store(true, .release);
+    slot_cull.cancelled.store(true, .release);
+    try sch.decoding.append(allocator, slot_cull);
+
+    const was_enabled = mlx.engine.enabled;
+    defer @import("test_support.zig").restoreEngine(was_enabled);
+    mlx.engine.hold();
+    defer arch_handle.engineHoldEnd();
+    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+
+    // 1. postPrefillTerminalWith: commit callback and releaseNativeState run inside MLX's turn.
+    Hook.reset();
+    const breaks0 = mlx.rest_breaks.load(.monotonic);
+    try testing.expect(postPrefillTerminalWith(&sch, slot_term, Hook.commit));
+    try testing.expectEqual(@as(usize, 1), Hook.calls);
+    try testing.expect(!Hook.active);
+    try testing.expect(!Hook.rest);
+    try testing.expectEqual(breaks0, mlx.rest_breaks.load(.monotonic));
+    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+
+    // 2. cullDecodingWith: commit callback and releaseNativeState run inside MLX's turn.
+    Hook.reset();
+    const breaks1 = mlx.rest_breaks.load(.monotonic);
+    cullDecodingWith(&sch, Hook.commit);
+    try testing.expectEqual(@as(usize, 1), Hook.calls);
+    try testing.expect(!Hook.active);
+    try testing.expect(!Hook.rest);
+    try testing.expectEqual(breaks1, mlx.rest_breaks.load(.monotonic));
+    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+
+    // 3. failPrefill: releaseNativeState frees MLX shared views inside MLX's turn with zero rest_breaks.
+    const breaks2 = mlx.rest_breaks.load(.monotonic);
+    failPrefill(slot_fail, error.OutOfMemory);
+    try testing.expectEqual(breaks2, mlx.rest_breaks.load(.monotonic));
+    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+
+    // 4. QSA-gap retry: cache.truncate / resetTables / resetForRetry run inside MLX's turn with zero rest_breaks.
+    const breaks3 = mlx.rest_breaks.load(.monotonic);
+    retryQsaHistoryGap(slot_retry, sp_retry);
+    try testing.expectEqual(breaks3, mlx.rest_breaks.load(.monotonic));
+    try testing.expect(mlx.engine.active and mlx.engine.mlx_at_rest.on.load(.acquire));
+}
+
+test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_cps.fork on the slot" {
+    try mlx.requireGpu();
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+
+    var cfg = ModelConfig{ .num_hidden_layers = 1 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    model.vision_encoder = null;
+
+    var sch = submitTestScheduler(allocator, 2);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+
+    const slot = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2, 3, 4 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
+    sch.pending.clearRetainingCapacity();
+    defer {
+        closePrefill(slot);
+        sch.complete(slot);
+        while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
+    }
+
+    try prefix_cache_mod.testFillCache(&slot.cache, s, 1, 8);
+    const sp = try SlotPrefill.of(&sch, slot);
+    slot.restored_entry = 42;
+    slot.restored_disk = .{ .id = 7, .rows = 256 };
+    slot.restore_tier = .hot;
+    slot.cached_tokens = 256;
+    slot.prefill_progress.processed.store(256, .monotonic);
+    slot.prefill_progress.cache.store(256, .monotonic);
+    sp.restored = .{ .entry_id = 42, .snapshot_gen = 3, .shared = 256, .disk_id = 7 };
+    slot.ring_cps.fork = try slot.cache.snapshot();
+    slot.ring_cps.armMarks(&slot.cache, &.{ 4, 8 });
+    slot.cache.ring_marks = slot.ring_cps.markSlice();
+
+    retryQsaHistoryGap(slot, sp);
+
+    try testing.expectEqual(@as(u64, 0), slot.restored_entry);
+    try testing.expect(slot.restored_disk == null);
+    try testing.expect(slot.restore_tier == null);
+    try testing.expectEqual(@as(u32, 0), slot.cached_tokens);
+    try testing.expectEqual(@as(u32, 0), slot.prefill_progress.processed.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), slot.prefill_progress.cache.load(.monotonic));
+    try testing.expectEqual(@as(u64, 0), sp.restored.entry_id);
+    try testing.expectEqual(@as(usize, 0), sp.restored.shared);
+    try testing.expect(sp.restored.disk_id == null);
+    try testing.expect(slot.ring_cps.fork == null);
+    try testing.expectEqual(@as(usize, 0), slot.ring_cps.n_marks);
+    try testing.expectEqual(@as(usize, 0), slot.cache.ring_marks.len);
+    try testing.expect(slot.skip_prefix_cache);
+    try testing.expect(sp.qsa_gap_retried);
 }

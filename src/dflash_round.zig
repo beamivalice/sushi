@@ -32,13 +32,13 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     const dflash_gen_before = self.generated_ids.items.len;
     self.dflash_round_width = 0;
     const dflash_rounds_before: u64 = self.dflash_attempted;
+    var round_accepted: u32 = 0;
+    var round_committed = false;
     defer {
         const ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
         const emitted = self.generated_ids.items.len - dflash_gen_before;
         const post_warmup = dflash_rounds_before >= dflash_policy.DFLASH_GATE_WARMUP;
-        const wall = if (post_warmup) self.mtpRegimeWallMs(ms) else ms;
-        self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0, false);
-        if (self.dflash_round_width > 0) self.dflash_wall_ms += wall;
+        recordDflashRound(self, ms, emitted, round_accepted, post_warmup, round_committed);
     }
     if (self.done) return null;
     std.debug.assert(self.dflash != null);
@@ -405,7 +405,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
 
     const tokens = try commitAcceptedBlock(self, allocator, t1, drafts[0..accepted], next_pending);
     allocator.free(drafts);
-    checkRuntimeGate(self);
+    round_accepted = accepted;
+    round_committed = true;
 
     if (tracing) {
         traceRoundEnd(self, accepted);
@@ -423,6 +424,26 @@ fn adaptiveRows(self: *const Generator) bool {
     return drafter.dflashAdaptiveRows(self.xfm) and self.dflash_block_size > dflash_mod.minRows();
 }
 
+pub fn recordDflashRound(
+    self: *Generator,
+    raw_ms: f32,
+    emitted: usize,
+    accepted: u32,
+    post_warmup: bool,
+    round_committed: bool,
+) void {
+    const epoch_moved = self.epoch_moved;
+    self.epoch_moved = false;
+    const wall = if (post_warmup) self.mtpRegimeWallMs(raw_ms) else raw_ms;
+    self.specObserveRound(self.dflash_round_width, wall, @floatFromInt(emitted), post_warmup and emitted > 0 and !epoch_moved, false);
+    if (round_committed and self.dflash_round_width > 0 and !epoch_moved) {
+        self.dflash_wall_ms += wall;
+        self.dflash_gate_window.clean_attempted += 1;
+        self.dflash_gate_window.clean_accepted += accepted;
+        checkRuntimeGate(self);
+    }
+}
+
 /// DFlash runtime economics gate. Sticky within the request: once a
 /// `DFLASH_GATE_WARMUP`-round sample proves the block-parallel path yields
 /// less than its width-normalized request-class threshold, subsequent
@@ -431,10 +452,12 @@ fn adaptiveRows(self: *const Generator) bool {
 fn checkRuntimeGate(self: *Generator) void {
     if (self.spec_disabled_runtime) return;
     const serial = dflash_policy.dflashSerialPrice(&self.xfm.spec.round_cost, self.xfm.spec.round_cost.bucketOf(self.mtpKvLen()));
-    if (!self.dflash_gate_window.shouldDisable(self.dflash_attempted, self.dflash_accepted_tokens, self.dflash_wall_ms, self.dflashMeanRows(), serial)) return;
+    const clean_attempted = self.dflash_gate_window.clean_attempted;
+    const clean_accepted = self.dflash_gate_window.clean_accepted;
+    if (!self.dflash_gate_window.shouldDisable(clean_attempted, clean_accepted, self.dflash_wall_ms, self.dflashMeanRows(), serial)) return;
     const w = self.dflash_gate_window;
-    const rounds = self.dflash_attempted - w.attempted;
-    const accepted = self.dflash_accepted_tokens - w.accepted;
+    const rounds = clean_attempted - w.attempted;
+    const accepted = clean_accepted - w.accepted;
     log.info(
         "  dflash=disabled (runtime yield {d:.2} accepted/round, {d:.2} ms/token against {d:.2} serial, over {d} rounds after the warmup)\n",
         .{ @as(f32, @floatFromInt(accepted)) / @as(f32, @floatFromInt(rounds)), (self.dflash_wall_ms - w.wall_ms) / @as(f64, @floatFromInt(rounds + accepted)), serial orelse 0.0, rounds },
@@ -580,6 +603,9 @@ test "dflash commit cuts accepted drafts before EOS and leaves EOS pending" {
     gen.dflash_block_size = 4;
     gen.dflash_attempted = 0;
     gen.dflash_wall_ms = 0;
+    gen.dflash_gate_window = .{};
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
     gen.spec_round_prev_width = null;
     gen.spec_round_prev_width2 = null;
 
@@ -590,4 +616,76 @@ test "dflash commit cuts accepted drafts before EOS and leaves EOS pending" {
     try testing.expectEqual(@as(u32, 0), gen.dflash_round_width);
     try testing.expectEqual(@as(f64, 0), gen.dflash_wall_ms);
     try testing.expectEqual(@as(?u32, 0), gen.spec_round_prev_width);
+}
+
+test "epoch-move suppression: dflash_round excludes epoch_moved rounds from dflash_wall_ms and runtime gate" {
+    const round_cost = @import("round_cost.zig");
+    var xfm = @import("test_support.zig").testTrunk("");
+    xfm.spec = .{ .round_cost = .{ .layout = .long } };
+    for (0..round_cost.MIN_SAMPLES) |_| _ = xfm.spec.round_cost.observe(0, 512, 10.0, 1.0, true, false);
+
+    var cache = try trunk.KVCache.init(testing.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 512;
+
+    var prompt_ids: [512]u32 = @splat(1);
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.prompt_ids_owned = &prompt_ids;
+    gen.generated_ids = .empty;
+    gen.timer = io_util.Stopwatch.init(testing.io);
+    gen.dflash_ctx = null;
+    gen.spec_disabled_runtime = false;
+    gen.dflash_block_size = 4;
+    gen.dflash_round_width = 3;
+    gen.dflash_attempted = 0;
+    gen.dflash_accepted_tokens = 0;
+    gen.dflash_drafts_verified = 0;
+    gen.dflash_wall_ms = 0;
+    gen.dflash_gate_window = .{};
+    gen.spec_cost_solo = true;
+    gen.work_epoch = 1;
+    gen.epoch_moved = false;
+    gen.mtp_regime_clock = .{};
+    gen.mtp_serial_clock = .{};
+    gen.mtp_serial_warm = 0;
+    gen.spec_round_prev_width = 3;
+    gen.spec_round_prev_width2 = 3;
+
+    // Warmup + (DFLASH_GATE_WARMUP - 1) clean winning rounds: 15 ms / 3 tokens = 5 ms/tok vs 10 ms/tok serial.
+    const w = dflash_policy.DFLASH_GATE_WARMUP;
+    for (0..(2 * w - 1)) |i| {
+        gen.dflash_attempted += 1;
+        gen.dflash_accepted_tokens += 2;
+        gen.dflash_drafts_verified += 3;
+        gen.dflash_round_width = 3;
+        gen.mtp_regime_clock.stop();
+        recordDflashRound(&gen, 15.0, 3, 2, i >= w, true);
+        try testing.expect(!gen.spec_disabled_runtime);
+    }
+    const wall_before = gen.dflash_wall_ms;
+
+    // Next round follows an epoch move (async prefill GPU tail) with a 500 ms wall:
+    // must neither add to dflash_wall_ms nor trip sticky stopDflash().
+    gen.enterEpoch(2);
+    gen.dflash_attempted += 1;
+    gen.dflash_accepted_tokens += 2;
+    gen.dflash_drafts_verified += 3;
+    gen.dflash_round_width = 3;
+    recordDflashRound(&gen, 500.0, 3, 2, true, true);
+    try testing.expectEqual(wall_before, gen.dflash_wall_ms);
+    try testing.expect(!gen.spec_disabled_runtime);
+    try testing.expect(!gen.epoch_moved);
+
+    // Next clean round in epoch 2 resumes accounting and keeps DFlash enabled on a winning 15 ms round.
+    gen.enterEpoch(2);
+    gen.dflash_attempted += 1;
+    gen.dflash_accepted_tokens += 2;
+    gen.dflash_drafts_verified += 3;
+    gen.dflash_round_width = 3;
+    gen.mtp_regime_clock.stop();
+    recordDflashRound(&gen, 15.0, 3, 2, true, true);
+    try testing.expectApproxEqAbs(wall_before + 15.0, gen.dflash_wall_ms, 1e-3);
+    try testing.expect(!gen.spec_disabled_runtime);
 }

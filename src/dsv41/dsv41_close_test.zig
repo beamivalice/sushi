@@ -551,7 +551,7 @@ test "dsv41 ledger: restoreEnd resets a taken deep seat on lookup miss and trims
         const turn = arch_handle.turnFor(ld.h, &ld.config);
         defer turn.end();
         const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
-        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, null, @intFromPtr(slot_c), false);
+        const lookup = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, slot_c.vision_key, slot_c.media_start, slot_c.media_chain, null, null, @intFromPtr(slot_c), false, &.{});
         arch_sched.restoreEnd(slot_c, xfm);
 
         try testing.expectEqual(point1, lookup.matched);

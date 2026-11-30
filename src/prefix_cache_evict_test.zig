@@ -1641,8 +1641,8 @@ test "restore by move ON DEMAND: a share that does not fit is taken over, off SS
     var moe_off: usize = 0;
     const partial = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, 0, null, null, null, 7);
     try testing.expectEqual(@as(usize, 500), partial.matched);
-    try testing.expect(!hc.checkoutRestored(7, false));
-    try testing.expect(hc.checkoutRestored(7, true));
+    try testing.expect(!hc.checkoutRestored(7, false, &.{}));
+    try testing.expect(hc.checkoutRestored(7, true, &.{}));
     // Refused before it wrote: the entry comes back whole.
     hc.releaseCheckout(7, "prefill refused");
     try testing.expectEqual(@as(usize, 600), hc.entries.items[0].tokens.len);
@@ -1651,9 +1651,9 @@ test "restore by move ON DEMAND: a share that does not fit is taken over, off SS
     const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 7);
     try testing.expectEqual(@as(usize, 600), res.matched);
     try testing.expect(!res.checked_out);
-    try testing.expect(hc.checkoutRestored(7, false));
+    try testing.expect(hc.checkoutRestored(7, false, &.{}));
     try testing.expectEqual(@as(usize, 7), hc.entries.items[0].checkout.?.slot);
-    try testing.expect(!hc.checkoutRestored(7, true));
+    try testing.expect(!hc.checkoutRestored(7, true, &.{}));
 
     hc.releaseCheckout(7, "prefill refused");
     try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
@@ -1680,7 +1680,7 @@ test "restore by move: a prompt that is exactly the entry, a full reuse, is take
         const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &tokens, false, 0, null, null, null, 7);
         try testing.expectEqual(@as(usize, 599), res.matched);
         try testing.expectEqual(ssd_first, res.checked_out);
-        if (!ssd_first) try testing.expect(hc.checkoutRestored(7, false));
+        if (!ssd_first) try testing.expect(hc.checkoutRestored(7, false, &.{}));
         try testing.expect(hc.entries.items[0].checkout.?.kind == .whole);
         hc.releaseCheckout(7, "prefill refused");
         try testing.expect(hc.entries.items[0].checkout == null);
@@ -1707,7 +1707,7 @@ test "restore by move: a partial take refused before it donates leaves no cut, s
     defer slot.deinit();
     var moe_off: usize = 0;
     _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &diverged, false, 0, null, null, null, 7);
-    try testing.expect(hc.checkoutRestored(7, true));
+    try testing.expect(hc.checkoutRestored(7, true, &.{}));
     hc.releaseCheckout(7, "prefill refused");
 
     hc.ssd_first = true;
@@ -1850,7 +1850,7 @@ test "restore by move ON DEMAND: a partial share taken over keeps the shared pre
     const res = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
     try testing.expectEqual(@as(usize, 500), res.matched);
     try testing.expect(!res.checked_out);
-    try testing.expect(hc.checkoutRestored(42, true));
+    try testing.expect(hc.checkoutRestored(42, true, &.{}));
     hc.donateCheckout(42);
     // What the entry held past the shared prefix is another text: only the shared prefix is kept.
     try testing.expectEqual(@as(usize, 500), hc.entries.items[0].tokens.len);
@@ -1895,7 +1895,7 @@ test "restore by move: a donation frees the record's MTP history, which nothing 
     defer slot.deinit();
     var moe_off: usize = 0;
     _ = try hc.lookupAndRestoreForSlot(&slot, &moe_off, null, s, &prompt, false, 0, null, null, null, 42);
-    try testing.expect(hc.checkoutRestored(42, true));
+    try testing.expect(hc.checkoutRestored(42, true, &.{}));
     hc.donateCheckout(42);
     const e = &hc.entries.items[0];
     try testing.expect(e.mtp == null);
@@ -2686,9 +2686,11 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
     try testing.expectEqual(@as(usize, 1), hc.entryCount());
     try testing.expectEqual(id_a, hc.entries.items[0].id);
 
-    // Prefiller 1's checkoutRestored must still locate A by entry_id despite the bumped last_used.
+    // Prefiller 1's checkoutRestored must still locate A by entry_id despite the bumped last_used
+    // (declining while a sibling still shares A, and succeeding once live_shared_ids no longer holds A).
     hc.setLastRestored(saved1);
-    try testing.expect(hc.checkoutRestored(0x101, false));
+    try testing.expect(!hc.checkoutRestored(0x101, false, &.{id_a}));
+    try testing.expect(hc.checkoutRestored(0x101, false, &.{}));
     hc.releaseCheckout(0x101, "test");
 
     // Prefiller 1's dropLastRestored must still locate and drop A by entry_id despite the bumped last_used.
@@ -2721,4 +2723,100 @@ test "interleaved prefills: a second restore bumping last_used does not break ev
         try testing.expect(e.id != id_c2);
         try testing.expect(e.id == id_a2 or e.id == id_b2);
     }
+}
+
+test "interleaved prefills: dropLastRestored skips an entry checked out by another slot" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    pc.restore_move_override = true;
+    defer pc.restore_move_override = null;
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    var toks: [600]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    try testCheckoutCache(&hc, s, &toks, 1024);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    const id_e = hc.entries.items[0].id;
+
+    // Slot A restores E (shared view) and saves its Restored record.
+    var slot_a = try KVCache.init(testing.allocator, 1);
+    defer slot_a.deinit();
+    var off_a: usize = 0;
+    const hit_a = try hc.lookupAndRestore(&slot_a, &off_a, null, s, &toks, false, 0, null, null);
+    try testing.expect(hit_a.matched > 0);
+    const saved_a = hc.lastRestored();
+
+    // Slot B checks out E (declined while Slot A is listed as sharing, succeeds once A is gone).
+    try testing.expect(!hc.checkoutRestored(0xB00B, false, &.{id_e}));
+    try testing.expect(hc.checkoutRestored(0xB00B, false, &.{}));
+    try testing.expect(hc.entries.items[0].checkout != null);
+    defer hc.releaseCheckout(0xB00B, "test");
+
+    // Slot A hits QsaHistoryGap, restores its own Restored record, and calls dropLastRestored().
+    // E is checked out by Slot B and MUST NOT be evicted.
+    hc.setLastRestored(saved_a);
+    try testing.expect(!hc.dropLastRestored());
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(id_e, hc.entries.items[0].id);
+    try testing.expect(hc.entries.items[0].checkout != null);
+}
+
+test "interleaved prefills: replacing or trimming an entry invalidates stale Restored checkout and drop" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    pc.restore_move_override = true;
+    defer pc.restore_move_override = null;
+
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    var toks: [600]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 21);
+    var longer: [700]u32 = undefined;
+    for (&longer, 0..) |*t, i| t.* = @intCast(i + 21);
+
+    try testCheckoutCache(&hc, s, &toks, 1024);
+    const id_e = hc.entries.items[0].id;
+
+    // Slot A restores E and saves its Restored record (e.g. before yielding into media encode).
+    var slot_a = try KVCache.init(testing.allocator, 1);
+    defer slot_a.deinit();
+    var off_a: usize = 0;
+    const hit_a = try hc.lookupAndRestore(&slot_a, &off_a, null, s, &toks, false, 0, null, null);
+    try testing.expect(hit_a.matched > 0);
+    const saved_a = hc.lastRestored();
+
+    // Slot B extends E in place (same id, brand new 700-token snapshot).
+    var slot_b = try KVCache.init(testing.allocator, 1);
+    defer slot_b.deinit();
+    try testFillCache(&slot_b, s, 1, longer.len);
+    for (slot_b.entries) |*e| {
+        if (e.keys.array.ctx != null) _ = mlx.mlx_array_eval(e.keys.array);
+        if (e.values.array.ctx != null) _ = mlx.mlx_array_eval(e.values.array);
+    }
+    _ = try hc.commit(&slot_b, &longer, false);
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(id_e, hc.entries.items[0].id);
+
+    // Slot A resumes with its stale saved_a: must NOT check out or drop Slot B's newer snapshot!
+    hc.setLastRestored(saved_a);
+    try testing.expect(!hc.checkoutRestored(0xA11A, true, &.{}));
+    hc.setLastRestored(saved_a);
+    try testing.expect(!hc.dropLastRestored());
+    try testing.expectEqual(@as(usize, 1), hc.entryCount());
+    try testing.expectEqual(@as(usize, longer.len), hc.entries.items[0].tokens.len);
+
+    // Same for trimVictim: restoring before trimVictim and resuming after must not check out the trimmed copy.
+    var slot_c = try KVCache.init(testing.allocator, 1);
+    defer slot_c.deinit();
+    var off_c: usize = 0;
+    const hit_c = try hc.lookupAndRestore(&slot_c, &off_c, null, s, &longer, false, 0, null, null);
+    try testing.expect(hit_c.matched > 0);
+    const saved_c = hc.lastRestored();
+    const row_b = HotPrefixCache.snapshotRowBytes(&hc.entries.items[0].snapshot);
+    try testing.expect(hc.trimVictim(0, "test", row_b * 100) == null);
+    hc.setLastRestored(saved_c);
+    try testing.expect(!hc.checkoutRestored(0xC11C, true, &.{}));
 }

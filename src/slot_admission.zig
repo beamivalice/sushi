@@ -210,6 +210,19 @@ pub fn liveFor(sch: *Scheduler, model: usize) ModelLive {
     return live;
 }
 
+/// True when `s` still holds refcount-shared buffers from `s.restored_entry` (not yet COW'd by a
+/// first write, truncated, or released): another slot checking out that entry cannot donate in place.
+pub fn sharesRestoredEntry(s: *const Slot) bool {
+    if (s.restored_entry == 0) return false;
+    if (s.cache.hasSharedView()) return true;
+    // GLM restores `Entry.rows` into `slot.request` rather than `slot.cache`; before the first
+    // prefill token appends and COWs the rows, the request still shares the entry's buffers.
+    if (s.request) |*r| {
+        if (r.residentBytes() > 0 and s.prefill_computed == 0 and s.legacy_gen == null) return true;
+    }
+    return false;
+}
+
 /// True when any live slot of `model` restored from `entry_id` (shared buffers or a checkout), so the token pool
 /// counts it once inside that slot's reservation and no eviction may take it.
 pub fn hasLiveEntryId(sch: *Scheduler, model: usize, entry_id: u64) bool {
@@ -260,6 +273,15 @@ pub const EntryIdSet = struct {
     pub fn addLiveExcluding(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: ?*const Slot) !void {
         for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
             if (s == exclude or @intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
+            try self.add(a, s.restored_entry);
+        };
+    }
+
+    /// Entry ids whose buffers another slot of `model` (excluding `exclude`) still shares across
+    /// `decoding`, `prefilling`, and `cleanup_queue` (even if finished/errored while awaiting `deinit`).
+    pub fn addLiveShared(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: *const Slot) !void {
+        for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
+            if (s == exclude or @intFromPtr(s.model) != model or !sharesRestoredEntry(s)) continue;
             try self.add(a, s.restored_entry);
         };
     }

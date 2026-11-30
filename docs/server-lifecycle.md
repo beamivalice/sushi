@@ -393,8 +393,10 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   drafting GLM slot joins as a plain row when its model has company ([glm5-arch](glm5-arch.md#concurrency)).
 - **Beside a Cooler model each side's slots are a decode tick of their own** (`arch_handle.perSide`): the slots of
   models on MLX run first inside a turn of MLX's, then the Cooler's inside a turn of the engine's, each in their
-  order; with no Cooler model loaded the tick is one, as before. Slot cleanup, an orphaned image array's free and the
-  GPU warm tick take the turn of the model they serve ([engine-own-forward](engine-own-forward.md#the-seam)).
+  order; with no Cooler model loaded the tick is one, as before. Slot cleanup, an orphaned image array's free, the
+  GPU warm tick, prefill failure/QSA-gap retry (`failPrefill`, `retryQsaHistoryGap`), terminal commits/culls
+  (`postPrefillTerminalWith`, `cullDecodingWith`), and `releaseRequestState` all take the turn of the model they serve
+  (`arch_handle.turnFor`, stack-reentrant) so MLX/Cooler ops never run outside their side's turn ([engine-own-forward](engine-own-forward.md#the-seam)).
 <a id="the-loop"></a>
 - **The inference loop is flat: cleanup, admit, then one unit of work** (`scheduler.loopUnit`), and nothing it calls
   calls back into it. A unit is a tick of the streams decoding, or one unit of one request's prefill
@@ -437,7 +439,9 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
     until their time reaches `unit*S/(1-S)` or none is left. Values above 0.9 clamp; negative values and NaN refuse.
     A unit may leave GPU work in flight, which the first tick after it waits out: the part of that tick past two clean
     ticks is counted as the unit's, in the budget and in the two requests' `prefill_ns`/`decode_ns`, so the loop
-    synchronizes nothing to split them. `SUSHI_PREFILL_INTERLEAVE=0` runs a prefill that started to its end
+    synchronizes nothing to split them. When a cancelled sibling prefiller preempts owed decode ticks, `loop.paid_for`
+    is preserved alongside `loop.share` (and cleared only when `paid_for` itself cancels, a unit finishes `.done`, or no
+    prefillers remain) so the next decode tick still attributes the active prefiller's async GPU tail. `SUSHI_PREFILL_INTERLEAVE=0` runs a prefill that started to its end
     before another, at its own width, with one tick of the streams after each (the cleanup and the admission still
     run between its units).
   - **The interleave width is fixed at load** (`ModelConfig.interleave_prefill_chunk`, `bills.fixInterleaveChunk`): a

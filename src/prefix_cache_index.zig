@@ -383,7 +383,7 @@ pub fn lookupAndRestoreWithMedia(
     skip: bool,
 ) !LookupResult {
     const rec: Recurrent = if (target_ssm_entries) |e| .{ .ssm = e } else .none;
-    return self.lookupImpl(target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip);
+    return self.lookupImpl(target_cache, target_moe_seq_offset, rec, s, prompt_ids, has_tools, vision_key, media_start, media_chain, dflash_target, mtp_target, slot_id, skip, &.{});
 }
 
 /// An unreadable or corrupt file fails the same way on every later lookup, so its entry dies;
@@ -422,9 +422,13 @@ pub fn lookupImpl(
     /// `releaseCheckout` on every path that ends the slot).
     slot_id: ?usize,
     skip: bool,
+    /// Entry ids whose buffers another live sibling slot still shares (`shared_view` / pre-append);
+    /// up-front checkout declines for any id in this set so donation never loses sole ownership.
+    live_shared_ids: []const u64,
 ) !LookupResult {
     const s = self.arrays_on orelse caller_stream;
     self.last_restored_entry_id = 0;
+    self.last_restored_snapshot_gen = 0;
     self.last_restored_disk_id = null;
     self.last_restored_held = false;
     self.last_restored_live = false;
@@ -666,6 +670,7 @@ pub fn lookupImpl(
         if (highestCoveringCheckpoint(cps, restore_cap) == null and highestCheckpointAtOrBelow(cps, restore_cap) != null) {
             // Record the broken entry's identity so `dropQsaGapEntry` can locate and evict it before cold retry.
             self.last_restored_entry_id = e.id;
+            self.last_restored_snapshot_gen = e.snapshot_gen;
             target_cache.truncate(0, s) catch {};
             rec.reset();
             target_moe_seq_offset.* = 0;
@@ -676,6 +681,7 @@ pub fn lookupImpl(
     e.last_used = self.bumpCounter();
     // Identity of the entry this request runs on: evicting it frees nothing (shared buffers).
     self.last_restored_entry_id = e.id;
+    self.last_restored_snapshot_gen = e.snapshot_gen;
     self.last_restored_shared = m.shared;
 
     // The sole caller reads an error as "no match" and cold-prefills the whole prompt, so a
@@ -685,6 +691,7 @@ pub fn lookupImpl(
         rec.reset();
         target_moe_seq_offset.* = 0;
         self.last_restored_entry_id = 0;
+        self.last_restored_snapshot_gen = 0;
         e.last_used = used_before_restore;
     }
     try target_cache.restore(&e.snapshot);
@@ -762,6 +769,7 @@ pub fn lookupImpl(
         // clamp needs the entry live) and would otherwise shield a fully reclaimable entry from
         // the admission pass. Promoted, the entry would make a usable one the next eviction victim.
         self.last_restored_entry_id = 0;
+        self.last_restored_snapshot_gen = 0;
         e.last_used = used_before_restore;
         log.info("  [hot-cache] hybrid miss (no checkpoint ≤ {d} of {d}); cold prefill\n", .{ m.shared, prompt_ids.len });
         return .{ .matched = 0, .full_match = false };
@@ -791,6 +799,7 @@ pub fn lookupImpl(
         rec.reset();
         target_moe_seq_offset.* = 0;
         self.last_restored_entry_id = 0;
+        self.last_restored_snapshot_gen = 0;
         // Nothing was restored: promoted, this entry made a usable one the next eviction victim.
         e.last_used = used_before_restore;
         return .{ .matched = 0, .full_match = false };
@@ -814,7 +823,7 @@ pub fn lookupImpl(
         .mtp_base = restoreMtp(e, mtp_target, matched, s),
         .entry_id = e.id,
     };
-    res.checked_out = self.checkoutIfEligible(m.idx, m.shared, slot_id);
+    res.checked_out = self.checkoutIfEligible(m.idx, m.shared, slot_id, live_shared_ids);
     dump.pos = res.matched;
     dump.mtp_base = res.mtp_base;
     dump.entry_idx = m.idx + 1;

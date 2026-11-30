@@ -3070,7 +3070,10 @@ pub const Generator = struct {
             log.warn("[prefix] thought restore point at {d} not taken: {s}\n", .{ pos, @errorName(err) });
             return;
         };
-        if (self.mtp_cache != null) arch_state.markHeadCheckpoint(self.xfm, pos -| self.mtp_position_base) catch {};
+        if (self.mtp_cache) |*mc| {
+            mc.activate();
+            arch_state.markHeadCheckpoint(self.xfm, pos -| self.mtp_position_base) catch {};
+        }
         self.ssm_checkpoints.append(a, cp) catch {
             cp.deinit(a);
             return;

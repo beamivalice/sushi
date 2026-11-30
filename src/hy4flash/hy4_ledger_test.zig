@@ -582,7 +582,7 @@ test "hy4 ledger: cold miss on a taken larger LRU seat resets the evicted state 
         // Stale reach from evicted seat A must already be cleared/clamped before lookup runs restoreBegin.
         try testing.expect(r_c.reach < big_reach);
         const hc = &sv.entry.prefix_cache.?;
-        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false);
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{});
         try testing.expect(res.matched >= @import("../kv_disk_cache.zig").MIN_PERSIST_TOKENS);
         // restoreBegin must NOT have re-reserved the evicted seat's 2648-token reach.
         try testing.expect(r_c.reach < big_reach);
@@ -670,7 +670,7 @@ test "hy4 ledger: a pool fault inside trimSeat and restoreEnd clears any latched
         try testing.expect(fired_target);
         try testing.expect(!mlx.errorPending());
         const hc = &sv.entry.prefix_cache.?;
-        const res = try hc.lookupImpl(&slot.cache, &slot.moe_seq_offset, target.rec, xfm.s, slot.full_prompt, slot.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot), false);
+        const res = try hc.lookupImpl(&slot.cache, &slot.moe_seq_offset, target.rec, xfm.s, slot.full_prompt, slot.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot), false, &.{});
         try testing.expect(res.matched > 0 and slot.cache.step == res.matched);
         const r = slot.request.?.as(.hy4flash).?;
         try testing.expect(hy4_prefix.requestHeldBytes(r) > slot.ledger.?.state());
