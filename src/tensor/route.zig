@@ -184,6 +184,10 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
         core.dry_makes = false;
         left = true;
     }
+    if (core.isSuspended()) {
+        w.writeAll(" an execution left suspended;") catch {};
+        left = true;
+    }
     if (core.takeLateUnallowed()) |late| {
         w.print(" {d} pipeline(s) compiled after the seal, the first {s} (a warm that misses it, or `allowLatePipelines`);", .{ late.count, late.first() }) catch {};
         left = true;
@@ -739,6 +743,14 @@ pub fn refusedBudget() @TypeOf(core.refused_budget) {
 pub const mappedTotal = core.mappedTotal;
 pub const aliasedMappedTotal = core.aliasedMappedTotal;
 pub const arenaTotal = core.arenaTotal;
+pub const wideArenaTotal = core.wideArenaTotal;
+pub const narrowArenaTotal = core.narrowArenaTotal;
+pub const hasOpenPass = core.hasOpenPass;
+pub const isSuspended = core.isSuspended;
+pub const canSuspendExecution = core.canSuspendExecution;
+pub const SavedExecution = core.SavedExecution;
+pub const suspendExecution = core.suspendExecution;
+pub const resumeExecution = core.resumeExecution;
 pub const touch = core.touch;
 pub const touchSync = core.touchSync;
 

@@ -496,12 +496,16 @@ pub fn dropGemmInputs(side: u1) void {
     ring.next = 0;
 }
 
+const GemmScopeList = std.ArrayList(struct { key: GemmKey, inputs: GemmInputs });
+
 /// A wide forward's GEMM inputs (D97), from `GemmScope.begin` to its `end`: made by the forward and found by it alone,
 /// so its dry probe records the builds its execution makes, and freed at its end, so no process-wide entry holds the
 /// bytes of the region that made them. One scope at a time.
-var gemm_scope: ?std.ArrayList(struct { key: GemmKey, inputs: GemmInputs }) = null;
+var gemm_scope: ?GemmScopeList = null;
 
 pub const GemmScope = struct {
+    pub const Saved = ?GemmScopeList;
+
     pub fn begin() error{GemmScopeOpen}!GemmScope {
         if (gemm_scope != null) return error.GemmScopeOpen;
         gemm_scope = .empty;
@@ -515,6 +519,19 @@ pub const GemmScope = struct {
         };
         list.deinit(std.heap.page_allocator);
         gemm_scope = null;
+    }
+
+    /// Detaches any open scope while a forward is suspended so a hosted execution can open its own scope cleanly.
+    pub fn suspendScope() Saved {
+        const saved = gemm_scope;
+        gemm_scope = null;
+        return saved;
+    }
+
+    /// Restores the suspended forward's scope once the hosted execution has ended.
+    pub fn resumeScope(saved: Saved) void {
+        std.debug.assert(gemm_scope == null);
+        gemm_scope = saved;
     }
 };
 

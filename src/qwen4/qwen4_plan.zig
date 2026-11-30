@@ -377,6 +377,10 @@ pub const Plans = struct {
         return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
     }
 
+    pub fn billedArenaBytesWith(p: *const Plans, wide_need: plan.region.Need) u64 {
+        return p.host.billedArenaBytes(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
+    }
+
     pub fn acquireAliasLease(p: *const Plans) !void {
         try p.host.acquireAliasLease();
     }
