@@ -79,6 +79,9 @@ bad_cut = [s for s in no_cut if any(k == "SUSHI_TEST_FIXTURE_CUT" for k, _ in pl
 if bad_cut:
     print(f"  FAIL: non-cut steps still carry SUSHI_TEST_FIXTURE_CUT: {bad_cut}")
     sys.exit(1)
+if plan["cooler-load"]["binary"] != "tests/test-cooler" or plan["cooler-held-requests"]["binary"] != "tests/test-cooler-requests":
+    print(f"  FAIL: expected cooler split across test-cooler and test-cooler-requests, got {plan['cooler-load']['binary']} / {plan['cooler-held-requests']['binary']}")
+    sys.exit(1)
 PY
 
 for args in \
@@ -86,6 +89,8 @@ for args in \
   "-Dmodel=hy4flash -Dtest-step=test-hy4" \
   "-Dtest-step=test-kernels" \
   "-Dmodel=exl3 -Dtest-step=test-exl3-experts" \
+  "-Dtest-step=test-cooler" \
+  "-Dtest-step=test-cooler-requests" \
   "-Dtest-step=cooler-requests-fault" \
   "-Dtest-step=cooler-load-fault"; do
   # shellcheck disable=SC2086
