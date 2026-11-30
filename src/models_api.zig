@@ -755,6 +755,12 @@ fn resolvedTotalSlots(config: ?*const model_mod.ModelConfig) u32 {
     return @max(server_state.max_concurrent_flag orelse server_state.maxConcurrentFile() orelse server_state.max_concurrent, 1);
 }
 
+const ProcessMemory = struct {
+    active: usize = 0,
+    peak: usize = 0,
+    metal: u64 = 0,
+};
+
 fn renderPropsBody(
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
@@ -766,13 +772,14 @@ fn renderPropsBody(
     cache_mem: usize,
     /// KV of the hot prefix caches + live slots.
     kv_cache_mem: u64,
+    process: ProcessMemory,
     /// Leading-comma JSON fragments spliced before the `memory` object's close (`ledger`).
     memory_json: []const u8,
     /// Leading-comma JSON fragments spliced before the root close (the
     /// qwen4 n-gram warm object, ...). Concatenated by the handler.
     extra_json: []const u8,
 ) ![]u8 {
-    const memory = try renderMemoryObject(allocator, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, kv_cache_mem, memory_json);
+    const memory = try renderMemoryObject(allocator, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, kv_cache_mem, process, memory_json);
     defer allocator.free(memory);
     return std.fmt.allocPrint(allocator,
         \\{{"default_generation_settings":{{"model":{f},"n_ctx":{s}}},"total_slots":{d},"model_info":{{"vocab_size":{d},"hidden_size":{d},"num_hidden_layers":{d},"num_attention_heads":{d},"num_key_value_heads":{d},"head_dim":{d},"quantization_bits":{d},"quantization_group_size":{d},"max_position_embeddings":{d}}},"memory":{s}{s}}}
@@ -794,6 +801,8 @@ fn renderPropsBody(
 /// (`metrics.getAvailableMemBytes`), so the tray's "Free RAM" line can never drift from the number that gates a load.
 /// `cache_bytes` is the allocator's reclaimable pool: memory the process HOLDS but is not using, a third axis beside
 /// `active_bytes` (the allocators' footprint) and the process's resident size.
+/// `process_*_bytes` are always process-wide readings across all loaded models, even when `active_bytes`/`peak_bytes`
+/// reflect a single model's static ledger.
 fn renderMemoryObject(
     allocator: std.mem.Allocator,
     active_mem: usize,
@@ -802,12 +811,13 @@ fn renderMemoryObject(
     safe_ctx: u32,
     cache_mem: usize,
     kv_cache_mem: u64,
+    process: ProcessMemory,
     /// Leading-comma JSON fragments spliced before the object's close (`ledger`).
     memory_json: []const u8,
 ) ![]u8 {
     return std.fmt.allocPrint(allocator,
-        \\{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"total_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"kv_cache_bytes":{d},"owned_bytes":{d}{s}}}
-    , .{ active_mem, peak_mem, available_mem, metrics.getTotalMemBytes(), safe_ctx, cache_mem, kv_cache_mem, model_mod.ownedBytesTotal(), memory_json });
+        \\{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"total_bytes":{d},"max_safe_context":{d},"cache_bytes":{d},"kv_cache_bytes":{d},"owned_bytes":{d},"process_active_bytes":{d},"process_peak_bytes":{d},"process_metal_bytes":{d}{s}}}
+    , .{ active_mem, peak_mem, available_mem, metrics.getTotalMemBytes(), safe_ctx, cache_mem, kv_cache_mem, model_mod.ownedBytesTotal(), process.active, process.peak, process.metal, memory_json });
 }
 
 /// KV of the hot prefix caches and the live slots; 0 before a scheduler exists.
@@ -1009,8 +1019,13 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const cache_mem = gpu_mem.cacheBytes();
     const memory = try memoryLedger(allocator, config);
     defer allocator.free(memory.json);
-    const active_mem = memory.active orelse gpu_mem.activeBytes();
-    const peak_mem = memory.peak orelse gpu_mem.peakBytes();
+    const process: ProcessMemory = .{
+        .active = gpu_mem.activeBytes(),
+        .peak = gpu_mem.peakBytes(),
+        .metal = gpu_mem.metalAllocated().metal,
+    };
+    const active_mem = memory.active orelse process.active;
+    const peak_mem = memory.peak orelse process.peak;
 
     // Free system RAM — same calc as the model-load pre-flight, so the app's
     // "Free RAM" line stays in lockstep with what gates a load.
@@ -1039,7 +1054,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"pack_revision\":{s}", .{ ngram_json, batching_json, settings_json, update_json, fallbacks_json, revision_json });
     defer allocator.free(extra_json);
 
-    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), memory.json, extra_json);
+    const body = try renderPropsBody(allocator, config, ctx_str, active_mem, peak_mem, available_mem, safe_ctx, cache_mem, processKvCacheBytes(), process, memory.json, extra_json);
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -1077,12 +1092,16 @@ test "a load on the ledger's /props shows each line, the budget and what is comm
     defer testing.allocator.free(after.json);
     try testing.expectEqual(@as(?u64, 8156), after.active);
     try testing.expectEqual(@as(?u64, 9656), after.peak);
-    const body = try renderPropsBody(testing.allocator, &config, "4096", memory.active.?, 0, 0, 0, 0, 0, memory.json, "");
+    const body = try renderPropsBody(testing.allocator, &config, "4096", memory.active.?, after.peak.?, 0, 0, 0, 0, .{ .active = 99_000, .peak = 120_000, .metal = 105_000 }, memory.json, "");
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const mem = parsed.value.object.get("memory").?.object;
     try testing.expectEqual(@as(i64, 8156), mem.get("active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 9656), mem.get("peak_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 99_000), mem.get("process_active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 120_000), mem.get("process_peak_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 105_000), mem.get("process_metal_bytes").?.integer);
     const led = mem.get("ledger").?.object;
     try testing.expectEqual(@as(i64, 10_000), led.get("budget").?.integer);
     try testing.expectEqual(@as(i64, 8156), led.get("committed").?.integer);
@@ -1104,7 +1123,7 @@ test "/props total_slots is the rows the load serves at once" {
     var config = model_mod.ModelConfig{ .model_type = "not_a_served_arch" };
     for ([_]u32{ 1, 4 }) |rows| {
         config.max_concurrent = rows;
-        const body = try renderPropsBody(testing.allocator, &config, "4096", 0, 0, 0, 0, 0, 0, "", "");
+        const body = try renderPropsBody(testing.allocator, &config, "4096", 0, 0, 0, 0, 0, 0, .{}, "", "");
         defer testing.allocator.free(body);
         var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
@@ -1117,10 +1136,13 @@ test "/props total_slots is the rows the load serves at once" {
 /// `MemoryInfo.parse` client-side reads only that key — with the model
 /// fields omitted (there is no model config to describe).
 pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
-    const active_mem = gpu_mem.activeBytes();
-    const peak_mem = gpu_mem.peakBytes();
+    const process: ProcessMemory = .{
+        .active = gpu_mem.activeBytes(),
+        .peak = gpu_mem.peakBytes(),
+        .metal = gpu_mem.metalAllocated().metal,
+    };
     const available_mem = metrics.getAvailableMemBytes();
-    const memory = try renderMemoryObject(allocator, active_mem, peak_mem, available_mem, 0, gpu_mem.cacheBytes(), processKvCacheBytes(), "");
+    const memory = try renderMemoryObject(allocator, process.active, process.peak, available_mem, 0, gpu_mem.cacheBytes(), processKvCacheBytes(), process, "");
     defer allocator.free(memory);
     const update_json = try update_mod.propsJson(allocator);
     defer allocator.free(update_json);
@@ -1204,7 +1226,7 @@ test "renderPropsBody omits chat_template" {
     config.max_position_embeddings = 8192;
     config.model_type = "not_a_served_arch";
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 0, "", "");
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 0, .{}, "", "");
     defer testing.allocator.free(body);
 
     try testing.expect(std.mem.indexOf(u8, body, "\"chat_template\"") == null);
@@ -1223,7 +1245,7 @@ test "settingsPropsJson: /props names the vision choice and a streamed tower's b
     const frag = try settingsPropsJson(testing.allocator, .{ .engine = "mlx", .kv_quant = "8", .prefill_chunk = 2048, .mtp_loaded = false, .mtp_default_on = false, .mtp_depth = 0, .mtp_adaptive = false, .max_mtp_ctx = 0, .drafter = "none", .max_concurrent = 1, .prefix_cache_mem_bytes = 0, .prefix_cache_disk_bytes = 0, .vision = .{ .loaded = true, .source = "--vision", .tower_bytes = 493_389_824, .encode_bytes = 5_000_000_000 } });
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1283,7 +1305,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
     config.model_type = "not_a_served_arch";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1329,7 +1351,7 @@ test "templateFallbacksPropsJson: /props counts renders that fell back to the ge
     const frag = try templateFallbacksPropsJson(testing.allocator, 3);
     defer testing.allocator.free(frag);
     var config = model_mod.ModelConfig{};
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1347,7 +1369,7 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
 
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, "", frag);
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, .{}, "", frag);
     defer testing.allocator.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
@@ -1370,7 +1392,8 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     config.quant_group_size = 64;
     config.max_position_embeddings = 8192;
 
-    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, "", "");
+    const proc: ProcessMemory = .{ .active = 77_000, .peak = 88_000, .metal = 99_000 };
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body);
 
     // Hit every field a known consumer reads.
@@ -1389,15 +1412,29 @@ test "renderPropsBody keeps fields the Swift app + integration tests rely on" {
     try testing.expect(std.mem.indexOf(u8, body, "\"cache_bytes\":4321") != null); // Swift fetchProps
     try testing.expect(std.mem.indexOf(u8, body, "\"kv_cache_bytes\":8888") != null); // llmtop
     try testing.expect(std.mem.indexOf(u8, body, "\"owned_bytes\":") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"process_active_bytes\":77000") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"process_peak_bytes\":88000") != null);
+    try testing.expect(std.mem.indexOf(u8, body, "\"process_metal_bytes\":99000") != null);
+
+    // Headless renderMemoryObject carries the exact same process-wide keys.
+    const headless = try renderMemoryObject(testing.allocator, 77_000, 88_000, 9_000_000_000, 0, 4321, 8888, proc, "");
+    defer testing.allocator.free(headless);
+    var parsed_headless = try std.json.parseFromSlice(std.json.Value, testing.allocator, headless, .{});
+    defer parsed_headless.deinit();
+    const hm = parsed_headless.value.object;
+    try testing.expectEqual(@as(i64, 77_000), hm.get("active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 77_000), hm.get("process_active_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 88_000), hm.get("process_peak_bytes").?.integer);
+    try testing.expectEqual(@as(i64, 99_000), hm.get("process_metal_bytes").?.integer);
 
     // total_slots reflects resolved config.max_concurrent (clamped >= 1), and no-model falls back to server max_concurrent/1.
     config.max_concurrent = 4;
-    const body4 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, "", "");
+    const body4 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body4);
     try testing.expect(std.mem.indexOf(u8, body4, "\"total_slots\":4") != null);
 
     config.max_concurrent = 0;
-    const body0 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, "", "");
+    const body0 = try renderPropsBody(testing.allocator, &config, "4096", 1234, 5678, 9_000_000_000, 16384, 4321, 8888, proc, "", "");
     defer testing.allocator.free(body0);
     try testing.expect(std.mem.indexOf(u8, body0, "\"total_slots\":1") != null);
 

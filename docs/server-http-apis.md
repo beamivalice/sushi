@@ -567,6 +567,9 @@ launch flag is gone ([flags](flags.md#removed)). Built-in GLM and DeepSeek words
   1,048,576, so a long-context request lands in a bounded bucket.
 - `/props` `memory.peak_bytes` on a ledger load is the most the ledger ever committed (`Ledger.peak`), the same
   account `active_bytes` reads: it is never below `active_bytes`. Other loads report the allocator's peak.
+- `/props` `memory` also exposes process-wide `process_active_bytes`, `process_peak_bytes` and `process_metal_bytes`
+  (`gpu_mem.activeBytes`, `gpu_mem.peakBytes`, `gpu_mem.metalAllocated().metal`) alongside the per-model `ledger`,
+  both with a model loaded and headless.
 - `/props` `settings.drafter` names what drafts: `dspark`, `dfly2` or `dflash2` for an arch whose head is its own
   drafter, `dflash` for a loaded DFlash drafter, else `none` (an MTP head is `settings.mtp`'s). A request's
   `<drafter>=enabled (streaming, depth=N)` line and the load's `[mtp] on (source), drafting with DSpark` say the same.

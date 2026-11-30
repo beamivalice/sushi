@@ -823,9 +823,10 @@ pub fn packedGatherTail(budget: u64, ratio: u64) ?[2]usize {
     return .{ kv - rows, rows };
 }
 
-/// The served warm's make of the packed gather a restored tail past the budget takes (`packedGatherTail`): the call a
-/// request makes, over a full-attention layer's packed keys as the cache holds them, at the tail's width. Its pipeline
-/// follows the model's geometry and the cache's quantization, not how many keys there are, so it needs no long prefill.
+/// The served warm's make of the prefill block-gather kernels (packed and dense) a follow-up prefill or restored tail
+/// past `QSA_GATHER_MIN_KV_DEFAULT` / `indexer_budget` takes (`packedGatherTail`): the calls a request makes over a
+/// full-attention layer's keys as the cache holds them, at the tail's width. Their pipelines follow the model's geometry
+/// and the cache's quantization, not how many keys there are, so they need no long prefill.
 pub fn warmPackedGather(xfm: *Trunk) !void {
     const cfg = &xfm.config;
     const tail = packedGatherTail(cfg.indexer_budget, cfg.indexer_compress_ratio) orelse return;
@@ -834,12 +835,12 @@ pub fn warmPackedGather(xfm: *Trunk) !void {
     if (layer == cfg.num_hidden_layers) return;
     var view = try xfm.cache.denseViewPacked(layer, xfm.s);
     defer view.deinit();
-    if (!view.has_quant_triple) return;
     const rows: c_int = @intCast(tail[1]);
     const ratio: c_int = @intCast(cfg.indexer_compress_ratio);
-    const kv = mlx.getShape(view.k_triple_q)[2];
+    const kv = view.kShape()[2];
     if (kv < rows) return error.WarmCacheTooShort;
-    const kb: c_int = @min(@divTrunc(kv, ratio), @as(c_int, @intCast(cfg.indexer_budget / cfg.indexer_compress_ratio)));
+    const block_topk: c_int = @intCast(cfg.indexer_budget / cfg.indexer_compress_ratio);
+    const kb: c_int = @max(block_topk, 1);
     var q = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(q);
     try mlx.check(mlx.mlx_zeros(&q, &[_]c_int{ 1, @intCast(cfg.num_attention_heads), rows, @intCast(cfg.head_dim) }, 4, .bfloat16, xfm.s));
@@ -847,9 +848,16 @@ pub fn warmPackedGather(xfm: *Trunk) !void {
     var blocks = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(blocks);
     try mlx.check(mlx.mlx_zeros(&blocks, &[_]c_int{ 1, rows, kb }, 3, .int32, xfm.s));
-    const out = (try qwen4_qsa_gather.gatherQsa256Packed(xfm.s, q, &view, 1.0, blocks, ratio)) orelse return error.WarmPackedGatherDeclined;
-    defer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_array_eval(out));
+    if (view.has_quant_triple) {
+        const out = (try qwen4_qsa_gather.gatherQsa256Packed(xfm.s, q, &view, 1.0, blocks, ratio)) orelse return error.WarmPackedGatherDeclined;
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
+    try view.dense(xfm.s);
+    if (try qwen4_qsa_gather.gatherQsa256(xfm.s, q, view.k, view.v, 1.0, blocks, ratio)) |dense_out| {
+        defer _ = mlx.mlx_array_free(dense_out);
+        try mlx.check(mlx.mlx_array_eval(dense_out));
+    }
 }
 
 /// Past the split-K widths: gather the packed cache in place when the cache exceeds the dense
