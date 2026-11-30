@@ -653,7 +653,10 @@ pub const Model = struct {
     vocab_hi: u32 = 0,
     head_plan: ?tp.SlicePlan = null,
     greedy_head: bool = false,
+    use_suppress: bool = false,
     want_logprobs: bool = false,
+    suppress_slice: ?A = null,
+    suppress_src: ?*anyopaque = null,
 
     const InitBatch = struct {
         const max_count: usize = 256;
@@ -906,6 +909,9 @@ pub const Model = struct {
             self.gpa.free(ds.stq);
         }
         self.freeLogitsBlocks();
+        if (self.suppress_slice) |a| _ = mlx.mlx_array_free(a);
+        self.suppress_slice = null;
+        self.suppress_src = null;
         if (self.ids_fixed) |a| _ = mlx.mlx_array_free(a);
         if (self.placeholder) |a| _ = mlx.mlx_array_free(a);
         self.freePassFixed();
@@ -951,6 +957,36 @@ pub const Model = struct {
         for (&r.logits_fixed) |*b| if (b.* == null) {
             b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
         };
+    }
+
+    pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
+        if (!self.vocabSharded() or suppress_mask.ctx == null) return false;
+        if (self.suppress_src != suppress_mask.ctx or self.suppress_slice == null) {
+            if (mlx.engine.isOurs(suppress_mask)) {
+                const h = mlx.engine.enter(stateStream(self));
+                defer h.end();
+                try mlx.check(mlx.mlx_array_eval(suppress_mask));
+            } else {
+                try mlx.check(mlx.mlx_array_eval(suppress_mask));
+            }
+            const mask_bools = mlx.mlx_array_data_bool(suppress_mask) orelse return false;
+            const mask_bytes: [*]const u8 = @ptrCast(mask_bools);
+            const n = self.localVocab();
+            if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
+            if (self.suppress_slice) |old| {
+                _ = mlx.mlx_array_free(old);
+                self.suppress_slice = null;
+            }
+            const owned = mlx.engine.widePhase();
+            defer owned.end();
+            const arr = (try mlx_pages.ringBuffer(&.{@intCast(n)}, .uint8, stateStream(self))).array;
+            errdefer _ = mlx.mlx_array_free(arr);
+            const dst = try mlx.engine.hostWritable(arr);
+            @memcpy(dst[0..n], mask_bytes[self.vocab_lo..self.vocab_hi]);
+            self.suppress_slice = arr;
+            self.suppress_src = suppress_mask.ctx;
+        }
+        return self.suppress_slice != null;
     }
 
     pub const ids_rows: c_int = @import("../bills.zig").PREFILL_CHUNK_LADDER[0];
@@ -6167,9 +6203,11 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
     const xs = if (want == .last) try sc.slice(p.x, 0, L - 1, L) else p.x;
     const ps = if (want == .last) try sc.slice(p.cpre, 0, L - 1, L) else p.cpre;
     const local = try projectHead(&sc, m, xs, ps);
-    if (m.vocabSharded() and m.greedy_head and !m.want_logprobs) {
-        const packed_local = try kernels.localMaxIdx(&sc, local, m.vocab_lo);
-        return sc.out(try tp.allGather(&sc, packed_local));
+    if (m.vocabSharded() and m.greedy_head and !m.want_logprobs and plan_api.session.mode != .dry and (want == .last or L == 1)) {
+        const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
+        const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
+        const gathered = try tp.allGather(&sc, packed_local);
+        return sc.out(try kernels.markovPickGlobal(&sc, gathered));
     }
     const raw = sc.out(if (m.vocabSharded()) try allGatherVocab(&sc, local, m.head_plan.?) else local);
     const rows: usize = if (want == .last) 1 else L;

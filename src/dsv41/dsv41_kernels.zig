@@ -3427,6 +3427,34 @@ pub const LOCAL_ARGMAX_SOURCE =
     \\}
 ;
 
+pub const LOCAL_ARGMAX_MASK_SOURCE =
+    \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
+    \\const int l = threadgroup_position_in_grid.y;
+    \\const int V = logits_shape[1];
+    \\const device float* xr = logits + size_t(l) * size_t(V);
+    \\float bv = -INFINITY; int bi = 0x7fffffff;
+    \\for (int i = int(tid); i < V; i += TG) {
+    \\  if (mask[i] != 0) continue;
+    \\  const float v = xr[i];
+    \\  if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+    \\}
+    \\for (ushort off = 16; off > 0; off >>= 1) {
+    \\  const float ov = metal::simd_shuffle_down(bv, off);
+    \\  const int oi = metal::simd_shuffle_down(bi, off);
+    \\  if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    \\}
+    \\threadgroup float tv[TG / 32];
+    \\threadgroup int ti[TG / 32];
+    \\if (lane == 0u) { tv[sg] = bv; ti[sg] = bi; }
+    \\threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    \\if (sg == 0u && lane == 0u) {
+    \\  float fv = tv[0]; int fi = ti[0];
+    \\  for (int g = 1; g < TG / 32; ++g) if (tv[g] > fv || (tv[g] == fv && ti[g] < fi)) { fv = tv[g]; fi = ti[g]; }
+    \\  out[l * 2 + 0] = as_type<uint>(fv);
+    \\  out[l * 2 + 1] = uint(fi) + v_off[0];
+    \\}
+;
+
 pub const MARKOV_PACK_SOURCE =
     \\const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
     \\const int n = part_val_shape[0];
@@ -3480,6 +3508,7 @@ pub const STITCH_VOCAB_SOURCE =
 ;
 
 var local_argmax_def = Def{ .name = "dsv41_local_argmax", .ins = &.{ "logits", "v_off" }, .outs = &.{"out"}, .source = LOCAL_ARGMAX_SOURCE };
+var local_argmax_masked_def = Def{ .name = "dsv41_local_argmax_masked", .ins = &.{ "logits", "v_off", "mask" }, .outs = &.{"out"}, .source = LOCAL_ARGMAX_MASK_SOURCE };
 var stitch_vocab_def = Def{ .name = "dsv41_stitch_vocab", .ins = &.{"gathered"}, .outs = &.{"out"}, .source = STITCH_VOCAB_SOURCE };
 var markov_pack_def = Def{ .name = "dsv41_markov_pack", .ins = &.{ "part_val", "part_idx", "v_off" }, .outs = &.{"out"}, .source = MARKOV_PACK_SOURCE };
 var markov_global_pick_def = Def{ .name = "dsv41_markov_global_pick", .ins = &.{"gathered"}, .outs = &.{"pick"}, .source = MARKOV_GLOBAL_PICK_SOURCE };
@@ -3513,11 +3542,21 @@ pub fn stitchVocab(sc: *Scope, gathered: A, L: usize, head_grains: u32, size: u3
 
 /// Local `(max_val_f32_bits, global_idx)` packed as `[L, 2]` uint32 (`8 B/row`) over a vocab-sharded logits slice.
 pub fn localMaxIdx(sc: *Scope, logits: A, vocab_lo: u32) !A {
+    return localMaxIdxMasked(sc, logits, vocab_lo, null);
+}
+
+/// Like `localMaxIdx`, skipping any local vocab slot where `mask[i] != 0` (`.uint8` slice of `[vocab_lo..vocab_hi]`).
+pub fn localMaxIdxMasked(sc: *Scope, logits: A, vocab_lo: u32, mask: ?A) !A {
     const L = dim(logits, 0);
     const tg: usize = 512;
     const off_i: i32 = @bitCast(vocab_lo);
+    const v_off = try sc.astype(try sc.ints(&.{off_i}, &.{1}), .uint32);
     var out: [1]A = undefined;
-    try launch(sc, &local_argmax_def, &.{ logits, try sc.astype(try sc.ints(&.{off_i}, &.{1}), .uint32) }, &.{.{ .shape = &.{ ci(L), 2 }, .dt = .uint32 }}, .{ tg, L, 1 }, .{ tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(tg) }}, &.{}, &out);
+    if (mask) |mk| {
+        try launch(sc, &local_argmax_masked_def, &.{ logits, v_off, mk }, &.{.{ .shape = &.{ ci(L), 2 }, .dt = .uint32 }}, .{ tg, L, 1 }, .{ tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(tg) }}, &.{}, &out);
+    } else {
+        try launch(sc, &local_argmax_def, &.{ logits, v_off }, &.{.{ .shape = &.{ ci(L), 2 }, .dt = .uint32 }}, .{ tg, L, 1 }, .{ tg, 1, 1 }, &.{.{ .name = "TG", .v = ci(tg) }}, &.{}, &out);
+    }
     return out[0];
 }
 

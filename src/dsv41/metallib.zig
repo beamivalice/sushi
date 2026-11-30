@@ -1498,6 +1498,19 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_local_argmax_masked",
+        .source = k.LOCAL_ARGMAX_MASK_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "v_off", .ty = fix(.uint32) },
+            .{ .name = "mask", .ty = fix(.uint8) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
+        .params = &.{
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{512} },
+        },
+    },
+    .{
         .name = "dsv41_markov_pack",
         .source = k.MARKOV_PACK_SOURCE,
         .inputs = &.{

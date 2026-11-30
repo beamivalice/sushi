@@ -791,6 +791,14 @@ pub fn firstStep(_: *const Trunk, logits: mlx.mlx_array, sampling: SamplingParam
 pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: mlx.mlx_stream) !mlx.mlx_array {
     const host = mlx.engine.enter(s);
     defer host.end();
+    const in_sh = mlx.getShape(logits_in);
+    if (in_sh.len == 3 and in_sh[1] == 1 and in_sh[2] == 1 and mlx.mlx_array_dtype(logits_in) == .int32) {
+        var result = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(result);
+        const sq = [_]c_int{ 1, 1 };
+        try mlx.check(mlx.mlx_reshape(&result, logits_in, &sq, 2, s));
+        return result;
+    }
     // Reserved-token suppression first, so every path below (greedy fast
     // path included — the collapse drew `<|fim_hole|>` at temp 0) sees the
     // masked row. Lazy like everything else here. The handle starts null-ctx

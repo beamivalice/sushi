@@ -3531,6 +3531,7 @@ pub const Generator = struct {
                 _ = mlx.mlx_array_free(lazy_token);
             };
             const t_fwd = tick_prof.mark();
+            self.ctx.argmax_only = self.ctx.argmax_only and sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             const next_logits = try lazyForward(self.xfm, &self.ctx, lazy_token, self.ctx.argmax_only);
             tick_prof.add(.fwd, t_fwd);
             defer if (!adopted) {
@@ -3638,6 +3639,7 @@ pub const Generator = struct {
 
         if (self.step < self.max_tokens) {
             const t_fwd = tick_prof.mark();
+            self.ctx.argmax_only = self.ctx.argmax_only and sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             const next_logits = lazyForward(self.xfm, &self.ctx, lazy_token, self.ctx.argmax_only) catch |e| {
                 _ = mlx.mlx_array_free(lazy_token);
                 return e;
@@ -4137,6 +4139,12 @@ fn lazyForward(xfm: *Trunk, ctx: *ForwardCtx, lazy_token: mlx.mlx_array, lazy_lo
         return e;
     };
     return logits;
+}
+
+fn sameMaskHandle(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return a.?.ctx == b.?.ctx;
 }
 
 /// The root of an engine request's draw keys: its seed, else one number from the OS, taken once.

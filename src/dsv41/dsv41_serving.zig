@@ -556,8 +556,19 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
         return forwardDsv41Host(self, ctx, m, host, is_fresh);
     }
     const prev_want_lp = m.want_logprobs;
+    const prev_greedy = m.greedy_head;
+    const prev_use_sup = m.use_suppress;
     m.want_logprobs = ctx.want_logprobs;
-    defer m.want_logprobs = prev_want_lp;
+    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
+    m.use_suppress = if (m.greedy_head) blk_sup: {
+        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
+        break :blk_sup false;
+    } else false;
+    defer {
+        m.want_logprobs = prev_want_lp;
+        m.greedy_head = prev_greedy;
+        m.use_suppress = prev_use_sup;
+    }
     const armed = m.arm(if (n == 1) .step else .prefill);
     defer armed.end();
     // Where decode runs on the engine every forward does, at a decode width or a prefill's, with image rows or without.
@@ -581,7 +592,7 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
         const ahead_u32 = try m.gpa.alloc(u32, ctx.ahead_ids.len);
         defer m.gpa.free(ahead_u32);
         for (ctx.ahead_ids, ahead_u32) |t, *o| o.* = @intCast(t);
-        try leadForward(m.gpa, dsv41_state.requestOf(ctx), is_fresh, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, host_live, ahead_u32, ctx.vision_embeddings, ctx.vision_splice_offset);
+        try leadForward(m.gpa, dsv41_state.requestOf(ctx), is_fresh, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, m.greedy_head, m.use_suppress, host_live, ahead_u32, ctx.vision_embeddings, ctx.vision_splice_offset);
     }
     if (self.expert_stream) |engine| {
         if (self.config.static_ledger == null)
@@ -614,7 +625,9 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     ctx.cache.step = st.n;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, last, &[_]c_int{ 1, 1, @intCast(m.cfg.vocab) }, 3, if (own) mlx.engine.stream() else self.s));
+    const is_picked = mlx.mlx_array_dtype(last) == .int32 and mlx.mlx_array_size(last) == 1;
+    const out_shape = if (is_picked) [_]c_int{ 1, 1, 1 } else [_]c_int{ 1, 1, @intCast(m.cfg.vocab) };
+    try mlx.check(mlx.mlx_reshape(&out, last, &out_shape, 3, if (own) mlx.engine.stream() else self.s));
     return out;
 }
 
@@ -632,14 +645,25 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     defer m.gpa.free(ahead);
     for (ctx.ahead_ids, ahead) |t, *o| o.* = @intCast(t);
     const prev_want_lp = m.want_logprobs;
+    const prev_greedy = m.greedy_head;
+    const prev_use_sup = m.use_suppress;
     m.want_logprobs = ctx.want_logprobs;
-    defer m.want_logprobs = prev_want_lp;
+    m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
+    m.use_suppress = if (m.greedy_head) blk_sup: {
+        if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
+        break :blk_sup false;
+    } else false;
+    defer {
+        m.want_logprobs = prev_want_lp;
+        m.greedy_head = prev_greedy;
+        m.use_suppress = prev_use_sup;
+    }
     if (tp.on() and tp.isLead() and !tp.leadSuppressed()) {
         if (!reset_needed and st.tp_sync_needed) {
             try leadRestoreState(m, dsv41_state.requestOf(ctx), st, ctx.cache.end_tokens);
             st.tp_sync_needed = false;
         }
-        try leadForward(m.gpa, dsv41_state.requestOf(ctx), reset_needed, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, host, ahead, ctx.vision_embeddings, ctx.vision_splice_offset);
+        try leadForward(m.gpa, dsv41_state.requestOf(ctx), reset_needed, ctx.cache.end_tokens, ctx.lazy_logits, ctx.ahead_min_rows, ctx.holds_point, ctx.want_logprobs, m.greedy_head, m.use_suppress, host, ahead, ctx.vision_embeddings, ctx.vision_splice_offset);
     }
     if (self.expert_stream) |engine| engine.beginForward();
     defer if (self.expert_stream) |engine| engine.finishForward(n);
@@ -666,7 +690,9 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     ctx.cache.step = st.n;
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, last, &[_]c_int{ 1, 1, @intCast(m.cfg.vocab) }, 3, mlx.engine.stream()));
+    const is_picked = mlx.mlx_array_dtype(last) == .int32 and mlx.mlx_array_size(last) == 1;
+    const out_shape = if (is_picked) [_]c_int{ 1, 1, 1 } else [_]c_int{ 1, 1, @intCast(m.cfg.vocab) };
+    try mlx.check(mlx.mlx_reshape(&out, last, &out_shape, 3, mlx.engine.stream()));
     return out;
 }
 
@@ -960,6 +986,8 @@ fn leadForward(
     ahead_min_rows: usize,
     holds_point: bool,
     want_logprobs: bool,
+    greedy_head: bool,
+    use_suppress: bool,
     ids: []const u32,
     ahead: []const u32,
     vis_opt: ?mlx.mlx_array,
@@ -1000,7 +1028,7 @@ fn leadForward(
     body[3] = @intCast(ahead_min_rows);
     body[4] = @intCast(ids.len);
     body[5] = @intCast(ahead.len);
-    body[6] = (@as(u32, @intFromBool(reset_needed)) << 0) | (@as(u32, @intFromBool(lazy_logits)) << 1) | (@as(u32, @intFromBool(holds_point)) << 2) | (@as(u32, @intFromBool(want_logprobs)) << 3);
+    body[6] = (@as(u32, @intFromBool(reset_needed)) << 0) | (@as(u32, @intFromBool(lazy_logits)) << 1) | (@as(u32, @intFromBool(holds_point)) << 2) | (@as(u32, @intFromBool(want_logprobs)) << 3) | (@as(u32, @intFromBool(greedy_head)) << 4) | (@as(u32, @intFromBool(use_suppress)) << 5);
     @memcpy(body[meta_words..][0..ids.len], ids);
     @memcpy(body[meta_words + ids.len ..][0..ahead.len], ahead);
     if (vis_words > 0) {
@@ -1138,6 +1166,8 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 const lazy_logits = (flags & 2) != 0;
                 const holds_point = (flags & 4) != 0;
                 const want_logprobs = (flags & 8) != 0;
+                const greedy_head = (flags & 16) != 0;
+                const use_suppress = (flags & 32) != 0;
                 const ids = payload[7..][0..n_ids];
                 const ahead_u32 = payload[7 + n_ids ..][0..n_ahead];
                 const ahead_i32 = try gpa.alloc(i32, n_ahead);
@@ -1170,6 +1200,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 ctx.arch_ctx.dsv41.request = req;
                 ctx.lazy_logits = lazy_logits;
                 ctx.want_logprobs = want_logprobs;
+                ctx.argmax_only = greedy_head;
                 ctx.ahead_ids = ahead_i32;
                 ctx.ahead_min_rows = ahead_min_rows;
                 ctx.holds_point = holds_point;
@@ -1187,6 +1218,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     defer _ = mlx.mlx_array_free(ids_mlx);
                     break :blk try forwardDsv41With(self, &ctx, ids_mlx, m);
                 };
+                _ = use_suppress;
                 if (out.ctx != null) {
                     try mlx.check(mlx.mlx_array_eval(out));
                     _ = mlx.mlx_array_free(out);
