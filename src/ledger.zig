@@ -71,10 +71,10 @@ pub const Ledger = struct {
     /// The most `total` has been since the ledger opened.
     high: std.atomic.Value(u64) = .init(0),
     by_line: [lines]std.atomic.Value(u64) = @splat(.init(0)),
-    seen: u64 = 0,
+    seen: std.atomic.Value(u64) = .init(0),
     unseen: std.atomic.Value(u64) = .init(0),
     /// True once `holdWhole` has published this ledger into `unseen_total`; cleared on `letGo`.
-    held_whole: bool = false,
+    held_whole: std.atomic.Value(bool) = .init(false),
     /// What the load's requests hold at its fixed chunk and KV width: set once, when the chunk is fixed, and the only
     /// terms any reader of a request's bill on this load takes.
     terms: ?RequestTerms = null,
@@ -82,14 +82,14 @@ pub const Ledger = struct {
     /// recomputed on `cede` / `restoreCeded` (always >= `served_context`); 0 before the seal.
     context: std.atomic.Value(u32) = .init(0),
     /// Model bill committed at the seal (`bill.sum()`, including `bill.host = heldPointsBill`).
-    model_bill_bytes: u64 = 0,
+    model_bill_bytes: std.atomic.Value(u64) = .init(0),
     /// Sealed served context (`ctx.tokens`), guaranteed to stay <= `context` across any `cede`.
-    served_context: u32 = 0,
+    served_context: std.atomic.Value(u32) = .init(0),
     /// Context ceiling (`bills.ledgerWindow(config)`) used by `contextFor` when recomputing `context`.
-    window: u32 = 0,
+    window: std.atomic.Value(u32) = .init(0),
     /// Non-cedable budget floor fixed at the seal (`@min(budget, model_bill + max(1, max_concurrent) * terms.at(ctx))`).
     /// Defaults to `maxInt(u64)` before `sealFloor`, so an unsealed ledger never cedes.
-    floor: u64 = std.math.maxInt(u64),
+    floor: std.atomic.Value(u64) = .init(std.math.maxInt(u64)),
 
     fn writeLock(l: *Ledger) u64 {
         while (true) {
@@ -252,13 +252,20 @@ pub const Ledger = struct {
     pub fn sealFloor(l: *Ledger, model_bill_bytes: u64, served_context: u32, window: u32, floor: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.model_bill_bytes = model_bill_bytes;
-        l.served_context = served_context;
-        l.window = window;
-        l.floor = @min(l.limit.load(.monotonic), floor);
+        l.model_bill_bytes.store(model_bill_bytes, .seq_cst);
+        l.served_context.store(served_context, .seq_cst);
+        l.window.store(window, .seq_cst);
+        l.floor.store(@min(l.limit.load(.monotonic), floor), .seq_cst);
     }
 
-    const CedeState = struct { limit: u64, total: u64, parked: u64, floor: u64 };
+    const CedeState = struct {
+        limit: u64,
+        total: u64,
+        parked: u64,
+        floor: u64,
+        seen: u64,
+        held_whole: bool,
+    };
 
     fn readCedeState(l: *const Ledger) CedeState {
         while (true) {
@@ -271,7 +278,9 @@ pub const Ledger = struct {
                 .limit = l.limit.load(.seq_cst),
                 .total = l.total.load(.seq_cst),
                 .parked = l.by_line[@intFromEnum(Line.parked)].load(.seq_cst),
-                .floor = l.floor,
+                .floor = l.floor.load(.seq_cst),
+                .seen = l.seen.load(.seq_cst),
+                .held_whole = l.held_whole.load(.seq_cst),
             };
             if (l.seq.load(.seq_cst) == before) return st;
             std.atomic.spinLoopHint();
@@ -295,13 +304,26 @@ pub const Ledger = struct {
         return st.limit -| @max(st.floor, st.total -| st.parked);
     }
 
+    /// Post-cede unseen budget bytes above `seen` once parked state is flushed and excess above `@max(floor, committed -| parked)`
+    /// is ceded: `(@min(limit, @max(floor, total -| parked))) -| seen`, or `0` when not `held_whole`.
+    /// Read atomically under the seqlock so registry pricing does not double-subtract `.parked` (which `LoadedModel.bytes_resident`
+    /// does not include) and preserves the seal floor when `.parked > 0`.
+    pub fn postCedeUnseen(l: *const Ledger) u64 {
+        const st = l.readCedeState();
+        if (!st.held_whole) return 0;
+        const post_cede_limit = @min(st.limit, @max(st.floor, st.total -| st.parked));
+        return post_cede_limit -| st.seen;
+    }
+
     /// Caller holds `writeLock`.
     fn updateContextLocked(l: *Ledger, next_limit: u64) void {
         const terms = l.terms orelse return;
-        if (l.window == 0) return;
-        const next_ctx = contextFor(next_limit -| l.model_bill_bytes, terms, l.window);
-        std.debug.assert(next_ctx >= l.served_context);
-        l.context.store(@max(next_ctx, l.served_context), .release);
+        const window = l.window.load(.monotonic);
+        if (window == 0) return;
+        const served_context = l.served_context.load(.monotonic);
+        const next_ctx = contextFor(next_limit -| l.model_bill_bytes.load(.monotonic), terms, window);
+        std.debug.assert(next_ctx >= served_context);
+        l.context.store(@max(next_ctx, served_context), .release);
     }
 
     /// Atomically cedes up to `want` bytes above `@max(floor, committed)` under the seqlock (D90 amendment).
@@ -313,13 +335,15 @@ pub const Ledger = struct {
         defer l.writeUnlock(odd);
         const limit = l.limit.load(.monotonic);
         const total = l.total.load(.monotonic);
-        const avail = limit -| @max(l.floor, total);
+        const avail = limit -| @max(l.floor.load(.monotonic), total);
         const given = @min(want, avail);
         if (given == 0) return 0;
         const next_limit = limit - given;
         l.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
-        if (l.held_whole) l.setUnseenLocked(next_limit -| l.seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        if (l.held_whole.load(.monotonic)) {
+            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        }
         return given;
     }
 
@@ -332,7 +356,9 @@ pub const Ledger = struct {
         const next_limit = l.limit.load(.monotonic) +| bytes;
         l.limit.store(next_limit, .seq_cst);
         l.updateContextLocked(next_limit);
-        if (l.held_whole) l.setUnseenLocked(next_limit -| l.seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        if (l.held_whole.load(.monotonic)) {
+            l.setUnseenLocked(next_limit -| l.seen.load(.monotonic) -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        }
     }
 
     /// The load holds its budget whole from its seal (D90): `seen` is what the engine's active count holds of its
@@ -340,9 +366,9 @@ pub const Ledger = struct {
     pub fn holdWhole(l: *Ledger, seen: u64) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.held_whole = true;
-        l.seen = seen;
-        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        l.held_whole.store(true, .seq_cst);
+        l.seen.store(seen, .seq_cst);
+        l.setUnseenLocked(l.limit.load(.monotonic) -| seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
     }
 
     /// What of the budget the engine's active count does not show now: the budget less the model bill it counts and
@@ -351,8 +377,8 @@ pub const Ledger = struct {
     pub fn publish(l: *Ledger) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        if (!l.held_whole) return;
-        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
+        if (!l.held_whole.load(.monotonic)) return;
+        l.setUnseenLocked(l.limit.load(.monotonic) -| l.seen.load(.monotonic) -| l.by_line[@intFromEnum(Line.parked)].load(.monotonic));
     }
 
     /// What this load adds to a reading outside it (`unseenBeside`).
@@ -364,8 +390,8 @@ pub const Ledger = struct {
     pub fn letGo(l: *Ledger) void {
         const odd = l.writeLock();
         defer l.writeUnlock(odd);
-        l.held_whole = false;
-        l.floor = std.math.maxInt(u64);
+        l.held_whole.store(false, .seq_cst);
+        l.floor.store(std.math.maxInt(u64), .seq_cst);
         l.setUnseenLocked(0);
     }
 
@@ -1003,6 +1029,52 @@ test "cede + reserveMany concurrent stress: committed never exceeds budget and u
     try t.expectEqual(@as(u64, 0), violations.load(.acquire));
     try t.expectEqual(@as(u64, 20_000), l.budget());
     try t.expectEqual(@as(u64, 6_000), l.committed());
+    l.letGo();
+    try t.expectEqual(base_unseen, unseenBeside(null));
+}
+
+test "postCedeUnseen preserves seal floor when parked > 0 and tracks active state atomically" {
+    const t = std.testing;
+    const base_unseen = unseenBeside(null);
+
+    var l: Ledger = .{};
+    defer l.letGo();
+    const terms: RequestTerms = .{ .per_token = 1, .fixed = 1 };
+    l.terms = terms;
+    // Budget 121, seen = 50, floor = 60 -> post-cede unseen MUST stay 10 (60 - 50) regardless of parked!
+    l.setBudget(121);
+    try l.reserve(.weights, 50, null);
+    l.sealFloor(50, 4, 4, 60);
+    // Before holdWhole: postCedeUnseen is 0.
+    try t.expectEqual(@as(u64, 0), l.postCedeUnseen());
+
+    l.holdWhole(50);
+    try t.expectEqual(@as(u64, 10), l.postCedeUnseen());
+
+    // Park 10 bytes: total = 60, unseenNow = 61, cedableAfterParked = 61.
+    // Old `unseenNow -| cedableAfterParked` wrongly yielded 0 (double-subtracting parked); postCedeUnseen stays 10!
+    try l.reserve(.parked, 10, null);
+    l.publish();
+    try t.expectEqual(@as(u64, 61), l.unseenNow());
+    try t.expectEqual(@as(u64, 61), l.cedableAfterParked());
+    try t.expectEqual(@as(u64, 10), l.postCedeUnseen());
+
+    // Park 30 more bytes (total = 90 > floor): postCedeUnseen still stays 10.
+    try l.reserve(.parked, 30, null);
+    l.publish();
+    try t.expectEqual(@as(u64, 10), l.postCedeUnseen());
+
+    // Add active request `.state = 25` (total - parked = 75 > floor 60): postCedeUnseen rises to 75 - 50 = 25.
+    try l.reserve(.state, 25, null);
+    try t.expectEqual(@as(u64, 25), l.postCedeUnseen());
+
+    // Unsealed ledger (before sealFloor / after letGo + re-holdWhole without sealFloor) counts full budget - seen.
+    l.release(.state, 25);
+    l.release(.parked, 40);
+    l.letGo();
+    try t.expectEqual(@as(u64, 0), l.postCedeUnseen());
+    l.holdWhole(50);
+    try t.expectEqual(@as(u64, 71), l.postCedeUnseen());
     l.letGo();
     try t.expectEqual(base_unseen, unseenBeside(null));
 }

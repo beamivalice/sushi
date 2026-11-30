@@ -1318,12 +1318,15 @@ Ruled by the owner on 2026-11-23, before stage 3 (the open questions of stage 2)
     Ceded `(donor, given)` pairs are tracked on `LoadTransaction` so `errdefer` restores them via `restoreCeded()` if
     the incoming load fails before `commit()`. Unloading another model still frees no ledger room for an already-sealed
     model's requests, so a request on the ledger still unloads none.
-  - **Registry & `--max-resident-mem` parity**: When no explicit `--max-resident-mem` is set (`mem_cap_binds_alone ==
-    false`, auto 75% cap), `ModelRegistry.planEvictionsLocked` stops counting ledger loads against the auto memory cap
-    (their fit is exact on the static ledger; `max_resident_models` count cap still applies). When `--max-resident-mem`
-    is explicit (`mem_cap_binds_alone == true`), the flag binds every model, and `ledgerUnseenOf` reads the post-cede
-    floor figure (`unseenNow -| cedableAfterParked`) matching preflight so the registry never evicts a donor that can
-    cede to fit.
+  - **Registry & `--max-resident-mem` parity**: Every resident/loading model is priced with its post-cede floor
+    (`bytes_resident + Ledger.postCedeUnseen()` for ready ledger loads, where `postCedeUnseen = @min(limit, @max(floor,
+    total -| parked)) -| seen` is read atomically under the seqlock so parked state is never double-subtracted). When
+    no explicit `--max-resident-mem` is set (`mem_cap_binds_alone == false`, auto 80% working set cap),
+    `ModelRegistry.planEvictionsLocked` enforces BOTH `non_ledger_projected <= max_resident_mem` AND
+    `total_projected <= @max(max_resident_mem, static_ceiling_bytes)` so co-residing ledger pairs under the static
+    ceiling stay resident while overflowing ledger or mixed pairs evict idle LRU models cleanly (and `loadsAloneLocked`
+    checks all resident/loading models, not just off-ledger). When `--max-resident-mem` is explicit
+    (`mem_cap_binds_alone == true`), `total_projected <= max_resident_mem` binds every model together.
 - **D91. While a request runs, a reading outside the ledger counts its allocations beside `B`**: the engine's counts
   cannot tell them from another load's, so the reading errs high by at most the request's bill; idle or parked, it
   counts `B` exactly (`hy4_ledger_test.zig`). Active `.state` and `.media` lines also raise `committed`, so `cede()`

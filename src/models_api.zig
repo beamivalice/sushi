@@ -1022,7 +1022,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     const process: ProcessMemory = .{
         .active = gpu_mem.activeBytes(),
         .peak = gpu_mem.peakBytes(),
-        .metal = gpu_mem.metalAllocated().metal,
+        .metal = gpu_mem.metalAllocatedBytes(),
     };
     const active_mem = memory.active orelse process.active;
     const peak_mem = memory.peak orelse process.peak;
@@ -1139,7 +1139,7 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const process: ProcessMemory = .{
         .active = gpu_mem.activeBytes(),
         .peak = gpu_mem.peakBytes(),
-        .metal = gpu_mem.metalAllocated().metal,
+        .metal = gpu_mem.metalAllocatedBytes(),
     };
     const available_mem = metrics.getAvailableMemBytes();
     const memory = try renderMemoryObject(allocator, process.active, process.peak, available_mem, 0, gpu_mem.cacheBytes(), processKvCacheBytes(), process, "");

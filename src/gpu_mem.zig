@@ -89,6 +89,13 @@ pub const EngineHeld = struct {
     }
 };
 
+/// What Metal has allocated for the process on the default device, without querying MLX or initializing
+/// Cooler's command queue / residency sets. Safe from HTTP connection threads (e.g. `/props`).
+pub fn metalAllocatedBytes() u64 {
+    if (host_tier) return liveRead();
+    return @import("metal.zig").allocatedBytes();
+}
+
 /// What Metal has allocated for the process on the device, and what MLX holds of it (active and cached).
 pub fn metalAllocated() struct { metal: u64, mlx: u64 } {
     if (host_tier) return liveRead();
@@ -96,8 +103,7 @@ pub fn metalAllocated() struct { metal: u64, mlx: u64 } {
     _ = mlx.mlx_get_active_memory(&active);
     var cache: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache);
-    const dev = @import("metal.zig").device() catch return .{ .metal = 0, .mlx = active + cache };
-    return .{ .metal = dev.currentAllocatedSize(), .mlx = active + cache };
+    return .{ .metal = @import("metal.zig").allocatedBytes(), .mlx = active + cache };
 }
 
 pub fn engineHeld() EngineHeld {

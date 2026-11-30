@@ -1246,6 +1246,7 @@ fn runCli(init: std.process.Init) !void {
         );
         defer registry.deinit();
         registry.mem_cap_binds_alone = max_resident_mem_flag != null;
+        registry.static_ceiling_bytes = bills_mod.ceilingNowStatic().planning();
 
         // Register the loaded model. Use the pre-registered discovery entry
         // when available (so id/path/bytes_on_disk are consistent across
@@ -1489,6 +1490,7 @@ fn runHeadlessServe(
     const registry = try model_registry_mod.ModelRegistry.init(allocator, io, discovery, max_resident_models, effective_max_resident_mem, idle_evict_secs);
     defer registry.deinit();
     registry.mem_cap_binds_alone = max_resident_mem_flag != null;
+    registry.static_ceiling_bytes = bills_mod.ceilingNowStatic().planning();
 
     // Carrier entry for LoadParams (required field), never loaded here
     // (`no_initial_load`). Prefer a discovered stub (so it's listed in

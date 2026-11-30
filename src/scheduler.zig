@@ -2223,7 +2223,8 @@ pub const Scheduler = struct {
                     });
                 } else {
                     var text_buf: [768]u8 = undefined;
-                    const text = bills.residentBudgetRefusalText(&text_buf, estimated, self.registry.max_resident_mem, self.registry.heldMemBesideLocked(entry.id, estimated), self.registry.countLoadedLocked());
+                    const refusal_mem = self.registry.memCapForRefusalLocked(entry.id, estimated);
+                    const text = bills.residentBudgetRefusalText(&text_buf, estimated, refusal_mem.cap, refusal_mem.held, self.registry.countLoadedLocked());
                     log.err("Refusing to load {s}: {s}\n", .{ entry.id, text });
                     rep.record(text);
                 }
@@ -3435,19 +3436,32 @@ fn decodeTickWith(
         defer sch.queue_mu.unlock(sch.io);
         var model_ids: [sched_policy.MAX_DECODE_MODELS]usize = undefined;
         var model_count: usize = 0;
+        var overflowed_models = false;
         for (sch.decoding.items) |s| {
             if (!s.joinsTick()) continue;
             const id = @intFromPtr(s.model);
             const seen = for (model_ids[0..model_count]) |m| {
                 if (m == id) break true;
             } else false;
-            if (!seen and model_count < model_ids.len) {
-                model_ids[model_count] = id;
-                model_count += 1;
+            if (!seen) {
+                if (model_count < model_ids.len) {
+                    model_ids[model_count] = id;
+                    model_count += 1;
+                } else {
+                    overflowed_models = true;
+                }
             }
         }
-        chosen_model = model_share.pick(model_ids[0..model_count]);
-        tick_model = chosen_model orelse if (model_count == 1) model_ids[0] else null;
+        if (overflowed_models) {
+            // More than MAX_DECODE_MODELS distinct active models: fall back cleanly to an unpartitioned tick
+            // so 17th+ models never starve.
+            model_share.reset();
+            chosen_model = null;
+            tick_model = null;
+        } else {
+            chosen_model = model_share.pick(model_ids[0..model_count]);
+            tick_model = chosen_model orelse if (model_count == 1) model_ids[0] else null;
+        }
         for (sch.decoding.items) |s| {
             if (!s.joinsTick()) continue;
             if (chosen_model) |m| if (@intFromPtr(s.model) != m) continue;
@@ -3462,13 +3476,17 @@ fn decodeTickWith(
         if (tick_model) |tm| {
             if (last_decode_model.* != null and last_decode_model.*.? != tm) ranOther(sch);
             last_decode_model.* = tm;
+        } else {
+            if (last_decode_model.* != null) ranOther(sch);
+            last_decode_model.* = null;
         }
         const tick_ns = run_fn(runner_ctx, sch, active.items);
         // The first tick after a prefill unit may have waited out GPU work the unit left: that part is the unit's,
-        // while its prefill still runs to take it.
+        // while its prefill still runs to take it. Keyed by `tick_model` so fast/slow models keep independent baselines.
+        const share_key: usize = tick_model orelse 0;
         const paying: ?*SlotPrefill = if (paid_for) |p| p.prefill else null;
-        const unit_ns = if (paying != null) share.decodeRan(tick_ns) else blk: {
-            _ = share.decodeRan(tick_ns);
+        const unit_ns = if (paying != null) share.decodeRanFor(share_key, tick_ns) else blk: {
+            _ = share.decodeRanFor(share_key, tick_ns);
             break :blk 0;
         };
         const own_ns = tick_ns - unit_ns;
@@ -9737,4 +9755,124 @@ test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cance
     slot.cancelled.store(true, .release);
     try testing.expectError(error.Cancelled, sp.job.?.step(0));
     try testing.expectEqual(@as(usize, 3), slot.cancelled_prefill.forwarded);
+}
+
+test "decodeTickWith: interleaved prefill preserves per-model DecodeShare baselines and >MAX_DECODE_MODELS falls back unpartitioned" {
+    const allocator = testing.allocator;
+    const ms = std.time.ns_per_ms;
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var fast_model: LoadedModel = undefined;
+    fast_model.config = &cfg;
+    fast_model.handle = null;
+    fast_model.prefix_cache = null;
+    fast_model.vision_encoder = null;
+    var slow_model: LoadedModel = undefined;
+    slow_model.config = &cfg;
+    slow_model.handle = null;
+    slow_model.prefix_cache = null;
+    slow_model.vision_encoder = null;
+
+    var fast_slot = Slot.initForTest(std.testing.io, allocator, &fast_model);
+    var slow_slot = Slot.initForTest(std.testing.io, allocator, &slow_model);
+    for ([_]*Slot{ &fast_slot, &slow_slot }, 0..) |slot, idx| {
+        slot.request_id = idx + 1;
+        slot.state = .decoding;
+    }
+    var prefill_slot = Slot.initForTest(std.testing.io, allocator, &fast_model);
+    const sp = try SlotPrefill.of(&sch, &prefill_slot);
+    defer {
+        allocator.destroy(sp);
+        prefill_slot.prefill = null;
+    }
+
+    try sch.decoding.append(allocator, &fast_slot);
+    try sch.decoding.append(allocator, &slow_slot);
+
+    const fast_ns: u64 = 35 * ms;
+    const slow_ns: u64 = 229 * ms;
+    const RunCtx = struct {
+        fast: *LoadedModel,
+        extra_tail_ns: u64 = 0,
+        last: ?*LoadedModel = null,
+    };
+    var rctx: RunCtx = .{ .fast = &fast_model };
+    const runner = struct {
+        fn run(c: *RunCtx, _: *Scheduler, batch: []*Slot) u64 {
+            c.last = batch[0].model;
+            const base: u64 = if (batch[0].model == c.fast) fast_ns else slow_ns;
+            const tail = c.extra_tail_ns;
+            c.extra_tail_ns = 0;
+            return base + tail;
+        }
+    }.run;
+
+    var active: std.ArrayList(*Slot) = .empty;
+    defer active.deinit(allocator);
+    var share: sched_policy.DecodeShare = .{};
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    var last_decode_model: ?usize = null;
+
+    // 1. Clean tick on fast_model (35ms): sets fast's baseline = 35ms, model_share charges fast 35ms (so slow runs next!).
+    try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, null, &rctx, runner));
+    try testing.expectEqual(&fast_model, rctx.last.?);
+    try testing.expectEqual(fast_ns, fast_slot.decode_ns);
+
+    // 2. Interleaved prefill (100ms) followed by first post-prefill decode tick on slow_model (229ms, 0 tail):
+    //    MUST NOT clamp slow_model to 2 * 35ms = 70ms!
+    share.prefillRan(100 * ms);
+    try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, &prefill_slot, &rctx, runner));
+    try testing.expectEqual(&slow_model, rctx.last.?);
+    try testing.expectEqual(slow_ns, slow_slot.decode_ns);
+    try testing.expectEqual(@as(u64, 0), sp.ns);
+    try testing.expectEqual(slow_ns, sp.hosted_ns);
+    try testing.expectEqual(100 * ms, share.unit_ns);
+
+    // Advance fast ticks until slow runs a second clean tick (establishing slow's 229ms baseline), then leave fast behind slow.
+    share.ticks = null;
+    while (true) {
+        try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, null, &rctx, runner));
+        if (rctx.last.? == &slow_model) break;
+    }
+    // Slow just ran (229ms ahead of fast), so next pick is fast_model!
+    const fast_before = fast_slot.decode_ns;
+    const sp_ns_before = sp.ns;
+    share.prefillRan(100 * ms);
+    rctx.extra_tail_ns = 200 * ms; // 200ms prefill GPU tail lands on fast_model's 35ms tick (total 235ms)
+    try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, &prefill_slot, &rctx, runner));
+    try testing.expectEqual(&fast_model, rctx.last.?);
+    // Split against fast_model's 35ms baseline: own = 70ms, unit tail = 165ms (NOT hidden by slow's 229ms baseline!).
+    try testing.expectEqual(fast_before + 70 * ms, fast_slot.decode_ns);
+    try testing.expectEqual(sp_ns_before + 165 * ms, sp.ns);
+    try testing.expectEqual((100 + 165) * ms, share.unit_ns);
+
+    // 3. >MAX_DECODE_MODELS (17 distinct active models) falls back to an unpartitioned tick so model #17 never starves.
+    sch.decoding.clearRetainingCapacity();
+    var many_models: [sched_policy.MAX_DECODE_MODELS + 1]LoadedModel = undefined;
+    var many_slots: [sched_policy.MAX_DECODE_MODELS + 1]Slot = undefined;
+    for (&many_models, &many_slots, 0..) |*m, *slot, idx| {
+        m.* = undefined;
+        m.config = &cfg;
+        m.handle = null;
+        m.prefix_cache = null;
+        m.vision_encoder = null;
+        slot.* = Slot.initForTest(std.testing.io, allocator, m);
+        slot.request_id = 100 + idx;
+        slot.state = .decoding;
+        try sch.decoding.append(allocator, slot);
+    }
+    var seen_len: usize = 0;
+    const count_runner = struct {
+        fn run(out_len: *usize, _: *Scheduler, batch: []*Slot) u64 {
+            out_len.* = batch.len;
+            return 10 * ms;
+        }
+    }.run;
+    try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, null, &seen_len, count_runner));
+    try testing.expectEqual(sched_policy.MAX_DECODE_MODELS + 1, seen_len);
+    try testing.expectEqual(@as(usize, 0), model_share.len);
+    try testing.expectEqual(10 * ms, many_slots[sched_policy.MAX_DECODE_MODELS].decode_ns);
 }

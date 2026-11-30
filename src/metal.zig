@@ -75,12 +75,49 @@ fn noteError(ns_error: id, what: []const u8) void {
 /// reads such a buffer or writes it in the order its dispatches are encoded, and MLX's queue is idle meanwhile.
 const alias_options: usize = 1 << 8;
 
-var shared: ?Device = null;
+var raw_device_mu: std.c.pthread_mutex_t = .{};
+var raw_device_cached = std.atomic.Value(id).init(null);
+
+/// Thread-safe, lightweight raw `MTLDevice` handle for read-only queries (`currentAllocatedSize`).
+/// Unlike `device()`, this never creates Cooler's `MTLCommandQueue` or residency sets, so HTTP
+/// connection threads (e.g. `/props` in headless or pure-MLX mode) never touch Cooler device state.
+fn rawDevice() id {
+    if (raw_device_cached.load(.acquire)) |raw| return raw;
+    _ = std.c.pthread_mutex_lock(&raw_device_mu);
+    defer _ = std.c.pthread_mutex_unlock(&raw_device_mu);
+    if (raw_device_cached.load(.monotonic)) |raw| return raw;
+    const raw = MTLCreateSystemDefaultDevice();
+    if (raw != null) raw_device_cached.store(raw, .release);
+    return raw;
+}
+
+/// What Metal has allocated for this process on the system default device, without initializing
+/// Cooler's command queue or residency sets. Safe to call concurrently from any thread (e.g. HTTP `/props`).
+/// Returns 0 if no Metal device is available.
+pub fn allocatedBytes() u64 {
+    const raw = rawDevice() orelse return 0;
+    return send(usize, raw, "currentAllocatedSize", .{});
+}
+
+var shared_mu: std.c.pthread_mutex_t = .{};
+var shared_ready = std.atomic.Value(bool).init(false);
+var shared: Device = undefined;
+
+/// True once Cooler's `device()` (command queue + residency sets) has been initialized.
+pub fn deviceInitialized() bool {
+    return shared_ready.load(.acquire);
+}
 
 /// The system GPU, which is the one MLX opens, and our queue on it. Opened once and kept for the process.
+/// Thread-safe via double-checked atomic load + pthread mutex.
 pub fn device() Error!*const Device {
-    if (shared == null) shared = try Device.open();
-    return &shared.?;
+    if (shared_ready.load(.acquire)) return &shared;
+    _ = std.c.pthread_mutex_lock(&shared_mu);
+    defer _ = std.c.pthread_mutex_unlock(&shared_mu);
+    if (shared_ready.load(.monotonic)) return &shared;
+    shared = try Device.open();
+    shared_ready.store(true, .release);
+    return &shared;
 }
 
 /// Residency as MLX keeps it (mlx/backend/metal/resident.cpp, MIT): buffers are spread over sets of at most `set_cap`
@@ -250,7 +287,7 @@ pub const Device = struct {
     queue: id,
 
     fn open() Error!Device {
-        const raw = MTLCreateSystemDefaultDevice() orelse return error.MetalUnavailable;
+        const raw = rawDevice() orelse return error.MetalUnavailable;
         const queue = send(id, raw, "newCommandQueue", .{}) orelse return error.MetalUnavailable;
         const dev: Device = .{ .raw = raw, .queue = queue };
         // Every buffer of ours is in a set: a command buffer then finds its buffers resident instead of making each
@@ -802,6 +839,47 @@ fn loadTestScale(dev: *const Device) !Pipeline {
         &.{ .{ .index = spec.fc_bool_base, .value = false }, .{ .index = spec.fc_bool_base + 1, .value = true } },
         &.{.{ .index = spec.fc_op, .value = @intFromEnum(spec.BinSameOp.multiply) }},
     );
+}
+
+test "allocatedBytes is thread-safe and does not initialize Cooler Device, and device() concurrent init is unique" {
+    const was_init = deviceInitialized();
+    const Worker = struct {
+        fn query() void {
+            for (0..200) |_| {
+                _ = allocatedBytes();
+            }
+        }
+    };
+    var threads: [8]std.Thread = undefined;
+    var spawned: usize = 0;
+    errdefer for (threads[0..spawned]) |th| th.join();
+    for (&threads) |*th| {
+        th.* = try std.Thread.spawn(.{}, Worker.query, .{});
+        spawned += 1;
+    }
+    for (threads[0..spawned]) |th| th.join();
+    // Querying allocatedBytes() from concurrent threads must never trigger Cooler's Device.open().
+    try std.testing.expectEqual(was_init, deviceInitialized());
+
+    // Concurrent calls to device() must initialize at most once and return the exact same pointer.
+    var ptrs: [4]?*const Device = @splat(null);
+    const DevWorker = struct {
+        fn open(out: *?*const Device) void {
+            out.* = device() catch null;
+        }
+    };
+    var dthreads: [4]std.Thread = undefined;
+    var dspawned: usize = 0;
+    errdefer for (dthreads[0..dspawned]) |th| th.join();
+    for (&dthreads, &ptrs) |*th, *out| {
+        th.* = try std.Thread.spawn(.{}, DevWorker.open, .{out});
+        dspawned += 1;
+    }
+    for (dthreads[0..dspawned]) |th| th.join();
+    if (ptrs[0]) |first| {
+        for (ptrs[1..]) |p| try std.testing.expectEqual(first, p.?);
+        try std.testing.expect(deviceInitialized());
+    }
 }
 
 test "buffers are spread over residency sets of a capped size, a buffer over the cap takes a set of its own, and a release gives the bytes back" {
