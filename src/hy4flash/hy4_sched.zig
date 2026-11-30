@@ -737,11 +737,18 @@ fn groupForward(
     var inv_perm: [max_rows]usize = undefined;
     for (0..n) |k| inv_perm[perm[k]] = k;
 
-    // Phase 1: sample ALL verifying slots' verdicts before running any `keepRows` GPU rollback, so slot i+1's verdict
-    // never stalls behind slot i's rollback and a mid-group failure drops & resets every open mark before publishing.
+    // Phase 1: sample ALL verifying slots' verdicts in one GPU wait before running any `keepRows` GPU rollback, so
+    // slot i+1's verdict never stalls behind slot i's rollback and a mid-group failure drops & resets every open mark
+    // before publishing.
     var verify_orig: [max_rows]usize = undefined;
     var verify_k: [max_rows]usize = undefined;
     var verify_cut: [max_rows]usize = undefined;
+    var verify_heads: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (verify_heads) |h| if (h.ctx != null) {
+        _ = mlx.mlx_array_free(h);
+    };
+    var verify_logits: [max_rows]mlx.mlx_array = undefined;
+    var verify_ids: [max_rows][]const u32 = undefined;
     var verify_verdicts: [max_rows]hy4_drafter.rounds.Verdict = undefined;
     var n_verifying: usize = 0;
     for (batch.*, 0..) |slot, orig| {
@@ -751,19 +758,29 @@ fn groupForward(
         const gen = if (slot.legacy_gen) |*g| g else return error.Hy4NoGenerator;
         // The think-room cut is the serial round's alone: `groupEligible` excludes a think bound and a forced call.
         const cut = hy4_drafter.rounds.roundRows(gen, ids_perm[k][0..w_k], w_k);
-        var head = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(head);
         if (cut < w_k) {
             const vocab = mlx.getShape(views_perm[k])[2];
-            try mlx.check(mlx.mlx_slice(&head, views_perm[k], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(cut), vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+            try mlx.check(mlx.mlx_slice(&verify_heads[n_verifying], views_perm[k], &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, @intCast(cut), vocab }, 3, &[_]c_int{ 1, 1, 1 }, 3, xfm.s));
+            verify_logits[n_verifying] = verify_heads[n_verifying];
+        } else {
+            verify_logits[n_verifying] = views_perm[k];
         }
-        const logits = if (cut < w_k) head else views_perm[k];
-        verify_verdicts[n_verifying] = try hy4_drafter.rounds.sampleVerdict(gen, logits, ids_perm[k][0..cut], null);
         verify_orig[n_verifying] = orig;
         verify_k[n_verifying] = k;
         verify_cut[n_verifying] = cut;
+        verify_ids[n_verifying] = ids_perm[k][0..cut];
         n_verifying += 1;
     }
+    const planned = if (m.plans) |p| p.sample.planned else false;
+    try evalGroupVerdicts(
+        xfm,
+        batch.*,
+        verify_orig[0..n_verifying],
+        verify_logits[0..n_verifying],
+        verify_ids[0..n_verifying],
+        planned,
+        verify_verdicts[0..n_verifying],
+    );
     const verify_ns: u64 = timer.read();
 
     // Pre-allocate plain logits array before Phase 2 cuts so OOM rolls back cleanly while verify marks are still open.
@@ -832,6 +849,7 @@ fn groupForward(
             total_tokens += 1;
         } else {
             const gen = &slot.legacy_gen.?;
+            if (!@import("../sampler.zig").isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verify_verdicts[vi_cur].accepted + 1;
             const result = committed_results[vi_cur];
             const conf_slice = committed_confs[vi_cur];
             vi_cur += 1;
@@ -852,6 +870,72 @@ fn groupForward(
     }
     batch.* = batch.*[0..kept];
     return out;
+}
+
+/// Encodes all verifying slots' verdicts lazily inside at most ONE `cooler.beginSample` scope, waits ONCE via
+/// `mlx_eval`, reads all verdicts, frees every `LazyVerdict` (releasing narrow-arena allocations) before `run.end()`,
+/// and aborts `run` cleanly after `LazyVerdict` teardown on any error.
+pub fn evalGroupVerdicts(
+    xfm: *Trunk,
+    batch: []const *Slot,
+    verify_slot_idx: []const usize,
+    verify_logits: []const mlx.mlx_array,
+    verify_ids: []const []const u32,
+    planned: bool,
+    verdicts_out: []@import("hy4_drafter.zig").rounds.Verdict,
+) !void {
+    const hy4_drafter = @import("hy4_drafter.zig");
+    const sampler = @import("../sampler.zig");
+    const cooler = @import("../arch/cooler.zig");
+    const n_verifying = verify_slot_idx.len;
+    if (n_verifying == 0) return;
+    if (n_verifying > max_rows or verify_logits.len < n_verifying or verify_ids.len < n_verifying or verdicts_out.len < n_verifying) {
+        return error.Hy4RowsWidth;
+    }
+
+    const run: cooler.Sample = if (planned) blk: {
+        var verifying_rows: usize = 0;
+        var any_sampled = false;
+        var any_suppress = false;
+        for (verify_slot_idx, 0..) |si, vi| {
+            if (verify_ids[vi].len == 0) return error.Hy4RowsWidth;
+            const gen = &batch[si].legacy_gen.?;
+            verifying_rows += verify_ids[vi].len;
+            if (!sampler.isGreedyTemperature(gen.sampling.temperature)) any_sampled = true;
+            if (gen.sampling.suppress_mask != null) any_suppress = true;
+        }
+        break :blk try cooler.beginSample(xfm, .{
+            .entry = .verdict,
+            .rows = @intCast(verifying_rows),
+            .suppress = any_suppress,
+            .greedy = !any_sampled,
+        });
+    } else .{ .xfm = xfm, .on = false };
+    var run_done = !run.on;
+    errdefer if (!run_done) run.fail();
+    {
+        var lvs: [max_rows]hy4_drafter.rounds.LazyVerdict = @splat(.{});
+        var lv_made: usize = 0;
+        defer for (lvs[0..lv_made]) |*lv| lv.deinit();
+        var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
+        for (verify_slot_idx, 0..) |si, vi| {
+            if (verify_ids[vi].len == 0) return error.Hy4RowsWidth;
+            const gen = &batch[si].legacy_gen.?;
+            lvs[vi] = try hy4_drafter.rounds.verdictBegin(hy4_drafter.rounds.verdictInFor(gen, verify_logits[vi], verify_ids[vi], null));
+            lv_made = vi + 1;
+            lazy_arrs[vi] = lvs[vi].lazy();
+        }
+        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        for (0..n_verifying) |vi| {
+            verdicts_out[vi] = try lvs[vi].read(verify_ids[vi][1..]);
+        }
+    }
+    if (!run_done) {
+        run_done = true;
+        try run.end();
+    }
 }
 
 fn classifyGroupPlain(draft_idx: ?usize, slot_max_rows: usize, cap_blocked: bool) PlainReason {
@@ -2159,4 +2243,69 @@ test "hy4 recordGroupSlotCensus credits template-narrowed drafts and classifies 
     try testing.expectEqual(@as(u64, 1), gen_gain_plain.drafter_stats.group_plain);
     try testing.expectEqual(@as(u64, 0), gen_gain_plain.drafter_stats.group_plain_cap);
     try testing.expectEqual(@as(u64, 1), gen_gain_plain.drafter_stats.group_plain_gain);
+}
+
+test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded parity" {
+    const testing = std.testing;
+    const hy4_drafter = @import("hy4_drafter.zig");
+    try mlx.requireGpu();
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    var xfm = @import("../test_support.zig").testTrunk("hy_v4_flash");
+    xfm.s = s;
+    xfm.arch = .hy4flash;
+
+    const vocab: usize = 16;
+    const n_slots: usize = 3;
+    const id0 = [_]u32{ 1, 2, 3 };
+    const id1 = [_]u32{ 4, 5 };
+    const id2 = [_]u32{ 6, 7, 8, 9 };
+    const ids_list = [n_slots][]const u32{ &id0, &id1, &id2 };
+
+    var views: [n_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (&views) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    for (ids_list, 0..) |ids, si| {
+        var data: [4 * 16]f32 = @splat(-5.0);
+        for (0..ids.len) |r| {
+            const target: usize = if (r + 1 < ids.len) ids[r + 1] else (10 + si);
+            data[r * vocab + target] = 12.0;
+        }
+        const shape = [_]c_int{ 1, @intCast(ids.len), @intCast(vocab) };
+        const raw = mlx.mlx_array_new_data(&data, &shape, 3, .float32);
+        defer _ = mlx.mlx_array_free(raw);
+        try mlx.check(mlx.mlx_astype(&views[si], raw, .float32, s));
+    }
+
+    var slots: [n_slots]Slot = undefined;
+    for (&slots, 0..) |*sl, si| {
+        sl.* = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+        var g: Generator = undefined;
+        g.xfm = &xfm;
+        g.generated_ids = .empty;
+        g.sampling = switch (si) {
+            0 => .{ .temperature = 0.0, .draw_root = 101 },
+            1 => .{ .temperature = 0.7, .top_p = 0.95, .seed = 7, .draw_root = 202 },
+            else => .{ .temperature = 0.0, .draw_root = 303 },
+        };
+        sl.legacy_gen = g;
+    }
+    const batch = [_]*Slot{ &slots[0], &slots[1], &slots[2] };
+    const verify_idx = [_]usize{ 0, 1, 2 };
+
+    var want: [n_slots]hy4_drafter.rounds.Verdict = undefined;
+    for (0..n_slots) |si| {
+        want[si] = try hy4_drafter.rounds.verdictOf(hy4_drafter.rounds.verdictInFor(&batch[si].legacy_gen.?, views[si], ids_list[si], null));
+    }
+
+    var got: [n_slots]hy4_drafter.rounds.Verdict = undefined;
+    try evalGroupVerdicts(&xfm, &batch, &verify_idx, &views, &ids_list, false, &got);
+    for (0..n_slots) |si| {
+        try testing.expectEqual(want[si], got[si]);
+    }
+    // Empty verifying slice is a clean no-op even when planned=true.
+    try evalGroupVerdicts(&xfm, &batch, &.{}, &.{}, &.{}, true, &got);
 }
