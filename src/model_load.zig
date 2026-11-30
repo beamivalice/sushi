@@ -1445,6 +1445,9 @@ pub fn solveMemoryBudgetForPack(
 
     // 1. Resident cap: if all routed experts fit resident beside trunk/mtp/vision/pool + serving inside B,
     // stop at the exact resident weights need so no workspace/bounce is billed and leftover room goes to context.
+    // When `ctx_size` is unpinned (`expertStreamingPinnedContext == 0`), `evaluateWeightsBudget` prices the resident
+    // arm at model bill + one request at the narrowest chunk, preferring resident-at-smaller-context over streamed;
+    // when pinned (`--ctx-size` / `ctx_size` / `pinned_context`), full-context pricing is kept so D89 is honored.
     const resident_beside = trunk_bytes +| mtp_bytes +| vision_bytes +| shape.pool_bytes;
     const w_resident: ?u64 = if (shape.all_bytes > 0) resident_beside +| shape.all_bytes else null;
     const res_eval: ?TotalMemoryEval = if (w_resident) |wr|
@@ -1644,6 +1647,29 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
         @as(f64, @floatFromInt(b.serving_bytes)) / 1e9,
         @as(f64, @floatFromInt(b.total_need_bytes)) / 1e9,
     }) catch "[expert-stream] memory budget";
+}
+
+/// Boot notice emitted when resident mode inside `--memory-budget-gb` trades down unpinned auto context
+/// below the model's default context rather than demoting to expert streaming. Null when streamed, pinned,
+/// or when the budget holds the full default context.
+pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: u64, ev: TotalMemoryEval) ?[]const u8 {
+    if (!ev.breakdown.resident or bills.expertStreamingPinnedContext(&ev.config) > 0) return null;
+    var tbuf: [16]u8 = undefined;
+    const budget_s = bills.formatTenthsGb(&tbuf, asked_tenths);
+    const default_ctx = bills.ledgerWindow(&ev.config);
+    if (bills.ledgerArch(&ev.config)) {
+        const min_chunk = bills.chunkBoundsOf(&ev.config).min;
+        const terms = bills.ledgerTermsAt(&ev.config, bills.defaultKvBits(&ev.config), min_chunk) orelse return null;
+        const room = budget_bytes -| ev.breakdown.weights_budget_bytes -| ev.breakdown.cooler_bytes;
+        const est = @import("ledger.zig").contextFor(room, terms, default_ctx);
+        if (est >= default_ctx) return null;
+        return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB (trades down context from {d} default to ~{d} tokens; exact context fixed at seal)", .{ budget_s, default_ctx, est }) catch null;
+    }
+    const full_seq = @min(ev.config.contextCap(), @as(u64, 65_536));
+    const kv_bits = bills.defaultKvBits(&ev.config);
+    const full_kv = bills.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills.slotRingBytes(&ev.config, kv_bits);
+    if (ev.breakdown.weights_budget_bytes +| full_kv +| ev.config.expert_vision_encode_bytes <= budget_bytes) return null;
+    return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB with reduced context headroom (vs {d} default)", .{ budget_s, default_ctx }) catch null;
 }
 
 /// Refusal text when `--memory-budget-gb` fits text-only but cannot hold the vision tower + encode reserve.
@@ -3380,6 +3406,8 @@ pub fn resolveStreamingBudgetPlan(
                 log.info("{s}\n", .{budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
                 var bd_buf: [512]u8 = undefined;
                 log.info("{s}\n", .{memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
+                var td_buf: [256]u8 = undefined;
+                if (residentContextTradeDownLine(&td_buf, budget.tenths, budget.bytes, ev)) |td| log.info("{s}\n", .{td});
                 break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes };
             },
         }
@@ -6015,6 +6043,84 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
         try testing.expect(std.mem.indexOf(u8, line, "[expert-stream] memory budget") != null);
         try testing.expect(std.mem.indexOf(u8, line, "serving/KV/arena") != null);
         try testing.expect(std.mem.indexOf(u8, line, "slots/layer") != null);
+    }
+}
+
+test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tight total budget while pinned ctx_size keeps full-context pricing" {
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    for ([_]bool{ true, false }) |on_cooler| {
+        var pack = try syntheticQwenPack(io, a, on_cooler, true, 0);
+        defer pack.streamed.deinit(a);
+        // Scale to ~48.5 GB total resident weights, matching the Qwen2.75 co-serving scenario where
+        // full-context pricing used to demote the resident pack into streamed mode.
+        const layers: u64 = pack.streamed.expertLayerCount();
+        const experts: u64 = pack.streamed.keptExperts();
+        pack.per_expert = 1_450_000;
+        pack.streamed.expert_shape.all_bytes = layers * experts * pack.per_expert;
+
+        const unpinned_roomy = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(unpinned_roomy.breakdown.resident);
+
+        var setting_pack = pack;
+        setting_pack.streamed.overrides.ctx = 262_144;
+        const setting_res = (try solveMemoryBudgetForPack(&setting_pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(setting_res.breakdown.resident);
+        try testing.expect(setting_res.breakdown.serving_bytes > unpinned_roomy.breakdown.serving_bytes);
+        try testing.expect(setting_res.breakdown.total_need_bytes > unpinned_roomy.breakdown.total_need_bytes + 512 * MiB);
+
+        // Pick a tight total budget strictly between unpinned resident total need and pinned 262k resident total need.
+        const tight_B: u64 = unpinned_roomy.breakdown.total_need_bytes + 512 * MiB;
+        const tight_tenths = bills.bytesToMemoryBudgetTenthsCeil(tight_B);
+
+        // (a) Unpinned: resident arm prices at narrowest chunk, so the pack stays RESIDENT inside tight_B
+        // and satisfies every live gate (budget, fit, preflight) with zero gap.
+        const unpinned = (try solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
+        try testing.expect(unpinned.breakdown.resident);
+        try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.workspace_bytes);
+        try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.bounce_bytes);
+        try testing.expect(unpinned.breakdown.total_need_bytes <= tight_B);
+
+        const tight_readings: bills.FitReadings = .{
+            .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
+            .free = tight_B,
+        };
+        try testing.expect(bills.expertCacheRefusal(&unpinned.config, unpinned.resident, tight_readings) == null);
+        try testing.expect(!bills.memInsufficientForLoad(unpinned.resident, tight_B, loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
+        var td_buf: [256]u8 = undefined;
+        if (on_cooler) {
+            const td = residentContextTradeDownLine(&td_buf, tight_tenths, tight_B, unpinned);
+            try testing.expect(td != null);
+            try testing.expect(std.mem.indexOf(u8, td.?, "trades down context") != null);
+        }
+        // With plenty of headroom (120 GiB), no trade-down notice is emitted.
+        try testing.expect(residentContextTradeDownLine(&td_buf, 1200, 120 * GiB, unpinned_roomy) == null);
+
+        // (b) Pinned via model-settings ctx_size: keeps full-context pricing and cannot stay resident inside tight_B (D89).
+        const setting_tight = (try solveMemoryBudgetForPack(&setting_pack, tight_B, false, 0, false)).fits;
+        try testing.expect(!setting_tight.breakdown.resident);
+
+        // (c) Pinned via session pinned_context (D89 reload): also keeps full-context pricing.
+        var pinned_pack = pack;
+        pinned_pack.streamed.pinned_context = 262_144;
+        const pinned_res = (try solveMemoryBudgetForPack(&pinned_pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(pinned_res.breakdown.resident);
+        try testing.expectEqual(setting_res.breakdown.serving_bytes, pinned_res.breakdown.serving_bytes);
+        const pinned_tight = (try solveMemoryBudgetForPack(&pinned_pack, tight_B, false, 0, false)).fits;
+        try testing.expect(!pinned_tight.breakdown.resident);
+
+        // (d) Pinned via --ctx-size launch flag: also keeps full-context pricing.
+        const saved_ctx = bills.launch_state.server_config.max_context_size;
+        bills.launch_state.server_config.max_context_size = 262_144;
+        defer bills.launch_state.server_config.max_context_size = saved_ctx;
+        const flag_res = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(flag_res.breakdown.resident);
+        try testing.expectEqual(setting_res.breakdown.serving_bytes, flag_res.breakdown.serving_bytes);
+        const flag_tight = (try solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
+        try testing.expect(!flag_tight.breakdown.resident);
     }
 }
 

@@ -831,9 +831,26 @@ pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u6
     return needed <= ceiling;
 }
 
+/// Explicit or session-pinned context for a resident-budgeted load:
+/// `--ctx-size`, else `model-settings.json` `ctx_size`, else `pinned_context` (D89). 0 when unpinned.
+pub fn expertStreamingPinnedContext(config: *const model_mod.ModelConfig) u32 {
+    const manual = manualContext(config);
+    if (manual > 0) return manual;
+    return config.pinned_context;
+}
+
 pub fn expertStreamingPlannedSeq(config: *const model_mod.ModelConfig) u64 {
     const manual = manualContext(config);
-    return if (manual > 0) manual else @min(config.contextCap(), 65_536);
+    if (manual > 0) return manual;
+    if (config.expert_resident) {
+        // Unpinned resident pack under `--memory-budget-gb`: price at one request of the narrowest chunk so
+        // weights + minimal serving stay resident, letting `static_bill.seal` (`ledger.contextFor`) fix the exact
+        // context the remaining room holds (preferring resident-at-smaller-context over streamed-at-full-context).
+        // A session-pinned reload (`pinned_context > 0`) keeps full-context pricing so D89 is honored.
+        if (config.pinned_context > 0) return config.pinned_context;
+        return @min(config.contextCap(), chunkBoundsOf(config).min);
+    }
+    return @min(config.contextCap(), 65_536);
 }
 
 /// The KV a streamed load plans to hold: the second term of the
@@ -1658,7 +1675,9 @@ fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64) ?u6
 }
 
 fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
-    return if (config.static_prefill_chunk != 0) config.static_prefill_chunk else arch_config.staticChunkMax(config);
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    if (config.expert_resident and expertStreamingPinnedContext(config) == 0) return chunkBoundsOf(config).min;
+    return arch_config.staticChunkMax(config);
 }
 
 /// The longest context a load on the ledger serves: the model's default where it has one, else its window.

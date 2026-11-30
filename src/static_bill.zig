@@ -199,6 +199,14 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     if (ctx.source == .auto) config.pinned_context = ctx.tokens;
     l.context.store(fits, .release);
     l.holdWhole(gpu_mem.activeBytes() -| b.active);
+    if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < bills.ledgerWindow(config)) {
+        var tbuf: [16]u8 = undefined;
+        log.info("[ledger] kept all routed experts resident inside --memory-budget-gb {s} GiB by trading down context from {d} default to {d} tokens\n", .{
+            bills.formatTenthsGb(&tbuf, config.expert_memory_budget_tenths),
+            bills.ledgerWindow(config),
+            ctx.tokens,
+        });
+    }
     log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB (BILL_MARGIN_BYTES); budget {d} MB; context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
         bill.sum() / mb,  bill.weights / mb, bill.slots / mb, bill.static / mb, bill.pipelines / mb,         bill.arena / mb,                     bill.host / mb,
         bill.margin / mb, l.budget() / mb,   ctx.tokens,      ctx.source,       terms.per_token,             terms.fixed / mb,                    terms.points / mb,
