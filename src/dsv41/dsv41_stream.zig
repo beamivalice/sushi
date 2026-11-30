@@ -3003,7 +3003,7 @@ fn pmReference(dir: []const u8, ids: []const u32, sc: *Scope, slots: u64, s: mlx
 /// `direct_bytes`: at least this many fill bytes of the resident load (every expert read once) skip the bounce buffer.
 fn expectPmParity(dir: []const u8, pm_path: []const u8, direct_bytes: u64, budgets: []const u64) !void {
     try mlx.requireGpu();
-    @import("dsv41_generate_test.zig").releaseHeld();
+    @import("../test_rest.zig").releaseHeld();
     var fx = try model.loadFixture(dir, "fixture_noqat.safetensors");
     defer fx.deinit();
     const s = mlx.gpuStream();

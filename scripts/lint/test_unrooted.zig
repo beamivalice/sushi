@@ -10,9 +10,28 @@ const rule = @import("rule.zig");
 pub const name = "test-unrooted";
 pub const reason = "Zig runs a file's tests only when a test root imports the file: an unrooted file's tests never run";
 
-/// The test roots build.zig compiles, relative to the source dir: the MLX and host tiers, the after-each hook the MLX
-/// root pulls in, and the exl3, encoder and sushibar binaries.
-const roots = [_][]const u8{ "tests.zig", "tests_host.zig", "test_rest.zig", "exl3/root.zig", "exl3/host_min.zig", "encoder/root.zig", "sushibar_main.zig" };
+/// The test roots build.zig compiles, relative to the source dir: the per-domain MLX roots, the host tier,
+/// the after-each hook the MLX roots pull in, and the exl3, encoder and sushibar binaries.
+const roots = [_][]const u8{
+    "tests.zig",
+    "tests_cooler.zig",
+    "tests_cooler_requests.zig",
+    "tests_deepseek.zig",
+    "tests_qwen.zig",
+    "tests_glm.zig",
+    "tests_mimo.zig",
+    "tests_hy4.zig",
+    "tests_kernels.zig",
+    "tests_generate.zig",
+    "tests_server.zig",
+    "tests_prefix_cache.zig",
+    "tests_host.zig",
+    "test_rest.zig",
+    "exl3/root.zig",
+    "exl3/host_min.zig",
+    "encoder/root.zig",
+    "sushibar_main.zig",
+};
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     const at = for (tree.rootDecls()) |decl| {

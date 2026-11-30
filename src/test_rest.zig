@@ -45,6 +45,14 @@ fn afterEach() callconv(.c) ?[*:0]const u8 {
     return @ptrCast(report[0..n :0]);
 }
 
+/// Releases any step-held fixtures registered in `held.close` (e.g. before a test that needs its own load).
+pub fn releaseHeld() void {
+    const close = held.close orelse return;
+    var empty: [0]u8 = .{};
+    var w = std.Io.Writer.fixed(&empty);
+    _ = close(&w);
+}
+
 /// As the process ends (`scripts/test_runner.zig`): the held loads unloaded, and what that left.
 fn afterAll() callconv(.c) ?[*:0]const u8 {
     const close = held.close orelse return null;

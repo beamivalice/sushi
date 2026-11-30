@@ -1,0 +1,24 @@
+//! `mlx_host` root for `test-encoder`: exposes the host modules `sushi_encoder` reads without
+//! importing any other domain's test files.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+pub const tokenizer = @import("tokenizer.zig");
+pub const kld = @import("kld.zig");
+pub const imatrix = @import("imatrix.zig");
+pub const model_handle = @import("model_handle.zig");
+pub const trunk = @import("trunk.zig");
+pub const dsv41_model = @import("dsv41/dsv41_model.zig");
+pub const dsv41_config = @import("dsv41/dsv41_config.zig");
+pub const dsv41_source = @import("dsv41/dsv41_source.zig");
+pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
+pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
+pub const hy4_config = @import("hy4flash/hy4_config.zig");
+pub const hy4_census = @import("hy4flash/hy4_census.zig");
+pub const expert_io = @import("expert_io.zig");
+pub const model = @import("model.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
