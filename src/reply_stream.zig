@@ -340,19 +340,18 @@ pub const ReplyStream = struct {
                 const tail = std.mem.trimStart(u8, rc[self.prefixed_reasoning_len..], "\n ");
                 break :blk if (tail.len > 0) tail else null;
             } else think_split.reasoning_content;
+            const raw_src: []const u8 = buf_stripped orelse self.text_buf.items;
             const has_r = rem_reasoning != null and rem_reasoning.?.len > 0;
-            if (has_r) {
-                const was_exhausted = self.budget_exhausted;
-                try self.emitCappedReasoningTail(allocator, tok, rem_reasoning.?);
-                if (!self.prefixed_closed_reasoning or !was_exhausted) try self.closeReasoning(allocator);
-                self.reasoning_streamed = 0;
-                self.content.endPart();
-            } else if (think_split.closed and !self.prefixed_closed_reasoning) {
+            const closed_new_thought = think_split.closed and !self.prefixed_closed_reasoning;
+            const emitted_tail = if (has_r) try self.emitCappedReasoningTail(allocator, tok, rem_reasoning.?) else false;
+            if ((has_r and (!self.prefixed_closed_reasoning or emitted_tail)) or closed_new_thought) {
                 try self.closeReasoning(allocator);
                 self.reasoning_streamed = 0;
-                self.content.endPart();
+            } else if (has_r) {
+                self.reasoning_streamed = 0;
             }
-            try self.flushUnstreamedToolPreamble(allocator, tool_reply.preamble, settled.text);
+            const had_thought = has_r or closed_new_thought;
+            try self.flushToolPrefix(allocator, raw_src, settled.text, buf_opened, had_thought, tool_reply.preamble);
             self.tool_stream.settle(if (tool_reply.calls.len > 0) tool_reply.calls[0] else null);
             return .{
                 .settled = settled,
@@ -385,7 +384,7 @@ pub const ReplyStream = struct {
             defer if (post_norm) |n| allocator.free(n);
             const post_split = think_tags.splitThinkBlock(self.cfg.reading, post_norm orelse post, true, opened);
             if (post_split.reasoning_content) |reasoning| {
-                try self.emitCappedReasoningTail(allocator, tok, reasoning);
+                _ = try self.emitCappedReasoningTail(allocator, tok, reasoning);
             }
             try self.closeReasoning(allocator);
             self.content.endPart();
@@ -401,16 +400,20 @@ pub const ReplyStream = struct {
             }
             try self.emitContentRaw(allocator, try self.content.finish(allocator, true));
             const flush_r = self.join.cutTail(think_split.reasoning_content orelse "");
-            try self.emitCappedReasoningTail(allocator, tok, flush_r);
+            _ = try self.emitCappedReasoningTail(allocator, tok, flush_r);
             if (flush_r.len > 0) try self.closeReasoning(allocator);
             self.content.endPart();
         } else {
+            const raw_tail = flush_src[ctx.pad_len..];
+            const leaked_cut = think_tags.leakedToolMarkupStart(self.cfg.reading, raw_tail) != null;
             const tail_content = if (!self.content.lead)
-                think_tags.trimLeakedToolMarkup(self.cfg.reading, flush_src[ctx.pad_len..])
+                think_tags.trimLeakedToolMarkup(self.cfg.reading, raw_tail)
+            else if (think_split.content.len > ctx.pad_len)
+                think_split.content[ctx.pad_len..]
             else
-                think_split.content[ctx.pad_len..];
+                "";
             try self.emitContentDeliver(allocator, tail_content);
-            try self.emitContentRaw(allocator, try self.content.finish(allocator, self.join.closed));
+            try self.emitContentRaw(allocator, try self.content.finish(allocator, self.join.closed or leaked_cut));
         }
 
         return .{
@@ -511,7 +514,7 @@ pub const ReplyStream = struct {
                 defer if (split_norm) |n| allocator.free(n);
                 const split = think_tags.splitThinkBlock(self.cfg.reading, split_norm orelse post, true, opened);
                 if (split.reasoning_content) |rc| {
-                    try self.emitCappedReasoningTail(allocator, tok, rc);
+                    _ = try self.emitCappedReasoningTail(allocator, tok, rc);
                 }
                 try self.closeReasoning(allocator);
                 self.reasoning_streamed = 0;
@@ -729,7 +732,7 @@ pub const ReplyStream = struct {
         const split = think_tags.splitThinkBlock(self.cfg.reading, src, true, opened);
         const has_r = split.reasoning_content != null and split.reasoning_content.?.len > 0;
         if (has_r) {
-            try self.emitCappedReasoningTail(allocator, tok, split.reasoning_content.?);
+            _ = try self.emitCappedReasoningTail(allocator, tok, split.reasoning_content.?);
         }
         if (split.closed) {
             try self.closeReasoning(allocator);
@@ -742,14 +745,25 @@ pub const ReplyStream = struct {
             self.prefixed_closed_reasoning = true;
             self.prefixed_reasoning_len = if (has_r) split.reasoning_content.?.len else 0;
         }
-        const pre_len = think_tags.firstThoughtPrefixLen(self.cfg.reading, clean_prefix, opened);
-        const had_pre_prose = std.mem.trim(u8, clean_prefix[0..pre_len], " \t\r\n").len > 0;
-        if ((has_r or split.closed) and self.buf_preamble_emitted == 0 and !had_pre_prose) {
+        try self.flushToolPrefix(allocator, clean_prefix, src, opened, has_r or split.closed, think_tags.visibleToolPreamble(split.content));
+    }
+
+    fn flushToolPrefix(
+        self: *ReplyStream,
+        allocator: std.mem.Allocator,
+        raw_src: []const u8,
+        norm_src: []const u8,
+        opened: bool,
+        had_thought: bool,
+        preamble: []const u8,
+    ) !void {
+        const pre_len = think_tags.firstThoughtPrefixLen(self.cfg.reading, raw_src, opened);
+        const had_pre_prose = std.mem.trim(u8, raw_src[0..pre_len], " \t\r\n").len > 0;
+        if (had_thought and self.buf_preamble_emitted == 0 and !had_pre_prose) {
             self.content.endPart();
         }
-        const preamble = think_tags.visibleToolPreamble(split.content);
-        const trailing_thought = (has_r or split.closed) and !hasPostThoughtProse(self.cfg.reading, clean_prefix, opened);
-        try self.flushUnstreamedToolPreamble(allocator, preamble, src);
+        const trailing_thought = had_thought and !hasPostThoughtProse(self.cfg.reading, raw_src, opened);
+        try self.flushUnstreamedToolPreamble(allocator, preamble, norm_src);
         if (trailing_thought) {
             self.content.endPart();
         }
@@ -824,14 +838,14 @@ pub const ReplyStream = struct {
         return 0;
     }
 
-    fn emitCappedReasoningTail(self: *ReplyStream, allocator: std.mem.Allocator, tok: ?*const Tokenizer, full_reasoning: []const u8) !void {
-        if (self.budget_exhausted) return;
+    fn emitCappedReasoningTail(self: *ReplyStream, allocator: std.mem.Allocator, tok: ?*const Tokenizer, full_reasoning: []const u8) !bool {
+        if (self.budget_exhausted) return false;
         if (self.cfg.surface_budget == 0) {
             self.budget_exhausted = true;
             try self.pending_events.append(allocator, .budget_exhausted);
-            return;
+            return false;
         }
-        if (full_reasoning.len == 0) return;
+        if (full_reasoning.len == 0) return false;
 
         const rem_budget: i32 = if (self.cfg.surface_budget >= 0) blk: {
             const cap: usize = @intCast(self.cfg.surface_budget);
@@ -839,13 +853,18 @@ pub const ReplyStream = struct {
         } else -1;
         const tail = try think_tags.unstreamedBudgetedReasoning(allocator, tok, full_reasoning, self.reasoning_streamed, rem_budget);
         defer if (tail.capped.owned) allocator.free(tail.capped.text);
-        if (tail.rest) |fresh| try self.emitReasoning(allocator, fresh);
+        var emitted = false;
+        if (tail.rest) |fresh| {
+            try self.emitReasoning(allocator, fresh);
+            emitted = fresh.len > 0;
+        }
         if (tail.capped.truncated) {
             self.budget_exhausted = true;
             try self.pending_events.append(allocator, .budget_exhausted);
         } else if (self.cfg.surface_budget >= 0) {
             self.closed_budget_tokens += tail.capped.total_tokens;
         }
+        return emitted;
     }
 
     fn consumeThinkPrefix(self: *ReplyStream, n: usize) void {
@@ -1879,4 +1898,133 @@ test "reply_stream: Finding #1 enable_thinking=false flushes live and preserves 
         try testing.expectEqualStrings(tc.want_reasoning, reasoning.items);
         try testing.expectEqual(@as(usize, 2), closes);
     }
+}
+
+test "reply_stream: settleGated preserves held whitespace across tool preamble without onKeepalive" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+
+    // Case 1: live-flushed prose ("Ok ") + buffered "world<think>plan</think><tool_call>..." settled without keepalive.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+        const out = try collectStream(&rs, a, null, &.{
+            "Ok ",
+            "world<think>plan</think><tool_call>\n<function=get_time>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+        });
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("Ok world", out.content);
+        try testing.expectEqualStrings("plan", out.reasoning);
+    }
+
+    // Case 2: .split_think with tail_held_len > 0 + "more</think><think>t2</think>post<tool_call>..." without keepalive.
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+        const out = try collectStream(&rs, a, null, &.{
+            "<think>t1</think>A ",
+            "more</think><think>t2</think>post<tool_call>\n<function=get_time>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+        });
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("A more\npost", out.content);
+        try testing.expectEqualStrings("t1\n\nt2", out.reasoning);
+    }
+
+    // Case 3: .split_think with tail_held_len > 0 + "<think>t2</think>post<tool_call>..." (no pre-thought prose) still joins with "\n".
+    {
+        var rs = ReplyStream.init(.{
+            .reading = .text,
+            .prompt_opened_think = false,
+            .enable_thinking = false,
+            .has_tools = true,
+            .tools_json = tools,
+        });
+        defer rs.deinit(a);
+        const out = try collectStream(&rs, a, null, &.{
+            "<think>t1</think>A ",
+            "<think>t2</think>post<tool_call>\n<function=get_time>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call>",
+        });
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("A\npost", out.content);
+        try testing.expectEqualStrings("t1\n\nt2", out.reasoning);
+    }
+}
+
+test "reply_stream: settleGated suppresses held whitespace when leaked tool markup is trimmed" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+    var rs = ReplyStream.init(.{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .enable_thinking = false,
+        .has_tools = true,
+        .tools_json = tools,
+    });
+    defer rs.deinit(a);
+    const out = try collectStream(&rs, a, null, &.{
+        "Ok ",
+        " <tool_call>{\"name\":\"get_time\",\"arguments\":{}",
+    });
+    defer a.free(out.reasoning);
+    defer a.free(out.content);
+    try testing.expectEqualStrings("Ok", out.content);
+}
+
+test "reply_stream: exact surface_budget hit in keepalive flush does not double-close on later thought" {
+    const a = testing.allocator;
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+
+    var rs = ReplyStream.init(.{
+        .reading = .text,
+        .prompt_opened_think = false,
+        .surface_budget = 4,
+        .has_tools = true,
+        .tools_json = tools,
+        .tool_progress_policy = .{ .closed_thought_first = true },
+    });
+    defer rs.deinit(a);
+
+    var reasoning = std.ArrayList(u8).empty;
+    defer reasoning.deinit(a);
+    var closes: usize = 0;
+    var exhausts: usize = 0;
+
+    _ = try rs.pushChunk(a, &tok, "<think>plan</think>\n<tool_call>\n<function=get_time>\n<parameter=x>", false);
+    for (try rs.onKeepalive(a, testing.io, &tok)) |ev| switch (ev) {
+        .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+        .reasoning_close => closes += 1,
+        .budget_exhausted => exhausts += 1,
+        else => {},
+    };
+    _ = try rs.pushChunk(a, &tok, "\n1\n</parameter>\n</function>\n</tool_call>\n<think>more</think>\n<tool_call>\n<function=get_time>\n<parameter=x>\n2\n</parameter>\n</function>\n</tool_call>", false);
+    var gs = try rs.settleGated(a, &tok, null, "stop", null);
+    defer gs.deinit(a);
+    for (gs.events) |ev| switch (ev) {
+        .reasoning_delta => |d| try reasoning.appendSlice(a, d),
+        .reasoning_close => closes += 1,
+        .budget_exhausted => exhausts += 1,
+        else => {},
+    };
+    try testing.expectEqualStrings("plan", reasoning.items);
+    try testing.expectEqual(@as(usize, 1), closes);
+    try testing.expectEqual(@as(usize, 1), exhausts);
 }
