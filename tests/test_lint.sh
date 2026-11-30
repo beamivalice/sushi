@@ -1103,6 +1103,34 @@ printf '%s\n' 'fn f(v: anytype, a: anytype) !void {' '    try mlx.check(mlx.mlx_
 printf '%s\n' 'fn f(a: anytype) void {' '    _ = mlx.mlx_array_eval(a);' '}' > "$TMP/t/src/p_test.zig"
 expect_green "checked eval, mlx_async_eval, test blocks, test-only helpers, and *_test.zig"
 
+# rule scheduler-leaf-import
+tree
+mkdir -p "$TMP/t/src/scheduler/sub"
+printf '%s\n' 'const sched = @import("../scheduler.zig");' 'pub fn f() void { _ = sched; }' > "$TMP/t/src/scheduler/leaf.zig"
+expect_red "scheduler leaf file-scope import of ../scheduler.zig" 'src/scheduler/leaf.zig:1:15 \[scheduler-leaf-import\] -: forbidden leaf @import("../scheduler.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler"
+printf '%s\n' 'pub fn f() void {' '    const srv = @import("./../server.zig");' '    _ = srv;' '}' > "$TMP/t/src/scheduler/fn_leaf.zig"
+expect_red "scheduler leaf function import of server.zig" 'src/scheduler/fn_leaf.zig:2:17 \[scheduler-leaf-import\] f: forbidden leaf @import("./../server.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler/sub"
+printf '%s\n' 'const sched = @import("../../scheduler.zig");' 'pub fn f() void { _ = sched; }' > "$TMP/t/src/scheduler/sub/nested.zig"
+expect_red "nested scheduler leaf import of ../../scheduler.zig" 'src/scheduler/sub/nested.zig:1:15 \[scheduler-leaf-import\] -: forbidden leaf @import("../../scheduler.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler"
+printf '%s\n' 'test "root" {' '    _ = @import("scheduler/test_leaf.zig");' '}' > "$TMP/t/src/tests.zig"
+printf '%s\n' 'test "bad" {' '    _ = @import("../server.zig");' '}' > "$TMP/t/src/scheduler/test_leaf.zig"
+expect_red "scheduler leaf test import of ../server.zig" 'src/scheduler/test_leaf.zig:2:9 \[scheduler-leaf-import\] bad: forbidden leaf @import("../server.zig")'
+
+tree
+mkdir -p "$TMP/t/src/scheduler" "$TMP/t/src/other"
+printf '%s\n' 'const services = @import("services.zig");' 'pub fn ok() void { _ = services; }' > "$TMP/t/src/scheduler/leaf.zig"
+printf '%s\n' 'const sched = @import("../scheduler.zig");' 'pub fn ok() void { _ = sched; }' > "$TMP/t/src/other/caller.zig"
+expect_green "scheduler leaf sibling import and non-leaf scheduler import"
+
 # the allowlist
 tree
 printf '%s\n' 'const S = struct { x: u32 };' 'fn handleOf(s: *S) *S { return s; }' 'fn f(self: *const S) *S {' \

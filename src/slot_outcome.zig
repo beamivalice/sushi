@@ -20,10 +20,8 @@ const scheduler_mod = @import("scheduler.zig");
 const token_sink = @import("scheduler/token_sink.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
-const commitSlotIfApplicable = scheduler_mod.commitSlotIfApplicable;
 const expectOutcomes = scheduler_mod.expectOutcomes;
 const publishHotCacheResidency = scheduler_mod.publishHotCacheResidency;
-const releaseNativeStateWith = scheduler_mod.releaseNativeStateWith;
 const specTickMode = sched_policy.specTickMode;
 
 /// Phase A6: finalize a slot. Commits to hot prefix cache (if applicable)
@@ -187,14 +185,17 @@ fn finishOutcome(reason: []const u8, latched: ?[]const u8) metrics_mod.Outcome {
     return .success;
 }
 
-/// Outcome of a slot the cleanup drain sees without `finishSlot` having recorded it, read only from
-/// state the inference thread set. `cancelled` is never consulted: `Scheduler.complete` sets it on
-/// every completion, normal ones included.
+/// Outcome of a slot the cleanup drain sees without `finishSlot` having recorded it. Checks
+/// `error_code` and `finished` first, then switches on `slot.cancelReason()`: `Scheduler.complete`
+/// sets `detached` (leaving `cancelled = false` / `cancelReason() == .none`) on normal or errored
+/// completions, while true cancellations and unfinished detaches record a `CancelReason`.
 fn cleanupOutcome(slot: anytype) metrics_mod.Outcome {
     if (slot.error_code != null) return .failed;
     if (slot.finished) return finishOutcome(slot.finish_reason, null);
-    if (slot.stop_hit.load(.acquire)) return .success;
-    return .cancelled;
+    return switch (slot.cancelReason()) {
+        .stop_sequence => .success,
+        .client_cancel, .shutdown, .none => .cancelled,
+    };
 }
 
 /// Restored prompt tokens of a settled slot: `slot.cached_tokens` is published at restore before chunk 0, while
@@ -385,9 +386,7 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, cap_reason: []const u8) void {
     }
     if (slot.completion_tokens <= 2) logShortGen(slot, reason);
     if (latched == null) logStop(slot, reason);
-    commitSlotIfApplicable(sch, slot);
-    // Restore by move + native state + ledger release in one sequence so checkout release is tracked by `releaseRequestState`.
-    releaseNativeStateWith(slot, reason);
+    scheduler_mod.finalizeSlotStateOnce(sch, slot, .{ .commit = true, .release = true, .release_reason = reason });
     // SSD flush runs AFTER markFinished so the client never waits on the
     // chunk-append — but everything it needs must be captured BEFORE the
     // broadcast: the conn thread may complete()+free the slot immediately.
@@ -489,6 +488,8 @@ pub const OutcomeStub = struct {
     error_code: ?[]const u8 = null,
     finish_reason: []const u8 = "",
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    cancel_reason: scheduler_mod.CancelReason = .none,
     stop_hit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     metrics_recorded: bool = false,
     first_token_ns: u64 = 5_000_000,
@@ -524,9 +525,22 @@ pub const OutcomeStub = struct {
         if (self.error_code != null or self.finished) return;
         self.error_code = name;
     }
-    /// The connection thread's `Scheduler.complete`: sets `cancelled` on EVERY completion.
+    pub fn cancelReason(self: *const OutcomeStub) scheduler_mod.CancelReason {
+        if (self.cancel_reason != .none) return self.cancel_reason;
+        if (self.stop_hit.load(.acquire) and self.cancelled.load(.acquire)) return .stop_sequence;
+        if (self.cancelled.load(.acquire)) return .client_cancel;
+        return .none;
+    }
+    /// The connection thread's `Scheduler.complete`: sets `detached`, and only marks cancelled if unfinished.
     pub fn complete(self: *OutcomeStub) void {
-        self.cancelled.store(true, .release);
+        const ended_cleanly = self.finished or self.error_code != null;
+        self.detached.store(true, .release);
+        if (!ended_cleanly) {
+            if (self.cancel_reason == .none) {
+                self.cancel_reason = if (self.stop_hit.load(.acquire)) .stop_sequence else .client_cancel;
+            }
+            self.cancelled.store(true, .release);
+        }
     }
 };
 
@@ -558,7 +572,7 @@ test "outcome: a disconnect during decode never reaches finishSlot and the drain
     try testing.expectEqual(@as(u64, 0), m.generation_tokens_total.load());
 }
 
-test "outcome: a normal completion is success once even though complete() sets cancelled, with its totals" {
+test "outcome: a normal completion is success once while complete() sets detached and leaves cancelled false, with its totals" {
     var m = metrics_mod.Metrics.init();
     for ([_][]const u8{ "stop", "length" }) |reason| {
         var s = OutcomeStub{};
@@ -1213,4 +1227,32 @@ test "finishSlot with slot.ledger == null releases checkout and updates ledger.p
     finishSlot(&sch, &slot, "cancelled");
     try testing.expect(hc.entries.items[0].checkout == null);
     try testing.expectEqual(@as(u64, 64 * 1024), led.of(.parked));
+}
+
+test "outcome: normal finish or errored complete detaches without setting cancelled or cancel_reason" {
+    var m = metrics_mod.Metrics.init();
+    var ok = OutcomeStub{};
+    ok.finish(&m, "stop");
+    ok.complete();
+    try testing.expect(ok.detached.load(.acquire));
+    try testing.expect(!ok.cancelled.load(.acquire));
+    try testing.expectEqual(scheduler_mod.CancelReason.none, ok.cancelReason());
+
+    var err_slot = OutcomeStub{};
+    err_slot.fail("OutOfMemory");
+    err_slot.complete();
+    try testing.expect(err_slot.detached.load(.acquire));
+    try testing.expect(!err_slot.cancelled.load(.acquire));
+    try testing.expectEqual(scheduler_mod.CancelReason.none, err_slot.cancelReason());
+    recordSlotCleanup(&m, &err_slot);
+    try expectOutcomes(&m, 1, 0, 1, 0);
+
+    var stopped = OutcomeStub{};
+    stopped.stop_hit.store(true, .release);
+    stopped.complete();
+    try testing.expect(stopped.detached.load(.acquire));
+    try testing.expect(stopped.cancelled.load(.acquire));
+    try testing.expectEqual(scheduler_mod.CancelReason.stop_sequence, stopped.cancelReason());
+    recordSlotCleanup(&m, &stopped);
+    try expectOutcomes(&m, 2, 0, 1, 0);
 }

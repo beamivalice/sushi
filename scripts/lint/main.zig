@@ -67,6 +67,7 @@ const rules = .{
     @import("usage_hand_built.zig"),
     @import("slice_after_clear.zig"),
     @import("unchecked_mlx_eval.zig"),
+    @import("scheduler_leaf_import.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };
