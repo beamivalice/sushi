@@ -297,9 +297,9 @@ const SharedServer = struct {
         model_load.unwire_wait_max_ms = 0;
         errdefer model_load.unwire_wait_max_ms = unwire_was;
 
-        prev_gpu_warm_secs = scheduler_mod.gpu_warm_secs;
-        scheduler_mod.gpu_warm_secs = 0;
-        errdefer scheduler_mod.gpu_warm_secs = prev_gpu_warm_secs;
+        prev_gpu_warm_secs = scheduler_mod.control_plane.gpu_warm_secs;
+        scheduler_mod.control_plane.gpu_warm_secs = 0;
+        errdefer scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
 
         prev_max = server_state.max_concurrent;
         prev_flag = server_state.max_concurrent_flag;
@@ -389,7 +389,7 @@ const SharedServer = struct {
         server_state.max_concurrent_flag = prev_flag;
         server_state.setMaxConcurrentFile(prev_file);
         model_load.unwire_wait_max_ms = unwire_was;
-        scheduler_mod.gpu_warm_secs = prev_gpu_warm_secs;
+        scheduler_mod.control_plane.gpu_warm_secs = prev_gpu_warm_secs;
         test_support.restoreEngine(was_enabled);
         _ = unsetenv("SUSHI_PREFIX_CACHE_DIR");
         if (old_home_len) |l| {
@@ -1621,10 +1621,10 @@ test "server test client: a descriptor past the table of connections it tracks i
 
 test "server: gpu_warm_tick_ns caps gpuWarmParkNs while keeping the served default" {
     const policy = @import("sched_policy.zig");
-    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.gpu_warm_tick_ns);
-    const was = scheduler_mod.gpu_warm_tick_ns;
-    scheduler_mod.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer scheduler_mod.gpu_warm_tick_ns = was;
+    try testing.expectEqual(policy.GPU_WARM_TICK_NS, scheduler_mod.control_plane.gpu_warm_tick_ns);
+    const was = scheduler_mod.control_plane.gpu_warm_tick_ns;
+    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.gpu_warm_tick_ns = was;
     try testing.expectEqual(@as(?u64, 10 * std.time.ns_per_ms), scheduler_mod.effectiveGpuWarmParkNs(0, 60 * std.time.ns_per_s));
     try testing.expectEqual(@as(?u64, null), scheduler_mod.effectiveGpuWarmParkNs(null, 60 * std.time.ns_per_s));
 }
@@ -3954,9 +3954,9 @@ test "server: a second serve in one process takes downloads, as the first did: i
 
 test "server: the loaded model stays on the GPU before its first request" {
     const metal = @import("metal.zig");
-    const tick_was = scheduler_mod.gpu_warm_tick_ns;
-    scheduler_mod.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
-    defer scheduler_mod.gpu_warm_tick_ns = tick_was;
+    const tick_was = scheduler_mod.control_plane.gpu_warm_tick_ns;
+    scheduler_mod.control_plane.gpu_warm_tick_ns = 10 * std.time.ns_per_ms;
+    defer scheduler_mod.control_plane.gpu_warm_tick_ns = tick_was;
     const before = metal.touchesCount();
     try eachArch(1, .{}, struct {
         var arch_before: u64 = 0;

@@ -10426,3 +10426,33 @@ test "RawMemoryReadings: cedeShortfall captures D91/OS-free saturation deficits 
     try t.expectEqual(@as(u64, 30), with_pool.cedeShortfall(50, 0));
     try t.expectEqual(@as(u64, 35), with_pool.cedeShortfall(50, 5));
 }
+
+test "a load bills weights, then the larger of the measured warmup and the context bill" {
+    try test_note.needArchs(&.{ "mimo2", "glm5" });
+    const gib: u64 = 1 << 30;
+    var f = try fixtures.LoadBillFixtures.init();
+    defer f.deinit();
+    // Flash-Next's MTP head load peaks above its resident bytes, so only an MTP-on load pays for it.
+    try testing.expectEqual(44 * gib + gib / 8, loadRequirementBytes(&f.qwen, 44 * gib, false, 0));
+    try testing.expectEqual(44 * gib + gib * 5 / 4, loadRequirementBytes(&f.qwen, 44 * gib, true, 0));
+    try testing.expectEqual(90 * gib + gib / 4, loadRequirementBytes(&f.mimo, 90 * gib, true, 0));
+    const glm_state = f.glm.ssmCheckpointBytes() + f.glm.qsaRingBytes() + (f.glm.kvBytesPerToken() + f.glm.qsaHistoryBytesPerToken()) * 1024;
+    try testing.expect(glm_state > 0);
+    try testing.expectEqual(90 * gib + glm_state + gib * 3 / 8, loadRequirementBytes(&f.glm, 90 * gib, false, 0));
+    // A requested context's admission bill replaces the warmup once it is the larger: no request has allocated
+    // during the warmup, and request admission bills that context again.
+    try testing.expectEqual(44 * gib + 6 * gib, loadRequirementBytes(&f.qwen, 44 * gib, true, 6 * gib));
+    try testing.expectEqual(44 * gib + gib * 5 / 4, loadRequirementBytes(&f.qwen, 44 * gib, true, gib));
+    try testing.expectEqual(44 * gib + gib * 9 / 4, loadRequirementBytes(&f.qwen, 44 * gib, true, gib * 9 / 4));
+}
+
+test "a streamed Flash-Next load bills no expert fill peak; MiMo and GLM keep theirs" {
+    try test_note.needArchs(&.{"qwen4"});
+    const fill: u64 = 1_848_000_000;
+    const qwen = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
+    const mimo = model_mod.ModelConfig{ .model_type = "mimo_v2", .expert_streaming = true };
+    const glm = model_mod.ModelConfig{ .model_type = "glm5_next", .expert_streaming = true };
+    try testing.expectEqual(@as(u64, 0), billedFillPeakBytes(&qwen, fill));
+    try testing.expectEqual(fill, billedFillPeakBytes(&mimo, fill));
+    try testing.expectEqual(fill, billedFillPeakBytes(&glm, fill));
+}
