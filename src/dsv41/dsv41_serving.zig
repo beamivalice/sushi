@@ -99,7 +99,8 @@ pub fn initDsv41(allocator: std.mem.Allocator, config: ModelConfig, weights: *We
         });
     }
     const mdl = try dsv41_model.init(allocator, own_cfg, weights, config.expert_source_dir orelse return error.MissingExpertSourceDir, model_stream, .{ .experts = false, .dspark = config.drafterOn(), .drop = engine.geometry.drop, .on_engine = own_decode, .tp_plan = tp_plan });
-    if (tp_plan != null) mdl.route_spec = false;
+    const tp_resident_spec = engine.plan.resident and engine.plan.slots_per_layer >= own_cfg.experts;
+    if (tp_plan != null and !tp_resident_spec) mdl.route_spec = false;
     ds.model = mdl;
     ds.loader_weights = weights;
     dsv41_model.logMemory(mdl);

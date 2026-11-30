@@ -556,7 +556,7 @@ pub const Model = struct {
     /// load's trial passed (`setHcMixNax`); off, the ALU kernel serves, whose mixes are the decode stage's bytes.
     hc_mix_nax: bool = true,
     /// Keys from which a one-row packed scan takes the matrix units; the load lowers it to make that pipeline.
-    index_nax_keys: usize = 131072,
+    index_nax_keys: usize = 24576,
     /// A wide span's attention kernel stores the heads as `wo_a` takes them; off, the op chain does (the tests' oracle).
     attn_epilogue: bool = true,
     /// A wide chunk's shared expert rides the routed prefill launches where the trellis chain takes it there; off, it runs
