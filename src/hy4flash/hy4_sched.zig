@@ -1030,16 +1030,23 @@ fn reserveSlot(m: *hy4_model.Model, slot: *@import("../scheduler.zig").Slot, xfm
     try hy4_prefix.reserveRequest(m, slot.full_prompt.len, slot.max_tokens, past_end);
 }
 
+fn syncAndTrim() void {
+    mlx.engine.sync() catch {};
+    mlx.engine.trim();
+}
+
 pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../trunk.zig").Trunk) void {
     const m = xfm.arch_state.hy4flash.model orelse return;
     if (m.serves_requests) std.debug.assert(m.bound == slotRequest(slot));
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
+    var dropped = false;
     if (slot.cache.step == 0) {
         // Cold miss: drop any evicted seat state (or pre-lookup reserve) before `syncParked` lets `.parked` drop it,
         // so evicted multi-GB buffers never survive unbilled into media encode or early cancel.
         if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
         m.reset();
+        dropped = true;
     } else {
         // A seat's (or one-row model's) state that stood past this request's end was left to the lookup, which rolled
         // it back: its stores are cut to the request's bill here, before the parked line lets go of them.
@@ -1052,13 +1059,11 @@ pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../tru
                 m.reset();
                 slot.cache.step = 0;
                 slot.moe_seq_offset = 0;
+                dropped = true;
             }
         };
     }
-    if (mlx.engine.poolFree() > 0) {
-        mlx.engine.sync() catch {};
-        mlx.engine.trim();
-    }
+    if (dropped or mlx.engine.poolFree() > 0) syncAndTrim();
     if (m.serves_requests) m.unbind(null);
     // The seat the request took is its own now, so the ledger's parked line lets go of it.
     @import("../static_bill.zig").syncParked(slot.model);
@@ -1077,10 +1082,20 @@ pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
     const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return);
     const m = xfm.arch_state.hy4flash.model orelse return;
     const r = slotRequest(slot) orelse return;
-    const seat_idx = r.seat orelse return;
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
+    const seat_idx = r.seat orelse {
+        if (!m.serves_requests) return;
+        const had_bytes = hy4_prefix.requestHeldBytes(r) > 0;
+        r.reset();
+        if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
+        return;
+    };
     const hc = if (slot.model.prefix_cache) |*p| p else {
+        const had_bytes = hy4_prefix.requestHeldBytes(r) > 0;
         r.reset();
         m.parkSeat(r);
+        if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
         return;
     };
     const live = &hc.arch.hy4flash.recs[seat_idx];
@@ -1100,7 +1115,7 @@ pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
             live.clear(m);
             m.reset();
         }
-        if (had_bytes) mlx.engine.trim();
+        if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
     }
     m.parkSeat(r);
 }
@@ -1139,12 +1154,12 @@ pub fn releaseParked(entry: *@import("../model_registry.zig").LoadedModel, ask: 
     const m = xfm.arch_state.hy4flash.model orelse return;
     if (m.serves_requests) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        if (hy4_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) @import("../mlx.zig").engine.trim();
+        if (hy4_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits, ask.kv) > 0) syncAndTrim();
         return;
     }
     if (entry.prefix_cache) |*hc| hy4_prefix.releaseLive(hc, m, "admission");
     m.reset();
-    @import("../mlx.zig").engine.trim();
+    syncAndTrim();
 }
 
 /// The same with no request on it: what the model keeps for the next one.

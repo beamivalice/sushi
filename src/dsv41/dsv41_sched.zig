@@ -838,12 +838,14 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
     const m = xfm.arch_state.dsv41.model orelse return;
     if (m.serves_rows) {
         const hc = if (entry.prefix_cache) |*p| p else return;
-        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits) > 0) mlx.engine.trim();
+        if (dsv41_prefix.releaseSeats(hc, m, ask.bytes, ask.prompt, ask.has_tools, ask.media_limits) > 0) {
+            if (m.onEngine()) syncAndTrim();
+        }
         return;
     }
     if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
-    mlx.engine.trim();
+    if (m.onEngine()) syncAndTrim();
 }
 
 /// The next exclusive request is admitted as soon as the slot leaves `decoding` and takes the record over, so a
@@ -896,8 +898,13 @@ pub fn restoreTarget(slot: *Slot, xfm: *Trunk) ?sched.RestoreTarget {
     return .{ .rec = prefix_arch.recurrent("dsv41", dsv), .log_tag = "[dsv41-prefix]" };
 }
 
+fn slotEnd(slot: *const Slot, xfm: *const Trunk) usize {
+    const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
+    return @intCast(transformer.KVCache.requestEnd(slot.full_prompt.len, slot.max_tokens, slot.full_prompt.len +| slot.max_tokens, past_end));
+}
+
 /// The state the model runs reserved to `slot`'s request (`dsv41_prefix.reserveRequest`).
-fn reserveSlot(dsv: *dsv41_model.Model, slot: *Slot, xfm: *Trunk) !void {
+fn reserveSlot(dsv: *dsv41_model.Model, slot: *const Slot, xfm: *const Trunk) !void {
     const past_end = @import("../bills.zig").speculativeRowsPastEnd(&xfm.config, .{ .mtp_on = slot.enable_mtp and slot.mtp != null });
     try dsv41_prefix.reserveRequest(dsv, slot.full_prompt.len, slot.max_tokens, past_end);
 }
@@ -909,14 +916,31 @@ pub fn parkedBesideLive(entry: *model_registry.LoadedModel) u64 {
     return if (entry.prefix_cache) |*hc| dsv41_prefix.seatsBytes(hc, dsv) else 0;
 }
 
+fn syncAndTrim() void {
+    mlx.engine.sync() catch {};
+    mlx.engine.trim();
+}
+
 /// A joined request's end, before its state parks on its seat (`Request.reset`): empty, unpublished, errored, or
 /// orphan states park nothing (freeing `r.state` and clearing `live`, including any orphan prefill points).
 pub fn parkState(slot: *Slot) void {
     const r = slotRequest(slot) orelse return;
-    // Only a joined request is seated.
-    const seat = r.seat orelse return;
-    const hc = if (slot.model.prefix_cache) |*p| p else {
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
+    const seat = r.seat orelse {
+        const m = r.model orelse return;
+        if (!m.serves_rows) return;
+        const on_engine = m.onEngine();
+        const had_state = r.state != null;
         r.dropState();
+        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) syncAndTrim();
+        return;
+    };
+    const hc = if (slot.model.prefix_cache) |*p| p else {
+        const on_engine = if (r.model) |m| m.onEngine() else false;
+        const had_state = r.state != null;
+        r.dropState();
+        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) syncAndTrim();
         return;
     };
     const live = &hc.arch.dsv41.recs[seat];
@@ -933,7 +957,7 @@ pub fn parkState(slot: *Slot) void {
         const on_engine = if (r.model) |m| m.onEngine() else false;
         const had_state = r.state != null;
         r.dropState();
-        if (had_state and on_engine and mlx.engine.poolFree() > 0) mlx.engine.trim();
+        if (on_engine and (had_state or mlx.engine.poolFree() > 0)) syncAndTrim();
         return;
     }
     if (live.open) {
@@ -944,25 +968,40 @@ pub fn parkState(slot: *Slot) void {
 
 /// The lookup runs off any forward, where nothing is lent: the lend `restoreTarget` opened is the only one to end.
 /// On a cold miss (`slot.cache.step == 0`), any evicted seat state (or pre-lookup reserve) is reset and trimmed before
-/// `syncParked` lets `.parked` drop it; on a shorter rollback, oversized reserves are cut back to this request's bill.
+/// `syncParked` lets `.parked` drop it; on a hit (`slot.cache.step > 0`) on Cooler, shrinks or resizes the stores to the
+/// incoming request's own bill, or drops an unshrinkable oversized state back to cold prefill.
 pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     const dsv = xfm.arch_state.dsv41.model orelse return;
     if (dsv.serves_rows) std.debug.assert(dsv.bound == slotRequest(slot));
     const had = mlx.errorPending();
     defer mlx.dropLatchedErrorUnless(had);
+    var dropped = false;
     if (slot.cache.step == 0) {
         if (dsv.serves_rows) if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
         dsv41_model.resetState(dsv);
+        dropped = true;
     } else if (dsv.onEngine()) {
         // A seat's (or one-row model's) state that stood past this request's end was rolled back by the lookup:
-        // cut its stores to this request's bill before `syncParked` lets go of them.
-        reserveSlot(dsv, slot, xfm) catch |e|
+        // cut its stores to this request's bill before `syncParked` lets go of them, or fall back to cold prefill.
+        reserveSlot(dsv, slot, xfm) catch |e| {
             log.warn("[dsv41-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ e, slot.request_id });
+            const bill = if (slot.ledger) |lg| lg.state() else 0;
+            const held = if (slotRequest(slot)) |r|
+                if (r.state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0
+            else if (!dsv.serves_rows)
+                if (dsv.dec_state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0
+            else
+                0;
+            if ((bill > 0 and held > bill) or dsv41_model.storesExceed(dsv, slotEnd(slot, xfm))) {
+                if (dsv.serves_rows) if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+                dsv41_model.resetState(dsv);
+                slot.cache.step = 0;
+                slot.moe_seq_offset = 0;
+                dropped = true;
+            }
+        };
     }
-    if (dsv.onEngine() and mlx.engine.poolFree() > 0) {
-        mlx.engine.sync() catch {};
-        mlx.engine.trim();
-    }
+    if (dsv.onEngine() and (dropped or mlx.engine.poolFree() > 0)) syncAndTrim();
     if (dsv.serves_rows) dsv41_model.unbindRows(dsv, null);
     @import("../static_bill.zig").syncParked(slot.model);
 }

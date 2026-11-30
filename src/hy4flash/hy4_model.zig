@@ -2364,7 +2364,7 @@ pub const Model = struct {
                 if (!r.fitsBill(row_store.capBound(reach, rows_grow_div), self.s)) return true;
             }
             if (st.pooled) |p| {
-                if (reach / g == 0 or !p.fitsBill(row_store.capBound(reach / g, rows_grow_div), self.s)) return true;
+                if (p.cap > 0 and (reach / g == 0 or !p.fitsBill(row_store.capBound(reach / g, rows_grow_div), self.s))) return true;
             }
         }
         return false;

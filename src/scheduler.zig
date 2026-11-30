@@ -4641,7 +4641,11 @@ fn prefillRestore(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 break :blk prefix_cache_mod.LookupResult{ .matched = 0, .full_match = false };
             };
             // If `restoreEnd` dropped an unshrinkable restored state, fall back to full cold prefill.
-            if (target != null and slot.cache.step == 0) lookup = .{ .matched = 0, .full_match = false };
+            if (target != null and slot.cache.step == 0) {
+                if (lookup.checked_out) hc.releaseCheckout(@intFromPtr(slot), "restoreEnd cold fallback");
+                hc.setLastRestored(.{});
+                lookup = .{ .matched = 0, .full_match = false };
+            }
             var restore_line_buf: [192]u8 = undefined;
             if (prefix_cache_mod.restoreLogLine(
                 &restore_line_buf,
