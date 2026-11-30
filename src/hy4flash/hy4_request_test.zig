@@ -1907,3 +1907,85 @@ test "hy4 seats: a cancelled or failed take before publishLive leaves surviving 
     try testing.expectEqual(pos_before, m.seats[0].req.pos);
     try testing.expectEqual(pos_before, hc.arch.hy4flash.recs[0].tokens.items.len);
 }
+
+test "hy4 parkState syncs before trimming so an in-flight async buffer is evicted and poolFree returns 0 (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const core = @import("../tensor/core.zig");
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(1);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+
+    const slot = try submitPending(&sv, ids[0..@min(ids.len, 24)], 4, false);
+    defer endSlot(&sv, slot);
+    try scheduler.runPrefill(&sv.sch, slot);
+    const r = slot.request.?.as(.hy4flash).?;
+    try testing.expect(r.seat != null and r.pos > 0);
+    // Mark finished without publishLive so parkState takes the !reusable discard branch.
+    slot.finished = true;
+
+    mlx.engine.sync() catch {};
+    mlx.engine.trim();
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+
+    // Bind a buffer owned by `r` to an uncommitted/in-flight pass (`store.seq > s.done`) before parkState frees it.
+    const src = r.state[0].rows.?.bufs[0].array;
+    {
+        const w = core.widePhase();
+        defer w.end();
+        var neg: mlx.mlx_array = .{};
+        try mlx.check(mlx.mlx_negative(&neg, src, m.s));
+        defer _ = mlx.mlx_array_free(neg);
+        const v = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{neg}, 1);
+        defer _ = mlx.mlx_vector_array_free(v);
+        try mlx.check(mlx.mlx_async_eval(v));
+    }
+
+    @import("hy4_sched.zig").parkState(slot);
+    try testing.expect(!mlx.errorPending());
+    try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
+}
+
+test "hy4 storesExceed ignores empty trimmed pooled store with cap == 0 when reach < group (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const g: usize = m.config.indexer.group;
+    try testing.expect(g > 1);
+
+    var req: hy4_model.Request = .{ .gpa = testing.allocator };
+    defer req.deinit();
+    const lent = m.lend(&req);
+    defer lent.end();
+    req.kv = .engine_default;
+    try m.reserveFor(g);
+
+    // Positive control: a non-empty pooled store (p.cap > 0) must still exceed when reach < g.
+    try testing.expect(m.storesExceed(g - 1));
+    try testing.expect(!m.storesExceed(g));
+
+    // Simulate rollbackFrom -> row_store.trim() on used == 0: deinit() zeroes p.cap while leaving st.pooled non-null.
+    for (req.state[0..m.config.layers], 0..) |*st, l| {
+        if (m.layers[l].indexer == null) continue;
+        if (st.rows) |*r| {
+            r.used = 0;
+            try r.trim(m.s);
+            try testing.expectEqual(@as(usize, 0), r.cap);
+        }
+        if (st.pooled) |*p| {
+            p.used = 0;
+            try p.trim(m.s);
+            try testing.expectEqual(@as(usize, 0), p.cap);
+        }
+    }
+    try testing.expect(!m.storesExceed(g - 1));
+}

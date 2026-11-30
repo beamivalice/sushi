@@ -855,7 +855,7 @@ pub const Model = struct {
     }
 
     pub fn deinit(self: *Model) void {
-        pipeDrain(self) catch {};
+        drainQuietly(self, null);
         if (self.profile) |pf| self.gpa.destroy(pf);
         if (self.dec_state) |*st| st.deinit();
         if (self.bound) |r| {
@@ -3510,6 +3510,13 @@ pub fn pipeDrain(m: *Model) !void {
     if (first) |e| return e;
 }
 
+/// Drains pipelined layers before moving or dropping state, clearing any newly latched MLX error.
+fn drainQuietly(m: *Model, comptime msg: ?[]const u8) void {
+    const had = mlx.errorPending();
+    defer mlx.dropLatchedErrorUnless(had);
+    pipeDrain(m) catch |e| if (msg) |fmt| log.warn(fmt, .{@errorName(e)});
+}
+
 /// Queues `x` on the GPU without waiting for it.
 pub fn submit(x: A) !void {
     try submitWith(x, &.{});
@@ -3933,7 +3940,7 @@ pub const Request = struct {
 
     /// Drops this request's decode state cleanly (draining any in-flight pipelined layers first).
     pub fn dropState(self: *Request) void {
-        if (self.model) |m| pipeDrain(m) catch {};
+        if (self.model) |m| drainQuietly(m, null);
         if (self.state) |*st| st.deinit();
         self.state = null;
     }
@@ -3955,7 +3962,7 @@ pub const Request = struct {
         std.debug.assert(seat.holder == self);
         self.endLease();
         // A failed wait still empties the ring, so nothing in flight reads the state where it moves from.
-        pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as its request ended: {s}\n", .{@errorName(e)});
+        drainQuietly(m, "[dsv41] a pipelined layer failed as its request ended: {s}\n");
         if (m.bound == self) m.bound = null;
         self.seat = null;
         self.model = null;
@@ -4004,7 +4011,7 @@ pub const Request = struct {
         const st = &(self.state orelse return);
         const had = mlx.errorPending();
         defer mlx.dropLatchedErrorUnless(had);
-        pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as its request ended: {s}\n", .{@errorName(e)});
+        drainQuietly(m, "[dsv41] a pipelined layer failed as its request ended: {s}\n");
         const cap = mlx.engine.uncapped();
         defer mlx.engine.capped(cap);
         const owned = mlx.engine.widePhase();
@@ -4020,7 +4027,7 @@ pub const Request = struct {
         self.endLease();
         const m = self.model orelse return;
         // A failed wait still empties the ring, so nothing in flight reads the state where it moves from.
-        pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as its request ended: {s}\n", .{@errorName(e)});
+        drainQuietly(m, "[dsv41] a pipelined layer failed as its request ended: {s}\n");
         if (m.bound == self) m.bound = null;
         self.model = null;
         var st = self.state orelse return;
@@ -4079,7 +4086,7 @@ pub fn takeSeat(m: *Model, r: *Request, i: usize) void {
 pub fn dropSeat(m: *Model, i: usize) void {
     const seat = &m.seats[i];
     if (seat.holder != null) return;
-    pipeDrain(m) catch |e| log.warn("[dsv41] a pipelined layer failed as a parked state was released: {s}\n", .{@errorName(e)});
+    drainQuietly(m, "[dsv41] a pipelined layer failed as a parked state was released: {s}\n");
     if (seat.req.state) |*st| st.deinit();
     seat.req.state = null;
     seat.turn = .{};
@@ -4266,7 +4273,7 @@ pub fn resetState(m: *Model) void {
     // Reached only through a bound forward or a hook that checked its lend.
     const at = liveSlot(m) catch @panic("dsv41: a state reset with no state lent (Dsv41StateNotLent)");
     // Layers in flight read the state about to be freed.
-    pipeDrain(m) catch {};
+    drainQuietly(m, null);
     m.dropAhead();
     if (at.*) |*st| st.deinit();
     at.* = null;
@@ -4888,6 +4895,18 @@ pub fn restoreEnd(m: *Model, pos: usize, ids: []const u32, counts: []const [2]us
         }
     };
     try store_mod.restoreEnd(st, &m.cfg, m.hash != null, Ctx{ .m = m }, Ctx.map, pos, ids, counts, stateStream(m));
+}
+
+/// Whether any layer's row store holds more capacity than a request of `reach` tokens reserves (`storeRows`).
+pub fn storesExceed(m: *const Model, reach: usize) bool {
+    const st = (currentState(m) catch return false) orelse return false;
+    const s = stateStream(m);
+    for (st.layers, 0..) |*ls, li| {
+        const billed: usize = @intCast(m.cfg.storeRows(li, reach));
+        if (ls.comp) |r| if (!r.fitsBill(billed, s)) return true;
+        if (ls.idx_k) |r| if (!r.fitsBill(billed, s)) return true;
+    }
+    return false;
 }
 
 /// Whether no row buffer of the live state is larger than a `prompt_len`-token request's own would be, with the
@@ -10845,4 +10864,51 @@ test "dsv41 finishVerifyJoined preserves verify snapshots on error for caller ab
     try testing.expect(req1.state == null);
     try testing.expect(m.dec_state != null);
     try testing.expect(m.dec_state.?.verify == null);
+}
+
+test "dsv41 Request.dropState clears pipeDrain error latch on drain_fault and faulted async pipe wait" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4, .n_mtp = 0, .dim = 2, .eps = 1e-6 },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = none },
+        .head = .{ .w = none },
+        .norm = none,
+        .layers = &.{},
+        .rope_plain = .{ .freqs = none },
+        .rope_yarn = .{ .freqs = none },
+    };
+    defer m.deinit();
+
+    var req0: Request = .{ .model = m };
+    defer req0.deinit();
+    req0.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    m.drain_fault = error.OutOfMemory;
+    defer m.drain_fault = null;
+    req0.dropState();
+    m.drain_fault = null;
+    try testing.expect(req0.state == null);
+    try testing.expect(!mlx.errorPending());
+
+    var req1: Request = .{ .model = m };
+    defer req1.deinit();
+    req1.state = .{ .gpa = testing.allocator, .n = 2, .layers = try testing.allocator.alloc(LState, 0) };
+    const inflight = try mlx.newData(&[_]f32{1.0}, &[_]c_int{1}, .float32);
+    try testing.expect(m.pipe.push(2, inflight) == null);
+    mlx.armLatchingFaultForTest(1);
+    defer mlx.armLatchingFaultForTest(0);
+    req1.dropState();
+    const fired = mlx.latchingFaultFiredForTest();
+    mlx.armLatchingFaultForTest(0);
+    try testing.expect(fired);
+    try testing.expectEqual(@as(usize, 0), m.pipe.n);
+    try testing.expect(req1.state == null);
+    try testing.expect(!mlx.errorPending());
 }
