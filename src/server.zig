@@ -3500,6 +3500,9 @@ fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp: ch
         else
             null;
 
+        // DeepSeek-V4.1's quick instruction; `request_fields` refused any name outside the six.
+        const msg_task: ?[]const u8 = if (obj.get("task")) |v| (if (v == .string) v.string else null) else null;
+
         try wire.push(.{
             .role = role,
             .content = read.text,
@@ -3510,6 +3513,7 @@ fn readOpenAiMessages(wire: *WireMessages, items: []const std.json.Value, vp: ch
             .audio = read.audio,
             .media_parts = read.media_parts,
             .reasoning_content = msg_reasoning,
+            .task = msg_task,
         });
     }
 }

@@ -20,6 +20,10 @@ pub const effort: eff.Offer = .{ .table = eff.makeSpec("deepseek_v41", "DeepSeek
 /// The release's image placeholder, which the processor expands into the image's span.
 pub const image_atom = "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>";
 
+/// The turn the client names the latest reminder under: the encoder renders it as its own header, so only this arch
+/// declares the role (`arch_chat.reminderRole`); every other arch refuses it at the render, by name.
+pub const reminder_role = "latest_reminder";
+
 // The checkpoint's template merges dicts with `**`, which the template engine cannot parse; this one is pinned to the
 // encoder.
 pub const fixtures = @import("dsv41_fixtures.zig");

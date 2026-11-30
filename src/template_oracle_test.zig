@@ -66,6 +66,8 @@ const Request = struct {
     instr: ?[]const u8 = null,
     continue_final: bool = false,
     arms: []const Arm = &both_arms,
+    /// A request only one served template is written for: the arch's own role (the V4.1 reminder) no other gate admits.
+    only: ?[]const u8 = null,
 };
 
 /// A template text the capture names: a served one, or its arch-adapted copy (`+late_system`).
@@ -141,7 +143,7 @@ fn servedTemplates(a: std.mem.Allocator, arena: std.mem.Allocator, toks: *std.Ar
     if (arch_chat.pinOf("deepseek_v41")) |pin| {
         const pt = try testTokenizer(a, arena, "dsv41");
         try toks.append(arena, pt.tok);
-        try out.append(arena, .{ .id = "dsv41", .tok = pt.tok, .stops = pt.stops, .config = .{ .chat_template = pin.template, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .image_placeholder = pin.image_placeholder } });
+        try out.append(arena, .{ .id = "dsv41", .tok = pt.tok, .stops = pt.stops, .config = .{ .chat_template = pin.template, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .image_placeholder = pin.image_placeholder, .model_type = "deepseek_v41" } });
     }
     return out.items;
 }
@@ -442,6 +444,7 @@ fn dsv41Cases(arena: std.mem.Allocator, out: *std.ArrayList(Request)) !void {
                 .tool_calls = tcs,
                 .tool_call_id = if (m.get("tool_call_id")) |t| t.string else null,
                 .reasoning_content = if (m.get("reasoning_content")) |r| r.string else null,
+                .task = if (m.get("task")) |t| t.string else null,
             });
         }
         const effort = o.get("reasoning_effort").?;
@@ -454,6 +457,7 @@ fn dsv41Cases(arena: std.mem.Allocator, out: *std.ArrayList(Request)) !void {
             .messages = history.items,
             .tools = if (o.get("tools").? == .null) null else try std.json.Stringify.valueAlloc(arena, o.get("tools").?, .{}),
             .arms = arm,
+            .only = "dsv41",
         });
     }
 }
@@ -557,6 +561,7 @@ fn runCorpus(a: std.mem.Allocator, arena: std.mem.Allocator, capture: *Capture, 
     defer chat.engine_spy = null;
     for (served) |s| {
         for (requests) |r| for (r.arms) |arm| {
+            if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
             capture.label = try std.fmt.allocPrint(arena, "{s} | {s} | thinking={} effort={s} preserve={?}{s}", .{
                 s.id, r.label, arm.thinking, arm.effort orelse "none", arm.preserve, if (r.continue_final) " continue" else "",
             });
@@ -948,6 +953,7 @@ test "template oracle: a prompt encoded through the segment cache is the prompt 
             const r = requests[ri];
             for (r.arms) |arm| {
                 if (prompts.items.len >= 64) break;
+                if (r.only) |only| if (!std.mem.eql(u8, only, s.id)) continue;
                 var c2 = cfg;
                 c2.preserve_thinking = arm.preserve;
                 const ids = chat.formatChat(arena, tok, r.messages, &c2, r.tools, r.instr, arm.thinking, arm.effort, r.continue_final) catch |e| switch (e) {

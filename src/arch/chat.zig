@@ -59,6 +59,15 @@ pub fn thinkOffRefusal(model_type: []const u8) ?[]const u8 {
     }
 }
 
+/// The role `model_type`'s template renders a standing reminder under, when its chat face declares one
+/// (`reminder_role`); null where the arch has no such turn, and the render refuses the role by name.
+pub fn reminderRole(model_type: []const u8) ?[]const u8 {
+    const tag = registry.ofModelType(model_type) orelse return null;
+    switch (tag) {
+        inline else => |t| return if (@hasDecl(faceOf(t), "reminder_role")) faceOf(t).reminder_role else null,
+    }
+}
+
 /// The template with a late system turn rendered in place, when `model_type`'s own face edits it (`lateSystemTemplate`
 /// of its chat face); null leaves the template and the fold to the caller. No arch's edit reaches another's template.
 /// The caller frees it.

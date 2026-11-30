@@ -660,6 +660,22 @@ fn roleList(comptime roles: []const []const u8) []const u8 {
     return out;
 }
 
+/// DeepSeek-V4.1's six quick instructions: the names its template turns into a token.
+const task_names = [_][]const u8{ "action", "query", "authority", "domain", "title", "read_url" };
+
+/// The first `task` that is no name the template renders: a chat-only key, refused here before a reader runs.
+fn taskFault(buf: []u8, items: []const std.json.Value) ?[]const u8 {
+    for (items, 0..) |m, i| {
+        const t = m.object.get("task") orelse continue;
+        if (t == .null) continue;
+        if (t != .string) return fieldFault(buf, "'messages[{d}].task' must be a string", .{i});
+        for (task_names) |name| {
+            if (std.mem.eql(u8, t.string, name)) break;
+        } else return fieldFault(buf, "'messages[{d}].task' must be one of " ++ comptime roleList(&task_names) ++ "; got \"{s}\"", .{ i, t.string[0..@min(t.string.len, 32)] });
+    }
+    return null;
+}
+
 /// The roles /v1/messages carries: a `system` message inside `messages` is Claude Code's hook output, read into the
 /// prompt where it sits; a tool answer is a `tool_result` block, never a role.
 const anthropic_roles = [_][]const u8{ "user", "assistant", "system" };
@@ -670,7 +686,8 @@ fn messagesFault(buf: []u8, s: Surface, v: std.json.Value) ?[]const u8 {
         if (conversationFault(buf, "messages", v.array.items, &anthropic_roles, false)) |m| return m;
         return request_parse.toolResultFault(buf, v.array.items);
     }
-    return conversationFault(buf, "messages", v.array.items, &chat_mod.request_roles, false);
+    if (conversationFault(buf, "messages", v.array.items, &chat_mod.chat_roles, false)) |m| return m;
+    return taskFault(buf, v.array.items);
 }
 
 fn systemFault(_: []u8, _: Surface, v: std.json.Value) ?[]const u8 {
@@ -1032,6 +1049,16 @@ test "a Responses field the envelope echoes or the turn reads is refused by name
         .{ .surface = .responses, .body = "{\"max_tool_calls\":-1}", .field = "max_tool_calls" },
         .{ .surface = .responses, .body = "{\"max_tool_calls\":2.5}", .field = "max_tool_calls" },
         .{ .surface = .responses, .body = "{\"max_tool_calls\":3.0}", .field = null },
+    });
+}
+
+test "the V4.1 task reads only the six names its template renders, by name" {
+    try expectCases(&.{
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"task\":\"title\"}]}", .field = null },
+        .{ .body = "{\"messages\":[{\"role\":\"user\",\"content\":\"x\",\"task\":null}]}", .field = null },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"task\":\"browse\"}]}", .field = "messages[0].task" },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"task\":true}]}", .field = "messages[0].task" },
+        .{ .body = "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"x\",\"task\":\"ACTION\"}]}", .field = "messages[1].task" },
     });
 }
 

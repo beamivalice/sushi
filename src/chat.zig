@@ -78,6 +78,10 @@ pub const VideoData = struct {
 /// Every role a chat or Responses request may give a message; `canonicalRole` reads each as a template role.
 pub const request_roles = [_][]const u8{ "system", "developer", "user", "assistant", "tool", "function" };
 
+/// The roles `/v1/chat/completions` reads besides `request_roles`: DeepSeek-V4.1's standing reminder, whose turn only
+/// the arch declaring `reminder_role` renders; every other arch refuses the role at the render, by name.
+pub const chat_roles = request_roles ++ [_][]const u8{"latest_reminder"};
+
 /// The roles every template is rendered with: readers spell a request's role through `canonicalRole` into one of them.
 pub const template_roles = [_][]const u8{ "system", "user", "assistant", "tool" };
 
@@ -200,15 +204,20 @@ pub const Message = struct {
     /// turns read it; templates that strip history reasoning
     /// (Qwen, Gemma) never reference the field and render unchanged.
     reasoning_content: ?[]const u8 = null,
+    /// DeepSeek-V4.1's quick instruction (`action`, `query`, `authority`, ...): the template opens this message's
+    /// transition with the instruction's own token instead of a plain assistant turn.
+    task: ?[]const u8 = null,
     /// Who wrote each byte of `content` when the server put it together from its own text and the client's (the tool
     /// fallbacks); null when all of it is the role's.
     content_origins: ?[]const template_engine.Run = null,
 
     /// A message a client sent with nothing in it: no text, call, media or reasoning. Every surface's reader drops
-    /// one, so a conversation renders the same prompt on each; a tool result is kept, empty or not.
+    /// one, so a conversation renders the same prompt on each; a tool result is kept, empty or not, and so is a
+    /// reminder turn, whose header is all it carries.
     pub fn carriesNothing(self: Message) bool {
         return self.content.len == 0 and self.tool_calls == null and self.images == null and self.videos == null and
-            self.audio == null and self.reasoning_content == null and !std.mem.eql(u8, self.role, "tool");
+            self.audio == null and self.reasoning_content == null and self.task == null and
+            !std.mem.eql(u8, self.role, "tool") and !std.mem.eql(u8, self.role, "latest_reminder");
     }
 
     /// This message as `role`, its content `before ++ content ++ after`: every other field is carried, and its media
@@ -869,7 +878,13 @@ pub fn renderChatSpans(
     // once, which it only does when the trailing assistant is not in `messages`.
     // The partial is joined to the render as it is, so it is mended once here, as the engine mends what it reads.
     // A role no template is written for would raise, and the ChatML fallback would write it into a turn header.
-    for (messages) |m| if (!isTemplateRole(m.role)) return refuseRole(m.role);
+    // The reminder turn is the one role an arch adds to its own template; no other arch renders it.
+    const reminder = arch_chat.reminderRole(chat_config.model_type orelse "");
+    for (messages) |m| {
+        if (isTemplateRole(m.role)) continue;
+        if (reminder) |r| if (std.mem.eql(u8, m.role, r)) continue;
+        return refuseRole(m.role);
+    }
     var mend = std.heap.ArenaAllocator.init(allocator);
     defer mend.deinit();
     const prefill = if (think_tags.continuationPrefill(messages, continue_final)) |p| try utf8Text(mend.allocator(), p) else null;
@@ -1642,6 +1657,9 @@ const TemplateMessage = struct {
     /// Reasoning a client round-trips on an assistant turn; absent, not null, when there is none: templates gate on
     /// `message.reasoning_content is string`, and a null would still pass an `is defined` check.
     reasoning_content: ?[]const u8 = null,
+    /// DeepSeek-V4.1's quick instruction; absent, not null, unless the client set it (the template gates on
+    /// `m['task'] is defined and m['task'] is not none`).
+    task: ?[]const u8 = null,
 
     const Content = union(enum) { text: template_engine.Str, parts: []const Part, none };
     /// A vision template's part list: text pieces, and a placeholder where each image or video sits.
@@ -1723,6 +1741,7 @@ fn templateMessages(arena: std.mem.Allocator, messages: []const Message, image_a
             .content = try templateContent(arena, msg, image_atom),
             .tool_call_id = if (msg.tool_call_id) |id| try utf8Text(arena, id) else null,
             .reasoning_content = if (msg.reasoning_content) |rc| try utf8Text(arena, rc) else null,
+            .task = if (msg.task) |task| try utf8Text(arena, task) else null,
         };
         if (msg.tool_calls) |tcs| {
             const calls = try arena.alloc(TemplateCall, tcs.len);
@@ -5352,7 +5371,94 @@ test "a message role outside system, user, assistant and tool is refused by name
     }
 }
 
+test "the reminder turn renders on the arch that declares it and no other" {
+    const msgs = [_]Message{ .{ .role = "user", .content = "hi" }, .{ .role = "latest_reminder", .content = "remember" } };
+    var dsv = ChatConfig{
+        .chat_template = @embedFile("fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "deepseek_v41",
+    };
+    try dsv.compile();
+    defer dsv.dropCompiled();
+    const got = try renderChatTemplate(testing.allocator, &msgs, &dsv, null, null, false, "low", false);
+    defer testing.allocator.free(got);
+    try testing.expect(std.mem.indexOf(u8, got, "remember") != null);
+
+    var qwen = ChatConfig{
+        .chat_template = @embedFile("fixtures/qwen38_flash_next_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<|im_end|>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "qwen4_exp",
+    };
+    try qwen.compile();
+    defer qwen.dropCompiled();
+    try testing.expectError(error.ChatRoleUnknown, renderChatTemplate(testing.allocator, &msgs, &qwen, null, null, false, null, false));
+    try testing.expectEqualStrings("latest_reminder", roleRefusal());
+}
+
 test "every role a request may spell reads as a role a template renders" {
     for (request_roles) |role| try testing.expect(isTemplateRole(canonicalRole(role)));
     for ([_][]const u8{ "", "narrator", "User", "ipython", "system\n" }) |role| try testing.expect(!isTemplateRole(canonicalRole(role)));
+}
+
+test "the DeepSeek-V4.1 template renders every encoder case, task and reminder included" {
+    var doc_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer doc_arena.deinit();
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, doc_arena.allocator(), @embedFile("fixtures/dsv41_template_cases.json"), .{});
+    var cc = ChatConfig{
+        .chat_template = @embedFile("fixtures/dsv41_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = "<｜end▁of▁sentence｜>",
+        .add_bos_token = false,
+        .allocator = testing.allocator,
+        .model_type = "deepseek_v41",
+    };
+    try cc.compile();
+    defer cc.dropCompiled();
+    for (doc.array.items) |case| {
+        const o = case.object;
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var msgs = std.ArrayList(Message).empty;
+        for (o.get("messages").?.array.items) |mv| {
+            const m = mv.object;
+            var tcs: ?[]const ToolCall = null;
+            if (m.get("tool_calls")) |list| {
+                var built = std.ArrayList(ToolCall).empty;
+                for (list.array.items) |tv| {
+                    const f = tv.object.get("function").?.object;
+                    const args = f.get("arguments").?;
+                    try built.append(a, .{
+                        .id = if (tv.object.get("id")) |id| id.string else "",
+                        .name = f.get("name").?.string,
+                        .arguments = if (args == .string) args.string else try std.json.Stringify.valueAlloc(a, args, .{}),
+                    });
+                }
+                tcs = built.items;
+            }
+            try msgs.append(a, .{
+                .role = m.get("role").?.string,
+                .content = if (m.get("content")) |c| (if (c == .string) c.string else "") else "",
+                .tool_calls = tcs,
+                .tool_call_id = if (m.get("tool_call_id")) |t| (if (t == .string) t.string else null) else null,
+                .reasoning_content = if (m.get("reasoning_content")) |r| (if (r == .string) r.string else null) else null,
+                .task = if (m.get("task")) |t| (if (t == .string) t.string else null) else null,
+            });
+        }
+        orderMessages("deepseek_v41", msgs.items);
+        const effort_v = o.get("reasoning_effort").?;
+        const effort: ?[]const u8 = if (effort_v == .string) effort_v.string else try std.fmt.allocPrint(a, "{d}", .{effort_v.integer});
+        const tools: ?[]const u8 = if (o.get("tools").? == .null) null else try std.json.Stringify.valueAlloc(a, o.get("tools").?, .{});
+        const got = try renderChatTemplate(a, msgs.items, &cc, tools, null, std.mem.eql(u8, o.get("thinking_mode").?.string, "thinking"), effort, false);
+        if (!std.mem.eql(u8, got, o.get("expected").?.string)) {
+            std.debug.print("\ndsv41 case {s} differs\n", .{o.get("label").?.string});
+            try testing.expectEqualStrings(o.get("expected").?.string, got);
+        }
+    }
 }
