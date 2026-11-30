@@ -4896,14 +4896,12 @@ fn runHostedNarrowTickWith(
     }
     const picked = picked_buf[0..picked_n];
     if (picked.len == 0) return null;
-    defer for (picked) |s| {
-        _ = s.in_pass.fetchSub(1, .acq_rel);
-    };
+    defer sch.leavePassBatch(picked);
     ranOther(sch);
     const h_ns = run_fn(runner_ctx, sch, picked);
     ranOther(sch);
     model_share.record(chosen_model, h_ns);
-    for (picked) |s| s.decode_ns +|= h_ns;
+    for (picked) |s| s.addDecodeNs(h_ns);
     sch.hosted_ticks_total += 1;
     sch.hosted_ns_total +|= h_ns;
     return h_ns;
@@ -10314,7 +10312,9 @@ test "hosted narrow tick: eligibility, cross-model isolation, deferred finishSlo
 
     var cfg: ModelConfig = .{ .model_type = "qwen3" };
     var t_host = testTrunk("qwen3");
+    t_host.expert_stream = null;
     var t_other = testTrunk("qwen3");
+    t_other.expert_stream = null;
 
     var host_model: LoadedModel = undefined;
     host_model.config = &cfg;
@@ -10422,7 +10422,9 @@ test "decodeTickWithHosted: overlapped hosted_ns has 0 overshoot while overshoot
 
     var cfg: ModelConfig = .{ .model_type = "qwen3" };
     var t_host = testTrunk("qwen3");
+    t_host.expert_stream = null;
     var t_other = testTrunk("qwen3");
+    t_other.expert_stream = null;
 
     var host_model: LoadedModel = undefined;
     host_model.config = &cfg;
