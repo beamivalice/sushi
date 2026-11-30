@@ -81,91 +81,91 @@ pub const DiskAsk = struct {
 };
 
 pub const AdmissionFitsFn = *const fn (
-    *const model_mod.ModelConfig,
-    usize,
-    u32,
-    trunk.KVQuantConfig,
-    bool,
-    u64,
-    u64,
-    bool,
-    bool,
-    CheckpointPlan,
+    config: *const model_mod.ModelConfig,
+    prompt_len: usize,
+    max_tokens: u32,
+    kv_cfg: trunk.KVQuantConfig,
+    unchunked_prefill: bool,
+    warm_matched: u64,
+    warm_capacity: u64,
+    warm_will_donate: bool,
+    enable_mtp: bool,
+    checkpoints: CheckpointPlan,
 ) bool;
 
 pub const AdmissionNumbersFn = *const fn (
-    *const model_mod.ModelConfig,
-    usize,
-    u32,
-    trunk.KVQuantConfig,
-    bool,
-    bool,
+    config: *const model_mod.ModelConfig,
+    prompt_len: usize,
+    max_tokens: u32,
+    kv_cfg: trunk.KVQuantConfig,
+    unchunked_prefill: bool,
+    enable_mtp: bool,
 ) MemoryBill;
 
 pub const RequestChunkFn = *const fn (
-    *const model_mod.ModelConfig,
-    usize,
-    u32,
-    trunk.KVQuantConfig,
-    bool,
-    u64,
-    u64,
-    bool,
-    bool,
+    config: *const model_mod.ModelConfig,
+    prompt_len: usize,
+    max_tokens: u32,
+    kv_cfg: trunk.KVQuantConfig,
+    unchunked_prefill: bool,
+    warm_matched: u64,
+    warm_capacity: u64,
+    warm_will_donate: bool,
+    enable_mtp: bool,
 ) u32;
 
 pub const AdaptWidthFn = *const fn (
-    *const model_mod.ModelConfig,
-    u64,
-    usize,
-    u32,
-    u32,
-    *mtp_plan.AdaptiveWidthState,
-    u64,
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    pos: usize,
+    current: u32,
+    cap: u32,
+    st: *mtp_plan.AdaptiveWidthState,
+    staged_host: u64,
 ) u32;
 
-pub const AdaptiveEnabledFn = *const fn (*const model_mod.ModelConfig) bool;
+pub const AdaptiveEnabledFn = *const fn (config: *const model_mod.ModelConfig) bool;
 
 pub const WidenOkFn = *const fn (
-    *const model_mod.ModelConfig,
-    u64,
-    usize,
-    u32,
-    ?usize,
-    trunk.Room,
-    u64,
+    config: *const model_mod.ModelConfig,
+    kv_bits: u64,
+    pos: usize,
+    want: u32,
+    loop_end: ?usize,
+    room: trunk.Room,
+    staged_host: u64,
 ) bool;
 
 pub const RefusedLogFn = *const fn (
-    *const model_mod.ModelConfig,
-    ?*model_registry.LoadedModel,
-    usize,
-    u32,
-    trunk.KVQuantConfig,
-    bool,
-    u64,
-    u64,
-    bool,
-    bool,
-    CheckpointPlan,
+    config: *const model_mod.ModelConfig,
+    model: ?*model_registry.LoadedModel,
+    prompt_len: usize,
+    max_tokens: u32,
+    kv_cfg: trunk.KVQuantConfig,
+    unchunked_prefill: bool,
+    warm_matched: u64,
+    warm_capacity: u64,
+    warm_will_donate: bool,
+    enable_mtp: bool,
+    checkpoints: CheckpointPlan,
 ) ?model_registry.MemoryContextRefusal;
 
-pub const VisionEncodeAvailableFn = *const fn (*const model_mod.ModelConfig) u64;
-pub const VisionImageDecodeFn = *const fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat.ImageData;
-pub const VisionEncodeBillFn = *const fn (*const model_mod.ModelConfig, []const chat.ImageData, []const chat.VideoData, usize) u64;
-pub const VisionFitFaultFn = *const fn (*const model_mod.ModelConfig, []const chat.ImageData, []const chat.VideoData, usize, u64) ?MediaRefusal;
+pub const VisionEncodeAvailableFn = *const fn (config: *const model_mod.ModelConfig) u64;
+pub const VisionImageDecodeFn = *const fn (allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat.ImageData;
+pub const VisionEncodeBillFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize) u64;
+pub const VisionFitFaultFn = *const fn (config: *const model_mod.ModelConfig, images: []const chat.ImageData, videos: []const chat.VideoData, rows: usize, available: u64) ?MediaRefusal;
 
-pub const LoadServingBillFn = *const fn (*const model_mod.ModelConfig, u64) ?LoadServingBill;
+pub const LoadServingBillFn = *const fn (config: *const model_mod.ModelConfig, budget: u64) ?LoadServingBill;
 pub const HotCacheBudgetInvalidateFn = *const fn () void;
 pub const DiskAskFn = *const fn () DiskAsk;
-pub const EffectiveSsmStrideFn = *const fn (u32, u32, bool, u64) u32;
+pub const EffectiveSsmStrideFn = *const fn (raw_stride: u32, capacity: u32, ram_enabled: bool, disk_bytes: u64) u32;
 
 pub const LoopCloseBoundFn = *const fn (
-    std.mem.Allocator,
-    *model_registry.LoadedModel,
-    *const tokenizer_mod.Tokenizer,
-    []const u32,
-    bool,
+    allocator: std.mem.Allocator,
+    lm: *model_registry.LoadedModel,
+    tok: *const tokenizer_mod.Tokenizer,
+    prompt_ids: []const u32,
+    enable_thinking: bool,
 ) ?mtp_plan.ThinkBound;
 
 pub const NoteActivityFn = *const fn () void;
@@ -190,43 +190,6 @@ pub const AdmissionHooks = struct {
             .widen_ok = self.widen_ok orelse defaults.widen_ok,
             .refused_log = self.refused_log orelse defaults.refused_log,
         };
-    }
-
-    pub fn checkFits(
-        self: AdmissionHooks,
-        cfg: *const model_mod.ModelConfig,
-        active_slots: usize,
-        prompt_len: u32,
-        kv_quant: trunk.KVQuantConfig,
-        need_logits: bool,
-        room_bytes: u64,
-        cached_bytes: u64,
-        thinking: bool,
-        mtp: bool,
-        checkpoint: CheckpointPlan,
-    ) bool {
-        if (self.fits) |f| {
-            return f(cfg, active_slots, prompt_len, kv_quant, need_logits, room_bytes, cached_bytes, thinking, mtp, checkpoint);
-        }
-        return true;
-    }
-
-    pub fn requestedChunk(
-        self: AdmissionHooks,
-        cfg: *const model_mod.ModelConfig,
-        active_slots: usize,
-        prompt_len: u32,
-        kv_quant: trunk.KVQuantConfig,
-        need_logits: bool,
-        room_bytes: u64,
-        cached_bytes: u64,
-        thinking: bool,
-        mtp: bool,
-    ) ?u32 {
-        if (self.request_chunk) |f| {
-            return f(cfg, active_slots, prompt_len, kv_quant, need_logits, room_bytes, cached_bytes, thinking, mtp);
-        }
-        return null;
     }
 };
 
@@ -316,13 +279,14 @@ pub const ActivityHooks = struct {
     }
 };
 
-/// Immutable server-side service callbacks injected into a Scheduler instance.
+/// Server-side service callbacks and flags injected at Scheduler.init (isolated per-instance overrides allowed in tests).
 pub const Services = struct {
     admission: AdmissionHooks = .{},
     vision: VisionHooks = .{},
     storage: StorageHooks = .{},
     thinking: ThinkingHooks = .{},
     activity: ActivityHooks = .{},
+    shutdown_flag: ?*const std.atomic.Value(bool) = null,
 
     /// Fills any null fields from `defaults` while keeping caller overrides intact.
     pub fn withDefaults(self: Services, defaults: Services) Services {
@@ -332,7 +296,12 @@ pub const Services = struct {
             .storage = self.storage.withDefaults(defaults.storage),
             .thinking = self.thinking.withDefaults(defaults.thinking),
             .activity = self.activity.withDefaults(defaults.activity),
+            .shutdown_flag = self.shutdown_flag orelse defaults.shutdown_flag,
         };
+    }
+
+    pub fn shutdownRequested(self: Services) bool {
+        return if (self.shutdown_flag) |flag| flag.load(.acquire) else false;
     }
 };
 
@@ -355,17 +324,15 @@ test "services default to safe null hooks and no-op dispatch" {
     try std.testing.expect(s.storage.effective_ssm_stride == null);
     try std.testing.expect(s.thinking.loop_close_bound == null);
     try std.testing.expect(s.activity.note_activity == null);
+    try std.testing.expect(s.shutdown_flag == null);
 
     s.storage.invalidateHotCacheBudget();
     s.activity.noteActivity();
+    try std.testing.expect(!s.shutdownRequested());
     const ask = s.storage.currentDiskAsk();
     try std.testing.expectEqual(@as(u64, 0), ask.bytes);
     try std.testing.expect(!ask.explicit());
     try std.testing.expectEqual(@as(u32, 32), s.storage.ssmCheckpointStride(32, 128, false, 0));
-
-    var cfg: model_mod.ModelConfig = .{};
-    try std.testing.expect(s.admission.checkFits(&cfg, 0, 16, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try std.testing.expectEqual(@as(?u32, null), s.admission.requestedChunk(&cfg, 0, 16, trunk.KVQuantConfig.dense, false, 0, 0, false, false));
 }
 
 test "services withDefaults preserves overrides and backfills nulls" {
@@ -441,6 +408,7 @@ test "services withDefaults preserves overrides and backfills nulls" {
 
     DefaultHooks.activity_calls = 0;
     DefaultHooks.invalidated = 0;
+    var default_shutdown = std.atomic.Value(bool).init(true);
 
     const defaults: Services = .{
         .admission = .{
@@ -455,6 +423,7 @@ test "services withDefaults preserves overrides and backfills nulls" {
         .activity = .{
             .note_activity = &DefaultHooks.note,
         },
+        .shutdown_flag = &default_shutdown,
     };
     const override: Services = .{
         .admission = .{
@@ -465,9 +434,16 @@ test "services withDefaults preserves overrides and backfills nulls" {
     const merged = override.withDefaults(defaults);
 
     var cfg: model_mod.ModelConfig = .{};
-    try std.testing.expect(!merged.admission.checkFits(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try std.testing.expectEqual(@as(?u32, 512), merged.admission.requestedChunk(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, 0, 0, false, false));
+    try std.testing.expect(!merged.admission.fits.?(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try std.testing.expectEqual(@as(u32, 512), merged.admission.request_chunk.?(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, 0, 0, false, false));
     try std.testing.expectEqual(@as(u64, 100), merged.admission.numbers.?(&cfg, 1, 64, trunk.KVQuantConfig.dense, false, false).needed);
+    try std.testing.expect(merged.shutdownRequested());
+    default_shutdown.store(false, .release);
+    try std.testing.expect(!merged.shutdownRequested());
+
+    var override_shutdown = std.atomic.Value(bool).init(true);
+    const with_override_flag = Services.withDefaults(.{ .shutdown_flag = &override_shutdown }, defaults);
+    try std.testing.expect(with_override_flag.shutdownRequested());
 
     merged.storage.invalidateHotCacheBudget();
     merged.activity.noteActivity();
@@ -529,21 +505,27 @@ test "distinct Services instances dispatch independently without cross-talk" {
 
     HooksA.hits = 0;
     HooksB.hits = 0;
+    var shutdown_a = std.atomic.Value(bool).init(false);
+    var shutdown_b = std.atomic.Value(bool).init(true);
 
     const a_services: Services = .{
         .admission = .{ .fits = &HooksA.fits },
         .storage = .{ .disk_ask = &HooksA.ask },
         .activity = .{ .note_activity = &HooksA.note },
+        .shutdown_flag = &shutdown_a,
     };
     const b_services: Services = .{
         .admission = .{ .fits = &HooksB.fits },
         .storage = .{ .disk_ask = &HooksB.ask },
         .activity = .{ .note_activity = &HooksB.note },
+        .shutdown_flag = &shutdown_b,
     };
 
     var cfg: model_mod.ModelConfig = .{};
-    try std.testing.expect(a_services.admission.checkFits(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try std.testing.expect(!b_services.admission.checkFits(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try std.testing.expect(a_services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try std.testing.expect(!b_services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try std.testing.expect(!a_services.shutdownRequested());
+    try std.testing.expect(b_services.shutdownRequested());
 
     a_services.activity.noteActivity();
     try std.testing.expectEqual(@as(u32, 1), HooksA.hits);
@@ -555,90 +537,4 @@ test "distinct Services instances dispatch independently without cross-talk" {
 
     try std.testing.expectEqualStrings("--prefix-cache-disk", a_services.storage.currentDiskAsk().sourceName());
     try std.testing.expectEqualStrings("model-settings.json", b_services.storage.currentDiskAsk().sourceName());
-}
-
-test "two schedulers hold distinct Services and test seams without cross-talk" {
-    const scheduler_mod = @import("../scheduler.zig");
-    const Scheduler = scheduler_mod.Scheduler;
-
-    const Probes = struct {
-        var hits_a: u32 = 0;
-        var hits_b: u32 = 0;
-
-        fn fitsTrue(
-            _: *const model_mod.ModelConfig,
-            _: usize,
-            _: u32,
-            _: trunk.KVQuantConfig,
-            _: bool,
-            _: u64,
-            _: u64,
-            _: bool,
-            _: bool,
-            _: CheckpointPlan,
-        ) bool {
-            return true;
-        }
-
-        fn fitsFalse(
-            _: *const model_mod.ModelConfig,
-            _: usize,
-            _: u32,
-            _: trunk.KVQuantConfig,
-            _: bool,
-            _: u64,
-            _: u64,
-            _: bool,
-            _: bool,
-            _: CheckpointPlan,
-        ) bool {
-            return false;
-        }
-
-        fn noteA() void {
-            hits_a += 1;
-        }
-
-        fn noteB() void {
-            hits_b += 1;
-        }
-    };
-
-    Probes.hits_a = 0;
-    Probes.hits_b = 0;
-
-    var sch_a = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-    var sch_b = Scheduler.initForTest(std.testing.io, std.testing.allocator);
-
-    try std.testing.expect(sch_a.services.admission.fits == null);
-    try std.testing.expect(sch_b.services.admission.fits == null);
-
-    sch_a.services = .{
-        .admission = .{ .fits = &Probes.fitsTrue },
-        .activity = .{ .note_activity = &Probes.noteA },
-    };
-    sch_b.services = .{
-        .admission = .{ .fits = &Probes.fitsFalse },
-        .activity = .{ .note_activity = &Probes.noteB },
-    };
-
-    sch_a.setEndTurnForTest(.{ .cache_key = 11, .after = 3 });
-    sch_b.setCancelAfterChunksForTest(2);
-
-    var cfg: model_mod.ModelConfig = .{};
-    try std.testing.expect(sch_a.services.admission.checkFits(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-    try std.testing.expect(!sch_b.services.admission.checkFits(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
-
-    sch_a.services.activity.noteActivity();
-    try std.testing.expectEqual(@as(u32, 1), Probes.hits_a);
-    try std.testing.expectEqual(@as(u32, 0), Probes.hits_b);
-
-    sch_b.services.activity.noteActivity();
-    try std.testing.expectEqual(@as(u32, 1), Probes.hits_a);
-    try std.testing.expectEqual(@as(u32, 1), Probes.hits_b);
-
-    try std.testing.expectEqual(@as(?u32, 3), if (sch_a.end_turn_for_test) |e| e.after else null);
-    try std.testing.expectEqual(@as(?scheduler_mod.EndTurnForTest, null), sch_b.end_turn_for_test);
-    try std.testing.expectEqual(@as(?u32, null), sch_a.cancel_after_chunks_for_test);
-    try std.testing.expectEqual(@as(?u32, 2), sch_b.cancel_after_chunks_for_test);
 }

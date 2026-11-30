@@ -62,7 +62,6 @@ const CheckpointCatalog = catalog_mod.CheckpointCatalog;
 const log = @import("log.zig");
 const io_util = @import("io_util.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
-const server_state = @import("server_state.zig");
 
 const Trunk = trunk.Trunk;
 const KVCache = trunk.KVCache;
@@ -1263,7 +1262,7 @@ pub const Scheduler = struct {
     req_seq: std.atomic.Value(u64) = .init(first_request_id),
     /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
     submitted_for_test: u64 = 0,
-    /// Immutable server-side service callbacks injected at `init` (defaults to null no-ops in tests).
+    /// Server-side service callbacks and flags injected at `init` (defaults to null no-ops in tests; isolated per-instance overrides allowed in tests).
     services: Services = .{},
     /// Test seam: one-shot end-of-turn override consumed under `queue_mu` in `submit`.
     end_turn_for_test: ?EndTurnForTest = null,
@@ -1603,7 +1602,7 @@ pub const Scheduler = struct {
     /// Whether new work is refused: a shutdown was asked (queue_mu). The flag counts before `beginShutdown`, which
     /// runs when the accept loop next sees it, up to a second later: no waiting request is admitted in that gap.
     fn refusingLocked(self: *const Scheduler) bool {
-        return self.draining or self.shutdown.load(.acquire) or server_state.shutdown_requested.load(.acquire);
+        return self.draining or self.shutdown.load(.acquire) or self.services.shutdownRequested();
     }
 
     /// Ends every queued cold load the inference thread has not taken with the shutdown error: their requesters roll
@@ -2014,7 +2013,7 @@ pub const Scheduler = struct {
     /// Every route asked after a shutdown answers it, whatever the model's state: checked at the entry of every model
     /// call, and again on a model held or loaded as the shutdown came.
     fn shutdownAsked(self: *const Scheduler) bool {
-        return self.registry.shutting_down.load(.acquire) or server_state.shutdown_requested.load(.acquire);
+        return self.registry.shutting_down.load(.acquire) or self.services.shutdownRequested();
     }
 
     fn refuseAfterShutdown(self: *Scheduler, lm: *LoadedModel) error{Shutdown}!*LoadedModel {
@@ -2681,6 +2680,7 @@ pub fn skipMemPreflight() bool {
 }
 
 test "a cold load takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
+    const server_state = @import("server_state.zig");
     const saved = bills.diskAsk();
     defer server_state.setDiskAsk(saved.bytes, saved.source);
 
@@ -7810,11 +7810,12 @@ test "a shutdown asked and not yet begun admits no waiting request, takes no new
     defer sch.pending.deinit(testing.allocator);
     defer sch.deinitCleanupQueueForTest();
     defer sch.prefilling.deinit(testing.allocator);
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    sch.services.shutdown_flag = &shutdown_flag;
     const params: SubmitParams = .{ .model = &model, .prompt_ids = &.{1}, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 1 };
     const waiting = try sch.submit(params);
     // The accept loop sees the flag up to a second later; `beginShutdown` runs only then.
-    server_state.shutdown_requested.store(true, .release);
-    defer server_state.shutdown_requested.store(false, .release);
+    shutdown_flag.store(true, .release);
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
@@ -8668,9 +8669,11 @@ test "an unload ended before the inference thread takes it leaves its model read
     reg.mutex.lockUncancelable(reg.io);
     reg.markReadyLocked(e, 10);
     reg.mutex.unlock(reg.io);
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    sch.services.shutdown_flag = &shutdown_flag;
     for ([_]bool{ true, false }) |asked| {
-        server_state.shutdown_requested.store(asked, .release);
-        defer server_state.shutdown_requested.store(false, .release);
+        shutdown_flag.store(asked, .release);
+        defer shutdown_flag.store(false, .release);
         var failing = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
         sch.allocator = if (asked) testing.allocator else failing.allocator();
         defer sch.allocator = testing.allocator;
@@ -8751,9 +8754,11 @@ test "a cold load ended before the inference thread takes it returns its model a
     reg.load_gate = Gate.check;
 
     // Refused at the queue: the shutdown was asked, or the queue could not grow.
+    var shutdown_flag = std.atomic.Value(bool).init(false);
+    sch.services.shutdown_flag = &shutdown_flag;
     for ([_]bool{ true, false }) |asked| {
-        server_state.shutdown_requested.store(asked, .release);
-        defer server_state.shutdown_requested.store(false, .release);
+        shutdown_flag.store(asked, .release);
+        defer shutdown_flag.store(false, .release);
         Gate.mode = if (asked) .none else .fail_post;
         defer sch.allocator = testing.allocator;
         try testing.expectError(if (asked) error.Shutdown else error.OutOfMemory, sch.ensureLoaded("b", null));
@@ -10915,4 +10920,95 @@ test "waitPassesOut wakes promptly via pass_cond without 1 ms polling and never 
     end_thread.join();
     try testing.expectEqual(@as(u32, 0), prefill_slot.in_pass.load(.acquire));
     try testing.expectEqual(@as(u32, 0), sch.pass_waiters.load(.acquire));
+}
+
+test "two schedulers hold distinct Services and test seams without cross-talk" {
+    const Probes = struct {
+        var hits_a: u32 = 0;
+        var hits_b: u32 = 0;
+
+        fn fitsTrue(
+            _: *const model_mod.ModelConfig,
+            _: usize,
+            _: u32,
+            _: trunk.KVQuantConfig,
+            _: bool,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: bool,
+            _: CheckpointPlan,
+        ) bool {
+            return true;
+        }
+
+        fn fitsFalse(
+            _: *const model_mod.ModelConfig,
+            _: usize,
+            _: u32,
+            _: trunk.KVQuantConfig,
+            _: bool,
+            _: u64,
+            _: u64,
+            _: bool,
+            _: bool,
+            _: CheckpointPlan,
+        ) bool {
+            return false;
+        }
+
+        fn noteA() void {
+            hits_a += 1;
+        }
+
+        fn noteB() void {
+            hits_b += 1;
+        }
+    };
+
+    Probes.hits_a = 0;
+    Probes.hits_b = 0;
+    var shutdown_a = std.atomic.Value(bool).init(false);
+    var shutdown_b = std.atomic.Value(bool).init(true);
+
+    var sch_a = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    var sch_b = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+
+    try testing.expect(sch_a.services.admission.fits == null);
+    try testing.expect(sch_b.services.admission.fits == null);
+    try testing.expect(sch_a.services.shutdown_flag == null);
+    try testing.expect(sch_b.services.shutdown_flag == null);
+
+    sch_a.services = .{
+        .admission = .{ .fits = &Probes.fitsTrue },
+        .activity = .{ .note_activity = &Probes.noteA },
+        .shutdown_flag = &shutdown_a,
+    };
+    sch_b.services = .{
+        .admission = .{ .fits = &Probes.fitsFalse },
+        .activity = .{ .note_activity = &Probes.noteB },
+        .shutdown_flag = &shutdown_b,
+    };
+
+    sch_a.setEndTurnForTest(.{ .cache_key = 11, .after = 3 });
+    sch_b.setCancelAfterChunksForTest(2);
+
+    var cfg: model_mod.ModelConfig = .{};
+    try testing.expect(sch_a.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try testing.expect(!sch_b.services.admission.fits.?(&cfg, 0, 8, trunk.KVQuantConfig.dense, false, 0, 0, false, false, .{}));
+    try testing.expect(!sch_a.services.shutdownRequested());
+    try testing.expect(sch_b.services.shutdownRequested());
+
+    sch_a.services.activity.noteActivity();
+    try testing.expectEqual(@as(u32, 1), Probes.hits_a);
+    try testing.expectEqual(@as(u32, 0), Probes.hits_b);
+
+    sch_b.services.activity.noteActivity();
+    try testing.expectEqual(@as(u32, 1), Probes.hits_a);
+    try testing.expectEqual(@as(u32, 1), Probes.hits_b);
+
+    try testing.expectEqual(@as(?u32, 3), if (sch_a.end_turn_for_test) |e| e.after else null);
+    try testing.expectEqual(@as(?EndTurnForTest, null), sch_b.end_turn_for_test);
+    try testing.expectEqual(@as(?u32, null), sch_a.cancel_after_chunks_for_test);
+    try testing.expectEqual(@as(?u32, 2), sch_b.cancel_after_chunks_for_test);
 }

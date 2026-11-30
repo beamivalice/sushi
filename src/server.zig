@@ -765,7 +765,7 @@ fn noteGaugeActivity() void {
     server_state.gauge_sampler.noteActivity();
 }
 
-/// Immutable scheduler callbacks wired by the HTTP server.
+/// Scheduler service callbacks and shutdown flag wired by the HTTP server.
 pub fn serverServices() services_mod.Services {
     return .{
         .admission = .{
@@ -795,6 +795,7 @@ pub fn serverServices() services_mod.Services {
         .activity = .{
             .note_activity = &noteGaugeActivity,
         },
+        .shutdown_flag = &server_state.shutdown_requested,
     };
 }
 
@@ -890,15 +891,18 @@ pub fn serve(
     defer if (!stopped) {
         drained = stopServing(io, &accept_thread, &listener, &client_thread);
     };
+    var post_load_hooks_ready = false;
     // A `--model` boot accepts while its model loads: a request that got the model waits at `boot_gate` for the startup
-    // load; headless boots start once setup is ready. Services are injected into `Scheduler.init` above.
-    if (boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, load_params.entry.id, scheduler.services);
+    // load and post-load hooks; headless boots have no gate, so they accept only after startup load, services, and
+    // arch serve hooks are all installed.
+    if (boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, load_params.entry.id, scheduler, post_load_hooks_ready);
 
     try scheduler.awaitStartupLoad();
 
     arch_serve.install(mlxCacheLimitBytes(metrics.getTotalMemBytes()));
     defer arch_serve.uninstall();
-    if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler.services);
+    post_load_hooks_ready = true;
+    if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler, post_load_hooks_ready);
 
     // Idle eviction (--idle-evict-secs). Same lifetime shape as the sampler,
     // and never in `Scheduler.deinit` — see `IdleEvictCtx.stop`.
@@ -1065,16 +1069,29 @@ pub fn serve(
     log.info("\nShutting down gracefully...\n", .{});
 }
 
-/// Whether the request hooks were installed when the accept thread was spawned (a test reads it).
+/// Whether request services and post-load serve hooks were ready when the accept thread was spawned (a test reads it).
 pub var accept_spawned_with_hooks: bool = false;
+
+fn requestHooksReady(scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) bool {
+    const admission = scheduler.services.admission;
+    return post_load_hooks_ready and
+        scheduler.started.load(.acquire) and
+        arch_serve.isInstalled() and
+        admission.fits != null and
+        admission.numbers != null and
+        admission.request_chunk != null and
+        scheduler.services.vision.encode_available != null and
+        scheduler.services.storage.load_serving_bill != null and
+        scheduler.services.shutdown_flag != null;
+}
 
 /// Logs the listening line and starts the accept thread; null for a boot without a listener. `loading_id` is the launch
 /// model still loading ("" for a headless boot).
-fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.net.Server, host: []const u8, loading_id: []const u8, services: services_mod.Services) !?std.Thread {
+fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.net.Server, host: []const u8, loading_id: []const u8, scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) !?std.Thread {
     if (listener.* == null) return null;
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, server_state.listen_port });
     if (loading_id.len > 0) log.info("  {s} is loading: the page, /health, /v1/models, /props, /v1/settings and the metrics answer now; generation waits for the model\n", .{loading_id});
-    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = services.admission.fits != null;
+    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = requestHooksReady(scheduler, post_load_hooks_ready);
     return try std.Thread.spawn(.{}, acceptLoop, .{ allocator, io, &listener.*.? });
 }
 
@@ -4595,4 +4612,23 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     const p2 = m.loadPhases();
     try std.testing.expectEqual(@as(u64, 0), p2.running());
     try std.testing.expectEqual(@as(u64, 2), p2.pending);
+}
+
+test "requestHooksReady requires services, startup completion, arch_serve.install, and post-load readiness" {
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    sch.services = serverServices();
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    sch.started.store(true, .release);
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    arch_serve.install(0);
+    defer arch_serve.uninstall();
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(requestHooksReady(&sch, true));
 }
