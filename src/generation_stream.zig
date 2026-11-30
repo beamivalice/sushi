@@ -820,7 +820,7 @@ pub fn handleNonStreamingGeneration(
     var budget_reasoning_allocated = false;
     defer if (budget_reasoning_allocated) allocator.free(budget_truncated_reasoning.?);
 
-    if (enable_thinking and reasoning_budget >= 0) {
+    if (!generate_mod.payloadRouted(sampling.constraint) and reasoning_budget >= 0) {
         const think_split = think_tags.splitThinkBlock(reading, final_text, true, opens_think);
         if (think_split.reasoning_content) |reasoning| {
             const capped = try reasoningWithinBudget(allocator, tok, reasoning, reasoning_budget);
@@ -4150,29 +4150,31 @@ test "chat non-stream omits reasoning_content on budget=0" {
     const prompt = [_]u32{ 'h', 'i' };
     const eos = [_]u32{eos_id};
     const seq = [_]u32{ think_id, 'a', 'b', close_id, 'o', 'k' };
-    var sv: [2]std.posix.fd_t = undefined;
-    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
-    defer _ = std.c.close(sv[1]);
-    var conn: Conn = undefined;
-    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
-    var driver = Driver{ .sch = &sch, .tokens = &seq };
-    const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
-    handleNonStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, true, 0, false, false, false, null, &.{}, 0, .{}, null, 0, null, 106) catch |err| {
+    for ([_]bool{ true, false }, 0..) |thinking_flag, idx| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+        var driver = Driver{ .sch = &sch, .tokens = &seq };
+        const th = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+        handleNonStreamingGeneration(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", false, null, true, thinking_flag, 0, false, false, false, null, &.{}, 0, .{}, null, 0, null, @intCast(106 + idx)) catch |err| {
+            driver.shutdown();
+            _ = std.c.close(sv[0]);
+            th.join();
+            return err;
+        };
         driver.shutdown();
         _ = std.c.close(sv[0]);
         th.join();
-        return err;
-    };
-    driver.shutdown();
-    _ = std.c.close(sv[0]);
-    th.join();
 
-    const raw = try readPairToEnd(a, sv[1]);
-    defer a.free(raw);
-    const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingHttpHeaders) + 4;
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[body_start..], .{});
-    defer parsed.deinit();
-    const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
-    try std.testing.expect(msg.get("reasoning_content") == null);
-    try std.testing.expectEqualStrings("ok", msg.get("content").?.string);
+        const raw = try readPairToEnd(a, sv[1]);
+        defer a.free(raw);
+        const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse return error.MissingHttpHeaders) + 4;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, raw[body_start..], .{});
+        defer parsed.deinit();
+        const msg = parsed.value.object.get("choices").?.array.items[0].object.get("message").?.object;
+        try std.testing.expect(msg.get("reasoning_content") == null);
+        try std.testing.expectEqualStrings("ok", msg.get("content").?.string);
+    }
 }
