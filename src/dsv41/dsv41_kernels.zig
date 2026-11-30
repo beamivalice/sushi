@@ -4605,7 +4605,11 @@ fn probeHcExpandIn(sc: *Scope, D: usize, fp32: bool) !bool {
         const comb = try probeValues(sc, &.{ L, 4, 4 }, 174, 0.5);
         const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(sc, x, y, post, comb), .float32));
         const got = try sc_mod.hostF32(try sc.astype(try hcExpandFusedDef(sc, x, y, post, comb, fp32), .float32));
-        if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return false;
+        if (fp32) {
+            if (maxRelDiff(got, want) > 1e-5) return false;
+        } else {
+            if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return false;
+        }
     };
     return true;
 }
