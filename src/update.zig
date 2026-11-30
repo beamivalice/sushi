@@ -392,11 +392,24 @@ pub fn checkChoice(flag_off: bool, source_build: bool, file: ?bool) CheckChoice 
     return .{ .on = true, .source = "default" };
 }
 
-/// The settings page flips this; the check loop reads it before each look.
+/// The settings page flips this; the check loop waits on `wake_cond` so toggles apply immediately.
 var auto_on = std.atomic.Value(bool).init(true);
+var wake_mu: std.Io.Mutex = .init;
+var wake_cond: std.Io.Condition = .init;
+var wake_ready = std.atomic.Value(bool).init(false);
+var wake_io: std.Io = undefined;
+const max_sleep_s: i64 = 60 * 60;
 
 pub fn setAutoCheck(on: bool) void {
-    auto_on.store(on, .release);
+    if (wake_ready.load(.acquire)) {
+        const io = wake_io;
+        wake_mu.lockUncancelable(io);
+        auto_on.store(on, .release);
+        wake_cond.broadcast(io);
+        wake_mu.unlock(io);
+    } else {
+        auto_on.store(on, .release);
+    }
 }
 
 pub fn autoCheckOn() bool {
@@ -408,14 +421,24 @@ fn looksNow(on: bool, now: i64, next_at: i64) bool {
     return on and (now >= next_at or next_at - now > day_s);
 }
 
+/// Seconds until the next wake, or null to park while automatic checks are off.
+/// Capped at 1 h so wall-clock jumps and suspend/resume still re-check promptly.
+fn nextCheckSleepSecs(on: bool, now: i64, next_at: i64) ?i64 {
+    if (!on) return null;
+    if (looksNow(true, now, next_at)) return 0;
+    return std.math.clamp(next_at - now, 1, max_sleep_s);
+}
+
 /// Logs the resolved choice once and checks on a detached thread: never the inference thread, never in the way of
-/// the boot, silent on failure. `file_on` is the settings file's `update_check`; the thread idles while it is off.
+/// the boot, silent on failure. `file_on` is the settings file's `update_check`; the thread parks while it is off.
 pub fn startDailyCheck(io: std.Io, flag_off: bool, file_on: ?bool) void {
     var ebuf: [std.fs.max_path_bytes]u8 = undefined;
     const exe_dir = selfDir(io, &ebuf) orelse "";
     homebrew.store(isHomebrewKeg(exe_dir), .release);
     const choice = checkChoice(flag_off, isSourceBuild(io, exe_dir), file_on);
     if (choice.on or !std.mem.eql(u8, choice.source, "source build")) log.info("[update] daily check {s} ({s})\n", .{ if (choice.on) "on" else "off", choice.source });
+    wake_io = io;
+    wake_ready.store(true, .release);
     setAutoCheck(choice.on);
     if (flag_off or std.mem.eql(u8, choice.source, "source build")) return;
     const t = std.Thread.spawn(.{}, checkLoop, .{io}) catch |err| {
@@ -425,14 +448,20 @@ pub fn startDailyCheck(io: std.Io, flag_off: bool, file_on: ?bool) void {
     t.detach();
 }
 
-/// Wakes every minute so a toggle from the settings page takes hold within it.
+/// Sleeps until the next due look (at most 1 h) or parks indefinitely while off; `setAutoCheck` wakes it at once.
 fn checkLoop(io: std.Io) void {
     var next_at: i64 = 0;
     while (true) {
         const now = std.Io.Timestamp.now(io, .real).toSeconds();
         if (looksNow(autoCheckOn(), now, next_at)) next_at = now + @max(checkOnce(io), 60);
-        const ts = std.c.timespec{ .sec = 60, .nsec = 0 };
-        _ = std.c.nanosleep(&ts, null);
+        wake_mu.lockUncancelable(io);
+        const sleep_s = nextCheckSleepSecs(autoCheckOn(), std.Io.Timestamp.now(io, .real).toSeconds(), next_at);
+        if (sleep_s) |s| {
+            if (s > 0) wake_cond.waitTimeout(io, &wake_mu, .{ .duration = .{ .raw = .fromSeconds(s), .clock = .awake } }) catch {};
+        } else {
+            wake_cond.waitUncancelable(io, &wake_mu);
+        }
+        wake_mu.unlock(io);
     }
 }
 
@@ -1449,4 +1478,12 @@ test "update: concurrent writers of one JSON file never expose half a file nor f
     for (threads) |t| t.join();
     try testing.expectEqual(@as(u32, 0), run.failed.load(.monotonic));
     try testing.expectEqual(@as(u32, 0), run.torn.load(.monotonic));
+}
+
+test "update: nextCheckSleepSecs parks when off, caps at 1 h when waiting, and wakes immediately when due or clock jumped back" {
+    try testing.expectEqual(@as(?i64, null), nextCheckSleepSecs(false, 1000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, 2000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextCheckSleepSecs(true, 1000, 1000 + day_s + 1));
+    try testing.expectEqual(@as(?i64, 120), nextCheckSleepSecs(true, 1000, 1120));
+    try testing.expectEqual(@as(?i64, max_sleep_s), nextCheckSleepSecs(true, 1000, 1000 + day_s));
 }

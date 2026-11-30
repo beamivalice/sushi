@@ -642,6 +642,15 @@ pub fn idleEvictTickMs(window_ms: i64) i64 {
     return @max(1000, @min(@divTrunc(window_ms, 4), 30_000));
 }
 
+/// Next sleep for `idleEvictLoop`: null to park on `state_cond` when no idle `.ready` model exists,
+/// 0 when an entry is already due, else the remaining window capped at `tick_ms` (so a lid-close wake
+/// still evicts promptly).
+pub fn idleEvictWaitMs(min_remaining_ms: ?i64, tick_ms: i64) ?i64 {
+    const rem = min_remaining_ms orelse return null;
+    if (rem <= 0) return 0;
+    return @min(rem, tick_ms);
+}
+
 // Tests.
 
 test "a slot ends once: a second finish, and an error after any end, are ignored" {
@@ -1071,6 +1080,11 @@ test "idleEvictTickMs: sweeps well inside the window without spinning" {
     try testing.expectEqual(@as(i64, 1000), idleEvictTickMs(2000));
     try testing.expectEqual(@as(i64, 30_000), idleEvictTickMs(28_800_000));
     try testing.expect(idleEvictTickMs(0) >= 1000);
+    try testing.expectEqual(@as(?i64, null), idleEvictWaitMs(null, 30_000));
+    try testing.expectEqual(@as(?i64, 0), idleEvictWaitMs(0, 30_000));
+    try testing.expectEqual(@as(?i64, 0), idleEvictWaitMs(-50, 30_000));
+    try testing.expectEqual(@as(?i64, 4_200), idleEvictWaitMs(4_200, 30_000));
+    try testing.expectEqual(@as(?i64, 30_000), idleEvictWaitMs(250_000, 30_000));
 }
 
 test "re-arm: a declined tier is looked at once a minute, a settings save at once, a tier that is up never" {

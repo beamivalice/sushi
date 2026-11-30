@@ -492,6 +492,7 @@ pub const Table = struct {
 
     /// Rows `ids`, dequantized to `dt`: `[ids.len, head_dim]` (the caller frees).
     pub fn gatherAs(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (mlx.engine.dryOn()) return self.dequantDryAs(gpa, ids.len, dt, s);
         const raw = try self.read(gpa, ids);
         defer raw.deinit(gpa);
         return self.dequantAs(raw, ids.len, dt, s);
@@ -989,6 +990,9 @@ pub const Prefetch = struct {
     item_mu: std.Io.Mutex = .init,
     item_cv: std.Io.Condition = .init,
 
+    /// Tests: total `Prefetch.startWithPool` jobs started in this process.
+    pub var starts_for_test: std.atomic.Value(u64) = .init(0);
+
     /// `ids` is `[len][tables.len][nc]` row ids (`Hash.rows`).
     pub const Spec = struct { at: usize, len: usize, ids: []const u32 };
 
@@ -1013,6 +1017,7 @@ pub const Prefetch = struct {
 
     /// Reads `specs` in order on `pool`'s persistent worker thread when non-null, else spawns a dedicated thread.
     pub fn startWithPool(pool: ?*ReadPool, gpa: std.mem.Allocator, tables: []const *const Table, specs: []const Spec, nc: usize, span: usize) !*Prefetch {
+        std.debug.assert(!mlx.engine.dryOn());
         if (tables.len == 0 or span == 0) return error.EngramRead;
         for (specs) |sp| {
             const toks_layers = @mulWithOverflow(sp.len, tables.len);
@@ -1042,6 +1047,7 @@ pub const Prefetch = struct {
             made += 1;
         }
         self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc };
+        if (comptime builtin.is_test) _ = starts_for_test.fetchAdd(1, .monotonic);
         if (pool) |p| {
             p.submitPrefetch(self);
         } else {

@@ -1755,8 +1755,7 @@ pub fn persistSsmCheckpoints(
         if (std.mem.indexOfScalar(u32, target, p) == null) self.deleteSsmFile(id, p);
     }
 
-    const Pair = struct { pos: u32, bytes: u64 };
-    var pairs = std.ArrayList(Pair).empty;
+    var pairs = std.ArrayList(SsmPair).empty;
     defer pairs.deinit(self.allocator);
     var complete = true;
 
@@ -1765,6 +1764,12 @@ pub fn persistSsmCheckpoints(
         if (std.mem.indexOfScalar(u32, old_positions, p)) |oi| {
             try pairs.append(self.allocator, .{ .pos = p, .bytes = old_bytes[oi] });
         }
+    }
+    const pre_top: u32 = if (target.len > 0) target[target.len - 1] else 0;
+    // Prune orphan and superseded extended held points before holding new ones so multi-point commits do
+    // not trip `HeldPointOverCap` on points this commit is about to drop.
+    if (self.held.items.len > 0 and (self.ssd_first or self.writer != null)) {
+        pruneExtendedHeld(self, id, pre_top, &pairs, tokens, has_tools, config, media);
     }
     // Write new target positions, highest-first.
     var ti = target.len;
@@ -1780,8 +1785,8 @@ pub fn persistSsmCheckpoints(
             continue; // share exhausted — persist on a later flush
         }
         if (self.grown == null and self.holdsPosition(p)) {
-            if (self.holdPoint(id, dir_rel, cp, s)) |sz| {
-                try pairs.append(self.allocator, .{ .pos = p, .bytes = sz });
+            if (p < pre_top and hasExtendedHeldBetween(self, id, p, pre_top, tokens, has_tools, config, media)) continue;
+            if (holdPointForCommit(self, id, dir_rel, cp, pre_top, &pairs, tokens, has_tools, config, media, s)) |_| {
                 continue;
             } else |err| log.warn("  [disk-cache] restore point at {d} written, not held: {s}\n", .{ p, @errorName(err) });
         }
@@ -1799,45 +1804,11 @@ pub fn persistSsmCheckpoints(
     if (self.held.items.len > 0) {
         var top: u32 = 0;
         for (pairs.items) |pr| top = @max(top, pr.pos);
-        var spare: ?usize = null;
-        for (self.held.items, 0..) |h, j| {
-            if (self.restoringPos(h.id) == h.pos) continue;
-            if (h.pos < top and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended and (spare == null or h.pos > self.held.items[spare.?].pos)) spare = j;
-        }
-        const spare_key: ?struct { id: u64, pos: u32 } = if (spare) |j| .{ .id = self.held.items[j].id, .pos = self.held.items[j].pos } else null;
-        var i: usize = 0;
-        while (i < self.held.items.len) {
-            const h = self.held.items[i];
-            const match = self.heldMatchFor(h, id, tokens, has_tools, config, media);
-            if (match == .orphan) {
-                self.dropHeldAt(i);
-                continue;
-            }
-            if (self.restoringPos(h.id) == h.pos) {
-                i += 1;
-                continue;
-            }
-            if (spare_key) |k| if (h.id == k.id and h.pos == k.pos) {
-                self.held.items[i].spare = true;
-                i += 1;
-                continue;
-            };
-            if (h.pos < top and match == .extended) {
-                if (h.id == id) {
-                    for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
-                        _ = pairs.orderedRemove(j);
-                        break;
-                    };
-                } else self.unlistPoint(h.id, h.pos);
-                self.dropHeldAt(i);
-                continue;
-            }
-            i += 1;
-        }
+        pruneExtendedHeld(self, id, top, &pairs, tokens, has_tools, config, media);
     }
 
-    std.mem.sort(Pair, pairs.items, {}, struct {
-        fn lt(_: void, a: Pair, b: Pair) bool {
+    std.mem.sort(SsmPair, pairs.items, {}, struct {
+        fn lt(_: void, a: SsmPair, b: SsmPair) bool {
             return a.pos < b.pos;
         }
     }.lt);
@@ -2174,6 +2145,171 @@ pub fn heldIndex(self: *const DiskTier, id: u64, pos: u32) ?usize {
     return null;
 }
 
+const SsmPair = struct { pos: u32, bytes: u64 };
+
+fn hasEntry(self: *const DiskTier, id: u64) bool {
+    for (self.entries.items) |*e| if (e.id == id) return true;
+    return false;
+}
+
+/// Drops orphan held points and superseded extended held points strictly below `top`, keeping at most the
+/// single newest extended held point below `top` marked as `spare`. Points currently read by a live restore
+/// (`restoringPos(h.id) == h.pos`) are neither chosen as `spare` nor dropped.
+fn pruneExtendedHeld(
+    self: *DiskTier,
+    id: u64,
+    top: u32,
+    pairs: *std.ArrayList(SsmPair),
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+) void {
+    if (self.held.items.len == 0) return;
+    var spare: ?usize = null;
+    for (self.held.items, 0..) |h, j| {
+        if (self.restoringPos(h.id) == h.pos) continue;
+        if (h.pos < top and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended) {
+            if (spare == null or h.pos > self.held.items[spare.?].pos or (h.pos == self.held.items[spare.?].pos and h.id == id)) spare = j;
+        }
+    }
+    const spare_key: ?struct { id: u64, pos: u32 } = if (spare) |j| .{ .id = self.held.items[j].id, .pos = self.held.items[j].pos } else null;
+    var i: usize = 0;
+    while (i < self.held.items.len) {
+        const h = self.held.items[i];
+        if (self.restoringPos(h.id) == h.pos) {
+            i += 1;
+            continue;
+        }
+        const match = self.heldMatchFor(h, id, tokens, has_tools, config, media);
+        if (match == .orphan) {
+            self.dropHeldAt(i);
+            continue;
+        }
+        if (spare_key) |k| if (h.id == k.id and h.pos == k.pos) {
+            self.held.items[i].spare = true;
+            i += 1;
+            continue;
+        };
+        if (h.pos < top and match == .extended) {
+            if (h.id == id) {
+                for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
+                    _ = pairs.orderedRemove(j);
+                    break;
+                };
+            }
+            self.unlistPoint(h.id, h.pos);
+            self.dropHeldAt(i);
+            continue;
+        }
+        i += 1;
+    }
+}
+
+/// Whether a non-restoring extended held point already sits strictly between `lo` and `hi`: any new off-grid
+/// point at `lo` would immediately be dropped unwritten as a non-spare by `pruneExtendedHeld`.
+fn hasExtendedHeldBetween(
+    self: *const DiskTier,
+    id: u64,
+    lo: u32,
+    hi: u32,
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+) bool {
+    for (self.held.items) |h| {
+        if (self.restoringPos(h.id) == h.pos) continue;
+        if (h.pos > lo and h.pos < hi and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended) return true;
+    }
+    return false;
+}
+
+/// Picks the oldest spare, then the oldest non-spare, held point belonging to an already-installed entry
+/// other than `exclude_id` (skipping any point protected by `restoringPos`) so `flushHeldAt` can safely
+/// write or unlist it on write failure.
+fn pickHeldFlushVictim(self: *const DiskTier, exclude_id: u64) ?usize {
+    for (self.held.items, 0..) |h, i| {
+        if (self.restoringPos(h.id) == h.pos) continue;
+        if (h.id != exclude_id and h.spare and hasEntry(self, h.id)) return i;
+    }
+    for (self.held.items, 0..) |h, i| {
+        if (self.restoringPos(h.id) == h.pos) continue;
+        if (h.id != exclude_id and hasEntry(self, h.id)) return i;
+    }
+    return null;
+}
+
+/// Holds `cp`'s file bytes in RAM during a commit without exceeding `heldCap() + held_slack`: drops any
+/// non-restoring extended held points strictly below `cp.pos < top` that `cp` supersedes, then flushes
+/// already-installed entries' non-restoring held points (oldest spare first, then oldest non-spare) via
+/// `flushHeldAt` if room is still needed.
+fn holdPointForCommit(
+    self: *DiskTier,
+    id: u64,
+    dir_rel: []const u8,
+    cp: *const trunk.SSMCheckpoint,
+    top: u32,
+    pairs: *std.ArrayList(SsmPair),
+    tokens: []const u32,
+    has_tools: bool,
+    config: kv_quant.KVQuantConfig,
+    media: CommitMedia,
+    s: mlx.mlx_stream,
+) !u64 {
+    var bytes: []u8 = &.{};
+    const sz = try self.encodePoint(dir_rel, cp, s, 0, 0, &bytes);
+    errdefer self.allocator.free(bytes);
+    const cap = self.heldCap();
+    const limit = cap +| self.held_slack;
+    if (sz > cap) return error.HeldPointOverCap;
+    const pos: u32 = @intCast(cp.pos);
+    const replaced: u64 = if (self.heldIndex(id, pos)) |i| self.held.items[i].bytes.len else 0;
+    var reclaimable: u64 = 0;
+    for (self.held.items) |h| {
+        if ((h.id == id and h.pos == pos) or self.restoringPos(h.id) == h.pos) continue;
+        const superseded = pos < top and h.pos < pos and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended;
+        const flushable = h.id != id and hasEntry(self, h.id);
+        if (superseded or flushable) reclaimable += h.bytes.len;
+    }
+    if ((self.held_bytes -| replaced -| reclaimable) +| sz > limit) return error.HeldPointOverCap;
+    try self.held.ensureUnusedCapacity(self.allocator, 1);
+    try pairs.ensureUnusedCapacity(self.allocator, 1);
+    if (pos < top) {
+        var i: usize = 0;
+        while (i < self.held.items.len) {
+            const h = self.held.items[i];
+            if (self.restoringPos(h.id) == h.pos) {
+                i += 1;
+                continue;
+            }
+            if (!(h.id == id and h.pos == pos) and h.pos < pos and self.heldMatchFor(h, id, tokens, has_tools, config, media) == .extended) {
+                if (h.id == id) {
+                    for (pairs.items, 0..) |pr, j| if (pr.pos == h.pos) {
+                        _ = pairs.orderedRemove(j);
+                        break;
+                    };
+                }
+                self.unlistPoint(h.id, h.pos);
+                self.dropHeldAt(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+    while ((self.held_bytes -| replaced) +| sz > limit) {
+        const victim = pickHeldFlushVictim(self, id) orelse return error.HeldPointOverCap;
+        self.flushHeldAt(victim, s) catch |err| {
+            log.warn("  [disk-cache] a held restore point could not be written: {s}; dropped\n", .{@errorName(err)});
+        };
+    }
+    if (self.heldIndex(id, pos)) |i| self.dropHeldAt(i);
+    self.held.appendAssumeCapacity(.{ .id = id, .pos = pos, .bytes = bytes });
+    self.held_bytes += sz;
+    pairs.appendAssumeCapacity(.{ .pos = pos, .bytes = sz });
+    return sz;
+}
+
 /// Keeps `cp`'s file bytes in RAM as entry `id`'s point; returns the file's size. A point past the cap is refused,
 /// as is one that would take the held bytes past the cap and the one point a commit may hold beside it
 /// (`held_slack`): the bytes never pass what the load billed, and the caller writes the point as a file.
@@ -2183,9 +2319,10 @@ pub fn holdPoint(self: *DiskTier, id: u64, dir_rel: []const u8, cp: *const trunk
     errdefer self.allocator.free(bytes);
     const pos: u32 = @intCast(cp.pos);
     const replaced: u64 = if (self.heldIndex(id, pos)) |i| self.held.items[i].bytes.len else 0;
-    if (sz > self.heldCap() or self.held_bytes - replaced + sz > self.heldCap() +| self.held_slack) return error.HeldPointOverCap;
+    if (sz > self.heldCap() or (self.held_bytes -| replaced) +| sz > self.heldCap() +| self.held_slack) return error.HeldPointOverCap;
+    try self.held.ensureUnusedCapacity(self.allocator, 1);
     if (self.heldIndex(id, pos)) |i| self.dropHeldAt(i);
-    try self.held.append(self.allocator, .{ .id = id, .pos = pos, .bytes = bytes });
+    self.held.appendAssumeCapacity(.{ .id = id, .pos = pos, .bytes = bytes });
     self.held_bytes += sz;
     return sz;
 }
@@ -2316,19 +2453,24 @@ pub fn settleHeld(self: *DiskTier, s: mlx.mlx_stream) void {
 }
 
 /// Fits the held points under the cap by writing them: a spare first (the commit that made it holds the newer point
-/// after it), then the oldest.
+/// after it), then the oldest. Never flushes a point protected by `restoringPos`.
 pub fn fitHeld(self: *DiskTier, s: mlx.mlx_stream) void {
     while (self.held_bytes > self.heldCap()) {
         const j = for (self.held.items, 0..) |h, j| {
-            if (h.spare) break j;
+            if (h.spare and self.restoringPos(h.id) != h.pos) break j;
         } else break;
         self.flushHeldAt(j, s) catch |err| {
             log.warn("  [disk-cache] a held restore point could not be written: {s}; dropped\n", .{@errorName(err)});
         };
     }
-    while (self.held.items.len > 0 and self.held_bytes > self.heldCap()) self.flushHeldAt(0, s) catch |err| {
-        log.warn("  [disk-cache] a held restore point could not be written: {s}; dropped\n", .{@errorName(err)});
-    };
+    while (self.held_bytes > self.heldCap()) {
+        const j = for (self.held.items, 0..) |h, j| {
+            if (self.restoringPos(h.id) != h.pos) break j;
+        } else break;
+        self.flushHeldAt(j, s) catch |err| {
+            log.warn("  [disk-cache] a held restore point could not be written: {s}; dropped\n", .{@errorName(err)});
+        };
+    }
 }
 
 /// Writes every held point: run where the process's RAM copy is about to go (handover, unload, idle, shutdown).

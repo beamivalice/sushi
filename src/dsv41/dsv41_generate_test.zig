@@ -3045,7 +3045,7 @@ test "dsv41 engine: STQ load without drafter, joined rows, NAX GEMM, sampled DSp
             for (out) |*o| o.deinit(a);
             a.free(out);
         }
-        if (mlx.engine.latePipelines() != late) std.debug.print("dsv41 engine: DSpark {}: {d} pipelines compiled after the warm at joined rows of 2..{d}:\n{s}\n", .{ dspark, mlx.engine.latePipelines() - late, most, mlx.engine.late_names.text() });
+        if (mlx.engine.latePipelines() != late) std.debug.print("dsv41 engine: DSpark {}: {d} pipelines compiled after the warm at joined rows of 2..{d}:\n{f}\n", .{ dspark, mlx.engine.latePipelines() - late, most, mlx.engine.late_names.snapshot() });
         try testing.expectEqual(late, mlx.engine.latePipelines());
     }
 

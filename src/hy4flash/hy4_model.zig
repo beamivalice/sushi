@@ -185,14 +185,18 @@ pub const Request = struct {
             h.* = null;
         }
         self.point_take = @splat(0);
+        self.freeLogits();
+        if (self.model) |m| {
+            if (m.bound == self) m.bound = null;
+        }
+    }
+
+    pub fn freeLogits(self: *Request) void {
         for (&self.logits_fixed) |*b| if (b.*) |a| {
             _ = mlx.mlx_array_free(a);
             b.* = null;
         };
         self.logits_turn = 0;
-        if (self.model) |m| {
-            if (m.bound == self) m.bound = null;
-        }
     }
 
     pub fn position(self: *const Request) usize {
@@ -349,6 +353,10 @@ pub const Model = struct {
         seat.used = self.seat_clock;
         seat.holder = r;
         std.mem.swap(Request, r, &seat.req);
+        // Logits rings belong to the slot's Request (matching DSv4.1), never to the parked seat: a cancelled slot's
+        // Generator may still hold a pending logits view until cleanup/deinit.
+        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
         seat.req.seat = r.seat;
         seat.req.model = null;
         r.model = self;
@@ -388,10 +396,18 @@ pub const Model = struct {
             seat.turn = .{};
         }
         std.mem.swap(Request, r, &seat.req);
+        std.mem.swap([2]?Arr, &r.logits_fixed, &seat.req.logits_fixed);
+        std.mem.swap(u1, &r.logits_turn, &seat.req.logits_turn);
         seat.req.model = null;
         seat.req.pending_turn = .{};
         r.pending_turn = .{};
         r.seat = null;
+    }
+
+    /// True when `r` is the parked backing `Request` of one of `self.seats` (not a live slot request holding it).
+    pub fn isParkedSeat(self: *const Model, r: *const Request) bool {
+        const i = r.seat orelse return false;
+        return i < self.seats.len and &self.seats[i].req == r;
     }
 
     /// Frees what seat `i` parks; a held seat's state is its request's, and stays.
@@ -1078,8 +1094,7 @@ pub const Model = struct {
         defer _ = mlx.mlx_array_free(logits);
         const blocks: *[2]?Arr = if (self.bound) |r| &r.logits_fixed else &self.logits_fixed;
         const turn_ptr: *u1 = if (self.bound) |r| &r.logits_turn else &self.logits_turn;
-        const turn = turn_ptr.*;
-        turn_ptr.* +%= 1;
+        const turn = try pickSolePair(blocks, turn_ptr, self.s);
         const block = &blocks[turn];
         try writeFixed(block, logits, &.{ self.logits_rows, @intCast(self.config.vocab) }, self.s);
         var view = mlx.mlx_array_new();
@@ -1104,6 +1119,9 @@ pub const Model = struct {
 
     /// The request's logits pair, made where it has none: every block is `logits_rows` x vocab, whichever path writes it.
     pub fn makeRequestLogits(self: *Model, r: *Request) !void {
+        if (r.logits_fixed[0] != null and r.logits_fixed[1] != null) return;
+        const owned = mlx.engine.widePhase();
+        defer owned.end();
         for (&r.logits_fixed) |*b| if (b.* == null) {
             b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.config.vocab) }, .float32, self.s)).array;
         };
@@ -2426,7 +2444,7 @@ pub const Model = struct {
             }
         }
         for (&req_.point_fixed) |*slot| try self.smallBlocks(slot);
-        if (self.bound != null and (self.plans != null or self.logits_fixed[0] != null)) {
+        if (self.bound != null and !self.isParkedSeat(req_) and (self.plans != null or self.logits_fixed[0] != null)) {
             try self.makeRequestLogits(req_);
         }
         if (!self.keep_hidden) return;
@@ -3773,6 +3791,21 @@ pub const Model = struct {
         return self.engramDeltaWith(l, hs, rows, t, null);
     }
 
+    fn gatherDiskEngram(self: *Model, d: *const engram_mod.Table, module: usize, mine: []const u32, pf: ?*engram_mod.Prefetch) !Arr {
+        if (mlx.engine.dryOn()) return d.dequantDry(self.gpa, mine.len, self.s);
+        if (pf) |p| {
+            if (p.take(0, module, 0)) |raw| {
+                defer raw.deinit(self.gpa);
+                return d.dequant(raw, mine.len, self.s);
+            } else |_| {}
+        }
+        if (try d.tryReadCached(self.gpa, mine)) |raw| {
+            defer raw.deinit(self.gpa);
+            return d.dequant(raw, mine.len, self.s);
+        }
+        return d.gather(self.gpa, mine, self.s);
+    }
+
     fn engramDeltaWith(self: *Model, l: usize, hs: Arr, rows: ?EngramRows, t: c_int, pf: ?*engram_mod.Prefetch) !Arr {
         const e = self.layers[l].engram orelse return hs;
         const r = rows orelse return hs;
@@ -3781,19 +3814,10 @@ pub const Model = struct {
         const cols: c_int = @intCast(self.hash.?.cols());
         const n_ids: usize = @intCast(t * cols);
         const mine = r.ids[e.module * n_ids ..][0..n_ids];
-        const gathered = if (e.disk) |*d| blk: {
-            if (pf) |p| {
-                if (p.take(0, e.module, 0)) |raw| {
-                    defer raw.deinit(self.gpa);
-                    break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-                } else |_| {}
-            }
-            if (try d.tryReadCached(self.gpa, mine)) |raw| {
-                defer raw.deinit(self.gpa);
-                break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-            }
-            break :blk try o.own(try d.gather(self.gpa, mine, self.s));
-        } else try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
+        const gathered = if (e.disk) |*d|
+            try o.own(try self.gatherDiskEngram(d, e.module, mine, pf))
+        else
+            try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
         const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
         const live = try o.own(mlx.mlx_array_new_data(r.live.ptr, &[_]c_int{t}, 1, .float32));
         return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
@@ -3849,19 +3873,10 @@ pub const Model = struct {
             const cols: c_int = @intCast(self.hash.?.cols());
             const n_ids: usize = @intCast(t * cols);
             const mine = r.ids[e.module * n_ids ..][0..n_ids];
-            const gathered = if (e.disk) |*d| blk: {
-                if (engram_pf) |pf| {
-                    if (pf.take(0, e.module, 0)) |raw| {
-                        defer raw.deinit(self.gpa);
-                        break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-                    } else |_| {}
-                }
-                if (try d.tryReadCached(self.gpa, mine)) |raw| {
-                    defer raw.deinit(self.gpa);
-                    break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-                }
-                break :blk try o.own(try d.gather(self.gpa, mine, self.s));
-            } else try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
+            const gathered = if (e.disk) |*d|
+                try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
+            else
+                try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
             const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
             const live = try o.own(mlx.mlx_array_new_data(r.live.ptr, &[_]c_int{t}, 1, .float32));
             with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));
@@ -4842,6 +4857,29 @@ pub fn writeFixed(buf: *?Arr, value: Arr, full: []const c_int, s: mlx.mlx_stream
     try next.landed(s);
 }
 
+/// Picks a sole slot from a 2-slot logits ring (`blocks`), preferring `turn_ptr.*` and falling back to `turn_ptr.* ^ 1`
+/// when `turn_ptr.*` is still referenced by a caller view. Advances `turn_ptr.*` past the chosen slot.
+pub fn pickSolePair(blocks: *[2]?Arr, turn_ptr: *u1, s: mlx.mlx_stream) !u1 {
+    const first = turn_ptr.*;
+    if (mlx.engine.isStream(s)) {
+        for ([2]u1{ first, first ^ 1 }) |idx| {
+            const b = blocks[idx] orelse {
+                turn_ptr.* = idx ^ 1;
+                return idx;
+            };
+            if (!mlx.engine.isOurs(b) or try mlx.engine.sole(b)) {
+                turn_ptr.* = idx ^ 1;
+                return idx;
+            }
+        }
+        if (plan.planned()) {
+            return error.Hy4LogitsBlocksHeld;
+        }
+    }
+    turn_ptr.* = first ^ 1;
+    return first;
+}
+
 /// The request's next logits block (`forwardServed`'s turn) takes rows `start..stop` of `joined`; `rows` is the load's
 /// `logits_rows`, the one shape every path writes, as another is remade, an ask no plan recorded.
 pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, rows: c_int, s: mlx.mlx_stream) !Arr {
@@ -4849,8 +4887,7 @@ pub fn writeGroupBlock(req: *Request, joined: Arr, start: c_int, stop: c_int, ro
     var row = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(row);
     try mlx.check(mlx.mlx_slice(&row, joined, &[_]c_int{ start, 0 }, 2, &[_]c_int{ stop, vocab }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    const turn = req.logits_turn;
-    req.logits_turn +%= 1;
+    const turn = try pickSolePair(&req.logits_fixed, &req.logits_turn, s);
     const block = &req.logits_fixed[turn];
     try writeFixed(block, row, &.{ rows, vocab }, s);
     var view = mlx.mlx_array_new();

@@ -222,7 +222,7 @@ pub fn refreshDiskBudget(self: *DiskTier) void {
         if (b != self.max_bytes) self.max_bytes = b;
         // The cap may have moved under a resident that already holds more (a lowered `--prefix-cache-disk`,
         // `set_cap`); apply it now, not at the next allocation.
-        if (self.budgetBytes() > self.max_bytes) self.enforceBudget();
+        if (self.budgetBytes() > self.max_bytes) self.enforceBudget() else self.budget_deferred = false;
     } else if (!self.store_declined) {
         self.store_declined = true;
         log.warn("[disk-cache] {s}: {d} MB free leaves nothing after the {d} MB reserve — no NEW entries persist (already-persisted entries stay restorable)\n", .{
@@ -306,6 +306,7 @@ pub fn invalidateAll(self: *DiskTier) void {
     }
     self.entries.clearRetainingCapacity();
     self.total_bytes = 0;
+    self.budget_deferred = false;
     // An empty layer keeps only its snapshot's state record, not the journal of every delete.
     self.fs.compact();
 }
@@ -522,13 +523,27 @@ pub fn diskBytes(self: *const DiskTier) u64 {
     return self.fs.heldBytes();
 }
 
+/// Logical bytes billed in `total_bytes` for restore points currently held in RAM (0 bytes on SSD).
+fn heldListedBytes(self: *const DiskTier) u64 {
+    if (self.held.items.len == 0) return 0;
+    var n: u64 = 0;
+    for (self.entries.items) |*e| {
+        for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
+            if (self.heldIndex(e.id, pos) != null) n +|= cb;
+        }
+    }
+    return n;
+}
+
 /// What the byte cap is measured against, the one reading every budget decision takes (`gcToBudget`,
 /// `enforceBudget`, `refreshDiskBudget`): the bytes the tier's live files hold on the volume plus those the writer
-/// has staged or in flight, capped by `total_bytes` (which bounds any brief overlap while an in-flight write lands
-/// before `inflight_bytes` clears). A deleted file's unpunched pages are excluded so evictions immediately see room.
+/// has staged or in flight, capped by logical on-disk bytes (`total_bytes` minus RAM-held points, which bounds any
+/// brief overlap while an in-flight write lands before `inflight_bytes` clears). A deleted file's unpunched pages
+/// are excluded so evictions immediately see room.
 pub fn budgetBytes(self: *const DiskTier) u64 {
     const on_volume = self.fs.liveBytes();
-    return @min(self.total_bytes, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
+    const logical_disk = self.total_bytes -| heldListedBytes(self);
+    return @min(logical_disk, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
 }
 
 /// The record a tier over its cap by `need` bytes gives up: never the most recently used, which a commit in flight
@@ -567,40 +582,63 @@ pub fn evictionVictim(self: *const DiskTier, need: u64) ?usize {
 /// tier is never left over its cap.
 pub fn enforceBudget(self: *DiskTier) void {
     self.fs.reclaim();
-    if (self.max_bytes == 0) return;
+    if (self.max_bytes == 0) {
+        self.budget_deferred = false;
+        return;
+    }
     if (self.entries.items.len > 1) {
         thinOffGridPointsMode(self, false);
         evictToBudgetMulti(self);
     }
     // `evictToBudgetMulti` drains down to at most one entry (or two if one is restoring) while over budget;
     // what follows handles a sole resident.
-    if (self.budgetBytes() <= self.max_bytes or self.entries.items.len != 1) return;
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+        return;
+    }
+    if (self.entries.items.len != 1) {
+        if (self.restoring != null) self.budget_deferred = true;
+        return;
+    }
     const e = &self.entries.items[0];
     // A poisoned entry cannot be restored; honouring the cap means dropping it, not keeping a cut corpse.
     if (e.poisoned) {
         log.info("  [disk-cache] dropped the last entry e{d} (byte budget; it is invalid)\n", .{e.id});
         self.removeAt(0);
+        self.budget_deferred = false;
         return;
     }
-    // Its own commit is still writing it; the store's pre-flight refresh applies the cap first. A restore is
-    // reading it (`restoring`): the next commit applies the cap.
-    if (self.entryWritesPending(e.id) or self.isRestoringEntry(e.id)) return;
+    // A restore is reading it (`restoring`): `HotPrefixCache.finishRestore` re-applies the cap when it ends.
+    if (self.isRestoringEntry(e.id)) {
+        self.budget_deferred = true;
+        return;
+    }
+    // Its own commit is still writing it; the store's pre-flight refresh applies the cap first.
+    if (self.entryWritesPending(e.id)) return;
     // Thin the sole survivor's off-grid points first (including a survivor spared while other entries existed);
     // defer `meta.json` if still over budget so a newly staged `meta.json` never blocks the cut/eviction below.
     thinOffGridPointsMode(self, true);
-    if (self.budgetBytes() <= self.max_bytes) return;
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+        return;
+    }
     const target = self.entryCutTarget(e) orelse {
         log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; no restore point fits)\n", .{mib(self.total_bytes)});
         cache_stats.process.recordEviction(.ssd, e.bytes);
         self.removeAt(0);
+        self.budget_deferred = false;
         return;
     };
     log.info("  [disk-cache] cut the last entry e{d} to {d} tokens for the {d:.1} MB byte budget\n", .{ e.id, target, mib(self.max_bytes) });
     self.cutEntryTo(0, target);
-    if (self.budgetBytes() <= self.max_bytes) return;
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+        return;
+    }
     log.info("  [disk-cache] evicted the last entry (byte budget; {d:.1} MB; the cut left it over)\n", .{mib(self.total_bytes)});
     cache_stats.process.recordEviction(.ssd, self.entries.items[0].bytes);
     self.removeAt(0);
+    self.budget_deferred = false;
 }
 
 /// The highest restore point of `e` whose kept files fit `max_bytes`: a ring or checkpoint point, or a
@@ -639,10 +677,11 @@ fn keepGrownForCut(e: *const IndexEntry, p: u32) usize {
     return @min(top / e.grown_span, e.grown.len);
 }
 
-/// What `e` bills after a cut to `p`: the files it keeps at the sizes it billed them, its spec state and
-/// its token tail gone. When `e` is the sole resident and `total_bytes > e.bytes` (inherited files whose
-/// donor was evicted still live in `total_bytes`), compute against `total_bytes` dropping all files past `p`
-/// so `entryCutTarget` matches what `cutEntryTo` actually leaves in `total_bytes`.
+/// What `e` bills on disk after a cut to `p`: the on-disk files it keeps at the sizes it billed them (excluding
+/// RAM-held points, which occupy 0 bytes on SSD), its spec state and its token tail gone. When `e` is the sole
+/// resident and `total_bytes > e.bytes` (inherited files whose donor was evicted still live in `total_bytes`),
+/// compute against `total_bytes` dropping all files past `p` so `entryCutTarget` matches what `cutEntryTo`
+/// actually leaves on disk (`budgetBytes`).
 pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
     const sole_with_inherited = self.entries.items.len == 1 and self.total_bytes > e.bytes;
     var b: u64 = if (sole_with_inherited) self.total_bytes else e.bytes;
@@ -651,7 +690,7 @@ pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
         if (sole_with_inherited or i >= e.inherited_chunks) b -|= cb;
     }
     for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
-        if (pos > p) b -|= cb;
+        if (pos > p or self.heldIndex(e.id, pos) != null) b -|= cb;
     }
     for (e.rings) |r| {
         if (r.pos > p) b -|= r.bytes;
@@ -868,9 +907,17 @@ fn evictToBudgetMulti(self: *DiskTier) void {
 pub fn gcToBudget(self: *DiskTier) void {
     // Files the writer replaced since the last GC left dead bytes; an eviction reclaims its own.
     self.fs.reclaim();
-    if (self.max_bytes == 0) return;
+    if (self.max_bytes == 0) {
+        self.budget_deferred = false;
+        return;
+    }
     self.thinOffGridPoints();
     evictToBudgetMulti(self);
+    if (self.budgetBytes() <= self.max_bytes) {
+        self.budget_deferred = false;
+    } else if (self.restoring != null) {
+        self.budget_deferred = true;
+    }
 }
 
 pub fn writeMeta(self: *DiskTier, e: IndexEntry) !void {

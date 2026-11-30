@@ -181,7 +181,8 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
     (`75a20f8b`, paired with `engram.zig` condvar prefetch wait `3a5217ee`) so the prompt's next chunk reads from SSD
     asynchronously while the GPU runs the current chunk, and a decode token's rows hide behind the layers before layer 1;
     `Prefetch.markEnded` broadcasts under `item_mu` so stopped or cancelled prefetches wake `take` with `EngramRead`,
-    and BF16 tables (`sdim == 0`) count one `F_RDADVISE` per row.
+    and BF16 tables (`sdim == 0`) count one `F_RDADVISE` per row. Dry plan probes synthesize zeroed Engram rows via
+    `Table.dequantDry` (`gatherDiskEngram`) with zero SSD shard reads or prefetches.
   - The gate chain is a new kernel of the `dsv41_engram` shape. Hy4's has biases, per-head lookup norms, `γ` and an
     additive per-stream scale where DeepSeek's has none of these.
   - The token map is the checkpoint's `lookup_table` tensor, not an embedded file.
@@ -944,7 +945,7 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   rolls it back to a live point, with no read; `seatRequest` holds the pending turn on `Request` until `publishLive` commits `seat.turn`, and non-reusable states sync the engine queue before trimming freed buffers and clear any newly latched MLX error.
   - A seat parks its request's reserve as it stands, so a turn's end copies no row. The next turn's request grows or
     cuts it to its own reach before its lookup and again after it (`reserveRequest` in `restoreTarget` and
-    `restoreEnd`: on lookup miss or early error `step == 0`, `restoreEnd` calls `m.reset()` before `syncParked` so stale deep buffers stay freed; on hit/rollback it cuts stores to the request's bill, on served and one-row loads alike).
+    `restoreEnd`: on lookup miss or unshrinkable cold fallback (`step == 0`, measuring held bytes via `liveReqConst` so one-row `m.own` is checked even with a non-null empty `slot.request`), `restoreEnd` clears the live record (`liveFor`) and calls `m.reset()` before `syncParked` so stale live records and deep buffers stay freed; on hit/rollback it cuts stores to the request's bill, on served and one-row loads alike).
   - Parked seats are the ledger's `parked` line at the buffers they hold (`requestHeldBytes`, `hy4_prefix.parkedBytes`).
     A taken seat leaves the line once its lookup ends (`restoreEnd`).
   - Admission that needs room first cuts each parked seat's stores back to the rows they hold (`trimSeat`), which

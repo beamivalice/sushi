@@ -418,7 +418,7 @@ pub const Conn = struct {
         };
         var slice_ms: i64 = 0;
         while (true) {
-            if (slice_ms > 0 and !parked) {
+            if (slice_ms != 0 and !parked) {
                 parked = true;
                 _ = awaiting_readers.fetchAdd(1, .acq_rel);
             }
@@ -432,9 +432,13 @@ pub const Conn = struct {
                 }
             }
             if (server_state.shutdown_requested.load(.acquire)) return error.Shutdown;
-            const left = if (deadline) |d| d - nowMsMonotonic(c.io) else SHUTDOWN_POLL_MS;
-            if (left <= 0) return false;
-            slice_ms = @min(left, SHUTDOWN_POLL_MS);
+            if (deadline) |d| {
+                const left = d - nowMsMonotonic(c.io);
+                if (left <= 0) return false;
+                slice_ms = if (nfds == 2) @min(left, std.math.maxInt(i32)) else @min(left, SHUTDOWN_POLL_MS);
+            } else {
+                slice_ms = if (nfds == 2) -1 else SHUTDOWN_POLL_MS;
+            }
         }
     }
 
@@ -462,9 +466,10 @@ pub const Conn = struct {
             .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
         };
         const nfds: usize = if (wake >= 0) 2 else 1;
+        const poll_cap: i64 = if (nfds == 2) std.math.maxInt(i32) else 500;
         var sink: [256]u8 = undefined;
         while (nowMsMonotonic(c.io) < deadline and !server_state.shutdown_requested.load(.acquire)) {
-            const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, 500))) catch break;
+            const n = std.posix.poll(fds[0..nfds], @intCast(std.math.clamp(deadline - nowMsMonotonic(c.io), 0, poll_cap))) catch break;
             if (n == 0) continue;
             if (server_state.shutdown_requested.load(.acquire)) break;
             if (nfds == 2 and fds[1].revents != 0) server_state.drainShutdownWakeIfNotRequested();
@@ -1921,7 +1926,11 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
     Conn.linger_ms = 20;
     defer Conn.linger_ms = Conn.LINGER_MS;
     const was_shutdown = server_state.shutdown_requested.swap(false, .acq_rel);
-    defer server_state.shutdown_requested.store(was_shutdown, .release);
+    defer {
+        server_state.shutdown_requested.store(was_shutdown, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
     var sv: [2]std.posix.fd_t = undefined;
     const AF_UNIX: c_uint = 1;
     const SOCK_STREAM: c_uint = 1;
@@ -1972,7 +1981,8 @@ fn expectCloseWaitsForPeer(close_delimited: bool, stop_server: bool) !void {
 
     if (stop_server) {
         server_state.shutdown_requested.store(true, .release);
-        // A stray byte wakes the close's poll so it re-reads the flag now, not at the end of its 500 ms slice.
+        server_state.wakeShutdown();
+        // A stray byte wakes the close's poll when no wake pipe is open yet.
         _ = std.c.send(sv[1], "x", 1, 0);
     } else {
         _ = std.c.close(sv[1]);
@@ -2953,6 +2963,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
         std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
         if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
             server_state.shutdown_requested.store(true, .release);
+            server_state.wakeShutdown();
             shut_at = nowMsMonotonic(t.io) - t0;
         };
     }
@@ -2963,6 +2974,7 @@ fn readAgainst(o: ReadOpts) !ReadResult {
     _ = std.c.close(sv[1]);
     reader.join();
     server_state.shutdown_requested.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
     conn.close();
     return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .outcome = if (st.outcome) |x| std.meta.activeTag(x) else null, .len = st.len, .reply = reply, .body = st.body };
 }
@@ -3017,6 +3029,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
         std.Io.sleep(t.io, .fromMilliseconds(5), .real) catch {};
         if (o.shutdown_after_ms) |s| if (waited >= s and shut_at == 0) {
             server_state.shutdown_requested.store(true, .release);
+            server_state.wakeShutdown();
             shut_at = nowMsMonotonic(t.io) - t0;
         };
     }
@@ -3026,6 +3039,7 @@ fn wsReadAgainst(o: ReadOpts) !WsReadResult {
     _ = std.c.close(sv[1]);
     reader.join();
     server_state.shutdown_requested.store(false, .release);
+    server_state.drainShutdownWakeIfNotRequested();
     conn.close();
     return .{ .returned = returned, .ms = if (returned) st.ms - shut_at else -1, .err = st.err, .messages = st.messages };
 }
@@ -3103,6 +3117,42 @@ test "Conn.read: a shutdown ends a read with bytes waiting, held by the reader o
     conn.reader().tossBuffered();
     _ = std.c.send(sv[1], &sent, sent.len, 0);
     try t.expectError(error.Shutdown, conn.read(&buf, 1000));
+}
+
+test "Conn.read: unbounded wait with wake pipe wakes immediately on shutdown" {
+    const t = std.testing;
+    try t.expect(server_state.ensureShutdownWake() >= 0);
+    const prev = server_state.shutdown_requested.swap(false, .acq_rel);
+    defer {
+        server_state.shutdown_requested.store(prev, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
+    const sv = try widePair();
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    defer conn.close();
+    defer _ = std.c.close(sv[1]);
+
+    const State = struct { err: ?anyerror = null, done: std.atomic.Value(bool) = .init(false) };
+    var st: State = .{};
+    const before = Conn.awaitingReaders();
+    const reader = try std.Thread.spawn(.{}, struct {
+        fn run(c: *Conn, s: *State) void {
+            var b: [8]u8 = undefined;
+            _ = c.read(&b, null) catch |e| {
+                s.err = e;
+            };
+            s.done.store(true, .release);
+        }
+    }.run, .{ &conn, &st });
+    var wait: @import("test_wait.zig").Bounded = .{ .what = "unbounded Conn.read to park" };
+    while (Conn.awaitingReaders() <= before) try wait.tick();
+    server_state.shutdown_requested.store(true, .release);
+    server_state.wakeShutdown();
+    reader.join();
+    try t.expect(st.done.load(.acquire));
+    try t.expectEqual(@as(?anyerror, error.Shutdown), st.err);
 }
 
 test "read: a head over 16 KB is answered 431, never closed bare" {

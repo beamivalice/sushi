@@ -1008,6 +1008,10 @@ pub const ImportOptions = struct {
     copy: bool = false,
     /// The engine of our own wraps the bytes as its buffer, and MLX never sees them.
     engine: bool = false,
+    /// Backing pages are already owned and accounted for under another Metal buffer (e.g. a `PageSlab.createAliased`
+    /// slice of the static arena's tail); on the engine path, wraps via `wrapMappedAliased` so Metal double-counting is
+    /// tracked separately.
+    aliased: bool = false,
 };
 
 pub fn importHostBytes(
@@ -1026,7 +1030,10 @@ pub fn importHostBytes(
     if (elements * try dtypeBytes(dtype) != bytes.len) return error.ImportShapeMismatch;
     if (opts.engine) {
         if (opts.copy) return error.ImportFailed;
-        const array = mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease);
+        const array = if (opts.aliased)
+            mlx.engine.wrapMappedAliased(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease)
+        else
+            mlx.engine.wrapMapped(bytes.ptr, shape, dtype, @ptrCast(payload), payloadRelease);
         if (array.ctx == null) return error.ImportFailed;
         _ = aliased_imports.fetchAdd(1, .monotonic);
         return .{ .array = array, .aliased = true, .data_ptr = @ptrCast(bytes.ptr), .host_ptr = @ptrCast(bytes.ptr) };
@@ -1072,7 +1079,9 @@ pub fn importSlab(
     const needed = elements * try dtypeBytes(dtype);
     if (needed > slab.bytes.len) return error.ImportShapeMismatch;
     payload.epoch = slab.currentEpoch();
-    return importHostBytes(slab.bytes[0..needed], shape, dtype, payload, opts);
+    var import_opts = opts;
+    if (!slab.owns_mapping) import_opts.aliased = true;
+    return importHostBytes(slab.bytes[0..needed], shape, dtype, payload, import_opts);
 }
 
 const TestFile = struct {

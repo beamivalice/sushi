@@ -923,7 +923,12 @@ pub fn serve(
         log.info("[registry] idle eviction ON — unloading models idle for {d}s\n", .{secs});
     }
     defer if (idle_evict_thread) |t| t.join();
-    defer idle_evict_stop.store(true, .monotonic);
+    defer {
+        scheduler.registry.mutex.lockUncancelable(scheduler.io);
+        idle_evict_stop.store(true, .release);
+        scheduler.registry.state_cond.broadcast(scheduler.io);
+        scheduler.registry.mutex.unlock(scheduler.io);
+    }
 
     // Plan 05: the hot prefix cache lives on the LoadedModel
     // (entry.prefix_cache) and is set up by `loadModelOnInferenceThread`
@@ -1104,10 +1109,11 @@ fn acceptLoop(allocator: std.mem.Allocator, io: std.Io, listener: ?*std.Io.net.S
     // loop pauses between tries.
     var fd_quota_logged = false;
 
+    const poll_timeout: i32 = if (wake_fd >= 0) -1 else 1000;
     while (!server_state.shutdown_requested.load(.acquire)) {
         if (comptime @import("builtin").is_test) accept_entered_for_test.store(true, .release);
-        // Poll with 1-second timeout so we can check shutdown flag
-        const poll_result = std.posix.poll(poll_fds[0..nfds], 1000) catch |err| {
+        // Block indefinitely when the shutdown self-pipe is active; fall back to 1 s poll only without it.
+        const poll_result = std.posix.poll(poll_fds[0..nfds], poll_timeout) catch |err| {
             if (server_state.shutdown_requested.load(.acquire)) break;
             log.err("poll error: {}\n", .{err});
             continue;
@@ -1378,6 +1384,7 @@ pub fn handleConnection(
     // API-key gate above when --api-key is set (auth already enforced here).
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics")) {
         if (instr.current()) |m| {
+            server_state.gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
             try instr.renderPrometheus(m, &out.writer);
@@ -1392,6 +1399,7 @@ pub fn handleConnection(
     // when --api-key is set.
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/metrics.json")) {
         if (instr.current()) |m| {
+            server_state.gauge_sampler.noteScrapeAndRefresh(stream.io, metrics_history.interval_ms);
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
             var sessions: [2 * instr.MAX_SESSIONS]instr.Session = undefined;
@@ -2276,6 +2284,7 @@ fn busyForUpdate(io: std.Io) bool {
 /// from zero at the moment of the first enable.
 fn handleMetricsEnable(allocator: std.mem.Allocator, stream: *http_conn.Conn) !void {
     const changed = instr.process.enable();
+    server_state.gauge_sampler.noteScrape(stream.io);
     startGaugeSampler() catch |err| {
         log.err("metrics gauge sampler failed to start: {s}\n", .{@errorName(err)});
         return sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Metrics are on, but the gauge sampler did not start: retry", 500);
@@ -3056,11 +3065,16 @@ const GaugeSamplerCtx = struct {
 
 /// Sample instantaneous system/queue state into the gauges. Non-blocking
 /// syscalls plus a brief scheduler-counter lock. Called by the sampler thread.
-fn sampleGauges(ctx: GaugeSamplerCtx) void {
+/// Returns true while the scheduler or background warm has active work.
+fn sampleGauges(ctx: GaugeSamplerCtx, reset_clock_baseline: bool) bool {
     // System gauges (non-blocking syscalls).
     ctx.metrics.gpu_utilization_pct.set(@as(u64, metrics.getGpuPct()));
-    ctx.metrics.gpu_clock_mhz.set(gpu_clock_live.sampleMhz());
-    ctx.metrics.gpu_clock_max_mhz.set(gpu_clock_live.maxMhz());
+    if (reset_clock_baseline) {
+        gpu_clock_live.resetBaseline();
+        ctx.metrics.gpu_clock_mhz.set(0);
+    } else {
+        ctx.metrics.gpu_clock_mhz.set(gpu_clock_live.sampleMhz());
+    }
     ctx.metrics.memory_mb.set(@as(u64, metrics.getAppMemFootprintMb()));
     // The two halves of the GPU allocators (MLX's and the engine's), so `memory_mb`'s gap has a name.
     const mlx_active = gpu_mem.activeBytes();
@@ -3068,11 +3082,13 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     ctx.metrics.mlx_active_bytes.set(@as(u64, mlx_active));
     ctx.metrics.mlx_cache_bytes.set(@as(u64, mlx_cache));
     // qwen4 n-gram table warm (F8) — same lock-free published-atomic pattern.
-    ctx.metrics.ngram_warm_bytes.set(arch_serve.warmBytes(.monotonic));
+    const warm_bytes = arch_serve.warmBytes(.monotonic);
+    const warm_total = arch_serve.warmTotal(.monotonic);
+    ctx.metrics.ngram_warm_bytes.set(warm_bytes);
 
-    // The queue: the scheduler's own three counts, under a brief lock. Running is prefilling plus decoding, never
-    // a count that also holds the queued requests.
-    const phases = ctx.scheduler.phaseCounts();
+    // The queue: the scheduler's own three counts plus active-work state, under a brief lock.
+    const gs = ctx.scheduler.gaugeState();
+    const phases = gs.phases;
     ctx.metrics.setPhases(phases);
     const running = phases.running();
     const waiting = phases.pending;
@@ -3097,6 +3113,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
         .prefilling = @intCast(@min(phases.prefilling, std.math.maxInt(u16))),
         .batched = @intCast(@min(ctx.metrics.batched_group_size.load(), std.math.maxInt(u16))),
     });
+    return gs.busy or running > 0 or waiting > 0 or (warm_total > 0 and warm_bytes < warm_total);
 }
 
 const IdleEvictCtx = struct {
@@ -3120,29 +3137,40 @@ const IdleEvictCtx = struct {
 /// nothing here touches mlx directly.
 fn idleEvictLoop(ctx: IdleEvictCtx) void {
     const sch = ctx.scheduler;
-    const tick_ms = @import("sched_policy.zig").idleEvictTickMs(ctx.window_ms);
-    // Wake every 500 ms to check the stop flag; sweep once per tick interval.
-    // `std.c.nanosleep` for the same reason as the gauge sampler: `std.time.sleep`
-    // is gone in Zig 0.16, and a blocking Io timer here could outlive the stop.
-    const poll_ts = std.c.timespec{ .sec = 0, .nsec = 500_000_000 };
-    const ticks_per_sweep: u64 = @max(1, @as(u64, @intCast(@divTrunc(tick_ms, 500))));
-    var tick: u64 = 0;
-    while (!ctx.stop.load(.monotonic)) {
-        _ = std.c.nanosleep(&poll_ts, null);
-        tick += 1;
-        if (tick < ticks_per_sweep) continue;
-        tick = 0;
-        if (ctx.stop.load(.monotonic)) return;
-
+    const tick_ms = sched_policy.idleEvictTickMs(ctx.window_ms);
+    while (true) {
         // One victim per sweep. `unloadModelIfIdle` blocks on the inference
         // thread, so holding the registry mutex across it would stall every
-        // request; the next sweep takes anything else that has gone idle.
-        const now_ms = io_util.nowMsMonotonic(sch.io);
-        sch.registry.mutex.lockUncancelable(sch.io);
-        const victim = sch.registry.pickIdleEvictable(now_ms, ctx.window_ms);
-        const idle_ms = if (victim) |v| now_ms - v.last_used_ms.load(.acquire) else 0;
-        const bytes = if (victim) |v| v.bytes_resident else 0;
-        sch.registry.mutex.unlock(sch.io);
+        // request; the next pass takes anything else that has gone idle.
+        var victim: ?*model_registry_mod.LoadedModel = null;
+        var idle_ms: i64 = 0;
+        var bytes: u64 = 0;
+        {
+            sch.registry.mutex.lockUncancelable(sch.io);
+            defer sch.registry.mutex.unlock(sch.io);
+            while (true) {
+                if (ctx.stop.load(.acquire)) return;
+                const now_ms = io_util.nowMsMonotonic(sch.io);
+                const scan = sch.registry.idleEvictScanLocked(now_ms, ctx.window_ms);
+                if (scan.victim) |v| {
+                    victim = v;
+                    idle_ms = now_ms - v.last_used_ms.load(.acquire);
+                    bytes = v.bytes_resident;
+                    break;
+                }
+                // `state_cond` broadcasts on model load, final refcount release, and shutdown.
+                if (sched_policy.idleEvictWaitMs(scan.min_remaining_ms, tick_ms)) |wait_ms| {
+                    if (wait_ms > 0) {
+                        sch.registry.state_cond.waitTimeout(sch.io, &sch.registry.mutex, .{ .duration = .{
+                            .raw = .fromMilliseconds(wait_ms),
+                            .clock = .awake,
+                        } }) catch {};
+                    }
+                } else {
+                    sch.registry.state_cond.waitUncancelable(sch.io, &sch.registry.mutex);
+                }
+            }
+        }
 
         if (victim) |entry| {
             log.info("[registry] idle-evicting model id={s} ({d:.2} GB resident, idle {d}s)\n", .{
@@ -3160,10 +3188,8 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
     }
 }
 
-var gauge_sampler: server_state.GaugeSampler = .{};
-
 fn resetGaugeSampler() void {
-    gauge_sampler.reset();
+    server_state.gauge_sampler.reset();
 }
 
 /// Starts the gauge sampler once, from `--metrics` at boot or from `POST /metrics/enable`, whichever gets
@@ -3171,34 +3197,42 @@ fn resetGaugeSampler() void {
 fn startGaugeSampler() !void {
     const m = instr.current() orelse return;
     const sch = server_state.global_scheduler orelse return;
-    try gauge_sampler.start(gaugeSamplerLoop, GaugeSamplerCtx{ .metrics = m, .scheduler = sch });
+    try server_state.gauge_sampler.start(sch.io, gaugeSamplerLoop, GaugeSamplerCtx{ .metrics = m, .scheduler = sch });
 }
 
 fn stopGaugeSampler() void {
-    gauge_sampler.stop();
+    server_state.gauge_sampler.stop();
 }
 
-/// Dedicated stop flag (`stop`) is set before joining the thread (LIFO defers ensure
-/// this is written before join() blocks). A separate flag (not `scheduler.shutdown`)
-/// avoids a LIFO deadlock: `scheduler.deinit()` runs last, after join.
-fn gaugeSamplerLoop(ctx: GaugeSamplerCtx, stop: *const std.atomic.Value(bool)) void {
-    // Wake every 500 ms to check the stop flag; sample system state once per
-    // 2-second interval. The 2 s cadence is what makes generation_tokens_live a
-    // real-time tok/s source — the panel windows over a few of these samples.
-    // Uses std.c.nanosleep (POSIX) because std.time.sleep was removed in Zig
-    // 0.16 — this thread has no Io handle.
-    const SAMPLE_INTERVAL_TICKS: u64 = 4; // 4 × 500 ms = 2 s
-    const poll_ts = std.c.timespec{ .sec = 0, .nsec = 500_000_000 };
-    // Sample once immediately so the panel / Grafana show real values from the
-    // first scrape instead of zeros for the first interval.
-    sampleGauges(ctx);
-    var tick: u64 = 0;
-    while (!stop.load(.acquire)) {
-        _ = std.c.nanosleep(&poll_ts, null);
-        tick += 1;
-        if (tick < SAMPLE_INTERVAL_TICKS) continue;
-        tick = 0;
-        sampleGauges(ctx);
+/// Adaptive gauge sampler: ticks every 2 s while work is active (+ 10 s cooldown) or a `/metrics*` scrape
+/// arrived within 15 s, and parks on a condition variable at 0 wakeups/s otherwise. Dedicated stop flag
+/// avoids a LIFO deadlock with `scheduler.deinit()`.
+fn gaugeSamplerLoop(ctx: GaugeSamplerCtx, gate: *server_state.GaugeSampler) void {
+    const io = ctx.scheduler.io;
+    ctx.metrics.gpu_clock_max_mhz.set(gpu_clock_live.maxMhz());
+    var seen_activity = gate.activitySeq();
+    var seen_scrape = gate.scrapeSeq();
+    var seen_wake: u64 = 0;
+
+    // Sample once immediately so the panel / Grafana show real values from the first scrape.
+    var work_active = sampleGauges(ctx, false);
+    var now_ms = io_util.nowMsMonotonic(io);
+    var last_work_ms: ?i64 = if (work_active) now_ms else null;
+    var last_sample_ms: ?i64 = now_ms;
+    gate.noteSampled(now_ms);
+
+    while (true) {
+        seen_scrape = gate.scrapeSeq();
+        const wait_ms = server_state.GaugeSamplerPolicy.nextWaitMs(work_active, now_ms, last_work_ms, gate.lastScrapeMs());
+        const prev_activity = seen_activity;
+        if (!gate.waitNext(wait_ms, &seen_activity, &seen_wake, &seen_scrape)) break;
+        const wake_now = io_util.nowMsMonotonic(io);
+        const reset_clock = server_state.GaugeSamplerPolicy.shouldResetClockBaseline(wake_now, last_sample_ms);
+        work_active = sampleGauges(ctx, reset_clock);
+        now_ms = io_util.nowMsMonotonic(io);
+        if (work_active or seen_activity != prev_activity) last_work_ms = now_ms;
+        last_sample_ms = now_ms;
+        gate.noteSampled(now_ms);
     }
 }
 
@@ -4555,7 +4589,11 @@ var accept_entered_for_test = std.atomic.Value(bool).init(false);
 test "acceptLoop wakes on requestShutdown without waiting out the poll timeout" {
     const t = std.testing;
     const prev = server_state.shutdown_requested.swap(false, .acq_rel);
-    defer server_state.shutdown_requested.store(prev, .release);
+    defer {
+        server_state.shutdown_requested.store(prev, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
     accept_entered_for_test.store(false, .release);
     const t0 = blk: {
         const th = try std.Thread.spawn(.{}, acceptLoop, .{ t.allocator, t.io, @as(?*std.Io.net.Server, null) });
@@ -4577,7 +4615,11 @@ test "acceptLoop wakes on requestShutdown without waiting out the poll timeout" 
 test "stopServing does not fail at 0 ms when active_conn_threads rises after the drain loop" {
     const t = std.testing;
     const prev = server_state.shutdown_requested.swap(false, .acq_rel);
-    defer server_state.shutdown_requested.store(prev, .release);
+    defer {
+        server_state.shutdown_requested.store(prev, .release);
+        server_state.drainShutdownWakeIfNotRequested();
+    }
+    server_state.drainShutdownWakeIfNotRequested();
     const Hook = struct {
         var bumped = std.atomic.Value(bool).init(false);
         fn run() void {

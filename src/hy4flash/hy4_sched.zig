@@ -956,8 +956,7 @@ fn rowsIntoRequests(allocator: std.mem.Allocator, joined: mlx.mlx_array, segs: [
         var row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(row);
         try mlx.check(mlx.mlx_slice(&row, joined, &start, 2, &stop, 2, &step, 2, s));
-        const turn = sg.request.logits_turn;
-        sg.request.logits_turn +%= 1;
+        const turn = try hy4_model.pickSolePair(&sg.request.logits_fixed, &sg.request.logits_turn, s);
         const block = &sg.request.logits_fixed[turn];
         try hy4_model.writeFixed(block, row, &.{ block_rows, vocab }, s);
         var view = mlx.mlx_array_new();
@@ -1060,7 +1059,7 @@ pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../tru
     if (slot.cache.step == 0) {
         // Cold miss: drop any evicted seat state (or pre-lookup reserve) before `syncParked` lets `.parked` drop it,
         // so evicted multi-GB buffers never survive unbilled into media encode or early cancel.
-        if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+        if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
         m.reset();
         dropped = true;
     } else {
@@ -1069,9 +1068,9 @@ pub fn restoreEnd(slot: *@import("../scheduler.zig").Slot, xfm: *@import("../tru
         reserveSlot(m, slot, xfm) catch |e| {
             @import("../log.zig").warn("[hy4-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it\n", .{e});
             const bill = if (slot.ledger) |lg| lg.state() else 0;
-            const held = if (slotRequest(slot)) |r| hy4_prefix.requestHeldBytes(r) else if (!m.serves_requests) hy4_prefix.requestHeldBytes(m.reqConst()) else 0;
+            const held = if (m.liveReqConst() catch null) |r| hy4_prefix.requestHeldBytes(r) else 0;
             if ((bill > 0 and held > bill) or m.storesExceed(slotEnd(slot, xfm))) {
-                if (m.serves_requests) if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
+                if (slot.model.prefix_cache) |*hc| if (hy4_prefix.liveFor(hc, m)) |live| live.clear(m);
                 m.reset();
                 slot.cache.step = 0;
                 slot.moe_seq_offset = 0;
@@ -1134,6 +1133,9 @@ pub fn parkState(slot: *@import("../scheduler.zig").Slot) void {
         if (had_bytes or mlx.engine.poolFree() > 0) syncAndTrim();
     }
     m.parkSeat(r);
+    const had_logits = r.logits_fixed[0] != null or r.logits_fixed[1] != null;
+    if (had_logits) r.freeLogits();
+    if (had_logits or mlx.engine.poolFree() > 0) syncAndTrim();
 }
 
 /// The request over the model's state finished with `tokens`: the live record's tokens and the tools and media they

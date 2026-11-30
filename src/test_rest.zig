@@ -21,7 +21,7 @@ pub var held: Held = .{};
 fn afterEach() callconv(.c) ?[*:0]const u8 {
     if (held.quiesce) |q| q();
     var w = std.Io.Writer.fixed(report[0 .. report.len - 1]);
-    var left = mlx.engine.leftByTest(&w, held.holds, held.warm_skipped) catch true;
+    var left = mlx.engine.leftByTest(&w, held.holds, held.warm_skipped);
     while (mlx.engine.holdCount() > held.holds) handle.engineHoldEnd();
     if (held.rest) |rest| left = rest(&w) or left;
     if (mlx.fault.armed()) {

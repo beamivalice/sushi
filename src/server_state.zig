@@ -1,6 +1,7 @@
 //! The process globals of the server: what `main.zig` and the settings API set at launch and the handlers, bills and the
 //! scheduler read. Written before `serve` accepts a connection unless a field says otherwise.
 const std = @import("std");
+const io_util = @import("io_util.zig");
 const settings_resolve = @import("settings_resolve.zig");
 const model_settings = @import("model_settings.zig");
 const trunk = @import("trunk.zig");
@@ -341,9 +342,33 @@ pub threadlocal var slot_memory_context_refusal: ?model_registry_mod.MemoryConte
 pub threadlocal var slot_media_refusal: ?vision_queue.MediaRefusal = null;
 pub threadlocal var slot_forward_refusal: ?@import("forward_refusal.zig").Text = null;
 
-/// Lifecycle gate for the background gauge sampler thread: starts at most once per `serve()` run
-/// (`--metrics` at boot or `POST /metrics/enable`), joins and closes on `stop()`, and re-arms on
-/// `reset()` when a subsequent `serve()` starts in the same process.
+/// Pure cadence policy for the background gauge sampler: 2 s ticks while work or scrapes are active,
+/// parking at 0 wakeups/s once idle and unscraped.
+pub const GaugeSamplerPolicy = struct {
+    pub const interval_ms: i64 = 2_000;
+    pub const work_cooldown_ms: i64 = 10_000;
+    pub const scrape_window_ms: i64 = 15_000;
+    pub const clock_reset_gap_ms: i64 = 10_000;
+
+    /// Next sleep duration in ms, or null to park indefinitely until work, scrape, or stop wakes the thread.
+    pub fn nextWaitMs(work_active: bool, now_ms: i64, last_work_ms: ?i64, last_scrape_ms: ?i64) ?i64 {
+        if (work_active) return interval_ms;
+        if (last_work_ms) |t| if (now_ms - t < work_cooldown_ms) return interval_ms;
+        if (last_scrape_ms) |t| if (now_ms - t < scrape_window_ms) return interval_ms;
+        return null;
+    }
+
+    /// True when the gap since the previous sample is wide enough that an IOReport delta would average
+    /// stale GPU residency across an idle park.
+    pub fn shouldResetClockBaseline(now_ms: i64, last_sample_ms: ?i64) bool {
+        const prev = last_sample_ms orelse return false;
+        return now_ms - prev > clock_reset_gap_ms;
+    }
+};
+
+/// Lifecycle gate and wake channel for the background gauge sampler thread: starts at most once per `serve()` run
+/// (`--metrics` at boot or `POST /metrics/enable`), parks on a condition variable when idle, refreshes synchronously
+/// on a stale scrape, joins and closes on `stop()`, and re-arms on `reset()` for a subsequent `serve()`.
 pub const GaugeSampler = struct {
     pub const idle: u8 = 0;
     pub const spawning: u8 = 1;
@@ -351,41 +376,70 @@ pub const GaugeSampler = struct {
     pub const stopping: u8 = 3;
     pub const closed: u8 = 4;
 
+    const never_ms: i64 = std.math.minInt(i64);
+
     state: std.atomic.Value(u8) = .init(idle),
     thread: std.Thread = undefined,
     stop_flag: std.atomic.Value(bool) = .init(false),
+    mu: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
+    io: ?std.Io = null,
+    parked: std.atomic.Value(bool) = .init(false),
+    activity_seq: std.atomic.Value(u64) = .init(0),
+    scrape_seq: std.atomic.Value(u64) = .init(0),
+    wake_seq: u64 = 0,
+    sample_seq: u64 = 0,
+    last_scrape_ms: std.atomic.Value(i64) = .init(never_ms),
+    last_sample_ms: std.atomic.Value(i64) = .init(never_ms),
 
     /// Re-arms the gate for a fresh `serve()` run once any prior run has finished `stop()`.
     pub fn reset(self: *GaugeSampler) void {
         const cur = self.state.load(.acquire);
         std.debug.assert(cur == idle or cur == closed);
         self.stop_flag.store(false, .monotonic);
+        self.parked.store(false, .monotonic);
+        self.activity_seq.store(0, .monotonic);
+        self.scrape_seq.store(0, .monotonic);
+        self.wake_seq = 0;
+        self.sample_seq = 0;
+        self.last_scrape_ms.store(never_ms, .monotonic);
+        self.last_sample_ms.store(never_ms, .monotonic);
+        self.io = null;
         self.state.store(idle, .release);
     }
 
-    /// Spawns `comptime run(ctx, &self.stop_flag)` once while in `idle`. A no-op once already
+    /// Spawns `comptime run(ctx, self)` once while in `idle`. A no-op once already
     /// spawning, running, stopping, or closed.
-    pub fn start(self: *GaugeSampler, comptime run: anytype, ctx: anytype) !void {
+    pub fn start(self: *GaugeSampler, io: std.Io, comptime run: anytype, ctx: anytype) !void {
         if (self.state.cmpxchgStrong(idle, spawning, .acq_rel, .monotonic) != null) return;
         if (self.stop_flag.load(.acquire)) {
             self.state.store(closed, .release);
             return;
         }
-        self.thread = std.Thread.spawn(.{}, run, .{ ctx, &self.stop_flag }) catch |err| {
+        self.io = io;
+        self.thread = std.Thread.spawn(.{}, run, .{ ctx, self }) catch |err| {
+            self.io = null;
             self.state.store(if (self.stop_flag.load(.acquire)) closed else idle, .release);
             return err;
         };
         self.state.store(running, .release);
     }
 
-    /// Signals any running thread to exit, joins it once, and closes the gate so late `POST /metrics/enable`
-    /// calls during shutdown cannot spawn a thread against a freed scheduler.
+    /// Signals any running thread to exit, wakes it immediately, joins it once, and closes the gate so
+    /// late `POST /metrics/enable` calls during shutdown cannot spawn a thread against a freed scheduler.
     pub fn stop(self: *GaugeSampler) void {
         self.stop_flag.store(true, .release);
         while (true) switch (self.state.load(.acquire)) {
             idle => if (self.state.cmpxchgStrong(idle, closed, .acq_rel, .monotonic) == null) return,
             spawning, stopping => std.atomic.spinLoopHint(),
             running => if (self.state.cmpxchgStrong(running, stopping, .acq_rel, .monotonic) == null) {
+                if (self.io) |io| {
+                    self.mu.lockUncancelable(io);
+                    self.cond.broadcast(io);
+                    self.done_cond.broadcast(io);
+                    self.mu.unlock(io);
+                }
                 self.thread.join();
                 self.state.store(closed, .release);
                 return;
@@ -393,20 +447,150 @@ pub const GaugeSampler = struct {
             else => return,
         };
     }
+
+    pub fn activitySeq(self: *const GaugeSampler) u64 {
+        return self.activity_seq.load(.seq_cst);
+    }
+
+    pub fn scrapeSeq(self: *const GaugeSampler) u64 {
+        return self.scrape_seq.load(.seq_cst);
+    }
+
+    /// Inference-thread wake edge: lock-free when the sampler is already awake or metrics are off.
+    pub fn noteActivity(self: *GaugeSampler) void {
+        _ = self.activity_seq.fetchAdd(1, .seq_cst);
+        if (self.parked.load(.seq_cst)) self.signalWake();
+    }
+
+    fn signalWake(self: *GaugeSampler) void {
+        if (self.state.load(.acquire) != running) return;
+        const io = self.io orelse return;
+        self.mu.lockUncancelable(io);
+        self.wake_seq +%= 1;
+        self.cond.signal(io);
+        self.mu.unlock(io);
+    }
+
+    pub fn noteScrape(self: *GaugeSampler, io: std.Io) void {
+        self.last_scrape_ms.store(io_util.nowMsMonotonic(io), .seq_cst);
+        _ = self.scrape_seq.fetchAdd(1, .seq_cst);
+        if (self.parked.load(.seq_cst)) self.signalWake();
+    }
+
+    pub fn lastScrapeMs(self: *const GaugeSampler) ?i64 {
+        const t = self.last_scrape_ms.load(.acquire);
+        return if (t == never_ms) null else t;
+    }
+
+    /// Records a `/metrics*` scrape and, when the sampler is parked or its latest sample is stale,
+    /// wakes it and waits briefly for one fresh sample so the caller never observes stale idle gauges.
+    pub fn noteScrapeAndRefresh(self: *GaugeSampler, io: std.Io, stale_ms: i64) void {
+        const now_ms = io_util.nowMsMonotonic(io);
+        self.last_scrape_ms.store(now_ms, .seq_cst);
+        _ = self.scrape_seq.fetchAdd(1, .seq_cst);
+        if (self.state.load(.acquire) != running) return;
+        const last = self.last_sample_ms.load(.acquire);
+        if (!self.parked.load(.seq_cst) and last != never_ms and now_ms - last < stale_ms) return;
+        const sampler_io = self.io orelse return;
+        self.mu.lockUncancelable(sampler_io);
+        defer self.mu.unlock(sampler_io);
+        if (self.stop_flag.load(.acquire)) return;
+        const before = self.sample_seq;
+        self.wake_seq +%= 1;
+        self.cond.signal(sampler_io);
+        const deadline = io_util.nowMsMonotonic(sampler_io) + 100;
+        while (self.sample_seq == before and !self.stop_flag.load(.acquire)) {
+            const left = deadline - io_util.nowMsMonotonic(sampler_io);
+            if (left <= 0) break;
+            self.done_cond.waitTimeout(sampler_io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake } }) catch {};
+        }
+    }
+
+    /// Called by the sampler thread right after `sampleGauges` finishes.
+    pub fn noteSampled(self: *GaugeSampler, now_ms: i64) void {
+        self.last_sample_ms.store(now_ms, .release);
+        const io = self.io orelse return;
+        self.mu.lockUncancelable(io);
+        self.sample_seq +%= 1;
+        self.done_cond.broadcast(io);
+        self.mu.unlock(io);
+    }
+
+    /// Waits for `timeout_ms` (or indefinitely when null) until stopped, woken by work/scrape, or elapsed.
+    /// Returns false once stopped.
+    pub fn waitNext(self: *GaugeSampler, timeout_ms: ?i64, seen_activity: *u64, seen_wake: *u64, seen_scrape: *u64) bool {
+        const io = self.io orelse return false;
+        self.mu.lockUncancelable(io);
+        defer self.mu.unlock(io);
+        if (self.stop_flag.load(.acquire)) return false;
+        if (self.wake_seq != seen_wake.*) {
+            seen_wake.* = self.wake_seq;
+            seen_activity.* = self.activity_seq.load(.seq_cst);
+            seen_scrape.* = self.scrape_seq.load(.seq_cst);
+            return true;
+        }
+        const act_before = self.activity_seq.load(.seq_cst);
+        if (act_before != seen_activity.*) {
+            seen_activity.* = act_before;
+            seen_scrape.* = self.scrape_seq.load(.seq_cst);
+            return true;
+        }
+        if (timeout_ms) |ms| {
+            if (ms > 0) {
+                self.cond.waitTimeout(io, &self.mu, .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } }) catch {};
+            }
+        } else {
+            self.parked.store(true, .seq_cst);
+            if (!self.stop_flag.load(.acquire) and self.wake_seq == seen_wake.* and self.activity_seq.load(.seq_cst) == seen_activity.* and self.scrape_seq.load(.seq_cst) == seen_scrape.*) {
+                self.cond.waitUncancelable(io, &self.mu);
+            }
+            self.parked.store(false, .release);
+        }
+        seen_wake.* = self.wake_seq;
+        seen_activity.* = self.activity_seq.load(.seq_cst);
+        seen_scrape.* = self.scrape_seq.load(.seq_cst);
+        return !self.stop_flag.load(.acquire);
+    }
 };
 
-test "gauge sampler: stop closes the gate, and reset re-arms both state and stop flag for a subsequent serve" {
+/// Process-wide gauge sampler gate: started by `server.zig`, poked by `scheduler.zig` on work wake.
+pub var gauge_sampler: GaugeSampler = .{};
+
+test "gauge sampler policy: samples at 2 s while active, cooled down, or scraped, and parks once idle" {
+    const t = std.testing;
+    const P = GaugeSamplerPolicy;
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(true, 100_000, null, null));
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(false, 100_000, 95_000, null));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, 90_000, null));
+    try t.expectEqual(@as(?i64, P.interval_ms), P.nextWaitMs(false, 100_000, 80_000, 90_000));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, 80_000, 85_000));
+    try t.expectEqual(@as(?i64, null), P.nextWaitMs(false, 100_000, null, null));
+
+    try t.expect(!P.shouldResetClockBaseline(100_000, null));
+    try t.expect(!P.shouldResetClockBaseline(100_000, 90_000));
+    try t.expect(P.shouldResetClockBaseline(100_001, 90_000));
+}
+
+test "gauge sampler: stop closes the gate, reset re-arms, and parked sampler wakes on activity, scrape, and stop" {
     const t = std.testing;
     const Probe = struct {
         starts: std.atomic.Value(u32) = .init(0),
+        samples: std.atomic.Value(u32) = .init(0),
         stayed_running: std.atomic.Value(u32) = .init(0),
         exits: std.atomic.Value(u32) = .init(0),
 
-        fn loop(self: *@This(), stop: *const std.atomic.Value(bool)) void {
-            if (!stop.load(.acquire)) _ = self.stayed_running.fetchAdd(1, .acq_rel);
+        fn loop(self: *@This(), gate: *GaugeSampler) void {
+            if (!gate.stop_flag.load(.acquire)) _ = self.stayed_running.fetchAdd(1, .acq_rel);
             _ = self.starts.fetchAdd(1, .acq_rel);
-            const nap = std.c.timespec{ .sec = 0, .nsec = 1_000_000 };
-            while (!stop.load(.acquire)) _ = std.c.nanosleep(&nap, null);
+            var seen_act = gate.activitySeq();
+            var seen_scrape = gate.scrapeSeq();
+            var seen_wake: u64 = 0;
+            _ = self.samples.fetchAdd(1, .acq_rel);
+            gate.noteSampled(io_util.nowMsMonotonic(t.io));
+            while (gate.waitNext(null, &seen_act, &seen_wake, &seen_scrape)) {
+                _ = self.samples.fetchAdd(1, .acq_rel);
+                gate.noteSampled(io_util.nowMsMonotonic(t.io));
+            }
             _ = self.exits.fetchAdd(1, .acq_rel);
         }
     };
@@ -419,27 +603,55 @@ test "gauge sampler: stop closes the gate, and reset re-arms both state and stop
     try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
     try t.expect(gate.stop_flag.load(.acquire));
     // Starting while closed is a no-op.
-    try gate.start(Probe.loop, &probe);
+    try gate.start(t.io, Probe.loop, &probe);
     try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
 
     // Racing stop_flag before spawn transitions idle -> spawning -> closed without spawning.
     gate.reset();
     gate.stop_flag.store(true, .release);
-    try gate.start(Probe.loop, &probe);
+    try gate.start(t.io, Probe.loop, &probe);
     try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
     try t.expectEqual(@as(u32, 0), probe.starts.load(.acquire));
 
-    // Run 2: reset re-arms both state and stop_flag, so start spawns and runs until stop.
+    // Run 2: reset re-arms both state and stop_flag; parked thread wakes on activity, scrape refresh, and stop.
     gate.reset();
     try t.expectEqual(GaugeSampler.idle, gate.state.load(.acquire));
     try t.expect(!gate.stop_flag.load(.acquire));
-    try gate.start(Probe.loop, &probe);
+    try gate.start(t.io, Probe.loop, &probe);
     defer gate.stop();
     try t.expectEqual(GaugeSampler.running, gate.state.load(.acquire));
     // Second start while running is idempotent.
-    try gate.start(Probe.loop, &probe);
+    try gate.start(t.io, Probe.loop, &probe);
     var wait1: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 2" };
-    while (probe.starts.load(.acquire) < 1) try wait1.tick();
+    while (!gate.parked.load(.acquire)) try wait1.tick();
+    try t.expectEqual(@as(u32, 1), probe.samples.load(.acquire));
+
+    // Activity wakes the parked sampler.
+    gate.noteActivity();
+    var wait_act: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler activity wake" };
+    while (probe.samples.load(.acquire) < 2 or !gate.parked.load(.acquire)) try wait_act.tick();
+
+    // Stale scrape wakes the parked sampler and waits for the fresh sample before returning.
+    gate.noteScrapeAndRefresh(t.io, 0);
+    try t.expectEqual(@as(u32, 3), probe.samples.load(.acquire));
+
+    // noteScrape also wakes a parked sampler.
+    var wait_park: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler re-park" };
+    while (!gate.parked.load(.acquire)) try wait_park.tick();
+    gate.noteScrape(t.io);
+    var wait_scrape: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler noteScrape wake" };
+    while (probe.samples.load(.acquire) < 4 or !gate.parked.load(.acquire)) try wait_scrape.tick();
+
+    // A scrape recorded between `lastScrapeMs` and `waitNext(null)` returns without parking forever.
+    var race_gate: GaugeSampler = .{};
+    race_gate.io = t.io;
+    var r_act = race_gate.activitySeq();
+    var r_wake: u64 = 0;
+    var r_scrape = race_gate.scrapeSeq();
+    race_gate.noteScrape(t.io);
+    try t.expect(race_gate.waitNext(null, &r_act, &r_wake, &r_scrape));
+    try t.expect(!race_gate.parked.load(.acquire));
+
     gate.stop();
     try t.expectEqual(GaugeSampler.closed, gate.state.load(.acquire));
     try t.expectEqual(@as(u32, 1), probe.starts.load(.acquire));
@@ -449,7 +661,7 @@ test "gauge sampler: stop closes the gate, and reset re-arms both state and stop
     // Run 3: a second running -> concurrent stop -> reset -> start cycle also sees stop_flag == false
     // and joins the thread exactly once across racing stop() callers.
     gate.reset();
-    try gate.start(Probe.loop, &probe);
+    try gate.start(t.io, Probe.loop, &probe);
     var wait2: @import("test_wait.zig").Bounded = .{ .what = "gauge sampler probe run 3" };
     while (probe.starts.load(.acquire) < 2) try wait2.tick();
     const Stopper = struct {

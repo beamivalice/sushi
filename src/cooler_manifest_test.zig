@@ -623,7 +623,7 @@ fn settingProbe(comptime C: type, dir: []const u8, written: std.Io.Dir, comptime
             try model_load.warmLoad(io, testing.allocator, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
         }
         added = mlx.engine.latePipelines() - late;
-        if (added > 0) std.debug.print("{s} left {d} kernels late:\n{s}\n", .{ if (flipped) |F| @typeName(F) else "the control", added, mlx.engine.late_names.text() });
+        if (added > 0) std.debug.print("{s} left {d} kernels late:\n{f}\n", .{ if (flipped) |F| @typeName(F) else "the control", added, mlx.engine.late_names.snapshot() });
     }
     return .{ .runs = runs, .late = added, .drafts = drafts };
 }
@@ -776,7 +776,7 @@ test "cooler contract: a reload of a pack in its own scope skips its served warm
                 const verify_cap: ?u32 = if (@hasDecl(C, "specTokens")) @min(policy.resolveMtpDepthCapForProfile(0, .generic), @import("generate.zig").Generator.mtpVerifyDraftsMax(&cooler.config)) else null;
                 try model_load.warmLoad(io, a, &cooler.config, cooler.xfm, verify_cap, null, cooler.xfm.cache.config);
             }
-            errdefer std.debug.print("the skipped warm left these to its requests:\n{s}", .{mlx.engine.late_names.text()});
+            errdefer std.debug.print("the skipped warm left these to its requests:\n{f}", .{mlx.engine.late_names.snapshot()});
             try testing.expectEqual(late, mlx.engine.latePipelines());
         }
     }.run);

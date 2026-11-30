@@ -826,6 +826,7 @@ pub fn lookupImpl(
         .dflash_base = restoreDflash(e, dflash_target, matched, s),
         .mtp_base = restoreMtp(e, mtp_target, matched, s),
         .entry_id = e.id,
+        .whole_entry = m.shared == e.tokens.len,
     };
     res.checked_out = self.checkoutIfEligible(m.idx, m.shared, slot_id, live_shared_ids);
     dump.pos = res.matched;
@@ -868,6 +869,9 @@ pub fn restoreEntry(self: *const HotPrefixCache, prompt: []const u32, key: Resto
     ) orelse return .{};
     const e = &self.entries.items[m.idx];
     if (m.shared != e.tokens.len) return .{};
+    // Parity with `lookupImpl`: an SSD-first hybrid entry whose deliverable checkpoint is a lien is declined at lookup.
+    const deliverable = deliverableShare(e.ssm_checkpoints, key.require_ssm_checkpoint, m.shared);
+    if (self.ssd_first and restoreWouldPinEntry(e.kv_bytes, self.restore_pin_min_bytes, e.tokens.len, deliverable)) return .{};
     const cap = clampLen(m.shared, prompt.len);
     if (key.require_ssm_checkpoint) {
         const cps = e.ssm_checkpoints orelse return .{};

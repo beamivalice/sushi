@@ -1086,7 +1086,7 @@ test "qsa select before the seal, at the one row class a warm's wide chunk takes
     defer mlx.engine.seal(false);
     const late = mlx.engine.latePipelines();
     mlx.engine.late_names.clear();
-    errdefer std.debug.print("qsa select: after the seal, compiled:\n{s}", .{mlx.engine.late_names.text()});
+    errdefer std.debug.print("qsa select: after the seal, compiled:\n{f}", .{mlx.engine.late_names.snapshot()});
     for ([_]c_int{ 1, 15, 16, 63, 64, 241, 255, 256 }) |rows| {
         const host = try testing.allocator.alloc(f32, @intCast(rows * nb));
         defer testing.allocator.free(host);

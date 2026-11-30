@@ -442,6 +442,72 @@ test "HotPrefixCache: restoreEntry enforces hybrid checkpoint restorability for 
     }
 }
 
+test "HotPrefixCache: restoreEntry declines SSD-first hybrid entries that restoreWouldPinEntry declines" {
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const hybrid_key: HotPrefixCache.RestoreKey = .{
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+        .media_chain = &.{},
+        .quant_config = dense,
+        .require_ssm_checkpoint = true,
+    };
+    const makeCp = struct {
+        fn build(alloc: std.mem.Allocator, pos: usize) ![]trunk_mod.SSMCheckpoint {
+            const cps = try alloc.alloc(trunk_mod.SSMCheckpoint, 1);
+            errdefer alloc.free(cps);
+            const layers = try alloc.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+            layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            cps[0] = .{ .pos = pos, .layers = layers };
+            return cps;
+        }
+    }.build;
+
+    const min_bytes: u64 = 64 * 1024 * 1024;
+    var entry_toks: [650]u32 = undefined;
+    for (&entry_toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    var ext_prompt: [660]u32 = undefined;
+    @memcpy(ext_prompt[0..650], &entry_toks);
+    for (ext_prompt[650..], 0..) |*t, i| t.* = @intCast(2000 + i);
+
+    // Deliverable checkpoint at pos=10 -> 10 * 64 = 640 < 650 (lien in SSD-first mode when kv_bytes >= min_bytes).
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    cache.ssd_first = true;
+    cache.restore_pin_min_bytes = min_bytes;
+    try cache.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &entry_toks),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = min_bytes,
+        .ssm_checkpoints = try makeCp(a, 10),
+        .ssm_bytes = 0,
+    });
+
+    // SSD-first lien: restoreEntry must return empty (matching lookupImpl).
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&ext_prompt, hybrid_key).id);
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+
+    // Below byte floor: NOT a lien -> credited.
+    cache.entries.items[0].kv_bytes = min_bytes - 1;
+    try testing.expectEqual(@as(u64, 650), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+    cache.entries.items[0].kv_bytes = min_bytes;
+
+    // Non-SSD-first: lien guard off -> credited.
+    cache.ssd_first = false;
+    try testing.expectEqual(@as(u64, 650), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+    cache.ssd_first = true;
+
+    // Deliverable checkpoint at pos=11 -> 11 * 64 = 704 >= 650: NOT a lien -> credited even in SSD-first mode.
+    cache.entries.items[0].ssm_checkpoints.?[0].pos = 11;
+    try testing.expectEqual(@as(u64, 1), cache.restoreEntry(&ext_prompt, hybrid_key).id);
+    try testing.expectEqual(@as(u64, 650), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+}
+
 test "HotPrefixCache: restore clamps an inflated snapshot to the matched length (sliding mask crash)" {
     // Root cause of a broadcast_shapes crash (mask 16890 vs KV 16892 at ~16K ctx): a snapshot committed with a KV buffer
     // LONGER than its logical token count — PLD/speculative decode leaves stale
@@ -2316,4 +2382,117 @@ test "prefix_cache_index: plain SSD restore sets slot_owned = true" {
     try testing.expect(hit.matched >= 512);
     try testing.expect(hit.slot_owned);
     try testing.expect(hit.ownsRestoredRows());
+}
+
+test "HotPrefixCache: finishRestore enforces a lowered disk cap deferred while restoring on both cancel and success" {
+    try mlx.requireGpu();
+    const vt = @import("prefix_vfs_tensors.zig");
+    const s = mlx.gpuStream();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const root = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    const NoopSink = struct {
+        fn dest(_: *anyopaque, _: usize, _: u1, _: usize, _: vt.Named) anyerror!?[]u8 {
+            return null;
+        }
+    };
+    const PendingJob = struct {
+        d: *kv_disk_cache.DiskTier,
+        cache: *KVCache,
+        point: *kv_disk_cache.DiskTier.PointJob,
+        stream: mlx.mlx_stream,
+
+        fn step(ctx: *anyopaque, max_bytes: u64) anyerror!bool {
+            const j: *@This() = @ptrCast(@alignCast(ctx));
+            return j.point.step(max_bytes);
+        }
+
+        fn finish(ctx: *anyopaque, failed: ?anyerror) ?pc.LookupResult {
+            const j: *@This() = @ptrCast(@alignCast(ctx));
+            defer j.point.deinit();
+            if (failed != null) return null;
+            j.d.endPoint(j.point, j.cache, j.stream) catch return null;
+            return .{ .matched = j.point.pos, .full_match = false, .slot_owned = true };
+        }
+    };
+
+    const Case = enum { sole_cancel, sole_success, multi_cancel, multi_success };
+    for ([_]Case{ .sole_cancel, .sole_success, .multi_cancel, .multi_success }, 0..) |case, ci| {
+        const multi = case == .multi_cancel or case == .multi_success;
+        var fp_buf: [32]u8 = undefined;
+        const fp = try std.fmt.bufPrint(&fp_buf, "fp-deferred-cap-{d}", .{ci});
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 0, 0);
+        defer hc.deinit();
+        hc.ssd_first = true;
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, fp, 0, 128);
+        const d = &hc.disk.?;
+        d.ssd_first = true;
+        d.points_hold_state = true;
+        d.armTestSpace(256 << 30, 1 << 40);
+
+        var src_kv = try KVCache.init(testing.allocator, 3);
+        defer src_kv.deinit();
+        var ssm1 = util.pcBuildHybrid(s, 10.0, 20.0);
+        defer util.pcFreeHybrid(&ssm1);
+        var cp1 = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm1, 512, s);
+        defer cp1.deinit(testing.allocator);
+        var toks1: [512]u32 = undefined;
+        for (&toks1, 0..) |*t, i| t.* = @intCast(i + 100);
+        src_kv.step = 512;
+        try testing.expect(try d.appendCommit(src_kv.entries, src_kv.step, src_kv.config, &toks1, false, &.{cp1}, s) != .skipped);
+        const one_entry_bytes = d.budgetBytes();
+        try testing.expect(one_entry_bytes > 0);
+
+        if (multi) {
+            var ssm2 = util.pcBuildHybrid(s, 30.0, 40.0);
+            defer util.pcFreeHybrid(&ssm2);
+            var cp2 = try trunk_mod.captureSsmCheckpoint(testing.allocator, &ssm2, 512, s);
+            defer cp2.deinit(testing.allocator);
+            var toks2: [512]u32 = undefined;
+            for (&toks2, 0..) |*t, i| t.* = @intCast(i + 900_000);
+            try testing.expect(try d.appendCommit(src_kv.entries, src_kv.step, src_kv.config, &toks2, false, &.{cp2}, s) != .skipped);
+            try testing.expectEqual(@as(usize, 2), d.entryCount());
+        }
+
+        var dummy: u8 = 0;
+        var out_kv = try KVCache.init(testing.allocator, 3);
+        defer out_kv.deinit();
+        const pt = try d.beginPoint(0, 512, 3, .{ .ctx = &dummy, .dest = NoopSink.dest }, s);
+        var job: PendingJob = .{ .d = d, .cache = &out_kv, .point = pt, .stream = s };
+        hc.pending_restore = .{ .ctx = &job, .step = PendingJob.step, .finish = PendingJob.finish };
+
+        // Lower cap mid-restore via operator_cap + refreshDiskBudget (same path as POST /v1/prefix-cache/disk/cap).
+        d.operator_cap = if (multi) one_entry_bytes + 1024 else 1;
+        d.refreshDiskBudget();
+        try testing.expect(hc.pending_restore != null);
+        try testing.expect(d.restoring != null);
+        try testing.expect(d.budget_deferred);
+        // Entry (or both entries in multi cases) must survive while restore is in flight.
+        try testing.expectEqual(@as(usize, if (multi) 2 else 1), d.entryCount());
+        try testing.expect(d.budgetBytes() > d.max_bytes);
+
+        var off: usize = 0;
+        switch (case) {
+            .sole_cancel, .multi_cancel => {
+                try testing.expect(hc.finishRestore(&off, error.Cancelled) == null);
+            },
+            .sole_success, .multi_success => {
+                while (try hc.stepRestore(std.math.maxInt(u64))) {}
+                const res = hc.finishRestore(&off, null) orelse return error.TestExpectedRestore;
+                try testing.expectEqual(@as(usize, 512), res.matched);
+                try testing.expectEqual(@as(usize, 512), off);
+            },
+        }
+        // Immediately after finishRestore, with zero subsequent commits, the deferred cap must be enforced.
+        try testing.expect(hc.pending_restore == null);
+        try testing.expect(d.restoring == null);
+        try testing.expect(!d.budget_deferred);
+        try testing.expect(d.budgetBytes() <= d.max_bytes);
+        try testing.expectEqual(@as(usize, if (multi) 1 else 0), d.entryCount());
+        if (case == .multi_success) try testing.expectEqual(@as(u64, 1), d.entries.items[0].id);
+        if (case == .multi_cancel) try testing.expectEqual(@as(u64, 2), d.entries.items[0].id);
+    }
 }

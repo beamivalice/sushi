@@ -25,9 +25,10 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   only parses).
 - **An arg loop with no else branch is a silent flag eater** (`cli.classifyUnparsedArg`): every `--flag` any script
   passes must be in main.zig's match list. Removed flags are rejected by name, never eaten.
-- **`--parent-pid <pid>`** is for a host that runs sushi as its engine (`src/parent_watch.zig`): a thread polls the pid
-  once a second and, once it is gone (or has reparented sushi), sends this process SIGTERM. Mid-load that ends the
-  process; in the serve loop it is the ordinary graceful shutdown. Test: `tests/test_parent_pid.sh`.
+- **`--parent-pid <pid>`** is for a host that runs sushi as its engine (`src/parent_watch.zig`): a thread watches the pid
+  via `kqueue` `EVFILT_PROC`/`NOTE_EXIT` on macOS (0 wakeups/s, falling back to a 1 s poll on non-macOS or `EPERM`) and,
+  once it is gone (or has reparented sushi), sends this process SIGTERM. Mid-load that ends the process; in the serve
+  loop it is the ordinary graceful shutdown. Test: `tests/test_parent_pid.sh`.
 - **`sushi --guest-manifest`** prints the JSON such a host checks before routing (`version.writeGuestManifest`):
   version, commit, `guest_api`, the mlx/mlx-c pins, `min_macos` from the binary's own target, `model_types`
   (`registry.guest_model_types`: the built archs whose registry line is marked `guest`, so not the unsupported MiMo) and the codebooks and window range the decoder
@@ -57,12 +58,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   with the in-process HTTPS client and the cached ETag (`~/.sushi/update-check.json`); a failure is one debug line and
   a retry an hour later. A newer release logs `sushi X is available: run \`sushi update\`` and shows in `/props` and the
   `run` banner. Boot logs `[update] daily check on|off (source)`: `--no-update-check` > off for a source
-  build > `server.update_check` in `model-settings.json` > on. The loop wakes every minute and reads a published value
-  (`setAutoCheck`) before each look, so the Settings toggle takes hold without a restart; `sushi update`, `/update` and
-  `POST /v1/update` are never gated. `SUSHI_UPDATE_API` is a test-only hook (tests/test_self_update.sh).
+  build > `server.update_check` in `model-settings.json` > on. The loop waits on a condition variable signalled by
+  `setAutoCheck` (parking while off, sleeping up to 1 h while on), so the Settings toggle takes hold immediately;
+  `sushi update`, `/update` and `POST /v1/update` are never gated. `SUSHI_UPDATE_API` is a test-only hook (tests/test_self_update.sh).
 - **Pack revision** (`pack_update.zig`): `--no-update-check` and `server.pack_update_check` gate a look at the loaded
   pack's `config.json` on Hugging Face (`SUSHI_HF_ENDPOINT` is the test-only base URL, `tests/test_pack_update.sh`)
-  once after each load (`markReadyLocked` starts a detached thread per pack folder) and then daily, retrying hourly
+  once after each load (`markReadyLocked` starts a detached thread per pack folder; each parks while off or sleeps up to
+  1 h on a condition variable signalled by `setAuto`) and then daily, retrying hourly
   while there is no answer. Hugging Face is asked at most once a day per repo even across restarts and `sushi list`
   runs: each answer (repo, `checked_at`, revision) is kept in `~/.sushi/pack-update-check.json`, written beside and
   renamed over, and reused while under a day old. `sushi list` honors the key too; `sushi pull` is never gated. The
@@ -598,8 +600,11 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
   queue; the post-unload wire wait. `stopServing` joins an embedded client before it drains, and judges the drain from
   the counts its loop read.
 - **A shutdown ends every read of a client's bytes**: `Conn.awaitReadable` is the one read wait, reads the flag first
-  and then every 100 ms, so an idle connection closes, a WebSocket between turns gets its 1001 close and a client that
-  keeps bytes arriving is cut off at once; a request whose line arrived gets the shutdown error (`Conn.readArrived`
+  and polls the socket alongside the shutdown self-pipe (`wake_fd`, blocking until readable, deadline, or shutdown with
+  no periodic wakeups; falling back to 100 ms slices only without a wake pipe), so an idle connection closes, a
+  WebSocket between turns gets its 1001 close and a client that keeps bytes arriving is cut off at once; `acceptLoop`
+  and `Conn.close` block on the same self-pipe, and `idleEvictLoop` waits on `ModelRegistry.state_cond` (parking at 0
+  wakeups/s when no idle `.ready` model exists). A request whose line arrived gets the shutdown error (`Conn.readArrived`
   takes what is already there, bounded); only a request in flight holds the drain.
 - **`Conn.read(buf, limit_ms)` is the one read of a connection**: it waits first (`error.ReadStalled` past the limit,
   `error.Shutdown`), returns the bytes the reader holds alone and reads the socket only after it was seen readable,

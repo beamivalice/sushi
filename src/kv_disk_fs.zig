@@ -468,6 +468,25 @@ pub fn testFlipTensorByte(fs: *const Fs, path: []const u8) !void {
     return error.FileNotFound;
 }
 
+/// Clears cached block-verification bits on the layer so subsequent reads verify block hashes as on a fresh open.
+pub fn testClearVerified(fs: *const Fs) void {
+    fs.vfs.testClearVerified();
+}
+
+/// Flips one byte inside the last multi-byte tensor block of file `path` on the content-addressed layer (skipping
+/// 1-byte absent-slot placeholders that `PointSink` passes over), so a stepped read hits bit-rot on a real read.
+pub fn testFlipLastTensorByte(fs: *const Fs, path: []const u8) !void {
+    const pf = try fs.vfs.pinFile(fs.allocator, fs.rel(path) orelse return error.FileNotFound);
+    defer fs.vfs.unpinFile(fs.allocator, pf, &.{});
+    var i = pf.placed.len;
+    while (i > 0) {
+        i -= 1;
+        if (pf.placed[i].tensor == prefix_vfs.UNTAGGED or pf.placed[i].len <= 1) continue;
+        return fs.vfs.testFlipPlacedByte(pf.placed[i]);
+    }
+    return error.FileNotFound;
+}
+
 fn joined(buf: []u8, base: []const u8, sub: []const u8) []const u8 {
     return std.fmt.bufPrint(buf, "{s}/{s}", .{ base, sub }) catch @panic("test path too long");
 }

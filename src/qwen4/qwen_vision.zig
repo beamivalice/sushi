@@ -2131,7 +2131,7 @@ test "qwen vision: a Cooler load's tower warms before the seal, so images and vi
         defer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_array_eval(out));
     }
-    errdefer std.debug.print("qwen vision: compiled after the seal:\n{s}", .{mlx.engine.late_names.text()});
+    errdefer std.debug.print("qwen vision: compiled after the seal:\n{f}", .{mlx.engine.late_names.snapshot()});
     try std.testing.expectEqual(late, mlx.engine.latePipelines());
 }
 

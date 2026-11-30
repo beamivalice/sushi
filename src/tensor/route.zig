@@ -131,60 +131,61 @@ pub fn turnIdle() bool {
 /// its turns, scope and seal put back at rest; the holds stay for the caller to end (`arch_handle.engineHoldEnd`).
 /// `kept`: the holds of the loads a run step keeps across tests (`test_rest.held`), which are not left.
 /// `kept_lights`: how many of those kept loads sealed without a warm (`test_skip_warm`).
-pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) !bool {
+pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) bool {
     var left = false;
     if (holds > kept) {
-        try w.print(" {d} Sushi Cooler hold(s) open;", .{holds - kept});
+        w.print(" {d} Sushi Cooler hold(s) open;", .{holds - kept}) catch {};
         left = true;
     }
     if (depth > 0) {
-        try w.print(" {d} turn(s) open;", .{depth});
+        w.print(" {d} turn(s) open;", .{depth}) catch {};
         depth = 0;
         left = true;
     }
     if (active and holds == 0) {
-        try w.writeAll(" a forward scope open;");
+        w.writeAll(" a forward scope open;") catch {};
+        active = false;
         left = true;
     }
     // A model a run step holds across tests keeps its cap installed between turns.
     if (turn_slot != null or (kept == 0 and budget_slot != null and budget_slot != &no_model)) {
-        try w.writeAll(" a model's budget slot still in force;");
+        w.writeAll(" a model's budget slot still in force;") catch {};
         left = true;
     }
     turn_slot = null;
     budget_slot = null;
     if (core.sealed and holds == 0) {
-        try w.writeAll(" the engine sealed with no model loaded;");
+        w.writeAll(" the engine sealed with no model loaded;") catch {};
         core.sealed = false;
         left = true;
     }
     if (own_weights) {
-        try w.writeAll(" own_weights set;");
+        w.writeAll(" own_weights set;") catch {};
         own_weights = false;
         left = true;
     }
     if (core.poolGate() != .open) {
-        try w.writeAll(" the pool's gate closed;");
+        w.writeAll(" the pool's gate closed;") catch {};
         core.gatePool(.open);
         left = true;
     }
     if (core.fault.armed()) {
-        try w.writeAll(" the pool fault injector armed;");
+        w.writeAll(" the pool fault injector armed;") catch {};
         core.fault.disarm();
         left = true;
     }
     const leaked_lights = core.takeLeakedWarmSkipped(kept_lights);
     if (leaked_lights > 0) {
-        try w.print(" {d} warm-skipped load(s) open;", .{leaked_lights});
+        w.print(" {d} warm-skipped load(s) open;", .{leaked_lights}) catch {};
         left = true;
     }
     if (core.dry_makes) {
-        try w.writeAll(" core.dry_makes set;");
+        w.writeAll(" core.dry_makes set;") catch {};
         core.dry_makes = false;
         left = true;
     }
     if (core.takeLateUnallowed()) |late| {
-        try w.print(" {d} pipeline(s) compiled after the seal, the first {s} (a warm that misses it, or `allowLatePipelines`);", .{ late.count, late.first() });
+        w.print(" {d} pipeline(s) compiled after the seal, the first {s} (a warm that misses it, or `allowLatePipelines`);", .{ late.count, late.first() }) catch {};
         left = true;
     }
     return left;
@@ -310,6 +311,16 @@ pub var own_weights: bool = false;
 pub fn wrapMapped(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
     const t = core.wrapMapped(ptr, dtype, dims, payload, release) catch |e| {
         _ = fail("wrap_mapped", e);
+        return .{};
+    };
+    return core.handle(t);
+}
+
+/// Like `wrapMapped`, for pages already backed by another Metal buffer (`core.wrapMappedAliased`); a null handle, the
+/// reason latched, when it cannot be wrapped.
+pub fn wrapMappedAliased(ptr: [*]u8, dims: []const c_int, dtype: mlx.mlx_dtype, payload: ?*anyopaque, release: core.MappedRelease) A {
+    const t = core.wrapMappedAliased(ptr, dtype, dims, payload, release) catch |e| {
+        _ = fail("wrap_mapped_aliased", e);
         return .{};
     };
     return core.handle(t);
@@ -726,6 +737,7 @@ pub fn refusedBudget() @TypeOf(core.refused_budget) {
     return core.refused_budget;
 }
 pub const mappedTotal = core.mappedTotal;
+pub const aliasedMappedTotal = core.aliasedMappedTotal;
 pub const arenaTotal = core.arenaTotal;
 pub const touch = core.touch;
 pub const touchSync = core.touchSync;
@@ -2241,17 +2253,17 @@ test "a pipeline made after the seal fails the test that made it, by its name, u
     core.noteLate("sushi_k_first");
     core.noteLate("sushi_k_second");
     var w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(leftByTest(&w, holds, 0));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), " 2 pipeline(s) compiled after the seal, the first sushi_k_first ") != null);
     // Said ahead, with its reason: nothing is left.
     allowLatePipelines("this test makes a kernel of a new shape after the seal");
     core.noteLate("sushi_k_third");
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(!try leftByTest(&w, holds, 0));
+    try std.testing.expect(!leftByTest(&w, holds, 0));
     // The allowance ended with that test.
     core.noteLate("sushi_k_fourth");
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(leftByTest(&w, holds, 0));
     // A load that sealed with no warm makes its pipelines in its requests, while it lives; a load of the test
     // process's that did so before this test is set aside for it.
     const lights = core.warmSkippedLoads();
@@ -2261,15 +2273,15 @@ test "a pipeline made after the seal fails the test that made it, by its name, u
     warmSkipped();
     core.noteLate("sushi_k_fifth");
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(!try leftByTest(&w, holds, 2));
+    try std.testing.expect(!leftByTest(&w, holds, 2));
     warmSkippedEnd();
     core.noteLate("sushi_k_sixth");
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(!try leftByTest(&w, holds, 1));
+    try std.testing.expect(!leftByTest(&w, holds, 1));
     warmSkippedEnd();
     core.noteLate("sushi_k_seventh");
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(leftByTest(&w, holds, 0));
     core.late_names.clear();
 }
 
@@ -2290,19 +2302,102 @@ test "leftByTest catches and resets leaked warm-skipped loads and dry_makes, and
     // subsequent tests do not have the late-compile guard silently disarmed.
     warmSkipped();
     var w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(leftByTest(&w, holds, 0));
     try std.testing.expect(std.mem.indexOf(u8, w.buffered(), " 1 warm-skipped load(s) open;") != null);
     try std.testing.expectEqual(@as(usize, 0), warmSkippedLoads());
     core.noteLate("sushi_k_after_leaked_light");
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(leftByTest(&w, holds, 0));
 
     // Nit 2: core.dry_makes left set must be reported AND cleared by leftByTest.
     core.dry_makes = true;
     w = std.Io.Writer.fixed(&buf);
-    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(leftByTest(&w, holds, 0));
     try std.testing.expect(!core.dry_makes);
     core.late_names.clear();
+}
+
+test "leftByTest resets every leaked global flag even when the report buffer overflows" {
+    const holds_before = holds;
+    const active_before = active;
+    const depth_before = depth;
+    const sealed_before = core.sealed;
+    const own_before = own_weights;
+    const gate_before = core.poolGate();
+    const lights_before = core.warmSkippedLoads();
+    const dry_before = core.dry_makes;
+    defer {
+        holds = holds_before;
+        active = active_before;
+        depth = depth_before;
+        core.sealed = sealed_before;
+        own_weights = own_before;
+        core.gatePool(gate_before);
+        core.fault.disarm();
+        core.setWarmSkippedForTest(lights_before);
+        core.dry_makes = dry_before;
+        _ = core.takeLateUnallowed();
+        core.late_names.clear();
+    }
+
+    // Phase 1: holds > kept overflows a 16-byte buffer at the very first write; every later flag must still clear.
+    var tiny: [16]u8 = undefined;
+    holds = holds_before + 1;
+    depth = 1;
+    own_weights = true;
+    core.gatePool(.refuse);
+    core.fault.arm(1);
+    core.setWarmSkippedForTest(0);
+    warmSkipped();
+    core.dry_makes = true;
+    core.noteLate("sushi_k_overflow_1");
+    var w = std.Io.Writer.fixed(&tiny);
+    try std.testing.expect(leftByTest(&w, holds_before, 0));
+    try std.testing.expectEqual(@as(usize, 0), depth);
+    try std.testing.expect(!own_weights);
+    try std.testing.expectEqual(core.PoolGate.open, core.poolGate());
+    try std.testing.expect(!core.fault.armed());
+    try std.testing.expectEqual(@as(usize, 0), warmSkippedLoads());
+    try std.testing.expect(!core.dry_makes);
+    try std.testing.expect(core.takeLateUnallowed() == null);
+
+    // Phase 2: holds == 0 with active forward scope + sealed + dry_makes + late pipeline also overflows 16 bytes.
+    holds = 0;
+    active = true;
+    core.sealed = true;
+    core.dry_makes = true;
+    core.noteLate("sushi_k_overflow_2");
+    w = std.Io.Writer.fixed(&tiny);
+    try std.testing.expect(leftByTest(&w, 0, 0));
+    try std.testing.expect(!active);
+    try std.testing.expect(!core.sealed);
+    try std.testing.expect(!core.dry_makes);
+    try std.testing.expect(core.takeLateUnallowed() == null);
+}
+
+test "late_names copy and snapshot do not alias shared mutable storage across noteLate and clear" {
+    defer {
+        _ = core.takeLateUnallowed();
+        core.late_names.clear();
+    }
+    core.late_names.clear();
+    core.noteLate("sushi_k_snap_first");
+    const snap = core.late_names.snapshot();
+    var copied_buf: [64]u8 = undefined;
+    const copied = core.late_names.copy(&copied_buf);
+    var tiny_buf: [8]u8 = undefined;
+    const truncated = core.late_names.copy(&tiny_buf);
+
+    core.late_names.clear();
+    core.noteLate("sushi_k_overwritten_by_peer");
+
+    try std.testing.expectEqualStrings("sushi_k_snap_first\n", snap.slice());
+    try std.testing.expectEqualStrings("sushi_k_snap_first\n", copied);
+    try std.testing.expectEqualStrings("sushi_k_", truncated);
+
+    var fmt_buf: [64]u8 = undefined;
+    const formatted = try std.fmt.bufPrint(&fmt_buf, "{f}", .{snap});
+    try std.testing.expectEqualStrings("sushi_k_snap_first\n", formatted);
 }
 
 test "an engine reshape of a strided view is a view where MLX's is, with MLX's strides and bytes, and copies only where MLX copies" {
@@ -6115,7 +6210,7 @@ test "engine bf16 matmul on the NAX tiles: a weight's first product before the s
     const late = core.pipelines_late;
     core.late_names.clear();
     for ([_]c_int{ 129, 3500, 4096, 8192 }) |m| try Product.run(wt, m);
-    errdefer std.debug.print("engine bf16 NAX matmul: compiled after the seal:\n{s}", .{core.late_names.text()});
+    errdefer std.debug.print("engine bf16 NAX matmul: compiled after the seal:\n{f}", .{core.late_names.snapshot()});
     try t_std.expectEqual(late, core.pipelines_late);
 }
 
@@ -6152,7 +6247,7 @@ test "engine f16 matmul on the NAX tiles: a layout's first product before the se
     const late = core.pipelines_late;
     core.late_names.clear();
     for ([_][3]c_int{ .{ 4065, 4096, 8192 }, .{ 4096, 4096, 8192 }, .{ 300, 2048, 16384 }, .{ 5000, 128, 8192 }, .{ 129, 4096, 4096 } }) |p| try Product.run(p[0], p[1], p[2]);
-    errdefer std.debug.print("engine f16 NAX matmul: compiled after the seal:\n{s}", .{core.late_names.text()});
+    errdefer std.debug.print("engine f16 NAX matmul: compiled after the seal:\n{f}", .{core.late_names.snapshot()});
     try t_std.expectEqual(late, core.pipelines_late);
 }
 
@@ -6208,7 +6303,7 @@ test "engine f16 matmul on the NAX tiles: a dtype's first product before the sea
     const late = core.pipelines_late;
     core.late_names.clear();
     for ([_][4]c_int{ .{ 1, 4127, 4096, 1024 }, .{ 1, 4097, 2048, 3072 }, .{ 2, 300, 2049, 4096 }, .{ 4, 129, 4096, 8192 } }) |p| try Product.run(p[0], p[1], p[2], p[3], true);
-    errdefer std.debug.print("engine f16 NAX matmul: compiled after the seal:\n{s}", .{core.late_names.text()});
+    errdefer std.debug.print("engine f16 NAX matmul: compiled after the seal:\n{f}", .{core.late_names.snapshot()});
     try t_std.expectEqual(late, core.pipelines_late);
 }
 
@@ -6305,7 +6400,7 @@ test "engine kernels a request's lengths pick by size: an elementwise op's and a
     const late = core.pipelines_late;
     core.late_names.clear();
     for ([_]usize{ 300, 600, 2100, 4096, 8191 }) |rows| try Run.at(rows);
-    errdefer std.debug.print("engine kernels by size: compiled after the seal:\n{s}", .{core.late_names.text()});
+    errdefer std.debug.print("engine kernels by size: compiled after the seal:\n{f}", .{core.late_names.snapshot()});
     try t_std.expectEqual(late, core.pipelines_late);
 }
 

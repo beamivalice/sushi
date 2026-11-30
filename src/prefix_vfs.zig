@@ -1274,6 +1274,14 @@ pub const Vfs = struct {
         try use.file.writePositionalAll(self.io, &one, at);
     }
 
+    /// Test builds: clears every block's `verified` bit so subsequent reads verify block hashes as on a fresh open.
+    pub fn testClearVerified(self: *Vfs) void {
+        self.lock();
+        defer self.unlock();
+        var it = self.blocks.valueIterator();
+        while (it.next()) |b| b.verified = false;
+    }
+
     /// Releases `pinFile`'s pins. `checked[i]` says the reader matched extent i's bytes to its hash, so later reads
     /// skip the check, as `readBlock` does.
     pub fn unpinFile(self: *Vfs, allocator: Allocator, pf: PinnedFile, checked: []const bool) void {

@@ -221,14 +221,18 @@ The scheduler, the server and the arch tests still call GLM's and DeepSeek's ent
   at a time ([server-lifecycle](server-lifecycle.md#restore-units)); `DiskArm.whole` runs the three in the lookup.
   - The files stay pinned from the plan to the end, so what was planned is read whatever the tier commits
     between two steps, and the byte budget neither evicts nor cuts the entry while it is read (`DiskTier.restoring`,
-    in `gcToBudget` and `enforceBudget`). The entry is found again by id at the end:
-    one a cap change or an invalidation still took, or one poisoned meanwhile, does not install
-    (`DiskCacheNoCheckpoint`), and the lookup runs again past the SSD tier (`DiskArm.off`).
+    in `gcToBudget` and `enforceBudget`): any over-budget cap change or commit deferred by `restoring` sets
+    `DiskTier.budget_deferred`, and `HotPrefixCache.finishRestore` re-runs `enforceBudget` as soon as the restore ends
+    or cancels. The entry is found again by id at the end: one an invalidation still took, or one poisoned meanwhile,
+    does not install (`DiskCacheNoCheckpoint`), and the lookup runs again past the SSD tier (`DiskArm.off`).
+  - On a `points_hold_state` tier (Hy4-Flash, DeepSeek on Cooler), `restoreKvInto` validates config, range, and
+    `tokens.bin` (still poisoning on mismatch), resets `cache.entries`, sets `cache.step = limit` and
+    `chunks_loaded_last = 0`, and returns without reading the empty `c*.safetensors` stub chunks or opening a wide phase.
   - A restore that does not install leaves the state empty, as a whole one that fails does; one its request left
     (`error.Cancelled`) blames no entry.
   - Guards: `a restore from SSD reads the point's files straight into the request's state` (whole, stepped and
-    left, `hy4_points_test.zig`), `a turn restored from the SSD tier beside a decoding request`
-    (`cooler_held_requests_test.zig`).
+    left, `hy4_points_test.zig`), `a turn restored from the SSD tier beside a decoding request` (including mid-step
+    bit-rot poisoning and cold fallback, `cooler_held_requests_test.zig`).
 - **With both tiers on, a flushed ringed entry keeps only its newest two ring checkpoints in RAM**
   (`RING_CHECKPOINT_RAM_KEEP`, `releaseRingCpsToDisk` at the end of every `flushPendingDisk`): each older one the SSD
   tier holds a ring file for (`DiskTier.ringPointsHeld`: an unpoisoned entry whose tokens agree through the point) leaves
@@ -584,7 +588,11 @@ that sets `holds_off_grid_points` (Qwen) keeps its off-grid points (a prompt end
   serves at once. It moves with nothing at run time: not the writer's permit, not a staged write, not admission.
   Past it held points are written, never dropped: a spare first, then the oldest.
 - **A commit holds at most one point past the cap** (`DiskTier.held_slack`), until the commit is in the index and
-  the cap is fitted (`settleHeld`); a point that would pass both is written as a file (`holdPoint`). The static
+  the cap is fitted (`settleHeld`); a point that would pass both is written as a file (`holdPoint`). Before holding
+  new points, `persistSsmCheckpoints` prunes orphan and superseded extended held points (skipping lower off-grid points
+  superseded within the same commit) and flushes other already-installed entries' oldest spares then oldest non-spares
+  when room is still needed (sparing any point protected by `restoringPos` across prune, hold, and `fitHeld`), so
+  multi-point commits stay in RAM without exceeding the bill. The static
   ledger's host line is the cap and that point (`bills.heldPointsBill`,
   [engine-memory-admission](engine-memory-admission.md)), so the held bytes never pass what the load billed. Guard:
   `DiskTier held points: a commit holds no more than the cap and its one point of headroom`.
@@ -824,7 +832,8 @@ frees its state, and `DiskTier.settleCheckpoints` releases every checkpoint but 
 <a id="disk-budget"></a>
 - **The byte budget is measured in bytes on the volume, by one reading** (`DiskTier.budgetBytes`, read by
   `gcToBudget`, `enforceBudget` and `refreshDiskBudget`): what the tier's live files hold in the layer
-  (`Vfs.liveBytesBeyondEmpty`) plus what the writer has staged, and never more than the files' own sizes. The files'
+  (`Vfs.liveBytesBeyondEmpty`) plus what the writer has staged, and never more than the on-disk files' own sizes
+  (`total_bytes` minus RAM-held points; `cutBytes` excludes RAM-held points likewise so a sole survivor cuts cleanly). The files'
   sizes (`total_bytes`) count a block two records share once per record, so a fork was billed twice and a tier of
   forks evicted at half its budget. Free space is credited with `diskBytes`, which still counts a deleted file's
   pages until they are punched.

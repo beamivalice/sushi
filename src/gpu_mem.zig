@@ -73,13 +73,16 @@ fn engineInUse() usize {
     return engineHeld().total();
 }
 
-/// The engine's own count of what it holds, by kind: its pool's buffers in use, the mappings it wraps, the arena; and
-/// the pool's free buffers, which Metal holds too.
+/// The engine's own count of what it holds, by kind: its pool's buffers in use, the mappings it wraps, the arena;
+/// the pool's free buffers, which Metal holds too; and `aliased`, the `MTLBuffer.allocatedSize()` of live
+/// `wrapMappedAliased` buffers over already-counted backing pages (excluded from `mapped` and `total()`, tracked
+/// separately so `MTLDevice.currentAllocatedSize` deltas can subtract Metal's double-count).
 pub const EngineHeld = struct {
     pool: u64,
     mapped: u64,
     arena: u64,
     free: u64 = 0,
+    aliased: u64 = 0,
 
     pub fn total(h: EngineHeld) u64 {
         return h.pool + h.mapped + h.arena;
@@ -99,7 +102,13 @@ pub fn metalAllocated() struct { metal: u64, mlx: u64 } {
 
 pub fn engineHeld() EngineHeld {
     if (host_tier) return liveRead();
-    return .{ .pool = mlx.engine.poolTotal() -| mlx.engine.poolFree(), .mapped = mlx.engine.mappedTotal(), .arena = mlx.engine.arenaTotal(), .free = mlx.engine.poolFree() };
+    return .{
+        .pool = mlx.engine.poolTotal() -| mlx.engine.poolFree(),
+        .mapped = mlx.engine.mappedTotal(),
+        .arena = mlx.engine.arenaTotal(),
+        .free = mlx.engine.poolFree(),
+        .aliased = mlx.engine.aliasedMappedTotal(),
+    };
 }
 
 /// Read once on the main thread in `resolveMlxCadence`: the limit is static per device, and a

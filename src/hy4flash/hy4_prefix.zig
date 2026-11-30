@@ -294,7 +294,7 @@ pub fn requestHeldBytes(r: *const hy4_model.Request) u64 {
     const layers: usize = if (r.model) |m| m.config.layers else @import("hy4_config.zig").max_layers;
     var held: Held = .{ .gpa = gpa };
     defer held.deinit();
-    held.addRequest(r, layers) catch |err| std.log.err("[hy4-prefix] the request's held bytes are short: {s}", .{@errorName(err)});
+    held.addRequest(r, layers) catch |err| log.err("[hy4-prefix] the request's held bytes are short: {s}\n", .{@errorName(err)});
     return held.bytes;
 }
 
@@ -315,7 +315,7 @@ pub fn pointsHeldBytes(m: State) !u64 {
 pub fn heldBytes(m: State, hc: ?*pc.HotPrefixCache) u64 {
     var held: Held = .{ .gpa = m.gpa };
     defer held.deinit();
-    heldBytesInto(&held, m, hc) catch |err| std.log.err("[hy4-prefix] the model's held bytes are short: {s}", .{@errorName(err)});
+    heldBytesInto(&held, m, hc) catch |err| log.err("[hy4-prefix] the model's held bytes are short: {s}\n", .{@errorName(err)});
     return held.bytes;
 }
 
@@ -763,7 +763,7 @@ pub fn restore(m: State, cp: *const ssm_cache.SSMCheckpoint, ids: []const u32) !
     }
     try m.restorePoint(points, cp.pos, ids);
     // The restored state's own point, which a next turn that repeats this prompt rolls back to.
-    if (m.keepsRecord()) m.keepLivePoint() catch |err| std.log.warn("[hy4-prefix] live point at {d} not kept: {s}", .{ cp.pos, @errorName(err) });
+    if (m.keepsRecord()) m.keepLivePoint() catch |err| log.warn("[hy4-prefix] live point at {d} not kept: {s}\n", .{ cp.pos, @errorName(err) });
 }
 
 /// Installs the deepest point of `e` at or below `restore_cap`; the position it stands at, 0 when none serves.
@@ -854,7 +854,7 @@ fn planDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCac
 fn installDisk(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, job: *kv_disk_cache.DiskTier.PointJob, into: *const Into, ids: []const u32) !void {
     try d.endPoint(job, target_cache, m.s);
     try m.restoreEnd(job.pos, ids, into.rows[0..m.config.layers]);
-    if (m.keepsRecord()) m.keepLivePoint() catch |err| std.log.warn("[hy4-prefix] live point at {d} not kept: {s}", .{ job.pos, @errorName(err) });
+    if (m.keepsRecord()) m.keepLivePoint() catch |err| log.warn("[hy4-prefix] live point at {d} not kept: {s}\n", .{ job.pos, @errorName(err) });
 }
 
 /// The point at `pos` of the tier's entry `idx` read whole into the request's state, which then stands at it.
@@ -870,7 +870,7 @@ pub fn restoreDiskInto(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trun
 /// file is unreadable dies. A request that left its restore (`error.Cancelled`) blames no entry.
 fn restoreFailed(d: *kv_disk_cache.DiskTier, m: State, target_cache: *trunk.KVCache, entry_id: u64, err: anyerror, refusals: u64, had: bool) void {
     if (err != error.Cancelled) {
-        std.log.warn("  [disk-cache] Hy4 restore failed: {s}; RAM or cold path", .{@errorName(err)});
+        log.warn("  [disk-cache] Hy4 restore failed: {s}; RAM or cold path\n", .{@errorName(err)});
         for (d.entries.items, 0..) |*e, idx| if (e.id == entry_id) {
             pc.HotPrefixCache.poisonUnreadable(d, idx, err, refusals);
             break;
