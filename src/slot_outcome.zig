@@ -17,6 +17,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const degenerate = @import("degenerate.zig");
 const testing = std.testing;
 const scheduler_mod = @import("scheduler.zig");
+const token_sink = @import("scheduler/token_sink.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
 const commitSlotIfApplicable = scheduler_mod.commitSlotIfApplicable;
@@ -38,53 +39,11 @@ const specTickMode = sched_policy.specTickMode;
 /// output cap, and clients such as pi treat "length" as context-overflow recovery
 /// and compact unnecessarily. The server separately suppresses tool-call parsing
 /// for this cause, so a cut fragment cannot be promoted to a completed call.
-pub fn loopStopReason(generated_ids: []const u32) ?[]const u8 {
-    const d = loopStopDecision(generated_ids) orelse return null;
-    return d.finish_reason;
-}
-
-/// What a loop cut tells the rest of the server. `finish_reason` is the wire
-/// value (always "stop" — see above); `finish_details` is the sibling
-/// signal that names the CAUSE, and `trim_start` is where the client's copy
-/// of the answer should end.
-pub const LoopStop = struct {
-    finish_reason: []const u8 = "stop",
-    /// The `finish_details.type` value. One string for all three tiers: a
-    /// client's decision ("this turn is unusable, don't feed it back") is the
-    /// same whichever tier convicted, and the tier is in the log.
-    finish_details: []const u8 = "repetition_loop",
-    tier: degenerate.DegenerateTail.Tier,
-    trim_start: usize,
-};
-
-/// Pure decision + trim point. The three tiers live in degenerate.zig
-/// (`degenerateTail`); this is where their verdict becomes server behaviour.
-pub fn loopStopDecision(generated_ids: []const u32) ?LoopStop {
-    return loopStopOf(degenerate.degenerateTail(generated_ids));
-}
-
-/// `loopStopDecision` over `generated_ids[start..]` for the decode loop, which asks after every tick of a list that
-/// only grows: `guard` carries what the earlier ticks counted.
-pub fn loopStopDecisionTracked(guard: *degenerate.TailGuard, generated_ids: []const u32, start: usize) ?LoopStop {
-    return loopStopOf(guard.degenerateTail(generated_ids, start));
-}
-
-fn loopStopOf(tail: ?degenerate.DegenerateTail) ?LoopStop {
-    const d = tail orelse return null;
-    return .{ .tier = d.tier, .trim_start = d.start };
-}
-
-var loop_trim_env: ?bool = null;
-/// `SUSHI_LOOP_TRIM=0` keeps the whole degenerate tail in the response —
-/// the A/B arm, and the escape hatch for anyone who needs to see exactly what
-/// the model emitted. The cut itself is unaffected either way.
-pub fn loopTrimEnabled() bool {
-    if (loop_trim_env) |v| return v;
-    const raw = std.c.getenv("SUSHI_LOOP_TRIM");
-    const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    loop_trim_env = enabled;
-    return enabled;
-}
+pub const loopStopReason = token_sink.loopStopReason;
+pub const LoopStop = token_sink.LoopStop;
+pub const loopStopDecision = token_sink.loopStopDecision;
+pub const loopStopDecisionTracked = token_sink.loopStopDecisionTracked;
+pub const loopTrimEnabled = token_sink.loopTrimEnabled;
 
 /// The terminator a finishing slot publishes, and the only caller of `Slot.markFinished`.
 /// `latched` is a peek (`mlx.peekErrorName`): a decode forward that failed can still hand
@@ -386,9 +345,7 @@ pub fn finishSpec(slot: anytype, g: anytype) void {
 }
 
 fn endTurnAtCapForTest(slot: *Slot, reason: []const u8) []const u8 {
-    if (!slot.end_turn_at_cap_for_test or !std.mem.eql(u8, reason, "length") or slot.eos_token_ids.len == 0) return reason;
-    if (slot.legacy_gen) |*g| _ = g.rowStop(slot.eos_token_ids[0]);
-    return "stop";
+    return token_sink.resolveCapReason(slot.end_turn_at_cap_for_test, slot.eos_token_ids, if (slot.legacy_gen) |*g| g else null, reason);
 }
 
 /// A slot that errored in a tick never reaches `finishSlot`; the cleanup drain keeps its speculation here, before the

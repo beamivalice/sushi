@@ -667,7 +667,7 @@ fn runCli(init: std.process.Init) !void {
             }
         } else if (std.mem.eql(u8, args[i], "--gpu-warm-secs") and flag_value.follows(args, i)) {
             i += 1;
-            scheduler_mod.gpu_warm_secs = std.fmt.parseInt(u32, args[i], 10) catch {
+            scheduler_mod.control_plane.gpu_warm_secs = std.fmt.parseInt(u32, args[i], 10) catch {
                 log.err("--gpu-warm-secs: expected a whole number of seconds, got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };

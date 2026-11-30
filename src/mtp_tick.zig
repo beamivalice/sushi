@@ -36,11 +36,11 @@ const Slot = scheduler_mod.Slot;
 const SpecTickMode = sched_policy.SpecTickMode;
 const batchedTickRows = scheduler_mod.batchedTickRows;
 const capMtpRoundToThinkBound = scheduler_mod.capMtpRoundToThinkBound;
-const finishSlot = slot_outcome.finishSlot;
+const checkDispatchStop = scheduler_mod.checkDispatchStop;
 const loopGuardTick = scheduler_mod.loopGuardTick;
 const loopRecoveryAction = scheduler_mod.loopRecoveryAction;
 const loopStopReason = slot_outcome.loopStopReason;
-const publishSpeculativeBlock = scheduler_mod.publishSpeculativeBlock;
+const publishSpeculativeResult = scheduler_mod.publishSpeculativeResult;
 const runBatchedDecodeTick = scheduler_mod.runBatchedDecodeTick;
 const decodeTickRows = scheduler_mod.decodeTickRows;
 const runSingleDecodeTick = scheduler_mod.runSingleDecodeTick;
@@ -533,11 +533,7 @@ fn plannerTickRows(sch: *Scheduler, active: []*Slot) anyerror!bool {
     for (active) |slot| {
         const gen = &slot.legacy_gen.?;
         if (try loopGuardTick(sch, slot, gen)) continue;
-        if (try gen.checkDispatchStop()) {
-            slot.stop_path = "batch";
-            finishSlot(sch, slot, gen.finish_reason);
-            continue;
-        }
+        if (try checkDispatchStop(sch, slot, gen)) continue;
         live[count] = slot;
         count += 1;
     }
@@ -836,12 +832,8 @@ fn mtpFinishPublish(sch: *Scheduler, slot: *Slot, gen: *Generator, st: *mtp_roun
 }
 
 fn publishMtpResult(sch: *Scheduler, slot: *Slot, gen: *Generator, result: ?Generator.DrafterStepResult) void {
-    const r = result orelse {
-        finishSlot(sch, slot, gen.finish_reason);
-        return;
-    };
-    defer slot.allocator.free(r.tokens);
-    publishSpeculativeBlock(sch, slot, gen, r.tokens);
+    defer if (result) |r| slot.allocator.free(r.tokens);
+    publishSpeculativeResult(sch, slot, gen, result);
 }
 
 test "loopStopReason: a VARIED-phrasing restatement loop is cut at the near-repeat tier" {

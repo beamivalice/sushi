@@ -32,7 +32,9 @@ test {
     _ = @import("row_store.zig");
     _ = @import("sampler.zig");
     _ = @import("scheduler.zig");
+    _ = @import("scheduler/control_plane.zig");
     _ = @import("scheduler/services.zig");
+    _ = @import("scheduler/token_sink.zig");
     _ = @import("slot_admission.zig");
     _ = @import("slot_outcome.zig");
     _ = @import("ssm_cache.zig");
