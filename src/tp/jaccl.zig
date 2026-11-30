@@ -814,6 +814,9 @@ pub const MeshGroup = struct {
     scatter_send_buffers: [][]SharedBuffer,
     /// `[wire]` each `PIPELINE * MAX_BUFFER_SIZE`.
     staging_mem: [][]u8,
+    /// Per-wire 2-slot send rotation for `allReduceTwoRankSingleChunk` so local SEND completion overlaps with next op.
+    two_rank_send_slot: [RING_MAX_CONNS]usize = @splat(0),
+    two_rank_slot_busy: [RING_MAX_CONNS][PIPELINE]bool = @splat(@splat(false)),
 
     pub fn init(allocator: std.mem.Allocator, rank: usize, matrix: *const DeviceMatrix, coord_addr: []const u8, ordered_rs: bool) !MeshGroup {
         if (!matrix.isValidMesh()) return error.JacclInvalidMesh;
@@ -970,6 +973,7 @@ pub const MeshGroup = struct {
     }
 
     pub fn deinit(self: *MeshGroup) void {
+        for (0..self.n_wires) |w| self.drainWireSends(w) catch {};
         for (self.staging_mem) |sm| self.allocator.free(sm);
         self.allocator.free(self.staging_mem);
         for (self.scatter_send_buffers) |wire| {
@@ -1030,6 +1034,16 @@ pub const MeshGroup = struct {
             if (self.conns[w][p].pending_sends > 0) return true;
         }
         return false;
+    }
+
+    fn drainWireSends(self: *MeshGroup, w: usize) !void {
+        while (self.anyPendingSends(w)) {
+            var done: [PIPELINE]usize = @splat(0);
+            try self.pollAll(w, &done);
+            for (0..PIPELINE) |i| {
+                if (done[i] > 0) self.two_rank_slot_busy[w][i] = false;
+            }
+        }
     }
 
     pub fn allSum(self: *MeshGroup, comptime dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
@@ -1103,35 +1117,49 @@ pub const MeshGroup = struct {
         if (count == 0) return;
         const elem_b = dt.elemBytes();
         const byte_len = count * elem_b;
-        const xfer_bytes = @max(FRAME_SIZE, std.mem.alignForward(usize, byte_len, FRAME_SIZE));
+        const xfer_bytes = std.mem.alignForward(usize, byte_len, 64);
         const peer: usize = 1 - self.rank;
         const conn = &self.conns[w][peer];
 
+        const b = self.two_rank_send_slot[w];
+        while (self.two_rank_slot_busy[w][b]) {
+            var done: [PIPELINE]usize = @splat(0);
+            _ = try conn.pollEvents(&done);
+            for (0..PIPELINE) |i| {
+                if (done[i] > 0) self.two_rank_slot_busy[w][i] = false;
+            }
+        }
+
         try conn.postRecvBytes(0, xfer_bytes);
-        const send_buf = self.sendBuf(w, 0);
+        const send_buf = self.sendBuf(w, b);
         @memcpy(send_buf.data[0..byte_len], in_ptr[0..byte_len]);
-        try conn.postSendBytes(send_buf, xfer_bytes, (SEND_WR << 16) | 0);
+        try conn.postSendBytes(send_buf, xfer_bytes, (SEND_WR << 16) | (@as(u64, b) << 8) | peer);
+        self.two_rank_slot_busy[w][b] = true;
+        self.two_rank_send_slot[w] = (b + 1) % PIPELINE;
 
         var arrived = false;
-        while (!arrived or conn.pending_sends > 0) {
-            _ = try conn.pollEvents(null);
-            if (!arrived) {
-                if (conn.popArrived()) |arr| {
-                    arrived = true;
-                    const recv_slice = conn.recv_pool[arr.slot].data[0..byte_len];
-                    const send_slice = send_buf.data[0..byte_len];
-                    const dst_slice = out_ptr[0..byte_len];
-                    if (self.rank == 0) {
-                        reduceAddTwoSlice(dt, send_slice, recv_slice, dst_slice);
-                    } else {
-                        reduceAddTwoSlice(dt, recv_slice, send_slice, dst_slice);
-                    }
+        while (!arrived) {
+            var done: [PIPELINE]usize = @splat(0);
+            _ = try conn.pollEvents(&done);
+            for (0..PIPELINE) |i| {
+                if (done[i] > 0) self.two_rank_slot_busy[w][i] = false;
+            }
+            if (conn.popArrived()) |arr| {
+                arrived = true;
+                const recv_slice = conn.recv_pool[arr.slot].data[0..byte_len];
+                const send_slice = send_buf.data[0..byte_len];
+                const dst_slice = out_ptr[0..byte_len];
+                if (self.rank == 0) {
+                    reduceAddTwoSlice(dt, send_slice, recv_slice, dst_slice);
+                } else {
+                    reduceAddTwoSlice(dt, recv_slice, send_slice, dst_slice);
                 }
             }
         }
     }
 
     fn allReduceDirect(self: *MeshGroup, comptime dt: DType, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
+        try self.drainWireSends(w);
         const elem_b = dt.elemBytes();
         const chunk_bytes = (bufferSizeFromMessage(count * elem_b).bytes / elem_b) * elem_b;
         const n_per_chunk = chunk_bytes / elem_b;
@@ -1498,6 +1526,7 @@ pub const MeshGroup = struct {
     }
 
     fn allGatherWire(self: *MeshGroup, w: usize, in_ptr: [*]const u8, out_ptr: [*]u8, n_bytes: usize, stride: usize) !void {
+        try self.drainWireSends(w);
         const our_data = out_ptr + self.rank * stride;
         if (in_ptr != our_data) {
             @memcpy(our_data[0..n_bytes], in_ptr[0..n_bytes]);
@@ -1591,6 +1620,7 @@ pub const MeshGroup = struct {
 
     pub fn sendTo(self: *MeshGroup, in_ptr: [*]const u8, n_bytes: usize, dst: usize) !void {
         if (n_bytes == 0 or dst == self.rank) return;
+        try self.drainWireSends(0);
         const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
         const total_chunks = (n_bytes + n_chunk - 1) / n_chunk;
         const acks_expected: usize = if (total_chunks > 1) (total_chunks - 1) / PIPELINE else 0;
@@ -1630,6 +1660,7 @@ pub const MeshGroup = struct {
 
     pub fn recvFrom(self: *MeshGroup, out_ptr: [*]u8, n_bytes: usize, src: usize) !void {
         if (n_bytes == 0 or src == self.rank) return;
+        try self.drainWireSends(0);
         const n_chunk = bufferSizeFromMessage(n_bytes).bytes;
         const total_chunks = (n_bytes + n_chunk - 1) / n_chunk;
         var posted_recvs: usize = 0;

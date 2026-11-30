@@ -1815,7 +1815,7 @@ fn gatedFold(s: mlx.mlx_stream, x: mlx.mlx_array, rb: *const Ragged, inds: mlx.m
 /// otherwise re-derives its slice of the input and of the SwiGLU mid, which the two extra dispatches cost less than.
 fn preparedOn(rb: *const Ragged) bool {
     if (prepared_force) |v| return v;
-    return rb.hidden == 5120 and rb.inter == 2304;
+    return rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0;
 }
 
 /// `preparedOn` for standalone `moeDecodeClamped`: also enables prepared + expert-grouped decode for multi-row
@@ -1823,7 +1823,7 @@ fn preparedOn(rb: *const Ragged) bool {
 /// deduplication across concurrent/speculative rows cut routed expert memory traffic.
 fn preparedOnRows(rb: *const Ragged, rows: c_int) bool {
     if (prepared_force) |v| return v;
-    if (rb.hidden == 5120 and rb.inter == 2304) return true;
+    if (rb.hidden == 5120 and rb.inter >= 512 and @rem(rb.inter, 128) == 0) return true;
     return rows >= 2 and rb.hidden >= 1536 and rb.inter >= 1536 and @rem(rb.hidden, 128) == 0 and @rem(rb.inter, 128) == 0;
 }
 
