@@ -509,10 +509,12 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
                 return error.SkipZigTest;
             };
             const bill = l.snapshot().modelBill();
-            // A cap that holds both bills many times over, and a budget that is the room beside the first.
+            // A cap that holds both bills and `first`'s seal floor: under the D90 amendment `first` can cede above its
+            // seal floor, so an explicit cap holding `first.floor + bill` does NOT evict `first`.
             const cap: u64 = 8 << 30;
-            if (!(bill * 4 < cap and l.budget() > cap)) {
-                std.debug.print("a sealed Cooler tiny bills {d} MB under a budget of {d} MB\n", .{ bill >> 20, l.budget() >> 20 });
+            const floor = l.floorBytes();
+            if (!(bill * 4 < cap and floor + bill < cap and l.budget() > cap)) {
+                std.debug.print("a sealed Cooler tiny bills {d} MB (floor {d} MB) under a budget of {d} MB\n", .{ bill >> 20, floor >> 20, l.budget() >> 20 });
                 _ = first.close();
                 return error.TestUnexpectedResult;
             }
@@ -531,6 +533,11 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
             try testing.expect(reg.tryBeginLoadLocked(second));
             reg.reserveLoadLocked(second, bill);
             var victims: [2]*registry_mod.LoadedModel = undefined;
+            // 1. Donor `first` can cede above its floor so `floor + bill <= cap`: 0 evictions.
+            try testing.expectEqual(@as(?usize, 0), reg.planEvictionsLocked(second.id, &victims));
+            // 2. When `second`'s estimate fits beside `bill` (`bill + est == cap`) but exceeds `cap` beside `first`'s
+            //    non-cedable seal floor (`floor + est > cap`), the explicit cap MUST evict `first`.
+            reg.reserveLoadLocked(second, cap - bill);
             const n = reg.planEvictionsLocked(second.id, &victims);
             reg.mutex.unlock(io);
             // What the eviction does to the first: its unload, then the entry's bookkeeping.
@@ -539,7 +546,7 @@ test "cooler contract: a Cooler load beside a sealed one that the load cannot fi
             reg.mutex.lockUncancelable(io);
             if (n) |count| for (victims[0..count]) |v| reg.finalizeEvictionLocked(v);
             reg.mutex.unlock(io);
-            errdefer std.debug.print("the registry planned {any} victims beside a sealed Cooler load under a cap of {d} MB (its bill {d} MB)\n", .{ n, cap >> 20, bill >> 20 });
+            errdefer std.debug.print("the registry planned {any} victims beside a sealed Cooler load under a cap of {d} MB (its bill {d} MB, floor {d} MB)\n", .{ n, cap >> 20, bill >> 20, floor >> 20 });
             try testing.expectEqual(@as(?usize, 1), n);
             try testing.expectEqualStrings("first", victims[0].id);
             var next: Load = undefined;

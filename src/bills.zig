@@ -909,16 +909,25 @@ pub const FitReadings = struct {
     }
 
     pub fn nowFor(static_bill: bool) FitReadings {
-        // The lent decoder pools are in use for a load (`promisedActive`), and not the free RAM their pages show as; nor
-        // is what the loads on the ledger hold of their budgets unallocated (D90).
-        const held = gpu_mem.lentBytes() +| ledger_mod.unseenBeside(null);
-        const active: u64 = promisedActive(gpu_mem.activeBytes(), null);
+        return nowForWithCedable(static_bill, 0);
+    }
+
+    /// Readings projected when ready ledger donors can cede `cedable` bytes above their seal floors (D90 amendment).
+    /// Idle room (`<= unseen`) reduces `unseen`; any excess (`cedable -| unseen`) corresponds to donor parked pages
+    /// flushed by D86 (`releaseParked`) back to Metal/OS free RAM.
+    pub fn nowForWithCedable(static_bill: bool, cedable: u64) FitReadings {
+        const unseen = ledger_mod.unseenBeside(null);
+        const parked_reclaim = cedable -| unseen;
+        const held = gpu_mem.lentBytes() +| (unseen -| cedable);
+        const active: u64 = promisedActive(gpu_mem.activeBytes(), null) -| cedable;
+        const os_free = metrics.getAvailableMemBytes();
+        const proc_raw = metrics.getProcAvailableMemBytes();
         return .{
             .ceiling = if (static_bill) ceilingNowStatic() else ceilingNow(),
             .active = active,
             .cache = gpu_mem.cacheBytes(),
-            .free = metrics.getAvailableMemBytes() -| held,
-            .proc_free = metrics.getProcAvailableMemBytes() -| held,
+            .free = (os_free +| parked_reclaim) -| held,
+            .proc_free = if (proc_raw > 0) (proc_raw +| parked_reclaim) -| held else 0,
         };
     }
 
@@ -1670,8 +1679,19 @@ pub fn ledgerTermsAt(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: 
 /// at the chunk the load fixed, else the widest it may fix (`staticChunkMax`), and at the load's KV width (D103). Every
 /// pre-load estimate of such an arch returns from this one price: its forwards run in the arena its ledger sizes with
 /// the chunk, which narrows the chunk or refuses the load by name where none fits. Null for an arch off the ledger.
-fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64) ?u64 {
+pub fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64) ?u64 {
     return (ledgerTermsAt(config, defaultKvBits(config), chunkBeforeLoad(config)) orelse return null).at(reach);
+}
+
+/// Budget an unbudgeted ledger load desires when opening beside ready ledger donors:
+/// held bytes + ledger margin/arena floor + held restore points + `max(1, max_concurrent)` requests at its window
+/// (or pinned context when fixed).
+pub fn ledgerDesiredBudget(config: *const model_mod.ModelConfig, held_bytes: u64) u64 {
+    const fixed = expertStreamingPinnedContext(config);
+    const ctx_tokens: u64 = if (fixed > 0) fixed else ledgerWindow(config);
+    const per_req = ledgerRequestBeforeLoad(config, ctx_tokens) orelse 0;
+    return held_bytes +| ledgerBesideLoadBytes(config) +| heldPointsBill(config) +|
+        @as(u64, @max(1, config.max_concurrent)) *| per_req;
 }
 
 fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {

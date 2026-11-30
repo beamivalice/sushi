@@ -198,19 +198,23 @@ pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     }
     if (ctx.source == .auto) config.pinned_context = ctx.tokens;
     l.context.store(fits, .release);
+    const window = bills.ledgerWindow(config);
+    // `bill.sum()` already includes `bill.host = bills.heldPointsBill(config)`.
+    const floor = @min(l.budget(), bill.sum() +| @as(u64, @max(1, config.max_concurrent)) *| terms.at(ctx.tokens));
+    l.sealFloor(bill.sum(), ctx.tokens, window, floor);
     l.holdWhole(gpu_mem.activeBytes() -| b.active);
-    if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < bills.ledgerWindow(config)) {
+    if (ctx.source == .auto and config.expert_memory_budget_tenths > 0 and config.expert_resident and ctx.tokens < window) {
         var tbuf: [16]u8 = undefined;
         log.info("[ledger] kept all routed experts resident inside --memory-budget-gb {s} GiB by trading down context from {d} default to {d} tokens\n", .{
             bills.formatTenthsGb(&tbuf, config.expert_memory_budget_tenths),
-            bills.ledgerWindow(config),
+            window,
             ctx.tokens,
         });
     }
-    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB (BILL_MARGIN_BYTES); budget {d} MB; context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
+    log.info("[ledger] model bill {d} MB: weights {d} MB, slots {d} MB, static {d} MB, pipelines {d} MB, arena {d} MB, host {d} MB, margin {d} MB (BILL_MARGIN_BYTES); budget {d} MB (floor {d} MB, cedable {d} MB); context {d} tokens ({t}) at {d} B a token beside {d} MB fixed and {d} MB of restore points a request, chunk {d}; Metal holds {d} MB for the process, its footprint is {d} MB\n", .{
         bill.sum() / mb,  bill.weights / mb, bill.slots / mb, bill.static / mb, bill.pipelines / mb,         bill.arena / mb,                     bill.host / mb,
-        bill.margin / mb, l.budget() / mb,   ctx.tokens,      ctx.source,       terms.per_token,             terms.fixed / mb,                    terms.points / mb,
-        config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
+        bill.margin / mb, l.budget() / mb,   floor / mb,      l.cedableNow() / mb, ctx.tokens,               ctx.source,                          terms.per_token,
+        terms.fixed / mb, terms.points / mb, config.static_prefill_chunk, gpu_mem.metalAllocated().metal / mb, metrics.getAppMemFootprintMb(),
     });
 }
 
@@ -373,6 +377,58 @@ pub fn postReleaseRefusal(after: ledger.Snapshot, need: u64) ?[]const u8 {
     if (after.committed +| need <= after.budget) return null;
     if (after.of(.state) > 0 and (after.committed -| after.freeable(.running)) +| need <= after.budget) return must_wait;
     return too_big;
+}
+
+/// Pure core of donor ceding with parked-state flush (D90 amendment): if `l.cedableNow() < want` while
+/// `l.cedableAfterParked() > l.cedableNow()`, invokes `flush_fn(flush_ctx, flush_bytes)` first (releasing parked
+/// state above the seal floor via D86), then atomically calls `l.cede(want)`. Returns exact bytes ceded.
+pub fn cedeFromDonorWith(
+    l: *ledger.Ledger,
+    want: u64,
+    flush_ctx: anytype,
+    comptime flush_fn: fn (@TypeOf(flush_ctx), u64) void,
+) u64 {
+    if (want == 0) return 0;
+    const now = l.cedableNow();
+    if (now < want) {
+        const after = l.cedableAfterParked();
+        if (after > now) {
+            flush_fn(flush_ctx, @min(want - now, after - now));
+        }
+    }
+    return l.cede(want);
+}
+
+/// Flushes `donor`'s parked state above its seal floor (D86) if needed, then atomically cedes up to `want` bytes
+/// from `donor`'s static ledger. Inference thread only (switches engine turn to `donor` while releasing parked state).
+/// Returns the exact bytes ceded (`0` when `donor` has no static ledger or no cedable room).
+pub fn cedeFromDonor(donor: *model_registry.LoadedModel, want: u64, protect_ids: []const u64) u64 {
+    if (want == 0) return 0;
+    const config = donor.config orelse return 0;
+    const l = config.static_ledger orelse return 0;
+    if (donor.handle != null or donor.prefix_cache != null) syncParked(donor);
+    const Ctx = struct { donor: *model_registry.LoadedModel, protect_ids: []const u64 };
+    const given = cedeFromDonorWith(l, want, Ctx{ .donor = donor, .protect_ids = protect_ids }, struct {
+        fn flush(ctx: Ctx, bytes: u64) void {
+            const turn = @import("arch/handle.zig").turnFor(ctx.donor.handle, ctx.donor.config);
+            defer turn.end();
+            releaseParked(ctx.donor, .{
+                .bytes = bytes,
+                .protect_ids = ctx.protect_ids,
+            });
+            syncParked(ctx.donor);
+        }
+    }.flush);
+    if (given > 0) {
+        log.info("[ledger] donor {s} ceded {d} MB (budget now {d} MB, floor {d} MB, context {d} tokens)\n", .{
+            donor.id,
+            given / mb,
+            l.budget() / mb,
+            l.floorBytes() / mb,
+            l.context.load(.acquire),
+        });
+    }
+    return given;
 }
 
 /// Synchronizes the ledger's `.parked` line after an out-of-band prefix-cache eviction/spill (e.g. `spillIdleEntries`).
@@ -627,4 +683,63 @@ test "static bill: pipelinesRemainder excludes aliased Metal buffer delta across
         0,
         aliased_layer,
     ));
+}
+
+test "cedeFromDonorWith: flushes parked state above seal floor before atomic cede and skips flush when idle suffices" {
+    const base_unseen = ledger.unseenBeside(null);
+
+    var l: ledger.Ledger = .{};
+    defer l.letGo();
+    const terms: ledger.RequestTerms = .{ .per_token = 10, .fixed = 1_000 };
+    l.terms = terms;
+    // Budget 120_000: model bill 49_300, max_concurrent 2 * terms.at(500) (6_000) = 12_000 -> floor 61_300.
+    l.setBudget(120_000);
+    try l.reserve(.weights, 49_300, null);
+    l.context.store(ledger.contextFor(120_000 - 49_300, terms, 500), .release);
+    l.sealFloor(49_300, 500, 500, 61_300);
+    l.holdWhole(49_300);
+
+    // Park 25_000 bytes (total = 74_300 > floor 61_300): cedableNow = 45_700, cedableAfterParked = 58_700.
+    try l.reserve(.parked, 25_000, null);
+    l.publish();
+    try testing.expectEqual(@as(u64, 45_700), l.cedableNow());
+    try testing.expectEqual(@as(u64, 58_700), l.cedableAfterParked());
+
+    const Probe = struct {
+        l: *ledger.Ledger,
+        flushes: u32 = 0,
+        asked_bytes: u64 = 0,
+        fn flush(self: *@This(), bytes: u64) void {
+            self.flushes += 1;
+            self.asked_bytes += bytes;
+            const parked_now = self.l.of(.parked);
+            const drop = @min(bytes, parked_now);
+            self.l.release(.parked, drop);
+            self.l.publish();
+        }
+    };
+
+    // 1. Asking 30_000 <= cedableNow (45_700): cedes immediately without flushing parked cache.
+    var p = Probe{ .l = &l };
+    const g1 = cedeFromDonorWith(&l, 30_000, &p, Probe.flush);
+    try testing.expectEqual(@as(u64, 30_000), g1);
+    try testing.expectEqual(@as(u32, 0), p.flushes);
+    try testing.expectEqual(@as(u64, 90_000), l.budget());
+    try testing.expectEqual(@as(u64, 15_700), l.cedableNow());
+    try testing.expectEqual(@as(u64, 28_700), l.cedableAfterParked());
+
+    // 2. Asking 28_000 > cedableNow (15_700), <= cedableAfterParked (28_700): flushes exact 12_300 shortfall first, then cedes 28_000.
+    const g2 = cedeFromDonorWith(&l, 28_000, &p, Probe.flush);
+    try testing.expectEqual(@as(u64, 28_000), g2);
+    try testing.expectEqual(@as(u32, 1), p.flushes);
+    try testing.expectEqual(@as(u64, 12_300), p.asked_bytes);
+    try testing.expectEqual(@as(u64, 62_000), l.budget());
+    try testing.expect(l.budget() >= l.floorBytes());
+    try testing.expect(l.context.load(.acquire) >= 500);
+
+    // 3. Rollback restores all ceded bytes cleanly.
+    l.restoreCeded(g1 + g2);
+    try testing.expectEqual(@as(u64, 120_000), l.budget());
+    l.letGo();
+    try testing.expectEqual(base_unseen, ledger.unseenBeside(null));
 }
