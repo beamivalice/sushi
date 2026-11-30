@@ -497,6 +497,7 @@ pub var gdn_decode_recur_engaged: bool = false;
 pub var gdn_verify_recur_engaged: bool = false;
 pub var gdn_verify_fold_override: ?bool = null; // parity test seam
 pub var gdn_verify_fold_engaged = false;
+pub var gdn_verify_nocap_fold_engaged = false;
 
 pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
     // Wider captures increase shared-memory pressure; keep their existing path.
@@ -2967,8 +2968,9 @@ pub fn gatedDeltaNetProjected(
                     ssm.ssm_state = f.ssm_state;
                     f.ssm_state = .{ .ctx = null };
                 }
-                if (!gdn_verify_recur_engaged) {
-                    gdn_verify_recur_engaged = true;
+                gdn_verify_recur_engaged = true;
+                if (!gdn_verify_nocap_fold_engaged) {
+                    gdn_verify_nocap_fold_engaged = true;
                     log.info("[gdn] verify nocap fold engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
                 }
                 return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, &la.out);

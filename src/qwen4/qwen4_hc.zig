@@ -2610,8 +2610,8 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
     const eps: f32 = 1e-6;
     const max_rows: c_int = 9;
 
-    const bf16Random = struct {
-        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, shape: []const c_int, scale: f32, offset: f32) !mlx.mlx_array {
+    const randF16 = struct {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, dt: mlx.mlx_dtype, shape: []const c_int, scale: f32, offset: f32) !mlx.mlx_array {
             var n: usize = 1;
             for (shape) |d| n *= @intCast(d);
             const buf = try a.alloc(f32, n);
@@ -2621,13 +2621,13 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
             defer _ = mlx.mlx_array_free(a32);
             var out = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(out);
-            try mlx.check(mlx.mlx_astype(&out, a32, .bfloat16, st));
+            try mlx.check(mlx.mlx_astype(&out, a32, dt, st));
             return out;
         }
     }.f;
     const Q = struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array };
     const quantRandom = struct {
-        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, rows: c_int, cols: c_int, b: c_int) !Q {
+        fn f(a: std.mem.Allocator, r: std.Random, st: mlx.mlx_stream, dt: mlx.mlx_dtype, rows: c_int, cols: c_int, b: c_int) !Q {
             const buf = try a.alloc(f32, @intCast(rows * cols));
             defer a.free(buf);
             for (buf) |*v| v.* = (r.float(f32) - 0.5) * 0.2;
@@ -2636,7 +2636,7 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
             defer _ = mlx.mlx_array_free(w32);
             var wb = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(wb);
-            try mlx.check(mlx.mlx_astype(&wb, w32, .bfloat16, st));
+            try mlx.check(mlx.mlx_astype(&wb, w32, dt, st));
             var triple = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(triple);
             try mlx.check(mlx.mlx_quantize(&triple, wb, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(b), "affine", .{}, st));
@@ -2650,13 +2650,13 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
             return q;
         }
     }.f;
-    const readU16 = struct {
-        fn f(a: std.mem.Allocator, arr: mlx.mlx_array) ![]u16 {
+    const readBytes = struct {
+        fn f(a: std.mem.Allocator, arr: mlx.mlx_array) ![]u8 {
             try mlx.check(mlx.mlx_array_eval(arr));
-            const n = mlx.mlx_array_size(arr);
-            const p = mlx.mlx_array_data_bfloat16(arr) orelse return error.ReadFailed;
-            const out = try a.alloc(u16, n);
-            @memcpy(out, p[0..n]);
+            const nb = mlx.mlx_array_size(arr) * 2;
+            const p = mlx.mlx_array_data_uint8(arr) orelse return error.ReadFailed;
+            const out = try a.alloc(u8, nb);
+            @memcpy(out, p[0..nb]);
             return out;
         }
     }.f;
@@ -2664,39 +2664,43 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
     for ([_]mlx.mlx_stream{ mlx.gpuStream(), mlx.engine.stream() }) |s| {
         const scope = mlx.engine.enter(s);
         defer scope.end();
-        const x_all = try bf16Random(allocator, rnd, s, &.{ 1, max_rows, K }, 4.0, 0.0);
+        const x_all = try randF16(allocator, rnd, s, .bfloat16, &.{ 1, max_rows, K }, 4.0, 0.0);
         defer _ = mlx.mlx_array_free(x_all);
-        const wo_all = try bf16Random(allocator, rnd, s, &.{ 1, max_rows, H }, 2.0, 0.0);
+        const wo_all = try randF16(allocator, rnd, s, .bfloat16, &.{ 1, max_rows, H }, 2.0, 0.0);
         defer _ = mlx.mlx_array_free(wo_all);
-        const wi_all = try bf16Random(allocator, rnd, s, &.{ 1, max_rows, HC, 1 }, 2.0, 1.0);
+        const wi_all = try randF16(allocator, rnd, s, .bfloat16, &.{ 1, max_rows, HC, 1 }, 2.0, 1.0);
         defer _ = mlx.mlx_array_free(wi_all);
-        const nw = try bf16Random(allocator, rnd, s, &.{ HC, H }, 1.0, 1.0);
+        const nw = try randF16(allocator, rnd, s, .bfloat16, &.{ HC, H }, 1.0, 1.0);
         defer _ = mlx.mlx_array_free(nw);
-        const iw = try bf16Random(allocator, rnd, s, &.{ K, HC }, 0.1, 0.0);
+        const iw = try randF16(allocator, rnd, s, .bfloat16, &.{ K, HC }, 0.1, 0.0);
         defer _ = mlx.mlx_array_free(iw);
 
         for ([_]u32{ 2, 4, 8 }) |bits| {
-            const down = try quantRandom(allocator, rnd, s, R, K, @intCast(bits));
+            const down = try quantRandom(allocator, rnd, s, .bfloat16, R, K, @intCast(bits));
             defer {
                 _ = mlx.mlx_array_free(down.w);
                 _ = mlx.mlx_array_free(down.sc);
                 _ = mlx.mlx_array_free(down.bi);
             }
-            const up = try quantRandom(allocator, rnd, s, K, R, @intCast(bits));
+            const up = try quantRandom(allocator, rnd, s, .bfloat16, K, R, @intCast(bits));
             defer {
                 _ = mlx.mlx_array_free(up.w);
                 _ = mlx.mlx_array_free(up.sc);
                 _ = mlx.mlx_array_free(up.bi);
             }
-            for ([_][2]bool{ .{ true, true }, .{ false, false } }) |arm| {
+            const arms: []const [2]bool = if (bits == 8)
+                &.{ .{ true, true }, .{ true, false }, .{ false, true }, .{ false, false } }
+            else
+                &.{ .{ true, true }, .{ false, false } };
+            for (arms) |arm| {
                 const use_inj = arm[0];
                 const use_wr = arm[1];
                 // Compute single-row reference outputs for each row 0..max_rows-1.
-                var ref_mix = try allocator.alloc(u16, @intCast(max_rows * H));
+                var ref_mix = try allocator.alloc(u8, @intCast(max_rows * H * 2));
                 defer allocator.free(ref_mix);
-                var ref_inj = try allocator.alloc(u16, @intCast(max_rows * HC));
+                var ref_inj = try allocator.alloc(u8, @intCast(max_rows * HC * 2));
                 defer allocator.free(ref_inj);
-                var ref_str = try allocator.alloc(u16, @intCast(max_rows * K));
+                var ref_str = try allocator.alloc(u8, @intCast(max_rows * K * 2));
                 defer allocator.free(ref_str);
                 for (0..@intCast(max_rows)) |ri| {
                     const r_c: c_int = @intCast(ri);
@@ -2716,18 +2720,18 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
                         if (o1.stream.ctx != null) _ = mlx.mlx_array_free(o1.stream);
                     }
-                    const mix1 = try readU16(allocator, o1.mixed);
+                    const mix1 = try readBytes(allocator, o1.mixed);
                     defer allocator.free(mix1);
-                    @memcpy(ref_mix[ri * @as(usize, @intCast(H)) ..][0..@intCast(H)], mix1);
+                    @memcpy(ref_mix[ri * @as(usize, @intCast(H * 2)) ..][0..@intCast(H * 2)], mix1);
                     if (use_inj) {
-                        const inj1 = try readU16(allocator, o1.inj);
+                        const inj1 = try readBytes(allocator, o1.inj);
                         defer allocator.free(inj1);
-                        @memcpy(ref_inj[ri * @as(usize, @intCast(HC)) ..][0..@intCast(HC)], inj1);
+                        @memcpy(ref_inj[ri * @as(usize, @intCast(HC * 2)) ..][0..@intCast(HC * 2)], inj1);
                     }
                     if (use_wr) {
-                        const str1 = try readU16(allocator, o1.stream);
+                        const str1 = try readBytes(allocator, o1.stream);
                         defer allocator.free(str1);
-                        @memcpy(ref_str[ri * @as(usize, @intCast(K)) ..][0..@intCast(K)], str1);
+                        @memcpy(ref_str[ri * @as(usize, @intCast(K * 2)) ..][0..@intCast(K * 2)], str1);
                     }
                 }
                 for ([_]c_int{ 2, 3, 4, 7, 8, 9 }) |rows| {
@@ -2747,21 +2751,178 @@ test "fused hyper-connection multi-row read is bit-identical to single-row read 
                         if (om.inj.ctx != null) _ = mlx.mlx_array_free(om.inj);
                         if (om.stream.ctx != null) _ = mlx.mlx_array_free(om.stream);
                     }
-                    const mm = try readU16(allocator, om.mixed);
+                    const mm = try readBytes(allocator, om.mixed);
                     defer allocator.free(mm);
-                    try testing.expectEqualSlices(u16, ref_mix[0..@intCast(rows * H)], mm);
+                    try testing.expectEqualSlices(u8, ref_mix[0..@intCast(rows * H * 2)], mm);
                     if (use_inj) {
-                        const im = try readU16(allocator, om.inj);
+                        const im = try readBytes(allocator, om.inj);
                         defer allocator.free(im);
-                        try testing.expectEqualSlices(u16, ref_inj[0..@intCast(rows * HC)], im);
+                        try testing.expectEqualSlices(u8, ref_inj[0..@intCast(rows * HC * 2)], im);
                     }
                     if (use_wr) {
-                        const sm = try readU16(allocator, om.stream);
+                        const sm = try readBytes(allocator, om.stream);
                         defer allocator.free(sm);
-                        try testing.expectEqualSlices(u16, ref_str[0..@intCast(rows * K)], sm);
+                        try testing.expectEqualSlices(u8, ref_str[0..@intCast(rows * K * 2)], sm);
                     }
                 }
             }
         }
+
+        // Cover HC_FUSED_U RIT > 4 fallback branch (R=640, BITS=8 => R_by_p=160 => RIT=5)
+        // and float16 dtype parity across multi-row reads.
+        const extra_cases = [_]struct { dt: mlx.mlx_dtype, r_dim: c_int }{
+            .{ .dt = .bfloat16, .r_dim = 640 },
+            .{ .dt = .float16, .r_dim = 320 },
+        };
+        for (extra_cases) |ec| {
+            const xe = try randF16(allocator, rnd, s, ec.dt, &.{ 1, 4, K }, 4.0, 0.0);
+            defer _ = mlx.mlx_array_free(xe);
+            const nwe = try randF16(allocator, rnd, s, ec.dt, &.{ HC, H }, 1.0, 1.0);
+            defer _ = mlx.mlx_array_free(nwe);
+            const iwe = try randF16(allocator, rnd, s, ec.dt, &.{ K, HC }, 0.1, 0.0);
+            defer _ = mlx.mlx_array_free(iwe);
+            const de = try quantRandom(allocator, rnd, s, ec.dt, ec.r_dim, K, 8);
+            defer {
+                _ = mlx.mlx_array_free(de.w);
+                _ = mlx.mlx_array_free(de.sc);
+                _ = mlx.mlx_array_free(de.bi);
+            }
+            const ue = try quantRandom(allocator, rnd, s, ec.dt, K, ec.r_dim, 8);
+            defer {
+                _ = mlx.mlx_array_free(ue.w);
+                _ = mlx.mlx_array_free(ue.sc);
+                _ = mlx.mlx_array_free(ue.bi);
+            }
+            var ref_m = try allocator.alloc(u8, @intCast(4 * H * 2));
+            defer allocator.free(ref_m);
+            for (0..4) |ri| {
+                const r_c: c_int = @intCast(ri);
+                var xr = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xr);
+                try mlx.check(mlx.mlx_slice(&xr, xe, &.{ 0, r_c, 0 }, 3, &.{ 1, r_c + 1, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                const o1 = (try hcReadFused(s, xr, 1, 1, nwe, de.w, de.sc, de.bi, ue.w, ue.sc, ue.bi, iwe, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+                defer {
+                    _ = mlx.mlx_array_free(o1.mixed);
+                    if (o1.inj.ctx != null) _ = mlx.mlx_array_free(o1.inj);
+                }
+                const m1 = try readBytes(allocator, o1.mixed);
+                defer allocator.free(m1);
+                @memcpy(ref_m[ri * @as(usize, @intCast(H * 2)) ..][0..@intCast(H * 2)], m1);
+            }
+            for ([_]c_int{ 3, 4 }) |rows| {
+                var xm = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xm);
+                try mlx.check(mlx.mlx_slice(&xm, xe, &.{ 0, 0, 0 }, 3, &.{ 1, rows, K }, 3, &.{ 1, 1, 1 }, 3, s));
+                const om = (try hcReadFused(s, xm, 1, rows, nwe, de.w, de.sc, de.bi, ue.w, ue.sc, ue.bi, iwe, eps, HC, H, 8, gs, null)) orelse return error.HcFusedDeclined;
+                defer {
+                    _ = mlx.mlx_array_free(om.mixed);
+                    if (om.inj.ctx != null) _ = mlx.mlx_array_free(om.inj);
+                }
+                const mm = try readBytes(allocator, om.mixed);
+                defer allocator.free(mm);
+                try testing.expectEqualSlices(u8, ref_m[0..@intCast(rows * H * 2)], mm);
+            }
+        }
     }
+}
+
+test "pleGatherBf16 inside an active Cooler narrow arena waits only for token_ids without draining open Layer 0 dispatches" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const core = @import("../tensor/core.zig");
+    const qwen4_exp = @import("qwen4_exp.zig");
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+
+    var xfm = testTrunk("qwen4_exp");
+    xfm.allocator = t.allocator;
+    xfm.s = mlx.engine.stream();
+    xfm.config.vocab_size = 16;
+    const scope = mlx.engine.enter(xfm.s);
+    defer scope.end();
+
+    const hash = try qwen4_exp.NgramHash.init(16, 2, 1, 4, 4, 12345, 0, 0);
+    const dim: u32 = 4;
+    const map_bytes = try t.allocator.alignedAlloc(u8, .fromByteUnits(std.heap.page_size_min), @intCast(hash.total_rows * dim * 2));
+    defer t.allocator.free(map_bytes);
+    const words = std.mem.bytesAsSlice(u16, map_bytes);
+    for (words, 0..) |*w, i| w.* = @intCast(0x3f80 + (i % 64));
+    var qstate = qwen4_exp.Qwen4State{
+        .hash = hash,
+        .table = .{
+            .map = map_bytes,
+            .rows = hash.total_rows,
+            .dim = dim,
+            .bits = 16,
+            .group_size = 0,
+            .w_off = 0,
+            .s_off = 0,
+            .b_off = 0,
+            .wcols = dim,
+            .scols = 0,
+        },
+    };
+    xfm.arch_state.qwen4.model = &qstate;
+
+    const vals = [_]f32{ 0.5, 3.0, -1.0, 2.0 };
+    const host = mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(host);
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_add(&logits, host, host, xfm.s));
+    try mlx.check(mlx.mlx_array_eval(logits));
+
+    // Sample token id (= 1) in pass 1 and hand it off to GPU before entering the narrow arena.
+    var token = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(token);
+    try mlx.check(mlx.mlx_argmax_axis(&token, logits, -1, false, xfm.s));
+    try handOverIdsWriter(xfm.s, token);
+
+    var cache = try KVCache.init(t.allocator, 0);
+    defer cache.deinit();
+    var moe_off: usize = 0;
+    var ctx = ForwardCtx{
+        .cache = &cache,
+        .moe_seq_offset = &moe_off,
+        .ssm_entries = null,
+        .capture_hidden = null,
+        .vision_embeddings = null,
+    };
+    var entry = SSMCacheEntry{
+        .conv_state = .{ .ctx = null },
+        .ssm_state = .{ .ctx = null },
+        .initialized = false,
+    };
+
+    const na = try core.narrowArenaCreate(.{ .g = 64 << 10, .h = 16 << 10, .guard = 256 });
+    defer core.narrowArenaDestroy(na) catch {};
+    try core.beginNarrowOn(na);
+    var ended = false;
+    defer if (!ended) core.abortNarrow();
+
+    // Encode Layer 0 work into the active narrow arena pass before calling pleGatherBf16.
+    var layer = mlx.mlx_array_new();
+    defer if (layer.ctx != null) {
+        _ = mlx.mlx_array_free(layer);
+    };
+    try mlx.check(mlx.mlx_multiply(&layer, logits, logits, xfm.s));
+    try t.expect(mlx.engine.openDispatches() > 0);
+
+    var pk: [dim]u16 = @splat(0);
+    try pleGatherBf16(&xfm, &ctx, token, &entry, 0, 1, &pk, false);
+    // Regression check: mlx_array_eval inside an active arena calls evalPoint() -> syncState(),
+    // which would have drained Layer 0 (openDispatches() == 0). waitWritten keeps Layer 0 open.
+    try t.expect(mlx.engine.openDispatches() > 0);
+
+    var expected_row: [1]i64 = undefined;
+    hash.rowIds(&.{hash.eos}, &.{1}, &expected_row);
+    const row_off: usize = @intCast(expected_row[0] * dim);
+    try t.expectEqualSlices(u16, words[row_off .. row_off + dim], &pk);
+
+    try mlx.check(mlx.mlx_array_eval(layer));
+    _ = mlx.mlx_array_free(layer);
+    layer = .{ .ctx = null };
+    try core.endNarrow();
+    ended = true;
 }

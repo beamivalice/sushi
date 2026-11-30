@@ -393,6 +393,7 @@ pub fn moeVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, mw: *const Moe
     try mlx.check(mlx.mlx_concatenate_axis(&joined_input, input_vec, 1, self.s));
     var routed = mw.*;
     routed.shared_expert_gate = .absent;
+    routed.shared_gate_vec = .{ .ctx = null };
     const joined_sum = try self.moeMLP2WithRouter(joined_input, joined_input, &routed, joined_router, true, null, null);
     defer _ = mlx.mlx_array_free(joined_sum);
     var widths: [MAX_BATCH_ROWS]c_int = undefined;
@@ -1090,7 +1091,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // At decode and verify widths (1..16 rows) the shared-expert gate's logit rides the softmax router kernel.
     const gate_fold: ?RouterGate = blk: {
         if (routing_override != null or router_override != null or stream_ctx != null or skip_shared) break :blk null;
-        if (mw.expert_bias != null or mw.shared_gate_vec.ctx == null or arch_kernels.moeStandin().moe_shared or arch_kernels.moeStandin().moe_router) break :blk null;
+        if (mw.shared_expert_gate == .absent or mw.expert_bias != null or mw.shared_gate_vec.ctx == null or arch_kernels.moeStandin().moe_shared or arch_kernels.moeStandin().moe_router) break :blk null;
         const wn = mlx.mlx_array_size(mw.shared_gate_vec);
         const xs = mlx.getShape(expert_x);
         if (wn == 0 or xs.len < 2 or xs[xs.len - 1] != @as(c_int, @intCast(wn))) break :blk null;
