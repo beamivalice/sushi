@@ -4172,7 +4172,9 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\const int tid = int(thread_index_in_threadgroup);
     \\const uint lane = thread_index_in_simdgroup;
     \\const int sg = int(simdgroup_index_in_threadgroup);
-    \\#ifdef SUSHI_METALLIB
+    \\#ifdef SEG_TGM4_CAP
+    \\threadgroup float4 tgm4[SEG_TGM4_CAP];
+    \\#elif defined(SUSHI_METALLIB)
     \\threadgroup float4 tgm4[2040];
     \\#else
     \\const int T0 = TH + 16 * RG;
@@ -4338,7 +4340,9 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    if (lane == 0) red[sg * RG + rr] = t;
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\#ifdef SUSHI_METALLIB
+    \\#ifdef SEG_RG_CAP
+    \\  float inv[SEG_RG_CAP];
+    \\#elif defined(SUSHI_METALLIB)
     \\  float inv[3];
     \\#else
     \\  float inv[RG];
@@ -4370,7 +4374,9 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
     \\    }
     \\  }
     \\  threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-    \\#ifdef SUSHI_METALLIB
+    \\#ifdef SEG_RG_CAP
+    \\  float acc[SEG_RG_CAP];
+    \\#elif defined(SUSHI_METALLIB)
     \\  float acc[3];
     \\#else
     \\  float acc[RG];
@@ -4499,6 +4505,7 @@ const SEG_FFN_IN_BODY: [:0]const u8 =
 ;
 
 pub const SEG_FFN_IN_EXP_SOURCE: [:0]const u8 = "#define SEG_EXPAND 1\n" ++ SEG_FFN_IN_BODY;
+pub const SEG_FFN_IN_EXP_R1_SOURCE: [:0]const u8 = "#define SEG_EXPAND 1\n#define SEG_TGM4_CAP 644\n#define SEG_RG_CAP 1\n" ++ SEG_FFN_IN_BODY;
 pub const SEG_FFN_IN_PLAIN_SOURCE: [:0]const u8 = "#define SEG_EXPAND 0\n" ++ SEG_FFN_IN_BODY;
 
 var seg_ffn_in_exp_def = Def{
@@ -4506,6 +4513,13 @@ var seg_ffn_in_exp_def = Def{
     .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
     .outs = &.{ "x1", "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
     .source = SEG_FFN_IN_EXP_SOURCE,
+    .header = SEG_FFN_IN_HEADER,
+};
+var seg_ffn_in_exp_r1_def = Def{
+    .name = "dsv41_seg_ffn_in_exp_r1",
+    .ins = &.{ "x", "y", "spre", "spost", "scomb", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "map" },
+    .outs = &.{ "x1", "h2", "pre", "post", "comb", "idx", "wts", "local", "parts", "scores", "ctr" },
+    .source = SEG_FFN_IN_EXP_R1_SOURCE,
     .header = SEG_FFN_IN_HEADER,
 };
 var seg_ffn_in_plain_def = Def{
@@ -4605,8 +4619,9 @@ pub fn segFfnIn(
     const ctr_words = mlx.engine.counter_page_words;
     if (y) |yv| {
         const y_bf = if (mlx.mlx_array_dtype(yv) == .bfloat16) yv else try sc.astype(yv, .bfloat16);
+        const exp_def = if (R == 1 and RG == 1 and D <= 5120 and E <= 512) &seg_ffn_in_exp_r1_def else &seg_ffn_in_exp_def;
         var o: [11]A = undefined;
-        try launchCounted(sc, &seg_ffn_in_exp_def, &.{ x, y_bf, sa.pre, sa.post, sa.comb, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
+        try launchCounted(sc, exp_def, &.{ x, y_bf, sa.pre, sa.post, sa.comb, hw.fn_w, hw.scale, hw.base, norm_w, gate_w, bias, scal, eps, map_in }, &.{
             .{ .shape = &.{ ci(R), ci(HC), ci(D) }, .dt = .bfloat16 },
             .{ .shape = &.{ ci(R), ci(D) }, .dt = .bfloat16 },
             .{ .shape = &.{ ci(R), ci(HC) }, .dt = .float32 },
@@ -5497,6 +5512,19 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
             try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndicesSplit(&sc, x, k, g)));
         }
         try testing.expectEqualSlices(i32, want, try sc_mod.hostI32(try topkIndices(&sc, x, k)));
+    }
+    // Wide decode k=2048 at 32K width splits across 4 chunks and matches single-TG top-k bit-for-bit.
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 42925, 2048));
+    {
+        const n = 42925;
+        const k2 = 2048;
+        const h2 = try testing.allocator.alloc(f32, n);
+        defer testing.allocator.free(h2);
+        for (h2, 0..) |*v, i| v.* = if (i % 7 == 0) @floatFromInt(rnd.uintLessThan(u32, 16)) else rnd.floatNorm(f32);
+        const x2 = try sc.floats(h2, &.{ 1, n });
+        const want2 = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x2, k2, 1)));
+        defer testing.allocator.free(want2);
+        try testing.expectEqualSlices(i32, want2, try sc_mod.hostI32(try topkIndices(&sc, x2, k2)));
     }
 }
 

@@ -6089,7 +6089,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
         p.sh.img = p.img;
         if (width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
         const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
-        const can_defer = tp.on() and li + 1 < m.cfg.layers and !p.sh.spec_on and L <= NARROW_ROWS and m.activePassFixed() == null and
+        const can_defer = tp.on() and li + 1 < m.cfg.layers and !p.sh.spec_on and L >= 2 and L <= NARROW_ROWS and m.activePassFixed() == null and
             mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and width_probe == null and
             prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
             !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
