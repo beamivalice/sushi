@@ -2090,7 +2090,11 @@ fn beginRegion(mode: plan.Mode, target: ?*NarrowArena) Error!void {
     region.fit.gaps.clearRetainingCapacity();
     region.fit.top = 0;
     region.fit.top_mark = 0;
+    region.fit.top_mark_lo = 0;
     region.fit.top_mark_hi = 0;
+    region.fit.cold_lo = std.math.maxInt(u64);
+    region.fit.recycle_lo = 0;
+    region.fit.untouch_lo = std.math.maxInt(u64);
     region.fit.high = 0;
     region.host_top = 0;
     region.begin = markNow(s);
@@ -2155,19 +2159,28 @@ fn arenaStore(len: usize, for_host: bool) Error!*Store {
         region.host_top += place_len;
     } else {
         const cap = if (ar.tail_leased) ar.layout.g else (ar.layout.keep orelse ar.layout.g);
-        const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 << 20), cap / 8), ar.layout.alignment);
+        const band_limit = std.mem.alignBackward(u64, cap / 8, ar.layout.alignment);
+        const small_limit = @min(@as(u64, 4 << 20), band_limit);
         const prev_high = region.fit.high;
         const prev_top_mark = region.fit.top_mark;
+        const prev_top_mark_lo = region.fit.top_mark_lo;
         const prev_top_mark_hi = region.fit.top_mark_hi;
+        const prev_cold_lo = region.fit.cold_lo;
+        const prev_recycle_lo = region.fit.recycle_lo;
+        const prev_untouch_lo = region.fit.untouch_lo;
         const got = if (plan.session.mode == .narrow)
-            (region.fit.takePreferCold(gpa, place_len, (s.seq << 32) | 1, cap, cold_limit) catch return error.OutOfMemory)
+            (region.fit.takePreferColdBand(gpa, place_len, (s.seq << 32) | 1, cap, small_limit, band_limit) catch return error.OutOfMemory)
         else
             region.fit.take(place_len);
         if (got.at + place_len > cap) {
             region.fit.give(gpa, got.at, got.at + place_len, got.mark) catch {};
             region.fit.high = prev_high;
             region.fit.top_mark = prev_top_mark;
+            region.fit.top_mark_lo = prev_top_mark_lo;
             region.fit.top_mark_hi = prev_top_mark_hi;
+            region.fit.cold_lo = prev_cold_lo;
+            region.fit.recycle_lo = prev_recycle_lo;
+            region.fit.untouch_lo = prev_untouch_lo;
             if (!ar.tail_leased and ar.layout.keep != null and got.at + place_len <= ar.layout.g)
                 return refusing("an execution's scratch past Layout.keep without the tail lease", error.PlanNeedsLease);
             if (refused_wide == null) refused_wide = .{ .asked = got.at + place_len, .room = cap, .host = false };
