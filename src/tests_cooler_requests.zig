@@ -1,0 +1,20 @@
+// Test root for the `cooler-requests` domain (`test-cooler-requests`).
+// Run with: zig build test -Dtest-step=test-cooler-requests
+
+// src/exl3 reaches these through `mlx_host`.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
+
+test {
+    _ = @import("cooler_requests_test.zig");
+    _ = @import("cooler_requests_fault_test.zig");
+    _ = @import("cooler_restore_test.zig");
+    _ = @import("cooler_held_requests_test.zig");
+    _ = @import("cooler_held_restore_test.zig");
+}

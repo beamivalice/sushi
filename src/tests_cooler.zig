@@ -1,0 +1,23 @@
+// Test root for the `cooler` domain (`test-cooler`).
+// Run with: zig build test -Dtest-step=test-cooler
+
+// src/exl3 reaches these through `mlx_host`.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
+
+test {
+    _ = @import("cooler_contract_test.zig");
+    _ = @import("cooler_late_test.zig");
+    _ = @import("cooler_load_test.zig");
+    _ = @import("cooler_manifest_test.zig");
+    _ = @import("cooler_pool_test.zig");
+    _ = @import("cooler_prefill_bill_test.zig");
+    _ = @import("cooler_load_fault_test.zig");
+    if (comptime @hasField(@import("arch/registry.zig").Tag, "hy4flash")) { _ = @import("hy4flash/hy4_late_test.zig"); } // arch:hy4flash
+}

@@ -1298,17 +1298,39 @@ Ruled by the owner on 2026-11-23, before stage 3 (the open questions of stage 2)
   - D88: the auto context is the closed form capped by the model's default context where it has one, else its window;
     D31's 93% headroom goes for loads on the ledger.
   - D89: a context a session pinned and a reload can no longer hold refuses the load, as `--ctx-size` does.
-- **D90. A load on the ledger holds its budget whole** (the coordinator's, from the stage 5 review). Every memory
-  reading outside its ledger counts `B` as taken, not what the load has allocated: `bills.promisedActive` adds each
-  load's `B` less what the active count already holds of it (`Ledger.seen`, its model bill as counted at the seal, and
-  its parked state: `ledger.unseenBeside`), for another model's preflight (its free RAM too), an off-ledger model's
-  admission and headrooms, and the max-context search; the load's own readings read its lines. A new model loads only
-  where it fits beside `B` (else its preflight refuses it by name); unloading another model frees no ledger room, so a
-  request on the ledger unloads none. `B` itself (`static_bill.budgetFor`) counts MLX's cache and the engine's free
+- **D90. A load on the ledger holds its budget whole, with a seal floor and atomic cede for co-residence** (stage 5
+  review; amended for Issue #185 cross-model serving). Every memory reading outside its ledger counts `B` as taken, not
+  what the load has allocated: `bills.promisedActive` adds each load's `B` less what the active count already holds of
+  it (`Ledger.seen`, its model bill as counted at the seal, and its parked state: `ledger.unseenBeside`), for another
+  model's preflight (its free RAM too), an off-ledger model's admission and headrooms, and the max-context search; the
+  load's own readings read its lines. `B` itself (`static_bill.budgetFor`) counts MLX's cache and the engine's free
   buffers held before the load as the other models'.
+  - **Seal floor**: At `static_bill.seal()`, each ledger records its non-cedable
+    `floor = @min(B, bill.sum() +| @max(1, config.max_concurrent) *| terms.at(ctx.tokens))` (where `bill.sum()` already
+    includes `bill.host = bills.heldPointsBill(config)`, and `ctx.tokens` is the sealed served context, never
+    unconstrained `fits`). Room above `@max(floor, committed)` is cedable right now (`cedableNow`), and room above
+    `@max(floor, committed -| parked)` is cedable once parked state is flushed (`cedableAfterParked`).
+  - **Atomic cede & parked flush**: When another model loads, if ready ledger donors can cover its shortfall, the
+    inference thread takes idle `cedableNow` first and, if still short, flushes donor parked state above floor via D86
+    (`releaseParked` + `syncParked`) before calling `Ledger.cede(want) -> given`. `cede()` runs atomically under the
+    seqlock (`writeLock`/`writeUnlock`) so concurrent `reserveMany` never races it: it decrements `limit`, recomputes
+    `Ledger.context` (guaranteed `>= served_context`, honoring D89), and updates `unseen` / `unseen_total` in one step.
+    Ceded `(donor, given)` pairs are tracked on `LoadTransaction` so `errdefer` restores them via `restoreCeded()` if
+    the incoming load fails before `commit()`. Unloading another model still frees no ledger room for an already-sealed
+    model's requests, so a request on the ledger still unloads none.
+  - **Registry & `--max-resident-mem` parity**: Every resident/loading model is priced with its post-cede floor
+    (`bytes_resident + Ledger.postCedeUnseen()` for ready ledger loads, where `postCedeUnseen = @min(limit, @max(floor,
+    total -| parked)) -| seen` is read atomically under the seqlock so parked state is never double-subtracted). When
+    no explicit `--max-resident-mem` is set (`mem_cap_binds_alone == false`, auto 80% working set cap),
+    `ModelRegistry.planEvictionsLocked` enforces BOTH `non_ledger_projected <= max_resident_mem` AND
+    `total_projected <= @max(max_resident_mem, static_ceiling_bytes)` so co-residing ledger pairs under the static
+    ceiling stay resident while overflowing ledger or mixed pairs evict idle LRU models cleanly (and `loadsAloneLocked`
+    checks all resident/loading models, not just off-ledger). When `--max-resident-mem` is explicit
+    (`mem_cap_binds_alone == true`), `total_projected <= max_resident_mem` binds every model together.
 - **D91. While a request runs, a reading outside the ledger counts its allocations beside `B`**: the engine's counts
   cannot tell them from another load's, so the reading errs high by at most the request's bill; idle or parked, it
-  counts `B` exactly (`hy4_ledger_test.zig`).
+  counts `B` exactly (`hy4_ledger_test.zig`). Active `.state` and `.media` lines also raise `committed`, so `cede()`
+  never takes budget room committed to a running request (`limit -| @max(floor, committed)`).
 - **D92. An image request's media is on the ledger with its request**: the rows its encode writes (`Media`, from the
   grids) on `state`, its decoded f32 pixels on `media` (`static_bill.reservation`); the encode reads no live
   headroom. The connection thread's check and the scheduler's hold price the same media, so a request that does not fit

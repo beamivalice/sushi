@@ -273,7 +273,7 @@ async function main() {
       const { page, context, errors } = await open(browser, server, '/models#Deep-C');
       const box = `${row('ds41_cooler')} input[type="checkbox"]`;
       await page.waitForSelector(box);
-      assert.equal(await page.textContent('.grp > h4'), 'DeepSeek 4.1 Inference');
+      assert.equal(await page.locator(row('ds41_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('h4')?.textContent), 'DeepSeek 4.1 Inference');
       assert.match(await page.textContent(`${row('ds41_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
       assert.equal(await page.isChecked(box), true, 'ticked by default');
       assert.equal(await page.getAttribute(`${row('ds41_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
@@ -318,7 +318,7 @@ async function main() {
       const { page, context, errors } = await open(browser, server, '/models#Qwen-A');
       const box = `${row('qwen_cooler')} input[type="checkbox"]`;
       await page.waitForSelector(box);
-      assert.equal(await page.textContent('.grp > h4'), 'Qwen3.8 Inference');
+      assert.equal(await page.locator(row('qwen_cooler')).evaluate((n) => n.closest('.grp')?.querySelector('h4')?.textContent), 'Qwen3.8 Inference');
       assert.match(await page.textContent(`${row('qwen_cooler')} .lab`), /Use Sushi's Cooler Engine instead of MLX/);
       assert.equal(await page.isChecked(box), true, 'ticked by default');
       assert.equal(await page.getAttribute(`${row('qwen_cooler')} a.report`, 'href'), 'https://github.com/beamivalice/sushi/issues/new');
@@ -881,13 +881,13 @@ async function main() {
       await page.waitForSelector('#modelsDetail h2');
       assert.equal(await page.textContent('#modelsDetail h2'), 'A1');
     });
-    await scenario('an invalid value in a closed fold opens it and says so', { path: '/models#Qwen-A', open: { mode: 'advanced' } }, async ({ page }) => {
-      await page.waitForSelector(`${row('max_concurrent')} input`);
-      await page.fill(`${row('max_concurrent')} input`, 'abc');
+    await scenario('an invalid value in a closed fold opens it and says so', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: (s) => { s.state.models[0].keys = [...BASE_KEYS, 'ssd_prefetch']; } }, async ({ page }) => {
+      await page.waitForSelector(`${row('ssd_prefetch')} input`);
+      await page.fill(`${row('ssd_prefetch')} input`, 'abc');
       await page.click('#modeToggle [data-mode="compact"]');
       await settle(page);
       assert.equal(await page.evaluate(() => document.querySelector('details.more-set').open), true, 'the fold holding the error is open');
-      assert.equal(await page.isVisible(`${row('max_concurrent')} .bad`), true);
+      assert.equal(await page.isVisible(`${row('ssd_prefetch')} .bad`), true);
       assert.match(await page.textContent('details.more-set summary'), /1 invalid/);
     });
     await scenario('a saved value on a disabled key can be removed', { serverOpts: { limits: true }, path: '/models#Deep-C', open: { mode: 'advanced' }, setup: (s) => {
@@ -1522,12 +1522,12 @@ async function main() {
       await page.fill('#portNum', '81');
       assert.equal(await page.textContent('.set[data-key="port"] .bad'), '', 'typing clears the refusal');
     });
-    await scenario('Faster SSD streaming (not exact) is an enable toggle, off by default, whose slider starts at 0.2 and stops at 2, and turning it off saves 0', { path: '/models#Deep-C', open: { mode: 'advanced' },
+    await scenario('Expert cache bias is an enable toggle, off by default, whose slider starts at 0.2 and stops at 2, and turning it off saves 0', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 }; } }, async ({ page, server }) => {
       const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
       await page.waitForSelector(toggle);
-      assert.match(await page.textContent(`${row('expert_cache_bias')} .lab`), /Faster SSD streaming \(not exact\)/);
-      assert.match(await page.textContent(`${row('expert_cache_bias')}`), /Lower quality for speed/);
+      assert.match(await page.textContent(`${row('expert_cache_bias')} .lab`), /Expert cache bias/);
+      assert.match(await page.textContent(`${row('expert_cache_bias')}`), /Approximate routing for faster SSD streaming/);
       assert.equal(await page.isChecked(toggle), false, 'off, so exact, until the person enables it');
       assert.equal(await page.isVisible(slider), false, 'no slider while off');
       await page.check(toggle);
@@ -1538,7 +1538,7 @@ async function main() {
       await page.waitForSelector('.toast');
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0.2 } });
     });
-    await scenario('a saved Faster SSD streaming (not exact) value the server ignores shows on its row, with the toggle off', { path: '/models#Deep-C', open: { mode: 'advanced' },
+    await scenario('a saved Expert cache bias value the server ignores shows on its row, with the toggle off', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
         s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ invalid: { key: 'expert_cache_bias', value: 3, expected: 'a number from 0 to 2' } }) }); } }, async ({ page }) => {
       const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`;
@@ -1549,7 +1549,7 @@ async function main() {
       assert.match(bad, /a number from 0 to 2/);
       assert.match(bad, /ignored/);
     });
-    await scenario('turning Faster SSD streaming (not exact) off saves 0 and hides its slider', { path: '/models#Deep-C', open: { mode: 'advanced' },
+    await scenario('turning Expert cache bias off saves 0 and hides its slider', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'ssd_budget_gb', 'expert_cache_bias']; s.state.models[2].defaults = { ...s.state.models[2].defaults, expert_cache_bias: 0 };
         s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ file: 0.6, source: 'file' }) }); } }, async ({ page, server }) => {
       const toggle = `${row('expert_cache_bias')} input[type="checkbox"]`, slider = `${row('expert_cache_bias')} input[type="range"]`;
@@ -1562,7 +1562,7 @@ async function main() {
       await page.waitForSelector('.toast');
       assert.deepEqual(server.calls.find((c) => c.method === 'POST' && c.path === '/v1/settings').body, { model: 'Deep-C', set: { expert_cache_bias: 0 } });
     });
-    await scenario('--expert-cache-bias at launch locks Faster SSD streaming (not exact) and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
+    await scenario('--expert-cache-bias at launch locks Expert cache bias and names the flag', { path: '/models#Deep-C', open: { mode: 'advanced' },
       setup: (s) => { s.state.models[2].keys = [...BASE_KEYS, 'expert_cache_bias']; s.state.models[2].settings = allKeys({ expert_cache_bias: keyState({ flag: '0.3', source: 'flag', locked: true }) }); } }, async ({ page }) => {
       const box = `${row('expert_cache_bias')} input[type="checkbox"]`;
       await page.waitForSelector(box);
@@ -1575,7 +1575,7 @@ async function main() {
       await page.click('.savebar button:text-is("Save")');
       await settle(page, 500);
       const bad = await page.textContent(`${row('max_concurrent')} .bad`);
-      assert.match(bad, /^Requests at once is not supported by this model/);
+      assert.match(bad, /^Max concurrent requests is not supported by this model/);
       assert.doesNotMatch(bad, /max_concurrent/);
       assert.equal(await page.locator('#toastHost .toast').count(), 0);
     });
@@ -1819,10 +1819,23 @@ async function main() {
       assert.deepEqual(server.calls.filter((c) => c.method === 'POST' && c.path === '/v1/settings').map((c) => c.body).at(-1), { model: 'Qwen-A', set: { prefill_chunk_max: '2048', prefill_chunk_min: '512' } });
     });
 
-    // Concurrency and the KV token pool are plain fields on every model; an exclusive model's max_concurrent is fixed at 1.
+    // Concurrency and the KV token pool sit grouped with context & KV precision at the top, outside More settings.
     const withCaps = (s) => { s.state.models[0].keys = [...BASE_KEYS, 'max_kv_tokens']; s.state.models[0].defaults = { ...(s.state.models[0].defaults ?? {}), max_concurrent: 1, max_kv_tokens: 0 }; };
-    await scenario('concurrency and the KV token budget render, show their defaults, and save', { path: '/models#Qwen-A', open: { mode: 'advanced' }, setup: withCaps }, async ({ page, server }) => {
+    await scenario('concurrency and the KV token budget sit grouped with context and KV precision outside More settings, show their defaults, and save', { path: '/models#Qwen-A', setup: withCaps }, async ({ page, server }) => {
       await page.waitForSelector(`${row('max_concurrent')} input`);
+      const ctxGroup = await page.evaluate(() => {
+        const g = document.querySelector('.grp[data-group="context"]');
+        return {
+          heading: g?.querySelector('h4')?.textContent ?? null,
+          inDetails: !!g?.closest('details'),
+          keys: [...(g?.querySelectorAll('.set') ?? [])].map((r) => r.dataset.key),
+          labels: [...(g?.querySelectorAll('.set .lab [data-tip]') ?? [])].map((n) => n.textContent),
+        };
+      });
+      assert.equal(ctxGroup.heading, 'Context & KV cache');
+      assert.equal(ctxGroup.inDetails, false, 'Context & KV cache group is visible outside More settings');
+      assert.deepEqual(ctxGroup.keys, ['ctx_size', 'kv_quant', 'max_kv_tokens', 'max_concurrent']);
+      assert.deepEqual(ctxGroup.labels, ['Context length', 'KV cache precision', 'Total KV cache (tokens)', 'Max concurrent requests']);
       assert.equal(await page.getAttribute(`${row('max_concurrent')} input`, 'placeholder'), 'Default (1)');
       assert.equal(await page.getAttribute(`${row('max_kv_tokens')} input`, 'placeholder'), 'No cap');
       await page.fill(`${row('max_concurrent')} input`, '4');

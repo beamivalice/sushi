@@ -50,6 +50,8 @@ plan = {r["step"]: r for r in json.load(open("zig-out/test-plan.json"))}
 need = [
     "test-deepseek-stream", "test-deepseek-generate", "test-deepseek-core",
     "test-hy4-plan", "test-hy4-request", "test-hy4-stq", "test-hy4-core",
+    "test-kernels-core", "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
+    "test-exl3-experts-kernels", "test-exl3-experts-groups",
     "cooler-requests-fault-spec", "cooler-requests-fault-rows",
     "cooler-load-fault-mlx", "cooler-load-fault-pool",
 ]
@@ -62,12 +64,14 @@ bad_no = [s for s in no_mlib if plan[s].get("metallib") is not False]
 if bad_no:
     print(f"  FAIL: expected metallib=false for {bad_no}")
     sys.exit(1)
-yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-hy4-plan", "test-exl3-experts", "test-exl3-trunk"]
+yes_mlib = ["test-server", "cooler-load", "test-deepseek-core", "test-hy4-plan",
+            "test-kernels-core", "test-kernels-affine-f16", "test-kernels-affine-bf16", "test-kernels-route",
+            "test-exl3-experts-kernels", "test-exl3-experts-groups", "test-exl3-trunk"]
 bad_yes = [s for s in yes_mlib if plan[s].get("metallib") is not True]
 if bad_yes:
     print(f"  FAIL: expected metallib=true for {bad_yes}")
     sys.exit(1)
-no_cut = ["cooler-load", "cooler-manifest", "cooler-requests", "cooler-load-fault-mlx", "cooler-load-fault-pool",
+no_cut = ["cooler-load", "cooler-manifest", "cooler-prefill-bill", "cooler-requests", "cooler-load-fault-mlx", "cooler-load-fault-pool",
           "cooler-requests-fault-spec", "cooler-requests-fault-rows", "cooler-restore",
           "qwen-late-gdn-captured-verify", "qwen-late-gdn-final-state", "qwen-late-vision-tower",
           "qwen-late-qsa-split", "qwen-late-qsa-row-class"]
@@ -75,11 +79,18 @@ bad_cut = [s for s in no_cut if any(k == "SUSHI_TEST_FIXTURE_CUT" for k, _ in pl
 if bad_cut:
     print(f"  FAIL: non-cut steps still carry SUSHI_TEST_FIXTURE_CUT: {bad_cut}")
     sys.exit(1)
+if plan["cooler-load"]["binary"] != "tests/test-cooler" or plan["cooler-held-requests"]["binary"] != "tests/test-cooler-requests":
+    print(f"  FAIL: expected cooler split across test-cooler and test-cooler-requests, got {plan['cooler-load']['binary']} / {plan['cooler-held-requests']['binary']}")
+    sys.exit(1)
 PY
 
 for args in \
   "-Dmodel=dsv41 -Dtest-step=test-deepseek" \
   "-Dmodel=hy4flash -Dtest-step=test-hy4" \
+  "-Dtest-step=test-kernels" \
+  "-Dmodel=exl3 -Dtest-step=test-exl3-experts" \
+  "-Dtest-step=test-cooler" \
+  "-Dtest-step=test-cooler-requests" \
   "-Dtest-step=cooler-requests-fault" \
   "-Dtest-step=cooler-load-fault"; do
   # shellcheck disable=SC2086

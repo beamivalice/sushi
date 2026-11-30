@@ -88,3 +88,8 @@ pack-state-seam src/pack_update.zig:lookWith reads the record's repo and commit 
 pack-state-seam src/model_registry.zig:markerGate a test gate that stands in for downloads.loadGate with the marker alone
 min-narrowed-arith src/glm5/glm5_rows_tick.zig:glmTreeNodes @min(2, ..) is a u2, which holds the 3 the + 1 makes
 min-narrowed-arith src/tensor/reduce.zig:all @min(.., 1024) is a u11, which holds the 1,055 the + 31 makes
+unchecked-mlx-eval src/glm5/glm5_attention.zig:deinit infallible PackedTile cleanup settles pending work before freeing its bank and scope
+unchecked-mlx-eval src/trunk_ops.zig:specWarmEvalFree infallible warmup helper that evaluates and frees scratch outputs
+unchecked-mlx-eval src/mlx.zig:gpuTouch best-effort GPU wake helper under dropLatchedErrorUnless
+unchecked-mlx-eval src/mlx.zig:printArray void debug-logging helper
+unchecked-mlx-eval src/model_load.zig:doLoadOnInferenceThread optional load-time decode forward microbenchmark (SUSHI_DECODE_FWD_UBENCH)

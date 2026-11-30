@@ -46,7 +46,7 @@ mkdir -p "$REPO/lib/mlx/lib" "$REPO/src/tensor/metallib" "$REPO/zig-out/tests" "
 git -C "$REPO" init -q
 printf 'mlx' > "$REPO/lib/mlx/lib/libmlx.dylib"
 printf 'kernel void k() {}\n' > "$REPO/src/tensor/metallib/k.metal"
-git -C "$REPO" -c user.name=t -c user.email=t@t add -A
+git -C "$REPO" -c user.name=t -c user.email=t@t add lib/mlx/lib/libmlx.dylib src/tensor/metallib/k.metal
 git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm init
 cp "$TMP/base" "$REPO/zig-out/tests/t"
 printf 'mlib-v1' > "$REPO/zig-out/lib/sushi.metallib"
@@ -70,6 +70,52 @@ kval() { awk -F'\t' -v s="$2" '$1 == s {print $2}' "$1"; }
   || fail "a step with metallib=true must be invalidated when sushi.metallib changes"
 [ "$(kval "$TMP/k1.tsv" step-default-mlib)" != "$(kval "$TMP/k2.tsv" step-default-mlib)" ] \
   || fail "a step omitting metallib must default to hashing sushi.metallib"
+
+# Non-fixture repo files (release scripts, CI workflows, gate scripts, build.zig.zon) must NOT bust compiled test keys.
+mkdir -p "$REPO/scripts" "$REPO/.github/workflows" "$REPO/tests"
+printf '#!/bin/bash\n' > "$REPO/scripts/release.sh"
+printf '#!/bin/bash\n' > "$REPO/release.sh"
+printf 'name: release\n' > "$REPO/.github/workflows/release.yml"
+printf '#!/bin/bash\n' > "$REPO/tests/gate.sh"
+printf '.{ .version = "1.0.0" }\n' > "$REPO/build.zig.zon"
+git -C "$REPO" -c user.name=t -c user.email=t@t add scripts/release.sh release.sh .github/workflows/release.yml tests/gate.sh build.zig.zon
+git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm "add non-fixture files"
+SUSHI_FIXTURE_ENVS="" python3 -I tests/lib/test_keys.py keys "$REPO/zig-out/test-plan.json" "$REPO" > "$TMP/k3.tsv"
+for s in step-no-mlib step-uses-mlib step-default-mlib; do
+  [ "$(kval "$TMP/k2.tsv" "$s")" = "$(kval "$TMP/k3.tsv" "$s")" ] \
+    || fail "editing scripts/release.sh, .github/workflows/*, tests/gate.sh, or build.zig.zon should not invalidate $s"
+done
+
+# Metallib headers under src/tensor/metallib/*.h invalidate metallib-dependent steps only (even without changing sushi.metallib bytes).
+printf '#define FC_V 1\n' > "$REPO/src/tensor/metallib/affine_fc.h"
+git -C "$REPO" -c user.name=t -c user.email=t@t add src/tensor/metallib/affine_fc.h
+git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm "add metallib header"
+SUSHI_FIXTURE_ENVS="" python3 -I tests/lib/test_keys.py keys "$REPO/zig-out/test-plan.json" "$REPO" > "$TMP/k4.tsv"
+[ "$(kval "$TMP/k3.tsv" step-no-mlib)" = "$(kval "$TMP/k4.tsv" step-no-mlib)" ] \
+  || fail "editing src/tensor/metallib/*.h should not invalidate metallib=false step"
+[ "$(kval "$TMP/k3.tsv" step-uses-mlib)" != "$(kval "$TMP/k4.tsv" step-uses-mlib)" ] \
+  || fail "editing src/tensor/metallib/*.h must invalidate metallib=true step"
+[ "$(kval "$TMP/k3.tsv" step-default-mlib)" != "$(kval "$TMP/k4.tsv" step-default-mlib)" ] \
+  || fail "editing src/tensor/metallib/*.h must invalidate default-metallib step"
+
+# Runtime fixtures under src/**/fixtures/**, src/encoder/calib/**, and tests/fixtures/** MUST invalidate keys.
+for fx in \
+  "src/fixtures/sample.json" \
+  "src/dsv41/fixtures/engram.bin" \
+  "src/encoder/calib/code.txt" \
+  "tests/fixtures/img.jpg"; do
+  prev="$TMP/k_prev.tsv"
+  cp "$TMP/k4.tsv" "$prev"
+  mkdir -p "$REPO/$(dirname "$fx")"
+  printf 'v1-%s\n' "$fx" > "$REPO/$fx"
+  git -C "$REPO" -c user.name=t -c user.email=t@t add "$fx"
+  git -C "$REPO" -c user.name=t -c user.email=t@t commit -qm "add $fx"
+  SUSHI_FIXTURE_ENVS="" python3 -I tests/lib/test_keys.py keys "$REPO/zig-out/test-plan.json" "$REPO" > "$TMP/k4.tsv"
+  for s in step-no-mlib step-uses-mlib step-default-mlib; do
+    [ "$(kval "$prev" "$s")" != "$(kval "$TMP/k4.tsv" "$s")" ] \
+      || fail "editing runtime fixture $fx must invalidate $s"
+  done
+done
 
 [ "$FAIL" -eq 0 ] || { echo "FAIL"; exit 1; }
 echo "PASS"

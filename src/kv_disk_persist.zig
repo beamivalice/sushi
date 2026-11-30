@@ -270,6 +270,7 @@ pub fn budgetTarget(
         }
     } else if (cps != null and cps.?.len > 0) {
         for (cps.?) |*cp| {
+            if (cp.isReleased()) continue;
             const p: u32 = @intCast(cp.pos);
             if (p > best and p < kv_target and self.entryBytesAt(kv_entries, p, cps, ring_srcs, 0) <= self.max_bytes) best = p;
         }
@@ -301,25 +302,47 @@ pub fn pointBudget(
     var newest: ?*const trunk.SSMCheckpoint = null;
     var grid: ?*const trunk.SSMCheckpoint = null;
     for (cps) |*cp| {
-        if (cp.pos == 0 or cp.pos > kv_target) continue;
+        if (cp.pos == 0 or cp.pos > kv_target or cp.isReleased()) continue;
         if (newest == null or cp.pos > newest.?.pos) newest = cp;
         if (cp.pos % POINT_GRID == 0 and (grid == null or cp.pos > grid.?.pos)) grid = cp;
     }
     const top = newest orelse return 0;
     var kept: [2]trunk.SSMCheckpoint = undefined;
     var n: usize = 0;
+    var vol_n: usize = 0;
     var pts: u64 = 0;
     for ([_]?*const trunk.SSMCheckpoint{ grid, top }) |opt| {
         const cp = opt orelse continue;
         if (n == 1 and kept[0].pos == cp.pos) continue;
         kept[n] = cp.*;
         n += 1;
-        pts += self.pointFileBytes(cp);
+        const vb = self.pointVolumeBytes(cp);
+        if (vb > 0) {
+            pts += vb;
+            vol_n += 1;
+        }
     }
     const with = self.entryBytesAt(kv_entries, kv_target, kept[0..n], ring_srcs, spec_bytes);
     if (with > self.max_bytes) return 0;
-    const billed_pts = if (n > self.ssm_max_per_entry) pts * self.ssm_max_per_entry / n else pts;
+    const billed_pts = if (vol_n > self.ssm_max_per_entry) pts * self.ssm_max_per_entry / vol_n else pts;
     return self.max_bytes -| (with -| billed_pts);
+}
+
+/// Where a restore point at `pos` is stored: held in RAM when the tier is unsplit and holds that stride, else on the volume.
+pub const PointStorage = enum { ram_held, volume };
+
+/// Storage class of a restore point at `pos`.
+pub fn pointStorage(self: *const DiskTier, pos: u32) PointStorage {
+    return if (self.grown == null and self.holdsPosition(pos)) .ram_held else .volume;
+}
+
+/// Volume bytes a restore point checkpoint will occupy on disk (0 when released or held in RAM).
+pub fn pointVolumeBytes(self: *const DiskTier, cp: *const trunk.SSMCheckpoint) u64 {
+    if (cp.pos == 0 or cp.isReleased()) return 0;
+    const p: u32 = @intCast(@min(cp.pos, std.math.maxInt(u32)));
+    const sz = self.pointFileBytes(cp);
+    if (self.pointStorage(p) == .ram_held and sz <= self.heldCap()) return 0;
+    return sz;
 }
 
 /// What `cp`'s file occupies: whole, or with a split tier its fixed arrays and the rows past its last whole span.
@@ -358,9 +381,12 @@ pub fn entryBytesAt(
     var top: u64 = 0;
     if (cps) |list| for (list) |*cp| {
         if (cp.pos == 0 or cp.pos > p) continue;
-        cp_bytes += self.pointFileBytes(cp);
-        cp_count += 1;
-        top = @max(top, cp.pos);
+        const vb = self.pointVolumeBytes(cp);
+        if (vb > 0) {
+            cp_bytes += vb;
+            cp_count += 1;
+        }
+        if (!cp.isReleased()) top = @max(top, cp.pos);
     };
     // Retention keeps at most `ssm_max_per_entry` of them.
     if (cp_count > self.ssm_max_per_entry) cp_bytes = cp_bytes * self.ssm_max_per_entry / cp_count;
@@ -1533,13 +1559,21 @@ fn ssmDropIndex(positions: []const u32, policy: trunk.ThinPolicy, keep_pos: ?u32
     return if (drop == pi) null else drop;
 }
 
+/// Whether `p` in `ssmTargetPositions` stays RAM-held rather than occupying volume bytes:
+/// off-grid with unsplit tier, and either currently held for `entry_id` or brand-new within `heldCap()`.
+fn isRamHeldTarget(self: *const DiskTier, entry_id: ?u64, old_positions: []const u32, unit: u64, p: u32) bool {
+    if (self.pointStorage(p) != .ram_held) return false;
+    if (entry_id) |id| if (self.heldIndex(id, p) != null) return true;
+    return std.mem.indexOfScalar(u32, old_positions, p) == null and unit <= self.heldCap();
+}
+
 /// The set of checkpoint positions that SHOULD be on disk after this
 /// flush: `SSM_DISK_MAX_PER_ENTRY` of (already-persisted ∪ newly-eligible), thinned
 /// span-preservingly. Eligible = a RAM checkpoint at a position within the
 /// KV now on disk (a hybrid restore needs KV covering [0, cp_pos)).
 /// `keep_pos`, when set (the point a live `PointJob` is reading), is never dropped.
 /// Sorted ascending; caller frees.
-pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []const trunk.SSMCheckpoint, kv_len: u32, keep_pos: ?u32) ![]u32 {
+pub fn ssmTargetPositions(self: *DiskTier, entry_id: ?u64, old_positions: []const u32, cps: []const trunk.SSMCheckpoint, kv_len: u32, keep_pos: ?u32) ![]u32 {
     var set = std.ArrayList(u32).empty;
     errdefer set.deinit(self.allocator);
     try set.appendSlice(self.allocator, old_positions);
@@ -1559,13 +1593,18 @@ pub fn ssmTargetPositions(self: *DiskTier, old_positions: []const u32, cps: []co
     var unit: u64 = 0;
     for (cps) |*cp| unit = @max(unit, self.pointFileBytes(cp));
     // The newest point and the newest grid point stay; the oldest of the rest go first.
-    while (self.ssm_budget != 0 and set.items.len > 0 and @as(u64, set.items.len) * unit > self.ssm_budget) {
+    // Only volume-stored points are billed against `ssm_budget` or dropped to satisfy it.
+    while (self.ssm_budget != 0) {
+        var vol_count: u64 = 0;
         var grid_top: u32 = 0;
         for (set.items) |p| {
+            if (!isRamHeldTarget(self, entry_id, old_positions, unit, p)) vol_count += 1;
             if (p % POINT_GRID == 0) grid_top = p;
         }
+        if (vol_count == 0 or vol_count * unit <= self.ssm_budget) break;
         const newest = set.items[set.items.len - 1];
         const drop = for (set.items, 0..) |p, i| {
+            if (isRamHeldTarget(self, entry_id, old_positions, unit, p)) continue;
             if (p != newest and p != grid_top and (keep_pos == null or p != keep_pos.?)) break i;
         } else break;
         _ = set.orderedRemove(drop);
@@ -1686,7 +1725,7 @@ pub fn selectStoreTarget(
 pub fn ssmWorkPending(self: *DiskTier, e: *const IndexEntry, cps_opt: ?[]const trunk.SSMCheckpoint, kv_limit: u32) bool {
     const cps = cps_opt orelse return false;
     if (cps.len == 0) return false;
-    const target = self.ssmTargetPositions(e.ssm_positions, cps, kv_limit, self.restoringPos(e.id)) catch return false;
+    const target = self.ssmTargetPositions(e.id, e.ssm_positions, cps, kv_limit, self.restoringPos(e.id)) catch return false;
     defer self.allocator.free(target);
     // A target position missing from disk, OR an on-disk position no
     // longer in target (retention would drop it), is pending work.
@@ -1744,7 +1783,7 @@ pub fn persistSsmCheckpoints(
         const kept = try grown.toOwnedSlice(self.allocator);
         return .{ .positions = positions, .bytes = bytes, .grown = kept, .grown_span = if (kept.len > 0) span else 0, .complete = true };
     }
-    const target = try self.ssmTargetPositions(old_positions, cps, kv_limit, self.restoringPos(id));
+    const target = try self.ssmTargetPositions(id, old_positions, cps, kv_limit, self.restoringPos(id));
     defer self.allocator.free(target);
     if (self.ssm_budget_drops > 0) {
         log.info("  [disk-cache] one conversation outgrows the {d:.1} MB budget: dropped its {d} oldest restore points (raise --prefix-cache-disk to keep them)\n", .{ mib(self.max_bytes), self.ssm_budget_drops });
@@ -1784,7 +1823,7 @@ pub fn persistSsmCheckpoints(
             complete = false;
             continue; // share exhausted — persist on a later flush
         }
-        if (self.grown == null and self.holdsPosition(p)) {
+        if (self.pointStorage(p) == .ram_held) {
             if (p < pre_top and hasExtendedHeldBetween(self, id, p, pre_top, tokens, has_tools, config, media)) continue;
             if (holdPointForCommit(self, id, dir_rel, cp, pre_top, &pairs, tokens, has_tools, config, media, s)) |_| {
                 continue;

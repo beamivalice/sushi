@@ -164,11 +164,57 @@ fn groupBudget(block: usize, cap: usize, n_slots: usize, n_drafting: usize) usiz
     return @min(block + 1, @max(1, avail / n_drafting));
 }
 
-/// Per-drafting-slot draft width handed to `draftBatch` (`sum(widths) <= cap`): allows high-confidence slots at N=8
-/// to draft 2 tokens (8 * 2 = 16 <= cap) so the confidence knapsack can verify 3 rows on code slots and 1 on prose.
-fn groupDraftWidth(block: usize, cap: usize, n_drafting: usize) usize {
-    if (n_drafting == 0 or cap == 0) return 0;
-    return @min(block, @max(1, cap / n_drafting));
+fn clampGroupPrior(p: f32) f64 {
+    return if (!std.math.isFinite(p)) 0.75 else std.math.clamp(@as(f64, p), 0.05, 0.98);
+}
+
+/// Confidence-weighted greedy draft width allocator across `n_drafting` slots (`sum(out_widths) <= cap`):
+/// reserves at least `min_d[i]` (>= 1, clamped so remaining slots keep >= 1) per slot, then iteratively assigns +1
+/// draft token to the slot maximizing marginal survival probability `prior^width`, breaking ties with `rr_offset`.
+fn allocateDraftWidths(
+    n_drafting: usize,
+    cap: usize,
+    min_d: []const usize,
+    max_d: []const usize,
+    priors: []const f32,
+    rr_offset: usize,
+    out_widths: []u32,
+) void {
+    if (n_drafting == 0 or n_drafting > max_rows or cap < n_drafting or min_d.len < n_drafting or max_d.len < n_drafting or priors.len < n_drafting or out_widths.len < n_drafting) {
+        @memset(out_widths[0..@min(n_drafting, out_widths.len)], 0);
+        return;
+    }
+    for (max_d[0..n_drafting]) |hi| if (hi == 0) {
+        @memset(out_widths[0..n_drafting], 0);
+        return;
+    };
+    var used: usize = 0;
+    var surv: [max_rows]f64 = @splat(0.0);
+    for (0..n_drafting) |i| {
+        const rem_slots = n_drafting - 1 - i;
+        const cap_here = @max(@as(usize, 1), cap -| used -| rem_slots);
+        const lo = @max(@as(usize, 1), @min(@min(min_d[i], max_d[i]), cap_here));
+        out_widths[i] = @intCast(lo);
+        used += lo;
+        const p = clampGroupPrior(priors[i]);
+        surv[i] = std.math.pow(f64, p, @floatFromInt(lo));
+    }
+    while (used < cap) {
+        var best_i: ?usize = null;
+        var best_surv: f64 = -1.0;
+        for (0..n_drafting) |k| {
+            const idx = (rr_offset + k) % n_drafting;
+            if (out_widths[idx] >= max_d[idx]) continue;
+            if (surv[idx] > best_surv) {
+                best_surv = surv[idx];
+                best_i = idx;
+            }
+        }
+        const bi = best_i orelse break;
+        out_widths[bi] += 1;
+        used += 1;
+        surv[bi] *= clampGroupPrior(priors[bi]);
+    }
 }
 
 /// Online linear batch row-cost model for grouped DSpark verify width allocation.
@@ -176,6 +222,7 @@ const GroupCost = struct {
     base_ms: f64 = 12.5,
     row_ms: f64 = 3.8,
     draft_ms: f64 = 4.0,
+    finish_ms: f64 = 0,
     row_samples: u32 = 0,
     plain_ms: [max_rows + 1]f64 = @splat(0),
 
@@ -188,12 +235,22 @@ const GroupCost = struct {
         self.plain_ms[n] = if (self.plain_ms[n] > 0) 0.8 * self.plain_ms[n] + 0.2 * ms else ms;
     }
 
-    fn observeVerify(self: *GroupCost, n: usize, total_rows: usize, verify_ms: f64, draft_ms: f64) void {
+    fn observeVerify(
+        self: *GroupCost,
+        n: usize,
+        total_rows: usize,
+        verify_only_ms: f64,
+        finish_overhead_ms: f64,
+        draft_ms: f64,
+    ) void {
         if (std.math.isFinite(draft_ms) and draft_ms > 0) self.draft_ms = 0.8 * self.draft_ms + 0.2 * draft_ms;
-        if (!std.math.isFinite(verify_ms) or verify_ms <= 0 or total_rows <= n) return;
+        if (std.math.isFinite(finish_overhead_ms) and finish_overhead_ms >= 0) {
+            self.finish_ms = if (self.finish_ms > 0) 0.8 * self.finish_ms + 0.2 * finish_overhead_ms else finish_overhead_ms;
+        }
+        if (!std.math.isFinite(verify_only_ms) or verify_only_ms <= 0 or total_rows <= n) return;
         const base_n = self.plainAt(n);
         const extra: f64 = @floatFromInt(total_rows - n);
-        const sample = std.math.clamp((verify_ms - base_n) / extra, 0.05, 80.0);
+        const sample = std.math.clamp((verify_only_ms - base_n) / extra, 0.05, 80.0);
         // Converge rapidly on the first few samples (especially streamed loads where SSD cost varies by cache size).
         self.row_samples +|= 1;
         const alpha: f64 = if (self.row_samples <= 4) 1.0 / @as(f64, @floatFromInt(self.row_samples)) else 0.15;
@@ -205,6 +262,14 @@ const GroupCost = struct {
         return self.base_ms + self.row_ms * @as(f64, @floatFromInt(n));
     }
 };
+
+const AllocCensus = struct {
+    refused_drafts: [max_rows]u32 = @splat(0),
+    refused_exp_tok: [max_rows]f64 = @splat(0),
+    cap_blocked_first_draft: [max_rows]bool = @splat(false),
+};
+
+const PlainReason = enum { none, gate, cap, gain, ineligible };
 
 fn unitProb(x: f64) f64 {
     return if (std.math.isFinite(x)) std.math.clamp(x, 0.0, 1.0) else 0.0;
@@ -228,6 +293,23 @@ fn allocateGroupWidths(
     probs: []const []const f32,
     out_rows: []usize,
 ) void {
+    allocateGroupWidthsWithCensus(n, cap, base_ms, row_ms, min_rows, max_rows_slot, probs, out_rows, null);
+}
+
+/// Same greedy allocator as `allocateGroupWidths`, optionally recording counterfactual cap-refused gain-positive drafts
+/// when `total_rows >= cap`.
+fn allocateGroupWidthsWithCensus(
+    n: usize,
+    cap: usize,
+    base_ms: f64,
+    row_ms: f64,
+    min_rows: []const usize,
+    max_rows_slot: []const usize,
+    probs: []const []const f32,
+    out_rows: []usize,
+    census: ?*AllocCensus,
+) void {
+    if (census) |c| c.* = .{};
     if (n == 0 or n > max_rows) return;
     var total_rows: usize = 0;
     var exp_tok: f64 = 0;
@@ -269,6 +351,35 @@ fn allocateGroupWidths(
         exp_tok += best_q;
         exp_ms += row_ms;
     }
+    if (census) |c| if (total_rows >= cap) {
+        var sim_rows: [max_rows]usize = undefined;
+        @memcpy(sim_rows[0..n], out_rows[0..n]);
+        while (true) {
+            var best_i: ?usize = null;
+            var best_q: f64 = 0;
+            for (0..n) |i| {
+                const next_j = sim_rows[i] - 1;
+                if (sim_rows[i] >= max_rows_slot[i] or next_j >= probs[i].len) continue;
+                const pj: f64 = unitProb(@floatCast(probs[i][next_j]));
+                const q = surv[i] * pj;
+                if (q > best_q) {
+                    best_q = q;
+                    best_i = i;
+                }
+            }
+            const bi = best_i orelse break;
+            if (best_q * exp_ms <= exp_tok * row_ms) break;
+            if (out_rows[bi] == 1 and sim_rows[bi] == 1) {
+                c.cap_blocked_first_draft[bi] = true;
+            }
+            c.refused_drafts[bi] += 1;
+            c.refused_exp_tok[bi] += best_q;
+            surv[bi] = best_q;
+            sim_rows[bi] += 1;
+            exp_tok += best_q;
+            exp_ms += row_ms;
+        }
+    };
 }
 
 fn sigmoidF32(x: f32) f32 {
@@ -399,30 +510,27 @@ fn groupForward(
     var n_drafting: usize = 0;
     for (batch.*, 0..) |slot, i| {
         const gen = if (slot.legacy_gen) |*g| g else continue;
-        if (!dspark.groupEligible(gen)) continue;
+        if (!slotWantsGroupDraft(gen)) continue;
         const diag = gen.drafter_diag;
         const forced = gen.drafter_policy.range.min_rows > 1 or diag == .rows or diag == .sweep;
-        const want = switch (diag) {
-            .off, .log => true,
-            .rows => |r| r > 1,
-            .sweep => true,
-        };
-        if (want) {
-            wants_draft[i] = true;
-            n_drafting += 1;
-            if (forced) any_forced = true;
-        }
+        wants_draft[i] = true;
+        n_drafting += 1;
+        if (forced) any_forced = true;
     }
-    const draft_w_cap = groupDraftWidth(m.cfg.dspark.block, cap, n_drafting);
-    if (n_drafting == 0 or n >= cap or draft_w_cap == 0) return plainBatchedForward(sch, allocator, xfm, next_tokens, ctxs, false, epoch_moved);
+    if (n_drafting == 0 or n >= cap) {
+        return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, epoch_moved, if (n_drafting > 0) .cap else .ineligible);
+    }
     if (!@import("builtin").is_test and !any_forced and group_gates[n].next() == .plain) {
-        return plainBatchedForward(sch, allocator, xfm, next_tokens, ctxs, true, epoch_moved);
+        return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, true, epoch_moved, .gate);
     }
 
     var draft_slot_idx: [max_rows]usize = undefined;
     var draft_reqs: [max_rows]*dsv41_model.Request = undefined;
     var draft_t1s: [max_rows]u32 = undefined;
     var draft_widths: [max_rows]u32 = undefined;
+    var slot_min_d: [max_rows]usize = undefined;
+    var slot_max_d: [max_rows]usize = undefined;
+    var slot_priors: [max_rows]f32 = undefined;
     var draft_blocks: [max_rows]dsv41_model.Draft = undefined;
     var drafted_made: usize = 0;
     defer for (draft_blocks[0..drafted_made]) |*b| b.deinit();
@@ -433,12 +541,17 @@ fn groupForward(
         const gen = &slot.legacy_gen.?;
         const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
         const rem = gen.max_tokens -| gen.completion_tokens;
-        var max_d = @min(draft_w_cap, @min(cap - n, rem -| 1));
+        var max_d = @min(m.cfg.dspark.block, @min(cap - n, rem -| 1));
+        var min_d: usize = 1;
         switch (gen.drafter_diag) {
-            .rows => |r| max_d = @min(max_d, r -| 1),
+            .rows => |r| {
+                max_d = @min(max_d, r -| 1);
+                min_d = @min(max_d, @max(@as(usize, 1), r -| 1));
+            },
             .off, .log => {
                 max_d = @min(max_d, gen.drafter_policy.range.max_rows -| 1);
                 if (gen.drafter_policy.draftLimit()) |lim| max_d = @min(max_d, lim);
+                min_d = @min(max_d, @max(@as(usize, 1), gen.drafter_policy.range.min_rows -| 1));
             },
             .sweep => {},
         }
@@ -449,11 +562,23 @@ fn groupForward(
         draft_slot_idx[di] = i;
         draft_reqs[di] = req;
         draft_t1s[di] = gen.next_token_id;
-        draft_widths[di] = @intCast(max_d);
+        slot_min_d[di] = min_d;
+        slot_max_d[di] = max_d;
+        slot_priors[di] = gen.drafter_policy.group_accept_prior;
         di += 1;
     }
     n_drafting = di;
-    if (n_drafting == 0) return plainBatchedForward(sch, allocator, xfm, next_tokens, ctxs, false, epoch_moved);
+    if (n_drafting == 0) return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, epoch_moved, .ineligible);
+    allocateDraftWidths(
+        n_drafting,
+        cap,
+        slot_min_d[0..n_drafting],
+        slot_max_d[0..n_drafting],
+        slot_priors[0..n_drafting],
+        group_draft_rr,
+        draft_widths[0..n_drafting],
+    );
+    group_draft_rr +%= 1;
 
     // A load whose plans hold the tick runs its draft, its verify rows, each verdict and its finish as narrow
     // executions on the arena. Any other planned load takes the wide region for the tick, entered only once grouped
@@ -500,7 +625,8 @@ fn groupForward(
     }
     // Price marginal verify rows against true plain tick latency (`plainAt(n)`, excluding sunk `draft_ms`) so we only
     // spend extra verify rows whose marginal tokens/ms beat plain joined decode.
-    allocateGroupWidths(
+    var alloc_census: AllocCensus = .{};
+    allocateGroupWidthsWithCensus(
         n,
         cap,
         group_cost.plainAt(n),
@@ -509,6 +635,7 @@ fn groupForward(
         max_rows_slot[0..n],
         prob_slices[0..n],
         chosen_rows[0..n],
+        &alloc_census,
     );
 
     var segs: [max_rows]dsv41_model.Seg = undefined;
@@ -588,10 +715,18 @@ fn groupForward(
             observeGroupPlain(&group_cost, &group_gates[n], n, verify_ms, if (!any_forced) draft_ms else null, epoch_moved);
         }
         const out = try allocator.alloc(mlx.mlx_array, n);
-        for (ctxs, segs[0..n], 0..) |ctx, sg, i| {
+        for (batch.*, ctxs, segs[0..n], 0..) |slot, ctx, sg, i| {
             ctx.cache.step = sg.request.state.?.n;
             out[i] = views[i];
             views[i] = mlx.mlx_array_new();
+            if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+                if (slot_draft_idx[i] != null and prob_slices[i].len > 0) {
+                    gen.drafter_policy.observeGroupPrior(prob_slices[i][0], 1.0);
+                }
+                gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
+                gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
+                recordGroupPlainSlot(gen, draft_ns + verify_ns, classifyGroupPlain(slot_draft_idx[i], max_rows_slot[i], alloc_census.cap_blocked_first_draft[i]));
+            };
         }
         return out;
     }
@@ -634,7 +769,7 @@ fn groupForward(
             accepteds[vi] = verdicts[vi].accepted;
         }
     }
-    const verify_ns = verify_timer.read();
+    const verify_eval_ns = verify_timer.read();
 
     // Allocate the exact output slice before committing verify state so OOM rolls back cleanly while snapshots are open.
     const plain_n = n - n_verifying;
@@ -645,11 +780,13 @@ fn groupForward(
     try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs[0..n_verifying], accepteds[0..n_verifying], planned);
     if (@import("builtin").is_test and planned) dsv41_plan.group_plan_ticks_for_test += 1;
     opened = 0;
+    const finish_total_ns = verify_timer.read();
     if (comptime !@import("builtin").is_test) {
-        const finish_ms: f64 = @as(f64, @floatFromInt(verify_timer.read())) / 1e6;
+        const verify_only_ms: f64 = @as(f64, @floatFromInt(verify_eval_ns)) / 1e6;
+        const finish_overhead_ms: f64 = @max(0.0, @as(f64, @floatFromInt(finish_total_ns -| verify_eval_ns)) / 1e6);
         var total_tokens: u32 = @intCast(plain_n);
         for (accepteds[0..n_verifying]) |acc| total_tokens += @intCast(1 + acc);
-        observeGroupVerify(&group_cost, &group_gates[n], n, total_verify_rows, draft_ms, finish_ms, total_tokens, any_forced, epoch_moved);
+        observeGroupVerify(&group_cost, &group_gates[n], n, total_verify_rows, draft_ms, verify_only_ms, finish_overhead_ms, total_tokens, any_forced, epoch_moved);
     }
 
     // Complete all fallible verdict commits before any irreversible publish or `batch.*` compaction.
@@ -663,7 +800,7 @@ fn groupForward(
         const d = verify_draft_idx[vi];
         const cut = segs[si].ids.len;
         const conf_slice = draft_blocks[d].conf[0..@min(cut -| 1, draft_blocks[d].conf.len)];
-        results[vi] = try dspark.commitVerdict(gen, allocator, segs[si].ids, conf_slice, verdicts[vi], draft_ns, verify_ns);
+        results[vi] = try dspark.commitVerdict(gen, allocator, segs[si].ids, conf_slice, verdicts[vi], draft_ns, finish_total_ns);
         committed = vi + 1;
     }
 
@@ -671,6 +808,10 @@ fn groupForward(
     for (batch.*, ctxs, 0..) |slot, ctx, i| {
         const req = segs[i].request;
         ctx.cache.step = req.state.?.n;
+        if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+            gen.drafter_stats.group_refused_drafts += alloc_census.refused_drafts[i];
+            gen.drafter_stats.group_refused_exp_tok += alloc_census.refused_exp_tok[i];
+        };
         if (slot_verify_idx[i]) |vi| {
             const gen = &slot.legacy_gen.?;
             if (!sampler.isGreedyTemperature(gen.sampling.temperature)) gen.sampling.draw +%= verdicts[vi].accepted + 1;
@@ -678,7 +819,18 @@ fn groupForward(
             defer allocator.free(results[vi].tokens);
             @import("../scheduler.zig").publishSpeculativeBlock(sch, slot, gen, results[vi].tokens);
             afterSpecBlock(slot, gen, results[vi].tokens);
+            const verified_drafts = segs[i].ids.len -| 1;
+            if (verified_drafts > 0) {
+                const trials = @min(verdicts[vi].accepted + 1, verified_drafts);
+                gen.drafter_policy.observeGroupPrior(@floatFromInt(verdicts[vi].accepted), @floatFromInt(trials));
+            }
         } else {
+            if (slot.legacy_gen) |*gen| if (gen.drafter_on) {
+                if (slot_draft_idx[i] != null and prob_slices[i].len > 0) {
+                    gen.drafter_policy.observeGroupPrior(prob_slices[i][0], 1.0);
+                }
+                recordGroupPlainSlot(gen, draft_ns + finish_total_ns, classifyGroupPlain(slot_draft_idx[i], max_rows_slot[i], alloc_census.cap_blocked_first_draft[i]));
+            };
             out[kept] = views[i];
             views[i] = mlx.mlx_array_new();
             batch.*[kept] = slot;
@@ -689,14 +841,60 @@ fn groupForward(
     return out;
 }
 
+fn classifyGroupPlain(draft_idx: ?usize, slot_max_rows: usize, cap_blocked: bool) PlainReason {
+    if (draft_idx == null or slot_max_rows <= 1) return .ineligible;
+    return if (cap_blocked) .cap else .gain;
+}
+
+fn slotWantsGroupDraft(gen: *const Generator) bool {
+    const dspark = @import("dsv41_dspark.zig");
+    if (!dspark.groupEligible(gen)) return false;
+    const rem = gen.max_tokens -| gen.completion_tokens;
+    if (rem <= 1) return false;
+    return switch (gen.drafter_diag) {
+        .rows => |r| r > 1,
+        .sweep => true,
+        .off, .log => gen.drafter_policy.range.max_rows > 1 and (gen.drafter_policy.draftLimit() orelse 1) > 0,
+    };
+}
+
+fn recordGroupPlainSlot(gen: *Generator, plain_ns: u64, reason: PlainReason) void {
+    const st = &gen.drafter_stats;
+    st.group_plain += 1;
+    st.group_plain_ns += plain_ns;
+    switch (reason) {
+        .cap => st.group_plain_cap += 1,
+        .gate => st.group_plain_gate += 1,
+        .gain => st.group_plain_gain += 1,
+        .ineligible => st.group_plain_inelig += 1,
+        .none => {},
+    }
+}
+
+fn recordGroupPlainBatch(batch: []const *Slot, plain_ns: u64, reason: PlainReason) void {
+    for (batch) |slot| {
+        const gen = if (slot.legacy_gen) |*g| g else continue;
+        if (!gen.drafter_on) continue;
+        const slot_reason: PlainReason = if (!slotWantsGroupDraft(gen)) .ineligible else reason;
+        recordGroupPlainSlot(gen, plain_ns, slot_reason);
+    }
+}
+
+fn estimatedPlainNs(n: usize) u64 {
+    const ms = group_cost.plainAt(n);
+    return if (std.math.isFinite(ms) and ms > 0) @intFromFloat(ms * 1e6) else 0;
+}
+
 fn plainBatchedForward(
     sch: *Scheduler,
     allocator: std.mem.Allocator,
     xfm: *Trunk,
+    batch: []const *Slot,
     next_tokens: []const u32,
     ctxs: []const *ForwardCtx,
     observe_gate: bool,
     epoch_moved: bool,
+    reason: PlainReason,
 ) ![]mlx.mlx_array {
     const io_util = @import("../io_util.zig");
     var segs: [max_rows]dsv41_model.Seg = undefined;
@@ -724,12 +922,16 @@ fn plainBatchedForward(
         };
         forwarded = true;
         try dsv41_serving.forwardRowsViews(xfm, segs[0..ctxs.len], true, raw_views[0..ctxs.len]);
+        var plain_ns: u64 = 0;
         if (observe) {
             try mlx.check(mlx.mlx_array_eval(raw_views[0]));
+            plain_ns = timer.read();
             if (comptime !@import("builtin").is_test) {
-                const ms: f64 = @as(f64, @floatFromInt(timer.read())) / 1e6;
+                const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
                 observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved);
             }
+        } else {
+            plain_ns = estimatedPlainNs(ctxs.len);
         }
         const out = try allocator.alloc(mlx.mlx_array, ctxs.len);
         errdefer {
@@ -742,6 +944,7 @@ fn plainBatchedForward(
             raw_views[i] = .{ .ctx = null };
             views_made = i + 1;
         }
+        if (m.dspark != null and reason != .none) recordGroupPlainBatch(batch, plain_ns, reason);
         return out;
     }
     var forwarded = false;
@@ -749,15 +952,20 @@ fn plainBatchedForward(
     forwarded = true;
     const joined = try dsv41_serving.forwardRowsDeferred(xfm, segs[0..ctxs.len]);
     defer _ = mlx.mlx_array_free(joined);
+    var plain_ns: u64 = 0;
     if (observe) {
         try mlx.check(mlx.mlx_array_eval(joined));
+        plain_ns = timer.read();
         if (comptime !@import("builtin").is_test) {
-            const ms: f64 = @as(f64, @floatFromInt(timer.read())) / 1e6;
+            const ms: f64 = @as(f64, @floatFromInt(plain_ns)) / 1e6;
             observeGroupPlain(&group_cost, &group_gates[ctxs.len], ctxs.len, ms, null, epoch_moved);
         }
+    } else {
+        plain_ns = estimatedPlainNs(ctxs.len);
     }
     const out = try rowsOf(allocator, joined, ctxs.len, dsv41_serving.verdictStream(xfm, xfm.s));
     for (ctxs, segs[0..ctxs.len]) |ctx, sg| ctx.cache.step = sg.request.state.?.n;
+    if (m.dspark != null and reason != .none) recordGroupPlainBatch(batch, plain_ns, reason);
     return out;
 }
 
@@ -786,16 +994,31 @@ pub fn batchedForward(
             };
         }
     }
-    return plainBatchedForward(sch, allocator, xfm, next_tokens, ctxs, false, anyEpochMoved(batch.*));
+    const fallback_reason: PlainReason = if (m.dspark == null)
+        .none
+    else if (ctxs.len >= m.servedJoinedRows())
+        .cap
+    else
+        .ineligible;
+    return plainBatchedForward(sch, allocator, xfm, batch.*, next_tokens, ctxs, false, anyEpochMoved(batch.*), fallback_reason);
 }
 
 const max_rows = 16;
 var last_model_ptr: usize = 0;
 var rows_logged = false;
 var group_dspark_logged = false;
-var group_gates: [max_rows + 1]@import("../spec_cost_gate.zig").Gate = @splat(.{});
+var group_gates: [max_rows + 1]@import("../spec_cost_gate.zig").Gate = initGroupGates();
 var group_gate_sig: [max_rows + 1]u64 = @splat(0);
 var group_cost: GroupCost = .{};
+var group_draft_rr: usize = 0;
+
+fn initGroupGates() [max_rows + 1]@import("../spec_cost_gate.zig").Gate {
+    var gates: [max_rows + 1]@import("../spec_cost_gate.zig").Gate = @splat(.{});
+    for (&gates, 0..) |*g, n| {
+        g.reprobe_scale = @max(@as(u32, 1), @as(u32, @intCast(n)));
+    }
+    return gates;
+}
 
 fn anyEpochMoved(batch: []const *Slot) bool {
     for (batch) |slot| {
@@ -810,15 +1033,16 @@ fn observeGroupVerify(
     n: usize,
     total_rows: usize,
     draft_ms: f64,
-    verify_ms: f64,
+    verify_only_ms: f64,
+    finish_overhead_ms: f64,
     total_tokens: u32,
     any_forced: bool,
     epoch_moved: bool,
 ) void {
     if (epoch_moved) return;
-    cost.observeVerify(n, total_rows, verify_ms, draft_ms);
+    cost.observeVerify(n, total_rows, verify_only_ms, finish_overhead_ms, draft_ms);
     if (!any_forced) {
-        gate.observeRound(draft_ms + verify_ms, total_tokens);
+        gate.observeRound(draft_ms + verify_only_ms + finish_overhead_ms, total_tokens);
     }
 }
 
@@ -845,9 +1069,10 @@ fn syncModelState(m: *const dsv41_model.Model, resident: bool) void {
     last_model_ptr = ptr;
     rows_logged = false;
     group_dspark_logged = false;
-    group_gates = @splat(.{});
+    group_gates = initGroupGates();
     group_gate_sig = @splat(0);
     group_cost = GroupCost.forLoad(resident);
+    group_draft_rr = 0;
 }
 
 /// Row `i` of `[n, vocab]` logits as the `[1, 1, vocab]` a one-row step returns, for each row.
@@ -884,7 +1109,17 @@ pub fn modelStateBytes(slot: *const Slot) u64 {
     return thought_point.dsv41StateBytes(slot);
 }
 
+fn entryLedger(entry: *const model_registry.LoadedModel, xfm: *const Trunk) ?*const @import("../ledger.zig").Ledger {
+    if (entry.config) |c| if (c.static_ledger) |l| return l;
+    return xfm.config.static_ledger;
+}
+
 pub fn parkedStateBytes(entry: *model_registry.LoadedModel) u64 {
+    const xfm = arch_handle.trunk(entry.handle orelse return 0);
+    const m = xfm.arch_state.dsv41.model orelse return 0;
+    if (!m.serves_rows) {
+        if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return 0;
+    }
     return thought_point.dsv41ModelStateBytes(entry);
 }
 
@@ -900,6 +1135,8 @@ pub fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) v
         }
         return;
     }
+    // Single-row load with an active request owning the sole state: never reset or release it as parked.
+    if (entryLedger(entry, xfm)) |l| if (l.of(.state) > 0) return;
     if (entry.prefix_cache) |*hc| dsv41_prefix.releaseLive(hc, m, "admission");
     dsv41_model.resetState(m);
     if (m.onEngine()) syncAndTrim();
@@ -1191,10 +1428,6 @@ test "streamed DeepSeek coolerRows joins rows when the expert cache holds at lea
 }
 
 test "allocateGroupWidths concentrates verify rows on high-confidence slots and prunes low-confidence slots to 1" {
-    try std.testing.expectEqual(@as(usize, 5), groupDraftWidth(5, 16, 2));
-    try std.testing.expectEqual(@as(usize, 4), groupDraftWidth(5, 16, 4));
-    try std.testing.expectEqual(@as(usize, 2), groupDraftWidth(5, 16, 8));
-
     // N=8 mixed (4 code @ 0.92,0.88 + 4 prose @ 0.40,0.30), cap=16, base_ms=48, row_ms=3.8:
     // Code slots get 3 rows (2 drafts), prose slots prune to 1 row (0 wasted verify rows), total = 16!
     const code = [_]f32{ 0.92, 0.88 };
@@ -1551,7 +1784,7 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
 
     var cost = GroupCost.forLoad(true);
     var gate = Gate{ .serial_ms = 10.0 };
-    observeGroupVerify(&cost, &gate, 2, 6, 4.0, 20.0, 5, false, anyEpochMoved(&batch));
+    observeGroupVerify(&cost, &gate, 2, 6, 4.0, 20.0, 2.0, 5, false, anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), cost.row_samples);
     try testing.expectEqual(@as(u32, 1), gate.window);
     const row_ms_before = cost.row_ms;
@@ -1560,7 +1793,7 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     // One slot moves epoch: both group verify and group plain must skip updates.
     slot1.legacy_gen.?.enterEpoch(2);
     try testing.expect(anyEpochMoved(&batch));
-    observeGroupVerify(&cost, &gate, 2, 6, 50.0, 500.0, 5, false, anyEpochMoved(&batch));
+    observeGroupVerify(&cost, &gate, 2, 6, 50.0, 500.0, 50.0, 5, false, anyEpochMoved(&batch));
     try testing.expectEqual(@as(u32, 1), cost.row_samples);
     try testing.expectEqual(row_ms_before, cost.row_ms);
     try testing.expectEqual(@as(u32, 1), gate.window);
@@ -1573,4 +1806,324 @@ test "epoch-move suppression: dsv41 grouped cost and gate skip samples when any 
     observeGroupPlain(&cost, &gate, 2, 500.0, 10.0, anyEpochMoved(&batch));
     try testing.expectEqual(@as(f64, 0), cost.plain_ms[2]);
     try testing.expectEqual(@as(u32, 1), gate.window);
+}
+
+test "dsv41 single-row active donor: cedeFromDonor never wipes live state or double-counts .parked while ceding idle headroom" {
+    const testing = std.testing;
+    const store = @import("dsv41_store.zig");
+    const ledger_mod = @import("../ledger.zig");
+    const static_bill = @import("../static_bill.zig");
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 1, .window = 4 },
+        .on_engine = false,
+        .serves_rows = false,
+        .act = .float32,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    const layers = try testing.allocator.alloc(store.LState, 1);
+    var comp: store.Rows = .{ .width = 16, .dtype = .float32 };
+    try comp.bind(32, s);
+    comp.used = 16;
+    layers[0] = .{ .win = try store.Ring.init(4, 4, .float32, s), .comp = comp };
+    m.dec_state = .{ .gpa = testing.allocator, .n = 16, .reach = 32, .layers = layers };
+
+    var l: ledger_mod.Ledger = .{};
+    defer l.letGo();
+    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 10 };
+    l.terms = terms;
+    // Budget 100_000: weights 50_000, active request .state 15_000 (committed = 65_000), floor 60_000 -> idle cedable = 35_000.
+    l.setBudget(100_000);
+    try l.reserve(.weights, 50_000, null);
+    l.context.store(ledger_mod.contextFor(50_000, terms, 100), .release);
+    l.sealFloor(50_000, 100, 100, 60_000);
+    l.holdWhole(50_000);
+    try l.reserve(.state, 15_000, null);
+
+    var cfg: ModelConfig = .{ .model_type = "deepseek_v41", .static_ledger = &l };
+    var xfm = testTrunk("deepseek_v41");
+    xfm.config = cfg;
+    xfm.arch_state.dsv41.model = m;
+    var lm: model_registry.LoadedModel = undefined;
+    lm.id = "dsv41-single";
+    lm.config = &cfg;
+    lm.handle = arch_handle.fixtureHandle(&xfm);
+    lm.prefix_cache = null;
+
+    // While a single-row request owns `.state`, `parkedStateBytes` MUST return 0 and `releaseParked` MUST be a no-op.
+    const live_bytes = thought_point.dsv41ModelStateBytes(&lm);
+    try testing.expect(live_bytes > 0);
+    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
+    releaseParked(&lm, .{});
+    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
+
+    // `cedeFromDonor` asking 50_000 (> idle headroom 35_000) MUST NOT double-count live state on `.parked` or wipe
+    // `m.dec_state`, while still ceding the exact 35_000 idle headroom above `@max(floor, committed)`.
+    const res = static_bill.cedeFromDonor(&lm, 50_000, &.{});
+    try testing.expectEqual(@as(u64, 35_000), res.given);
+    try testing.expect(!res.flushed);
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 15_000), l.of(.state));
+    try testing.expectEqual(@as(u64, 65_000), l.budget());
+    try testing.expect(m.dec_state != null and m.dec_state.?.n == 16);
+
+    // Once the sole request ends, `requestEnded` moves `.state -> .parked` with the actual newly-parked state bytes.
+    var slot = Slot.initForTest(testing.io, testing.allocator, &lm);
+    slot.ledger = .{ .reach = 15_000 };
+    static_bill.requestEnded(&slot);
+    try testing.expectEqual(@as(u64, 0), l.of(.state));
+    try testing.expectEqual(live_bytes, l.of(.parked));
+    try testing.expectEqual(live_bytes, parkedStateBytes(&lm));
+
+    // Now idle (`l.of(.state) == 0`), `releaseParked` releases the parked state cleanly.
+    releaseParked(&lm, .{});
+    try testing.expectEqual(@as(u64, 0), parkedStateBytes(&lm));
+}
+
+test "allocateGroupWidthsWithCensus distinguishes cap-refused drafts from gain-pruned slots at N=8, cap=16" {
+    const super_code = [_]f32{ 0.96, 0.94, 0.92 };
+    const med_code = [_]f32{ 0.82, 0.40 };
+    const prose = [_]f32{ 0.40, 0.30 };
+    const mins: [8]usize = @splat(1);
+    const maxs = [8]usize{ 4, 4, 4, 4, 3, 3, 3, 3 };
+    const probs = [_][]const f32{ &super_code, &super_code, &super_code, &super_code, &med_code, &med_code, &prose, &prose };
+    var out: [8]usize = undefined;
+    var census: AllocCensus = .{};
+    allocateGroupWidthsWithCensus(8, 16, 48.0, 3.8, &mins, &maxs, &probs, &out, &census);
+
+    try std.testing.expectEqual([8]usize{ 3, 3, 3, 3, 1, 1, 1, 1 }, out);
+    // Super-code slots hit cap at 3 rows and had their 3rd draft refused (q = 0.96 * 0.94 * 0.92).
+    const q3 = @as(f64, @floatCast(super_code[0])) * @as(f64, @floatCast(super_code[1])) * @as(f64, @floatCast(super_code[2]));
+    for (0..4) |i| {
+        try std.testing.expect(!census.cap_blocked_first_draft[i]);
+        try std.testing.expectEqual(@as(u32, 1), census.refused_drafts[i]);
+        try std.testing.expectApproxEqAbs(q3, census.refused_exp_tok[i], 1e-6);
+    }
+    // Medium-code slots stayed at 1 row solely because cap ran out (cap_blocked_first_draft == true).
+    for (4..6) |i| {
+        try std.testing.expect(census.cap_blocked_first_draft[i]);
+        try std.testing.expectEqual(@as(u32, 1), census.refused_drafts[i]);
+        try std.testing.expectApproxEqAbs(@as(f64, @floatCast(med_code[0])), census.refused_exp_tok[i], 1e-6);
+    }
+    // Prose slots stayed at 1 row from marginal gain pruning, not cap.
+    for (6..8) |i| {
+        try std.testing.expect(!census.cap_blocked_first_draft[i]);
+        try std.testing.expectEqual(@as(u32, 0), census.refused_drafts[i]);
+        try std.testing.expectEqual(@as(f64, 0.0), census.refused_exp_tok[i]);
+    }
+}
+
+test "GroupCost.observeVerify isolates finish_overhead_ms from row_ms while GroupGate sees end-to-end latency" {
+    const Gate = @import("../spec_cost_gate.zig").Gate;
+    var cost_no_overhead = GroupCost.forLoad(true);
+    var cost_with_overhead = GroupCost.forLoad(true);
+    var gate_with_overhead = Gate{ .serial_ms = 10.0 };
+
+    cost_no_overhead.observeVerify(2, 6, 28.0, 0.0, 4.0);
+    observeGroupVerify(&cost_with_overhead, &gate_with_overhead, 2, 6, 4.0, 28.0, 50.0, 5, false, false);
+
+    try std.testing.expectApproxEqAbs(cost_no_overhead.row_ms, cost_with_overhead.row_ms, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.0), cost_no_overhead.finish_ms, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 50.0), cost_with_overhead.finish_ms, 1e-12);
+    try std.testing.expectApproxEqAbs(@as(f64, 4.0 + 28.0 + 50.0), gate_with_overhead.ms, 1e-12);
+    try std.testing.expectEqual(@as(u32, 5), gate_with_overhead.since_probe);
+}
+
+test "initGroupGates and syncModelState set group_gates[n].reprobe_scale to n" {
+    const gates = initGroupGates();
+    try std.testing.expectEqual(@as(u32, 1), gates[0].reprobe_scale);
+    for (1..max_rows + 1) |n| {
+        try std.testing.expectEqual(@as(u32, @intCast(n)), gates[n].reprobe_scale);
+    }
+
+    const saved_ptr = last_model_ptr;
+    const saved_rows_logged = rows_logged;
+    const saved_group_logged = group_dspark_logged;
+    const saved_gates = group_gates;
+    const saved_sig = group_gate_sig;
+    const saved_cost = group_cost;
+    const saved_rr = group_draft_rr;
+    defer {
+        last_model_ptr = saved_ptr;
+        rows_logged = saved_rows_logged;
+        group_dspark_logged = saved_group_logged;
+        group_gates = saved_gates;
+        group_gate_sig = saved_sig;
+        group_cost = saved_cost;
+        group_draft_rr = saved_rr;
+    }
+
+    last_model_ptr = 0;
+    group_draft_rr = 7;
+    var dummy: dsv41_model.Model = undefined;
+    syncModelState(&dummy, true);
+    try std.testing.expectEqual(@as(usize, 0), group_draft_rr);
+    try std.testing.expectEqual(@as(u32, 1), group_gates[0].reprobe_scale);
+    for (1..max_rows + 1) |n| {
+        try std.testing.expectEqual(@as(u32, @intCast(n)), group_gates[n].reprobe_scale);
+    }
+}
+
+test "grouped plain census leaves rows_hist scoped to rounds and classifies max_rows <= 1 as ineligible" {
+    const testing = std.testing;
+    try testing.expectEqual(PlainReason.ineligible, classifyGroupPlain(null, 3, false));
+    try testing.expectEqual(PlainReason.ineligible, classifyGroupPlain(0, 1, false));
+    try testing.expectEqual(PlainReason.ineligible, classifyGroupPlain(0, 1, true));
+    try testing.expectEqual(PlainReason.cap, classifyGroupPlain(0, 3, true));
+    try testing.expectEqual(PlainReason.gain, classifyGroupPlain(0, 3, false));
+
+    var prompt_buf = [_]u32{ 1, 2 };
+    var gen_elig: Generator = undefined;
+    gen_elig.drafter_on = true;
+    gen_elig.done = false;
+    gen_elig.spec_disabled_runtime = false;
+    gen_elig.sampling = .{};
+    gen_elig.max_tokens = 32;
+    gen_elig.completion_tokens = 0;
+    gen_elig.opts = .{ .max_mtp_ctx = 4096 };
+    gen_elig.prompt_ids_owned = &prompt_buf;
+    gen_elig.generated_ids = .empty;
+    gen_elig.drafter_diag = .off;
+    gen_elig.drafter_policy = .{};
+    gen_elig.drafter_stats = .{ .rounds = 2 };
+    gen_elig.drafter_stats.rows_hist[3] = 2;
+
+    var gen_max1 = gen_elig;
+    gen_max1.drafter_policy.range.max_rows = 1;
+    gen_max1.drafter_stats = .{};
+
+    try testing.expect(slotWantsGroupDraft(&gen_elig));
+    try testing.expect(!slotWantsGroupDraft(&gen_max1));
+
+    var slot_elig = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    var slot_max1 = Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+    slot_elig.legacy_gen = gen_elig;
+    slot_max1.legacy_gen = gen_max1;
+
+    recordGroupPlainBatch(&.{ &slot_elig, &slot_max1 }, 12_000_000, .cap);
+
+    const st_elig = slot_elig.legacy_gen.?.drafter_stats;
+    try testing.expectEqual(@as(u64, 1), st_elig.group_plain);
+    try testing.expectEqual(@as(u64, 12_000_000), st_elig.group_plain_ns);
+    try testing.expectEqual(@as(u64, 1), st_elig.group_plain_cap);
+    try testing.expectEqual(@as(u64, 0), st_elig.group_plain_inelig);
+    try testing.expectEqual(@as(u32, 0), st_elig.rows_hist[1]);
+    try testing.expectEqual(@as(u32, 2), st_elig.rows_hist[3]);
+
+    const st_max1 = slot_max1.legacy_gen.?.drafter_stats;
+    try testing.expectEqual(@as(u64, 1), st_max1.group_plain);
+    try testing.expectEqual(@as(u64, 0), st_max1.group_plain_cap);
+    try testing.expectEqual(@as(u64, 1), st_max1.group_plain_inelig);
+    try testing.expectEqual(@as(u32, 0), st_max1.rows_hist[1]);
+}
+
+test "allocateDraftWidths cold-start uniform priors split evenly at N=8, cap=16" {
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(5);
+    const priors: [8]f32 = @splat(0.75);
+    var out: [8]u32 = undefined;
+    allocateDraftWidths(8, 16, &mins, &maxs, &priors, 0, &out);
+    try std.testing.expectEqual([8]u32{ 2, 2, 2, 2, 2, 2, 2, 2 }, out);
+}
+
+test "allocateDraftWidths non-divisible uniform priors rotate fairly with rr_offset" {
+    const mins: [6]usize = @splat(1);
+    const maxs: [6]usize = @splat(5);
+    const priors: [6]f32 = @splat(0.75);
+    var out0: [6]u32 = undefined;
+    allocateDraftWidths(6, 16, &mins, &maxs, &priors, 0, &out0);
+    try std.testing.expectEqual([6]u32{ 3, 3, 3, 3, 2, 2 }, out0);
+
+    var out2: [6]u32 = undefined;
+    allocateDraftWidths(6, 16, &mins, &maxs, &priors, 2, &out2);
+    try std.testing.expectEqual([6]u32{ 2, 2, 3, 3, 3, 3 }, out2);
+
+    var sum2: u32 = 0;
+    for (out2) |w| sum2 += w;
+    try std.testing.expectEqual(@as(u32, 16), sum2);
+}
+
+test "allocateDraftWidths concentrates widths on high-prior slots in heterogeneous mixed batches" {
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(5);
+    const priors = [8]f32{ 0.95, 0.95, 0.95, 0.50, 0.50, 0.50, 0.50, 0.50 };
+    var out: [8]u32 = undefined;
+    allocateDraftWidths(8, 16, &mins, &maxs, &priors, 0, &out);
+
+    var sum: u32 = 0;
+    for (out) |w| sum += w;
+    try std.testing.expectEqual(@as(u32, 16), sum);
+    for (out[0..3]) |w| try std.testing.expect(w >= 3 and w <= 4);
+    for (out[3..8]) |w| try std.testing.expectEqual(@as(u32, 1), w);
+}
+
+test "allocateDraftWidths spills excess rows past tight max_d without exceeding bounds" {
+    const mins: [4]usize = @splat(1);
+    const maxs = [4]usize{ 2, 2, 5, 5 };
+    const priors = [4]f32{ 0.98, 0.98, 0.70, 0.70 };
+    var out: [4]u32 = undefined;
+    allocateDraftWidths(4, 14, &mins, &maxs, &priors, 0, &out);
+
+    try std.testing.expectEqual([4]u32{ 2, 2, 5, 5 }, out);
+    var sum: u32 = 0;
+    for (out, maxs) |w, hi| {
+        try std.testing.expect(w >= 1 and w <= hi);
+        sum += w;
+    }
+    try std.testing.expect(sum <= 14);
+}
+
+test "allocateDraftWidths clamps forced min_d so every slot keeps >= 1 and sum <= cap" {
+    const mins: [8]usize = @splat(4);
+    const maxs: [8]usize = @splat(5);
+    const priors: [8]f32 = @splat(0.75);
+    var out: [8]u32 = undefined;
+    allocateDraftWidths(8, 16, &mins, &maxs, &priors, 0, &out);
+
+    var sum: u32 = 0;
+    for (out) |w| {
+        try std.testing.expect(w >= 1);
+        sum += w;
+    }
+    try std.testing.expect(sum <= 16);
+}
+
+test "allocateDraftWidths handles non-finite and extreme priors and guard cases safely" {
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const mins: [4]usize = @splat(1);
+    const maxs: [4]usize = @splat(5);
+    const priors = [4]f32{ nan, 0.0, 1.0, inf };
+    var out: [4]u32 = undefined;
+    allocateDraftWidths(4, 12, &mins, &maxs, &priors, 0, &out);
+
+    var sum: u32 = 0;
+    for (out, maxs) |w, hi| {
+        try std.testing.expect(w >= 1 and w <= hi);
+        sum += w;
+    }
+    try std.testing.expectEqual(@as(u32, 12), sum);
+
+    // Guard paths: cap < n_drafting or any max_d[i] == 0 zeroes out_widths.
+    var guarded: [4]u32 = @splat(99);
+    allocateDraftWidths(4, 3, &mins, &maxs, &priors, 0, &guarded);
+    try std.testing.expectEqual([4]u32{ 0, 0, 0, 0 }, guarded);
+
+    guarded = @splat(99);
+    const zero_maxs = [4]usize{ 3, 0, 3, 3 };
+    allocateDraftWidths(4, 12, &mins, &zero_maxs, &priors, 0, &guarded);
+    try std.testing.expectEqual([4]u32{ 0, 0, 0, 0 }, guarded);
 }

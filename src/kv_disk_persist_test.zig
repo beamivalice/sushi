@@ -1887,13 +1887,13 @@ test "DiskTier: the per-entry cap holds the whole 8192 grid to 1M tokens, and pa
     for (positions[0..128], 0..) |*p, i| p.* = @intCast((i + 1) * POINT_GRID);
     positions[128] = 128 * POINT_GRID + 24;
     const L: u32 = positions[128] + 8;
-    const whole = try tier.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
+    const whole = try tier.ssmTargetPositions(null, &positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(whole);
     try testing.expectEqualSlices(u32, &positions, whole);
 
     var more: [200]u32 = undefined;
     for (&more, 0..) |*p, i| p.* = @intCast((i + 1) * 1000);
-    const kept = try tier.ssmTargetPositions(&more, &[_]trunk.SSMCheckpoint{}, 200_000, null);
+    const kept = try tier.ssmTargetPositions(null, &more, &[_]trunk.SSMCheckpoint{}, 200_000, null);
     defer testing.allocator.free(kept);
     try testing.expectEqual(SSM_DISK_MAX_PER_ENTRY, kept.len);
     try testing.expectEqual(@as(u32, 1000), kept[0]);
@@ -1903,7 +1903,7 @@ test "DiskTier: the per-entry cap holds the whole 8192 grid to 1M tokens, and pa
     var legacy = try DiskTier.init(testing.allocator, io, base, "fp-spacing-legacy", 0, 128);
     defer legacy.deinit();
     try testing.expectEqual(trunk.ThinPolicy.oldest, legacy.cp_thin);
-    const old_kept = try legacy.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
+    const old_kept = try legacy.ssmTargetPositions(null, &positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(old_kept);
     try testing.expectEqualSlices(u32, positions[positions.len - SSM_DISK_MAX_PER_ENTRY_LEGACY ..], old_kept);
 }
@@ -3131,5 +3131,80 @@ test "kv_disk_persist: pruneExtendedHeld, holdPointForCommit, and fitHeld spare 
     try testing.expect(tier.heldIndex(id_b, 680) != null);
     try testing.expect(tier.holdsPoint(id_b, 620));
     try testing.expect(tier.held_bytes <= 2 * one);
+}
+
+test "kv_disk_persist: ssmTargetPositions trims oldest volume points for ssm_budget while keeping ram_held spare points" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-ssm-budget-vol", 0, 128);
+    defer tier.deinit();
+    tier.enableBackgroundWriter();
+    tier.points_hold_state = true;
+    tier.hold_stride = POINT_GRID;
+    tier.held_cap_for_test = 64 << 20;
+
+    var src = buildHybridEntries(s, 3.0, 4.0);
+    defer freeHybridEntries(&src);
+    const g1: u32 = POINT_GRID;
+    const held_spare: u32 = POINT_GRID + 128;
+    const flushed_offgrid: u32 = POINT_GRID + 256;
+    const g2: u32 = 2 * POINT_GRID;
+    const g3: u32 = 3 * POINT_GRID;
+    const tip: u32 = 3 * POINT_GRID + 640;
+
+    var cp_spare = try trunk.captureSsmCheckpoint(testing.allocator, &src, held_spare, s);
+    defer cp_spare.deinit(testing.allocator);
+    var cp_g3 = try trunk.captureSsmCheckpoint(testing.allocator, &src, g3, s);
+    defer cp_g3.deinit(testing.allocator);
+    var cp_tip = try trunk.captureSsmCheckpoint(testing.allocator, &src, tip, s);
+    defer cp_tip.deinit(testing.allocator);
+
+    try testing.expectEqual(DiskTier.PointStorage.volume, tier.pointStorage(g1));
+    try testing.expectEqual(DiskTier.PointStorage.volume, tier.pointStorage(g2));
+    try testing.expectEqual(DiskTier.PointStorage.volume, tier.pointStorage(g3));
+    try testing.expectEqual(DiskTier.PointStorage.ram_held, tier.pointStorage(held_spare));
+    try testing.expectEqual(DiskTier.PointStorage.ram_held, tier.pointStorage(tip));
+    try testing.expect(tier.pointVolumeBytes(&cp_g3) > 0);
+    try testing.expectEqual(@as(u64, 0), tier.pointVolumeBytes(&cp_tip));
+
+    const unit = tier.pointFileBytes(&cp_g3);
+    // A checkpoint exceeding heldCap() cannot stay in RAM and must be priced at its volume size.
+    const saved_cap = tier.held_cap_for_test;
+    tier.held_cap_for_test = unit - 1;
+    try testing.expectEqual(unit, tier.pointVolumeBytes(&cp_tip));
+    tier.held_cap_for_test = saved_cap;
+    try testing.expectEqual(@as(u64, 0), tier.pointVolumeBytes(&cp_tip));
+
+    // Part A: hold `held_spare` in tier.held for entry 1; old_positions also includes `g1, g2`.
+    // Budget fits 2 volume points: 3 volume points (g1, g2, g3) drop g1 while keeping `held_spare` and brand-new `tip`.
+    _ = try tier.holdPoint(1, "fp-ssm-budget-vol/e1", &cp_spare, s);
+    const cps = [_]trunk.SSMCheckpoint{ cp_g3, cp_tip };
+    const old_a = [_]u32{ g1, held_spare, g2 };
+    tier.ssm_budget = 2 * unit;
+    const kept_two = try tier.ssmTargetPositions(1, &old_a, &cps, tip, null);
+    defer testing.allocator.free(kept_two);
+    try testing.expectEqual(@as(usize, 1), tier.ssm_budget_drops);
+    try testing.expectEqualSlices(u32, &.{ held_spare, g2, g3, tip }, kept_two);
+
+    tier.ssm_budget = unit;
+    const kept_one = try tier.ssmTargetPositions(1, &old_a, &cps, tip, null);
+    defer testing.allocator.free(kept_one);
+    try testing.expectEqual(@as(usize, 2), tier.ssm_budget_drops);
+    try testing.expectEqualSlices(u32, &.{ held_spare, g3, tip }, kept_one);
+
+    // Part B: `flushed_offgrid` is in `old_positions` but NOT in `tier.held` (already on SSD).
+    // It must be counted in `vol_count` and dropped under `ssm_budget`, while `held_spare` (in `tier.held`) stays.
+    const old_b = [_]u32{ g1, held_spare, flushed_offgrid, g2 };
+    tier.ssm_budget = 2 * unit;
+    const kept_b = try tier.ssmTargetPositions(1, &old_b, &cps, tip, null);
+    defer testing.allocator.free(kept_b);
+    try testing.expectEqual(@as(usize, 2), tier.ssm_budget_drops);
+    try testing.expectEqualSlices(u32, &.{ held_spare, g2, g3, tip }, kept_b);
 }
 

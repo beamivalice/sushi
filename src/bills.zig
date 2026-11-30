@@ -831,9 +831,26 @@ pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u6
     return needed <= ceiling;
 }
 
+/// Explicit or session-pinned context for a resident-budgeted load:
+/// `--ctx-size`, else `model-settings.json` `ctx_size`, else `pinned_context` (D89). 0 when unpinned.
+pub fn expertStreamingPinnedContext(config: *const model_mod.ModelConfig) u32 {
+    const manual = manualContext(config);
+    if (manual > 0) return manual;
+    return config.pinned_context;
+}
+
 pub fn expertStreamingPlannedSeq(config: *const model_mod.ModelConfig) u64 {
     const manual = manualContext(config);
-    return if (manual > 0) manual else @min(config.contextCap(), 65_536);
+    if (manual > 0) return manual;
+    if (config.expert_resident) {
+        // Unpinned resident pack under `--memory-budget-gb`: price at one request of the narrowest chunk so
+        // weights + minimal serving stay resident, letting `static_bill.seal` (`ledger.contextFor`) fix the exact
+        // context the remaining room holds (preferring resident-at-smaller-context over streamed-at-full-context).
+        // A session-pinned reload (`pinned_context > 0`) keeps full-context pricing so D89 is honored.
+        if (config.pinned_context > 0) return config.pinned_context;
+        return @min(config.contextCap(), chunkBoundsOf(config).min);
+    }
+    return @min(config.contextCap(), 65_536);
 }
 
 /// The KV a streamed load plans to hold: the second term of the
@@ -863,18 +880,97 @@ fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
     return @max(@max(expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
 }
 
-/// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin and
-/// the lower bound of its arena, the forward of the narrowest chunk it may fix (an arena only grows with the chunk).
-/// The pool's kept buffers and the pipelines are known only once the load made them: the ledger, held to the same
-/// budget (`static_bill.budgetWithin`), refuses a load whose measured bill is past it. 0 for a load off the ledger.
+/// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin,
+/// its fixed held-restore-points host line (`heldPointsBill`), and the lower bound of its arena, the forward of the
+/// narrowest chunk it may fix (`warmFloorChunkBytes`, respecting `--prefill-chunk-min` since an arena only grows with
+/// the chunk). The pool's kept buffers and the pipelines are known only once the load made them: the ledger, held to
+/// the same budget (`static_bill.budgetWithin`), refuses a load whose measured bill is past it. 0 for a load off the ledger.
 pub fn ledgerBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
-    return if (ledgerArch(config)) BILL_MARGIN_BYTES +| warmFloorChunkBytes(config) else 0;
+    return if (ledgerArch(config)) BILL_MARGIN_BYTES +| heldPointsBill(config) +| warmFloorChunkBytes(config) else 0;
 }
 
 /// What a streamed load holds beside its ssd budget: the planned KV and, under `--vision`, its largest image encode.
 pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
     return expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
 }
+
+/// Raw pre-cede memory readings shared by `FitReadings.nowForWithCedable` and donor-cede shortfall math.
+/// Pure projection (`project`, `cedeShortfall`, `feasibleWithCedable`) avoids pre-cede clamping so saturation
+/// deficits (e.g. D91 active donor pushing `promised_active > ceiling`, or `os_free < lent + unseen`) are never dropped.
+pub const RawMemoryReadings = struct {
+    ceiling: Ceiling = .{},
+    promised_active: u64 = 0,
+    cache: u64 = 0,
+    unseen: u64 = 0,
+    lent: u64 = 0,
+    os_free: u64 = 0,
+    proc_free: u64 = 0,
+
+    pub fn nowFor(static_bill: bool) RawMemoryReadings {
+        return .{
+            .ceiling = if (static_bill) ceilingNowStatic() else ceilingNow(),
+            .promised_active = promisedActive(gpu_mem.activeBytes(), null),
+            .cache = gpu_mem.cacheBytes(),
+            .unseen = ledger_mod.unseenBeside(null),
+            .lent = gpu_mem.lentBytes(),
+            .os_free = metrics.getAvailableMemBytes(),
+            .proc_free = metrics.getProcAvailableMemBytes(),
+        };
+    }
+
+    /// Projects `FitReadings` once ready ledger donors cede `cedable` bytes above their seal floors (D90 amendment).
+    /// Idle room (`<= unseen`) reduces `unseen`; excess (`cedable -| unseen`) reclaims flushed donor parked pages.
+    pub fn project(raw: RawMemoryReadings, cedable: u64) FitReadings {
+        const parked_reclaim = cedable -| raw.unseen;
+        const held = raw.lent +| (raw.unseen -| cedable);
+        return .{
+            .ceiling = raw.ceiling,
+            .active = raw.promised_active -| cedable,
+            .cache = raw.cache,
+            .free = (raw.os_free +| parked_reclaim) -| held,
+            .proc_free = if (raw.proc_free > 0) (raw.proc_free +| parked_reclaim) -| held else 0,
+        };
+    }
+
+    /// Exact unsigned bytes donors must cede so every active GPU/RAM bound (plus `extra_others` such as
+    /// `mlx_cache + engine_before.held.free` for `static_bill.budgetFor`) leaves `>= target`.
+    pub fn cedeShortfall(raw: RawMemoryReadings, target: u64, extra_others: u64) u64 {
+        var need: u64 = 0;
+        if (raw.ceiling.working_set > 0) {
+            need = @max(need, (raw.promised_active +| target) -| raw.ceiling.working_set);
+        }
+        if (raw.ceiling.floor()) |f| {
+            need = @max(need, (raw.promised_active +| target) -| f);
+        }
+        if (extra_others > 0) {
+            const plan_ceil = raw.ceiling.planning();
+            if (plan_ceil > 0) {
+                need = @max(need, (raw.promised_active +| extra_others +| target) -| plan_ceil);
+            }
+        }
+        const held_now = raw.lent +| raw.unseen;
+        if (raw.proc_free > 0) {
+            need = @max(need, (held_now +| target) -| raw.proc_free);
+        } else if (raw.os_free > 0) {
+            need = @max(need, (held_now +| target) -| raw.os_free);
+        }
+        return need;
+    }
+
+    /// True when ceding `cedable` bytes makes `min_want` feasible against `preflightAvailable()` (and, when
+    /// `check_fit_ceiling` is true, `ceiling.runtime(...) - active`), with no pre-cede clamping.
+    pub fn feasibleWithCedable(raw: RawMemoryReadings, min_want: u64, cedable: u64, check_fit_ceiling: bool) bool {
+        const proj = raw.project(cedable);
+        if (proj.preflightAvailable().bytes) |av| {
+            if (av < min_want) return false;
+        }
+        if (check_fit_ceiling) {
+            const ceil_proj = proj.ceiling.runtime(proj.active +| proj.cache, proj.free);
+            if (ceil_proj -| proj.active < min_want) return false;
+        }
+        return true;
+    }
+};
 
 /// What the streamed load's fit checks read, once, so a refusal and the budget it names price the same figures.
 pub const FitReadings = struct {
@@ -892,17 +988,12 @@ pub const FitReadings = struct {
     }
 
     pub fn nowFor(static_bill: bool) FitReadings {
-        // The lent decoder pools are in use for a load (`promisedActive`), and not the free RAM their pages show as; nor
-        // is what the loads on the ledger hold of their budgets unallocated (D90).
-        const held = gpu_mem.lentBytes() +| ledger_mod.unseenBeside(null);
-        const active: u64 = promisedActive(gpu_mem.activeBytes(), null);
-        return .{
-            .ceiling = if (static_bill) ceilingNowStatic() else ceilingNow(),
-            .active = active,
-            .cache = gpu_mem.cacheBytes(),
-            .free = metrics.getAvailableMemBytes() -| held,
-            .proc_free = metrics.getProcAvailableMemBytes() -| held,
-        };
+        return nowForWithCedable(static_bill, 0);
+    }
+
+    /// Readings projected when ready ledger donors can cede `cedable` bytes above their seal floors (D90 amendment).
+    pub fn nowForWithCedable(static_bill: bool, cedable: u64) FitReadings {
+        return RawMemoryReadings.nowFor(static_bill).project(cedable);
     }
 
     /// What every load's preflight compares its need with, whichever engine loads it: the least of the free RAM, the
@@ -1653,12 +1744,25 @@ pub fn ledgerTermsAt(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: 
 /// at the chunk the load fixed, else the widest it may fix (`staticChunkMax`), and at the load's KV width (D103). Every
 /// pre-load estimate of such an arch returns from this one price: its forwards run in the arena its ledger sizes with
 /// the chunk, which narrows the chunk or refuses the load by name where none fits. Null for an arch off the ledger.
-fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64) ?u64 {
+pub fn ledgerRequestBeforeLoad(config: *const model_mod.ModelConfig, reach: u64) ?u64 {
     return (ledgerTermsAt(config, defaultKvBits(config), chunkBeforeLoad(config)) orelse return null).at(reach);
 }
 
+/// Budget an unbudgeted ledger load desires when opening beside ready ledger donors:
+/// held bytes + ledger margin/heldPointsBill/arena floor (`ledgerBesideLoadBytes`) + `max(1, max_concurrent)`
+/// requests at its window (or pinned context when fixed).
+pub fn ledgerDesiredBudget(config: *const model_mod.ModelConfig, held_bytes: u64) u64 {
+    const fixed = expertStreamingPinnedContext(config);
+    const ctx_tokens: u64 = if (fixed > 0) fixed else ledgerWindow(config);
+    const per_req = ledgerRequestBeforeLoad(config, ctx_tokens) orelse 0;
+    return held_bytes +| ledgerBesideLoadBytes(config) +|
+        @as(u64, @max(1, config.max_concurrent)) *| per_req;
+}
+
 fn chunkBeforeLoad(config: *const model_mod.ModelConfig) u64 {
-    return if (config.static_prefill_chunk != 0) config.static_prefill_chunk else arch_config.staticChunkMax(config);
+    if (config.static_prefill_chunk != 0) return config.static_prefill_chunk;
+    if (config.expert_resident and expertStreamingPinnedContext(config) == 0) return chunkBoundsOf(config).min;
+    return arch_config.staticChunkMax(config);
 }
 
 /// The longest context a load on the ledger serves: the model's default where it has one, else its window.
@@ -3776,9 +3880,14 @@ pub fn warmChunkAdmitted(config: *const model_mod.ModelConfig, kv_bits: u64, top
     return 0;
 }
 
-/// What a load's served warm needs free beside the load at the ladder's narrowest chunk (`warmChunkAdmitted`).
+/// What a load's served warm needs free beside the load at its narrowest admissible chunk (`chunkBoundsOf(config).min`,
+/// defaulting to the ladder's narrowest rung when `--prefill-chunk-min` is unset).
 pub fn warmFloorChunkBytes(config: *const model_mod.ModelConfig) u64 {
-    return warmChunkPeakBytes(config, defaultKvBits(config), PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]);
+    const min_chunk: u64 = switch (settings_resolve.chunkBounds(config)) {
+        .bounds => |b| b.min,
+        .refused => PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1],
+    };
+    return warmChunkPeakBytes(config, defaultKvBits(config), min_chunk);
 }
 
 /// The decoder pools a prefill may still release for its working set (`ModelConfig.expert_borrow_bytes`); 0 where the arch lends none.
@@ -10283,4 +10392,49 @@ test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_by
     const gate_weights = (try model_load.resolveStreamedColdLoadGate(&pack, .weights_only, w_budget, false, false, false)).gate_bytes;
     try t.expectEqual(want_weights, gate_weights);
     try t.expect(gate_weights >= resident +| ledgerBesideLoadBytes(&planned));
+}
+
+test "RawMemoryReadings: cedeShortfall captures D91/OS-free saturation deficits and Pass 1 extra_others" {
+    const t = std.testing;
+
+    // 1. D91 saturation: donor has B=120, floor=60, seen=50, active state=10 -> gpu_active=60, unseen=70,
+    //    promised_active=130 > ceiling=120 (saturation deficit D=10). Cedable=60, incoming needs 50.
+    const d91: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 120, .total_ram = 128 },
+        .promised_active = 130,
+        .unseen = 70,
+        .os_free = 120,
+    };
+    // Before ceding, preflight room clamps to 0; naive `target - room_now` would ask 50 and fail by 10!
+    try t.expectEqual(@as(u64, 0), d91.project(0).preflightAvailable().bytes.?);
+    try t.expect(d91.feasibleWithCedable(50, 60, true));
+    const ask_d91 = d91.cedeShortfall(50, 0);
+    try t.expectEqual(@as(u64, 60), ask_d91);
+    const after_d91 = d91.project(ask_d91);
+    try t.expectEqual(@as(u64, 50), after_d91.preflightAvailable().bytes.?);
+    try t.expect(after_d91.ceiling.runtime(after_d91.active, after_d91.free) -| after_d91.active >= 50);
+
+    // 2. OS-free saturation: os_free=100 < unseen=110 (saturation deficit D=10), cedable=60, target=50.
+    const os_sat: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 120, .total_ram = 128 },
+        .promised_active = 120,
+        .unseen = 110,
+        .os_free = 100,
+    };
+    try t.expectEqual(@as(u64, 0), os_sat.project(0).preflightAvailable().bytes.?);
+    try t.expect(os_sat.feasibleWithCedable(50, 60, false));
+    const ask_os = os_sat.cedeShortfall(50, 0);
+    try t.expectEqual(@as(u64, 60), ask_os);
+    try t.expectEqual(@as(u64, 50), os_sat.project(ask_os).preflightAvailable().bytes.?);
+
+    // 3. Pass 1 extra_others (`mlx_cache + engine_before.held.free = 5`): shortfall rises by 5 so
+    //    parked flush runs BEFORE weight allocation instead of under-budgeting `static_bill.open`.
+    const with_pool: RawMemoryReadings = .{
+        .ceiling = .{ .working_set = 120, .total_ram = 128 },
+        .promised_active = 100,
+        .unseen = 50,
+        .os_free = 120,
+    };
+    try t.expectEqual(@as(u64, 30), with_pool.cedeShortfall(50, 0));
+    try t.expectEqual(@as(u64, 35), with_pool.cedeShortfall(50, 5));
 }

@@ -218,46 +218,89 @@ pub fn qsaHold(e: *const SSMCacheEntry) ?Hold {
     return .{ .reserve = e.qsa_reserve_rows, .end = e.qsa_end_rows };
 }
 
-/// Re-publish an entry's QSA views over the first `keep` rows of the capacity buffers it
-/// already owns, instead of copying the history out and re-seeding it. False (the caller
-/// falls back to the copy) when there is no capacity buffer: a restore, a cold entry, a
-/// post-adopt head.
-pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !bool {
+pub const PreparedQsaReslice = struct {
+    keep: c_int,
+    new_held: c_int,
+    new_aux: mlx.mlx_array,
+    new_pooled: mlx.mlx_array,
+    keep_existing_pooled: bool,
+    new_pooled_blocks: c_int,
+
+    pub fn deinit(self: *const PreparedQsaReslice) void {
+        if (self.new_aux.ctx != null) _ = mlx.mlx_array_free(self.new_aux);
+        if (self.new_pooled.ctx != null) _ = mlx.mlx_array_free(self.new_pooled);
+    }
+};
+
+/// Prepare phase of `qsaResliceToKeep` with zero mutation to `entry`. Returns null when
+/// the entry must take the caller's fallback path.
+pub fn qsaPrepareResliceToKeep(entry: *const SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !?PreparedQsaReslice {
     const hist = qsaHistoryRows(entry);
-    if (keep > hist) return false;
+    if (keep > hist) return null;
     const drop_tail = hist - keep;
     const held = entry.qsa_key_rows;
     const aux_rows: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
-    if (aux_rows != held) return false;
-    if (drop_tail > held) return false;
+    if (aux_rows != held) return null;
+    if (drop_tail > held) return null;
     const new_held = held - drop_tail;
+    const ratio = @max(entry.qsa_ratio, 1);
     // The retained ring must still hold `keep`'s own leftover for the next append to re-pool
     // it; short of that the clamp belongs to the caller's mark path, or to its named decline.
-    if (new_held < @mod(keep, @max(entry.qsa_ratio, 1))) return false;
+    if (new_held < @mod(keep, ratio)) return null;
     if (new_held > 0) {
         const buf_ok = entry.qsa_key_buf.array.ctx != null and
             mlx.getShape(entry.qsa_key_buf.array)[1] >= new_held;
-        if (!buf_ok) return false;
-        try capBufReslice(s, entry.qsa_key_buf.array, &entry.aux_state, &entry.qsa_key_rows, 1, new_held);
-    } else {
-        if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
-        entry.aux_state = .{ .ctx = null };
-        entry.qsa_key_rows = 0;
+        if (!buf_ok) return null;
     }
-    entry.qsa_hist_rows = keep;
-    const keep_blocks: c_int = @divTrunc(keep, @max(entry.qsa_ratio, 1));
+
+    const new_aux: mlx.mlx_array = if (new_held > 0)
+        try sliceCapBuf(s, entry.qsa_key_buf.array, 1, new_held)
+    else
+        .{ .ctx = null };
+    errdefer if (new_aux.ctx != null) {
+        _ = mlx.mlx_array_free(new_aux);
+    };
+
+    const keep_blocks: c_int = @divTrunc(keep, ratio);
+    var new_pooled: mlx.mlx_array = .{ .ctx = null };
+    var keep_existing_pooled = false;
+    var new_pooled_blocks: c_int = 0;
     if (entry.qsa_pooled_buf.array.ctx != null) {
         if (keep_blocks > 0 and mlx.getShape(entry.qsa_pooled_buf.array)[1] >= keep_blocks) {
-            try capBufReslice(s, entry.qsa_pooled_buf.array, &entry.qsa_pooled, &entry.qsa_pooled_blocks, 1, keep_blocks);
-        } else {
-            if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
-            entry.qsa_pooled = .{ .ctx = null };
-            entry.qsa_pooled_blocks = 0;
+            new_pooled = try sliceCapBuf(s, entry.qsa_pooled_buf.array, 1, keep_blocks);
+            new_pooled_blocks = keep_blocks;
         }
-    } else {
-        try truncatePooled(&entry.qsa_pooled, keep, entry.qsa_ratio, s, false);
-        entry.qsa_pooled_blocks = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
+    } else if (entry.qsa_pooled.ctx != null) {
+        const ps = mlx.getShape(entry.qsa_pooled);
+        if (keep_blocks >= ps[1]) {
+            keep_existing_pooled = true;
+            new_pooled_blocks = ps[1];
+        } else if (keep_blocks > 0) {
+            new_pooled = try sliceCapBuf(s, entry.qsa_pooled, 1, keep_blocks);
+            new_pooled_blocks = keep_blocks;
+        }
     }
+    return .{
+        .keep = keep,
+        .new_held = new_held,
+        .new_aux = new_aux,
+        .new_pooled = new_pooled,
+        .keep_existing_pooled = keep_existing_pooled,
+        .new_pooled_blocks = new_pooled_blocks,
+    };
+}
+
+/// Infallible commit phase of `qsaResliceToKeep`.
+pub fn qsaCommitReslice(entry: *SSMCacheEntry, prep: PreparedQsaReslice, s: mlx.mlx_stream) void {
+    if (entry.aux_state.ctx != null) _ = mlx.mlx_array_free(entry.aux_state);
+    entry.aux_state = prep.new_aux;
+    entry.qsa_key_rows = prep.new_held;
+    entry.qsa_hist_rows = prep.keep;
+    if (!prep.keep_existing_pooled) {
+        if (entry.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(entry.qsa_pooled);
+        entry.qsa_pooled = prep.new_pooled;
+    }
+    entry.qsa_pooled_blocks = prep.new_pooled_blocks;
     if (entry.qsa_score_bank.ctx != null) _ = mlx.mlx_array_free(entry.qsa_score_bank);
     entry.qsa_score_bank = .{ .ctx = null };
     if (!mlx.engine.isStream(s)) {
@@ -265,28 +308,31 @@ pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !
         entry.qsa_score_buf = .none;
     }
     entry.qsa_score_blocks = 0;
+}
+
+/// Re-publish an entry's QSA views over the first `keep` rows of the capacity buffers it
+/// already owns, instead of copying the history out and re-seeding it. False (the caller
+/// falls back to the copy) when there is no capacity buffer: a restore, a cold entry, a
+/// post-adopt head.
+pub fn qsaResliceToKeep(entry: *SSMCacheEntry, keep: c_int, s: mlx.mlx_stream) !bool {
+    const prep = (try qsaPrepareResliceToKeep(entry, keep, s)) orelse return false;
+    qsaCommitReslice(entry, prep, s);
     return true;
 }
 
-fn capBufReslice(s: mlx.mlx_stream, buf: mlx.mlx_array, view: *mlx.mlx_array, count: *c_int, axis: usize, new_count: c_int) !void {
+fn sliceCapBuf(s: mlx.mlx_stream, buf: mlx.mlx_array, axis: usize, new_count: c_int) !mlx.mlx_array {
+    if (new_count <= 0) return .{ .ctx = null };
     const sh = mlx.getShape(buf);
     const nd: usize = sh.len;
-    if (view.ctx != null) _ = mlx.mlx_array_free(view.*);
-    view.* = .{ .ctx = null };
-    count.* = 0;
-    if (new_count <= 0) return;
     var start = [_]c_int{ 0, 0, 0, 0 };
     var stop = [_]c_int{ 0, 0, 0, 0 };
     const strides = [_]c_int{ 1, 1, 1, 1 };
     for (sh, 0..) |d, i| stop[i] = d;
     stop[axis] = new_count;
-    view.* = mlx.mlx_array_new();
-    errdefer {
-        _ = mlx.mlx_array_free(view.*);
-        view.* = .{ .ctx = null };
-    }
-    try mlx.check(mlx.mlx_slice(view, buf, &start, nd, &stop, nd, &strides, nd, s));
-    count.* = new_count;
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_slice(&view, buf, &start, nd, &stop, nd, &strides, nd, s));
+    return view;
 }
 
 fn qsaTestMeanBlocks(keys: mlx.mlx_array, row0: c_int, n_blocks: c_int, ratio: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -748,20 +794,39 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
     if (dst.layers.len != src.layers.len) return error.SsmCheckpointLayerMismatch;
     const owned_wide = if (mlx.engine.isStream(s)) mlx.engine.widePhase() else null;
     defer if (owned_wide) |w| w.end();
+    var populated: usize = 0;
+    errdefer for (dst.layers[0..populated], src.layers[0..populated]) |*d, s_l| {
+        if (!snapshotHasQsaHistory(&s_l)) continue;
+        if (d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
+        if (d.aux_state.ctx != null) _ = mlx.mlx_array_free(d.aux_state);
+        d.aux_state = .{ .ctx = null };
+        if (d.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(d.qsa_pooled);
+        d.qsa_pooled = .{ .ctx = null };
+        d.qsa_rows = 0;
+        d.qsa_ratio = 4;
+    };
     const keep: c_int = @intCast(pos);
-    for (dst.layers, src.layers) |*d, s_l| {
+    for (dst.layers, src.layers, 0..) |*d, s_l, i| {
         if (!snapshotHasQsaHistory(&s_l)) continue;
         if (d.conv_state.ctx != null and mlx.mlx_array_size(d.conv_state) > 0) continue;
         const ratio = @max(s_l.qsa_ratio, 1);
+        var new_pooled: mlx.mlx_array = .{ .ctx = null };
+        var has_new_pooled = false;
+        errdefer if (has_new_pooled and new_pooled.ctx != null) {
+            _ = mlx.mlx_array_free(new_pooled);
+        };
         if (s_l.qsa_pooled.ctx != null) {
-            const pooled = try materializedOwnedCopy(s, s_l.qsa_pooled);
-            if (d.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(d.qsa_pooled);
-            d.qsa_pooled = pooled;
-            try truncatePooled(&d.qsa_pooled, keep, ratio, s, true);
+            new_pooled = try materializedOwnedCopy(s, s_l.qsa_pooled);
+            has_new_pooled = true;
+            try truncatePooled(&new_pooled, keep, ratio, s, true);
         }
         const src_hist: c_int = if (s_l.qsa_rows > 0) s_l.qsa_rows else keep;
         const leftover_n = @mod(keep, ratio);
         const leftover = try qsaLeftoverAt(s_l.aux_state, src_hist, keep, ratio, s);
+        if (has_new_pooled) {
+            if (d.qsa_pooled.ctx != null) _ = mlx.mlx_array_free(d.qsa_pooled);
+            d.qsa_pooled = new_pooled;
+        }
         if (leftover.ctx != null) {
             if (d.aux_state.ctx != null) _ = mlx.mlx_array_free(d.aux_state);
             d.aux_state = leftover;
@@ -771,6 +836,7 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
         }
         d.qsa_ratio = s_l.qsa_ratio;
         d.qsa_rows = keep;
+        populated = i + 1;
     }
     // Materialize now: an unevaluated copy node keeps `src`'s buffer alive.
     const vec = mlx.mlx_vector_array_new();
@@ -785,7 +851,7 @@ pub fn sliceQsaHistoryOntoCheckpoint(dst: *SSMCheckpoint, src: *const SSMCheckpo
             }
         }
     }
-    if (n > 0) _ = mlx.mlx_eval(vec);
+    if (n > 0) try mlx.check(mlx.mlx_eval(vec));
 }
 
 test "checkQsaCompressRatio: a ratio the ring cannot hold is refused by name" {
@@ -2866,5 +2932,52 @@ test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure a
         try testing.expect(mlx.fault.didFire());
         try testing.expect(!checkpointHasQsaPooled(&cps[1]));
         try testing.expect(checkpointHasQsaPooled(&cps[0]));
+    }
+}
+
+test "qsaResliceToKeep under a fault leaves the entry whole or at keep" {
+    try mlx.requireGpu();
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    var xfm = testTrunk("qwen4_exp");
+    xfm.s = s;
+    xfm.allocator = t.allocator;
+    const hd: c_int = 16;
+    const keep: c_int = 10;
+    var k: u64 = 1;
+    while (k < 200) : (k += 1) {
+        var entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true, .qsa_end_rows = test_request_end };
+        defer ssmFreeQsaState(&entry);
+        entry.qsa_ratio = 4;
+        entry.qsa_reserve_rows = 64;
+        var prng = std.Random.DefaultPrng.init(0x51A0_B0FF);
+        const rnd = prng.random();
+        for ([_]c_int{ 0, 8 }, [_]c_int{ 8, 4 }) |at, len| {
+            const chunk = try attn256RandBf16(rnd, &[_]c_int{ 1, len, hd }, s);
+            defer _ = mlx.mlx_array_free(chunk);
+            try qwen4_qsa.qsaAppendKeys(&xfm, &entry, chunk, at);
+            const blocks = try attn256RandBf16(rnd, &[_]c_int{ 1, @divTrunc(len, 4), hd }, s);
+            defer _ = mlx.mlx_array_free(blocks);
+            try qwen4_qsa.qsaAppendPooled(&xfm, &entry, blocks, @divTrunc(at, 4));
+        }
+        const before = .{ qsaHistoryRows(&entry), entry.qsa_key_rows, entry.qsa_pooled_blocks };
+        mlx.fault.arm(k);
+        const r = qsaResliceToKeep(&entry, keep, s);
+        const fired = mlx.fault.didFire();
+        mlx.fault.disarm();
+        mlx.dropLatchedErrorUnless(false);
+        if (!fired) {
+            try t.expect(try r);
+            break;
+        }
+        const now = .{ qsaHistoryRows(&entry), entry.qsa_key_rows, entry.qsa_pooled_blocks };
+        const whole = now[0] == before[0] and now[1] == before[1] and now[2] == before[2];
+        const at_keep = now[0] == keep and now[2] == @divTrunc(keep, 4) and now[1] >= @mod(keep, 4);
+        if (r) |ok| {
+            try t.expect(ok);
+            try t.expect(at_keep);
+        } else |_| {
+            try t.expect(whole);
+        }
     }
 }

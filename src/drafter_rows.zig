@@ -162,11 +162,19 @@ pub const Policy = struct {
     first_fresh: f32 = 0,
     /// Decayed ms a drafted round saved against the plain steps for its tokens; negative while drafts lose.
     edge: f32 = edge_start,
+    /// Online acceptance prior across grouped DSpark rounds, tracked as decayed hits/trials to avoid stopping-time bias.
+    group_prior_hits: f32 = group_prior_init,
+    group_prior_trials: f32 = 1.0,
+    group_accept_prior: f32 = group_prior_init,
     range: Range = .{ .max_rows = default_block + 1 },
 
     const max_period: u32 = 16;
     const edge_start: f32 = 10;
     const edge_keep: f32 = 0.8;
+    const group_prior_init: f32 = 0.75;
+    const group_prior_min: f32 = 0.05;
+    const group_prior_max: f32 = 0.98;
+    const group_prior_ema: f32 = 0.75;
     /// The drafts a stage block holds when a caller does not say.
     const default_block: u32 = 5;
 
@@ -227,6 +235,19 @@ pub const Policy = struct {
         for (conf[0..n], p[0..n]) |c, *o| o.* = sigmoid(c);
         self.low_stages = if (accepted < short_drafts) self.low_stages +| 1 else 0;
         if (verified > 1) self.calib.observeRound(p[0..n], verified - 1, accepted);
+    }
+
+    /// Updates the slot's grouped draft acceptance prior via decayed hits/trials, ignoring invalid samples.
+    pub fn observeGroupPrior(self: *Policy, hits: f32, trials: f32) void {
+        if (!std.math.isFinite(hits) or !std.math.isFinite(trials) or trials <= 0) return;
+        const h = std.math.clamp(hits, @as(f32, 0.0), trials);
+        self.group_prior_hits = self.group_prior_hits * group_prior_ema + h;
+        self.group_prior_trials = self.group_prior_trials * group_prior_ema + trials;
+        self.group_accept_prior = std.math.clamp(
+            self.group_prior_hits / self.group_prior_trials,
+            group_prior_min,
+            group_prior_max,
+        );
     }
 
     /// A plain one-row step.
@@ -764,4 +785,58 @@ test "drafter rows: pipelined plain growth keeps verifyBase at least plain_ms so
     try testing.expect(p.cost.verifyBase() >= p.cost.plain_ms);
     try testing.expect(costs[2] > costs[1]);
     try testing.expectEqual(@as(u32, 1), chosen);
+}
+
+test "drafter rows: observeGroupPrior converges high and low, clamps to [0.05, 0.98], and ignores non-finite samples" {
+    var p = Policy{};
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p.group_accept_prior, 1e-6);
+
+    // Non-finite or non-positive trials must be no-ops.
+    p.observeGroupPrior(std.math.nan(f32), 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p.group_accept_prior, 1e-6);
+    p.observeGroupPrior(std.math.inf(f32), 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p.group_accept_prior, 1e-6);
+    p.observeGroupPrior(0.5, std.math.nan(f32));
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p.group_accept_prior, 1e-6);
+    p.observeGroupPrior(0.5, 0.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p.group_accept_prior, 1e-6);
+    p.observeGroupPrior(0.5, -1.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.75), p.group_accept_prior, 1e-6);
+
+    // Converge high and clamp at 0.98 even when hits > trials.
+    for (0..40) |_| p.observeGroupPrior(2.0, 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.98), p.group_accept_prior, 1e-4);
+    try testing.expect(p.group_accept_prior <= 0.98);
+
+    // Invalid sample after convergence remains a no-op.
+    const high_before = p.group_accept_prior;
+    p.observeGroupPrior(std.math.nan(f32), 1.0);
+    try testing.expectEqual(high_before, p.group_accept_prior);
+
+    // Converge low and clamp at 0.05 even for negative hits.
+    for (0..40) |_| p.observeGroupPrior(-1.0, 1.0);
+    try testing.expectApproxEqAbs(@as(f32, 0.05), p.group_accept_prior, 1e-4);
+    try testing.expect(p.group_accept_prior >= 0.05);
+}
+
+test "drafter rows: observeGroupPrior avoids stopping-time downward bias on multi-draft verified streams" {
+    var prng = std.Random.DefaultPrng.init(0x5eed1234);
+    const rng = prng.random();
+    var p_verified = Policy{};
+    var p_unverified = Policy{};
+
+    // Verified stream: true per-token acceptance p=0.80 with D=4 drafts; unverified stream: p=0.68 with trials=1.0.
+    for (0..200) |_| {
+        var accepted: u32 = 0;
+        for (0..4) |_| {
+            if (rng.float(f32) < 0.80) accepted += 1 else break;
+        }
+        const trials: u32 = @min(accepted + 1, 4);
+        p_verified.observeGroupPrior(@floatFromInt(accepted), @floatFromInt(trials));
+        p_unverified.observeGroupPrior(0.68, 1.0);
+    }
+
+    try testing.expectApproxEqAbs(@as(f32, 0.68), p_unverified.group_accept_prior, 1e-3);
+    try testing.expect(p_verified.group_accept_prior > p_unverified.group_accept_prior);
+    try testing.expect(p_verified.group_accept_prior > 0.72);
 }

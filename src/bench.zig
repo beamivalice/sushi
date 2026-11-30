@@ -15,7 +15,7 @@ const mlx = @import("mlx.zig");
 const server_mod = @import("server.zig");
 const server_state = @import("server_state.zig");
 const LoadedModel = @import("model_registry.zig").LoadedModel;
-const build_options = @import("build_options");
+const version_mod = @import("version.zig");
 const testing = std.testing;
 
 pub const window: usize = 8192;
@@ -85,7 +85,7 @@ pub const Options = struct {
     out_dir: []const u8 = "",
     log_path: []const u8 = "",
     report: []const u8 = "",
-    version: []const u8 = build_options.version,
+    version: []const u8 = version_mod.current,
     stamp: []const u8 = "",
     decode_tokens: u32 = 256,
     rungs: []const usize = &default_rungs,
@@ -1752,7 +1752,7 @@ test "bench args: --rungs takes a k suffix, sorts, and refuses a rung the ladder
 }
 
 test "bench args: the report's version is this binary's unless --version names another, and --version needs no value" {
-    const own = @import("build_options").version;
+    const own = version_mod.current;
     try testing.expectEqualStrings(own, (try parseTest(&.{ "--model", "m" })).version);
     try testing.expectEqualStrings("9.9.9", (try parseTest(&.{ "--model", "m", "--version", "9.9.9" })).version);
     try testing.expectEqualStrings(own, (try parseTest(&.{ "--model", "m", "--version" })).version);

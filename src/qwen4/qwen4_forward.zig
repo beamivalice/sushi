@@ -133,7 +133,6 @@ const qsaHistoryRows = qwen4_qsa_state.qsaHistoryRows;
 const qsaLeftoverAt = qwen4_qsa_state.qsaLeftoverAt;
 const qsaMaskFromBlocks = qwen4_qsa_attn.qsaMaskFromBlocks;
 const qsaPackedGatherServes = qwen4_qsa.qsaPackedGatherServes;
-const qsaResliceToKeep = qwen4_qsa_state.qsaResliceToKeep;
 const qsaSparseAttnServes = qwen4_qsa_attn.qsaSparseAttnServes;
 const qsaVerifyGatherAttn = qwen4_qsa_attn.qsaVerifyGatherAttn;
 const ropeAngleRows = trunk_mod.ropeAngleRows;
@@ -833,73 +832,123 @@ pub fn qwen4MtpTruncateOn(self: *Trunk, st: *Qwen4MtpState, len: usize) !void {
     try qwen4MtpTruncateLive(self, &live, len);
 }
 
+const PreparedQsaTruncate = struct {
+    aux: mlx.mlx_array = .{ .ctx = null },
+    key_rows: c_int = 0,
+    hist_rows: c_int = 0,
+    pooled: mlx.mlx_array = .{ .ctx = null },
+    pooled_blocks: c_int = 0,
+
+    fn deinit(self: *const PreparedQsaTruncate) void {
+        if (self.aux.ctx != null) _ = mlx.mlx_array_free(self.aux);
+        if (self.pooled.ctx != null) _ = mlx.mlx_array_free(self.pooled);
+    }
+
+    fn commit(self: PreparedQsaTruncate, entry: *SSMCacheEntry) void {
+        ssmFreeQsaState(entry);
+        entry.aux_state = self.aux;
+        entry.qsa_key_rows = self.key_rows;
+        entry.qsa_hist_rows = self.hist_rows;
+        entry.qsa_pooled = self.pooled;
+        entry.qsa_pooled_blocks = self.pooled_blocks;
+    }
+};
+
 pub fn qwen4MtpTruncateLive(self: *Trunk, live: *Qwen4MtpLive, len: usize) !void {
     if (len >= live.seq_offset.*) return;
-    try live.cache.truncate(len, self.s);
-    if (live.entry.aux_state.ctx != null or live.entry.qsa_pooled.ctx != null) {
-        if (len == 0) {
-            ssmFreeQsaState(live.entry);
-        } else {
-            const keep: c_int = @intCast(len);
-            if (!try qsaResliceToKeep(live.entry, keep, self.s)) {
-                if (live.entry.aux_state.ctx == null) {
-                    live.entry.qsa_hist_rows = keep;
-                    try truncatePooled(&live.entry.qsa_pooled, @intCast(len), live.entry.qsa_ratio, self.s, true);
-                    live.entry.qsa_pooled_blocks = if (live.entry.qsa_pooled.ctx != null) mlx.getShape(live.entry.qsa_pooled)[1] else 0;
-                } else {
-                    const hist = qsaHistoryRows(live.entry);
-                    const drop_tail = hist - keep;
-                    const ks = mlx.getShape(live.entry.aux_state);
-                    const new_held = ks[1] - drop_tail;
-                    if (new_held < @mod(keep, @max(live.entry.qsa_ratio, 1))) {
-                        try qwen4MtpTruncateToMarkLive(self, live, keep);
-                    } else {
-                        const start = [_]c_int{ 0, 0, 0 };
-                        const stop = [_]c_int{ ks[0], new_held, ks[2] };
-                        const strides = [_]c_int{ 1, 1, 1 };
-                        var view = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(view);
-                        try mlx.check(mlx.mlx_slice(&view, live.entry.aux_state, &start, 3, &stop, 3, &strides, 3, self.s));
-                        const owned = try materializedOwnedCopy(self.s, view);
-                        const pooled = live.entry.qsa_pooled;
-                        live.entry.qsa_pooled = .{ .ctx = null };
-                        ssmFreeQsaState(live.entry);
-                        live.entry.qsa_pooled = pooled;
-                        live.entry.aux_state = owned;
-                        live.entry.qsa_key_rows = new_held;
-                        live.entry.qsa_hist_rows = keep;
-                        try truncatePooled(&live.entry.qsa_pooled, @intCast(len), live.entry.qsa_ratio, self.s, true);
-                        live.entry.qsa_pooled_blocks = if (live.entry.qsa_pooled.ctx != null) mlx.getShape(live.entry.qsa_pooled)[1] else 0;
-                    }
-                }
-            }
-        }
+    const has_qsa = live.entry.aux_state.ctx != null or live.entry.qsa_pooled.ctx != null;
+    if (len == 0 or !has_qsa) {
+        try live.cache.truncate(len, self.s);
+        if (len == 0 and has_qsa) ssmFreeQsaState(live.entry);
+        live.qsa_marks.dropAbove(@intCast(len));
+        live.seq_offset.* = len;
+        return;
     }
-    live.qsa_marks.dropAbove(@intCast(len));
+    const keep: c_int = @intCast(len);
+    if (try qwen4_qsa_state.qsaPrepareResliceToKeep(live.entry, keep, self.s)) |prep| {
+        errdefer prep.deinit();
+        try live.cache.truncate(len, self.s);
+        qwen4_qsa_state.qsaCommitReslice(live.entry, prep, self.s);
+    } else {
+        const prep = try prepareQsaTruncateFallback(live, keep, self.s);
+        errdefer prep.deinit();
+        try live.cache.truncate(len, self.s);
+        prep.commit(live.entry);
+    }
+    live.qsa_marks.dropAbove(keep);
     live.seq_offset.* = len;
 }
 
-pub fn qwen4MtpTruncateToMarkLive(self: *Trunk, live: *Qwen4MtpLive, keep: c_int) !void {
+fn prepareQsaTruncateFallback(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_stream) !PreparedQsaTruncate {
+    if (live.entry.aux_state.ctx == null) {
+        const next_pooled = try prepareTruncatedPooled(live.entry.qsa_pooled, keep, live.entry.qsa_ratio, s);
+        return .{
+            .hist_rows = keep,
+            .pooled = next_pooled,
+            .pooled_blocks = if (next_pooled.ctx != null) mlx.getShape(next_pooled)[1] else 0,
+        };
+    }
+    const hist = qsaHistoryRows(live.entry);
+    const drop_tail = hist - keep;
+    const ks = mlx.getShape(live.entry.aux_state);
+    const new_held = ks[1] - drop_tail;
+    if (new_held < @mod(keep, @max(live.entry.qsa_ratio, 1))) {
+        return prepareTruncateToMarkLive(live, keep, s);
+    }
+    const start = [_]c_int{ 0, 0, 0 };
+    const stop = [_]c_int{ ks[0], new_held, ks[2] };
+    const strides = [_]c_int{ 1, 1, 1 };
+    var view = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_slice(&view, live.entry.aux_state, &start, 3, &stop, 3, &strides, 3, s));
+    const owned = try materializedOwnedCopy(s, view);
+    errdefer _ = mlx.mlx_array_free(owned);
+    const next_pooled = try prepareTruncatedPooled(live.entry.qsa_pooled, keep, live.entry.qsa_ratio, s);
+    return .{
+        .aux = owned,
+        .key_rows = new_held,
+        .hist_rows = keep,
+        .pooled = next_pooled,
+        .pooled_blocks = if (next_pooled.ctx != null) mlx.getShape(next_pooled)[1] else 0,
+    };
+}
+
+fn prepareTruncateToMarkLive(live: *const Qwen4MtpLive, keep: c_int, s: mlx.mlx_stream) !PreparedQsaTruncate {
     const want_lv = @mod(keep, @max(live.entry.qsa_ratio, 1));
     var rows: mlx.mlx_array = .{ .ctx = null };
+    errdefer if (rows.ctx != null) {
+        _ = mlx.mlx_array_free(rows);
+    };
     if (want_lv > 0) {
         const marked = live.qsa_marks.find(keep) orelse return error.MtpHeadQsaRingGap;
         if (mlx.getShape(marked)[1] != want_lv) return error.MtpHeadQsaRingGap;
         rows = mlx.mlx_array_new();
-        mlx.check(mlx.mlx_array_set(&rows, marked)) catch |err| {
-            _ = mlx.mlx_array_free(rows);
-            return err;
-        };
+        try mlx.check(mlx.mlx_array_set(&rows, marked));
     }
-    const pooled = live.entry.qsa_pooled;
-    live.entry.qsa_pooled = .{ .ctx = null };
-    ssmFreeQsaState(live.entry);
-    live.entry.qsa_pooled = pooled;
-    live.entry.aux_state = rows;
-    live.entry.qsa_key_rows = want_lv;
-    live.entry.qsa_hist_rows = keep;
-    try truncatePooled(&live.entry.qsa_pooled, keep, live.entry.qsa_ratio, self.s, true);
-    live.entry.qsa_pooled_blocks = if (live.entry.qsa_pooled.ctx != null) mlx.getShape(live.entry.qsa_pooled)[1] else 0;
+    const next_pooled = try prepareTruncatedPooled(live.entry.qsa_pooled, keep, live.entry.qsa_ratio, s);
+    return .{
+        .aux = rows,
+        .key_rows = want_lv,
+        .hist_rows = keep,
+        .pooled = next_pooled,
+        .pooled_blocks = if (next_pooled.ctx != null) mlx.getShape(next_pooled)[1] else 0,
+    };
+}
+
+fn prepareTruncatedPooled(pooled: mlx.mlx_array, keep: c_int, ratio: c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (pooled.ctx == null) return .{ .ctx = null };
+    var next = mlx.mlx_array_new();
+    errdefer if (next.ctx != null) {
+        _ = mlx.mlx_array_free(next);
+    };
+    try mlx.check(mlx.mlx_array_set(&next, pooled));
+    try truncatePooled(&next, keep, ratio, s, true);
+    return next;
+}
+
+pub fn qwen4MtpTruncateToMarkLive(self: *Trunk, live: *Qwen4MtpLive, keep: c_int) !void {
+    const prep = try prepareTruncateToMarkLive(live, keep, self.s);
+    prep.commit(live.entry);
 }
 
 /// Adopt a committed head history from the prefix cache: the head's KV plus the QSA aux

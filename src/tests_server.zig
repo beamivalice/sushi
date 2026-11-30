@@ -1,0 +1,54 @@
+// Test root for the `server` domain (`test-server`).
+// Run with: zig build test -Dtest-step=test-server
+
+// src/exl3 and src/encoder reach these through `mlx_host`.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+pub const tokenizer = @import("tokenizer.zig");
+pub const kld = @import("kld.zig");
+pub const imatrix = @import("imatrix.zig");
+pub const model_handle = @import("model_handle.zig");
+pub const trunk = @import("trunk.zig");
+pub const dsv41_model = @import("dsv41/dsv41_model.zig");
+pub const dsv41_config = @import("dsv41/dsv41_config.zig");
+pub const dsv41_source = @import("dsv41/dsv41_source.zig");
+pub const dsv41_scope = @import("dsv41/dsv41_scope.zig");
+pub const dsv41_kld_capture = @import("dsv41/kld_capture.zig");
+pub const hy4_config = @import("hy4flash/hy4_config.zig");
+pub const hy4_census = @import("hy4flash/hy4_census.zig");
+pub const expert_io = @import("expert_io.zig");
+pub const model = @import("model.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
+
+test {
+    _ = @import("anthropic.zig");
+    _ = @import("bench.zig");
+    _ = @import("byte_budget.zig");
+    _ = @import("cli.zig");
+    _ = @import("completions.zig");
+    _ = @import("downloads.zig");
+    _ = @import("generation_stream.zig");
+    _ = @import("http_conn.zig");
+    _ = @import("http_head.zig");
+    _ = @import("launch.zig");
+    _ = @import("main.zig");
+    _ = @import("metrics.zig");
+    _ = @import("model_settings.zig");
+    _ = @import("models_api.zig");
+    _ = @import("request_media.zig");
+    _ = @import("request_policy.zig");
+    _ = @import("responses.zig");
+    _ = @import("responses_api.zig");
+    _ = @import("server.zig");
+    _ = @import("server_test.zig");
+    _ = @import("settings_api.zig");
+    _ = @import("sleep_inhibit.zig");
+    _ = @import("status.zig");
+    _ = @import("version.zig");
+    _ = @import("vision_queue.zig");
+}

@@ -411,6 +411,7 @@ pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySn
     // Calling `mlx_array_set` with a null source aborts the process via mlx-c's
     // default error handler ("expected a non-empty mlx_array"), so we cannot
     // rely on `try mlx.check(...)`.
+    const had_error = mlx.errorPending();
     var grouped = false;
     if (src.group) |g| {
         if (g.live and src.group_layer < g.layers.len) {
@@ -439,9 +440,12 @@ pub fn ssmSnapshot(src: *const SSMCacheEntry, s: mlx.mlx_stream) SSMCacheEntrySn
                 break :blk true;
             };
             if (conv_ok and ssm_ok and aux_ok) {
-                ssmEvalHandles(&.{ out.conv_state, out.ssm_state, out.aux_state });
-                grouped = true;
-            } else {
+                if (ssmEvalHandles(&.{ out.conv_state, out.ssm_state, out.aux_state })) |_| {
+                    grouped = true;
+                } else |_| {}
+            }
+            if (!grouped) {
+                mlx.dropLatchedErrorUnless(had_error);
                 ssmSnapshotDeinit(&out);
                 out = .{
                     .conv_state = mlx.mlx_array_new(),
@@ -1024,7 +1028,7 @@ pub fn ssmUnbindAll(group: *PersistentSsmGroup) void {
     for (group.member_entries) |entries| ssmUnbindEntries(group, entries);
 }
 
-pub fn ssmEvalHandles(arrs: []const mlx.mlx_array) void {
+pub fn ssmEvalHandles(arrs: []const mlx.mlx_array) !void {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     var count: usize = 0;
@@ -1033,7 +1037,7 @@ pub fn ssmEvalHandles(arrs: []const mlx.mlx_array) void {
         _ = mlx.mlx_vector_array_append_value(vec, a);
         count += 1;
     }
-    if (count > 0) _ = mlx.mlx_eval(vec);
+    if (count > 0) try mlx.check(mlx.mlx_eval(vec));
 }
 
 fn ssmSliceUpdateRow(s: mlx.mlx_stream, parent: *mlx.mlx_array, row: usize, update: mlx.mlx_array) !void {
@@ -1997,4 +2001,105 @@ test "ssm_cache writeFixed and storeFixed reject null, bad rank/extents, negativ
     const view1 = try storeFixed(&sbuf, z1, 8, cpu);
     defer _ = mlx.mlx_array_free(view1);
     try testing.expectEqualSlices(c_int, &.{ 0, 1 }, mlx.getShape(view1));
+}
+
+test "ssmEvalHandles returns an error on faulted mlx_eval and ssmSnapshot falls back cleanly" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a);
+    try mlx.check(mlx.mlx_ones(&a, &[_]c_int{ 1, 2 }, 2, .float32, cpu));
+
+    // Empty / null slices succeed without invoking mlx_eval.
+    try ssmEvalHandles(&.{.{ .ctx = null }});
+
+    {
+        mlx.fault.arm(1);
+        defer mlx.fault.disarm();
+        defer mlx.dropLatchedErrorUnless(false);
+        try testing.expectError(error.MlxError, ssmEvalHandles(&.{a}));
+        try testing.expect(mlx.fault.didFire());
+    }
+
+    const own_conv_data = [_]f32{ 42.0, 43.0 };
+    const own_ssm_data = [_]f32{ 7.0, 8.0 };
+    const grp_conv_data = [_]f32{ 99.0, 100.0 };
+    const grp_ssm_data = [_]f32{ 88.0, 89.0 };
+    var merged = [_]SSMCacheEntry{.{
+        .conv_state = mlx.mlx_array_new_data(&grp_conv_data, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&grp_ssm_data, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .initialized = true,
+    }};
+    defer {
+        _ = mlx.mlx_array_free(merged[0].conv_state);
+        _ = mlx.mlx_array_free(merged[0].ssm_state);
+    }
+    var group: PersistentSsmGroup = .{
+        .layers = &merged,
+        .live = true,
+    };
+    const src: SSMCacheEntry = .{
+        .conv_state = mlx.mlx_array_new_data(&own_conv_data, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .ssm_state = mlx.mlx_array_new_data(&own_ssm_data, &[_]c_int{ 1, 1, 2 }, 3, .float32),
+        .initialized = true,
+        .group = &group,
+        .group_layer = 0,
+        .group_row = 0,
+    };
+    defer {
+        _ = mlx.mlx_array_free(src.conv_state);
+        _ = mlx.mlx_array_free(src.ssm_state);
+    }
+
+    // Measure the MLX call count of a clean grouped ssmSnapshot; its final call is ssmEvalHandles's mlx_eval.
+    var rec: std.ArrayList(u64) = .empty;
+    defer rec.deinit(testing.allocator);
+    mlx.fault.sites.list = &rec;
+    mlx.fault.sites.gpa = testing.allocator;
+    mlx.fault.sites.paused = false;
+    defer {
+        mlx.fault.sites.list = null;
+        mlx.fault.sites.paused = false;
+    }
+    var clean_snap = ssmSnapshot(&src, cpu);
+    mlx.fault.sites.list = null;
+    defer ssmSnapshotDeinit(&clean_snap);
+    try mlx.check(mlx.mlx_array_eval(clean_snap.conv_state));
+    const clean_conv = mlx.mlx_array_data_float32(clean_snap.conv_state) orelse return error.Unreadable;
+    try testing.expectEqual(@as(f32, 99.0), clean_conv[0]);
+    const eval_call: u64 = rec.items.len;
+    try testing.expect(eval_call > 0);
+
+    mlx.fault.arm(eval_call);
+    var fallback_snap = ssmSnapshot(&src, cpu);
+    const fired = mlx.fault.didFire();
+    mlx.fault.disarm();
+    mlx.dropLatchedErrorUnless(false);
+    defer ssmSnapshotDeinit(&fallback_snap);
+    try testing.expect(fired);
+    try mlx.check(mlx.mlx_array_eval(fallback_snap.conv_state));
+    try mlx.check(mlx.mlx_array_eval(fallback_snap.ssm_state));
+    const got_conv = mlx.mlx_array_data_float32(fallback_snap.conv_state) orelse return error.Unreadable;
+    const got_ssm = mlx.mlx_array_data_float32(fallback_snap.ssm_state) orelse return error.Unreadable;
+    try testing.expectEqualSlices(f32, &own_conv_data, got_conv[0..2]);
+    try testing.expectEqualSlices(f32, &own_ssm_data, got_ssm[0..2]);
+
+    // Latching fault sweep across every mlx.check in the grouped path: fallback clears the newly latched error.
+    var lk: u64 = 1;
+    while (lk < 32) : (lk += 1) {
+        mlx.armLatchingFaultForTest(lk);
+        var latched_snap = ssmSnapshot(&src, cpu);
+        const lfired = mlx.latchingFaultFiredForTest();
+        mlx.armLatchingFaultForTest(0);
+        defer ssmSnapshotDeinit(&latched_snap);
+        try testing.expect(!mlx.errorPending());
+        if (!lfired) break;
+        try mlx.check(mlx.mlx_array_eval(latched_snap.conv_state));
+        try mlx.check(mlx.mlx_array_eval(latched_snap.ssm_state));
+        const lc = mlx.mlx_array_data_float32(latched_snap.conv_state) orelse return error.Unreadable;
+        const ls = mlx.mlx_array_data_float32(latched_snap.ssm_state) orelse return error.Unreadable;
+        try testing.expectEqualSlices(f32, &own_conv_data, lc[0..2]);
+        try testing.expectEqualSlices(f32, &own_ssm_data, ls[0..2]);
+    }
 }

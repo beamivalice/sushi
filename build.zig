@@ -59,7 +59,6 @@ pub fn build(b: *std.Build) void {
     const tool = toolRoot(b, build_roots);
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "tool", tool orelse "");
-    build_options.addOption([]const u8, "version", version);
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
     build_options.addOption([]const u8, "mlx_sha", mlx_sha);
     const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
@@ -69,9 +68,14 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const []const u8, "archs", archs);
     build_options.addOption(bool, "host_tier", false);
     build_options.addOption(bool, "metallib_codegen", false);
+    // Keep `.version` in a dedicated 1-field options module imported only by `src/version.zig` (and attached
+    // only to targets that reach it: `sushi`, `test-host`, `test-server`), so bumping `.version` in
+    // `build.zig.zon` keeps all other test binaries cache-warm and `--continue`-reusable.
+    const version_options = b.addOptions();
+    version_options.addOption([]const u8, "version", version);
+    const version_options_mod = version_options.createModule();
     // The host test root links no MLX, so gpu_mem.zig refuses a live GPU read under it.
     const host_options = b.addOptions();
-    host_options.addOption([]const u8, "version", version);
     host_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
     host_options.addOption([]const u8, "mlx_sha", mlx_sha);
     host_options.addOption([]const u8, "git_sha", git_sha);
@@ -79,14 +83,19 @@ pub fn build(b: *std.Build) void {
     host_options.addOption(bool, "host_tier", true);
     host_options.addOption(bool, "metallib_codegen", false);
 
+    const build_options_mod = build_options.createModule();
+    const stb_mod = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize);
+    const webp_mod = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize);
+
     const mod = b.createModule(.{
         .root_source_file = b.path(if (tool != null) "src/tool_root.zig" else "src/main.zig"),
         .target = target,
         .optimize = optimize,
         .imports = &.{
-            .{ .name = "build_options", .module = build_options.createModule() },
-            .{ .name = "stb", .module = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize) },
-            .{ .name = "webp", .module = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize) },
+            .{ .name = "build_options", .module = build_options_mod },
+            .{ .name = "version_options", .module = version_options_mod },
+            .{ .name = "stb", .module = stb_mod },
+            .{ .name = "webp", .module = webp_mod },
         },
     });
 
@@ -132,33 +141,20 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run sushi");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit tests — reuses the same module config (mlx-c, stb, webp, etc.)
-    const test_mod = b.createModule(.{
-        .root_source_file = b.path("src/tests.zig"),
+    // Unit tests — each MLX domain compiles its own `src/tests*.zig` root so Zig's AstGen import scan
+    // stays scoped to that domain, keeping all other domain binaries cache-warm across single-domain edits.
+    const test_env: MlxTestEnv = .{
+        .b = b,
         .target = target,
         .optimize = optimize,
-        .link_libcpp = true,
-        .imports = &.{
-            .{ .name = "build_options", .module = build_options.createModule() },
-            .{ .name = "stb", .module = addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize) },
-            .{ .name = "webp", .module = addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize) },
-        },
-    });
-
-    test_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
-    test_mod.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
-    test_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
-    test_mod.addIncludePath(b.path("lib"));
-    test_mod.linkSystemLibrary("c++", .{});
-    addMlxLib(b, test_mod);
-    const exl3_test_mod = addExl3Module(b, test_mod, target, optimize);
-    const encoder_mod = addEncoderModule(b, test_mod, exl3_test_mod, target, optimize);
-    test_mod.addImport("sushi_encoder", encoder_mod);
-    test_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
-    test_mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
-    test_mod.linkSystemLibrary("webp", .{});
-
-    linkApple(test_mod, macos_sdk_frameworks);
+        .macos_sdk_frameworks = macos_sdk_frameworks,
+        .build_options_mod = build_options_mod,
+        .version_options_mod = version_options_mod,
+        .stb_mod = stb_mod,
+        .webp_mod = webp_mod,
+    };
+    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false).exl3;
+    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -191,15 +187,16 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .imports = &.{
             .{ .name = "build_options", .module = host_options.createModule() },
+            .{ .name = "version_options", .module = version_options_mod },
         },
     });
     // bills.zig reaches the transformer's and the model's pure helpers, which import these three modules; no MLX symbol is linked.
     _ = addExl3Module(b, host_mod, target, optimize);
-    host_mod.addImport("stb", addCHeaderModule(b, b.path("lib/stb_image.h"), b.path("lib"), target, optimize));
+    host_mod.addImport("stb", stb_mod);
     host_mod.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
     host_mod.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
     host_mod.addIncludePath(b.path("lib"));
-    host_mod.addImport("webp", addCHeaderModule(b, .{ .cwd_relative = "/opt/homebrew/include/webp/decode.h" }, .{ .cwd_relative = "/opt/homebrew/include" }, target, optimize));
+    host_mod.addImport("webp", webp_mod);
     linkApple(host_mod, macos_sdk_frameworks);
     // A user's filter narrows the host tier to its own tests that the filter selects: a bare substring would also select the
     // MLX-tier tests of the files the host files reach, and those do not link. A filter that selects none builds no binary.
@@ -208,7 +205,7 @@ pub fn build(b: *std.Build) void {
     if (host_filters.len > 0) {
         const host_tests = b.addTest(.{ .name = "test-host", .root_module = host_mod, .filters = host_filters, .test_runner = testRunner(b), .max_rss = 5 * gib });
         test_build.dependOn(&b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        if (runs.add(host_tests, host_tests.name, &.{}, false, 1, false, .{ null, null })) |run_host_tests| {
+        if (runs.add(host_tests, host_tests.name, &.{}, false, host_run_gib, false, .{ null, null, null })) |run_host_tests| {
             test_host_step.dependOn(&run_host_tests.step);
             test_step.dependOn(&run_host_tests.step);
             if (test_filter == null) {
@@ -218,10 +215,13 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+    const ScheduledRun = struct { run: *std.Build.Step.Run, weight: u16 };
+    var scheduled_runs: std.ArrayList(ScheduledRun) = .empty;
+    var count_guards: std.ArrayList(*std.Build.Step) = .empty;
     const domains: []const DomainBuild = if (test_model == .exl3 or test_model == .enc)
         &.{}
     else
-        addTestDomains(b, test_mod, test_model, test_filter);
+        addTestDomains(b, test_env, test_model, test_filter);
     for (domains) |domain| {
         test_build.dependOn(&b.addInstallArtifact(domain.compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         var runs_any = false;
@@ -231,7 +231,7 @@ pub fn build(b: *std.Build) void {
             if (step.env) |kv| env.append(b.allocator, kv) catch @panic("OOM");
             if (qwen_preprocess_fixture) |fixture| env.append(b.allocator, .{ "QWEN_PREPROCESS_FIXTURE", fixture }) catch @panic("OOM");
             const uses_metallib = domain.domain.metallib;
-            const run = runs.add(domain.compile, step.name, env.items, step.holds_cut orelse domain.domain.cut, step.run_gib orelse domain.domain.run_gib, uses_metallib, .{ step.group, step.domain_group }) orelse continue;
+            const run = runs.add(domain.compile, step.name, env.items, step.holds_cut orelse domain.domain.cut, step.run_gib orelse domain.domain.run_gib, uses_metallib, .{ step.group, step.domain_group, step.alias_group }) orelse continue;
             if (uses_metallib) {
                 run.addFileArg2(sushi_metallib, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
             } else {
@@ -243,32 +243,43 @@ pub fn build(b: *std.Build) void {
                 run.addFileInput(.{ .cwd_relative = b.fmt("{s}/source_rgb.bin", .{fixture}) });
                 run.addFileInput(.{ .cwd_relative = b.fmt("{s}/pixel_values.bin", .{fixture}) });
             }
-            test_step.dependOn(&run.step);
+            scheduled_runs.append(b.allocator, .{ .run = run, .weight = step.weight }) catch @panic("OOM");
             runs_any = true;
         }
         // A binary none of whose steps runs (`-Dtest-step`, `-Dtest-skip-step`) is not compiled for its guard alone.
-        if (runs_any) test_step.dependOn(countGuard(b, count_guard, domain.compile));
+        if (runs_any) count_guards.append(b.allocator, countGuard(b, count_guard, domain.compile)) catch @panic("OOM");
     }
 
     // Zig collects tests from an artifact's root module only, so src/exl3 is its own.
-    const exl3_tests: []const *std.Build.Step.Compile = if (test_model != null and test_model != .exl3)
+    const exl3_builds: []const Exl3Build = if (test_model != null and test_model != .exl3)
         &.{}
     else
         addExl3TestBins(b, exl3_test_mod, test_filter);
-    for (exl3_tests) |exl3_test| {
-        test_build.dependOn(&b.addInstallArtifact(exl3_test, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        const area = for (exl3_test_bins) |area| {
-            if (std.mem.eql(u8, exl3_test.name, b.fmt("test-exl3-{s}", .{area.area}))) break area;
-        } else unreachable;
-        if (runs.add(exl3_test, exl3_test.name, &.{}, area.cut, area.run_gib, area.metallib, .{ null, null })) |run_exl3| {
-            if (area.metallib) {
+    for (exl3_builds) |exl3| {
+        test_build.dependOn(&b.addInstallArtifact(exl3.compile, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+        var runs_any = false;
+        for (exl3.steps) |step| {
+            var env: std.ArrayList([2][]const u8) = .empty;
+            if (step.select.len > 0) env.append(b.allocator, .{ "SUSHI_TEST_SELECT", step.select }) catch @panic("OOM");
+            if (step.env) |kv| env.append(b.allocator, kv) catch @panic("OOM");
+            const run_exl3 = runs.add(
+                exl3.compile,
+                step.name,
+                env.items,
+                step.holds_cut orelse exl3.area.cut,
+                step.run_gib orelse exl3.area.run_gib,
+                exl3.area.metallib,
+                .{ step.group, step.domain_group, null },
+            ) orelse continue;
+            if (exl3.area.metallib) {
                 run_exl3.addFileArg2(sushi_metallib, .{ .prefix = "--env=SUSHI_METALLIB=", .make_absolute = true });
             } else {
                 run_exl3.addArg("--env=SUSHI_METALLIB=/dev/null");
             }
-            test_step.dependOn(&run_exl3.step);
-            test_step.dependOn(countGuard(b, count_guard, exl3_test));
+            scheduled_runs.append(b.allocator, .{ .run = run_exl3, .weight = step.weight }) catch @panic("OOM");
+            runs_any = true;
         }
+        if (runs_any) count_guards.append(b.allocator, countGuard(b, count_guard, exl3.compile)) catch @panic("OOM");
     }
 
     const encoder_tests = b.addTest(.{
@@ -280,10 +291,10 @@ pub fn build(b: *std.Build) void {
     });
     if ((test_model == null or test_model == .enc) and encoderSelected(b, test_filter)) {
         test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, false, .{ null, null })) |run_encoder| {
+        if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, false, .{ null, null, null })) |run_encoder| {
             run_encoder.addArg("--env=SUSHI_METALLIB=/dev/null");
-            test_step.dependOn(&run_encoder.step);
-            test_step.dependOn(countGuard(b, count_guard, encoder_tests));
+            scheduled_runs.append(b.allocator, .{ .run = run_encoder, .weight = 25 }) catch @panic("OOM");
+            count_guards.append(b.allocator, countGuard(b, count_guard, encoder_tests)) catch @panic("OOM");
         }
     }
 
@@ -296,11 +307,29 @@ pub fn build(b: *std.Build) void {
             .filters = filters,
         });
         test_build.dependOn(&b.addInstallArtifact(bar_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        if (runs.add(bar_tests, bar_tests.name, &.{}, false, 1, false, .{ null, null })) |run_bar| {
-            test_step.dependOn(&run_bar.step);
-            test_step.dependOn(countGuard(b, count_guard, bar_tests));
+        if (runs.add(bar_tests, bar_tests.name, &.{}, false, 1, false, .{ null, null, null })) |run_bar| {
+            scheduled_runs.append(b.allocator, .{ .run = run_bar, .weight = 5 }) catch @panic("OOM");
+            count_guards.append(b.allocator, countGuard(b, count_guard, bar_tests)) catch @panic("OOM");
         }
     };
+
+    // Register run steps longest-pole-first. Zig's build runner (`Maker.zig`) shuffles direct step deps and uses a
+    // LIFO `memory_blocked_steps` stack with head-of-line blocking under `--maxrss`; in an unfiltered full suite,
+    // gating short/medium steps behind `lint_step` (~0.3s) ensures every `>= long_pole_min_weight` step claims its
+    // RSS budget and starts immediately at t=0 before fast steps or `alone_tests` fill the stack.
+    std.mem.sort(ScheduledRun, scheduled_runs.items, {}, struct {
+        fn gt(_: void, a: ScheduledRun, c: ScheduledRun) bool {
+            return a.weight > c.weight;
+        }
+    }.gt);
+    const gate_short_steps = test_filter == null and runs.only.len == 0;
+    for (scheduled_runs.items) |entry| {
+        if (gate_short_steps and entry.weight < long_pole_min_weight) {
+            entry.run.step.dependOn(lint_step);
+        }
+        test_step.dependOn(&entry.run.step);
+    }
+    for (count_guards.items) |guard_step| test_step.dependOn(guard_step);
 
     runs.finish();
 
@@ -513,6 +542,16 @@ const cooler_requests_fault_spec_tests = [_]TestRef{
     .{ .file = "cooler_requests_fault_test", .name = "cooler contract: a Cooler request failed at any of its checked MLX call sites leaves the engine as a whole request does, and the next says the same tokens" },
 };
 
+/// Heavy affine FC full-matrix sweeps split out of `tensor/route.zig` into parallel `test-kernels-affine-*`
+/// run steps (sibling step `test-kernels-route` excludes both so every test runs once).
+const kernels_affine_f16_tests = [_]TestRef{
+    .{ .file = "tensor/route", .name = "engine affine FC full matrix matches MLX (f16, f32 quant/dequant, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
+};
+const kernels_affine_bf16_tests = [_]TestRef{
+    .{ .file = "tensor/route", .name = "engine affine FC full matrix matches MLX (bf16, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" },
+};
+const kernels_affine_all_tests = kernels_affine_f16_tests ++ kernels_affine_bf16_tests;
+
 /// The MLX tests compile as one binary per domain, `test-<name>`, named by what its tests prove. A domain holds every
 /// test file of its `folders` (`src/<folder>/`) and the files it lists (`src/`-relative, without `.zig`); a listed file
 /// leaves its folder's domain. A test file that no domain holds, or that two list, fails the configure by name.
@@ -521,91 +560,118 @@ const cooler_requests_fault_spec_tests = [_]TestRef{
 const test_domains = [_]TestDomain{
     .{
         .name = "cooler",
+        .root = "src/tests_cooler.zig",
         .cut = true,
         .compile_gib = 8,
         .files = &.{
-            "cooler_contract_test",     "cooler_late_test",     "cooler_load_test",    "cooler_pool_test",
-            "cooler_prefill_bill_test", "cooler_requests_test", "cooler_restore_test", "cooler_held_requests_test",
-            "cooler_held_restore_test", "cooler_load_fault_test",    "cooler_requests_fault_test", "hy4flash/hy4_late_test",
-            "cooler_manifest_test",
+            "cooler_contract_test", "cooler_late_test",         "cooler_load_test",       "cooler_manifest_test",
+            "cooler_pool_test",     "cooler_prefill_bill_test", "cooler_load_fault_test", "hy4flash/hy4_late_test",
         },
         .steps = &.{
             // Non-cut cooler steps (measured <= 2 GiB on tiny fixtures) declare `.holds_cut = false` so they do not
             // reserve 12 GiB cut slots and starve actual cut steps under `--maxrss`.
-            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 5 },
+            .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"}, .weight = 75 },
             // The manifest's cells warm whole loads: beside the load step, not after it.
-            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"} },
-            .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"} },
-            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 5 },
+            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 5, .weight = 65 },
             // The fault sweeps, each family's longest cells, split in two and run beside their family's step.
-            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 5 },
-            // A served load per fixture held across the step's request-level cells (`heldLoad`), apart from the cells
-            // that make their own loads.
-            .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"} },
-            .{ .name = "cooler-held-restore", .files = &.{"cooler_held_restore_test"} },
+            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 65 },
+            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 65 },
+            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 5, .weight = 20 },
+            .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"}, .holds_cut = false, .run_gib = 3, .weight = 5 },
             // Every test of the file runs alone (`alone_tests`).
             .{ .name = "cooler-late", .files = &.{"cooler_late_test"} },
             .{ .name = "cooler-late-hy4", .files = &.{"hy4flash/hy4_late_test"}, .holds_cut = false, .env = hy4_tf32_off },
         },
     },
     .{
+        .name = "cooler-requests",
+        .root = "src/tests_cooler_requests.zig",
+        .alias_group = "test-cooler",
+        .cut = true,
+        .compile_gib = 8,
+        .files = &.{
+            "cooler_requests_test", "cooler_requests_fault_test", "cooler_restore_test",
+            "cooler_held_requests_test", "cooler_held_restore_test",
+        },
+        .steps = &.{
+            // A served load per fixture held across the step's request-level cells (`heldLoad`), apart from the cells
+            // that make their own loads.
+            .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"}, .weight = 90 },
+            .{ .name = "cooler-held-restore", .files = &.{"cooler_held_restore_test"}, .weight = 35 },
+            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5, .weight = 35 },
+            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5, .weight = 35 },
+            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 5, .weight = 20 },
+            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 5, .weight = 15 },
+        },
+    },
+    .{
         .name = "deepseek",
+        .root = "src/tests_deepseek.zig",
         .folders = &.{"dsv41"},
         .compile_gib = 8,
         .run_gib = 9,
         .steps = &.{
-            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3 },
-            .{ .name = "test-deepseek-generate", .files = &.{ "dsv41/dsv41_generate_test", "dsv41/kld_capture" }, .run_gib = 3 },
-            .{ .name = "test-deepseek-core", .rest = true, .run_gib = 9 },
+            .{ .name = "test-deepseek-generate", .files = &.{ "dsv41/dsv41_generate_test", "dsv41/kld_capture" }, .run_gib = 3, .weight = 75 },
+            .{ .name = "test-deepseek-core", .rest = true, .run_gib = 9, .weight = 30 },
+            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },
     },
-    .{ .name = "qwen", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6 },
-    .{ .name = "glm", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false },
-    .{ .name = "mimo", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false },
+    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6, .weight = 35 },
+    .{ .name = "glm", .root = "src/tests_glm.zig", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
+    .{ .name = "mimo", .root = "src/tests_mimo.zig", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
         .name = "hy4",
+        .root = "src/tests_hy4.zig",
         .folders = &.{"hy4flash"},
         .compile_gib = 9,
         .run_gib = 3,
+        .needs_encoder = true,
         .env = hy4_tf32_off,
         .steps = &.{
-            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" } },
-            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" } },
-            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" } },
-            .{ .name = "test-hy4-core", .rest = true },
+            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" }, .weight = 30 },
+            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" }, .weight = 25 },
+            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" }, .weight = 25 },
+            .{ .name = "test-hy4-core", .rest = true, .weight = 20 },
         },
     },
-    .{ .name = "kernels", .folders = &.{"tensor"}, .run_gib = 6, .files = &.{
-        "attn_kernels",       "dflash_conv",    "dflash_qmv",      "expert_bf16_kernels", "fp8_block",    "hc_kernels", "linear",     "metal",
-        "metal_mlx",          "mlx",            "mlx_kernel_keys", "mlx_pages",           "mlx_util",     "moe_gqmv",   "moe_router",
-        "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
-    } },
-    .{ .name = "generate", .compile_gib = 8, .run_gib = 2, .files = &.{
+    .{
+        .name = "kernels",
+        .root = "src/tests_kernels.zig",
+        .folders = &.{"tensor"},
+        .run_gib = 6,
+        .files = &.{
+            "attn_kernels",       "dflash_conv",    "dflash_qmv",      "expert_bf16_kernels", "fp8_block",    "hc_kernels", "linear",     "metal",
+            "metal_mlx",          "mlx",            "mlx_kernel_keys", "mlx_pages",           "mlx_util",     "moe_gqmv",   "moe_router",
+            "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
+        },
+        .steps = &.{
+            .{ .name = "test-kernels-core", .rest = true, .run_gib = 6, .weight = 69 },
+            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route"}, .tests = &kernels_affine_f16_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 38 },
+        },
+    },
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .files = &.{
         "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
         "ssm_cache",     "trunk_helpers_test", "trunk_stq", "trunk_test",
     } },
-    // `tests` is the MLX root: its own test only names the files the binaries reach.
-    .{ .name = "load", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .files = &.{
+    // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
+    .{ .name = "load", .root = "src/tests.zig", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .weight = 25, .files = &.{
         "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram", "exl3_flat_layout_test", "expert_io",     "expert_store", "expert_stream",
         "hidden_capture", "imatrix",         "kld",                   "layer_weights", "model_test",   "model_discovery",
         "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
-    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .files = &.{
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .needs_encoder = true, .files = &.{
         "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
         "http_conn",     "http_head",      "launch",      "main",          "metrics",     "model_settings", "models_api",
         "request_media", "request_policy", "responses",   "responses_api", "server",      "server_test",    "settings_api",
         "sleep_inhibit", "status",         "version",     "vision_queue",
     } },
-    .{ .name = "prefix-cache", .run_gib = 2, .files = &.{
+    .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 10, .files = &.{
         "disk_placement",          "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test", "kv_disk_fs",
         "kv_disk_index_test",      "kv_disk_persist_test",          "kv_disk_restore_test",        "live_points",
         "prefix_cache",            "prefix_cache_admin",            "prefix_cache_commit_test",    "prefix_cache_evict_test",
@@ -659,6 +725,10 @@ const hy4_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
 
 const TestDomain = struct {
     name: []const u8,
+    /// Dedicated test root file (`src/tests*.zig`) so Zig's AstGen import scan only visits this domain's files.
+    root: []const u8,
+    /// Optional umbrella `-Dtest-step` alias shared across split domain binaries (e.g. `test-cooler` covering both `test-cooler` and `test-cooler-requests`).
+    alias_group: ?[]const u8 = null,
     folders: []const []const u8 = &.{},
     files: []const []const u8 = &.{},
     compile_gib: u64 = 6,
@@ -666,8 +736,14 @@ const TestDomain = struct {
     cut: bool = false,
     /// True when any test in the domain may load `sushi.metallib` (false disables `SUSHI_METALLIB` and skips hashing it in `test_keys.py`).
     metallib: bool = true,
+    /// True only when tests in this domain read `version.current` (`version_options`).
+    needs_version: bool = false,
+    /// True only when tests in this domain import `sushi_encoder` (`server` via `main.zig`, `hy4` via `hy4_vision_test.zig`).
+    needs_encoder: bool = false,
     /// What every step of the domain runs under, where the step names none of its own.
     env: ?[2][]const u8 = null,
+    /// Approximate wall-time weight (seconds) for longest-pole-first scheduling when `.steps` is empty.
+    weight: u16 = 10,
     /// The run steps that share the binary, each a process of its own; none means one, `test-<name>`, over every file.
     steps: []const RunStep = &.{},
 };
@@ -688,13 +764,23 @@ const RunStep = struct {
     holds_cut: ?bool = null,
     /// Override the domain's `run_gib` when not holding the Qwen cut.
     run_gib: ?u64 = null,
+    /// Approximate wall-time weight (seconds) for longest-pole-first scheduling. Steps `>= long_pole_min_weight`
+    /// start immediately at t=0 without waiting on `lint_step`.
+    weight: u16 = 10,
 };
+
+/// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
+/// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
+/// Their combined declared RSS stays within the 72 GiB M5 Max tier so zero long poles block on 96 GiB or 256 GiB boxes.
+const long_pole_min_weight: u16 = 40;
 
 /// The RSS a step that loads the Qwen cut declares: its measured peak is 10 GB. `--maxrss` (the box's RAM) runs as
 /// many steps at once as their declared bounds fit, so a bound past the peak keeps steps waiting.
 const cut_run_gib: u64 = 12;
 /// An alone step outside a cut domain: one test, its measured peak 1 GB.
 const alone_run_gib: u64 = 2;
+/// `test-host` run RSS (ungated so `zig build test-host` never pulls in `lint_step`).
+const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
@@ -814,8 +900,10 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
             const stem = entry.name[0 .. entry.name.len - ".zig".len];
             if (std.mem.startsWith(u8, stem, "ubench_")) continue;
-            // sushibar's own binary, `test-sushibar`, runs its tests; tests_host roots the host tier.
-            if (folder.len == 0 and (std.mem.eql(u8, stem, "sushibar_main") or std.mem.eql(u8, stem, "tests_host"))) continue;
+            // sushibar's own binary, `test-sushibar`, runs its tests; `tests_*.zig` root the host tier and per-domain binaries;
+            // `arch/slice_check.zig` roots `zig build arch-slice` against its own `arch_slice` module.
+            if (folder.len == 0 and (std.mem.eql(u8, stem, "sushibar_main") or std.mem.startsWith(u8, stem, "tests_"))) continue;
+            if (std.mem.eql(u8, folder, "arch") and std.mem.eql(u8, stem, "slice_check")) continue;
             const path = if (folder.len == 0) b.dupe(stem) else b.fmt("{s}/{s}", .{ folder, stem });
             b.dependOnFileContents(b.path(b.fmt("{s}/{s}", .{ dir_path, entry.name })));
             const source = src.readFileAlloc(io, entry.name, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ entry.name, e });
@@ -898,16 +986,72 @@ const PlannedStep = struct {
     run_gib: ?u64 = null,
     group: ?[]const u8 = null,
     domain_group: ?[]const u8 = null,
+    alias_group: ?[]const u8 = null,
+    weight: u16 = 10,
 };
 
-fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, user: ?[]const []const u8) []const DomainBuild {
+const MlxTestEnv = struct {
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    macos_sdk_frameworks: ?[]const u8,
+    build_options_mod: *std.Build.Module,
+    version_options_mod: *std.Build.Module,
+    stb_mod: *std.Build.Module,
+    webp_mod: *std.Build.Module,
+};
+
+const MlxTestBundle = struct {
+    root: *std.Build.Module,
+    exl3: *std.Build.Module,
+    encoder: ?*std.Build.Module,
+};
+
+/// Creates a per-domain test module graph rooted at `root_path` (`src/tests*.zig`) so Zig's AstGen
+/// import scanner only traverses that domain's files. Only domains with `needs_version` receive
+/// `version_options` (keeping other binaries cache-warm on `.version` bumps), and only domains with
+/// `needs_encoder` attach `sushi_encoder`.
+fn makeMlxTestModule(env: MlxTestEnv, root_path: []const u8, needs_version: bool, needs_encoder: bool) MlxTestBundle {
+    const b = env.b;
+    const m = b.createModule(.{
+        .root_source_file = b.path(root_path),
+        .target = env.target,
+        .optimize = env.optimize,
+        .link_libcpp = true,
+        .imports = &.{
+            .{ .name = "build_options", .module = env.build_options_mod },
+            .{ .name = "stb", .module = env.stb_mod },
+            .{ .name = "webp", .module = env.webp_mod },
+        },
+    });
+    if (needs_version) m.addImport("version_options", env.version_options_mod);
+    m.addCSourceFile(.{ .file = b.path("lib/stb_image_impl.c"), .flags = &.{"-O2"} });
+    m.addCSourceFile(.{ .file = b.path("lib/dflash_cache_space.c"), .flags = &.{"-O2"} });
+    m.addCSourceFile(.{ .file = b.path("lib/volume_space.m"), .flags = &.{ "-O2", "-fobjc-arc" } });
+    m.addIncludePath(b.path("lib"));
+    m.linkSystemLibrary("c++", .{});
+    addMlxLib(b, m);
+    const exl3 = addExl3Module(b, m, env.target, env.optimize);
+    const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
+        const enc = addEncoderModule(b, m, exl3, env.target, env.optimize);
+        m.addImport("sushi_encoder", enc);
+        break :blk enc;
+    } else null;
+    m.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
+    m.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+    m.linkSystemLibrary("webp", .{});
+    linkApple(m, env.macos_sdk_frameworks);
+    return .{ .root = m, .exl3 = exl3, .encoder = encoder };
+}
+
+fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: ?[]const []const u8) []const DomainBuild {
     const files = scanTestFiles(b, model);
     var all_names: std.ArrayList([]const u8) = .empty;
     for (files) |f| for (f.names) |n| all_names.append(b.allocator, n.full) catch @panic("OOM");
 
     var planned: std.ArrayList(struct { domain: usize, step: PlannedStep, again: bool }) = .empty;
     for (test_domains, 0..) |d, di| {
-        const steps: []const RunStep = if (d.steps.len > 0) d.steps else &.{.{ .name = b.fmt("test-{s}", .{d.name}) }};
+        const steps: []const RunStep = if (d.steps.len > 0) d.steps else &.{.{ .name = b.fmt("test-{s}", .{d.name}), .weight = d.weight }};
         const domain_group: ?[]const u8 = if (d.steps.len > 0) b.fmt("test-{s}", .{d.name}) else null;
         var rest_count: usize = 0;
         for (steps) |s| {
@@ -959,6 +1103,8 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
                     .run_gib = s.run_gib,
                     .group = s.group,
                     .domain_group = domain_group,
+                    .alias_group = d.alias_group,
+                    .weight = s.weight,
                 },
                 .again = s.again,
             }) catch @panic("OOM");
@@ -984,6 +1130,7 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
                     .env = t.env orelse d.env,
                     .holds_cut = t.holds_cut,
                     .run_gib = t.run_gib orelse if (t.holds_cut orelse d.cut) null else alone_run_gib,
+                    .weight = if (t.holds_cut orelse d.cut) 12 else 1,
                 },
                 .again = false,
             }) catch @panic("OOM");
@@ -1036,7 +1183,23 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
                 filters.append(b.allocator, if (user) |u| nameFilter(n.full, all_names.items, u) else domainFilter(n.full, others.items)) catch @panic("OOM");
             }
         }
-        const compile = b.addTest(.{ .name = b.fmt("test-{s}", .{d.name}), .root_module = root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = d.compile_gib * gib });
+        // Guard against silent drops if a file is moved in `test_domains` without updating its root file.
+        b.dependOnFileContents(b.path(d.root));
+        const root_source = buildRootHandle(b).readFileAlloc(b.graph.io, d.root, b.allocator, .limited(1 << 20)) catch |e|
+            std.debug.panic("{s}: {t}", .{ d.root, e });
+        for (files) |f| {
+            if (f.host or f.domain != di or !f.in_scope or std.mem.eql(u8, f.path, "tests")) continue;
+            const direct = b.fmt("@import(\"{s}.zig\")", .{f.path});
+            if (std.mem.indexOf(u8, root_source, direct) != null) continue;
+            const folder = testFolder(f.path);
+            if (folder.len > 0) {
+                const via_arch = b.fmt("@import(\"{s}/arch_tests.zig\")", .{folder});
+                if (std.mem.indexOf(u8, root_source, via_arch) != null) continue;
+            }
+            std.debug.panic("{s} does not import src/{s}.zig (assigned to test-{s} in build.zig)", .{ d.root, f.path, d.name });
+        }
+        const domain_root = makeMlxTestModule(test_env, d.root, d.needs_version, d.needs_encoder).root;
+        const compile = b.addTest(.{ .name = b.fmt("test-{s}", .{d.name}), .root_module = domain_root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = d.compile_gib * gib });
         out.append(b.allocator, .{ .compile = compile, .domain = d, .steps = steps.items }) catch @panic("OOM");
     }
     return out.items;
@@ -1233,12 +1396,36 @@ fn isHostFile(host_paths: []const []const u8, dir_path: []const u8, stem: []cons
 /// its compile's and its run's RSS bounds in GiB (as `test_domains`). Every file that holds a test is listed once, and
 /// every listed file holds one.
 const exl3_test_bins = [_]Exl3Bin{
-    .{ .area = "experts", .compile_gib = 4, .run_gib = 8, .files = &.{ "expert_exl3_kernels", "expert_exl3", "rate_groups", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" } },
-    .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .files = &.{ "linear", "trunk", "trunk_gemm" } },
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
+    .{
+        .area = "experts",
+        .compile_gib = 4,
+        .run_gib = 6,
+        .files = &.{ "expert_exl3_kernels", "expert_exl3", "rate_groups", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
+        .steps = &.{
+            .{ .name = "test-exl3-experts-groups", .rest = true, .run_gib = 6, .weight = 80 },
+            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels"}, .run_gib = 6, .weight = 78 },
+        },
+    },
+    .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 35, .files = &.{ "linear", "trunk", "trunk_gemm" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .weight = 5, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
 
-const Exl3Bin = struct { area: []const u8, compile_gib: u64, run_gib: u64, cut: bool = false, metallib: bool = true, files: []const []const u8 };
+const Exl3Bin = struct {
+    area: []const u8,
+    compile_gib: u64,
+    run_gib: u64,
+    cut: bool = false,
+    metallib: bool = true,
+    weight: u16 = 10,
+    files: []const []const u8,
+    steps: []const RunStep = &.{},
+};
+
+const Exl3Build = struct {
+    compile: *std.Build.Step.Compile,
+    area: Exl3Bin,
+    steps: []const PlannedStep,
+};
 
 /// The binary `exl3_test_bins` lists the file `stem` under.
 fn exl3Bin(stem: []const u8) usize {
@@ -1250,11 +1437,12 @@ fn exl3Bin(stem: []const u8) usize {
     return bin orelse std.debug.panic("src/exl3/{s}.zig holds tests that exl3_test_bins lists under no binary", .{stem});
 }
 
-const Exl3Test = struct { filter: []const u8, bin: usize };
+const Exl3Test = struct { full: []const u8, filter: []const u8, bin: usize };
 
 /// The exl3 tests compile and run as the binaries of `exl3_test_bins`. A filter matches `<file stem>.test.<name>`,
-/// so each test is a filter of its own, found by scanning src/exl3.
-fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []const u8) []const *std.Build.Step.Compile {
+/// so each test is a filter of its own, found by scanning src/exl3. An area with `.steps` splits its single binary
+/// across parallel `SUSHI_TEST_SELECT` processes while verifying every selected test runs exactly once.
+fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []const u8) []const Exl3Build {
     const io = b.graph.io;
     var tests: std.ArrayList(Exl3Test) = .empty;
     var all_names: std.ArrayList([]const u8) = .empty;
@@ -1286,7 +1474,7 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
             const full = b.fmt("{s}.test.{s}", .{ stem, name });
             all_names.append(b.allocator, full) catch @panic("OOM");
             all_bins.append(b.allocator, bin.?) catch @panic("OOM");
-            if (selectedByUser(user, full)) tests.append(b.allocator, .{ .filter = full, .bin = bin.? }) catch @panic("OOM");
+            if (selectedByUser(user, full)) tests.append(b.allocator, .{ .full = full, .filter = full, .bin = bin.? }) catch @panic("OOM");
         }
     }
     for (exl3_test_bins) |area| for (area.files) |listed| {
@@ -1302,12 +1490,64 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
         if (bin != t.bin and std.mem.indexOf(u8, other, t.filter) != null)
             std.debug.panic("the exl3 filter '{s}' also selects '{s}' of another binary in exl3_test_bins", .{ t.filter, other });
     };
-    var out: std.ArrayList(*std.Build.Step.Compile) = .empty;
+    var out: std.ArrayList(Exl3Build) = .empty;
     for (exl3_test_bins, 0..) |area, i| {
         var filters: std.ArrayList([]const u8) = .empty;
         for (tests.items) |t| if (t.bin == i) filters.append(b.allocator, t.filter) catch @panic("OOM");
         if (filters.items.len == 0) continue;
-        out.append(b.allocator, b.addTest(.{ .name = b.fmt("test-exl3-{s}", .{area.area}), .root_module = root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = area.compile_gib * gib })) catch @panic("OOM");
+
+        const bin_name = b.fmt("test-exl3-{s}", .{area.area});
+        var planned: std.ArrayList(PlannedStep) = .empty;
+        if (area.steps.len == 0) {
+            planned.append(b.allocator, .{
+                .name = bin_name,
+                .select = "",
+                .env = null,
+                .weight = area.weight,
+            }) catch @panic("OOM");
+        } else {
+            var rest_count: usize = 0;
+            for (area.steps) |s| {
+                if (s.tests.len > 0 or s.exclude_tests.len > 0 or s.again)
+                    std.debug.panic("{s}'s step {s}: exl3 run steps support file-level splitting only (tests/exclude_tests/again are unsupported)", .{ bin_name, s.name });
+                if (s.rest) rest_count += 1;
+                for (s.files) |sf| if (exl3Bin(sf) != i)
+                    std.debug.panic("{s}'s step {s} names {s}, a file of another exl3 binary", .{ bin_name, s.name, sf });
+                var select: std.ArrayList(u8) = .empty;
+                for (area.files) |stem| {
+                    if (!stepHolds(area.steps, s, stem)) continue;
+                    select.print(b.allocator, "{s}.\n", .{stem}) catch @panic("OOM");
+                }
+                var runs_one = false;
+                for (tests.items) |t| {
+                    if (t.bin == i and selects(select.items, t.full)) {
+                        runs_one = true;
+                        break;
+                    }
+                }
+                if (runs_one) planned.append(b.allocator, .{
+                    .name = s.name,
+                    .select = select.items,
+                    .env = s.env,
+                    .holds_cut = s.holds_cut,
+                    .run_gib = s.run_gib,
+                    .group = s.group,
+                    .domain_group = bin_name,
+                    .weight = s.weight,
+                }) catch @panic("OOM");
+            }
+            if (rest_count > 1) std.debug.panic("{s} has {d} .rest steps, at most one is allowed", .{ bin_name, rest_count });
+            for (tests.items) |t| {
+                if (t.bin != i) continue;
+                var runs: usize = 0;
+                for (planned.items) |p| if (selects(p.select, t.full)) {
+                    runs += 1;
+                };
+                if (runs != 1) std.debug.panic("the exl3 test '{s}' runs in {d} steps of {s}, not one", .{ t.full, runs, bin_name });
+            }
+        }
+        const compile = b.addTest(.{ .name = bin_name, .root_module = root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = area.compile_gib * gib });
+        out.append(b.allocator, .{ .compile = compile, .area = area, .steps = planned.items }) catch @panic("OOM");
     }
     return out.items;
 }
@@ -1449,11 +1689,11 @@ const TestRuns = struct {
     /// `cooler-requests-fault`) run; every step made stays in the plan.
     only: []const []const u8,
     plan: std.ArrayList(PlanRow) = .empty,
-    plan_groups: std.ArrayList([2]?[]const u8) = .empty,
+    plan_groups: std.ArrayList([3]?[]const u8) = .empty,
 
     const PlanRow = struct { step: []const u8, binary: []const u8, metallib: bool, env: []const [2][]const u8 };
 
-    fn matchesStep(name: []const u8, groups: [2]?[]const u8, query: []const u8) bool {
+    fn matchesStep(name: []const u8, groups: [3]?[]const u8, query: []const u8) bool {
         if (std.mem.eql(u8, name, query)) return true;
         for (groups) |g| if (g) |gn| if (std.mem.eql(u8, gn, query)) return true;
         return false;
@@ -1470,7 +1710,7 @@ const TestRuns = struct {
         holds_cut: bool,
         run_gib: u64,
         uses_metallib: bool,
-        groups: [2]?[]const u8,
+        groups: [3]?[]const u8,
     ) ?*std.Build.Step.Run {
         const b = self.b;
         var all: std.ArrayList([2][]const u8) = .empty;
@@ -1937,10 +2177,47 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
     try std.testing.expect(!stepHolds(&steps, steps[1], "dsv41/dsv41_stream"));
     try std.testing.expect(stepHolds(&steps, steps[1], "dsv41/dsv41_model"));
     try std.testing.expect(stepHolds(&steps, steps[1], "dsv41/new_future_test"));
-    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "cooler-requests-fault-spec"));
-    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "cooler-requests-fault"));
-    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "test-cooler"));
-    try std.testing.expect(!TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "cooler-load"));
+    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "cooler-requests-fault-spec"));
+    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "cooler-requests-fault"));
+    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "test-cooler-requests"));
+    try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "test-cooler"));
+    try std.testing.expect(!TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "cooler-load"));
+}
+
+test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {
+    // `test-host` is ungated so `zig build test-host` never triggers `lint_step`; count its RSS in wave 1.
+    var wave1_gib: u64 = host_run_gib;
+    var wave1_count: usize = 0;
+    for (test_domains) |d| {
+        if (d.steps.len == 0) {
+            if (d.weight >= long_pole_min_weight) {
+                wave1_gib += if (d.cut) cut_run_gib else d.run_gib;
+                wave1_count += 1;
+            }
+        } else for (d.steps) |s| {
+            if (s.weight >= long_pole_min_weight) {
+                const holds_cut = s.holds_cut orelse d.cut;
+                wave1_gib += if (holds_cut) cut_run_gib else (s.run_gib orelse d.run_gib);
+                wave1_count += 1;
+            }
+        }
+    }
+    for (exl3_test_bins) |a| {
+        if (a.steps.len == 0) {
+            if (a.weight >= long_pole_min_weight) {
+                wave1_gib += if (a.cut) cut_run_gib else a.run_gib;
+                wave1_count += 1;
+            }
+        } else for (a.steps) |s| {
+            if (s.weight >= long_pole_min_weight) {
+                const holds_cut = s.holds_cut orelse a.cut;
+                wave1_gib += if (holds_cut) cut_run_gib else (s.run_gib orelse a.run_gib);
+                wave1_count += 1;
+            }
+        }
+    }
+    try std.testing.expect(wave1_count >= 10);
+    try std.testing.expect(wave1_gib <= 72);
 }
 
 /// Every test binary runs under sushi's runner: std's, plus the check after each test that the engine is at rest.

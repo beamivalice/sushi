@@ -7,7 +7,6 @@ pub const kld = @import("kld.zig");
 pub const imatrix = @import("imatrix.zig");
 pub const model_handle = @import("model_handle.zig");
 
-const std = @import("std");
 const registry = @import("arch/registry.zig");
 
 comptime {
@@ -16,12 +15,13 @@ comptime {
 }
 
 test {
-    // The arch's `host_tests` read nothing of MLX; its `tests` stay unanalysed.
-    inline for (comptime std.meta.tags(registry.Tag)) |tag| {
-        if (comptime @hasDecl(registry.Tests(tag), "host_tests")) {
-            inline for (registry.Tests(tag).host_tests) |file| _ = file;
-        }
-    }
+    // Each arch's `host_tests` read nothing of MLX; kept here instead of `src/arch/registry.zig`
+    // so non-test binaries and other test domains do not AstGen-scan every arch's `arch_tests.zig`.
+    if (comptime @hasField(registry.Tag, "dsv41")) { inline for (@import("dsv41/arch_tests.zig").host_tests) |file| _ = file; } // arch:dsv41
+    if (comptime @hasField(registry.Tag, "glm5")) { inline for (@import("glm5/arch_tests.zig").host_tests) |file| _ = file; } // arch:glm5
+    if (comptime @hasField(registry.Tag, "hy4flash")) { inline for (@import("hy4flash/arch_tests.zig").host_tests) |file| _ = file; } // arch:hy4flash
+    if (comptime @hasField(registry.Tag, "mimo2")) { inline for (@import("mimo2/arch_tests.zig").host_tests) |file| _ = file; } // arch:mimo2
+    if (comptime @hasField(registry.Tag, "qwen4")) { inline for (@import("qwen4/arch_tests.zig").host_tests) |file| _ = file; } // arch:qwen4
     _ = @import("test_env.zig");
     _ = @import("chat.zig");
     _ = @import("tool_schema.zig");

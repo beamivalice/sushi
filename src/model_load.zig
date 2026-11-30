@@ -57,6 +57,8 @@ const sampler = @import("sampler.zig");
 const testing = std.testing;
 const bills = @import("bills.zig");
 const static_bill = @import("static_bill.zig");
+const ledger_mod = @import("ledger.zig");
+const slot_admission = @import("slot_admission.zig");
 
 // The load-time bills live in bills.zig; these are the names the loader and its callers use.
 pub const billedFillPeakBytes = bills.billedFillPeakBytes;
@@ -989,6 +991,19 @@ pub fn ramDefaultFromGeometry(
     assistant_bytes: u64,
     settle: ?*bills.SettleBudget,
 ) RamDefault {
+    return ramDefaultFromGeometryWithCedable(io, config, geom, tier, load_vision, assistant_bytes, settle, 0);
+}
+
+pub fn ramDefaultFromGeometryWithCedable(
+    io: std.Io,
+    config: *const ModelConfig,
+    geom: ?*const StreamingGeometry,
+    tier: RamTier,
+    load_vision: bool,
+    assistant_bytes: u64,
+    settle: ?*bills.SettleBudget,
+    cedable_bytes: u64,
+) RamDefault {
     // A streamed plan's requirement does not read `mtp_on`.
     const plan = PreparedBudgetPlanner{
         .config = config,
@@ -1015,7 +1030,7 @@ pub fn ramDefaultFromGeometry(
         break :blk ramDefaultBudget(tier, resident_need, beside, limits, plan);
     };
     const budget = settle orelse return unbound;
-    var reader = PreflightReader{ .io = io, .config = config };
+    var reader = PreflightReader{ .io = io, .config = config, .cedable_bytes = cedable_bytes };
     const first = reader.read();
     const needed = plan.needAt(unbound.bytes) orelse 0;
     if (first) |f| if (f < needed and reader.freeRamBinds()) log.info("[expert-stream] {d:.2} GB available of {d:.2} GB needed at the default ssd budget; waiting while memory is still being released\n", .{
@@ -1049,12 +1064,14 @@ pub fn ramDefaultFor(io: std.Io, allocator: std.mem.Allocator, config: *const Mo
 const PreflightReader = struct {
     io: std.Io,
     config: *const ModelConfig,
+    /// Bytes ready ledger donors can cede above their seal floors (projected into readings before actual cede).
+    cedable_bytes: u64 = 0,
     /// The readings last taken, which a refusal and the budgets it names are priced on, and their bounds.
     readings: bills.FitReadings = .{},
     last: ?bills.SushiAvailable = null,
 
     pub fn read(r: *PreflightReader) ?u64 {
-        const readings = bills.FitReadings.nowFor(bills.ledgerArch(r.config));
+        const readings = bills.FitReadings.nowForWithCedable(bills.ledgerArch(r.config), r.cedable_bytes);
         const got = readings.preflightAvailable();
         // An unread figure keeps the last one read, which the wait returns and a refusal is priced on.
         if (got.bytes == null and r.last != null) return null;
@@ -1083,9 +1100,13 @@ pub fn requireBudgetSource(choice: SsdBudgetChoice, tier: ?RamTier) error{Expert
 
 /// Zero-syscall variant of `withRamDefault` operating on a precomputed `StreamingGeometry`.
 pub fn withRamDefaultFromGeometry(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills.SettleBudget) error{ExpertStreamingRequired}!SsdBudgetChoice {
+    return withRamDefaultFromGeometryWithCedable(io, config, geom, choice, tier, load_vision, assistant_bytes, settle, 0);
+}
+
+pub fn withRamDefaultFromGeometryWithCedable(io: std.Io, config: *const ModelConfig, geom: ?*const StreamingGeometry, choice: SsdBudgetChoice, tier: ?RamTier, load_vision: bool, assistant_bytes: u64, settle: *bills.SettleBudget, cedable_bytes: u64) error{ExpertStreamingRequired}!SsdBudgetChoice {
     try requireBudgetSource(choice, tier);
     if (choice.bytes > 0) return choice;
-    const d = ramDefaultFromGeometry(io, config, geom, tier.?, load_vision, assistant_bytes, settle);
+    const d = ramDefaultFromGeometryWithCedable(io, config, geom, tier.?, load_vision, assistant_bytes, settle, cedable_bytes);
     var buf: [256]u8 = undefined;
     if (d.bound_by.len > 0) log.warn("{s}\n", .{stepDownLine(&buf, d)});
     return .{ .bytes = d.bytes, .origin = .ram_default, .setting_ignored = false, .wired_limit_mb = d.wired_limit_mb, .resident = d.resident };
@@ -1445,6 +1466,9 @@ pub fn solveMemoryBudgetForPack(
 
     // 1. Resident cap: if all routed experts fit resident beside trunk/mtp/vision/pool + serving inside B,
     // stop at the exact resident weights need so no workspace/bounce is billed and leftover room goes to context.
+    // When `ctx_size` is unpinned (`expertStreamingPinnedContext == 0`), `evaluateWeightsBudget` prices the resident
+    // arm at model bill + one request at the narrowest chunk, preferring resident-at-smaller-context over streamed;
+    // when pinned (`--ctx-size` / `ctx_size` / `pinned_context`), full-context pricing is kept so D89 is honored.
     const resident_beside = trunk_bytes +| mtp_bytes +| vision_bytes +| shape.pool_bytes;
     const w_resident: ?u64 = if (shape.all_bytes > 0) resident_beside +| shape.all_bytes else null;
     const res_eval: ?TotalMemoryEval = if (w_resident) |wr|
@@ -1644,6 +1668,29 @@ pub fn memoryBudgetBreakdownLine(buf: []u8, asked_tenths: u32, plan: StreamingPl
         @as(f64, @floatFromInt(b.serving_bytes)) / 1e9,
         @as(f64, @floatFromInt(b.total_need_bytes)) / 1e9,
     }) catch "[expert-stream] memory budget";
+}
+
+/// Boot notice emitted when resident mode inside `--memory-budget-gb` trades down unpinned auto context
+/// below the model's default context rather than demoting to expert streaming. Null when streamed, pinned,
+/// or when the budget holds the full default context.
+pub fn residentContextTradeDownLine(buf: []u8, asked_tenths: u32, budget_bytes: u64, ev: TotalMemoryEval) ?[]const u8 {
+    if (!ev.breakdown.resident or bills.expertStreamingPinnedContext(&ev.config) > 0) return null;
+    var tbuf: [16]u8 = undefined;
+    const budget_s = bills.formatTenthsGb(&tbuf, asked_tenths);
+    const default_ctx = bills.ledgerWindow(&ev.config);
+    if (bills.ledgerArch(&ev.config)) {
+        const min_chunk = bills.chunkBoundsOf(&ev.config).min;
+        const terms = bills.ledgerTermsAt(&ev.config, bills.defaultKvBits(&ev.config), min_chunk) orelse return null;
+        const room = budget_bytes -| ev.breakdown.weights_budget_bytes -| ev.breakdown.cooler_bytes;
+        const est = @import("ledger.zig").contextFor(room, terms, default_ctx);
+        if (est >= default_ctx) return null;
+        return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB (trades down context from {d} default to ~{d} tokens; exact context fixed at seal)", .{ budget_s, default_ctx, est }) catch null;
+    }
+    const full_seq = @min(ev.config.contextCap(), @as(u64, 65_536));
+    const kv_bits = bills.defaultKvBits(&ev.config);
+    const full_kv = bills.sessionBytesPerToken(&ev.config, kv_bits) *| full_seq +| bills.slotRingBytes(&ev.config, kv_bits);
+    if (ev.breakdown.weights_budget_bytes +| full_kv +| ev.config.expert_vision_encode_bytes <= budget_bytes) return null;
+    return std.fmt.bufPrint(buf, "[expert-stream] keeping all routed experts resident inside --memory-budget-gb {s} GiB with reduced context headroom (vs {d} default)", .{ budget_s, default_ctx }) catch null;
 }
 
 /// Refusal text when `--memory-budget-gb` fits text-only but cannot hold the vision tower + encode reserve.
@@ -3266,6 +3313,8 @@ pub const StreamingBudgetRequest = struct {
     no_drafter: bool = true,
     drafter_dir: []const u8 = "",
     settle_budget: *bills.SettleBudget,
+    /// Bytes ready ledger donors can cede above their seal floors (D90 amendment), credited to RAM-default sizing.
+    cedable_bytes: u64 = 0,
     refusal_buf: ?*[640]u8 = null,
     refusal_len: ?*usize = null,
 };
@@ -3342,7 +3391,7 @@ pub fn resolveStreamingBudgetPlan(
         else
             try computeStreamingGeometryForDir(io, allocator, req.model_dir, req.config);
     };
-    budget = try withRamDefaultFromGeometry(io, req.config, &geom, budget, tier, req.load_vision, assistant_bytes, req.settle_budget);
+    budget = try withRamDefaultFromGeometryWithCedable(io, req.config, &geom, budget, tier, req.load_vision, assistant_bytes, req.settle_budget, req.cedable_bytes);
     var planned_pack: ?StreamingPack = null;
     var origin_buf: [160]u8 = undefined;
     const mtp_on = if (req.profile == .kld) false else mtpChoiceFor(req.mtp_flag, req.config).on;
@@ -3380,6 +3429,8 @@ pub fn resolveStreamingBudgetPlan(
                 log.info("{s}\n", .{budgetOriginLine(&origin_buf, budget, if (ev.plan.resolved.ledger) |led| led.resident else false)});
                 var bd_buf: [512]u8 = undefined;
                 log.info("{s}\n", .{memoryBudgetBreakdownLine(&bd_buf, budget.tenths, ev.plan, ev.breakdown)});
+                var td_buf: [256]u8 = undefined;
+                if (residentContextTradeDownLine(&td_buf, budget.tenths, budget.bytes, ev)) |td| log.info("{s}\n", .{td});
                 break :blk .{ .plan = ev.plan, .weights_budget = ev.breakdown.weights_budget_bytes };
             },
         }
@@ -3456,9 +3507,18 @@ pub const LoadTransaction = struct {
     vision_ptr: ?*VisionEncoder = null,
     dflash_ptr: ?*DflashModel = null,
     aux_head: ?*anyopaque = null,
+    /// Donor ledgers that ceded budget room to admit this load (`errdefer txn.rollback()` restores them via
+    /// `restoreCeded`; `commit()` disarms restoration).
+    ceded: [16]CededDonor = undefined,
+    ceded_len: usize = 0,
     committed: bool = false,
     /// Optional trace sink for deterministic rollback-order unit tests (null in production).
     rollback_trace: ?*RollbackTrace = null,
+
+    pub const CededDonor = struct {
+        ledger: *ledger_mod.Ledger,
+        bytes: u64,
+    };
 
     pub const RollbackStep = enum {
         aux_head,
@@ -3472,6 +3532,7 @@ pub const LoadTransaction = struct {
         expert_source_dir,
         drafter_path,
         static_bill,
+        ceded_restore,
     };
 
     pub const RollbackTrace = struct {
@@ -3507,6 +3568,30 @@ pub const LoadTransaction = struct {
             .own_load = own_load,
             .engine_before = static_bill.Before.now(),
         };
+    }
+
+    /// True when `l` can be tracked in `ceded` without overflowing the fixed rollback table.
+    pub fn canRecordCeded(self: *const LoadTransaction, l: *const ledger_mod.Ledger) bool {
+        if (self.ceded_len < self.ceded.len) return true;
+        for (self.ceded[0..self.ceded_len]) |c| {
+            if (c.ledger == l) return true;
+        }
+        return false;
+    }
+
+    /// Records `bytes` ceded by `l` so `rollback()` restores them if this load fails before `commit()`.
+    pub fn recordCeded(self: *LoadTransaction, l: *ledger_mod.Ledger, bytes: u64) void {
+        if (bytes == 0) return;
+        for (self.ceded[0..self.ceded_len]) |*c| {
+            if (c.ledger == l) {
+                c.bytes +|= bytes;
+                return;
+            }
+        }
+        if (self.ceded_len < self.ceded.len) {
+            self.ceded[self.ceded_len] = .{ .ledger = l, .bytes = bytes };
+            self.ceded_len += 1;
+        }
     }
 
     /// Arms Cooler pool/manifest abort on rollback once the load enters GPU/pipeline bring-up,
@@ -3630,6 +3715,11 @@ pub const LoadTransaction = struct {
             static_bill.close(self.config);
             self.static_bill_open = false;
         }
+        if (self.ceded_len > 0) {
+            if (self.rollback_trace) |tr| tr.record(.ceded_restore);
+            for (self.ceded[0..self.ceded_len]) |c| c.ledger.restoreCeded(c.bytes);
+            self.ceded_len = 0;
+        }
     }
 
     pub fn deinit(self: *LoadTransaction) void {
@@ -3687,9 +3777,71 @@ pub const LoadTransaction = struct {
         self.cooler_load_entered = false;
         self.cooler_manifest_settled = false;
         self.static_bill_open = false;
+        self.ceded_len = 0;
         self.committed = true;
     }
 };
+
+/// Pass 1 of donor ceding: atomically cedes idle budget room (`cedableNow`) from ready ledger donors (excluding
+/// `exclude_id`) without touching GPU/pool state. Safe both before weight load and right before `static_bill.open`.
+fn cedeDonorsIdleOnly(sch: *Scheduler, exclude_id: []const u8, txn: *LoadTransaction, want: u64) u64 {
+    if (want == 0) return 0;
+    var donors_buf: [16]*LoadedModel = undefined;
+    const donors = sch.registry.collectLedgerDonors(exclude_id, &donors_buf);
+    var left: u64 = want;
+    var total_given: u64 = 0;
+    for (donors) |donor| {
+        if (left == 0) break;
+        const l = (donor.config orelse continue).static_ledger orelse continue;
+        if (!txn.canRecordCeded(l)) continue;
+        const given = l.cede(left);
+        if (given > 0) {
+            txn.recordCeded(l, given);
+            left -|= given;
+            total_given +|= given;
+            log.info("[ledger] donor {s} ceded {d} MB (budget now {d} MB, floor {d} MB, context {d} tokens)\n", .{
+                donor.id, given >> 20, l.budget() >> 20, l.floorBytes() >> 20, l.context.load(.acquire),
+            });
+        }
+    }
+    return total_given;
+}
+
+/// Cedes up to `want` bytes from ready ledger donors (excluding `exclude_id`): takes already-idle room (`cedableNow`)
+/// across donors first, then flushes donor parked state above seal floor via D86 (`static_bill.cedeFromDonor`,
+/// protecting any live slots) only for any remaining shortfall. Records every `(donor, given)` on `txn` so
+/// `errdefer txn.rollback()` restores them if this load fails before `commit()`.
+/// Call only BEFORE this load allocates Metal/engine buffers, and refresh `txn.engine_before` afterwards when
+/// `flushed` is true.
+fn cedeDonorsForLoad(sch: *Scheduler, exclude_id: []const u8, txn: *LoadTransaction, want: u64) static_bill.CedeDonorResult {
+    if (want == 0) return .{};
+    var given = cedeDonorsIdleOnly(sch, exclude_id, txn, want);
+    if (given >= want) return .{ .given = given, .flushed = false };
+    var donors_buf: [16]*LoadedModel = undefined;
+    const donors = sch.registry.collectLedgerDonors(exclude_id, &donors_buf);
+    var left: u64 = want - given;
+    var flushed = false;
+    for (donors) |donor| {
+        if (left == 0) break;
+        const l = (donor.config orelse continue).static_ledger orelse continue;
+        if (!txn.canRecordCeded(l)) continue;
+        var protect: slot_admission.EntryIdSet = .{};
+        defer protect.deinit(sch.allocator);
+        {
+            sch.queue_mu.lockUncancelable(sch.io);
+            defer sch.queue_mu.unlock(sch.io);
+            protect.addLiveExcluding(sch.allocator, sch, @intFromPtr(donor), null) catch {};
+        }
+        const res = static_bill.cedeFromDonor(donor, left, protect.items());
+        if (res.flushed) flushed = true;
+        if (res.given > 0) {
+            txn.recordCeded(l, res.given);
+            left -|= res.given;
+            given +|= res.given;
+        }
+    }
+    return .{ .given = given, .flushed = flushed };
+}
 
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     load_clock.begin();
@@ -3785,6 +3937,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .no_drafter = params.no_drafter,
             .drafter_dir = params.drafter_dir,
             .settle_budget = &settle_budget,
+            .cedable_bytes = sch.registry.cedableLedgerBytes(params.entry.id),
             .refusal_buf = &refusal_buf,
             .refusal_len = &refusal_len,
         }) catch |err| {
@@ -3804,17 +3957,47 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         streaming_resident_bytes = rs.resident_bytes;
         planned_resident = rs.resident_bytes;
         planned_assistant = rs.assistant_bytes;
+        // Before the streamed fit check, cede unused budget room above ready ledger donors' seal floors (D90
+        // amendment) when donors can supply the shortfall so unbudgeted resident -> budgeted/streamed co-loads cleanly.
+        // Uses unclamped `RawMemoryReadings.cedeShortfall` so D91/OS-free saturation deficits and `static_bill.open`'s
+        // `mlx_cache + engine_before.held.free` term are never lost.
+        {
+            const mtp_for_fit = mtpChoiceFor(params.mtp, params.config).on;
+            const fit_need = bills.expertStreamingFitNeed(params.config, 0, streaming_resident_bytes.?);
+            const min_want = @max(fit_need, loadRequirementBytes(params.config, streaming_resident_bytes.?, mtp_for_fit, 0));
+            const target_want: u64 = if (active_budget.mode == .total_memory and active_budget.bytes > 0)
+                @max(active_budget.bytes, min_want)
+            else
+                min_want +| bills.ledgerBesideLoadBytes(params.config);
+            const is_ledger = bills.ledgerArch(params.config);
+            const on_ledger = static_bill.onLedger(params.config, params.warmup_eager);
+            for (0..2) |_| {
+                const extra_others: u64 = if (on_ledger)
+                    (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
+                else
+                    0;
+                const raw = bills.RawMemoryReadings.nowFor(is_ledger);
+                const cedable = sch.registry.cedableLedgerBytes(params.entry.id);
+                const shortfall = raw.cedeShortfall(target_want, extra_others);
+                if (shortfall == 0 or cedable == 0) break;
+                if (!raw.feasibleWithCedable(min_want, cedable, true)) break;
+                const res = cedeDonorsForLoad(sch, params.entry.id, &txn, shortfall);
+                if (res.flushed) txn.engine_before = static_bill.Before.now();
+                if (res.given == 0) break;
+            }
+        }
         if (params.expert_cache_fit_resolver) |fit| if (fit(params.config, streaming_resident_bytes.?)) |refused| {
             var refusal = refused.refusal;
             refusal.smaller_pack = smallerPackOf(params.model_dir);
+            const ref_readings = bills.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (active_budget.mode == .total_memory) {
-                const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on, refused.readings) else 0;
+                const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, 0, mtpChoiceFor(params.mtp, params.config).on, ref_readings) else 0;
                 refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
             } else {
                 const asked = params.config.expert_ssd_budget_bytes;
                 if (asked > 0) {
                     const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = 0, .mtp_on = mtpChoiceFor(params.mtp, params.config).on, .geom = if (streaming_geom) |*g| g else null };
-                    refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = bills.streamedBudgetThatFits(asked, 0, LoadPlanner{ .plan = plan_at, .readings = refused.readings }), .from_flag = active_budget.origin == .flag } };
+                    refusal.knob = .{ .ssd_budget = .{ .gb = asked >> 30, .fits_gb = bills.streamedBudgetThatFits(asked, 0, LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = active_budget.origin == .flag } };
                 }
             }
             var text_buf: [2048]u8 = undefined;
@@ -3875,6 +4058,42 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         var priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?);
         var serving = priced.serving;
         var needed = priced.needed;
+        // D90 amendment: if ready ledger donors can cede room above their seal floors to fit this load, cede before
+        // settling/refusing (flushing donor parked state via D86 only when idle room alone is insufficient).
+        // Uses unclamped `RawMemoryReadings` so saturation deficits and `static_bill.open`'s cache/free term are covered.
+        if (avail_bytes != null) {
+            const is_ledger = bills.ledgerArch(params.config);
+            const on_ledger = static_bill.onLedger(params.config, params.warmup_eager);
+            const want_preflight: u64 = if (is_ledger)
+                (if (params.config.expert_memory_budget_tenths > 0)
+                    @max(bills.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths), needed)
+                else
+                    @max(bills.ledgerDesiredBudget(params.config, weights_bytes), needed))
+            else
+                needed;
+            var any_given = false;
+            for (0..2) |_| {
+                const extra_others: u64 = if (on_ledger)
+                    (gpu_mem.cacheBytes() -| gpu_mem.engineFree()) +| txn.engine_before.held.free
+                else
+                    0;
+                const raw = bills.RawMemoryReadings.nowFor(is_ledger);
+                const cedable = sch.registry.cedableLedgerBytes(params.entry.id);
+                const shortfall = raw.cedeShortfall(want_preflight, extra_others);
+                if (shortfall == 0 or cedable == 0) break;
+                if (!raw.feasibleWithCedable(needed, cedable, false)) break;
+                const res = cedeDonorsForLoad(sch, params.entry.id, &txn, shortfall);
+                if (res.flushed) txn.engine_before = static_bill.Before.now();
+                if (res.given == 0) break;
+                any_given = true;
+            }
+            if (any_given) {
+                avail_bytes = reader.read();
+                priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?);
+                serving = priced.serving;
+                needed = priced.needed;
+            }
+        }
         if (bills.memInsufficientForLoad(weights_bytes, avail_bytes, needed) and reader.freeRamBinds()) {
             log.info("[preflight] {d:.2} GB available of {d:.2} GB needed; waiting while memory is still being released\n", .{
                 @as(f64, @floatFromInt(avail_bytes.?)) / (1024.0 * 1024.0 * 1024.0),
@@ -3909,8 +4128,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 .total_ram = reader.readings.ceiling.total_ram,
                 .smaller_pack = smallerPackOf(params.model_dir),
             };
+            const ref_readings = bills.FitReadings.nowForWithCedable(bills.ledgerArch(params.config), sch.registry.cedableLedgerBytes(params.entry.id));
             if (params.config.expert_streaming and active_budget.mode == .total_memory and active_budget.tenths > 0) {
-                const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, weights_bytes -| planned_resident, mtp_on, reader.readings) else 0;
+                const fits_t = if (planned_pack) |*pk| memoryBudgetThatFits(active_budget.tenths, pk, load_vision, weights_bytes -| planned_resident, mtp_on, ref_readings) else 0;
                 refusal.knob = .{ .memory_budget = .{ .tenths = active_budget.tenths, .fits_tenths = fits_t, .from_flag = active_budget.origin == .flag } };
             } else if (serving) |b| {
                 const maximum: u32 = if (avail < loadRequirementBytes(params.config, weights_bytes, mtp_on, 0)) 0 else b.max_context;
@@ -3923,7 +4143,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             } else if (params.config.expert_streaming and params.config.expert_ssd_budget_bytes > 0) {
                 const budget = params.config.expert_ssd_budget_bytes;
                 const plan_at = BudgetPlanner{ .io = sch.io, .allocator = sch.allocator, .config = params.config, .model_dir = params.model_dir, .vision = load_vision, .assistant = planned_assistant, .beside = weights_bytes -| planned_resident, .mtp_on = mtp_on, .geom = if (streaming_geom) |*g| g else null };
-                refusal.knob = .{ .ssd_budget = .{ .gb = budget >> 30, .fits_gb = bills.streamedBudgetThatFits(budget, 0, LoadPlanner{ .plan = plan_at, .readings = reader.readings }), .from_flag = streaming_budget.origin == .flag } };
+                refusal.knob = .{ .ssd_budget = .{ .gb = budget >> 30, .fits_gb = bills.streamedBudgetThatFits(budget, 0, LoadPlanner{ .plan = plan_at, .readings = ref_readings }), .from_flag = streaming_budget.origin == .flag } };
             }
             // A resident load of a pack that can stream: the `--memory-budget-gb` that loads it streamed, by the same planner.
             if (!params.config.expert_streaming and params.config.supportsExpertStreaming()) {
@@ -3933,7 +4153,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 else
                     inspectStreamingPack(sch.io, sch.allocator, params.config, params.model_dir, assistant);
                 if (pack_res) |pack| {
-                    refusal.stream_fits_tenths = memoryBudgetThatFits(bills.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, reader.readings);
+                    refusal.stream_fits_tenths = memoryBudgetThatFits(bills.memory_budget_max_tenths + 1, &pack, load_vision, 0, mtp_on, ref_readings);
                 } else |_| {}
             }
             var text_buf: [2048]u8 = undefined;
@@ -4364,7 +4584,16 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
 
     // With its weights and expert cache resident, a load on the ledger reads its budget, once, and fixes its chunk and
-    // its arena in it.
+    // its arena in it. If any remaining idle donor room is still needed to reach the target budget (e.g. actual
+    // mapped bytes exceeded preflight estimate), cede idle-only room so `txn.engine_before` stays exact.
+    if (static_bill.onLedger(params.config, params.warmup_eager)) {
+        const target: u64 = if (params.config.expert_memory_budget_tenths > 0)
+            bills.memoryBudgetTenthsToBytes(params.config.expert_memory_budget_tenths)
+        else
+            bills.ledgerDesiredBudget(params.config, txn.engine_before.heldSince());
+        const shortfall = static_bill.budgetShortfall(txn.engine_before, target);
+        if (shortfall > 0) _ = cedeDonorsIdleOnly(sch, params.entry.id, &txn, shortfall);
+    }
     try openLedger(params.config, xfm_ptr, txn.engine_before, params.warmup_eager, if (txn.vision_ptr) |v| if (v.tower) |*tw| tw else null else null);
 
     // Eager warmup: faults weight pages + compiles the decode-path kernels
@@ -6018,6 +6247,169 @@ test "solveMemoryBudgetForPack: zero gap between planner and all three checks ac
     }
 }
 
+test "solveMemoryBudgetForPack: unpinned resident pack stays resident inside tight total budget while pinned ctx_size keeps full-context pricing" {
+    const MiB: u64 = 1 << 20;
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    for ([_]bool{ true, false }) |on_cooler| {
+        var pack = try syntheticQwenPack(io, a, on_cooler, true, 0);
+        defer pack.streamed.deinit(a);
+        // Scale to ~48.5 GB total resident weights, matching the Qwen2.75 co-serving scenario where
+        // full-context pricing used to demote the resident pack into streamed mode.
+        const layers: u64 = pack.streamed.expertLayerCount();
+        const experts: u64 = pack.streamed.keptExperts();
+        pack.per_expert = 1_450_000;
+        pack.streamed.expert_shape.all_bytes = layers * experts * pack.per_expert;
+
+        const unpinned_roomy = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(unpinned_roomy.breakdown.resident);
+
+        var setting_pack = pack;
+        setting_pack.streamed.overrides.ctx = 262_144;
+        const setting_res = (try solveMemoryBudgetForPack(&setting_pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(setting_res.breakdown.resident);
+        try testing.expect(setting_res.breakdown.serving_bytes > unpinned_roomy.breakdown.serving_bytes);
+        try testing.expect(setting_res.breakdown.total_need_bytes > unpinned_roomy.breakdown.total_need_bytes + 512 * MiB);
+
+        // Pick a tight total budget strictly between unpinned resident total need and pinned 262k resident total need.
+        const tight_B: u64 = unpinned_roomy.breakdown.total_need_bytes + 512 * MiB;
+        const tight_tenths = bills.bytesToMemoryBudgetTenthsCeil(tight_B);
+
+        // (a) Unpinned: resident arm prices at narrowest chunk, so the pack stays RESIDENT inside tight_B
+        // and satisfies every live gate (budget, fit, preflight) with zero gap.
+        const unpinned = (try solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
+        try testing.expect(unpinned.breakdown.resident);
+        try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.workspace_bytes);
+        try testing.expectEqual(@as(u64, 0), unpinned.plan.resolved.ledger.?.bounce_bytes);
+        try testing.expect(unpinned.breakdown.total_need_bytes <= tight_B);
+
+        const tight_readings: bills.FitReadings = .{
+            .ceiling = .{ .working_set = tight_B, .total_ram = 256 * GiB },
+            .free = tight_B,
+        };
+        try testing.expect(bills.expertCacheRefusal(&unpinned.config, unpinned.resident, tight_readings) == null);
+        try testing.expect(!bills.memInsufficientForLoad(unpinned.resident, tight_B, loadRequirementBytes(&unpinned.config, unpinned.resident, false, 0)));
+        var td_buf: [256]u8 = undefined;
+        if (on_cooler) {
+            const td = residentContextTradeDownLine(&td_buf, tight_tenths, tight_B, unpinned);
+            try testing.expect(td != null);
+            try testing.expect(std.mem.indexOf(u8, td.?, "trades down context") != null);
+        }
+        // With plenty of headroom (120 GiB), no trade-down notice is emitted.
+        try testing.expect(residentContextTradeDownLine(&td_buf, 1200, 120 * GiB, unpinned_roomy) == null);
+
+        // (b) Pinned via model-settings ctx_size: keeps full-context pricing and cannot stay resident inside tight_B (D89).
+        const setting_tight = (try solveMemoryBudgetForPack(&setting_pack, tight_B, false, 0, false)).fits;
+        try testing.expect(!setting_tight.breakdown.resident);
+
+        // (c) Pinned via session pinned_context (D89 reload): also keeps full-context pricing.
+        var pinned_pack = pack;
+        pinned_pack.streamed.pinned_context = 262_144;
+        const pinned_res = (try solveMemoryBudgetForPack(&pinned_pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(pinned_res.breakdown.resident);
+        try testing.expectEqual(setting_res.breakdown.serving_bytes, pinned_res.breakdown.serving_bytes);
+        const pinned_tight = (try solveMemoryBudgetForPack(&pinned_pack, tight_B, false, 0, false)).fits;
+        try testing.expect(!pinned_tight.breakdown.resident);
+
+        // (d) Pinned via --ctx-size launch flag: also keeps full-context pricing.
+        const saved_ctx = bills.launch_state.server_config.max_context_size;
+        bills.launch_state.server_config.max_context_size = 262_144;
+        defer bills.launch_state.server_config.max_context_size = saved_ctx;
+        const flag_res = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+        try testing.expect(flag_res.breakdown.resident);
+        try testing.expectEqual(setting_res.breakdown.serving_bytes, flag_res.breakdown.serving_bytes);
+        const flag_tight = (try solveMemoryBudgetForPack(&pack, tight_B, false, 0, false)).fits;
+        try testing.expect(!flag_tight.breakdown.resident);
+    }
+}
+
+test "solveMemoryBudgetForPack: unpinned resident arm prices heldPointsBill and --prefill-chunk-min with zero gap and no double-count" {
+    const GiB: u64 = 1 << 30;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const a = testing.allocator;
+
+    var pack = try syntheticQwenPack(io, a, true, true, 0);
+    defer pack.streamed.deinit(a);
+    const layers: u64 = pack.streamed.expertLayerCount();
+    const experts: u64 = pack.streamed.keptExperts();
+    pack.per_expert = 1_450_000;
+    pack.streamed.expert_shape.all_bytes = layers * experts * pack.per_expert;
+    pack.streamed.overrides.max_concurrent = 4;
+    pack.streamed.max_concurrent = 4;
+
+    const saved_disk = bills.launch_state.prefix_cache_disk_bytes;
+    const saved_ram = bills.launch_state.prefix_cache_ram_enabled;
+    const saved_cap = bills.launch_state.prefix_cache_capacity;
+    const saved_stride = bills.launch_state.ssm_checkpoint_stride;
+    const saved_min_chunk = settings_resolve.launch.prefill_chunk_min;
+    defer {
+        bills.launch_state.prefix_cache_disk_bytes = saved_disk;
+        bills.launch_state.prefix_cache_ram_enabled = saved_ram;
+        bills.launch_state.prefix_cache_capacity = saved_cap;
+        bills.launch_state.ssm_checkpoint_stride = saved_stride;
+        settings_resolve.launch.prefill_chunk_min = saved_min_chunk;
+    }
+
+    // 1. Enable SSD-first tier with max_concurrent=4 so heldPointsBill > 0 (committed on `bill.host` at seal).
+    bills.launch_state.prefix_cache_disk_bytes = 64 * GiB;
+    bills.launch_state.prefix_cache_ram_enabled = false;
+    bills.launch_state.prefix_cache_capacity = 4;
+    bills.launch_state.ssm_checkpoint_stride = 8192;
+    settings_resolve.launch.prefill_chunk_min = null;
+
+    const ev_512 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(ev_512.breakdown.resident);
+    const held_pts = bills.heldPointsBill(&ev_512.config);
+    try testing.expect(held_pts > 0);
+    const warm_512 = bills.warmFloorChunkBytes(&ev_512.config);
+    try testing.expectEqual(bills.BILL_MARGIN_BYTES +| held_pts +| warm_512, ev_512.breakdown.cooler_bytes);
+
+    // At the exact solved budget `B = ev_512.breakdown.total_need_bytes`, `static_bill.open` subtracts
+    // `weights + BILL_MARGIN_BYTES + heldPointsBill`; remaining room must still hold `warm_512` + one 512-tok request.
+    const terms_512 = bills.ledgerTermsAt(&ev_512.config, bills.defaultKvBits(&ev_512.config), 512).?;
+    const open_room_512 = ev_512.breakdown.total_need_bytes -| ev_512.breakdown.weights_budget_bytes -| bills.BILL_MARGIN_BYTES -| held_pts;
+    try testing.expect(open_room_512 >= warm_512 +| terms_512.at(512));
+
+    // Verify `ledgerDesiredBudget` does NOT double-count `heldPointsBill` (both at resolved concurrency and at max_concurrent=4).
+    const conc: u64 = @max(1, ev_512.config.max_concurrent);
+    const desired = bills.ledgerDesiredBudget(&ev_512.config, ev_512.breakdown.weights_budget_bytes);
+    const full_req = bills.ledgerRequestBeforeLoad(&ev_512.config, bills.ledgerWindow(&ev_512.config)).?;
+    try testing.expectEqual(
+        ev_512.breakdown.weights_budget_bytes +| bills.BILL_MARGIN_BYTES +| held_pts +| warm_512 +| conc *| full_req,
+        desired,
+    );
+    var cfg_4 = ev_512.config;
+    cfg_4.max_concurrent = 4;
+    const held_pts_4 = bills.heldPointsBill(&cfg_4);
+    try testing.expect(held_pts_4 > held_pts);
+    try testing.expectEqual(
+        ev_512.breakdown.weights_budget_bytes +| bills.BILL_MARGIN_BYTES +| held_pts_4 +| warm_512 +| 4 *| full_req,
+        bills.ledgerDesiredBudget(&cfg_4, ev_512.breakdown.weights_budget_bytes),
+    );
+
+    // `residentContextTradeDownLine` subtracts `cooler_bytes` (including `heldPointsBill`): at `B = total_need_bytes`
+    // it reports a reduced context below default rather than overestimating room by `heldPointsBill`.
+    var td_buf: [256]u8 = undefined;
+    const tight_tenths = bills.bytesToMemoryBudgetTenthsCeil(ev_512.breakdown.total_need_bytes);
+    const td = residentContextTradeDownLine(&td_buf, tight_tenths, ev_512.breakdown.total_need_bytes, ev_512);
+    try testing.expect(td != null);
+
+    // 2. Pin `--prefill-chunk-min 2048`: `warmFloorChunkBytes` and `cooler_bytes` must price at 2048 (not 512)
+    //    so `static_bill.open` + `seal` still hold the 2048-row arena floor + one 2048-tok request with zero gap!
+    settings_resolve.launch.prefill_chunk_min = 2048;
+    const ev_2048 = (try solveMemoryBudgetForPack(&pack, 120 * GiB, false, 0, false)).fits;
+    try testing.expect(ev_2048.breakdown.resident);
+    const warm_2048 = bills.warmFloorChunkBytes(&ev_2048.config);
+    try testing.expect(warm_2048 > warm_512);
+    try testing.expectEqual(bills.BILL_MARGIN_BYTES +| held_pts +| warm_2048, ev_2048.breakdown.cooler_bytes);
+    const terms_2048 = bills.ledgerTermsAt(&ev_2048.config, bills.defaultKvBits(&ev_2048.config), 2048).?;
+    const open_room_2048 = ev_2048.breakdown.total_need_bytes -| ev_2048.breakdown.weights_budget_bytes -| bills.BILL_MARGIN_BYTES -| held_pts;
+    try testing.expect(open_room_2048 >= warm_2048 +| terms_2048.at(2048));
+    try testing.expect(ev_2048.breakdown.total_need_bytes > ev_512.breakdown.total_need_bytes);
+}
+
 test "StreamingGeometry: budget bisection & solveMemoryBudgetForPack run in-memory with zero shard re-opens and bit-identical results" {
     try test_note.needArchs(&.{"qwen4"});
     const a = testing.allocator;
@@ -6511,4 +6903,175 @@ test "resolveBudgetChecked and resolveStreamingBudgetPlan: shared conflict, KLD 
     }
     try testing.expectEqual(opens0, catalog_mod.open_count.load(.monotonic));
     try testing.expectEqual(parses0, catalog_mod.shard_parse_count.load(.monotonic));
+}
+
+test "LoadTransaction ceded donor rollback, commit disarmament, and symmetric load orders (D90 amendment)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base_unseen = ledger_mod.unseenBeside(null);
+
+    // Build a Scheduler + ModelRegistry with an unbudgeted resident donor (Qwen: bill 50, budget 121, floor 60 -> cedable 61).
+    const reg = try ModelRegistry.init(a, io, null, 4, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.Scheduler.initForTest(io, a);
+    sch.registry = reg;
+
+    const qwen_entry = try reg.registerStub("qwen", "/tmp/qwen", 50);
+    var qwen_cfg: ModelConfig = .{};
+    var qwen_ledger: ledger_mod.Ledger = .{};
+    defer qwen_ledger.letGo();
+    const qwen_terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 1 };
+    qwen_ledger.terms = qwen_terms;
+    qwen_ledger.setBudget(121);
+    try qwen_ledger.reserve(.weights, 50, null);
+    qwen_ledger.context.store(ledger_mod.contextFor(71, qwen_terms, 4), .release);
+    qwen_ledger.sealFloor(50, 4, 4, 60);
+    qwen_ledger.holdWhole(50);
+    qwen_cfg.static_ledger = &qwen_ledger;
+    qwen_entry.config = &qwen_cfg;
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(qwen_entry, 50);
+    reg.mutex.unlock(io);
+    try testing.expectEqual(base_unseen + 71, ledger_mod.unseenBeside(null));
+
+    // Order A (unbudgeted resident loaded first -> budgeted/streamed Hy4 loads second, wants 58):
+    // First simulate a failed Hy4 load: `cedeDonorsForLoad` cedes 58 from Qwen, then `txn.rollback()` restores all 58!
+    {
+        var hy4_cfg: ModelConfig = .{};
+        var trace: LoadTransaction.RollbackTrace = .{};
+        var txn = LoadTransaction.init(a, &hy4_cfg, false);
+        txn.rollback_trace = &trace;
+        const ceded = cedeDonorsForLoad(&sch, "hy4", &txn, 58);
+        try testing.expectEqual(@as(u64, 58), ceded.given);
+        try testing.expectEqual(@as(u64, 63), qwen_ledger.budget());
+        try testing.expect(qwen_ledger.budget() >= qwen_ledger.floorBytes());
+        try testing.expectEqual(base_unseen + 13, ledger_mod.unseenBeside(null));
+
+        txn.rollback();
+        try testing.expectEqualSlices(LoadTransaction.RollbackStep, &.{ .static_bill, .ceded_restore }, trace.slice());
+        try testing.expectEqual(@as(u64, 121), qwen_ledger.budget());
+        try testing.expectEqual(base_unseen + 71, ledger_mod.unseenBeside(null));
+    }
+
+    // Now simulate a successful Hy4 load: `commit()` disarms `.ceded_restore`, leaving Qwen at 63 (>= 60 floor)
+    // and Hy4 at 58 — total 121, zero lockout!
+    const hy4_entry = try reg.registerStub("hy4", "/tmp/hy4", 58);
+    const hy4_cpu = try stubCpuState(a, .{});
+    {
+        var trace: LoadTransaction.RollbackTrace = .{};
+        var txn = LoadTransaction.init(a, hy4_cpu.config, false);
+        txn.rollback_trace = &trace;
+        const ceded = cedeDonorsForLoad(&sch, "hy4", &txn, 58);
+        try testing.expectEqual(@as(u64, 58), ceded.given);
+        txn.commit(.{
+            .entry = hy4_entry,
+            .tok = hy4_cpu.tok,
+            .chat_config = hy4_cpu.chat_config,
+            .drafter_block_size = 8,
+            .mtp_enabled = false,
+            .mtp_depth = 0,
+            .mtp_cost_profile = .generic,
+        });
+        txn.rollback(); // disarmed
+        try testing.expectEqual(@as(usize, 0), trace.len);
+        try testing.expectEqual(@as(u64, 63), qwen_ledger.budget());
+    }
+
+    // Order B (budgeted Hy4 loaded first at 58 with floor 55 -> cedable 3; unbudgeted Qwen loads second):
+    // Hy4 holds 58 (leaving 63 free on a 121 ceiling), and Qwen only needs 60 <= 63, or if Qwen asks for 65
+    // it cedes at most 3 from Hy4 (never crossing Hy4's 55 floor).
+    var hy4_ledger: ledger_mod.Ledger = .{};
+    defer hy4_ledger.letGo();
+    hy4_ledger.terms = qwen_terms;
+    hy4_ledger.setBudget(58);
+    try hy4_ledger.reserve(.weights, 50, null);
+    hy4_ledger.context.store(ledger_mod.contextFor(8, qwen_terms, 4), .release);
+    hy4_ledger.sealFloor(50, 4, 4, 55);
+    hy4_ledger.holdWhole(50);
+    hy4_entry.config.?.static_ledger = &hy4_ledger;
+    qwen_entry.config = null;
+    qwen_ledger.letGo();
+    reg.mutex.lockUncancelable(io);
+    reg.markReadyLocked(hy4_entry, 50);
+    reg.mutex.unlock(io);
+    {
+        var q2_cfg: ModelConfig = .{};
+        var txn = LoadTransaction.init(a, &q2_cfg, false);
+        defer txn.rollback();
+        const ceded = cedeDonorsForLoad(&sch, "qwen", &txn, 10);
+        try testing.expectEqual(@as(u64, 3), ceded.given);
+        try testing.expectEqual(@as(u64, 55), hy4_ledger.budget());
+    }
+    try testing.expectEqual(@as(u64, 58), hy4_ledger.budget());
+    hy4_entry.config.?.static_ledger = null;
+    hy4_ledger.letGo();
+    try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
+}
+
+test "LoadTransaction: skips ceding from donors past rollback table capacity (16) without panicking and rolls back exact" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const base_unseen = ledger_mod.unseenBeside(null);
+
+    const reg = try ModelRegistry.init(a, io, null, 20, 0, null);
+    defer reg.deinit();
+    var sch = scheduler_mod.Scheduler.initForTest(io, a);
+    sch.registry = reg;
+
+    const terms: ledger_mod.RequestTerms = .{ .per_token = 1, .fixed = 1 };
+    const n_donors = 17;
+    var cfgs: [n_donors]ModelConfig = undefined;
+    var ledgers: [n_donors]ledger_mod.Ledger = undefined;
+    var entries: [n_donors]*LoadedModel = undefined;
+    var names_buf: [n_donors][16]u8 = undefined;
+    var paths_buf: [n_donors][24]u8 = undefined;
+    var made: usize = 0;
+    defer {
+        for (0..made) |i| {
+            entries[i].config = null;
+            ledgers[i].letGo();
+        }
+    }
+    for (0..n_donors) |i| {
+        const id = std.fmt.bufPrint(&names_buf[i], "donor-{d}", .{i}) catch unreachable;
+        const path = std.fmt.bufPrint(&paths_buf[i], "/tmp/donor-{d}", .{i}) catch unreachable;
+        entries[i] = try reg.registerStub(id, path, 10);
+        cfgs[i] = .{};
+        ledgers[i] = .{};
+        ledgers[i].terms = terms;
+        ledgers[i].setBudget(30);
+        try ledgers[i].reserve(.weights, 10, null);
+        ledgers[i].context.store(ledger_mod.contextFor(20, terms, 4), .release);
+        ledgers[i].sealFloor(10, 4, 4, 20);
+        ledgers[i].holdWhole(10);
+        cfgs[i].static_ledger = &ledgers[i];
+        entries[i].config = &cfgs[i];
+        made = i + 1;
+        reg.mutex.lockUncancelable(io);
+        reg.markReadyLocked(entries[i], 10);
+        reg.mutex.unlock(io);
+    }
+
+    var in_cfg: ModelConfig = .{};
+    var txn = LoadTransaction.init(a, &in_cfg, false);
+    // First pass cedes from 16 donors (10 each = 160), filling txn.ceded[0..16].
+    const res1 = cedeDonorsForLoad(&sch, "incoming", &txn, 160);
+    try testing.expectEqual(@as(u64, 160), res1.given);
+    try testing.expectEqual(@as(usize, 16), txn.ceded_len);
+
+    // One donor still has 10 cedable, but rollback table is full: asking for more MUST skip it (0 given, no panic!).
+    const res2 = cedeDonorsForLoad(&sch, "incoming", &txn, 10);
+    try testing.expectEqual(@as(u64, 0), res2.given);
+    try testing.expectEqual(@as(usize, 16), txn.ceded_len);
+
+    // Rollback restores every single ceded byte so all 17 donors return to budget 30!
+    txn.rollback();
+    for (0..n_donors) |i| {
+        try testing.expectEqual(@as(u64, 30), ledgers[i].budget());
+    }
+    for (0..n_donors) |i| {
+        entries[i].config = null;
+        ledgers[i].letGo();
+    }
+    try testing.expectEqual(base_unseen, ledger_mod.unseenBeside(null));
 }

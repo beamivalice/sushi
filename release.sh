@@ -11,9 +11,10 @@
 # dispatch carries the gated sha (`gate_sha`); the workflow refuses any other.
 #
 # Usage:
-#   ./release.sh            # verify, confirm, then dispatch
-#   ./release.sh -y         # skip the confirmation prompt
-#   ./release.sh --dry-run  # print what it found and would do, never dispatch
+#   ./release.sh                 # verify, confirm, then dispatch
+#   ./release.sh -y              # skip the confirmation prompt
+#   ./release.sh --pre-release   # dispatch a pre-release (v<BASE>-dev[N] or v<BASE>-pre-release.<n>)
+#   ./release.sh --dry-run       # print what it found and would do, never dispatch
 #
 # Env overrides: CHANGELOG, ZON, WORKFLOW (default release.yml), REF (default main), GH_REPO (default: origin),
 # SUSHI_GATE_DIR (default ~/.sushi/runs/gate: tests/gate.sh's records).
@@ -33,6 +34,10 @@ usage() {
 
 is_semver() {
   [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+}
+
+is_dev_semver() {
+  [[ "$1" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-dev([1-9][0-9]*)?$ ]]
 }
 
 # The `.version = "X"` field of a build.zig.zon.
@@ -90,6 +95,30 @@ release_version() {
   echo "$v"
 }
 
+remote_prerelease_tags() {
+  git -C "$REPO_ROOT" ls-remote --tags origin "v${1}-pre-release.*" 2>/dev/null
+}
+
+# Computes the pre-release version from build.zig.zon:
+# - MAJOR.MINOR.PATCH-dev[N] -> that exact version (tags v<version> directly)
+# - MAJOR.MINOR.PATCH        -> <version>-pre-release.<P>, counting from existing tags
+prerelease_version() {
+  local zon="$1" v last_p
+  v="$(zon_version "$zon")"
+  if is_dev_semver "$v"; then
+    echo "$v"
+    return 0
+  fi
+  if ! is_semver "$v"; then
+    echo "release.sh: $zon version '$v' is not MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-dev[N]" >&2
+    return 1
+  fi
+  last_p="$(remote_prerelease_tags "$v" \
+    | sed -n "s#.*refs/tags/v${v}-pre-release\\.\\([0-9][0-9]*\\)\$#\\1#p" \
+    | sort -n | tail -1)"
+  echo "${v}-pre-release.$(( ${last_p:-0} + 1 ))"
+}
+
 tag_exists() {
   gh release view "$1" >/dev/null 2>&1 \
     || git -C "$REPO_ROOT" ls-remote --exit-code --tags origin "refs/tags/$1" >/dev/null 2>&1
@@ -123,19 +152,25 @@ gate_record_summary() {
 main() {
   set -euo pipefail
 
-  local dry_run=0 assume_yes=0
+  local dry_run=0 assume_yes=0 pre_release=0
   for arg in "$@"; do
     case "$arg" in
-      --dry-run)   dry_run=1 ;;
-      -y|--yes)    assume_yes=1 ;;
-      -h|--help)   usage; return 0 ;;
+      --dry-run)      dry_run=1 ;;
+      --pre-release)  pre_release=1 ;;
+      -y|--yes)       assume_yes=1 ;;
+      -h|--help)      usage; return 0 ;;
       *) echo "release.sh: unknown argument '$arg'" >&2; usage >&2; return 2 ;;
     esac
   done
 
   local version
-  version="$(release_version "$CHANGELOG" "$ZON")" || return 1
-  echo "Release version     : v$version (build.zig.zon = CHANGELOG top entry)"
+  if [ "$pre_release" -eq 1 ]; then
+    version="$(prerelease_version "$ZON")" || return 1
+    echo "Pre-release version : v$version (build.zig.zon)"
+  else
+    version="$(release_version "$CHANGELOG" "$ZON")" || return 1
+    echo "Release version     : v$version (build.zig.zon = CHANGELOG top entry)"
+  fi
 
   if tag_exists "v$version"; then
     echo "release.sh: v$version already exists as a GitHub release or tag — bump build.zig.zon and the CHANGELOG heading" >&2
@@ -148,8 +183,13 @@ main() {
   echo "Commit              : $sha (origin's $REF)"
   echo "Local gate          : $summary"
 
+  local dispatch_args=(-f "gate_sha=$sha")
+  if [ "$pre_release" -eq 1 ]; then
+    dispatch_args=(-f "pre_release=true" -f "gate_sha=$sha")
+  fi
+
   if [ "$dry_run" -eq 1 ]; then
-    echo "[dry-run] would run: gh workflow run $WORKFLOW --ref $REF -f gate_sha=$sha"
+    echo "[dry-run] would run: gh workflow run $WORKFLOW --ref $REF ${dispatch_args[*]}"
     return 0
   fi
 
@@ -162,7 +202,7 @@ main() {
     esac
   fi
 
-  gh workflow run "$WORKFLOW" --ref "$REF" -f gate_sha="$sha"
+  gh workflow run "$WORKFLOW" --ref "$REF" "${dispatch_args[@]}"
   echo "✓ dispatched v$version on '$REF' ($sha)."
   echo "  Watch:  gh run watch \$(gh run list --workflow=$WORKFLOW --limit 1 --json databaseId --jq '.[0].databaseId')"
 }

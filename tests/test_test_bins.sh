@@ -27,7 +27,7 @@ steps() { awk -F'\t' '$3 != "DONE" && $5 !~ /\.test_[0-9]+$/ {print $2 " " $3 " 
 while [ -e "$QUIET" ]; do sleep 5; done
 taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$EXPERTS" "-Dtest-filter=$TRUNK" \
   "-Dtest-filter=$FORMAT" "-Dtest-log=$TMP/exl3.tsv" >"$TMP/out" 2>&1 || fail "the three exl3 filters run green"
-want="test-exl3-experts PASS expert_exl3.test.$EXPERTS
+want="test-exl3-experts-groups PASS expert_exl3.test.$EXPERTS
 test-exl3-format PASS layout.test.$FORMAT
 test-exl3-trunk PASS trunk_gemm.test.$TRUNK"
 [ "$(steps "$TMP/exl3.tsv")" = "$want" ] || fail "each exl3 test runs in its area's binary; got: $(steps "$TMP/exl3.tsv")"
@@ -57,7 +57,7 @@ taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$COOLER" "
 want="cooler-load PASS cooler_contract_test.test.$COOLER
 test-deepseek-core PASS dsv41.dsv41_config.test.$DEEPSEEK
 test-glm PASS glm5.glm5_config.test.$GLM
-test-kernels PASS mlx_util.test.$KERNELS
+test-kernels-core PASS mlx_util.test.$KERNELS
 test-load PASS pack_index.test.$LOAD
 test-mimo PASS mimo2.arch.test.$MIMO
 test-prefix-cache PASS prefix_cache.test.$PREFIX
@@ -71,7 +71,7 @@ while [ -e "$QUIET" ]; do sleep 5; done
 taskpolicy -a "$ZIG" build test -Doptimize=ReleaseFast "-Dtest-filter=$ALONE" "-Dtest-filter=$KERNELS" \
   "-Dtest-log=$TMP/alone.tsv" >"$TMP/out" 2>&1 || fail "an alone test and a test of its domain run green"
 want="kernels-late-by-size PASS tensor.route.test.$ALONE
-test-kernels PASS mlx_util.test.$KERNELS"
+test-kernels-core PASS mlx_util.test.$KERNELS"
 [ "$(steps "$TMP/alone.tsv")" = "$want" ] || fail "an alone test runs in its own step; got: $(steps "$TMP/alone.tsv")"
 
 # A test file that no domain holds fails the configure by name: a copy of the tree whose src/ gains one.

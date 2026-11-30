@@ -809,7 +809,7 @@ pub fn warmupTrunk(self: *Trunk) !void {
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys.array);
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values.array);
         }
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
     _ = mlx.mlx_clear_cache();
 
@@ -832,7 +832,7 @@ pub fn warmupTrunk(self: *Trunk) !void {
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.keys.array);
             _ = mlx.mlx_vector_array_append_value(eval_vec, entry.values.array);
         }
-        _ = mlx.mlx_eval(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
     }
     _ = mlx.mlx_clear_cache();
     try self.resetCache();

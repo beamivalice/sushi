@@ -601,7 +601,7 @@ pub const Generator = struct {
     /// One verify mask per row (`row_grammar.plan`), reused across rounds.
     drafter_masks: std.ArrayList(bool) = .empty,
     drafter_serial_logged: bool = false,
-    drafter_stats: struct { rounds: u64 = 0, plain: u64 = 0, drafted: u64 = 0, accepted: u64 = 0, draft_ns: u64 = 0, verify_ns: u64 = 0, rows_hist: [drafter_rows.max_drafts + 2]u32 = @splat(0), mask_ns: u64 = 0, serial: u64 = 0, copy_rounds: u64 = 0, copy_drafted: u64 = 0, copy_accepted: u64 = 0 } = .{},
+    drafter_stats: DrafterStats = .{},
     /// Whether adaptive rounds may draft from the context (`mtp_lookup.matchBest`) ahead of the stage block; a test turns it off.
     drafter_copy: bool = true,
     /// Rows a copy round verifies at most.
@@ -854,11 +854,68 @@ pub const Generator = struct {
         arch_state.logMeters(&self.ctx.arch_ctx);
     }
 
+    pub const DrafterStats = struct {
+        rounds: u64 = 0,
+        plain: u64 = 0,
+        drafted: u64 = 0,
+        accepted: u64 = 0,
+        draft_ns: u64 = 0,
+        verify_ns: u64 = 0,
+        rows_hist: [drafter_rows.max_drafts + 2]u32 = @splat(0),
+        mask_ns: u64 = 0,
+        serial: u64 = 0,
+        copy_rounds: u64 = 0,
+        copy_drafted: u64 = 0,
+        copy_accepted: u64 = 0,
+        group_plain: u64 = 0,
+        group_plain_ns: u64 = 0,
+        group_plain_cap: u64 = 0,
+        group_plain_gain: u64 = 0,
+        group_plain_inelig: u64 = 0,
+        group_plain_gate: u64 = 0,
+        group_refused_drafts: u64 = 0,
+        group_refused_exp_tok: f64 = 0,
+    };
+
+    pub const DrafterSpecMetrics = struct {
+        total_plain: u64,
+        total_tokens: u64,
+        total_ns: u64,
+        per_round: f64,
+        per_draft_pct: f64,
+        draft_ms: f64,
+        verify_ms: f64,
+        round_ms: f64,
+        tok_s: f64,
+        mask_ms: f64,
+    };
+
+    /// Honest block-drafter summary metrics: folds grouped plain slot-ticks into `total_plain`,
+    /// `total_tokens`, and `total_ns` without double-counting solo `plain` rounds, and guards `rounds == 0`.
+    pub fn drafterSpecMetrics(st: DrafterStats) DrafterSpecMetrics {
+        const total_plain = st.plain + st.group_plain;
+        const total_tokens = st.rounds + st.accepted + st.group_plain;
+        const total_ns = st.draft_ns + st.verify_ns + st.group_plain_ns;
+        const rounds: f64 = @floatFromInt(st.rounds);
+        return .{
+            .total_plain = total_plain,
+            .total_tokens = total_tokens,
+            .total_ns = total_ns,
+            .per_round = if (st.rounds > 0) @as(f64, @floatFromInt(st.accepted)) / rounds else 0.0,
+            .per_draft_pct = if (st.drafted > 0) 100.0 * @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(st.drafted)) else 0.0,
+            .draft_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.draft_ns)) / rounds / 1e6 else 0.0,
+            .verify_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.verify_ns)) / rounds / 1e6 else 0.0,
+            .round_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.draft_ns + st.verify_ns)) / rounds / 1e6 else 0.0,
+            .tok_s = if (total_ns > 0) @as(f64, @floatFromInt(total_tokens)) * 1e9 / @as(f64, @floatFromInt(total_ns)) else 0.0,
+            .mask_ms = if (st.rounds > 0) @as(f64, @floatFromInt(st.mask_ns)) / rounds / 1e6 else 0.0,
+        };
+    }
+
     pub const SpecMode = spec_stats.Mode;
 
     /// The mode `logSpecStats` reports: the first that drafted.
     pub fn specMode(self: *const Generator) SpecMode {
-        if (self.drafter_on and self.drafter_stats.rounds > 0) {
+        if (self.drafter_on and (self.drafter_stats.rounds > 0 or self.drafter_stats.group_plain > 0 or self.drafter_stats.group_refused_drafts > 0)) {
             // `arch/drafter_rounds.zig` refuses to build an arch whose rounds have no block-drafter kind.
             const kind = drafter.Drafter.blockKindOf(self.xfm) orelse @panic("drafter rounds ran on an arch with no block drafter");
             return switch (kind) {
@@ -911,9 +968,7 @@ pub const Generator = struct {
         logEngineStats(req);
         if (mode.block()) {
             const st = self.drafter_stats;
-            const rounds: f64 = @floatFromInt(st.rounds);
-            const round_ms = @as(f64, @floatFromInt(st.draft_ns + st.verify_ns)) / rounds / 1e6;
-            const per_round = @as(f64, @floatFromInt(st.accepted)) / rounds;
+            const m = drafterSpecMetrics(st);
             var rows_buf: [160]u8 = undefined;
             var rows_w = std.Io.Writer.fixed(&rows_buf);
             for (st.rows_hist, 0..) |n, r| if (n > 0) rows_w.print("{s}{d}:{d}", .{ if (rows_w.end > 0) "," else "", r, n }) catch break;
@@ -923,20 +978,24 @@ pub const Generator = struct {
                     @tagName(mode),
                     st.rounds,
                     st.accepted,
-                    per_round,
-                    if (st.drafted > 0) 100.0 * @as(f64, @floatFromInt(st.accepted)) / @as(f64, @floatFromInt(st.drafted)) else 0.0,
+                    m.per_round,
+                    m.per_draft_pct,
                     st.drafted,
-                    @as(f64, @floatFromInt(st.draft_ns)) / rounds / 1e6,
-                    @as(f64, @floatFromInt(st.verify_ns)) / rounds / 1e6,
-                    round_ms,
-                    (per_round + 1.0) * 1000.0 / round_ms,
-                    st.plain,
+                    m.draft_ms,
+                    m.verify_ms,
+                    m.round_ms,
+                    m.tok_s,
+                    m.total_plain,
                     rows_w.buffered(),
                     req,
                 },
             );
             if (st.copy_rounds > 0) log.info("  [spec-stats] mode={s} copy_rounds={d} copy_drafted={d} copy_accepted={d} req={d}\n", .{ @tagName(mode), st.copy_rounds, st.copy_drafted, st.copy_accepted, req });
-            if (self.sampling.constraint != null) log.info("  [spec-stats] mode={s} grammar mask_ms={d:.2} per round, serial_ticks={d} req={d}\n", .{ @tagName(mode), @as(f64, @floatFromInt(st.mask_ns)) / rounds / 1e6, st.serial, req });
+            if (st.group_plain > 0 or st.group_refused_drafts > 0) log.info(
+                "  [spec-stats] mode={s} group_census plain_cap={d} plain_gain={d} plain_inelig={d} plain_gate={d} refused_drafts={d} refused_exp_tok={d:.2} req={d}\n",
+                .{ @tagName(mode), st.group_plain_cap, st.group_plain_gain, st.group_plain_inelig, st.group_plain_gate, st.group_refused_drafts, st.group_refused_exp_tok, req },
+            );
+            if (self.sampling.constraint != null) log.info("  [spec-stats] mode={s} grammar mask_ms={d:.2} per round, serial_ticks={d} req={d}\n", .{ @tagName(mode), m.mask_ms, st.serial, req });
             return;
         }
         const table_bucket = self.xfm.spec.round_cost.bucketOf(self.mtpKvLen());
@@ -1666,9 +1725,9 @@ pub const Generator = struct {
         /// point is taken.
         pub fn step(self: *PrefillJob, cap: usize) !Step {
             std.debug.assert(self.phase != .finished and self.phase != .failed);
-            if (self.phase == .prefix_done) return .done;
             errdefer self.phase = .failed;
             try self.checkCancelled();
+            if (self.phase == .prefix_done) return .done;
             if (self.prompt_ids.len == 1) {
                 self.phase = .prefix_done;
                 return .done;
@@ -1708,8 +1767,9 @@ pub const Generator = struct {
         }
 
         /// Steps the prefix has left at its width, or at `cap` where that is narrower (0 = none): its chunks, one
-        /// while it is not `.done`.
+        /// while it is not `.done` (and 1 when `.prefix_done` is waiting on its `finish()` unit).
         pub fn stepsLeft(self: *const PrefillJob, cap: usize) u32 {
+            if (self.phase == .prefix_done) return 1;
             if (self.phase != .stepping) return 0;
             const rows = self.loop_end -| self.pos;
             const width = @max(if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk, 1);
@@ -1891,7 +1951,7 @@ pub const Generator = struct {
                     if (ssm.initialized) @import("ssm_cache.zig").appendEvalArrays(eval_vec, ssm);
                 };
                 // A chunk that left nothing to materialize asks for no eval.
-                if (mlx.mlx_vector_array_size(eval_vec) > 0) _ = mlx.mlx_eval(eval_vec);
+                if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
             }
             if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) clearPool(xfm);
             if (self.trace_enabled) {
@@ -3121,7 +3181,11 @@ pub const Generator = struct {
             return;
         };
         // The commit snapshots the head's KV: realize the lazy appends while their inputs live.
-        defer if (mc.kv()) |kv| kv.evalState();
+        defer if (mc.kv()) |kv| kv.evalState() catch |err| {
+            log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{mlx.settledErrorName(err)});
+            mc.deinit();
+            self.mtp_cache = null;
+        };
         const token = head_token orelse return;
         const rows = self.mtpCommittedHistoryLen();
         if (token != self.next_token_id or self.mtp_position_base + rows + 1 != pos) return;
@@ -4662,6 +4726,67 @@ test "specTotals: a DFlash2 request reports the ticks it ran without a draft as 
     g.dflash_plain = .{ .ticks = 3 };
     try testing.expectEqual(Generator.SpecMode.dflash, g.specMode());
     try testing.expectEqual(spec_stats.Totals{ .rounds = 6, .drafted = 24, .accepted = 9, .plain = 3 }, g.specTotals());
+}
+
+test "drafterSpecMetrics: folds group_plain honestly without double-counting solo plain and guards rounds == 0" {
+    const solo = Generator.drafterSpecMetrics(.{
+        .rounds = 10,
+        .plain = 2,
+        .drafted = 20,
+        .accepted = 15,
+        .draft_ns = 100_000_000,
+        .verify_ns = 400_000_000,
+    });
+    try testing.expectEqual(@as(u64, 2), solo.total_plain);
+    try testing.expectEqual(@as(u64, 25), solo.total_tokens);
+    try testing.expectEqual(@as(u64, 500_000_000), solo.total_ns);
+    try testing.expectApproxEqAbs(@as(f64, 50.0), solo.tok_s, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 1.5), solo.per_round, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 75.0), solo.per_draft_pct, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 10.0), solo.draft_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 40.0), solo.verify_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 50.0), solo.round_ms, 1e-9);
+
+    const mixed = Generator.drafterSpecMetrics(.{
+        .rounds = 10,
+        .plain = 2,
+        .drafted = 20,
+        .accepted = 15,
+        .draft_ns = 100_000_000,
+        .verify_ns = 400_000_000,
+        .group_plain = 5,
+        .group_plain_ns = 250_000_000,
+    });
+    try testing.expectEqual(@as(u64, 7), mixed.total_plain);
+    try testing.expectEqual(@as(u64, 30), mixed.total_tokens);
+    try testing.expectEqual(@as(u64, 750_000_000), mixed.total_ns);
+    try testing.expectApproxEqAbs(@as(f64, 40.0), mixed.tok_s, 1e-9);
+
+    const group_only = Generator.drafterSpecMetrics(.{
+        .group_plain = 4,
+        .group_plain_ns = 200_000_000,
+    });
+    try testing.expectEqual(@as(u64, 4), group_only.total_plain);
+    try testing.expectEqual(@as(u64, 4), group_only.total_tokens);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), group_only.per_round, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), group_only.draft_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), group_only.verify_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), group_only.round_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 0.0), group_only.mask_ms, 1e-9);
+    try testing.expectApproxEqAbs(@as(f64, 20.0), group_only.tok_s, 1e-9);
+
+    if (comptime @import("arch/drafter.zig").Drafter.has("dspark")) {
+        var xfm = @import("test_support.zig").testTrunk("deepseek_v41");
+        var g: Generator = undefined;
+        g.xfm = &xfm;
+        g.drafter_on = true;
+        g.mtp = null;
+        g.dflash = null;
+        g.drafter_stats = .{ .group_plain = 4, .group_plain_ns = 200_000_000 };
+        try testing.expectEqual(Generator.SpecMode.dspark, g.specMode());
+        g.drafter_stats = .{};
+        try testing.expectEqual(Generator.SpecMode.none, g.specMode());
+    }
 }
 
 test "PrefillJob.step returns error.Cancelled on a 1-token prompt and at pos == loop_end with salvage" {

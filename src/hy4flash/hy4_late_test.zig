@@ -303,4 +303,123 @@ test "hy4 late: the kernel warm alone makes every pipeline a chunk's short last 
     }
     if (first) |f| std.debug.print("hy4 late: from layer {d}, tail {d} on, a span tail made a pipeline the kernel warm did not\n", .{ f.layer, f.tail });
     try testing.expectEqual(made, mlx.engine.pipelinesMade().count);
+
+    // Release-geometry attention tails (`H=64, nope=192, v=256, latent=512, rope=64, window=128`):
+    // verify `warmKernels` pre-compiles unprepared multi-span gated output (`valueOutWideSgGatedInto`, `gatedInto`,
+    // `valueOutWideSgGated`) and multi-span short-tail attention (`causalLatent` ring-keys + steel groups, and sparse
+    // `rowsLatent` steel groups).
+    {
+        const hy4_absorb = @import("hy4_absorb.zig");
+        const hy4_chain = @import("hy4_chain.zig");
+        const hy4_config = @import("hy4_config.zig");
+        const H: c_int = 64;
+        const nope: c_int = 192;
+        const v_dim: c_int = 256;
+        const lat: c_int = 512;
+        const rope: c_int = 64;
+        const dim: c_int = 128;
+        const win: c_int = 128;
+        const group: u32 = 32;
+        const group_topk: u32 = 4; // thr = 128: hits steelScoresGroupsFits & steelValuesGroupsFits
+        const thr: c_int = @intCast(group * group_topk);
+
+        var rel_ops: Ops = .{ .s = m.s };
+        defer rel_ops.deinit();
+        const kv_b = try rel_ops.zeros(&.{ H * (nope + v_dim), lat }, .bfloat16);
+        const gate_w = try rel_ops.zeros(&.{ H * v_dim, dim }, .bfloat16);
+        const o_w = try rel_ops.zeros(&.{ dim, H * v_dim }, .bfloat16);
+        const kv_a_w = try rel_ops.zeros(&.{ lat + rope, dim }, .bfloat16);
+        const sinks = try rel_ops.zeros(&.{H}, .float32);
+        const dummy = try rel_ops.zeros(&.{1}, .float32);
+        try mlx.check(mlx.mlx_array_eval(kv_b));
+        try mlx.check(mlx.mlx_array_eval(gate_w));
+        try mlx.check(mlx.mlx_array_eval(o_w));
+        try mlx.check(mlx.mlx_array_eval(kv_a_w));
+        try mlx.check(mlx.mlx_array_eval(sinks));
+
+        var rel: hy4_model.Model = .{
+            .gpa = testing.allocator,
+            .config = std.mem.zeroInit(hy4_config.Config, .{
+                .layers = 2,
+                .dim = @as(u32, @intCast(dim)),
+                .window = @as(u32, @intCast(win)),
+                .vocab = 32,
+                .indexer = .{ .group = group, .group_topk = group_topk },
+            }),
+            .s = m.s,
+            .embed = dummy,
+            .lm_head = dummy,
+            .final_norm = dummy,
+            .head_mix = undefined,
+        };
+        const base_geom: fwd.AttnGeometry = .{ .heads = H, .nope = nope, .rope = rope, .v = v_dim, .latent = lat, .theta = 10000.0, .eps = 1e-6 };
+        const base_attn = std.mem.zeroInit(fwd.Attn, .{
+            .kv_a = fwd.Lin{ .w = kv_a_w },
+            .kv_b = kv_b,
+            .gate = fwd.Lin{ .w = gate_w },
+            .o = fwd.Lin{ .w = o_w },
+            .sinks = sinks,
+        });
+        rel.layers[0] = m.layers[0];
+        rel.layers[0].geometry = base_geom;
+        rel.layers[0].attn = base_attn;
+        rel.layers[0].indexer = null;
+        rel.layers[1] = m.layers[0];
+        rel.layers[1].geometry = base_geom;
+        rel.layers[1].attn = base_attn;
+        rel.layers[1].indexer = std.mem.zeroInit(fwd.Indexer, .{});
+
+        try rel.warmKernels();
+        const rel_made = mlx.engine.pipelinesMade().count;
+        const exact = mlx.engine.exactF32();
+        defer exact.end();
+
+        // 1. Multi-span unprepared `W_o` tail: wide `valueOutWideSgGatedInto(.bfloat16)` + short `gatedInto(.bfloat16)` + single-span `valueOutWideSgGated`.
+        {
+            const ag: hy4_absorb.Geometry = .{ .heads = H, .nope = nope, .v = v_dim, .latent = lat };
+            const wrows: c_int = hy4_absorb.max_rows + 1;
+            var o: Ops = .{ .s = m.s };
+            defer o.deinit();
+            const uw = try o.zeros(&.{ H, wrows, lat }, .float32);
+            const gw = try o.zeros(&.{ wrows, H * v_dim }, .bfloat16);
+            const dstw = try o.slot();
+            try mlx.check(mlx.engine.freshArray(dstw, &.{ wrows + 5, H * v_dim }, .bfloat16));
+            try hy4_absorb.valueOutWideSgGatedInto(m.s, uw, kv_b, ag, gw, dstw.*, 0);
+            try mlx.check(mlx.mlx_array_eval(dstw.*));
+
+            const u_tail = try o.zeros(&.{ H, 5, v_dim }, .float32);
+            const g_tail = try o.zeros(&.{ 5, H * v_dim }, .bfloat16);
+            try hy4_chain.gatedInto(m.s, u_tail, g_tail, dstw.*, wrows);
+            try mlx.check(mlx.mlx_array_eval(dstw.*));
+
+            const solo = try o.own(try hy4_absorb.valueOutWideSgGated(m.s, uw, kv_b, ag, gw));
+            try mlx.check(mlx.mlx_array_eval(solo));
+        }
+        // 2. Multi-span sliding-layer short tail span (`2 <= rem <= verify_rows_max`, `at >= window`) -> `ringKeysAs(.bfloat16)` + steel groups.
+        {
+            var o: Ops = .{ .s = m.s };
+            defer o.deinit();
+            const t_tail: c_int = 5;
+            const ql = try o.zeros(&.{ H, t_tail, lat }, .float32);
+            const qp = try o.zeros(&.{ H, t_tail, rope }, .float32);
+            const c_win = try o.zeros(&.{ win + t_tail - 1, lat }, .float32);
+            const pe_win = try o.zeros(&.{ win + t_tail - 1, rope }, .bfloat16);
+            const u = try fwd.causalLatent(&o, ql, qp, c_win, pe_win, base_attn, base_geom, .{ .causal = .{ .p0 = win - 1, .window = win, .ring_p0 = win } });
+            try mlx.check(mlx.mlx_array_eval(u));
+        }
+        // 3. Multi-span sparse-layer short tail span (`2 <= rem <= verify_rows_max`, past `thr`) -> `rowsLatent` steel groups.
+        {
+            var o: Ops = .{ .s = m.s };
+            defer o.deinit();
+            const t_tail: c_int = 5;
+            const ql = try o.zeros(&.{ H, t_tail, lat }, .float32);
+            const qp = try o.zeros(&.{ H, t_tail, rope }, .float32);
+            const c_g = try o.zeros(&.{ t_tail * thr, lat }, .float32);
+            const pe_g = try o.zeros(&.{ t_tail * thr, rope }, .bfloat16);
+            const keep = try o.zeros(&.{ t_tail, thr }, .bool_);
+            const u = try fwd.rowsLatent(&o, ql, qp, c_g, pe_g, keep, base_attn, base_geom);
+            try mlx.check(mlx.mlx_array_eval(u));
+        }
+        try testing.expectEqual(rel_made, mlx.engine.pipelinesMade().count);
+    }
 }

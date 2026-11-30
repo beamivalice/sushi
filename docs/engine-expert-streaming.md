@@ -258,6 +258,11 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 - **A fill that has written into a pool never puts the old map back.** Once a slot it took holds a new byte (a read
   begun, or a kept scale copied in), a failure empties the slots it took (`invalidateUnready`); only a failure before
   the first write restores the map. The route, the bulk warm (`bulkFillGrouped`) and a prefetch job all hold to it.
+- **Cached-only warm clamping** (`Engine.setWarmCacheOnly`): during `cooler_warm.warmServed` (except the billed
+  `longest` request), `prepareSlab` clamps uncached expert occurrences on the host to ready cached experts inside the
+  same rate-group pool (or layer cache for non-grouped layers), `Engine.prefetch` becomes a no-op (after quiescing
+  in-flight jobs when enabled), and Hy4's `prefillSplitAsync` falls back to `prepareHostWide`. If a pool holds zero
+  ready slots, its picks pass through unclamped.
 - At decode widths each layer's experts are queued from a GPU copy of the cache map (`Engine.specRoute`: expert →
   slot, -1 where not ready) before the host reads the router ids. The host keeps that result only when every routed
   id resolved to the slot the GPU gathered (`specMatches`), else rebuilds it; a union workspace always rebuilds. The
@@ -322,7 +327,7 @@ its reason read that trait.
   archs whose router takes it; another arch's engine keeps the bias 0. The prefix-cache namespace names a non-zero bias
   (`-cbias`, and `-pick` for a tolerance: `dsv41_prefix.layoutKey`, `qwen4_prefix.diskLayoutKey`), so its states never mix with an exact boot's. A load whose arch has no such pick says so (`[expert-bias] ignored`).
   `kld compare` takes it; `capture` refuses the flag and ignores a model setting, with a log line.
-- Per model: model-settings.json `expert_cache_bias` (the web UI's "Faster SSD streaming (not exact)", offered only to an STQ
+- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias", offered only to an STQ
   pack of a `cache_bias` arch that streams); the flag outranks it. `ModelConfig.expertCacheBias` resolves it per load and
   the load hands it to its own engine (`Options.cache_bias`) and namespace, so a second resident model never reads
   another's bias.

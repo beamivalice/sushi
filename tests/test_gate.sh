@@ -243,11 +243,11 @@ ok "  writing no record" "$(ls "$GATE_DIR"/*.json 2> /dev/null | wc -l | tr -d '
 
 echo "── the test budget ──"
 gate STUB_MEMSIZE=274877906944 -- HEAD
-has "a 256 GiB box takes the Ultra row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
-has "  and names it" "$OUT" "test budget 144 GiB (hw.memsize 256 GiB)"
-ok "  and keeps zig's default job count on the Ultra row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
+has "a 256 GiB box takes the 256 GiB Ultra row's 192 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 206158430208"
+has "  and names it" "$OUT" "test budget 192 GiB (hw.memsize 256 GiB)"
+ok "  and keeps zig's default job count on the 256 GiB Ultra row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
 gate STUB_MEMSIZE=206158430208 -- HEAD
-has "a 192 GiB box takes the Ultra row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
+has "a 192 GiB box takes the 192 GiB row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
 gate STUB_MEMSIZE=34359738368 -- HEAD
 has "a 32 GiB box takes the M1 row's 20 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 21474836480"
 has "  and its 8 jobs" "$(grep '^zig test ' "$CALLS")" " -j8 "
@@ -331,11 +331,17 @@ ok "a continue onto the same commit reuses its own last run" "$(skips)" "test-ho
 echo changed >> "$QWEN_TINY/weights"
 gate -- --continue "$SHA4" HEAD
 ok "a fixture whose files changed reruns every step" "$(skips)" ""
-echo data > "$REPO/data.txt"
-g -C "$REPO" add data.txt
-g -C "$REPO" commit -qm "a tracked data file"
+echo '.{ .version = "1.0.1" }' > "$REPO/build.zig.zon"
+g -C "$REPO" add build.zig.zon
+g -C "$REPO" commit -qm "a non-fixture manifest edit"
 gate -- --continue "$SHA4" HEAD
-ok "a tracked file that is not Zig or docs reruns every step" "$(skips)" ""
+ok "a tracked non-fixture file (build.zig.zon) still reuses unchanged binaries" "$(skips)" "test-host,test-rest,"
+mkdir -p "$REPO/tests/fixtures"
+echo data > "$REPO/tests/fixtures/data.txt"
+g -C "$REPO" add tests/fixtures/data.txt
+g -C "$REPO" commit -qm "a tracked runtime fixture"
+gate -- --continue "$SHA4" HEAD
+ok "a tracked runtime fixture under tests/fixtures/ reruns every step" "$(skips)" ""
 gate -- --continue no-such-ref HEAD
 ok "a --continue ref that names no commit refuses" "$([ "$RC" -ne 0 ] && echo yes || echo no)" "yes"
 has "  naming it" "$OUT" "no-such-ref"
