@@ -641,9 +641,15 @@ test "hy4 ledger: a pool fault inside trimSeat and restoreEnd clears any latched
         sv.releaseParked();
         m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
     }
+    const small_bill = l.terms.?.at(turn.items.len + 1 + 4);
+    const big_max: u32 = @intCast(@max(
+        @as(u64, 65536),
+        std.math.divCeil(u64, small_bill * 2, @max(@as(u64, 1), l.terms.?.per_token)) catch 65536,
+    ));
     {
-        // Park at turn.items with a 32768-row reserve intact and a valid published live record.
-        const slot = try pendingSlot(&sv, turn.items, 32768, null);
+        // Park at turn.items with an oversized reserve whose row stores alone exceed the next short request's full
+        // state bill (including `logitsBytes`, which parked seats no longer hold) and a valid published live record.
+        const slot = try pendingSlot(&sv, turn.items, big_max, null);
         defer ended(&sv, slot);
         try Served.scheduler.runPrefill(&sv.sch, slot);
         const gen = &slot.legacy_gen.?;
