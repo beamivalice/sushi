@@ -15,6 +15,7 @@ pub const isStq = trunk.isStq;
 pub const outDim = trunk.outDim;
 pub const matmul = trunk.matmul;
 pub const matmulThruBf16 = trunk.matmulThruBf16;
+pub const matmulThruBf16With = trunk.matmulThruBf16With;
 pub const matmulThruBf16Normed = trunk.matmulThruBf16Normed;
 pub const matmulThruBf16Parts = trunk.matmulThruBf16Parts;
 pub const matmulThruBf16Counted = trunk.matmulThruBf16Counted;

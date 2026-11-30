@@ -1689,6 +1689,7 @@ const TRUNK_SHAPES = [_]TrunkShape{
     .{ .name = "wq_b_k5", .out = 32768, .in = 1280, .n = 80 },
     .{ .name = "wo_a_k5", .out = 1024, .in = 4096, .n = 80, .groups = 8 },
     .{ .name = "wo_b_k5", .out = 5120, .in = 8192, .n = 80 },
+    .{ .name = "hy4_head", .out = 120832, .in = 3072, .n = 96 },
 } ++ qwenTrunkShapes();
 
 /// Flash-Next's trunk projections at the K4 (n64) and K6 (n96) a `--trunk stq` pack may hold them at.
@@ -1914,7 +1915,7 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
     for (TRUNK_SHAPES) |shape| {
         if (!listed(run.axis("shape"), shape.name)) continue;
         var sh = shape;
-        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head")) {
+        if (trunk_n) |n| if (!std.mem.eql(u8, sh.name, "head") and !std.mem.eql(u8, sh.name, "hy4_head")) {
             sh.n = n;
         };
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);

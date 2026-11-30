@@ -19,9 +19,11 @@ const Model = hy4_model.Model;
 const Readout = Model.Readout;
 const KVQuantConfig = @import("../kv_quant.zig").KVQuantConfig;
 const Drafter = @import("hy4_dfly.zig").Drafter;
-const GemmScope = @import("sushi_exl3").linear.GemmScope;
+const exl3 = @import("sushi_exl3");
+const GemmScope = exl3.linear.GemmScope;
 
 const joined_rows_max: usize = @intCast(@import("sushi_exl3").project_rows.NAX_ROWS_MAX);
+pub const max_group_templates: usize = 32;
 
 /// Maximum joined rows for a streamed Cooler load whose expert cache holds `slots` experts per layer:
 /// requires at least `2 * top_k` slots so >= 2 concurrent rows fit in one cache working set without intra-tick
@@ -52,6 +54,7 @@ pub const Probe = struct {
     drafter: ?*const Drafter = null,
     groups: []const u16 = &.{},
     ns: []const usize = &.{},
+    lm_head_nax: bool = false,
 };
 
 pub const Phase = enum {
@@ -228,6 +231,8 @@ fn recordJoined(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, f
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
+        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+        defer push.end();
         const scope = try GemmScope.begin();
         defer scope.end();
         spreadIds(&m.config, ids[0..n], ids_kind);
@@ -292,6 +297,8 @@ fn recordJoinedGroups(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: us
     {
         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
         defer core.endRecording() catch {};
+        const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+        defer push.end();
         const scope = try GemmScope.begin();
         defer scope.end();
         for (0..n) |i| {
@@ -514,25 +521,46 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
         const deep = reach -| 1;
         try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined });
         probes += 1;
+        if (p.joined > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+            try measureProbe(m, p, .{ .rows = p.joined, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = deep, .phase = .joined, .lm_head_nax = true });
+            probes += 1;
+        }
         if (drafter != null and p.joined > 2) {
             var probe_slots: [joined_rows_max]usize = undefined;
             for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
-                var templates: [20][joined_rows_max]u16 = undefined;
+                var templates: [max_group_templates][joined_rows_max]u16 = undefined;
                 const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
                 if (n_tpl > 0) {
                     var best_sum: usize = 0;
                     var best_ti: usize = 0;
+                    var widest_w: u16 = 0;
+                    var widest_sum: usize = 0;
+                    var widest_ti: usize = 0;
                     for (0..n_tpl) |ti| {
                         var sum: usize = 0;
                         for (templates[ti][0..slots]) |w| sum += w;
-                        if (sum >= best_sum) {
+                        if (sum > best_sum or (sum == best_sum and templates[ti][0] > templates[best_ti][0])) {
                             best_sum = sum;
                             best_ti = ti;
                         }
+                        if (templates[ti][0] > widest_w or (templates[ti][0] == widest_w and sum > widest_sum)) {
+                            widest_w = templates[ti][0];
+                            widest_sum = sum;
+                            widest_ti = ti;
+                        }
                     }
-                    const max_w = templates[best_ti][0];
-                    try measureProbe(m, p, .{ .rows = best_sum, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[best_ti][0..slots] });
-                    probes += 1;
+                    const probe_tis = [_]usize{ best_ti, widest_ti };
+                    const probe_sums = [_]usize{ best_sum, widest_sum };
+                    const n_probes: usize = if (templates[widest_ti][0] > templates[best_ti][0]) 2 else 1;
+                    for (probe_tis[0..n_probes], probe_sums[0..n_probes]) |ti, sum_ti| {
+                        const max_w = templates[ti][0];
+                        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[ti][0..slots] });
+                        probes += 1;
+                        if (sum_ti > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+                            try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[ti][0..slots], .lm_head_nax = true });
+                            probes += 1;
+                        }
+                    }
                 }
             }
         }
@@ -944,15 +972,17 @@ pub fn endJoined(guard: *ArenaHost.NarrowGuard, segs: []const Model.Seg) !void {
     };
 }
 
-pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20][joined_rows_max]u16) usize {
+pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[max_group_templates][joined_rows_max]u16) usize {
     const max_g = joined_rows_max;
-    if (slots < 2 or slots > max_g or slots >= joined) return 0;
+    if (drafts == 0 or slots < 2 or slots > max_g or slots >= joined) return 0;
     const uniform_max = fwd.groupRows(drafts, joined, slots);
     if (uniform_max < 2) return 0;
-    const max_w = uniform_max;
+    const block_max = @min(drafts + 1, @as(usize, @intCast(fwd.verify_rows_max)));
+    const max_w = @min(block_max, (joined - slots) + 1);
+    if (max_w < 2) return 0;
     var count: usize = 0;
     const Helper = struct {
-        fn add(dst: *[20][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
+        fn add(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, vals: []const u16) void {
             if (cnt.* >= dst.len or vals.len != sl) return;
             var sum: usize = 0;
             var any_multi = false;
@@ -967,7 +997,7 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20
             @memcpy(dst[cnt.*][0..sl], vals);
             cnt.* += 1;
         }
-        fn addFill(dst: *[20][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
+        fn addFill(dst: *[max_group_templates][max_g]u16, cnt: *usize, sl: usize, lim: usize, cap_w: usize, k: usize, hi: u16) void {
             if (k == 0 or k > sl) return;
             var row: [max_g]u16 = @splat(1);
             @memset(row[0..k], hi);
@@ -980,22 +1010,44 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20
     }
     switch (slots) {
         2 => {
-            for ([_]u16{ 2, 4, 6 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w0| Helper.add(out, &count, 2, joined, max_w, &.{ w0, 1 });
             Helper.add(out, &count, 2, joined, max_w, &.{ 6, 2 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 6, 4 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 5, 2 });
+            Helper.add(out, &count, 2, joined, max_w, &.{ 4, 2 });
         },
         3 => {
-            for ([_]u16{ 2, 4, 5 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
-            for ([_]u16{ 2, 4, 5 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, w, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 3, joined, max_w, &.{ w, 1, 1 });
+            Helper.add(out, &count, 3, joined, max_w, &.{ 6, 4, 1 });
+            Helper.add(out, &count, 3, joined, max_w, &.{ 5, 4, 1 });
         },
         4 => {
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 4, 1 });
-            Helper.add(out, &count, 4, joined, max_w, &.{ 3, 3, 3, 1 });
-            for ([_]u16{ 2, 3, 4 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, 1, 1 });
+            for ([_]u16{ 5, 4, 3, 2 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, w, w, 1 });
+            for ([_]u16{ 2, 3, 4, 5, 6 }) |w| Helper.add(out, &count, 4, joined, max_w, &.{ w, 1, 1, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 6, 4, 4, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 5, 4, 4, 1 });
+            Helper.add(out, &count, 4, joined, max_w, &.{ 4, 4, 2, 2 });
         },
         else => {
+            for ([_]u16{ 6, 5, 4 }) |hi| {
+                for ([_]usize{ 1, 2, 3 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, hi);
+            }
             for ([_]usize{ 1, 2, 3, 4 }) |k| if (k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 3);
-            for ([_]usize{ 1, 2, slots / 2, slots -| 2, slots -| 1 }) |k| if (k >= 1 and k < slots) Helper.addFill(out, &count, slots, joined, max_w, k, 2);
+            for (1..slots) |k| Helper.addFill(out, &count, slots, joined, max_w, k, 2);
+            const two_tier = [_][4]u16{
+                .{ 5, 3, 3, 1 },
+                .{ 4, 4, 3, 1 },
+                .{ 4, 3, 3, 2 },
+                .{ 4, 4, 2, 2 },
+                .{ 4, 3, 1, 1 },
+            };
+            for (two_tier) |prefix| {
+                var row: [max_g]u16 = @splat(1);
+                @memcpy(row[0..4], &prefix);
+                Helper.add(out, &count, slots, joined, max_w, row[0..slots]);
+            }
         },
     }
     return count;
@@ -1003,7 +1055,7 @@ pub fn groupWidthTemplates(drafts: usize, joined: usize, slots: usize, out: *[20
 
 pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     if (drafts == 0 or slots < 2 or slots > Drafter.max_batch_slots or slots >= joined) return 0;
-    var templates: [20][joined_rows_max]u16 = undefined;
+    var templates: [max_group_templates][joined_rows_max]u16 = undefined;
     const n_tpl = groupWidthTemplates(drafts, joined, slots, &templates);
     var max_w: usize = 0;
     for (templates[0..n_tpl]) |tpl| {
@@ -1452,7 +1504,7 @@ test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty
     // Document the bug: slots == joined always returns 0 from groupWidthTemplates and groupDraftWidth.
     for (4..joined_rows_max + 1) |joined| {
         const slots = @min(joined, Drafter.max_batch_slots);
-        var templates: [20][joined_rows_max]u16 = undefined;
+        var templates: [max_group_templates][joined_rows_max]u16 = undefined;
         try t.expectEqual(@as(usize, 0), groupWidthTemplates(drafts, joined, slots, &templates));
         try t.expectEqual(@as(usize, 0), groupDraftWidth(drafts, joined, slots));
     }
@@ -1462,10 +1514,41 @@ test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty
         const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
         try t.expect(valid.len > 0);
         for (valid) |sl| {
-            var templates: [20][joined_rows_max]u16 = undefined;
+            var templates: [max_group_templates][joined_rows_max]u16 = undefined;
             try t.expect(groupWidthTemplates(drafts, joined, sl, &templates) > 0);
             try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
         }
+    }
+    // Verify all slots 2..8 stay strictly below max_group_templates (no silent truncation) and cover mixed shapes.
+    var tpl_buf: [max_group_templates][joined_rows_max]u16 = undefined;
+    for (2..9) |slots| {
+        const cnt = groupWidthTemplates(drafts, 16, slots, &tpl_buf);
+        try t.expect(cnt > 0 and cnt < max_group_templates);
+    }
+    const cnt5 = groupWidthTemplates(drafts, 16, 5, &tpl_buf);
+    for ([_][5]u16{ .{ 4, 4, 2, 2, 1 }, .{ 4, 3, 1, 1, 1 } }) |w| {
+        var found = false;
+        for (tpl_buf[0..cnt5]) |row| if (std.mem.eql(u16, row[0..5], &w)) {
+            found = true;
+            break;
+        };
+        try t.expect(found);
+    }
+    const cnt8 = groupWidthTemplates(drafts, 16, 8, &tpl_buf);
+    const wants = [_][8]u16{
+        .{ 6, 1, 1, 1, 1, 1, 1, 1 },
+        .{ 5, 5, 1, 1, 1, 1, 1, 1 },
+        .{ 4, 4, 3, 1, 1, 1, 1, 1 },
+        .{ 3, 3, 3, 3, 1, 1, 1, 1 },
+        .{ 2, 2, 2, 2, 2, 1, 1, 1 },
+    };
+    for (wants) |w| {
+        var found = false;
+        for (tpl_buf[0..cnt8]) |row| if (std.mem.eql(u16, row[0..8], &w)) {
+            found = true;
+            break;
+        };
+        try t.expect(found);
     }
 }
 
