@@ -10244,3 +10244,44 @@ test "engine layer_norm and rms_norm allow omitted params and reject explicit ra
     try t.expectError(error.TensorShape, rmsNormOf(tx, ts0, 1e-5));
     try t.expectError(error.TensorShape, rmsNormOf(tx, tw2, 1e-5));
 }
+
+test "sparse top-k takes the lower index on -0.0/+0.0 and NaN ties" {
+    try mlx.requireGpu();
+    const sparse = @import("../sparse_select.zig");
+    const was = enabled;
+    enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+
+    const neg_nan: f32 = @bitCast(@as(u32, 0xffc0_0000));
+    const pos_nan: f32 = @bitCast(@as(u32, 0x7fc0_0000));
+    const zero_vals = [_]f32{ -1, -0.0, -2, 0.0, -3, -0.0, -4, -5 };
+    const nan_vals = [_]f32{ 1.0, neg_nan, std.math.inf(f32), pos_nan, -1.0, 2.0, 3.0, 4.0 };
+    for ([_]S{ gpu, core.stream() }) |s| {
+        const host = if (mlx.engine.isStream(s)) mlx.engine.enter(s) else null;
+        defer if (host) |h| h.end();
+        {
+            const x = hostArray(f32, &zero_vals, &.{ 1, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(x);
+            const idx = try sparse.topkIndices(s, x, 1);
+            defer _ = mlx.mlx_array_free(idx);
+            var c: A = .{};
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_contiguous(&c, idx, false, s));
+            try mlx.check(mlx.mlx_array_eval(c));
+            try t_std.expectEqualSlices(i32, &.{1}, mlx.mlx_array_data_int32(c).?[0..1]);
+        }
+        {
+            const x = hostArray(f32, &nan_vals, &.{ 1, 8 }, .float32);
+            defer _ = mlx.mlx_array_free(x);
+            const idx = try sparse.topkIndices(s, x, 2);
+            defer _ = mlx.mlx_array_free(idx);
+            var c: A = .{};
+            defer _ = mlx.mlx_array_free(c);
+            try mlx.check(mlx.mlx_contiguous(&c, idx, false, s));
+            try mlx.check(mlx.mlx_array_eval(c));
+            try t_std.expectEqualSlices(i32, &.{ 1, 3 }, mlx.mlx_array_data_int32(c).?[0..2]);
+        }
+    }
+}

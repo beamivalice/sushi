@@ -297,12 +297,13 @@ pub fn indexedResidentSplitFromCatalog(catalog: *const CheckpointCatalog, stream
     var stq_head = false;
     var found: usize = 0;
     const stream_mode: ?StreamingLoad = if (streaming) |layout| .{ .layout = layout, .keep_mtp = true } else null;
-    for (catalog.tensors) |entry| {
+    for (catalog.tensors) |*entry| {
+        if (catalog.get(entry.name) != entry) continue;
         var key_buf: [512]u8 = undefined;
         const classified = classifyWeightKey(entry.name, &key_buf, stream_mode);
         if (classified.role == .skipped) continue;
         if (classified.role == .mtp and !mtp_on) continue;
-        const shard = catalog.shardOf(&entry);
+        const shard = catalog.shardOf(entry);
         const entry_end = std.math.add(u64, entry.file_offset, entry.nbytes) catch return error.InvalidSafetensorsHeader;
         if (entry_end > shard.file_size) return error.InvalidSafetensorsHeader;
         var size: u64 = entry.nbytes;
@@ -521,6 +522,7 @@ pub fn loadWeightsFromCatalogMode(allocator: std.mem.Allocator, catalog: *const 
         const tensors = catalog.shardTensors(@intCast(si));
         var fd_idx: ?u32 = null;
         for (tensors) |*entry| {
+            if (catalog.get(entry.name) != entry) continue;
             var key_buf: [512]u8 = undefined;
             const key_str = loadedKey(entry.name, &key_buf, load_vision, streaming, drops_mtp, null) orelse continue;
             const entry_end = std.math.add(u64, entry.file_offset, entry.nbytes) catch return error.SafetensorsTensorOutOfBounds;

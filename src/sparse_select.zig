@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx.zig");
 const metal_def = @import("metal_def.zig");
+const metal_keys = @import("metal_keys.zig");
 const nax_gate = @import("nax_gate.zig");
 const log = @import("log.zig");
 
@@ -182,11 +183,8 @@ pub const TOPK_MERGE_SOURCE = TOPK_PRE ++
     \\
 ++ TOPK_BODY;
 
-pub const TOPK_HEADER =
-    \\inline uint dsv41_key(float f) {
-    \\  const uint u = as_type<uint>(f);
-    \\  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    \\}
+pub const TOPK_HEADER = metal_keys.HEADER ++
+    \\inline uint dsv41_key(float f) { return sushi_float_key_nan_high(f); }
 ;
 
 /// The indexer's scores `[L, nb]`: sum over heads of weight * relu(q_h . k_n), a weight being its projection times

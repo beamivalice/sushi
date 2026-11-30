@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const mlx = @import("mlx.zig");
+const metal_keys = @import("metal_keys.zig");
 const log = @import("log.zig");
 const device = @import("sushi_exl3").device;
 
@@ -57,11 +58,8 @@ pub fn settle(vocab: usize, dtype: mlx.mlx_dtype, s: mlx.mlx_stream) !void {
 }
 
 // `sushi_draw_mix` is lowbias32, ported from hash-prospector (public domain): NOTICE.
-pub const HEADER =
-    \\static inline uint sushi_draw_key(float x) {
-    \\  const uint u = as_type<uint>(x);
-    \\  return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
-    \\}
+pub const HEADER = metal_keys.HEADER ++
+    \\static inline uint sushi_draw_key(float x) { return sushi_float_key(x); }
     \\static inline float sushi_draw_unkey(uint k) {
     \\  return as_type<float>((k & 0x80000000u) ? (k ^ 0x80000000u) : ~k);
     \\}
@@ -430,8 +428,7 @@ fn launch(logits: Arr, temperature: f32, top_p: f32, top_k: u32, min_p: f32, key
 }
 
 fn keyOf(x: f32) u32 {
-    const u: u32 = @bitCast(x);
-    return if (u & 0x8000_0000 != 0) ~u else u | 0x8000_0000;
+    return metal_keys.floatKey(x, .preserve);
 }
 
 fn mix(h0: u32) u32 {
@@ -1195,4 +1192,17 @@ test "sampler draw: a GPU that refuses every rung gets the refusal by name, and 
     const keys = [_][2]u32{.{ 1, 2 }};
     try testing.expectError(error.SamplerDrawGroupRefused, routed(logits, 1.0, 1.0, 0, 0, &keys, mlx.gpuStream()));
     try testing.expectEqual(@as(u32, 256), ladder.threads());
+}
+
+test "metal_keys: floatKey canonicalizes signed zero and respects NanPolicy" {
+    try testing.expectEqual(metal_keys.floatKey(@as(f32, 0.0), .nan_high), metal_keys.floatKey(@as(f32, -0.0), .nan_high));
+    try testing.expectEqual(metal_keys.floatKey(@as(f32, 0.0), .preserve), metal_keys.floatKey(@as(f32, -0.0), .preserve));
+    const pos_nan: f32 = @bitCast(@as(u32, 0x7fc0_0000));
+    const neg_nan: f32 = @bitCast(@as(u32, 0xffc0_0000));
+    try testing.expectEqual(@as(u32, 0xffff_ffff), metal_keys.floatKey(pos_nan, .nan_high));
+    try testing.expectEqual(@as(u32, 0xffff_ffff), metal_keys.floatKey(neg_nan, .nan_high));
+    try testing.expect(metal_keys.floatKey(std.math.inf(f32), .nan_high) < metal_keys.floatKey(pos_nan, .nan_high));
+    try testing.expect(metal_keys.floatKey(-std.math.inf(f32), .nan_high) < metal_keys.floatKey(@as(f32, -1.0), .nan_high));
+    try testing.expect(metal_keys.floatKey(@as(f32, -1.0), .nan_high) < metal_keys.floatKey(@as(f32, -0.0), .nan_high));
+    try testing.expect(metal_keys.floatKey(@as(f32, 0.0), .nan_high) < metal_keys.floatKey(@as(f32, 1.0), .nan_high));
 }

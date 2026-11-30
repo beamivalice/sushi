@@ -6,6 +6,7 @@
 //! resident stream's), the picks' slots are written too, as the take over the map and the casts gave them.
 const std = @import("std");
 const mlx = @import("../mlx.zig");
+const metal_keys = @import("../metal_keys.zig");
 const Arr = mlx.mlx_array;
 const kcfg = @import("hy4_kcfg.zig");
 
@@ -28,7 +29,7 @@ const bar = "threadgroup_barrier(mem_flags::mem_threadgroup);\n";
 /// The simdgroup helpers: ascending bitonic sort of 32 keys, the merge of a 32-lane bitonic sequence, and the 16 best of
 /// four sorted lists of 16 (`lists`, one after another), left in lanes 0 to 15 ascending. Every shuffle runs on all 32
 /// lanes: a lane a shuffle reads must be active.
-pub const header =
+pub const header = metal_keys.HEADER ++
     \\inline ulong sg_shuffle(ulong v, ushort l) {
     \\  return (ulong(metal::simd_shuffle(uint(v >> 32), l)) << 32) | ulong(metal::simd_shuffle(uint(v), l));
     \\}
@@ -88,8 +89,7 @@ const head =
     \\  float s = (x < 0) ? y : 1 - y;
     \\  sc[i] = s;
     \\  float a = -(s + static_cast<float>(bias[i]));
-    \\  uint u = as_type<uint>(a == 0.0f ? 0.0f : a);
-    \\  uint hi = metal::isnan(a) ? 0xFFFFFFFFu : ((u & 0x80000000u) ? ~u : (u | 0x80000000u));
+    \\  uint hi = sushi_float_key_nan_high(a);
     \\  key = (ulong(hi) << 32) | ulong(i);
     \\}
     \\if (FAST) {
