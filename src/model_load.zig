@@ -348,6 +348,8 @@ pub fn warmLoad(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig, xf
                 const cooler = @import("arch/cooler.zig");
                 try cooler.planLoad(xfm);
                 cooler.warmEnded(xfm);
+                if (!xfm.warm_skipped) mlx.engine.warmSkipped();
+                xfm.warm_skipped = true;
             }
             return;
         }
@@ -383,6 +385,8 @@ pub fn warmLoadWith(io: std.Io, a: std.mem.Allocator, config: *const ModelConfig
                 const cooler = @import("arch/cooler.zig");
                 try cooler.planLoad(xfm);
                 cooler.warmEnded(xfm);
+                if (!xfm.warm_skipped) mlx.engine.warmSkipped();
+                xfm.warm_skipped = true;
             }
             return;
         }

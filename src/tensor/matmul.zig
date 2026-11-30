@@ -742,8 +742,8 @@ pub fn steelRowEdges(k: usize, n: usize) [6]usize {
 
 /// MLX's `steel_matmul`: two matrices, by the tiled kernels.
 fn steel(c: Call) Error!void {
-    // A dry recording makes no pipeline: the dtype stays open for the first real product (the warm's).
-    if (!core.sealed and !core.dryOn()) completeFamily(c);
+    // A dry recording makes no pipeline, unless told to: the dtype stays open for the first real product (the warm's).
+    if (!core.sealed and !core.dryNoPipeline()) completeFamily(c);
     const path = steelPath(c);
     // The path follows the product's sizes.
     return switch (path) {

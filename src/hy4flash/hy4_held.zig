@@ -134,7 +134,12 @@ pub fn acquire(profile: Profile) !*Held {
     };
 
     const rest = @import("../test_rest.zig");
-    rest.held = .{ .holds = rest.held.holds + 1, .rest = heldRest, .close = heldClose };
+    rest.held = .{
+        .holds = rest.held.holds + 1,
+        .warm_skipped = rest.held.warm_skipped + @intFromBool(ld.xfm.warm_skipped),
+        .rest = heldRest,
+        .close = heldClose,
+    };
     var none = std.Io.Writer.fixed(&.{});
     _ = heldRest(&none);
     held_state.?.sheet = contract.Sheet.now();

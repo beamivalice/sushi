@@ -253,7 +253,7 @@ fn specDtype(d: Dtype) Error!spec.Dtype {
 }
 
 fn elemKernel(tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out_type: Dtype) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
     var s_ins: [3]spec.Dtype = undefined;
     for (in_types, 0..) |d, i| s_ins[i] = try specDtype(d);
     const s_out = try specDtype(out_type);
@@ -274,7 +274,7 @@ fn elemKernel(tag: []const u8, mode: spec.ElemMode, in_types: []const Dtype, out
 }
 
 fn copyIntoKernel(src_dtype: Dtype, dst_dtype: Dtype) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
     const s_in = try specDtype(src_dtype);
     const s_out = try specDtype(dst_dtype);
     const k: spec.OpKernel = .{ .copy_into = s_in };
@@ -287,7 +287,7 @@ fn copyIntoKernel(src_dtype: Dtype, dst_dtype: Dtype) Error!metal.Pipeline {
 }
 
 fn reduceKernel(op: Reduce, dtype: Dtype) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
     const s_d = try specDtype(dtype);
     if (!s_d.isInt()) return core.refusing("integer axis reduction on a non-integer dtype", error.TensorDtype);
     const k: spec.OpKernel = .{ .red = s_d };
@@ -302,14 +302,14 @@ fn reduceKernel(op: Reduce, dtype: Dtype) Error!metal.Pipeline {
 }
 
 fn widthSpecialKernel(k: spec.OpKernel) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
     var fn_buf: [128]u8 = undefined;
     const fn_name = k.fnName(&fn_buf) catch return error.TensorShape;
     return stock.kernel(fn_name);
 }
 
 fn indexedKernel(comptime put: bool, val_dtype: Dtype, idx_dtype: Dtype) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
     const s_val = try specDtype(val_dtype);
     const s_idx = try specDtype(idx_dtype);
     if (!s_idx.isInt()) return core.refusing("indexed gather/scatter with non-integer indices", error.TensorDtype);

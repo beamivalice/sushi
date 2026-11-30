@@ -130,7 +130,8 @@ pub fn turnIdle() bool {
 /// Test builds, after each test (`scripts/test_runner.zig`): what the engine was left holding, written to `w`, with
 /// its turns, scope and seal put back at rest; the holds stay for the caller to end (`arch_handle.engineHoldEnd`).
 /// `kept`: the holds of the loads a run step keeps across tests (`test_rest.held`), which are not left.
-pub fn leftByTest(w: *std.Io.Writer, kept: u32) !bool {
+/// `kept_lights`: how many of those kept loads sealed without a warm (`test_skip_warm`).
+pub fn leftByTest(w: *std.Io.Writer, kept: u32, kept_lights: usize) !bool {
     var left = false;
     if (holds > kept) {
         try w.print(" {d} Sushi Cooler hold(s) open;", .{holds - kept});
@@ -170,6 +171,20 @@ pub fn leftByTest(w: *std.Io.Writer, kept: u32) !bool {
     if (core.fault.armed()) {
         try w.writeAll(" the pool fault injector armed;");
         core.fault.disarm();
+        left = true;
+    }
+    const leaked_lights = core.takeLeakedWarmSkipped(kept_lights);
+    if (leaked_lights > 0) {
+        try w.print(" {d} warm-skipped load(s) open;", .{leaked_lights});
+        left = true;
+    }
+    if (core.dry_makes) {
+        try w.writeAll(" core.dry_makes set;");
+        core.dry_makes = false;
+        left = true;
+    }
+    if (core.takeLateUnallowed()) |late| {
+        try w.print(" {d} pipeline(s) compiled after the seal, the first {s} (a warm that misses it, or `allowLatePipelines`);", .{ late.count, late.first() });
         left = true;
     }
     return left;
@@ -841,6 +856,22 @@ pub fn latePipelines() u64 {
 }
 
 pub const late_names = core.late_names;
+/// A test that compiles after the seal on purpose says why; any other late pipeline fails its test (`leftByTest`).
+pub const allowLatePipelines = core.allowLate;
+
+/// A test's load sealed without its warm: its requests make their pipelines, and none of them is a warm's miss,
+/// until it unloads (`warmSkippedEnd`).
+pub fn warmSkipped() void {
+    core.warmSkipped();
+}
+
+pub fn warmSkippedEnd() void {
+    core.warmSkippedEnd();
+}
+
+pub fn warmSkippedLoads() usize {
+    return core.warmSkippedLoads();
+}
 
 /// Names the step the inference thread is in for the late-compile line; returns the step it replaces.
 pub fn lateWhere(text: []const u8) []const u8 {
@@ -2203,6 +2234,75 @@ const t_std = std.testing;
 /// Host data as an MLX array.
 fn hostArray(comptime T: type, values: []const T, dims: []const c_int, dtype: mlx.mlx_dtype) A {
     return mlx.raw.mlx_array_new_data(values.ptr, dims.ptr, @intCast(dims.len), dtype);
+}
+
+test "a pipeline made after the seal fails the test that made it, by its name, unless the test said it means to make one" {
+    var buf: [512]u8 = undefined;
+    core.noteLate("sushi_k_first");
+    core.noteLate("sushi_k_second");
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), " 2 pipeline(s) compiled after the seal, the first sushi_k_first ") != null);
+    // Said ahead, with its reason: nothing is left.
+    allowLatePipelines("this test makes a kernel of a new shape after the seal");
+    core.noteLate("sushi_k_third");
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(!try leftByTest(&w, holds, 0));
+    // The allowance ended with that test.
+    core.noteLate("sushi_k_fourth");
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(try leftByTest(&w, holds, 0));
+    // A load that sealed with no warm makes its pipelines in its requests, while it lives; a load of the test
+    // process's that did so before this test is set aside for it.
+    const lights = core.warmSkippedLoads();
+    defer core.setWarmSkippedForTest(lights);
+    core.setWarmSkippedForTest(0);
+    warmSkipped();
+    warmSkipped();
+    core.noteLate("sushi_k_fifth");
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(!try leftByTest(&w, holds, 2));
+    warmSkippedEnd();
+    core.noteLate("sushi_k_sixth");
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(!try leftByTest(&w, holds, 1));
+    warmSkippedEnd();
+    core.noteLate("sushi_k_seventh");
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(try leftByTest(&w, holds, 0));
+    core.late_names.clear();
+}
+
+test "leftByTest catches and resets leaked warm-skipped loads and dry_makes, and takeLateUnallowed returns an owned first name" {
+    var buf: [512]u8 = undefined;
+    const lights_before = core.warmSkippedLoads();
+    defer core.setWarmSkippedForTest(lights_before);
+    core.setWarmSkippedForTest(0);
+
+    // B1: takeLateUnallowed must not alias global late_first_buf after resetting late_unallowed.
+    core.noteLate("sushi_k_owned");
+    const taken = core.takeLateUnallowed().?;
+    core.noteLate("sushi_k_clobbered_by_other_thread");
+    try std.testing.expectEqualStrings("sushi_k_owned", taken.first());
+    _ = core.takeLateUnallowed();
+
+    // B2: a test that leaks warmSkipped() without warmSkippedEnd() must be reported AND reset by leftByTest so
+    // subsequent tests do not have the late-compile guard silently disarmed.
+    warmSkipped();
+    var w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(std.mem.indexOf(u8, w.buffered(), " 1 warm-skipped load(s) open;") != null);
+    try std.testing.expectEqual(@as(usize, 0), warmSkippedLoads());
+    core.noteLate("sushi_k_after_leaked_light");
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(try leftByTest(&w, holds, 0));
+
+    // Nit 2: core.dry_makes left set must be reported AND cleared by leftByTest.
+    core.dry_makes = true;
+    w = std.Io.Writer.fixed(&buf);
+    try std.testing.expect(try leftByTest(&w, holds, 0));
+    try std.testing.expect(!core.dry_makes);
+    core.late_names.clear();
 }
 
 test "an engine reshape of a strided view is a view where MLX's is, with MLX's strides and bytes, and copies only where MLX copies" {
@@ -6110,6 +6210,56 @@ test "engine f16 matmul on the NAX tiles: a dtype's first product before the sea
     for ([_][4]c_int{ .{ 1, 4127, 4096, 1024 }, .{ 1, 4097, 2048, 3072 }, .{ 2, 300, 2049, 4096 }, .{ 4, 129, 4096, 8192 } }) |p| try Product.run(p[0], p[1], p[2], p[3], true);
     errdefer std.debug.print("engine f16 NAX matmul: compiled after the seal:\n{s}", .{core.late_names.text()});
     try t_std.expectEqual(late, core.pipelines_late);
+}
+
+test "a dry pass told to make its pipelines makes the one a real launch of its ops takes, so that launch compiles nothing after the seal; a plain dry pass makes none" {
+    try mlx.requireGpu();
+    const was = enabled;
+    enabled = true;
+    defer enabled = was;
+    const sealed_was = core.sealed;
+    defer core.sealed = sealed_was;
+    const Op = struct {
+        // An elementwise kernel no load makes: the smaller of two int16 arrays.
+        fn run() !void {
+            var x: A = .{};
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_zeros(&x, &[_]c_int{ 4, 8 }, 2, .int16, core.stream()));
+            var y: A = .{};
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_ones(&y, &[_]c_int{ 4, 8 }, 2, .int16, core.stream()));
+            var o: A = .{};
+            defer _ = mlx.mlx_array_free(o);
+            try mlx.check(mlx.mlx_minimum(&o, x, y, core.stream()));
+            try mlx.check(mlx.mlx_array_eval(o));
+        }
+        fn dry(makes: bool) !void {
+            const plan_api = @import("plan/plan_api.zig");
+            var recorder = plan_api.Recorder.begin(t_std.allocator);
+            defer recorder.deinit();
+            var driver: plan_api.Driver = .{ .gpa = t_std.allocator };
+            defer driver.deinit();
+            core.dry_makes = makes;
+            defer core.dry_makes = false;
+            try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &recorder);
+            run() catch |e| {
+                core.endRecording() catch {};
+                return e;
+            };
+            try core.endRecording();
+            var tr = try recorder.end();
+            tr.deinit();
+        }
+    };
+    core.sealed = false;
+    const before = core.pipelines;
+    try Op.dry(false);
+    try t_std.expectEqual(before, core.pipelines);
+    try Op.dry(true);
+    const made = core.pipelines;
+    core.sealed = true;
+    try Op.run();
+    try t_std.expectEqual(made, core.pipelines);
 }
 
 test "engine kernels a request's lengths pick by size: an elementwise op's and a matrix-vector product's first use before the seal makes every size's, so a long prompt compiles nothing" {

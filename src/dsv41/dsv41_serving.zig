@@ -678,6 +678,8 @@ pub fn forwardRowsViews(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: 
     const own = m.onEngine();
     if (own) _ = dsv41_model.ownBegin(m);
     defer if (own) dsv41_model.ownEnd(m, self.s);
+    if (own) mlx.engine.phase(1);
+    defer mlx.engine.phase(0);
     try @import("dsv41_plan.zig").runJoined(m, segs, lazy_head, out_views);
 }
 
@@ -720,13 +722,15 @@ fn forwardRowsWith(self: *Trunk, segs: []const dsv41_model.Seg, lazy_head: bool)
 }
 
 /// Batched DSpark draft across `reqs` in ONE stage pass and ONE shared LM head projection (`dsv41_model.draftBatch`).
-pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_model.Draft) !void {
+/// `planned`: on the load's narrow plans (`dsv41_plan.groupPlanned`), else in the caller's wide phase.
+pub fn dsv41DraftBatch(self: *Trunk, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out_drafts: []dsv41_model.Draft, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     m.s = self.s;
     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(2);
     defer mlx.engine.phase(0);
+    if (planned) return @import("dsv41_plan.zig").runDraftBatch(m, reqs, t1s, widths, out_drafts);
     try dsv41_model.draftBatch(m, reqs, t1s, widths, .conf, out_drafts);
 }
 
@@ -754,13 +758,14 @@ pub fn dsv41DropGroupVerify(self: *Trunk, ctx: *ForwardCtx) void {
 }
 
 /// Cuts back all grouped verify requests to `accepteds[i] + 1` rows and commits their kept main rows in ONE joined pass.
-pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
+pub fn dsv41FinishGroupVerify(self: *Trunk, reqs: []const *dsv41_model.Request, accepteds: []const usize, planned: bool) !void {
     const m = dsv41_state.modelOf(self) orelse return error.Dsv41NoDspark;
     m.s = self.s;
     if (m.onEngine()) _ = dsv41_model.ownBegin(m);
     defer if (m.onEngine()) dsv41_model.ownEnd(m, self.s);
     mlx.engine.phase(4);
     defer mlx.engine.phase(0);
+    if (planned) return @import("dsv41_plan.zig").runFinishVerifyJoined(m, reqs, accepteds);
     try dsv41_model.finishVerifyJoined(m, reqs, accepteds);
 }
 

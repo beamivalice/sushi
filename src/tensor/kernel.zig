@@ -214,6 +214,17 @@ threadlocal var key_buf: std.ArrayList(u8) = .empty;
 /// Instance keys built since the process began.
 pub var key_builds: u64 = 0;
 
+/// A launch's pipeline. A dry recording looks none up and caches none (`core.dry_pipeline`), unless it is making its
+/// pipelines (`core.dry_makes`): then the pipeline is made as here, and the dispatch still takes the dry one.
+fn launchPipeline(def: *Def, bound: []const *Tensor, cfg: *Config) LaunchError!metal.Pipeline {
+    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const made = pipelineOf(def, bound, cfg) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => |other| @as(LaunchError, @errorCast(other)),
+    };
+    return if (core.dryOn()) core.dry_pipeline else made;
+}
+
 /// The pipeline of `def` at these inputs and this config, fetched once from `sushi.metallib`.
 fn pipelineOf(def: *Def, inputs: []const *Tensor, cfg: *Config) !metal.Pipeline {
     if (stock.noting != null) return instanceOf(def, inputs, cfg);
@@ -327,14 +338,15 @@ fn instanceOf(def: *Def, inputs: []const *Tensor, cfg: *const Config) !metal.Pip
         return error.MetalCompile;
     }
 
+    // Kept below (`def.instances`, `def.recent`, a config's last): the pipeline itself, in a dry pass too.
     const pipeline = if (resolved.n_flags == 0 and resolved.n_ints == 0)
-        try stock.kernel(resolved.fnName())
+        try stock.kernelMade(resolved.fnName())
     else blk: {
         var flags: [catalog.max_fc_bools]metal.Flag = undefined;
         for (resolved.flagSlice(), 0..) |f, i| flags[i] = .{ .index = f.index, .value = f.value };
         var ints_fc: [catalog.max_fc_ints]metal.IntConstant = undefined;
         for (resolved.intSlice(), 0..) |c, i| ints_fc[i] = .{ .index = c.index, .value = c.value };
-        break :blk try stock.kernelConstants(resolved.fnName(), resolved.hashKey(), flags[0..resolved.n_flags], ints_fc[0..resolved.n_ints]);
+        break :blk try stock.kernelConstantsMade(resolved.fnName(), resolved.hashKey(), flags[0..resolved.n_flags], ints_fc[0..resolved.n_ints]);
     };
 
     if (stock.noting == null) {
@@ -410,11 +422,7 @@ pub fn launchInPlace(def: *Def, inputs: []const *Tensor, cfg: *Config, dsts: []*
         n_bound += 1;
     }
 
-    // A dry recording looks no pipeline up (`core.dry_pipeline`), and caches none.
-    const pipeline = if (core.dryOn()) core.dry_pipeline else pipelineOf(def, bound[0..n_bound], cfg) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => |other| @as(LaunchError, @errorCast(other)),
-    };
+    const pipeline = try launchPipeline(def, bound[0..n_bound], cfg);
     const threads = @as(usize, @intCast(cfg.group[0])) * @as(usize, @intCast(cfg.group[1])) * @as(usize, @intCast(cfg.group[2]));
     const granted = if (std.mem.startsWith(u8, def.name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
     if (threads > granted) {
@@ -497,11 +505,7 @@ fn launchWith(def: *Def, inputs: []const *Tensor, cfg: *Config, outputs: []*Tens
         n_bound += 1;
     }
 
-    // A dry recording looks no pipeline up (`core.dry_pipeline`), and caches none.
-    const pipeline = if (core.dryOn()) core.dry_pipeline else pipelineOf(def, bound[0..n_bound], cfg) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => |other| @as(LaunchError, @errorCast(other)),
-    };
+    const pipeline = try launchPipeline(def, bound[0..n_bound], cfg);
     const threads = @as(usize, @intCast(cfg.group[0])) * @as(usize, @intCast(cfg.group[1])) * @as(usize, @intCast(cfg.group[2]));
     const granted = if (std.mem.startsWith(u8, def.name, grant_cap_name)) @min(pipeline.max_threads, grant_cap) else pipeline.max_threads;
     if (threads > granted) {
@@ -652,6 +656,62 @@ test "kernel: a changed input dtype launches the pipeline of that dtype" {
     try testing.expectEqual([2]u32{ 6, 1 }, try runInds(def, xf, &cfg));
     try testing.expectEqual(made + 1, core.pipelines);
     try testing.expectEqual(keys + 1, key_builds);
+}
+
+test "kernel: a dry pass that makes its pipelines leaves a real launch of the same instantiation its real pipeline, through a kept config and a new one" {
+    try mlx.requireGpu();
+    const router = @import("../moe_router.zig");
+    const def = try Def.create("sushi_moe_router_softmax", &.{"logits"}, &.{ "inds", "scores" }, router.ROUTER_SOURCES[0], "", true, false);
+    const vals = [_]f32{ 0.1, 3.0, -1.0, 2.0, 0.5, -0.5, 4.0, 0.2, 1.5 };
+    const x = try core.fromHost(std.mem.sliceAsBytes(&vals), .float32, &.{ 1, 9 });
+    defer core.release(x);
+    const configured = struct {
+        fn f() !Config {
+            var cfg: Config = .{};
+            try cfg.addOutput(&.{ 1, 2 }, .uint32);
+            try cfg.addOutput(&.{ 1, 2 }, .float32);
+            try cfg.addTemplate("TOUT", .{ .dtype = .float32 });
+            // An expert count no load launches: the instantiation is this test's.
+            try cfg.addTemplate("NE", .{ .int = 9 });
+            try cfg.addTemplate("NK", .{ .int = 2 });
+            try cfg.addTemplate("TG", .{ .int = 32 });
+            try cfg.addTemplate("NORM", .{ .int = 1 });
+            cfg.grid = .{ 32, 1, 1 };
+            cfg.group = .{ 32, 1, 1 };
+            return cfg;
+        }
+    }.f;
+    var kept = try configured();
+    const before = core.pipelines;
+    {
+        const plan_api = @import("plan/plan_api.zig");
+        var recorder = plan_api.Recorder.begin(testing.allocator);
+        defer recorder.deinit();
+        var driver: plan_api.Driver = .{ .gpa = testing.allocator };
+        defer driver.deinit();
+        core.dry_makes = true;
+        defer core.dry_makes = false;
+        try core.beginRecording(.{ .dry = .{ .driver = &driver } }, &recorder);
+        var outs: [2]*Tensor = undefined;
+        launch(def, &.{x}, &kept, &outs) catch |e| {
+            core.endRecording() catch {};
+            return e;
+        };
+        for (outs) |o| core.release(o);
+        try core.endRecording();
+        var tr = try recorder.end();
+        tr.deinit();
+    }
+    const made = core.pipelines;
+    try testing.expectEqual(before + 1, made);
+    var fresh = try configured();
+    for ([_]*Config{ &kept, &fresh }) |cfg| {
+        var outs: [2]*Tensor = undefined;
+        try launch(def, &.{x}, cfg, &outs);
+        defer for (outs) |o| core.release(o);
+        try testing.expectEqual([2]u32{ 6, 1 }, std.mem.bytesAsSlice(u32, try core.hostBytes(outs[0]))[0..2].*);
+    }
+    try testing.expectEqual(made, core.pipelines);
 }
 
 test "kernel: two kernels launched in turn through one config each take their own pipeline" {

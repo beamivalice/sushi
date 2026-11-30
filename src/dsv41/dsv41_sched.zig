@@ -22,6 +22,7 @@ const dsv41_model = @import("dsv41_model.zig");
 const dsv41_state = @import("dsv41_state.zig");
 const dsv41_serving = @import("dsv41_serving.zig");
 const log = @import("../log.zig");
+const dsv41_plan = @import("dsv41_plan.zig");
 
 const Slot = scheduler.Slot;
 const Scheduler = scheduler.Scheduler;
@@ -317,6 +318,45 @@ fn resetPlainSlotsOnError(
     }
 }
 
+fn unwindGroupForwardOnError(
+    xfm: *Trunk,
+    m: *dsv41_model.Model,
+    ctxs: []const *ForwardCtx,
+    segs: []const dsv41_model.Seg,
+    slot_verify_idx: []const ?usize,
+    opened_ctxs: []const *ForwardCtx,
+    forwarded: bool,
+) void {
+    for (opened_ctxs) |ctx| {
+        const req = dsv41_state.requestOf(ctx);
+        const had_verify = if (req) |r| (if (r.state) |st| st.verify != null else false) else false;
+        dsv41_serving.dsv41DropGroupVerify(xfm, ctx);
+        if (forwarded) {
+            if (req) |r| {
+                if (r.state) |st| {
+                    // If `finishVerifyJoined` already committed and dropped `st.verify` before a late failure (e.g.
+                    // `narrow.finish()`), `dsv41DropGroupVerify` could not roll back: reset any unrolled/desynced slot.
+                    if (!had_verify or st.n != ctx.cache.step) {
+                        const lent = dsv41_model.lend(m, r);
+                        defer lent.end();
+                        dsv41_model.resetState(m);
+                        ctx.cache.step = 0;
+                    }
+                } else {
+                    ctx.cache.step = 0;
+                }
+            }
+        }
+    }
+    if (forwarded) {
+        if (opened_ctxs.len == 0) {
+            resetAllSlotsOnError(m, ctxs, segs);
+        } else {
+            resetPlainSlotsOnError(m, ctxs, segs, slot_verify_idx);
+        }
+    }
+}
+
 /// Grouped DSpark speculative tick across `batch`: drafts all eligible slots in ONE batched stage+LM-head pass,
 /// allocates verify rows across slots by calibrated confidence marginal gain (`allocateGroupWidths`), verifies
 /// all slots (drafting + pruned/plain slots) in ONE joined trunk forward, evaluates ALL verifying verdicts in ONE GPU
@@ -415,13 +455,19 @@ fn groupForward(
     n_drafting = di;
     if (n_drafting == 0) return plainBatchedForward(sch, allocator, xfm, next_tokens, ctxs, false, epoch_moved);
 
-    // Only enter `widePhase()` once grouped DSpark actually runs; never disable `PoolGate.refuse` over `plainBatchedForward`.
-    const wide_opt: ?@import("../tensor/core.zig").Wide = if (m.plans != null) @import("../tensor/core.zig").widePhase() else null;
+    // A load whose plans hold the tick runs its draft, its verify rows, each verdict and its finish as narrow
+    // executions on the arena. Any other planned load takes the wide region for the tick, entered only once grouped
+    // DSpark runs: `PoolGate.refuse` stays in force over `plainBatchedForward`.
+    const planned = dsv41_plan.groupPlanned(m);
+    const wide_opt: ?@import("../tensor/core.zig").Wide = if (m.plans != null and !planned) @import("../tensor/core.zig").widePhase() else null;
     defer if (wide_opt) |w| w.end();
-    if (m.plans) |p| try p.releaseAliasLease();
+    if (m.plans) |p| if (!planned) {
+        if (@import("builtin").is_test) dsv41_plan.group_wide_ticks_for_test += 1;
+        try p.releaseAliasLease();
+    };
 
     var draft_timer = io_util.Stopwatch.init(sch.io);
-    try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_drafting], draft_t1s[0..n_drafting], draft_widths[0..n_drafting], draft_blocks[0..n_drafting]);
+    try dsv41_serving.dsv41DraftBatch(xfm, draft_reqs[0..n_drafting], draft_t1s[0..n_drafting], draft_widths[0..n_drafting], draft_blocks[0..n_drafting], planned);
     drafted_made = n_drafting;
     const draft_ns = draft_timer.read();
     const draft_ms: f64 = @as(f64, @floatFromInt(draft_ns)) / 1e6;
@@ -477,16 +523,7 @@ fn groupForward(
     var opened_ctxs: [max_rows]*ForwardCtx = undefined;
     var opened: usize = 0;
     var forwarded = false;
-    errdefer {
-        for (opened_ctxs[0..opened]) |ctx| dsv41_serving.dsv41DropGroupVerify(xfm, ctx);
-        if (forwarded) {
-            if (opened == 0) {
-                resetAllSlotsOnError(m, ctxs, segs[0..n]);
-            } else {
-                resetPlainSlotsOnError(m, ctxs, segs[0..n], slot_verify_idx[0..n]);
-            }
-        }
-    }
+    errdefer unwindGroupForwardOnError(xfm, m, ctxs, segs[0..n], slot_verify_idx[0..n], opened_ctxs[0..opened], forwarded);
     for (ctxs, 0..) |ctx, i| {
         const req = dsv41_state.requestOf(ctx) orelse return error.Dsv41NoRequest;
         if (slot_draft_idx[i]) |d| if (chosen_rows[i] >= 2) {
@@ -514,18 +551,22 @@ fn groupForward(
     }
 
     var verify_timer = io_util.Stopwatch.init(sch.io);
-    forwarded = true;
-    const joined = try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
-    defer _ = mlx.mlx_array_free(joined);
-
-    const vs = dsv41_serving.verdictStream(xfm, xfm.s);
-    const vocab: c_int = mlx.getShape(joined)[1];
     var views: [max_rows]mlx.mlx_array = @splat(mlx.mlx_array_new());
     defer for (views[0..n]) |v| if (v.ctx != null) {
         _ = mlx.mlx_array_free(v);
     };
+    // On the plans each request's rows land in its own logits block (`[1, rows, vocab]`); in the wide region they
+    // are views of the one joined array.
+    if (planned and m.logits_fixed[0] != null) for (segs[0..n]) |sg| try m.makeRequestLogits(sg.request);
+    forwarded = true;
+    if (planned) try dsv41_serving.forwardRowsViews(xfm, segs[0..n], true, views[0..n]);
+    const joined = if (planned) mlx.mlx_array_new() else try dsv41_serving.forwardRowsDeferred(xfm, segs[0..n]);
+    defer _ = mlx.mlx_array_free(joined);
+
+    const vs = dsv41_serving.verdictStream(xfm, xfm.s);
+    const vocab: c_int = if (planned) 0 else mlx.getShape(joined)[1];
     var row_off: usize = 0;
-    for (segs[0..n], 0..) |sg, i| {
+    if (!planned) for (segs[0..n], 0..) |sg, i| {
         const rows_i = sg.ids.len;
         const start = [2]c_int{ @intCast(row_off), 0 };
         const stop = [2]c_int{ @intCast(row_off + rows_i), vocab };
@@ -536,11 +577,11 @@ fn groupForward(
         const shape3 = [3]c_int{ 1, @intCast(rows_i), vocab };
         try mlx.check(mlx.mlx_reshape(&views[i], slice2, &shape3, 3, vs));
         row_off += rows_i;
-    }
+    };
 
     // If confidence pruning kept every slot at 1 row, evaluate once (for gate accounting) and return plain views.
     if (n_verifying == 0) {
-        try mlx.check(mlx.mlx_array_eval(joined));
+        try mlx.check(mlx.mlx_array_eval(if (planned) views[0] else joined));
         const verify_ns = verify_timer.read();
         if (comptime !@import("builtin").is_test) {
             const verify_ms: f64 = @as(f64, @floatFromInt(verify_ns)) / 1e6;
@@ -555,30 +596,45 @@ fn groupForward(
         return out;
     }
 
-    // Encode ALL verifying slots' verdicts lazily, then wait ONCE across the whole group.
+    var verdicts: [max_rows]dspark.Verdict = undefined;
+    var accepteds: [max_rows]usize = undefined;
     var lvs: [max_rows]dspark.LazyVerdict = @splat(.{});
     var lv_made: usize = 0;
     defer for (lvs[0..lv_made]) |*lv| lv.deinit();
-    var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
-    for (0..n_verifying) |vi| {
-        const si = verify_slot_idx[vi];
-        const gen = &batch.*[si].legacy_gen.?;
-        lvs[vi] = try dspark.verdictBegin(dspark.verdictInFor(gen, views[si], segs[si].ids, null));
-        lv_made = vi + 1;
-        lazy_arrs[vi] = lvs[vi].lazy();
+    if (planned) {
+        // Each verdict is one execution of the sample plan its mix names, as a serial round's is; the first waits
+        // on the forward.
+        for (0..n_verifying) |vi| {
+            const si = verify_slot_idx[vi];
+            const in = dspark.verdictInFor(&batch.*[si].legacy_gen.?, views[si], segs[si].ids, null);
+            const run = try @import("../arch/cooler.zig").beginSample(xfm, in.mix());
+            verdicts[vi] = dspark.verdictOf(in) catch |e| {
+                run.fail();
+                return e;
+            };
+            try run.end();
+            accepteds[vi] = verdicts[vi].accepted;
+        }
+    } else {
+        // Encode ALL verifying slots' verdicts lazily, then wait ONCE across the whole group.
+        var lazy_arrs: [max_rows]mlx.mlx_array = undefined;
+        for (0..n_verifying) |vi| {
+            const si = verify_slot_idx[vi];
+            const gen = &batch.*[si].legacy_gen.?;
+            lvs[vi] = try dspark.verdictBegin(dspark.verdictInFor(gen, views[si], segs[si].ids, null));
+            lv_made = vi + 1;
+            lazy_arrs[vi] = lvs[vi].lazy();
+        }
+        const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
+        defer _ = mlx.mlx_vector_array_free(eval_vec);
+        try mlx.check(mlx.mlx_eval(eval_vec));
+        for (0..n_verifying) |vi| {
+            const si = verify_slot_idx[vi];
+            verdicts[vi] = try lvs[vi].read(segs[si].ids[1..]);
+            accepteds[vi] = verdicts[vi].accepted;
+        }
     }
-    const eval_vec = mlx.mlx_vector_array_new_data(&lazy_arrs, n_verifying);
-    defer _ = mlx.mlx_vector_array_free(eval_vec);
-    try mlx.check(mlx.mlx_eval(eval_vec));
     const verify_ns = verify_timer.read();
-
-    var verdicts: [max_rows]dspark.Verdict = undefined;
-    var accepteds: [max_rows]usize = undefined;
-    for (0..n_verifying) |vi| {
-        const si = verify_slot_idx[vi];
-        verdicts[vi] = try lvs[vi].read(segs[si].ids[1..]);
-        accepteds[vi] = verdicts[vi].accepted;
-    }
 
     // Allocate the exact output slice before committing verify state so OOM rolls back cleanly while snapshots are open.
     const plain_n = n - n_verifying;
@@ -586,7 +642,8 @@ fn groupForward(
     errdefer allocator.free(out);
 
     // Cut back all verifying requests and commit kept main rows in ONE joined `ds.main_proj` pass.
-    try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs[0..n_verifying], accepteds[0..n_verifying]);
+    try dsv41_serving.dsv41FinishGroupVerify(xfm, verify_reqs[0..n_verifying], accepteds[0..n_verifying], planned);
+    if (@import("builtin").is_test and planned) dsv41_plan.group_plan_ticks_for_test += 1;
     opened = 0;
     if (comptime !@import("builtin").is_test) {
         const finish_ms: f64 = @as(f64, @floatFromInt(verify_timer.read())) / 1e6;
@@ -1234,6 +1291,85 @@ test "dsv41 groupForward error unwind resets plain slots even when st.n still eq
 
     // resetAllSlotsOnError (used by plainBatchedForward and post-finish groupForward OOM) resets all slots.
     resetAllSlotsOnError(m, &.{ &ctx0, &ctx1 }, &segs);
+    try testing.expect(req_verify.state == null);
+    try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
+}
+
+test "dsv41 groupForward error unwind resets verifying slots committed before a late finish failure" {
+    const testing = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try testing.allocator.create(dsv41_model.Model);
+    m.* = .{
+        .gpa = testing.allocator,
+        .s = s,
+        .cfg = .{ .layers = 0, .window = 4 },
+        .on_engine = false,
+        .serves_rows = true,
+        .act = .bfloat16,
+        .qat_on = false,
+        .embed = .{ .w = mlx.mlx_array_new() },
+        .head = .{ .w = mlx.mlx_array_new() },
+        .norm = mlx.mlx_array_new(),
+        .layers = &.{},
+        .rope_plain = .{ .freqs = mlx.mlx_array_new() },
+        .rope_yarn = .{ .freqs = mlx.mlx_array_new() },
+    };
+    defer m.deinit();
+
+    var xfm = testTrunk("deepseek_v41");
+    xfm.s = s;
+    xfm.arch = .dsv41;
+    xfm.arch_state.dsv41.model = m;
+    defer xfm.arch_state.dsv41.model = null;
+
+    var req_plain: dsv41_model.Request = .{ .model = m };
+    defer req_plain.deinit();
+    req_plain.state = .{ .gpa = testing.allocator, .n = 5, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
+    var req_verify: dsv41_model.Request = .{ .model = m };
+    defer req_verify.deinit();
+    req_verify.state = .{ .gpa = testing.allocator, .n = 5, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
+
+    var kv0 = try @import("../kv_cache.zig").KVCache.init(testing.allocator, 0);
+    defer kv0.deinit();
+    kv0.step = 5;
+    var kv1 = try @import("../kv_cache.zig").KVCache.init(testing.allocator, 0);
+    defer kv1.deinit();
+    kv1.step = 5;
+    var off0: usize = 0;
+    var off1: usize = 0;
+    var ctx0 = ForwardCtx{ .cache = &kv0, .moe_seq_offset = &off0, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    var ctx1 = ForwardCtx{ .cache = &kv1, .moe_seq_offset = &off1, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    ctx0.arch_ctx.dsv41.request = &req_plain;
+    ctx1.arch_ctx.dsv41.request = &req_verify;
+    const id0 = [_]u32{1};
+    const id1 = [_]u32{ 2, 3, 4 };
+    const segs = [_]dsv41_model.Seg{
+        .{ .request = &req_plain, .ids = &id0 },
+        .{ .request = &req_verify, .ids = &id1 },
+    };
+    const verify_map = [_]?usize{ null, 0 };
+
+    // Case 1: Error while snapshot is still open -> rolls verifying slot back to n0 == ctx.cache.step.
+    try dsv41_model.beginVerifyReq(m, &req_verify, 3);
+    req_verify.state.?.n = 8;
+    unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &segs, &verify_map, &.{&ctx1}, true);
+    try testing.expect(req_plain.state == null);
+    try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
+    try testing.expect(req_verify.state != null);
+    try testing.expect(req_verify.state.?.verify == null);
+    try testing.expectEqual(@as(usize, 5), req_verify.state.?.n);
+    try testing.expectEqual(@as(usize, 5), ctx1.cache.step);
+
+    // Case 2: finishVerifyJoined already advanced st.n = 7 and dropped st.verify = null, then narrow.finish() failed
+    // before `opened = 0`: verifying slot must be reset rather than left half-committed with st.n != ctx.cache.step.
+    req_plain.state = .{ .gpa = testing.allocator, .n = 6, .layers = try testing.allocator.alloc(@import("dsv41_store.zig").LState, 0) };
+    kv0.step = 5;
+    req_verify.state.?.n = 7;
+    kv1.step = 5;
+    unwindGroupForwardOnError(&xfm, m, &.{ &ctx0, &ctx1 }, &segs, &verify_map, &.{&ctx1}, true);
+    try testing.expect(req_plain.state == null);
+    try testing.expectEqual(@as(usize, 0), ctx0.cache.step);
     try testing.expect(req_verify.state == null);
     try testing.expectEqual(@as(usize, 0), ctx1.cache.step);
 }

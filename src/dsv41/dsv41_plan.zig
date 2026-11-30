@@ -245,7 +245,11 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
 
     var reqs: [16]dsv41_model.Request = undefined;
     var req_made: usize = 0;
-    defer for (reqs[0..req_made]) |*r| r.deinit();
+    defer for (reqs[0..req_made]) |*r| {
+        // Dry probe requests must never trim or park their dry stores onto `m` on teardown.
+        r.model = null;
+        r.deinit();
+    };
 
     var seg_ids: [16][cfg_mod.ring_slack]u32 = undefined;
     var segs: [16]dsv41_model.Seg = undefined;
@@ -639,6 +643,16 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
         }
     }
 
+    // 4. Grouped DSpark ticks (`dsv41_sched.groupForward`): batch draft, verify rows and joined finish.
+    if (p.joined > 1 and m.dspark != null) {
+        const was_serves = m.serves_rows;
+        defer m.serves_rows = was_serves;
+        m.serves_rows = true;
+        var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = reach, .joined = p.joined };
+        try ticks.widest(Measure{ .p = p });
+        probes += ticks.ran;
+    }
+
     if (chunk_max > 0) _ = try regionAt(m, p, @min(chunk_max, reach));
 
     const narrow_layout = plan.region.withNarrowHeadroom(p.narrow, p.alignment);
@@ -892,6 +906,276 @@ pub fn runDraft(m: *Model, t1: u32, heads_wanted: Heads, limit: ?u32, meter: ?*@
     errdefer drafted.deinit();
     try narrow.finish();
     return drafted;
+}
+
+/// Tests: grouped DSpark ticks a planned load ran in the wide region, off its narrow plans, and the ticks whose
+/// verify blocks it finished on them (`dsv41_sched.groupForward`).
+pub var group_wide_ticks_for_test: usize = 0;
+pub var group_plan_ticks_for_test: usize = 0;
+
+/// The verify rows one request of a grouped tick may take on the plans: a DSpark block behind its first token.
+pub fn groupVerifyMax(m: *const Model) usize {
+    return @min(@as(usize, m.cfg.dspark.block) + 1, cfg_mod.ring_slack);
+}
+
+/// Whether the load's grouped DSpark ticks run on its narrow plans: it joins rows inside what the plans measured,
+/// and a whole block's verify rows fit a request's logits blocks and its rollback slack. A tick of any other load
+/// runs in the wide region.
+pub fn groupPlanned(m: *const Model) bool {
+    return groupHeld(m, m.plans orelse return false);
+}
+
+fn groupHeld(m: *const Model, p: *const Plans) bool {
+    const block_rows = @as(usize, m.cfg.dspark.block) + 1;
+    return m.dspark != null and p.sample.planned and p.joined >= m.servedJoinedRows() and block_rows <= cfg_mod.ring_slack and block_rows <= @as(usize, @intCast(m.logits_rows));
+}
+
+/// A grouped tick's batch draft (`dsv41_model.draftBatch`) as one narrow execution.
+pub fn runDraftBatch(m: *Model, reqs: []const *dsv41_model.Request, t1s: []const u32, widths: []const u32, out: []dsv41_model.Draft) !void {
+    const p = m.plans orelse return dsv41_model.draftBatch(m, reqs, t1s, widths, .conf, out);
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    {
+        const scope = try GemmScope.begin();
+        defer scope.end();
+        try dsv41_model.draftBatch(m, reqs, t1s, widths, .conf, out);
+    }
+    errdefer for (out) |*d| d.deinit();
+    try narrow.finish();
+}
+
+/// A grouped tick's joined finish (`dsv41_model.finishVerifyJoined`) as one narrow execution.
+pub fn runFinishVerifyJoined(m: *Model, reqs: []const *dsv41_model.Request, accepteds: []const usize) !void {
+    const p = m.plans orelse return dsv41_model.finishVerifyJoined(m, reqs, accepteds);
+    var narrow = try p.host.beginNarrow();
+    defer narrow.deinit();
+    try dsv41_model.finishVerifyJoined(m, reqs, accepteds);
+    try narrow.finish();
+}
+
+/// Sizes the narrow region by a probe (`record`).
+const Measure = struct {
+    p: *Plans,
+
+    fn run(self: Measure, m: *Model, _: std.mem.Allocator, _: usize, probe: Probe) !void {
+        try measureProbe(m, self.p, probe);
+    }
+};
+
+/// Makes the pipelines a probe's dispatches name, with no forward run and no trace kept (`core.dry_makes`).
+pub const Make = struct {
+    pub fn run(_: Make, m: *Model, gpa: std.mem.Allocator, reach: usize, probe: Probe) !void {
+        var passes = try recordPasses(m, gpa, probe, reach, .zeros, .zeros);
+        passes.deinit();
+    }
+};
+
+/// The grouped DSpark ticks a load takes (`dsv41_sched.groupForward`), as probes of its three executions: the batch
+/// draft, the joined forward over each request's verify rows, and the joined finish. One description for the plans'
+/// region (`widest`) and for the pipelines (`covering`), so neither is a list someone keeps by hand.
+pub const GroupTicks = struct {
+    m: *Model,
+    gpa: std.mem.Allocator,
+    reach: usize,
+    /// The rows the load joins: no tick carries more.
+    joined: usize,
+    ran: usize = 0,
+
+    /// The verify rows a request of a tick takes at most: a block behind its first token, beside another request.
+    pub fn blockMax(self: *const GroupTicks) usize {
+        return @min(groupVerifyMax(self.m), self.reach, self.joined -| 1);
+    }
+
+    /// The draft a tick hands each of `k` drafting requests at most (`dsv41_sched.groupDraftWidth`, and a row left
+    /// to every request); 0 when that many requests leave no row to draft for.
+    pub fn draftMax(self: *const GroupTicks, k: usize) usize {
+        return @min(@as(usize, self.m.cfg.dspark.block), @max(1, self.joined / k), self.joined -| k);
+    }
+
+    /// The positions a tick is probed at: where a request's pending rows are the most a group holds, and the
+    /// deepest; `short` adds a window not yet full, which takes kernels of its own.
+    pub fn depths(self: *const GroupTicks, short: bool) [3]?usize {
+        const deep = self.reach -| @min(groupVerifyMax(self.m), self.reach);
+        const pend = pendPos(deep, maxRatio(&self.m.cfg));
+        const first = @min(1, deep);
+        return .{ deep, if (pend != deep) pend else null, if (short and first != deep and first != pend) first else null };
+    }
+
+    /// The joined forward of a tick whose requests take `groups` rows each (a verify block of two or more, or one
+    /// plain row), every request at position `at`. The head is lazy as the load's, as the tick asks it.
+    pub fn forward(self: *GroupTicks, groups: []const u32, at: usize, sink: anytype) !void {
+        var total: usize = 0;
+        for (groups) |g| total += g;
+        if (groups.len < 2 or groups.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [16]usize = @splat(at);
+        try sink.run(self.m, self.gpa, self.reach, .{ .phase = .joined, .rows = total, .groups = groups, .ns = ns[0..groups.len], .lazy_head = self.m.lazy_head, .route_spec = self.m.route_spec });
+        self.ran += 1;
+        _ = &ns;
+    }
+
+    /// The joined finish of a tick's verify `blocks`, each keeping its first row and `accepteds` more.
+    pub fn finish(self: *GroupTicks, blocks: []const u32, accepteds: []const usize, at: usize, sink: anytype) !void {
+        var total: usize = 0;
+        for (blocks) |w| total += w;
+        if (blocks.len == 0 or blocks.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [16]usize = @splat(at);
+        try sink.run(self.m, self.gpa, self.reach, .{ .phase = .finish_verify_joined, .rows = total, .groups = blocks, .ns = ns[0..blocks.len], .accepteds = accepteds });
+        self.ran += 1;
+        _ = &ns;
+    }
+
+    /// A batch draft of `widths` tokens by request.
+    pub fn drafts(self: *GroupTicks, widths: []const u32, at: usize, sink: anytype) !void {
+        var total: usize = 0;
+        for (widths) |d| total += d;
+        if (widths.len == 0 or widths.len > 16 or total > self.joined) return error.Dsv41RowsWidth;
+        var ns: [16]usize = @splat(at);
+        try sink.run(self.m, self.gpa, self.reach, .{ .phase = .draft_batch, .rows = total, .groups = widths, .ns = ns[0..widths.len], .draft_heads = .conf });
+        self.ran += 1;
+        _ = &ns;
+    }
+
+    /// `groups` requests over `total` rows, the rows handed out front first: each request takes the widest block
+    /// that leaves a row for every request after it. Returns the count of blocks (requests of two rows or more).
+    fn frontSplit(self: *const GroupTicks, total: usize, groups: usize, out: *[16]u32) usize {
+        const v = self.blockMax();
+        var left = total;
+        var blocks: usize = 0;
+        for (out[0..groups], 0..) |*g, i| {
+            const w = @min(v, left - (groups - i - 1));
+            g.* = @intCast(w);
+            left -= w;
+            if (w >= 2) blocks += 1;
+        }
+        return blocks;
+    }
+
+    /// `k` blocks over the joined rows, the rows left over as plain requests: as evenly as the rows go, or `front`
+    /// first (each block the widest that leaves two rows to every block after it). Returns the count of requests,
+    /// or null when the joined rows do not hold `k` blocks beside another request.
+    fn blockSplit(self: *const GroupTicks, k: usize, front: bool, out: *[16]u32) ?usize {
+        const v = self.blockMax();
+        const room = if (k == 1) self.joined -| 1 else self.joined;
+        if (v < 2 or k == 0 or k > 16 or k * 2 > room) return null;
+        const base = @min(v, room / k);
+        var left = room;
+        for (out[0..k], 0..) |*g, i| {
+            const w = if (front) @min(v, left - 2 * (k - i - 1)) else if (base < v and i < room % k) base + 1 else base;
+            g.* = @intCast(w);
+            left -= w;
+        }
+        const plain = @min(self.joined - (room - left), 16 - k);
+        for (out[k..][0..plain]) |*g| g.* = 1;
+        return if (k + plain < 2) null else k + plain;
+    }
+
+    /// The widest ticks, for the region: at every count of verify blocks, the joined rows split among them evenly
+    /// and front first, the rows left filled with plain requests, the finish keeping one row of each block and
+    /// every row; and at every count of drafting requests the widest draft a tick hands each.
+    pub fn widest(self: *GroupTicks, sink: anytype) !void {
+        if (self.blockMax() < 2) return;
+        for (self.depths(false)) |depth| {
+            const at = depth orelse continue;
+            var k: usize = 1;
+            while (k * 2 <= self.joined and k <= 16) : (k += 1) {
+                var splits: [2][16]u32 = undefined;
+                for ([_]bool{ false, true }, 0..) |front, i| {
+                    const n = self.blockSplit(k, front, &splits[i]) orelse continue;
+                    const groups = splits[i][0..n];
+                    if (i > 0 and std.mem.eql(u32, groups, splits[0][0..n])) continue;
+                    try self.forward(groups, at, sink);
+                    var accepteds: [16]usize = @splat(0);
+                    try self.finish(groups[0..k], accepteds[0..k], at, sink);
+                    for (accepteds[0..k], groups[0..k]) |*acc, w| acc.* = w - 1;
+                    try self.finish(groups[0..k], accepteds[0..k], at, sink);
+                }
+            }
+            k = 1;
+            while (k < self.joined and k <= 16) : (k += 1) {
+                var widths: [16]u32 = @splat(@intCast(self.draftMax(k)));
+                try self.drafts(widths[0..k], at, sink);
+                _ = &widths;
+            }
+        }
+    }
+
+    /// The ticks whose kernels a served tick takes, for the pipelines. A kernel is made by a count of the tick (its
+    /// rows, its requests, a block's rows, the rows a finish keeps, a draft's tokens), so each count is taken with
+    /// each other one it meets: every total of rows at every count of requests, every count of kept rows at every
+    /// count of blocks, every total of draft tokens at every count of drafting requests.
+    pub fn covering(self: *GroupTicks, sink: anytype) !void {
+        const v = self.blockMax();
+        if (v < 2) return;
+        for (self.depths(true)) |depth| {
+            const at = depth orelse continue;
+            var n: usize = 2;
+            while (n <= @min(self.joined - 1, 16)) : (n += 1) {
+                var total = n + 1;
+                while (total <= @min(self.joined, n * v)) : (total += 1) {
+                    var groups: [16]u32 = undefined;
+                    _ = self.frontSplit(total, n, &groups);
+                    try self.forward(groups[0..n], at, sink);
+                }
+            }
+            var k: usize = 1;
+            while (k * 2 <= self.joined and k <= 16) : (k += 1) {
+                var blocks: [16]u32 = undefined;
+                if (self.blockSplit(k, false, &blocks) == null) continue;
+                // Every count of rows the widest blocks keep, and every narrower block keeping one row and all.
+                var w: u32 = 2;
+                while (w <= blocks[0]) : (w += 1) {
+                    var same: [16]u32 = @splat(w);
+                    const of: []const u32 = if (w == blocks[0]) blocks[0..k] else same[0..k];
+                    var rows: usize = 0;
+                    for (of) |b| rows += b;
+                    var kept: usize = k;
+                    while (kept <= rows) : (kept += 1) {
+                        if (w < blocks[0] and kept != k and kept != rows) continue;
+                        var accepteds: [16]usize = undefined;
+                        var extra = kept - k;
+                        for (accepteds[0..k], of) |*acc, b| {
+                            acc.* = @min(extra, b - 1);
+                            extra -= acc.*;
+                        }
+                        try self.finish(of, accepteds[0..k], at, sink);
+                    }
+                    _ = &same;
+                }
+            }
+            k = 1;
+            while (k < self.joined and k <= 16) : (k += 1) {
+                var total = k;
+                while (total <= k * self.draftMax(k)) : (total += 1) {
+                    var widths: [16]u32 = undefined;
+                    var left = total;
+                    for (widths[0..k], 0..) |*d, i| {
+                        d.* = @intCast(@min(self.draftMax(k), left - (k - i - 1)));
+                        left -= d.*;
+                    }
+                    try self.drafts(widths[0..k], at, sink);
+                }
+            }
+        }
+    }
+};
+
+/// Makes every pipeline a grouped DSpark tick takes, read off the plans' own probes with no forward run: the load's
+/// warm of those ticks, in place of forwards over hand-picked requests. Before the seal. False when the load's plans
+/// do not hold its grouped ticks (`groupPlanned`), which then run in the wide region and are warmed there.
+pub fn makeGroupPipelines(m: *Model, gpa: std.mem.Allocator) !bool {
+    const p = m.plans orelse m.recorded orelse return false;
+    if (!groupHeld(m, p)) return false;
+    if (!m.serves_rows) return true;
+    if (m.plans != null) try p.releaseAliasLease();
+    const was = core.dry_makes;
+    core.dry_makes = true;
+    defer core.dry_makes = was;
+    const made = core.pipelines;
+    const t0 = core.nowNs();
+    var ticks: GroupTicks = .{ .m = m, .gpa = gpa, .reach = p.reach, .joined = p.joined };
+    try ticks.covering(Make{});
+    log.info("[dsv41-plan] grouped DSpark warm: {d} pipelines from {d} dry executions in {d} ms\n", .{ core.pipelines - made, ticks.ran, (core.nowNs() - t0) / std.time.ns_per_ms });
+    return true;
 }
 
 pub fn runJoined(m: *Model, segs: []const dsv41_model.Seg, lazy_head: bool, out_views: []mlx.mlx_array) !void {

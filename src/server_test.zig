@@ -342,6 +342,7 @@ const SharedServer = struct {
         drainQuiet();
         test_rest.held = .{
             .holds = mlx.engine.holdCount(),
+            .warm_skipped = mlx.engine.warmSkippedLoads(),
             .quiesce = drainQuiet,
             .rest = sharedRest,
             .close = sharedClose,
@@ -424,7 +425,7 @@ const SharedServer = struct {
 
     fn sharedClose(w: *std.Io.Writer) bool {
         stop();
-        return mlx.engine.leftByTest(w, 0) catch true;
+        return mlx.engine.leftByTest(w, 0, 0) catch true;
     }
 };
 

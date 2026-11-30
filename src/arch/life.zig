@@ -40,8 +40,11 @@ pub fn deinit(a: Arch) void {
         inline else => |m, t| {
             const held = mlx.engine.isStream(m.s);
             const seal = m.warm_seal;
+            const light = m.warm_skipped;
+            m.warm_skipped = false;
             registry.Mod(t).deinit(m);
             @import("cooler.zig").warmAbandoned(seal);
+            if (light) mlx.engine.warmSkippedEnd();
             // The hold `init`'s load scope took is the model's to here (`arch_cooler.LoadScope.build`).
             if (held) @import("handle.zig").engineHoldEnd();
         },

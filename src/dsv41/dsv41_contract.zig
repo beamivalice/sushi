@@ -279,6 +279,16 @@ pub fn serverDir(dir: std.Io.Dir) !void {
     try dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = @embedFile("../fixtures/dsv41_tiny_tokenizer_config.json") });
 }
 
+/// Grouped DSpark ticks a planned load ran in the wide region, off its narrow plans (`dsv41_sched.groupForward`).
+pub fn groupWideTicks() usize {
+    return @import("dsv41_plan.zig").group_wide_ticks_for_test;
+}
+
+/// Grouped DSpark ticks a planned load ran on its narrow plans to the finish of their verify blocks.
+pub fn groupPlanTicks() usize {
+    return @import("dsv41_plan.zig").group_plan_ticks_for_test;
+}
+
 /// The fixture's prompt ids (allocated with `a`), read before any load.
 pub fn prompt(a: std.mem.Allocator, dir: []const u8) ![]u32 {
     var fx = try dsv41_model.loadFixture(dir, "fixture_noqat.safetensors");
