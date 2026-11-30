@@ -1152,6 +1152,7 @@ test "static bill: HotPrefixCache RAM entries are billed as parked and evicted o
 
     var cfg: ModelConfig = .{};
     var l: ledger.Ledger = .{};
+    defer l.letGo();
     const budget: u64 = 100 << 20;
     l.setBudget(budget);
     l.terms = .{ .per_token = 1 << 20, .fixed = 0 };
@@ -1228,7 +1229,7 @@ test "static bill: HotPrefixCache RAM entries are billed as parked and evicted o
     try testing.expect(lm.prefix_cache.?.entries.items[0].checkout != null);
 }
 
-test "static bill: admit returns must_wait (not too_big) when unreleasable .parked leaves a shortfall while another request runs" {
+test "static bill: the SSD tier's held points are the load's host line, never `.parked`, so a request that fits beside a running one is admitted with them in RAM" {
     const a = testing.allocator;
     const ledger = @import("ledger.zig");
     const static_bill = @import("static_bill.zig");
@@ -1241,9 +1242,11 @@ test "static bill: admit returns must_wait (not too_big) when unreleasable .park
 
     var cfg: ModelConfig = .{};
     var l: ledger.Ledger = .{};
-    l.setBudget(100 << 20);
+    defer l.letGo();
+    l.setBudget(125 << 20);
     l.terms = .{ .per_token = 1 << 20, .fixed = 0 };
     try l.reserve(.weights, 40 << 20, null);
+    try l.reserve(.host, 25 << 20, null);
     cfg.static_ledger = &l;
 
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1254,7 +1257,7 @@ test "static bill: admit returns must_wait (not too_big) when unreleasable .park
     var hc = pc.HotPrefixCache.initWithMem(a, 4, 0);
     var hc_owned = true;
     errdefer if (hc_owned) hc.deinit();
-    hc.disk = try kv_disk_cache.DiskTier.init(a, testing.io, base, "bill-wait-test", 128 << 20, 512);
+    hc.disk = try kv_disk_cache.DiskTier.init(a, testing.io, base, "bill-held-host-test", 128 << 20, 512);
     hc.disk.?.held_bytes = 25 << 20;
 
     hc_owned = false;
@@ -1284,20 +1287,27 @@ test "static bill: admit returns must_wait (not too_big) when unreleasable .park
         lm.prefix_cache = null;
     }
 
-    // Running request holds 10 MiB .state; 25 MiB .parked cannot be reclaimed yet.
-    // Waiting request needs 40 MiB: fits once running ends ((40 + 0) + 40 <= 100), so it must get must_wait, not too_big.
+    // 40 MiB `.weights` + 25 MiB `.host` (modeling `bills.heldPointsBill`, wired on live loads in
+    // `cooler_held_restore_test`) + 10 MiB running `.state` = 75 MiB of 125 MiB. The tier's 25 MiB of held points
+    // add nothing to `.parked`, so a 40 MiB request fits (115 <= 125; double-billing on `.parked` would reach 140).
     try l.reserve(.state, 10 << 20, null);
     static_bill.syncParked(&lm);
-    try testing.expectEqual(@as(u64, 25 << 20), l.of(.parked));
+    try testing.expectEqual(@as(u64, 25 << 20), l.of(.host));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
 
     var slot2 = scheduler_mod.Slot.initForTest(testing.io, a, &lm);
     var prompt40: [32]u32 = @splat(1);
     slot2.full_prompt = &prompt40;
     slot2.max_tokens = 8;
     _ = forward_refusal.take();
-    try testing.expectError(error.PrefillDoesNotFit, static_bill.admit(&slot2));
-    const why = forward_refusal.take() orelse return error.ExpectedRefusalText;
-    try testing.expect(std.mem.indexOf(u8, why.text(), "Retry once the running request ends") != null);
+    defer _ = forward_refusal.take();
+    try static_bill.admit(&slot2);
+    defer static_bill.requestEnded(&slot2);
+    try testing.expect(forward_refusal.take() == null);
+    try testing.expectEqual(@as(u64, 25 << 20), l.of(.host));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 50 << 20), l.of(.state));
+    try testing.expectEqual(@as(u64, 25 << 20), lm.prefix_cache.?.disk.?.held_bytes);
 }
 
 test "static bill: admitProtecting spares live-protected HotPrefixCache entry and returns must_wait" {
@@ -1312,6 +1322,7 @@ test "static bill: admitProtecting spares live-protected HotPrefixCache entry an
 
     var cfg: ModelConfig = .{};
     var l: ledger.Ledger = .{};
+    defer l.letGo();
     l.setBudget(100 << 20);
     l.terms = .{ .per_token = 1 << 20, .fixed = 0 };
     try l.reserve(.weights, 40 << 20, null);
