@@ -578,6 +578,10 @@ pub const Model = struct {
     seat_clock: u64 = 0,
     /// The launch mode of the trellis linears of the pass in flight (`arm` sets it).
     rows: exl3.project_rows.Mode = .{},
+    /// Optional override for `rowsOf(.rows).lm_head_nax` (null = `!self.dspark_exact`).
+    /// Callers may opt unseeded non-greedy joined ticks into `lm_head_nax = true` via `pushRowsLmHeadNax`
+    /// without breaking seeded/greedy bit-identity.
+    rows_lm_head_nax: ?bool = null,
     /// The next chunk's Engram rows, read while this one runs; the next pass takes them when its row ids are the same.
     engram_ahead: ?*engram.Prefetch = null,
     /// Persistent worker pool for Engram prefetch and multi-part shard preads.
@@ -722,7 +726,7 @@ pub const Model = struct {
             .prefill => .{},
             .step => .{ .exact = (self.dspark != null and self.dspark_exact) or self.serves_rows },
             .verify => .{ .exact = self.dspark_exact, .wide = true },
-            .rows => .{ .exact = true, .wide = true },
+            .rows => .{ .exact = true, .wide = true, .lm_head_nax = self.rows_lm_head_nax orelse !self.dspark_exact },
         };
     }
 
@@ -770,6 +774,22 @@ pub const Model = struct {
             self.m.defer_head = self.defer_head;
         }
     };
+
+    pub const RowsLmHeadNax = struct {
+        m: *Model,
+        prev: ?bool,
+
+        pub fn end(self: RowsLmHeadNax) void {
+            self.m.rows_lm_head_nax = self.prev;
+        }
+    };
+
+    /// Scoped override of `rowsOf(.rows).lm_head_nax` until `end()`.
+    pub fn pushRowsLmHeadNax(self: *Model, v: ?bool) RowsLmHeadNax {
+        const saved: RowsLmHeadNax = .{ .m = self, .prev = self.rows_lm_head_nax };
+        self.rows_lm_head_nax = v;
+        return saved;
+    }
 
     /// A scope over this model's allocator and stream, launching trellis linears in the mode of the pass in flight.
     pub fn scope(self: *const Model) Scope {
@@ -4359,14 +4379,19 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
     var segs: [16]Seg = undefined;
     var seqs: [16]u64 = undefined;
     for (2..most + 1) |n| {
-        for (segs[0..n], seqs[0..n], reqs[0..n]) |*sg, *seq, *r| {
-            sg.* = .{ .request = r, .ids = &ids };
-            seq.* = r.position() + 1;
+        for ([_]bool{ false, true }) |nax| {
+            if (nax and (n <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
+            for (segs[0..n], seqs[0..n], reqs[0..n]) |*sg, *seq, *r| {
+                sg.* = .{ .request = r, .ids = &ids };
+                seq.* = r.position() + 1;
+            }
+            const push = m.pushRowsLmHeadNax(if (nax) true else null);
+            defer push.end();
+            const armed = m.arm(.rows);
+            defer armed.end();
+            dsv41_borrow.enterWarmRowsMlx(seqs[0..n], &m.cfg);
+            try warmRun(try extendRows(m, segs[0..n]));
         }
-        const armed = m.arm(.rows);
-        defer armed.end();
-        dsv41_borrow.enterWarmRowsMlx(seqs[0..n], &m.cfg);
-        try warmRun(try extendRows(m, segs[0..n]));
     }
     // A load whose plans hold its grouped DSpark ticks makes their pipelines from the plans' own probes, with no
     // forward.
@@ -6922,6 +6947,9 @@ pub fn draftBatch(
     defer m.profile = saved_profile;
     const armed = m.arm(.rows);
     defer armed.end();
+    // Draft batch logits only feed argmax + confidences (verified by the target pass);
+    // at > 8 rows use 1x NAX on lm_head instead of 2x SIMD split + concat.
+    m.rows.lm_head_nax = true;
     transient_peak.begin();
     defer transient_peak.end(.draft, total_b, null);
 
@@ -7543,12 +7571,21 @@ test "dsv41 rows: a load that joins requests as rows steps one row on the exact 
     m.dspark = null;
     m.dspark_exact = true;
     m.serves_rows = false;
+    m.rows_lm_head_nax = null;
     try testing.expect(!m.rowsOf(.step).exact);
     m.serves_rows = true;
     try testing.expect(m.rowsOf(.step).exact);
     try testing.expect(m.rowsOf(.rows).exact and m.rowsOf(.rows).wide);
+    try testing.expect(!m.rowsOf(.rows).lm_head_nax and !m.rowsOf(.verify).lm_head_nax);
+    {
+        const push = m.pushRowsLmHeadNax(true);
+        defer push.end();
+        try testing.expect(m.rowsOf(.rows).lm_head_nax and !m.rowsOf(.verify).lm_head_nax);
+    }
+    try testing.expect(!m.rowsOf(.rows).lm_head_nax);
     m.dspark_exact = false;
     try testing.expect(m.rowsOf(.rows).exact and m.rowsOf(.step).exact);
+    try testing.expect(m.rowsOf(.rows).lm_head_nax and !m.rowsOf(.verify).lm_head_nax);
     try testing.expectEqual(@as(usize, @intCast(exl3.project_rows.rowsMax(.{ .exact = true, .wide = true }))), m.maxJoinedRows());
 }
 
