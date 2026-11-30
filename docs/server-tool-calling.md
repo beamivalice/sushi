@@ -45,8 +45,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
   `declinedCall` names a cut call by), a due keepalive is the call's opening, then an event that adds nothing to its
   arguments; the end adds them whole. Chat: `tool_calls` `{index, id, type, name, arguments: ""}`, then `arguments: ""`.
   Anthropic: the text block ends, the `tool_use` block opens, then `input_json_delta` with `partial_json: ""`.
-  Responses: `output_item.added` and `function_call_arguments.delta` with `""`, after the thought and text before the
-  call, which it sends first (it buffers them to the end otherwise). Rules:
+  Responses: shares the live tool gate (`ReplyStream` with `live_tool_gate = true`) with Chat and Anthropic, streaming
+  safe reasoning and prose live and flushing any buffered closed thought and pre-call preamble before
+  `output_item.added` (`fc_...`) and `function_call_arguments.delta` with `""`. Rules:
   - Only the first call, and only while no finished call stands before it: the end decides whether a finished call ships
     at all (a stop cut, a repetition loop, `parallel_tool_calls: false`), and a client cannot take one back. While the
     opened call is open its beats continue through the calls after it. Known gap: a short call followed by a long call
@@ -56,8 +57,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [server-http-apis](server-
     (`Progress.settle`, `at`). A bare JSON call names itself by its arguments, so it never opens early.
   - No thought stands in the way: reasoning that followed a call's opening would reach the client after it, and
     Anthropic's blocks and Responses' items are sequential. Chat and Anthropic send a call only when the text before it
-    holds no thought (a call inside a thought, or after one still unsent, beats with comments); Responses sends a closed
-    thought first, so its items stay in order (`OpenedCallMoved` fails the stream if the item's place ever moved).
+    holds no thought (a call inside a thought, or after one still unsent, beats with comments); Responses streams safe
+    pre-call items live and sends any buffered closed thought before opening `fc_...` on `.tool_beat(.open)`, so its
+    items stay in order (`OpenedCallMoved` fails the stream if the opened call's `output_index` ever moved).
   - **The one exception to valid-JSON arguments**: a call the generation leaves open after its opening stays as the
     client holds it, `arguments` empty (Anthropic: `input` empty, its block ended; Responses: the item never done), under
     a finish that is never `tool_calls` and names the cut (`tool_call_cut`), the owner's choice over closing it with a
