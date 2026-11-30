@@ -2754,3 +2754,382 @@ test "kv_disk_persist: appendCommitWith uses max(restored.rows, rows_base) as la
     try testing.expect(!tier.holdsPoint(id, 9500));
 }
 
+test "kv_disk_persist: multi-point commit flushes older spares instead of spilling incoming off-grid points" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 700, 8, 0.0, .float32);
+
+    var tok_a: [700]u32 = undefined;
+    var tok_b: [700]u32 = undefined;
+    var tok_c: [700]u32 = undefined;
+    for (0..700) |i| {
+        tok_a[i] = @intCast(1000 + i);
+        tok_b[i] = @intCast(5000 + i);
+        tok_c[i] = @intCast(9000 + i);
+    }
+
+    var srcs: [6][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+
+    // Measure one point's serialized size first, then test multi-conversation pressure at held_cap = 2 * one
+    // (two spares filling held_cap) and held_cap = 4 * one (two full [P, R] conversations filling held_cap).
+    var one: u64 = 0;
+    {
+        var probe = try DiskTier.init(testing.allocator, io, base, "fp-held-probe", 0, 128);
+        defer probe.deinit();
+        probe.ssd_first = true;
+        probe.hold_stride = 256;
+        probe.enableBackgroundWriter();
+        probe.armTestSpace(1 << 40, 2 << 40);
+        probe.held_cap_for_test = 1 << 30;
+        var cps = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 600, s)};
+        defer cps[0].deinit(testing.allocator);
+        _ = try probe.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_a,
+            .has_tools = false,
+            .ssm_checkpoints = &cps,
+        }, s, .{});
+        probe.drainWriter();
+        one = probe.held.items[0].bytes.len;
+        try testing.expect(one > 0);
+    }
+
+    // Case 1: held_cap = 4 * one (max_concurrent = 2), held_slack = one.
+    // Conv A [P_a, R_a] and Conv C [P_c, R_c] fill held_cap; Conv B commits [P_b, R_b] in one commit.
+    // Both P_b and R_b must stay held in RAM while older spares P_a and P_c flush to SSD.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-multi-4", 0, 128);
+        defer tier.deinit();
+        tier.ssd_first = true;
+        tier.hold_stride = 256;
+        tier.enableBackgroundWriter();
+        tier.armTestSpace(1 << 40, 2 << 40);
+        tier.held_cap_for_test = 4 * one;
+        tier.held_slack = one;
+
+        var cps_a = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 600, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 700, s),
+        };
+        defer for (&cps_a) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_a,
+            .has_tools = false,
+            .ssm_checkpoints = &cps_a,
+        }, s, .{});
+        const id_a = tier.last_store_id.?;
+
+        var cps_c = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 610, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 690, s),
+        };
+        defer for (&cps_c) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_c,
+            .has_tools = false,
+            .ssm_checkpoints = &cps_c,
+        }, s, .{});
+        const id_c = tier.last_store_id.?;
+        tier.drainWriter();
+        try testing.expectEqual(4 * one, tier.held_bytes);
+        try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+
+        var cps_b = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[4], 620, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[5], 680, s),
+        };
+        defer for (&cps_b) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_b,
+            .has_tools = false,
+            .ssm_checkpoints = &cps_b,
+        }, s, .{});
+        const id_b = tier.last_store_id.?;
+        tier.drainWriter();
+
+        try testing.expectEqual(@as(u64, 0), tier.writeErrors());
+        try testing.expect(tier.held_bytes <= 4 * one);
+        try testing.expect(tier.holdsPoint(id_b, 620));
+        try testing.expect(tier.holdsPoint(id_b, 680));
+        // Both incoming points of conv B stay held in RAM; older spares P_a and P_c flushed instead.
+        try testing.expect(tier.heldIndex(id_b, 620) != null);
+        try testing.expect(tier.heldIndex(id_b, 680) != null);
+        try testing.expect(tier.heldIndex(id_a, 600) == null);
+        try testing.expect(tier.heldIndex(id_c, 610) == null);
+        try testing.expect(tier.heldIndex(id_a, 700) != null);
+        try testing.expect(tier.heldIndex(id_c, 690) != null);
+        try testing.expect(tier.holdsPoint(id_a, 600));
+        try testing.expect(tier.holdsPoint(id_c, 610));
+    }
+
+    // Case 2: held_cap = 2 * one (max_concurrent = 1), held_slack = one.
+    // Two older conversations hold one spare each (below an on-grid top) filling held_cap = 2 * one;
+    // Conv B commits [P_b, R_b] in one commit and keeps both P_b and R_b held in RAM.
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-multi-2", 0, 128);
+        defer tier.deinit();
+        tier.ssd_first = true;
+        tier.hold_stride = 256;
+        tier.enableBackgroundWriter();
+        tier.armTestSpace(1 << 40, 2 << 40);
+        tier.held_cap_for_test = 2 * one;
+        tier.held_slack = one;
+
+        var cps_a = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 400, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 512, s), // on-grid top -> 400 is spare
+        };
+        defer for (&cps_a) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_a,
+            .has_tools = false,
+            .ssm_checkpoints = &cps_a,
+        }, s, .{});
+        const id_a = tier.last_store_id.?;
+
+        var cps_c = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 420, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 512, s), // on-grid top -> 420 is spare
+        };
+        defer for (&cps_c) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_c,
+            .has_tools = false,
+            .ssm_checkpoints = &cps_c,
+        }, s, .{});
+        const id_c = tier.last_store_id.?;
+        tier.drainWriter();
+        try testing.expectEqual(2 * one, tier.held_bytes);
+
+        var cps_b = [_]trunk.SSMCheckpoint{
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[4], 620, s),
+            try trunk.captureSsmCheckpoint(testing.allocator, &srcs[5], 680, s),
+        };
+        defer for (&cps_b) |*cp| cp.deinit(testing.allocator);
+        _ = try tier.appendCommitWith(.{
+            .kv_entries = cache.entries,
+            .step = 700,
+            .config = cache.config,
+            .tokens = &tok_b,
+            .has_tools = false,
+            .ssm_checkpoints = &cps_b,
+        }, s, .{});
+        const id_b = tier.last_store_id.?;
+        tier.drainWriter();
+
+        try testing.expectEqual(@as(u64, 0), tier.writeErrors());
+        try testing.expect(tier.held_bytes <= 2 * one);
+        try testing.expect(tier.holdsPoint(id_b, 620));
+        try testing.expect(tier.holdsPoint(id_b, 680));
+        try testing.expect(tier.heldIndex(id_b, 620) != null);
+        try testing.expect(tier.heldIndex(id_b, 680) != null);
+        try testing.expect(tier.heldIndex(id_a, 400) == null);
+        try testing.expect(tier.heldIndex(id_c, 420) == null);
+        try testing.expect(tier.holdsPoint(id_a, 400));
+        try testing.expect(tier.holdsPoint(id_c, 420));
+    }
+}
+
+test "kv_disk_persist: extending commit with [P2, T2, R2] at held_cap prunes superseded points with zero SSD spill" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 1000, 8, 0.0, .float32);
+
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(2000 + i);
+
+    var srcs: [5][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-extend-3pt", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.hold_stride = 256;
+    tier.enableBackgroundWriter();
+    tier.armTestSpace(1 << 40, 2 << 40);
+    tier.held_cap_for_test = 1 << 30;
+
+    // Turn 1: seed conv A with [P1=600, R1=700] held in RAM, then lock held_cap = 2 * one, held_slack = one.
+    var cps1 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 600, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 700, s),
+    };
+    defer for (&cps1) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 700,
+        .config = cache.config,
+        .tokens = toks[0..700],
+        .has_tools = false,
+        .ssm_checkpoints = &cps1,
+    }, s, .{});
+    tier.drainWriter();
+    const id = tier.entries.items[0].id;
+    try testing.expectEqual(@as(usize, 2), tier.held.items.len);
+    const one = tier.held.items[0].bytes.len;
+    tier.held_cap_for_test = 2 * one;
+    tier.held_slack = one;
+    try testing.expectEqual(2 * one, tier.held_bytes);
+    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+
+    // Turn 2: extend conv A with 3 off-grid points [P2=800, T2=850, R2=900] (stride 256: 768 is grid, 800/850/900 off-grid).
+    // P1 and R1 are superseded by [T2, R2], and P2 is strictly below held spare T2 < R2: zero SSD spill!
+    var cps2 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 800, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 850, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[4], 900, s),
+    };
+    defer for (&cps2) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 900,
+        .config = cache.config,
+        .tokens = toks[0..900],
+        .has_tools = false,
+        .ssm_checkpoints = &cps2,
+    }, s, .{});
+    tier.drainWriter();
+
+    try testing.expectEqual(@as(u64, 0), tier.writeErrors());
+    try testing.expectEqual(@as(u64, 0), tier.point_bytes_written);
+    try testing.expectEqual(2 * one, tier.held_bytes);
+    try testing.expect(tier.heldIndex(id, 900) != null);
+    try testing.expect(tier.heldIndex(id, 850) != null);
+    try testing.expect(tier.heldIndex(id, 800) == null);
+    try testing.expect(!tier.holdsPoint(id, 800));
+    try testing.expect(!tier.holdsPoint(id, 700));
+    try testing.expect(!tier.holdsPoint(id, 600));
+}
+
+test "kv_disk_persist: pruneExtendedHeld, holdPointForCommit, and fitHeld spare a restoring held point" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 2);
+    defer cache.deinit();
+    try fillCache(&cache, s, 2, 1000, 8, 0.0, .float32);
+
+    var tok_a: [1000]u32 = undefined;
+    for (&tok_a, 0..) |*t, i| t.* = @intCast(3000 + i);
+    var tok_b: [700]u32 = undefined;
+    for (&tok_b, 0..) |*t, i| t.* = @intCast(5000 + i);
+
+    var srcs: [6][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 7.0 + 10.0 * @as(f64, @floatFromInt(i)), 17.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-restoring-guard", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.hold_stride = 256;
+    tier.enableBackgroundWriter();
+    tier.armTestSpace(1 << 40, 2 << 40);
+    tier.held_cap_for_test = 1 << 30;
+
+    // Seed conv A with [600, 700] held in RAM; 600 is marked spare and protected by `tier.restoring`.
+    var cps_a1 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 600, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 700, s),
+    };
+    defer for (&cps_a1) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 700,
+        .config = cache.config,
+        .tokens = tok_a[0..700],
+        .has_tools = false,
+        .ssm_checkpoints = &cps_a1,
+    }, s, .{});
+    tier.drainWriter();
+    const id_a = tier.entries.items[0].id;
+    const one = tier.held.items[0].bytes.len;
+    tier.held_cap_for_test = 2 * one;
+    tier.held_slack = one;
+    tier.restoring = .{ .id = id_a, .pos = 600 };
+    defer tier.restoring = null;
+
+    // Case 1: Extending conv A with [800, 900] must NOT drop or flush restoring point (id_a, 600).
+    var cps_a2 = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 800, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 900, s),
+    };
+    defer for (&cps_a2) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 900,
+        .config = cache.config,
+        .tokens = tok_a[0..900],
+        .has_tools = false,
+        .ssm_checkpoints = &cps_a2,
+    }, s, .{});
+    tier.drainWriter();
+    try testing.expect(tier.heldIndex(id_a, 600) != null);
+    try testing.expect(tier.holdsPoint(id_a, 600));
+    try testing.expect(tier.heldIndex(id_a, 900) != null);
+    try testing.expect(tier.held_bytes <= 2 * one);
+
+    // Case 2: Unrelated conv B commits [620, 680] at held_cap = 2 * one:
+    // pickHeldFlushVictim / holdPointForCommit / fitHeld must spare restoring (id_a, 600) and flush unprotected points instead.
+    var cps_b = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[4], 620, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[5], 680, s),
+    };
+    defer for (&cps_b) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 700,
+        .config = cache.config,
+        .tokens = &tok_b,
+        .has_tools = false,
+        .ssm_checkpoints = &cps_b,
+    }, s, .{});
+    const id_b = tier.last_store_id.?;
+    tier.drainWriter();
+
+    try testing.expect(tier.heldIndex(id_a, 600) != null);
+    try testing.expect(tier.holdsPoint(id_a, 600));
+    try testing.expect(tier.heldIndex(id_a, 900) == null);
+    try testing.expect(tier.holdsPoint(id_a, 900));
+    try testing.expect(tier.heldIndex(id_b, 680) != null);
+    try testing.expect(tier.holdsPoint(id_b, 620));
+    try testing.expect(tier.held_bytes <= 2 * one);
+}
+

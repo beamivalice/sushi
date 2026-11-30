@@ -851,3 +851,177 @@ test "dsv41 parkState syncs before trimming so an in-flight async buffer is evic
     try testing.expect(!mlx.errorPending());
     try testing.expectEqual(@as(u64, 0), mlx.engine.poolFree());
 }
+
+test "dsv41 restoreEnd single-row: cold miss and unshrinkable cold fallback clear live record and points (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const xfm = arch_handle.trunk(ld.h);
+    const m = xfm.arch_state.dsv41.model.?;
+    const serves_was = m.serves_rows;
+    m.serves_rows = false;
+    defer {
+        dsv41_model.resetState(m);
+        m.serves_rows = serves_was;
+    }
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const scheduler = contract.Served.scheduler;
+    const prefix_arch = @import("../arch/prefix.zig");
+
+    const prompt_a = try a.alloc(u32, 620);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    const prompt_miss = try a.alloc(u32, 24);
+    defer a.free(prompt_miss);
+    for (prompt_miss, 0..) |*t, i| t.* = (prompt_a[i] + 5) % @as(u32, @intCast(m.cfg.vocab));
+    const prompt_b = try a.alloc(u32, 595);
+    defer a.free(prompt_b);
+    @memcpy(prompt_b[0..592], prompt_a[0..592]);
+    for (prompt_b[592..], 592..) |*t, i| t.* = (prompt_a[i] + 1) % @as(u32, @intCast(m.cfg.vocab));
+
+    // Part 1: single-row cold miss (`slot.cache.step == 0`) must clear `recs[0]` and its points.
+    _ = try sv.requestToCleanup(prompt_a, 8, false);
+    try testing.expect(prefix_arch.liveRecord(&hc.arch, 0).?.ready);
+    try testing.expect(hc.arch.dsv41.recs[0].points.items.len > 0);
+    {
+        const slot_m = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_miss, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sv.sch.pending.orderedRemove(0);
+        defer {
+            sv.sch.complete(slot_m);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try static_bill.admit(slot_m);
+        const target = arch_sched.restoreTarget(slot_m, xfm) orelse return error.TestUnexpectedResult;
+        const res = try hc.lookupImpl(&slot_m.cache, &slot_m.moe_seq_offset, target.rec, xfm.s, slot_m.full_prompt, slot_m.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_m), false, &.{}, .whole);
+        try testing.expectEqual(@as(usize, 0), res.matched);
+        try testing.expectEqual(@as(usize, 0), slot_m.cache.step);
+        arch_sched.restoreEnd(slot_m, xfm);
+        try testing.expect(!prefix_arch.liveRecord(&hc.arch, 0).?.ready);
+        try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].points.items.len);
+    }
+
+    // Part 2: single-row unshrinkable cold fallback must clear `recs[0]` and its points right after `restoreEnd`.
+    _ = try sv.requestToCleanup(prompt_a, 8, false);
+    try testing.expect(prefix_arch.liveRecord(&hc.arch, 0).?.ready);
+    try testing.expect(hc.arch.dsv41.recs[0].points.items.len > 0);
+    {
+        const slot_c = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_b, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4 });
+        _ = sv.sch.pending.orderedRemove(0);
+        defer {
+            sv.sch.complete(slot_c);
+            scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+            sv.sch.cleanup_queue.clearRetainingCapacity();
+        }
+        try static_bill.admit(slot_c);
+        const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+        try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
+
+        mlx.fault.arm(1);
+        arch_sched.restoreEnd(slot_c, xfm);
+        const fired_end = mlx.fault.didFire();
+        mlx.fault.disarm();
+        try testing.expect(fired_end);
+        try testing.expect(!mlx.errorPending());
+        try testing.expectEqual(@as(usize, 0), slot_c.cache.step);
+        try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
+        try testing.expect(!prefix_arch.liveRecord(&hc.arch, 0).?.ready);
+        try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].points.items.len);
+    }
+}
+
+test "dsv41 restoreEnd single-row: held > bill fallback reads dec_state even when slot.request is non-null (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
+    const raw = std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest;
+    const dir = std.mem.span(raw);
+    const a = testing.allocator;
+    const ids = try dsv41_contract.prompt(a, dir);
+    defer a.free(ids);
+
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const xfm = arch_handle.trunk(ld.h);
+    const m = xfm.arch_state.dsv41.model.?;
+    const serves_was = m.serves_rows;
+    m.serves_rows = false;
+    defer {
+        dsv41_model.resetState(m);
+        m.serves_rows = serves_was;
+    }
+
+    var sv: contract.Served = undefined;
+    try sv.init(&ld, dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const scheduler = contract.Served.scheduler;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const dsv41_store = @import("dsv41_store.zig");
+
+    const prompt_a = try a.alloc(u32, 620);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    const prompt_b = try a.alloc(u32, 595);
+    defer a.free(prompt_b);
+    @memcpy(prompt_b[0..592], prompt_a[0..592]);
+    for (prompt_b[592..], 592..) |*t, i| t.* = (prompt_a[i] + 1) % @as(u32, @intCast(m.cfg.vocab));
+
+    _ = try sv.requestToCleanup(prompt_a, 8, false);
+    try testing.expect(m.dec_state != null);
+    try testing.expect(m.bound == null);
+    try testing.expect(prefix_arch.liveRecord(&hc.arch, 0).?.ready);
+
+    // Scheduled single-row slot keeps a non-null empty `slot.request` while live state lives in `m.dec_state`.
+    // Larger max_tokens ensures `storesExceed` is false (needs grow, not shrink), so ONLY `held > bill` triggers fallback.
+    const slot_c = try sv.sch.submit(.{ .model = sv.entry, .prompt_ids = prompt_b, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 4096 });
+    _ = sv.sch.pending.orderedRemove(0);
+    defer {
+        sv.sch.complete(slot_c);
+        scheduler.drainSlots(&sv.sch, sv.sch.cleanup_queue.items);
+        sv.sch.cleanup_queue.clearRetainingCapacity();
+    }
+    try testing.expect(slot_c.request != null);
+    try static_bill.admit(slot_c);
+    mlx.fault.arm(1);
+    const target = arch_sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
+    const fired_target = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expect(fired_target);
+    try testing.expect(!mlx.errorPending());
+    const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+    try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
+
+    const held_before = dsv41_store.heldBytes(&m.dec_state.?);
+    try testing.expect(held_before > 1);
+    try testing.expect(!dsv41_model.storesExceed(m, prompt_b.len + 4096));
+
+    const orig_reach = slot_c.ledger.?.reach;
+    slot_c.ledger.?.reach = held_before - 1;
+    defer slot_c.ledger.?.reach = orig_reach;
+
+    mlx.fault.arm(1);
+    arch_sched.restoreEnd(slot_c, xfm);
+    const fired_end = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expect(fired_end);
+    try testing.expect(!mlx.errorPending());
+    try testing.expectEqual(@as(usize, 0), slot_c.cache.step);
+    try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
+    try testing.expect(m.dec_state == null);
+    try testing.expect(!prefix_arch.liveRecord(&hc.arch, 0).?.ready);
+    try testing.expectEqual(@as(usize, 0), hc.arch.dsv41.recs[0].points.items.len);
+}

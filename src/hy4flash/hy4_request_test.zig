@@ -1993,3 +1993,202 @@ test "hy4 storesExceed ignores empty trimmed pooled store with cap == 0 when rea
     }
     try testing.expect(!m.storesExceed(g - 1));
 }
+
+test "hy4 restoreEnd single-row: cold miss and unshrinkable cold fallback clear live record and points (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const serves_was = m.serves_requests;
+    m.serves_requests = false;
+    defer {
+        m.reset();
+        m.serves_requests = serves_was;
+    }
+
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const prefix_arch = @import("../arch/prefix.zig");
+    const detach = struct {
+        fn run(slot: *scheduler.Slot) void {
+            if (slot.request) |*r| r.deinit();
+            slot.request = null;
+            slot.ctx.arch_ctx.hy4flash.request = null;
+        }
+    }.run;
+
+    const prompt_a = try a.alloc(u32, 600);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    var prompt_miss: [24]u32 = undefined;
+    for (&prompt_miss, 0..) |*t, i| t.* = (prompt_a[i] + 5) % @as(u32, @intCast(m.config.vocab));
+    var prompt_b: std.ArrayList(u32) = .empty;
+    defer prompt_b.deinit(a);
+    try prompt_b.appendSlice(a, prompt_a);
+    try prompt_b.append(a, ids[6]);
+
+    // Part 1: single-row cold miss (`slot.cache.step == 0`) with live record still populated must clear `recs[0]` and its points.
+    {
+        const slot_seed = try submitPending(&sv, prompt_a, 8, false);
+        detach(slot_seed);
+        defer endSlot(&sv, slot_seed);
+        try scheduler.runPrefill(&sv.sch, slot_seed);
+        const gen = &slot_seed.legacy_gen.?;
+        const tot = try a.alloc(u32, prompt_a.len + gen.generated_ids.items.len);
+        defer a.free(tot);
+        @memcpy(tot[0..prompt_a.len], prompt_a);
+        @memcpy(tot[prompt_a.len..], gen.generated_ids.items);
+        sched.publishLive(&sv.sch, slot_seed, hc, tot);
+    }
+    try testing.expectEqual(true, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
+    try testing.expect(hc.arch.hy4flash.recs[0].points.items.len > 0);
+    {
+        const slot_m = try submitPending(&sv, &prompt_miss, 4, false);
+        detach(slot_m);
+        defer endSlot(&sv, slot_m);
+        try static_bill.admit(slot_m);
+        try testing.expect(sched.restoreTarget(slot_m, xfm) != null);
+        try testing.expectEqual(@as(usize, 0), slot_m.cache.step);
+        sched.restoreEnd(slot_m, xfm);
+        try testing.expectEqual(false, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
+        var ri: usize = 0;
+        while (prefix_arch.liveRecord(&hc.arch, ri)) |rec| : (ri += 1) try testing.expectEqual(false, rec.ready);
+        try testing.expectEqual(@as(usize, 0), hc.arch.hy4flash.recs[0].points.items.len);
+    }
+
+    // Part 2: single-row unshrinkable cold fallback must clear `recs[0]` and its points right after `restoreEnd`.
+    {
+        const slot_a = try submitPending(&sv, prompt_a, 32768, false);
+        detach(slot_a);
+        defer endSlot(&sv, slot_a);
+        try scheduler.runPrefill(&sv.sch, slot_a);
+        const gen = &slot_a.legacy_gen.?;
+        const tot = try a.alloc(u32, prompt_a.len + gen.generated_ids.items.len);
+        defer a.free(tot);
+        @memcpy(tot[0..prompt_a.len], prompt_a);
+        @memcpy(tot[prompt_a.len..], gen.generated_ids.items);
+        sched.publishLive(&sv.sch, slot_a, hc, tot);
+    }
+    try testing.expectEqual(true, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
+    try testing.expect(hc.arch.hy4flash.recs[0].points.items.len > 0);
+    {
+        const slot_c = try submitPending(&sv, prompt_b.items, 4, false);
+        detach(slot_c);
+        defer endSlot(&sv, slot_c);
+        try static_bill.admit(slot_c);
+        mlx.fault.arm(1);
+        const target = sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
+        const fired_target = mlx.fault.didFire();
+        mlx.fault.disarm();
+        try testing.expectEqual(true, fired_target);
+        try testing.expectEqual(false, mlx.errorPending());
+        const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+        try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
+
+        mlx.fault.arm(1);
+        sched.restoreEnd(slot_c, xfm);
+        const fired_end = mlx.fault.didFire();
+        mlx.fault.disarm();
+        try testing.expectEqual(true, fired_end);
+        try testing.expectEqual(false, mlx.errorPending());
+        try testing.expectEqual(@as(usize, 0), slot_c.cache.step);
+        try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
+        try testing.expectEqual(false, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
+        var ri: usize = 0;
+        while (prefix_arch.liveRecord(&hc.arch, ri)) |rec| : (ri += 1) try testing.expectEqual(false, rec.ready);
+        try testing.expectEqual(@as(usize, 0), hc.arch.hy4flash.recs[0].points.items.len);
+    }
+}
+
+test "hy4 restoreEnd single-row: held > bill fallback reads m.own even when slot.request is non-null (HY4_BF16_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.bf16_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const serves_was = m.serves_requests;
+    m.serves_requests = false;
+    defer {
+        m.reset();
+        m.serves_requests = serves_was;
+    }
+
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    const hc = &sv.entry.prefix_cache.?;
+    const detach = struct {
+        fn run(slot: *scheduler.Slot) void {
+            if (slot.request) |*r| r.deinit();
+            slot.request = null;
+            slot.ctx.arch_ctx.hy4flash.request = null;
+        }
+    }.run;
+
+    const prompt_a = try a.alloc(u32, 600);
+    defer a.free(prompt_a);
+    for (prompt_a, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+    var prompt_b: std.ArrayList(u32) = .empty;
+    defer prompt_b.deinit(a);
+    try prompt_b.appendSlice(a, prompt_a);
+    try prompt_b.append(a, ids[6]);
+
+    // Seed single-row state on `m.own` and live record `recs[0]`.
+    {
+        const slot_a = try submitPending(&sv, prompt_a, 8, false);
+        detach(slot_a);
+        defer endSlot(&sv, slot_a);
+        try scheduler.runPrefill(&sv.sch, slot_a);
+        const gen = &slot_a.legacy_gen.?;
+        const tot = try a.alloc(u32, prompt_a.len + gen.generated_ids.items.len);
+        defer a.free(tot);
+        @memcpy(tot[0..prompt_a.len], prompt_a);
+        @memcpy(tot[prompt_a.len..], gen.generated_ids.items);
+        sched.publishLive(&sv.sch, slot_a, hc, tot);
+    }
+    try testing.expect(m.bound == null);
+    try testing.expect(m.own.pos > 0);
+    try testing.expectEqual(true, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
+
+    // Scheduled single-row slot keeps a non-null empty `slot.request` while live state lives in `m.own`.
+    // Larger max_tokens ensures `storesExceed` is false (needs grow, not shrink), so ONLY `held > bill` triggers fallback.
+    const slot_c = try submitPending(&sv, prompt_b.items, 4096, false);
+    defer endSlot(&sv, slot_c);
+    try testing.expect(slot_c.request != null);
+    try static_bill.admit(slot_c);
+    mlx.fault.arm(1);
+    const target = sched.restoreTarget(slot_c, xfm) orelse return error.TestUnexpectedResult;
+    const fired_target = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expectEqual(true, fired_target);
+    try testing.expectEqual(false, mlx.errorPending());
+    const res = try hc.lookupImpl(&slot_c.cache, &slot_c.moe_seq_offset, target.rec, xfm.s, slot_c.full_prompt, slot_c.has_tools, 0, null, &.{}, null, null, @intFromPtr(slot_c), false, &.{}, .whole);
+    try testing.expect(res.matched > 0 and slot_c.cache.step == res.matched);
+
+    const held_before = hy4_prefix.requestHeldBytes(&m.own);
+    try testing.expect(held_before > 1);
+    try testing.expect(!m.storesExceed(prompt_b.items.len + 4096));
+
+    const orig_reach = slot_c.ledger.?.reach;
+    slot_c.ledger.?.reach = held_before - 1;
+    defer slot_c.ledger.?.reach = orig_reach;
+
+    mlx.fault.arm(1);
+    sched.restoreEnd(slot_c, xfm);
+    const fired_end = mlx.fault.didFire();
+    mlx.fault.disarm();
+    try testing.expectEqual(true, fired_end);
+    try testing.expectEqual(false, mlx.errorPending());
+    try testing.expectEqual(@as(usize, 0), slot_c.cache.step);
+    try testing.expectEqual(@as(usize, 0), slot_c.moe_seq_offset);
+    try testing.expectEqual(@as(usize, 0), m.own.pos);
+    try testing.expectEqual(false, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
+    try testing.expectEqual(@as(usize, 0), hc.arch.hy4flash.recs[0].points.items.len);
+}

@@ -522,13 +522,27 @@ pub fn diskBytes(self: *const DiskTier) u64 {
     return self.fs.heldBytes();
 }
 
+/// Logical bytes billed in `total_bytes` for restore points currently held in RAM (0 bytes on SSD).
+fn heldListedBytes(self: *const DiskTier) u64 {
+    if (self.held.items.len == 0) return 0;
+    var n: u64 = 0;
+    for (self.entries.items) |*e| {
+        for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
+            if (self.heldIndex(e.id, pos) != null) n +|= cb;
+        }
+    }
+    return n;
+}
+
 /// What the byte cap is measured against, the one reading every budget decision takes (`gcToBudget`,
 /// `enforceBudget`, `refreshDiskBudget`): the bytes the tier's live files hold on the volume plus those the writer
-/// has staged or in flight, capped by `total_bytes` (which bounds any brief overlap while an in-flight write lands
-/// before `inflight_bytes` clears). A deleted file's unpunched pages are excluded so evictions immediately see room.
+/// has staged or in flight, capped by logical on-disk bytes (`total_bytes` minus RAM-held points, which bounds any
+/// brief overlap while an in-flight write lands before `inflight_bytes` clears). A deleted file's unpunched pages
+/// are excluded so evictions immediately see room.
 pub fn budgetBytes(self: *const DiskTier) u64 {
     const on_volume = self.fs.liveBytes();
-    return @min(self.total_bytes, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
+    const logical_disk = self.total_bytes -| heldListedBytes(self);
+    return @min(logical_disk, on_volume +| if (self.writer) |w| w.pendingBytes() else 0);
 }
 
 /// The record a tier over its cap by `need` bytes gives up: never the most recently used, which a commit in flight
@@ -639,10 +653,11 @@ fn keepGrownForCut(e: *const IndexEntry, p: u32) usize {
     return @min(top / e.grown_span, e.grown.len);
 }
 
-/// What `e` bills after a cut to `p`: the files it keeps at the sizes it billed them, its spec state and
-/// its token tail gone. When `e` is the sole resident and `total_bytes > e.bytes` (inherited files whose
-/// donor was evicted still live in `total_bytes`), compute against `total_bytes` dropping all files past `p`
-/// so `entryCutTarget` matches what `cutEntryTo` actually leaves in `total_bytes`.
+/// What `e` bills on disk after a cut to `p`: the on-disk files it keeps at the sizes it billed them (excluding
+/// RAM-held points, which occupy 0 bytes on SSD), its spec state and its token tail gone. When `e` is the sole
+/// resident and `total_bytes > e.bytes` (inherited files whose donor was evicted still live in `total_bytes`),
+/// compute against `total_bytes` dropping all files past `p` so `entryCutTarget` matches what `cutEntryTo`
+/// actually leaves on disk (`budgetBytes`).
 pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
     const sole_with_inherited = self.entries.items.len == 1 and self.total_bytes > e.bytes;
     var b: u64 = if (sole_with_inherited) self.total_bytes else e.bytes;
@@ -651,7 +666,7 @@ pub fn cutBytes(self: *const DiskTier, e: *const IndexEntry, p: u32) u64 {
         if (sole_with_inherited or i >= e.inherited_chunks) b -|= cb;
     }
     for (e.ssm_positions, e.ssm_bytes) |pos, cb| {
-        if (pos > p) b -|= cb;
+        if (pos > p or self.heldIndex(e.id, pos) != null) b -|= cb;
     }
     for (e.rings) |r| {
         if (r.pos > p) b -|= r.bytes;

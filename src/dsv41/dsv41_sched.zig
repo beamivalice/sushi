@@ -1049,7 +1049,7 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
     defer mlx.dropLatchedErrorUnless(had);
     var dropped = false;
     if (slot.cache.step == 0) {
-        if (dsv.serves_rows) if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+        if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
         dsv41_model.resetState(dsv);
         dropped = true;
     } else if (dsv.onEngine()) {
@@ -1058,14 +1058,12 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
         reserveSlot(dsv, slot, xfm) catch |e| {
             log.warn("[dsv41-prefix] the request's state keeps the reserve its seat parked ({t}): its first forward cuts it req={d}\n", .{ e, slot.request_id });
             const bill = if (slot.ledger) |lg| lg.state() else 0;
-            const held = if (slotRequest(slot)) |r|
-                if (r.state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0
-            else if (!dsv.serves_rows)
-                if (dsv.dec_state) |*st| @import("dsv41_store.zig").heldBytes(st) else 0
+            const held = if (dsv41_model.currentState(dsv) catch null) |st|
+                @import("dsv41_store.zig").heldBytes(st)
             else
                 0;
             if ((bill > 0 and held > bill) or dsv41_model.storesExceed(dsv, slotEnd(slot, xfm))) {
-                if (dsv.serves_rows) if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
+                if (slot.model.prefix_cache) |*hc| if (dsv41_prefix.liveFor(hc, dsv)) |live| live.clear(hc.allocator);
                 dsv41_model.resetState(dsv);
                 slot.cache.step = 0;
                 slot.moe_seq_offset = 0;
