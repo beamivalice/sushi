@@ -142,7 +142,8 @@ Every test has exactly one of these purposes. A test that fits none is not writt
   head-of-line blocking on Zig's LIFO `memory_blocked_steps` stack. Without `--maxrss` the budget is the machine's RAM
   (`hw.memsize`); a box under the largest bound refuses the build by name.
 - **The Sushi Cooler contract** (`src/cooler_contract_test.zig`, its runner and helpers, and its cells in one file per
-  family, `cooler_<family>_test.zig`, each a run step of `test-cooler`; tests `cooler contract:`) runs on the tiny fixtures of
+  family, `cooler_<family>_test.zig`, split across `test-cooler` and `test-cooler-requests` for parallel LLVM codegen
+  while `-Dtest-step=test-cooler` selects both; tests `cooler contract:`) runs on the tiny fixtures of
   every arch that declares `cooler_contract`: the side, every weight in an owned region, a request and the model's
   teardown asking MLX nothing, an exact speculative request saying its greedy tokens, fault sweeps over the load and a
   request, nothing compiled after it, and a load of more than one row (`coolerRows`) giving each row its solo request's

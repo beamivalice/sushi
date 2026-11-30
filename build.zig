@@ -205,7 +205,7 @@ pub fn build(b: *std.Build) void {
     if (host_filters.len > 0) {
         const host_tests = b.addTest(.{ .name = "test-host", .root_module = host_mod, .filters = host_filters, .test_runner = testRunner(b), .max_rss = 5 * gib });
         test_build.dependOn(&b.addInstallArtifact(host_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        if (runs.add(host_tests, host_tests.name, &.{}, false, 1, false, .{ null, null, null })) |run_host_tests| {
+        if (runs.add(host_tests, host_tests.name, &.{}, false, host_run_gib, false, .{ null, null, null })) |run_host_tests| {
             test_host_step.dependOn(&run_host_tests.step);
             test_step.dependOn(&run_host_tests.step);
             if (test_filter == null) {
@@ -649,7 +649,7 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-kernels-core", .rest = true, .run_gib = 6, .weight = 69 },
             .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route"}, .tests = &kernels_affine_f16_tests, .run_gib = 4, .weight = 42 },
             .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4, .weight = 42 },
-            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 40 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 38 },
         },
     },
     .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .files = &.{
@@ -779,6 +779,8 @@ const long_pole_min_weight: u16 = 40;
 const cut_run_gib: u64 = 12;
 /// An alone step outside a cut domain: one test, its measured peak 1 GB.
 const alone_run_gib: u64 = 2;
+/// `test-host` run RSS (ungated so `zig build test-host` never pulls in `lint_step`).
+const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
@@ -1506,6 +1508,8 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
         } else {
             var rest_count: usize = 0;
             for (area.steps) |s| {
+                if (s.tests.len > 0 or s.exclude_tests.len > 0 or s.again)
+                    std.debug.panic("{s}'s step {s}: exl3 run steps support file-level splitting only (tests/exclude_tests/again are unsupported)", .{ bin_name, s.name });
                 if (s.rest) rest_count += 1;
                 for (s.files) |sf| if (exl3Bin(sf) != i)
                     std.debug.panic("{s}'s step {s} names {s}, a file of another exl3 binary", .{ bin_name, s.name, sf });
@@ -2181,7 +2185,8 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
 }
 
 test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {
-    var wave1_gib: u64 = 0;
+    // `test-host` is ungated so `zig build test-host` never triggers `lint_step`; count its RSS in wave 1.
+    var wave1_gib: u64 = host_run_gib;
     var wave1_count: usize = 0;
     for (test_domains) |d| {
         if (d.steps.len == 0) {
