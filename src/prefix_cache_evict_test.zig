@@ -1552,11 +1552,11 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
         try testing.expect(e.snapshot.entries[0].keys.array.ctx == null);
         try testing.expect(e.snapshot.entries[0].values.array.ctx == null);
 
-        slot.evalState();
+        try slot.evalState();
         buf_bytes = testKeyBufferBytes(&slot, 0);
         const before = testLiveBytes(s);
         try testWriteCacheLayer(&slot, s, 0, 600, 8);
-        slot.evalState();
+        try slot.evalState();
         moved_delta = testLiveBytes(s) -| before;
         try testReadKeyRows(&slot, 0, 596, &moved_bytes);
     }
@@ -1579,12 +1579,12 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
         try testing.expect(e.checkout == null);
         try testing.expect(e.snapshot.entries[0].keys.array.ctx != null);
 
-        slot.evalState();
+        try slot.evalState();
         try testing.expectEqual(buf_bytes, testKeyBufferBytes(&slot, 0));
         slot.reserve(reserve / 4);
         const before = testLiveBytes(s);
         try testWriteCacheLayer(&slot, s, 0, 600, 8);
-        slot.evalState();
+        try slot.evalState();
         copied_delta = testLiveBytes(s) -| before;
         try testReadKeyRows(&slot, 0, 596, &copied_bytes);
     }
@@ -1597,7 +1597,7 @@ test "restore by move: a full-prefix hit checks the entry out and the append don
 }
 
 fn testReadKeyRows(cache: *KVCache, layer: usize, row: usize, out: []f32) !void {
-    cache.evalState();
+    try cache.evalState();
     const p = mlx.mlx_array_data_float32(cache.entries[layer].keys.array) orelse return error.NotEvaluated;
     for (out, 0..) |*v, i| v.* = p[row * 8 + i];
 }

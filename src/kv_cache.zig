@@ -1652,14 +1652,14 @@ pub const KVCache = struct {
 
     /// Evaluate all KV cache entries to materialize them on GPU.
     /// Called after prefill to ensure the cache is in optimal memory layout for decode.
-    pub fn evalState(self: *KVCache) void {
+    pub fn evalState(self: *KVCache) !void {
         // Collect all initialized entries into a vector and batch-eval them.
         // This matches mlx_lm's `mx.eval([c.state for c in cache])` pattern.
         const vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(vec);
         self.appendEvalArrays(vec);
         if (mlx.mlx_vector_array_size(vec) > 0) {
-            _ = mlx.mlx_eval(vec);
+            try mlx.check(mlx.mlx_eval(vec));
         }
     }
 
@@ -3482,13 +3482,13 @@ test "KV growth does not ratchet the MLX buffer pool" {
             view.deinit();
         }
         if (t % 32 == 0) {
-            cache.evalState();
+            try cache.evalState();
             var c: usize = 0;
             _ = mlx.mlx_get_cache_memory(&c);
             if (c > peak_cache) peak_cache = c;
         }
     }
-    cache.evalState();
+    try cache.evalState();
     var final_cache: usize = 0;
     _ = mlx.mlx_get_cache_memory(&final_cache);
     if (final_cache > peak_cache) peak_cache = final_cache;
@@ -3941,7 +3941,7 @@ fn clampedRestoreMoves(donated: bool) !usize {
     try mlx.check(mlx.mlx_array_eval(one));
     var dv = try donor.update(0, rows, rows, s, 0);
     dv.deinit();
-    donor.evalState();
+    try donor.evalState();
     var snap = try donor.snapshot();
     defer snap.deinit();
     // Codes 563,200 B (35 pages), scales 17,600 B (2 pages): free buffers one page past each.
@@ -3962,7 +3962,7 @@ fn clampedRestoreMoves(donated: bool) !usize {
     for (0..6) |step| {
         var ov = try warm.update(0, one, one, s, 0);
         ov.deinit();
-        warm.evalState();
+        try warm.evalState();
         try mlx.check(mlx.mlx_synchronize(s));
         const e = &warm.entries[0];
         const bufs = [_]mlx.mlx_array{ e.keys.array, e.values.array, e.keys_scales.array, e.keys_biases.array, e.values_scales.array, e.values_biases.array };

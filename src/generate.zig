@@ -1951,7 +1951,7 @@ pub const Generator = struct {
                     if (ssm.initialized) @import("ssm_cache.zig").appendEvalArrays(eval_vec, ssm);
                 };
                 // A chunk that left nothing to materialize asks for no eval.
-                if (mlx.mlx_vector_array_size(eval_vec) > 0) _ = mlx.mlx_eval(eval_vec);
+                if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
             }
             if (prefill_plan.clearsPoolAfterChunk(mlx.engine.isStream(xfm.outStream()), end >= self.loop_end)) clearPool(xfm);
             if (self.trace_enabled) {
@@ -3181,7 +3181,11 @@ pub const Generator = struct {
             return;
         };
         // The commit snapshots the head's KV: realize the lazy appends while their inputs live.
-        defer if (mc.kv()) |kv| kv.evalState();
+        defer if (mc.kv()) |kv| kv.evalState() catch |err| {
+            log.info("[prefix] MTP history not extended to the decode end: {s}\n", .{mlx.settledErrorName(err)});
+            mc.deinit();
+            self.mtp_cache = null;
+        };
         const token = head_token orelse return;
         const rows = self.mtpCommittedHistoryLen();
         if (token != self.next_token_id or self.mtp_position_base + rows + 1 != pos) return;

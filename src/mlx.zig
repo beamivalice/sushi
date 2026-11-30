@@ -1563,6 +1563,8 @@ pub fn gpuTouch() void {
 
 /// Print an array for debugging
 pub fn printArray(label: []const u8, arr: mlx_array) void {
+    const had_error = errorPending();
+    defer dropLatchedErrorUnless(had_error);
     _ = mlx_array_eval(arr);
     var str = mlx_string_new();
     _ = mlx_array_tostring(&str, arr);
