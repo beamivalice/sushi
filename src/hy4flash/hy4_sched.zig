@@ -216,8 +216,8 @@ fn groupBudget(drafts: usize, cap: usize, slots: usize) usize {
 
 /// Online linear batch row-cost model for grouped DFly2 verify width allocation.
 const GroupCost = struct {
-    base_ms: f64 = 10.5,
-    row_ms: f64 = 3.2,
+    base_ms: f64 = 12.4,
+    row_ms: f64 = 2.5,
     draft_ms: f64 = 4.5,
     finish_ms: f64 = 0,
     row_samples: u32 = 0,
@@ -547,7 +547,13 @@ fn groupForward(
     var prob_slices: [max_rows][]const f32 = @splat(&.{});
     var desired_rows: [max_rows]usize = @splat(1);
     const use_narrow = m.plans != null;
-    const cap_w = budget;
+    var narrow_templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
+    const n_narrow_tpl: usize = if (use_narrow) hy4_plan.groupWidthTemplates(@as(usize, m.config.dfly.draft), cap, n, &narrow_templates) else 0;
+    const cap_w: usize = if (use_narrow and n_narrow_tpl > 0) blk: {
+        var hi: usize = budget;
+        for (narrow_templates[0..n_narrow_tpl]) |tpl| hi = @max(hi, tpl[0]);
+        break :blk hi;
+    } else budget;
     for (batch.*, 0..) |slot, i| {
         const di = slot_draft_idx[i] orelse continue;
         const gen = &slot.legacy_gen.?;
@@ -633,44 +639,38 @@ fn groupForward(
 
     var final_w: [max_rows]u16 = sorted_w;
     if (use_narrow) {
-        var total_sorted: usize = 0;
-        for (sorted_w[0..n]) |w| total_sorted += w;
-        if (total_sorted > cap or sorted_w[0] > cap_w) {
-            var templates: [20][max_rows]u16 = undefined;
-            const n_tpl = hy4_plan.groupWidthTemplates(@as(usize, m.config.dfly.draft), cap, n, &templates);
-            var allowed: [20]bool = @splat(true);
-            const allow_plain = !@import("builtin").is_test and !any_forced;
-            if (pickPlannedTemplate(
+        var allowed: [hy4_plan.max_group_templates]bool = @splat(true);
+        const allow_plain = !@import("builtin").is_test and !any_forced;
+        if (pickPlannedTemplate(
+            n,
+            narrow_templates[0..n_narrow_tpl],
+            allowed[0..n_narrow_tpl],
+            perm[0..n],
+            min_rows_slot[0..n],
+            max_rows_slot[0..n],
+            prob_slices[0..n],
+            base_ms,
+            group_cost.row_ms,
+            allow_plain,
+        )) |best_ti| {
+            @memcpy(final_w[0..n], narrow_templates[best_ti][0..n]);
+        } else {
+            if (any_forced or @import("builtin").is_test) noteGroupsRefused(sorted_w[0..n]);
+            const no_template_fit = !allow_plain or pickPlannedTemplate(
                 n,
-                templates[0..n_tpl],
-                allowed[0..n_tpl],
+                narrow_templates[0..n_narrow_tpl],
+                allowed[0..n_narrow_tpl],
                 perm[0..n],
                 min_rows_slot[0..n],
                 max_rows_slot[0..n],
                 prob_slices[0..n],
                 base_ms,
                 group_cost.row_ms,
-                allow_plain,
-            )) |best_ti| {
-                @memcpy(final_w[0..n], templates[best_ti][0..n]);
-            } else {
-                if (any_forced or @import("builtin").is_test) noteGroupsRefused(sorted_w[0..n]);
-                const no_template_fit = !allow_plain or pickPlannedTemplate(
-                    n,
-                    templates[0..n_tpl],
-                    allowed[0..n_tpl],
-                    perm[0..n],
-                    min_rows_slot[0..n],
-                    max_rows_slot[0..n],
-                    prob_slices[0..n],
-                    base_ms,
-                    group_cost.row_ms,
-                    false,
-                ) == null;
-                const res = try plainBatchedForwardTimed(sch, allocator, xfm, batch.*, next_tokens, ctxs, allow_plain, draft_ms, epoch_moved or anyEpochMoved(batch.*));
-                recordGroupPlainPostDraft(batch.*, slot_draft_idx[0..n], max_rows_slot[0..n], desired_rows[0..n], &alloc_census, batch_draft_ns + res.plain_ns, no_template_fit);
-                return res.out;
-            }
+                false,
+            ) == null;
+            const res = try plainBatchedForwardTimed(sch, allocator, xfm, batch.*, next_tokens, ctxs, allow_plain, draft_ms, epoch_moved or anyEpochMoved(batch.*));
+            recordGroupPlainPostDraft(batch.*, slot_draft_idx[0..n], max_rows_slot[0..n], desired_rows[0..n], &alloc_census, batch_draft_ns + res.plain_ns, no_template_fit);
+            return res.out;
         }
     }
 
@@ -720,6 +720,8 @@ fn groupForward(
         // Mark before `extendGroups` so a partial failure mid-forward still resets every touched request.
         rollback_reset = true;
         const joined = blk: {
+            const push_nax = if (batchAllowsLmHeadNax(m, batch.*, total_rows)) m.pushRowsLmHeadNax(true) else null;
+            defer if (push_nax) |p| p.end();
             defer if (xfm.expert_stream) |engine| engine.finishForward(total_rows);
             break :blk try m.extendGroups(groups[0..n]);
         };
@@ -1058,6 +1060,24 @@ fn anyEpochMoved(batch: []const *Slot) bool {
     return false;
 }
 
+fn allSlotsUnseededNonGreedy(batch: []const *Slot) bool {
+    const sampler = @import("../sampler.zig");
+    if (batch.len == 0) return false;
+    for (batch) |slot| {
+        const sp = if (slot.legacy_gen) |*gen| gen.sampling else slot.sampling;
+        if (sampler.isGreedyTemperature(sp.temperature) or sp.seed != null) return false;
+        if (sp.top_k == 1 or !(sp.top_p > 0.0) or !(sp.min_p < 1.0)) return false;
+    }
+    return true;
+}
+
+fn batchAllowsLmHeadNax(m: *const hy4_model.Model, batch: []const *Slot, total_rows: usize) bool {
+    const exl3 = @import("sushi_exl3");
+    if (m.lm_head_stq == null or !exl3.kernels.gemmNaxOn()) return false;
+    if (total_rows <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX))) return false;
+    return allSlotsUnseededNonGreedy(batch);
+}
+
 fn observeGroupVerify(
     cost: *GroupCost,
     gate: *@import("../spec_cost_gate.zig").Gate,
@@ -1199,6 +1219,8 @@ fn plainBatchedForwardTimed(
             if (xfm.expert_stream) |engine| engine.beginForward();
             extended = true;
             const joined = blk_j: {
+                const push_nax = if (batchAllowsLmHeadNax(m, batch, ctxs.len)) m.pushRowsLmHeadNax(true) else null;
+                defer if (push_nax) |p| p.end();
                 defer if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
                 break :blk_j try m.extendRows(segs[0..ctxs.len]);
             };
@@ -1229,7 +1251,11 @@ fn plainBatchedForwardTimed(
     if (xfm.expert_stream) |engine| engine.beginForward();
     defer if (xfm.expert_stream) |engine| engine.finishForward(ctxs.len);
     extended = true;
-    const joined = try m.extendRows(segs[0..ctxs.len]);
+    const joined = blk_j: {
+        const push_nax = if (batchAllowsLmHeadNax(m, batch, ctxs.len)) m.pushRowsLmHeadNax(true) else null;
+        defer if (push_nax) |p| p.end();
+        break :blk_j try m.extendRows(segs[0..ctxs.len]);
+    };
     defer _ = mlx.mlx_array_free(joined);
     var plain_ns: u64 = 0;
     if (observe) {
@@ -1695,7 +1721,7 @@ test "hy4 rows: confidence knapsack concentrates verify rows on high-confidence 
 
 test "hy4 rows: planned group templates are sorted descending within cap and pickPlannedTemplate favors mixed code+prose" {
     const hy4_plan = @import("hy4_plan.zig");
-    var templates: [20][max_rows]u16 = undefined;
+    var templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8 }) |slots| {
         const cnt = hy4_plan.groupWidthTemplates(5, 16, slots, &templates);
         try std.testing.expect(cnt >= 2);
@@ -1710,7 +1736,7 @@ test "hy4 rows: planned group templates are sorted descending within cap and pic
         }
     }
     const cnt4 = hy4_plan.groupWidthTemplates(5, 16, 4, &templates);
-    var allowed: [20]bool = @splat(true);
+    var allowed: [hy4_plan.max_group_templates]bool = @splat(true);
     const code_p = [_]f32{ 0.96, 0.94, 0.92 };
     const prose_p = [_]f32{ 0.12, 0.10, 0.10 };
     const probs: [4][]const f32 = .{ &prose_p, &code_p, &prose_p, &code_p };
@@ -1723,18 +1749,23 @@ test "hy4 rows: planned group templates are sorted descending within cap and pic
     const all_prose: [4][]const f32 = .{ &prose_p, &prose_p, &prose_p, &prose_p };
     try std.testing.expectEqual(@as(?usize, null), pickPlannedTemplate(4, templates[0..cnt4], allowed[0..cnt4], &perm, &.{ 1, 1, 1, 1 }, &.{ 4, 4, 4, 4 }, &all_prose, 33.5, 4.65, true));
 
-    // `groupDraftWidth` keeps `slots * (n_use + 1) <= joined` (16-row NAX decode arm); N=8 mixed (4 code + 4 prose)
-    // drafts 1 token (`groupDraftWidth == 1`) and picks `[2,2,2,2,1,1,1,1]` to avoid verifying low-confidence prose.
+    // `groupDraftWidth` allows asymmetric bursts up to `min(drafts, max_w - 1, 64 / slots - 1)`: at N=8, joined=16,
+    // 2 super-code + 6 prose slots draft up to 5 tokens and pick `[5,5,1,1,1,1,1,1]`, while 4 2-row slots + 4 prose pick `[2,2,2,2,1,1,1,1]`.
     try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 2));
-    try std.testing.expectEqual(@as(usize, 4), hy4_plan.groupDraftWidth(5, 16, 3));
-    try std.testing.expectEqual(@as(usize, 3), hy4_plan.groupDraftWidth(5, 16, 4));
-    try std.testing.expectEqual(@as(usize, 2), hy4_plan.groupDraftWidth(5, 16, 5));
-    try std.testing.expectEqual(@as(usize, 1), hy4_plan.groupDraftWidth(5, 16, 8));
+    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 3));
+    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 4));
+    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 5));
+    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 8));
     const cnt8 = hy4_plan.groupWidthTemplates(5, 16, 8, &templates);
     const probs8: [8][]const f32 = .{ &code_p, &code_p, &code_p, &code_p, &prose_p, &prose_p, &prose_p, &prose_p };
     const perm8 = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
     const picked8 = pickPlannedTemplate(8, templates[0..cnt8], allowed[0..cnt8], &perm8, &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 2, 2, 2, 2, 2, 2, 2, 2 }, &probs8, 42.0, 3.2, true).?;
     try std.testing.expectEqualSlices(u16, &.{ 2, 2, 2, 2, 1, 1, 1, 1 }, templates[picked8][0..8]);
+
+    const code5 = [_]f32{ 0.96, 0.95, 0.94, 0.93, 0.92 };
+    const probs8_2hi: [8][]const f32 = .{ &code5, &code5, &prose_p, &prose_p, &prose_p, &prose_p, &prose_p, &prose_p };
+    const picked8_2hi = pickPlannedTemplate(8, templates[0..cnt8], allowed[0..cnt8], &perm8, &.{ 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 6, 6, 6, 6, 6, 6, 6, 6 }, &probs8_2hi, 32.4, 2.5, true).?;
+    try std.testing.expectEqualSlices(u16, &.{ 5, 5, 1, 1, 1, 1, 1, 1 }, templates[picked8_2hi][0..8]);
 
     // Over-budget min_rows in `allocateGroupWidths` never exceeds cap.
     var out8: [8]usize = undefined;
@@ -1761,9 +1792,9 @@ test "hy4 rows: allocateGroupWidths and pickPlannedTemplate treat NaN probabilit
 
     // pickPlannedTemplate must not treat NaN probabilities as 100% survival.
     const hy4_plan = @import("hy4_plan.zig");
-    var templates: [20][max_rows]u16 = undefined;
+    var templates: [hy4_plan.max_group_templates][max_rows]u16 = undefined;
     const cnt2 = hy4_plan.groupWidthTemplates(5, 16, 2, &templates);
-    var allowed: [20]bool = @splat(true);
+    var allowed: [hy4_plan.max_group_templates]bool = @splat(true);
     const all_nan: [2][]const f32 = .{ &nan_p, &nan_p };
     const perm2 = [_]usize{ 0, 1 };
     try std.testing.expectEqual(@as(?usize, null), pickPlannedTemplate(2, templates[0..cnt2], allowed[0..cnt2], &perm2, &.{ 1, 1 }, &.{ 4, 4 }, &all_nan, 33.5, 4.65, true));
@@ -2308,4 +2339,90 @@ test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded p
     }
     // Empty verifying slice is a clean no-op even when planned=true.
     try evalGroupVerdicts(&xfm, &batch, &.{}, &.{}, &.{}, true, &got);
+}
+
+test "hy4 GroupCost.forLoad(true) admits healthy 65-79% coding drafts at N=8 while adapting quickly to slower curves" {
+    var cost = GroupCost.forLoad(true);
+    try std.testing.expectApproxEqAbs(@as(f64, 12.4), cost.base_ms, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), cost.row_ms, 1e-9);
+
+    const med_code = [_]f32{ 0.70, 0.68 };
+    const prose = [_]f32{ 0.35, 0.25 };
+    const mins: [8]usize = @splat(1);
+    const maxs: [8]usize = @splat(3);
+    const probs = [_][]const f32{ &med_code, &med_code, &med_code, &med_code, &prose, &prose, &prose, &prose };
+    var out: [8]usize = undefined;
+    allocateGroupWidths(8, 16, cost.plainAt(8), cost.row_ms, &mins, &maxs, &probs, &out);
+    for (0..4) |i| try std.testing.expect(out[i] >= 2);
+    for (4..8) |i| try std.testing.expectEqual(@as(usize, 1), out[i]);
+
+    // First verify sample on a slower GPU (plain=50ms, verify=78ms across 4 extra rows -> 7.0ms/row) adapts immediately.
+    cost.observePlain(8, 50.0);
+    cost.observeVerify(8, 12, 78.0, 0.0, 5.0);
+    try std.testing.expectApproxEqAbs(@as(f64, 7.0), cost.row_ms, 1e-9);
+}
+
+test "hy4 grouped .rows pushRowsLmHeadNax eligibility predicate requires STQ head, unseeded non-greedy slots, and > 8 rows" {
+    const testing = std.testing;
+    const exl3 = @import("sushi_exl3");
+    const prof = exl3.device.withProfile(exl3.device.Profile.from("g17d", .{ .major = 26, .minor = 2 }, false));
+    defer prof.end();
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: hy4_model.Model = undefined;
+    m.s = s;
+    m.lm_head_stq = .{
+        .w = mlx.mlx_array_new(),
+        .suh = mlx.mlx_array_new(),
+        .svh = mlx.mlx_array_new(),
+        .dec = exl3.format.Decode.tabled(.spec1, .w15),
+    };
+
+    var s_unseeded0 = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+    var s_unseeded1 = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+    var s_greedy = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+    var s_seeded = Slot.initForTest(testing.io, testing.allocator, @import("../scheduler.zig").testSlotModel());
+    var g_unseeded: Generator = undefined;
+    g_unseeded.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = null };
+    var g_greedy = g_unseeded;
+    g_greedy.sampling = .{ .temperature = 0.0, .seed = null };
+    var g_seeded = g_unseeded;
+    g_seeded.sampling = .{ .temperature = 0.8, .top_p = 0.95, .seed = 7 };
+    s_unseeded0.legacy_gen = g_unseeded;
+    s_unseeded1.legacy_gen = g_unseeded;
+    s_greedy.legacy_gen = g_greedy;
+    s_seeded.legacy_gen = g_seeded;
+
+    const all_unseeded = [_]*Slot{ &s_unseeded0, &s_unseeded1 };
+    const with_greedy = [_]*Slot{ &s_unseeded0, &s_greedy };
+    const with_seeded = [_]*Slot{ &s_unseeded0, &s_seeded };
+
+    try testing.expect(allSlotsUnseededNonGreedy(&all_unseeded));
+    try testing.expect(!allSlotsUnseededNonGreedy(&with_greedy));
+    try testing.expect(!allSlotsUnseededNonGreedy(&with_seeded));
+    try testing.expect(!allSlotsUnseededNonGreedy(&.{}));
+
+    try testing.expect(batchAllowsLmHeadNax(&m, &all_unseeded, 9));
+    try testing.expect(batchAllowsLmHeadNax(&m, &all_unseeded, 16));
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 8));
+    try testing.expect(!batchAllowsLmHeadNax(&m, &with_greedy, 16));
+    try testing.expect(!batchAllowsLmHeadNax(&m, &with_seeded, 16));
+
+    s_unseeded0.legacy_gen = null;
+    s_unseeded0.sampling = .{ .temperature = 0.8, .seed = null };
+    try testing.expect(batchAllowsLmHeadNax(&m, &all_unseeded, 12));
+    s_unseeded0.sampling.top_k = 1;
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .top_p = 0.0, .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .top_p = std.math.nan(f32), .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .min_p = 1.0, .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 12));
+    s_unseeded0.sampling = .{ .temperature = 0.8, .min_p = std.math.nan(f32), .seed = null };
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 12));
+
+    m.lm_head_stq = null;
+    try testing.expect(!batchAllowsLmHeadNax(&m, &all_unseeded, 16));
 }

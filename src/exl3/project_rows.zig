@@ -795,9 +795,9 @@ pub const Mode = struct {
     /// `x` arrives f32 and each element is rounded to bf16 where the launch reads it; each output is stored f32 as its
     /// bf16 rounding: the bytes of casting the rows to bf16, the bf16 launch and casting its rows back, two dispatches fewer.
     thru_bf16: bool = false,
-    /// When `exact` is on and `rows > PROJECT_ROWS_MAX`, allow DeepSeek's `lm_head` to take one NAX launch (`<= 16`
-    /// rows) instead of two 8-row SIMD launches + concat. Preserves bit-identity at `rows <= PROJECT_ROWS_MAX` (SIMD)
-    /// while avoiding double-reading the 496 MB `lm_head` bank on wider non-bit-exact paths (`draftBatch`, etc.).
+    /// When `exact` is on and `rows > PROJECT_ROWS_MAX`, allow `lm_head` (`5120 -> 129280` or `3072 -> 120832`) to
+    /// take one NAX launch (`<= 16` rows) instead of two 8-row SIMD launches + concat. Preserves bit-identity at
+    /// `rows <= PROJECT_ROWS_MAX` (SIMD) while avoiding double-reading the `lm_head` bank on wider non-bit-exact paths.
     lm_head_nax: bool = false,
 };
 
@@ -1397,7 +1397,7 @@ pub fn rowsGeometry(in_dim: c_int, out_dim: c_int, rows: c_int, groups: c_int, n
 }
 
 fn isLmHead(in_dim: c_int, out_dim: c_int, groups: c_int) bool {
-    return groups == 1 and in_dim == 5120 and out_dim == 129280;
+    return groups == 1 and ((in_dim == 5120 and out_dim == 129280) or (in_dim == 3072 and out_dim == 120832));
 }
 
 /// DeepSeek and Flash-Next trunk linears on the NAX arm: `kph` simdgroups split a threadgroup's k range and sum in
@@ -1416,6 +1416,7 @@ const NAX_TUNED = [_]NaxTuned{
     .{ .in_dim = 8192, .out_dim = 5120, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 1, .nsplit = 8 } },
     .{ .in_dim = 6144, .out_dim = 25600, .groups = 1, .kph = 2, .nsplit = 4, .ultra_k5 = .{ .kph = 2, .nsplit = 1 } },
     .{ .in_dim = 5120, .out_dim = 129280, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
+    .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 2, .ultra_k6 = .{ .kph = 1, .nsplit = 1 } },
     // Flash-Next trunk projections: gdn_out / attn_o, gdn_qkvz, attn_qkv, and lm_head (skipped on Class.d until measured on Ultra).
     // Shared-expert shapes (2560 -> 1280, 640 -> 2560) stay off this table: `shared_trellis.geometry` requires kph == 1 and nsplit >= 2.
     .{ .in_dim = 6144, .out_dim = 2560, .groups = 1, .kph = 4, .nsplit = 6, .skip_ultra = true },
@@ -1425,9 +1426,8 @@ const NAX_TUNED = [_]NaxTuned{
 };
 
 /// Hy4-Flash K6 (`n == 96`) trunk projections on M5 Ultra (`class == .d`): folds `sliding q_b` (`1024 -> 16384`)
-/// and `lm_head` (`3072 -> 120832`) to eliminate k-split partials/finish/counted barriers, and raises `kph = 4`
-/// (with `UNR = 2`) on the wide attention/FFN projections while keeping `nsplit > 1` on `applyParts`/`applyFinished`
-/// and counted sites.
+/// to eliminate k-split partials/finish/counted barriers, and raises `kph = 4` (with `UNR = 2`) on the wide
+/// attention/FFN projections while keeping `nsplit > 1` on `applyParts`/`applyFinished` and counted sites.
 const NAX_ULTRA_K6 = [_]NaxTuned{
     .{ .in_dim = 16384, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
     .{ .in_dim = 8192, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 8 },
@@ -1436,7 +1436,6 @@ const NAX_ULTRA_K6 = [_]NaxTuned{
     .{ .in_dim = 3072, .out_dim = 8192, .groups = 1, .kph = 4, .nsplit = 2 },
     .{ .in_dim = 3072, .out_dim = 13824, .groups = 1, .kph = 4, .nsplit = 2 },
     .{ .in_dim = 13824, .out_dim = 3072, .groups = 1, .kph = 4, .nsplit = 9 },
-    .{ .in_dim = 3072, .out_dim = 120832, .groups = 1, .kph = 1, .nsplit = 1 },
 };
 
 /// The NAX arm walks two k-tiles' fragments ahead of their MMAs on 32-bit funnels whenever the slice and
@@ -2633,12 +2632,16 @@ test "exl3 multi-row mode: lm_head_nax keeps 1..8 rows on SIMD and switches 9..1
     for (geom_cases) |gc| {
         const prof = device.withProfile(device.Profile.from(gc.arch, .{ .major = 26, .minor = 2 }, false));
         defer prof.end();
-        for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |r| {
-            const g = rowsGeometry(5120, 129280, @intCast(r), 1, gc.n, mode);
-            try t.expectEqual(r > @as(usize, @intCast(PROJECT_ROWS_MAX)), g.nax);
-            if (g.nax) {
-                try t.expectEqual(@as(c_int, 1), g.kph);
-                try t.expectEqual(gc.nsplit, g.nsplit);
+        for ([_][2]c_int{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |dims| {
+            for (1..@as(usize, @intCast(NAX_ROWS_MAX)) + 1) |r| {
+                const g_off = rowsGeometry(dims[0], dims[1], @intCast(r), 1, gc.n, .{ .exact = true, .wide = true });
+                try t.expect(!g_off.nax);
+                const g = rowsGeometry(dims[0], dims[1], @intCast(r), 1, gc.n, mode);
+                try t.expectEqual(r > @as(usize, @intCast(PROJECT_ROWS_MAX)), g.nax);
+                if (g.nax) {
+                    try t.expectEqual(@as(c_int, 1), g.kph);
+                    try t.expectEqual(gc.nsplit, g.nsplit);
+                }
             }
         }
     }
@@ -2649,62 +2652,64 @@ test "exl3 multi-row mode: lm_head_nax keeps 1..8 rows on SIMD and switches 9..1
     const dec = exl3.Decode.tabled(.spec1, .w15);
     try dec.requireTable();
     kernels.setDecodeParams(dec);
-    const out: usize = 129280;
-
     // n=96 exercises folded kph=1,nsplit=1 on M5 Ultra; n=64 exercises nsplit=2 (ROWS_FINISH_SOURCE) on all NAX GPUs.
-    for ([_]u32{ 96, 64 }) |n| {
-        var arena = std.heap.ArenaAllocator.init(t.allocator);
-        defer arena.deinit();
-        const alloc = arena.allocator();
-        const rig = try RowsRig.init(alloc, 0x1ead + n, 5120, out, 1, n);
-        const xf32_host = try alloc.alloc(f32, @as(usize, @intCast(NAX_ROWS_MAX)) * 5120);
-        for (rig.xh, xf32_host) |bits, *f| f.* = exl3.f16BitsToF32(bits);
+    for ([_][2]usize{ .{ 5120, 129280 }, .{ 3072, 120832 } }) |dims| {
+        const in = dims[0];
+        const out = dims[1];
+        for ([_]u32{ 96, 64 }) |n| {
+            var arena = std.heap.ArenaAllocator.init(t.allocator);
+            defer arena.deinit();
+            const alloc = arena.allocator();
+            const rig = try RowsRig.init(alloc, 0x1ead + n + out, in, out, 1, n);
+            const xf32_host = try alloc.alloc(f32, @as(usize, @intCast(NAX_ROWS_MAX)) * in);
+            for (rig.xh, xf32_host) |bits, *f| f.* = exl3.f16BitsToF32(bits);
 
-        if (n == 96) {
-            for ([_]usize{ 1, 8 }) |rows| {
-                const ref_bits = try rig.project(alloc, s, 0, rows, .{ .exact = true, .wide = true });
-                const got_bits = try rig.project(alloc, s, 0, rows, mode);
-                try t.expectEqualSlices(u16, ref_bits, got_bits);
+            if (n == 96) {
+                for ([_]usize{ 1, 8 }) |rows| {
+                    const ref_bits = try rig.project(alloc, s, 0, rows, .{ .exact = true, .wide = true });
+                    const got_bits = try rig.project(alloc, s, 0, rows, mode);
+                    try t.expectEqualSlices(u16, ref_bits, got_bits);
+                }
             }
-        }
 
-        const tr = try host_side.made(mlx.mlx_array_new_data(rig.tr.ptr, &[_]c_int{ 1, 5120 / 16, @intCast(out / 16), @intCast(n) }, 4, .uint16));
-        defer _ = mlx.mlx_array_free(tr);
-        const suh = try host_side.made(mlx.mlx_array_new_data(rig.suh.ptr, &[_]c_int{ 1, 5120 }, 2, .float16));
-        defer _ = mlx.mlx_array_free(suh);
-        const svh = try host_side.made(mlx.mlx_array_new_data(rig.svh.ptr, &[_]c_int{ 1, @intCast(out) }, 2, .float16));
-        defer _ = mlx.mlx_array_free(svh);
+            const tr = try host_side.made(mlx.mlx_array_new_data(rig.tr.ptr, &[_]c_int{ 1, @intCast(in / 16), @intCast(out / 16), @intCast(n) }, 4, .uint16));
+            defer _ = mlx.mlx_array_free(tr);
+            const suh = try host_side.made(mlx.mlx_array_new_data(rig.suh.ptr, &[_]c_int{ 1, @intCast(in) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(suh);
+            const svh = try host_side.made(mlx.mlx_array_new_data(rig.svh.ptr, &[_]c_int{ 1, @intCast(out) }, 2, .float16));
+            defer _ = mlx.mlx_array_free(svh);
 
-        for ([_]usize{ 9, 13, 16 }) |rows| {
-            const g = rowsGeometry(5120, @intCast(out), @intCast(rows), 1, @intCast(n), mode);
-            try t.expect(g.nax);
-            if (n == 64) try t.expectEqual(@as(c_int, 2), g.nsplit);
-            const want_dispatches: u32 = if (g.nsplit > 1) 2 else 1;
+            for ([_]usize{ 9, 13, 16 }) |rows| {
+                const g = rowsGeometry(@intCast(in), @intCast(out), @intCast(rows), 1, @intCast(n), mode);
+                try t.expect(g.nax);
+                if (n == 64) try t.expectEqual(@as(c_int, 2), g.nsplit);
+                const want_dispatches: u32 = if (g.nsplit > 1) 2 else 1;
 
-            for ([_]mlx.mlx_dtype{ .float16, .float32 }) |dt| {
-                const x = if (dt == .float16)
-                    try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &[_]c_int{ @intCast(rows), 5120 }, 2, .float16))
-                else
-                    try host_side.made(mlx.mlx_array_new_data(xf32_host.ptr, &[_]c_int{ @intCast(rows), 5120 }, 2, .float32));
-                defer _ = mlx.mlx_array_free(x);
+                for ([_]mlx.mlx_dtype{ .float16, .float32 }) |dt| {
+                    const x = if (dt == .float16)
+                        try host_side.made(mlx.mlx_array_new_data(rig.xh.ptr, &[_]c_int{ @intCast(rows), @intCast(in) }, 2, .float16))
+                    else
+                        try host_side.made(mlx.mlx_array_new_data(xf32_host.ptr, &[_]c_int{ @intCast(rows), @intCast(in) }, 2, .float32));
+                    defer _ = mlx.mlx_array_free(x);
 
-                const y_ref = try projectRows(s, x, tr, suh, svh, .{ .exact = true, .wide = true });
-                defer _ = mlx.mlx_array_free(y_ref);
-                const ref_f32 = try evalAsF32Slice(alloc, s, y_ref, rows * out, dt);
+                    const y_ref = try projectRows(s, x, tr, suh, svh, .{ .exact = true, .wide = true });
+                    defer _ = mlx.mlx_array_free(y_ref);
+                    const ref_f32 = try evalAsF32Slice(alloc, s, y_ref, rows * out, dt);
 
-                const y_nax = try projectRows(s, x, tr, suh, svh, .{ .exact = false, .wide = true });
-                defer _ = mlx.mlx_array_free(y_nax);
-                const nax_f32 = try evalAsF32Slice(alloc, s, y_nax, rows * out, dt);
+                    const y_nax = try projectRows(s, x, tr, suh, svh, .{ .exact = false, .wide = true });
+                    defer _ = mlx.mlx_array_free(y_nax);
+                    const nax_f32 = try evalAsF32Slice(alloc, s, y_nax, rows * out, dt);
 
-                kernels.resetFusedDispatchCount();
-                const y = try projectRows(s, x, tr, suh, svh, mode);
-                defer _ = mlx.mlx_array_free(y);
-                try t.expectEqual(want_dispatches, kernels.fusedDispatchCount());
-                try t.expectEqual(dt, mlx.mlx_array_dtype(y));
+                    kernels.resetFusedDispatchCount();
+                    const y = try projectRows(s, x, tr, suh, svh, mode);
+                    defer _ = mlx.mlx_array_free(y);
+                    try t.expectEqual(want_dispatches, kernels.fusedDispatchCount());
+                    try t.expectEqual(dt, mlx.mlx_array_dtype(y));
 
-                const got_f32 = try evalAsF32Slice(alloc, s, y, rows * out, dt);
-                try t.expectEqualSlices(f32, nax_f32, got_f32);
-                try expectLmHeadClose(ref_f32, got_f32, rows, n, dt);
+                    const got_f32 = try evalAsF32Slice(alloc, s, y, rows * out, dt);
+                    try t.expectEqualSlices(f32, nax_f32, got_f32);
+                    try expectLmHeadClose(ref_f32, got_f32, rows, n, dt);
+                }
             }
         }
     }
