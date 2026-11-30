@@ -1646,4 +1646,142 @@ test "DiskTier: endPoint on points_hold_state skips stub chunk reads, resets cac
     try testing.expect(tier.entries.items[0].poisoned);
 }
 
+test "DiskTier: record that fits the byte cap with its off-grid point held in RAM is persisted whole, not cut to the grid point" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-fit", 0, 128);
+    defer tier.deinit();
+    tier.enableBackgroundWriter();
+    tier.points_hold_state = true;
+    tier.hold_stride = POINT_GRID;
+    tier.held_cap_for_test = 64 << 20;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    var src = buildHybridEntries(s, 70.0, 80.0);
+    defer freeHybridEntries(&src);
+    const len: u32 = POINT_GRID + 640;
+    var cps = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, POINT_GRID, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, len, s),
+    };
+    defer for (&cps) |*cp| cp.deinit(testing.allocator);
+    try testing.expect(tier.holdsPosition(len) and !tier.holdsPosition(POINT_GRID));
+    const toks = try testing.allocator.alloc(u32, len);
+    defer testing.allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = @intCast(i + 31);
+    // What goes to the volume: the record's rows and its grid point; the off-grid point stays in RAM.
+    const on_volume = tier.entryBytesAt(cache.entries, len, cps[0..1], &.{}, 0);
+    tier.max_bytes = on_volume + tier.pointFileBytes(&cps[1]) / 2;
+    cache.step = len;
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, toks, false, &cps, s) != .skipped);
+    tier.drainWriter();
+    try testing.expectEqual(@as(usize, 1), tier.entries.items.len);
+    const e = &tier.entries.items[0];
+    try testing.expectEqual(len, e.kv_len);
+    try testing.expect(tier.heldIndex(e.id, len) != null);
+    try testing.expect(tier.budgetBytes() <= tier.max_bytes);
+}
+
+test "DiskTier: held spare point is not dropped for a per-entry point budget the volume never needed" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-held-budget", 0, 128);
+    defer tier.deinit();
+    tier.enableBackgroundWriter();
+    tier.points_hold_state = true;
+    tier.hold_stride = POINT_GRID;
+    tier.held_cap_for_test = 64 << 20;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    var src = buildHybridEntries(s, 90.0, 95.0);
+    defer freeHybridEntries(&src);
+    const spare: u32 = POINT_GRID + 128;
+    const len: u32 = POINT_GRID + 640;
+    var cps = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, POINT_GRID, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, spare, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, len, s),
+    };
+    defer for (&cps) |*cp| cp.deinit(testing.allocator);
+    const toks = try testing.allocator.alloc(u32, len);
+    defer testing.allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = @intCast(i + 37);
+    // Control: with no byte cap the same commit keeps the spare in RAM.
+    {
+        var free_tier = try DiskTier.init(testing.allocator, io, base, "fp-held-nocap", 0, 128);
+        defer free_tier.deinit();
+        free_tier.enableBackgroundWriter();
+        free_tier.points_hold_state = true;
+        free_tier.hold_stride = POINT_GRID;
+        free_tier.held_cap_for_test = 64 << 20;
+        cache.step = len;
+        try testing.expect(try free_tier.appendCommit(cache.entries, cache.step, cache.config, toks, false, &cps, s) != .skipped);
+        free_tier.drainWriter();
+        try testing.expect(free_tier.heldIndex(free_tier.entries.items[0].id, spare) != null);
+    }
+    // Room for the rows and two point files: the grid point is the only one that goes to the volume.
+    const two = [_]trunk.SSMCheckpoint{ cps[0], cps[2] };
+    tier.max_bytes = tier.entryBytesAt(cache.entries, len, &two, &.{}, 0) + tier.pointFileBytes(&cps[1]) / 2;
+    cache.step = len;
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, toks, false, &cps, s) != .skipped);
+    tier.drainWriter();
+    const e = &tier.entries.items[0];
+    try testing.expectEqual(len, e.kv_len);
+    try testing.expect(tier.heldIndex(e.id, len) != null);
+    try testing.expect(tier.heldIndex(e.id, spare) != null);
+}
+
+test "DiskTier: write-through whose chunk point was released off the grid keeps its tip when the rest fits the cap" {
+    try mlx.requireGpu();
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-released-fit", 0, 128);
+    defer tier.deinit();
+    tier.enableBackgroundWriter();
+    tier.points_hold_state = true;
+
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    var src = buildHybridEntries(s, 11.0, 12.0);
+    defer freeHybridEntries(&src);
+    const chunk_pt: u32 = 4096;
+    const len: u32 = POINT_GRID + 640;
+    var cps = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, chunk_pt, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, POINT_GRID, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &src, len, s),
+    };
+    defer for (&cps) |*cp| cp.deinit(testing.allocator);
+    const toks = try testing.allocator.alloc(u32, len);
+    defer testing.allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = @intCast(i + 41);
+    const written = [_]trunk.SSMCheckpoint{ cps[1], cps[2] };
+    const need = tier.entryBytesAt(cache.entries, len, &written, &.{}, 0);
+    tier.max_bytes = need + tier.pointFileBytes(&cps[0]) / 2;
+    _ = @import("live_points.zig").releaseOffGrid(POINT_GRID, &cps, len);
+    try testing.expect(cps[0].isReleased() and !cps[2].isReleased());
+    cache.step = len;
+    try testing.expect(try tier.appendCommit(cache.entries, cache.step, cache.config, toks, false, &cps, s) != .skipped);
+    tier.drainWriter();
+    const e = &tier.entries.items[0];
+    try testing.expectEqual(len, e.kv_len);
+    try testing.expect(std.mem.indexOfScalar(u32, e.ssm_positions, len) != null);
+}
+
 
