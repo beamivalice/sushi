@@ -306,7 +306,8 @@ fn dsv41CullScaffold(sch: *Scheduler, model: *model_registry_mod.LoadedModel, xf
     slot.finished = false;
     slot.error_code = null;
     slot.cancelled = .init(false);
-    slot.committed_at_cull = false;
+    slot.prefix_committed = false;
+    slot.state_released = false;
 }
 
 test "a cancelled DeepSeek slot commits when it is culled and not again at the cleanup drain" {

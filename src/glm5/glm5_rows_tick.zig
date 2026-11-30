@@ -634,7 +634,8 @@ test "postPrefillTerminal commits a cancelled GLM slot before it releases its na
         slot.state = .decoding;
         slot.finished = false;
         slot.error_code = null;
-        slot.committed_at_cull = false;
+        slot.prefix_committed = false;
+        slot.state_released = false;
         slot.cancelled = .init(false);
         slot.request = null;
     }
@@ -652,7 +653,7 @@ test "postPrefillTerminal commits a cancelled GLM slot before it releases its na
     try testing.expect(postPrefillTerminalWith(&sch, cancelled_slot, Hook.commit));
     try testing.expectEqual(@as(usize, 1), Hook.commits);
     try testing.expectEqual(@as(usize, 4), Hook.offset_at_commit);
-    try testing.expect(cancelled_slot.committed_at_cull);
+    try testing.expect(cancelled_slot.prefix_committed);
     try testing.expectEqual(@as(usize, 0), cancelled_slot.request.?.as(.glm5).?.offset);
 
     try testing.expect(!postPrefillTerminalWith(&sch, live_slot, Hook.commit));

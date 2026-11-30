@@ -487,18 +487,29 @@ A `--model` boot (`server.serve`) serves before its model is loaded:
 - **An exclusive slot blocks admission until the inference thread releases it** (`heldExclusive`: `prefilling`,
   `decoding` and `cleanup_head`; `complete()` keeps a slot in `decoding` until its pass is out): a disconnect must not let the next
   request prefill while the slot still owns the stream (`GlmStreamRequestBusy`).
+- **Normal client detach is separated from `CancelReason`**: `Scheduler.complete` checks `Slot.finished` / `Slot.error_code`
+  under `out_mu`, sets `Slot.detached`, and leaves `Slot.cancelled` false and `Slot.cancelReason() == .none` when the slot
+  already finished or errored. True cancellations assign `CancelReason` (`.client_cancel` on `cancel()` or unfinished
+  detach, `.stop_sequence` on `cancelOnStop()`, `.shutdown` on `cancelForShutdown()`) and set `cancelled` so in-flight
+  work stops promptly before `waitPassesOut` drains `Slot.in_pass`, preserving `may_continue` / `record_held` accounting in
+  `slot_outcome.cleanupOutcome`.
 - **A cancelled slot commits at the cull when its state is not the slot's own** (`commitsAtCull`: GLM's native request,
-  DeepSeek's live record), and its cleanup drain skips the commit (`committed_at_cull`). The cull drops the slot from
-  `decoding` before `complete()` queues it, so the next exclusive request is admitted in between; a DeepSeek commit
-  run after that publishes onto the next request's state.
+  DeepSeek's live record, or a `static_ledger` load), and `prefix_ops.finalizeSlotStateOnce` latches `Slot.prefix_committed`
+  so its cleanup drain skips committing again (`commitCancelledAtCleanup`). Non-shared slots leave `prefix_committed == false`
+  through the cull (`state_released` latches independently) and commit once at `cleanupSlot` before pending-disk flush and
+  `static_bill.syncParked`. The cull drops the slot from `decoding` before `complete()` queues it, so the next exclusive
+  request is admitted in between; a DeepSeek commit run after that would publish onto the next request's state.
 - **A plain batched tick stop-checks a slot with no pipeline state** (`batchEntryStops`) before forwarding its pending
   token: a fresh DFlash2 slot whose prefill sampled EOS finishes `stop` with nothing published, as solo does.
 - **Count a pending token once, in the decoder that consumes it.** Planner preflight uses `checkDispatchStop`
   (budget/EOS only), never the stateful pad-run check. Batch sampling does not count the next token; batch entry
   does, including a new token sampled while draining a pipeline. `tests/test_pad_run_replay.py` replays a local
   `SUSHI_PAD_REPLAY_REQUEST` fixture in warm concurrent waves; private captures are never committed.
-- **A slot the inference thread drops releases its GLM state there** (`releaseNativeState`: finish, error, cancel
-  (also one landing after prefill, `postPrefillTerminal`), failed prefill), not when its connection thread completes it: an errored request's reserve once held 11 GB.
+- **A slot the inference thread drops finalizes state once there** (`finalizeSlotStateOnce` / `releaseNativeState`: finish,
+  error, cancel — also one landing after prefill, `postPrefillTerminal` — or failed prefill), committing before
+  `releaseRequestState` (`sched.releaseState` + `static_bill.requestEnded` / `syncParked`) and latching `Slot.state_released`
+  so `cleanupSlot` never double-releases, rather than waiting for its connection thread to call `complete()`: an errored
+  request's reserve once held 11 GB.
 - `src/generate.zig`: generation, `commitForcedTokens`; `src/mtp_policy.zig` / `src/mtp_round.zig`: MTP policy and rounds; `src/sampler.zig`: sampling;
   `src/prefill_plan.zig`: prefill chunking; `src/degenerate.zig`: `StallClock`, loop-stop tiers. `src/tokenize_cache.zig`: per-LoadedModel LRU of rendered+encoded prompts, a hit matched by the key's bytes, never its hash alone; `src/segment_cache.zig`: per-model token ids of prompt segments.
 
