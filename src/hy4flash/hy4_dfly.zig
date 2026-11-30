@@ -163,14 +163,27 @@ pub const Drafter = struct {
         ids[0] = t1;
         @memset(ids[1..], c.dfly.mask_id);
         const dim: c_int = @intCast(c.dim);
-        const e = try embedRows(o, m, ids); // [T, D]
-        // Slot 0 is the anchor's embedding plus the gated fusion of it with the target's final hidden state, through
-        // the target's final norm (AngelSpec `MTPFusion`, `slot0`); the mask slots enter as their embedding alone.
-        const e0 = try o.slice(e, 0, 0, 1);
-        const hn = try fwd.norm(o, try fwd.norm(o, try o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps), self.hnorm, c.eps);
-        const fused = try fwd.linear(o, try o.concat(&.{ try fwd.norm(o, e0, self.enorm, c.eps), hn }, 1), self.eh_proj);
-        const row0 = try o.binary(.add, e0, try o.binary(.mul, fused, try o.reshape(try o.cast(self.fusion_gate, .float32), &.{ 1, dim })));
-        var x = try o.concat(&.{ row0, try o.slice(e, 0, 1, t) }, 0);
+        var x: Arr = mlx.mlx_array_new();
+        defer if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        var prev_e: Arr = mlx.mlx_array_new();
+        defer if (prev_e.ctx != null) {
+            _ = mlx.mlx_array_free(prev_e);
+        };
+        {
+            var init_o: Ops = .{ .s = o.s };
+            defer init_o.deinit();
+            const e = try embedRows(&init_o, m, ids); // [T, D]
+            // Slot 0 is the anchor's embedding plus the gated fusion of it with the target's final hidden state, through
+            // the target's final norm (AngelSpec `MTPFusion`, `slot0`); the mask slots enter as their embedding alone.
+            const e0 = try init_o.slice(e, 0, 0, 1);
+            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, try init_o.reshape(h, &.{ 1, dim }), m.final_norm, c.eps), self.hnorm, c.eps);
+            const fused = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0, self.enorm, c.eps), hn }, 1), self.eh_proj);
+            const row0 = try init_o.binary(.add, e0, try init_o.binary(.mul, fused, try init_o.reshape(try init_o.cast(self.fusion_gate, .float32), &.{ 1, dim })));
+            x = try init_o.result(try init_o.concat(&.{ row0, try init_o.slice(e, 0, 1, t) }, 0));
+            prev_e = try init_o.result(e0);
+        }
         for (self.layers) |*ly| {
             var ol: Ops = .{ .s = o.s };
             defer ol.deinit();
@@ -186,15 +199,18 @@ pub const Drafter = struct {
                 try fwd.attendDrafter(&ol, .{ .gate = try fwd.linearStored(&ol, a, ly.attn.gate), .whole = true }, pr.q, keys_c, keys_pe, ly.attn, ly.geometry, mask);
             const x1 = try ol.binary(.add, x, attn_y);
             const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
-            x = try o.own(try ol.result(x2));
+            const next_x = try ol.result(x2);
+            _ = mlx.mlx_array_free(x);
+            x = next_x;
         }
         const hf = try fwd.norm(o, try o.slice(x, 0, 1, t), self.final_norm, c.eps); // the mask slots
+        _ = mlx.mlx_array_free(x);
+        x = mlx.mlx_array_new();
         // The hidden correction's served chain (AngelSpec `_served_draft_chain`), one slot after another: slot j's
         // hidden plus `down(silu(gate·z) ⊙ up·z)`, `z = [hidden_norm(h_j) ; embed_norm(E(prev))]`, where prev is the
         // anchor for the first slot and the slot before's draft after it. The head and the confidence read the result.
         const parts = try self.gpa.alloc(Arr, 3 * n_draft);
         defer self.gpa.free(parts);
-        var prev_e = e0;
         for (0..n_draft) |j| {
             var os: Ops = .{ .s = o.s };
             defer os.deinit();
@@ -210,7 +226,14 @@ pub const Drafter = struct {
             if (need_logits) parts[j] = try o.own(try os.result(logits));
             parts[n_draft + j] = try o.own(try os.result(conf));
             parts[2 * n_draft + j] = try o.own(try os.result(best));
-            if (j + 1 < n_draft) prev_e = try o.own(try os.result(try embedRowId(&os, m, best)));
+            if (j + 1 < n_draft) {
+                const next_e = try os.result(try embedRowId(&os, m, best));
+                _ = mlx.mlx_array_free(prev_e);
+                prev_e = next_e;
+            } else {
+                _ = mlx.mlx_array_free(prev_e);
+                prev_e = mlx.mlx_array_new();
+            }
         }
         return .{
             .logits = if (need_logits) try o.concat(parts[0..n_draft], 0) else mlx.mlx_array_new(),
@@ -255,34 +278,50 @@ pub const Drafter = struct {
         var o: Ops = .{ .s = m.s };
         defer o.deinit();
 
-        // Gather N anchors + 1 shared mask embedding in one call (data-independent plan bound).
-        var embed_ids: [max_batch_slots + 1]u32 = undefined;
-        @memcpy(embed_ids[0..n], t1s);
-        embed_ids[n] = c.dfly.mask_id;
-        const e_in = try embedRows(&o, m, embed_ids[0 .. n + 1]);
-        const e0_all = try o.slice(e_in, 0, 0, @intCast(n));
-        const mask_row = try o.slice(e_in, 0, @intCast(n), @intCast(n + 1));
-        const mask_block = try o.broadcast(mask_row, &.{ @intCast(n_use), dim });
-
-        var h_parts: [max_batch_slots]Arr = undefined;
         var flat_pos: [64]c_int = undefined;
         for (reqs, 0..) |req_i, i| {
-            const h = req_i.last_hidden orelse return error.Hy4DflyNoHandover;
-            h_parts[i] = try o.reshape(h, &.{ 1, dim });
             const p0: c_int = @intCast(req_i.pos);
             for (0..tu) |k| flat_pos[i * tu + k] = p0 + @as(c_int, @intCast(k));
         }
-        const h_all = try o.concat(h_parts[0..n], 0);
-        const hn = try fwd.norm(&o, try fwd.norm(&o, h_all, m.final_norm, c.eps), self.hnorm, c.eps);
-        const fused = try fwd.linear(&o, try o.concat(&.{ try fwd.norm(&o, e0_all, self.enorm, c.eps), hn }, 1), self.eh_proj);
-        const row0_all = try o.binary(.add, e0_all, try o.binary(.mul, fused, try o.reshape(try o.cast(self.fusion_gate, .float32), &.{ 1, dim })));
-        var x_parts: [2 * max_batch_slots]Arr = undefined;
-        for (0..n) |i| {
-            const ri: c_int = @intCast(i);
-            x_parts[2 * i] = try o.slice(row0_all, 0, ri, ri + 1);
-            x_parts[2 * i + 1] = mask_block;
+
+        var x: Arr = mlx.mlx_array_new();
+        defer if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        var prev_e: Arr = mlx.mlx_array_new();
+        defer if (prev_e.ctx != null) {
+            _ = mlx.mlx_array_free(prev_e);
+        };
+        {
+            var init_o: Ops = .{ .s = o.s };
+            defer init_o.deinit();
+            // Gather N anchors + 1 shared mask embedding in one call (data-independent plan bound).
+            var embed_ids: [max_batch_slots + 1]u32 = undefined;
+            @memcpy(embed_ids[0..n], t1s);
+            embed_ids[n] = c.dfly.mask_id;
+            const e_in = try embedRows(&init_o, m, embed_ids[0 .. n + 1]);
+            const e0_all = try init_o.slice(e_in, 0, 0, @intCast(n));
+            const mask_row = try init_o.slice(e_in, 0, @intCast(n), @intCast(n + 1));
+            const mask_block = try init_o.broadcast(mask_row, &.{ @intCast(n_use), dim });
+
+            var h_parts: [max_batch_slots]Arr = undefined;
+            for (reqs, 0..) |req_i, i| {
+                const h = req_i.last_hidden orelse return error.Hy4DflyNoHandover;
+                h_parts[i] = try init_o.reshape(h, &.{ 1, dim });
+            }
+            const h_all = try init_o.concat(h_parts[0..n], 0);
+            const hn = try fwd.norm(&init_o, try fwd.norm(&init_o, h_all, m.final_norm, c.eps), self.hnorm, c.eps);
+            const fused = try fwd.linear(&init_o, try init_o.concat(&.{ try fwd.norm(&init_o, e0_all, self.enorm, c.eps), hn }, 1), self.eh_proj);
+            const row0_all = try init_o.binary(.add, e0_all, try init_o.binary(.mul, fused, try init_o.reshape(try init_o.cast(self.fusion_gate, .float32), &.{ 1, dim })));
+            var x_parts: [2 * max_batch_slots]Arr = undefined;
+            for (0..n) |i| {
+                const ri: c_int = @intCast(i);
+                x_parts[2 * i] = try init_o.slice(row0_all, 0, ri, ri + 1);
+                x_parts[2 * i + 1] = mask_block;
+            }
+            x = try init_o.result(try init_o.concat(x_parts[0 .. 2 * n], 0));
+            prev_e = try init_o.result(e0_all);
         }
-        var x = try o.concat(x_parts[0 .. 2 * n], 0);
 
         for (self.layers) |*ly| {
             var ol: Ops = .{ .s = o.s };
@@ -313,18 +352,25 @@ pub const Drafter = struct {
             const attn_out = try fwd.output(&ol, try ol.concat(gated_parts[0..n], 0), ly.attn, ly.geometry, null);
             const x1 = try ol.binary(.add, x, attn_out);
             const x2 = try ol.binary(.add, x1, try fwd.swiglu(&ol, try fwd.norm(&ol, x1, ly.post_norm, c.eps), ly.mlp, null));
-            x = try o.own(try ol.result(x2));
+            const next_x = try ol.result(x2);
+            _ = mlx.mlx_array_free(x);
+            x = next_x;
         }
 
         // Gather the first `n_use` mask slots of every request laid out as `[n_use, n, dim]` -> `[n_use * n, dim]`.
-        const x3 = try o.reshape(x, &.{ @intCast(n), t, dim });
-        const masks_only = try o.slice(x3, 1, 1, @intCast(1 + n_use));
-        const masks_t = try o.contiguous(try o.transpose(masks_only, &.{ 1, 0, 2 }));
-        const hf_all = try fwd.norm(&o, try o.reshape(masks_t, &.{ @intCast(n_use * n), dim }), self.final_norm, c.eps);
+        const hf_all = blk: {
+            var mo: Ops = .{ .s = o.s };
+            defer mo.deinit();
+            const x3 = try mo.reshape(x, &.{ @intCast(n), t, dim });
+            const masks_only = try mo.slice(x3, 1, 1, @intCast(1 + n_use));
+            const masks_t = try mo.contiguous(try mo.transpose(masks_only, &.{ 1, 0, 2 }));
+            break :blk try o.own(try mo.result(try fwd.norm(&mo, try mo.reshape(masks_t, &.{ @intCast(n_use * n), dim }), self.final_norm, c.eps)));
+        };
+        _ = mlx.mlx_array_free(x);
+        x = mlx.mlx_array_new();
 
         var best_steps: [max_probe_slots]Arr = undefined;
         var conf_steps: [max_probe_slots]Arr = undefined;
-        var prev_e = e0_all;
         for (0..n_use) |j| {
             var os: Ops = .{ .s = o.s };
             defer os.deinit();
@@ -340,7 +386,14 @@ pub const Drafter = struct {
             const conf = try os.reshape(try os.unary(.sigmoid, try os.binary(.add, try fwd.linearF32(&os, hc, self.conf_w), try os.cast(self.conf_b, .float32))), &.{@intCast(n)});
             best_steps[j] = try o.own(try os.result(best));
             conf_steps[j] = try o.own(try os.result(conf));
-            if (j + 1 < n_use) prev_e = try o.own(try os.result(try embedRowIds(&os, m, best, n)));
+            if (j + 1 < n_use) {
+                const next_e = try os.result(try embedRowIds(&os, m, best, n));
+                _ = mlx.mlx_array_free(prev_e);
+                prev_e = next_e;
+            } else {
+                _ = mlx.mlx_array_free(prev_e);
+                prev_e = mlx.mlx_array_new();
+            }
         }
 
         const all_best = try o.contiguous(try o.concat(best_steps[0..n_use], 0));

@@ -1749,13 +1749,15 @@ test "hy4 rows: planned group templates are sorted descending within cap and pic
     const all_prose: [4][]const f32 = .{ &prose_p, &prose_p, &prose_p, &prose_p };
     try std.testing.expectEqual(@as(?usize, null), pickPlannedTemplate(4, templates[0..cnt4], allowed[0..cnt4], &perm, &.{ 1, 1, 1, 1 }, &.{ 4, 4, 4, 4 }, &all_prose, 33.5, 4.65, true));
 
-    // `groupDraftWidth` allows asymmetric bursts up to `min(drafts, max_w - 1, 64 / slots - 1)`: at N=8, joined=16,
-    // 2 super-code + 6 prose slots draft up to 5 tokens and pick `[5,5,1,1,1,1,1,1]`, while 4 2-row slots + 4 prose pick `[2,2,2,2,1,1,1,1]`.
+    // `groupDraftWidth` caps batched draft depth to the per-slot uniform share `fwd.groupRows(drafts, joined, slots) - 1`
+    // while `groupWidthTemplates` keeps asymmetric verify templates up to `max_w = 6` (`[5,5,1,1,1,1,1,1]`).
     try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 2));
-    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 3));
-    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 4));
-    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 5));
-    try std.testing.expectEqual(@as(usize, 5), hy4_plan.groupDraftWidth(5, 16, 8));
+    try std.testing.expectEqual(@as(usize, 4), hy4_plan.groupDraftWidth(5, 16, 3));
+    try std.testing.expectEqual(@as(usize, 3), hy4_plan.groupDraftWidth(5, 16, 4));
+    try std.testing.expectEqual(@as(usize, 2), hy4_plan.groupDraftWidth(5, 16, 5));
+    try std.testing.expectEqual(@as(usize, 1), hy4_plan.groupDraftWidth(5, 16, 6));
+    try std.testing.expectEqual(@as(usize, 1), hy4_plan.groupDraftWidth(5, 16, 7));
+    try std.testing.expectEqual(@as(usize, 1), hy4_plan.groupDraftWidth(5, 16, 8));
     const cnt8 = hy4_plan.groupWidthTemplates(5, 16, 8, &templates);
     const probs8: [8][]const f32 = .{ &code_p, &code_p, &code_p, &code_p, &prose_p, &prose_p, &prose_p, &prose_p };
     const perm8 = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7 };
@@ -2280,6 +2282,9 @@ test "hy4 evalGroupVerdicts batches multi-slot verdicts with greedy and seeded p
     const testing = std.testing;
     const hy4_drafter = @import("hy4_drafter.zig");
     try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
     const scope = mlx.engine.enter(s);
     defer scope.end();
