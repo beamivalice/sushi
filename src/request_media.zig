@@ -346,36 +346,7 @@ test "only a streamed load whose tower is off by default names --vision in its m
 
 /// A named refusal of a request's media: the status and the text the
 /// surface's error sender ships.
-pub const MediaFault = struct {
-    server_error: bool = false,
-    buf: [640]u8 = undefined,
-    len: usize = 0,
-
-    pub fn init(server_error: bool, comptime fmt: []const u8, args: anytype) MediaFault {
-        var f: MediaFault = .{ .server_error = server_error };
-        f.len = (std.fmt.bufPrint(&f.buf, fmt, args) catch blk: {
-            log.warn("[media] a refusal of {d} bytes is past its {d}-byte store: the client reads its start\n", .{ std.fmt.count(fmt, args), f.buf.len });
-            break :blk @as([]u8, &f.buf);
-        }).len;
-        return f;
-    }
-
-    pub fn text(self: *const MediaFault) []const u8 {
-        return self.buf[0..self.len];
-    }
-
-    pub fn status(self: *const MediaFault) []const u8 {
-        return if (self.server_error) "500 Internal Server Error" else "400 Bad Request";
-    }
-
-    pub fn code(self: *const MediaFault) u16 {
-        return if (self.server_error) 500 else 400;
-    }
-
-    pub fn errorType(self: *const MediaFault) []const u8 {
-        return if (self.server_error) "server_error" else "invalid_request_error";
-    }
-};
+pub const MediaFault = @import("scheduler/services.zig").MediaFault;
 
 fn imageDecodeFault(pos: WirePos, reason: []const u8) MediaFault {
     return MediaFault.init(false, "{s}[{d}]: image could not be decoded: {s}", .{ pos.list, pos.index, reason });
@@ -511,7 +482,7 @@ pub fn visionEncodeBillBytes(config: *const model_mod.ModelConfig, images: []con
     return visionEncodeBill(config, images, videos, rows).bytes;
 }
 
-/// What `scheduler_mod.vision_encode_available` reads on the inference thread, right before an encode.
+/// What `services.vision.encode_available` reads on the inference thread, right before an encode.
 pub fn visionEncodeAvailable(config: *const model_mod.ModelConfig) u64 {
     return prefillHeadroomNow(config, 0);
 }
@@ -948,7 +919,7 @@ fn planEncodedImage(allocator: std.mem.Allocator, b64: []const u8, vp: chat_mod.
     return .{ .pixels = raw, .width = plan.width, .height = plan.height, .grid_h = plan.grid_h, .grid_w = plan.grid_w, .undecoded = true };
 }
 
-/// The tower-time decode of an `undecoded` image (`scheduler.vision_image_decode`).
+/// The tower-time decode of an `undecoded` image (`services.vision.image_decode`).
 pub fn decodeEncodedImage(allocator: std.mem.Allocator, encoded: []const u8, config: *const model_mod.ModelConfig) ?chat_mod.ImageData {
     return decodeImageToPixels(allocator, encoded, visionPreprocFromConfig(config));
 }

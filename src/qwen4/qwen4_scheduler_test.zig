@@ -381,9 +381,6 @@ test "admission combines Qwen and MiMo reservations in either order" {
             return .{ .needed = if (cfg.longCtxGated()) 8 else 7, .available = 10 };
         }
     };
-    const saved = scheduler_mod.prefill_admission_numbers;
-    scheduler_mod.prefill_admission_numbers = Probe.numbers;
-    defer scheduler_mod.prefill_admission_numbers = saved;
     var qwen_cfg = ModelConfig{ .model_type = "qwen4_exp" };
     var mimo_cfg = ModelConfig{ .model_type = "mimo_v2" };
     var xfm: Trunk = undefined;
@@ -405,6 +402,7 @@ test "admission combines Qwen and MiMo reservations in either order" {
     var b = a;
     b.model = &mimo;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.services.admission.numbers = Probe.numbers;
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};

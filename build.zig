@@ -652,7 +652,7 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 38 },
         },
     },
-    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .files = &.{
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .folders = &.{"scheduler"}, .files = &.{
         "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
@@ -784,7 +784,7 @@ const host_run_gib: u64 = 1;
 const gib: u64 = 1 << 30;
 
 /// The model folders hold their own test files beside the root's; src/exl3 and src/encoder are modules of their own.
-const test_dirs = [_][]const u8{ "src", "src/arch", "src/tensor", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
+const test_dirs = [_][]const u8{ "src", "src/scheduler", "src/arch", "src/tensor", "src/qwen4", "src/mimo2", "src/glm5", "src/dsv41", "src/hy4flash" };
 
 /// A test's model is its file's folder; the src root is shared.
 const TestModel = enum { qwen4, mimo2, glm5, dsv41, hy4flash, exl3, enc };
@@ -886,7 +886,7 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
     var files: std.ArrayList(TestFile) = .empty;
     for (test_dirs) |dir_path| {
         const folder = if (std.mem.eql(u8, dir_path, "src")) "" else dir_path["src/".len..];
-        const in_scope = !archLeftOut(b, folder) and if (model) |m| folder.len == 0 or std.mem.eql(u8, folder, "arch") or std.mem.eql(u8, folder, "tensor") or std.mem.eql(u8, folder, @tagName(m)) else true;
+        const in_scope = !archLeftOut(b, folder) and if (model) |m| folder.len == 0 or std.mem.eql(u8, folder, "scheduler") or std.mem.eql(u8, folder, "arch") or std.mem.eql(u8, folder, "tensor") or std.mem.eql(u8, folder, @tagName(m)) else true;
         // A dropped architecture has no folder.
         var src = buildRootHandle(b).openDir(io, dir_path, .{ .iterate = true }) catch |e| switch (e) {
             error.FileNotFound => continue,

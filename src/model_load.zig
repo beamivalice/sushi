@@ -73,6 +73,7 @@ pub const streamedLoadRequirementBytes = bills.streamedLoadRequirementBytes;
 pub const warmFloorChunkBytes = bills.warmFloorChunkBytes;
 pub const warmNeedBytes = bills.warmNeedBytes;
 const scheduler_mod = @import("scheduler.zig");
+const services_mod = @import("scheduler/services.zig");
 const BudgetRevise = scheduler_mod.BudgetRevise;
 const LoadRequest = scheduler_mod.LoadRequest;
 const Scheduler = scheduler_mod.Scheduler;
@@ -188,6 +189,8 @@ pub const LoadParams = struct {
     metrics: ?*metrics_mod.Metrics = null,
     /// The --ctx-size launch flag (0 = not given).
     ctx_size: u32 = 0,
+    /// Server-side callbacks injected immutably into the Scheduler.
+    services: services_mod.Services = .{},
 };
 
 /// Signal to the parent waiting in `init()` that the inference thread is done
@@ -2115,22 +2118,16 @@ test "modelDiskBytes bills only the shards the index names (issue #274)" {
 }
 
 /// The full requested-context bill and the largest context fitting the same budget.
-pub const LoadServingBill = struct {
-    requested_context: u32,
-    needed: u64,
-    max_context: u32,
-    kv_bits: u64,
-    chunk: u64,
-};
+pub const LoadServingBill = services_mod.LoadServingBill;
 
 pub const PreflightServing = struct { serving: ?LoadServingBill, needed: u64 };
 
 /// A load's requirement on a preflight reading, and its explicit context's serving bill: the context is priced on the room
 /// the reading leaves once the weights are resident. A load on the ledger prices its measured arena beside the context
 /// at its chunk's choice (D98), after its weights, and refuses there by name.
-pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills.SushiAvailable) PreflightServing {
+pub fn preflightServing(config: *const ModelConfig, weights: u64, mtp_on: bool, avail: bills.SushiAvailable, bill_fn: ?services_mod.LoadServingBillFn) PreflightServing {
     const resident = weights;
-    const serving = if (scheduler_mod.load_serving_bill) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
+    const serving = if (bill_fn) |bill| bill(config, if (avail.bytes) |b| b -| resident else 0) else null;
     return .{ .serving = serving, .needed = loadRequirementBytes(config, weights, mtp_on, if (serving) |b| b.needed else 0) };
 }
 
@@ -2185,8 +2182,8 @@ pub fn streamedAssistantBytes(io: std.Io, allocator: std.mem.Allocator, config: 
 }
 
 /// The serving bill a cold load reserves, read on the config the load will stamp with the drafter's request terms.
-fn coldServingBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, drafter_dir: []const u8) u64 {
-    const bill = scheduler_mod.load_serving_bill orelse return 0;
+fn coldServingBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, drafter_dir: []const u8, bill_fn: ?services_mod.LoadServingBillFn) u64 {
+    const bill = bill_fn orelse return 0;
     var stamped = config.*;
     if (arch_config.fact(config, "dflash_by_flag") and drafter_dir.len > 0) stampDflashRequestTerms(io, allocator, &stamped, drafter_dir) catch {};
     return if (bill(&stamped, std.math.maxInt(u64))) |b| b.needed else 0;
@@ -2194,7 +2191,7 @@ fn coldServingBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const
 
 /// What a resident cold load reserves in the registry: the requirement its load preflight
 /// compares with free memory, so the gate and the preflight read one bill.
-pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, load_vision: bool, mtp_on: bool, no_drafter: bool, drafter_dir: []const u8) !u64 {
+pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, config: *const ModelConfig, model_dir: []const u8, load_vision: bool, mtp_on: bool, no_drafter: bool, drafter_dir: []const u8, bill_fn: ?services_mod.LoadServingBillFn) !u64 {
     var weights = (try arch_load.residentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on)) orelse
         try sushiResidentLoadBytes(io, allocator, model_dir, config, load_vision, mtp_on);
     const drafter = LoadDrafterDir.resolve(io, allocator, config, no_drafter, drafter_dir, model_dir);
@@ -2202,7 +2199,7 @@ pub fn residentColdLoadBillBytes(io: std.Io, allocator: std.mem.Allocator, confi
     var context: u64 = 0;
     if (model_mod.usesSushiQuantMemoryBill(config)) {
         weights +|= try sushiAssistantLoadBytes(io, allocator, drafter.dir);
-        context = coldServingBillBytes(io, allocator, config, drafter.dir);
+        context = coldServingBillBytes(io, allocator, config, drafter.dir, bill_fn);
     }
     return loadRequirementBytes(config, weights, mtp_on, context);
 }
@@ -2736,7 +2733,7 @@ test "Sushi quant memory production pack CPU header audit" {
     const all = try sushiResidentLoadBytes(io, a, path, &cfg, true, true);
     try testing.expect(all > vision);
     try testing.expect(vision > text);
-    try testing.expectEqual(loadRequirementBytes(&cfg, all, true, 0), try residentColdLoadBillBytes(io, a, &cfg, path, true, true, true, ""));
+    try testing.expectEqual(loadRequirementBytes(&cfg, all, true, 0), try residentColdLoadBillBytes(io, a, &cfg, path, true, true, true, "", null));
 }
 
 test "the drafter is billed at its quantized resident bytes and its load transient joins the warmup" {
@@ -2790,12 +2787,9 @@ test "a cold load reads the serving bill on the config the load stamps with the 
             return .{ .requested_context = 0, .needed = if (config.dflash.loaded) 9 * (1 << 30) else 8 * (1 << 30), .max_context = 0, .kv_bits = 8, .chunk = 0 };
         }
     };
-    const saved = scheduler_mod.load_serving_bill;
-    defer scheduler_mod.load_serving_bill = saved;
-    scheduler_mod.load_serving_bill = Hook.bill;
     var cfg = f.qwen;
     cfg.hidden_size = 64;
-    try testing.expectEqual(8 * gib, coldServingBillBytes(io, a, &cfg, ""));
+    try testing.expectEqual(8 * gib, coldServingBillBytes(io, a, &cfg, "", Hook.bill));
 
     try tmp.dir.createDirPath(io, "drafter");
     var dd = try tmp.dir.openDir(io, "drafter", .{});
@@ -2809,7 +2803,7 @@ test "a cold load reads the serving bill on the config the load stamps with the 
     const sliding = try std.mem.replaceOwned(u8, a, dflash_mod.TinyFix.ASSISTANT2_CONFIG, "\"full_attention\"", "\"sliding_attention\"");
     defer a.free(sliding);
     try dd.writeFile(io, .{ .sub_path = "config.json", .data = sliding });
-    try testing.expectEqual(9 * gib, coldServingBillBytes(io, a, &cfg, drafter));
+    try testing.expectEqual(9 * gib, coldServingBillBytes(io, a, &cfg, drafter, Hook.bill));
     try testing.expect(!cfg.dflash.loaded);
 }
 
@@ -4055,7 +4049,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         var avail_bytes = reader.read();
         const mtp_on = mtpChoiceFor(params.mtp, params.config).on;
         // Its maximum context is read only by a refusal, which an unread figure never makes.
-        var priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?);
+        var priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
         var serving = priced.serving;
         var needed = priced.needed;
         // D90 amendment: if ready ledger donors can cede room above their seal floors to fit this load, cede before
@@ -4089,7 +4083,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             }
             if (any_given) {
                 avail_bytes = reader.read();
-                priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?);
+                priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
                 serving = priced.serving;
                 needed = priced.needed;
             }
@@ -4105,7 +4099,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 return error.Shutdown;
             }
             avail_bytes = settled.avail;
-            priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?);
+            priced = preflightServing(params.config, weights_bytes, mtp_on, reader.last.?, sch.services.storage.load_serving_bill);
             serving = priced.serving;
             needed = priced.needed;
             var give_up_buf: [320]u8 = undefined;
@@ -4245,7 +4239,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         .mtp_head_kv_quant = params.mtp_head_kv_quant,
     });
 
-    if (trunk.diagEnvOn("SUSHI_PREFILL_UBENCH")) prefillUbench(sch.allocator, xfm_ptr, params.config, params.tok);
+    if (trunk.diagEnvOn("SUSHI_PREFILL_UBENCH")) prefillUbench(sch.allocator, xfm_ptr, params.config, params.tok, sch.services.admission.request_chunk);
     arch_load.warmUbench(sch.allocator, xfm_ptr, kv_quant_config, params.tok);
 
     // DIAGNOSTIC (SUSHI_DECODE_FWD_UBENCH=N): time N decode-width forward
@@ -4747,7 +4741,7 @@ fn dropViewsOf(sch: *Scheduler, entry: *LoadedModel) void {
     if (sch.current_model != entry) return;
     sch.current_model = null;
     publishHotCacheResidency(sch);
-    if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
+    sch.services.storage.invalidateHotCacheBudget();
 }
 
 pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) bool {
@@ -4963,7 +4957,7 @@ pub const PrefillUbenchResult = struct {
     iterations: usize = 0,
 };
 
-fn prefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, cfg: *const ModelConfig, tok: *Tokenizer) void {
+fn prefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, cfg: *const ModelConfig, tok: *Tokenizer, request_chunk: ?services_mod.RequestChunkFn) void {
     const iters = parsePrefillUbenchIters(std.mem.sliceTo(std.c.getenv("SUSHI_PREFILL_UBENCH").?, 0));
     if (iters.capped) {
         log.warn("[prefill-ubench] SUSHI_PREFILL_UBENCH={d} capped at {d} iterations (use SUSHI_PREFILL_UBENCH_ROWS for token count)\n", .{ iters.asked, iters.n });
@@ -4971,7 +4965,7 @@ fn prefillUbench(alloc: std.mem.Allocator, xfm: *Trunk, cfg: *const ModelConfig,
     const n = iters.n;
     const asked: usize = if (std.c.getenv("SUSHI_PREFILL_UBENCH_ROWS")) |r| std.fmt.parseInt(usize, std.mem.sliceTo(r, 0), 10) catch 2025 else 2025;
     const kv: usize = if (std.c.getenv("SUSHI_PREFILL_UBENCH_KV")) |r| std.fmt.parseInt(usize, std.mem.sliceTo(r, 0), 10) catch 0 else 0;
-    const pick = scheduler_mod.prefill_ubench_chunk orelse {
+    const pick = request_chunk orelse {
         log.warn("[prefill-ubench] skipped: no admission hook to size the chunk\n", .{});
         return;
     };

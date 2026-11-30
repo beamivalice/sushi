@@ -64,7 +64,6 @@ const resolvePrefillChunk = bills.resolvePrefillChunk;
 const resolvedContextForLoad = bills.resolvedContextForLoad;
 const retainedSsmCheckpointBytes = bills.retainedSsmCheckpointBytes;
 const safeContextForBudget = bills.safeContextForBudget;
-const scheduler_mod = @import("../scheduler.zig");
 const sessionBytesPerToken = bills.sessionBytesPerToken;
 const settings_resolve = @import("../settings_resolve.zig");
 const sizerCtxKvBytes = bills.sizerCtxKvBytes;
@@ -1579,23 +1578,22 @@ test "the tail-merge gate reads the ARCH, not the installed hook (serve installs
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     const qsa_fused_off = qsaScoreFusedOffGuard();
     defer qsa_fused_off.deinit();
-    // `serve` installs `prefill_chunk_adapt` unconditionally, so `InitOptions.width_priced` is
+    // `serve` installs `admission.adapt` unconditionally, so `InitOptions.width_priced` is
     // true on every arch and reading it as the gate put the scaled bound back everywhere. This
     // builds the slot state the way `serve` does and asserts the two answers differ.
     const t = std.testing;
-    scheduler_mod.prefill_chunk_adapt = &adaptivePrefillWidthNow;
-    defer scheduler_mod.prefill_chunk_adapt = null;
-    scheduler_mod.prefill_chunk_widen_ok = &adaptivePrefillWidenStillFits;
-    defer scheduler_mod.prefill_chunk_widen_ok = null;
-    scheduler_mod.prefill_chunk_adaptive_enabled = &adaptivePrefillChunkEnabled;
-    defer scheduler_mod.prefill_chunk_adaptive_enabled = null;
+    const admission: @import("../scheduler/services.zig").AdmissionHooks = .{
+        .adapt = &adaptivePrefillWidthNow,
+        .widen_ok = &adaptivePrefillWidenStillFits,
+        .adaptive_enabled = &adaptivePrefillChunkEnabled,
+    };
 
-    const hook_installed = scheduler_mod.prefill_chunk_adapt != null;
+    const hook_installed = admission.adapt != null;
     try t.expect(hook_installed);
 
     var other = fixtures.qwen4RequestTestConfig();
     other.model_type = "not_a_served_arch";
-    const adaptive = slot_admission.adaptiveChunkWidthFor(&other);
+    const adaptive = slot_admission.adaptiveChunkWidthFor(admission, &other);
     try t.expect(!adaptive);
     try t.expect(hook_installed != adaptive);
 
@@ -1609,15 +1607,16 @@ test "the tail-merge gate reads the ARCH, not the installed hook (serve installs
     defer bills.per_request_chunk_override = null;
     bills.adaptive_chunk_override = true;
     defer bills.adaptive_chunk_override = null;
-    try t.expectEqual(true, slot_admission.adaptiveChunkWidthFor(&cfg));
+    try t.expectEqual(true, slot_admission.adaptiveChunkWidthFor(admission, &cfg));
     if (true) {
-        try t.expectEqual(@as(usize, 64), prefill_plan.tailMergeMaxFor(512, slot_admission.adaptiveChunkWidthFor(&cfg)));
-        try t.expectEqual(@as(usize, 512), prefill_plan.nextChunkEnd(0, 812, 512, false, 0, 0, slot_admission.adaptiveChunkWidthFor(&cfg)));
+        try t.expectEqual(@as(usize, 64), prefill_plan.tailMergeMaxFor(512, slot_admission.adaptiveChunkWidthFor(admission, &cfg)));
+        try t.expectEqual(@as(usize, 512), prefill_plan.nextChunkEnd(0, 812, 512, false, 0, 0, slot_admission.adaptiveChunkWidthFor(admission, &cfg)));
     }
-    try t.expect(!slot_admission.adaptiveChunkWidthFor(null));
-    scheduler_mod.prefill_chunk_adaptive_enabled = null;
-    try t.expect(!slot_admission.adaptiveChunkWidthFor(&cfg));
-    try t.expect(scheduler_mod.prefill_chunk_adapt != null); // ...with the hook still installed
+    try t.expect(!slot_admission.adaptiveChunkWidthFor(admission, null));
+    var disabled = admission;
+    disabled.adaptive_enabled = null;
+    try t.expect(!slot_admission.adaptiveChunkWidthFor(disabled, &cfg));
+    try t.expect(disabled.adapt != null); // ...with the hook still installed
 }
 
 test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 19,032 MB)" {
@@ -2593,10 +2592,7 @@ test "Flash-Next on Cooler: the advertised context is admitted when asked under 
 
 /// The load preflight's context terms (`model_load.preflightServing`) with the serving bill the server installs.
 fn preflightAt(cfg: *const model_mod.ModelConfig, weights: u64, a: bills.SushiAvailable) model_load.PreflightServing {
-    const saved = scheduler_mod.load_serving_bill;
-    defer scheduler_mod.load_serving_bill = saved;
-    scheduler_mod.load_serving_bill = &bills.loadServingBill;
-    return model_load.preflightServing(cfg, weights, false, a);
+    return model_load.preflightServing(cfg, weights, false, a, &bills.loadServingBill);
 }
 
 /// Whether a request of `prompt` + `reply` tokens is admitted at `available`, at the width admission picks.

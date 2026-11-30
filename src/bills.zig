@@ -139,19 +139,7 @@ pub fn clearResolvedPrefixCacheMem() void {
     hot_cache_mem_resolved.store(HOT_CACHE_MEM_UNRESOLVED, .monotonic);
 }
 
-pub const DiskAsk = struct {
-    bytes: u64,
-    source: settings_resolve.Source,
-
-    /// An operator named the number, by flag or in the file: it is the budget as given.
-    pub fn explicit(self: DiskAsk) bool {
-        return self.source != .default;
-    }
-
-    pub fn sourceName(self: DiskAsk) []const u8 {
-        return if (self.source == .model_settings) "model-settings.json" else "--prefix-cache-disk";
-    }
-};
+pub const DiskAsk = @import("scheduler/services.zig").DiskAsk;
 
 /// The ask as of now. `POST /v1/settings` changes it from a connection thread while loads and bills read it, so
 /// every read after boot comes through here.
@@ -3722,7 +3710,7 @@ pub fn requestPrefillPick(config: *const model_mod.ModelConfig, seq: u64, max_to
     return chooseRequestPrefillChunk(config, seq, max_tokens, kv_bits, available, config.pinned_prefill_chunk, warm);
 }
 
-/// Impure wrapper the scheduler reaches through `prefill_request_chunk`, mirroring
+/// Impure wrapper the scheduler reaches through `services.admission.request_chunk`, mirroring
 /// `prefillFitsNow`'s inputs. Reads live memory, so it must run after the eviction pass.
 pub fn requestPrefillChunkNow(
     config: *const model_mod.ModelConfig,
@@ -4076,7 +4064,7 @@ pub fn adaptivePrefillWidenStillFits(
     return false;
 }
 
-/// Impure wrapper the prefill loop reaches through `scheduler.prefill_chunk_adapt`. Logs one
+/// Impure wrapper the prefill loop reaches through `services.admission.adapt`. Logs one
 /// line per change, never per boundary (the bench harness greps it).
 pub fn adaptivePrefillWidthNow(
     config: *const model_mod.ModelConfig,

@@ -84,6 +84,7 @@ const slot_outcome = @import("slot_outcome.zig");
 const mtp_tick = @import("mtp_tick.zig");
 const prefix_cache_admin = @import("prefix_cache_admin.zig");
 const slot_admission = @import("slot_admission.zig");
+const services_mod = @import("scheduler/services.zig");
 const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
 const bills = @import("bills.zig");
@@ -100,7 +101,6 @@ pub const first_request_id: u64 = 1;
 /// Test seam: the next slot submitted under `cache_key` ends after `after` tokens as on its end-of-turn token
 /// (one-shot), so a served test can end a tiny's turn inside its thought and no other request.
 pub const EndTurnForTest = struct { cache_key: u64, after: u32 };
-pub var end_turn_for_test: ?EndTurnForTest = null;
 
 pub const SubmitParams = struct {
     /// The id its handler took when it read the request (`Scheduler.takeRequestId`), which its log lines carry
@@ -175,75 +175,9 @@ pub const SubmitParams = struct {
 
 /// The KDA checkpoints a GLM request keeps for the prefix cache, as admission bills them: how many it
 /// keeps, and whether its prefill moves each to SSD and drops the RAM copy (`checkpointsRelease`).
-pub const CheckpointPlan = struct {
-    keep: u32 = 0,
-    released: bool = false,
-    /// The request will take a thought point mid-decode (`thoughtPointWanted`): one more state held to its commit.
-    thought: bool = false,
-};
+pub const CheckpointPlan = services_mod.CheckpointPlan;
 
-/// Set by `server.installPrefillAdmission`: does a request of this shape fit in GPU memory
-/// right now? Null (unit tests, no HTTP server) disables evict-to-admit. The trailing warm
-/// arguments are the restored rows, their capacity, and whether the restore checked the
-/// entry out (the only restore whose rows the request will not allocate); then MTP and the GLM
-/// checkpoints the request keeps (`server.WarmPrefix.checkpoints`).
-pub var prefill_admission_fits: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool, CheckpointPlan) bool = null;
-
-/// {needed, available, commit} of the same cold bill, live memory re-read (`server.prefillBillNumbersNow`).
-/// Null (unit tests) skips the inference thread's hold for an ungated arch.
-pub var prefill_admission_numbers: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, bool) slot_admission.MemoryBill = null;
-
-/// The prefill width this request should run at, chosen against live post-eviction memory
-/// (`server.requestPrefillChunkNow`). Null keeps the model's load-time pin.
-pub var prefill_request_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool) u32 = null;
-/// The same chooser for the load-time prefill meter, installed before the load (the one above
-/// arrives after it); only the meter reads it.
-pub var prefill_ubench_chunk: ?*const fn (*const model_mod.ModelConfig, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool) u32 = null;
-
-/// Asked by the prefill loop: the width of the next chunk, re-priced at every chunk boundary
-/// (`server.adaptivePrefillWidthNow`). Null keeps the admitted width.
-pub var prefill_chunk_adapt: ?*const fn (
-    *const model_mod.ModelConfig,
-    u64,
-    usize,
-    u32,
-    u32,
-    *mtp_plan.AdaptiveWidthState,
-    u64,
-) u32 = null;
-
-/// Whether the per-chunk adaptive width is enabled for this model. The hook above is
-/// installed process-wide, so its presence is not the arch gate.
-pub var prefill_chunk_adaptive_enabled: ?*const fn (*const model_mod.ModelConfig) bool = null;
-
-/// Re-price a widen after the interleave tick (`server.adaptivePrefillWidenStillFits`). Null declines every widen.
-pub var prefill_chunk_widen_ok: ?*const fn (
-    *const model_mod.ModelConfig,
-    u64,
-    usize,
-    u32,
-    ?usize,
-    trunk.Room,
-    u64,
-) bool = null;
-
-/// Logs the numbers the estimator compared on a refusal.
-pub var prefill_admission_refused_log: ?*const fn (*const model_mod.ModelConfig, ?*LoadedModel, usize, u32, trunk.KVQuantConfig, bool, u64, u64, bool, bool, CheckpointPlan) ?model_registry_mod.MemoryContextRefusal = null;
-
-/// GPU bytes a vision encode may still take, read live (`request_media.visionEncodeAvailable`). Null skips the recheck.
-pub var vision_encode_available: ?*const fn (*const model_mod.ModelConfig) u64 = null;
-
-/// `request_media.decodeEncodedImage`: an `undecoded` image's file to the pixels its tower reads. Null cannot decode.
-pub var vision_image_decode: ?*const fn (std.mem.Allocator, []const u8, *const model_mod.ModelConfig) ?chat_mod.ImageData = null;
-
-/// `request_media.visionEncodeBill`: the GPU bytes an encode of these blocks peaks at.
-pub var vision_encode_bill: ?*const fn (*const model_mod.ModelConfig, []const chat_mod.ImageData, []const chat_mod.VideoData, usize) u64 = null;
-
-/// `server.towerFitFault`: the refusal when `available` bytes do not hold the encode.
-pub var vision_fit_fault: ?*const fn (*const model_mod.ModelConfig, []const chat_mod.ImageData, []const chat_mod.VideoData, usize, u64) ?vision_queue.MediaRefusal = null;
-
-/// Invalidate the published hot-cache budget on unload/switch (`server.clearResolvedPrefixCacheMem`).
-pub var hot_cache_budget_invalidate: ?*const fn () void = null;
+pub const Services = services_mod.Services;
 
 
 /// The error name latched when the real one cannot be copied; `Slot.deinit` must not free it.
@@ -1217,9 +1151,9 @@ const ColdLoadDisk = struct { bytes: u64, stride: u32 };
 
 /// The SSD ask and checkpoint stride a cold load starts with: the settings as they are now, since
 /// `POST /v1/settings` may have changed the ask since boot. `raw_stride` is the launch stride before the ask gates it.
-fn coldLoadDisk(raw_stride: u32, capacity: u32, ram_enabled: bool) ColdLoadDisk {
-    const ask = @import("server.zig").diskAsk();
-    return .{ .bytes = ask.bytes, .stride = @import("server.zig").effectiveSsmCheckpointStride(raw_stride, capacity, ram_enabled, ask.bytes) };
+fn coldLoadDisk(storage: services_mod.StorageHooks, raw_stride: u32, capacity: u32, ram_enabled: bool) ColdLoadDisk {
+    const ask = storage.currentDiskAsk();
+    return .{ .bytes = ask.bytes, .stride = storage.ssmCheckpointStride(raw_stride, capacity, ram_enabled, ask.bytes) };
 }
 
 pub const load_refusal_cap = 2048;
@@ -1329,6 +1263,12 @@ pub const Scheduler = struct {
     req_seq: std.atomic.Value(u64) = .init(first_request_id),
     /// Requests that reached the queue (queue_mu): a test tells one still on its way there from one queued.
     submitted_for_test: u64 = 0,
+    /// Immutable server-side service callbacks injected at `init` (defaults to null no-ops in tests).
+    services: Services = .{},
+    /// Test seam: one-shot end-of-turn override consumed under `queue_mu` in `submit`.
+    end_turn_for_test: ?EndTurnForTest = null,
+    /// Test seam: cancels a prefill after this many chunks, read under `queue_mu` in `prefillChunk`.
+    cancel_after_chunks_for_test: ?u32 = null,
     /// Every ready model's hot-cache entries for `/metrics.json`, under `digest_mu`.
     cached_sessions: [metrics_mod.MAX_SESSIONS]metrics_mod.Session = undefined,
     cached_session_count: usize = 0,
@@ -1545,6 +1485,9 @@ pub const Scheduler = struct {
             .load_error_name = null,
             .prechecked = false,
             .startup_pin = null,
+            .services = params.services,
+            .end_turn_for_test = null,
+            .cancel_after_chunks_for_test = null,
         };
 
         if (!params.no_initial_load and try params.registry.claimStartupLoad(
@@ -1651,7 +1594,7 @@ pub const Scheduler = struct {
             }
         }
         self.current_model = null;
-        if (hot_cache_budget_invalidate) |f| f();
+        self.services.storage.invalidateHotCacheBudget();
         if (self.load_error_name) |n| self.allocator.free(n);
 
         self.allocator.destroy(self);
@@ -1706,6 +1649,18 @@ pub const Scheduler = struct {
     /// Submit a new request. Builds a Slot, queues it, returns the handle.
     /// Blocks if the queue is full (i.e. `in_flight >= queue_cap`). When
     /// the scheduler is shutting down this returns `error.Shutdown`.
+    pub fn setEndTurnForTest(self: *Scheduler, v: ?EndTurnForTest) void {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        self.end_turn_for_test = v;
+    }
+
+    pub fn setCancelAfterChunksForTest(self: *Scheduler, n: ?u32) void {
+        self.queue_mu.lockUncancelable(self.io);
+        defer self.queue_mu.unlock(self.io);
+        self.cancel_after_chunks_for_test = n;
+    }
+
     pub fn submit(self: *Scheduler, params: SubmitParams) !*Slot {
         // Construct the slot up front so we don't hold the queue mutex
         // through any allocation. Per-request `kv_quant_config` override (Wave
@@ -1720,11 +1675,6 @@ pub const Scheduler = struct {
             if (params.vision_embeddings) |ve| self.orphanVision(ve);
             if (params.deferred_media) |d| d.deinit();
             return err;
-        };
-        if (comptime @import("builtin").is_test) if (end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
-            end_turn_for_test = null;
-            slot.max_tokens = @min(slot.max_tokens, e.after);
-            slot.end_turn_at_cap_for_test = true;
         };
         // The slot may own GPU arrays that only the inference thread frees.
         errdefer self.abandon(slot);
@@ -1744,6 +1694,11 @@ pub const Scheduler = struct {
         if (comptime @import("builtin").is_test) self.submitted_for_test += 1;
 
         try self.pending.append(self.allocator, slot);
+        if (comptime @import("builtin").is_test) if (self.end_turn_for_test) |e| if (e.cache_key == params.cache_key) {
+            self.end_turn_for_test = null;
+            slot.max_tokens = @min(slot.max_tokens, e.after);
+            slot.end_turn_at_cap_for_test = true;
+        };
         self.in_flight += 1;
         self.queue_cond.broadcast(self.io);
         return slot;
@@ -2225,6 +2180,7 @@ pub const Scheduler = struct {
                 .mtp_on = model_load.mtpChoiceFor(self.mtp, owned.config).on,
                 .no_drafter = self.no_drafter,
                 .drafter_dir = model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                .load_serving_bill = self.services.storage.load_serving_bill,
             })) |bill|
                 bill
             else if (model_mod.usesSushiQuantMemoryBill(owned.config))
@@ -2237,6 +2193,7 @@ pub const Scheduler = struct {
                     model_load.mtpChoiceFor(self.mtp, owned.config).on,
                     self.no_drafter,
                     model_load.coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path),
+                    self.services.storage.load_serving_bill,
                 )
             else
                 null;
@@ -2320,7 +2277,7 @@ pub const Scheduler = struct {
         }
 
         // ── Stage 2: build + post LoadRequest, wait for completion.
-        const cold_disk = coldLoadDisk(self.ssm_checkpoint_stride, self.prefix_cache_capacity, self.prefix_cache_ram_enabled);
+        const cold_disk = coldLoadDisk(self.services.storage, self.ssm_checkpoint_stride, self.prefix_cache_capacity, self.prefix_cache_ram_enabled);
         if (comptime @import("builtin").is_test) owned.config.test_skip_warm = self.test_skip_warm;
         var req = LoadRequest{
             .entry = entry,
@@ -2673,6 +2630,9 @@ pub const Scheduler = struct {
             .load_error_name = null,
             .prechecked = false,
             .startup_pin = null,
+            .services = .{},
+            .end_turn_for_test = null,
+            .cancel_after_chunks_for_test = null,
         };
     }
 };
@@ -2720,20 +2680,22 @@ pub fn skipMemPreflight() bool {
     return skip_mem_preflight.load(.acquire);
 }
 
-pub var load_serving_bill: ?*const fn (*const ModelConfig, u64) ?model_load.LoadServingBill = null;
-
 test "a cold load takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
-    const srv = @import("server.zig");
-    const saved = srv.diskAsk();
-    defer srv.setDiskAsk(saved.bytes, saved.source);
+    const saved = bills.diskAsk();
+    defer server_state.setDiskAsk(saved.bytes, saved.source);
 
-    srv.setDiskAsk(0, .model_settings);
-    const off = coldLoadDisk(256, 32, false);
+    const storage: services_mod.StorageHooks = .{
+        .disk_ask = &bills.diskAsk,
+        .effective_ssm_stride = &bills.effectiveSsmCheckpointStride,
+    };
+
+    server_state.setDiskAsk(0, .model_settings);
+    const off = coldLoadDisk(storage, 256, 32, false);
     try std.testing.expectEqual(@as(u64, 0), off.bytes);
     try std.testing.expectEqual(@as(u32, 0), off.stride);
 
-    srv.setDiskAsk(40 << 30, .model_settings);
-    const on = coldLoadDisk(256, 32, false);
+    server_state.setDiskAsk(40 << 30, .model_settings);
+    const on = coldLoadDisk(storage, 256, 32, false);
     try std.testing.expectEqual(@as(u64, 40 << 30), on.bytes);
     try std.testing.expectEqual(@as(u32, 256), on.stride);
 }
@@ -2966,7 +2928,7 @@ fn cacheAttach(sch: *const Scheduler) model_load.CacheAttach {
         .mem_bytes = sch.prefix_cache_mem_bytes,
         .mem_resolver = sch.prefix_cache_mem_resolver,
         .disk_resolver = sch.prefix_cache_disk_resolver,
-        .ssm_checkpoint_stride = coldLoadDisk(sch.ssm_checkpoint_stride, sch.prefix_cache_capacity, sch.prefix_cache_ram_enabled).stride,
+        .ssm_checkpoint_stride = coldLoadDisk(sch.services.storage, sch.ssm_checkpoint_stride, sch.prefix_cache_capacity, sch.prefix_cache_ram_enabled).stride,
         .ssm_checkpoint_max = sch.ssm_checkpoint_max,
     };
 }
@@ -3288,7 +3250,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             sch.metrics = metrics_mod.adoptPublished(sch.metrics, metrics_mod.current());
             // Hold until the loop parks again.
             sleep_inhibit.setActive(true);
-            server_state.gauge_sampler.noteActivity();
+            sch.services.activity.noteActivity();
 
             // If only vision/embed/cleanup/load work is pending, loop back to drain it.
             if (sch.pending.items.len == 0 and sch.decoding.items.len == 0 and sch.prefilling.items.len == 0) continue;
@@ -4336,7 +4298,7 @@ fn commitCancelledPrefillSlot(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache)
 pub fn publishDiskStats(sch: *Scheduler) void {
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
-    const asked = @import("server.zig").diskAsk().bytes > 0;
+    const asked = sch.services.storage.currentDiskAsk().bytes > 0;
     var declined: u32 = 0;
     defer sch.tiers_declined.store(declined, .release);
     var it = sch.registry.entries.valueIterator();
@@ -4506,7 +4468,7 @@ fn chunkWidthStagedBytes(wc: *ChunkWidthCtx) u64 {
 fn chunkWidenConfirmCb(opaque_ctx: *anyopaque, pos: usize, want: u32) bool {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return false;
-    const ok = prefill_chunk_widen_ok orelse return false;
+    const ok = wc.sch.services.admission.widen_ok orelse return false;
     return ok(cfg, wc.kv_bits, pos, want, wc.loop_end, wc.room, chunkWidthStagedBytes(wc));
 }
 
@@ -4519,7 +4481,7 @@ fn chunkWidthCb(
 ) u32 {
     const wc: *ChunkWidthCtx = @ptrCast(@alignCast(opaque_ctx));
     const cfg = wc.cfg orelse return cur;
-    const pick = prefill_chunk_adapt orelse return cur;
+    const pick = wc.sch.services.admission.adapt orelse return cur;
     wc.loop_end = st.loop_end;
     wc.room = st.room;
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
@@ -4700,7 +4662,7 @@ pub const SlotPrefill = struct {
     }
 
     fn pricing(sp: *SlotPrefill) ?Generator.WidthPricing {
-        return if (prefill_chunk_adapt != null) .{ .ctx = &sp.width, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb } else null;
+        return if (sp.sch.services.admission.adapt != null) .{ .ctx = &sp.width, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb } else null;
     }
 };
 
@@ -5363,7 +5325,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
     var admitted_prefill_chunk: u32 = 0;
     var evicted_live_bytes: u64 = 0;
     // `publishHotCacheResidency` is not gated.
-    if (slot_admission.admissionPassArmed(slot.model.config)) if (prefill_admission_fits) |fits_fn| {
+    if (slot_admission.admissionPassArmed(slot.model.config)) if (sch.services.admission.fits) |fits_fn| {
         if (slot.model.config) |cfg| {
             // Bills the request's own kv-quant scheme and vision chunking, not the process defaults.
             const Probe = struct {
@@ -5428,7 +5390,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
             };
             if (!fits) {
                 // The width admission was billed at, read before anything is evicted.
-                if (prefill_request_chunk) |pick_pre| {
+                if (sch.services.admission.request_chunk) |pick_pre| {
                     admitted_prefill_chunk = pick_pre(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp);
                 }
                 // Per-model, off the slot: `sch.hotPrefixCache()` is whichever model loaded last's.
@@ -5470,7 +5432,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 }
                 if (!report.admitted and kept == null) {
                     log.warn("[scheduler] prefill refused: {d} tokens do not fit after evicting every hot-cache entry but the one it restores from\n", .{slot.full_prompt.len});
-                    if (prefill_admission_refused_log) |report_fn| {
+                    if (sch.services.admission.refused_log) |report_fn| {
                         slot.memory_context_refusal = report_fn(cfg, slot.model, slot.full_prompt.len, slot.max_tokens, slot.cache.config, probe.unchunked, probe.warm_matched, probe.warm_capacity, probe.warm_will_donate, probe.enable_mtp, probe.checkpoints);
                     }
                     // Not `error.OutOfMemory` (the MLX latch's name, a 503): this is a request the
@@ -5485,7 +5447,7 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
     // back to the load-time pin without the hook or the arch opt-in.
     const req_prefill_chunk: u32 = if (slot.model.config) |cfg| blk: {
         const pin = cfg.pinned_prefill_chunk;
-        const pick = prefill_request_chunk orelse break :blk pin;
+        const pick = sch.services.admission.request_chunk orelse break :blk pin;
         const reasked = pick(
             cfg,
             slot.full_prompt.len,
@@ -5612,13 +5574,10 @@ fn prefillPlan(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !void {
                 null,
             .width_priced = pricing != null,
             // The pricing above is process-wide, so it is not the arch gate.
-            .adaptive_chunk_width = slot_admission.adaptiveChunkWidthFor(sp.width.cfg),
+            .adaptive_chunk_width = slot_admission.adaptiveChunkWidthFor(sch.services.admission, sp.width.cfg),
         },
     );
 }
-
-/// Test builds: the slot being prefilled is cancelled once this many of its chunks have run, so the cancel lands between two chunks.
-pub var cancel_after_chunks_for_test: ?u32 = null;
 
 /// The width a chunk beside a decoding request is capped at: the one the load fixed (0 = the chunk keeps its own).
 fn interleaveCap(sch: *Scheduler, slot: *const Slot) usize {
@@ -5642,14 +5601,14 @@ fn prefillChunk(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
     const ran_chunk = job.pos > pos_before;
     if (stepped == .more or sched_policy.yieldBeforePrefillFinish(prefillInterleaveEnabled(), ran_chunk, hasActiveDecoders(sch))) {
         sp.chunks_seen += 1;
-        if (comptime @import("builtin").is_test) if (cancel_after_chunks_for_test) |n| {
-            if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
-        };
         // Refresh the snapshot at the chunk boundary: the prefill row's token
         // counts, its growing KV and every decode row's age move between chunks,
         // and inside a long prefill this is the only point that republishes them.
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
+        if (comptime @import("builtin").is_test) if (sch.cancel_after_chunks_for_test) |n| {
+            if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
+        };
         publishLiveKvResidency(sch);
         return .more;
     }
@@ -6046,7 +6005,7 @@ fn closeThoughtOnLoop(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
     defer if (lazy) |b| slot.allocator.free(b.forced);
     const tb: *mtp_plan.ThinkBound = gen.sampling.think_bound orelse blk: {
         const tok = slot.model.tokenizer orelse return false;
-        lazy = @import("server.zig").loopCloseBound(slot.allocator, slot.model, tok, slot.full_prompt, slot.enable_thinking) orelse return false;
+        lazy = sch.services.thinking.closeBound(slot.allocator, slot.model, tok, slot.full_prompt, slot.enable_thinking) orelse return false;
         break :blk &lazy.?;
     };
     if (loopRecoveryAction(tb, gen.generated_ids.items, gen.completion_tokens, gen.max_tokens, gen.think_closed_by_loop) == .cut) return false;
