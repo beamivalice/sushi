@@ -16,10 +16,12 @@ const report = @import("../ubench_report.zig");
 const api = @import("sushi_exl3");
 const bench = @import("sushi_exl3_ubench").bench_util;
 
+const joined = @import("ubench_joined.zig");
+
 const kernels = api.kernels;
 const Arr = mlx.mlx_array;
 
-pub const benches = [_]report.Bench{ span_linears, attn_core };
+pub const benches = [_]report.Bench{ span_linears, attn_core, joined.joined_decode, joined.joined_shape };
 
 const dim = 3072;
 
