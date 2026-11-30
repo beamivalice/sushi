@@ -82,9 +82,14 @@ pub const Plans = struct {
     envelope_key: ?[32]u8 = null,
     envelope_dirty: bool = false,
 
-    /// Combined arena layout across narrow envelopes (with narrow headroom) and wide prefill/encode envelopes (with wide headroom).
+    /// Combined shared wide arena layout across narrow and wide prefill/encode envelopes.
     pub fn layoutWith(p: *const Plans, wide_need: plan.region.Need) plan.region.Layout {
         return p.host.layoutFor(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
+    }
+
+    /// Exact Metal bytes this load bills on the ledger's `arena` line (own narrow arena + shared wide delta).
+    pub fn billedArenaBytesWith(p: *const Plans, wide_need: plan.region.Need) u64 {
+        return p.host.billedArenaBytes(p.narrow, wide_need.max(p.encode), p.alignment, p.guard);
     }
 
     pub fn deinit(p: *Plans, gpa: std.mem.Allocator) void {
@@ -593,7 +598,7 @@ pub fn makeArena(m: *Model, p: *Plans, wide_rows: usize) !void {
     p.region_rows = wide_rows;
     try p.host.mount(p.narrow, wide_need.max(p.encode), p.alignment, p.guard, null, .within_wide);
     const layout = p.layoutWith(wide_need);
-    log.info("[plan] arena ready: scratch {d} KB, host ring {d} KB x {d} (wide chunk {d})\n", .{ layout.g >> 10, layout.h >> 10, layout.replicas, wide_rows });
+    log.info("[plan] arena ready: wide scratch {d} KB, host ring {d} KB x {d}; own narrow {d} KB (wide chunk {d})\n", .{ layout.g >> 10, layout.h >> 10, layout.replicas, p.host.narrowBytes() >> 10, wide_rows });
 }
 
 fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?Model.VisionRows, req_: *const hy4_model.Request) bool {

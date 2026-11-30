@@ -116,7 +116,7 @@ Everything the engine holds for a Cooler load is one of these. `src/ledger.zig` 
 | `weights` | everything the loader maps: the pack index's tensors, each rounded to pages (`model.ownedRegion`), and the weights a load builds and moves out of the pool (`model.ownInPlace`: decoded banks, a gather's copy, a widened head) | the index before the load; the built ones at the seal, and from a dry load at [stage 8](#build) | load |
 | `slots` | the expert stream's slabs, bounce, union workspace and kept scales, `expert_stream.budgetLedger` | before the load | load |
 | `static` | what the load makes on the engine and keeps: tables, maps, kernel configs' arrays, the counter page, the touch scratch, and every cache of engine arrays, filled at load ([below](#caches)) | measured at the seal, cached for the next preflight; from a dry load at stage 8 | load |
-| `arena` | `G + D·H` ([part 6](#arena)) | from the plan | load |
+| `arena` | own narrow arena (`G_narrow + D·H_narrow`) plus any shared wide arena delta (`G_wide + D·H_wide`, [part 6](#arena)) | from the plan | load |
 | `pipelines` | the compiled pipelines, measured once per GPU class and build | at the load's end | load |
 | `state`, `parked` | each conversation's stores at their reserved capacity plus its fixed block ([part 8](#state)); `parked` once its request ended | closed form in the reach | admission |
 | `host`, `media` | host memory that follows a load (the Engram row caches, a file-mapped table's residency cap) on `host`, or a request (the Engram history, the SSD writer's permit, an image request's decoded pixels) on `media`, which its end gives back | closed form | load, admission |
@@ -334,10 +334,15 @@ it and records nothing.
 <a id="arena"></a>
 ## 6. Runtime: the arena and the binder
 
-**One buffer.** `arena = [ H × D | G ]`, made once at the load's end, in a residency set of its own kind. Its length
-is the ledger's `arena` line; a test reads Metal's `allocatedSize` for it and compares. The arena is the engine's,
-not a model's: executions never overlap, so two resident Cooler models share one arena sized to the larger need,
-remade at the second one's load while nothing is in flight. Each model keeps its own tables.
+**Shared wide arena + per-model narrow arenas.** The multi-GB wide arena (`[ H_wide × D | G_wide ]`, with optional
+tail-aliasing for expert slab leases) is shared across all planned Cooler loads, sized to the larger wide need and
+remade only between executions. Alongside it, each planned load owns a dedicated narrow arena
+(`[ H_narrow × D | G_narrow ]`, ~140 MB per release model) with its own Metal buffer, live-store list, host-ring
+replica fences, and execution counter. This lets a suspended streamed model (paused mid-wide or mid-narrow after route
+readback with no open Metal pass, via `core.suspendExecution` / `core.resumeExecution`) host narrow decode ticks of
+another resident model on that model's own narrow arena with zero scratch or host-ring replica collisions. Each load's
+ledger `arena` line bills its exact `allocatedSize` delta (`own narrow arena + shared wide arena delta`), and unloading
+a model destroys its own narrow arena cleanly without disturbing the shared wide arena or other resident models.
 
 **The binder** (`src/tensor/plan/plan_binder.zig`, inference thread only) is a stack of open frames. An ask in an
 execution (`Binder.ask`):

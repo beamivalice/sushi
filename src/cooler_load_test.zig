@@ -615,3 +615,68 @@ test "cooler contract: a load that evicts a model on MLX reads its preflight wit
         try testing.expect(parked < 1 << 20);
     }
 }
+
+test "cooler contract: two co-resident planned Cooler loads keep disjoint narrow arenas, bill exact arena bytes, and unload independently" {
+    if (comptime !@hasField(registry.Tag, "hy4flash") or !@hasField(registry.Tag, "qwen4")) return error.SkipZigTest;
+    try mlx.requireGpu();
+    const hy4_dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    const qwen_dir = std.mem.span(std.c.getenv("QWEN4_STQ_TINY") orelse return error.SkipZigTest);
+    const gpu_mem = @import("gpu_mem.zig");
+    const Hy4C = registry.Mod(.hy4flash).cooler_contract;
+    const QwenC = registry.Mod(.qwen4).cooler_contract;
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+
+    const base_arena = gpu_mem.engineHeld().arena;
+    try testing.expectEqual(@as(u64, 0), mlx.engine.narrowArenaTotal());
+
+    var hy4: Load = undefined;
+    try hy4.prepare(Hy4C, hy4_dir, true);
+    hy4.config.expert_memory_budget_tenths = 20;
+    try hy4.loadLight(hy4_dir);
+    var hy4_open = true;
+    defer if (hy4_open) {
+        _ = hy4.close();
+    };
+
+    const hy4_plans = hy4.xfm.arch_state.hy4flash.model.?.plans orelse return error.TestUnexpectedResult;
+    const hy4_narrow = hy4_plans.host.narrowBytes();
+    const hy4_billed = hy4.config.static_ledger.?.snapshot().of(.arena);
+    try testing.expect(hy4_narrow > 0);
+    try testing.expectEqual(hy4_narrow, mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(base_arena + hy4_billed, gpu_mem.engineHeld().arena);
+    try testing.expectEqual(mlx.engine.wideArenaTotal() + mlx.engine.narrowArenaTotal(), gpu_mem.engineHeld().arena);
+
+    var qwen: Load = undefined;
+    try qwen.prepare(QwenC, qwen_dir, true);
+    qwen.config.expert_memory_budget_tenths = 20;
+    try qwen.loadLight(qwen_dir);
+    var qwen_open = true;
+    defer if (qwen_open) {
+        _ = qwen.close();
+    };
+
+    const qwen_plans = qwen.xfm.arch_state.qwen4.plans orelse return error.TestUnexpectedResult;
+    const qwen_narrow = qwen_plans.host.narrowBytes();
+    const qwen_billed = qwen.config.static_ledger.?.snapshot().of(.arena);
+    try testing.expect(qwen_narrow > 0);
+    try testing.expectEqual(hy4_narrow + qwen_narrow, mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(base_arena + hy4_billed + qwen_billed, gpu_mem.engineHeld().arena);
+    try testing.expectEqual(mlx.engine.wideArenaTotal() + mlx.engine.narrowArenaTotal(), gpu_mem.engineHeld().arena);
+
+    // Unloading Qwen4 frees only Qwen4's narrow arena, leaving Hy4's narrow arena and shared wide arena intact.
+    const wide_both = mlx.engine.wideArenaTotal();
+    _ = qwen.close();
+    qwen_open = false;
+    try testing.expectEqual(hy4_narrow, mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(wide_both, mlx.engine.wideArenaTotal());
+    try testing.expectEqual(wide_both + hy4_narrow, gpu_mem.engineHeld().arena);
+
+    // Unloading Hy4 returns the remaining narrow arena and shared wide arena cleanly.
+    _ = hy4.close();
+    hy4_open = false;
+    try testing.expectEqual(@as(u64, 0), mlx.engine.narrowArenaTotal());
+    try testing.expectEqual(@as(u64, 0), mlx.engine.wideArenaTotal());
+    try testing.expectEqual(base_arena, gpu_mem.engineHeld().arena);
+}

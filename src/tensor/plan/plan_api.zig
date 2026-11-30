@@ -192,7 +192,19 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         pub var session: Session = .{};
     };
     const MockCore = struct {
+        pub const NarrowArena = struct {
+            layout: region.Layout = .{},
+            bytes: u64 = 0,
+            alive: bool = false,
+        };
+
         pub var holders: u32 = 0;
+        pub var narrow_pool: [8]NarrowArena = @splat(.{});
+        pub var narrow_live: u32 = 0;
+        pub var narrow_total_bytes: u64 = 0;
+        pub var wide_total_bytes: u64 = 0;
+        pub var suspended: bool = false;
+        pub var last_narrow_target: ?*NarrowArena = null;
         pub var tail_bound: bool = false;
         pub var tail_leased: bool = false;
         pub var last_layout: ?region.Layout = null;
@@ -208,6 +220,12 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
 
         fn reset(buf: []align(std.heap.page_size_max) u8) void {
             holders = 0;
+            narrow_pool = @splat(.{});
+            narrow_live = 0;
+            narrow_total_bytes = 0;
+            wide_total_bytes = 0;
+            suspended = false;
+            last_narrow_target = null;
             tail_bound = false;
             tail_leased = false;
             last_layout = null;
@@ -226,18 +244,72 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
         pub fn refusing(_: []const u8, e: anytype) @TypeOf(e) {
             return e;
         }
+        pub fn arenaLayout() ?region.Layout {
+            return last_layout;
+        }
+        pub fn wideArenaTotal() u64 {
+            return wide_total_bytes;
+        }
+        pub fn isSuspended() bool {
+            return suspended;
+        }
+        pub fn narrowArenaBytes(na: *const NarrowArena) u64 {
+            return na.bytes;
+        }
+        pub fn narrowArenaCreate(l: region.Layout) !*NarrowArena {
+            const pg: u64 = @max(@import("../pool_class.zig").page_bytes, std.heap.pageSize());
+            for (&narrow_pool) |*slot| {
+                if (!slot.alive) {
+                    const bytes = std.mem.alignForward(u64, @max(l.arenaBytes(), 1), pg);
+                    slot.* = .{ .layout = l, .bytes = bytes, .alive = true };
+                    narrow_live += 1;
+                    narrow_total_bytes += bytes;
+                    return slot;
+                }
+            }
+            return error.OutOfMemory;
+        }
+        pub fn narrowArenaDestroy(na: *NarrowArena) !void {
+            if (!na.alive) return refusing("narrow arena already destroyed", error.TensorUnsupported);
+            na.alive = false;
+            narrow_live -= 1;
+            narrow_total_bytes -= na.bytes;
+        }
         pub fn arenaFor(l: region.Layout) !void {
+            const pg: u64 = @max(@import("../pool_class.zig").page_bytes, std.heap.pageSize());
             if (fail_arena_for) return error.OutOfMemory;
+            if (last_layout) |cur| {
+                if (l.alignment != cur.alignment or l.keep != cur.keep or l.guard != cur.guard)
+                    return refusing("arena layout mismatch", error.TensorUnsupported);
+                if (l.g <= cur.g and l.h <= cur.h) {
+                    holders += 1;
+                    return;
+                }
+                if (tail_bound) return refusing("arena resized while tail bound", error.TensorUnsupported);
+                var merged = l;
+                merged.g = @max(l.g, cur.g);
+                merged.h = @max(l.h, cur.h);
+                holders += 1;
+                last_layout = merged;
+                wide_total_bytes = std.mem.alignForward(u64, @max(merged.arenaBytes(), 1), pg);
+                return;
+            }
             if (tail_bound) return refusing("arena resized while tail bound", error.TensorUnsupported);
             holders += 1;
             last_layout = l;
+            wide_total_bytes = std.mem.alignForward(u64, @max(l.arenaBytes(), 1), pg);
         }
         pub fn arenaRelease() !void {
             if (holders == 0) return refusing("no arena held", error.TensorUnsupported);
+            if (holders > 1) {
+                holders -= 1;
+                return;
+            }
             if (tail_bound) return refusing("arena released while tail bound", error.TensorUnsupported);
             if (tail_leased) return refusing("arena released while tail leased", error.TensorUnsupported);
             holders -= 1;
-            if (holders == 0) last_layout = null;
+            last_layout = null;
+            wide_total_bytes = 0;
         }
         pub fn arenaBindTail() ![]align(std.heap.page_size_max) u8 {
             if (tail_bound) return refusing("arena tail already bound", error.TensorUnsupported);
@@ -253,6 +325,7 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             return tail_leased;
         }
         pub fn beginWide() !void {
+            if (suspended) return refusing("wide while suspended", error.TensorUnsupported);
             if (MockPlan.session.mode != .off) return refusing("nested wide", error.TensorUnsupported);
             if (fail_begin_wide) return refusing("injected beginWide failure", error.TensorUnsupported);
             MockPlan.session = .{ .mode = .wide };
@@ -266,8 +339,16 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
             MockPlan.session = .{};
         }
         pub fn beginNarrow() !void {
+            if (suspended) return refusing("shared narrow while suspended", error.TensorUnsupported);
             if (MockPlan.session.mode != .off) return refusing("nested narrow", error.TensorUnsupported);
             if (fail_begin_narrow) return refusing("injected beginNarrow failure", error.TensorUnsupported);
+            last_narrow_target = null;
+            MockPlan.session = .{ .mode = .narrow };
+        }
+        pub fn beginNarrowOn(na: *NarrowArena) !void {
+            if (MockPlan.session.mode != .off) return refusing("nested narrow", error.TensorUnsupported);
+            if (fail_begin_narrow) return refusing("injected beginNarrow failure", error.TensorUnsupported);
+            last_narrow_target = na;
             MockPlan.session = .{ .mode = .narrow };
         }
         pub fn endNarrow() !void {
@@ -335,11 +416,14 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expectEqual(@as(?*MockEngine, &eng), arena_host.aliasEngineForServingWith(MockEngine, &eng, true));
     eng.plan.resident = false;
 
-    // 2. Mount rollback on installAliasedLayers failure: unaliases partial layers, unbinds tail, AND releases arena refcount.
+    // 2. Mount rollback on installAliasedLayers failure: unaliases partial layers, unbinds tail, destroys narrow arena, AND releases arena refcount.
     var host: TestHost = .{};
     eng.fail_install = true;
     try t.expectError(error.OutOfMemory, host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
     try t.expect(!host.has_arena);
+    try t.expect(host.narrow_arena == null);
+    try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
+    try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
     try t.expect(host.alias_engine == null);
     try t.expect(host.keep_g == null);
     try t.expect(!MockCore.tail_bound);
@@ -348,10 +432,12 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expectEqual(@as(usize, 0), eng.aliased_count);
     eng.fail_install = false;
 
-    // 3. Mount rollback on arenaBindTail refusal: releases arena refcount cleanly.
+    // 3. Mount rollback on arenaBindTail refusal: releases narrow arena and wide arena refcount cleanly.
     MockCore.fail_tail_null = true;
     try t.expectError(error.TensorUnsupported, host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
     try t.expect(!host.has_arena);
+    try t.expect(host.narrow_arena == null);
+    try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
     try t.expect(!MockCore.tail_bound);
     try t.expectEqual(@as(u32, 0), MockCore.holders);
     MockCore.fail_tail_null = false;
@@ -360,6 +446,8 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     eng.install_zero = true;
     try host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide);
     try t.expect(host.has_arena);
+    try t.expect(host.narrow_arena != null);
+    try t.expectEqual(@as(u32, 1), MockCore.narrow_live);
     try t.expect(!host.aliased());
     try t.expect(!MockCore.tail_bound);
     try t.expect(host.keep_g == null);
@@ -367,20 +455,24 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expectEqual(@as(u32, 1), MockCore.holders);
     eng.install_zero = false;
 
-    // 5. Re-mount with aliased layers (deinits prior mount cleanly, holder stays 1, tail_bound == true).
+    // 5. Re-mount with aliased layers (deinits prior mount cleanly, holder stays 1, narrow_live stays 1, tail_bound == true).
     try host.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide);
     try t.expect(host.has_arena);
+    try t.expect(host.narrow_arena != null);
+    try t.expectEqual(@as(u32, 1), MockCore.narrow_live);
     try t.expect(host.aliased());
     try t.expect(MockCore.tail_bound);
     try t.expectEqual(@as(u32, 1), MockCore.holders);
 
-    // 5b. A second host cannot double-alias the bound tail, and leaves the first host's arena intact.
+    // 5b. A second host cannot double-alias the bound tail, and leaves the first host's wide + narrow arenas intact.
     var host2: TestHost = .{};
     try t.expectError(error.TensorUnsupported, host2.mount(.{ .scratch = page, .host = page }, .{ .scratch = 4 * page, .host = page }, 256, 0, &eng, .within_wide));
     try t.expect(!host2.has_arena);
+    try t.expect(host2.narrow_arena == null);
     try t.expect(!host2.aliased());
     try t.expect(MockCore.tail_bound);
     try t.expectEqual(@as(u32, 1), MockCore.holders);
+    try t.expectEqual(@as(u32, 1), MockCore.narrow_live);
 
     // 6. beginWide failure in Core unwinds the acquired alias lease.
     MockCore.fail_begin_wide = true;
@@ -473,11 +565,81 @@ test "arena_host: WideGuard abort/error releases lease, beginNarrow releases lea
     try t.expect(!MockCore.tail_leased);
     try t.expect(!eng.borrowed);
 
-    // 10. deinit() unaliases and releases arena refcount (and is idempotent).
+    // 9e. While suspended, beginWide refuses without touching alias lease and beginNarrow targets narrow_arena without releasing tail lease.
+    {
+        var w = try host.beginWide();
+        defer w.deinit();
+        try w.finish();
+    }
+    try t.expect(MockCore.tail_leased);
+    MockCore.suspended = true;
+    try t.expectError(error.TensorUnsupported, host.beginWide());
+    {
+        var n = try host.beginNarrow();
+        defer n.deinit();
+        try t.expectEqual(host.narrow_arena, MockCore.last_narrow_target);
+        try t.expect(MockCore.tail_leased);
+        try n.finish();
+    }
+    MockCore.suspended = false;
+    try host.releaseAliasLease();
+
+    // 10. deinit() unaliases, destroys narrow arena, and releases wide arena refcount (and is idempotent).
     host.deinit();
     try t.expect(!host.has_arena);
+    try t.expect(host.narrow_arena == null);
     try t.expect(!host.aliased());
     try t.expectEqual(@as(u32, 0), MockCore.holders);
+    try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
+    try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
+    try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
     host.deinit();
     try t.expectEqual(@as(u32, 0), MockCore.holders);
+
+    // 11. Exact billedArenaBytes parity across solo mount, second mount covered by shared wide, and third mount growing wide.
+    var m1: TestHost = .{};
+    const m1_n: region.Need = .{ .scratch = 2 * page, .host = page };
+    const m1_w: region.Need = .{ .scratch = 8 * page, .host = 2 * page };
+    const m1_billed_before = m1.billedArenaBytes(m1_n, m1_w, 256, 0);
+    const total0 = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+    try m1.mount(m1_n, m1_w, 256, 0, null, .within_wide);
+    const total1 = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+    try t.expectEqual(m1_billed_before, total1 - total0);
+    try t.expectEqual(m1_billed_before, m1.billedArenaBytes(m1_n, m1_w, 256, 0));
+
+    var m2: TestHost = .{};
+    const m2_n: region.Need = .{ .scratch = page, .host = page };
+    const m2_w: region.Need = .{ .scratch = 4 * page, .host = page }; // fits inside m1's shared wide arena -> 0 wide delta!
+    const m2_billed_before = m2.billedArenaBytes(m2_n, m2_w, 256, 0);
+    try m2.mount(m2_n, m2_w, 256, 0, null, .within_wide);
+    const total2 = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+    try t.expectEqual(m2_billed_before, total2 - total1);
+    try t.expectEqual(m2.narrowBytes(), m2_billed_before);
+    try t.expectEqual(m2_billed_before, m2.billedArenaBytes(m2_n, m2_w, 256, 0));
+
+    var m3: TestHost = .{};
+    const m3_n: region.Need = .{ .scratch = 3 * page, .host = page };
+    const m3_w: region.Need = .{ .scratch = 16 * page, .host = 2 * page }; // grows shared wide arena!
+    const m3_billed_before = m3.billedArenaBytes(m3_n, m3_w, 256, 0);
+    try m3.mount(m3_n, m3_w, 256, 0, null, .within_wide);
+    const total3 = MockCore.wide_total_bytes + MockCore.narrow_total_bytes;
+    try t.expectEqual(m3_billed_before, total3 - total2);
+    try t.expect(m3_billed_before > m3.narrowBytes());
+    try t.expectEqual(m3_billed_before, m3.billedArenaBytes(m3_n, m3_w, 256, 0));
+
+    // Unloading m2 returns ONLY m2's narrow arena bytes while shared wide arena & m1/m3 narrow arenas remain intact.
+    const m2_nb = m2.narrowBytes();
+    const wide_before_m2_deinit = MockCore.wide_total_bytes;
+    m2.deinit();
+    try t.expectEqual(wide_before_m2_deinit, MockCore.wide_total_bytes);
+    try t.expectEqual(total3 - m2_nb, MockCore.wide_total_bytes + MockCore.narrow_total_bytes);
+    try t.expectEqual(@as(u32, 2), MockCore.holders);
+    try t.expectEqual(@as(u32, 2), MockCore.narrow_live);
+
+    m3.deinit();
+    m1.deinit();
+    try t.expectEqual(@as(u32, 0), MockCore.holders);
+    try t.expectEqual(@as(u32, 0), MockCore.narrow_live);
+    try t.expectEqual(@as(u64, 0), MockCore.wide_total_bytes);
+    try t.expectEqual(@as(u64, 0), MockCore.narrow_total_bytes);
 }
