@@ -1666,9 +1666,9 @@ pub const Generator = struct {
         /// point is taken.
         pub fn step(self: *PrefillJob, cap: usize) !Step {
             std.debug.assert(self.phase != .finished and self.phase != .failed);
-            if (self.phase == .prefix_done) return .done;
             errdefer self.phase = .failed;
             try self.checkCancelled();
+            if (self.phase == .prefix_done) return .done;
             if (self.prompt_ids.len == 1) {
                 self.phase = .prefix_done;
                 return .done;
@@ -1708,8 +1708,9 @@ pub const Generator = struct {
         }
 
         /// Steps the prefix has left at its width, or at `cap` where that is narrower (0 = none): its chunks, one
-        /// while it is not `.done`.
+        /// while it is not `.done` (and 1 when `.prefix_done` is waiting on its `finish()` unit).
         pub fn stepsLeft(self: *const PrefillJob, cap: usize) u32 {
+            if (self.phase == .prefix_done) return 1;
             if (self.phase != .stepping) return 0;
             const rows = self.loop_end -| self.pos;
             const width = @max(if (cap > 0) @min(self.cur_chunk, cap) else self.cur_chunk, 1);

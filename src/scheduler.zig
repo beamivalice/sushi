@@ -3248,6 +3248,11 @@ pub const LoopState = struct {
     active: std.ArrayList(*Slot) = .empty,
     /// What the streams decoding are owed since the last prefill unit.
     share: sched_policy.DecodeShare = .{},
+    /// Wall-time deficit tracker across active decoding models (single-model bypasses).
+    model_share: sched_policy.ModelDecodeShare = .{},
+    /// Last model identity ticked by `decodeTick`; switching models advances `work_epoch` so cross-model
+    /// ticks never pollute `EpochClock` / MTP timing samples.
+    last_decode_model: ?usize = null,
     /// The slot that unit was, while its prefill still runs.
     paid_for: ?*Slot = null,
 };
@@ -3263,10 +3268,10 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
     };
     if (!waiting.any) {
         loop.paid_for = null;
-        return decodeTick(sch, &loop.active, &loop.share, null);
+        return decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, null);
     }
     // The streams decoding are paid first, unless a client left its prefill: its connection waits on the next unit.
-    if (!waiting.left and loop.share.owed(prefillDecodeShare()) and decodeTick(sch, &loop.active, &loop.share, loop.paid_for)) return true;
+    if (!waiting.left and loop.share.owed(prefillDecodeShare()) and decodeTick(sch, &loop.active, &loop.share, &loop.model_share, &loop.last_decode_model, loop.paid_for)) return true;
     const slot = pickPrefillSlot(sch) orelse {
         loop.paid_for = null;
         return false;
@@ -3392,15 +3397,60 @@ fn prefillUnitSettled(sch: *Scheduler, slot: *Slot) PrefillOutcome {
 
 /// One tick for the streams decoding, each charged its full wall time (a batched tick's too: a stream advances at the
 /// tick's cadence whoever shares it), then the cull: a stream that finished frees its slot, its KV and its end point at
-/// once, whatever else the loop is in the middle of. `paid_for` is the prefill whose unit ran last. False when no
-/// stream is active.
-fn decodeTick(sch: *Scheduler, active: *std.ArrayList(*Slot), share: *sched_policy.DecodeShare, paid_for: ?*Slot) bool {
+/// once, whatever else the loop is in the middle of. When two or more models have active decoding slots, `model_share`
+/// selects one model per tick so every model gets equal wall-time share and per-slot decode timings are never polluted
+/// across models. `paid_for` is the prefill whose unit ran last. False when no stream is active.
+fn decodeTick(
+    sch: *Scheduler,
+    active: *std.ArrayList(*Slot),
+    share: *sched_policy.DecodeShare,
+    model_share: *sched_policy.ModelDecodeShare,
+    last_decode_model: *?usize,
+    paid_for: ?*Slot,
+) bool {
+    return decodeTickWith(sch, active, share, model_share, last_decode_model, paid_for, {}, struct {
+        fn run(_: void, s: *Scheduler, slots: []*Slot) u64 {
+            var decode_sw = io_util.Stopwatch.init(s.io);
+            runDecodeTick(s, slots) catch |err| failTick(slots, err, "[scheduler]");
+            return decode_sw.read();
+        }
+    }.run);
+}
+
+fn decodeTickWith(
+    sch: *Scheduler,
+    active: *std.ArrayList(*Slot),
+    share: *sched_policy.DecodeShare,
+    model_share: *sched_policy.ModelDecodeShare,
+    last_decode_model: *?usize,
+    paid_for: ?*Slot,
+    runner_ctx: anytype,
+    comptime run_fn: fn (@TypeOf(runner_ctx), *Scheduler, []*Slot) u64,
+) bool {
     active.clearRetainingCapacity();
+    var chosen_model: ?usize = null;
+    var tick_model: ?usize = null;
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
+        var model_ids: [sched_policy.MAX_DECODE_MODELS]usize = undefined;
+        var model_count: usize = 0;
         for (sch.decoding.items) |s| {
             if (!s.joinsTick()) continue;
+            const id = @intFromPtr(s.model);
+            const seen = for (model_ids[0..model_count]) |m| {
+                if (m == id) break true;
+            } else false;
+            if (!seen and model_count < model_ids.len) {
+                model_ids[model_count] = id;
+                model_count += 1;
+            }
+        }
+        chosen_model = model_share.pick(model_ids[0..model_count]);
+        tick_model = chosen_model orelse if (model_count == 1) model_ids[0] else null;
+        for (sch.decoding.items) |s| {
+            if (!s.joinsTick()) continue;
+            if (chosen_model) |m| if (@intFromPtr(s.model) != m) continue;
             active.append(sch.allocator, s) catch break;
             _ = s.in_pass.fetchAdd(1, .acq_rel);
         }
@@ -3409,9 +3459,11 @@ fn decodeTick(sch: *Scheduler, active: *std.ArrayList(*Slot), share: *sched_poli
         _ = s.in_pass.fetchSub(1, .acq_rel);
     };
     if (active.items.len > 0) {
-        var decode_sw = io_util.Stopwatch.init(sch.io);
-        runDecodeTick(sch, active.items) catch |err| failTick(active.items, err, "[scheduler]");
-        const tick_ns = decode_sw.read();
+        if (tick_model) |tm| {
+            if (last_decode_model.* != null and last_decode_model.*.? != tm) ranOther(sch);
+            last_decode_model.* = tm;
+        }
+        const tick_ns = run_fn(runner_ctx, sch, active.items);
         // The first tick after a prefill unit may have waited out GPU work the unit left: that part is the unit's,
         // while its prefill still runs to take it.
         const paying: ?*SlotPrefill = if (paid_for) |p| p.prefill else null;
@@ -3419,10 +3471,12 @@ fn decodeTick(sch: *Scheduler, active: *std.ArrayList(*Slot), share: *sched_poli
             _ = share.decodeRan(tick_ns);
             break :blk 0;
         };
-        for (active.items) |s| s.decode_ns +|= tick_ns - unit_ns;
+        const own_ns = tick_ns - unit_ns;
+        if (chosen_model) |m| model_share.record(m, own_ns);
+        for (active.items) |s| s.decode_ns +|= own_ns;
         if (paying) |sp| {
             sp.ns +|= unit_ns;
-            sp.hosted_ns +|= tick_ns - unit_ns;
+            sp.hosted_ns +|= own_ns;
             if (!sp.interleaved) log.debug("[interleave] engaged: decode ticks between prefill chunks\n", .{});
             sp.interleaved = true;
         }
@@ -4517,6 +4571,8 @@ pub fn prefillUnit(sch: *Scheduler, slot: *Slot) !PrefillStep {
 pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     defer closePrefill(slot);
     var share: sched_policy.DecodeShare = .{};
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    var last_decode_model: ?usize = null;
     var active: std.ArrayList(*Slot) = .empty;
     defer active.deinit(sch.allocator);
     while (true) {
@@ -4527,7 +4583,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         share.prefillRan(sw.read());
         if (slot.prefill.?.looked_up) continue;
         while (prefillInterleaveEnabled() and share.owed(prefillDecodeShare()) and !slot.cancelled.load(.acquire)) {
-            if (!decodeTick(sch, &active, &share, slot)) break;
+            if (!decodeTick(sch, &active, &share, &model_share, &last_decode_model, slot)) break;
         }
     }
 }
@@ -5179,7 +5235,10 @@ fn prefillChunk(sch: *Scheduler, slot: *Slot, sp: *SlotPrefill) !PrefillStep {
         try job.repriceWidth(p);
         job.confirmWiden(p);
     }
-    if (try job.step(interleaveCap(sch, slot)) == .more) {
+    const pos_before = job.pos;
+    const stepped = try job.step(interleaveCap(sch, slot));
+    const ran_chunk = job.pos > pos_before;
+    if (stepped == .more or sched_policy.yieldBeforePrefillFinish(prefillInterleaveEnabled(), ran_chunk, hasActiveDecoders(sch))) {
         sp.chunks_seen += 1;
         if (comptime @import("builtin").is_test) if (cancel_after_chunks_for_test) |n| {
             if (sp.chunks_seen == n) slot.cancelled.store(true, .release);
@@ -7214,7 +7273,9 @@ test "batched_group_size resets to 0 when the last decoding slots cull or a tick
     var active: std.ArrayList(*Slot) = .empty;
     defer active.deinit(testing.allocator);
     var share: sched_policy.DecodeShare = .{};
-    try testing.expect(!decodeTick(&sch, &active, &share, null));
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    var last_decode_model: ?usize = null;
+    try testing.expect(!decodeTick(&sch, &active, &share, &model_share, &last_decode_model, null));
     try testing.expectEqual(@as(u64, 0), m.batched_group_size.load());
 }
 
@@ -9490,4 +9551,190 @@ test "QSA-gap retry clears restored_entry, restored_disk, sp.restored, and ring_
     try testing.expectEqual(@as(usize, 0), slot.cache.ring_marks.len);
     try testing.expect(slot.skip_prefix_cache);
     try testing.expect(sp.qsa_gap_retried);
+}
+
+test "decodeTickWith: time-fair cross-model selection, untouched skipped in_pass, isolated decode_ns, and work_epoch switches" {
+    const allocator = testing.allocator;
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var fast_model: LoadedModel = undefined;
+    fast_model.config = &cfg;
+    fast_model.handle = null;
+    fast_model.prefix_cache = null;
+    fast_model.vision_encoder = null;
+    var slow_model: LoadedModel = undefined;
+    slow_model.config = &cfg;
+    slow_model.handle = null;
+    slow_model.prefix_cache = null;
+    slow_model.vision_encoder = null;
+
+    var slots: [3]Slot = undefined;
+    const models = [_]*LoadedModel{ &fast_model, &fast_model, &slow_model };
+    for (&slots, models, 0..) |*slot, m, idx| {
+        slot.* = undefined;
+        slot.allocator = allocator;
+        slot.request_id = idx + 1;
+        slot.model = m;
+        slot.cancelled = .init(false);
+        slot.in_pass = .init(0);
+        slot.out_mu = .init;
+        slot.out_cond = .init;
+        slot.out_event = .unset;
+        slot.finished = false;
+        slot.state = .decoding;
+        slot.error_code = null;
+        slot.decode_ns = 0;
+        slot.completion_tokens = 0;
+        slot.live_published = 0;
+        slot.prefill = null;
+        slot.legacy_gen = null;
+    }
+    for (&slots) |*slot| try sch.decoding.append(allocator, slot);
+
+    const fast_ns: u64 = 35 * std.time.ns_per_ms;
+    const slow_ns: u64 = 229 * std.time.ns_per_ms;
+
+    const Ctx = struct {
+        fast: *LoadedModel,
+        slow: *LoadedModel,
+        all: *[3]Slot,
+        fast_ticks: u64 = 0,
+        slow_ticks: u64 = 0,
+        bad_in_pass: bool = false,
+        mixed_models: bool = false,
+        bad_count: bool = false,
+        last_model: ?*LoadedModel = null,
+    };
+    var ctx: Ctx = .{ .fast = &fast_model, .slow = &slow_model, .all = &slots };
+    const runner = struct {
+        fn run(c: *Ctx, _: *Scheduler, batch: []*Slot) u64 {
+            const picked = batch[0].model;
+            c.last_model = picked;
+            for (batch) |s| {
+                if (s.model != picked) c.mixed_models = true;
+                if (s.in_pass.load(.acquire) != 1) c.bad_in_pass = true;
+            }
+            for (c.all) |*s| {
+                if (s.model != picked and s.in_pass.load(.acquire) != 0) c.bad_in_pass = true;
+            }
+            if (picked == c.fast) {
+                if (batch.len != 2) c.bad_count = true;
+                c.fast_ticks += 1;
+                return fast_ns;
+            } else {
+                if (batch.len != 1) c.bad_count = true;
+                c.slow_ticks += 1;
+                return slow_ns;
+            }
+        }
+    }.run;
+
+    var active: std.ArrayList(*Slot) = .empty;
+    defer active.deinit(allocator);
+    var share: sched_policy.DecodeShare = .{};
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    var last_decode_model: ?usize = null;
+
+    var prev_model: ?*LoadedModel = null;
+    for (0..80) |_| {
+        const epoch_before = sch.work_epoch;
+        try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, null, &ctx, runner));
+        const picked = ctx.last_model.?;
+        if (prev_model != null and prev_model.? != picked) {
+            try testing.expectEqual(epoch_before + 1, sch.work_epoch);
+        } else {
+            try testing.expectEqual(epoch_before, sch.work_epoch);
+        }
+        prev_model = picked;
+        for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
+    }
+
+    try testing.expect(!ctx.bad_in_pass);
+    try testing.expect(!ctx.mixed_models);
+    try testing.expect(!ctx.bad_count);
+    // 229 / 35 = 6.543 -> ~10-12 slow ticks, ~68-70 fast ticks (~50/50 wall share).
+    try testing.expect(ctx.slow_ticks >= 9 and ctx.slow_ticks <= 13);
+    try testing.expect(ctx.fast_ticks >= ctx.slow_ticks * 6 and ctx.fast_ticks <= ctx.slow_ticks * 7);
+    // Each slot's decode_ns reflects ONLY its own model's ticks (zero cross-model timing pollution).
+    try testing.expectEqual(ctx.fast_ticks * fast_ns, slots[0].decode_ns);
+    try testing.expectEqual(ctx.fast_ticks * fast_ns, slots[1].decode_ns);
+    try testing.expectEqual(ctx.slow_ticks * slow_ns, slots[2].decode_ns);
+    const diff = if (slots[0].decode_ns >= slots[2].decode_ns) slots[0].decode_ns - slots[2].decode_ns else slots[2].decode_ns - slots[0].decode_ns;
+    try testing.expect(diff <= slow_ns);
+
+    // Single-model bypass: remove slow_model's slot (leaves only fast_model's 2 slots).
+    _ = sch.decoding.pop();
+    const epoch_solo0 = sch.work_epoch;
+    try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, null, &ctx, runner));
+    try testing.expectEqual(@as(usize, 0), model_share.len);
+    try testing.expectEqual(@as(usize, 2), active.items.len);
+    if (prev_model.? == &fast_model) {
+        try testing.expectEqual(epoch_solo0, sch.work_epoch);
+    } else {
+        try testing.expectEqual(epoch_solo0 + 1, sch.work_epoch);
+    }
+    const epoch_solo1 = sch.work_epoch;
+    try testing.expect(decodeTickWith(&sch, &active, &share, &model_share, &last_decode_model, null, &ctx, runner));
+    try testing.expectEqual(epoch_solo1, sch.work_epoch);
+}
+
+test "prefillUnitsLeft returns 1 in prefix_done and PrefillJob.step honors cancel before finish" {
+    const allocator = testing.allocator;
+    var cfg = ModelConfig{ .num_hidden_layers = 0 };
+    var model: LoadedModel = undefined;
+    model.config = &cfg;
+    model.handle = null;
+    model.prefix_cache = null;
+    model.vision_encoder = null;
+
+    var sch = submitTestScheduler(allocator, 2);
+    defer sch.pending.deinit(allocator);
+    defer sch.decoding.deinit(allocator);
+    defer sch.cleanup_queue.deinit(allocator);
+    defer sch.prefilling.deinit(allocator);
+
+    const slot = try sch.submit(.{ .model = &model, .prompt_ids = &.{ 1, 2, 3, 4 }, .sampling = .{}, .eos_token_ids = &.{}, .max_tokens = 2 });
+    sch.pending.clearRetainingCapacity();
+    defer {
+        closePrefill(slot);
+        sch.complete(slot);
+        while (sch.cleanup_queue.items.len > 0) sch.cleanup_queue.orderedRemove(0).deinit();
+    }
+
+    const sp = try SlotPrefill.of(&sch, slot);
+    sp.phase = .chunks;
+    var j: Generator.PrefillJob = undefined;
+    j.allocator = allocator;
+    j.phase = .prefix_done;
+    j.prompt_ids = slot.full_prompt;
+    j.ids_i32 = &.{};
+    j.prompt_owned = null;
+    j.loop_end = 3;
+    j.pos = 3;
+    j.cur_chunk = 2;
+    j.reprice_due = false;
+    j.pending_widen = 0;
+    j.ssm_cp_offset = 0;
+    j.ssm_checkpoints = .empty;
+    j.mtp_cache = null;
+    j.dflash_ctx = null;
+    j.dfl_out_buf = &.{};
+    j.dfl_cl = .{ .ids = &.{}, .out = &.{} };
+    j.options = .{ .cancel_flag = &slot.cancelled, .cancelled_checkpoint_sink = &slot.cancelled_prefill };
+    sp.job = j;
+
+    // A yielded prefill waiting on its `finish()` unit reports 1 unit left to pickPrefill.
+    try testing.expectEqual(@as(u32, 1), prefillUnitsLeft(slot));
+    // Uncancelled step in `.prefix_done` advances straight to `.done` without touching `pos`.
+    try testing.expectEqual(Generator.PrefillJob.Step.done, try sp.job.?.step(0));
+    try testing.expectEqual(@as(usize, 3), sp.job.?.pos);
+
+    // If cancelled while yielded between last chunk and finish(), step() aborts with Cancelled
+    // and salvages forwarded progress instead of running `finish()`.
+    slot.cancelled.store(true, .release);
+    try testing.expectError(error.Cancelled, sp.job.?.step(0));
+    try testing.expectEqual(@as(usize, 3), slot.cancelled_prefill.forwarded);
 }
