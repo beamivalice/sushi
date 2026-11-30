@@ -5526,6 +5526,21 @@ test "dsv41 topk split: the chunked picks are the one-threadgroup picks on long 
         defer testing.allocator.free(want2);
         try testing.expectEqualSlices(i32, want2, try sc_mod.hostI32(try topkIndices(&sc, x2, k2)));
     }
+    try testing.expectEqual(@as(usize, 1), topkSplits(1, 4904, 512));
+    try testing.expectEqual(@as(usize, 4), topkSplits(1, 16384, 512));
+    try testing.expectEqual(@as(usize, 5), topkSplits(1, 21462, 512));
+    try testing.expectEqual(@as(usize, 8), topkSplits(1, 42925, 512));
+    {
+        const n3 = 16384;
+        const k3 = 512;
+        const h3 = try testing.allocator.alloc(f32, n3);
+        defer testing.allocator.free(h3);
+        for (h3, 0..) |*v, i| v.* = if (i % 5 == 0) @floatFromInt(rnd.uintLessThan(u32, 16)) else rnd.floatNorm(f32);
+        const x3 = try sc.floats(h3, &.{ 1, n3 });
+        const want3 = try testing.allocator.dupe(i32, try sc_mod.hostI32(try topkIndicesSplit(&sc, x3, k3, 1)));
+        defer testing.allocator.free(want3);
+        try testing.expectEqualSlices(i32, want3, try sc_mod.hostI32(try topkIndices(&sc, x3, k3)));
+    }
 }
 
 test "dsv41 dense f32x: the product is no further from the f64 truth than the widened f32 matmul" {
@@ -7646,7 +7661,8 @@ test "dsv41 wave2 edge cases: attn_merge D=96 S=20/36, dense_f32x odd N, hc_expa
                 const y = try trialValues(&sc, &.{ 1, D }, .bfloat16, 232, 1.0);
                 const post = try trialValues(&sc, &.{ 1, 4 }, .float32, 233, 0.7);
                 const comb = try trialValues(&sc, &.{ 1, 4, 4 }, .float32, 234, 0.5);
-                const want = try hostOf(&sc, try hcExpandPerColumn(&sc, x, y, post, comb));
+                const use_ops = @rem(D, 4) == 0 and !hc_expand_tf32 and hc_expand_fp32;
+                const want = try hostOf(&sc, if (use_ops) try model.hcExpandOps(&sc, x, y, post, comb) else try hcExpandPerColumn(&sc, x, y, post, comb));
                 const got = try hostOf(&sc, try hcExpandFused(&sc, x, y, post, comb));
                 try expectBitEqual("hcExpandFused tail/L=1", got, want);
             }

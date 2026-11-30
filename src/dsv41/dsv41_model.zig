@@ -556,7 +556,7 @@ pub const Model = struct {
     /// load's trial passed (`setHcMixNax`); off, the ALU kernel serves, whose mixes are the decode stage's bytes.
     hc_mix_nax: bool = true,
     /// Keys from which a one-row packed scan takes the matrix units; the load lowers it to make that pipeline.
-    index_nax_keys: usize = 24576,
+    index_nax_keys: usize = 16384,
     /// A wide span's attention kernel stores the heads as `wo_a` takes them; off, the op chain does (the tests' oracle).
     attn_epilogue: bool = true,
     /// A wide chunk's shared expert rides the routed prefill launches where the trellis chain takes it there; off, it runs
@@ -2262,7 +2262,8 @@ fn indexer(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, qr: A, p0: 
             idx = try topkRows(sc, m, scores, kk);
         if (m.trace) |t| try t.put("index_scores_{d}", .{li}, scores);
     }
-    const picked = if (below.ctx != null) below else try sc.where(try sc.lt(idx, lens), idx, try sc.i(-1));
+    const need_lt = if (below.ctx != null) false else !((p0 + 1) / r >= kk and (!masked or (bs > 0 and c.cand_blocks > 0 and (p0 + 1) / r >= c.cand_blocks * bs and (c.cand_blocks -| 1) * bs + 1 >= kk)));
+    const picked = if (!need_lt) (if (below.ctx != null) below else idx) else try sc.where(try sc.lt(idx, lens), idx, try sc.i(-1));
     if (m.trace) |t| try t.put("index_idx_{d}", .{li}, picked);
     return picked;
 }

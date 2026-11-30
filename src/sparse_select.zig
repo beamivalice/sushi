@@ -533,7 +533,9 @@ fn probeTopkOnce(s: mlx.mlx_stream) !void {
 pub fn topkSplits(rows: usize, n: usize, k: usize) usize {
     if (rows > topk_split_rows) return 1;
     if (k <= topk_split_max_k) {
-        return if (n >= (if (rows == 1) topk_split_min_n_one_row else topk_split_min_n)) topk_splits else 1;
+        if (n >= (if (rows == 1) topk_split_min_n_one_row else topk_split_min_n)) return topk_splits;
+        if (rows == 1 and n >= 16384) return @max(@as(usize, 2), @min(@as(usize, 8), n / 4096));
+        return 1;
     }
     if (rows == 1 and k <= 2048 and n >= 16384) {
         const s = @min(@as(usize, 4), n / k);
