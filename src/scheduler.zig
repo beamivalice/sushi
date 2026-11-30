@@ -3430,7 +3430,11 @@ fn decodeTick(
     last_decode_model: *?usize,
     paid_for: ?*Slot,
 ) bool {
-    return decodeTickWith(sch, active, share, model_share, last_decode_model, paid_for, {}, struct {
+    var fill_ctx: FillWaitCtx = .{
+        .sch = sch,
+        .model_share = model_share,
+    };
+    return decodeTickWithHosted(sch, active, share, model_share, last_decode_model, paid_for, &fill_ctx, {}, struct {
         fn run(_: void, s: *Scheduler, slots: []*Slot) u64 {
             var decode_sw = io_util.Stopwatch.init(s.io);
             runDecodeTick(s, slots) catch |err| failTick(slots, err, "[scheduler]");
@@ -3446,6 +3450,20 @@ fn decodeTickWith(
     model_share: *sched_policy.ModelDecodeShare,
     last_decode_model: *?usize,
     paid_for: ?*Slot,
+    runner_ctx: anytype,
+    comptime run_fn: fn (@TypeOf(runner_ctx), *Scheduler, []*Slot) u64,
+) bool {
+    return decodeTickWithHosted(sch, active, share, model_share, last_decode_model, paid_for, null, runner_ctx, run_fn);
+}
+
+fn decodeTickWithHosted(
+    sch: *Scheduler,
+    active: *std.ArrayList(*Slot),
+    share: *sched_policy.DecodeShare,
+    model_share: *sched_policy.ModelDecodeShare,
+    last_decode_model: *?usize,
+    paid_for: ?*Slot,
+    fill_ctx_opt: ?*FillWaitCtx,
     runner_ctx: anytype,
     comptime run_fn: fn (@TypeOf(runner_ctx), *Scheduler, []*Slot) u64,
 ) bool {
@@ -3501,21 +3519,39 @@ fn decodeTickWith(
             if (last_decode_model.* != null) ranOther(sch);
             last_decode_model.* = null;
         }
-        const tick_ns = run_fn(runner_ctx, sch, active.items);
+        const tick_ns = blk: {
+            if (fill_ctx_opt) |fc| {
+                fc.hosted_ns = 0;
+                fc.hosted_ticks = 0;
+                fc.host_slots = active.items;
+            }
+            defer if (fill_ctx_opt) |fc| {
+                fc.host_slots = &.{};
+            };
+            const fill_guard = if (fill_ctx_opt) |fc|
+                if (tick_model != null) armFillWaitFor(fc, active.items[0].model) else null
+            else
+                null;
+            defer if (fill_guard) |g| g.end();
+            break :blk run_fn(runner_ctx, sch, active.items);
+        };
+        const hosted_ns: u64 = if (fill_ctx_opt) |fc| fc.hosted_ns else 0;
+        const own_tick_ns = tick_ns -| hosted_ns;
         // The first tick after a prefill unit may have waited out GPU work the unit left: that part is the unit's,
-        // while its prefill still runs to take it. Keyed by `tick_model` so fast/slow models keep independent baselines.
+        // while its prefill still runs to take it. Keyed by `tick_model` so fast/slow models keep independent baselines,
+        // and excluding any `hosted_ns` spent running another model during this tick's SSD fill waits.
         const share_key: usize = tick_model orelse 0;
         const paying: ?*SlotPrefill = if (paid_for) |p| p.prefill else null;
-        const unit_ns = if (paying != null) share.decodeRanFor(share_key, tick_ns) else blk: {
-            _ = share.decodeRanFor(share_key, tick_ns);
+        const unit_ns = if (paying != null) share.decodeRanFor(share_key, own_tick_ns) else blk: {
+            _ = share.decodeRanFor(share_key, own_tick_ns);
             break :blk 0;
         };
-        const own_ns = tick_ns - unit_ns;
+        const own_ns = own_tick_ns - unit_ns;
         if (chosen_model) |m| model_share.record(m, own_ns);
         for (active.items) |s| s.decode_ns +|= own_ns;
         if (paying) |sp| {
             sp.ns +|= unit_ns;
-            sp.hosted_ns +|= own_ns;
+            sp.hosted_ns +|= own_ns +| hosted_ns;
             if (!sp.interleaved) log.debug("[interleave] engaged: decode ticks between prefill chunks\n", .{});
             sp.interleaved = true;
         }
@@ -4650,6 +4686,7 @@ pub fn hasReadyHostedSlot(sch: *Scheduler, host_model: usize) bool {
 const FillWaitCtx = struct {
     sch: *Scheduler,
     model_share: *sched_policy.ModelDecodeShare,
+    host_slots: []const *Slot = &.{},
     hosted_ns: u64 = 0,
     hosted_ticks: u64 = 0,
 
@@ -4663,6 +4700,12 @@ const FillWaitCtx = struct {
         const ns = runHostedNarrowTick(self.sch, self.model_share, host_model) orelse return null;
         self.hosted_ns +|= ns;
         self.hosted_ticks += 1;
+        // Mark suspended decode slots epoch-moved and non-solo so intra-tick speculative round timers
+        // (DFly2/DSpark/DFlash/MTP) never record a round polluted by hosted ticks into their cost models.
+        for (self.host_slots) |hs| if (hs.legacy_gen) |*g| {
+            g.epoch_moved = true;
+            g.spec_cost_solo = false;
+        };
         return ns;
     }
 };
@@ -10248,4 +10291,90 @@ test "hosted narrow tick: eligibility, cross-model isolation, deferred finishSlo
     try testing.expect(other_slot.finished);
     try testing.expectEqualStrings("stop", other_slot.finish_reason);
     try testing.expectEqual(@as(?[]const u8, null), other_slot.deferred_finish_reason);
+}
+
+test "decodeTickWithHosted: decode fill-wait hosted_ns is excluded from suspended decode_ns, DecodeShare, and credited to hosted ModelDecodeShare" {
+    const allocator = testing.allocator;
+    const ms = std.time.ns_per_ms;
+
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    var cfg: ModelConfig = .{ .model_type = "qwen3" };
+    var t_host = testTrunk("qwen3");
+    var t_other = testTrunk("qwen3");
+
+    var host_model: LoadedModel = undefined;
+    host_model.config = &cfg;
+    host_model.handle = arch_handle.fixtureHandle(&t_host);
+    host_model.prefix_cache = null;
+    host_model.vision_encoder = null;
+
+    var other_model: LoadedModel = undefined;
+    other_model.config = &cfg;
+    other_model.handle = arch_handle.fixtureHandle(&t_other);
+    other_model.prefix_cache = null;
+    other_model.vision_encoder = null;
+
+    var host_slot = Slot.initForTest(std.testing.io, allocator, &host_model);
+    host_slot.request_id = 10;
+    host_slot.state = .decoding;
+
+    var other_slot = Slot.initForTest(std.testing.io, allocator, &other_model);
+    other_slot.request_id = 20;
+    other_slot.state = .decoding;
+
+    try sch.decoding.append(allocator, &host_slot);
+    try sch.decoding.append(allocator, &other_slot);
+
+    var active: std.ArrayList(*Slot) = .empty;
+    defer active.deinit(allocator);
+    var share: sched_policy.DecodeShare = .{};
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    var last_decode_model: ?usize = null;
+
+    var fill_ctx: FillWaitCtx = .{
+        .sch = &sch,
+        .model_share = &model_share,
+    };
+
+    const host_id = @intFromPtr(&host_model);
+    const other_id = @intFromPtr(&other_model);
+    const Ctx = struct {
+        fill_ctx: *FillWaitCtx,
+        model_share: *sched_policy.ModelDecodeShare,
+        host_id: usize,
+        ran_model: usize = 0,
+    };
+    var rctx: Ctx = .{ .fill_ctx = &fill_ctx, .model_share = &model_share, .host_id = host_id };
+    const runner = struct {
+        fn run(c: *Ctx, s: *Scheduler, batch: []*Slot) u64 {
+            c.ran_model = @intFromPtr(batch[0].model);
+            // Simulate 3 hosted ticks of 50ms each (= 150ms) inside host_model's 220ms decode tick.
+            for (0..3) |_| {
+                const h_ns = runHostedNarrowTickWith(s, c.model_share, c.host_id, {}, struct {
+                    fn hosted(_: void, _: *Scheduler, _: []*Slot) u64 {
+                        return 50 * ms;
+                    }
+                }.hosted).?;
+                c.fill_ctx.hosted_ns +|= h_ns;
+                c.fill_ctx.hosted_ticks += 1;
+            }
+            return 220 * ms;
+        }
+    }.run;
+
+    try testing.expect(decodeTickWithHosted(&sch, &active, &share, &model_share, &last_decode_model, null, &fill_ctx, &rctx, runner));
+    try testing.expectEqual(host_id, rctx.ran_model);
+    // Suspended host slot gets 220ms - 150ms = 70ms (NOT 220ms!).
+    try testing.expectEqual(70 * ms, host_slot.decode_ns);
+    // Hosted other slot gets the full 150ms of hosted ticks!
+    try testing.expectEqual(150 * ms, other_slot.decode_ns);
+    // ModelDecodeShare credited other_model 150ms and host_model 70ms -> host_model is 80ms behind -> picked next!
+    try testing.expectEqual(@as(?usize, host_id), model_share.pick(&.{ host_id, other_id }));
+    // DecodeShare recorded host_model's clean baseline as 70ms (not 220ms!).
+    share.prefillRan(100 * ms);
+    const tail = share.decodeRanFor(host_id, 200 * ms);
+    // Against 70ms baseline: cap = 2 * 70ms = 140ms -> tail = 60ms! (Would have been 0ms if polluted with 220ms!)
+    try testing.expectEqual(60 * ms, tail);
 }

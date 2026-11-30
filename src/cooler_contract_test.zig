@@ -274,7 +274,7 @@ pub fn expectRefusedBesideLedger(comptime C: type, dir: []const u8) !void {
 
 /// A load on the ledger holds its whole budget (D90), so no load opens beside one: the held loads on it are unloaded
 /// before any other opens, and opened again where a cell asks for them.
-fn unloadHeldOnLedger() void {
+pub fn unloadHeldOnLedger() void {
     const rest = @import("test_rest.zig");
     var i: usize = 0;
     while (i < held_count) {

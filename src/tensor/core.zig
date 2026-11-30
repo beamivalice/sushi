@@ -1716,8 +1716,17 @@ pub fn arenaFor(layout: plan.region.Layout) Error!void {
     var want = layout;
     var holders: u32 = 1;
     if (arena) |*ar| {
-        if (ar.layout.alignment != layout.alignment or ar.layout.keep != layout.keep or ar.layout.guard != layout.guard)
+        if (ar.layout.alignment != layout.alignment or ar.layout.guard != layout.guard)
             return refusing("an arena of another alignment, lease, or guard than the one held", error.TensorUnsupported);
+        if (ar.layout.keep != layout.keep) {
+            // An unaliased second model that fits inside an already-mounted tail-aliased wide arena shares it
+            // without reallocating; `arena_host.shared_tail_owner` guards the tail lease around its wide forwards.
+            if (layout.keep == null and ar.layout.keep != null and layout.g <= ar.layout.g and layout.h <= ar.layout.h) {
+                ar.holders += 1;
+                return;
+            }
+            return refusing("an arena of another alignment, lease, or guard than the one held", error.TensorUnsupported);
+        }
         if (layout.g <= ar.layout.g and layout.h <= ar.layout.h) {
             ar.holders += 1;
             return;

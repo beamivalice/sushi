@@ -3716,15 +3716,13 @@ pub const Engine = struct {
         }
 
         var hosted_ns: u64 = 0;
-        var hosted_ticks: u64 = 0;
         while (!task.done.load(.acquire) and hook.has_ready(hook.ctx, hook.host_model)) {
             const tick_ns = hook.yield_tick(hook.ctx, hook.host_model) orelse break;
             hosted_ns +|= tick_ns;
-            hosted_ticks += 1;
+            _ = @atomicRmw(u64, &self.hosted_ticks_total, .Add, 1, .release);
         }
         self.hosted_ns_forward +|= hosted_ns;
         self.hosted_ns_total +|= hosted_ns;
-        self.hosted_ticks_total +|= hosted_ticks;
         if (layer_index) |li| if (li < self.layers.len) {
             self.layers[li].stats.hosted_ns +|= hosted_ns;
         };
