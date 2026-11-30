@@ -620,7 +620,15 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     defer mlx.engine.phase(0);
     const forwarded = if (lazy) dsv41_model.extendLazy(m, flat, &one) else dsv41_model.extendAhead(m, host, .last, dsv41_model.SPAN, vision, ahead);
     if (own) dsv41_model.ownEnd(m, self.s);
-    const last = try forwarded;
+    const last = forwarded catch |e| {
+        if (e == error.PlanEscape) {
+            const c = @import("../tensor/core.zig");
+            log.err("[escape-diag] n={d} ahead={d} greedy={any} pick0={any} count={d} len={d} host={any} mode={t}\n", .{
+                host.len, ahead.len, m.greedy_head, m.pick_fixed[0] != null, c.diag_escape_count, c.diag_escape_len, c.diag_escape_host, c.diag_escape_mode,
+            });
+        }
+        return e;
+    };
     defer _ = mlx.mlx_array_free(last);
     ctx.cache.step = st.n;
     var out = mlx.mlx_array_new();
@@ -685,7 +693,15 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     else
         dsv41_plan.run(m, host, .last, vision);
     dsv41_model.ownEnd(m, self.s);
-    const last = try forwarded;
+    const last = forwarded catch |e| {
+        if (e == error.PlanEscape) {
+            const c = @import("../tensor/core.zig");
+            log.err("[escape-diag] n={d} ahead={d} greedy={any} pick0={any} count={d} len={d} host={any} mode={t}\n", .{
+                host.len, ahead.len, m.greedy_head, m.pick_fixed[0] != null, c.diag_escape_count, c.diag_escape_len, c.diag_escape_host, c.diag_escape_mode,
+            });
+        }
+        return e;
+    };
     defer _ = mlx.mlx_array_free(last);
     ctx.cache.step = st.n;
     var out = mlx.mlx_array_new();
