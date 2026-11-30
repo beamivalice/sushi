@@ -369,6 +369,26 @@ fn rankedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), gl: *const
     }
 }
 
+/// The experts an unranked rate-grouped layer preloads: lowest kept expert IDs per pool, capped at each pool's
+/// `gl.slots[g]` and `target` total so no rate group overflows its pool.
+fn unrankedGroupedWarm(allocator: std.mem.Allocator, out: *std.ArrayList(u16), gl: *const GroupedLayer, target: usize, drop: ?*const expert_usage.Drop, layer: u16) !void {
+    var remaining = target;
+    for (0..gl.groups.count) |g| {
+        if (remaining == 0) break;
+        const lo: u16 = @intCast(gl.groups.base[g]);
+        const cap = @min(remaining, gl.slots[g]);
+        var taken: usize = 0;
+        for (0..gl.groups.experts[g]) |off| {
+            if (taken >= cap) break;
+            const e: u16 = lo + @as(u16, @intCast(off));
+            if (drop) |d| if (d.isDropped(layer, e)) continue;
+            try out.append(allocator, e);
+            taken += 1;
+        }
+        remaining -= taken;
+    }
+}
+
 fn readWarmUsage(allocator: std.mem.Allocator, model_dir: []const u8, layers: usize, experts: usize) ?expert_usage.Usage {
     const io = std.Io.Threaded.global_single_threaded.io();
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return null;
@@ -4040,14 +4060,18 @@ pub const Engine = struct {
         const rnd = prng.random();
         const pickUncached = struct {
             fn pick(eng: *const Engine, layer: u16, gl: *const GroupedLayer, r: std.Random, buf: []u16) usize {
+                const limit = @min(buf.len, gl.cache_slots);
+                var per_group: [quant.rate_group_limit]u32 = @splat(0);
                 var got: usize = 0;
                 var tries: usize = 0;
-                while (got < buf.len and tries < 1000) : (tries += 1) {
+                while (got < limit and tries < 1000) : (tries += 1) {
                     const e: u16 = @intCast(r.uintLessThan(usize, gl.expertCount()));
                     if (eng.isDropped(layer, e) or std.mem.indexOfScalar(u16, buf[0..got], e) != null) continue;
                     const g = gl.groups.groupOf(e);
+                    if (per_group[g] >= gl.slots[g]) continue;
                     if (gl.caches[g].expert_to_slot[e - gl.groups.base[g]] >= 0) continue;
                     buf[got] = e;
+                    per_group[g] += 1;
                     got += 1;
                 }
                 return got;
@@ -4103,6 +4127,15 @@ pub const Engine = struct {
         return any;
     }
 
+    fn groupedWarmPicks(self: *const Engine, out: *std.ArrayList(u16), gl: *const GroupedLayer, routed: usize, layer_index: u16, warm_count: usize) !void {
+        out.clearRetainingCapacity();
+        if (self.warm_usage) |u| {
+            try rankedWarm(self.allocator, out, gl, u.counts[routed], self.geometry.drop, layer_index);
+            if (out.items.len != 0) return;
+        }
+        try unrankedGroupedWarm(self.allocator, out, gl, warm_count, self.geometry.drop, layer_index);
+    }
+
     const BulkMode = enum { resident, warm_cache };
 
     /// Cross-layer direct-IO bulk loader for `loadResident()` and `warmCache()` on rate-grouped engines.
@@ -4148,7 +4181,7 @@ pub const Engine = struct {
             }
         }
 
-        const occurrences = try self.allocator.alloc(u16, if (mode == .resident) self.geometry.kept() else warm_count);
+        const occurrences = try self.allocator.alloc(u16, if (mode == .resident) self.geometry.kept() else 0);
         defer self.allocator.free(occurrences);
         var ranked: std.ArrayList(u16) = .empty;
         defer ranked.deinit(self.allocator);
@@ -4173,18 +4206,8 @@ pub const Engine = struct {
                     break :blk occurrences[0..next];
                 },
                 .warm_cache => blk: {
-                    ranked.clearRetainingCapacity();
-                    if (self.warm_usage) |u| {
-                        try rankedWarm(self.allocator, &ranked, gl, u.counts[routed], self.geometry.drop, layer_index);
-                    }
-                    if (ranked.items.len != 0) break :blk ranked.items;
-                    var next: u16 = 0;
-                    for (occurrences) |*expert| {
-                        while (self.isDropped(layer_index, next)) next += 1;
-                        expert.* = next;
-                        next += 1;
-                    }
-                    break :blk occurrences;
+                    try self.groupedWarmPicks(&ranked, gl, routed, layer_index, warm_count);
+                    break :blk ranked.items;
                 },
             };
 
@@ -4427,11 +4450,10 @@ pub const Engine = struct {
         for (self.layers, 0..) |*layer, layer_index| {
             if (!layer.active) continue;
             defer routed += 1;
-            ranked.clearRetainingCapacity();
-            if (layer.grouped) |gl| if (self.warm_usage) |u| {
-                try rankedWarm(self.allocator, &ranked, gl, u.counts[routed], self.geometry.drop, @intCast(layer_index));
-            };
-            const picks: []const u16 = if (ranked.items.len != 0) ranked.items else blk: {
+            const picks: []const u16 = if (layer.grouped) |gl| blk: {
+                try self.groupedWarmPicks(&ranked, gl, routed, @intCast(layer_index), warm_count);
+                break :blk ranked.items;
+            } else blk: {
                 var next: u16 = 0;
                 for (occurrences) |*expert| {
                     while (self.isDropped(@intCast(layer_index), next)) next += 1;
@@ -4440,6 +4462,7 @@ pub const Engine = struct {
                 }
                 break :blk occurrences;
             };
+            if (picks.len == 0) continue;
             const saved_stats = layer.stats;
             defer layer.stats = saved_stats;
             var prepared = try self.prepareHost(@intCast(layer_index), picks);
@@ -7514,6 +7537,46 @@ test "the warm set of a rate-grouped layer is each pool's most used experts, lea
     try t.expectEqualSlices(u16, &.{ 0, 1, 4, 5, 7 }, out.items);
 }
 
+test "unrankedGroupedWarm caps each rate group at its pool slots and skips dropped experts" {
+    const t = std.testing;
+    var groups: quant.LayerGroups = .{ .count = 2 };
+    groups.experts[0..2].* = .{ 4, 4 };
+    groups.base[1] = 4;
+    var gl: GroupedLayer = .{ .groups = groups, .hidden = 0, .inter = 0 };
+    gl.slots[0..2].* = .{ 2, 2 };
+
+    var out: std.ArrayList(u16) = .empty;
+    defer out.deinit(t.allocator);
+
+    // Target 3 (> gl.slots[0]=2): takes 2 from g0 and 1 from g1.
+    try unrankedGroupedWarm(t.allocator, &out, &gl, 3, null, 0);
+    try t.expectEqualSlices(u16, &.{ 0, 1, 4 }, out.items);
+
+    // Target 6 (> total slots 4, e.g. cold profiled layer): caps cleanly at each pool's slots.
+    out.clearRetainingCapacity();
+    try unrankedGroupedWarm(t.allocator, &out, &gl, 6, null, 0);
+    try t.expectEqualSlices(u16, &.{ 0, 1, 4, 5 }, out.items);
+
+    // Target 0 and zero-slot pools produce no entries without underflow or overflow.
+    out.clearRetainingCapacity();
+    try unrankedGroupedWarm(t.allocator, &out, &gl, 0, null, 0);
+    try t.expectEqualSlices(u16, &.{}, out.items);
+
+    var gl_zero = gl;
+    gl_zero.slots[0..2].* = .{ 0, 2 };
+    out.clearRetainingCapacity();
+    try unrankedGroupedWarm(t.allocator, &out, &gl_zero, 3, null, 0);
+    try t.expectEqualSlices(u16, &.{ 4, 5 }, out.items);
+
+    // Dropped experts in g0 (expert 0) and g1 (expert 4) are skipped without overflowing either pool.
+    var rows = [_][@import("expert_drop.zig").words]u64{@splat(0)};
+    rows[0][0] = (@as(u64, 1) << 0) | (@as(u64, 1) << 4);
+    const drop: expert_usage.Drop = .{ .allocator = t.allocator, .n = 2, .first_layer = 0, .rows = &rows, .source = &.{} };
+    out.clearRetainingCapacity();
+    try unrankedGroupedWarm(t.allocator, &out, &gl, 3, &drop, 0);
+    try t.expectEqualSlices(u16, &.{ 1, 2, 5 }, out.items);
+}
+
 test "a rate-grouped spec map holds the global slot of each ready expert of its pool and nothing else" {
     const t = std.testing;
     var groups: quant.LayerGroups = .{ .count = 2 };
@@ -7689,6 +7752,10 @@ test "expert stream: a slab made on the engine's stream is the engine's buffer o
 }
 
 fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
+    try writeGroupedExl3FixtureWith(dir, 2);
+}
+
+fn writeGroupedExl3FixtureWith(dir: std.Io.Dir, experts_per_group: usize) !void {
     const a = std.testing.allocator;
     var header: std.ArrayList(u8) = .empty;
     defer header.deinit(a);
@@ -7697,7 +7764,7 @@ fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
     try header.append(a, '{');
     try index.appendSlice(a, "{\"weight_map\":{");
     var offset: usize = 0;
-    // 2 active layers (layers 1..2), 2 rate groups per layer (group 0: 2 experts @ n=32, group 1: 2 experts @ n=48).
+    // 2 active layers (layers 1..2), 2 rate groups per layer (group 0: n=32, group 1: n=48).
     const group_n = [_]usize{ 32, 48 };
     for (1..3) |layer| {
         for (0..2) |g| {
@@ -7705,7 +7772,7 @@ fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
                 const c: quant.Component = @fromBackingInt(@intCast(ci));
                 const weight = ci % 3 == 0;
                 const n = group_n[g];
-                const bytes: usize = 2 * (if (weight) 8 * 8 * n * 2 else 128 * 2);
+                const bytes: usize = experts_per_group * (if (weight) 8 * 8 * n * 2 else 128 * 2);
                 const key = try std.fmt.allocPrint(a, "model.layers.{d}.mlp.switch_mlp.{s}_proj.g{d}.{s}", .{
                     layer,
                     @tagName(quant.projectionOf(c)),
@@ -7713,7 +7780,10 @@ fn writeGroupedExl3Fixture(dir: std.Io.Dir) !void {
                     if (weight) "trellis" else if (ci % 3 == 1) "suh" else "svh",
                 });
                 defer a.free(key);
-                const shape = if (weight) try std.fmt.allocPrint(a, "2,8,8,{d}", .{n}) else try a.dupe(u8, "2,128");
+                const shape = if (weight)
+                    try std.fmt.allocPrint(a, "{d},8,8,{d}", .{ experts_per_group, n })
+                else
+                    try std.fmt.allocPrint(a, "{d},128", .{experts_per_group});
                 defer a.free(shape);
                 const sep = if (offset == 0) "" else ",";
                 const item = try std.fmt.allocPrint(a, "{s}\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{s}],\"data_offsets\":[{d},{d}]}}", .{
@@ -8617,4 +8687,95 @@ test "expert stream probeReadRate on a warmed cache never restores stale metadat
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
     try eng.warmCache();
     try expectReadySlotsHoldTheirExperts(eng, fx.source_file);
+}
+
+test "expert stream: unranked warmCache and probeReadRate fit within rate-group pools under union_within_cache" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
+    defer t.allocator.free(source_file);
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const geometry: Geometry = .{
+        .layers = 3,
+        .experts = 8,
+        .hidden = 128,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 48,
+        .union_within_cache = true,
+    };
+    const whole = blk: {
+        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer resident.deinit();
+        break :blk resident.plan.cache_bytes;
+    };
+    const streamed_budget = whole / 2;
+
+    // 1. Bulk warm path (sync warmCache + probeReadRate before warm): warm_count (3) > gl.slots[0] (2) and probe width (8) > gl.slots[g].
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        try t.expect(eng.warm_usage == null);
+        try t.expect(eng.canBulkFillGrouped());
+        const gl1 = eng.layers[1].grouped.?;
+        try t.expectEqual(@as(u16, 3), eng.warmSlotsPerLayer());
+        try t.expectEqual(@as(u32, 2), gl1.slots[0]);
+        try t.expectEqual(@as(u32, 2), gl1.slots[1]);
+
+        const probe = try eng.probeReadRate();
+        try t.expect(probe.max_bps > 0);
+        // Probe on an empty cache restores all slots to empty.
+        for (0..gl1.groups.count) |g| {
+            for (gl1.caches[g].ready) |r| try t.expect(!r);
+        }
+
+        const bounced_before = eng.fillStats().bytes_bounced;
+        try eng.warmCache();
+        try t.expect(eng.bulk_bytes_read > 0);
+        try t.expectEqual(bounced_before, eng.fillStats().bytes_bounced);
+        try expectReadySlotsHoldTheirExperts(&eng, source_file);
+        for ([_]u16{ 1, 2 }) |li| {
+            const gl = eng.layers[li].grouped.?;
+            // 2 slots in group 0 (experts 0, 1) and 1 slot in group 1 (expert 4).
+            try t.expect(gl.caches[0].expert_to_slot[0] >= 0 and gl.caches[0].ready[@intCast(gl.caches[0].expert_to_slot[0])]);
+            try t.expect(gl.caches[0].expert_to_slot[1] >= 0 and gl.caches[0].ready[@intCast(gl.caches[0].expert_to_slot[1])]);
+            try t.expect(gl.caches[1].expert_to_slot[0] >= 0 and gl.caches[1].ready[@intCast(gl.caches[1].expert_to_slot[0])]);
+            // Hits without any SSD read.
+            const before = eng.fill_bytes_total;
+            var hit = try eng.prepareHost(li, &.{ 0, 1, 4 });
+            hit.deinit();
+            try t.expectEqual(before, eng.fill_bytes_total);
+        }
+    }
+
+    // 2. Async bulk warm path (startAsyncWarmCache + warmCache).
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        try eng.startAsyncWarmCache();
+        try eng.warmCache();
+        try t.expect(eng.bulk_bytes_read > 0);
+        try expectReadySlotsHoldTheirExperts(&eng, source_file);
+    }
+
+    // 3. Per-layer warmCache fallback loop (canBulkFillGrouped() == false via tile_major on a non-pair-major fixture).
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4, .tile_major = true });
+        defer eng.deinit();
+        try t.expect(!eng.canBulkFillGrouped());
+        try eng.warmCache();
+        try t.expectEqual(@as(u64, 0), eng.bulk_bytes_read);
+        for ([_]u16{ 1, 2 }) |li| {
+            const before = eng.fill_bytes_total;
+            var hit = try eng.prepareHost(li, &.{ 0, 1, 4 });
+            hit.deinit();
+            try t.expectEqual(before, eng.fill_bytes_total);
+        }
+    }
 }
