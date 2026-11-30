@@ -456,7 +456,9 @@ dialog.confirm .acts { display: flex; justify-content: flex-end; gap: var(--s2);
 .set .ctl .chk input { width: 16px; height: 16px; accent-color: var(--accent-fill); }
 .set .ctl a.report { font-size: var(--fs-xs); }
 .grp { margin-top: var(--s3); }
+.grp:first-child { margin-top: 0; }
 .grp > h4 { margin: 0; padding: var(--s3) 0 var(--s1) var(--s3); border-top: 1px solid var(--border); font-size: var(--fs-sm); font-weight: 700; color: var(--text-2); }
+.grp:first-child > h4 { border-top: 0; padding-top: var(--s1); }
 .grp > .set:first-of-type { border-top: 0; }
 @media (max-width: 640px) {
   .page-head .in, .page-body { padding-left: var(--s4); padding-right: var(--s4); }
@@ -3787,7 +3789,7 @@ function adminContextWithinBudget(set, settings) {
   const ctx = after("ctx_size");
   if (!(ctx > 0 && budget > 0 && ctx > budget)) return null;
   set.ctx_size = budget;
-  return `Context length lowered to ${budget.toLocaleString()} tokens: one conversation cannot hold more than this model's token budget for memory of past chats.`;
+  return `Context length lowered to ${budget.toLocaleString()} tokens: one conversation cannot exceed this model's Total KV cache (tokens).`;
 }
 // A parsed control against the file's value: "065536" is the saved 65536.
 function adminSameAsFile(parsed, file) {
@@ -3865,7 +3867,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
 
   // key: [label, help, launch flag, tooltip: why it matters and a sensible value, engineering name or ""]
   const KEY = {
-    ctx_size: ["Context length", "How much text one conversation can hold, in tokens. Empty: sushi picks the most that fits in memory.", "--ctx-size",
+    ctx_size: ["Context length", "Maximum tokens one conversation can hold (prompt + reply). Empty lets sushi pick the most that fits in memory.", "--ctx-size",
       "A longer context fits bigger chats and files but takes more memory. Leave it empty unless a long request is refused.", "context window"],
     kv_quant: ["KV cache precision", "How precisely the model stores its working memory of the conversation (the KV cache). 8-bit is the default; 16-bit is exact and twice the size.", "--kv-quant",
       "Fewer bits fit a longer conversation in the same memory, at a small quality cost. 8-bit suits almost everyone.", ""],
@@ -3887,20 +3889,21 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
       "Ticked is the default and the better choice. Untick it only if Qwen3.8 answers wrongly or crashes, then report the issue so it can be fixed. It takes effect the next time the model loads.", "Sushi Cooler engine"],
     max_tokens: ["Max generated tokens", "The most tokens a request may generate, thinking included, when an app sets no limit of its own. An app's own limit wins.", "--max-tokens",
       "A token is about three quarters of a word. Empty uses the model's default.", ""],
-    expert_cache_bias: ["Faster SSD streaming (not exact)", "Lower quality for speed: when DeepSeek, Qwen or Hy4-Flash runs partly from the SSD, its router may pick a slightly worse expert that is already in memory instead of reading the best one from the SSD. Answers are no longer exact and can be worse. 0 is off (exact, the default); the most is 2.", "--expert-cache-bias",
-      "Only worth it when generation is slow because the model streams from the SSD. Higher values are faster and less exact; Enabling starts at 0.2. Leave it off for exact answers or when the model fits in memory. It takes effect the next time the model loads.", "expert cache bias"],
+    expert_cache_bias: ["Expert cache bias", "Approximate routing for faster SSD streaming: biases the MoE router toward experts already cached in RAM instead of reading uncached experts from SSD (DeepSeek, Qwen, Hy4-Flash). Faster, but routing is not exact and quality may drop. 0 is off (exact, default); max is 2.", "--expert-cache-bias",
+      "Only useful when generation is slow because routed experts stream from SSD. Higher values bias harder toward cached experts (faster, less exact); enabling starts at 0.2. Leave off for exact output or when the model fits in memory. Takes effect the next time the model loads.", "expert cache bias"],
     yarn_factor: ["Context extension", "Stretches the model's context window with YaRN. It can lower quality on short prompts, and a longer context needs more memory.", "",
       "Use it only when you need a conversation longer than the model's own window. Leave it on Model default otherwise.", "YaRN rope scaling"],
     prefill_chunk_max: ["Widest prompt step (rows)", "The most tokens the model reads at once while it reads a prompt. A wider step reads a long prompt faster and takes more memory.", "--prefill-chunk-max",
       "Lower it if a long prompt runs out of memory. It takes effect the next time the model loads.", "prefill chunk max (prefill_chunk_max)"],
     prefill_chunk_min: ["Narrowest prompt step (rows)", "The fewest tokens the model reads at once while it reads a prompt, for a step that does not fit wider. Equal to the widest, it pins every step.", "--prefill-chunk-min",
       "Raise it only when a prompt that fails to fit should be refused instead of read in smaller steps. It takes effect the next time the model loads.", "prefill chunk min (prefill_chunk_min)"],
-    max_concurrent: ["Requests at once", "How many requests of this model run at the same time. The next one waits in the queue until one finishes. Empty uses the Requests at once value of the server settings.", "--max-concurrent",
-      "One suits almost every model: a later request waits its turn. Raise it only when the model can answer several chats at once without slowing down. It takes effect the next time the model loads.", "max concurrent requests"],
-    max_kv_tokens: ["Token budget for memory of past chats", "The most prompt and reply tokens this model may hold across its running requests and the conversations it keeps for reuse. Empty means no limit.", "",
-      "Set it only to bound how much a long-lived server keeps for reuse. A request that would pass it waits; one larger than the whole budget is refused. It takes effect the next time the model loads.", "max KV tokens"],
+    max_concurrent: ["Max concurrent requests", "Maximum requests this model runs in parallel; additional requests wait in the queue. Empty uses the server default.", "--max-concurrent",
+      "1 suits most setups (subsequent requests wait their turn). Raise it to serve multiple chats in parallel when you have enough KV cache memory. Takes effect the next time the model loads.", ""],
+    max_kv_tokens: ["Total KV cache (tokens)", "Maximum KV cache tokens this model may hold across all running requests and cached conversations combined. Empty means no cap.", "",
+      "Caps total KV cache tokens shared by active requests and cached prompts. A request that would pass the cap waits; a single request larger than the cap is refused. Takes effect the next time the model loads.", "max KV tokens"],
   };
-  const COMMON = ["ctx_size", "kv_quant", "mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
+  const CONTEXT_KEYS = ["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"];
+  const COMMON = ["mtp", "vision", "memory_budget_gb", "max_tokens", "yarn_factor"];
   const CHOICE_LABEL = { yarn_factor: { 2: "YaRN ×2", 4: "YaRN ×4" }, kv_quant: { off: "16-bit (exact)", 4: "4-bit", 6: "6-bit", 8: "8-bit" } };
   const choiceLabel = (key, v) => CHOICE_LABEL[key]?.[v] ?? v;
   // What the server would use with the key unset, as the label of the Default choice; a bare "Default" when it cannot say.
@@ -4323,7 +4326,7 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
     const changed = !locked && !why && key in P.texts && !(parsed.ok && adminSameAsFile(parsed, s.file));
     S.row.classList.toggle("dirty", changed || !!((P.errors[key] || P.refused[key]) && !why));
     const cut = lim?.choices && S.spec.choices?.filter((c) => !lim.choices.includes(c)).map((c) => choiceLabel(key, c));
-    let hint = key === "ctx_size" && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
+    let hint = (key === "ctx_size" || (key === "max_kv_tokens" && Number(text) > 0)) && text && !P.errors[key] ? `${adminTokens(Number(text))} tokens` : cut?.length && !locked && !why ? lim.why || `${cut.join(", ")} not available for this model.` : "";
     if (key === "yarn_factor" && !locked && !why) hint = ropeHint(m.rope, Number(text));
     if (changed) hint = [hint, `was ${saved || "Default"}`].filter(Boolean).join(" · ");
     setText(S.hint, hint);
@@ -4361,12 +4364,14 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   function buildRows(F, m) {
     const specs = F.specs = specsOf(m), P = per(F.id);
     F.sets = new Map(specs.map((spec) => [spec.name, F.sets.get(spec.name) ?? makeSet(F, spec)]));
-    F.moreList = specs.filter((s) => !COMMON.includes(s.name) && !GROUP_OF[s.name]);
+    const contextRows = CONTEXT_KEYS.filter((k) => F.sets.has(k)).map((k) => F.sets.get(k).row);
+    const contextGroup = contextRows.length ? [h("div", { class: "grp", "data-group": "context" }, h("h4", { text: "Context & KV cache" }), ...contextRows)] : [];
+    F.moreList = specs.filter((s) => !CONTEXT_KEYS.includes(s.name) && !COMMON.includes(s.name) && !GROUP_OF[s.name]);
     F.more = F.moreList.length ? h("details", { class: "more-set" }, F.moreSum = h("summary"), ...F.moreList.map((s) => F.sets.get(s.name).row)) : null;
     F.more?.addEventListener("toggle", () => { if (!F.moreProg) P.moreOpen = F.more.open; });
     const groups = [...new Set(specs.filter((s) => GROUP_OF[s.name]).map((s) => GROUP_OF[s.name]))].map((name) =>
       h("div", { class: "grp" }, h("h4", { text: name }), ...specs.filter((s) => GROUP_OF[s.name] === name).map((s) => F.sets.get(s.name).row)));
-    F.rows.replaceChildren(...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
+    F.rows.replaceChildren(...contextGroup, ...specs.filter((s) => COMMON.includes(s.name)).map((s) => F.sets.get(s.name).row), ...(F.more ? [F.more] : []), ...groups);
     for (const S of F.sets.values()) if (S.spec.name in P.texts) S.control.set(P.texts[S.spec.name]);
   }
   function patchDetail(m) {
@@ -4611,10 +4616,10 @@ function uiModeOf(stored) { return stored === "advanced" ? "advanced" : "compact
   requestRow.ctl.append(h("div", { class: "row-in" }, requestIn, h("span", { class: "muted", text: "MiB" }), requestSave), requestRow.bad);
   q("requestSet").replaceWith(requestRow.row);
 
-  // Every model's default for Requests at once; a model's own value outranks it, and --max-concurrent outranks both.
+  // Every model's default for Max concurrent requests; a model's own value outranks it, and --max-concurrent outranks both.
   const concurrentSpec = (p) => ({ type: "int", min: p.min, max: p.max });
-  const concurrentRow = setRow("max_concurrent", "Requests at once", "concurrentN", "How many requests of one model run at the same time, for every model that has no value of its own.", keyTerm("max_concurrent", "max concurrent requests"));
-  const concurrentIn = h("input", { id: "concurrentN", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (1)", "aria-label": "Requests of one model that run at once", oninput: () => { A.concurrentText = concurrentIn.value; typed("max_concurrent"); renderConcurrent(A.settings.server.max_concurrent); }, onkeydown: (e) => enterTo(concurrentSave)(e) });
+  const concurrentRow = setRow("max_concurrent", "Max concurrent requests", "concurrentN", "Maximum requests of one model that run in parallel, for every model that has no value of its own.", keyTerm("max_concurrent", ""));
+  const concurrentIn = h("input", { id: "concurrentN", type: "text", inputmode: "numeric", autocomplete: "off", placeholder: "Default (1)", "aria-label": "Max concurrent requests per model", oninput: () => { A.concurrentText = concurrentIn.value; typed("max_concurrent"); renderConcurrent(A.settings.server.max_concurrent); }, onkeydown: (e) => enterTo(concurrentSave)(e) });
   const concurrentSave = h("button", { class: "btn sm primary", id: "concurrentSave", type: "button", text: "Save", onclick: () => {
     const v = adminControlValue(concurrentSpec(A.settings.server.max_concurrent), concurrentIn.value);
     if (v.ok) saveServer("max_concurrent", v.value, "Saved.", concurrentSave, "Saving…");

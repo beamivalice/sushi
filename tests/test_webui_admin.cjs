@@ -238,4 +238,15 @@ storeChecks.then(() => console.log('Web UI admin views: passed'), (e) => { conso
   assert.equal('ctx_size' in flagOnly.set, false);
   assert.equal(within({ max_kv_tokens: 65536 }, pinned).note, null, 'a budget the flag fits is no note');
   assert.equal(within({ max_kv_tokens: null }, pinned).note, null, 'clearing the budget clears the cap');
+  assert.match(both.note, /Total KV cache \(tokens\)/);
+}
+
+// Context, KV precision, total KV cache, and max concurrent requests sit grouped together outside More settings,
+// with clear labels for max_kv_tokens, max_concurrent, and expert_cache_bias.
+{
+  assert.match(source, /const CONTEXT_KEYS = \["ctx_size", "kv_quant", "max_kv_tokens", "max_concurrent"\];/);
+  assert.match(source, /text: "Context & KV cache"/);
+  assert.match(source, /max_kv_tokens:\s*\["Total KV cache \(tokens\)"/);
+  assert.match(source, /max_concurrent:\s*\["Max concurrent requests"/);
+  assert.match(source, /expert_cache_bias:\s*\["Expert cache bias"/);
 }

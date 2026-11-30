@@ -327,7 +327,7 @@ its reason read that trait.
   archs whose router takes it; another arch's engine keeps the bias 0. The prefix-cache namespace names a non-zero bias
   (`-cbias`, and `-pick` for a tolerance: `dsv41_prefix.layoutKey`, `qwen4_prefix.diskLayoutKey`), so its states never mix with an exact boot's. A load whose arch has no such pick says so (`[expert-bias] ignored`).
   `kld compare` takes it; `capture` refuses the flag and ignores a model setting, with a log line.
-- Per model: model-settings.json `expert_cache_bias` (the web UI's "Faster SSD streaming (not exact)", offered only to an STQ
+- Per model: model-settings.json `expert_cache_bias` (the web UI's "Expert cache bias", offered only to an STQ
   pack of a `cache_bias` arch that streams); the flag outranks it. `ModelConfig.expertCacheBias` resolves it per load and
   the load hands it to its own engine (`Options.cache_bias`) and namespace, so a second resident model never reads
   another's bias.
