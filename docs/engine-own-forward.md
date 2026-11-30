@@ -647,7 +647,11 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   the arch's gather of the cached keys in their stored form (`warmPackedGather`; Flash-Next: the packed gather a
   restored tail past the budget takes, `packedGatherTail` its width, called over the keys `narrowAfter` left), which
   no cold chunk reads and whose kernel a GPU without NAX makes nowhere else, greedy and each sampler filter mix, with
-  the load's drafter and without. The contract holds it: after the warm no prompt of 1 to 40 tokens compiles a pipeline.
+  the load's drafter and without. On streamed expert loads, `warmServed` enables `Engine.setWarmCacheOnly(true)` across
+  every stage except the billed `longest` request so uncached routed ids are clamped on the host to ready cached slots
+  within the same rate group (and background prefetch fills are suppressed), avoiding throwaway SSD reads while keeping
+  real fills and `WarmOverBill` accounting on `longest`; a `[warm] stages:` line reports per-stage duration, pipelines,
+  forwards, and SSD GB read. The contract holds it: after the warm no prompt of 1 to 40 tokens compiles a pipeline.
 - **A path no text request takes is made ahead by the warm** (`cooler_warm`): each penalty kind, greedy and sampled,
   with the drafter and without; every concatenate part count and the contiguous copy at each state dtype
   (`makeCopiesAhead`); one small image splice (`spliceAhead`), whose kernels follow the dtypes, not the rows; and on an
@@ -827,8 +831,9 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
 - **A load whose manifest is the one it found** writes none, and still prunes the older builds of its scope.
 - **Another build of the same scope.** The newest such manifest's recipes are preloaded from `sushi.metallib` AIR on
   worker threads, then the full warm runs and writes the new build's `manifest.bin` and `archive.bin`; older build
-  directories (beyond the newest other one) are pruned. A manifest rewritten after load opens its root again from the
-  path so a recreated root is never a stale handle (`plan_book.Cache` does the same).
+  directories (beyond the newest other one) and stale manifest-less directories of the same scope (older than
+  `orphan_grace_ns`, 1 hour, across directory and entry mtimes) are pruned. A manifest rewritten after load opens
+  its root again from the path so a recreated root is never a stale handle (`plan_book.Cache` does the same).
 - **A warm gap hides behind another build's manifest.** Check warm changes on two same-key loads in a row: both must
   report `0 kernels compiled after the load` (and `0` `[engine] compiled` lines on the warm load).
 - **No manifest, or one that cannot be read** (the reason is named): full warm runs, then writes `manifest.bin` and

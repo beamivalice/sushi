@@ -514,14 +514,57 @@ pub fn write(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, recip
     try dir.rename(temp_name, dir, file_name, io);
 }
 
-/// Removes the other builds of `key`'s scope but the most recently written one, so two binaries on one box keep each
-/// their manifest instead of deleting each other's; the names removed go to `removed` (owned by the caller).
+/// How old a manifest-less build directory of the same scope must be (newest mtime across the directory and its
+/// entries) before `prune` treats it as an abandoned or failed build rather than a live concurrent writer.
+pub const orphan_grace_ns: i96 = 60 * 60 * std.time.ns_per_s;
+
+const max_orphan_stat_depth: usize = 4;
+
+fn latestDirMtimeNs(io: std.Io, parent: std.Io.Dir, dir_name: []const u8, depth: usize) ?i96 {
+    if (depth > max_orphan_stat_depth) return null;
+    var dir = parent.openDir(io, dir_name, .{ .follow_symlinks = false, .iterate = true }) catch return null;
+    defer dir.close(io);
+    const dir_st = dir.stat(io) catch return null;
+    var latest = dir_st.mtime.toNanoseconds();
+    var it = dir.iterate();
+    while (it.next(io) catch return null) |sub| {
+        const sub_st = dir.statFile(io, sub.name, .{ .follow_symlinks = false }) catch return null;
+        latest = @max(latest, sub_st.mtime.toNanoseconds());
+        if (sub_st.kind == .directory) {
+            const nested = latestDirMtimeNs(io, dir, sub.name, depth + 1) orelse return null;
+            latest = @max(latest, nested);
+        }
+    }
+    return latest;
+}
+
+fn latestMtimeNs(io: std.Io, root: std.Io.Dir, dir_name: []const u8) ?i96 {
+    return latestDirMtimeNs(io, root, dir_name, 0);
+}
+
+/// Removes the other builds of `key`'s scope except the most recently written manifest, plus any manifest-less
+/// directory of `key`'s scope whose directory and contents are at least `orphan_grace_ns` old; the names removed
+/// go to `removed` (owned by the caller).
 pub fn prune(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, removed: *std.ArrayList([Key.dir_len]u8)) !void {
+    try pruneAt(a, io, root, key, removed, std.Io.Timestamp.now(io, .real).toNanoseconds(), orphan_grace_ns);
+}
+
+fn pruneAt(
+    a: std.mem.Allocator,
+    io: std.Io,
+    root: std.Io.Dir,
+    key: Key,
+    removed: *std.ArrayList([Key.dir_len]u8),
+    now_ns: i96,
+    grace_ns: i96,
+) !void {
     var name_buf: [Key.dir_len]u8 = undefined;
     const mine = key.dirName(&name_buf);
     const Other = struct { name: [Key.dir_len]u8, written: i96 };
     var found: std.ArrayList(Other) = .empty;
     defer found.deinit(a);
+    var orphans: std.ArrayList([Key.dir_len]u8) = .empty;
+    defer orphans.deinit(a);
     var it = root.iterate();
     while (try it.next(io)) |entry| {
         if (entry.kind != .directory or entry.name.len != Key.dir_len) continue;
@@ -529,8 +572,15 @@ pub fn prune(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, remov
         if (std.mem.eql(u8, entry.name, mine)) continue;
         var path_buf: [Key.dir_len + 1 + file_name.len]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ entry.name, file_name }) catch unreachable;
-        // A directory with no manifest file is a build that has not written yet, or one removed under us: neither is old.
-        const st = root.statFile(io, path, .{}) catch continue;
+        const st = root.statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => {
+                // A manifest-less directory may be a build in progress; prune only once its dir and contents are stale.
+                const latest = latestMtimeNs(io, root, entry.name) orelse continue;
+                if (now_ns - latest >= grace_ns) try orphans.append(a, entry.name[0..Key.dir_len].*);
+                continue;
+            },
+            else => continue,
+        };
         try found.append(a, .{ .name = entry.name[0..Key.dir_len].*, .written = st.mtime.toNanoseconds() });
     }
     var newest: ?usize = null;
@@ -541,6 +591,21 @@ pub fn prune(a: std.mem.Allocator, io: std.Io, root: std.Io.Dir, key: Key, remov
         if (i == newest) continue;
         try root.deleteTree(io, &o.name);
         try removed.append(a, o.name);
+    }
+    for (orphans.items) |name| {
+        // Re-verify before deletion so a concurrent writer finishing `manifest.bin` or touching a file is spared,
+        // and a directory already deleted by another pruner is not reported as removed twice.
+        var path_buf: [Key.dir_len + 1 + file_name.len]u8 = undefined;
+        const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ name, file_name }) catch unreachable;
+        if (root.statFile(io, path, .{})) |_| {
+            continue;
+        } else |err| if (err != error.FileNotFound) {
+            continue;
+        }
+        const latest = latestMtimeNs(io, root, &name) orelse continue;
+        if (now_ns - latest < grace_ns) continue;
+        try root.deleteTree(io, &name);
+        try removed.append(a, name);
     }
 }
 
@@ -971,6 +1036,174 @@ test "pipeline manifest: two builds that write and prune in turn each keep their
         var kept = try lookup(testing.allocator, io, tmp.dir, k);
         defer kept.deinit();
         try testing.expect(kept == .same);
+    }
+}
+
+test "pipeline manifest: prune removes stale manifest-less directories of the scope while sparing active ones and foreign scopes" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const flags = [_]metal.Flag{};
+    const recipes = sample(&flags);
+    const mine = testKey("aaaaaaaaaaaaaaaa", "1111111111111111");
+    const other_valid = testKey("aaaaaaaaaaaaaaaa", "2222222222222222");
+    const stale_empty = testKey("aaaaaaaaaaaaaaaa", "3333333333333333");
+    const stale_legacy = testKey("aaaaaaaaaaaaaaaa", "4444444444444444");
+    const active_fresh = testKey("aaaaaaaaaaaaaaaa", "5555555555555555");
+    const active_by_file = testKey("aaaaaaaaaaaaaaaa", "6666666666666666");
+    const foreign_stale = testKey("bbbbbbbbbbbbbbbb", "7777777777777777");
+
+    try write(testing.allocator, io, tmp.dir, mine, &recipes);
+    try write(testing.allocator, io, tmp.dir, other_valid, &recipes);
+    try setWrittenForTest(io, tmp.dir, other_valid, 1000);
+
+    var n_stale_empty: [Key.dir_len]u8 = undefined;
+    var n_stale_legacy: [Key.dir_len]u8 = undefined;
+    var n_active_fresh: [Key.dir_len]u8 = undefined;
+    var n_active_by_file: [Key.dir_len]u8 = undefined;
+    var n_foreign_stale: [Key.dir_len]u8 = undefined;
+    const d_stale_empty = stale_empty.dirName(&n_stale_empty);
+    const d_stale_legacy = stale_legacy.dirName(&n_stale_legacy);
+    const d_active_fresh = active_fresh.dirName(&n_active_fresh);
+    const d_active_by_file = active_by_file.dirName(&n_active_by_file);
+    const d_foreign_stale = foreign_stale.dirName(&n_foreign_stale);
+
+    const old_ts: std.Io.Timestamp = .{ .nanoseconds = @as(i96, 100) * std.time.ns_per_s };
+    const fresh_ts: std.Io.Timestamp = .{ .nanoseconds = @as(i96, 4950) * std.time.ns_per_s };
+
+    try tmp.dir.createDirPath(io, d_stale_empty);
+    try tmp.dir.setTimestamps(io, d_stale_empty, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    try tmp.dir.createDirPath(io, d_stale_legacy);
+    var fbuf: [80]u8 = undefined;
+    const legacy_file = try std.fmt.bufPrint(&fbuf, "{s}/book-old.bin", .{d_stale_legacy});
+    try tmp.dir.writeFile(io, .{ .sub_path = legacy_file, .data = "stale legacy book" });
+    try tmp.dir.setTimestamps(io, legacy_file, .{ .modify_timestamp = .{ .new = old_ts } });
+    try tmp.dir.setTimestamps(io, d_stale_legacy, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    try tmp.dir.createDirPath(io, d_active_fresh);
+    try tmp.dir.setTimestamps(io, d_active_fresh, .{ .modify_timestamp = .{ .new = fresh_ts } });
+
+    try tmp.dir.createDirPath(io, d_active_by_file);
+    const active_file = try std.fmt.bufPrint(&fbuf, "{s}/partial.plan.bin", .{d_active_by_file});
+    try tmp.dir.writeFile(io, .{ .sub_path = active_file, .data = "in-flight" });
+    try tmp.dir.setTimestamps(io, active_file, .{ .modify_timestamp = .{ .new = fresh_ts } });
+    try tmp.dir.setTimestamps(io, d_active_by_file, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    try tmp.dir.createDirPath(io, d_foreign_stale);
+    try tmp.dir.setTimestamps(io, d_foreign_stale, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    var removed: std.ArrayList([Key.dir_len]u8) = .empty;
+    defer removed.deinit(testing.allocator);
+    try pruneAt(testing.allocator, io, tmp.dir, mine, &removed, @as(i96, 5000) * std.time.ns_per_s, orphan_grace_ns);
+
+    try testing.expectEqual(@as(usize, 2), removed.items.len);
+    var saw_empty = false;
+    var saw_legacy = false;
+    for (removed.items) |name| {
+        if (std.mem.eql(u8, &name, d_stale_empty)) saw_empty = true;
+        if (std.mem.eql(u8, &name, d_stale_legacy)) saw_legacy = true;
+    }
+    try testing.expect(saw_empty);
+    try testing.expect(saw_legacy);
+
+    // Stale orphans are gone; valid other build, active manifest-less dirs, and foreign stale dir remain.
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, d_stale_empty, .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, d_stale_legacy, .{}));
+    for ([_][]const u8{ d_active_fresh, d_active_by_file, d_foreign_stale }) |kept_dir| {
+        var d = try tmp.dir.openDir(io, kept_dir, .{});
+        d.close(io);
+    }
+    var kept_other = try lookup(testing.allocator, io, tmp.dir, other_valid);
+    defer kept_other.deinit();
+    try testing.expect(kept_other == .same);
+}
+
+test "pipeline manifest: prune handles nested subdirs, broken symlinks, clock skew, and exact grace boundary" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const flags = [_]metal.Flag{};
+    const recipes = sample(&flags);
+    const mine = testKey("aaaaaaaaaaaaaaaa", "1111111111111111");
+    const stale_nested = testKey("aaaaaaaaaaaaaaaa", "2222222222222222");
+    const active_nested = testKey("aaaaaaaaaaaaaaaa", "3333333333333333");
+    const stale_dangling_link = testKey("aaaaaaaaaaaaaaaa", "4444444444444444");
+    const future_skew = testKey("aaaaaaaaaaaaaaaa", "5555555555555555");
+    const just_under_grace = testKey("aaaaaaaaaaaaaaaa", "6666666666666666");
+    const exact_grace = testKey("aaaaaaaaaaaaaaaa", "7777777777777777");
+
+    try write(testing.allocator, io, tmp.dir, mine, &recipes);
+
+    var n1: [Key.dir_len]u8 = undefined;
+    var n2: [Key.dir_len]u8 = undefined;
+    var n3: [Key.dir_len]u8 = undefined;
+    var n4: [Key.dir_len]u8 = undefined;
+    var n5: [Key.dir_len]u8 = undefined;
+    var n6: [Key.dir_len]u8 = undefined;
+    const d_stale_nested = stale_nested.dirName(&n1);
+    const d_active_nested = active_nested.dirName(&n2);
+    const d_stale_link = stale_dangling_link.dirName(&n3);
+    const d_future = future_skew.dirName(&n4);
+    const d_under = just_under_grace.dirName(&n5);
+    const d_exact = exact_grace.dirName(&n6);
+
+    const now_ns: i96 = @as(i96, 10_000) * std.time.ns_per_s;
+    const old_ts: std.Io.Timestamp = .{ .nanoseconds = @as(i96, 100) * std.time.ns_per_s };
+    const fresh_ts: std.Io.Timestamp = .{ .nanoseconds = now_ns - 60 * std.time.ns_per_s };
+    const future_ts: std.Io.Timestamp = .{ .nanoseconds = now_ns + 600 * std.time.ns_per_s };
+    const under_ts: std.Io.Timestamp = .{ .nanoseconds = now_ns - orphan_grace_ns + 1 };
+    const exact_ts: std.Io.Timestamp = .{ .nanoseconds = now_ns - orphan_grace_ns };
+
+    var pbuf: [96]u8 = undefined;
+    // Stale nested subdir with stale file -> pruned.
+    const stale_sub = try std.fmt.bufPrint(&pbuf, "{s}/sub", .{d_stale_nested});
+    try tmp.dir.createDirPath(io, stale_sub);
+    const stale_nested_file = try std.fmt.bufPrint(&pbuf, "{s}/sub/old.tmp", .{d_stale_nested});
+    try tmp.dir.writeFile(io, .{ .sub_path = stale_nested_file, .data = "old" });
+    try tmp.dir.setTimestamps(io, stale_nested_file, .{ .modify_timestamp = .{ .new = old_ts } });
+    const stale_sub2 = try std.fmt.bufPrint(&pbuf, "{s}/sub", .{d_stale_nested});
+    try tmp.dir.setTimestamps(io, stale_sub2, .{ .modify_timestamp = .{ .new = old_ts } });
+    try tmp.dir.setTimestamps(io, d_stale_nested, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    // Stale parent and subdir containing a fresh nested file -> spared.
+    const active_sub = try std.fmt.bufPrint(&pbuf, "{s}/sub", .{d_active_nested});
+    try tmp.dir.createDirPath(io, active_sub);
+    const active_nested_file = try std.fmt.bufPrint(&pbuf, "{s}/sub/new.tmp", .{d_active_nested});
+    try tmp.dir.writeFile(io, .{ .sub_path = active_nested_file, .data = "new" });
+    try tmp.dir.setTimestamps(io, active_nested_file, .{ .modify_timestamp = .{ .new = fresh_ts } });
+    const active_sub2 = try std.fmt.bufPrint(&pbuf, "{s}/sub", .{d_active_nested});
+    try tmp.dir.setTimestamps(io, active_sub2, .{ .modify_timestamp = .{ .new = old_ts } });
+    try tmp.dir.setTimestamps(io, d_active_nested, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    // Broken symlink inside stale orphan dir -> still pruned (not wedged by FileNotFound on symlink follow).
+    try tmp.dir.createDirPath(io, d_stale_link);
+    const link_path = try std.fmt.bufPrint(&pbuf, "{s}/dangling", .{d_stale_link});
+    try tmp.dir.symLink(io, "/nonexistent/target/path", link_path, .{});
+    try tmp.dir.setTimestamps(io, link_path, .{ .modify_timestamp = .{ .new = old_ts }, .follow_symlinks = false });
+    try tmp.dir.setTimestamps(io, d_stale_link, .{ .modify_timestamp = .{ .new = old_ts } });
+
+    // Future mtime (clock skew) -> spared.
+    try tmp.dir.createDirPath(io, d_future);
+    try tmp.dir.setTimestamps(io, d_future, .{ .modify_timestamp = .{ .new = future_ts } });
+
+    // Exact boundary: grace_ns - 1ns spared; grace_ns pruned.
+    try tmp.dir.createDirPath(io, d_under);
+    try tmp.dir.setTimestamps(io, d_under, .{ .modify_timestamp = .{ .new = under_ts } });
+    try tmp.dir.createDirPath(io, d_exact);
+    try tmp.dir.setTimestamps(io, d_exact, .{ .modify_timestamp = .{ .new = exact_ts } });
+
+    var removed: std.ArrayList([Key.dir_len]u8) = .empty;
+    defer removed.deinit(testing.allocator);
+    try pruneAt(testing.allocator, io, tmp.dir, mine, &removed, now_ns, orphan_grace_ns);
+
+    try testing.expectEqual(@as(usize, 3), removed.items.len);
+    for ([_][]const u8{ d_stale_nested, d_stale_link, d_exact }) |gone| {
+        try testing.expectError(error.FileNotFound, tmp.dir.openDir(io, gone, .{}));
+    }
+    for ([_][]const u8{ d_active_nested, d_future, d_under }) |kept_dir| {
+        var d = try tmp.dir.openDir(io, kept_dir, .{});
+        d.close(io);
     }
 }
 

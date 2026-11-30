@@ -4488,9 +4488,10 @@ fn cachePenalty(self: *Model, o: *Ops, engine: *expert_stream.Engine, l: usize, 
     return try o.own(try mlx.newData(host.ptr, &[_]c_int{@intCast(experts)}, .float32));
 }
 
-fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: bool, has_drop: bool) bool {
-    // `Engine.startPrefillSplit` declines dropped-expert geometries (`error.ExpertDropped`); fall back to `prepareHostWide`.
-    return use_split and rows >= 512 and on_engine and !dry and !has_drop;
+fn prefillSplitAsync(use_split: bool, rows: c_int, on_engine: bool, dry: bool, has_drop: bool, warm_cache_only: bool) bool {
+    // `Engine.startPrefillSplit` declines dropped-expert geometries (`error.ExpertDropped`) and speculatively reads
+    // every expert from SSD; fall back to `prepareHostWide` when dropped or under cached-only warm clamping.
+    return use_split and rows >= 512 and on_engine and !dry and !has_drop and !warm_cache_only;
 }
 
 fn rankHy4Picks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out: []u16, best: []f32) void {
@@ -4578,7 +4579,7 @@ fn moeStqStreamed(self: *Model, o: *Ops, l: usize, x: Arr, m: fwd.Moe, g: fwd.Mo
     // Start the independent shared expert before blocking on `hostPicksAsync` so GPU runs it alongside router/SSD wait.
     const shared_opt: ?Arr = if (at == null) try fwd.moeShared(o, x, m, null) else null;
     if (mlx.engine.isStream(o.s) and !mlx.engine.dryOn()) try mlx.engine.submit();
-    const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null);
+    const pre_async = prefillSplitAsync(use_split, shape[0], mlx.engine.isStream(o.s), dry, engine.geometry.drop != null, engine.warm_cache_only);
     if (pre_async) {
         if (self.last_moe_acc) |prev| {
             self.last_moe_acc = null;
@@ -5145,11 +5146,12 @@ test "hy4 prefetch ranking: NaN logits leave no uninitialized candidate or score
 }
 
 test "hy4 streamed prefill split: async overlap declines when an expert is dropped" {
-    try std.testing.expect(prefillSplitAsync(true, 512, true, false, false));
-    try std.testing.expect(!prefillSplitAsync(true, 512, true, false, true));
-    try std.testing.expect(!prefillSplitAsync(true, 511, true, false, false));
-    try std.testing.expect(!prefillSplitAsync(true, 512, true, true, false));
-    try std.testing.expect(!prefillSplitAsync(false, 512, true, false, false));
+    try std.testing.expect(prefillSplitAsync(true, 512, true, false, false, false));
+    try std.testing.expect(!prefillSplitAsync(true, 512, true, false, true, false));
+    try std.testing.expect(!prefillSplitAsync(true, 512, true, false, false, true));
+    try std.testing.expect(!prefillSplitAsync(true, 511, true, false, false, false));
+    try std.testing.expect(!prefillSplitAsync(true, 512, true, true, false, false));
+    try std.testing.expect(!prefillSplitAsync(false, 512, true, false, false, false));
 }
 
 test "hy4 model: wideClass ignores inactive layers beyond config.layers and rollbackFrom drops stale last_picks" {

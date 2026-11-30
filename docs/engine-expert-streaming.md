@@ -258,6 +258,11 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 - **A fill that has written into a pool never puts the old map back.** Once a slot it took holds a new byte (a read
   begun, or a kept scale copied in), a failure empties the slots it took (`invalidateUnready`); only a failure before
   the first write restores the map. The route, the bulk warm (`bulkFillGrouped`) and a prefetch job all hold to it.
+- **Cached-only warm clamping** (`Engine.setWarmCacheOnly`): during `cooler_warm.warmServed` (except the billed
+  `longest` request), `prepareSlab` clamps uncached expert occurrences on the host to ready cached experts inside the
+  same rate-group pool (or layer cache for non-grouped layers), `Engine.prefetch` becomes a no-op (after quiescing
+  in-flight jobs when enabled), and Hy4's `prefillSplitAsync` falls back to `prepareHostWide`. If a pool holds zero
+  ready slots, its picks pass through unclamped.
 - At decode widths each layer's experts are queued from a GPU copy of the cache map (`Engine.specRoute`: expert →
   slot, -1 where not ready) before the host reads the router ids. The host keeps that result only when every routed
   id resolved to the slot the GPU gathered (`specMatches`), else rebuilds it; a union workspace always rebuilds. The

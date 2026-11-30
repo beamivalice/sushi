@@ -720,6 +720,17 @@ pub const GroupCache = struct {
         self.ready[slot] = true;
     }
 
+    fn collectReady(self: *const GroupCache, out: []u16) []u16 {
+        var n: usize = 0;
+        for (self.slot_to_expert, self.ready) |e, r| {
+            if (r and e != std.math.maxInt(u16) and n < out.len) {
+                out[n] = e;
+                n += 1;
+            }
+        }
+        return out[0..n];
+    }
+
     fn invalidateUnready(self: *GroupCache) void {
         for (self.ready, 0..) |flag, i| {
             if (!flag) self.evict(@intCast(i));
@@ -2707,6 +2718,10 @@ pub const Engine = struct {
     range_marks: bool = false,
     /// Defer `splitBank` until `finishPrefillSplit` so `fill_marks` clear before `concatenate` reads the scale slabs.
     defer_split_bank: bool = false,
+    /// When true (during `cooler_warm.warmServed` outside the billed `longest` request), routes remap uncached
+    /// expert ids on the host to ready cached experts inside the same rate-group pool (or layer cache) and suppress
+    /// speculative prefetch fills, eliminating throwaway SSD reads while keeping GPU kernels unchanged.
+    warm_cache_only: bool = false,
     forward_clock: Clock,
     last: Breakdown = .{},
     route_linear: RouteClass = .{},
@@ -3794,10 +3809,18 @@ pub const Engine = struct {
         return count;
     }
 
+    /// Enables or disables host-side cached-only warm clamping. Turning it on quiesces any in-flight background
+    /// prefetch so no speculative SSD fill races with clamped warm forwards.
+    pub fn setWarmCacheOnly(self: *Engine, on: bool) void {
+        if (on and !self.warm_cache_only) self.prefetchQuiesce();
+        self.warm_cache_only = on;
+    }
+
     /// Queues the experts `layer` is expected to pick: for each of `rows` rows, the first `m` of its `n` ranked candidates
     /// (`cand`, `n` per row, with the predicted pick `score` of each) that the pool does not hold. Best effort and never
     /// blocking; a full queue drops the job.
     pub fn prefetch(self: *Engine, layer: u16, cand: []const u16, score: []const f32, rows: usize, n: usize, m: usize) void {
+        if (self.warm_cache_only) return;
         const pf = self.prefetcher orelse return;
         if (!self.prefetchable(layer) or rows == 0 or rows > Prefetcher.rows_max or n == 0 or n > Prefetcher.cand_max or cand.len != rows * n or score.len != cand.len) return;
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -5386,22 +5409,89 @@ pub const Engine = struct {
         return self.prepareSlab(layer_index, occurrences, true);
     }
 
+    fn clampCacheToReady(allocator: std.mem.Allocator, cache: *const GroupCache, src: []const u16, dst: []u16) !void {
+        std.debug.assert(src.len == dst.len);
+        const pool = try allocator.alloc(u16, cache.slot_to_expert.len);
+        defer allocator.free(pool);
+        const list = cache.collectReady(pool);
+        for (src, dst) |expert, *out| {
+            if (expert >= cache.expert_to_slot.len) return error.ExpertOutOfRange;
+            if (list.len == 0) {
+                out.* = expert;
+                continue;
+            }
+            const raw = cache.expert_to_slot[expert];
+            if (raw >= 0 and cache.ready[@intCast(raw)]) {
+                out.* = expert;
+            } else {
+                out.* = list[@as(usize, expert) % list.len];
+            }
+        }
+    }
+
+    fn clampGroupedToReady(allocator: std.mem.Allocator, gl: *const GroupedLayer, src: []const u16, dst: []u16) !void {
+        std.debug.assert(src.len == dst.len);
+        const count: usize = gl.groups.count;
+        var total_cap: usize = 0;
+        for (0..count) |g| total_cap += gl.caches[g].slot_to_expert.len;
+        const pool = try allocator.alloc(u16, total_cap);
+        defer allocator.free(pool);
+        var ready_lists: [quant.rate_group_limit][]u16 = @splat(&.{});
+        var off: usize = 0;
+        for (0..count) |g| {
+            const cap = gl.caches[g].slot_to_expert.len;
+            ready_lists[g] = gl.caches[g].collectReady(pool[off..][0..cap]);
+            off += cap;
+        }
+        for (src, dst) |expert, *out| {
+            const g = gl.groups.groupOf(expert);
+            const local = expert - gl.groups.base[g];
+            const cache = &gl.caches[g];
+            if (local >= cache.expert_to_slot.len) return error.ExpertOutOfRange;
+            const raw = cache.expert_to_slot[local];
+            if (raw >= 0 and cache.ready[@intCast(raw)]) {
+                out.* = expert;
+                continue;
+            }
+            const list = ready_lists[g];
+            out.* = if (list.len > 0)
+                gl.groups.base[g] + list[@as(usize, local) % list.len]
+            else
+                expert;
+        }
+    }
+
     fn prepareSlab(self: *Engine, layer_index: u16, occurrences: []const u16, wide: bool) !Prepared {
         const layer = &self.layers[layer_index];
         if (!layer.active) return error.ExpertLayerAbsent;
         for (occurrences) |expert| if (self.isDropped(layer_index, expert)) return error.ExpertDropped;
-        if (layer.grouped) |grouped| return if (layer.borrowed)
-            self.prepareBorrowed(layer_index, grouped, occurrences)
-        else
-            self.prepareGrouped(layer_index, grouped, occurrences, wide);
+        if (layer.grouped) |grouped| {
+            if (layer.borrowed) return self.prepareBorrowed(layer_index, grouped, occurrences);
+            if (self.warm_cache_only and !self.plan.resident) {
+                const clamped = try self.allocator.alloc(u16, occurrences.len);
+                defer self.allocator.free(clamped);
+                try clampGroupedToReady(self.allocator, grouped, occurrences, clamped);
+                return self.prepareGrouped(layer_index, grouped, clamped, wide);
+            }
+            return self.prepareGrouped(layer_index, grouped, occurrences, wide);
+        }
         const n = self.store.componentCount();
         if (layer.slabs.len != n) return error.MissingExpertSlab;
+
+        var clamped_buf: ?[]u16 = null;
+        defer if (clamped_buf) |b| self.allocator.free(b);
+        const eff_occurrences: []const u16 = if (self.warm_cache_only and !self.plan.resident) blk: {
+            const b = try self.allocator.alloc(u16, occurrences.len);
+            clamped_buf = b;
+            try clampCacheToReady(self.allocator, &layer.cache, occurrences, b);
+            break :blk b;
+        } else occurrences;
 
         var txn = FillTxn.init(self.allocator, null);
         defer txn.deinit();
         try txn.captureSnapshot(&layer.cache, &self.cache_snapshots);
 
-        var resolution = try layer.cache.resolve(self.allocator, occurrences);
+        var resolution = try layer.cache.resolve(self.allocator, eff_occurrences);
         defer resolution.deinit(self.allocator);
         const use_union = resolution.workspace;
         // A store with no union workspace serves routes of at most its cache's slots (`Geometry.union_within_cache`).
@@ -5459,12 +5549,12 @@ pub const Engine = struct {
 
         try txn.publishAndLease(read_set_idx);
 
-        const remapped = try self.allocator.alloc(u16, occurrences.len);
+        const remapped = try self.allocator.alloc(u16, eff_occurrences.len);
         errdefer self.allocator.free(remapped);
         if (use_union) {
             @memcpy(remapped, resolution.remapped);
         } else {
-            for (occurrences, 0..) |expert, i| {
+            for (eff_occurrences, 0..) |expert, i| {
                 const raw = layer.cache.expert_to_slot[expert];
                 if (raw < 0) return error.ExpertBindingMissing;
                 remapped[i] = @intCast(raw);
@@ -8777,5 +8867,181 @@ test "expert stream: unranked warmCache and probeReadRate fit within rate-group 
             hit.deinit();
             try t.expectEqual(before, eng.fill_bytes_total);
         }
+    }
+}
+
+test "expert stream: warm_cache_only clamps uncached picks per rate group with zero SSD fills and restores normal fills when off" {
+    const t = std.testing;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
+    defer t.allocator.free(source_file);
+
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const geometry: Geometry = .{
+        .layers = 3,
+        .experts = 8,
+        .hidden = 128,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 48,
+        .union_within_cache = true,
+    };
+    const whole = blk: {
+        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer resident.deinit();
+        break :blk resident.plan.cache_bytes;
+    };
+    const streamed_budget = whole / 2;
+
+    // 1. Grouped union_within_cache engine: clamping keeps every pick inside its rate-group pool with 0 SSD reads.
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        try eng.warmCache();
+
+        eng.setWarmCacheOnly(true);
+        defer eng.setWarmCacheOnly(false);
+
+        const all_experts = [_]u16{ 0, 1, 2, 3, 4, 5, 6, 7 };
+        for ([_]u16{ 1, 2 }) |li| {
+            const gl = eng.layers[li].grouped.?;
+            const fill_before = eng.fill_bytes_total;
+            const misses_before = eng.layers[li].stats.misses;
+            var prep = try eng.prepareHost(li, &all_experts);
+            defer prep.deinit();
+            try t.expectEqual(fill_before, eng.fill_bytes_total);
+            try t.expectEqual(misses_before, eng.layers[li].stats.misses);
+            try t.expect(!prep.workspace);
+            for (all_experts, prep.remapped) |orig, slot| {
+                const g = gl.groups.groupOf(orig);
+                const lo = gl.slot_base[g];
+                const hi = lo + gl.slots[g];
+                try t.expect(slot >= lo and slot < hi);
+                try t.expect(gl.caches[g].ready[slot - lo]);
+            }
+            // Already-cached experts keep their exact slots.
+            try t.expectEqual(@as(u16, @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[0])))), prep.remapped[0]);
+            try t.expectEqual(@as(u16, @intCast(gl.slot_base[0] + @as(u32, @intCast(gl.caches[0].expert_to_slot[1])))), prep.remapped[1]);
+            try t.expectEqual(@as(u16, @intCast(gl.slot_base[1] + @as(u32, @intCast(gl.caches[1].expert_to_slot[0])))), prep.remapped[4]);
+        }
+        try expectReadySlotsHoldTheirExperts(&eng, source_file);
+
+        // Out-of-range expert ids are still rejected instead of clamped to a cached expert.
+        try t.expectError(error.ExpertOutOfRange, eng.prepareHost(1, &.{8}));
+
+        // Speculative route map rejects uncached picks even after clamping, and matches when all picks are ready.
+        const spec = (try eng.specGrouped(1)).?;
+        var mixed = try eng.prepareHost(1, &.{ 0, 2, 4 });
+        try t.expect(!specMatches(spec.host, &.{ 0, 2, 4 }, mixed.remapped, mixed.workspace));
+        mixed.deinit();
+        var hit_only = try eng.prepareHost(1, &.{ 0, 1, 4 });
+        try t.expect(specMatches(spec.host, &.{ 0, 1, 4 }, hit_only.remapped, hit_only.workspace));
+        hit_only.deinit();
+
+        // Background prefetch is suppressed while warm_cache_only is enabled and resumes when disabled.
+        try eng.startPrefetch(PrefetchCredit.unmetered);
+        const pf = eng.prefetcher.?;
+        const queued_before = pf.jobs_queued.load(.monotonic);
+        eng.prefetch(1, &.{ 2, 5 }, &.{ 2, 1 }, 1, 2, 2);
+        try t.expectEqual(queued_before, pf.jobs_queued.load(.monotonic));
+        eng.setWarmCacheOnly(false);
+        eng.prefetch(1, &.{ 2, 5 }, &.{ 2, 1 }, 1, 2, 2);
+        eng.prefetchWait(1);
+        try t.expect(pf.jobs_queued.load(.monotonic) > queued_before);
+        eng.setWarmCacheOnly(true);
+
+        // Turning warm_cache_only off resumes normal SSD fills.
+        eng.setWarmCacheOnly(false);
+        const fill_before = eng.fill_bytes_total;
+        var miss = try eng.prepareHost(1, &.{ 3, 6 });
+        miss.deinit();
+        try t.expect(eng.fill_bytes_total > fill_before);
+    }
+
+    // 2. Grouped engine with union workspace (`prepareHostWide`, `prepareHostStaged`, `prepareHostStagedRanged`):
+    //    warm_cache_only avoids union spill and SSD reads.
+    {
+        var geo_union = geometry;
+        geo_union.union_within_cache = false;
+        var eng = try Engine.initWithOptions(t.allocator, path, geo_union, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        try eng.warmCache();
+
+        eng.setWarmCacheOnly(true);
+        defer eng.setWarmCacheOnly(false);
+
+        const fill_before = eng.fill_bytes_total;
+        {
+            var wide_prep = try eng.prepareHostWide(1, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+            defer wide_prep.deinit();
+            try t.expectEqual(fill_before, eng.fill_bytes_total);
+            try t.expect(!wide_prep.workspace);
+        }
+
+        {
+            var staged_prep = try eng.prepareHostStaged(1, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+            defer staged_prep.deinit();
+            try t.expect(!staged_prep.workspace);
+            try t.expectEqual(@as(u64, 0), staged_prep.staged.?.misses);
+            var unused_ctx: u8 = 0;
+            try eng.fillStaged(&staged_prep, &unused_ctx, Engine.noReady);
+            try t.expectEqual(fill_before, eng.fill_bytes_total);
+        }
+
+        {
+            var ranged_prep = try eng.prepareHostStagedRanged(1, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
+            defer ranged_prep.deinit();
+            try t.expect(!ranged_prep.workspace);
+            try t.expectEqual(@as(u64, 0), ranged_prep.staged.?.misses);
+            try eng.stageScales(&ranged_prep);
+            for (0..ranged_prep.staged.?.groups) |g| try eng.stageGroup(&ranged_prep, g);
+            _ = try eng.stageBankOn(&ranged_prep, eng.s);
+            try eng.stageEnd(&ranged_prep);
+            try t.expectEqual(fill_before, eng.fill_bytes_total);
+        }
+    }
+
+    // 3. Unwarmed (empty) cache under warm_cache_only falls back cleanly to normal fill without panic.
+    {
+        var eng = try Engine.initWithOptions(t.allocator, path, geometry, streamed_budget, s, .{ .layout = .exl3_k4 });
+        defer eng.deinit();
+        eng.setWarmCacheOnly(true);
+        defer eng.setWarmCacheOnly(false);
+        const fill_before = eng.fill_bytes_total;
+        var prep = try eng.prepareHost(1, &.{ 0, 4 });
+        prep.deinit();
+        try t.expect(eng.fill_bytes_total > fill_before);
+    }
+
+    // 4. Non-grouped GroupCache clamping spreads uncached ids across ready experts, preserves empty fallback,
+    //    and rejects out-of-range expert ids.
+    {
+        var cache = try GroupCache.init(t.allocator, 2, 6);
+        defer cache.deinit();
+        var dst: [6]u16 = undefined;
+        const src = [_]u16{ 0, 1, 2, 3, 4, 5 };
+        // Empty cache -> unchanged, and out-of-range fails.
+        try Engine.clampCacheToReady(t.allocator, &cache, &src, &dst);
+        try t.expectEqualSlices(u16, &src, &dst);
+        try t.expectError(error.ExpertOutOfRange, Engine.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
+        // Mark experts 1 and 4 ready.
+        cache.slot_to_expert[0] = 1;
+        cache.expert_to_slot[1] = 0;
+        cache.ready[0] = true;
+        cache.slot_to_expert[1] = 4;
+        cache.expert_to_slot[4] = 1;
+        cache.ready[1] = true;
+        try Engine.clampCacheToReady(t.allocator, &cache, &src, &dst);
+        try t.expectEqual(@as(u16, 1), dst[1]);
+        try t.expectEqual(@as(u16, 4), dst[4]);
+        for (dst) |e| try t.expect(e == 1 or e == 4);
+        // Deterministic spread hits both ready experts across uncached ids.
+        try t.expect(dst[0] != dst[3]);
+        try t.expectError(error.ExpertOutOfRange, Engine.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
     }
 }

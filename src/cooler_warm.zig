@@ -15,6 +15,7 @@ const Trunk = trunk_mod.Trunk;
 const bills = @import("bills.zig");
 const arch_state = @import("arch/arch_state.zig");
 const manifest = @import("pipeline_manifest.zig");
+const expert_stream = @import("expert_stream.zig");
 
 /// Every chunk width to twice a verify block's rows: kernels take a narrow width as a template value, and a prompt
 /// runs one row fewer than its length before its last token.
@@ -107,6 +108,77 @@ fn underDeclaredLimit(buf: []u8, c: bills.Ceiling) []const u8 {
     return std.fmt.bufPrint(buf, "iogpu.wired_limit_mb={d} less the {d} MB the GPU memory other processes hold, plus 512 MB, keeps unplanned", .{ declared, mb }) catch "the declared limit";
 }
 
+const StageStat = struct {
+    name: []const u8,
+    ms: u64,
+    pipes: u64,
+    fwds: u64,
+    ssd_bytes: u64,
+};
+
+const StageTracker = struct {
+    lap: @import("io_util.zig").Stopwatch,
+    eng: ?*const expert_stream.Engine = null,
+    prev_ms: u64 = 0,
+    prev_pipes: u64 = 0,
+    prev_fwds: u64 = 0,
+    prev_ssd_bytes: u64 = 0,
+    stages: [16]StageStat = undefined,
+    len: usize = 0,
+
+    fn init(io: std.Io, eng: ?*const expert_stream.Engine) StageTracker {
+        return .{
+            .lap = @import("io_util.zig").Stopwatch.init(io),
+            .eng = eng,
+            .prev_pipes = mlx.engine.pipelinesMade().count,
+            .prev_fwds = if (eng) |e| e.forward_count else 0,
+            .prev_ssd_bytes = if (eng) |e| e.fillStats().bytes_read else 0,
+        };
+    }
+
+    fn record(self: *StageTracker, name: []const u8) void {
+        const now_ms = self.lap.read() / std.time.ns_per_ms;
+        const now_pipes = mlx.engine.pipelinesMade().count;
+        const now_fwds = if (self.eng) |e| e.forward_count else 0;
+        const now_ssd_bytes = if (self.eng) |e| e.fillStats().bytes_read else 0;
+        self.recordSample(name, now_ms, now_pipes, now_fwds, now_ssd_bytes);
+    }
+
+    fn recordSample(self: *StageTracker, name: []const u8, now_ms: u64, now_pipes: u64, now_fwds: u64, now_ssd_bytes: u64) void {
+        const st: StageStat = .{
+            .name = name,
+            .ms = now_ms -| self.prev_ms,
+            .pipes = now_pipes -| self.prev_pipes,
+            .fwds = now_fwds -| self.prev_fwds,
+            .ssd_bytes = now_ssd_bytes -| self.prev_ssd_bytes,
+        };
+        self.prev_ms = now_ms;
+        self.prev_pipes = now_pipes;
+        self.prev_fwds = now_fwds;
+        self.prev_ssd_bytes = now_ssd_bytes;
+        if (self.len < self.stages.len and (st.ms > 0 or st.pipes > 0 or st.fwds > 0 or st.ssd_bytes > 0)) {
+            self.stages[self.len] = st;
+            self.len += 1;
+        }
+    }
+
+    fn format(self: *const StageTracker, buf: []u8) []const u8 {
+        var pos: usize = 0;
+        for (self.stages[0..self.len], 0..) |st, i| {
+            const sep: []const u8 = if (i == 0) "" else " ";
+            const part = if (st.ssd_bytes > 0) blk: {
+                const gb = @as(f64, @floatFromInt(st.ssd_bytes)) / (1024.0 * 1024.0 * 1024.0);
+                break :blk std.fmt.bufPrint(buf[pos..], "{s}{s}={d}ms({d}p,{d}f,{d:.2}GB)", .{ sep, st.name, st.ms, st.pipes, st.fwds, gb }) catch break;
+            } else if (st.fwds > 0)
+                std.fmt.bufPrint(buf[pos..], "{s}{s}={d}ms({d}p,{d}f)", .{ sep, st.name, st.ms, st.pipes, st.fwds }) catch break
+            else
+                std.fmt.bufPrint(buf[pos..], "{s}{s}={d}ms({d}p)", .{ sep, st.name, st.ms, st.pipes }) catch break;
+            pos += part.len;
+        }
+        return buf[0..pos];
+    }
+};
+
 /// `drafter`: the load's drafter, if it drafts; a block drafter (DSpark, DFly2) drafts in its own rounds, as the scheduler arms it. The warm
 /// ends by recording its marker; a load whose manifest holds that marker skips the requests, and still refuses by name a
 /// load no chunk fits.
@@ -160,17 +232,31 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
     for (ids, 0..) |*t, i| t.* = @intCast((1000 + 7 * (i % 61)) % c.vocab_size);
     const dspark = if (drafter) |d| d.kind().blockDrafter() else false;
     const spec: Spec = .{ .drafter = if (dspark) null else drafter, .drafter_on = dspark, .chunk = chunk };
+    // Clamp streamed expert routes on the host to already-cached slots across every warm stage except the
+    // billed `longest` request below, eliminating throwaway SSD expert fills while preserving exact GPU graphs.
+    const expert_eng = xfm.expert_stream;
+    const prev_warm_clamp = if (expert_eng) |eng| eng.warm_cache_only else false;
+    if (expert_eng) |eng| eng.setWarmCacheOnly(true);
+    defer if (expert_eng) |eng| eng.setWarmCacheOnly(prev_warm_clamp);
+    var stages = StageTracker.init(io, expert_eng);
     for (1..narrow_max + 1) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
+    stages.record("narrow");
     for (wide) |n| try request(io, a, xfm, ids[0..n], spec, .{ .temperature = 0 }, 2, 0);
+    stages.record("wide");
     // A chunk beside a decoding request runs the width the load fixes for it: one chunk of exactly those rows.
     const beside = besideChunk(c, chunk);
     if (beside != 0 and beside < chunk) {
         try request(io, a, xfm, ids[0 .. beside + 1], .{ .drafter = spec.drafter, .drafter_on = spec.drafter_on, .chunk = beside }, .{ .temperature = 0 }, 2, 0);
         if (@import("builtin").is_test) beside_rows_for_test = beside;
+        stages.record("beside");
     }
     // Split where a served prompt is, at its prefix-cache restore point: its tail and the drafter's history take the
     // pieces' shapes.
     {
+        // Keep real SSD fills and routing active for the billed `longest` request so `WarmOverBill` measures
+        // the true peak working set and any spill/split/fill paths run for real.
+        if (expert_eng) |eng| eng.setWarmCacheOnly(false);
+        defer if (expert_eng) |eng| eng.setWarmCacheOnly(true);
         // The long request's rounds take every plan in turn: the planner opens a shape from the costs it measures, which
         // a warm cannot count on reaching.
         const policy = @import("mtp_policy.zig");
@@ -201,14 +287,18 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         }
         try ran;
     }
+    stages.record("longest");
     // Reuse the cache state left by the `longest` request above instead of resetting and re-prefilling `longest` tokens a second time.
     try narrowAfterOn(xfm, ids[0..longest]);
+    stages.record("narrow_after");
     try archWarmPackedGather(xfm);
+    stages.record("packed_gather");
     for (sampled ++ penalized) |sp| {
         try request(io, a, xfm, ids[0..9], spec, sp, 8, 0);
         try request(io, a, xfm, ids[0..9], .{}, sp, 4, 0);
     }
     try request(io, a, xfm, ids[0..9], .{}, .{ .temperature = 0 }, 4, 0);
+    stages.record("sampled");
     var added = @import("io_util.zig").Stopwatch.init(io);
     // A context that crosses the indexer's budget: attention stays dense to there, and over 1024 keys and more it takes
     // two passes, which no other warm request reaches. Prompt lookup is off for it: a model that continues the repeated
@@ -218,20 +308,30 @@ pub fn warmServed(io: std.Io, a: std.mem.Allocator, xfm: *Trunk, drafter: ?gener
         generate.mtp_lookup_disabled = true;
         defer generate.mtp_lookup_disabled = lookup_was;
         try request(io, a, xfm, ids[0 .. c.indexer_budget - 8], spec, .{ .temperature = 0 }, 48, 0);
+        stages.record("indexer");
     }
-    if (spec.drafter) |d| for ([_]sampler.SamplingParams{ .{ .temperature = 0 }, sampled[3] }) |sp| {
-        for (2..4) |rows| {
-            const prompts = [_][]const u32{ ids[0..9], ids[0..40], ids[0..23] };
-            try joinedRounds(io, a, xfm, d, prompts[0..rows], sp, 12);
+    if (spec.drafter) |d| {
+        for ([_]sampler.SamplingParams{ .{ .temperature = 0 }, sampled[3] }) |sp| {
+            for (2..4) |rows| {
+                const prompts = [_][]const u32{ ids[0..9], ids[0..40], ids[0..23] };
+                try joinedRounds(io, a, xfm, d, prompts[0..rows], sp, 12);
+            }
         }
-    };
+        stages.record("joined_rounds");
+    }
     try joinedRows(io, a, xfm, ids);
+    stages.record("joined_rows");
     if (c.image_token_id != 0 and c.image_token_id < c.vocab_size and c.mrope_section[0] != 0) try imageRequest(io, a, xfm, spec.drafter, .{ .temperature = 0 }, 40, 16, 16);
     const added_ms = added.read() / std.time.ns_per_ms;
     if (c.image_token_id != 0) try spliceAhead(xfm);
+    stages.record("image");
     try mlx.engine.makeCopiesAhead();
+    stages.record("copies");
     try xfm.resetCache();
     if (marker) |m| mlx.engine.pipeline_registry.recordMarker(marker_function, &m);
+    var stage_buf: [1024]u8 = undefined;
+    const stage_line = stages.format(&stage_buf);
+    if (stage_line.len > 0) log.info("[warm] stages: {s}\n", .{stage_line});
     log.info("[warm] served requests to {d} tokens with {s}: {d} pipelines in {d} ms ({d} ms across the budget, joined and with an image)\n", .{ longest, drafts, mlx.engine.pipelinesMade().count - made_before, lap.read() / std.time.ns_per_ms, added_ms });
 }
 
@@ -531,4 +631,24 @@ test "the [warm] line never names less unplanned than a declared limit keeps" {
     var buf: [160]u8 = undefined;
     const over = underDeclaredLimit(&buf, .{ .declared = 512 * mib, .total_ram = 32 << 30, .margin = 0, .gpu_floor = 0, .unplanned = 512 * mib + 1, .working_set = 24 << 30 });
     try std.testing.expectEqualStrings("iogpu.wired_limit_mb=512 less the 513 MB slack", over);
+}
+
+test "cooler warm: stage tracker computes per-stage deltas and formats concise summary" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var tr: StageTracker = .{
+        .lap = @import("io_util.zig").Stopwatch.init(std.testing.io),
+        .prev_ms = 0,
+        .prev_pipes = 10,
+        .prev_fwds = 2,
+        .prev_ssd_bytes = gib,
+    };
+    tr.recordSample("narrow", 400, 55, 19, gib);
+    tr.recordSample("empty", 400, 55, 19, gib);
+    tr.recordSample("longest", 2400, 70, 25, gib + 5 * gib / 2);
+    tr.recordSample("packed_gather", 2450, 72, 25, gib + 5 * gib / 2);
+    var buf: [256]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "narrow=400ms(45p,17f) longest=2000ms(15p,6f,2.50GB) packed_gather=50ms(2p)",
+        tr.format(&buf),
+    );
 }
