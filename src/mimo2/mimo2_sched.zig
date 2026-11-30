@@ -75,5 +75,5 @@ pub fn tickClass(slot: *const Slot) sched.TickClass {
 
 pub fn coldLoadBill(load: sched.ColdLoad) !?u64 {
     if (!mimo_config.usesSourceTrunk(load.config)) return null;
-    return try model_load.residentColdLoadBillBytes(load.io, load.allocator, load.config, load.path, load.load_vision, load.mtp_on, load.no_drafter, load.drafter_dir);
+    return try model_load.residentColdLoadBillBytes(load.io, load.allocator, load.config, load.path, load.load_vision, load.mtp_on, load.no_drafter, load.drafter_dir, load.load_serving_bill);
 }

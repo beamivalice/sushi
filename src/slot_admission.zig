@@ -13,6 +13,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const prefill_plan = @import("prefill_plan.zig");
 const testing = std.testing;
 const scheduler_mod = @import("scheduler.zig");
+const services_mod = @import("scheduler/services.zig");
 const Scheduler = scheduler_mod.Scheduler;
 const Slot = scheduler_mod.Slot;
 const submitTestScheduler = scheduler_mod.submitTestScheduler;
@@ -69,9 +70,9 @@ pub fn admissionPassArmed(cfg: ?*const ModelConfig) bool {
 }
 
 /// What `Generator.InitOptions.adaptive_chunk_width` gets for a slot.
-pub fn adaptiveChunkWidthFor(cfg: ?*const model_mod.ModelConfig) bool {
+pub fn adaptiveChunkWidthFor(admission: services_mod.AdmissionHooks, cfg: ?*const model_mod.ModelConfig) bool {
     const c = cfg orelse return false;
-    const enabled = scheduler_mod.prefill_chunk_adaptive_enabled orelse return false;
+    const enabled = admission.adaptive_enabled orelse return false;
     return enabled(c);
 }
 
@@ -642,7 +643,7 @@ pub fn queueStartLine(buf: []u8, slot: *const Slot, waited_ns: u64) ?[]const u8 
 /// `commit` is the part of `needed` the request allocates after admission (cache growth the bill
 /// prices up front); until it is resident, later admissions must leave it free. `held` is `needed`
 /// less the bill's safety margin: what the request holds at its peak.
-pub const MemoryBill = struct { needed: u64, available: u64, commit: u64 = 0, held: u64 = 0 };
+pub const MemoryBill = services_mod.MemoryBill;
 
 /// How many of one tick's admits (queue order) go on to prefill. Each connection-thread bill
 /// ran before any sibling allocated, so an ungated arch is re-billed here: an admit that does
@@ -744,7 +745,7 @@ pub fn releaseHoldLocked(sch: *Scheduler, freed: LiveHold) void {
 
 /// `admitsWithinMemoryPerBill` over this tick's admits; called under `queue_mu`.
 pub fn memoryAdmitCount(sch: *Scheduler, admit_idx: []const usize) usize {
-    const numbers_fn = scheduler_mod.prefill_admission_numbers;
+    const numbers_fn = sch.services.admission.numbers;
     // A finished request whose slot is not freed yet still holds its memory: it is company too.
     var live = sch.live_hold.requests > 0 or sch.prefilling.items.len > 0;
     if (!live) for (sch.decoding.items) |s| {
@@ -1002,9 +1003,6 @@ test "a staggered admission waits for the growth an earlier request was admitted
             return .{ .needed = 9 * gb, .available = available, .commit = 6 * gb };
         }
     };
-    const saved = scheduler_mod.prefill_admission_numbers;
-    scheduler_mod.prefill_admission_numbers = Probe.numbers;
-    defer scheduler_mod.prefill_admission_numbers = saved;
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
@@ -1026,6 +1024,7 @@ test "a staggered admission waits for the growth an earlier request was admitted
     a.growth_commit = 0;
     var b = a;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.services.admission.numbers = Probe.numbers;
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};
@@ -1084,9 +1083,6 @@ test "a request held beside the siblings admitted in its tick says what they wer
         log.closeFile();
         _ = std.c.unlink(path);
     }
-    const saved = scheduler_mod.prefill_admission_numbers;
-    scheduler_mod.prefill_admission_numbers = Probe.numbers;
-    defer scheduler_mod.prefill_admission_numbers = saved;
     var cfg = ModelConfig{ .model_type = "glm5_next" };
     var xfm: Trunk = undefined;
     var model: LoadedModel = undefined;
@@ -1111,6 +1107,7 @@ test "a request held beside the siblings admitted in its tick says what they wer
     var c = a;
     c.request_id = 42;
     var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.services.admission.numbers = Probe.numbers;
     sch.pending = .empty;
     sch.decoding = .empty;
     sch.live_hold = .{};
@@ -1341,9 +1338,6 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
             return .{ .needed = 8, .available = 10, .commit = 6, .held = 5 };
         }
     };
-    const saved = scheduler_mod.prefill_admission_numbers;
-    scheduler_mod.prefill_admission_numbers = Probe.numbers;
-    defer scheduler_mod.prefill_admission_numbers = saved;
     var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
     cfg.max_concurrent = 4;
     cfg.max_kv_tokens = 0;
@@ -1367,6 +1361,7 @@ test "the caps pick the candidates and memory admits from them: two that fit alo
         if (i == 1) prompt[0] = 2;
     }
     var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = Probe.numbers;
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);
@@ -1653,10 +1648,6 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
             return .{ .needed = 4 * gb, .available = 6 * gb, .held = 4 * gb };
         }
     };
-    const saved = scheduler_mod.prefill_admission_numbers;
-    scheduler_mod.prefill_admission_numbers = Probe.numbers;
-    defer scheduler_mod.prefill_admission_numbers = saved;
-
     var prompt = [_]u32{1};
     var slot_a = kvCapSlot(&model_ledger, &prompt, 0, 0);
     slot_a.ledger = .{ .reach = 4 * gb };
@@ -1666,6 +1657,7 @@ test "memoryAdmitCount omits ledger-reserved prefilling slots for same-ledger ca
     var cand_other = kvCapSlot(&model_other, &prompt, 0, 0);
 
     var sch = submitTestScheduler(a, 8);
+    sch.services.admission.numbers = Probe.numbers;
     defer sch.pending.deinit(a);
     defer sch.decoding.deinit(a);
     defer sch.prefilling.deinit(a);

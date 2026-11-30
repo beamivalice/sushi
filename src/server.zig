@@ -24,6 +24,7 @@ const arch_serve = @import("arch/serve.zig");
 const responses_mod = @import("responses.zig");
 const tokenize_cache_mod = @import("tokenize_cache.zig");
 const scheduler_mod = @import("scheduler.zig");
+const services_mod = @import("scheduler/services.zig");
 const model_load = @import("model_load.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
@@ -760,6 +761,44 @@ fn launchRefusal(params: model_load.LoadParams, buf: []u8) ?[]const u8 {
 ///
 /// Order: bind; start the launch model's load and wait out its refusals (`Scheduler.init`); serve while the rest of
 /// the load runs; then the post-load lines and hooks, which a request that got the model waits for (`boot_gate`).
+fn noteGaugeActivity() void {
+    server_state.gauge_sampler.noteActivity();
+}
+
+/// Scheduler service callbacks and shutdown flag wired by the HTTP server.
+pub fn serverServices() services_mod.Services {
+    return .{
+        .admission = .{
+            .fits = &prefillFitsNow,
+            .numbers = &prefillBillNumbersNow,
+            .request_chunk = &requestPrefillChunkNow,
+            .adapt = &adaptivePrefillWidthNow,
+            .adaptive_enabled = &adaptivePrefillChunkEnabled,
+            .widen_ok = &adaptivePrefillWidenStillFits,
+            .refused_log = &logPrefillRefusal,
+        },
+        .vision = .{
+            .encode_available = &request_media.visionEncodeAvailable,
+            .image_decode = &request_media.decodeEncodedImage,
+            .encode_bill = &request_media.visionEncodeBillBytes,
+            .fit_fault = &towerFitFault,
+        },
+        .storage = .{
+            .load_serving_bill = &loadServingBill,
+            .hot_cache_budget_invalidate = &clearResolvedPrefixCacheMem,
+            .disk_ask = &diskAsk,
+            .effective_ssm_stride = &effectiveSsmCheckpointStride,
+        },
+        .thinking = .{
+            .loop_close_bound = &loopCloseBound,
+        },
+        .activity = .{
+            .note_activity = &noteGaugeActivity,
+        },
+        .shutdown_flag = &server_state.shutdown_requested,
+    };
+}
+
 pub fn serve(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -789,11 +828,6 @@ pub fn serve(
     defer server_state.configured_kv_quant = null;
     server_state.configured_mtp = load_params.mtp;
     defer server_state.configured_mtp = null;
-    scheduler_mod.load_serving_bill = &loadServingBill;
-    defer scheduler_mod.load_serving_bill = null;
-
-    scheduler_mod.prefill_ubench_chunk = &requestPrefillChunkNow;
-    defer scheduler_mod.prefill_ubench_chunk = null;
     if (comptime @import("builtin").is_test) if (cfg.test_on_cooler) |on| @import("cooler_side.zig").forTest(load_params.config, on);
 
     server_state.listen_host = host;
@@ -819,11 +853,13 @@ pub fn serve(
     //    are bound to that thread's GPU stream. `init` returns once the load
     //    has passed its refusals, so a refusal still ends the boot unserved.
     // False once a shutdown left connection threads running: what they hold is then never freed (`stopServing`).
+    var params = load_params;
+    params.services = params.services.withDefaults(serverServices());
     var drained = true;
     var scheduler = scheduler_mod.Scheduler.init(
         allocator,
         io,
-        load_params,
+        params,
         server_state.max_concurrent,
     ) catch |err| {
         if (listener) |*l| l.deinit(io);
@@ -855,40 +891,18 @@ pub fn serve(
     defer if (!stopped) {
         drained = stopServing(io, &accept_thread, &listener, &client_thread);
     };
-    // A `--model` boot accepts while its model loads: a request that got the model waits at `boot_gate` for the hooks
-    // below. A headless boot has no gate and loads nothing, so it accepts once they are installed.
-    if (boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, load_params.entry.id);
+    var post_load_hooks_ready = false;
+    // A `--model` boot accepts while its model loads: a request that got the model waits at `boot_gate` for the startup
+    // load and post-load hooks; headless boots have no gate, so they accept only after startup load, services, and
+    // arch serve hooks are all installed.
+    if (boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, load_params.entry.id, scheduler, post_load_hooks_ready);
 
     try scheduler.awaitStartupLoad();
 
-    // The inference thread's evict-or-refuse hook (#353); the scheduler has no server import.
-    scheduler_mod.prefill_admission_fits = &prefillFitsNow;
-    defer scheduler_mod.prefill_admission_fits = null;
-    scheduler_mod.prefill_admission_numbers = &prefillBillNumbersNow;
-    defer scheduler_mod.prefill_admission_numbers = null;
-    scheduler_mod.prefill_request_chunk = &requestPrefillChunkNow;
-    defer scheduler_mod.prefill_request_chunk = null;
-    // The published budget is per model; retire it whenever the scheduler drops the cache.
-    scheduler_mod.hot_cache_budget_invalidate = &clearResolvedPrefixCacheMem;
-    defer scheduler_mod.hot_cache_budget_invalidate = null;
-    scheduler_mod.prefill_admission_refused_log = &logPrefillRefusal;
-    defer scheduler_mod.prefill_admission_refused_log = null;
-    // Asked by the prefill loop: the width of the next chunk, re-priced at every boundary.
-    scheduler_mod.prefill_chunk_adapt = &adaptivePrefillWidthNow;
-    defer scheduler_mod.prefill_chunk_adapt = null;
     arch_serve.install(mlxCacheLimitBytes(metrics.getTotalMemBytes()));
     defer arch_serve.uninstall();
-    scheduler_mod.prefill_chunk_widen_ok = &adaptivePrefillWidenStillFits;
-    defer scheduler_mod.prefill_chunk_widen_ok = null;
-    // Whether the hook above can move anything for a given model (the installs are process-wide, so presence is not a gate).
-    scheduler_mod.prefill_chunk_adaptive_enabled = &adaptivePrefillChunkEnabled;
-    defer scheduler_mod.prefill_chunk_adaptive_enabled = null;
-    scheduler_mod.vision_encode_available = &request_media.visionEncodeAvailable;
-    scheduler_mod.vision_encode_bill = &request_media.visionEncodeBillBytes;
-    scheduler_mod.vision_image_decode = &request_media.decodeEncodedImage;
-    scheduler_mod.vision_fit_fault = &towerFitFault;
-    defer scheduler_mod.vision_encode_available = null;
-    if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "");
+    post_load_hooks_ready = true;
+    if (!boots_model) accept_thread = try startAccepting(allocator, io, &listener, host, "", scheduler, post_load_hooks_ready);
 
     // Idle eviction (--idle-evict-secs). Same lifetime shape as the sampler,
     // and never in `Scheduler.deinit` — see `IdleEvictCtx.stop`.
@@ -1055,16 +1069,29 @@ pub fn serve(
     log.info("\nShutting down gracefully...\n", .{});
 }
 
-/// Whether the request hooks were installed when the accept thread was spawned (a test reads it).
+/// Whether request services and post-load serve hooks were ready when the accept thread was spawned (a test reads it).
 pub var accept_spawned_with_hooks: bool = false;
+
+fn requestHooksReady(scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) bool {
+    const admission = scheduler.services.admission;
+    return post_load_hooks_ready and
+        scheduler.started.load(.acquire) and
+        arch_serve.isInstalled() and
+        admission.fits != null and
+        admission.numbers != null and
+        admission.request_chunk != null and
+        scheduler.services.vision.encode_available != null and
+        scheduler.services.storage.load_serving_bill != null and
+        scheduler.services.shutdown_flag != null;
+}
 
 /// Logs the listening line and starts the accept thread; null for a boot without a listener. `loading_id` is the launch
 /// model still loading ("" for a headless boot).
-fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.net.Server, host: []const u8, loading_id: []const u8) !?std.Thread {
+fn startAccepting(allocator: std.mem.Allocator, io: std.Io, listener: *?std.Io.net.Server, host: []const u8, loading_id: []const u8, scheduler: *const scheduler_mod.Scheduler, post_load_hooks_ready: bool) !?std.Thread {
     if (listener.* == null) return null;
     log.info("\nServer listening on http://{s}:{d}\n", .{ host, server_state.listen_port });
     if (loading_id.len > 0) log.info("  {s} is loading: the page, /health, /v1/models, /props, /v1/settings and the metrics answer now; generation waits for the model\n", .{loading_id});
-    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = scheduler_mod.prefill_admission_fits != null;
+    if (comptime @import("builtin").is_test) accept_spawned_with_hooks = requestHooksReady(scheduler, post_load_hooks_ready);
     return try std.Thread.spawn(.{}, acceptLoop, .{ allocator, io, &listener.*.? });
 }
 
@@ -4585,4 +4612,23 @@ test "sampleGauges excludes queued waiting requests from requests_running" {
     const p2 = m.loadPhases();
     try std.testing.expectEqual(@as(u64, 0), p2.running());
     try std.testing.expectEqual(@as(u64, 2), p2.pending);
+}
+
+test "requestHooksReady requires services, startup completion, arch_serve.install, and post-load readiness" {
+    var sch = scheduler_mod.Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    sch.services = serverServices();
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    sch.started.store(true, .release);
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(!requestHooksReady(&sch, true));
+
+    arch_serve.install(0);
+    defer arch_serve.uninstall();
+    try std.testing.expect(!requestHooksReady(&sch, false));
+    try std.testing.expect(requestHooksReady(&sch, true));
 }

@@ -479,9 +479,7 @@ fn evictMlxModel(new_on_engine: bool) !usize {
     sch.io = io;
     sch.allocator = a;
     sch.ctx_size_flag = 0;
-    const hook_was = scheduler_mod.load_serving_bill;
-    defer scheduler_mod.load_serving_bill = hook_was;
-    scheduler_mod.load_serving_bill = &PreflightSawMlx.bill;
+    sch.services.storage.load_serving_bill = &PreflightSawMlx.bill;
     PreflightSawMlx.mlx_cache = null;
     var req: scheduler_mod.LoadRequest = .{ .entry = other, .config = &other_config, .tok = undefined, .chat_config = undefined, .model_dir = dir, .evict_entries = &victims };
     try testing.expect(!model_load.runLoadRequest(&sch, &req));

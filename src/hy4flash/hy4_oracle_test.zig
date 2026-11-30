@@ -2253,7 +2253,6 @@ test "hy4 model: a rollback to a mark taken with no hidden state clears last_hid
 }
 
 test "hy4 bill: a load's preflight prices its explicit context on the room the weights leave" {
-    const scheduler = @import("../scheduler.zig");
     const a = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
@@ -2265,12 +2264,9 @@ test "hy4 bill: a load's preflight prices its explicit context on the room the w
             return null;
         }
     };
-    const was = scheduler.load_serving_bill;
-    defer scheduler.load_serving_bill = was;
-    scheduler.load_serving_bill = &Seen.bill;
     const weights: u64 = 80 << 30;
     const avail: u64 = 100 << 30;
-    _ = @import("../model_load.zig").preflightServing(&config, weights, false, .{ .bytes = avail, .free = avail });
+    _ = @import("../model_load.zig").preflightServing(&config, weights, false, .{ .bytes = avail, .free = avail }, &Seen.bill);
     try testing.expectEqual(avail - weights, Seen.budget);
 }
 

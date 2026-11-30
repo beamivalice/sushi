@@ -13,17 +13,26 @@ fn flagsOf(comptime tag: registry.Tag) type {
     return registry.Mod(tag).flags;
 }
 
+var installed_flag: std.atomic.Value(bool) = .init(false);
+
 /// Installs the hooks an arch's serving path reads for the life of `serve`; `pool_ram_cap` is the MLX pool's ceiling.
 pub fn install(pool_ram_cap: u64) void {
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         if (comptime serveHas(t, "install")) flagsOf(t).serve.install(pool_ram_cap);
     }
+    installed_flag.store(true, .release);
 }
 
 pub fn uninstall() void {
+    installed_flag.store(false, .release);
     inline for (comptime std.meta.tags(registry.Tag)) |t| {
         if (comptime serveHas(t, "uninstall")) flagsOf(t).serve.uninstall();
     }
+}
+
+/// Whether `install` is currently active for a live `serve` session.
+pub fn isInstalled() bool {
+    return installed_flag.load(.acquire);
 }
 
 /// Bytes of the n-gram table an arch is warming right now; zero when none is.

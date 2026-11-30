@@ -180,6 +180,6 @@ test "a resident MiMo cold load reserves its load preflight's requirement" {
     fixture.config.expert_layout = .mxfp4_individual;
     const loaded = (try residentLoadBytes(io, a, fixture.path, &fixture.config, false, false)).?;
     const preflight = model_load.loadRequirementBytes(&fixture.config, loaded, false, 0);
-    try std.testing.expectEqual(preflight, try model_load.residentColdLoadBillBytes(io, a, &fixture.config, fixture.path, false, false, false, ""));
+    try std.testing.expectEqual(preflight, try model_load.residentColdLoadBillBytes(io, a, &fixture.config, fixture.path, false, false, false, "", null));
     try std.testing.expect(loaded > 0);
 }

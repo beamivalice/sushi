@@ -1033,10 +1033,10 @@ fn readLimit(fd: std.posix.fd_t, sec: i64) !void {
     (try wireOf(fd)).limit_ms = sec * 1000;
 }
 
-/// Holds the inference thread in the next request's prefill, before its first forward (`prefill_request_chunk`),
+/// Holds the inference thread in the next request's prefill, before its first forward (`services.admission.request_chunk`),
 /// until the test lets go: a request already decoding stands still between two tokens, the held one before its first.
 const PrefillHold = struct {
-    const ChunkFn = @typeInfo(@TypeOf(scheduler_mod.prefill_request_chunk)).optional.child;
+    const ChunkFn = @import("scheduler/services.zig").RequestChunkFn;
     var served: ?ChunkFn = null;
     var armed: std.atomic.Value(bool) = .init(false);
     var held: std.atomic.Value(bool) = .init(false);
@@ -1056,12 +1056,13 @@ const PrefillHold = struct {
     }
     /// After a first request: serve installs the hook this one wraps.
     fn install() !void {
-        served = scheduler_mod.prefill_request_chunk orelse return error.NoPrefillChunkHook;
-        scheduler_mod.prefill_request_chunk = &chunk;
+        const sch = server_state.global_scheduler orelse return error.NoPrefillChunkHook;
+        served = sch.services.admission.request_chunk orelse return error.NoPrefillChunkHook;
+        sch.services.admission.request_chunk = &chunk;
     }
     fn uninstall() void {
         released.store(true, .release);
-        scheduler_mod.prefill_request_chunk = served;
+        if (server_state.global_scheduler) |sch| sch.services.admission.request_chunk = served;
     }
     fn arm() void {
         held.store(false, .release);
@@ -2789,8 +2790,9 @@ test "server: a reply whose turn ends inside its thought is continued once after
         const continued = "\"finish_details\":{\"type\":\"continued_after_thought\"";
         /// The reply to `body` whose turn the seam ends inside its thought after `n` tokens.
         fn endedInThought(n: u32, path: []const u8, body: []const u8) ![]u8 {
-            defer scheduler_mod.end_turn_for_test = null;
-            scheduler_mod.end_turn_for_test = .{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = n };
+            const sch = server_state.global_scheduler.?;
+            defer sch.setEndTurnForTest(null);
+            sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = n });
             const resp = try request("POST", path, body);
             errdefer gpa.free(resp);
             try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
@@ -4083,8 +4085,9 @@ test "server: a reply continued after its thought is one request in the counters
             const base_success: u64 = @intCast(bsp.value.object.get("counters").?.object.get("requests_success_total").?.integer);
             const base_rows: usize = if (bsp.value.object.get("requests")) |r| r.array.items.len else 0;
 
-            scheduler_mod.end_turn_for_test = .{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 4 };
-            defer scheduler_mod.end_turn_for_test = null;
+            const sch = server_state.global_scheduler.?;
+            sch.setEndTurnForTest(.{ .cache_key = std.hash.Wyhash.hash(1, "thought-seam"), .after = 4 });
+            defer sch.setEndTurnForTest(null);
             const resp = try request("POST", "/v1/chat/completions", "{\"prompt_cache_key\":\"thought-seam\",\"model\":\"tiny\",\"max_tokens\":24,\"temperature\":0,\"enable_thinking\":true,\"messages\":" ++ user ++ "}");
             defer gpa.free(resp);
             if (!std.mem.startsWith(u8, resp, "HTTP/1.1 200")) {

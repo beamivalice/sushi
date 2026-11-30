@@ -91,6 +91,7 @@ pub const ColdLoad = struct {
     mtp_on: bool,
     no_drafter: bool,
     drafter_dir: []const u8,
+    load_serving_bill: ?@import("../scheduler/services.zig").LoadServingBillFn = null,
 };
 
 /// The committed MTP head of an arch whose head rides the trunk's own cache.
