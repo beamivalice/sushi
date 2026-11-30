@@ -9121,7 +9121,10 @@ test "engine affine products give MLX's bytes in bits 2, 4 and 8, groups 32 and 
     try t_std.expectEqual(@as(usize, 0), named_failures);
 }
 
-test "engine affine FC full matrix matches MLX across all dtypes, bits 2..8, groups 32/64/128, quantize/dequantize, qmm plans, and gather_qmm" {
+fn checkAffineFcFullMatrix(
+    quant_dtypes: []const mlx.mlx_dtype,
+    matmul_dtypes: []const mlx.mlx_dtype,
+) !void {
     try mlx.requireGpu();
     const a = std.testing.allocator;
     named_failures = 0;
@@ -9166,7 +9169,7 @@ test "engine affine FC full matrix matches MLX across all dtypes, bits 2..8, gro
     }
     const q_f32 = hostArray(f32, &q_vals, &.{ 3, 256 }, .float32);
     defer _ = mlx.mlx_array_free(q_f32);
-    for ([_]mlx.mlx_dtype{ .float32, .float16, .bfloat16 }) |dt| {
+    for (quant_dtypes) |dt| {
         const w_in = if (dt == .float32) q_f32 else try castByMlx(q_f32, dt);
         defer if (dt != .float32) {
             _ = mlx.mlx_array_free(w_in);
@@ -9205,7 +9208,7 @@ test "engine affine FC full matrix matches MLX across all dtypes, bits 2..8, gro
 
     const m_split = @max(try quantized.vectorLimitHere(512, 64), 33);
 
-    for ([_]mlx.mlx_dtype{ .float16, .bfloat16 }) |dt| {
+    for (matmul_dtypes) |dt| {
         const x_1_512 = try floatArray(512, &.{ 1, 512 }, 4, -2, dt);
         defer _ = mlx.mlx_array_free(x_1_512);
         const x_1_256 = try floatArray(256, &.{ 1, 256 }, 4, -2, dt);
@@ -9328,6 +9331,14 @@ test "engine affine FC full matrix matches MLX across all dtypes, bits 2..8, gro
         };
     }
     try t_std.expectEqual(@as(usize, 0), named_failures);
+}
+
+test "engine affine FC full matrix matches MLX (f16, f32 quant/dequant, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" {
+    try checkAffineFcFullMatrix(&.{ .float32, .float16 }, &.{.float16});
+}
+
+test "engine affine FC full matrix matches MLX (bf16, bits 2..8, groups 32/64/128, qmm plans, and gather_qmm)" {
+    try checkAffineFcFullMatrix(&.{.bfloat16}, &.{.bfloat16});
 }
 
 test "engine affine FC SIMD non-NAX kernels (qmm_t and gather_qmm_rhs) match f32 reference across all dtypes, bits, groups, and alignments" {
