@@ -45,12 +45,16 @@ pub const Average = struct {
     weighted: f64 = 0,
     residency: f64 = 0,
 
+    pub fn addMhz(a: *Average, freq_mhz: u32, residency: i64) void {
+        if (freq_mhz == 0 or residency <= 0) return;
+        const r: f64 = @floatFromInt(residency);
+        a.weighted += r * @as(f64, @floatFromInt(freq_mhz));
+        a.residency += r;
+    }
+
     pub fn add(a: *Average, t: Table, name: []const u8, residency: i64) void {
         const f = stateMhz(t, name) orelse return;
-        if (residency <= 0) return;
-        const r: f64 = @floatFromInt(residency);
-        a.weighted += r * @as(f64, @floatFromInt(f));
-        a.residency += r;
+        a.addMhz(f, residency);
     }
 
     pub fn mhz(a: Average) u32 {
@@ -80,7 +84,6 @@ const Fns = struct {
     copyGroup: *const fn (CF, CF, u64, u64, u64) callconv(.c) CF,
     createSub: *const fn (CF, CF, *CF, u64, CF) callconv(.c) CF,
     samples: *const fn (CF, CF, CF) callconv(.c) CF,
-    delta: *const fn (CF, CF, CF) callconv(.c) CF,
     chName: *const fn (CF) callconv(.c) CF,
     stCount: *const fn (CF) callconv(.c) i32,
     stName: *const fn (CF, i32) callconv(.c) CF,
@@ -99,21 +102,26 @@ fn readTable() Table {
     const entry = IOIteratorNext(iter);
     if (entry == 0) return .{};
     defer _ = IOObjectRelease(entry);
-    const key = cfs("voltage-states9");
+    const key = cfs("voltage-states9") orelse return .{};
     defer CFRelease(key);
     const data = IORegistryEntryCreateCFProperty(entry, key, null, 0) orelse return .{};
     defer CFRelease(data);
-    const len: usize = @intCast(@max(CFDataGetLength(data), 0));
+    const raw_len = CFDataGetLength(data);
+    if (raw_len <= 0) return .{};
+    const len: usize = @intCast(raw_len);
     return decodeTable(CFDataGetBytePtr(data)[0..len]);
 }
 
-/// One IOReport subscription and its previous sample. Not thread-safe: each caller owns its own.
+/// One IOReport subscription and its previous per-state residencies. Not thread-safe: each caller owns its own.
 pub const Reader = struct {
     fns: Fns,
     sub: CF,
     subbed: CF,
-    prev: CF,
+    channels_key: CF,
     table: Table,
+    state_mhz: [max_states]u32 = @splat(0),
+    prev_res: [max_states]i64 = @splat(0),
+    state_len: usize = 0,
 
     pub fn open() ?Reader {
         if (!is_macos) return null;
@@ -122,7 +130,6 @@ pub const Reader = struct {
             .copyGroup = lib.lookup(@FieldType(Fns, "copyGroup"), "IOReportCopyChannelsInGroup") orelse return null,
             .createSub = lib.lookup(@FieldType(Fns, "createSub"), "IOReportCreateSubscription") orelse return null,
             .samples = lib.lookup(@FieldType(Fns, "samples"), "IOReportCreateSamples") orelse return null,
-            .delta = lib.lookup(@FieldType(Fns, "delta"), "IOReportCreateSamplesDelta") orelse return null,
             .chName = lib.lookup(@FieldType(Fns, "chName"), "IOReportChannelGetChannelName") orelse return null,
             .stCount = lib.lookup(@FieldType(Fns, "stCount"), "IOReportStateGetCount") orelse return null,
             .stName = lib.lookup(@FieldType(Fns, "stName"), "IOReportStateGetNameForIndex") orelse return null,
@@ -130,43 +137,105 @@ pub const Reader = struct {
         };
         const table = readTable();
         if (table.len == 0) return null;
-        const group = cfs("GPU Stats");
+        const group = cfs("GPU Stats") orelse return null;
         defer CFRelease(group);
-        const subgroup = cfs("GPU Performance States");
+        const subgroup = cfs("GPU Performance States") orelse return null;
         defer CFRelease(subgroup);
         const chans = f.copyGroup(group, subgroup, 0, 0, 0) orelse return null;
         defer CFRelease(chans);
         var subbed: CF = null;
         const sub = f.createSub(null, chans, &subbed, 0, null) orelse return null;
-        const prev = f.samples(sub, subbed, null) orelse return null;
-        return .{ .fns = f, .sub = sub, .subbed = subbed, .prev = prev, .table = table };
+        if (subbed == null) {
+            CFRelease(sub);
+            return null;
+        }
+        const channels_key = cfs("IOReportChannels") orelse {
+            CFRelease(subbed);
+            CFRelease(sub);
+            return null;
+        };
+        var r: Reader = .{ .fns = f, .sub = sub, .subbed = subbed, .channels_key = channels_key, .table = table };
+        const init_sample = f.samples(sub, subbed, null) orelse {
+            r.deinit();
+            return null;
+        };
+        defer CFRelease(init_sample);
+        if (r.findGpuphChannel(init_sample)) |ch| {
+            const count: usize = @min(@as(usize, @intCast(@max(f.stCount(ch), 0))), max_states);
+            for (0..count) |k| {
+                var nbuf: [16]u8 = undefined;
+                if (f.stName(ch, @intCast(k))) |st_name| {
+                    if (CFStringGetCString(st_name, &nbuf, nbuf.len, utf8)) {
+                        r.state_mhz[k] = stateMhz(table, std.mem.sliceTo(&nbuf, 0)) orelse 0;
+                    }
+                }
+                const res = f.stRes(ch, @intCast(k));
+                if (res >= 0) r.prev_res[k] = res;
+            }
+            r.state_len = count;
+        }
+        if (r.state_len == 0) {
+            r.deinit();
+            return null;
+        }
+        return r;
+    }
+
+    pub fn deinit(l: *Reader) void {
+        if (l.channels_key != null) {
+            CFRelease(l.channels_key);
+            l.channels_key = null;
+        }
+        if (l.subbed != null) {
+            CFRelease(l.subbed);
+            l.subbed = null;
+        }
+        if (l.sub != null) {
+            CFRelease(l.sub);
+            l.sub = null;
+        }
+        l.state_len = 0;
+    }
+
+    fn findGpuphChannel(l: *const Reader, sample_dict: CF) CF {
+        const arr = CFDictionaryGetValue(sample_dict, l.channels_key) orelse return null;
+        var i: isize = 0;
+        const count = CFArrayGetCount(arr);
+        while (i < count) : (i += 1) {
+            const ch = CFArrayGetValueAtIndex(arr, i);
+            const cname = l.fns.chName(ch) orelse continue;
+            var cbuf: [32]u8 = undefined;
+            if (!CFStringGetCString(cname, &cbuf, cbuf.len, utf8)) continue;
+            if (std.mem.eql(u8, std.mem.sliceTo(&cbuf, 0), "GPUPH")) return ch;
+        }
+        return null;
+    }
+
+    /// Re-anchors previous residencies without reporting a stale cross-gap average.
+    pub fn resetBaseline(l: *Reader) void {
+        const now = l.fns.samples(l.sub, l.subbed, null) orelse return;
+        defer CFRelease(now);
+        const ch = l.findGpuphChannel(now) orelse return;
+        const n: usize = @min(@as(usize, @intCast(@max(l.fns.stCount(ch), 0))), l.state_len);
+        for (0..n) |k| {
+            const res = l.fns.stRes(ch, @intCast(k));
+            if (res >= 0) l.prev_res[k] = res;
+        }
     }
 
     /// Active-weighted MHz over the window since the previous call (or since `open`); 0 when the GPU was off throughout.
     pub fn sample(l: *Reader) ?u32 {
         const now = l.fns.samples(l.sub, l.subbed, null) orelse return null;
-        defer {
-            CFRelease(l.prev);
-            l.prev = now;
-        }
-        const delta = l.fns.delta(l.prev, now, null) orelse return null;
-        defer CFRelease(delta);
-        const key = cfs("IOReportChannels");
-        defer CFRelease(key);
-        const arr = CFDictionaryGetValue(delta, key) orelse return null;
+        defer CFRelease(now);
+        const ch = l.findGpuphChannel(now) orelse return null;
+        const n: usize = @min(@as(usize, @intCast(@max(l.fns.stCount(ch), 0))), l.state_len);
         var avg: Average = .{};
-        var i: isize = 0;
-        while (i < CFArrayGetCount(arr)) : (i += 1) {
-            const ch = CFArrayGetValueAtIndex(arr, i);
-            var cbuf: [32]u8 = undefined;
-            if (!CFStringGetCString(l.fns.chName(ch), &cbuf, cbuf.len, utf8)) continue;
-            if (!std.mem.eql(u8, std.mem.sliceTo(&cbuf, 0), "GPUPH")) continue;
-            var k: i32 = 0;
-            while (k < l.fns.stCount(ch)) : (k += 1) {
-                var nbuf: [16]u8 = undefined;
-                if (!CFStringGetCString(l.fns.stName(ch, k), &nbuf, nbuf.len, utf8)) continue;
-                avg.add(l.table, std.mem.sliceTo(&nbuf, 0), l.fns.stRes(ch, k));
-            }
+        for (0..n) |k| {
+            const cur = l.fns.stRes(ch, @intCast(k));
+            if (cur < 0) continue;
+            const prev = l.prev_res[k];
+            l.prev_res[k] = cur;
+            if (cur > prev) avg.addMhz(l.state_mhz[k], cur - prev);
         }
         return avg.mhz();
     }
@@ -194,6 +263,11 @@ pub fn maxMhz() u32 {
 pub fn sampleMhz() u32 {
     const r = sharedReader() orelse return 0;
     return r.sample() orelse 0;
+}
+
+/// Re-anchors the shared reader after a long idle park without opening IOReport if unused.
+pub fn resetBaseline() void {
+    if (shared) |*r| r.resetBaseline();
 }
 
 fn pair(buf: []u8, f: u32) void {
@@ -259,5 +333,9 @@ test "live clock: on macOS the table has a top frequency and a sample is 0 or wi
     if (top == 0) return;
     try testing.expect(top >= 100 and top < 10_000);
     var r = Reader.open() orelse return error.TestUnexpectedResult;
+    defer r.deinit();
     try testing.expect((r.sample() orelse return error.TestUnexpectedResult) <= top);
+    r.resetBaseline();
+    try testing.expect((r.sample() orelse return error.TestUnexpectedResult) <= top);
+    resetBaseline();
 }

@@ -345,20 +345,36 @@ fn slotForLocked(id: *const FolderId) ?usize {
     return slots.items.len - 1;
 }
 
+var wake_mu: std.Io.Mutex = .init;
+var wake_cond: std.Io.Condition = .init;
+var wake_ready = std.atomic.Value(bool).init(false);
+var wake_io: std.Io = undefined;
+const max_sleep_s: i64 = 60 * 60;
+
 /// Called once at serve start: `on` is false under `--no-update-check`, `auto` is the settings file's choice;
 /// `known` outlives the process.
 pub fn configure(io: std.Io, on: bool, auto: bool, known: []const Known) void {
     _ = std.c.pthread_mutex_lock(&mu);
-    defer _ = std.c.pthread_mutex_unlock(&mu);
     server_io = io;
     server_known = known;
     enabled = on;
+    _ = std.c.pthread_mutex_unlock(&mu);
+    wake_io = io;
+    wake_ready.store(true, .release);
     setAuto(auto);
 }
 
-/// The settings page flips this; each watch thread reads it before a look.
+/// The settings page flips this; each watch thread waits on `wake_cond` so toggles apply immediately.
 pub fn setAuto(on: bool) void {
-    auto_on.store(on, .release);
+    if (wake_ready.load(.acquire)) {
+        const io = wake_io;
+        wake_mu.lockUncancelable(io);
+        auto_on.store(on, .release);
+        wake_cond.broadcast(io);
+        wake_mu.unlock(io);
+    } else {
+        auto_on.store(on, .release);
+    }
 }
 
 pub fn autoOn() bool {
@@ -368,6 +384,14 @@ pub fn autoOn() bool {
 /// Whether a loop wakes into a look; a `next_at` more than a day ahead is a clock set back.
 fn looksNow(on: bool, now: i64, next_at: i64) bool {
     return on and (now >= next_at or next_at - now > day_s);
+}
+
+/// Seconds until the next wake, or null to park while automatic checks are off.
+/// Capped at 1 h so wall-clock jumps and suspend/resume still re-check promptly.
+fn nextWatchSleepSecs(on: bool, now: i64, next_at: i64) ?i64 {
+    if (!on) return null;
+    if (looksNow(true, now, next_at)) return 0;
+    return std.math.clamp(next_at - now, 1, max_sleep_s);
 }
 
 /// False under `--no-update-check`.
@@ -410,7 +434,7 @@ pub fn watch(pack_path: []const u8) void {
     t.detach();
 }
 
-/// Wakes every minute so a toggle from the settings page takes hold within it.
+/// Sleeps until the next due look (at most 1 h) or parks indefinitely while off; `setAuto` wakes it at once.
 fn watchLoop(i: usize) void {
     var next_at: i64 = 0;
     while (true) {
@@ -431,8 +455,14 @@ fn watchLoop(i: usize) void {
             if (l.status == .available) log.info("[pack-update] {s}: revision {s} is available (you have {s}): run `{s}`\n", .{ std.fs.path.basename(path), l.status.available.latest, l.status.available.local, l.status.available.command });
             next_at = now + @max(l.wait_s, 60);
         }
-        const ts = std.c.timespec{ .sec = 60, .nsec = 0 };
-        _ = std.c.nanosleep(&ts, null);
+        wake_mu.lockUncancelable(io);
+        const sleep_s = nextWatchSleepSecs(autoOn(), std.Io.Timestamp.now(io, .real).toSeconds(), next_at);
+        if (sleep_s) |s| {
+            if (s > 0) wake_cond.waitTimeout(io, &wake_mu, .{ .duration = .{ .raw = .fromSeconds(s), .clock = .awake } }) catch {};
+        } else {
+            wake_cond.waitUncancelable(io, &wake_mu);
+        }
+        wake_mu.unlock(io);
     }
 }
 
@@ -754,4 +784,12 @@ test "pack update: two spellings of one pack folder are one slot" {
         defer testing.allocator.free(same);
         try testing.expect(same.len > 0);
     } else |_| {}
+}
+
+test "pack update: nextWatchSleepSecs parks when off, caps at 1 h when waiting, and wakes immediately when due" {
+    try testing.expectEqual(@as(?i64, null), nextWatchSleepSecs(false, 1000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, 2000, 2000));
+    try testing.expectEqual(@as(?i64, 0), nextWatchSleepSecs(true, 1000, 1000 + day_s + 1));
+    try testing.expectEqual(@as(?i64, 45), nextWatchSleepSecs(true, 1000, 1045));
+    try testing.expectEqual(@as(?i64, max_sleep_s), nextWatchSleepSecs(true, 1000, 1000 + day_s));
 }

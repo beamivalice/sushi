@@ -1888,8 +1888,14 @@ pub const Scheduler = struct {
         if (self.metrics) |m| m.batched_group_size.set(0);
     }
 
-    /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).
-    pub fn phaseCounts(self: *Scheduler) metrics_mod.Phases {
+    pub const GaugeState = struct {
+        phases: metrics_mod.Phases,
+        busy: bool,
+    };
+
+    /// Queue counts plus whether the inference loop is actively servicing work (requests, loads, unloads, media),
+    /// read in one hold of `queue_mu` for the adaptive gauge sampler.
+    pub fn gaugeState(self: *Scheduler) GaugeState {
         self.queue_mu.lockUncancelable(self.io);
         defer self.queue_mu.unlock(self.io);
         var prefilling: u64 = 0;
@@ -1897,7 +1903,15 @@ pub const Scheduler = struct {
         for (self.prefilling.items) |slot| {
             if (std.mem.indexOfScalar(*Slot, self.decoding.items, slot) == null) prefilling += 1;
         }
-        return .{ .pending = self.pending.items.len, .prefilling = prefilling, .decoding = self.decoding.items.len };
+        return .{
+            .phases = .{ .pending = self.pending.items.len, .prefilling = prefilling, .decoding = self.decoding.items.len },
+            .busy = !self.parked or self.in_flight > 0 or hasWorkPendingLocked(self),
+        };
+    }
+
+    /// The requests it holds, by where each one is: what the queue gauges publish (`Metrics.setPhases`).
+    pub fn phaseCounts(self: *Scheduler) metrics_mod.Phases {
+        return self.gaugeState().phases;
     }
 
     /// Cancel a single in-flight slot by its request_id (user/dashboard cancellation).
@@ -3184,6 +3198,7 @@ fn inferenceLoop(ctx: ThreadCtx) void {
             sch.metrics = metrics_mod.adoptPublished(sch.metrics, metrics_mod.current());
             // Hold until the loop parks again.
             sleep_inhibit.setActive(true);
+            server_state.gauge_sampler.noteActivity();
 
             // If only vision/embed/cleanup/load work is pending, loop back to drain it.
             if (sch.pending.items.len == 0 and sch.decoding.items.len == 0 and sch.prefilling.items.len == 0) continue;

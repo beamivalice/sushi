@@ -17,8 +17,11 @@ extern "c" fn sysctlbyname(name: [*:0]const u8, oldp: ?*anyopaque, oldlenp: ?*us
 extern "c" fn IOServiceMatching(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn IOServiceGetMatchingServices(port: u32, matching: ?*anyopaque, iter: *u32) i32;
 extern "c" fn IOIteratorNext(iter: u32) u32;
-extern "c" fn IORegistryEntryCreateCFProperties(entry: u32, props: *?*anyopaque, alloc: ?*anyopaque, opts: u32) i32;
+extern "c" fn IORegistryEntryCreateCFProperty(entry: u32, key: ?*const anyopaque, alloc: ?*anyopaque, opts: u32) ?*anyopaque;
 extern "c" fn IOObjectRelease(obj: u32) i32;
+extern "c" fn CFGetTypeID(cf: ?*const anyopaque) usize;
+extern "c" fn CFDictionaryGetTypeID() usize;
+extern "c" fn CFNumberGetTypeID() usize;
 extern "c" fn CFDictionaryGetValue(dict: ?*const anyopaque, key: ?*const anyopaque) ?*const anyopaque;
 extern "c" fn CFStringCreateWithCString(alloc: ?*anyopaque, s: [*:0]const u8, enc: u32) ?*const anyopaque;
 extern "c" fn CFNumberGetValue(num: ?*const anyopaque, typ: u32, out: *anyopaque) u8;
@@ -165,19 +168,38 @@ pub fn getProcAvailableMemBytes() u64 {
 /// Test seam: the RAM `getTotalMemBytes` reads, for a machine of another size.
 pub var total_mem_override: ?u64 = null;
 
-/// Total physical RAM (hw.memsize; works on macOS and iOS). 0 on failure.
-pub fn getTotalMemBytes() u64 {
-    if (total_mem_override) |bytes| return bytes;
+var cached_total_mem = std.atomic.Value(u64).init(0);
+var cached_page_size = std.atomic.Value(usize).init(0);
+
+fn totalMemBytesRaw() u64 {
+    const cached = cached_total_mem.load(.monotonic);
+    if (cached != 0) return cached;
     var total_mem: u64 = 0;
     var len: usize = @sizeOf(u64);
     if (sysctlbyname("hw.memsize", @ptrCast(&total_mem), &len, null, 0) != 0) return 0;
+    if (total_mem != 0) cached_total_mem.store(total_mem, .monotonic);
     return total_mem;
+}
+
+fn hostPageSize() usize {
+    const cached = cached_page_size.load(.monotonic);
+    if (cached != 0) return cached;
+    var page: usize = 0;
+    if (host_page_size(mach_host_self(), &page) != 0) return 0;
+    if (page != 0) cached_page_size.store(page, .monotonic);
+    return page;
+}
+
+/// Total physical RAM (hw.memsize; works on macOS and iOS). 0 on failure.
+pub fn getTotalMemBytes() u64 {
+    if (total_mem_override) |bytes| return bytes;
+    return totalMemBytesRaw();
 }
 
 /// Bytes the kernel holds wired right now (Metal's resident buffers among them). 0 on failure.
 pub fn getWiredMemBytes() u64 {
-    var page: usize = 0;
-    if (host_page_size(mach_host_self(), &page) != 0) return 0;
+    const page = hostPageSize();
+    if (page == 0) return 0;
     var vm = std.mem.zeroes(VmStats64);
     var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
     if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return 0;
@@ -190,12 +212,11 @@ pub var available_mem_override: ?u64 = null;
 
 pub fn getAvailableMemBytes() u64 {
     if (available_mem_override) |bytes| return bytes;
-    var total_mem: u64 = 0;
-    var len: usize = @sizeOf(u64);
-    if (sysctlbyname("hw.memsize", @ptrCast(&total_mem), &len, null, 0) != 0) return 0;
+    const total_mem = totalMemBytesRaw();
+    if (total_mem == 0) return 0;
 
-    var page: usize = 0;
-    if (host_page_size(mach_host_self(), &page) != 0) return 0;
+    const page = hostPageSize();
+    if (page == 0) return 0;
 
     var vm = std.mem.zeroes(VmStats64);
     var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
@@ -280,19 +301,17 @@ test "computeAvailableBytes credits 70% of compressible anonymous RAM under norm
 }
 
 pub fn getSysMemPct() u32 {
-    var total_mem: u64 = 0;
-    var len: usize = @sizeOf(u64);
-    if (sysctlbyname("hw.memsize", @ptrCast(&total_mem), &len, null, 0) != 0) return 0;
+    const total_mem = totalMemBytesRaw();
+    if (total_mem == 0) return 0;
 
-    var page: usize = 0;
-    if (host_page_size(mach_host_self(), &page) != 0) return 0;
+    const page = hostPageSize();
+    if (page == 0) return 0;
 
     var vm = std.mem.zeroes(VmStats64);
     var count: u32 = @sizeOf(VmStats64) / @sizeOf(i32);
     if (host_statistics64(mach_host_self(), 4, @ptrCast(&vm), &count) != 0) return 0;
 
     const used: u64 = (@as(u64, vm.active_count) + vm.wire_count + vm.compressor_page_count) * page;
-    if (total_mem == 0) return 0;
     return @intCast(used * 100 / total_mem);
 }
 
@@ -314,29 +333,84 @@ pub fn getCpuPct() u32 {
     return @intCast((total - idle) * 100 / total);
 }
 
+// Cached AGXAccelerator service port and immortal CFString keys so each GPU read
+// fetches only PerformanceStatistics instead of serializing the full IORegistry dictionary.
+var agx_state = std.atomic.Value(u8).init(0); // 0=uninit, 1=initing, 2=ready, 3=unavailable
+var agx_entry = std.atomic.Value(u32).init(0);
+var agx_key_perf = std.atomic.Value(?*const anyopaque).init(null);
+var agx_key_util = std.atomic.Value(?*const anyopaque).init(null);
+var agx_key_in_use = std.atomic.Value(?*const anyopaque).init(null);
+
+fn ensureAgx() u32 {
+    if (comptime !is_macos) return 0;
+    while (true) {
+        switch (agx_state.load(.acquire)) {
+            2 => return agx_entry.load(.acquire),
+            3 => return 0,
+            1 => std.atomic.spinLoopHint(),
+            else => {
+                if (agx_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) continue;
+                const matching = IOServiceMatching("AGXAccelerator") orelse {
+                    agx_state.store(3, .release);
+                    return 0;
+                };
+                var iter: u32 = 0;
+                if (IOServiceGetMatchingServices(0, matching, &iter) != 0) {
+                    agx_state.store(3, .release);
+                    return 0;
+                }
+                defer _ = IOObjectRelease(iter);
+                const entry = IOIteratorNext(iter);
+                if (entry == 0) {
+                    agx_state.store(3, .release);
+                    return 0;
+                }
+                const utf8: u32 = 0x08000100;
+                const k_perf = CFStringCreateWithCString(null, "PerformanceStatistics", utf8);
+                const k_util = CFStringCreateWithCString(null, "Device Utilization %", utf8);
+                const k_in_use = CFStringCreateWithCString(null, "In use system memory", utf8);
+                if (k_perf == null or k_util == null or k_in_use == null) {
+                    if (k_perf) |p| CFRelease(p);
+                    if (k_util) |p| CFRelease(p);
+                    if (k_in_use) |p| CFRelease(p);
+                    _ = IOObjectRelease(entry);
+                    agx_state.store(3, .release);
+                    return 0;
+                }
+                agx_key_perf.store(k_perf, .release);
+                agx_key_util.store(k_util, .release);
+                agx_key_in_use.store(k_in_use, .release);
+                agx_entry.store(entry, .release);
+                agx_state.store(2, .release);
+                return entry;
+            },
+        }
+    }
+}
+
+fn readAgxPerfStat(key: *const std.atomic.Value(?*const anyopaque)) ?i64 {
+    if (comptime !is_macos) return null;
+    const entry = ensureAgx();
+    if (entry == 0) return null;
+    const perf_key = agx_key_perf.load(.acquire) orelse return null;
+    const stat_key = key.load(.acquire) orelse return null;
+
+    const perf = IORegistryEntryCreateCFProperty(entry, perf_key, null, 0) orelse return null;
+    defer CFRelease(perf);
+    if (CFGetTypeID(perf) != CFDictionaryGetTypeID()) return null;
+    const num = CFDictionaryGetValue(perf, stat_key) orelse return null;
+    if (CFGetTypeID(num) != CFNumberGetTypeID()) return null;
+
+    var value: i64 = 0;
+    if (CFNumberGetValue(num, 4, @ptrCast(&value)) == 0) return null;
+    return value;
+}
+
 pub fn getGpuPct() u32 {
     // IOKit's IOServiceMatching/AGXAccelerator path is macOS-only; the symbols
     // aren't in the public iOS SDK (and apps are sandboxed from the GPU service
     // registry anyway). On iOS we report 0 — the value is only a log-line stat.
-    if (comptime !is_macos) return 0;
-    const matching = IOServiceMatching("AGXAccelerator") orelse return 0;
-    var iter: u32 = 0;
-    if (IOServiceGetMatchingServices(0, matching, &iter) != 0) return 0;
-    defer _ = IOObjectRelease(iter);
-
-    const entry = IOIteratorNext(iter);
-    if (entry == 0) return 0;
-    defer _ = IOObjectRelease(entry);
-
-    var props: ?*anyopaque = null;
-    if (IORegistryEntryCreateCFProperties(entry, &props, null, 0) != 0) return 0;
-    defer if (props) |p| CFRelease(p);
-
-    const perf = cfDictGet(props, "PerformanceStatistics") orelse return 0;
-    const util = cfDictGet(perf, "Device Utilization %") orelse return 0;
-
-    var value: i64 = 0;
-    _ = CFNumberGetValue(util, 4, @ptrCast(&value));
+    const value = readAgxPerfStat(&agx_key_util) orelse return 0;
     return if (value >= 0 and value <= 100) @intCast(value) else 0;
 }
 
@@ -344,32 +418,8 @@ pub fn getGpuPct() u32 {
 /// Metal allocations plus the driver's, the quantity `iogpu.wired_limit_mb` is enforced on.
 /// 0 when IOKit is unavailable.
 pub fn getGpuInUseSystemMemBytes() u64 {
-    if (comptime !is_macos) return 0;
-    const matching = IOServiceMatching("AGXAccelerator") orelse return 0;
-    var iter: u32 = 0;
-    if (IOServiceGetMatchingServices(0, matching, &iter) != 0) return 0;
-    defer _ = IOObjectRelease(iter);
-
-    const entry = IOIteratorNext(iter);
-    if (entry == 0) return 0;
-    defer _ = IOObjectRelease(entry);
-
-    var props: ?*anyopaque = null;
-    if (IORegistryEntryCreateCFProperties(entry, &props, null, 0) != 0) return 0;
-    defer if (props) |p| CFRelease(p);
-
-    const perf = cfDictGet(props, "PerformanceStatistics") orelse return 0;
-    const in_use = cfDictGet(perf, "In use system memory") orelse return 0;
-
-    var value: i64 = 0;
-    _ = CFNumberGetValue(in_use, 4, @ptrCast(&value));
+    const value = readAgxPerfStat(&agx_key_in_use) orelse return 0;
     return if (value > 0) @intCast(value) else 0;
-}
-
-fn cfDictGet(dict: ?*const anyopaque, key_name: [*:0]const u8) ?*const anyopaque {
-    const key = CFStringCreateWithCString(null, key_name, 0x08000100) orelse return null;
-    defer CFRelease(key);
-    return CFDictionaryGetValue(dict, key);
 }
 
 test "getAppMemFootprintMb returns a plausible nonzero footprint" {
@@ -378,4 +428,23 @@ test "getAppMemFootprintMb returns a plausible nonzero footprint" {
     // would yield 0 or absurd garbage.
     try std.testing.expect(fp > 0);
     try std.testing.expect(fp < 1024 * 1024); // < 1 TB sanity bound
+}
+
+test "cached AGX property reads and total_mem_override remain valid across repeated calls" {
+    const prev = total_mem_override;
+    defer total_mem_override = prev;
+    total_mem_override = null;
+    const real_mem = getTotalMemBytes();
+    try std.testing.expect(real_mem > 0);
+    total_mem_override = 16 * 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(u64, 16 * 1024 * 1024 * 1024), getTotalMemBytes());
+    total_mem_override = null;
+    try std.testing.expectEqual(real_mem, getTotalMemBytes());
+
+    if (comptime is_macos) {
+        for (0..4) |_| {
+            try std.testing.expect(getGpuPct() <= 100);
+            try std.testing.expect(getGpuInUseSystemMemBytes() <= real_mem);
+        }
+    }
 }

@@ -1748,23 +1748,44 @@ pub const ModelRegistry = struct {
         return now_ms - entry.last_used_ms.load(.acquire) >= window_ms;
     }
 
+    pub const IdleEvictScan = struct {
+        victim: ?*LoadedModel = null,
+        /// Earliest ms until any idle (`.ready`, `refcount == 0`) entry expires; null when none exists.
+        min_remaining_ms: ?i64 = null,
+    };
+
+    /// Scans `.ready` unborrowed entries: returns the oldest already-due victim (if any) plus the shortest
+    /// remaining idle window so `idleEvictLoop` can park at 0 wakeups/s when empty or sleep to the next expiry.
+    /// Caller holds `mutex`.
+    pub fn idleEvictScanLocked(self: *ModelRegistry, now_ms: i64, window_ms: i64) IdleEvictScan {
+        var best: ?*LoadedModel = null;
+        var best_used: i64 = std.math.maxInt(i64);
+        var min_rem: ?i64 = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            if (entry.refcount.load(.acquire) != 0) continue;
+            const used = entry.last_used_ms.load(.acquire);
+            const elapsed = now_ms - used;
+            if (elapsed >= window_ms) {
+                if (used < best_used) {
+                    best_used = used;
+                    best = entry;
+                }
+            } else {
+                const rem = window_ms - elapsed;
+                min_rem = if (min_rem) |cur| @min(cur, rem) else rem;
+            }
+        }
+        return .{ .victim = best, .min_remaining_ms = if (best != null) 0 else min_rem };
+    }
+
     /// Pick one idle-evictable entry, oldest first. Null when nothing
     /// qualifies. Caller holds `mutex`. One entry per call, so the caller can
     /// drop the mutex for the (slow, stream-bound) unload and re-ask.
     pub fn pickIdleEvictable(self: *ModelRegistry, now_ms: i64, window_ms: i64) ?*LoadedModel {
-        var best: ?*LoadedModel = null;
-        var best_used: i64 = std.math.maxInt(i64);
-        var it = self.entries.valueIterator();
-        while (it.next()) |entry_ptr| {
-            const entry = entry_ptr.*;
-            if (!idleEvictable(entry, now_ms, window_ms)) continue;
-            const used = entry.last_used_ms.load(.acquire);
-            if (used < best_used) {
-                best_used = used;
-                best = entry;
-            }
-        }
-        return best;
+        return self.idleEvictScanLocked(now_ms, window_ms).victim;
     }
 
     /// Mark an entry as `.ready` after the inference thread finishes
@@ -2367,6 +2388,10 @@ test "ModelRegistry: pickIdleEvictable skips non-ready and takes the oldest firs
     try testing.expect(reg.pickIdleEvictable(1_000_000, 900_000).? == old_entry);
     // Only the older one is past it.
     try testing.expect(reg.pickIdleEvictable(901_000, 900_000).? == old_entry);
+    // Neither is past the window: scan reports the earliest remaining time.
+    const scan = reg.idleEvictScanLocked(100_000, 900_000);
+    try testing.expect(scan.victim == null);
+    try testing.expectEqual(@as(?i64, 801_000), scan.min_remaining_ms);
 }
 
 test "ModelRegistry: ensureLoaded fails on unloaded stub" {
