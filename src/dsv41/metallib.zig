@@ -1498,6 +1498,19 @@ pub const specs: []const KernelSpec = &.{
         },
     },
     .{
+        .name = "dsv41_local_argmax_fast",
+        .source = k.LOCAL_ARGMAX_FAST_SOURCE,
+        .inputs = &.{
+            .{ .name = "logits", .ty = fix(.float32) },
+            .{ .name = "v_off", .ty = fix(.uint32) },
+        },
+        .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
+        .params = &.{
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{256} },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
+        },
+    },
+    .{
         .name = "dsv41_local_argmax_masked",
         .source = k.LOCAL_ARGMAX_MASK_SOURCE,
         .inputs = &.{
@@ -1507,7 +1520,8 @@ pub const specs: []const KernelSpec = &.{
         },
         .outputs = &.{.{ .name = "out", .ty = fix(.uint32) }},
         .params = &.{
-            .{ .name = "TG", .kind = .ct_int, .ints = &.{512} },
+            .{ .name = "TG", .kind = .ct_int, .ints = &.{256} },
+            .{ .name = "BK", .kind = .ct_int, .ints = &.{32} },
         },
     },
     .{
@@ -1565,6 +1579,32 @@ pub const specs: []const KernelSpec = &.{
         .outputs = &.{
             .{ .name = "h_out", .ty = par("T") },
             .{ .name = "z_part", .ty = fix(.float32) },
+        },
+        .params = &.{
+            .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },
+            .{ .name = "RBLK", .kind = .fc_int, .ints = &.{ 1, 2, 3, 4, 5, 6, 7, 8 } },
+        },
+        .fc_filter = hcStageFastFcFilter,
+    },
+    .{
+        .name = "dsv41_hc_stage_fast_ex",
+        .source = if (custom.is_codegen) k.HC_STAGE_FAST_EX_SOURCE else "",
+        .inputs = &.{
+            .{ .name = "x", .ty = par("T") },
+            .{ .name = "y", .ty = par("T") },
+            .{ .name = "post", .ty = fix(.float32) },
+            .{ .name = "comb", .ty = fix(.float32) },
+            .{ .name = "cpre", .ty = fix(.float32) },
+            .{ .name = "w", .ty = par("T") },
+            .{ .name = "fn", .ty = fix(.float32) },
+            .{ .name = "scale", .ty = fix(.float32) },
+            .{ .name = "base", .ty = fix(.float32) },
+            .{ .name = "eps", .ty = fix(.float32) },
+        },
+        .outputs = &.{
+            .{ .name = "h_out", .ty = par("T") },
+            .{ .name = "z_part", .ty = fix(.float32) },
+            .{ .name = "x1_out", .ty = par("T") },
         },
         .params = &.{
             .{ .name = "T", .kind = .ct_dtype, .dtypes = &bf_f32 },

@@ -3799,6 +3799,20 @@ pub fn engramGateOps(sc: *Scope, c: *const Config, qk: A, x: A, kv: A) !A {
 
 const Pair = struct { x: A, pre: A };
 
+const PendEx = struct {
+    y: A,
+    post: A,
+    comb: A,
+
+    fn deinit(self: PendEx) void {
+        if (self.y.ctx != null) _ = mlx.mlx_array_free(self.y);
+        if (self.post.ctx != null) _ = mlx.mlx_array_free(self.post);
+        if (self.comb.ctx != null) _ = mlx.mlx_array_free(self.comb);
+    }
+};
+
+const BlockOut = struct { x: A, pre: A, pend_ex: ?PendEx = null };
+
 /// A stage's coefficients: the split, or the mixes `z` of a narrow stage, which splits them in the next stage's kernel
 /// and in `split` only for a reader of the arrays.
 const HcMix = struct {
@@ -3832,9 +3846,15 @@ fn hcPre(sc: *Scope, m: *const Model, x: A, ex: ?HcPrev, cpre: A, hc: *const Hc,
         const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
         const hw = kernels.HcWeights{ .fn_w = hc.fn_w, .scale = hc.scale, .base = hc.base };
         if (dim(x, 0) <= NARROW_ROWS) {
-            if (ex == null and mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw)) {
-                const st = try kernels.hcStageFast(sc, x, cpre, norm_w, hw, eps);
-                return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
+            if (mlx.engine.isStream(sc.s) and kernels.hcStageFastFits(x, hw)) {
+                if (ex) |e| {
+                    const s = try e.prev.split(sc, m);
+                    const st = try kernels.hcStageFastEx(sc, x, e.y, s.post, s.comb, s.pre, norm_w, hw, eps);
+                    return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
+                } else {
+                    const st = try kernels.hcStageFast(sc, x, cpre, norm_w, hw, eps);
+                    return .{ .mix = .{ .z = st.z }, .h = st.h, .x1 = st.x1 };
+                }
             }
             const kex: ?kernels.HcExpand = if (ex) |e| blk: {
                 const s_opt = e.prev.sp orelse if (dim(e.prev.z, 1) != (2 + c.hc_mult) * c.hc_mult) try e.prev.split(sc, m) else null;
@@ -3904,10 +3924,16 @@ const AttnSeg = struct { st: *State, p0: usize, sh: *Shared, span: usize, row: u
 
 /// `segs`, when any, are the requests whose rows the layer joins: the attention runs per request, the rest over all rows.
 fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg) !Pair {
+    const out = try blockWith(sc, m, st, li, x, null, cpre, p0, sh, span, ds, segs, false);
+    return .{ .x = out.x, .pre = out.pre };
+}
+
+fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex: ?HcPrev, cpre: A, p0: usize, sh: *Shared, span: usize, ds: ?DsKeys, segs: []const AttnSeg, defer_expand: bool) !BlockOut {
     const ly = &m.layers[li];
-    var pa = try hcPre(sc, m, x, null, cpre, &ly.hc_attn, ly.attn_norm);
+    var pa = try hcPre(sc, m, x, in_ex, cpre, &ly.hc_attn, ly.attn_norm);
+    const x_attn = pa.x1;
     const h = pa.h;
-    if (prof(m, dim(x, 0))) |p| {
+    if (prof(m, dim(x_attn, 0))) |p| {
         const s = pa.mix.sp orelse qat_mod.Split{ .pre = pa.mix.z, .post = pa.mix.z, .comb = pa.mix.z };
         try p.mark(.hc_attn, &.{ h, s.pre, s.post, s.comb });
     }
@@ -3928,7 +3954,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
         defer asc.deinit();
         // The attention's rotation splits this stage's mixes beside itself, so the FFN stage reads the split.
         var rode: ?qat_mod.Split = null;
-        const ride: ?RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x, .expanded = &expanded } else null;
+        const ride: ?RideSplit = if (pa.mix.sp == null) .{ .z = pa.mix.z, .out = &rode, .x = x_attn, .expanded = &expanded } else null;
         const o = if (ds) |d|
             try dsparkAttention(&asc, m, li, h, d, p0, ride)
         else if (segs.len > 0)
@@ -3941,7 +3967,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
     };
     if (m.trace) |t| try t.put("attn_{d}", .{li}, a);
     if (width_probe) |t| try t.put("attn_{d}", .{li}, a);
-    const rows = dim(x, 0);
+    const rows = dim(x_attn, 0);
     const c = &m.cfg;
     const K = ly.top_k;
     const seg_max_rows: usize = if (expanded) 4 else 6;
@@ -3949,7 +3975,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
         m.trace == null and m.tap == null and width_probe == null and prof(m, rows) == null and
         pa.mix.sp != null and (li >= c.layers or residentLayer(m, li)) and
         !(c.expert_dec == null and !tp.on() and rows == 1 and kernels.moeDecodeFits(c.dim, c.moe_inter)) and
-        kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x, ly.ffn_norm, ly.gate_w);
+        kernels.segFfnInServes(sc.s, rows, c.dim, c.experts, K, c.hc_mult, dim(ly.hc_ffn.fn_w, 0), x_attn, ly.ffn_norm, ly.gate_w);
     const ffn_in: struct { x1: A, h2: A, r: kernels.Routes, sf: qat_mod.Split } = if (seg_ok) blk: {
         const sa = pa.mix.sp.?;
         var bias = ly.gate_bias;
@@ -3979,7 +4005,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
         const eps = try kernels.hcEps(sc, c.eps, c.hc_eps);
         const sfi = try kernels.segFfnIn(
             sc,
-            if (expanded) a else x,
+            if (expanded) a else x_attn,
             if (expanded) null else a,
             .{ .pre = sa.pre, .post = sa.post, .comb = sa.comb },
             .{ .fn_w = ly.hc_ffn.fn_w, .scale = ly.hc_ffn.scale, .base = ly.hc_ffn.base },
@@ -4000,7 +4026,7 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
             .sf = .{ .pre = sfi.split.pre, .post = sfi.split.post, .comb = sfi.split.comb },
         };
     } else blk: {
-        const pf = if (expanded) try hcPre(sc, m, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm) else try hcPre(sc, m, x, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
+        const pf = if (expanded) try hcPre(sc, m, a, null, pa.mix.sp.?.pre, &ly.hc_ffn, ly.ffn_norm) else try hcPre(sc, m, x_attn, .{ .y = a, .prev = pa.mix }, none, &ly.hc_ffn, ly.ffn_norm);
         var mix = pf.mix;
         const x1_p = pf.x1;
         const h2_p = pf.h;
@@ -4037,6 +4063,13 @@ fn block(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, cpre: A, p0: 
     }
     if (m.trace) |t| try t.put("ffn_{d}", .{li}, y);
     if (width_probe) |t| try t.put("ffn_{d}", .{li}, y);
+    if (defer_expand and !folded) {
+        return .{
+            .x = sc.out(x1),
+            .pre = sc.out(sf.pre),
+            .pend_ex = .{ .y = sc.out(y), .post = sc.out(sf.post), .comb = sc.out(sf.comb) },
+        };
+    }
     return .{ .x = sc.out(if (folded) y else try hcExpand(sc, m, x1, y, sf.post, sf.comb)), .pre = sc.out(sf.pre) };
 }
 
@@ -5384,8 +5417,10 @@ pub const Pass = struct {
     cpre_turn: u1 = 0,
     unres_turn: u1 = 0,
     targets_fixed: bool = true,
+    pend_ex: ?PendEx = null,
 
     pub fn deinit(self: *Pass, gpa: std.mem.Allocator) void {
+        if (self.pend_ex) |ex| ex.deinit();
         if (self.unresolved) |*u| u.deinit();
         for (self.engram_rows) |a| if (a.ctx != null) {
             _ = mlx.mlx_array_free(a);
@@ -6053,7 +6088,18 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
         try layerInput(m, p, li, &sc, &ev, wait);
         p.sh.img = p.img;
         if (width_probe) |t| try t.put("x_in_{d}", .{li}, p.x);
-        const out = try block(&sc, m, p.st, li, p.x, p.cpre, p.p0, &p.sh, p.span, null, &.{});
+        const in_ex: ?HcPrev = if (p.pend_ex) |ex| .{ .y = ex.y, .prev = .{ .sp = .{ .pre = p.cpre, .post = ex.post, .comb = ex.comb } } } else null;
+        const can_defer = tp.on() and li + 1 < m.cfg.layers and !p.sh.spec_on and L <= NARROW_ROWS and m.activePassFixed() == null and
+            mlx.engine.isStream(m.s) and !piped and !wait and m.trace == null and m.tap == null and width_probe == null and
+            prof(m, L) == null and p.img.ctx == null and m.cfg.engram.layerAt(li + 1) == null and
+            !(p.st.ds.len > 0 and m.cfg.isDsparkTarget(li + 1)) and !(m.ced_split != null and p.tail != null and li + 1 == m.ced_split.?) and
+            m.fused and dim(m.layers[li + 1].hc_attn.fn_w, 0) == (2 + m.cfg.hc_mult) * m.cfg.hc_mult and dim(p.x, 2) % 32 == 0 and
+            kernels.hcStageFastFits(p.x, .{ .fn_w = m.layers[li + 1].hc_attn.fn_w, .scale = m.layers[li + 1].hc_attn.scale, .base = m.layers[li + 1].hc_attn.base });
+        const out = try blockWith(&sc, m, p.st, li, p.x, in_ex, p.cpre, p.p0, &p.sh, p.span, null, &.{}, can_defer);
+        if (p.pend_ex) |ex| {
+            ex.deinit();
+            p.pend_ex = null;
+        }
         if (m.activePassFixed() != null and L <= NARROW_ROWS) {
             try adoptFixedStream(m, &p.x_turn, &p.cpre_turn, &p.x, &p.cpre, out.x, out.pre, sc.s);
             p.unresolved = p.sh.spec;
@@ -6064,6 +6110,7 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
             _ = mlx.mlx_array_free(p.cpre);
             p.x = out.x;
             p.cpre = out.pre;
+            p.pend_ex = out.pend_ex;
             p.unresolved = p.sh.spec;
             p.sh.spec = null;
         }
@@ -6071,6 +6118,11 @@ fn buildLayer(m: *Model, p: *Pass, li: usize) !void {
     if (p.unresolved) |u| try ev.append(gpa, u.idx);
     try ev.append(gpa, p.x);
     try ev.append(gpa, p.cpre);
+    if (p.pend_ex) |ex| {
+        try ev.append(gpa, ex.y);
+        try ev.append(gpa, ex.post);
+        try ev.append(gpa, ex.comb);
+    }
     try appendStateArrays(gpa, &ev, &p.st.layers[li]);
     try appendVerifyArrays(gpa, &ev, p.st, li);
     if (m.trace) |t| try t.put("stream_{d}", .{li}, p.x);
