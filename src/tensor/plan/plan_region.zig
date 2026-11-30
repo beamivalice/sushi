@@ -96,9 +96,10 @@ pub const Fit = struct {
     }
 
     /// Narrow placement preferring cold bytes (`mark < hot_mark`) for small tensors (`len <= cold_limit`) to avoid
-    /// spurious intra-pass GPU barriers when headroom allows. Large tensors (`len > cold_limit`) always use pure
-    /// address-ordered first-fit (`take`), and small tensors that skip hot bytes are parked exclusively in the top
-    /// headroom band `[cap - cold_limit, cap)` so they never pin mid-arena inside `[0, cap - cold_limit)`.
+    /// spurious intra-pass GPU barriers when headroom allows. Large tensors (`len > cold_limit`) and tight fallbacks
+    /// when `[cap - cold_limit, cap)` is full use pure address-ordered first-fit (`take`), and small tensors that skip
+    /// hot bytes are parked exclusively in the top headroom band `[cap - cold_limit, cap)` so they never pin
+    /// mid-arena inside `[0, cap - cold_limit)`.
     pub fn takePreferCold(f: *Fit, gpa: std.mem.Allocator, len: u64, hot_mark: u64, cap: u64, cold_limit: u64) Error!Taken {
         if (len > cold_limit) return f.take(len);
         const cold_base = cap -| cold_limit;
@@ -135,23 +136,9 @@ pub const Fit = struct {
                 return .{ .at = at, .mark = mark };
             }
         }
-        var best_i: ?usize = null;
-        for (f.gaps.items, 0..) |g, i| {
-            if (g.hi - g.lo < len) continue;
-            if (best_i == null or g.mark < f.gaps.items[best_i.?].mark) best_i = i;
-        }
-        if (best_i) |bi| {
-            const g = &f.gaps.items[bi];
-            const at = g.lo;
-            const mark = g.mark;
-            if (g.hi - g.lo == len) _ = f.gaps.orderedRemove(bi) else g.lo += len;
-            return .{ .at = at, .mark = mark };
-        }
-        const at = f.top;
-        const mark = if (at < f.top_mark_hi) f.top_mark else 0;
-        f.top += len;
-        f.high = @max(f.high, f.top);
-        return .{ .at = at, .mark = mark };
+        // When the cold band is full, fall back to address-ordered first-fit rather than picking arbitrary
+        // high-address gaps by mark, which would pin small live tensors across mid-arena and shatter large gaps.
+        return f.take(len);
     }
 
     /// Releases `[lo, hi)` back to `Fit`, recording `mark` as the highest dispatch mark over these bytes.
@@ -358,14 +345,15 @@ test "region: takePreferCold avoids hot gap when headroom allows, falls back on 
     try testing.expectEqual(2 * page, cold_bump.at);
     try testing.expectEqual(@as(u64, 0), cold_bump.mark);
 
-    // When cap leaves no room to bump past top_mark_hi, fall back to the coolest fitting gap.
+    // When cap leaves no room to bump past top_mark_hi, fall back to lowest-address first-fit.
     try f.give(testing.allocator, cold_bump.at, cold_bump.at + page, hot + 1);
     try testing.expectEqual(@as(u64, 0), f.top);
     const tight = try f.takePreferCold(testing.allocator, page, hot, 3 * page, 2 * page);
     try testing.expectEqual(@as(u64, 0), tight.at);
     try testing.expectEqual(hot + 1, tight.mark);
 
-    // Distinct gaps behind live allocations: tight fallback picks the gap with the smallest mark.
+    // Distinct hot gaps behind live allocations: tight fallback uses lowest-address first-fit instead of
+    // scattering small tensors into higher-address gaps by dispatch mark.
     var f2: Fit = .{};
     defer f2.deinit(testing.allocator);
     const g0 = f2.take(page);
@@ -375,9 +363,9 @@ test "region: takePreferCold avoids hot gap when headroom allows, falls back on 
     _ = .{ d0, d1 };
     try f2.give(testing.allocator, g0.at, g0.at + page, hot + 5);
     try f2.give(testing.allocator, g1.at, g1.at + page, hot + 1);
-    const coolest = try f2.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
-    try testing.expectEqual(g1.at, coolest.at);
-    try testing.expectEqual(hot + 1, coolest.mark);
+    const first_fit = try f2.takePreferCold(testing.allocator, page, hot, 4 * page, 2 * page);
+    try testing.expectEqual(g0.at, first_fit.at);
+    try testing.expectEqual(hot + 5, first_fit.mark);
 }
 
 test "region: takePreferCold never fragments a narrow-headroom arena into WideFull on a measured trace" {
@@ -536,6 +524,46 @@ test "region: takePreferCold never fragments a narrow-headroom arena into WideFu
                 try live.append(a, .{ .ref = 0, .lo = got.at, .hi = got.at + op.bytes, .mark = op.mark });
             }
         }
+    }
+
+    // Case 5: >cold_limit live small tensors (>4 MiB) interleaved with large hot intermediates and a final 22 MiB
+    // ask (modeling Hy4-Flash `draftBatch` at n=8, n_use=5): overflowing the 4 MiB cold band must still keep the
+    // final large ask strictly within `withNarrowHeadroom`.
+    {
+        var r = trace_mod.Recorder.begin(a);
+        defer r.deinit();
+        var pinned_small: [24]trace_mod.Ref = undefined;
+        for (0..6) |i| {
+            const big = try r.ask(18 * mib, false, false);
+            pinned_small[i] = try r.ask(576 << 10, false, false);
+            r.free(big);
+        }
+        for (6..24) |i| pinned_small[i] = try r.ask(192 << 10, false, false);
+        const final_big = try r.ask(22_656 << 10, false, false);
+        r.free(final_big);
+        for (pinned_small) |sr| r.free(sr);
+        var tr = try r.end();
+        defer tr.deinit();
+
+        const raw = try need(a, &tr, default_alignment);
+        const cap = withNarrowHeadroom(raw, default_alignment).scratch;
+        const cold_limit = std.mem.alignBackward(u64, @min(@as(u64, 4 << 20), cap / 8), default_alignment);
+
+        var f: Fit = .{};
+        defer f.deinit(a);
+        for (0..6) |i| {
+            const g_big = try f.takePreferCold(a, 18 * mib, hot, cap, cold_limit);
+            try testing.expect(g_big.at + 18 * mib <= cap);
+            const g_sm = try f.takePreferCold(a, 576 << 10, hot, cap, cold_limit);
+            try testing.expect(g_sm.at + (576 << 10) <= cap);
+            try f.give(a, g_big.at, g_big.at + 18 * mib, hot + (10 - @as(u64, i)));
+        }
+        for (6..24) |_| {
+            const g_sm = try f.takePreferCold(a, 192 << 10, hot, cap, cold_limit);
+            try testing.expect(g_sm.at + (192 << 10) <= cap);
+        }
+        const g_fin = try f.takePreferCold(a, 22_656 << 10, hot, cap, cold_limit);
+        try testing.expect(g_fin.at + (22_656 << 10) <= cap);
     }
 }
 

@@ -441,6 +441,24 @@ fn measureProbe(m: *Model, p: *Plans, probe: Probe) !void {
     }
 }
 
+/// Measures a joined-groups probe at `depth` for both default SIMD `lmHead` and (past `PROJECT_ROWS_MAX`) `lm_head_nax`.
+fn measureJoinedGroupProbe(
+    m: *Model,
+    p: *Plans,
+    kv: KVQuantConfig,
+    groups: []const u16,
+    sum_ti: usize,
+    depth: usize,
+    probes: *usize,
+) !void {
+    try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups });
+    probes.* += 1;
+    if (sum_ti > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
+        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = depth, .phase = .joined, .groups = groups, .lm_head_nax = true });
+        probes.* += 1;
+    }
+}
+
 /// Sizes Hy4-Flash's D97 narrow arena envelopes from worst-case dry probes (no exact-trace book or cartesian sweeps).
 pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const Drafter, kv: KVQuantConfig, encode: ?Encode, joined: usize) !*Plans {
     const drafts = drafter != null;
@@ -505,12 +523,17 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
             }
             if (p.joined > 2) {
                 var probe_slots: [joined_rows_max]usize = undefined;
-                for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
+                const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+                for (valid_slots, 0..) |slots, si| {
                     const n_use = groupDraftWidth(@as(usize, c.dfly.draft), p.joined, slots);
                     if (n_use == 0 or slots * (n_use + 1) > 64) continue;
                     var widths: [Drafter.max_batch_slots]u16 = @splat(@intCast(n_use));
                     try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = draft_deep, .phase = .draft, .drafter = d, .groups = widths[0..slots] });
                     probes += 1;
+                    if (si + 1 == valid_slots.len and draft_deep != 1 and reach > n_use + 1) {
+                        try measureProbe(m, p, .{ .rows = n_use, .readout = .all, .keep_hidden = true, .kv = kv, .n = 1, .phase = .draft, .drafter = d, .groups = widths[0..slots] });
+                        probes += 1;
+                    }
                 }
             }
         };
@@ -527,7 +550,8 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
         }
         if (drafter != null and p.joined > 2) {
             var probe_slots: [joined_rows_max]usize = undefined;
-            for (joinedGroupProbeSlots(p.joined, &probe_slots)) |slots| {
+            const valid_slots = joinedGroupProbeSlots(p.joined, &probe_slots);
+            for (valid_slots, 0..) |slots, si| {
                 var templates: [max_group_templates][joined_rows_max]u16 = undefined;
                 const n_tpl = groupWidthTemplates(@as(usize, c.dfly.draft), p.joined, slots, &templates);
                 if (n_tpl > 0) {
@@ -554,11 +578,14 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, drafter: ?*const 
                     const n_probes: usize = if (templates[widest_ti][0] > templates[best_ti][0]) 2 else 1;
                     for (probe_tis[0..n_probes], probe_sums[0..n_probes]) |ti, sum_ti| {
                         const max_w = templates[ti][0];
-                        try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[ti][0..slots] });
-                        probes += 1;
-                        if (sum_ti > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and exl3.kernels.gemmNaxOn()) {
-                            try measureProbe(m, p, .{ .rows = sum_ti, .readout = .all, .keep_hidden = m.keep_hidden, .kv = kv, .n = reach -| max_w, .phase = .joined, .groups = templates[ti][0..slots], .lm_head_nax = true });
-                            probes += 1;
+                        const n_deep = reach -| max_w;
+                        try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, n_deep, &probes);
+                        const n_straddle = straddleDepth(c, reach, max_w);
+                        if (n_straddle) |ns| if (ns != n_deep) {
+                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, ns, &probes);
+                        };
+                        if (si + 1 == valid_slots.len and reach > max_w and 1 != n_deep and 1 != (n_straddle orelse 0)) {
+                            try measureJoinedGroupProbe(m, p, kv, templates[ti][0..slots], sum_ti, 1, &probes);
                         }
                     }
                 }
@@ -1061,10 +1088,13 @@ pub fn groupDraftWidth(drafts: usize, joined: usize, slots: usize) usize {
     for (templates[0..n_tpl]) |tpl| {
         if (tpl[0] > max_w) max_w = tpl[0];
     }
-    if (max_w < 2) return 0;
-    const by_batch = 64 / slots;
-    if (by_batch < 2) return 0;
-    return @min(drafts, @min(max_w - 1, by_batch - 1));
+    if (n_tpl == 0 or max_w < 2) return 0;
+    // Cap batched draft depth to the per-slot uniform share so high concurrency
+    // (e.g. N=8 at cap=16) drafts 1 token in one lmHead pass rather than 5 sequential
+    // passes that get clipped by the verify row budget.
+    const share = fwd.groupRows(drafts, joined, slots) -| 1;
+    const by_batch = (64 / slots) -| 1;
+    return @min(share, @min(max_w -| 1, by_batch));
 }
 
 pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.NarrowGuard {
@@ -1085,16 +1115,13 @@ pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.Narr
     return p.host.beginNarrow();
 }
 
-/// Distinct valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
-/// `groupRows >= 2`) covering widest-per-slot (`2`), balanced mid, and widest multi-row concurrency (`joined / 2`).
+/// All valid slot counts (`2 <= slots <= joined / 2` and `slots <= Drafter.max_batch_slots`, where
+/// `groupRows >= 2`) so every legal multi-slot concurrency width is covered by dry probes.
 pub fn joinedGroupProbeSlots(joined: usize, out: *[joined_rows_max]usize) []usize {
     if (joined < 4) return out[0..0];
     const max_sl = @min(joined / 2, Drafter.max_batch_slots);
-    const cands = [_]usize{ 2, @max(@as(usize, 2), max_sl / 2), max_sl };
     var n: usize = 0;
-    for (cands) |sl| {
-        if (sl < 2 or sl > max_sl) continue;
-        if (std.mem.indexOfScalar(usize, out[0..n], sl) != null) continue;
+    for (2..max_sl + 1) |sl| {
         out[n] = sl;
         n += 1;
     }
@@ -1508,12 +1535,15 @@ test "hy4 plan: joined-groups verify and batched draft probe slots are non-empty
         try t.expectEqual(@as(usize, 0), groupWidthTemplates(drafts, joined, slots, &templates));
         try t.expectEqual(@as(usize, 0), groupDraftWidth(drafts, joined, slots));
     }
-    // Verify joinedGroupProbeSlots covers valid templates AND batched draft widths for every joined in 4..16.
+    // Verify joinedGroupProbeSlots covers every valid slot count 2..joined/2 (including odd/intermediate widths)
+    // and valid templates + batched draft widths for every joined in 4..16.
     var probe_slots_buf: [joined_rows_max]usize = undefined;
     for (4..joined_rows_max + 1) |joined| {
         const valid = joinedGroupProbeSlots(joined, &probe_slots_buf);
-        try t.expect(valid.len > 0);
-        for (valid) |sl| {
+        const max_sl = @min(joined / 2, Drafter.max_batch_slots);
+        try t.expectEqual(max_sl - 1, valid.len);
+        for (valid, 2..) |sl, want_sl| {
+            try t.expectEqual(want_sl, sl);
             var templates: [max_group_templates][joined_rows_max]u16 = undefined;
             try t.expect(groupWidthTemplates(drafts, joined, sl, &templates) > 0);
             try t.expect(groupDraftWidth(drafts, joined, sl) > 0);
