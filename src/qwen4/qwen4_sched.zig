@@ -192,7 +192,7 @@ pub fn handoffHistory(slot: *Slot, cps: []trunk_mod.SSMCheckpoint) void {
     const ents = slot.ssm_entries orelse return;
     const xf = arch_handle.trunk(slot.model.handle orelse return);
     qsa_state.commitQsaHistoryToLatest(cps, ents, xf.s) catch |err| {
-        log.warn("[hot-cache] QSA history handoff failed: {s} — committing without it\n", .{@errorName(err)});
+        log.warn("[hot-cache] QSA history handoff failed: {s} — committing without it\n", .{mlx.settledErrorName(err)});
     };
 }
 

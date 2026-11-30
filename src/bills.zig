@@ -3029,9 +3029,9 @@ fn decodeRegrowBytesForHold(config: *const model_mod.ModelConfig, seq: u64, kv_b
 /// What a Sushi Cooler request's commit holds past the state it has, at its dearest copy. The cut of its cache
 /// (`KVCache.shrinkToRows`) rebuilds a buffer at a time, its old copy released before the next, so the most alive is the widest
 /// buffer's copy, at most a row short of the request's capacity (a buffer already at its rows is not copied); the trunk's
-/// buffers and then the MTP head's never coexist. The QSA history's handoff (`commitQsaHistoryToLatest`) comes after the cut
-/// and copies the pooled banks of every layer at once, at the most rows a checkpoint can keep (`commitQsaCopyBytes`),
-/// followed by the MTP head's pooled bank (`qwen4MtpShrinkToRows`) while those copies are still live.
+/// buffers, the MTP head's KV, and the MTP head's pooled QSA bank (`qwen4MtpShrinkToRows`, one bank settled before handoff)
+/// run serially and never coexist. The trunk QSA history's handoff (`commitQsaHistoryToLatest`) runs last and copies the
+/// pooled banks of every layer at once, at the most rows a checkpoint can keep (`commitQsaCopyBytes`).
 /// Nothing on MLX, which commits the capacity it holds.
 pub fn commitTrimBytes(config: *const model_mod.ModelConfig, seq: u64, max_tokens: u64, kv_bits: u64, chunk: u64, warm: WarmPrefix) u64 {
     if (!config.reservesKvCapacity() or !cooler_side.onEngine(config)) return 0;
@@ -3066,10 +3066,12 @@ pub fn commitQsaCopyBytes(config: *const model_mod.ModelConfig, keep_rows: u64) 
 }
 
 fn commitQsaCopyBytesFor(config: *const model_mod.ModelConfig, keep_rows: u64, with_head: bool) u64 {
-    if (config.qsaHistoryBytesPerToken() == 0) return 0;
+    const trunk_banks: u64 = if (config.qsaHistoryBytesPerToken() > 0) config.attnCacheLayerCount() else 0;
+    const head_banks: u64 = if (with_head and config.indexer_head_dim > 0) 1 else 0;
+    const banks: u64 = @max(trunk_banks, head_banks);
+    if (banks == 0) return 0;
     // `keptPooledBlocks` in u64: the max-context search asks rows past a c_int.
     const blocks: u64 = keep_rows / @max(config.indexer_compress_ratio, 1);
-    const banks: u64 = @as(u64, config.attnCacheLayerCount()) + @intFromBool(with_head);
     return banks *| pooledCacheBytes(config, blocks *| config.qsaPooledRowBytes());
 }
 
@@ -7640,7 +7642,7 @@ test "bill: a checkpoint's pooled-bank copy is priced at any row count the max-c
     }
 }
 
-test "bill: commitTrimBytesForHold bills the MTP head's pooled QSA bank beside the trunk's when the head has QSA" {
+test "bill: commitTrimBytesForHold prices MTP head QSA serially with trunk QSA handoff" {
     if (!archBuilt("qwen4")) return error.SkipZigTest;
     var cfg = fixtures.qwen4ExpLive364kConfig();
     cooler_side.forTest(&cfg, true);
@@ -7655,14 +7657,21 @@ test "bill: commitTrimBytesForHold bills the MTP head's pooled QSA bank beside t
     const one_bank = pooledCacheBytes(&cfg, blocks *| cfg.qsaPooledRowBytes());
     try testing.expect(one_bank > 0);
     // Under --mtp-head-kv-quant (kv_bits=8, head_bits=8), the widest KV buffer cut (544 B/tok)
-    // is smaller than the QSA pooled-bank copy (816 B/tok trunk, 884 B/tok with the MTP head).
+    // is smaller than the trunk QSA pooled-bank handoff (816 B/tok). Because the MTP head's KV
+    // and QSA bank shrink and settle BEFORE `handoffHistory`, they never overlap the trunk banks.
     const trunk_only = commitTrimBytesForHold(&cfg, 8, hold, false, 8);
     const with_head = commitTrimBytesForHold(&cfg, 8, hold, true, 8);
     try testing.expectEqual(@as(u64, cfg.attnCacheLayerCount()) * one_bank, trunk_only);
-    try testing.expectEqual((@as(u64, cfg.attnCacheLayerCount()) + 1) * one_bank, with_head);
-    try testing.expectEqual(trunk_only + one_bank, with_head);
+    try testing.expectEqual(trunk_only, with_head);
 
-    // Public commitTrimBytes path under --mtp-head-kv-quant + kv8 must also cover all attn+1 banks.
+    // When a trunk has no QSA banks of its own, a QSA MTP head still bills its 1 bank.
+    var head_only_cfg = cfg;
+    head_only_cfg.indexer_budget = 0;
+    try testing.expectEqual(@as(u64, 0), commitQsaCopyBytesFor(&head_only_cfg, hold.end, false));
+    try testing.expectEqual(one_bank, commitQsaCopyBytesFor(&head_only_cfg, hold.end, true));
+
+    // Public commitTrimBytes path under --mtp-head-kv-quant + kv8 prices the trunk's attn banks
+    // at `mtp_hold.end` (larger than trunk-only only by MTP's speculative rows past end).
     const saved_head = trunk.Trunk.mtp_head_kv_quant_override;
     const saved_kv = launch_state.configured_kv_quant;
     defer {
@@ -7674,7 +7683,7 @@ test "bill: commitTrimBytesForHold bills the MTP head's pooled QSA bank beside t
     const mtp_hold = requestHold(&cfg, 4000, 96, cfg.prefillStartWidth(), getEffectiveContextLength(&cfg), speculativeRowsPastEnd(&cfg, .{ .mtp_on = true }));
     const mtp_one_bank = pooledCacheBytes(&cfg, (mtp_hold.end / ratio) *| cfg.qsaPooledRowBytes());
     try testing.expectEqual(
-        (@as(u64, cfg.attnCacheLayerCount()) + 1) * mtp_one_bank,
+        @as(u64, cfg.attnCacheLayerCount()) * mtp_one_bank,
         commitTrimBytes(&cfg, 4000, 96, 8, cfg.prefillStartWidth(), .{ .mtp_on = true }),
     );
 

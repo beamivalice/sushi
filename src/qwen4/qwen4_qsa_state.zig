@@ -582,6 +582,9 @@ fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntr
     if (cps.len == 0) return;
     const cp = &cps[cps.len - 1];
     if (cp.layers.len != live.len) return error.SsmCheckpointLayerMismatch;
+    // Partial QSA banks across layers would mark `checkpointHasQsaPooled(cp)` true with missing layers
+    // and pin the failing layer's reservation buffer; roll every bank on `cp` back on any copy or eval failure.
+    errdefer dropQsaHistory(cp);
     const keep: c_int = @intCast(cp.pos);
     var copied: usize = 0;
     for (cp.layers, live) |*dst, src| {
@@ -607,8 +610,6 @@ fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntr
         copied += 1;
     }
     if (copied == 0) return;
-    recordQsaRowsOnCheckpoints(cps, live);
-    keepOnlyLatestQsaHistory(cps);
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     var n: usize = 0;
@@ -621,7 +622,9 @@ fn attachQsaHistoryToLatestMode(cps: []SSMCheckpoint, live: []const SSMCacheEntr
             }
         }
     }
-    if (n > 0) _ = mlx.mlx_eval(vec);
+    if (n > 0) try mlx.check(mlx.mlx_eval(vec));
+    recordQsaRowsOnCheckpoints(cps, live);
+    keepOnlyLatestQsaHistory(cps);
 }
 
 fn recordQsaRowsOnCheckpoints(cps: []SSMCheckpoint, live: []const SSMCacheEntry) void {
@@ -2763,4 +2766,105 @@ test "applyQsaHistoryAt and qsaResliceToKeep: truncating pooled bank updates qsa
     try testing.expect(try qsaResliceToKeep(&e, 2, s));
     try testing.expect(e.qsa_pooled.ctx == null);
     try testing.expectEqual(@as(c_int, 0), e.qsa_pooled_blocks);
+}
+
+test "commitQsaHistoryToLatest drops partial pooled banks on mid-layer failure and fails on eval error" {
+    try mlx.requireGpu();
+    const hd: c_int = 16;
+    var prng = std.Random.DefaultPrng.init(0xF00D_1724);
+    const rnd = prng.random();
+
+    // Case 1: Cooler stream, 2 QSA layers with reservation slack; layer 2 fails with PoolOverBudget.
+    // Every layer's pooled bank on the checkpoint must be dropped so `checkpointHasQsaPooled` is false.
+    {
+        const was_enabled = mlx.engine.enabled;
+        mlx.engine.enabled = true;
+        defer test_support.restoreEngine(was_enabled);
+        const s = mlx.engine.stream();
+        var t: Trunk = undefined;
+        t.s = s;
+        t.allocator = testing.allocator;
+        const blocks: c_int = 16;
+        var live = [_]SSMCacheEntry{
+            try reservedLiveEntry(&t, rnd, hd, blocks, 4 * @as(usize, @intCast(blocks)) + 64, s),
+            try reservedLiveEntry(&t, rnd, hd, blocks, 4 * @as(usize, @intCast(blocks)) + 64, s),
+        };
+        defer for (&live) |*e| ssmFreeQsaState(e);
+        var cps = [_]SSMCheckpoint{try captureSsmCheckpoint(testing.allocator, &live, @intCast(4 * blocks - 4), s)};
+        defer cps[0].deinit(testing.allocator);
+        mlx.engine.close();
+
+        mlx.engine.fault.arm(2);
+        defer {
+            mlx.engine.fault.disarm();
+            if (mlx.errorPending()) {
+                var buf: [128]u8 = undefined;
+                _ = mlx.takeError(&buf);
+            }
+        }
+        try testing.expectError(error.MlxError, commitQsaHistoryToLatest(&cps, &live, s));
+        try testing.expect(!mlx.engine.fault.armed());
+        errdefer std.debug.print("commitQsaHistoryToLatest partial failure: hasQsaPooled={} l0_null={} l1_null={}\n", .{ checkpointHasQsaPooled(&cps[0]), cps[0].layers[0].qsa_pooled.ctx == null, cps[0].layers[1].qsa_pooled.ctx == null });
+        try testing.expect(!checkpointHasQsaPooled(&cps[0]));
+        try testing.expect(cps[0].layers[0].qsa_pooled.ctx == null);
+        try testing.expect(cps[0].layers[1].qsa_pooled.ctx == null);
+    }
+
+    // Case 2: MLX stream, older checkpoint already owns QSA history; failing `mlx_eval` on the
+    // newest checkpoint must return an error, drop the newest checkpoint's banks, and preserve older's.
+    {
+        const s = mlx.gpuStream();
+        var live: [2]SSMCacheEntry = undefined;
+        for (&live) |*e| {
+            e.* = .{
+                .conv_state = mlx.mlx_array_new(),
+                .ssm_state = mlx.mlx_array_new(),
+                .initialized = true,
+                .qsa_ratio = 4,
+                .qsa_hist_rows = 16,
+                .qsa_key_rows = 0,
+                .qsa_pooled_blocks = 4,
+            };
+            e.qsa_pooled = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&e.qsa_pooled, &[_]c_int{ 1, 4, hd }, 3, .bfloat16, s));
+            try mlx.check(mlx.mlx_array_eval(e.qsa_pooled));
+        }
+        defer for (&live) |*e| {
+            _ = mlx.mlx_array_free(e.conv_state);
+            _ = mlx.mlx_array_free(e.ssm_state);
+            ssmFreeQsaState(e);
+        };
+
+        // Measure the exact faultable MLX call count of a clean attach (the final call is `mlx_eval(vec)`).
+        var probe_cps = [_]SSMCheckpoint{try captureSsmCheckpoint(testing.allocator, &live, 16, s)};
+        defer probe_cps[0].deinit(testing.allocator);
+        var rec: std.ArrayList(u64) = .empty;
+        defer rec.deinit(testing.allocator);
+        mlx.fault.sites.list = &rec;
+        mlx.fault.sites.gpa = testing.allocator;
+        mlx.fault.sites.paused = false;
+        defer {
+            mlx.fault.sites.list = null;
+            mlx.fault.sites.paused = false;
+        }
+        try attachQsaHistoryToLatest(&probe_cps, &live, s);
+        mlx.fault.sites.list = null;
+        const eval_call: u64 = rec.items.len;
+        try testing.expect(eval_call > 0);
+
+        var cps = [_]SSMCheckpoint{
+            try captureSsmCheckpoint(testing.allocator, &live, 8, s),
+            try captureSsmCheckpoint(testing.allocator, &live, 16, s),
+        };
+        defer for (&cps) |*cp| cp.deinit(testing.allocator);
+        try attachQsaHistoryToLatest(cps[0..1], &live, s);
+        try testing.expect(checkpointHasQsaPooled(&cps[0]));
+
+        mlx.fault.arm(eval_call);
+        defer mlx.fault.disarm();
+        try testing.expectError(error.MlxError, attachQsaHistoryToLatest(&cps, &live, s));
+        try testing.expect(mlx.fault.didFire());
+        try testing.expect(!checkpointHasQsaPooled(&cps[1]));
+        try testing.expect(checkpointHasQsaPooled(&cps[0]));
+    }
 }

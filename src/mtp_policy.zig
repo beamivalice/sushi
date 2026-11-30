@@ -1941,6 +1941,8 @@ test "mtpRoundEndObserve suppresses regime and price samples on the first round 
     var gen: Generator = undefined;
     gen.xfm = &xfm;
     gen.ctx = .{ .cache = &cache, .moe_seq_offset = &moe_off, .ssm_entries = null, .capture_hidden = null, .vision_embeddings = null };
+    gen.prompt_ids_owned = &.{};
+    gen.generated_ids = .empty;
     gen.timer = io_util.Stopwatch.init(testing.io);
     gen.work_epoch = 3;
     gen.epoch_moved = false;

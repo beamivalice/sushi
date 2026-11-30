@@ -1693,7 +1693,9 @@ pub const Generator = struct {
                     sink.forwarded = self.ssm_cp_offset + self.pos;
                     if (self.ssm_checkpoints.items.len > 0) {
                         if (self.ctx.ssm_entries) |ents| {
-                            prefix_arch.aux.commitQsaHistoryToLatest(self.ssm_checkpoints.items, ents, self.xfm.s) catch {};
+                            prefix_arch.aux.commitQsaHistoryToLatest(self.ssm_checkpoints.items, ents, self.xfm.s) catch |err| {
+                                log.warn("[hot-cache] cancelled prefill QSA handoff failed: {s} — committing without it\n", .{mlx.settledErrorName(err)});
+                            };
                         }
                         if (self.ssm_checkpoints.toOwnedSlice(self.allocator)) |owned| {
                             sink.checkpoints = owned;
