@@ -290,7 +290,11 @@ pub const Fs = struct {
             w.waitForRoom(@intCast(n));
             const payload = try parts.take(part_max, kind);
             const first = ticket == null;
-            if (ticket) |t| _ = try self.vfs.holdPart(t, payload) else ticket = (try self.vfs.hold(r, .replace, payload)).id;
+            if (ticket) |t| {
+                if (try self.vfs.holdPart(t, payload) == 0 and n > 0) return error.WriteTicketAborted;
+            } else {
+                ticket = (try self.vfs.hold(r, .replace, payload)).id;
+            }
             const last = parts.done();
             const part: disk_writer.Part = if (first and last) .whole else if (first) .first else if (last) .last else .middle;
             const op_path = if (last) path else try self.allocator.dupe(u8, path);
@@ -724,4 +728,40 @@ fn landsBesideInference(at: @FieldType(prefix_vfs.Gate, "at")) !void {
     defer testing.allocator.free(landed);
     try testing.expectEqual(@as(usize, 1 << 20), landed.len);
     try testing.expectEqualSlices(u8, &want, landed[0..want.len]);
+}
+
+test "kv_disk_fs: multi-part stageSafetensorsBytes fails with WriteTicketAborted when holdPart returns 0 after part 1" {
+    const io = testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var fs = try Fs.open(testing.allocator, io, root);
+    defer fs.close();
+    var w = disk_writer.Writer.init(testing.allocator, io);
+    // partBytes() is half of permit_bytes (128 KiB), so a 256 KiB tensor splits into multiple parts.
+    w.permit_bytes = 256 * 1024;
+    try w.start();
+    defer w.deinit();
+    var dir_buf: [600]u8 = undefined;
+    try fs.mkdirp(try std.fmt.bufPrint(&dir_buf, "{s}/e1", .{root}));
+
+    const hdr = "{\"a\":{\"dtype\":\"U8\",\"shape\":[262144],\"data_offsets\":[0,262144]}}";
+    const image = try testing.allocator.alloc(u8, 8 + hdr.len + 262_144);
+    defer testing.allocator.free(image);
+    std.mem.writeInt(u64, image[0..8], hdr.len, .little);
+    @memcpy(image[8..][0..hdr.len], hdr);
+    @memset(image[8 + hdr.len ..], 0x5a);
+
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/e1/s0000128.safetensors", .{root});
+    var probe_buf: [600]u8 = undefined;
+    const probe = try std.fmt.bufPrint(&probe_buf, "{s}", .{path});
+
+    // Inject submit failure on part 1 so its ticket is aborted before part 2 calls Vfs.holdPart.
+    w.injectFailure("s0000128.safetensors", .submit);
+    defer w.injectFailure(null, .submit);
+    try testing.expectError(error.WriteTicketAborted, fs.stageSafetensorsBytes(&w, path, image, .ssm));
+    w.drain();
+    try testing.expect(fs.stat(probe) == null);
+    try testing.expect(!w.isPending(probe));
 }

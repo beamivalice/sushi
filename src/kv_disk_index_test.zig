@@ -216,7 +216,7 @@ test "DiskTier: the per-entry checkpoint cap is gated; a legacy tier keeps 8" {
     for (&positions, 0..) |*p, i| p.* = @intCast((i + 1) * 4096);
     const L: u32 = 40 * 4096;
 
-    const old_kept = try legacy.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
+    const old_kept = try legacy.ssmTargetPositions(null, &positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(old_kept);
     try t.expectEqual(SSM_DISK_MAX_PER_ENTRY_LEGACY, old_kept.len);
 
@@ -224,7 +224,7 @@ test "DiskTier: the per-entry checkpoint cap is gated; a legacy tier keeps 8" {
     defer gated.deinit();
     gated.cp_thin = .min_span_recency;
     gated.ssm_max_per_entry = SSM_DISK_MAX_PER_ENTRY;
-    const new_kept = try gated.ssmTargetPositions(&positions, &[_]trunk.SSMCheckpoint{}, L, null);
+    const new_kept = try gated.ssmTargetPositions(null, &positions, &[_]trunk.SSMCheckpoint{}, L, null);
     defer testing.allocator.free(new_kept);
     try t.expectEqualSlices(u32, &positions, new_kept);
 }
