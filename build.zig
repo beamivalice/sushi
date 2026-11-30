@@ -218,6 +218,9 @@ pub fn build(b: *std.Build) void {
             }
         }
     }
+    const ScheduledRun = struct { run: *std.Build.Step.Run, weight: u16 };
+    var scheduled_runs: std.ArrayList(ScheduledRun) = .empty;
+    var count_guards: std.ArrayList(*std.Build.Step) = .empty;
     const domains: []const DomainBuild = if (test_model == .exl3 or test_model == .enc)
         &.{}
     else
@@ -243,11 +246,11 @@ pub fn build(b: *std.Build) void {
                 run.addFileInput(.{ .cwd_relative = b.fmt("{s}/source_rgb.bin", .{fixture}) });
                 run.addFileInput(.{ .cwd_relative = b.fmt("{s}/pixel_values.bin", .{fixture}) });
             }
-            test_step.dependOn(&run.step);
+            scheduled_runs.append(b.allocator, .{ .run = run, .weight = step.weight }) catch @panic("OOM");
             runs_any = true;
         }
         // A binary none of whose steps runs (`-Dtest-step`, `-Dtest-skip-step`) is not compiled for its guard alone.
-        if (runs_any) test_step.dependOn(countGuard(b, count_guard, domain.compile));
+        if (runs_any) count_guards.append(b.allocator, countGuard(b, count_guard, domain.compile)) catch @panic("OOM");
     }
 
     // Zig collects tests from an artifact's root module only, so src/exl3 is its own.
@@ -276,10 +279,10 @@ pub fn build(b: *std.Build) void {
             } else {
                 run_exl3.addArg("--env=SUSHI_METALLIB=/dev/null");
             }
-            test_step.dependOn(&run_exl3.step);
+            scheduled_runs.append(b.allocator, .{ .run = run_exl3, .weight = step.weight }) catch @panic("OOM");
             runs_any = true;
         }
-        if (runs_any) test_step.dependOn(countGuard(b, count_guard, exl3.compile));
+        if (runs_any) count_guards.append(b.allocator, countGuard(b, count_guard, exl3.compile)) catch @panic("OOM");
     }
 
     const encoder_tests = b.addTest(.{
@@ -293,8 +296,8 @@ pub fn build(b: *std.Build) void {
         test_build.dependOn(&b.addInstallArtifact(encoder_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         if (runs.add(encoder_tests, encoder_tests.name, &.{}, false, 7, false, .{ null, null })) |run_encoder| {
             run_encoder.addArg("--env=SUSHI_METALLIB=/dev/null");
-            test_step.dependOn(&run_encoder.step);
-            test_step.dependOn(countGuard(b, count_guard, encoder_tests));
+            scheduled_runs.append(b.allocator, .{ .run = run_encoder, .weight = 25 }) catch @panic("OOM");
+            count_guards.append(b.allocator, countGuard(b, count_guard, encoder_tests)) catch @panic("OOM");
         }
     }
 
@@ -308,10 +311,28 @@ pub fn build(b: *std.Build) void {
         });
         test_build.dependOn(&b.addInstallArtifact(bar_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
         if (runs.add(bar_tests, bar_tests.name, &.{}, false, 1, false, .{ null, null })) |run_bar| {
-            test_step.dependOn(&run_bar.step);
-            test_step.dependOn(countGuard(b, count_guard, bar_tests));
+            scheduled_runs.append(b.allocator, .{ .run = run_bar, .weight = 5 }) catch @panic("OOM");
+            count_guards.append(b.allocator, countGuard(b, count_guard, bar_tests)) catch @panic("OOM");
         }
     };
+
+    // Register run steps longest-pole-first. Zig's build runner (`Maker.zig`) shuffles direct step deps and uses a
+    // LIFO `memory_blocked_steps` stack with head-of-line blocking under `--maxrss`; in an unfiltered full suite,
+    // gating short/medium steps behind `lint_step` (~0.3s) ensures every `>= long_pole_min_weight` step claims its
+    // RSS budget and starts immediately at t=0 before fast steps or `alone_tests` fill the stack.
+    std.mem.sort(ScheduledRun, scheduled_runs.items, {}, struct {
+        fn gt(_: void, a: ScheduledRun, c: ScheduledRun) bool {
+            return a.weight > c.weight;
+        }
+    }.gt);
+    const gate_short_steps = test_filter == null and runs.only.len == 0;
+    for (scheduled_runs.items) |entry| {
+        if (gate_short_steps and entry.weight < long_pole_min_weight) {
+            entry.run.step.dependOn(lint_step);
+        }
+        test_step.dependOn(&entry.run.step);
+    }
+    for (count_guards.items) |guard_step| test_step.dependOn(guard_step);
 
     runs.finish();
 
@@ -553,22 +574,22 @@ const test_domains = [_]TestDomain{
         .steps = &.{
             // Non-cut cooler steps (measured <= 2 GiB on tiny fixtures) declare `.holds_cut = false` so they do not
             // reserve 12 GiB cut slots and starve actual cut steps under `--maxrss`.
-            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 5 },
-            // The manifest's cells warm whole loads: beside the load step, not after it.
-            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"} },
-            .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"} },
-            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 5 },
-            // The fault sweeps, each family's longest cells, split in two and run beside their family's step.
-            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5 },
-            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 5 },
             // A served load per fixture held across the step's request-level cells (`heldLoad`), apart from the cells
             // that make their own loads.
-            .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"} },
-            .{ .name = "cooler-held-restore", .files = &.{"cooler_held_restore_test"} },
+            .{ .name = "cooler-held-requests", .files = &.{"cooler_held_requests_test"}, .weight = 90 },
+            .{ .name = "cooler-pool", .files = &.{"cooler_pool_test"}, .weight = 75 },
+            // The manifest's cells warm whole loads: beside the load step, not after it.
+            .{ .name = "cooler-manifest", .files = &.{"cooler_manifest_test"}, .holds_cut = false, .run_gib = 5, .weight = 65 },
+            // The fault sweeps, each family's longest cells, split in two and run beside their family's step.
+            .{ .name = "cooler-load-fault-mlx", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 65 },
+            .{ .name = "cooler-load-fault-pool", .group = "cooler-load-fault", .files = &.{"cooler_load_fault_test"}, .exclude_tests = &cooler_load_fault_mlx_tests, .holds_cut = false, .run_gib = 5, .weight = 65 },
+            .{ .name = "cooler-held-restore", .files = &.{"cooler_held_restore_test"}, .weight = 35 },
+            .{ .name = "cooler-requests-fault-spec", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5, .weight = 35 },
+            .{ .name = "cooler-requests-fault-rows", .group = "cooler-requests-fault", .files = &.{"cooler_requests_fault_test"}, .exclude_tests = &cooler_requests_fault_spec_tests, .holds_cut = false, .run_gib = 5, .weight = 35 },
+            .{ .name = "cooler-load", .files = &.{ "cooler_contract_test", "cooler_load_test" }, .holds_cut = false, .run_gib = 5, .weight = 20 },
+            .{ .name = "cooler-requests", .files = &.{"cooler_requests_test"}, .holds_cut = false, .run_gib = 5, .weight = 20 },
+            .{ .name = "cooler-restore", .files = &.{"cooler_restore_test"}, .holds_cut = false, .run_gib = 5, .weight = 15 },
+            .{ .name = "cooler-prefill-bill", .files = &.{"cooler_prefill_bill_test"}, .holds_cut = false, .run_gib = 3, .weight = 5 },
             // Every test of the file runs alone (`alone_tests`).
             .{ .name = "cooler-late", .files = &.{"cooler_late_test"} },
             .{ .name = "cooler-late-hy4", .files = &.{"hy4flash/hy4_late_test"}, .holds_cut = false, .env = hy4_tf32_off },
@@ -580,14 +601,14 @@ const test_domains = [_]TestDomain{
         .compile_gib = 8,
         .run_gib = 9,
         .steps = &.{
-            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3 },
-            .{ .name = "test-deepseek-generate", .files = &.{ "dsv41/dsv41_generate_test", "dsv41/kld_capture" }, .run_gib = 3 },
-            .{ .name = "test-deepseek-core", .rest = true, .run_gib = 9 },
+            .{ .name = "test-deepseek-generate", .files = &.{ "dsv41/dsv41_generate_test", "dsv41/kld_capture" }, .run_gib = 3, .weight = 75 },
+            .{ .name = "test-deepseek-core", .rest = true, .run_gib = 9, .weight = 30 },
+            .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },
     },
-    .{ .name = "qwen", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6 },
-    .{ .name = "glm", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false },
-    .{ .name = "mimo", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false },
+    .{ .name = "qwen", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6, .weight = 35 },
+    .{ .name = "glm", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
+    .{ .name = "mimo", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
         .name = "hy4",
@@ -596,10 +617,10 @@ const test_domains = [_]TestDomain{
         .run_gib = 3,
         .env = hy4_tf32_off,
         .steps = &.{
-            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" } },
-            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" } },
-            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" } },
-            .{ .name = "test-hy4-core", .rest = true },
+            .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" }, .weight = 30 },
+            .{ .name = "test-hy4-plan", .files = &.{ "hy4flash/hy4_plan_test", "hy4flash/hy4_plan_audit_test" }, .weight = 25 },
+            .{ .name = "test-hy4-request", .files = &.{ "hy4flash/hy4_request_test", "hy4flash/hy4_ledger_test" }, .weight = 25 },
+            .{ .name = "test-hy4-core", .rest = true, .weight = 20 },
         },
     },
     .{
@@ -612,32 +633,32 @@ const test_domains = [_]TestDomain{
             "moe_stream_compute", "mtp_dense_rows", "mtp_qmv",         "nax_gate",            "sampler_draw", "verify_moe", "verify_qmm",
         },
         .steps = &.{
-            .{ .name = "test-kernels-core", .rest = true, .run_gib = 6 },
-            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route"}, .tests = &kernels_affine_f16_tests, .run_gib = 4 },
-            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4 },
-            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4 },
+            .{ .name = "test-kernels-core", .rest = true, .run_gib = 6, .weight = 69 },
+            .{ .name = "test-kernels-affine-f16", .files = &.{"tensor/route"}, .tests = &kernels_affine_f16_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-kernels-affine-bf16", .files = &.{"tensor/route"}, .tests = &kernels_affine_bf16_tests, .run_gib = 4, .weight = 42 },
+            .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 40 },
         },
     },
-    .{ .name = "generate", .compile_gib = 8, .run_gib = 2, .files = &.{
+    .{ .name = "generate", .compile_gib = 8, .run_gib = 2, .weight = 10, .files = &.{
         "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
         "ssm_cache",     "trunk_helpers_test", "trunk_stq", "trunk_test",
     } },
     // `tests` is the MLX root: its own test only names the files the binaries reach.
-    .{ .name = "load", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .files = &.{
+    .{ .name = "load", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .weight = 25, .files = &.{
         "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram", "exl3_flat_layout_test", "expert_io",     "expert_store", "expert_stream",
         "hidden_capture", "imatrix",         "kld",                   "layer_weights", "model_test",   "model_discovery",
         "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
-    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .files = &.{
+    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .weight = 20, .files = &.{
         "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
         "http_conn",     "http_head",      "launch",      "main",          "metrics",     "model_settings", "models_api",
         "request_media", "request_policy", "responses",   "responses_api", "server",      "server_test",    "settings_api",
         "sleep_inhibit", "status",         "version",     "vision_queue",
     } },
-    .{ .name = "prefix-cache", .run_gib = 2, .files = &.{
+    .{ .name = "prefix-cache", .run_gib = 2, .weight = 10, .files = &.{
         "disk_placement",          "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test", "kv_disk_fs",
         "kv_disk_index_test",      "kv_disk_persist_test",          "kv_disk_restore_test",        "live_points",
         "prefix_cache",            "prefix_cache_admin",            "prefix_cache_commit_test",    "prefix_cache_evict_test",
@@ -700,6 +721,8 @@ const TestDomain = struct {
     metallib: bool = true,
     /// What every step of the domain runs under, where the step names none of its own.
     env: ?[2][]const u8 = null,
+    /// Approximate wall-time weight (seconds) for longest-pole-first scheduling when `.steps` is empty.
+    weight: u16 = 10,
     /// The run steps that share the binary, each a process of its own; none means one, `test-<name>`, over every file.
     steps: []const RunStep = &.{},
 };
@@ -720,7 +743,15 @@ const RunStep = struct {
     holds_cut: ?bool = null,
     /// Override the domain's `run_gib` when not holding the Qwen cut.
     run_gib: ?u64 = null,
+    /// Approximate wall-time weight (seconds) for longest-pole-first scheduling. Steps `>= long_pole_min_weight`
+    /// start immediately at t=0 without waiting on `lint_step`.
+    weight: u16 = 10,
 };
+
+/// Steps with `weight >= long_pole_min_weight` launch in Wave 1 at t=0 (before `lint_step` finishes), so their RSS
+/// claim precedes fast/alone steps under `Maker.zig`'s shuffled graph and LIFO `memory_blocked_steps` stack.
+/// Their combined declared RSS stays within the 72 GiB M5 Max tier so zero long poles block on 96 GiB or 256 GiB boxes.
+const long_pole_min_weight: u16 = 40;
 
 /// The RSS a step that loads the Qwen cut declares: its measured peak is 10 GB. `--maxrss` (the box's RAM) runs as
 /// many steps at once as their declared bounds fit, so a bound past the peak keeps steps waiting.
@@ -930,6 +961,7 @@ const PlannedStep = struct {
     run_gib: ?u64 = null,
     group: ?[]const u8 = null,
     domain_group: ?[]const u8 = null,
+    weight: u16 = 10,
 };
 
 fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, user: ?[]const []const u8) []const DomainBuild {
@@ -939,7 +971,7 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
 
     var planned: std.ArrayList(struct { domain: usize, step: PlannedStep, again: bool }) = .empty;
     for (test_domains, 0..) |d, di| {
-        const steps: []const RunStep = if (d.steps.len > 0) d.steps else &.{.{ .name = b.fmt("test-{s}", .{d.name}) }};
+        const steps: []const RunStep = if (d.steps.len > 0) d.steps else &.{.{ .name = b.fmt("test-{s}", .{d.name}), .weight = d.weight }};
         const domain_group: ?[]const u8 = if (d.steps.len > 0) b.fmt("test-{s}", .{d.name}) else null;
         var rest_count: usize = 0;
         for (steps) |s| {
@@ -991,6 +1023,7 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
                     .run_gib = s.run_gib,
                     .group = s.group,
                     .domain_group = domain_group,
+                    .weight = s.weight,
                 },
                 .again = s.again,
             }) catch @panic("OOM");
@@ -1016,6 +1049,7 @@ fn addTestDomains(b: *std.Build, root: *std.Build.Module, model: ?TestModel, use
                     .env = t.env orelse d.env,
                     .holds_cut = t.holds_cut,
                     .run_gib = t.run_gib orelse if (t.holds_cut orelse d.cut) null else alone_run_gib,
+                    .weight = if (t.holds_cut orelse d.cut) 12 else 1,
                 },
                 .again = false,
             }) catch @panic("OOM");
@@ -1271,12 +1305,12 @@ const exl3_test_bins = [_]Exl3Bin{
         .run_gib = 6,
         .files = &.{ "expert_exl3_kernels", "expert_exl3", "rate_groups", "project_rows", "coop_rows2", "prefill_grid", "sorted_windows", "geometry_5120x2304_test" },
         .steps = &.{
-            .{ .name = "test-exl3-experts-groups", .rest = true, .run_gib = 6 },
-            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels"}, .run_gib = 6 },
+            .{ .name = "test-exl3-experts-groups", .rest = true, .run_gib = 6, .weight = 80 },
+            .{ .name = "test-exl3-experts-kernels", .files = &.{"expert_exl3_kernels"}, .run_gib = 6, .weight = 78 },
         },
     },
-    .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .files = &.{ "linear", "trunk", "trunk_gemm" } },
-    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
+    .{ .area = "trunk", .compile_gib = 2, .run_gib = 8, .cut = true, .weight = 35, .files = &.{ "linear", "trunk", "trunk_gemm" } },
+    .{ .area = "format", .compile_gib = 2, .run_gib = 2, .metallib = false, .weight = 5, .files = &.{ "root", "device", "kernel_source", "codebook_tables", "side_cache", "layout", "pack" } },
 };
 
 const Exl3Bin = struct {
@@ -1285,6 +1319,7 @@ const Exl3Bin = struct {
     run_gib: u64,
     cut: bool = false,
     metallib: bool = true,
+    weight: u16 = 10,
     files: []const []const u8,
     steps: []const RunStep = &.{},
 };
@@ -1371,6 +1406,7 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
                 .name = bin_name,
                 .select = "",
                 .env = null,
+                .weight = area.weight,
             }) catch @panic("OOM");
         } else {
             var rest_count: usize = 0;
@@ -1398,6 +1434,7 @@ fn addExl3TestBins(b: *std.Build, root: *std.Build.Module, user: ?[]const []cons
                     .run_gib = s.run_gib,
                     .group = s.group,
                     .domain_group = bin_name,
+                    .weight = s.weight,
                 }) catch @panic("OOM");
             }
             if (rest_count > 1) std.debug.panic("{s} has {d} .rest steps, at most one is allowed", .{ bin_name, rest_count });
@@ -2045,6 +2082,41 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
     try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "cooler-requests-fault"));
     try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "test-cooler"));
     try std.testing.expect(!TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler" }, "cooler-load"));
+}
+
+test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {
+    var wave1_gib: u64 = 0;
+    var wave1_count: usize = 0;
+    for (test_domains) |d| {
+        if (d.steps.len == 0) {
+            if (d.weight >= long_pole_min_weight) {
+                wave1_gib += if (d.cut) cut_run_gib else d.run_gib;
+                wave1_count += 1;
+            }
+        } else for (d.steps) |s| {
+            if (s.weight >= long_pole_min_weight) {
+                const holds_cut = s.holds_cut orelse d.cut;
+                wave1_gib += if (holds_cut) cut_run_gib else (s.run_gib orelse d.run_gib);
+                wave1_count += 1;
+            }
+        }
+    }
+    for (exl3_test_bins) |a| {
+        if (a.steps.len == 0) {
+            if (a.weight >= long_pole_min_weight) {
+                wave1_gib += if (a.cut) cut_run_gib else a.run_gib;
+                wave1_count += 1;
+            }
+        } else for (a.steps) |s| {
+            if (s.weight >= long_pole_min_weight) {
+                const holds_cut = s.holds_cut orelse a.cut;
+                wave1_gib += if (holds_cut) cut_run_gib else (s.run_gib orelse a.run_gib);
+                wave1_count += 1;
+            }
+        }
+    }
+    try std.testing.expect(wave1_count >= 10);
+    try std.testing.expect(wave1_gib <= 72);
 }
 
 /// Every test binary runs under sushi's runner: std's, plus the check after each test that the engine is at rest.

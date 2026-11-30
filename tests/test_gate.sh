@@ -243,11 +243,11 @@ ok "  writing no record" "$(ls "$GATE_DIR"/*.json 2> /dev/null | wc -l | tr -d '
 
 echo "── the test budget ──"
 gate STUB_MEMSIZE=274877906944 -- HEAD
-has "a 256 GiB box takes the Ultra row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
-has "  and names it" "$OUT" "test budget 144 GiB (hw.memsize 256 GiB)"
-ok "  and keeps zig's default job count on the Ultra row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
+has "a 256 GiB box takes the 256 GiB Ultra row's 192 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 206158430208"
+has "  and names it" "$OUT" "test budget 192 GiB (hw.memsize 256 GiB)"
+ok "  and keeps zig's default job count on the 256 GiB Ultra row" "$(grep '^zig test ' "$CALLS" | grep -c -- ' -j')" "0"
 gate STUB_MEMSIZE=206158430208 -- HEAD
-has "a 192 GiB box takes the Ultra row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
+has "a 192 GiB box takes the 192 GiB row's 144 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 154618822656"
 gate STUB_MEMSIZE=34359738368 -- HEAD
 has "a 32 GiB box takes the M1 row's 20 GiB" "$(grep '^zig test ' "$CALLS")" "--maxrss 21474836480"
 has "  and its 8 jobs" "$(grep '^zig test ' "$CALLS")" " -j8 "

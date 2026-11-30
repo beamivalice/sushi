@@ -71,7 +71,7 @@ bad_yes = [s for s in yes_mlib if plan[s].get("metallib") is not True]
 if bad_yes:
     print(f"  FAIL: expected metallib=true for {bad_yes}")
     sys.exit(1)
-no_cut = ["cooler-load", "cooler-manifest", "cooler-requests", "cooler-load-fault-mlx", "cooler-load-fault-pool",
+no_cut = ["cooler-load", "cooler-manifest", "cooler-prefill-bill", "cooler-requests", "cooler-load-fault-mlx", "cooler-load-fault-pool",
           "cooler-requests-fault-spec", "cooler-requests-fault-rows", "cooler-restore",
           "qwen-late-gdn-captured-verify", "qwen-late-gdn-final-state", "qwen-late-vision-tower",
           "qwen-late-qsa-split", "qwen-late-qsa-row-class"]
