@@ -175,7 +175,7 @@ const hc_du_params = [_]ParamSpec{
 };
 
 pub const specs: []const KernelSpec = &.{
-    // ── gdn_decode.zig (4 SIMD kernels) ──
+    // ── gdn_decode.zig (6 SIMD kernels) ──
     .{
         .name = "sushi_gdn_decode_recur",
         .header = trunk.GDN_KERNEL_HEADER,

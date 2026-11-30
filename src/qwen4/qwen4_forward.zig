@@ -1051,6 +1051,7 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
     if (mw.shared_expert_gate == .absent or qwen4Standin().moe_shared) return self.moeMLP(x, mw);
     var routed = mw.*;
     routed.shared_expert_gate = .absent;
+    routed.shared_gate_vec = .{ .ctx = null };
     const expert_sum = try self.moeMLP(x, &routed);
     defer _ = mlx.mlx_array_free(expert_sum);
     const down = (try self.moeSharedDown(.mtp_rows, x, mw, &.{})).?;

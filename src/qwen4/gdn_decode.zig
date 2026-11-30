@@ -546,7 +546,7 @@ pub const Recur = struct {
 var k1_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var k1s_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var k1s_nocap_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const Widths = struct { g: Geometry, state: mlx.mlx_dtype, gate: mlx.mlx_dtype };
+const Widths = struct { g: Geometry, state: mlx.mlx_dtype, gate: mlx.mlx_dtype, a_log: mlx.mlx_dtype };
 var cfg_key: ?Widths = null;
 /// Index = token count; 1 is the decode kernel's, 2..MAX_SEQ the verify kernel's; [1] holds the uncaptured ones.
 var cfgs: [2][MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(@splat(null));
@@ -630,7 +630,7 @@ pub fn step(g: Geometry, t_len: c_int, in: Inputs, capture: bool, s: mlx.mlx_str
             k1_kernel = try makeKernel("sushi_gdn_decode_recur", &.{ "y", "conv_out", "state_out" }, K1_SOURCE);
             break :blk k1_kernel.?;
         };
-    const widths = Widths{ .g = g, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
+    const widths = Widths{ .g = g, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype, .a_log = mlx.mlx_array_dtype(in.A_log) };
     if (cfg_key == null or !std.meta.eql(cfg_key.?, widths)) {
         for (&cfgs) |*row| for (row) |*slot| if (slot.*) |cf| {
             _ = mlx.mlx_fast_metal_kernel_config_free(cf);
@@ -666,12 +666,12 @@ var replay_ahead_key: ?Widths = null;
 /// its own, so a request compiles none.
 fn makeReplayAhead(g: Geometry, t_len: c_int, in: Inputs, s: mlx.mlx_stream) anyerror!void {
     if (mlx.engine.sealed() or !mlx.engine.isStream(s) or @import("../tensor/core.zig").dryOn()) return;
-    const widths = Widths{ .g = g, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
+    const widths = Widths{ .g = g, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype, .a_log = mlx.mlx_array_dtype(in.A_log) };
     if (replay_ahead_key == null or !std.meta.eql(replay_ahead_key.?, widths)) {
         replay_ahead = @splat(false);
         replay_ahead_key = widths;
     }
-    var rows: c_int = 2;
+    var rows: c_int = 1;
     while (rows <= t_len) : (rows += 1) {
         const i: usize = @intCast(rows);
         if (replay_ahead[i]) continue;
@@ -789,7 +789,7 @@ pub var fold_nt_override: ?c_int = null;
 var fold_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var fold_cfgs: [MAX_SEQ + 1]?mlx.mlx_fast_metal_kernel_config = @splat(null);
 var fold_ok: [MAX_SEQ + 1]?bool = @splat(null);
-const FoldKey = struct { g: Geometry, swish: bool, nt: c_int, state: mlx.mlx_dtype, gate: mlx.mlx_dtype };
+const FoldKey = struct { g: Geometry, swish: bool, nt: c_int, state: mlx.mlx_dtype, gate: mlx.mlx_dtype, a_log: mlx.mlx_dtype };
 var fold_key: ?FoldKey = null;
 
 pub fn foldDeclined(t_len: c_int) bool {
@@ -835,7 +835,7 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         fold_kernel = k;
     }
-    const key = FoldKey{ .g = g, .swish = swish, .nt = fold_nt_override orelse FOLD_NT, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
+    const key = FoldKey{ .g = g, .swish = swish, .nt = fold_nt_override orelse FOLD_NT, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype, .a_log = mlx.mlx_array_dtype(in.A_log) };
     if (fold_key == null or !std.meta.eql(fold_key.?, key)) {
         for (&fold_cfgs) |*slot| if (slot.*) |cfg| {
             _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -852,32 +852,9 @@ pub fn stepFold(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w:
     // leaf before the caller fills it, or synchronize a still-lazy draft chain.
     if (fold_ok[idx] == null) {
         if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
-        if (mlx.errorPending()) return error.MlxError;
-        var dummy: [ins.len]mlx.mlx_array = @splat(.{ .ctx = null });
-        defer for (dummy) |a| {
-            if (a.ctx != null) _ = mlx.mlx_array_free(a);
-        };
-        for (ins, 0..) |a, i| {
-            dummy[i] = mlx.mlx_array_new();
-            const shape = mlx.getShape(a);
-            try mlx.check(mlx.mlx_zeros(&dummy[i], shape.ptr, shape.len, mlx.mlx_array_dtype(a), s));
-        }
-        _ = mlx.mlx_array_free(dummy[12]);
-        dummy[12] = try mlx.newFloat(1e-6);
-        const pv = mlx.mlx_vector_array_new_data(&dummy, dummy.len);
-        defer _ = mlx.mlx_vector_array_free(pv);
-        var po = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(po);
-        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&po, fold_kernel.?, pv, fold_cfgs[idx].?, s));
-        const rc = mlx.mlx_eval(po);
-        if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
-            fold_ok[idx] = false;
-            log.info("[gdn-fold] declined at S={d}: pipeline threadgroup limit below {d}\n", .{ t_len, key.nt });
-            return null;
-        }
-        try mlx.check(rc);
-        if (mlx.errorPending()) return error.MlxError;
-        fold_ok[idx] = true;
+        const ok = try probeFoldKernel(fold_kernel.?, fold_cfgs[idx].?, &ins, s, "gdn-fold", t_len, key.nt);
+        fold_ok[idx] = ok;
+        if (!ok) return null;
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -988,20 +965,30 @@ fn probeFoldKernel(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_ke
     defer _ = mlx.mlx_vector_array_free(pv);
     var po = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(po);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&po, kernel, pv, cfg, s));
-    const rc = mlx.mlx_eval(po);
+    // Cooler checks pipeline.max_threads synchronously in apply; MLX checks on eval.
+    mlx.expected_refusal = "Thread group size";
+    defer mlx.expected_refusal = null;
+    const apply_rc = mlx.mlx_fast_metal_kernel_apply(&po, kernel, pv, cfg, s);
+    if (apply_rc != 0) {
+        if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
+            log.info("[{s}] declined at S={d}: pipeline threadgroup limit below {d}\n", .{ label, t_len, nt });
+            return false;
+        }
+        try mlx.check(apply_rc);
+    }
+    const eval_rc = mlx.mlx_eval(po);
     if (mlx.takeErrorIf("maximum allowed threads per threadgroup")) {
         log.info("[{s}] declined at S={d}: pipeline threadgroup limit below {d}\n", .{ label, t_len, nt });
         return false;
     }
-    try mlx.check(rc);
+    try mlx.check(eval_rc);
     if (mlx.errorPending()) return error.MlxError;
     return true;
 }
 
 /// Single-token decode recurrence + norm-gate in one dispatch.
 pub fn stepFoldDecode(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, s: mlx.mlx_stream) !?FoldDecode {
-    const nt = resolveNocapFoldNt() orelse return null;
+    const req_nt = resolveNocapFoldNt() orelse return null;
     if (!mlx.streamIsGpu(s) or !inputsFit(g, 1, in)) return null;
     if (mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(norm_w) != .bfloat16 or mlx.mlx_array_dtype(eps) != .float32) return null;
     if (!shapeIs(z, &.{ 1, 1, g.hv * g.dv }) or !shapeIs(norm_w, &.{g.dv}) or mlx.mlx_array_size(eps) != 1) return null;
@@ -1016,7 +1003,7 @@ pub fn stepFoldDecode(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx.mlx
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         fold_decode_kernel = k;
     }
-    const key = FoldKey{ .g = g, .swish = swish, .nt = nt, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
+    const key = FoldKey{ .g = g, .swish = swish, .nt = req_nt, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype, .a_log = mlx.mlx_array_dtype(in.A_log) };
     if (fold_decode_key == null or !std.meta.eql(fold_decode_key.?, key)) {
         if (fold_decode_cfg) |cfg| {
             _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -1026,13 +1013,29 @@ pub fn stepFoldDecode(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx.mlx
         fold_decode_ok = null;
     }
     if (fold_decode_ok == false) return null;
-    if (fold_decode_cfg == null) fold_decode_cfg = try buildFoldDecodeConfig(key);
     const ins = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, z, norm_w, eps };
     if (fold_decode_ok == null) {
         if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
-        const ok = try probeFoldKernel(fold_decode_kernel.?, fold_decode_cfg.?, &ins, s, "gdn-decode-fold", 1, key.nt);
-        fold_decode_ok = ok;
-        if (!ok) return null;
+        const cands: []const c_int = if (fold_nocap_nt_override != null) &.{req_nt} else &.{ 512, 256 };
+        var granted: ?mlx.mlx_fast_metal_kernel_config = null;
+        for (cands) |cand_nt| {
+            var cand_key = key;
+            cand_key.nt = cand_nt;
+            const cfg = try buildFoldDecodeConfig(cand_key);
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            if (try probeFoldKernel(fold_decode_kernel.?, cfg, &ins, s, "gdn-decode-fold", 1, cand_nt)) {
+                granted = cfg;
+                break;
+            }
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        }
+        if (granted) |cfg| {
+            fold_decode_cfg = cfg;
+            fold_decode_ok = true;
+        } else {
+            fold_decode_ok = false;
+            return null;
+        }
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -1049,7 +1052,7 @@ pub fn stepFoldDecode(g: Geometry, in: Inputs, z: mlx.mlx_array, norm_w: mlx.mlx
 
 /// Verify recurrence, norm-gate, and rollback convolution history in one dispatch WITHOUT writing per-step state_seq.
 pub fn stepFoldNocap(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, norm_w: mlx.mlx_array, eps: mlx.mlx_array, swish: bool, s: mlx.mlx_stream) !?FoldNocap {
-    const nt = resolveNocapFoldNt() orelse return null;
+    const req_nt = resolveNocapFoldNt() orelse return null;
     if (!mlx.streamIsGpu(s) or t_len < 2 or !inputsFit(g, t_len, in)) return null;
     if (mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(norm_w) != .bfloat16 or mlx.mlx_array_dtype(eps) != .float32) return null;
     if (!shapeIs(z, &.{ 1, t_len, g.hv * g.dv }) or !shapeIs(norm_w, &.{g.dv}) or mlx.mlx_array_size(eps) != 1) return null;
@@ -1065,7 +1068,7 @@ pub fn stepFoldNocap(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, no
         if (k.ctx == null) return error.MetalKernelCompileFailed;
         fold_nocap_kernel = k;
     }
-    const key = FoldKey{ .g = g, .swish = swish, .nt = nt, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype };
+    const key = FoldKey{ .g = g, .swish = swish, .nt = req_nt, .state = mlx.mlx_array_dtype(in.ssm_state), .gate = in.gate_dtype, .a_log = mlx.mlx_array_dtype(in.A_log) };
     if (fold_nocap_key == null or !std.meta.eql(fold_nocap_key.?, key)) {
         for (&fold_nocap_cfgs) |*slot| if (slot.*) |cfg| {
             _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -1076,13 +1079,29 @@ pub fn stepFoldNocap(g: Geometry, t_len: c_int, in: Inputs, z: mlx.mlx_array, no
     }
     const idx: usize = @intCast(t_len);
     if (fold_nocap_ok[idx] == false) return null;
-    if (fold_nocap_cfgs[idx] == null) fold_nocap_cfgs[idx] = try buildFoldNocapConfig(key, t_len);
     const ins = [_]mlx.mlx_array{ in.qkv, in.a, in.b, in.conv_state, in.ssm_state, in.conv_w, in.A_log, in.dt_bias, in.q_scale, in.k_scale, z, norm_w, eps };
     if (fold_nocap_ok[idx] == null) {
         if (mlx.engine.isStream(s) and @import("../tensor/core.zig").dryOn()) return null;
-        const ok = try probeFoldKernel(fold_nocap_kernel.?, fold_nocap_cfgs[idx].?, &ins, s, "gdn-fold-nocap", t_len, key.nt);
-        fold_nocap_ok[idx] = ok;
-        if (!ok) return null;
+        const cands: []const c_int = if (fold_nocap_nt_override != null) &.{req_nt} else &.{ 512, 256 };
+        var granted: ?mlx.mlx_fast_metal_kernel_config = null;
+        for (cands) |cand_nt| {
+            var cand_key = key;
+            cand_key.nt = cand_nt;
+            const cfg = try buildFoldNocapConfig(cand_key, t_len);
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            if (try probeFoldKernel(fold_nocap_kernel.?, cfg, &ins, s, "gdn-fold-nocap", t_len, cand_nt)) {
+                granted = cfg;
+                break;
+            }
+            _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        }
+        if (granted) |cfg| {
+            fold_nocap_cfgs[idx] = cfg;
+            fold_nocap_ok[idx] = true;
+        } else {
+            fold_nocap_ok[idx] = false;
+            return null;
+        }
     }
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -1104,6 +1123,7 @@ pub fn prepareFoldAndReplay(
     max_seq: c_int,
     state_dtype: mlx.mlx_dtype,
     gate_dtype: mlx.mlx_dtype,
+    a_log_dtype: mlx.mlx_dtype,
     swish: bool,
     q_scale: mlx.mlx_array,
     k_scale: mlx.mlx_array,
@@ -1125,7 +1145,7 @@ pub fn prepareFoldAndReplay(
     try mlx.check(mlx.mlx_zeros(&conv_w, &.{ c, 4, 1 }, 3, .bfloat16, s));
     var a_log = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(a_log);
-    try mlx.check(mlx.mlx_zeros(&a_log, &.{g.hv}, 1, .float32, s));
+    try mlx.check(mlx.mlx_zeros(&a_log, &.{g.hv}, 1, a_log_dtype, s));
     var dt_bias = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dt_bias);
     try mlx.check(mlx.mlx_zeros(&dt_bias, &.{g.hv}, 1, .bfloat16, s));
@@ -1519,7 +1539,7 @@ test "gdn recur FC: TL > 9 resolves via sushi.metallib and matches serial decode
         }
 
         // Verify fold at TL (CAP = 9 -> 2 or 3 chunks).
-        const fcfg = try buildFoldConfig(.{ .g = g, .swish = true, .nt = FOLD_NT, .state = tc.state, .gate = tc.gate }, tl);
+        const fcfg = try buildFoldConfig(.{ .g = g, .swish = true, .nt = FOLD_NT, .state = tc.state, .gate = tc.gate, .a_log = .float32 }, tl);
         defer _ = mlx.mlx_fast_metal_kernel_config_free(fcfg);
         const ins13 = [_]mlx.mlx_array{ qkv, a_in, b_in, conv_state, state_in, conv_w, A_log, dt_bias, q_scale, k_scale, z, norm_w, eps };
         const v13 = mlx.mlx_vector_array_new_data(&ins13, ins13.len);
@@ -1702,110 +1722,228 @@ test "gdn decode fold and verify nocap fold match unfolded recur + normgate + co
         }
     }.f;
 
-    const s = mlx.engine.stream();
-    const scope = mlx.engine.enter(s);
-    defer scope.end();
-    const q_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.25);
-    defer _ = mlx.mlx_array_free(q_scale);
-    const k_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.5);
-    defer _ = mlx.mlx_array_free(k_scale);
-    const eps = try mlx.newFloat(1e-6);
-    defer _ = mlx.mlx_array_free(eps);
+    const streams = [_]mlx.mlx_stream{ mlx.engine.stream(), mlx.gpuStream() };
+    const dt_arms = [_][2]mlx.mlx_dtype{
+        .{ .bfloat16, .float32 }, // live --qwen-gdn 16 (bf16 state, f32 decay gate)
+        .{ .bfloat16, .bfloat16 },
+        .{ .float32, .float32 },
+    };
+    for (streams) |s| {
+        const scope = mlx.engine.enter(s);
+        defer scope.end();
+        const q_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.25);
+        defer _ = mlx.mlx_array_free(q_scale);
+        const k_scale = try randArr(allocator, rnd, s, &.{}, .bfloat16, 0.1, 0.5);
+        defer _ = mlx.mlx_array_free(k_scale);
+        const eps = try mlx.newFloat(1e-6);
+        defer _ = mlx.mlx_array_free(eps);
 
-    for ([_]c_int{ 512, 256 }) |nt| {
-        fold_nocap_nt_override = nt;
-        defer fold_nocap_nt_override = null;
-        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |st_dt| {
-            for ([_]bool{ false, true }) |swish| {
-                const conv_state = try randArr(allocator, rnd, s, &.{ 1, 3, c }, .bfloat16, 1.5, 0.0);
-                defer _ = mlx.mlx_array_free(conv_state);
-                const ssm_state = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, st_dt, 0.5, 0.0);
-                defer _ = mlx.mlx_array_free(ssm_state);
-                const conv_w = try randArr(allocator, rnd, s, &.{ c, 4, 1 }, .bfloat16, 0.5, 0.0);
-                defer _ = mlx.mlx_array_free(conv_w);
-                const a_log = try randArr(allocator, rnd, s, &.{g.hv}, .float32, 1.0, -1.0);
-                defer _ = mlx.mlx_array_free(a_log);
-                const dt_bias = try randArr(allocator, rnd, s, &.{g.hv}, .bfloat16, 0.5, 0.0);
-                defer _ = mlx.mlx_array_free(dt_bias);
-                const norm_w = try randArr(allocator, rnd, s, &.{g.dv}, .bfloat16, 0.5, 1.0);
-                defer _ = mlx.mlx_array_free(norm_w);
+        const nts: []const c_int = if (mlx.engine.isStream(s)) &.{ 512, 256 } else &.{512};
+        for (nts) |nt| {
+            fold_nocap_nt_override = nt;
+            defer fold_nocap_nt_override = null;
+            for (dt_arms) |dts| {
+                const st_dt = dts[0];
+                const gate_dt = dts[1];
+                for ([_]bool{ false, true }) |swish| {
+                    const conv_state = try randArr(allocator, rnd, s, &.{ 1, 3, c }, .bfloat16, 1.5, 0.0);
+                    defer _ = mlx.mlx_array_free(conv_state);
+                    const ssm_state = try randArr(allocator, rnd, s, &.{ 1, g.hv, g.dv, g.dk }, st_dt, 0.5, 0.0);
+                    defer _ = mlx.mlx_array_free(ssm_state);
+                    const conv_w = try randArr(allocator, rnd, s, &.{ c, 4, 1 }, .bfloat16, 0.5, 0.0);
+                    defer _ = mlx.mlx_array_free(conv_w);
+                    const a_log = try randArr(allocator, rnd, s, &.{g.hv}, .float32, 1.0, -1.0);
+                    defer _ = mlx.mlx_array_free(a_log);
+                    const dt_bias = try randArr(allocator, rnd, s, &.{g.hv}, .bfloat16, 0.5, 0.0);
+                    defer _ = mlx.mlx_array_free(dt_bias);
+                    const norm_w = try randArr(allocator, rnd, s, &.{g.dv}, .bfloat16, 0.5, 1.0);
+                    defer _ = mlx.mlx_array_free(norm_w);
 
-                // S=1 decode fold vs step + gdnNormGateFused
-                {
-                    const qkv = try randArr(allocator, rnd, s, &.{ 1, 1, c }, .bfloat16, 1.5, 0.0);
-                    defer _ = mlx.mlx_array_free(qkv);
-                    const a_in = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
-                    defer _ = mlx.mlx_array_free(a_in);
-                    const b_in = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
-                    defer _ = mlx.mlx_array_free(b_in);
-                    const z = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
-                    defer _ = mlx.mlx_array_free(z);
-                    const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = st_dt };
+                    // S=1 decode fold vs step + gdnNormGateFused
+                    {
+                        const qkv = try randArr(allocator, rnd, s, &.{ 1, 1, c }, .bfloat16, 1.5, 0.0);
+                        defer _ = mlx.mlx_array_free(qkv);
+                        const a_in = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
+                        defer _ = mlx.mlx_array_free(a_in);
+                        const b_in = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv }, .bfloat16, 1.0, 0.0);
+                        defer _ = mlx.mlx_array_free(b_in);
+                        const z = try randArr(allocator, rnd, s, &.{ 1, 1, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
+                        defer _ = mlx.mlx_array_free(z);
+                        const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = gate_dt };
 
-                    var ref = (try step(g, 1, in, false, s)) orelse return error.GdnStepDeclined;
-                    defer ref.deinit();
-                    const ref_gated = (try qgdn.gdnNormGateFused(s, ref.y, z, 0, g.hv * g.dv, norm_w, eps, swish, g.hv, g.dv, 1, 1)) orelse return error.GdnNormGateDeclined;
-                    defer _ = mlx.mlx_array_free(ref_gated);
-                    var got = (try stepFoldDecode(g, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldDecodeDeclined;
-                    defer got.deinit();
+                        var ref = (try step(g, 1, in, false, s)) orelse return error.GdnStepDeclined;
+                        defer ref.deinit();
+                        const ref_gated = (try qgdn.gdnNormGateFused(s, ref.y, z, 0, g.hv * g.dv, norm_w, eps, swish, g.hv, g.dv, 1, 1)) orelse return error.GdnNormGateDeclined;
+                        defer _ = mlx.mlx_array_free(ref_gated);
+                        var got = (try stepFoldDecode(g, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldDecodeDeclined;
+                        defer got.deinit();
 
-                    try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
-                    try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
-                    try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
-                }
+                        try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
+                        try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
+                        try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
+                    }
 
-                // S=2,3,4,9 verify nocap fold vs step(nocap) + gdnNormGateFused + concat2 + replayState
-                for ([_]c_int{ 2, 3, 4, 9 }) |t_len| {
-                    const qkv = try randArr(allocator, rnd, s, &.{ 1, t_len, c }, .bfloat16, 1.5, 0.0);
-                    defer _ = mlx.mlx_array_free(qkv);
-                    const a_in = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
-                    defer _ = mlx.mlx_array_free(a_in);
-                    const b_in = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
-                    defer _ = mlx.mlx_array_free(b_in);
-                    const z = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
-                    defer _ = mlx.mlx_array_free(z);
-                    const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = st_dt };
+                    // S=2,3,4,9 verify nocap fold vs step(nocap) + gdnNormGateFused + concat2 + replayState
+                    for ([_]c_int{ 2, 3, 4, 9 }) |t_len| {
+                        const qkv = try randArr(allocator, rnd, s, &.{ 1, t_len, c }, .bfloat16, 1.5, 0.0);
+                        defer _ = mlx.mlx_array_free(qkv);
+                        const a_in = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
+                        defer _ = mlx.mlx_array_free(a_in);
+                        const b_in = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv }, .bfloat16, 1.0, 0.0);
+                        defer _ = mlx.mlx_array_free(b_in);
+                        const z = try randArr(allocator, rnd, s, &.{ 1, t_len, g.hv * g.dv }, .bfloat16, 2.0, 0.0);
+                        defer _ = mlx.mlx_array_free(z);
+                        const in = Inputs{ .qkv = qkv, .a = a_in, .b = b_in, .conv_state = conv_state, .ssm_state = ssm_state, .conv_w = conv_w, .A_log = a_log, .dt_bias = dt_bias, .q_scale = q_scale, .k_scale = k_scale, .gate_dtype = gate_dt };
 
-                    var ref = (try step(g, t_len, in, false, s)) orelse return error.GdnStepDeclined;
-                    defer ref.deinit();
-                    const ref_gated = (try qgdn.gdnNormGateFused(s, ref.y, z, 0, g.hv * g.dv, norm_w, eps, swish, g.hv, g.dv, 1, t_len)) orelse return error.GdnNormGateDeclined;
-                    defer _ = mlx.mlx_array_free(ref_gated);
-                    var ref_cin = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(ref_cin);
-                    const parts = [_]mlx.mlx_array{ conv_state, qkv };
-                    const pvec = mlx.mlx_vector_array_new_data(&parts, 2);
-                    defer _ = mlx.mlx_vector_array_free(pvec);
-                    try mlx.check(mlx.mlx_concatenate_axis(&ref_cin, pvec, 1, s));
+                        var ref = (try step(g, t_len, in, false, s)) orelse return error.GdnStepDeclined;
+                        defer ref.deinit();
+                        const ref_gated = (try qgdn.gdnNormGateFused(s, ref.y, z, 0, g.hv * g.dv, norm_w, eps, swish, g.hv, g.dv, 1, t_len)) orelse return error.GdnNormGateDeclined;
+                        defer _ = mlx.mlx_array_free(ref_gated);
+                        var ref_cin = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(ref_cin);
+                        const parts = [_]mlx.mlx_array{ conv_state, qkv };
+                        const pvec = mlx.mlx_vector_array_new_data(&parts, 2);
+                        defer _ = mlx.mlx_vector_array_free(pvec);
+                        try mlx.check(mlx.mlx_concatenate_axis(&ref_cin, pvec, 1, s));
 
-                    var got = (try stepFoldNocap(g, t_len, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldNocapDeclined;
-                    defer got.deinit();
+                        var got = (try stepFoldNocap(g, t_len, in, z, norm_w, eps, swish, s)) orelse return error.GdnFoldNocapDeclined;
+                        defer got.deinit();
 
-                    try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
-                    try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
-                    try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
-                    try testing.expect(try qsaArraysAllEqual(ref_cin, got.conv_input, s));
+                        try testing.expect(try qsaArraysAllEqual(ref_gated, got.gated, s));
+                        try testing.expect(try qsaArraysAllEqual(ref.conv_state, got.conv_state, s));
+                        try testing.expect(try qsaArraysAllEqual(ref.ssm_state, got.ssm_state, s));
+                        try testing.expect(try qsaArraysAllEqual(ref_cin, got.conv_input, s));
 
-                    // Partial-accept rollback via replayState matches cap-step state_seq[1] bit-for-bit.
-                    if (t_len >= 3 and nt == 512 and !swish) {
-                        var cap_ref = (try step(g, t_len, in, true, s)) orelse return error.GdnStepDeclined;
-                        defer cap_ref.deinit();
-                        var pre_copy = mlx.mlx_array_new();
-                        try mlx.check(mlx.mlx_array_set(&pre_copy, ssm_state));
-                        var rep: Replay = .{};
-                        defer rep.deinit();
-                        try rep.hold(pre_copy, g, in);
-                        const replayed = try replayState(rep, got.conv_input, 2, s);
-                        defer _ = mlx.mlx_array_free(replayed);
-                        var want_s2 = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(want_s2);
-                        try mlx.check(mlx.mlx_slice(&want_s2, cap_ref.state_seq, &.{ 1, 0, 0, 0, 0 }, 5, &.{ 2, 1, g.hv, g.dv, g.dk }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
-                        var want_s2_4d = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(want_s2_4d);
-                        try mlx.check(mlx.mlx_reshape(&want_s2_4d, want_s2, &.{ 1, g.hv, g.dv, g.dk }, 4, s));
-                        try testing.expect(try qsaArraysAllEqual(want_s2_4d, replayed, s));
+                        // Partial-accept rollback via replayState matches cap-step state_seq[1] bit-for-bit.
+                        if (t_len >= 3 and nt == 512 and !swish) {
+                            var cap_ref = (try step(g, t_len, in, true, s)) orelse return error.GdnStepDeclined;
+                            defer cap_ref.deinit();
+                            var pre_copy = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(pre_copy);
+                            try mlx.check(mlx.mlx_array_set(&pre_copy, ssm_state));
+                            var rep: Replay = .{};
+                            defer rep.deinit();
+                            try rep.hold(pre_copy, g, in);
+                            pre_copy = .{ .ctx = null };
+                            const replayed = try replayState(rep, got.conv_input, 2, s);
+                            defer _ = mlx.mlx_array_free(replayed);
+                            var want_s2 = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(want_s2);
+                            try mlx.check(mlx.mlx_slice(&want_s2, cap_ref.state_seq, &.{ 1, 0, 0, 0, 0 }, 5, &.{ 2, 1, g.hv, g.dv, g.dk }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+                            var want_s2_4d = mlx.mlx_array_new();
+                            defer _ = mlx.mlx_array_free(want_s2_4d);
+                            try mlx.check(mlx.mlx_reshape(&want_s2_4d, want_s2, &.{ 1, g.hv, g.dv, g.dk }, 4, s));
+                            try testing.expect(try qsaArraysAllEqual(want_s2_4d, replayed, s));
+                        }
                     }
                 }
             }
         }
     }
+}
+
+test "gdn recur: stepFoldDecode + stepFoldNocap before the seal compiles zero late pipelines on 0-accepted replayState(rows=1)" {
+    try mlx.requireGpu();
+    const was = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was);
+    const s = mlx.engine.stream();
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
+
+    // Unique geometry (hk=1, hv=3) and bf16 A_log so 1-row sushi_gdn_decode_recur is compiled
+    // solely by makeReplayAhead during warm, never pre-cached by another test.
+    const g: Geometry = .{ .hk = 1, .hv = 3, .dk = 128, .dv = 128 };
+    const c: c_int = 2 * g.hk * g.dk + g.hv * g.dv;
+    const t: c_int = 4;
+    const zeros = struct {
+        fn f(shape: []const c_int, dt: mlx.mlx_dtype, st: mlx.mlx_stream) !mlx.mlx_array {
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_zeros(&out, shape.ptr, shape.len, dt, st));
+            return out;
+        }
+    }.f;
+
+    const qkv = try zeros(&.{ 1, t, c }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(qkv);
+    const a_in = try zeros(&.{ 1, t, g.hv }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(a_in);
+    const b_in = try zeros(&.{ 1, t, g.hv }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(b_in);
+    const z_in = try zeros(&.{ 1, t, g.hv * g.dv }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(z_in);
+    const conv_state = try zeros(&.{ 1, 3, c }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(conv_state);
+    const ssm_state = try zeros(&.{ 1, g.hv, g.dv, g.dk }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(ssm_state);
+    const conv_w = try zeros(&.{ c, 4, 1 }, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const a_log = try zeros(&.{g.hv}, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(a_log);
+    const dt_bias = try zeros(&.{g.hv}, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try zeros(&.{g.dv}, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const q_scale = try zeros(&.{}, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(q_scale);
+    const k_scale = try zeros(&.{}, .bfloat16, s);
+    defer _ = mlx.mlx_array_free(k_scale);
+    const eps = try mlx.newFloat(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+
+    const in_full = Inputs{
+        .qkv = qkv,
+        .a = a_in,
+        .b = b_in,
+        .conv_state = conv_state,
+        .ssm_state = ssm_state,
+        .conv_w = conv_w,
+        .A_log = a_log,
+        .dt_bias = dt_bias,
+        .q_scale = q_scale,
+        .k_scale = k_scale,
+        .gate_dtype = .float32,
+    };
+
+    // Warm S=1 via stepFoldDecode (does not run 1-row sushi_gdn_decode_recur)
+    // and S=4 via stepFoldNocap (must warm 1..4 replay pipelines via makeReplayAhead).
+    {
+        const q1 = try rowsOf(qkv, 0, 1, s);
+        defer _ = mlx.mlx_array_free(q1);
+        const a1 = try rowsOf(a_in, 0, 1, s);
+        defer _ = mlx.mlx_array_free(a1);
+        const b1 = try rowsOf(b_in, 0, 1, s);
+        defer _ = mlx.mlx_array_free(b1);
+        const z1 = try rowsOf(z_in, 0, 1, s);
+        defer _ = mlx.mlx_array_free(z1);
+        var in1 = in_full;
+        in1.qkv = q1;
+        in1.a = a1;
+        in1.b = b1;
+        var f1 = (try stepFoldDecode(g, in1, z1, norm_w, eps, false, s)) orelse return error.GdnFoldDecodeDeclined;
+        f1.deinit();
+    }
+    var fnocap = (try stepFoldNocap(g, t, in_full, z_in, norm_w, eps, false, s)) orelse return error.GdnFoldNocapDeclined;
+    defer fnocap.deinit();
+
+    var pre_copy = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(pre_copy);
+    try mlx.check(mlx.mlx_array_set(&pre_copy, ssm_state));
+    var rep: Replay = .{};
+    defer rep.deinit();
+    try rep.hold(pre_copy, g, in_full);
+    pre_copy = .{ .ctx = null };
+
+    mlx.engine.seal(true);
+    defer mlx.engine.seal(false);
+    const late = mlx.engine.latePipelines();
+
+    // 0-accepted MTP rollback calls replayState(acc + 1 = 1), plus 1-accepted (rows = 2).
+    for ([_]c_int{ 1, 2 }) |rows| {
+        const st_out = try replayState(rep, fnocap.conv_input, rows, s);
+        defer _ = mlx.mlx_array_free(st_out);
+        try mlx.check(mlx.mlx_array_eval(st_out));
+    }
+    try testing.expectEqual(late, mlx.engine.latePipelines());
 }
