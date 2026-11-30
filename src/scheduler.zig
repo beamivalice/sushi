@@ -470,6 +470,10 @@ pub const Slot = struct {
     /// under `queue_mu`. `complete` waits it out: the handler owns sampling state
     /// the pass reads (`think_bound`, `constraint`) and frees it once `complete` returns.
     in_pass: std.atomic.Value(u32) = .init(0),
+    /// Set when a hosted narrow tick inside another model's fill wait finishes this slot; `joinsTick()` stops
+    /// admitting it to further hosted ticks and `cullDecodingWith` completes `finishSlot` in the top-level loop.
+    deferred_finish_reason: ?[]const u8 = null,
+    deferred_finish_error: ?[]const u8 = null,
     /// Reasoning-protocol payload boundary, published by the inference thread
     /// BEFORE the token that carries it is pushed (single-writer atomics, so
     /// the conn thread reading token i already sees its span). `token_index`
@@ -764,9 +768,10 @@ pub const Slot = struct {
         return if (self.legacy_gen) |*g| g.stop_token else null;
     }
 
-    /// The tick loop still drives this slot: not cancelled, finished or errored.
+    /// The tick loop still drives this slot: not cancelled, finished, deferred-finish, or errored.
     pub fn joinsTick(self: *const Slot) bool {
-        return sched_policy.joinsTick(self.cancelled.load(.acquire), self.finished, self.error_code != null);
+        return self.deferred_finish_reason == null and
+            sched_policy.joinsTick(self.cancelled.load(.acquire), self.finished, self.error_code != null);
     }
 
     /// Inference thread: signal normal completion. Safe to call multiple
@@ -1314,6 +1319,12 @@ pub const Scheduler = struct {
     /// Moves whenever the loop ran something that is no request's own decode (`ranOther`): a decode clock that spans
     /// a move has no sample (`sched_policy.EpochClock`). Inference thread only.
     work_epoch: u64 = 0,
+    /// True while running a hosted narrow decode tick inside another model's fill wait. Suppresses top-level
+    /// finalization side effects (`finishSlot` defers commit/release/flush/cache-clear to `cullDecodingWith`).
+    in_hosted_tick: bool = false,
+    /// Lifetime counters for hosted narrow decode ticks executed during fill waits (inference thread).
+    hosted_ticks_total: u64 = 0,
+    hosted_ns_total: u64 = 0,
 
     /// Guards `cached_sessions`.
     digest_mu: std.Io.Mutex = .init,
@@ -3291,12 +3302,13 @@ pub fn loopUnit(sch: *Scheduler, loop: *LoopState) bool {
         return true;
     }
     var sw = io_util.Stopwatch.init(sch.io);
-    const outcome = prefillUnitSettled(sch, slot);
+    var hosted_ns: u64 = 0;
+    const outcome = prefillUnitSettledWith(sch, slot, &loop.model_share, &hosted_ns);
     ranOther(sch);
     // Preserve remaining owed decode ticks and GPU-tail attribution when a different prefill exited on cancellation.
     if (outcome != .cancelled) {
         // With the interleave off the streams tick once when a prefill has ended, never inside one.
-        if (prefillInterleaveEnabled()) loop.share.prefillRan(sw.read()) else if (outcome == .done) loop.share.prefillRan(0);
+        if (prefillInterleaveEnabled()) loop.share.prefillRan(sw.read() -| hosted_ns) else if (outcome == .done) loop.share.prefillRan(0);
     }
     switch (outcome) {
         .more => loop.paid_for = slot,
@@ -3354,7 +3366,16 @@ const PrefillOutcome = enum { more, done, cancelled };
 
 /// One unit of `slot`'s prefill and what its end means for the slot.
 fn prefillUnitSettled(sch: *Scheduler, slot: *Slot) PrefillOutcome {
-    const step = prefillUnit(sch, slot) catch |err| {
+    return prefillUnitSettledWith(sch, slot, null, null);
+}
+
+fn prefillUnitSettledWith(
+    sch: *Scheduler,
+    slot: *Slot,
+    model_share: ?*sched_policy.ModelDecodeShare,
+    hosted_ns_out: ?*u64,
+) PrefillOutcome {
+    const step = prefillUnitWithHosted(sch, slot, model_share, hosted_ns_out) catch |err| {
         if (err == error.Cancelled) {
             log.info("[scheduler] prefill aborted: client disconnected req={d}\n", .{slot.request_id});
             const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
@@ -3658,6 +3679,24 @@ pub fn cullDecodingWith(sch: *Scheduler, commit: *const fn (*Scheduler, *Slot) v
     for (dropped.items) |s| {
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
         defer turn.end();
+        if (s.deferred_finish_reason) |reason| {
+            s.deferred_finish_reason = null;
+            const deferred_err = s.deferred_finish_error;
+            s.deferred_finish_error = null;
+            if (deferred_err) |name| {
+                s.markError(name);
+                releaseNativeState(s);
+            } else if (s.cancelled.load(.acquire)) {
+                if (commitsAtCull(s)) {
+                    commit(sch, s);
+                    s.committed_at_cull = true;
+                }
+                releaseNativeState(s);
+            } else {
+                slot_outcome.finishSlot(sch, s, reason);
+            }
+            continue;
+        }
         if (commitsAtCull(s)) {
             commit(sch, s);
             s.committed_at_cull = true;
@@ -3724,6 +3763,10 @@ pub fn drainSlots(sch: *Scheduler, slots: []const *Slot) void {
 pub fn cleanupSlot(sch: *Scheduler, s: *Slot) void {
     const turn = arch_handle.turnFor(s.model.handle, s.model.config);
     defer turn.end();
+    // If a hosted tick deferred this slot's finish and the connection cancelled before `cullDecodingWith` ran,
+    // clear the deferred markers so the normal cancel commit/release path handles it cleanly.
+    s.deferred_finish_reason = null;
+    s.deferred_finish_error = null;
     // Decode-phase cancel: `complete()` pulled this slot straight
     // into the cleanup queue, so it never went through finishSlot
     // and its committed KV (prompt + every emitted token) would die
@@ -4574,16 +4617,192 @@ fn prefillUnitsLeft(slot: *const Slot) u32 {
     return @intCast(@min(@max(chunks, 1) + before, std.math.maxInt(u32)));
 }
 
+/// Whether `model` uses non-resident expert streaming and can wait on SSD expert fills.
+fn isStreamedModel(model: *const LoadedModel) bool {
+    const h = model.handle orelse return false;
+    const eng = arch_handle.trunk(h).expert_stream orelse return false;
+    return !eng.allResident();
+}
+
+/// Whether `s` can safely run inside a hosted narrow decode tick while `host_model` is suspended in a fill wait:
+/// strictly another model, resident (never blocking on SSD), no vision splice, and strictly narrow.
+pub fn isHostedSlotEligible(s: *const Slot, host_model: usize) bool {
+    if (!s.joinsTick()) return false;
+    if (@intFromPtr(s.model) == host_model) return false;
+    const h = s.model.handle orelse return false;
+    if (s.ctx.vision_embeddings != null) return false;
+    if (arch_handle.trunk(h).expert_stream) |eng| {
+        if (!eng.allResident()) return false;
+    }
+    return sched.allowsHostedNarrow(s);
+}
+
+/// Fast check under `queue_mu`: whether any other resident model has an eligible narrow decoding slot.
+pub fn hasReadyHostedSlot(sch: *Scheduler, host_model: usize) bool {
+    sch.queue_mu.lockUncancelable(sch.io);
+    defer sch.queue_mu.unlock(sch.io);
+    for (sch.decoding.items) |s| {
+        if (isHostedSlotEligible(s, host_model)) return true;
+    }
+    return false;
+}
+
+const FillWaitCtx = struct {
+    sch: *Scheduler,
+    model_share: *sched_policy.ModelDecodeShare,
+    hosted_ns: u64 = 0,
+    hosted_ticks: u64 = 0,
+
+    fn hasReady(ctx_: *anyopaque, host_model: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx_));
+        return hasReadyHostedSlot(self.sch, host_model);
+    }
+
+    fn yieldTick(ctx_: *anyopaque, host_model: usize) ?u64 {
+        const self: *@This() = @ptrCast(@alignCast(ctx_));
+        const ns = runHostedNarrowTick(self.sch, self.model_share, host_model) orelse return null;
+        self.hosted_ns +|= ns;
+        self.hosted_ticks += 1;
+        return ns;
+    }
+};
+
+fn armFillWaitFor(ctx: *FillWaitCtx, model: *const LoadedModel) ?expert_stream_mod.FillWaitGuard {
+    if (!isStreamedModel(model)) return null;
+    return expert_stream_mod.armFillWaitHook(.{
+        .ctx = ctx,
+        .host_model = @intFromPtr(model),
+        .has_ready = FillWaitCtx.hasReady,
+        .yield_tick = FillWaitCtx.yieldTick,
+    });
+}
+
+/// Executes ONE strictly narrow decode tick of another resident model while `host_model` is suspended waiting on
+/// an SSD expert fill. Switches and restores the engine turn, bumps `work_epoch`, credits `h_ns` to the hosted
+/// slots and `model_share`, and NEVER runs prefill, wide forwards, load/unload/evict, or cull/commit/releaseParked.
+pub fn runHostedNarrowTick(
+    sch: *Scheduler,
+    model_share: *sched_policy.ModelDecodeShare,
+    host_model: usize,
+) ?u64 {
+    return runHostedNarrowTickWith(sch, model_share, host_model, {}, struct {
+        fn run(_: void, s: *Scheduler, slots: []*Slot) u64 {
+            var decode_sw = io_util.Stopwatch.init(s.io);
+            const target = slots[0].model;
+            const turn = arch_handle.turnFor(target.handle, target.config);
+            defer turn.end();
+            const was_hosted = s.in_hosted_tick;
+            s.in_hosted_tick = true;
+            defer s.in_hosted_tick = was_hosted;
+            const had_err = mlx.errorPending();
+            runHostedSideTick(s, slots, slotOnEngine(slots[0])) catch |err| failTick(slots, err, "[hosted]");
+            mlx.checkLatch() catch |err| failTick(slots, err, "[hosted]");
+            mlx.dropLatchedErrorUnless(had_err);
+            return decode_sw.read();
+        }
+    }.run);
+}
+
+fn runHostedSideTick(sch: *Scheduler, active: []*Slot, own: bool) !void {
+    if (active.len == 0) return;
+    sch.beginTickJoined();
+    defer sch.publishTickJoined();
+    defer publishLiveTokens(sch.metrics, active);
+    defer for (active) |s| if (s.legacy_gen) |*g| {
+        g.epoch_moved = false;
+    };
+    for (active) |s| {
+        if (s.legacy_gen) |*g| g.enterEpoch(sch.work_epoch);
+        if (s.legacy_gen) |*g| g.spec_cost_solo = false;
+    }
+    runSideTick(sch, active, own) catch |e| return mlx.settledError(e);
+}
+
+fn runHostedNarrowTickWith(
+    sch: *Scheduler,
+    model_share: *sched_policy.ModelDecodeShare,
+    host_model: usize,
+    runner_ctx: anytype,
+    comptime run_fn: fn (@TypeOf(runner_ctx), *Scheduler, []*Slot) u64,
+) ?u64 {
+    var picked_buf: [sched_policy.MAX_BATCH_GROUP]*Slot = undefined;
+    var picked_n: usize = 0;
+    var chosen_model: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        var model_ids: [sched_policy.MAX_DECODE_MODELS]usize = undefined;
+        var model_count: usize = 0;
+        for (sch.decoding.items) |s| {
+            if (!isHostedSlotEligible(s, host_model)) continue;
+            const id = @intFromPtr(s.model);
+            const seen = for (model_ids[0..model_count]) |m| {
+                if (m == id) break true;
+            } else false;
+            if (!seen and model_count < model_ids.len) {
+                model_ids[model_count] = id;
+                model_count += 1;
+            }
+        }
+        if (model_count == 0) return null;
+        chosen_model = model_share.pickHosted(model_ids[0..model_count]) orelse return null;
+        for (sch.decoding.items) |s| {
+            if (!isHostedSlotEligible(s, host_model)) continue;
+            if (@intFromPtr(s.model) != chosen_model) continue;
+            if (picked_n == picked_buf.len) break;
+            picked_buf[picked_n] = s;
+            picked_n += 1;
+            _ = s.in_pass.fetchAdd(1, .acq_rel);
+        }
+    }
+    const picked = picked_buf[0..picked_n];
+    if (picked.len == 0) return null;
+    defer for (picked) |s| {
+        _ = s.in_pass.fetchSub(1, .acq_rel);
+    };
+    ranOther(sch);
+    const h_ns = run_fn(runner_ctx, sch, picked);
+    ranOther(sch);
+    model_share.record(chosen_model, h_ns);
+    for (picked) |s| s.decode_ns +|= h_ns;
+    sch.hosted_ticks_total += 1;
+    sch.hosted_ns_total +|= h_ns;
+    return h_ns;
+}
+
 /// One unit of a request's prefill (`SlotPrefill`). No latch outlives it, whatever its exit: a failure is its settled
 /// error, and a latch a step it handled left fails the prefill here, not another request's tick. A unit that fails
 /// leaves the prefill as it was before its first unit.
 pub fn prefillUnit(sch: *Scheduler, slot: *Slot) !PrefillStep {
+    return prefillUnitWithHosted(sch, slot, null, null);
+}
+
+fn prefillUnitWithHosted(
+    sch: *Scheduler,
+    slot: *Slot,
+    model_share_opt: ?*sched_policy.ModelDecodeShare,
+    hosted_ns_out: ?*u64,
+) !PrefillStep {
     const sp = try SlotPrefill.of(sch, slot);
+    var local_share: sched_policy.ModelDecodeShare = .{};
+    var fill_ctx: FillWaitCtx = .{
+        .sch = sch,
+        .model_share = model_share_opt orelse &local_share,
+    };
     var sw = io_util.Stopwatch.init(sch.io);
-    defer sp.ns +|= sw.read();
+    defer {
+        const wall_ns = sw.read();
+        const h_ns = fill_ctx.hosted_ns;
+        sp.ns +|= wall_ns -| h_ns;
+        sp.hosted_ns +|= h_ns;
+        if (fill_ctx.hosted_ticks > 0) sp.interleaved = true;
+        if (hosted_ns_out) |out| out.* = h_ns;
+    }
     const step = blk: {
         const turn = arch_handle.turnFor(slot.model.handle, slot.model.config);
         defer turn.end();
+        const fill_guard = armFillWaitFor(&fill_ctx, slot.model);
+        defer if (fill_guard) |g| g.end();
         const result = prefillPhases(sch, slot, sp);
         // No `errdefer`: the error leaves this block as a value, which runs none.
         if (result) |_| {} else |_| sp.reset(slot);
@@ -4611,10 +4830,12 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     defer active.deinit(sch.allocator);
     while (true) {
         var sw = io_util.Stopwatch.init(sch.io);
-        const step = try prefillUnit(sch, slot);
+        var hosted_ns: u64 = 0;
+        const step = try prefillUnitWithHosted(sch, slot, &model_share, &hosted_ns);
         ranOther(sch);
+        cullDecoding(sch);
         if (step == .done) return;
-        share.prefillRan(sw.read());
+        share.prefillRan(sw.read() -| hosted_ns);
         if (slot.prefill.?.looked_up) continue;
         while (prefillInterleaveEnabled() and share.owed(prefillDecodeShare()) and !slot.cancelled.load(.acquire)) {
             if (!decodeTick(sch, &active, &share, &model_share, &last_decode_model, slot)) break;
@@ -9919,4 +10140,112 @@ test "drainSlots handles more than 16 distinct model configs without OOB or UAF 
     defer sch.allocator = allocator;
     drainSlots(&sch, &drained);
     try testing.expect(failing.has_induced_failure);
+}
+
+test "hosted narrow tick: eligibility, cross-model isolation, deferred finishSlot, and ModelDecodeShare credit" {
+    const allocator = testing.allocator;
+    const ms = std.time.ns_per_ms;
+
+    var sch = Scheduler.initForTest(std.testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    var cfg: ModelConfig = .{ .model_type = "qwen3" };
+    var t_host = testTrunk("qwen3");
+    var t_other = testTrunk("qwen3");
+
+    var host_model: LoadedModel = undefined;
+    host_model.config = &cfg;
+    host_model.handle = arch_handle.fixtureHandle(&t_host);
+    host_model.prefix_cache = null;
+    host_model.vision_encoder = null;
+
+    var other_model: LoadedModel = undefined;
+    other_model.config = &cfg;
+    other_model.handle = arch_handle.fixtureHandle(&t_other);
+    other_model.prefix_cache = null;
+    other_model.vision_encoder = null;
+
+    var host_slot = Slot.initForTest(std.testing.io, allocator, &host_model);
+    host_slot.request_id = 1;
+    host_slot.state = .decoding;
+
+    var other_slot = Slot.initForTest(std.testing.io, allocator, &other_model);
+    other_slot.request_id = 2;
+    other_slot.state = .decoding;
+
+    var vision_slot = Slot.initForTest(std.testing.io, allocator, &other_model);
+    vision_slot.request_id = 3;
+    vision_slot.state = .decoding;
+    vision_slot.ctx.vision_embeddings = .{ .ctx = @ptrFromInt(0x100) };
+
+    const host_id = @intFromPtr(&host_model);
+    const other_id = @intFromPtr(&other_model);
+
+    // 1. Eligibility rules: excludes host_model itself and slots with vision_embeddings.
+    try testing.expect(!isHostedSlotEligible(&host_slot, host_id));
+    try testing.expect(isHostedSlotEligible(&other_slot, host_id));
+    try testing.expect(!isHostedSlotEligible(&vision_slot, host_id));
+
+    try sch.decoding.append(allocator, &host_slot);
+    try testing.expect(!hasReadyHostedSlot(&sch, host_id));
+    try sch.decoding.append(allocator, &vision_slot);
+    try testing.expect(!hasReadyHostedSlot(&sch, host_id));
+    try sch.decoding.append(allocator, &other_slot);
+    try testing.expect(hasReadyHostedSlot(&sch, host_id));
+
+    // 2. Seed ModelDecodeShare with both models; hosted tick must run ONLY other_slot, bump work_epoch,
+    //    credit other_slot.decode_ns and model_share, leave host_slot untouched, and defer finishSlot cleanly.
+    var model_share: sched_policy.ModelDecodeShare = .{};
+    _ = model_share.pick(&.{ host_id, other_id });
+    model_share.record(host_id, 40 * ms);
+    const epoch_before = sch.work_epoch;
+
+    const Ctx = struct {
+        ran_count: usize = 0,
+        saw_only_other: bool = true,
+        host_in_pass_zero: bool = true,
+        other_slot_ptr: *Slot,
+        host_slot_ptr: *Slot,
+    };
+    var rctx: Ctx = .{ .other_slot_ptr = &other_slot, .host_slot_ptr = &host_slot };
+    const runner = struct {
+        fn run(c: *Ctx, s: *Scheduler, batch: []*Slot) u64 {
+            c.ran_count += 1;
+            if (batch.len != 1 or batch[0] != c.other_slot_ptr) c.saw_only_other = false;
+            if (c.host_slot_ptr.in_pass.load(.acquire) != 0) c.host_in_pass_zero = false;
+            // Simulate finishSlot during a hosted tick: must defer instead of touching native state / cache.
+            const was = s.in_hosted_tick;
+            s.in_hosted_tick = true;
+            defer s.in_hosted_tick = was;
+            slot_outcome.finishSlot(s, batch[0], "stop");
+            return 25 * ms;
+        }
+    }.run;
+
+    const got_ns = runHostedNarrowTickWith(&sch, &model_share, host_id, &rctx, runner);
+    try testing.expectEqual(@as(?u64, 25 * ms), got_ns);
+    try testing.expectEqual(@as(usize, 1), rctx.ran_count);
+    try testing.expect(rctx.saw_only_other);
+    try testing.expect(rctx.host_in_pass_zero);
+    try testing.expect(sch.work_epoch > epoch_before);
+    try testing.expectEqual(@as(u64, 0), host_slot.decode_ns);
+    try testing.expectEqual(25 * ms, other_slot.decode_ns);
+    try testing.expectEqual(@as(u64, 1), sch.hosted_ticks_total);
+    try testing.expectEqual(25 * ms, sch.hosted_ns_total);
+    // Deferred finish stopped other_slot from joining further hosted ticks without marking finished yet!
+    try testing.expect(!other_slot.finished);
+    try testing.expectEqualStrings("stop", other_slot.deferred_finish_reason.?);
+    try testing.expect(!other_slot.joinsTick());
+    try testing.expect(!hasReadyHostedSlot(&sch, host_id));
+    // ModelDecodeShare retained host_id and credited other_id with 25ms (host=15ms, other=0ms after rebase).
+    try testing.expectEqual(@as(usize, 2), model_share.len);
+    try testing.expectEqual(@as(u32, 0), other_slot.in_pass.load(.acquire));
+
+    // 3. Top-level cullDecodingWith drains deferred_finish_reason via finishSlot.
+    cullDecodingWith(&sch, struct {
+        fn noop(_: *Scheduler, _: *Slot) void {}
+    }.noop);
+    try testing.expect(other_slot.finished);
+    try testing.expectEqualStrings("stop", other_slot.finish_reason);
+    try testing.expectEqual(@as(?[]const u8, null), other_slot.deferred_finish_reason);
 }

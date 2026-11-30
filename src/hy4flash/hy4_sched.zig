@@ -69,6 +69,20 @@ pub fn batches(config: *const model.ModelConfig) bool {
     return @import("hy4_plan.zig").joinedRows(config) > 1;
 }
 
+pub fn allowsHostedNarrow(slot: *const Slot) bool {
+    const h = slot.model.handle orelse return false;
+    if (!arch_handle.onEngine(h, slot.model.config)) return true;
+    const xfm = arch_handle.trunk(h);
+    const m = xfm.arch_state.hy4flash.model orelse return false;
+    const p = m.plans orelse return true;
+    if (p.host.narrow_arena == null) return false;
+    if (!std.meta.eql(slot.cache.config, p.kv)) return false;
+    if (slot.legacy_gen) |*g| {
+        if (g.drafter_on and p.drafter == null) return false;
+    }
+    return true;
+}
+
 /// A joined tick's draws: each row's logits through its own request's planned one-row sample root (D24), the mix
 /// keyed by the row's own step, greedy and filtered rows alike. All rows are encoded before a single GPU sync.
 /// False where the load plans no samples.

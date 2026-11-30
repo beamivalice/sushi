@@ -669,6 +669,38 @@ pub const ModelDecodeShare = struct {
         return best_model;
     }
 
+    /// Picks one hosted model from `eligible_models` (already excluding the suspended host model) without
+    /// pruning or resetting existing entries in `self`, preserving the suspended host model's wall-time balance.
+    /// Returns null when `eligible_models` is empty.
+    pub fn pickHosted(self: *ModelDecodeShare, eligible_models: []const usize) ?usize {
+        if (eligible_models.len == 0) return null;
+        if (eligible_models.len == 1) {
+            self.last_picked = eligible_models[0];
+            return eligible_models[0];
+        }
+        var start_idx: usize = 0;
+        if (self.last_picked != 0) {
+            for (eligible_models, 0..) |m, i| {
+                if (m == self.last_picked) {
+                    start_idx = (i + 1) % eligible_models.len;
+                    break;
+                }
+            }
+        }
+        var best_model: usize = eligible_models[start_idx];
+        var best_spent: u64 = std.math.maxInt(u64);
+        for (0..eligible_models.len) |offset| {
+            const m = eligible_models[(start_idx + offset) % eligible_models.len];
+            const spent: u64 = if (self.find(m)) |idx| self.entries[idx].spent_ns else 0;
+            if (spent < best_spent) {
+                best_spent = spent;
+                best_model = m;
+            }
+        }
+        self.last_picked = best_model;
+        return best_model;
+    }
+
     /// Charges `tick_ns` of decode wall time to `model` and rebases active entries by `min(spent_ns)`.
     pub fn record(self: *ModelDecodeShare, model: usize, tick_ns: u64) void {
         if (self.find(model)) |idx| {
@@ -1758,4 +1790,40 @@ test "DecodeShare: per-model clean_tick_ns isolates fast and slow co-resident mo
     try testing.expectEqual(@as(u64, 0), share.decodeRanFor(slow, slow_ns));
     try testing.expectEqual(slow_ns, share.spent_ns);
     try testing.expectEqual(100 * ms, share.unit_ns);
+}
+
+test "ModelDecodeShare.pickHosted balances hosted models without pruning or resetting the suspended host model" {
+    const ms = std.time.ns_per_ms;
+    const host: usize = 0x1000;
+    const qwen: usize = 0x2000;
+    const mlx_m: usize = 0x3000;
+
+    var ms_share: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(?usize, null), ms_share.pickHosted(&.{}));
+
+    // Seed balance with host ahead of qwen (e.g. host ran 50ms, qwen 0ms).
+    try testing.expectEqual(@as(?usize, host), ms_share.pick(&.{ host, qwen }));
+    ms_share.record(host, 50 * ms);
+    try testing.expectEqual(@as(usize, 2), ms_share.len);
+
+    // Single eligible hosted model must NOT reset `ms_share` or prune `host`.
+    try testing.expectEqual(@as(?usize, qwen), ms_share.pickHosted(&.{qwen}));
+    try testing.expectEqual(@as(usize, 2), ms_share.len);
+    ms_share.record(qwen, 70 * ms);
+    // Rebased: host has 0ms, qwen now has 20ms -> top-level pick chooses host next!
+    try testing.expectEqual(@as(?usize, host), ms_share.pick(&.{ host, qwen }));
+
+    // Two eligible hosted models beside suspended host: minimum spent_ns wins, tie round-robins, host stays tracked.
+    ms_share.reset();
+    _ = ms_share.pick(&.{ host, qwen, mlx_m });
+    ms_share.record(host, 40 * ms);
+    ms_share.record(qwen, 30 * ms);
+    ms_share.record(mlx_m, 10 * ms);
+    // mlx_m (0ms after rebase) beats qwen (20ms); host (30ms) remains intact.
+    try testing.expectEqual(@as(?usize, mlx_m), ms_share.pickHosted(&.{ qwen, mlx_m }));
+    ms_share.record(mlx_m, 20 * ms);
+    try testing.expectEqual(@as(usize, 3), ms_share.len);
+    // Now qwen (20ms) and mlx_m (20ms) are tied -> rotates past last_picked (mlx_m) to qwen.
+    try testing.expectEqual(@as(?usize, qwen), ms_share.pickHosted(&.{ qwen, mlx_m }));
+    try testing.expect(ms_share.find(host) != null);
 }
