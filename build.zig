@@ -141,8 +141,8 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run sushi");
     run_step.dependOn(&run_cmd.step);
 
-    // Unit tests — each MLX domain gets its own `domain_options` module so `src/tests.zig` only `@import`s
-    // that domain's files, keeping other domain binaries cache-warm across single-domain edits.
+    // Unit tests — each MLX domain compiles its own `src/tests*.zig` root so Zig's AstGen import scan
+    // stays scoped to that domain, keeping all other domain binaries cache-warm across single-domain edits.
     const test_env: MlxTestEnv = .{
         .b = b,
         .target = target,
@@ -153,9 +153,8 @@ pub fn build(b: *std.Build) void {
         .stb_mod = stb_mod,
         .webp_mod = webp_mod,
     };
-    const base_test_bundle = makeMlxTestModule(test_env, "none", false);
-    const exl3_test_mod = base_test_bundle.exl3;
-    const encoder_mod = base_test_bundle.encoder;
+    const exl3_test_mod = makeMlxTestModule(test_env, "src/tests_exl3_host.zig", false, false).exl3;
+    const encoder_mod = makeMlxTestModule(test_env, "src/tests_encoder_host.zig", false, true).encoder.?;
 
     const test_filter = b.option([]const []const u8, "test-filter", "Only run tests whose name contains this substring (repeat for several)");
     const test_model = b.option(TestModel, "model", "Make one model folder's test step (qwen4: test-qwen, mimo2: test-mimo, glm5: test-glm, dsv41: test-deepseek, hy4flash: test-hy4) and every shared step, which `zig build test` all runs (-Dtest-step=<step> runs one alone); or only the exl3 or encoder module's");
@@ -561,8 +560,9 @@ const kernels_affine_all_tests = kernels_affine_f16_tests ++ kernels_affine_bf16
 const test_domains = [_]TestDomain{
     .{
         .name = "cooler",
+        .root = "src/tests_cooler.zig",
         .cut = true,
-        .compile_gib = 6,
+        .compile_gib = 8,
         .files = &.{
             "cooler_contract_test", "cooler_late_test",         "cooler_load_test",       "cooler_manifest_test",
             "cooler_pool_test",     "cooler_prefill_bill_test", "cooler_load_fault_test", "hy4flash/hy4_late_test",
@@ -585,9 +585,10 @@ const test_domains = [_]TestDomain{
     },
     .{
         .name = "cooler-requests",
+        .root = "src/tests_cooler_requests.zig",
         .alias_group = "test-cooler",
         .cut = true,
-        .compile_gib = 6,
+        .compile_gib = 8,
         .files = &.{
             "cooler_requests_test", "cooler_requests_fault_test", "cooler_restore_test",
             "cooler_held_requests_test", "cooler_held_restore_test",
@@ -605,6 +606,7 @@ const test_domains = [_]TestDomain{
     },
     .{
         .name = "deepseek",
+        .root = "src/tests_deepseek.zig",
         .folders = &.{"dsv41"},
         .compile_gib = 8,
         .run_gib = 9,
@@ -614,15 +616,17 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-deepseek-stream", .files = &.{"dsv41/dsv41_stream"}, .run_gib = 3, .weight = 15 },
         },
     },
-    .{ .name = "qwen", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6, .weight = 35 },
-    .{ .name = "glm", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
-    .{ .name = "mimo", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
+    .{ .name = "qwen", .root = "src/tests_qwen.zig", .folders = &.{"qwen4"}, .cut = true, .run_gib = 6, .weight = 35 },
+    .{ .name = "glm", .root = "src/tests_glm.zig", .folders = &.{"glm5"}, .compile_gib = 7, .run_gib = 3, .metallib = false, .weight = 10 },
+    .{ .name = "mimo", .root = "src/tests_mimo.zig", .folders = &.{"mimo2"}, .run_gib = 3, .metallib = false, .weight = 10 },
     // Cold compile peaks at 8.85 GB: 9 GiB leaves 9% over it.
     .{
         .name = "hy4",
+        .root = "src/tests_hy4.zig",
         .folders = &.{"hy4flash"},
         .compile_gib = 9,
         .run_gib = 3,
+        .needs_encoder = true,
         .env = hy4_tf32_off,
         .steps = &.{
             .{ .name = "test-hy4-stq", .files = &.{ "hy4flash/hy4_stq_test", "hy4flash/hy4_layer_major", "hy4flash/hy4_oracle_test" }, .weight = 30 },
@@ -633,6 +637,7 @@ const test_domains = [_]TestDomain{
     },
     .{
         .name = "kernels",
+        .root = "src/tests_kernels.zig",
         .folders = &.{"tensor"},
         .run_gib = 6,
         .files = &.{
@@ -647,26 +652,26 @@ const test_domains = [_]TestDomain{
             .{ .name = "test-kernels-route", .files = &.{"tensor/route"}, .exclude_tests = &kernels_affine_all_tests, .run_gib = 4, .weight = 40 },
         },
     },
-    .{ .name = "generate", .compile_gib = 8, .run_gib = 2, .weight = 10, .files = &.{
+    .{ .name = "generate", .root = "src/tests_generate.zig", .compile_gib = 8, .run_gib = 2, .weight = 10, .files = &.{
         "arm_trial",     "degenerate",   "dflash",             "dflash_round",   "drafter_round", "forward_diag", "generate",       "hc_prefill",   "kv_cache",
         "kv_quant",      "mtp",                "mtp_plan",     "mtp_policy",     "mtp_round",    "mtp_tick",
         "prefill_plan",  "restore_dump", "row_store",          "sampler",      "scheduler",      "slot_admission", "slot_outcome",
         "ssm_cache",     "trunk_helpers_test", "trunk_stq", "trunk_test",
     } },
-    // `tests` is the MLX root: its own test only names the files the binaries reach.
-    .{ .name = "load", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .weight = 25, .files = &.{
+    // `tests` is the `load` domain's root: its own test only names the files `test-load` reaches.
+    .{ .name = "load", .root = "src/tests.zig", .folders = &.{"arch"}, .compile_gib = 8, .run_gib = 7, .weight = 25, .files = &.{
         "arch_host_stub", "bills_live_test", "cooler_side", "cooler_warm", "engram", "exl3_flat_layout_test", "expert_io",     "expert_store", "expert_stream",
         "hidden_capture", "imatrix",         "kld",                   "layer_weights", "model_test",   "model_discovery",
         "model_load",     "model_registry",  "owned_weights",         "pack_index",    "tests",        "transient_peak",
         "vision_common",  "repack_stamp_test",
     } },
-    .{ .name = "server", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .files = &.{
+    .{ .name = "server", .root = "src/tests_server.zig", .compile_gib = 10, .run_gib = 5, .weight = 20, .needs_version = true, .needs_encoder = true, .files = &.{
         "anthropic",     "bench",          "byte_budget", "cli",           "completions", "downloads",      "generation_stream",
         "http_conn",     "http_head",      "launch",      "main",          "metrics",     "model_settings", "models_api",
         "request_media", "request_policy", "responses",   "responses_api", "server",      "server_test",    "settings_api",
         "sleep_inhibit", "status",         "version",     "vision_queue",
     } },
-    .{ .name = "prefix-cache", .run_gib = 2, .weight = 10, .files = &.{
+    .{ .name = "prefix-cache", .root = "src/tests_prefix_cache.zig", .run_gib = 2, .weight = 10, .files = &.{
         "disk_placement",          "dsv41/dsv41_prefix_cache_test", "glm5/glm5_prefix_cache_test", "kv_disk_fs",
         "kv_disk_index_test",      "kv_disk_persist_test",          "kv_disk_restore_test",        "live_points",
         "prefix_cache",            "prefix_cache_admin",            "prefix_cache_commit_test",    "prefix_cache_evict_test",
@@ -720,6 +725,8 @@ const hy4_tf32_off: [2][]const u8 = .{ "MLX_ENABLE_TF32", "0" };
 
 const TestDomain = struct {
     name: []const u8,
+    /// Dedicated test root file (`src/tests*.zig`) so Zig's AstGen import scan only visits this domain's files.
+    root: []const u8,
     /// Optional umbrella `-Dtest-step` alias shared across split domain binaries (e.g. `test-cooler` covering both `test-cooler` and `test-cooler-requests`).
     alias_group: ?[]const u8 = null,
     folders: []const []const u8 = &.{},
@@ -731,6 +738,8 @@ const TestDomain = struct {
     metallib: bool = true,
     /// True only when tests in this domain read `version.current` (`version_options`).
     needs_version: bool = false,
+    /// True only when tests in this domain import `sushi_encoder` (`server` via `main.zig`, `hy4` via `hy4_vision_test.zig`).
+    needs_encoder: bool = false,
     /// What every step of the domain runs under, where the step names none of its own.
     env: ?[2][]const u8 = null,
     /// Approximate wall-time weight (seconds) for longest-pole-first scheduling when `.steps` is empty.
@@ -889,8 +898,10 @@ fn scanTestFiles(b: *std.Build, model: ?TestModel) []TestFile {
             if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
             const stem = entry.name[0 .. entry.name.len - ".zig".len];
             if (std.mem.startsWith(u8, stem, "ubench_")) continue;
-            // sushibar's own binary, `test-sushibar`, runs its tests; tests_host roots the host tier.
-            if (folder.len == 0 and (std.mem.eql(u8, stem, "sushibar_main") or std.mem.eql(u8, stem, "tests_host"))) continue;
+            // sushibar's own binary, `test-sushibar`, runs its tests; `tests_*.zig` root the host tier and per-domain binaries;
+            // `arch/slice_check.zig` roots `zig build arch-slice` against its own `arch_slice` module.
+            if (folder.len == 0 and (std.mem.eql(u8, stem, "sushibar_main") or std.mem.startsWith(u8, stem, "tests_"))) continue;
+            if (std.mem.eql(u8, folder, "arch") and std.mem.eql(u8, stem, "slice_check")) continue;
             const path = if (folder.len == 0) b.dupe(stem) else b.fmt("{s}/{s}", .{ folder, stem });
             b.dependOnFileContents(b.path(b.fmt("{s}/{s}", .{ dir_path, entry.name })));
             const source = src.readFileAlloc(io, entry.name, b.allocator, .limited(16 << 20)) catch |e| std.debug.panic("{s}: {t}", .{ entry.name, e });
@@ -991,24 +1002,22 @@ const MlxTestEnv = struct {
 const MlxTestBundle = struct {
     root: *std.Build.Module,
     exl3: *std.Build.Module,
-    encoder: *std.Build.Module,
+    encoder: ?*std.Build.Module,
 };
 
-/// Creates a per-domain `src/tests.zig` module graph carrying a 1-field `domain_options` module so
-/// `src/tests.zig` only `@import`s that domain's test files. Only domains with `needs_version` receive
-/// `version_options`, keeping all other binaries cache-warm when `.version` bumps in `build.zig.zon`.
-fn makeMlxTestModule(env: MlxTestEnv, domain_name: []const u8, needs_version: bool) MlxTestBundle {
+/// Creates a per-domain test module graph rooted at `root_path` (`src/tests*.zig`) so Zig's AstGen
+/// import scanner only traverses that domain's files. Only domains with `needs_version` receive
+/// `version_options` (keeping other binaries cache-warm on `.version` bumps), and only domains with
+/// `needs_encoder` attach `sushi_encoder`.
+fn makeMlxTestModule(env: MlxTestEnv, root_path: []const u8, needs_version: bool, needs_encoder: bool) MlxTestBundle {
     const b = env.b;
-    const domain_options = b.addOptions();
-    domain_options.addOption([]const u8, "domain", domain_name);
     const m = b.createModule(.{
-        .root_source_file = b.path("src/tests.zig"),
+        .root_source_file = b.path(root_path),
         .target = env.target,
         .optimize = env.optimize,
         .link_libcpp = true,
         .imports = &.{
             .{ .name = "build_options", .module = env.build_options_mod },
-            .{ .name = "domain_options", .module = domain_options.createModule() },
             .{ .name = "stb", .module = env.stb_mod },
             .{ .name = "webp", .module = env.webp_mod },
         },
@@ -1021,8 +1030,11 @@ fn makeMlxTestModule(env: MlxTestEnv, domain_name: []const u8, needs_version: bo
     m.linkSystemLibrary("c++", .{});
     addMlxLib(b, m);
     const exl3 = addExl3Module(b, m, env.target, env.optimize);
-    const encoder = addEncoderModule(b, m, exl3, env.target, env.optimize);
-    m.addImport("sushi_encoder", encoder);
+    const encoder: ?*std.Build.Module = if (needs_encoder) blk: {
+        const enc = addEncoderModule(b, m, exl3, env.target, env.optimize);
+        m.addImport("sushi_encoder", enc);
+        break :blk enc;
+    } else null;
     m.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
     m.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
     m.linkSystemLibrary("webp", .{});
@@ -1169,7 +1181,22 @@ fn addTestDomains(b: *std.Build, test_env: MlxTestEnv, model: ?TestModel, user: 
                 filters.append(b.allocator, if (user) |u| nameFilter(n.full, all_names.items, u) else domainFilter(n.full, others.items)) catch @panic("OOM");
             }
         }
-        const domain_root = makeMlxTestModule(test_env, d.name, d.needs_version).root;
+        // Guard against silent drops if a file is moved in `test_domains` without updating its root file.
+        b.dependOnFileContents(b.path(d.root));
+        const root_source = buildRootHandle(b).readFileAlloc(b.graph.io, d.root, b.allocator, .limited(1 << 20)) catch |e|
+            std.debug.panic("{s}: {t}", .{ d.root, e });
+        for (files) |f| {
+            if (f.host or f.domain != di or !f.in_scope or std.mem.eql(u8, f.path, "tests")) continue;
+            const direct = b.fmt("@import(\"{s}.zig\")", .{f.path});
+            if (std.mem.indexOf(u8, root_source, direct) != null) continue;
+            const folder = testFolder(f.path);
+            if (folder.len > 0) {
+                const via_arch = b.fmt("@import(\"{s}/arch_tests.zig\")", .{folder});
+                if (std.mem.indexOf(u8, root_source, via_arch) != null) continue;
+            }
+            std.debug.panic("{s} does not import src/{s}.zig (assigned to test-{s} in build.zig)", .{ d.root, f.path, d.name });
+        }
+        const domain_root = makeMlxTestModule(test_env, d.root, d.needs_version, d.needs_encoder).root;
         const compile = b.addTest(.{ .name = b.fmt("test-{s}", .{d.name}), .root_module = domain_root, .filters = filters.items, .test_runner = testRunner(b), .max_rss = d.compile_gib * gib });
         out.append(b.allocator, .{ .compile = compile, .domain = d, .steps = steps.items }) catch @panic("OOM");
     }

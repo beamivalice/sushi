@@ -1,0 +1,41 @@
+// Test root for the `generate` domain (`test-generate`).
+// Run with: zig build test -Dtest-step=test-generate
+
+// src/exl3 reaches these through `mlx_host`.
+pub const mlx = @import("mlx.zig");
+pub const log = @import("log.zig");
+pub const io_util = @import("io_util.zig");
+
+comptime {
+    _ = @import("test_rest.zig");
+    _ = @import("test_note.zig");
+}
+
+test {
+    _ = @import("arm_trial.zig");
+    _ = @import("degenerate.zig");
+    _ = @import("dflash.zig");
+    _ = @import("dflash_round.zig");
+    _ = @import("drafter_round.zig");
+    _ = @import("forward_diag.zig");
+    _ = @import("generate.zig");
+    _ = @import("hc_prefill.zig");
+    _ = @import("kv_cache.zig");
+    _ = @import("kv_quant.zig");
+    _ = @import("mtp.zig");
+    _ = @import("mtp_plan.zig");
+    _ = @import("mtp_policy.zig");
+    _ = @import("mtp_round.zig");
+    _ = @import("mtp_tick.zig");
+    _ = @import("prefill_plan.zig");
+    _ = @import("restore_dump.zig");
+    _ = @import("row_store.zig");
+    _ = @import("sampler.zig");
+    _ = @import("scheduler.zig");
+    _ = @import("slot_admission.zig");
+    _ = @import("slot_outcome.zig");
+    _ = @import("ssm_cache.zig");
+    _ = @import("trunk_helpers_test.zig");
+    _ = @import("trunk_stq.zig");
+    _ = @import("trunk_test.zig");
+}
