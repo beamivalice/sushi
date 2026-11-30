@@ -104,6 +104,93 @@ fn checkCloseFixture(env_name: [:0]const u8) !void {
     }
 }
 
+
+/// Calls `visit` with every non-increasing split of up to `total` into `parts` parts of 1 to `most`.
+fn eachSplit(parts: usize, total: usize, most: u32, buf: *[16]u32, at: usize, ctx: anytype) !void {
+    if (at == parts) return ctx.visit(buf[0..parts]);
+    const left = parts - at - 1;
+    var w: u32 = @intCast(@min(@as(usize, most), total -| left));
+    while (w >= 1) : (w -= 1) {
+        buf[at] = w;
+        try eachSplit(parts, total - w, w, buf, at + 1, ctx);
+    }
+}
+
+test "dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits the joined rows, keeps its blocks' rows and drafts, at each depth and at a load of few joined rows (DSV41_STQ_TINY)" {
+    try mlx.requireGpu();
+    const dsv41_plan = @import("dsv41_plan.zig");
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer @import("../test_support.zig").restoreEngine(was_enabled);
+    var ld: contract.Load = undefined;
+    try ld.openLight(dsv41_contract, dir, true);
+    defer _ = ld.close();
+    const m = dsv41_state.modelOf(ld.xfm).?;
+    const p = m.plans orelse return error.SkipZigTest;
+    if (m.dspark == null or p.joined < 3) return error.SkipZigTest;
+    const turn = arch_handle.turnFor(ld.h, &ld.config);
+    defer turn.end();
+
+    const Every = struct {
+        ticks: dsv41_plan.GroupTicks,
+        at: usize = 0,
+        drafting: bool = false,
+        seen: usize = 0,
+
+        fn visit(self: *@This(), parts: []const u32) !void {
+            const make = dsv41_plan.Make{};
+            if (self.drafting) {
+                self.seen += 1;
+                return self.ticks.drafts(parts, self.at, make);
+            }
+            // Non-increasing: the blocks lead. A tick with no block is a plain one.
+            var k: usize = 0;
+            while (k < parts.len and parts[k] >= 2) k += 1;
+            if (k == 0) return;
+            self.seen += 1;
+            try self.ticks.forward(parts, self.at, make);
+            var accepteds: [16]usize = undefined;
+            // Every block keeping up to the same count of drafts, then counts that differ by block.
+            for (0..parts[0] + 2) |pattern| {
+                for (accepteds[0..k], parts[0..k], 0..) |*acc, w, i| acc.* = if (pattern < parts[0]) @min(w - 1, pattern) else (i + pattern) % w;
+                try self.ticks.finish(parts[0..k], accepteds[0..k], self.at, make);
+            }
+        }
+
+        /// Every tick of `joined` rows: two requests up to one short of the rows, each a row or a block; and every
+        /// count of drafting requests, each up to the draft a tick hands it.
+        fn all(self: *@This(), joined: usize) !void {
+            self.ticks.joined = joined;
+            var buf: [16]u32 = undefined;
+            for (self.ticks.depths(true)) |depth| {
+                self.at = depth orelse continue;
+                self.drafting = false;
+                for (2..@min(joined, 17)) |n| try eachSplit(n, joined, @intCast(self.ticks.blockMax()), &buf, 0, self);
+                self.drafting = true;
+                for (1..@min(joined, 17)) |n| try eachSplit(n, joined, @intCast(self.ticks.draftMax(n)), &buf, 0, self);
+            }
+        }
+    };
+    var every: Every = .{ .ticks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = p.joined } };
+    core.dry_makes = true;
+    defer core.dry_makes = false;
+    // The fewest rows a streamed load joins, then the load's own: at each, what `covering` (which `makeGroupPipelines`
+    // runs) made must cover both `widest` and every split in `every.all`.
+    for ([_]usize{ 3, 4, 5, 6, 7, p.joined }) |joined| {
+        if (joined > p.joined) continue;
+        var pass: dsv41_plan.GroupTicks = .{ .m = m, .gpa = testing.allocator, .reach = p.reach, .joined = joined };
+        try pass.covering(dsv41_plan.Make{});
+        const made = core.pipelines;
+        const seen = every.seen;
+        try pass.widest(dsv41_plan.Make{});
+        try every.all(joined);
+        try testing.expect(every.seen > seen);
+        errdefer std.debug.print("dsv41 plans: at {d} joined rows {d} ticks made {d} pipelines the load's pass left\n", .{ joined, every.seen - seen, core.pipelines - made });
+        try testing.expectEqual(made, core.pipelines);
+    }
+}
+
 test "dsv41 close: past the seal, served STQ text requests greedy, sampled, under penalties and in DSpark rounds ask the closed pool nothing and match plans-off tokens (DSV41_STQ_TINY)" {
     if (!@import("sushi_exl3").kernels.gemmNaxOn()) return error.SkipZigTest;
     try checkCloseFixture("DSV41_STQ_TINY");

@@ -301,6 +301,13 @@ const DsparkCompany = struct {
 
 /// DSpark requests over `prompts`, each to its own `max`, decoded in one scheduler as the server ticks them.
 fn dsparkCompany(ld: *Load, dir: []const u8, prompts: []const []const u32, max: []const u32, sampling: SamplingParams) !DsparkCompany {
+    var samplings: [3]SamplingParams = @splat(sampling);
+    var mtp_on: [3]bool = @splat(true);
+    return dsparkCompanyWith(ld, dir, prompts, max, samplings[0..prompts.len], mtp_on[0..prompts.len]);
+}
+
+/// `dsparkCompany` with per-request sampling and drafter flags (e.g. 1 DSpark slot beside 1 plain non-drafting slot).
+fn dsparkCompanyWith(ld: *Load, dir: []const u8, prompts: []const []const u32, max: []const u32, samplings: []const SamplingParams, mtp_on: []const bool) !DsparkCompany {
     const scheduler = Served.scheduler;
     const a = testing.allocator;
     var sv: Served = undefined;
@@ -318,8 +325,8 @@ fn dsparkCompany(ld: *Load, dir: []const u8, prompts: []const []const u32, max: 
         sch.cleanup_queue.clearRetainingCapacity();
     }
     const head = @import("generate.zig").MtpHeadRef.fromModel(arch_handle.trunk(sv.entry.handle.?), true, null);
-    for (prompts, max, 0..) |p, m, i| {
-        const s = try sch.submit(.{ .model = sv.entry, .prompt_ids = p, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = m, .enable_mtp = true, .mtp = head });
+    for (prompts, max, samplings, mtp_on, 0..) |p, m, sampling, drafter_on, i| {
+        const s = try sch.submit(.{ .model = sv.entry, .prompt_ids = p, .sampling = sampling, .eos_token_ids = &.{}, .max_tokens = m, .enable_mtp = drafter_on, .mtp = if (drafter_on) head else null });
         slots[i] = s;
         _ = sch.pending.orderedRemove(0);
         try scheduler.runPrefill(sch, s);
@@ -369,6 +376,80 @@ fn dsparkCompany(ld: *Load, dir: []const u8, prompts: []const []const u32, max: 
     return run;
 }
 
+test "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing in them" {
+    try mlx.requireGpu();
+    const D = ContractOf("dsv41");
+    if (comptime !@hasDecl(D, "prompt")) return error.SkipZigTest;
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const a = testing.allocator;
+    const ids = try D.prompt(a, dir);
+    defer a.free(ids);
+    var ld: Load = undefined;
+    try ld.open(D, dir, true);
+    defer _ = ld.close();
+    if ((arch_sched.rowCap(&ld.config) orelse 1) < 3) return error.SkipZigTest;
+    var bufs: [3][18]u32 = undefined;
+    var prompts: [3][]const u32 = undefined;
+    for (&bufs, &prompts, 0..) |*b, *p, i| {
+        for (b, 0..) |*t, j| t.* = ids[(j * (i + 2) + 3 * i) % ids.len];
+        p.* = b[0 .. 10 + 4 * i];
+    }
+    const max = [3]u32{ 8, 14, 24 };
+    const late = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    const wide = D.groupWideTicks();
+    const planned = D.groupPlanTicks();
+    // 1 DSpark slot beside 1 plain (non-drafting) slot: exercises `n_drafting == 1` in `dsv41DraftBatch` across
+    // ragged remaining-token draft widths (1, 3, 4, full block) with zero post-seal compiles.
+    const mixed_samplings = [2]SamplingParams{ .{ .temperature = 0.0 }, .{ .temperature = 0.0 } };
+    const mixed_mtp = [2]bool{ true, false };
+    for ([_]u32{ 3, 5, 6, 10 }) |dspark_max| {
+        const mixed_max = [2]u32{ dspark_max, 12 };
+        var mixed = try dsparkCompanyWith(&ld, dir, prompts[0..2], &mixed_max, &mixed_samplings, &mixed_mtp);
+        defer mixed.deinit();
+        try testing.expectEqual(@as(usize, 0), mixed.failed);
+    }
+    try testing.expect(D.groupPlanTicks() > planned);
+    for ([_]SamplingParams{ .{ .temperature = 0.0 }, .{ .temperature = 0.8, .top_p = 0.95, .seed = 7 } }) |sampling| {
+        var together = try dsparkCompany(&ld, dir, &prompts, &max, sampling);
+        defer together.deinit();
+        try testing.expectEqual(@as(usize, 0), together.failed);
+        try testing.expect(together.last_alone_rounds > 0);
+    }
+    errdefer std.debug.print("cooler contract: compiled after the warm:\n{s}", .{mlx.engine.late_names.text()});
+    try testing.expectEqual(late, mlx.engine.latePipelines());
+    try testing.expectEqual(wide, D.groupWideTicks());
+    try testing.expect(D.groupPlanTicks() > planned);
+}
+
+test "cooler contract: a light load's leave to compile after the seal ends when the load closes" {
+    try mlx.requireGpu();
+    const D = ContractOf("dsv41");
+    if (comptime !@hasDecl(D, "prompt")) return error.SkipZigTest;
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer test_support.restoreEngine(was_enabled);
+    const dir = std.mem.span(std.c.getenv("DSV41_STQ_TINY") orelse return error.SkipZigTest);
+    const before = mlx.engine.warmSkippedLoads();
+    {
+        var ld: Load = undefined;
+        try ld.openLight(D, dir, true);
+        defer _ = ld.close();
+        try testing.expectEqual(before + 1, mlx.engine.warmSkippedLoads());
+    }
+    try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
+    {
+        // A warmed load takes no leave.
+        var ld: Load = undefined;
+        try ld.open(D, dir, true);
+        defer _ = ld.close();
+        try testing.expectEqual(before, mlx.engine.warmSkippedLoads());
+    }
+}
+
 test "cooler contract: three DeepSeek DSpark requests decoding at once run grouped DSpark rounds, each its solo DSpark text greedy and seeded, and the one left alone drafts again" {
     try mlx.requireGpu();
     const D = ContractOf("dsv41");
@@ -402,9 +483,14 @@ test "cooler contract: three DeepSeek DSpark requests decoding at once run group
             try testing.expectEqual(@as(usize, 0), solo[i].failed);
             try testing.expect(solo[i].last_end_rounds > 0);
         }
+        const wide_before = D.groupWideTicks();
+        const planned_before = D.groupPlanTicks();
         var together = try dsparkCompany(&ld, dir, &prompts, &max, sampling);
         defer together.deinit();
         try testing.expectEqual(@as(usize, 0), together.failed);
+        // The load's plans hold a grouped tick (draft, verify rows, verdicts, finish): none took the wide region.
+        try testing.expectEqual(wide_before, D.groupWideTicks());
+        try testing.expect(D.groupPlanTicks() > planned_before);
         errdefer std.debug.print("dsparkCompany temp={d:.2}: before={any} after={any} alone={d} end={d} lens={d},{d},{d}\n", .{
             sampling.temperature,
             together.rounds_before_joined_tick,

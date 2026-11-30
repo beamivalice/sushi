@@ -90,7 +90,13 @@ pub fn forget(name: []const u8) void {
 
 /// The pipeline of the stock kernel `name`, built once.
 pub fn kernel(name: []const u8) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const made = try kernelMade(name);
+    return if (core.dryOn()) core.dry_pipeline else made;
+}
+
+/// `kernel` for a caller that keeps what it is handed (`kernel.instanceOf`): the pipeline itself, never a dry one.
+pub fn kernelMade(name: []const u8) Error!metal.Pipeline {
     if (pipelines.get(name)) |p| return p;
     if (noting) |n| {
         try n.note(.{ .kind = .stock, .function = name, .key = name });
@@ -117,7 +123,12 @@ pub fn kernel(name: []const u8) Error!metal.Pipeline {
 
 /// The pipeline of the stock kernel `name` specialized by `flags`, built once per `hash`, MLX's name for the pair.
 pub fn kernelFlags(name: []const u8, hash: []const u8, flags: []const metal.Flag) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const made = try kernelFlagsMade(name, hash, flags);
+    return if (core.dryOn()) core.dry_pipeline else made;
+}
+
+fn kernelFlagsMade(name: []const u8, hash: []const u8, flags: []const metal.Flag) Error!metal.Pipeline {
     if (pipelines.get(hash)) |p| return p;
     if (noting) |n| {
         try n.note(.{ .kind = .stock_flags, .function = name, .key = hash, .flags = flags });
@@ -147,7 +158,13 @@ pub fn kernelFlags(name: []const u8, hash: []const u8, flags: []const metal.Flag
 
 /// The pipeline of the stock kernel `name` specialized by boolean and int function constants, built once per `hash`.
 pub fn kernelConstants(name: []const u8, hash: []const u8, flags: []const metal.Flag, ints: []const metal.IntConstant) Error!metal.Pipeline {
-    if (core.dryOn()) return core.dry_pipeline;
+    if (core.dryNoPipeline()) return core.dry_pipeline;
+    const made = try kernelConstantsMade(name, hash, flags, ints);
+    return if (core.dryOn()) core.dry_pipeline else made;
+}
+
+/// `kernelConstants` for a caller that keeps what it is handed: the pipeline itself, never a dry one.
+pub fn kernelConstantsMade(name: []const u8, hash: []const u8, flags: []const metal.Flag, ints: []const metal.IntConstant) Error!metal.Pipeline {
     if (pipelines.get(hash)) |p| return p;
     if (noting) |n| {
         try n.note(.{ .kind = .stock_flags, .function = name, .key = hash, .flags = flags, .ints = ints });

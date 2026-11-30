@@ -458,7 +458,7 @@ pub fn sharedQwen4TestModel(model_dir: []const u8) !*Trunk {
     shared_qwen4_models[shared_qwen4_count] = m;
     shared_qwen4_count += 1;
     const test_rest = @import("../test_rest.zig");
-    test_rest.held = .{ .holds = test_rest.held.holds, .rest = sharedQwen4Rest, .close = sharedQwen4Close };
+    test_rest.held = .{ .holds = test_rest.held.holds, .warm_skipped = test_rest.held.warm_skipped, .rest = sharedQwen4Rest, .close = sharedQwen4Close };
     return &m.xfm;
 }
 

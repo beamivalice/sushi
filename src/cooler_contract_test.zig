@@ -218,7 +218,12 @@ pub fn heldLoad(comptime C: type, dir: []const u8) !*Load {
     held_loads[held_count] = .{ .dir = name, .ld = ld, .config_hash = configHash(&ld.config) };
     held_count += 1;
     const rest = @import("test_rest.zig");
-    rest.held = .{ .holds = rest.held.holds + 1, .rest = heldRest, .close = heldClose };
+    rest.held = .{
+        .holds = rest.held.holds + 1,
+        .warm_skipped = rest.held.warm_skipped + @intFromBool(ld.xfm.warm_skipped),
+        .rest = heldRest,
+        .close = heldClose,
+    };
     var none = std.Io.Writer.fixed(&.{});
     _ = heldRest(&none);
     held_sheet = Sheet.now();
@@ -278,12 +283,14 @@ fn unloadHeldOnLedger() void {
             i += 1;
             continue;
         }
+        const ws = h.ld.xfm.warm_skipped;
         _ = h.ld.close();
         std.heap.smp_allocator.destroy(h.ld);
         std.heap.smp_allocator.free(h.dir);
         std.mem.copyForwards(Held, held_loads[i .. held_count - 1], held_loads[i + 1 .. held_count]);
         held_count -= 1;
         rest.held.holds -= 1;
+        if (ws) rest.held.warm_skipped -= 1;
     }
 }
 
@@ -297,12 +304,14 @@ pub fn unloadHeldDir(dir: []const u8) void {
             i += 1;
             continue;
         }
+        const ws = h.ld.xfm.warm_skipped;
         _ = h.ld.close();
         std.heap.smp_allocator.destroy(h.ld);
         std.heap.smp_allocator.free(h.dir);
         std.mem.copyForwards(Held, held_loads[i .. held_count - 1], held_loads[i + 1 .. held_count]);
         held_count -= 1;
         rest.held.holds -= 1;
+        if (ws) rest.held.warm_skipped -= 1;
     }
     if (held_count == 0) rest.held = .{};
     mlx.engine.close();

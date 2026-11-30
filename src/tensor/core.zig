@@ -1410,6 +1410,15 @@ pub fn dryOn() bool {
     return plan.session.mode == .dry;
 }
 
+/// A dry pass that makes the pipelines its dispatches name, as a real launch would, and still drops every dispatch:
+/// a warm read off recorded plans, with no forward run.
+pub var dry_makes: bool = false;
+
+/// Whether a kernel's pipeline is neither looked up nor made here: a dry recording that is not making its own.
+pub fn dryNoPipeline() bool {
+    return dryOn() and !dry_makes;
+}
+
 /// A dry recording's pipeline: none is looked up or made; a group may hold Metal's most threads.
 pub const dry_pipeline: metal.Pipeline = .{ .raw = null, .max_threads = 1024 };
 /// A dry pass's dispatches go nowhere: each is dropped as it is made.
@@ -2647,8 +2656,108 @@ pub fn madePipeline(name: []const u8, t0: u64, pipeline: metal.Pipeline) void {
     const log = @import("../log.zig");
     if (!sealed) return log.debug("[engine] compiled {s}\n", .{name});
     pipelines_late += 1;
-    if (comptime builtin.is_test) late_names.add(name);
+    if (comptime builtin.is_test) noteLate(name);
     log.warn("[engine] compiled inside a request ({d} ms, {s}): {s}\n", .{ ns / std.time.ns_per_ms, late_where, name });
+}
+
+/// Tests: a pipeline made after the seal fails the test that made it, by name (`route.leftByTest`), unless the test
+/// said it means to make one (`allowLate`, with why) or a live load skipped its warm (`warm_skipped`), so its
+/// requests make every pipeline. A served miss is a stall in a request; production warns.
+/// Guarded by `late_mu` (pthread mutex: no `Io` needed) because server tests touch these across inference and test
+/// threads.
+pub const LateUnallowed = struct {
+    count: u64,
+    first_buf: [96]u8,
+    first_len: usize,
+
+    pub fn first(self: *const LateUnallowed) []const u8 {
+        return self.first_buf[0..self.first_len];
+    }
+};
+
+var late_mu: std.c.pthread_mutex_t = .{};
+var late_allowed: ?[]const u8 = null;
+/// The live loads of a test that sealed with no warm (`ModelConfig.test_skip_warm`), each until it unloads.
+var warm_skipped: usize = 0;
+var late_unallowed: u64 = 0;
+var late_first_buf: [96]u8 = undefined;
+var late_first_len: usize = 0;
+
+/// The test that calls this compiles after the seal on purpose, for `why`; the allowance ends with the test.
+pub fn allowLate(why: []const u8) void {
+    if (comptime !builtin.is_test) return;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    late_allowed = why;
+}
+
+pub fn warmSkipped() void {
+    if (comptime !builtin.is_test) return;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    warm_skipped += 1;
+}
+
+pub fn warmSkippedEnd() void {
+    if (comptime !builtin.is_test) return;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    std.debug.assert(warm_skipped > 0);
+    warm_skipped -= 1;
+}
+
+pub fn warmSkippedLoads() usize {
+    if (comptime !builtin.is_test) return 0;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    return warm_skipped;
+}
+
+/// Resets `warm_skipped` down to `kept` if a test leaked warm-skipped loads; returns the leaked count (0 if none).
+pub fn takeLeakedWarmSkipped(kept: usize) usize {
+    if (comptime !builtin.is_test) return 0;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    if (warm_skipped <= kept) return 0;
+    const leaked = warm_skipped - kept;
+    warm_skipped = kept;
+    return leaked;
+}
+
+/// Tests only: sets `warm_skipped` to an exact value while holding `late_mu` (for restoring unit-test state).
+pub fn setWarmSkippedForTest(n: usize) void {
+    if (comptime !builtin.is_test) return;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    warm_skipped = n;
+}
+
+/// A pipeline named `name` was made after the seal, in a test process.
+pub fn noteLate(name: []const u8) void {
+    if (comptime !builtin.is_test) return;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    late_names.addLocked(name);
+    if (late_allowed != null or warm_skipped > 0) return;
+    if (late_unallowed == 0) {
+        late_first_len = @min(name.len, late_first_buf.len);
+        @memcpy(late_first_buf[0..late_first_len], name[0..late_first_len]);
+    }
+    late_unallowed += 1;
+}
+
+/// The late pipelines the test did not allow: an owned copy of their count and first name; the count and the
+/// allowance reset atomically under `late_mu`.
+pub fn takeLateUnallowed() ?LateUnallowed {
+    if (comptime !builtin.is_test) return null;
+    _ = std.c.pthread_mutex_lock(&late_mu);
+    defer _ = std.c.pthread_mutex_unlock(&late_mu);
+    defer late_unallowed = 0;
+    defer late_allowed = null;
+    if (late_unallowed == 0) return null;
+    var out: LateUnallowed = .{ .count = late_unallowed, .first_buf = undefined, .first_len = late_first_len };
+    @memcpy(out.first_buf[0..late_first_len], late_first_buf[0..late_first_len]);
+    return out;
 }
 
 /// The first late pipelines' names in a test process, for a test that finds one to say which.
@@ -2656,7 +2765,7 @@ pub const late_names = struct {
     var buf: [16384]u8 = undefined;
     var len: usize = 0;
 
-    fn add(name: []const u8) void {
+    fn addLocked(name: []const u8) void {
         const line = name[0..@min(name.len, 120)];
         if (len + line.len + 1 > buf.len) return;
         @memcpy(buf[len..][0..line.len], line);
@@ -2665,10 +2774,16 @@ pub const late_names = struct {
     }
 
     pub fn text() []const u8 {
+        if (comptime !builtin.is_test) return "";
+        _ = std.c.pthread_mutex_lock(&late_mu);
+        defer _ = std.c.pthread_mutex_unlock(&late_mu);
         return buf[0..len];
     }
 
     pub fn clear() void {
+        if (comptime !builtin.is_test) return;
+        _ = std.c.pthread_mutex_lock(&late_mu);
+        defer _ = std.c.pthread_mutex_unlock(&late_mu);
         len = 0;
     }
 };

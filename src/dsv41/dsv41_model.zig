@@ -4368,9 +4368,12 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
         dsv41_borrow.enterWarmRowsMlx(seqs[0..n], &m.cfg);
         try warmRun(try extendRows(m, segs[0..n]));
     }
+    // A load whose plans hold its grouped DSpark ticks makes their pipelines from the plans' own probes, with no
+    // forward.
+    if (try @import("dsv41_plan.zig").makeGroupPipelines(m, m.gpa)) return;
     if (m.dspark != null and most >= 2) {
-        // Warm grouped DSpark `draftBatch` for every total draft width `2..most`, plus one grouped multi-row verify
-        // and `finishVerifyJoined`, so mixed speculating/plain group ticks compile nothing after warm.
+        // Off the plans, in the wide region: grouped DSpark `draftBatch` for every total draft width `2..most`,
+        // plus one grouped multi-row verify and `finishVerifyJoined`.
         const block_max: usize = m.cfg.dspark.block;
         var rptrs_buf: [16]*Request = undefined;
         var t1s_buf: [16]u32 = undefined;
@@ -7131,11 +7134,11 @@ pub fn finishVerifyJoined(m: *Model, reqs: []const *Request, accepteds: []const 
     }
     var finished = false;
     defer if (finished) for (reqs) |req| if (req.state) |*st| st.dropVerify();
+    const armed = m.arm(.rows);
+    defer armed.end();
     var sc = m.scope();
     defer sc.deinit();
     const c = &m.cfg;
-    const armed = m.arm(.rows);
-    defer armed.end();
 
     var kept_mh: [16]A = undefined;
     var kept_st: [16]*State = undefined;

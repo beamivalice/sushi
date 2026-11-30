@@ -758,9 +758,33 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   slots decode together (`rows_company_min = 2`), eligible DSpark slots draft in one batched stage + shared LM-head
   pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
   (`allocateGroupWidths`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
-  rows on high-confidence slots), all slots verify in one joined trunk forward with one batched GPU verdict eval
-  (`verdictBegin` + single `mlx_eval`) and one joined `finishVerifyJoined` main-row commit (disarming verify rollback on completion), guarded by per-concurrency
-  cost gates (`group_gates[n]`) with fresh-batch reset.
+  rows on high-confidence slots), all slots verify in one joined trunk forward and one joined `finishVerifyJoined`
+  main-row commit (disarming verify rollback on completion), guarded by per-concurrency cost gates (`group_gates[n]`)
+  with fresh-batch reset.
+  - **On the plans a grouped tick is narrow executions on the arena** (`dsv41_plan.groupPlanned`: the plans measured
+    the load's joined rows, and a block's verify rows fit a request's logits blocks): the batch draft
+    (`runDraftBatch`), the joined forward with each request's rows in its own logits block (`runJoined`, as a plain
+    joined tick), each verifying request's verdict as one execution of the sample plan its mix names (as a serial
+    round's; the first waits on the forward), and the joined finish (`runFinishVerifyJoined`). The tick enters no
+    wide phase and asks the dynamic pool nothing, where it ran whole before. A tick the plans do not hold still
+    takes the wide region, with one batched verdict eval (`verdictBegin` + one `mlx_eval`).
+  - **One description of a tick sizes the region and makes the pipelines** (`dsv41_plan.GroupTicks`, bounded as the
+    scheduler bounds a tick: a block beside another request, a draft that leaves every request a row).
+    `widest` measures the narrow region (`record`): at every count of verify blocks the joined rows split evenly and
+    front first, the finish keeping one row and every row, and the widest draft at every count of drafting requests,
+    at the deepest position and at the one whose pending rows fill a compress group. `covering` is the load's warm
+    of grouped ticks (`makeGroupPipelines`, from `warmOwnRows`): dry executions with `core.dry_makes`, which make
+    each pipeline a dispatch names and run no forward ([engine-own-forward](engine-own-forward.md#dry-makes)). A
+    kernel is made by a count of the tick, so it takes every total of rows at every count of requests, every count
+    of kept rows at every count of blocks and every total of draft tokens at every count of drafting requests, at
+    both depths and at a window not yet full. The load logs it: `[dsv41-plan] grouped DSpark warm: N pipelines from
+    M dry executions in T ms`. It replaced a hand-written warm of one two-request verify, which left the first
+    served grouped tick to compile inside a request.
+  - Guards: `a warmed DeepSeek load runs grouped DSpark rounds of three requests on its plans and compiles nothing
+    in them`; `three DeepSeek DSpark requests decoding at once` (tokens equal solo's, every tick on the plans);
+    `dsv41 plans: the pipelines made for grouped DSpark ticks from the plans cover every way a tick splits` (every
+    split, kept count and draft, at 3 to 7 joined rows and the load's own, on the tiny fixture: the oracle for
+    `covering`, which a new kernel keyed by another count of the tick must be added to).
 - **Memory.** Resident, always (`dsv41_source.dsparkBytes`): 3 x 128 mxfp4 experts are 7.2 GB, the stages' trunk tensors
   0.58 GB and the two Markov tables 0.13 GB (both as stored, bf16), about 7.9 GB out of the SSD budget's expert cache. The state bill adds the
   stage windows and the backbone slack (`Config.stateFixedBytes(true)`). The load is exact against the arrays the model holds

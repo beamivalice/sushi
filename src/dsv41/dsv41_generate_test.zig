@@ -3493,7 +3493,9 @@ const HeldFixtures = struct {
         fx.was_enabled = current.was_enabled;
         slot.* = fx;
         const count: u32 = @as(u32, @intFromBool(current.stq != null)) + @as(u32, @intFromBool(current.tiny != null));
-        test_rest.held = .{ .holds = count, .rest = rest, .close = close };
+        const ws: usize = @as(usize, @intFromBool(if (current.stq) |f| f.xfm.warm_skipped else false)) +
+            @as(usize, @intFromBool(if (current.tiny) |f| f.xfm.warm_skipped else false));
+        test_rest.held = .{ .holds = count, .warm_skipped = ws, .rest = rest, .close = close };
         return fx;
     }
 };
@@ -4097,7 +4099,7 @@ test "dsv41 engine: draftBatch matches solo draftMeasured bit-for-bit across rag
         var got: [n]dsv41_model.Draft = undefined;
         var made: usize = 0;
         defer for (got[0..made]) |*d| d.deinit();
-        try dsv41_serving.dsv41DraftBatch(&fx.xfm, reqs[0..case.count], t1s[0..case.count], case.widths[0..case.count], got[0..case.count]);
+        try dsv41_serving.dsv41DraftBatch(&fx.xfm, reqs[0..case.count], t1s[0..case.count], case.widths[0..case.count], got[0..case.count], false);
         made = case.count;
         for (0..case.count) |i| {
             const scope = try dsv41_model.enterForward(m, &solo[i]);
@@ -4149,8 +4151,13 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
     const rounds = [_]Round{
         // All 3 drafting: 0-accept, partial-accept, full-accept.
         .{ .widths = .{ 3, 3, 3 }, .accept = .{ 0, 1, 2 }, .drafting = .{ true, true, true } },
+        // All 3 drafting and keeping > 8 total rows (12 kept when maxJoinedRows() >= 12): pins exact projectRows
+        // mode (sc.rows.exact and sc.rows.wide) in finishVerifyJoined instead of dropping onto sorted GEMM.
+        .{ .widths = .{ 4, 4, 4 }, .accept = .{ 3, 3, 3 }, .drafting = .{ true, true, true } },
         // Mixed: slot 1 is plain (no verify snapshot), slots 0 & 2 draft at ragged widths.
         .{ .widths = .{ 4, 1, 3 }, .accept = .{ 2, 0, 1 }, .drafting = .{ true, false, true } },
+        // Single drafting slot keeping 1 row beside 2 plain slots: pins n_drafting == 1 and exact 1-row commitMain.
+        .{ .widths = .{ 2, 1, 1 }, .accept = .{ 0, 0, 0 }, .drafting = .{ true, false, false } },
         // Another drafting round after mixed rollback.
         .{ .widths = .{ 2, 3, 2 }, .accept = .{ 1, 0, 1 }, .drafting = .{ true, true, true } },
         // Final plain joined tick to confirm every slot's state matches solo after all rollbacks.
@@ -4159,6 +4166,9 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
 
     const late_before = mlx.engine.latePipelines();
     for (rounds, 0..) |rd, r_idx| {
+        var round_rows: usize = 0;
+        for (rd.widths) |w| round_rows += w;
+        if (round_rows > m.maxJoinedRows()) continue;
         var ids_buf: [n][4]u32 = undefined;
         var draft_reqs: [n]*dsv41_model.Request = undefined;
         var draft_t1s: [n]u32 = undefined;
@@ -4178,7 +4188,7 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
         var d_made: usize = 0;
         defer for (drafts[0..d_made]) |*d| d.deinit();
         if (nd > 0) {
-            try dsv41_serving.dsv41DraftBatch(&fx.xfm, draft_reqs[0..nd], draft_t1s[0..nd], draft_w[0..nd], drafts[0..nd]);
+            try dsv41_serving.dsv41DraftBatch(&fx.xfm, draft_reqs[0..nd], draft_t1s[0..nd], draft_w[0..nd], drafts[0..nd], false);
             d_made = nd;
         }
 
@@ -4223,7 +4233,7 @@ test "dsv41 engine: grouped DSpark multi-row verify + finishVerifyJoined reprodu
         if (nd > 0) {
             var accs: [n]usize = undefined;
             for (0..nd) |di| accs[di] = rd.accept[draft_idx[di]];
-            try dsv41_serving.dsv41FinishGroupVerify(&fx.xfm, draft_reqs[0..nd], accs[0..nd]);
+            try dsv41_serving.dsv41FinishGroupVerify(&fx.xfm, draft_reqs[0..nd], accs[0..nd], false);
         }
         // Positions AND next DSpark drafts must match solo identically after rollback + commitMain!
         for (0..n) |i| {

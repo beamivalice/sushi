@@ -266,7 +266,8 @@ pub fn binaryUuid() ?[16]u8 {
 }
 
 /// What turns a recipe into code: the running binary (its in-memory Mach-O `LC_UUID` on macOS, else SHA-256 of the
-/// executable bytes), the metal library's size and mtime (its stock kernels), the GPU architecture and the OS build.
+/// executable bytes), the metal library's bytes (SHA-256: a kernel whose body changed under its name, or a function
+/// that left, changes the key, where the file's size and mtime need not), the GPU architecture and the OS build.
 pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const u8, metallib_path: []const u8) !void {
     d.addInt("manifest version", version);
     if (binaryUuid()) |uuid| {
@@ -280,14 +281,33 @@ pub fn addBuild(d: *Digest, a: std.mem.Allocator, io: std.Io, gpu_arch: []const 
         Sha256.hash(bytes, &sum, .{});
         d.add("binary", &sum);
     }
-    const lib = try std.Io.Dir.cwd().statFile(io, metallib_path, .{});
-    d.addInt("metallib size", lib.size);
-    d.addInt("metallib mtime", @truncate(@as(u96, @bitCast(lib.mtime.toNanoseconds()))));
+    d.add("metallib", &try fileSha256(io, metallib_path));
     d.add("gpu", gpu_arch);
     var os: [64]u8 = undefined;
     var len: usize = os.len;
     if (sysctlbyname("kern.osversion", &os, &len, null, 0) != 0) return error.OsBuildUnknown;
     d.add("os build", os[0..len]);
+}
+
+/// SHA-256 of the file at `path`, read in pieces with no allocation.
+fn fileSha256(io: std.Io, path: []const u8) ![digest_len]u8 {
+    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+    defer file.close(io);
+    var buf: [1 << 16]u8 = undefined;
+    var reader = file.reader(io, &buf);
+    var h = Sha256.init(.{});
+    while (true) {
+        reader.interface.fillMore() catch |e| switch (e) {
+            error.EndOfStream => break,
+            error.ReadFailed => return reader.err orelse e,
+        };
+        const chunk = reader.interface.buffered();
+        h.update(chunk);
+        reader.interface.tossBuffered();
+    }
+    var sum: [digest_len]u8 = undefined;
+    h.final(&sum);
+    return sum;
 }
 
 const CheckpointCatalog = @import("checkpoint_catalog.zig").CheckpointCatalog;
@@ -1021,6 +1041,46 @@ test "pipeline manifest: the build part of a key is stable in one process and fo
     try testing.expect(!std.mem.eql(u8, &keys[0], &keys[2]));
     try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = "longer lib" });
     try testing.expect(!std.mem.eql(u8, &keys[0], &(try buildKey("applegpu_g17s", lib))));
+}
+
+extern "c" fn utimes(path: [*:0]const u8, times: *const [2]std.c.timeval) c_int;
+
+test "pipeline manifest: the build part of a key follows the metal library's bytes, at one size and one mtime" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lib = try std.fmt.bufPrintSentinel(&path_buf, "{s}/sushi.metallib", .{root_buf[0..n]}, 0);
+    // A kernel whose body changed under the same name: the same size, and a build that stamps one time on its outputs.
+    const stamp = [2]std.c.timeval{ .{ .sec = 1_700_000_000, .usec = 0 }, .{ .sec = 1_700_000_000, .usec = 0 } };
+    var keys: [2][16]u8 = undefined;
+    for ([_][]const u8{ "kernel body one", "kernel body two" }, &keys) |body, *key| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "sushi.metallib", .data = body });
+        try testing.expectEqual(@as(c_int, 0), utimes(lib.ptr, &stamp));
+        key.* = try buildKey("applegpu_g17s", lib);
+    }
+    try testing.expect(!std.mem.eql(u8, &keys[0], &keys[1]));
+}
+
+test "pipeline manifest: a library's hash is its whole bytes' SHA-256, empty, one read long, and a byte past a read" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root_buf);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const lib = try std.fmt.bufPrint(&path_buf, "{s}/lib.bin", .{root_buf[0..n]});
+    const bytes = try testing.allocator.alloc(u8, (2 << 16) + 1);
+    defer testing.allocator.free(bytes);
+    for (bytes, 0..) |*b, i| b.* = @truncate(i *% 31 +% (i >> 9));
+    for ([_]usize{ 0, 1, 1 << 16, (1 << 16) + 1, 2 << 16, (2 << 16) + 1 }) |len| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "lib.bin", .data = bytes[0..len] });
+        var want: [digest_len]u8 = undefined;
+        Sha256.hash(bytes[0..len], &want, .{});
+        try testing.expectEqualSlices(u8, &want, &try fileSha256(io, lib));
+    }
 }
 
 fn buildKey(arch: []const u8, lib: []const u8) ![16]u8 {

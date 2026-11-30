@@ -690,6 +690,21 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   beside a sealed model leaves the engine sealed.
 - **A pipeline made after the warm is logged** (`engine.seal`): `[engine] compiled inside a request (N ms): <name>`
   at warning level, and the request-end debug line counts them. The count is 0 on the release pack.
+- **In a test it fails the test that made it, by name** (`core.noteLate`, read by `route.leftByTest` after each
+  test): ` N pipeline(s) compiled after the seal, the first <name>`. Two named ways out: a load that sealed with no
+  warm (`ModelConfig.test_skip_warm`; `Trunk.warm_skipped`, counted by `engine.warmSkipped`), whose requests make
+  every pipeline, for as long as that load lives and no longer; and a test that compiles after the seal on purpose
+  says so with its reason (`mlx.engine.allowLatePipelines(why)`), for that test alone. A warmed load is held to its
+  warm once no light load lives beside it. Counting `latePipelines()` one test at a time left every other test
+  blind to a warm's miss.
+<a id="dry-makes"></a>
+- **A dry execution can make its pipelines** (`core.dry_makes`): a dry recording looks no pipeline up and caches none
+  (`core.dry_pipeline`); with the flag each kernel site makes the pipeline a real launch would (`kernel.launchPipeline`,
+  `stock.kernel*`, the `ops` kernels, a matmul dtype's family) and the dispatch is still dropped. A warm can then be
+  read off recorded plans with no forward run: DeepSeek's grouped DSpark ticks are warmed so
+  ([dsv41-arch](dsv41-arch.md)). A cache that keeps a pipeline takes the made one, never the dry one
+  (`stock.kernelMade` into `kernel.instanceOf`): a kept dry pipeline is a null state at the next real launch. Guards:
+  `a dry pass told to make its pipelines`, `kernel: a dry pass that makes its pipelines leaves a real launch`.
 
 <a id="sushi-metallib"></a>
 ### Precompiled kernels (`sushi.metallib`)
@@ -752,7 +767,7 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
    missing, after the recipe count grows, or after a load made a recipe it did not hold: a manifest a request wrote
    again with a pipeline it compiled late names a recipe the archive was not written with, so a load asks the archive
    for each by name (`Report.archive_missed`) and never takes the manifest's count for the archive's. It inherits
-   `<scope>-<build>` (binary SHA-256, `sushi.metallib` size/mtime, GPU architecture, OS build, manifest version) and
+   `<scope>-<build>` (binary SHA-256, `sushi.metallib` SHA-256, GPU architecture, OS build, manifest version) and
    is pruned together with older build directories by `manifest.prune`.
    On DeepSeek-V4.1, `initDsv41` writes `manifest.bin` only (`storeManifestOnly`) and `model_load.warmLoad` finalizes
    `archive.bin` once (`finalizeLate`) after vision and served warm complete so all ~1,210+ pipelines land in one pass.
@@ -790,9 +805,10 @@ A complete warm leaves two files in `~/.sushi/cache/pipelines/<scope>-<build>/`:
     `warm forwards`, `wired`, `expert cache`, `other`, `total`).
 - **Key.** `scope` (16 hex) is the pack identity (config.json, index, shard names and sizes) and what shapes the warm
   (context, window, YaRN factor, candidate blocks, drafter, tile order, expert-cache and SSD bytes, resident or
-  streamed, dropped experts, and `recipe_env`). `build` (16 hex) is the SHA-256 of the running binary, the size and
-  mtime of `sushi.metallib`, the GPU architecture, the OS build, and the manifest version. Diagnostics that change no
-  recipe are not in it.
+  streamed, dropped experts, and `recipe_env`). `build` (16 hex) is the SHA-256 of the running binary, the SHA-256
+  of `sushi.metallib`'s bytes, the GPU architecture, the OS build, and the manifest version. The library's bytes, not
+  its size and mtime: a manifest under a build's own key once named a function its library lacked, and a kernel whose
+  body changed under its name keeps both. Diagnostics that change no recipe are not in it.
 - **Same key.** `Plan.settle` opens `archive.bin` when present (logging a warning and falling back to `sushi.metallib`
   AIR if unreadable) and creates all pipelines on up to 8 worker threads (`(binary archive)` in the `[pipelines]` log
   line, with `N not in it` when the archive was short: those are made from AIR and the load writes it again); the
