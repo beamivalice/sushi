@@ -1,5 +1,10 @@
 # MiMo-V2.6-Flash: the three MTP heads
 
+> [!WARNING]
+> **Unsupported from 1.5.1 / legacy MLX only (`cutoff in 2.0`):** `mimo_v2` has `guest = false` (`src/arch/registry.zig`),
+> is excluded from `guest.json` (`src/version.zig`), receives no ongoing tests or tuning, and runs on **legacy MLX**
+> only (`src/mimo2/arch.zig` has no `cooler` hook; slated for cutoff in Sushi 2.0).
+
 MiMo's three MTP heads, split out of [engine-mtp](engine-mtp.md); everything shared by the served architectures stays there.
 
 
@@ -27,7 +32,8 @@ MiMo's three MTP heads, split out of [engine-mtp](engine-mtp.md); everything sha
   projection stays `mlx_matmul` against the view, not `Linear.apply`, whose short-row kernels would change the bytes.
 - The `.mimo` arm maps the generic stash + merged first step onto head 0 and each later step onto head i
   (`draftStep`); the step index rides `hidden_next` (a scalar), host token ids ride `host_ids`. Depth and the free
-  EV cap clamp to the head count and to the verify row budget; rounds stay solo (`mtpRoundsStaySolo`); no
+  EV cap clamp to the head count and to the verify row budget; `mimo2_sched.tickClass` returns `.mtp_group` so `mtp_tick.runMtpGroups`
+  runs MTP rounds solo while crowded groups (`>= mtp_tick.mtpCrowdThresholdFor`, 3+ slots) drop to plain batched ticks; no
   prefix-cache persistence (the head rebuilds from the forwarded tail's last window).
 - **The heads need no state across a prefix-cache restore**: a warm full reuse, whose heads start from one row,
   decodes as fast as the same greedy request prefilled cold (56.5 vs 56.1 tok/s, 1.71 vs 1.51 accepted per round;
@@ -35,7 +41,7 @@ MiMo's three MTP heads, split out of [engine-mtp](engine-mtp.md); everything sha
   draft from the trunk's hidden at the current position; their own window adds nothing measurable.
 - **The load warms every verify row count and head** (`warmupMimoVerify`, `Head.warmup`, `[spec-warmup] MiMo …`): each
   row count JITs its own pipelines, and a new binary's first round at each width stalled 450-630 ms.
-- **Verify rows keep decode arithmetic** (`mimo2_state.Ctx.verify_rows`, set through `arch_state.setVerifyRows`, up to `MIMO_VERIFY_ROWS_MAX` = 8 rows, the FP8
+- **Verify rows keep decode arithmetic** (`ctx.arch_ctx.mimo2.verify_rows`, `mimo2_state.Ctx.verify_rows`, set through `arch_state.setVerifyRows`, up to `MIMO_VERIFY_ROWS_MAX` = 8 rows, the FP8
   GEMV's direct-row limit; the three heads still draft at most 3, so only a lookup verify runs wider): every
   row's attention runs through `mimoDecodeAttn` on the keys its own decode tick saw (`mimoVerifyRowsAttn`; a
   sliding layer's rows in one dispatch, `mimoSlidingRowsAttn`), the rest of the forward is row-identical already
@@ -58,7 +64,7 @@ MiMo's three MTP heads, split out of [engine-mtp](engine-mtp.md); everything sha
   each row's own key count, so batching their rows is not bit-identical.
 - **MTP adds to each prefill chunk only the heads' catch-up** (three heads x the 128-row window). Compare prefill arms
   interleaved in one boot, never one reading per arm.
-- **A MiMo verify's hidden captures stay lazy** (`capturePrefillHidden(.., settle = !ctx.verify_rows)`): the trunk,
+- **A MiMo verify's hidden captures stay lazy** (`capturePrefillHiddenLast` and `capturePrefillHidden` with `settle = !ctx.arch_ctx.mimo2.verify_rows`): the trunk,
   lm_head and accept read go out as one dispatch, where a settled capture made the host wait for the trunk before it
   built the lm_head ([perf-baselines](mimo2-perf.md#mimo-mtp-round)). A prefill chunk's capture still settles.
 - **A MiMo draft step is ~0.95 ms of head forward plus the coarse readout**, and the readout is 2-bit on MiMo

@@ -12,12 +12,17 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
 
 | File | Role |
 |---|---|
-| `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge, zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `BudgetLedger` (`--ssd-budget-gb`), MTP refusal |
+| `src/expert_stream.zig` | `ExpertStore` spans, per-layer group-exact LRU + union bridge, zero-copy slabs, `GroupedLayer` (a rate-grouped layer's pools), `BudgetLedger` (`--memory-budget-gb` / legacy `--ssd-budget-gb`), `prepareDrySplit`, `startPrefillSplit`/`finishPrefillSplit`, MTP refusal |
 | `src/expert_store.zig` | `QuantStore`: every routed bank of every layout as per-expert byte spans in the source shards, opened once per load from the safetensors index; `src/expert_quant.zig` re-exports it. EXL3/STQ key and span reading is `src/exl3/pack.zig`; the `--drop-expert` set it bills against is `src/expert_drop.zig` |
+| `src/expert_usage.zig` | Per-layer routed-expert usage (`expert_usage.json`), `--drop-expert` ranking (`granularity = 8`), and ranked cache warm order |
 | `src/expert_stats.zig` | process counters every engine's `finishForward` adds to (routes, hits, fill bytes and time, every SSD read, the live engines' cache bytes); `/metrics`, `/metrics.json` `expert_stream` and the dashboard's Expert streaming card read them ([server-http-apis](server-http-apis.md#expert-stream-counters)) |
 | `src/expert_io.zig` | SSD→Metal I/O: F_NOCACHE positioned-read `FillPool`, `PageSlab` epoch leases, verified zero-copy `importSlab` (MLX wraps the slab, or the engine of our own when the stream that asks is the engine's: [engine-own-forward](engine-own-forward.md)) |
+| `src/prefetch_plan.zig` | `PrefetchCredit` read-rate credit accounting and candidate ranking (`rankWanted`) for `--ssd-prefetch` |
 | `src/expert_bf16_kernels.zig` | bf16 selected-expert kernels over a slab |
+| `src/hy4flash/hy4_model.zig` | Hy4-Flash streamed STQ/BF16 expert routing (`moeStqStreamed`, cache-bias penalty, `hostPicksAsync`, `startPrefillSplit`/`finishPrefillSplit`) |
+| `src/dsv41/dsv41_stream.zig` | DeepSeek-V4.1 STQ (`StqStream`: async `specGrouped` queueing, late settle, prefetch) and MXFP4 (`mxfp4_w123`) slab streaming |
 | `src/glm5/glm5_stream.zig` | GLM's routed experts over the engine (BF16, FP8 or EXL3 slabs), the native teacher's capture budget |
+| `src/cooler_warm.zig` | Served warm driver (`warmServed`), `Engine.setWarmCacheOnly`, `archWarmDryPipelines`, and `warmSamplerPipelines` |
 | `src/imatrix.zig` | imatrix capture on the streamed forward |
 | `src/hidden_capture.zig` | block-boundary residual capture under `kld capture` |
 
@@ -33,16 +38,20 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 |---|---|---|---|---|
 | Qwen3.8-Flash-Next | Sushi EXL3 pack | `exl3_k4` | streams | streams |
 | Qwen3.8-Flash-Next | BF16 source (335 GB) | `bf16_fused` | streams; required | streams (the teacher) |
+| DeepSeek-V4.1 | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams (`kld compare`) |
+| DeepSeek-V4.1 | Original / MXFP4 source | `mxfp4_w123` | streams; required | streams (layer-major source capture, `dsv41/kld_capture.zig`) |
+| Hy4-Flash | Sushi STQ pack (PAIR1 `.gN`) | `exl3_k4` | streams | streams |
+| Hy4-Flash | BF16 source | `bf16_fused` | streams; required | streams (the teacher, incl. `--layer-major`, `hy4_kld_capture.zig`) |
 | MiMo-V2.6-Flash | Sushi EXL3 pack | `exl3_k4` beside the FP8 trunk | streams | streams |
 | MiMo-V2.6-Flash | original checkpoint | `mxfp4_individual` | streams; required | streams (the teacher) |
 | GLM-5.3-Flash | Sushi EXL3 pack | `exl3_k4` | streams | streams (a BF16-latent student reference) |
 | GLM-5.3-Flash | BF16 source (643 GB) | `bf16_individual` | streams; required | native streamed teacher |
 | GLM-5.3-Flash | FP8 release | `fp8_individual` beside its FP8 trunk | streams (hermetic proof only) | refused |
 
-- Rate-group (`.gN`) EXL3 packs stream on Flash-Next ([below](#rate-groups)); on MiMo, and for pruned layers, they are
+- Rate-group (`.gN`) EXL3 packs stream on Flash-Next, DeepSeek-V4.1, and Hy4-Flash ([below](#rate-groups)); on MiMo, and for pruned layers, they are
   refused by name (`Exl3RateGroupsStreamingUnsupported`, `Exl3RaggedStreamingUnsupported`) and serve resident. GLM
   serves no rate groups at all (`Exl3RateGroupsUnsupported`).
-- Vision is off under streaming unless asked for, except DeepSeek-V4.1, which loads it by default ([below](#vision)); a streamed model without the tower serves text only.
+- Vision is off under streaming unless asked for, except DeepSeek-V4.1 and Hy4-Flash, which load it by default (`vision_on_streamed`, [below](#vision)); a streamed model without the tower serves text only.
 - GLM's routed experts go through `glm5_stream.Stream`: BF16 source experts through the clamped `gather_mm`
   composite, EXL3 banks through the resident `routedExl3` dispatch; router ids become slot ids, scores, clamps and
   the FP32 reduction are untouched, and each layer completes before its slabs are reused.
@@ -67,12 +76,12 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 <a id="vision"></a>
 ## Vision (`--vision`)
 
-- **A streamed load leaves the tower off by default (DeepSeek-V4.1 excepted)** and logs what it would cost (`[vision] off under expert
+- **A streamed load leaves the tower off by default (DeepSeek-V4.1 and Hy4-Flash excepted)** and logs what it would cost (`[vision] off under expert
   streaming; pass --vision to load the tower (+X GB, -N slots/layer)`); an image is then a 400 naming `--vision`.
   `--vision` or a per-model `vision: true` loads it (`--no-vision` > `--vision`/`vision` > default; both flags at
-  once are refused). A resident load keeps its tower on by default and takes `--vision` as a no-op. DeepSeek-V4.1 is the
-  exception: its streamed default is ON (`visionChoiceFor`), billed in the same `vision` term, and a budget too small for
-  it is refused (`SsdBudgetBelowVision`) until raised or `--no-vision` is passed.
+  once are refused). A resident load keeps its tower on by default and takes `--vision` as a no-op. DeepSeek-V4.1 and Hy4-Flash are
+  the exceptions: both declare `vision_on_streamed = true`, so their streamed default is ON (`visionChoiceFor`), billed in the same `vision` term, and a budget too small for
+  it is refused (`SsdBudgetBelowVision`, naming `--memory-budget-gb`) until raised or `--no-vision` is passed.
 - **The tower is resident and billed in the ledger** (`vision` term, `resolveStreamedVision`): the expert cache
   shrinks by its weights. A budget that cannot hold it beside two slots per layer is `SsdBudgetBelowVision` (503).
 - **The encode transient is not reserved.** The load proves the largest single image the tower's processor admits
@@ -84,7 +93,9 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 
 | Model | Tower (stored) | Largest image (patches) | Encode bill |
 |---|---:|---|---:|
-| Qwen3.8-Flash-Next packs, BF16 source | 897,862,112 B (597,327,776 B billed, [requantized](qwen4-arch.md#vision-tower)) | 1,003,520 px default bound (3,920) | 1.77 GB |
+| Qwen3.8-Flash-Next packs, BF16 source | 897,862,112 B (597,327,776 B billed, [requantized](qwen4-arch.md#vision-tower)) | 1,003,520 px default bound (3,920) | 1.77 GB (`D97` wide arena on Cooler) |
+| DeepSeek-V4.1 packs / source | ~0.97 GB BF16 (501,303,296 B / 0.50 GB billed, [requantized](dsv41-memory.md#vision-requant)) | `max_tokens = 1024`, `downsample = 3` (9,198) | `dsv41_vision.encodeScratchBytes` (`D97` wide arena on Cooler) |
+| Hy4-Flash STQ / BF16 | 0.93 GB BF16 / 0.63 GB affine 8 (`vision_quant`, [held as stored](hy4-flash-arch.md#vision-tower-and-merger)) | 1536² `ENGINE_MAX_PIXELS` cap (9,216) | `hy4_encode_plan.need` `D97` wide arena (`hy4_media.mediaBill` per request) |
 | MiMo-V2.6-Flash 2.3bpw | 1,457,188,864 B | 1536² engine cap (9,216) | 2.26 GB |
 | GLM-5.3-Flash 2.3/2.5bpw (affine tower) | 493,389,824 B | 8,000 merged tokens (32,000) | ~5.8 GB |
 | GLM-5.3-Flash BF16 source | 1,127,254,016 B | 8,000 merged tokens (32,000) | ~5.8 GB |
@@ -125,12 +136,7 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
 
 - `GroupCache`: plain per-layer LRU, prefill misses at MRU, every HIT of a route touched before any admit, surplus
   misses fall to the union workspace. Batched decode rides the union path.
-- **MTP is on by default on a Sushi EXL3 Qwen pack** (`admission.streamedMtpHead`, the arch's `streamed_mtp_head`): the head and its own routed experts
-  load resident (`ModelConfig.stream_mtp_head`, billed in the ledger and its KV in the session bill), verify rows take
-  the streamed decode path, and the PLE window rolls back like a resident verify. `--no-mtp` or `"mtp": false` loads
-  without it (`[mtp] off`). Any other streamed model or layout refuses an explicit `--mtp`
-  (`ExpertStreamingMtpUnsupported`), drops a settings `mtp: true` with a warning and resolves the default off;
-  grouped multi-request verify stays resident-only; `enable_mtp:true` without a loaded head is a named 400.
+- **MTP/drafters stay resident on supported streamed packs** (`admission.streamedMtpHead`, the arch's `streamed_mtp_head`): Qwen3.8 EXL3/STQ (`.exl3_k4`), DeepSeek-V4.1 STQ & MXFP4-W123 (DSpark), and Hy4-Flash STQ & BF16 (DFly2) keep their head/drafter resident (`ModelConfig.stream_mtp_head`, billed in the ledger and session bill) and verify on the streamed decode path (`--no-mtp` or `"mtp": false` loads without it, `[mtp] off`). Any other streamed model or layout (MiMo, GLM, Qwen BF16 fused) refuses an explicit `--mtp` (`ExpertStreamingMtpUnsupported`), drops a settings `mtp: true` with a warning, and resolves the default off; grouped multi-request verify on Qwen stays resident-only; `enable_mtp:true` without a loaded head is a named 400.
 - **DFlash2 on a streamed Flash-Next**: a drafter named with `--drafter` loads resident and its bytes join the trunk in the ledger, so the expert
   cache is cut from the budget that remains (`planExpertStreamingWith`; Sushi-2.6bpw at 32 GiB: 342 -> 326 slots/layer). Its 2..8-row
   verify rides the same streamed decode path as an MTP verify (greedy bank byte-equal to serial, stream == non-stream).
@@ -167,10 +173,10 @@ coarse lm_head) stays resident; with no budget a pack loads resident.
   45.6); the second pass, with no misses, is 50.2 either way. Greedy text byte-identical. The `cache warm complete` line's `slots=` is what the warm filled: every slot ranked by usage, 80% by lowest id.
 
 <a id="rate-groups"></a>
-## Rate groups under streaming (Flash-Next)
+## Rate groups under streaming
 
 A layer whose experts carry several rates ([pack-format](pack-format.md#rate-groups-per-expert-rates-uneven-expert-counts))
-has no single slot size, so it keeps one slot pool per rate group instead of one uniform LRU.
+has no single slot size, so it keeps one slot pool per rate group instead of one uniform LRU (supported on Qwen3.8-Flash-Next, DeepSeek-V4.1, and Hy4-Flash).
 
 - **Pools.** Each group owns a `GroupCache` over its own experts and a slab region sized in its own rate; the layer's
   nine slabs hold the pools back to back (trellis flat per projection, one scale row per slot). The cache plan and the
@@ -226,6 +232,7 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
   submitted between the ids and the blocking read, so the GPU runs it during the host round trip. Same ops, same
   order; output is bit-identical.
 - Hy4-Flash's streamed STQ layer (`moeStqStreamed`) waits for the GPU at its picks on wide prefill (`rows > DECODE_ROWS_MAX`, `hostPicks` with `evalPoint`, regardless of `use_split`) and frees each batch's host asks before waiting between batches (`gi + 1 < n_groups`), while narrow forwards (`hostPicksAsync`, `max_groups > 1`) declare `plan.choose` on `groupCount > 1` so dry recording covers both zero-wait single-batch and multi-batch paths without host-ring overflow. Its last batch is not waited for: the next layer's picks read or forward readout waits for it.
+- **Overlapping wide split prefill (`startPrefillSplit` / `finishPrefillSplit`)**: in `hy4_model.moeStqStreamed`, when `prefillSplitAsync` holds (wide split route on engine stream, not dry, no `--drop-expert`, and not during `engine.warm_cache_only`), Hy4 waits on `last_moe_acc` (`mlx.engine.waitWritten`) / pending readers, calls `engine.startPrefillSplit` (`src/expert_stream.zig`) before reading router picks, and finishes with `engine.finishPrefillSplit`, overlapping SSD expert fills for layer `l` with earlier GPU work (`lat_down`, `moeShared`, and prior routed accumulation).
 - DeepSeek-V4.1 STQ (`dsv41_stream.StqStream`) at decode widths queues each layer's routed chain from its GPU map
   (`Engine.specGrouped`) and the host settles it one layer late, after the next layer is submitted: it reads the picks,
   resolves them in the pools (`prepareHost`: fills, LRU and stats move here only) and keeps the queued chain when
@@ -258,11 +265,12 @@ has no single slot size, so it keeps one slot pool per rate group instead of one
 - **A fill that has written into a pool never puts the old map back.** Once a slot it took holds a new byte (a read
   begun, or a kept scale copied in), a failure empties the slots it took (`invalidateUnready`); only a failure before
   the first write restores the map. The route, the bulk warm (`bulkFillGrouped`) and a prefetch job all hold to it.
-- **Cached-only warm clamping** (`Engine.setWarmCacheOnly`): during `cooler_warm.warmServed` (except the billed
+- **Cached-only warm clamping & dry Metal pipeline discovery** (`Engine.setWarmCacheOnly`, `cooler_warm.warmServed`): during `cooler_warm.warmServed` (except the billed
   `longest` request), `prepareSlab` clamps uncached expert occurrences on the host to ready cached experts inside the
   same rate-group pool (or layer cache for non-grouped layers), `Engine.prefetch` becomes a no-op (after quiescing
   in-flight jobs when enabled), and Hy4's `prefillSplitAsync` falls back to `prepareHostWide`. If a pool holds zero
   ready slots, its picks pass through unclamped.
+  - **Dry pipeline discovery (`warmDryPipelines`)**: `cooler_warm.warmServed` calls `archWarmDryPipelines` (`src/cooler_warm.zig` -> `hy4flash/arch.zig` -> `hy4_plan.makeWarmPipelines`), which runs `coveringProbes` with `core.dry_makes = true` and `expert_stream.prepareDrySplit` (`src/expert_stream.zig`), compiling all served Metal pipelines without GPU execution or SSD expert reads. When dry discovery covers them (`dry_covered`), `warmServed` skips `narrow` (`1..narrow_max`), `wide`, `beside`, and `narrowAfterOn` warm forwards and executes only the unclamped `longest` request (`setWarmCacheOnly(false)`, checked by `WarmOverBill`), `warmSamplerPipelines`, sampled/penalized short requests, indexer boundary, joined rounds/rows, and `imageRequest`.
 - At decode widths each layer's experts are queued from a GPU copy of the cache map (`Engine.specRoute`: expert →
   slot, -1 where not ready) before the host reads the router ids. The host keeps that result only when every routed
   id resolved to the slot the GPU gathered (`specMatches`), else rebuilds it; a union workspace always rebuilds. The

@@ -100,6 +100,8 @@ and the page tooltip share them.
   (top bar, empty chat, API-key card) and as the favicon. Theme 2.0 keeps it as it was; the server's state is the
   status dot's job, not the logo's.
 
+## Model inference switches (Sushi Cooler)
+
 - DeepSeek 4.1 Inference: a model page whose server `keys` list `ds41_cooler` shows a heading `.grp > h4` with one
   checkbox (`.chk`, outside the More settings fold): "Use Sushi's Cooler Engine instead of MLX", ticked by default,
   with a "Report an issue on GitHub" link (`https://github.com/beamivalice/sushi/issues/new`). A tick saves nothing (or
@@ -107,7 +109,8 @@ and the page tooltip share them.
   the Reload callout follows `loaded_with`. `--ds41-mlx-engine` locks it unticked and names the flag; every
   DeepSeek pack on every Mac is served by Sushi Cooler, so the server never disables it. A key group is one entry in `GROUP_OF`.
 - Qwen3.8 Inference: the same checkbox for `qwen_cooler`, under its own heading; `--qwen-mlx-engine` locks it. Each arch's
-  Cooler key is offered only on that arch's models (`model_settings.Fit.cooler_setting`).
+  Cooler key is offered only on that arch's models (`model_settings.Fit.cooler_setting`). Both Cooler opt-out controls
+  (`ds41_cooler`, `qwen_cooler`) are temporary `1.x` legacy controls (through `1.9`) that will be removed in Sushi `2.0` when MLX is removed.
 
 ## Tooltips
 
@@ -154,11 +157,11 @@ and the page tooltip share them.
 
 ## Settings sections and the Thinking effort card
 
-- Settings groups its cards under small uppercase section labels (`.sec-h`): GPU memory (the `sudo sysctl` wired-limit
+- Settings groups its cards under small uppercase section labels (`.sec-h`): GPU memory (`#wiredCard`: `#wiredSet` with the `sudo sysctl` wired-limit
   command: copy button, a MB box that defaults to the Mac's memory in GB less 4 and is saved in the browser under
-  `sushi-wired-limit-mb`, never on the server; hidden when the RAM is unknown), Storage (Model discovery for the opt-in
+  `sushi-wired-limit-mb`, never on the server, plus `#marginSet` for `server.wired_margin_gib`; hidden when the RAM is unknown), Storage (Model discovery for the opt-in
   Hugging Face Hub cache toggle `server.hf_cache`, and SSD cache),
-  Inference (Thinking effort), Server (port, request size limit, update checks, about).
+  Inference (Thinking effort), Server (port `#portCard`, HTTP requests `#requestCard` with request size limit `#requestSet` and max concurrent requests `#concurrentSet` for `server.max_concurrent`, Replies `#repliesCard` with `#thoughtSet` for `server.continue_after_thought`, Memory `#memoryCard` with `#memorySet` for `server.skip_mem_preflight`, automatic update checks `#updatesCard`, about `#aboutCard`).
 - The models folder is chosen on the Models page: the header shows the folders in use, **Change folder…** opens the
   chat's folder picker (`/v1/tools` browse, so this Mac's page on a loopback bind; elsewhere a typed absolute path is
   taken as is), and **+ HF cache** / **HF cache: On** toggles `server.hf_cache` read-only with a live rescan (disabled
@@ -170,12 +173,12 @@ and the page tooltip share them.
 - Each model's page shows the three wire limits as they read now (refetched when the window regains focus, as after
   Terminal) and the standard `sudo sysctl` line with a copy button; it says to restart while `iogpu` differs from the
   limit sushi started with.
-- The Thinking effort card: a `.seg` tab row per family (arrow keys, Home and End move between tabs), then a `.tbl` of
-  the six words with Offered (checkbox), Sends (a select of the family's values; DeepSeek a 1-100 box with 50/75/100
+- The Thinking effort card: a `.seg` tab row per family (`Qwen`, `DeepSeek`, `GLM`, `Hy4 Flash`; arrow keys, Home and End move between tabs), then a `.tbl` of
+  the six words with Offered (checkbox), Sends (a select of the family's values — Qwen `low|medium|xhigh`, GLM `low|high|max`, Hy4 Flash `high|max`; DeepSeek a 1-100 box with 50/75/100
   chips), Cap (a box; blank keeps the default, `none` removes it) and Default (radio). Default values show in grey
   (`--text-3`) as the select's first option or the box's placeholder; the copy names the shipped value "default" and
-  never "built-in". A word the family has no level for reads "same as xhigh" with the tip "Qwen has no max level, so
-  max uses xhigh".
+  never "built-in". A word the family has no level for (`fold_to`) reads "same as xhigh" with the tip "Qwen has no max level, so
+  max uses xhigh" (and similarly for GLM `medium`/`xhigh`); Hy4 Flash (`hy_v4_flash`) maps `low`/`medium` to `high` under 2048/16384 caps and `xhigh`/`max` to `max` without folds, previewing `` `reasoning_effort = ${sends} (the template adds no instruction line)` `` in `effortTemplateText`.
 - The selected row (click or focus) takes the selected-row wash and 3 px accent edge; an edited row keeps the edge and
   a small "changed" tag. A preview line under the table shows what a request for the selected word gets, and the exact
   template text. The card lists only the families with a table. A row's error stays in its word cell (`role="alert"`) and its box turns `aria-invalid`; Save stays

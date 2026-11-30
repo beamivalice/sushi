@@ -12,7 +12,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [process-measurement](proc
 
 ```sh
 ./.zig-toolchain/zig build ubench          # zig-out/bin/sushi-ubench, always ReleaseFast
-taskpolicy -a zig-out/bin/sushi-ubench list
+taskpolicy -a zig-out/bin/sushi-ubench list [scope]
+taskpolicy -a zig-out/bin/sushi-ubench run <name|scope:all> [--rungs ...]
 taskpolicy -a zig-out/bin/sushi-ubench run dsv41.experts --rungs rows=1,2,4 --rounds 9
 zig-out/bin/sushi-ubench compare a.json b.json
 ```
@@ -62,15 +63,18 @@ A `--contended` number is a smoke, never a recorded baseline.
   reference arm, opts, and a body.
 - The body calls `run.interleave(label, ctx, f)` per rung, then `run.metric` / `run.invalid`. Chains of dependent calls
   come from `src/exl3_ubench/bench_util.zig`, so launch latency counts as it does in a forward.
-- Bench files (`src/ubench_*.zig`, `src/exl3_ubench/ubench.zig`, `src/encoder/ubench.zig`) hold no `test` block: the build
+- Bench files (`src/ubench_shared.zig`, `src/exl3_ubench/ubench.zig`, `src/encoder/ubench.zig`, and every arch's `r.benches` files; `ubench_report.zig` keeps host tests) hold no `test` block: the build
   refuses one. A bench's correctness half (bytes against an oracle) stays a test beside the code.
 - Knobs are flags (`--opt`), never env vars.
 
 | bench | scope | what it times |
 |---|---|---|
 | `dsv41.experts` | dsv41 | the 384-expert PAIR1 grouped chain at the plan's layers 2, 5, 23 and the DSpark stage bank, by rows and routing mode |
+| `dsv41.experts_hist` | dsv41 | DS4.1 MoE at 16, 24 and 32 rows under correlated 8-agent Zipfian, independent Zipfian and uniform picks (`moePrefillSharedFused` / split vs grouped and ungrouped per-pick decode) |
 | `dsv41.tail_routed` | dsv41 | the CED decoder tail's routed experts at the plan's layers 2, 5, 23: the prefill sorted GEMM against the multi-row decode chain, 8 to 256 rows |
 | `dsv41.shared_prefill` | dsv41 | the shared expert beside the routed prefill chain at the plan's layers 2, 5, 23: its own chain, riding the routed launches, and absent, 17 to 2048 rows |
+| `dsv41.joined_decode` | dsv41 | resident DeepSeek-V4.1 joined decode (1 to 16 requests, one prefilled state per request rolled back per round), stage breakdown and solo parity check (pack bench) |
+| `dsv41.joined_shape` | dsv41 | DeepSeek-V4.1 16 total rows split as `N x width` (`16x1` plain decode vs `8x2`, `4x4`, `2x8`, `1x16` grouped verify) with per-round KV rollback (pack bench) |
 | `dsv41.picks_span` | dsv41 | one attention span over a packed compressed store: picked rows unpacked and gathered then the fused kernel, against the fused kernel reading them packed; peak MB |
 | `shared.exl3_decode_chain` | shared | the EXL3 decode chain at Flash-Next geometry for any rate (n24 to n128, MCG and SPEC1, 1 to 4 rows) against n32, n48 and n64 |
 | `shared.exl3_grouped_decode` | shared | the decode chain at 1 to 8 rows with verify rows sharing expert reads: ungrouped, prepared, pairs, sized member capacity, on Flash-Next and DeepSeek geometry |
@@ -82,6 +86,8 @@ A `--contended` number is a smoke, never a recorded baseline.
 | `shared.exl3_trunk_prefill` | shared | one Flash-Next trunk projection at prefill width (32 to 4096 rows, K4 and K6): the sorted GEMM, the decoded path (served from 1024 rows), affine-8 `quantized_matmul` and a dense bf16 matmul ceiling, with TFLOP/s |
 | `hy4.span_linears` | hy4 | a Hy4-Flash layer's attention gate and `W_o` through trellis banks (K4, K6) over a 1,024- or 4,096-row chunk: one launch of each per attention span (256 rows sliding, 32 gathered) against one over the chunk, with TFLOP/s |
 | `hy4.attn_core` | hy4 | one Hy4-Flash layer's attention core over a prefill chunk ending at 32K keys on Sushi Cooler's stream at f32: the per-span op chain over kv8 keys (`chain`: sliding 256-row spans over S + 511 keys, gathered 32-row spans of 2,048 picks a row) against the matrix-unit core over the same spans (`fused`: the keys read to bf16 once a layer) and its useful work as four batched GEMMs (f32, bf16) and a read of the bytes it must read; ms per layer, useful TFLOP/s |
+| `hy4.joined_decode` | hy4 | resident Hy4-Flash joined decode (1 to 16 requests, one prefilled state per request), stage breakdown and solo logit check (pack bench) |
+| `hy4.joined_shape` | hy4 | Hy4-Flash resident 16-row joined forwards across `request x width` shapes (`16x1`..`1x16`), isolating per-request vs per-row cost (pack bench) |
 | `glm5.routed_t1` | glm5 | GLM's one-row routed chain (E288, n36 and n40, MCG w14) up to each phase, per layer: lane GEMVs against the one-row cooperative ones |
 | `dsv41.index_decode` | dsv41 | a decode block's indexer stages over packed keys (scores on the scalar and the integer matrix kernel, the candidate-block gather on both, mask applied, top-512, candidate-source blocks, scores + top-k), by keys and rows; the setup refuses a matrix arm that differs by a bit |
 | `dsv41.index_peak` | dsv41 | one wide span's indexer, whole scores against the streamed top-k, by context; MLX peak beyond the inputs in MB, reported as the lowest and the highest over the rounds (when freed buffers are released varies from run to run, so the floor and the worst case differ; a bill covers the worst) |
@@ -117,3 +123,5 @@ A `--contended` number is a smoke, never a recorded baseline.
 | `mimo2.prefill_attn` | mimo2 | MiMo prefill attention of one chunk (`ql` rows at the end of `kl` keys; `kl` = `ql` is the chunk alone, a smaller `kl` is skipped), us per layer: a global layer's served kv8 chain against pre-dequantized K/V (TFLOP/s, kernel dispatches), and a sliding layer's ring on the fused band kernel against composed SDPA; read the sliding row with `--ref band` |
 | `mimo2.fp8_gemv` | mimo2 | the FP8 trunk linear at MiMo's per-rank shapes (qkv global and sliding, gate/up, down) by rows: GEMV, the 9-128-row tile (NAX only) and the dequant route against bf16 and affine-8, with GB/s |
 | `mimo2.vision_encode` | mimo2 | the MiMo-ViT encode of one image at 14x14, 68x120 and 96x96 patches on the real tower (`--pack` the MiMo checkpoint), with the scratch peak beside `encodeScratchBytes` |
+| `shared.read_bandwidth` | shared | the GPU's sustained streaming read over a 1, 8 or 16 GB buffer via coalesced 16-byte loads (16 per thread), as GB/s |
+| `shared.gemm_peak` | shared | MLX dense matmul (`x W^T`, NAX tiles where available) at Hy4-Flash's prefill shapes and square 8192 (512 to 8192 rows, `bf16` and `f16`), as TFLOP/s |

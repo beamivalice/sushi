@@ -11,15 +11,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-kv-cache](engine-k
 
 ## Where the bills live
 
-Every bill, admission, context and chunk function is in `src/bills.zig`, which links no MLX and runs in
-`zig build test-host`; `gpu_mem.zig` holds the live GPU readers, so a host test that would read the device panics
-instead of guessing. An arch's own terms are in `src/<arch>/<arch>_bill.zig` ([engine-arch-seam](engine-arch-seam.md)).
-`--log-level debug` prints every term of the bill it last computed (`[bill] prefill seq=… fwd=… envelope=… gross=…`,
-from `prefillMemoryNeeded`): read a bill's composition off a live boot instead of re-deriving it, the way
-[qwen4-perf](qwen4-perf.md#m1-max-64-gb-what-a-long-context-tool-calls-prefill-actually-costs-2026-11-20) did.
-`bills.zig` reads the launch vars `main.zig` writes through `launch_state` (an alias of `server_state.zig`, the process
-globals' file); `requestBillsMtpHead` stays in `server.zig`. The `bill pin:` tests hold every
-bill function's output on the committed fixture configs of all served packs: a bill change moves a pin, on purpose.
+Every Cooler load on `hy4flash`, `dsv41`, and `qwen4` STQ/BF16 serves on **Sushi Cooler's exact static ledger** (`src/static_bill.zig`, `src/ledger.zig`, `bills.ledgerArch`; see [The ledger](#the-ledger-a-load-on-the-static-bill)) paired with unified D97 measured arenas (`src/tensor/plan/`). Dynamic MLX pool formulas (`glm5`, `mimo2`, and MLX-side opt-outs or gaps via `--qwen-mlx-engine`, `--ds41-mlx-engine`, affine/MXFP4 Qwen, or Qwen DFlash2 `--drafter`, until MLX is cut off in 2.0) remain in `src/bills.zig` alongside the shared preflight and ledger admission helpers.
+
+`src/bills.zig` links no MLX and runs in `zig build test-host`; `gpu_mem.zig` holds the live GPU readers, so a host test that would read the device panics instead of guessing. An arch's own terms are in `src/<arch>/<arch>_bill.zig` or `hy4_ledger.zig` ([engine-arch-seam](engine-arch-seam.md)). `--log-level debug` prints every term of the bill it last computed (`[bill] prefill seq=… fwd=… envelope=… gross=…`, from `prefillMemoryNeeded`, or `[ledger] model bill …` on static-ledger loads): read a bill's composition off a live boot instead of re-deriving it, the way [qwen4-perf](qwen4-perf.md#m1-max-64-gb-what-a-long-context-tool-calls-prefill-actually-costs-2026-11-20) did. `bills.zig` reads the launch vars `main.zig` writes through `launch_state` (an alias of `server_state.zig`, the process globals' file); `requestBillsMtpHead` stays in `server.zig`. The `bill pin:` tests hold every bill function's output on the committed fixture configs of all served packs: a bill change moves a pin, on purpose.
 
 ## Metal OOM
 
@@ -344,7 +338,7 @@ Other expert layouts of these archs bill the same terms; their warmup is not mea
   drains it before the next, so a larger permit buys no speed and on a small Mac crowds macOS's share of RAM.
 - The ungated hot-cache ask is zero when RAM retention is off or the model's hot cache
   never loads (`HotPrefixCache.shouldUse`); otherwise it is `--prefix-cache-mem`.
-- A per-request arch (`perRequestPrefillChunk`: qwen4_exp, the ringed mimo_v2, glm5_next, deepseek_v41) prefills every
+- A per-request arch (`perRequestPrefillChunk`, active only when `static_prefill_chunk == 0` — disabled by `bills.fixStaticPrefillChunk` on served `ledgerArch` Cooler loads `hy4flash`, `dsv41`, and `qwen4` STQ/BF16, so it runs only on `glm5_next`, the ringed `mimo_v2`, and off-ledger/legacy-MLX `qwen4_exp` or `deepseek_v41` loads via `--qwen-mlx-engine` / `--ds41-mlx-engine` / `qwen4_cooler.coolerGap` / un-warmed offline loads) prefills every
   request from its `--prefill-chunk-max` (default its start width, `prefillStartWidth`: 4096, 2048, 2048, 8192). Each
   chunk boundary steps down a rung, never up again, only where the next chunk's cost no longer fits the live
   headroom beside the KV (`adaptivePrefillWidth`). Admission bills the request's top at the widest rung whose whole
@@ -369,18 +363,11 @@ Other expert layouts of these archs bill the same terms; their warmup is not mea
 - **Two terms are billed at a named ceiling over their bytes, so a bill never falls as its prompt grows**: the QSA select
   sheet at its budget's cells (`qsaBilledSheetCells`), at most one sheet row over what is held (fused, about 1 MB at 1M
   tokens), and a fused sliding band at the 15-row sheet of the widest composed width (`slidingBandScoreBytes`).
-- **A Cooler request's transient is the larger of its prefill chunk's and its speculative round's**
-  (`roundTransientBytes`, `PrefillRequestTerms.round_bytes`): a verify block's rows and turnover, the recurrent states the
-  round's capture keeps from the verify to the rollback (`qwen4_bill.roundCaptureStates`: the fold's two at a two-row
-  verify, the replay's one wider, two more a row where rows join), and the verify's QSA mask over the whole reply. Its
-  cache is billed to the rows the round's drafts write past the reply (`speculativeRowsPastEnd`), the trunk's and the
-  head's, and the growth commit is the same storage terms (`cacheStorage`), the head's with them; the end-of-prompt
-  snapshot is counted by the rule the prefill takes it by (`prefill_plan.endSnapshotTaken`). Priced by the prefill
-  alone, a 9-token speculative request held 3.3 recurrent-state sets past its bill, joined rows 5 a row.
-- **A Flash-Next STQ chunk's transient on Cooler is its layers' own rows** (`qwen4_bill.PrefillRows`), in place of the
-  MLP envelope, the stream slope, the 512 MB floor and the net: the max over the layer kinds a chunk peaks in, plus the
-  trunk's rows held across all, per row, f16 unless named. From the buffers alive at each peak
-  (`SUSHI_ENGINE_POOL_PEAK_TRACE`), each kind left the peak by standing the others in:
+- **Historical (pre-D97 Cooler pool estimator — replaced by `static_bill.zig` + `qwen4_bill.ledgerTerms` + `qwen4_plan.zig` shared wide/narrow D97 arenas):** Before Qwen4 STQ and BF16 Cooler migrated onto D97 arenas (`1442db7e`, `6c18dbc6`), a Cooler request's transient was priced as the larger of its prefill chunk's and its speculative round's (`roundTransientBytes`, `PrefillRequestTerms.round_bytes`, `qwen4_bill.PrefillRows`, `forwardMomentsBilled`, `coolerPrefillDecodeSiteRowBytes`, `coolerPrefillAttnRowBytes`, `coolerPrefillHeadAttnRowBytes`, `arch/cooler.forwardCap` — all removed from `src/`; `qwen4_bill.roundCaptureStates` remains). On live Cooler loads (`ledgerArch`), request transients are no longer estimated per-row in closed form: wide and narrow forwards execute inside fixed D97 first-fit arenas measured by dry probes at load. The historical row-breakdown notes and measured peaks below are preserved for reference:
+  - A speculative round's captured recurrent states (`qwen4_bill.roundCaptureStates`: the fold's two at a two-row
+    verify, the replay's one wider, two more a row where rows join) and verify cache (`speculativeRowsPastEnd`) remain part of the state design (`qwen4_store.zig` / `qwen4_bill.ledgerTerms`). Priced by the prefill
+    alone, a 9-token speculative request held 3.3 recurrent-state sets past its bill, joined rows 5 a row.
+  - Pre-D97 Flash-Next STQ chunk transient breakdown (`SUSHI_ENGINE_POOL_PEAK_TRACE` peak analysis, rows in f16 unless named):
 
   | kind | bytes a row |
   |---|---|
@@ -393,51 +380,23 @@ Other expert layouts of these archs bill the same terms; their warmup is not mea
   | trunk, beside any | `hc·hidden·2` + `5·hidden·2` |
 
   Beside them, every linear layer's state replaced beside the old until its pass runs (`ssmCheckpointBytes`). The QSA
-  block select runs at an attention layer's entry beside the trunk's rows alone, so it adds only what that moment holds
-  past the rows' peak; on the engine it is `rows·nb·4·(2·n_idx + 1) + fwd·min(nb, 512)·4` (measured to 16 KB at 8,192
-  rows). A trellis trunk's decoded weight is billed only where the GPU runs the NAX GEMM that takes it. It and a
-  full-attention layer's dense KV rebuild live only at one moment of a layer, so the bill holds the largest of those
-  moments past the rows' peak (`forwardMomentsBilled`): the weight beside its matmul's rows
-  (`coolerPrefillDecodeSiteRowBytes`), the rebuild beside the attention rows (`coolerPrefillAttnRowBytes`) with the
-  packed half the engine's dequantize copies contiguous (`kvRebuildPeakBytes`, 38 MB of codes at 78k keys, kv8), and
-  the rebuild beside o_proj's decoded weight, which runs before the view is released. The MTP head's own attention layer
-  is one more moment, billed where the request runs the head (`coolerPrefillHeadAttnRowBytes`): it attends under the
-  bool mask of its selection (a byte a row and key) over a dense cache, and its fused attention carries the f32
-  accumulator between key dispatches (`fused256KvChunkLen`), the one it reads beside the one it writes from the third
-  dispatch on, so its rows exceed the trunk's (which gathers its blocks) once rows x keys pass about 20.8M (4,564 rows
-  on the tiny pack's one 8,192-row chunk), and the head's four stream-wide rows sit beside them. The load's sizer prices
-  the moment wherever the load runs the head (`mtpHeadDefaultOn`), as its width ladder, the chunk cost and the pool's forward cap
-  (`arch/cooler.forwardCap`) all read it: the cell `the load's sizer reserves at a width...` holds the reserve over what a
-  request's bill holds at that width. The pool then parks free buffers up to that cap, so the pool cell holds a request's
-  whole held bytes under the bill of the request as the load sizes it (the head on), and its in-use peak under its own. The
-  envelope over-bills every moment by the SSM checkpoint turnover (added to all, though one linear layer holds it) and bills
-  the rope's angle rows at 1,024 B a row against 256 B measured: 34 to 47 MB over the real peak at the head's moment on the
-  tiny pack, as the trunk's own. The carry model takes the simd arm's 250M dispatch budget
-  (`FUSED256_DEFAULT_DISPATCH_BUDGET`) because the masked arm never takes NAX (`attnPdNaxServes` is false under a mask);
-  a masked NAX arm would need its own budget read. The contract
-  cell `an exact Cooler prefill bill is what each kind of layer asks...` holds each kind's cost within one
-  `BILL_MARGIN_BYTES` of what it asks, either way past the in-flight plane and what those moments add (the weight held at
-  its own matmul, never at a chunk's peak: the stq4 cut's 8,192-row attention chunk asks 1,933,856 KB with and without
-  NAX, r-46), on tiny and both cuts at 512, 2,048
-  and 8,192 rows: the small tensors
-  no term names come to under 1 MB, and the over-bill to 55 MB on tiny and 130 MB on the cuts, most of it the dq-GEMM
-  weight below. A chunk's cap and the sizer's ask are its cost plus the margin, and a rung the long-context gate
-  widened clears that bill alone (`PREFILL_WIDE_RUNG_MARGIN_PCT` stays for the fitted bills).
+  block select ran at an attention layer's entry beside the trunk's rows alone (`rows·nb·4·(2·n_idx + 1) + fwd·min(nb, 512)·4`, measured to 16 KB at 8,192
+  rows). Under the pre-D97 estimator, `forwardMomentsBilled` took the largest of the decoded STQ weight beside its matmul's rows,
+  the dense KV rebuild (`kvRebuildPeakBytes`, 38 MB of codes at 78k keys, kv8) beside the attention rows and o_proj, and the MTP head's masked attention (`fused256KvChunkLen`, `FUSED256_DEFAULT_DISPATCH_BUDGET`, exceeding the trunk past ~20.8M rows x keys = 4,564 rows on the tiny pack's 8,192-row chunk). That estimator over-billed by the SSM checkpoint turnover and billed rope angles at 1,024 B/row vs 256 B measured (34 to 47 MB over the real peak at the head's moment on tiny; stq4 8,192-row attention chunk asked 1,933,856 KB with and without NAX, r-46; under 1 MB uncounted on tiny, up to 55 MB over-bill on tiny and 130 MB on the cuts at 512/2,048/8,192 rows). Today `qwen4_plan` sizes these exact transients via D97 dry probes inside `linear.GemmScope` rather than hand-fitted row formulas.
 - **A Cooler chunk bills the cache it grows at the pool's size classes, from the capacity the cache holds** (`bills.chunkGrowthBytes`): a buffer the chunk outgrows is replaced by the rows the allocators' own rule makes of it (`KVCache.heldRows` from the capacity read at the boundary, `KVCache.roomAt`, the QSA history's `qsaPooledCapacity`; the +25% step, the reservation and the request's last row), held at its size class beside the old one, so a chunk part-way through a long prompt bills its regrow, not its own rows, and a cache with the rows to spare bills none, and so does a reserved request's first chunk, whose reservation's rows are its admission commit's (`cacheCommitBytes`): only a regrow past them is the chunk's. Admission-time asks (the served warm's walk, the ladder at a load) price a cold cache grown by the policy alone; the decode step's regrow is not a chunk's. An arch whose rows are not the KV cache's bills them by its own rule: DeepSeek's row stores grow by `dsv41_config.grownRows` from the rows each layer holds (`Room.rows`, read by `prefix_arch.rowCaps`), as `dsv41_bill.chunkGrowthBytes` prices them.
 - **A request's bill is the larger of its two phases, never their sum** (`bills.requestPhases`, the one owner of the split; `prefillMemoryNeeded` and `requestHeldBytes` read its `peak`, and the debug `[bill]` line names both phases and which won): the cache at its last row, the out-of-cache state, the checkpoints, the rings, the MTP head's cache, DFlash2's window and MLX's runtime floor are held through both, the prefill phase adds what a chunk holds (the forward's envelope, scores, the dense KV rebuild, `grow_coexist_bytes`, the forward-width terms `requestHeldBytes` adds), and the decode phase adds the larger of the regrow (MLX) or the commit's trim copy (Cooler) and a decode forward (a speculative round or a one-row envelope, with the same forward-width terms, the dense KV rebuild among them, at the request's last key, `forwardWidthBytes`), which never hold each other's buffers (the trunk's regrow settles before the step's forward is built). The Cooler cells hold each phase's peak in use under its bill on the tiny pack (`a Cooler request's bill is its larger phase...`); the pool's free buffers beside them ride on the one margin.
 - **A Cooler request reserves its last row and has no decode regrow** (`prefill_plan.reservedPrefillTokens`: `KVCache.requestEnd`, the prompt, the reply the context leaves and the speculative rows past it, whatever the prompt: no `RESERVE_MIN_TOKENS` floor and no chunk of slack, which are MLX's), so every buffer (the trunk's KV, the MTP head's, the QSA history's) is made once at its last row before the first chunk writes, `growToReservation` grows a restore to it (its old buffers are the prefill phase's `grow_coexist_bytes`), and `decodeRegrowBytes` is 0 at every prompt, reply and restored capacity. The bill is monotone in the prompt at every split (`on Sushi Cooler a request's bill never falls...`), so the max-context search prices the prompt alone (`bills.contextNeed`). The cell `a Cooler request reserves its last row...` holds that the load's own cache grows nothing in decode, plain and speculative.
-- **A Cooler commit cuts the cache to the rows it holds, and its copy is billed** (`KVCache.shrinkToRows`, called by `scheduler.shrinkForCommit` and, for the MTP head's history, beside its truncate; `bills.commitTrimBytes`, `PrefillRequestTerms.commit_trim_bytes`, a term of the decode phase and of the admission commit): a hot-cache entry bills the capacity of its buffers (`prefix_cache.snapshotBytes`), so a 1,000-token chat asking for 233K tokens kept ~233K rows (about 3.5 GB) after its reply. The cut rebuilds one buffer at a time, each evaluated and its old copy released before the next (as `growAhead` does), so the most alive past the cache is the widest buffer at a row short of its capacity, which the term prices at the pool's size class. A shared restore's buffers are the entry's and stay. The QSA history follows the same rule: the commit gives the newest checkpoint the history's own rows (`commitQsaHistoryToLatest`: a copy of the pooled banks cut to the checkpoint's blocks, one layer's at a time, or a view where the slot's buffer holds no more), never a view that pins the slot's reservation; the copy of every layer's bank is alive at once and is priced beside the cache's cut as `bills.commitQsaCopyBytes`, at the most rows a checkpoint keeps (the term takes the larger of the two, which run one after the other). A cancelled prefill commits through the same two. The cells `a request that stops far short of its reserved reply...`, `a commit hands its checkpoint the QSA history's own rows...` and `a prefill cancelled between two chunks...` hold the entry at its rows, the pool at the entry's bytes and the copy's peak under the term.
+- **A Cooler commit cuts the cache to the rows it holds when RAM prefix retention is enabled, and its copy is billed** (`KVCache.shrinkToRows`, called by `prefix_ops.shrinkForCommit` in `src/scheduler/prefix_ops.zig` and, for the MTP head's history, beside its truncate — both skipped under the default SSD-only setting `!hc.ram_enabled`; `bills.commitTrimBytes`, `PrefillRequestTerms.commit_trim_bytes`, a term of the decode phase and of the admission commit): a hot-cache entry bills the capacity of its buffers (`prefix_cache.snapshotBytes`), so a 1,000-token chat asking for 233K tokens kept ~233K rows (about 3.5 GB) after its reply. The cut rebuilds one buffer at a time, each evaluated and its old copy released before the next (as `growAhead` does), so the most alive past the cache is the widest buffer at a row short of its capacity, which the term prices at the pool's size class. A shared restore's buffers are the entry's and stay. The QSA history follows the same rule: the commit gives the newest checkpoint the history's own rows (`commitQsaHistoryToLatest`: a copy of the pooled banks cut to the checkpoint's blocks, one layer's at a time, or a view where the slot's buffer holds no more), never a view that pins the slot's reservation; the copy of every layer's bank is alive at once and is priced beside the cache's cut as `bills.commitQsaCopyBytes`, at the most rows a checkpoint keeps (the term takes the larger of the two, which run one after the other). A cancelled prefill commits through the same two. The cells `a request that stops far short of its reserved reply...`, `a commit hands its checkpoint the QSA history's own rows...` and `a prefill cancelled between two chunks...` hold the entry at its rows, the pool at the entry's bytes and the copy's peak under the term.
 - **An MLX decode regrow bills the widest buffer's old copy and its zero tail beside the grown cache** (`bills.decodeRegrowBytes`, `PrefillRequestTerms.decode_regrow_bytes`, and the admission commit, which adds it beside the arch's hook from the same `WarmPrefix` and re-prices a restore's at `slot_admission.growthCommitAt`): `KVCache.growAhead` rebuilds one buffer at a time, so the grown cache is the request's storage at its last row (`cacheStorage`) and the peak holds one old buffer and its tail past it. The bill walks the cache's own rule (`KVCache.heldRows`) from the capacity the prefill leaves (read from `WarmPrefix.capacity_tokens` for a restore, else a cold cache) to the request's last row and prices the dearest event; a reservation that holds the whole reply (a prompt of `RESERVE_MIN_TOKENS` or more) has none, and a Cooler request, which reserves its last row, has none at any prompt. The MTP head's cache regrows inside its own forward's graph, so every buffer's old copy and tail are alive beside the new: its term is that whole cache (`mtpHeadKvBytesPerToken` a row), and the request's term is the larger of the trunk's and the head's, which never coexist. The QSA history's regrow, every layer's in one graph, holds one old buffer past the grown history (the score bank's, unfused), about a fifth of the trunk's widest KV buffer at the same position, so the term covers it (the cell `a layer's QSA history buffer, grown ahead...` holds that bound). Old copy and tail make up the new buffer whole, so the dearest regrow is a request's last and the term is one buffer of its final capacity, whatever prompt it starts from. **A longer prompt can bill up to that term less**: the term is 0 where the prompt's own capacity (a reservation, a restore, the last 256-row step) already holds the reply, which is also where the real peak falls. The prefill phase and the decode phase less its transient never fall with the prompt and the term alone falls, to 0, there; the max-context search prices the prompt alone, the longest prompt under the reservation edge and the longest that still regrows (`bills.contextNeed`), and a cell holds that no split is dearer.
 - **On MLX the decode regrow is billed by the same term, on each layer's page grid, and `KVCache.growAhead` synchronizes after every buffer**: MLX releases an evaluated graph's inputs when the GPU's command buffer completes, a moment after the eval returns, so the next buffer's rebuild started beside the last one's old copy and tail (the peak read up to 2.0x the one-buffer figure in a third of the events); synchronized, every event's peak is the widest buffer's old copy and tail, to the byte. The cells `the dearest decode regrow of a request on MLX...` (Flash-Next and MiMo's global layers, kv8 and dense) and `...of the MTP head's cache on MLX...` hold the term against MLX's active-memory peak, with the layer's buffers after the widest as their only slack. The MLX bill's net (`uplift_16ths` 20) is fitted to other transients and is not what carries this.
 - **A Qwen QSA history grows ahead of the forward, one buffer per eval, on MLX and the engine alike** (`growQsaHistoryAhead`, beside `KVCache.growAhead`, for the pooled block-key bank and the score bank): in the forward's lazy graph every layer's old buffer was alive beside its new one at once (12 layers at 1,024 blocks held 9.4 MB past the grown history, one layer's widest buffer being 0.66 MB), which no term carried. Ahead of it, one layer's old copy and tail is the most alive, and a history buffer is never wider than the layer's KV buffer the regrow term prices, so the history adds no term. Both loops pass over a layer that needs no growth without a sync: a request syncs only at growth events (3 for 4,096 + 4,096 rows, 10 for 4,096 + 32,768, none where its reservation holds the reply), per event a KV layer's buffers (2 dense, 6 quantized) and a QSA layer's 1 or 2.
 - **MiMo's sliding rings bill their compaction at every prompt** (`bills.ringCompactionBytes`, inside `decodeRegrowBytes`'s maximum): a decode step past a ring's cap grows every sliding layer's buffer by the cache's rule, then compacts it into a fresh ring of its cap, in the forward's one graph, so the old ring, the grown buffer, the fresh ring and the kept rows (`KVCache.ringKeep`) are alive beside the live ring: 2,048 rows of 640 at kv16 (measured to 336 MB of the 409 MB bound over 14 runs on the Flash band geometry, kv8 81 MB of 217 MB; MLX frees a layer's old rings as its command buffers complete, so the bound is the most it can hold). It meets no KV regrow (that finishes before the forward), so the term is the larger of the two, and since the cap is passed every 512 rows whatever the prompt it never falls to 0; the regrow alone does. The cell `the compaction of a ringed arch's sliding layers...` holds it; the MLX net did not carry it (kv16 at 262,144: 285 MB against the net's 267 MB).
 - **DeepSeek bills no decode regrow**: its request makes its row stores at its last row before its first forward (`dsv41_model.bindRequest`), so no forward grows one and its forward caps carry no growth term (`dsv41_config.forwardCap`/`mlxForwardCap`; on MLX only the page grid's step, `rowsGridBytes`); `decodeRegrowBytes` is 0 for it, and the stores are the request bill's state term (`Config.stateReservedBytes`, each buffer at its pool size class). GLM and MiMo run on MLX alone.
 - **GLM's native decode grows each MLA layer's cache ahead of the forward, a buffer per eval, so one buffer's old copy and tail is the most alive past the grown cache, and the bill carries it in no term of its own** (`State.growAhead` from `Model.forwardLastWithEmbedding` on every one-row forward; the rebuild rule is `regrowRows`, shared with `Scope.appendRows`, and `mlx_pages.settleGrown` lets go of each old copy before the next rebuild). Left to the forward's graph, a step past the latent's 256-row page grid (4,096 rows at kv8) rebuilt each layer's latent, scales, biases and pooled index inside the layer's graph, and the staged decode evaluates a group of four layers per async eval, one MLA layer in each (layers 3, 7, ..., 43), with no host wait between groups, so up to all 11 layers' old copies were alive at once: 4 at once on the 44-layer tiny (up to 10.4 MB past the grown cache for 2.3 MB one buffer's). A rebuilt buffer's old copy and zero tail make up the new buffer whole, so the most a step holds past the cache is its widest buffer at the request's final rows: 1.07 GB at 1M kv16, 0.54 GB at 1M kv8, against what the bill holds beyond the cache and the slot's ring (4.4 GB at 1M kv16, 3.0 GB at kv8, a 16-token prompt and the whole context as reply: the cache's 5/4 and the prefill/commit maximum; the cell `a native GLM decode step's regrow...` holds it at every prompt and reply). DFlash2 reserves its capacity up front (`glm5_dflash_reserve`) and has no decode regrow. The cell `a native GLM decode step past the latent's page grid...` reads the peak of the 44-layer tiny's decode steps against one buffer and the step's own transient.
-- **Open fitted terms on Cooler:** the dq-GEMM weight (`prefillDequantWeightBytes`, billed beside the rows though it
-  lives at its own matmul) and a BF16 Cooler load's envelope. DeepSeek's wide forward is a shape sum
-  ([dsv41-memory](dsv41-memory.md#wide-shape-sum)); its decode forward keeps `forward_held_bytes`, measured.
-  `PREFILL_RUNTIME_FLOOR_BYTES`, the 0.64 and 93% sizer margins, GLM's quarter and
-  `GPU_FLOOR_SLACK_BYTES` are MLX-path and stay.
+- **Qwen4 STQ & BF16 Cooler transients now size via D97 dry probes (`qwen4_plan`) rather than open fitted envelopes.** DeepSeek-V4.1's off-ledger wide forward is a shape sum
+  ([dsv41-memory](dsv41-memory.md#wide-shape-sum)), while served Cooler loads (`hy4flash`, `dsv41`, `qwen4`) all size both narrow and wide transients via D97 dry probes into `ArenaHost`.
+  `PREFILL_RUNTIME_FLOOR_BYTES`, `prefillDequantWeightBytes`, the 0.64 and 93% sizer margins, GLM's quarter and
+  `GPU_FLOOR_SLACK_BYTES` are MLX-path (and off-ledger `bills.zig`) and stay.
 - **Under a cap the pool hands the open pass over rather than refuse** (`core.trimTo`): a buffer freed inside the open
   pass stays bound to it, so before the hand-over the pool could hold more than its tensors ask and refuse a buffer the
   bill covered. It still refuses between a dispatch's binds.
@@ -453,9 +412,9 @@ Other expert layouts of these archs bill the same terms; their warmup is not mea
 - **A term is proven from the buffers alive at the peak**: `SUSHI_ENGINE_POOL_PEAK_TRACE=1` with `--log-level debug` logs
   the engine pool's asks in use at its fullest, by call site, after each request.
 
-- `prefillMemoryNeeded` sums its terms and adds a net: a quarter (`uplift_16ths` 20) for every arch, none (16) for
+- For dynamic MLX / off-ledger bills (`--qwen-mlx-engine`, affine/MXFP4 Qwen, or DFlash2), `prefillMemoryNeeded` sums its terms and adds a net: a quarter (`uplift_16ths` 20) for every arch, none (16) for
   Flash-Next up to `MEASURED_NET_MAX_TOKENS` (86,016), where its summed terms alone measured at least 1.1x the live
-  peak (the bracket test's floor). Past it the terms were fitted at 300k+ against measured
+  peak (the bracket test's floor). On Cooler (`cooler_side.onEngine`), `bills.billUplift16ths` returns `16` unconditionally, and served `ledgerArch` loads price requests via `ledgerTerms` (`qwen4_bill.ledgerTerms`, `dsv41_bill.ledgerTerms`, `hy4_ledger.ledgerTerms`). Past 86,016 tokens on MLX, the terms were fitted at 300k+ against measured
   steps (`the deployed pack's 8192 step...` and the 364k and 64 GB recipe tests), so the quarter stays; the README
   tables and recipes at 128k and above move only by the checkpoint share below.
 - Within the range the summed terms ran 4% to 13% over the live peak, which is why a sixteenth is enough. **The SSD
@@ -591,7 +550,7 @@ in for the booted pack's bytes).
 
 ## The ledger: a load on the static bill
 
-A load whose arch answers `ledgerTerms` (it plans its phases: every Hy4 load) and that warms is on
+A load whose arch answers `ledgerTerms` (it plans its phases: every Hy4-Flash, DeepSeek-V4.1 Cooler, and Qwen3.8 STQ/BF16 Cooler load) and that warms is on
 the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bills read no allocator after the load.
 - **Budget `B`**, read once (`static_bill.open`) with the weights resident, before the chunk is chosen: the planning
   ceiling (`Ceiling.planning`: a declared wired limit's floor, else the working set) less what the process held before
@@ -603,7 +562,7 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
 - **Model bill** at the seal (`static_bill.seal`, after the warm and the plans), from the engine's own counts since the
   load began: `weights` (the regions the loader mapped, whole pages), `slots` (the expert slabs), `static` (what the
   pool keeps), `arena` (the plan's `G + D·H`), `pipelines` (what Metal allocated for the load past every buffer the engine and MLX
-  count, after the warm compiled them), `host` (0 for Hy4), and
+  count, after the warm compiled them), `host` (`bills.heldPointsBill(config)`: non-zero for Qwen4 SSD-first `held` points, `0` for Hy4-Flash and DeepSeek-V4.1), and
   `margin` (`BILL_MARGIN_BYTES`, D7, until one is measured per GPU class). Committed whole or the load refuses
   (`ModelBillPastBudget`).
 - **Context, closed form**: `ctx = (B - model bill - fixed - points - forward) / per_token`, capped by the model's
@@ -717,10 +676,10 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
 - **A prompt that does not fit unloads idle resident models before it is refused** (`fitAfterUnloadingIdle`,
   `Scheduler.unloadLruIdleModel`): least recently used first, re-billed after each, never the request's own model and
   never one a request holds; the connection thread asks, the inference thread frees.
-- **DeepSeek STQ bills a request's state, not its prefill working set**: the working set comes out of decoder-layer
-  expert pools each prefill forward releases when its need passes the live headroom, refused before anything is released
-  where the pools cannot cover it; its transient cap (`Config.chunkCap`, the pool inside it) is that working set; admission bills that term only past the lendable bytes, plus a decode forward's
-  working set and the decode pool parked in MLX's cache (1 GiB, outside the active bytes admission reads; counted once, in the bill, and taken off the live headroom), and SSD-first its restore points' in-flight bytes ([dsv41-memory](dsv41-memory.md#borrow)).
+- **DeepSeek STQ on legacy `--ds41-mlx-engine` (`ds41_cooler: false`) / pre-D97 off-ledger (`static_ledger == null`) bills a request's state, not its prefill working set**: the working set comes out of decoder-layer
+  expert pools each prefill forward releases (`dsv41_borrow.beforeForward`) when its need passes the live headroom, refused before anything is released
+  where the pools cannot cover it; its transient cap (`Config.forwardCap` / `chunkCap`, the pool inside it) is that working set; admission bills that term only past the lendable bytes, plus a decode forward's
+  working set and the decode pool parked in MLX's cache (`dsv41_pool_bytes`, 1 GiB, outside the active bytes admission reads; counted once, in the bill, and taken off the live headroom), and SSD-first its restore points' in-flight bytes ([dsv41-memory](dsv41-memory.md#borrow)). On default **Sushi Cooler** (`bills.ledgerArch`, `static_ledger != null`), DeepSeek instead bills on `dsv41_bill.ledgerTerms` inside pre-allocated D97 arenas (`dsv41_plan.Plans` with `.within_wide` tail-aliasing via `aliasEngineForServing` / `makeArenaWithBorrowBudget`), skipping `dsv41_borrow.beforeForward` and holding no 1 GiB MLX decode pool (`dsv41_bill.billedParkedBytes` = `0`, `cooler.restCap` = `0`).
 - DeepSeek's resident bill (`dsv41_source.sumBytes`) is page-rounded per weight mapping: a tensor from 1 MiB, and a DSpark stage's nine ragged
   regions each ([dsv41-memory](dsv41-memory.md#owned-weights)). Qwen's (`model.indexedResidentSplit`) rounds every
   tensor on a Cooler load, which reads each into its own region.
@@ -748,24 +707,11 @@ the ledger (`static_bill.onLedger`; docs/bill_redesign.md parts 4 and 9). Its bi
 - **A per-request buffer the bill prices at the reservation is reserved at it** (`DraftCache.reserve` beside
   `reserveRequestCapacity`): the MTP head's KV, billed at the reserved tokens but grown by the +25% policy, raised the
   cap at every grow (`roomFor`) and held 6.3 MB over the bill at 33,792 tokens on the cut, 140 MB at 98,304 (H1-2).
-- **A wide chunk's cap lasts to the next narrow forward of any kind** (`arch_cooler.enterForward` for one request,
-  `enterJoined` for joined decode rows, a grouped verify and batched head chains): grouped ticks that bypassed the
-  seam ran under the last prefill chunk's cap, ~291 MB over what was in use on the cut, and a fold met
-  `PoolOverBudget` (#106).
-- **A wide chunk's cap is its model's, and so is its lift** (`engine.budgetWide`, `engine.liftWide`): the model's
-  budget slot marks the cap wide, and its next narrow forward lifts it in that slot whatever turn it runs in. A lift
-  recorded elsewhere (a grouped MTP round runs in the engine side's turn of no model) left the chunk's cap in the
-  model's slot, and its next turn installed it again over every round after (#106, #112).
-- **A turn of no model runs under no cap** (`engine.turnToModel`): every turn installs its owner's cap, a turn of no
-  model none, and a turn inside another gives that turn's back at its end; `room` credits only the turn's own model.
-  The engine side's tick (a turn of no model) ran Qwen's grouped MTP rounds under the resting cap a DeepSeek request's
-  end left, and credited their cache growth to the DeepSeek model's cap. A cap growth in a turn of no model needs no
-  credit: a later install counts from the bytes in use, which hold the grown buffers.
-- **A chunk's cap counts from the buffers in use, not their asks** (`core.budget`): a turn restored at 58,180 tokens
-  of a 58,334-token prompt (Qwen STQ 4bpw, kv8, reserving 256,000 more) holds 8.8 GB of state as its 154-row chunk's
-  564 MB cap goes in; at the refusal the pool held 9,366 MB for tensors asking 9,109 (257 MB of size rounding, no
-  free buffer left). Counted from the asks, that rounding came off the cap, and the chunk met `PoolOverBudget` asking
-  58 MB (one layer's K rebuild) beside 261 MB of its own. No bill term was short (r-70).
+- **Historical pre-D97 forward pool-cap behavior (`#106`, `#112`, `r-70`)**: On served `ledgerArch` Cooler loads (`hy4flash`, `dsv41`, `qwen4`), forwards now run uncapped inside fixed D97 arenas (`core.beginNarrow` / `core.beginNarrowOn` / `core.beginWide`, and `dsv41_serving.zig` skips `dsv41_borrow.beforeForward` when `static_ledger != null`). The older per-forward pool-cap machinery (`core.budget`, `route.budgetWide`, `route.liftWide`, `dsv41_borrow.enterForward`) remains in `src/` only for off-ledger / test paths (`static_ledger == null`); `enterJoined` was removed. The historical findings that motivated the D97 arena migration:
+  - A wide chunk's cap previously lasted to the next narrow forward (`arch_cooler.enterForward` / joined decode rows / grouped verify); grouped ticks that bypassed the seam ran under the last prefill chunk's cap (~291 MB over what was in use on the cut) and hit `PoolOverBudget` (`#106`).
+  - A wide chunk's cap belonged to its model slot (`route.budgetWide`, `route.liftWide`), and lifting it on an engine turn of no model previously left the chunk's cap on the model's slot (`#106`, `#112`).
+  - A turn of no model runs under no cap (`route.turnToModel`), restoring its owner's gate/cap at `Turn.end`.
+  - Under `core.budget`, a chunk's cap counts from buffers in use rather than raw tensor asks (a restored 58,180-of-58,334 turn held 9,366 MB for 9,109 MB of asks — 257 MB of size-class rounding — causing `r-70` `PoolOverBudget` at 58 MB inside a 564 MB cap).
 - A decode or verify forward past its cache's capacity grows it before it builds (`KVCache.growAhead`, from
   `model_handle.forwardWith` for forwards of up to 64 rows): one buffer at a time, each the kept rows joined to a zero
   tail, evaluated, and its old copy released. The release is `mlx.engine.trim()` on the engine's stream:
@@ -914,43 +860,41 @@ exceeded macOS's default 256-handle terminal limit despite a successful memory
 preflight. The bounded reader also reports descriptor exhaustion separately from
 missing files. A 300-shard regression runs with a 128-descriptor soft limit.
 
-## Transient cap (billed for DeepSeek-V4.1)
+<a id="transient-cap-billed-for-deepseek-v41"></a>
+## Transient cap (legacy `--ds41-mlx-engine` / pre-D97 DeepSeek-V4.1)
 
-MLX can be capped on the bytes it allocates itself, imported weights left out
-([engine-mlx-gotchas](engine-mlx-gotchas.md#transient-cap)): no flag, off until a DeepSeek phase installs it. Each
-phase installs `active - imported + (its bill + the decode pool)` and the bill IS that cap: `Config.forwardCap` for a
-prefill chunk or a decode and verify forward, `visionEncodeBill` for an image encode
+On legacy `--ds41-mlx-engine` (`ds41_cooler: false`, cut in Sushi 2.0) and pre-D97 off-ledger (`static_ledger == null`) loads, MLX can be capped on the bytes it allocates itself, imported weights left out
+([engine-mlx-gotchas](engine-mlx-gotchas.md#transient-cap)): no flag, off until a DeepSeek MLX phase installs it. Each
+phase installs `active - imported + (its bill + the decode pool)` (`dsv41_borrow`) and the bill IS that cap: `Config.forwardCap` for a
+prefill chunk or a decode and verify forward, `visionEncodeBill` for an image encode (`dsv41_flags.zig` `enterVision` / `leaveVision` / `unloadModel`)
 ([dsv41-memory](dsv41-memory.md#transient-caps)). A refused allocation fails the request as `TransientCapExceeded`,
 a named 503. The pool is inside the cap, so a prefill's pool is no separate bill. A request's end lifts it.
-`SUSHI_TRANSIENT_PEAK=1` logs the peak per phase, which the caps were sized from.
+`SUSHI_TRANSIENT_PEAK=1` logs the peak per phase, which the caps were sized from. On default **Sushi Cooler** (`bills.ledgerArch`, `src/dsv41/arch.zig`), `dsv41_flags.zig` skips `unloadModelMlx` / `enterVisionMlx` / `leaveVisionMlx` and forwards execute inside pre-allocated D97 static arenas without `TransientCapExceeded` or MLX's 1 GiB decode pool.
 
 ## Observing memory
 
-`/props` reports `active_bytes`, `memory.cache_bytes`, `batching`; RSS is blind to Metal.
+`/props` reports `memory.active_bytes`, `memory.peak_bytes`, `memory.cache_bytes`, `memory.process_active_bytes`, `memory.process_peak_bytes`, `memory.process_metal_bytes`, `memory.ledger` (on static-ledger loads, where `memory.active_bytes`/`peak_bytes` reflect the ledger sum/peak while `memory.process_*` keep process-wide readings), and `batching`; RSS is blind to Metal.
 
 ### GPU memory readers
 
-`gpu_mem.peakBytes` is MLX's peak plus the engine's pool at its fullest (`core.poolPeak`, kept where the pool's
-counters change) and the mappings it wraps; `resetPeak` starts both again, each from what it has in use (MLX's own
+`gpu_mem.peakBytes` is MLX's peak plus the engine's pool at its fullest (`core.poolHeldPeak(.process)`), the mappings it wraps (`core.mappedTotal()`), and the static arena (`core.arenaTotal()`); `resetPeak` starts both again, each from what it has in use (MLX's own
 reset starts from zero, so `mlx.mlx_get_peak_memory` reads at least MLX's active bytes). `/props`, `sushi kld`, the prefill trace
 and `[fwd-ubench]` read it, and `[transient-peak]` adds the pool's high-water of the phase. The engine's pool keeps two
 high-waters, in use (`poolPeak`) and held, free buffers included (`poolHeldPeak`, what Metal counts); `peakBytes` and the
 line's `held_gb` read the held one.
-`gpu_mem.activeBytes` is MLX's active bytes plus the engine's pool buffers bound to live tensors
-(`pool_bytes - pool_free`) and the mappings it wraps as buffers of its own (`core.mappedTotal`: a Cooler load's weights and
-expert slabs, which MLX then no longer counts); `gpu_mem.cacheBytes` is MLX's cache plus the engine's free buffers (`pool_free`). Not
+`gpu_mem.activeBytes` is MLX's active bytes plus `gpu_mem.engineHeld().total()` (`EngineHeld.pool + EngineHeld.mapped + EngineHeld.arena`): the engine's pool buffers bound to live tensors (`core.poolTotal() -| core.poolFree()`), the mappings it wraps as buffers of its own (`core.mappedTotal()`: a Cooler load's weights and expert slabs, which MLX then no longer counts), and the static bill's arena (`core.arenaTotal()`, held from a planned load's end). `EngineHeld` (`gpu_mem.engineHeld()`) also tracks `.free` (`core.poolFree()`) and `.aliased` (`core.aliasedMappedTotal()`: `MTLBuffer.allocatedSize()` of live `wrapMappedAliased` buffers over already-counted backing pages, excluded from `.mapped` and `.total()` so `MTLDevice.currentAllocatedSize` deltas can subtract Metal's double-count). `gpu_mem.cacheBytes` is MLX's cache plus the engine's free buffers (`pool_free`). Not
 `pool_asked`, which leaves out the size-class rounding the Metal buffer holds. A free engine buffer is held by the
-process and reusable only by the engine, which gives it back under its budget (`core.budget`), as MLX gives back its
-cache. Both are safe off the inference thread: the engine publishes `pool_bytes` and `pool_free` as two atomics where
-the pool changes (`core.poolTotal`, `core.poolFree`), while `core.stats()` is a plain read of state the inference
+process and reusable only by the engine, which gives it back under its budget (`core.budget` on off-ledger loads), as MLX gives back its
+cache. Both are safe off the inference thread: the engine publishes `pool_bytes` and `pool_free` (plus `arenaTotal` / `mappedTotal`) via atomics where
+the engine changes (`core.poolTotal`, `core.poolFree`), while `core.stats()` is a plain read of state the inference
 thread writes. GLM, MiMo, Qwen and DeepSeek on MLX never make an engine buffer, so their readings are MLX's own. A
 tensor lent to MLX is in both counters, so the sum errs high.
 
 - **Through `gpu_mem`** (count the engine): every bill and admission read in `bills.zig`, `dsv41Headroom` (it adds
   nothing of its own), `visionEncodeAvailable`, the load preflight, the gauge sampler (`mlx_active_bytes`,
-  `mlx_cache_bytes`, the history ring), `/props` (`active_bytes`, `cache_bytes`), `sushi kld`'s memory report, the
+  `mlx_cache_bytes`, the history ring), `/props` (`memory.active_bytes`, `memory.cache_bytes`, `memory.process_active_bytes`, `memory.process_metal_bytes`, `memory.ledger`), `sushi kld`'s memory report, the
   `[prefill-trace]` line, the GPU floor (`measureGpuFloor`, `refreshIdleGpuFloor`), and every peak through `peakBytes`
-  (`/props` `peak_bytes`, the process's high-water since the load, never one request's; `[prefill-trace]` `peak_bytes`).
+  (`/props` `memory.process_peak_bytes` and off-ledger `memory.peak_bytes`, the process's high-water since the load, never one request's; `[prefill-trace]` `peak_bytes`).
 - **MLX direct, on purpose**: the DeepSeek transient cap (`mlxSetTransient`), which limits MLX's own allocator; `[transient-peak]` pool_gb, MLX's pool; tests
   that measure what an MLX op allocates.
 - A new reader of the GPU's bytes goes through `gpu_mem`; a raw `mlx_get_*_memory` is for MLX's own allocator only.

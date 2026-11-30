@@ -1,8 +1,12 @@
 # Engine: custom Metal kernels
 
 The rules every custom kernel in this engine follows: which decode, MoE, prefill and verify kernels exist and when
-each engages, how a kernel is proven correct, and the Metal/NAX pitfalls that cost days. Read this before writing or
-changing any `mlx_fast_metal_kernel` source or an eligibility predicate.
+each engages, how a kernel is proven correct, and the Metal/NAX pitfalls that cost days. On Sushi Cooler (`dsv41`,
+`qwen4` STQ/BF16 without `--drafter`, and `hy4flash`), custom kernels are registered in `src/tensor/metallib_shared.zig`,
+`src/tensor/metallib_exl3.zig`, or `src/<arch>/metallib.zig`, resolved by name through `src/metallib_catalog.zig`, and
+precompiled at build time into `sushi.metallib`; runtime `mlx_fast_metal_kernel` source compilation applies only to
+legacy MLX-side paths (`glm5`, `mimo2`, and `1.x` opt-outs/gaps until MLX removal in Sushi 2.0) and `ubench`. Read
+this before adding or changing any Cooler kernel spec, legacy `mlx_fast_metal_kernel` source, or eligibility predicate.
 
 Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engine-exl3-experts.md),
 [engine-mlx-gotchas](engine-mlx-gotchas.md), [qwen4-qsa-long-context](qwen4-qsa-long-context.md),
@@ -34,7 +38,7 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   barrier: such a kernel is sized by its walks. The sampled draw (`sampler_draw.zig`) went from 70 walks (a bit of
   the key a round: 739 to 1,250 us) to 9 to 16 (five bits a round: 346 to 476 us) to 3 (top value, a count by whole
   nats below it, collect a shortlist of at most 1,024 ids and rank it in the group: 115 to 121 us); the descents stay
-  as the route of a row whose shortlist would not fit. Numbers: [perf-baselines](perf-baselines.md#sampled-draw).
+  as the route of a row whose shortlist would not fit. Numbers: [perf-baselines](perf-baselines.md#sampled-draw-as-one-kernel-micro-indicator).
 - **A uniform made from hash bits with a half step keeps 23 of them.** `(float(h >> 8) + 0.5) * 2^-24` rounds to 1.0
   at the top hash, whose Gumbel is +inf: once in 2^24 ids, so 0.76% of the unfiltered draws of a 129k-wide row were an
   id of any mass. `(float(h >> 9) + 0.5) * 2^-23` is exact, inside (0, 1) (`sampler_draw.zig`).
@@ -278,7 +282,9 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   chain, 20/20 `f64` parity). **Apple M1 (`G13`) barrier caveat**: `metal::simdgroup_barrier` does not fence
   `simdgroup_load` from threadgroup memory on G13; use `threadgroup_barrier(mem_flags::mem_threadgroup)` for shared
   score/P handoffs.
-- **M1–M4 EXL3 register/occupancy specialization** (`src/exl3/expert_exl3_kernels.zig`):
+- **M1–M4 EXL3 register/occupancy specialization** (`src/exl3/expert_exl3_kernels.zig`; transformed at build time into
+  `FC_NHW` function-constant kernels in `sushi.metallib` by `src/tensor/metallib_exl3.zig` via `fcCleanSource`,
+  `exl3_lane_fc`, `smat_group_fc`, and `nax_wfrag_fc`):
   - `GEMM_SIMDMAT_SOURCE` specializes the run loop via `SMAT_RUN(MB_R)` (`MB_R = 1..4`) with a hoisted `xrun` base
     pointer and `fn_off`/`r0_last`/`r1_last` offsets instead of an `size_t xo[4][2]` table and fixed `acc[4][4]`,
     lifting PSO `maxThreads` from 512 to 576–640 on M1 Max (`flash_gate_up n36` 13.10 → 9.90 ms, 1.32x; `attn_o`
@@ -376,10 +382,16 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-exl3-experts](engi
   snippets with `"\n"`.
 - **A cooperative-tensor template arg is `metal::remove_addrspace_t<decltype(t)>`**, never `decltype(t)` (the
   macOS 27 MPP header rejects the `thread` qualifier).
-- Metal JIT-compiles at first EVAL, not at apply, so an optional NAX arm is PROBED on a one-tile problem before it
-  is trusted (`buildNaxGemmKernel`); a failed probe declines by name and the sorted arm serves.
-- A failed probe is recorded once (`gemm_nax_failed`, the GLM grid's per-window `failed`) and never re-run per call: each
-  probe eval drains the GPU, so a re-probe per layer is a silent stall.
+- **Sushi Cooler vs legacy MLX-side kernel loading.** On Cooler (`dsv41`, `qwen4` STQ/BF16 without `--drafter`,
+  `hy4flash`), `prepareGemmNax` (`src/exl3/expert_exl3_kernels.zig`) proves the precompiled `sushi.metallib` NAX GEMM
+  pipeline on a one-tile launch at load on the engine's stream (`gemm_nax_worked` records the first success, after
+  which any later failure is returned as an error rather than switching arms), and calls such as `mlx_fast_metal_kernel_new`
+  in Cooler paths (`src/qwen4/gdn_decode.zig`, `src/qwen4/metallib.zig`) resolve by name through
+  `src/metallib_catalog.zig` into `sushi.metallib` rather than compiling MSL strings at runtime. On **legacy MLX-side
+  paths** (`glm5`, `mimo2`, `1.x` opt-outs/gaps until MLX removal in Sushi 2.0, or `ubench`), Metal JIT-compiles at
+  first EVAL rather than apply, so `buildNaxGemmKernel` probes on a one-tile problem before trusting an optional NAX arm,
+  recording a failed probe once (`gemm_nax_failed`, GLM's per-window `failed`) so the sorted arm serves without
+  re-probing per layer (each probe eval drains the GPU).
 - Every matmul2d tile in the engine is f16/bf16 (EXL3 expert GEMM, QSA gather, attention); int8 NAX would need int8
   activations (W8A8) and is not planned. An int8 x bf16 op costs the same as bf16 x bf16.
 - A cooperative tensor's layout depends on the element types and the precision flag. Read it with
@@ -451,8 +463,10 @@ parameters rather than `.ct_int` / `.ct_bool` build-time sweeps ([sushi.metallib
   whose launch geometry a load probes (`probeHc`) runs that probe too.
 - Drive a parity case at the model's REAL activation magnitudes, not synthetic unit-scale inputs, and score it
   against a TRUE f32 oracle (an oracle that mirrors the kernel's own f16 stores cannot see a saturation).
-- A `metal_kernel` config is cached by FULL SHAPE (`ShapeKey`); a per-token-varying TEMPLATE value is a fresh JIT
-  per value — ramping values ride INPUTS.
+- On **legacy MLX-side paths** (until Sushi 2.0), a `metal_kernel` config is cached by FULL SHAPE (`ShapeKey`), where a
+  per-token-varying TEMPLATE value forces a fresh runtime JIT per value; on **Sushi Cooler**, kernels are precompiled in
+  `sushi.metallib` and specialized via `[[function_constant]]` (`archive.bin`), so ramping values belong in inputs or
+  function constants rather than `.ct_int` sweeps.
 - Threadgroup memory is an OCCUPANCY decision (≤ ~10 KiB).
 - `-fno-fast-math` vs `-fmetal-math-mode=safe` (`MTLMathModeSafe`) transcendentals disagree: stock MLX units compile
   with `-fno-fast-math`, while generated Cooler custom units compile with `-fmetal-math-mode=safe` to match MLX's

@@ -1,5 +1,10 @@
 # MiMo-V2.6-Flash: KLD of the served packs
 
+> [!WARNING]
+> **Unsupported from 1.5.1 / legacy MLX only (`cutoff in 2.0`):** `mimo_v2` has `guest = false` (`src/arch/registry.zig`),
+> is excluded from `guest.json` (`src/version.zig`), has no ongoing tests/benches/tuning, and runs on **legacy MLX**
+> only (slated for cutoff in Sushi 2.0). KLD figures below are preserved historical records.
+
 MiMo KLD tables, split out of [quality-kld](quality-kld.md); everything shared by the served architectures stays there.
 
 

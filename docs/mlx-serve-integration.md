@@ -17,7 +17,9 @@ say so in the CHANGELOG. A change that keeps the names, passes `zig build exl3-h
   `project_rows`.
 - **Pack reading:** `pack` (`exl3/pack.zig`, std only): tensor keys, bank completeness, tile order, rate-group spans.
 - **`version`:** the Sushi version the copy was cut at, a string literal in `root.zig`. A Sushi test checks it against
-  `build.zig.zon`, so a version bump fails until the literal follows.
+  `build.zig.zon`, so a version bump fails until the literal follows. (For out-of-process host manifests,
+  `src/version.zig` separately emits `guest.json` at `guest_api = 1`, exporting `registry.guest_model_types` — where
+  `hy_v4_flash` and `mimo_v2` are excluded via `guest = false`.)
 
 The unit names no architecture; Sushi's per-arch code sits outside it. The microbenches are not in it: they are the
 module `sushi_exl3_ubench` (`src/exl3_ubench/`), which only `sushi-ubench` builds.
@@ -36,7 +38,7 @@ What the three names must provide (the names the unit calls, which the host chec
 
 | name | members the unit uses |
 |---|---|
-| `mlx` | the mlx-c bindings: the `mlx_*` types and the 97 `mlx_*` names (types and functions) the unit calls (`grep -oh 'mlx\.mlx_[a-z_0-9]*' src/exl3/*.zig`); the helpers `check`, `getShape`, `gpuStream`, `streamIsGpu`, `requireGpu`, `errorPending`, `dropLatchedErrorUnless`, `installErrorHandler`; and `kernel_keys` (`count`, `trackForTest`) |
+| `mlx` | the mlx-c bindings: the `mlx_*` types and the 83 `mlx_*` names (types and functions) the unit calls (`grep -oh 'mlx\.mlx_[a-z_0-9]*' src/exl3/*.zig \| sort -u`); the helpers `check`, `getShape`, `gpuStream`, `streamIsGpu`, `requireGpu`, `errorPending`, `dropLatchedErrorUnless`, `installErrorHandler`; and `kernel_keys` (`count`, `trackForTest`). Optional Sushi Cooler hooks (`@hasDecl(mlx, "engine")`, `kernelApplyCounted`, `kernelApplyInPlace`) are probed in `src/exl3/host_side.zig` and compile cleanly as no-ops on external MLX hosts like `mlx-serve` that omit them |
 | `log` | `info` and `warn` |
 | `io_util` | `Stopwatch` (`init(io)`, `read`) |
 
@@ -78,7 +80,7 @@ fifth.
 | `Ragged`, `moeRagged` | a rate-grouped layer as one ragged bank, one decode dispatch per stage (STQ) |
 | `moeGroups` | a rate-grouped layer as one `moe` pass per group, summed in f32 |
 | `kernels.DECODE_ROWS_MAX`, `kernels.usesPrefillArm`, `kernels.rowsOfShape`, `kernels.gemmNaxOn`, `kernels.moePrefill` | the host's row planning around the dispatch; `moePrefill` takes a last `window_meta: ?bool` (null: the geometry decides) |
-| `coop_rows2`, `fold_clamped`, `fold_gated`, `riders_gated`, `prefill_grid`, `shared_trellis`, `rate_groups` | the verify-row kernels, the shared-expert folds and riders, the prefill grid transpose, the rate-group kernels: Sushi's arch folders call them, `moe*` reach them for a host. A host binding only the `moe*` entry points never names them |
+| `coop_rows2`, `fold_clamped`, `fold_gated`, `riders_gated`, `prefill_grid`, `shared_trellis`, `rate_groups` | the verify-row kernels, the shared-expert folds and riders, the prefill grid transpose, the rate-group kernels (`rate_groups.prepareSharedCaches` warms shared caches at load): Sushi's arch folders call them, `moe*` reach them for a host. A host binding only the `moe*` entry points never names them |
 
 **Trunk linears** (an STQ projection of a dense trunk; one bank, trellis `[1, in/16, out/16, n]`)
 
@@ -86,20 +88,22 @@ fifth.
 |---|---|
 | `trunk.Triple`, `trunk.isStq`, `trunk.outDim` | a bank carried in an affine triple's slots (`w`, `s` = suh `[1, in]`, `b` = svh `[1, out]`); tells it from an affine or dense weight (U16) and reads its output width |
 | `trunk.matmul(s, x, w, suh, svh, dec, wide)` | `x` through one bank in x's dtype, each row rounding as it does alone (exact rows); `wide` marks a spec verify, which keeps that arm up to 16 rows |
+| `trunk.matmulThruBf16`, `matmulThruBf16With`, `matmulThruBf16Stored`, `matmulThruBf16Swiglu`, `matmulThruBf16Normed`, `matmulThruBf16Parts`, `matmulThruBf16Counted` | bf16-accumulating "through" projections and counted/SwiGLU/normed variants (returning null where counted/fused arms do not apply on plain MLX streams) |
 | `trunk.fuse`, `trunk.sharedProject`, `trunk.Shared`, `trunk.SHARED_ROWS_MAX` | projections that read the same rows, stacked into one bank and served by one launch. `fuse` also fills the stack's `linear.Shared.geo`, so it can fail through `project_rows.pinCfg`; it computes the geo before it mutates anything |
 | `trunk.matmulGeo(s, x, w, suh, svh, geo, dec, wide)` | `matmul` for a bank whose launches `geo` holds: the weight's shapes and the launch's configs are not read again. A call `geo` does not serve (another dtype, rows past the multi-row arm) is `matmul` |
 | `linear.Geo` (`Geo.init`, `Geo.get`, `row`, `launch`, `Geo.Row`) | what a one-bank (or stacked) trunk linear's decode-width launches need from its weight, read once at bind: shape, rate, and per row count 1 to 16 the launch geometry and pinned configs, in the `project_rows.Mode` it is bound for. `Geo.get(trellis, bounds, mode)` returns a `*const Geo` shared by banks of one shape and `mode.exact`; `init` makes an unshared one. Only `mode.exact` shapes the geometry: `{ .exact = true }` is the trunk's (NAX at every width), `{}` a plain decode's (the SIMD arm at one row). A weight the multi-row kernels do not take gets an empty geo |
 | `linear.Shared.geo` (`?*const Geo = null`), `linear.linearGeo`, `linear.linearSharedGeo` | the launch from a geo, for bf16 `x`. `linearGeo` returns null and `linearSharedGeo` returns false, having made nothing, when the geo does not serve the call (wider rows, `force_arm`, an empty geo, a launch of the other `exact` than the geo's, a NAX launch after the latch set); the caller then runs `linearWith` / `linearSharedWith`, which gives the same bytes |
-| `project_rows.launchRows`, `RowsLaunch`, `PinnedCfg`, `pinCfg` | `projectRowsWith` for operands whose shapes the caller holds (`RowsLaunch`) and configs it may have pinned (`pinCfg`, for a load to call, not a forward). `projectRowsWith` is `launchRows` after it reads the shapes. `buildRowsCfg` and `buildFinishCfg` behind `pinCfg` are private |
-| `linear.linear`, `linearWith`, `linearGrouped`, `linearGroupedWith`, `linearShared`, `linearSharedWith` | a one-bank projection at any row count: `linear.Opts{ .rows, .decoded_billed }`; the plain names take the default options |
-| `linear.Shared`, `linear.SHARED_MAX`, `linear.gemmInputs`, `linear.windowTable`, `linear.decodeDense` | stacked projections; the GEMM arm's bank ids and window table (built once per `(groups, rows, win)` in a small cache per side that `dropHostArrays` frees); the f32 host decode a test multiplies beside it |
+| `project_rows.launchRows`, `launchRowsCounted`, `launchRowsPair`, `RowsLaunch`, `PinnedCfg`, `pinCfg` | `projectRowsWith` for operands whose shapes the caller holds (`RowsLaunch`), counted single/paired finishes on engine streams, and configs it may have pinned (`pinCfg`, for a load to call, not a forward). `projectRowsWith` is `launchRows` after it reads the shapes. `buildRowsCfg` and `buildFinishCfg` behind `pinCfg` are private |
+| `linear.linear`, `linearWith`, `linearPair`, `linearCounted`, `linearPairCounted`, `linearGrouped`, `linearGroupedWith`, `linearShared`, `linearSharedWith` | a one-bank projection at any row count: `linear.Opts{ .rows, .decoded_billed }`; the plain names take the default options (`linearCounted` / `linearPairCounted` target counter-page streams) |
+| `linear.Shared`, `linear.SHARED_MAX`, `linear.gemmInputs`, `linear.windowTable`, `linear.decodeDense`, `dropHostArrays` | stacked projections; the GEMM arm's bank ids and window table (built once per `(groups, rows, win)` in a small cache per side that `root.dropHostArrays(side)` and `side_cache` manage); the f32 host decode a test multiplies beside it |
 | `project_rows.projectRows`, `projectRowsSegmented`, `projectRowsWith`, `Mode`, `PROJECT_ROWS_MAX`, `NAX_ROWS_MAX`, `rowsMax`, `rowsGeometry`, `RowsGeom` | the dense multi-row projection behind `linear`; `Mode{ .exact, .wide }` is a parameter of every call |
 | `trunk_gemm.decodedServes(billed, ...)`, `DECODED_MIN_ROWS`, `DECODED_MAX_WEIGHTS`, `DECODED_SCRATCH_BYTES`, `denseOrderMatches`, `innerDense` | the decoded-weight arm of a wide linear: a caller that bills the scratch passes `decoded_billed` |
 
 Sushi's weight-map binding of the trunk (`load`, `drop`, `view`) is `src/trunk_stq.zig`, outside the unit.
 
-**Not API.** `f32_truth` and `synth` are test-only exports (below). `fuse.zig`, `kernel_source.zig` and
-`sorted_windows.zig` are not on the root: they ship with the unit but a host reaches them only through the names above.
+**Not API.** `f32_truth` and `synth` are test-only exports (below). `kernel_source`, `sorted_windows`, `fuse`, and
+`side_cache` are `pub const` on `src/exl3/root.zig` as internal/advanced/codegen surfaces (used by Sushi's metallib
+generator and kernel callers) rather than stable host API.
 Every `pub` inside a kernel file that the tables do not list (kernel sources, fixtures, `*_for_test`) is an internal
 the arch folders and tests use; it may change in any release.
 
@@ -234,4 +238,7 @@ own test kernel, so it needs no change to build, but it should read `sushi_down_
 ## MLX pins
 
 Each repo builds its own MLX and mlx-c; the unit adds no pin of its own. Both repos pin the same commits: MLX 64ea011
-(v0.32.3) and mlx-c 56b2d39. Move both pins together.
+(v0.32.3) and mlx-c 56b2d39. Move both pins together. Note that while Sushi itself plans to drop its internal MLX
+backend in **Sushi 2.0** (running fully on Sushi Cooler), `sushi_exl3` retains plain `mlx_host` compatibility
+(`src/exl3/host_min.zig`, with optional `@hasDecl` Cooler hooks in `src/exl3/host_side.zig`) for external MLX hosts
+such as `mlx-serve` while this contract stays supported.

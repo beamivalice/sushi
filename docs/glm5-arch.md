@@ -10,6 +10,11 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-memory-admission](
 
 ## Scope
 
+> [!NOTE]
+> **Runtime backend (`legacy MLX`):** `glm5_next` currently executes on the **legacy MLX** backend (`src/glm5/arch.zig`
+> declares no `cooler` hook, so `cooler_side.sideOf` resolves to `.mlx_no_engine`); this path is slated to be cut off or
+> migrated for Sushi 2.0.
+
 - Concurrent requests batch as plain rows, up to four ([concurrency](#concurrency)). MTP is off: the checkpoint's MTP
   layer is not integrated.
 - Prefix reuse, RAM, SSD and SSD-only: KDA checkpoints on the prefill chunk grid and at the prompt end, MLA rows below them, the
@@ -68,7 +73,7 @@ private converter repo.
   expansion beyond it (billed for the widest pending layer: 576 MiB at two pending layers).
 - The BF16 source checkpoint is the KLD teacher, run with SSD-streamed experts
   ([engine-expert-streaming](engine-expert-streaming.md)).
-- `--ssd-budget-gb` streams any pack's EXL3 experts, or the BF16 source's, through the same engine
+- `--ssd-budget-gb` (deprecated and removed in Sushi 2.0 in favor of `--memory-budget-gb`) streams any pack's EXL3 experts, or the BF16 source's, through the same engine
   for `serve`, `run` and `kld compare`: DFlash2 off, image and video only with `--vision`, output identical to the
   resident load.
 - The FP8 release (E4M3FN block-128 trunk and experts) streams its experts as stored and runs its trunk on `fp8_block`

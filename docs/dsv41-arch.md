@@ -22,14 +22,13 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [engine-expert-streaming](
   `kvCacheFor` answers dense; a launch `--kv-quant`, `--qwen-gdn 16` or `--mtp-head-kv-quant` refuses the load, a settings `kv_quant` is ignored with one line). The prefix cache reuses a prompt's prefix ([below](#prefix-cache)). Speculative decoding is DSpark
   ([below](#dspark)), the checkpoint's own drafter, on by default like every served MTP head; `--no-mtp` turns it off.
 - Every pack's forwards, STQ or the release's own FP8 trunk and MXFP4 experts, run on the engine of our own (shipped
-  as Sushi Cooler) on any GPU, the SIMD arms where there are no matrix units, and on MLX only when the user opts out
-  with `--ds41-mlx-engine` or the model's `ds41_cooler: false` (flag, then file, then on); the load line says which and
-  why ([engine-own-forward](engine-own-forward.md#where-it-serves)). The ask is decided in `dsv41_borrow.decodeSide`
+  as Sushi Cooler) on all GPUs, using SIMD arms where there are no matrix units, and on legacy MLX only when the user opts out
+  with `--ds41-mlx-engine` or the model's `ds41_cooler: false` (flag, then file, then on; legacy opt-out removed in Sushi 2.0);
+  the load line says which and why ([engine-own-forward](engine-own-forward.md#where-it-serves)). Side selection is decided in `cooler_side.sideOf` / `sideFor`
   (`.mlx_by_flag`, `.mlx_by_setting`). The
   no-matrix-unit path is proven on an M5 dispatching as an M1 Max (`tests/dsv41/test_g13_rehearsal.sh`); no real
   M1 to M4 run (thread grants, speed, host CPU) is recorded yet.
-- Routed experts always stream: 289 GB of FP4 against a 128 GB box. `--ssd-budget-gb` (or `ssd_budget_gb` in
-  model-settings) is required, as on every streamed load; without one the load fails with `ExpertStreamingRequired`.
+- Routed experts always stream on smaller boxes: 289 GB of FP4 against a 128 GB box. `--memory-budget-gb` (total unified RAM budget, or `memory_budget_gb` in `model-settings.json`; `--ssd-budget-gb` is deprecated and removed in 2.0) sets the cap, with auto-selected defaults on `48`, `64`, `96`, `128`, `192`, and `256 GB` Macs (`model_load.RamTier`; only unlisted RAM sizes require an explicit budget, failing with `budget_required_message`).
 - Thinking: `low` 50, `medium` 62, `high` 75, `xhigh` 87, `max` 100 on the encoder's 1-100 effort scale (its own
   words are low/high/max; medium and xhigh reach it as numbers), default `high`; the DeepSeek effort table
   (`effort:deepseek_v41`, [server-http-apis](server-http-apis.md#effort-tables)) can send any 1-100 value, cap or refuse each word; a request that names no thinking or effort thinks, at `high` (`ModelConfig.defaultEnableThinking`; an explicit field wins, `enable_thinking: false` or effort `off` is a `chat` render). The template is [src/fixtures/dsv41_chat_template.jinja](../src/fixtures/dsv41_chat_template.jinja),
@@ -245,12 +244,15 @@ precompilation (runtime `newLibraryWithSource` has since been removed — every 
 
 ### The pipeline manifest (`[pipelines]`)
 
-The first load of a pack on a build leaves `~/.sushi/cache/pipelines/<scope>-<build>/manifest.bin` and `archive.bin`
-(`MTLBinaryArchive`; key, format and cases:
-[engine-own-forward](engine-own-forward.md#the-pipeline-manifest-and-binary-archive)); the next load makes the engine's
-pipelines from `archive.bin` on 8 threads in ~130–260 ms (0 `[engine] compiled` lines) and skips the engine's warm
-forwards (`warmOwn`, `Fills`, `Blocks`, `Long`, the sampled verdict, the wide prefill chunks). What runs on
-MLX stays: its prefill warm and the spilled route's prefill chain (`warmSplit`), which no manifest covers. One `[pipelines]` line says which case ran: `made N pipelines from the manifest ... (binary archive)`, `manifest of
+The first load of a pack on a build leaves `~/.sushi/cache/pipelines/<scope>-<build>/manifest.bin`, `archive.bin`
+(`MTLBinaryArchive`), and (on D97 Cooler loads) `<32-hex>.plan.bin` static plan envelopes (`dsv41_plan.envelopeKeyFor`; key, format and cases:
+[engine-own-forward](engine-own-forward.md#the-pipeline-manifest-and-binary-archive)). `dsv41_pipelines.scopeKey` keys the
+scope purely over `config` so `model_load.beginPipelinesAsync` overlaps Metal pipeline loading with trunk weight reads.
+The next load makes the engine's pipelines from `archive.bin` on 8 threads in ~130–260 ms (0 `[engine] compiled` lines)
+and skips the engine's warm forwards (`warmOwn`, `Fills`, `Blocks`, `Long`, the sampled verdict, the wide prefill chunks,
+plus `dsv41_plan.GroupTicks.covering` dry executions with `core.dry_makes`). On the legacy `--ds41-mlx-engine` opt-out
+(cut in 2.0), MLX's prefill warm and the spilled route's prefill chain (`warmSplit`), which no manifest covers, stay.
+One `[pipelines]` line says which case ran: `made N pipelines from the manifest ... (binary archive)`, `manifest of
 another build, recompiled N on T threads`, `no manifest`, or `manifest unreadable (<reason>)`; the manifest and archive are written only
 after a warm that returned without error, and the older builds of the scope but the newest other one are removed and named in the log. The key costs
 8 ms (the binary's SHA-256 included).
@@ -304,17 +306,20 @@ A bill follows the storage in the same commit; every term below is an ESTIMATE u
 | Term | Bill |
 |---|---|
 | Resident trunk | `dsv41_source.residentBytes`: stored bytes of every kept tensor, ×2 for the head (f32), ×32 for each scale grid; ~11–12 GB |
-| Expert cache | `--ssd-budget-gb` less trunk, workspace, selected slab and bounce: the ledger of every streamed arch. One expert is 18.8 MB (a layer's 384: 7.2 GB, the prefill union workspace) |
+| Expert cache | `--memory-budget-gb` (total unified RAM budget; deprecated `--ssd-budget-gb` is removed in 2.0) less trunk, workspace, selected slab, bounce, planned arena, and state overhead: the ledger of every streamed arch. One expert is 18.8 MB (a layer's 384: 7.2 GB, the prefill union workspace) |
 | State per token | `Config.stateBytesPerToken`: 890 B, the release's own: each KV source's compressed rows as FP4 with an E4M3 scale per 16 (288 B a row) and each owner's index keys as MXFP4 (68 B), at their ratio. Stored as the QAT round trips left them (`qat_mod.packFp4`) and unpacked on read bit for bit: a span's picks only, the index keys a tile at a time for a wide span and not at all for a decode block. With the round trips off (tests) the rows stay in the activation dtype. ~0.93 GB at 1M tokens |
 | State per request | `Config.stateFixedBytes`: the 40 window rings in the activation dtype (128 x 512 x 2 B each) and the open pooling groups (up to ratio - 1 rows of kv and gate, f32); with DSpark the stage windows and the rings' verify slack |
-| Forward transient | `Config.forwardCap(rows, seq)` / `chunkCap(chunk, seq)`: the transient cap a forward runs under and admission bills ([dsv41-memory](dsv41-memory.md#transient-caps)); 2.3 MiB a prefill row, the decode block's scores per context token (the row stores are made whole at the request's last row, no growth), a quarter over, 256 MiB slack |
+| Forward arena (Cooler) / transient (MLX) | **Cooler default (`static_bill`)**: forwards execute inside a load-measured D97 `ArenaHost` (`dsv41_plan.Plans`: per-model narrow arena + shared wide arena with optional `.within_wide` tail-aliasing of streamed decoder layers via `aliasEngineForServing` / `makeArenaWithBorrowBudget`, skipping runtime `dsv41_borrow.beforeForward` / `beforeRowsForward`; `restCap = 0`, `billedParkedBytes = 0`). **Legacy `--ds41-mlx-engine` / pre-ledger**: `Config.forwardCap(rows, seq)` / `chunkCap(chunk, seq)` bills the transient cap ([dsv41-memory](dsv41-memory.md#transient-caps)); 2.3 MiB a prefill row, the decode block's scores per context token (the row stores are made whole at the request's last row, no growth), a quarter over, 256 MiB slack |
 | Fill peak | none: slabs are filled in place, the union workspace (a layer's 384 experts) is billed once at load beside the cache and bounce (`model_load.loadStagingBytes`) and sits in active memory after |
 | Indexer peak by context | `sushi-ubench run dsv41.index_peak`, `dsv41.index_block_peak`, `dsv41.rows_growth`: MLX `peak - active` of one span at the release shapes (32 heads x 128, top-512, blocks of 8). 256 rows at ratio 2: whole scores 12 / 58 / 211 / 415 / 823 MB at 16k / 64k / 256k / 512k / 1M context, streamed 13 / 58 / 81 / 81 / 81 MB. The 128-row CED tail at ratio 1: whole 13 / 62 / 239 / 476 / 948 MB, streamed 13 / 44 / 44 / 44 / 44 MB. A 16-row decode block over the packed keys: 4 / 16 / 32 / 64 MB, 9 / 36 / 72 / 144 MB with a candidate mask. A row store's growth holds 1.06 x its bytes beyond them (306 MB for 1M compressed rows, 72 MB for 1M index keys; 1.25 x at the old quarter). Synthetic keys, no model; the live per-chunk peak on the pack is the check |
 | Measured transient | Per-chunk MLX `peak - active` (`SUSHI_PREFILL_CHUNK_PEAK`) of the CED prefill on an STQ pack: 2.63 GB at 512 rows, 3.56 GB at 1024, 4.05 GB at a 1507-row last chunk, nearly flat in the context (512 rows: 2.64 GB at 18k, 2.60 GB at 108k, about 0.6 KB a context token). The bill uses `chunk + 511` rows, 400 B a row per hidden channel (2.0 MB a row) and 3 score copies per context token; the bracket test pins bill >= 1.1x each measurement and <= 4x. Before the per-span scopes and CED: ~6.2-6.9 MB a row and 33 KB a context token. These per-chunk numbers predate the streamed top-k; the bill is refitted from the indexer table above, so re-measure the live peak before trusting a margin |
 | Engram | each table's row cache (`engram.cacheBytes`: 1M rows at 272 B, 0.57 GB for both), billed with the trunk on a streamed and a resident load (`residentExtra`), so a streamed load's expert cache gives it up; the page cache carries the rest |
 
-`kvBytesPerToken`, `sessionBytesPerToken`, `slotRingBytes`, `prefillTransientReserveAtKv` and `prefillNeededAtChunk` answer
-these for `deepseek_v41`, so auto context, the prefill chunk ladder and admission read one set of numbers.
+On default **Sushi Cooler** (`static_ledger != null`), `dsv41_bill.ledgerTerms` bills closed-form request terms and
+`bills.fixStaticPrefillChunk` fixes one prefill chunk at load (`perRequestPrefillChunk` returns `false` when
+`static_prefill_chunk != 0`). On legacy **`--ds41-mlx-engine` (`ds41_cooler: false`)**, `kvBytesPerToken`,
+`sessionBytesPerToken`, `slotRingBytes`, `prefillTransientReserveAtKv` and `bills.prefillNeededAtChunk` drive dynamic
+auto context, the per-request prefill chunk ladder, and admission.
 
 <a id="ced"></a>
 ## CED prefill (the decoder runs the tail only)
@@ -404,7 +409,8 @@ State-only chunks (a chunk another chunk follows runs no decoder tail):
   unsynced chunk.
 
 Prefill width:
-- DeepSeek picks its chunk per request: 8192 (`dsv41_config.prefillWidthFor`, the start width by the GPU's name, the
+- **On Sushi Cooler (default, `static_bill`)**: `bills.fixStaticPrefillChunk` fixes one prefill chunk once at load (`ModelConfig.static_prefill_chunk`; `perRequestPrefillChunk` returns `false`, `dsv41_bill.prefillChunkLoadLine` prints `Prefill chunk: {d} tokens ...`) from `static_chunk_default = 2048` up to `static_chunk_max = 8192` (`src/dsv41/arch.zig`), sized so the measured D97 `ArenaHost` (with `.within_wide` tail-aliasing of streamed decoder layers via `aliasEngineForServing` / `makeArenaWithBorrowBudget`) and context terms fit beside the load. Runtime `dsv41_borrow.beforeForward` / `beforeRowsForward` layer-unwiring is skipped whenever `m.plans != null` / `static_ledger != null`.
+- **On legacy `--ds41-mlx-engine` (`ds41_cooler: false`, cut in 2.0)** (and historical pre-ledger runs): DeepSeek picks its chunk per request: 8192 (`dsv41_config.prefillWidthFor`, the start width by the GPU's name, the
   arch's `Facts.prefill_start_width_of`) while that request's bill fits, then 4096, 2048, 1024 and 512. Load line:
   `Prefill chunk: per request, up to 8192 at a short prompt (...); load-time fallback N`. On an STQ pack the lendable
   decoder pools cover the working set, so every request takes the start width and a chunk that does not fit releases
@@ -432,10 +438,10 @@ Prefill width:
 - Its attention scores only each row's picked keys, so the dense score-sheet narrowing (`prefill_plan.boundedPrefillChunk`) never
   applies (`prefillScoreHeadDim` is 0). Before this change, every prompt past ~32k ran at 512.
 - The advertised context is the longest prompt its own request bill admits at the fallback width
-  (`memoryContextAtChunk`). Past the indexer's scores (now streamed) the bill grows with 0.9 KB of state, 0.6 KB of
-  growth and decode scores, and (SSD-first) the restore points in flight to the tier, so `--ssd-budget-gb 96` (13020
-  MiB to serve) advertises 974848 (1M raw, less the auto margin) where the whole-scores bill advertised ~740k. With the
-  borrow, budget 117 still advertises it on wired 124000 ([borrow](dsv41-memory.md#borrow)).
+  (`memoryContextAtChunk` on MLX; closed-form `dsv41_bill.ledgerTerms` on Cooler). Past the indexer's scores (now streamed) the bill grows with 0.9 KB of state, 0.6 KB of
+  growth and decode scores, and (SSD-first) the restore points in flight to the tier, so historical `--ssd-budget-gb 96` (now `--memory-budget-gb`; 13020
+  MiB to serve) advertised 974848 (1M raw, less the auto margin) where the whole-scores bill advertised ~740k. With the
+  borrow on MLX, budget 117 still advertises it on wired 124000 ([borrow](dsv41-memory.md#borrow)).
 - A named `--prefill-chunk-max` / `--prefill-chunk-min` outranks both.
 - A wider chunk does not pay on an STQ pack: the GPU time of a prompt row is flat in the width (a7242135, `sushi bench`
   4k-32k, one boot each, `--drop-expert 128 --ssd-budget-gb 108` resident: 623 / 628 / 641 ms per 1k rows at 2048 / 4096 / 8192,
@@ -759,8 +765,13 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
   pass (`draftBatch`), verify rows are allocated across slots by calibrated marginal-gain confidence knapsack
   (`allocateGroupWidths`, pruning low-confidence or non-finite-confidence slots to 1 plain row with zero rollback overhead while concentrating
   rows on high-confidence slots), all slots verify in one joined trunk forward and one joined `finishVerifyJoined`
-  main-row commit (disarming verify rollback on completion), guarded by per-concurrency cost gates (`group_gates[n]`)
-  with fresh-batch reset.
+  main-row commit (disarming verify rollback on completion), guarded by per-concurrency `GroupCost` (`12.5 / 3.8 / 4.0` ms
+  resident, `35.0 / 14.0 / 5.0` ms streamed via `GroupCost.forLoad`) and cost gates (`group_gates[n]`)
+  with fresh-batch reset. Cooperative fill-wait hosting runs via `dsv41_sched.allowsHostedNarrow` in the per-model narrow
+  arena without releasing tail lease, `dsv41_sched.batchAllowsLmHeadNax` opts into NAX LM head projections when eligible
+  (paired with `lm_head_nax` plan probes in `dsv41_plan`), and `dsv41_sched.evalGroupVerdicts` evaluates all verifying
+  slots' verdicts in one batched scope + single `mlx_eval` wait (`dsv41.joined_decode`, `dsv41.joined_shape`, and
+  `ubench_experts.zig` in `src/dsv41/ubench.zig` cover the joined/expert microbenches).
   - **On the plans a grouped tick is narrow executions on the arena** (`dsv41_plan.groupPlanned`: the plans measured
     the load's joined rows, and a block's verify rows fit a request's logits blocks): the batch draft
     (`runDraftBatch`), the joined forward with each request's rows in its own logits block (`runJoined`, as a plain
@@ -790,7 +801,7 @@ accept), the serial sampler's distribution (`Generator.dsparkSampledVerdict`, MT
     split, kept count and draft, at 3 to 7 joined rows and the load's own, on the tiny fixture: the oracle for
     `covering`, which a new kernel keyed by another count of the tick must be added to).
 - **Memory.** Resident, always (`dsv41_source.dsparkBytes`): 3 x 128 mxfp4 experts are 7.2 GB, the stages' trunk tensors
-  0.58 GB and the two Markov tables 0.13 GB (both as stored, bf16), about 7.9 GB out of the SSD budget's expert cache. The state bill adds the
+  0.58 GB and the two Markov tables 0.13 GB (both as stored, bf16), about 7.9 GB out of the `--memory-budget-gb` budget's expert cache. The state bill adds the
   stage windows and the backbone slack (`Config.stateFixedBytes(true)`). The load is exact against the arrays the model holds
   (`dsparkHeldBytes` test), so the earlier "3.7 GB" figure of the audit was low by the experts' scales and half the experts.
 - **Wiring.** The checkpoint's DSpark is the model's MTP head: `MtpHeadRef.dsv41`, kept under streaming
@@ -1092,10 +1103,10 @@ the tiny pack the test covers the rounds before the first tie.
 `dsv41_query_count_test.zig`, ReleaseFast on the tiny fixtures, one decode row, every expert resident; 0d621106; the bound
 column is the test's pins):
 
-| path | 0d621106 | bound |
+| path | 0d621106 | bound (`dsv41_query_count_test.zig:237`) |
 |---|---|---|
-| a token, `DSV41_TINY` (mxfp8 trunk, FP4 experts, 8 layers) | 1169 / 1218, alternating | 1160 / 1209 |
-| a token, `DSV41_STQ_TINY` (trellis trunk, 8 layers) | 2703 / 2774, alternating | 2250 / 2306 |
+| a token, `DSV41_TINY` (mxfp8 trunk, FP4 experts, 8 layers) | 1169 / 1218, alternating | 1142 / 1191 |
+| a token, `DSV41_STQ_TINY` (trellis trunk, 8 layers) | 2703 / 2774, alternating | 2266 / 2322 (`folds=true`), 2186 / 2242 (`folds=false`) |
 | mxfp8 trunk linear (`Lin.apply`) | 0 | 0 |
 | trellis trunk linear (`Stq.apply`), 1 row (plain decode) / 5 rows (verify, exact mode) | 22 / 22 | 7 / 22 |
 | grouped trellis `wo_a` (`applyGrouped`), 1 / 5 rows | 19 / 19 | 19 / 19 |
@@ -1239,8 +1250,10 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   request keeps its own pass (embedding, Engram rows, DSpark targets, head, its state's advance), and a layer joins
   the rows for everything but the attention, which runs per request over its own state, the hc split's ride on its
   slice. A row is its request's one-row step bit for bit: the `.rows` arm is exact and wide, a load that joins rows
-  steps one row on the exact arm too (`serves_rows`), and a forward joins at most `maxJoinedRows`. Resident loads only,
-  and width-exact ones (`Config.widthExactLayout`, `Model.widthExact`): the release's FP8/FP4 layout serves one row.
+  steps one row on the exact arm too (`serves_rows`), and a forward joins at most `joinedRows` (`maxJoinedRows` on resident
+  loads, or `dsv41_config.streamedRowsCap` on streamed Cooler loads with `>= 2 * top_k` cached slots per layer). Both
+  resident and qualifying streamed Cooler loads must be width-exact (`Config.widthExactLayout`, `Model.widthExact`): the
+  release's FP8/FP4 layout and tighter streamed caches serve one row.
   The warm runs one `.rows` forward at every width the load joins (`warmOwnRows`, 2 to `maxJoinedRows`): past 8 rows
   an exact, wide forward's pipelines carry its row count, and without DSpark's verify rounds no other warm runs one.
   An Engram layer with an STQ table gathers every request's ids at once and projects them in one launch
@@ -1253,7 +1266,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   stream equals serial decode there too (before 1.7.4 it parted at token 8,293 of an 8k code reply on 2.7bpw, 8,303 on
   1.75bpw).
 - **A load that joins rows keeps each conversation's state live on a seat** (`serves_rows`, `Model.seats`,
-  `arch/seats.zig`): the load fixes `max_concurrent` seats (`setSeats`), each the state a finished request left and,
+  `arch/seats.zig`, on resident and `>= 2 * top_k`-slot streamed Cooler loads): the load fixes `max_concurrent` seats (`setSeats`), each the state a finished request left and,
   in the cache, its live record (`dsv41_prefix.Lives`, by the seat's index). A request takes a seat before its lookup
   (`seatRequest`): the one whose conversation its prompt continues furthest, else one that parks nothing, else the
   least recently used. A prompt is a seat's own when the seat's state serves it from where its last request landed, or
@@ -1292,18 +1305,22 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   ones. At 512 rows a chunk is 653 ms and prefill falls 27% (1,073 to 784 tok/s) while the other streams still wait
   more than half a second, so the width is not sized to a pause target.
 <a id="concurrency"></a>
-- **A fully resident load joins rows** (`dsv41_sched.coolerRows`, the owner's call: batching for full residence, never
-  for streaming; on Sushi Cooler only, so the opt-out to MLX keeps one request at a time): when the expert plan holds
-  every routed expert (`ModelConfig.expert_resident`, from
-  `CachePlan.resident`; only an STQ pack's rate-grouped store can), one forward carries up to `maxJoinedRows` requests
-  (16 with matrix units, 8 without), each its solo step's bytes, and every one-row step takes the exact arm. The load
-  sets `serves_rows` (`dsv41_serving.applyRows`, which refuses a resident claim over a streamed plan), is no longer one
+- **A resident or qualifying streamed Cooler load joins rows** (`dsv41_sched.coolerRows`, on Sushi Cooler only, so the
+  legacy MLX opt-out — cut in 2.0 — keeps one request at a time): when the expert plan holds every routed expert
+  (`ModelConfig.expert_resident`, from `CachePlan.resident`; only an STQ pack's rate-grouped store can), or when a
+  streamed STQ load holds at least `2 * top_k` slots per layer (`dsv41_config.streamedRowsCap > 1`, fitting a joined
+  tick in one cache working set without intra-tick eviction), one forward carries up to `joinedRows` requests
+  (up to `maxJoinedRows`: 16 with matrix units, 8 without; or `min(maxJoinedRows, slots / top_k)` streamed), each its
+  solo step's bytes, and every one-row step takes the exact arm; tighter streamed caches stay at 1. The load
+  sets `serves_rows` (`dsv41_serving.applyRows`), is no longer one
   request at a time (`ownsModuleDecodeState`), and the scheduler's plain decode tick joins the slots
   (`dsv41_sched.batchedForward` over `forwardRows`, each slot's position moved as its solo step would). A slot joins
-  once its prefill made its state (`readyToBatch`), an image prompt's too (its decode rows carry no image rows); a
-  DSpark slot drafts alone, and with `rows_company_min` (3) of its model's slots decoding rides the joined tick as a plain
-  row (`dsv41_sched.tickClass` `.rows_company`, as GLM's DFlash2 slots do): measured on the M5 Ultra (STQ 1.75bpw, d35144e3,
-  aggregate tok/s, DSpark against joined plain) 2 slots 95.3 / 92.2 greedy, 3 slots 94.0 / 107.5, 4 slots 87.1 / 116.7;
+  once its prefill made its state (`readyToBatch`), an image prompt's too (its decode rows carry no image rows); with
+  `rows_company_min = 2`, DSpark slots in company run Grouped DSpark (`dsv41_sched.tickClass` `.rows_company` ->
+  `groupForward`, [above](#dspark)) on both resident and `>= 2 * top_k` streamed loads, while a lone DSpark slot drafts
+  solo. Historical pre-grouped-DSpark measurements on the M5 Ultra (`d35144e3`, STQ 1.75bpw, when `rows_company_min` was
+  3 and DSpark slots rode joined ticks as plain rows, aggregate tok/s, DSpark against joined plain): 2 slots 95.3 / 92.2
+  greedy, 3 slots 94.0 / 107.5, 4 slots 87.1 / 116.7;
   each request keeps its solo DSpark text, greedy and seeded (`three DeepSeek DSpark requests decoding at once`). Admission bills each request's state as growth
   after admission (`dsv41_bill.commitBytes`). Decode rows take no lazy first layer, layer pipelining or CED, none of
   which runs at a resident load's decode anyway. A forward with no slot request (a warm, a test) runs the state lent
@@ -1335,8 +1352,10 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   telling the record. A crash flushes nothing: the cache restores from the last grid point (at most 8192 tokens of re-prefill). Log:
   `[dsv41-prefix] live points to SSD (why): N points to P, X GB staged, held T ms`. The flush needs no bill of its own: the
   points are the record's, the rows views, and the writer's bounded buffers take the bytes.
-  A cancelled request (stop sequence, disconnect) publishes where the scheduler lets go of it, at the cull or, cancelled
-  as its prefill ends, at `postPrefillTerminal` (`commitsAtCull`), not at the cleanup drain: the next request is admitted
+  A cancelled request (stop sequence, disconnect) publishes where the scheduler lets go of it through
+  `scheduler/prefix_ops.finalizeSlotStateOnce` (with idempotent `Slot.prefix_committed` and `Slot.state_released` guards
+  across `postPrefillTerminalWith`, `cullDecodingWith`, `commitCancelledAtCleanup`, `cleanupSlot`, and `finishSlot`;
+  `commitsAtCull` also returns `true` whenever `static_ledger != null`), not at the cleanup drain alone: the next request is admitted
   over the model's state before `complete()`, and a later publish would pair this request's tokens with that request's
   points and epoch. The publish itself checks: the state names the request whose forward last moved it (`State.owner`,
   cleared by a rollback), and a publish by any other request writes nothing (`Dsv41StateNotOwned` in the log).
@@ -1407,7 +1426,7 @@ retention off unless `--prefix-cache-mem` names a size. With no flags every turn
   (`diskBytesPerToken`).
 - Every request logs `[dsv41-prefix] reused N of M prompt tokens from RAM|SSD|nothing, prefilling K; lookup and restore X ms`; every other arch logs the same line tagged `[prefix]`.
 
-**Real pack.** `DeepSeek-V4.1-Flash-1017`, M5 Max, `--ssd-budget-gb 76` (100, 92 and 84 are refused with `ExpertCacheDoesNotFit`: the
+**Real pack.** `DeepSeek-V4.1-Flash-1017`, M5 Max, `--ssd-budget-gb 76` (historical pre-`--memory-budget-gb` bench; 100, 92 and 84 are refused with `ExpertCacheDoesNotFit`: the
 stages' 8 GB sit beside the serving bytes the load check adds), bf16 KV, binary 6e4ddf08, 160 greedy tokens, no GPU lock held by
 another job:
 
@@ -1550,14 +1569,17 @@ The f16 attention arm's KLD run (the kernel is in, `Model.attn_f16` off); the li
   the inference thread: the index top-k width, the packed-KV and QAT row counts, the rope tail's element count and
   the attention split count were template args, so a context under 512 tokens (the ratio-1 layers' top-k width grows
   every token) or a new prompt length built new libraries. They are read at run time now. Row counts of 1..16 stay
-  template args of the row kernels (register tiles), so the load runs every decode width and DSpark verify width once,
+  template args of the row kernels (register tiles), so on the legacy `--ds41-mlx-engine` warm path (and pre-D97 Cooler) the load runs every decode width and DSpark verify width once,
   then a CED chunk of 256 rows, a 42-row chunk and the 31-row held-back span, on a throwaway state
   (`dsv41_model.warmKernels`, logged `[dsv41] kernels warmed ... in N ms`), then a spilled route's prefill chain at
   the prefill width over one layer's own pools on rows of zeros (`StqStream.warmSplit`: no read, no cache change); after
   it nothing compiles but the streamed index top-k past 32k keys (`dsv41 kernels:` tests, `SUSHI_KERNEL_BUILD_LOG=1`).
-- On a boot whose shader cache does not hold the kernels, the first long prompt compiled 11 libraries before the
+  On default **Sushi Cooler** (`D97` static plans), `dsv41_plan` instead measures worst-case narrow/wide envelopes into
+  `<32-hex>.plan.bin`, discovers pipelines via `dsv41_plan.GroupTicks.covering` dry executions (`core.dry_makes`), and
+  preloads `archive.bin` overlapped with weight I/O (`dsv41_pipelines.scopeKey` + `model_load.beginPipelinesAsync`).
+- On a historical boot (`f000eb90`, pre-`sushi.metallib` / D97) whose shader cache does not hold the kernels, the first long prompt compiled 11 libraries before the
   spilled-route warm and the 31-row span (the 7 of the spilled chain in chunk 1, 4 sorted GEMMs in the 31-row pass)
-  and none after it. f000eb90 + this warm against 49960372 (pack revision 2.0, `--ssd-budget-gb 108`, `taskpolicy -a`,
+  and none after it. Historical `f000eb90` + this warm against `49960372` (pack revision 2.0, `--ssd-budget-gb 108`, `taskpolicy -a`,
   GPU lock, AC, fans max and under 50 C before each boot, uncached boots): a cold 16,020-token code prompt 1,357 tok/s
   against 1,179-1,313 (six boots, mean 1,243), chunk 1 2,026 ms against 2,081-3,382, the 31-row pass 188 ms against
   646-664; the same greedy tokens and top-5 logprobs on all four requests. The warm adds 0.2-0.5 s on a cached boot

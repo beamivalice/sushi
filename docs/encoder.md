@@ -16,7 +16,7 @@ sushi convert exl3 --model <source dir> --out <pack dir> [options]
 
 | flag | default | meaning |
 |---|---|---|
-| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); Qwen3.8-Flash-Next, MiMo-V2.6-Flash and GLM-5.3-Flash only, any other architecture or format is refused by name |
+| `--model <dir>` | required | source checkpoint (BF16, FP8 block or MXFP4); `qwen4_exp` (Qwen3.8-Flash-Next), `mimo_v2` (MiMo-V2.6-Flash), `glm5_next` (GLM-5.3-Flash), `deepseek_v41` (DeepSeek-V4.1), and `hy_v4_flash` (Hy4-Flash) only (`source.Arch`), any other architecture or format is refused by name (note: `cli.zig:625`'s `identifySourceDir` catch message text still lists only the first three) |
 | `--out <dir>` | required | pack directory; refused when it already holds files, except with `--resume` |
 | `--experts-k <K>` | 2.5 | routed-expert rate in bits per weight, 1.5 to 8 in steps of 0.125; with `--rate-plan`, the rate of every layer the plan does not name (the MTP head) |
 | `--rate-plan <file>` | none | per-expert gate/up and down rates per layer; each planned layer is written as [rate groups](#rate-groups) |
@@ -24,7 +24,7 @@ sushi convert exl3 --model <source dir> --out <pack dir> [options]
 | `--expert-codebook-table <name>` | none | the named table a `stq-std1` or `stq-spec1` pack decodes with (`src/exl3/codebook_tables.zig`); the search uses its row at each bank's rate. `stq-pair1` takes `pair1-w16-v1` without being told |
 | `--trunk-codebook stq-spec1` | stq-spec1 | with `--trunk stq`, the codec of the trunk banks and `lm_head`; `stq-std1`, `stq-pair1` and the EXL3 codecs are refused ([STQ trunk](#stq-trunk)) |
 | `--trunk-codebook-table <name>` | spec1-w15 | with `--trunk stq`, the trunk's table, named in `config.json`'s `trunk_quant`; only `spec1-w15` is accepted |
-| `--trunk-k 4\|5\|6` | 4 | with `--trunk stq`, the rate of the trunk banks (n 64, 80 or 96) in bits per weight; `lm_head` stays K6. Hy4-Flash and DeepSeek-V4.1 read it too ([DeepSeek-V4.1](#deepseek-v41)). Without `--trunk stq` it is refused (`TrunkKNeedsStq`). Experiment-branch flag |
+| `--trunk-k 4\|5\|6` | 4 | with `--trunk stq`, the rate of the trunk banks (`n = 64, 80, 96`) in bits per weight; `lm_head` stays K6. On `qwen4_exp`, `--trunk stq` with `--trunk-k 4\|5\|6` runs `convertStqTrunk`; on `hy_v4_flash` and `deepseek_v41` (`convertHy4` / `convertDsv41`, which default to K6 and K4 respectively), live `cli.zig:537` (`TrunkKNeedsStq`) requires `--trunk stq` whenever `--trunk-k` is given while `cli.zig:750-752` (`unhonoredFlag`) refuses `--trunk` on `own_writer` (`FlagUnsupported`), so `--trunk-k` from the CLI currently hits one of those two checks on Hy4/DSV41. Experiment-branch flag |
 | `--drafter-k 4\|5\|6` | the trunk's | Hy4-Flash and DeepSeek-V4.1 only (refused by name elsewhere, `DrafterKUnsupported`): the rate of the drafter's banks, the DFly2 drafter's or the DSpark stages' trunk; see [Hy4-Flash](#hy4-flash) |
 | `--drafter-experts-k <K>` | 2 | DeepSeek-V4.1 only (refused by name elsewhere, `DrafterExpertsKDsv41Only`): the rate of the DSpark stages' routed experts on the PAIR1 grid, 1.5 to 4 in steps of 0.125 (`Pair1DrafterRateUnsupported` beyond, whatever `--expert-codebook` is) |
 | `--window <12..16>` | 15 | trellis search window; `stq-pair1` is window 16, and another window beside it is refused (`Pair1WindowNot16`) |
@@ -474,7 +474,7 @@ otherwise):
 With a capture or the identity, every trunk bank is rounded before any trunk shard is written: the banks of one shape
 (a family across the layers) share one LDLQ and search batch, up to 24 GB of working memory each, since one bank alone
 leaves the GPU near idle (each LDLQ step searches only its `out/16` tiles). A bank's bytes do not depend on its batch.
-`--trunk-k 4|6` (with `--trunk stq`) sets every trunk, embedding and head bank's rate (default K6), `--drafter-k 4|6` the DFly2
+`--trunk-k 4|5|6` (see the CLI table note above on `cli.zig:537`/`750-752` for Hy4-Flash/DeepSeek-V4.1 vs `hy4.default_trunk_rate` = K6) sets every trunk, embedding and head bank's rate (`opts.trunk_rate`), `--drafter-k 4|5|6` the DFly2
 drafter's banks' (default the trunk's; stamped as `drafter_quant` and the `model-dfly` shard's `k`), and
 `--expert-codebook stq-spec1 --expert-codebook-table spec1-w15` puts the routed experts on SPEC1 (K1 to K8) instead of
 PAIR1 (K1.5 to K4). `SUSHI_ENCODER_HY4_LAYERS=<L,...>` writes only those layers' shards and times each (one-layer timings). `--resume` continues an interrupted Hy4 pack in `--out`: every shard is published whole under its final name, so an

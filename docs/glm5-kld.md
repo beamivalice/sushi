@@ -1,6 +1,6 @@
 # GLM-5.3-Flash: KLD of the served packs
 
-GLM-5.3-Flash KLD tables, split out of [quality-kld](quality-kld.md); everything shared by the served architectures stays there.
+GLM-5.3-Flash KLD tables (`glm5_next`, currently on the **legacy MLX** backend slated for cutoff/migration in Sushi 2.0), split out of [quality-kld](quality-kld.md); everything shared by the served architectures stays there.
 
 
 
@@ -12,7 +12,7 @@ against the NAX-path teacher: KLD 0.0742 / top-1 90.3%; code 0.0429, prose 0.105
 screen on Sushi-2.5bpw (kv8, FP32 decode attention, first teacher): KLD 0.0716 / top-1 90.3%; code 0.0324 / 95.8%,
 prose 0.1107 / 84.9%.
 
-Teacher (every row of the table below was scored against the reference-arm capture, whose `identity.json` has no `nax_arms`): the BF16 source checkpoint through the native forward, `MLX_ENABLE_TF32=0 sushi kld capture --prompts
+Teacher (every row of the first table below was scored against that earlier reference-arm capture, before `nax_arms` was recorded in `identity.json`; current `glm5_kld_capture.zig` always writes both `nax_arms` and `reference_numerics = !naxArms()` into `identity.json`): the BF16 source checkpoint through the native forward, `MLX_ENABLE_TF32=0 sushi kld capture --prompts
 standard4 --tokens 512 --no-template --kv-quant off` (BF16 experts, dense prefill in
 chunks of at most 512, synchronous layers, BF16 MLA cache, FP32 KDA state). Native prompt lengths 242/261/190/183; no
 EOS in the 2,048 rows, so first-EOS and all-positions readings are the same. Students carry MCG EXL3

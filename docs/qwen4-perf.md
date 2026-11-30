@@ -525,6 +525,13 @@ The default therefore serves two rows only. Widths 3–8 remain available to the
 parity tests and timing override, not the shipping dispatch. The sub-1% cells are
 not evidence of a speedup. Widths 4, 6 and 8 have parity coverage but no timing here.
 
+> [!NOTE]
+> Post-benchmark update on `main`: `S = 1` non-speculative decode now folds via `gdn_decode.stepFoldDecode`
+> (`sushi_gdn_decode_fold`) and `S = 3..9` (`gdn_decode.MAX_SEQ = 9`) fold norm-gate + `conv_in` without `state_seq` via
+> `gdn_decode.stepFoldNocap` (`sushi_gdn_verify_fold_nocap` + `spec_replay`), leaving only `stepFold` (`state_seq` capture)
+> gated to `S == 2` by default (`gdnVerifyFoldFor`). Also note `--prefix-cache-entries` in the historical commands above
+> and below has since been removed (`src/main.zig:1595`).
+
 Parity covers sigmoid and Swish, widths 2–8, both small and real head geometry,
 all outputs and rollback states, the pipeline thread-limit fallback, and keeping
 real lazy inputs unevaluated during the probe. The production-path test also
@@ -1063,9 +1070,9 @@ max, die 48-49 C at each boot, 2026-11-05.
   | this change on 3eff69ed, v2.0 (K6) | 16.28 | | | | | | | 33.17 | 38.19 |
 
   The K6 trunk is 1-8% ahead of affine 8 at 1 to 8 rows; at 9 rows it was 14 ms behind (7217 ops against 4328 at 8 rows),
-  and is 5 ms ahead now (6553 ops). (34.7) is one noisy cell. The 9-row step over 8 rows is still 4.8 ms against a 2.5 ms
-  slope: GDN, the prepared HC graph and the shared-expert fold stop at 8 rows.
-- **The single-stream verify features reach 9 rows** (`trf.SINGLE_VERIFY_ROWS_MAX`: the prepared HC graph, and
+  and is 5 ms ahead now (6553 ops). (34.7) is one noisy cell. At that commit, the 9-row step over 8 rows was still 4.8 ms against a 2.5 ms
+  slope because GDN, the prepared HC graph, and the shared-expert fold stopped at 8 rows (subsequently, only `riders_gated.max_rows` remains at `8`, while `trunk.SINGLE_VERIFY_ROWS_MAX` / `gdn_decode.MAX_SEQ` reach `9` and `HC_FUSED_MAX_ROWS` / `GDN_FUSED_MAX_ROWS` reach `16`).
+- **The single-stream verify features reach 9 rows** (`trunk.SINGLE_VERIFY_ROWS_MAX`: the prepared HC graph, and
   `gdn_decode.MAX_SEQ` 9 for the fused GDN step), bytes unchanged. Meter as above, widths 8, 9, 8, 9 per boot, boots
   A B B A, A = 850d8d8b (main) and B = this change on it, die 44-47 C at each boot; second 9-row pass, ms per forward and
   ops: A 38.17 / 38.20 (6553), B 36.31 / 36.58 (5353), -1.7 ms (-4.6%). 8 rows: A 33.51 / 33.63, B 33.50 / 33.50.
@@ -1087,6 +1094,8 @@ max, die 48-49 C at each boot, 2026-11-05.
 ## Flash-Next DFlash2 (`--drafter`) against MTP
 
 Opt-in: MTP is the default and DFlash2 runs only when `--drafter <path>` names the assistant ([qwen4-arch](qwen4-arch.md#dflash2)).
+Because Flash-Next now defaults to **Sushi Cooler**, which refuses `--drafter` at load (`src/arch/flags.zig` `coolerRefusal` via `launchRefusal`, before `qwen4_load.drafterChosen` would trigger `qwen4_cooler.coolerGap`),
+running DFlash2 requires opting out to legacy MLX via `--qwen-mlx-engine` or `qwen_cooler: false` (cut in Sushi 2.0).
 M5 Max on AC, fans max, llmprobe 0.6.15 `--bench-only --rungs 4k,16k,64k,128k --runs 3`, kv8, prefix cache off, `taskpolicy -a`,
 GPU lock per arm, 180 s idle before each arm (300 s before the first of a session that followed a GPU load), arms adjacent.
 llmprobe prints one median per context rung. Decode tok/s:
@@ -1114,7 +1123,7 @@ llmprobe prints one median per context rung. Decode tok/s:
   sample in the request's context bucket it asks for the break-even yield at the rows the request really verified (it
   used the block's 8 rows, which disabled winning requests at 16k and above in the first 2.6bpw adaptive arm). 7 of 54
   requests in the 4bpw arm were still stopped early by first-round one-time costs in the 8-round warm-up.
-- Streamed (`--ssd-budget-gb 32`, Sushi-2.6bpw, a 3.7k-token prompt, untimed, two requests each): DFlash2 27.9 and 30.4
+- Streamed (historical `--ssd-budget-gb 32`, deprecated for `--memory-budget-gb`; Sushi-2.6bpw, a 3.7k-token prompt, untimed, two requests each; live DFlash2 requires `--qwen-mlx-engine`): DFlash2 27.9 and 30.4
   tok/s, MTP (`--mtp`) 22.8 and 29.0.
 
 <a id="cooler-joined-trellis"></a>
@@ -1165,6 +1174,13 @@ tokens, same boot sequence A B B A, `taskpolicy -a`, GPU lock: plain 154.9 / 154
 sampled MTP 154.2 / 154.7 -> 168.1 / 167.1; a `{2,2,2,2}` round 55.5 -> 53.2 ms (verify 46.2 -> 43.9).
 
 ## M1 Max 64 GB: what a long-context tool call's prefill actually costs (2026-11-20)
+
+> [!NOTE]
+> Recorded 2026-11-20 measurements on a `1.7.0` server (preserving `--prefix-cache-entries 4` in the historical recipe,
+> since removed in `src/main.zig:1595`). On current `main`, Cooler Qwen4 STQ loads run on the **static ledger**
+> (`bills.ledgerArch == true` -> `src/static_bill.zig`), where `static_bill.admitProtecting` admits requests and
+> `static_prefill_chunk` is fixed once at load (`src/bills.zig:3703,4239`) rather than via `prefillMemoryNeeded` and
+> dynamic per-request `[admission]` chunking (which now apply on `--qwen-mlx-engine` and pre-ledger builds).
 
 A report of "prefill drops to half as the context grows, and decode swings from crawling to fast from tool call to
 tool call" on the served STQ 2.75bpw pack. Measured against a live 1.7.0 server, `~/.sushi/serve-max.sh`'s recipe

@@ -9,8 +9,8 @@ Index: [CLAUDE.md](../CLAUDE.md#docs-index). Related: [quality-kld](quality-kld.
 [engine-kernels](engine-kernels.md), [engine-exl3-experts](engine-exl3-experts.md),
 `benchmarks.md` (release columns).
 
-Per architecture: [qwen4-perf](qwen4-perf.md), [mimo2-perf](mimo2-perf.md), [glm5-perf](glm5-perf.md). This file holds
-the method, the roofline, the EXL3 kernel timings shared by all three and the release ladders.
+Per architecture: [qwen4-perf](qwen4-perf.md), [mimo2-perf](mimo2-perf.md), [glm5-perf](glm5-perf.md), [dsv41-arch](dsv41-arch.md), [hy4-flash-arch](hy4-flash-arch.md). This file holds
+the method, the roofline, the EXL3 kernel timings shared across architectures, Cooler/DeepSeek/Hy4 baselines, and the release ladders.
 
 ## How to read these tables
 
@@ -20,10 +20,11 @@ the method, the roofline, the EXL3 kernel timings shared by all three and the re
   sessions).
 - Tools: `./tests/bench.sh` / llmprobe `--bench-only --full` (median of 3 per rung); `/bench` skill for methodology.
 - Every row names its binary commit. A row without one is history, not a baseline.
+- Historical commands in older entries invoke since-deprecated `--ssd-budget-gb` or removed `--prefill-chunk` flags as recorded at those commits; all recorded numbers, dates, hardware, and SHAs are preserved verbatim.
 
 ## Roofline
 
-Measured peaks (mlx 0.32.2, binary a73713d):
+Measured peaks (historical legacy-MLX stamp: mlx 0.32.2, binary `a73713d`; Sushi Cooler is now primary and `lib/mlx-src` is pinned at `v0.32.3`):
 
 | probe | median | best |
 |---|---|---|
@@ -899,6 +900,7 @@ The folds, each over the stack without it where it was read alone (two passes):
   ([measured slower](engine-exl3-experts.md)); gate + router in one threadgroup (3.9 MB through one group); a finish
   summed by the last-arriving threadgroup (recorded at no gain, and it rests on unordered plain writes).
 
+<a id="sampled-draw"></a>
 ### Sampled draw as one kernel (micro indicator)
 
 One process, vocabulary 129,280, f32 logits, suppress mask on, temperature 0.8, 300 calls read after 2,000 warm ones,
