@@ -93,6 +93,7 @@ pub const ForwardCtx = struct {
     /// certified-below-the-winner elsewhere — exactly enough for an argmax,
     /// not for a tail distribution. Default false = dense path everywhere.
     argmax_only: bool = false,
+    allow_suppress: bool = true,
     /// The caller's next act is to evaluate a value computed from the returned logits, so the forward may hand them
     /// back unevaluated (DeepSeek's one-row decode). Nothing else may read the logits' bytes first.
     lazy_logits: bool = false,

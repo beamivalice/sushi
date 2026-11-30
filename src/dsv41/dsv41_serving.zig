@@ -560,7 +560,7 @@ pub fn forwardDsv41With(self: *Trunk, ctx: *ForwardCtx, ids: mlx.mlx_array, m: *
     const prev_use_sup = m.use_suppress;
     m.want_logprobs = ctx.want_logprobs;
     m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head) blk_sup: {
+    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
         if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
         break :blk_sup false;
     } else false;
@@ -649,7 +649,7 @@ fn forwardDsv41Host(self: *Trunk, ctx: *ForwardCtx, m: *dsv41_model.Model, host:
     const prev_use_sup = m.use_suppress;
     m.want_logprobs = ctx.want_logprobs;
     m.greedy_head = ctx.argmax_only and !ctx.want_logprobs and m.vocabSharded() and m.tap == null and m.trace == null and !m.skip_head;
-    m.use_suppress = if (m.greedy_head) blk_sup: {
+    m.use_suppress = if (m.greedy_head and ctx.allow_suppress) blk_sup: {
         if (self.suppress_mask) |sm| break :blk_sup try m.prepareSuppressSlice(sm);
         break :blk_sup false;
     } else false;
@@ -1201,6 +1201,7 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                 ctx.lazy_logits = lazy_logits;
                 ctx.want_logprobs = want_logprobs;
                 ctx.argmax_only = greedy_head;
+                ctx.allow_suppress = use_suppress;
                 ctx.ahead_ids = ahead_i32;
                 ctx.ahead_min_rows = ahead_min_rows;
                 ctx.holds_point = holds_point;
@@ -1218,7 +1219,6 @@ fn followInternal(self: *Trunk, stop_on_warm: bool) !void {
                     defer _ = mlx.mlx_array_free(ids_mlx);
                     break :blk try forwardDsv41With(self, &ctx, ids_mlx, m);
                 };
-                _ = use_suppress;
                 if (out.ctx != null) {
                     try mlx.check(mlx.mlx_array_eval(out));
                     _ = mlx.mlx_array_free(out);

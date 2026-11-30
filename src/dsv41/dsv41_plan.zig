@@ -275,9 +275,12 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
 
     const held_logits = m.logits_fixed;
     const held_turn = m.logits_turn;
+    const held_pick = m.pick_fixed;
+    const held_pick_turn = m.pick_turn;
     const held_ids = m.ids_fixed;
     const held_pf = m.pass_fixed;
     m.logits_fixed = .{ null, null };
+    m.pick_fixed = .{ null, null };
     m.ids_fixed = null;
     m.pass_fixed = null;
     defer {
@@ -286,6 +289,8 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
         m.freePassFixed();
         m.logits_fixed = held_logits;
         m.logits_turn = held_turn;
+        m.pick_fixed = held_pick;
+        m.pick_turn = held_pick_turn;
         m.ids_fixed = held_ids;
         m.pass_fixed = held_pf;
     }
@@ -830,7 +835,7 @@ pub fn makeArenaWithBorrow(m: *Model, p: *Plans, engine: ?*expert_stream.Engine)
 /// aliases layers that fit inside `wide_g - keep` without growing the arena.
 pub fn makeArenaWithBorrowBudget(m: *Model, p: *Plans, engine: ?*expert_stream.Engine, mode: BorrowMode) !void {
     try ensureSpecFixed(m);
-    if (m.logits_fixed[0] == null) try m.makeLogitsBlocks();
+    if (m.logits_fixed[0] == null or m.pick_fixed[0] == null) try m.makeLogitsBlocks();
     if (m.ids_fixed == null) try m.makeIdsBlock();
     if (p.sample.planned) try @import("dsv41_sample_plan.zig").makeTokens(m, &p.sample);
     try p.host.mount(p.narrow, p.region.max(p.encode), p.alignment, p.guard, engine, mode);

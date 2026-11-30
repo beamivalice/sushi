@@ -1408,7 +1408,7 @@ pub const Generator = struct {
             // the ARGMAX, not the tail distribution, so they engage only when this
             // request consumes nothing else (`argmaxOnlyRequest`). Logprobs needs full logits.
             ctx.want_logprobs = options.top_logprobs != null;
-            ctx.argmax_only = if (ctx.want_logprobs) false else sampler.argmaxOnlyRequest(sampling);
+            ctx.argmax_only = if (ctx.want_logprobs) false else sampler.argmaxOnlyRequest(sampling) and sameMaskHandle(sampling.suppress_mask, xfm.suppress_mask);
 
             const ids_i32 = try allocator.alloc(i32, prompt_ids.len);
             errdefer allocator.free(ids_i32);

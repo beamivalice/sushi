@@ -711,9 +711,12 @@ fn recordFinishVerifyJoinedViaExtendRows(
 
     const held_logits = m.logits_fixed;
     const held_turn = m.logits_turn;
+    const held_pick = m.pick_fixed;
+    const held_pick_turn = m.pick_turn;
     const held_ids = m.ids_fixed;
     const held_pf = m.pass_fixed;
     m.logits_fixed = .{ null, null };
+    m.pick_fixed = .{ null, null };
     m.ids_fixed = null;
     m.pass_fixed = null;
     defer {
@@ -722,6 +725,8 @@ fn recordFinishVerifyJoinedViaExtendRows(
         m.freePassFixed();
         m.logits_fixed = held_logits;
         m.logits_turn = held_turn;
+        m.pick_fixed = held_pick;
+        m.pick_turn = held_pick_turn;
         m.ids_fixed = held_ids;
         m.pass_fixed = held_pf;
     }
@@ -803,9 +808,12 @@ fn recordFinishVerifyViaVerify(
 
     const held_logits = m.logits_fixed;
     const held_turn = m.logits_turn;
+    const held_pick = m.pick_fixed;
+    const held_pick_turn = m.pick_turn;
     const held_ids = m.ids_fixed;
     const held_pf = m.pass_fixed;
     m.logits_fixed = .{ null, null };
+    m.pick_fixed = .{ null, null };
     m.ids_fixed = null;
     m.pass_fixed = null;
     defer {
@@ -814,6 +822,8 @@ fn recordFinishVerifyViaVerify(
         m.freePassFixed();
         m.logits_fixed = held_logits;
         m.logits_turn = held_turn;
+        m.pick_fixed = held_pick;
+        m.pick_turn = held_pick_turn;
         m.ids_fixed = held_ids;
         m.pass_fixed = held_pf;
     }
@@ -981,4 +991,23 @@ test "dsv41 plan: dry probes start zero Engram prefetches on uncached tables, ca
         const ref_need = try plan.region.needWithGuard(testing.allocator, &ref, plan.region.default_alignment, plan.region.test_guard);
         try testing.expectEqual(ref_need, got_need);
     }
+}
+
+test "dsv41 plan: recordPasses preserves preallocated pick_fixed and logits_fixed blocks" {
+    try mlx.requireGpu();
+    var pk = try Packed.open("DSV41_STQ_TINY", false);
+    defer pk.deinit();
+    const m = pk.mdl;
+    if (m.logits_fixed[0] == null or m.pick_fixed[0] == null) try m.makeLogitsBlocks();
+    const l0 = m.logits_fixed[0].?;
+    const p0 = m.pick_fixed[0].?;
+    const p1 = m.pick_fixed[1].?;
+    try testing.expect(l0.ctx != null and p0.ctx != null and p1.ctx != null);
+
+    var got = try dsv41_plan.recordPasses(m, testing.allocator, .{ .phase = .wide, .rows = 24, .n = 0, .want = .last, .route_spec = false }, m.plans.?.reach, .zeros, .zeros);
+    defer got.deinit();
+
+    try testing.expect(m.logits_fixed[0] != null and m.logits_fixed[0].?.ctx == l0.ctx);
+    try testing.expect(m.pick_fixed[0] != null and m.pick_fixed[0].?.ctx == p0.ctx);
+    try testing.expect(m.pick_fixed[1] != null and m.pick_fixed[1].?.ctx == p1.ctx);
 }

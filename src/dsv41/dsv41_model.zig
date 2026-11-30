@@ -942,8 +942,12 @@ pub const Model = struct {
         self.freeLogitsBlocks();
         const owned = mlx.engine.widePhase();
         defer owned.end();
-        for (&self.logits_fixed) |*b| b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
-        for (&self.pick_fixed) |*b| b.* = (try mlx_pages.ringBuffer(&.{1}, .int32, stateStream(self))).array;
+        for (&self.logits_fixed) |*b| if (b.* == null) {
+            b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
+        };
+        for (&self.pick_fixed) |*b| if (b.* == null) {
+            b.* = (try mlx_pages.ringBuffer(&.{1}, .int32, stateStream(self))).array;
+        };
         self.logits_turn = 0;
         self.pick_turn = 0;
     }
