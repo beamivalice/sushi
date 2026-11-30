@@ -293,13 +293,20 @@ pub fn reserveFor(
                             e.spec_state_fixed = null;
                         }
                         try ensureRingSlot(&e.spec_conv_fixed, ci((kernel - 1 + max_verify) * conv_dim), .bfloat16, s);
-                        try ensureRingSlot(&e.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
-                        try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
                         if (lw.attn.linear.ab != .absent) {
+                            if (e.spec_a_fixed) |old| {
+                                _ = mlx.mlx_array_free(old);
+                                e.spec_a_fixed = null;
+                            }
                             try ensureRingSlot(&e.spec_ab_fixed, ci(2 * max_verify * hv), .bfloat16, s);
-                        } else if (e.spec_ab_fixed) |old| {
-                            _ = mlx.mlx_array_free(old);
-                            e.spec_ab_fixed = null;
+                            try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
+                        } else {
+                            if (e.spec_ab_fixed) |old| {
+                                _ = mlx.mlx_array_free(old);
+                                e.spec_ab_fixed = null;
+                            }
+                            try ensureRingSlot(&e.spec_a_fixed, ci(max_verify * hv), .bfloat16, s);
+                            try ensureRingSlot(&e.spec_b_fixed, ci(max_verify * hv), .bfloat16, s);
                         }
                     }
                     if (lw.ple != null) {

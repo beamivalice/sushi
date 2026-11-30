@@ -500,14 +500,15 @@ pub var gdn_verify_fold_engaged = false;
 pub var gdn_verify_nocap_fold_engaged = false;
 
 pub fn gdnVerifyFoldFor(seq_len: c_int) bool {
-    // Wider captures increase shared-memory pressure; keep their existing path.
-    return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse (seq_len == 2));
+    // Capture verify runs stepFoldNocap (NT=512, no per-step state_seq writes) + Replay on rollback
+    // at every verify width S=2..MAX_SEQ; keep stepFold reachable via `gdn_verify_fold_override` for parity tests.
+    return seq_len >= 2 and seq_len <= gdn_decode.MAX_SEQ and (gdn_verify_fold_override orelse false);
 }
 
 /// Exact number of recurrent states `spec_state_fixed` must hold per linear layer for speculative verify.
-/// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), both solo and joined
-/// verify run `gdn_decode.stepFold` (emitting `seq - 1` states) at folded widths and `gdn_decode.step` +
-/// `Replay` (0 extra state slots) at wider widths up to `mtp.MAX_DEPTH + 1`.
+/// On standard Qwen4 geometry (kernel=4, dk=dv=128, hv%hk==0, !kda_vector_gate), solo and joined
+/// verify run `gdn_decode.stepFoldNocap` + `Replay` (0 extra state slots) across `2..mtp.MAX_DEPTH + 1`,
+/// or `gdn_decode.stepFold` (emitting `seq - 1` states) when `gdn_verify_fold_override` forces capture.
 pub fn specStateSlotsFor(cfg: *const @import("../model.zig").ModelConfig) u64 {
     const verify_max: c_int = @intCast(@import("../mtp.zig").MAX_DEPTH + 1);
     const fused_ok = cfg.linear_conv_kernel_dim == 4 and !cfg.kda_vector_gate and
@@ -2188,8 +2189,8 @@ fn gdnRecurArms(xfm: *Trunk, la: *const LinearAttnWeights, chain: *SSMCacheEntry
     try qkvExpectBitsEqual(s, chain.ssm_state, fused.ssm_state);
     if (capture) {
         try qkvExpectBitsEqual(s, chain.spec_conv_input, fused.spec_conv_input);
-        // From three rows on the fused verify stores its final state only and rollback replays.
-        const replays = seq >= 3;
+        // Capture verifies outside `gdnVerifyFoldFor` store only their final state and rollback replays.
+        const replays = !gdnVerifyFoldFor(seq) or gdn_decode.foldDeclined(seq);
         try testing.expectEqual(replays, fused.spec_replay.held());
         try testing.expectEqual(replays, fused.spec_state_seq.ctx == null);
         var i: c_int = 0;
@@ -2954,8 +2955,9 @@ pub fn gatedDeltaNetProjected(
                     const pre_state = ssm.ssm_state;
                     ssm.ssm_state = .{ .ctx = null };
                     try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-                } else if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
-                    const a_view = try ssm_cache.storeFixed(&ssm.spec_a_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                } else if ((ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
+                    const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
+                    const a_view = try ssm_cache.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                     defer _ = mlx.mlx_array_free(a_view);
                     const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
                     defer _ = mlx.mlx_array_free(b_view);
@@ -3031,8 +3033,9 @@ pub fn gatedDeltaNetProjected(
                 const pre_state = ssm.ssm_state;
                 ssm.ssm_state = .{ .ctx = null };
                 try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
-            } else if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
-                const a_view = try ssm_cache.storeFixed(&ssm.spec_a_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+            } else if ((ssm.spec_a_fixed != null or ssm.spec_ab_fixed != null) and ssm.spec_b_fixed != null) {
+                const a_slot = if (ssm.spec_a_fixed != null) &ssm.spec_a_fixed else &ssm.spec_ab_fixed;
+                const a_view = try ssm_cache.storeFixed(a_slot, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                 defer _ = mlx.mlx_array_free(a_view);
                 const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
                 defer _ = mlx.mlx_array_free(b_view);
@@ -4564,7 +4567,7 @@ test "gdn verify fold: default serves two rows and timing overrides stay within 
     const saved = gdn_verify_fold_override;
     defer gdn_verify_fold_override = saved;
     gdn_verify_fold_override = null;
-    for (0..10) |rows| try testing.expectEqual(rows == 2, gdnVerifyFoldFor(@intCast(rows)));
+    for (0..10) |rows| try testing.expect(!gdnVerifyFoldFor(@intCast(rows)));
     gdn_verify_fold_override = true;
     for (0..10) |rows| try testing.expectEqual(rows >= 2 and rows <= gdn_decode.MAX_SEQ, gdnVerifyFoldFor(@intCast(rows)));
     gdn_verify_fold_override = false;

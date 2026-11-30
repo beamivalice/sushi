@@ -2562,8 +2562,10 @@ test "Flash-Next on Cooler: a load's preflight leaves its served warm the whole 
     const cfg = coolerFlashNext();
     const floor: u64 = bills.PREFILL_CHUNK_LADDER[bills.PREFILL_CHUNK_LADDER.len - 1];
     const bill = bills.warmRequestBill(&cfg, bills.defaultKvBits(&cfg), floor, bills.mtpHeadDefaultOn(&cfg));
+    // With S=2 capture verify on nocap + Replay (`specStateSlotsFor == 0`), the floor-chunk static ledger bill
+    // drops below the non-ledger chunk peak; preflight's warmNeedBytes still covers both.
     try t.expect(bills.warmNeedBytes(&cfg) >= bill);
-    try t.expect(bill > bills.warmFloorChunkBytes(&cfg));
+    try t.expect(bills.warmNeedBytes(&cfg) >= bills.warmFloorChunkBytes(&cfg));
 }
 
 test "Flash-Next on Cooler: the advertised context is admitted when asked under a declared GPU limit, however little free RAM other apps leave (#110)" {
@@ -2948,8 +2950,8 @@ test "Flash-Next static ledgerTerms: tight spec capture, capped checkpoints, and
     launch_state.configured_mtp = true;
 
     const cfg = coolerFlashNext();
-    // Standard Flash-Next geometry uses fused 1-slot capture on S=2 and replay above S=2 (never 16-state MAX_WIDTH).
-    try t.expectEqual(@as(u64, 1), qwen4_gdn.specStateSlotsFor(&cfg));
+    // Standard Flash-Next geometry uses nocap fold + replay across S=2..MAX_WIDTH (0 extra state_seq slots).
+    try t.expectEqual(@as(u64, 0), qwen4_gdn.specStateSlotsFor(&cfg));
 
     const terms = qwen4_bill.ledgerTerms(&cfg, 8, 4096) orelse return error.MissingLedgerTerms;
     // Fixed floor stays tightly bounded (no ~1.8 GiB 16-state spec capture bloat).
