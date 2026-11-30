@@ -639,6 +639,8 @@ pub const Model = struct {
     /// Fixed Cooler blocks for logits, input ids, and the empty-slot placeholder (zero pool asks in forwards/captures).
     logits_fixed: [2]?A = .{ null, null },
     logits_turn: u1 = 0,
+    pick_fixed: [2]?A = .{ null, null },
+    pick_turn: u1 = 0,
     logits_rows: c_int = cfg_mod.ring_slack,
     ids_fixed: ?A = null,
     placeholder: ?A = null,
@@ -941,11 +943,17 @@ pub const Model = struct {
         const owned = mlx.engine.widePhase();
         defer owned.end();
         for (&self.logits_fixed) |*b| b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
+        for (&self.pick_fixed) |*b| b.* = (try mlx_pages.ringBuffer(&.{1}, .int32, stateStream(self))).array;
         self.logits_turn = 0;
+        self.pick_turn = 0;
     }
 
     pub fn freeLogitsBlocks(self: *Model) void {
         for (&self.logits_fixed) |*b| if (b.*) |a| {
+            _ = mlx.mlx_array_free(a);
+            b.* = null;
+        };
+        for (&self.pick_fixed) |*b| if (b.*) |a| {
             _ = mlx.mlx_array_free(a);
             b.* = null;
         };
@@ -957,19 +965,24 @@ pub const Model = struct {
         for (&r.logits_fixed) |*b| if (b.* == null) {
             b.* = (try mlx_pages.ringBuffer(&.{ self.logits_rows, @intCast(self.cfg.vocab) }, .float32, stateStream(self))).array;
         };
+        for (&r.pick_fixed) |*b| if (b.* == null) {
+            b.* = (try mlx_pages.ringBuffer(&.{1}, .int32, stateStream(self))).array;
+        };
     }
 
     pub fn prepareSuppressSlice(self: *Model, suppress_mask: A) !bool {
         if (!self.vocabSharded() or suppress_mask.ctx == null) return false;
         if (self.suppress_src != suppress_mask.ctx or self.suppress_slice == null) {
-            if (mlx.engine.isOurs(suppress_mask)) {
-                const h = mlx.engine.enter(stateStream(self));
-                defer h.end();
-                try mlx.check(mlx.mlx_array_eval(suppress_mask));
-            } else {
-                try mlx.check(mlx.mlx_array_eval(suppress_mask));
-            }
-            const mask_bools = mlx.mlx_array_data_bool(suppress_mask) orelse return false;
+            const mask_bools = mlx.mlx_array_data_bool(suppress_mask) orelse blk: {
+                if (mlx.engine.isOurs(suppress_mask)) {
+                    const h = mlx.engine.enter(stateStream(self));
+                    defer h.end();
+                    try mlx.check(mlx.mlx_array_eval(suppress_mask));
+                } else {
+                    try mlx.check(mlx.mlx_array_eval(suppress_mask));
+                }
+                break :blk mlx.mlx_array_data_bool(suppress_mask) orelse return false;
+            };
             const mask_bytes: [*]const u8 = @ptrCast(mask_bools);
             const n = self.localVocab();
             if (mlx.mlx_array_size(suppress_mask) < self.vocab_hi) return false;
@@ -4056,6 +4069,8 @@ pub const Request = struct {
     pending_turn: arch_seats.Turn = .{},
     logits_fixed: [2]?A = .{ null, null },
     logits_turn: u1 = 0,
+    pick_fixed: [2]?A = .{ null, null },
+    pick_turn: u1 = 0,
 
     pub fn init(_: std.mem.Allocator, _: usize) !Request {
         return .{};
@@ -4073,6 +4088,11 @@ pub const Request = struct {
             b.* = null;
         };
         self.logits_turn = 0;
+        for (&self.pick_fixed) |*b| if (b.*) |a| {
+            _ = mlx.mlx_array_free(a);
+            b.* = null;
+        };
+        self.pick_turn = 0;
     }
 
     /// Drops this request's decode state cleanly (draining any in-flight pipelined layers first).
@@ -6207,7 +6227,20 @@ fn headLogits(m: *Model, p: *const Pass, want: Want) !A {
         const mask_opt: ?A = if (m.use_suppress) m.suppress_slice else null;
         const packed_local = try kernels.localMaxIdxMasked(&sc, local, m.vocab_lo, mask_opt);
         const gathered = try tp.allGather(&sc, packed_local);
-        return sc.out(try kernels.markovPickGlobal(&sc, gathered));
+        const pick = sc.out(try kernels.markovPickGlobal(&sc, gathered));
+        if (m.pick_fixed[0] != null) {
+            defer _ = mlx.mlx_array_free(pick);
+            const blocks: *[2]?A = if (m.bound) |r| &r.pick_fixed else &m.pick_fixed;
+            const turn_ptr: *u1 = if (m.bound) |r| &r.pick_turn else &m.pick_turn;
+            const turn = try store_mod.pickSolePair(blocks, turn_ptr, sc.s);
+            const out_blk = &blocks[turn];
+            try store_mod.writeFixed(out_blk, pick, &.{1}, sc.s);
+            var view = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(view);
+            try mlx.check(mlx.mlx_slice(&view, out_blk.*.?, &[_]c_int{0}, 1, &[_]c_int{1}, 1, &[_]c_int{1}, 1, sc.s));
+            return view;
+        }
+        return pick;
     }
     const raw = sc.out(if (m.vocabSharded()) try allGatherVocab(&sc, local, m.head_plan.?) else local);
     const rows: usize = if (want == .last) 1 else L;
