@@ -522,6 +522,130 @@ pub const DecodeShare = struct {
     }
 };
 
+/// Maximum number of distinct concurrently decoding models tracked by `ModelDecodeShare`.
+pub const MAX_DECODE_MODELS: usize = 16;
+
+/// Zero-allocation wall-time deficit scheduler across concurrently decoding models.
+///
+/// When `<= 1` distinct model has active decoding slots, `pick()` resets state and returns `null` so the
+/// single-model decode path is bypassed with zero overhead. When `>= 2` distinct models are active, each
+/// decode tick runs one model — the active model with the lowest accumulated wall time (`spent_ns`) —
+/// converging to equal wall-time share (`1/N`, 50/50 for two models) regardless of per-tick speed ratio.
+/// Newly joining models start at the current active minimum (`min(spent_ns)`) to prevent burst catch-up,
+/// and rebasing by `min(spent_ns)` prevents drift or overflow.
+pub const ModelDecodeShare = struct {
+    pub const Entry = struct {
+        model: usize,
+        spent_ns: u64,
+    };
+
+    entries: [MAX_DECODE_MODELS]Entry = undefined,
+    len: usize = 0,
+    last_picked: usize = 0,
+
+    pub fn reset(self: *ModelDecodeShare) void {
+        self.len = 0;
+        self.last_picked = 0;
+    }
+
+    fn find(self: *const ModelDecodeShare, model: usize) ?usize {
+        for (self.entries[0..self.len], 0..) |e, i| {
+            if (e.model == model) return i;
+        }
+        return null;
+    }
+
+    fn rebase(self: *ModelDecodeShare) void {
+        if (self.len == 0) return;
+        var min_spent: u64 = std.math.maxInt(u64);
+        for (self.entries[0..self.len]) |e| min_spent = @min(min_spent, e.spent_ns);
+        if (min_spent == 0) return;
+        for (self.entries[0..self.len]) |*e| e.spent_ns -= min_spent;
+    }
+
+    /// Picks which model runs this decode tick from `active_models` (may contain duplicates).
+    /// Returns `null` when `<= 1` distinct model is active (single-model bypass).
+    pub fn pick(self: *ModelDecodeShare, active_models: []const usize) ?usize {
+        var unique: [MAX_DECODE_MODELS]usize = undefined;
+        var u_len: usize = 0;
+        for (active_models) |m| {
+            const seen = for (unique[0..u_len]) |u| {
+                if (u == m) break true;
+            } else false;
+            if (!seen and u_len < unique.len) {
+                unique[u_len] = m;
+                u_len += 1;
+            }
+        }
+        if (u_len <= 1) {
+            self.reset();
+            return null;
+        }
+
+        // Prune inactive models, preserving relative order of survivors.
+        var write_idx: usize = 0;
+        for (self.entries[0..self.len]) |e| {
+            const still_active = for (unique[0..u_len]) |u| {
+                if (u == e.model) break true;
+            } else false;
+            if (still_active) {
+                self.entries[write_idx] = e;
+                write_idx += 1;
+            }
+        }
+        self.len = write_idx;
+        self.rebase();
+
+        // After rebase, active survivors have `min(spent_ns) == 0` (or `len == 0`), so newly-active
+        // models enter at `min_spent` (`0`), preventing burst catch-up or starvation.
+        for (unique[0..u_len]) |u| {
+            if (self.find(u) == null and self.len < self.entries.len) {
+                self.entries[self.len] = .{ .model = u, .spent_ns = 0 };
+                self.len += 1;
+            }
+        }
+
+        // Pick active model with minimum `spent_ns`, rotating past `last_picked` on ties so even 0-ns ticks
+        // round-robin cleanly.
+        var start_idx: usize = 0;
+        if (self.last_picked != 0) {
+            for (unique[0..u_len], 0..) |u, i| {
+                if (u == self.last_picked) {
+                    start_idx = (i + 1) % u_len;
+                    break;
+                }
+            }
+        }
+        var best_model: usize = unique[start_idx];
+        var best_spent: u64 = std.math.maxInt(u64);
+        for (0..u_len) |offset| {
+            const m = unique[(start_idx + offset) % u_len];
+            const idx = self.find(m) orelse continue;
+            const spent = self.entries[idx].spent_ns;
+            if (spent < best_spent) {
+                best_spent = spent;
+                best_model = m;
+            }
+        }
+        self.last_picked = best_model;
+        return best_model;
+    }
+
+    /// Charges `tick_ns` of decode wall time to `model` and rebases active entries by `min(spent_ns)`.
+    pub fn record(self: *ModelDecodeShare, model: usize, tick_ns: u64) void {
+        if (self.find(model)) |idx| {
+            self.entries[idx].spent_ns +|= tick_ns;
+            self.rebase();
+        }
+    }
+};
+
+/// Whether `prefillChunk` yields `.more` after a chunk ran so `DecodeShare` can tick active decoders before
+/// `PrefillJob.finish()` runs the final-span forward (preventing last-chunk + last-token back-to-back stalls).
+pub fn yieldBeforePrefillFinish(interleave_enabled: bool, ran_chunk: bool, has_active_decoders: bool) bool {
+    return interleave_enabled and ran_chunk and has_active_decoders;
+}
+
 /// The widest chunk a prefill runs beside a decoding request, fixed with the load's chunk: the arch's width where
 /// the load is on Sushi Cooler, never above the chunk the load prices and warms, so no request runs a width the load
 /// did not. 0 = a chunk keeps its width.
@@ -1429,4 +1553,136 @@ test "admitPendingTick: more than 64 blocked models preserve FIFO without out-of
     try testing.expectEqual(AdmitVerdict.wait, full_verdicts[N_BLOCKED + 3]);
     try testing.expectEqual(AdmitVerdict.wait, full_verdicts[N_BLOCKED + 4]);
     try testing.expectEqual(AdmitVerdict.reclaim, full_verdicts[N_BLOCKED + 5]);
+}
+
+test "ModelDecodeShare: <= 1 distinct model bypasses and resets state" {
+    var ms: ModelDecodeShare = .{};
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{}));
+    try testing.expectEqual(@as(usize, 0), ms.len);
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{0x100}));
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{ 0x100, 0x100, 0x100 }));
+    try testing.expectEqual(@as(usize, 0), ms.len);
+
+    // Engage 2 models, charge one, then return to 1 model -> must reset cleanly.
+    const picked = ms.pick(&.{ 0x100, 0x200 });
+    try testing.expect(picked != null);
+    try testing.expectEqual(@as(usize, 2), ms.len);
+    ms.record(picked.?, 200 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(?usize, null), ms.pick(&.{0x100}));
+    try testing.expectEqual(@as(usize, 0), ms.len);
+    try testing.expectEqual(@as(usize, 0), ms.last_picked);
+}
+
+test "ModelDecodeShare: 35ms vs 229ms converges to 50/50 wall time (~6-7 fast ticks per slow tick)" {
+    const fast: usize = 0x1000;
+    const slow: usize = 0x2000;
+    const fast_ns: u64 = 35 * std.time.ns_per_ms;
+    const slow_ns: u64 = 229 * std.time.ns_per_ms;
+
+    var ms: ModelDecodeShare = .{};
+    var fast_ticks: u64 = 0;
+    var slow_ticks: u64 = 0;
+    var fast_wall: u64 = 0;
+    var slow_wall: u64 = 0;
+
+    // Include duplicate model entries to mirror multiple concurrent slots on the same model.
+    const active = [_]usize{ fast, fast, slow, fast };
+    for (0..150) |_| {
+        const chosen = ms.pick(&active) orelse return error.TestUnexpectedResult;
+        if (chosen == fast) {
+            fast_ticks += 1;
+            fast_wall += fast_ns;
+            ms.record(fast, fast_ns);
+        } else {
+            try testing.expectEqual(slow, chosen);
+            slow_ticks += 1;
+            slow_wall += slow_ns;
+            ms.record(slow, slow_ns);
+        }
+        // At every tick boundary, wall-time difference stays within one slow tick.
+        const diff = if (fast_wall >= slow_wall) fast_wall - slow_wall else slow_wall - fast_wall;
+        try testing.expect(diff <= slow_ns);
+    }
+
+    // 229 / 35 = 6.543 -> ~130 fast ticks, ~20 slow ticks (ratio 6.0..7.0).
+    try testing.expect(slow_ticks >= 18 and slow_ticks <= 22);
+    try testing.expect(fast_ticks >= slow_ticks * 6 and fast_ticks <= slow_ticks * 7);
+    const total_wall: f64 = @floatFromInt(fast_wall + slow_wall);
+    const fast_frac: f64 = @as(f64, @floatFromInt(fast_wall)) / total_wall;
+    try testing.expect(fast_frac >= 0.47 and fast_frac <= 0.53);
+}
+
+test "ModelDecodeShare: 3-model equal 1/3 wall-time share and zero-ns tie round-robin" {
+    const m1: usize = 0x10;
+    const m2: usize = 0x20;
+    const m3: usize = 0x30;
+    var ms: ModelDecodeShare = .{};
+
+    // 0-ns ticks must round-robin cleanly without starving any model.
+    const first = ms.pick(&.{ m1, m2, m3 }).?;
+    ms.record(first, 0);
+    const second = ms.pick(&.{ m1, m2, m3 }).?;
+    ms.record(second, 0);
+    const third = ms.pick(&.{ m1, m2, m3 }).?;
+    ms.record(third, 0);
+    try testing.expect(first != second and second != third and first != third);
+
+    ms.reset();
+    const costs = [_]u64{ 20 * std.time.ns_per_ms, 60 * std.time.ns_per_ms, 180 * std.time.ns_per_ms };
+    const ids = [_]usize{ m1, m2, m3 };
+    var walls = [_]u64{ 0, 0, 0 };
+    for (0..180) |_| {
+        const chosen = ms.pick(&ids).?;
+        const idx: usize = if (chosen == m1) 0 else if (chosen == m2) 1 else 2;
+        walls[idx] += costs[idx];
+        ms.record(chosen, costs[idx]);
+    }
+    const tot: f64 = @floatFromInt(walls[0] + walls[1] + walls[2]);
+    for (walls) |w| {
+        const frac = @as(f64, @floatFromInt(w)) / tot;
+        try testing.expect(frac >= 0.30 and frac <= 0.37);
+    }
+}
+
+test "ModelDecodeShare: dynamic join starts at active min (no burst starvation) and overflow-safe rebase" {
+    const a: usize = 0xA;
+    const b: usize = 0xB;
+    const c: usize = 0xC;
+    var ms: ModelDecodeShare = .{};
+
+    // Run A and B until B holds a large spent lead (194ms ahead of A).
+    try testing.expectEqual(@as(?usize, a), ms.pick(&.{ a, b }));
+    ms.record(a, 35 * std.time.ns_per_ms);
+    try testing.expectEqual(@as(?usize, b), ms.pick(&.{ a, b }));
+    ms.record(b, 229 * std.time.ns_per_ms);
+
+    // C joins alongside A and B: C starts at min(spent_ns) == 0, NOT behind B by 194ms nor ahead of A.
+    const next1 = ms.pick(&.{ a, b, c }).?;
+    try testing.expect(next1 == a or next1 == c);
+    ms.record(next1, 35 * std.time.ns_per_ms);
+    const next2 = ms.pick(&.{ a, b, c }).?;
+    // Whichever of {a, c} did not run runs next, proving neither bursts ahead of the other.
+    try testing.expect(next2 == (if (next1 == a) c else a));
+    ms.record(next2, 35 * std.time.ns_per_ms);
+
+    // A departs while C and B stay: rebasing prevents stale debt from A affecting B vs C.
+    const after_leave = ms.pick(&.{ b, c }).?;
+    try testing.expectEqual(c, after_leave);
+    try testing.expectEqual(@as(usize, 2), ms.len);
+
+    // Overflow safety under huge tick_ns: charging both models equally saturates without wrapping
+    // and preserves the pre-existing 159ms difference (`b = 159ms, c = 0`).
+    const huge: u64 = std.math.maxInt(u64) - 10;
+    ms.record(c, huge);
+    try testing.expectEqual(@as(?usize, b), ms.pick(&.{ b, c }));
+    ms.record(b, huge);
+    try testing.expectEqual(@as(u64, 159 * std.time.ns_per_ms), ms.entries[ms.find(b).?].spent_ns);
+    try testing.expectEqual(@as(u64, 0), ms.entries[ms.find(c).?].spent_ns);
+}
+
+test "yieldBeforePrefillFinish requires interleave, a real chunk, and active decoders" {
+    try testing.expect(yieldBeforePrefillFinish(true, true, true));
+    try testing.expect(!yieldBeforePrefillFinish(false, true, true));
+    try testing.expect(!yieldBeforePrefillFinish(true, false, true));
+    try testing.expect(!yieldBeforePrefillFinish(true, true, false));
 }
