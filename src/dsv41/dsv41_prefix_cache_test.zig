@@ -2687,3 +2687,31 @@ test "DeepSeek seats: a cancelled or failed take before publishLive leaves survi
     try testing.expectEqual(tok_a.len, net.m.seats[0].req.state.?.n);
     try testing.expect(lm.prefix_cache.?.arch.dsv41.recs[0].ready);
 }
+
+test "dsv41 snapshotBackoff uses completion_backoff (1) without an assistant opener and preserves chat opener backoff" {
+    const dsv41_arch = @import("arch.zig");
+    const prefill_plan = @import("../prefill_plan.zig");
+    try testing.expectEqual(@as(usize, 1), dsv41_arch.completion_backoff);
+
+    const MockTok = struct {
+        opener: ?u32,
+        pub fn specialTokenId(self: @This(), name: []const u8) ?u32 {
+            if (std.mem.eql(u8, name, "<｜Assistant｜>")) return self.opener;
+            return null;
+        }
+    };
+
+    const raw_prompt = [_]u32{ 10, 20, 30, 40, 50, 60 };
+    // Missing special token or absent opener in prompt -> completion_backoff (1)
+    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoff(MockTok{ .opener = null }, &raw_prompt));
+    try testing.expectEqual(@as(?usize, 1), dsv41_arch.snapshotBackoff(MockTok{ .opener = 999 }, &raw_prompt));
+    // Verify snapshotBackoffOf holds back only 1 token on completion prompts instead of SSM_SNAPSHOT_BACKOFF (30).
+    try testing.expectEqual(
+        @as(usize, 1),
+        prefill_plan.snapshotBackoffOf(true, 4095, false, dsv41_arch.snapshotBackoff(MockTok{ .opener = 999 }, &raw_prompt).?),
+    );
+
+    // Chat prompt with opener within decode width -> exact opener backoff (not clamped down to 1).
+    const chat_prompt = [_]u32{ 10, 20, 999, 30, 40, 50 };
+    try testing.expectEqual(@as(?usize, 3), dsv41_arch.snapshotBackoff(MockTok{ .opener = 999 }, &chat_prompt));
+}

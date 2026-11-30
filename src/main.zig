@@ -358,6 +358,10 @@ fn runCli(init: std.process.Init) !void {
     var metrics_enabled = true;
     var log_level_flag: ?log.Level = null;
     var decode_share_flag: ?[]const u8 = null;
+    var tp_rank_flag: ?u32 = null;
+    var tp_size_flag: ?u32 = null;
+    var tp_coord_flag: ?[]const u8 = null;
+    var ibv_devices_flag: ?[]const u8 = null;
     var i: usize = arg_start;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--version")) {
@@ -571,6 +575,18 @@ fn runCli(init: std.process.Init) !void {
             no_update_check = true;
         } else if (std.mem.eql(u8, args[i], "--hf-cache")) {
             hf_cache = true;
+        } else if (std.mem.eql(u8, args[i], "--rank") and flag_value.follows(args, i)) {
+            i += 1;
+            tp_rank_flag = flagInt(u32, "--rank", args[i], 0);
+        } else if (std.mem.eql(u8, args[i], "--world-size") and flag_value.follows(args, i)) {
+            i += 1;
+            tp_size_flag = flagInt(u32, "--world-size", args[i], 1);
+        } else if (std.mem.eql(u8, args[i], "--tp-coord") and flag_value.follows(args, i)) {
+            i += 1;
+            tp_coord_flag = args[i];
+        } else if (std.mem.eql(u8, args[i], "--ibv-devices") and flag_value.follows(args, i)) {
+            i += 1;
+            ibv_devices_flag = args[i];
         } else if (removedFlagRefusal(args[i])) |line| {
             log.err("{s}\n", .{line});
             std.process.exit(1);
@@ -1113,6 +1129,10 @@ fn runCli(init: std.process.Init) !void {
         std.process.exit(1);
     };
     const config = config_storage;
+    config.tp_rank = tp_rank_flag;
+    config.tp_size = tp_size_flag;
+    config.tp_coord = tp_coord_flag;
+    config.ibv_devices = ibv_devices_flag;
     model_load.applyModelSettings(config, model_settings_mod.overrideFor(allocator, io, model_dir));
     if (effort_mod.think_effort_flag) |e| if (effort_mod.servedArms(config.model_type)) |served| {
         var choices: [std.enums.values(effort_mod.Effort).len]effort_mod.Effort = undefined;

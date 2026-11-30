@@ -425,6 +425,8 @@ pub const State = struct {
     /// `bindRequest` made this state for a request that has not run yet: its first forward keeps it, where it would
     /// reset a state left by another (`takeBoundState`).
     bound_fresh: bool = false,
+    /// Rank 0 restored/rolled back this state since its last forward; the next TP forward syncs Rank 1+.
+    tp_sync_needed: bool = false,
 
     pub fn deinit(self: *State) void {
         const nl = self.layers.len;

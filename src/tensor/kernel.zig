@@ -15,7 +15,7 @@ const Tensor = core.Tensor;
 const Dtype = core.Dtype;
 const gpa = std.heap.c_allocator;
 
-pub const max_outputs = 8;
+pub const max_outputs = 12;
 pub const max_inputs = 32;
 pub const max_template_args = 48;
 

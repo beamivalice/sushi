@@ -353,6 +353,21 @@ pub const CallForce = struct {
     }
 };
 
+pub const LogprobEntry = struct {
+    token_id: u32,
+    logprob: f64,
+};
+
+pub const TokenLogprob = struct {
+    token_id: u32,
+    logprob: f64,
+    top: []LogprobEntry,
+
+    pub fn deinit(self: TokenLogprob, allocator: std.mem.Allocator) void {
+        allocator.free(self.top);
+    }
+};
+
 /// Generation result (for non-streaming use).
 pub const GenerationResult = struct {
     text: []u8,
@@ -388,11 +403,17 @@ pub const GenerationResult = struct {
     /// Where a stop sequence that ended the generation is read from: a stream's text is cut by its gate (which
     /// carries the match), a non-stream text still holds the stop (`stop_sequences.cut`).
     stop_source: stop_seq_mod.Source = .whole,
+    /// Per-token logprobs captured when requested (`logprobs` field on `/v1/completions`), aligned with `token_ids`.
+    token_logprobs: ?[]TokenLogprob = null,
 
-    /// Frees everything the result owns, allocated by `allocator`: `text` and `token_ids`.
+    /// Frees everything the result owns, allocated by `allocator`: `text`, `token_ids`, and any `token_logprobs`.
     pub fn deinit(self: GenerationResult, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
         allocator.free(self.token_ids);
+        if (self.token_logprobs) |tlps| {
+            for (tlps) |lp| lp.deinit(allocator);
+            allocator.free(tlps);
+        }
     }
 };
 
@@ -512,6 +533,10 @@ pub const Generator = struct {
     epoch_moved: bool = false,
     /// The decode pipeline's lookahead, owned here and freed by `deinit` whatever state a failed step left.
     pending: ?Pending = null,
+    /// Per-token top-k logprobs requested (`/v1/completions` `logprobs` 0..2048); null = disabled.
+    top_logprobs: ?u32 = null,
+    pending_logprob: ?TokenLogprob = null,
+    token_logprobs: std.ArrayList(TokenLogprob) = .empty,
 
     // ── Spec-decode shared state ──
     // Post-final-norm hidden state at the last produced token's position.
@@ -1277,6 +1302,8 @@ pub const Generator = struct {
         /// Is the per-chunk adaptive width live for this request (`server.adaptivePrefillChunkEnabled`)?
         /// The only thing that may widen `tailMergeMaxFor`'s bound.
         adaptive_chunk_width: bool = false,
+        /// Per-token top-k logprobs (`0..2048`) to record; null = disabled.
+        top_logprobs: ?u32 = null,
     };
 
     /// Wakes a reader parked on the slot's live prefill progress, once per chunk right after its stores.
@@ -1417,6 +1444,12 @@ pub const Generator = struct {
             var options = options_in;
             options.mtp_cache_restored = null;
             options.dflash_ctx_restored = null;
+            if (options.top_logprobs != null) {
+                options.drafter_enabled = false;
+                options.dflash_enabled = false;
+                options.mtp_enabled = false;
+                options.skip_lazy_preforward = true;
+            }
             const native_dflash = options.dflash_enabled and options.dflash != null and drafter.nativeDflashEligible(xfm, sampling);
             if (arch_state.runsOwnModel(&xfm.arch_state)) {
                 options.mtp_enabled = false;
@@ -1432,8 +1465,9 @@ pub const Generator = struct {
 
             // lm_head gate: the certified prune and MiMo's coarse shortlist serve
             // the ARGMAX, not the tail distribution, so they engage only when this
-            // request consumes nothing else (`argmaxOnlyRequest`).
-            ctx.argmax_only = sampler.argmaxOnlyRequest(sampling);
+            // request consumes nothing else (`argmaxOnlyRequest`). Logprobs needs full logits.
+            ctx.want_logprobs = options.top_logprobs != null;
+            ctx.argmax_only = if (ctx.want_logprobs) false else sampler.argmaxOnlyRequest(sampling) and sameMaskHandle(sampling.suppress_mask, xfm.suppress_mask);
 
             const ids_i32 = try allocator.alloc(i32, prompt_ids.len);
             errdefer allocator.free(ids_i32);
@@ -2384,6 +2418,11 @@ pub const Generator = struct {
                 try mlx.check(mlx.mlx_array_eval(sample_lazy));
                 var first_val: i32 = 0;
                 try mlx.check(mlx.mlx_array_item_int32(&first_val, sample_lazy));
+                var pending_lp: ?TokenLogprob = if (options.top_logprobs) |lp_k|
+                    try computeTokenLogprob(allocator, logits, xfm.outStream(), @intCast(first_val), lp_k, self.tok.definedVocabSize())
+                else
+                    null;
+                errdefer if (pending_lp) |lp| lp.deinit(allocator);
                 _ = mlx.mlx_array_free(logits);
                 held = .{ .ctx = null };
 
@@ -2417,7 +2456,10 @@ pub const Generator = struct {
                     .drafter_on = options.drafter_enabled and drafter_rows.eligible(self.sampling),
                     .drafter_diag = arch_drafter_rounds.drafterDiag(xfm),
                     .drafter_policy = drafter_rows.Policy.init(depth_bounds.active, arch_drafter_rounds.stageBlock(xfm)),
+                    .top_logprobs = options.top_logprobs,
+                    .pending_logprob = pending_lp,
                 };
+                pending_lp = null;
                 self.handOver(&gen);
                 return gen;
             }
@@ -2727,6 +2769,12 @@ pub const Generator = struct {
     pub fn deinit(self: *Generator, allocator: std.mem.Allocator) void {
         if (group_planner.enabled() and self.mtp_planner_owned) log.info("[mtp-planner-stats] tokens={d} plain={d} prime={d} spec={d} probes={d} max_gap_ms={d:.2} recovery={d}\n", .{ self.completion_tokens, self.mtp_planner_plain_ticks, self.mtp_planner_prime_ticks, self.mtp_planner_spec_rounds, self.mtp_planner_probes, self.mtp_planner_max_gap_ms, self.mtp_planner_recovery.rounds });
         self.dropPending();
+        if (self.pending_logprob) |lp| {
+            lp.deinit(allocator);
+            self.pending_logprob = null;
+        }
+        for (self.token_logprobs.items) |lp| lp.deinit(allocator);
+        self.token_logprobs.deinit(allocator);
         self.drafter_masks.deinit(allocator);
         if (self.has_last_hidden) {
             _ = mlx.mlx_array_free(self.last_hidden);
@@ -2881,7 +2929,12 @@ pub const Generator = struct {
 
     /// This slot samples on the synchronous serial path (`sampleToken`), never the lazy pipeline.
     pub fn samplesSync(self: *const Generator) bool {
-        return sampler.penaltyActive(self.sampling);
+        return sampler.penaltyActive(self.sampling) or self.top_logprobs != null;
+    }
+
+    pub fn takeLastLogprob(self: *Generator) ?TokenLogprob {
+        if (self.token_logprobs.items.len == 0) return null;
+        return self.token_logprobs.pop();
     }
 
     /// The lazy draw `logits` takes.
@@ -3543,6 +3596,7 @@ pub const Generator = struct {
                 _ = mlx.mlx_array_free(lazy_token);
             };
             const t_fwd = tick_prof.mark();
+            self.ctx.argmax_only = self.ctx.argmax_only and sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             const next_logits = try lazyForward(self.xfm, &self.ctx, lazy_token, self.ctx.argmax_only);
             tick_prof.add(.fwd, t_fwd);
             defer if (!adopted) {
@@ -3586,6 +3640,16 @@ pub const Generator = struct {
         const token = self.next_token_id;
         self.advanceStep(1);
         try self.generated_ids.append(allocator, token);
+        if (self.pending_logprob) |lp| {
+            self.pending_logprob = null;
+            self.token_logprobs.append(allocator, lp) catch |e| {
+                lp.deinit(allocator);
+                return e;
+            };
+        }
+        if (self.top_logprobs != null and self.pending == null and self.step >= self.max_tokens) {
+            return token;
+        }
 
         const step_logits = if (self.pending != null) try self.takeLogits() else blk: {
             const tok_i32: i32 = @intCast(token);
@@ -3598,7 +3662,7 @@ pub const Generator = struct {
             break :blk out;
         };
 
-        // Penalties: fully synchronous
+        // Penalties / logprobs: fully synchronous
         if (self.samplesSync()) {
             defer _ = mlx.mlx_array_free(step_logits);
             const t_sample = tick_prof.mark();
@@ -3616,9 +3680,13 @@ pub const Generator = struct {
                 },
             };
             tick_prof.add(.sample, t_sample);
+            if (self.top_logprobs) |lp_k| {
+                self.pending_logprob = try computeTokenLogprob(allocator, step_logits, self.xfm.outStream(), result.token_id, lp_k, self.tok.definedVocabSize());
+            }
             self.sampling.draw +%= 1;
             self.next_token_id = result.token_id;
-            if (self.step < self.max_tokens) self.startAsyncForward(result.token_id);
+            const more_after_next = if (self.top_logprobs != null) self.step + 1 < self.max_tokens else self.step < self.max_tokens;
+            if (more_after_next) self.startAsyncForward(result.token_id);
             return token;
         }
 
@@ -3636,6 +3704,7 @@ pub const Generator = struct {
 
         if (self.step < self.max_tokens) {
             const t_fwd = tick_prof.mark();
+            self.ctx.argmax_only = self.ctx.argmax_only and sameMaskHandle(self.sampling.suppress_mask, self.xfm.suppress_mask);
             const next_logits = lazyForward(self.xfm, &self.ctx, lazy_token, self.ctx.argmax_only) catch |e| {
                 _ = mlx.mlx_array_free(lazy_token);
                 return e;
@@ -4135,6 +4204,12 @@ fn lazyForward(xfm: *Trunk, ctx: *ForwardCtx, lazy_token: mlx.mlx_array, lazy_lo
         return e;
     };
     return logits;
+}
+
+fn sameMaskHandle(a: ?mlx.mlx_array, b: ?mlx.mlx_array) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return a.?.ctx == b.?.ctx;
 }
 
 /// The root of an engine request's draw keys: its seed, else one number from the OS, taken once.
@@ -5008,4 +5083,192 @@ test "PrefillJob transitions to .failed on error in step and allows idempotent d
     try testing.expectEqual(.finished, job.phase);
     job.deinit();
     try testing.expectEqual(.finished, job.phase);
+}
+
+pub fn computeTokenLogprob(
+    allocator: std.mem.Allocator,
+    logits: mlx.mlx_array,
+    s: mlx.mlx_stream,
+    chosen_id: u32,
+    top_n: u32,
+    defined_vocab: usize,
+) !TokenLogprob {
+    const host = mlx.engine.enter(s);
+    defer host.end();
+
+    const shape = mlx.getShape(logits);
+    if (shape.len == 0) return error.InvalidLogitsShape;
+    const vocab_i = shape[shape.len - 1];
+    if (vocab_i <= 0) return error.InvalidLogitsShape;
+    const vocab: usize = @intCast(vocab_i);
+
+    var row = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row);
+    if (shape.len == 1) {
+        try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{vocab_i}, 1, s));
+    } else if (shape.len == 2) {
+        if (shape[0] == 1) {
+            try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{vocab_i}, 1, s));
+        } else {
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            try mlx.check(mlx.mlx_slice(&sliced, logits, &[_]c_int{ shape[0] - 1, 0 }, 2, &[_]c_int{ shape[0], vocab_i }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            try mlx.check(mlx.mlx_reshape(&row, sliced, &[_]c_int{vocab_i}, 1, s));
+        }
+    } else if (shape.len == 3) {
+        if (shape[0] == 1 and shape[1] == 1) {
+            try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{vocab_i}, 1, s));
+        } else {
+            var sliced = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(sliced);
+            try mlx.check(mlx.mlx_slice(&sliced, logits, &[_]c_int{ shape[0] - 1, shape[1] - 1, 0 }, 3, &[_]c_int{ shape[0], shape[1], vocab_i }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+            try mlx.check(mlx.mlx_reshape(&row, sliced, &[_]c_int{vocab_i}, 1, s));
+        }
+    } else return error.InvalidLogitsShape;
+
+    var row_f32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(row_f32);
+    if (mlx.mlx_array_dtype(row) != .float32) {
+        try mlx.check(mlx.mlx_astype(&row_f32, row, .float32, s));
+    } else {
+        row_f32 = row;
+        row = mlx.mlx_array_new();
+    }
+
+    var contiguous = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(contiguous);
+    try mlx.check(mlx.mlx_contiguous(&contiguous, row_f32, false, s));
+    try mlx.check(mlx.mlx_array_eval(contiguous));
+    const ptr = mlx.mlx_array_data_float32(contiguous) orelse return error.LogitsUnreadable;
+    return computeTokenLogprobFromSlice(allocator, ptr[0..vocab], chosen_id, top_n, defined_vocab);
+}
+
+pub fn computeTokenLogprobFromSlice(
+    allocator: std.mem.Allocator,
+    raw_logits: []const f32,
+    chosen_id: u32,
+    top_n: u32,
+    defined_vocab: usize,
+) !TokenLogprob {
+    const valid_vocab: usize = if (defined_vocab > 0) @min(raw_logits.len, defined_vocab) else raw_logits.len;
+    var max_val: f64 = -std.math.inf(f64);
+    for (raw_logits[0..valid_vocab]) |x| {
+        const v: f64 = @floatCast(x);
+        if (std.math.isFinite(v) and v > max_val) max_val = v;
+    }
+    if (!std.math.isFinite(max_val)) max_val = 0.0;
+
+    var sum_exp: f64 = 0.0;
+    for (raw_logits[0..valid_vocab]) |x| {
+        const v: f64 = @floatCast(x);
+        if (std.math.isFinite(v)) sum_exp += @exp(v - max_val);
+    }
+    const log_z: f64 = max_val + @log(@max(sum_exp, 1e-300));
+
+    const chosen_lp: f64 = if (chosen_id < raw_logits.len) blk: {
+        const v: f64 = @floatCast(raw_logits[chosen_id]);
+        if (!std.math.isFinite(v)) break :blk -1e9;
+        const lp = v - log_z;
+        break :blk if (lp == 0.0) 0.0 else lp;
+    } else -1e9;
+
+    const k: usize = @min(@as(usize, top_n), valid_vocab);
+    const top = try allocator.alloc(LogprobEntry, k);
+    errdefer allocator.free(top);
+    if (k == 0) {
+        return .{ .token_id = chosen_id, .logprob = chosen_lp, .top = top };
+    }
+
+    const Cand = struct { val: f64, id: u32 };
+    const isBetter = struct {
+        fn f(a: Cand, b: Cand) bool {
+            if (a.val != b.val) return a.val > b.val;
+            return a.id < b.id;
+        }
+    }.f;
+    const heap = try allocator.alloc(Cand, k);
+    defer allocator.free(heap);
+
+    var filled: usize = 0;
+    for (raw_logits[0..valid_vocab], 0..) |x, idx| {
+        const v_raw: f64 = @floatCast(x);
+        const v: f64 = if (std.math.isFinite(v_raw)) v_raw else -std.math.inf(f64);
+        const cand = Cand{ .val = v, .id = @intCast(idx) };
+        if (filled < k) {
+            heap[filled] = cand;
+            // Sift up to keep min-heap (root is worst of top-k).
+            var cur = filled;
+            while (cur > 0) {
+                const parent = (cur - 1) / 2;
+                if (isBetter(heap[parent], heap[cur])) {
+                    const tmp = heap[parent];
+                    heap[parent] = heap[cur];
+                    heap[cur] = tmp;
+                    cur = parent;
+                } else break;
+            }
+            filled += 1;
+        } else if (isBetter(cand, heap[0])) {
+            heap[0] = cand;
+            var cur: usize = 0;
+            while (true) {
+                const left = cur * 2 + 1;
+                if (left >= k) break;
+                const right = left + 1;
+                const worst_child = if (right < k and isBetter(heap[left], heap[right])) right else left;
+                if (isBetter(heap[cur], heap[worst_child])) {
+                    const tmp = heap[cur];
+                    heap[cur] = heap[worst_child];
+                    heap[worst_child] = tmp;
+                    cur = worst_child;
+                } else break;
+            }
+        }
+    }
+
+    std.mem.sort(Cand, heap, {}, struct {
+        fn lessThan(_: void, a: Cand, b: Cand) bool {
+            return isBetter(a, b);
+        }
+    }.lessThan);
+
+    for (heap, top) |c, *dst| {
+        const lp = if (std.math.isFinite(c.val)) blk: {
+            const raw = c.val - log_z;
+            break :blk if (raw == 0.0) 0.0 else raw;
+        } else -1e9;
+        dst.* = .{ .token_id = c.id, .logprob = lp };
+    }
+
+    return .{
+        .token_id = chosen_id,
+        .logprob = chosen_lp,
+        .top = top,
+    };
+}
+
+test "computeTokenLogprobFromSlice: exact f64 log_softmax, descending order, and defined_vocab clamp" {
+    const logits = [_]f32{ 1.0, 3.0, 2.0, 100.0 }; // id 3 is past defined_vocab=3
+    const res = try computeTokenLogprobFromSlice(testing.allocator, &logits, 1, 2, 3);
+    defer res.deinit(testing.allocator);
+
+    // Exact log_softmax([1, 3, 2]) over indices 0..3
+    const z = @log(@exp(@as(f64, 1.0) - 3.0) + 1.0 + @exp(@as(f64, 2.0) - 3.0)) + 3.0;
+    try testing.expectApproxEqAbs(3.0 - z, res.logprob, 1e-12);
+    try testing.expectEqual(@as(usize, 2), res.top.len);
+    try testing.expectEqual(@as(u32, 1), res.top[0].token_id);
+    try testing.expectEqual(@as(u32, 2), res.top[1].token_id);
+    try testing.expectApproxEqAbs(3.0 - z, res.top[0].logprob, 1e-12);
+    try testing.expectApproxEqAbs(2.0 - z, res.top[1].logprob, 1e-12);
+}
+
+test "Tokenizer.utf8ReplaceAlloc: maximal subpart U+FFFD replacement matches Python utf-8 replace" {
+    const a = testing.allocator;
+    const s1 = try Tokenizer.utf8ReplaceAlloc(a, &.{ 'a', 0xF0, 0x9F, 'b' });
+    defer a.free(s1);
+    try testing.expectEqualStrings("a\xef\xbf\xbdb", s1);
+
+    const s2 = try Tokenizer.utf8ReplaceAlloc(a, &.{ 0x80, 0x80 });
+    defer a.free(s2);
+    try testing.expectEqualStrings("\xef\xbf\xbd\xef\xbf\xbd", s2);
 }

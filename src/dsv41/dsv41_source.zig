@@ -11,6 +11,7 @@ const exl3 = @import("sushi_exl3");
 const weights_where = @import("../weights_where.zig");
 const catalog_mod = @import("../checkpoint_catalog.zig");
 const CheckpointCatalog = catalog_mod.CheckpointCatalog;
+const slice_plan = @import("../tp/slice_plan.zig");
 
 pub const Parts = struct {
     /// Routed experts as stacked-at-load banks (a checkpoint small enough to hold them); streamed ones are not read here.
@@ -151,6 +152,45 @@ pub fn loadResident(io: std.Io, allocator: std.mem.Allocator, dir_path: []const 
     return loadResidentFromCatalog(allocator, &cat, parts);
 }
 
+/// `loadResident` with optional on-the-fly load-time TP slicing for an unsplit pack.
+pub fn loadResidentSliced(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, parts: Parts, plan: ?slice_plan.SlicePlan) !model.Weights {
+    const pl = plan orelse return loadResident(io, allocator, dir_path, parts);
+    var pooled: std.ArrayList(u8) = .empty;
+    defer pooled.deinit(allocator);
+    if (CheckpointCatalog.currentFor(dir_path)) |cat| {
+        _ = try collectPooledPrefixes(allocator, cat, &pooled);
+        return weights_where.loadWhereFromCatalogWithTransientSliced(
+            "dsv41",
+            allocator,
+            cat,
+            LoadCtx{ .parts = parts, .pooled = pooled.items },
+            keepResident,
+            transientResident,
+            pl,
+            sliceForPlan,
+        );
+    }
+    var cat = try CheckpointCatalog.open(allocator, io, dir_path);
+    defer cat.deinit();
+    _ = try collectPooledPrefixes(allocator, &cat, &pooled);
+    return weights_where.loadWhereFromCatalogWithTransientSliced(
+        "dsv41",
+        allocator,
+        &cat,
+        LoadCtx{ .parts = parts, .pooled = pooled.items },
+        keepResident,
+        transientResident,
+        pl,
+        sliceForPlan,
+    );
+}
+
+fn sliceForPlan(key: []const u8, shape: []const u64, p: slice_plan.SlicePlan) !?model.TensorSlice {
+    const s = (try p.sliceFor(key)) orelse return null;
+    try slice_plan.validateGrain(key, shape, s.axis, s.grains);
+    return .{ .axis = s.axis, .lo = s.lo, .hi = s.hi, .grains = s.grains };
+}
+
 /// Only the vision tower, aligner and span delimiters of the checkpoint at `dir_path`.
 pub fn loadTower(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8) !model.Weights {
     return weights_where.loadWhereWithTransient("dsv41", io, allocator, dir_path, {}, struct {
@@ -206,6 +246,10 @@ const Section = enum { trunk, stages, vision };
 
 /// Computes `(trunk, mtp, vision)` resident bytes purely in memory from `catalog` (zero syscalls).
 pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
+    return streamedSplitFromCatalogWithPlan(allocator, catalog, want_stages, want_vision, keep_bf16, engine, null);
+}
+
+pub fn streamedSplitFromCatalogWithPlan(allocator: std.mem.Allocator, catalog: *const CheckpointCatalog, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model.ResidentSplit {
     const floor = model.importFloor(engine);
 
     var pooled: std.ArrayList(u8) = .empty;
@@ -235,7 +279,11 @@ pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const Ch
             if (mine == .stages and !want_stages) continue;
             if (mine == .vision and !want_vision) continue;
             const si_idx: usize = @intFromEnum(mine);
-            const stored: u64 = entry.nbytes;
+            var stored: u64 = entry.nbytes;
+            if (tp_plan) |pl| if (try pl.sliceFor(key)) |sl| {
+                try slice_plan.validateGrain(key, entry.shapeSlice(), sl.axis, sl.grains);
+                stored = stored / sl.grains * (sl.hi - sl.lo);
+            };
             const bytes = stored *| f32FromEntry(entry, pooled.items);
             if (mine == .vision and !keep_bf16) if (requantizedShapeEntry(entry)) |shape| {
                 totals[si_idx] +|= vision.quantizedHeldBytes(shape[0], shape[1], engine);
@@ -302,12 +350,16 @@ pub fn streamedSplitFromCatalog(allocator: std.mem.Allocator, catalog: *const Ch
 
 /// Computes `(trunk, mtp, vision)` resident bytes in a single pass over all shard headers (reusing active catalog when present).
 pub fn streamedSplit(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool) !model.ResidentSplit {
+    return streamedSplitWithPlan(io, allocator, dir_path, want_stages, want_vision, keep_bf16, engine, null);
+}
+
+pub fn streamedSplitWithPlan(io: std.Io, allocator: std.mem.Allocator, dir_path: []const u8, want_stages: bool, want_vision: bool, keep_bf16: bool, engine: bool, tp_plan: ?slice_plan.SlicePlan) !model.ResidentSplit {
     if (CheckpointCatalog.currentFor(dir_path)) |cat| {
-        return streamedSplitFromCatalog(allocator, cat, want_stages, want_vision, keep_bf16, engine);
+        return streamedSplitFromCatalogWithPlan(allocator, cat, want_stages, want_vision, keep_bf16, engine, tp_plan);
     }
     var cat = try CheckpointCatalog.open(allocator, io, dir_path);
     defer cat.deinit();
-    return streamedSplitFromCatalog(allocator, &cat, want_stages, want_vision, keep_bf16, engine);
+    return streamedSplitFromCatalogWithPlan(allocator, &cat, want_stages, want_vision, keep_bf16, engine, tp_plan);
 }
 
 /// `keeps`' bytes as built, over the trunk, only the DSpark stages, or only the vision tower.

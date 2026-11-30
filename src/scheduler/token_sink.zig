@@ -95,6 +95,7 @@ pub const GuardOutcome = union(enum) {
 pub const Target = struct {
     ctx: *anyopaque,
     push_token: *const fn (ctx: *anyopaque, token: u32) void,
+    push_logprob: ?*const fn (ctx: *anyopaque, token: u32, lp: generate_mod.TokenLogprob) void = null,
     publish_constraint_span: *const fn (ctx: *anyopaque, token_index: u32, byte_offset: u32) void,
 
     allocator: std.mem.Allocator,
@@ -252,7 +253,16 @@ pub fn emitSerialToken(target: *Target, gen: *Generator, tok_opt: ?u32, planner_
         plannerOutputClock(target, gen);
     }
     emitConstraintBeforeToken(target, gen);
-    target.pushToken(t);
+    if (gen.takeLastLogprob()) |lp| {
+        if (target.push_logprob) |push| {
+            push(target.ctx, t, lp);
+        } else {
+            lp.deinit(target.allocator);
+            target.pushToken(t);
+        }
+    } else {
+        target.pushToken(t);
+    }
     if (t != 0) target.was_pad_only.* = false;
     target.setCompletionTokens(gen.completion_tokens);
     return .continue_gen;

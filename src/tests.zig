@@ -50,4 +50,5 @@ test {
     _ = @import("arch/registry_test.zig");
     _ = @import("arch/sched.zig");
     _ = @import("arch/spec.zig");
+    _ = @import("tp.zig");
 }
