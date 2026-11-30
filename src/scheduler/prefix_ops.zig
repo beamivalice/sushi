@@ -481,11 +481,15 @@ pub fn cullDecodingWith(
         const drop = !s.joinsTick();
         if (drop and if (dropped.append(sch.allocator, s)) true else |_| false) {
             _ = sch.decoding.orderedRemove(i);
+            // Hold a pass reference across post-unlock finalization so a concurrent
+            // `Scheduler.complete` blocks in `waitPassesOut` until finish/commit/release ends.
+            _ = s.in_pass.fetchAdd(1, .seq_cst);
         } else i += 1;
     }
     if (sch.decoding.items.len == 0) sch.resetJoinedGauge();
     ops.publishLiveKvResidency(sch);
     sch.queue_mu.unlock(sch.io);
+    defer sch.leavePassBatch(dropped.items);
 
     for (dropped.items) |s| {
         const turn = arch_handle.turnFor(s.model.handle, s.model.config);
@@ -657,6 +661,7 @@ const StubSlot = struct {
     error_code: ?[]const u8 = null,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     detached: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    in_pass: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     state: SlotState = .decoding,
     prefix_committed: bool = false,
     state_released: bool = false,
@@ -684,9 +689,17 @@ const StubSch = struct {
     queue_mu: std.Io.Mutex = .init,
     decoding: std.ArrayList(*StubSlot) = .empty,
     joined_resets: usize = 0,
+    leave_pass_calls: usize = 0,
 
     pub fn resetJoinedGauge(self: *@This()) void {
         self.joined_resets += 1;
+    }
+
+    pub fn leavePassBatch(self: *@This(), slots: []const *StubSlot) void {
+        for (slots) |s| {
+            _ = s.in_pass.fetchSub(1, .seq_cst);
+            self.leave_pass_calls += 1;
+        }
     }
 };
 
@@ -931,6 +944,8 @@ test "prefix_ops: release at cull leaves deferred cleanup commit able to run onc
     // `commitsAtCull == false`: cull drops & releases state (`state_released = true`), leaving `prefix_committed = false`.
     cullDecodingWith(&sch, StubOps, stubCustomCommit);
     try testing.expectEqual(@as(usize, 0), sch.decoding.items.len);
+    try testing.expectEqual(@as(usize, 1), sch.leave_pass_calls);
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
     try testing.expect(!slot.prefix_committed);
     try testing.expect(slot.state_released);
     try testing.expectEqual(@as(usize, 0), StubOpsState.commits);

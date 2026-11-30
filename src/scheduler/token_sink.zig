@@ -49,15 +49,26 @@ fn loopStopOf(tail: ?degenerate.DegenerateTail) ?LoopStop {
     return .{ .tier = d.tier, .trim_start = d.start };
 }
 
-var loop_trim_env: ?bool = null;
+var loop_trim_env: std.atomic.Value(u8) = .init(0);
 
 /// `SUSHI_LOOP_TRIM=0` keeps the whole degenerate tail in the response (diagnostic escape hatch).
 pub fn loopTrimEnabled() bool {
-    if (loop_trim_env) |v| return v;
+    const cached = loop_trim_env.load(.acquire);
+    if (cached != 0) return cached == 2;
     const raw = std.c.getenv("SUSHI_LOOP_TRIM");
     const enabled = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    loop_trim_env = enabled;
+    loop_trim_env.store(if (enabled) 2 else 1, .release);
     return enabled;
+}
+
+fn swapLoopTrimForTest(next: ?bool) ?bool {
+    const encoded: u8 = if (next) |on| (if (on) 2 else 1) else 0;
+    const prev = loop_trim_env.swap(encoded, .acq_rel);
+    return switch (prev) {
+        0 => null,
+        1 => false,
+        else => true,
+    };
 }
 
 /// A loop convicted INSIDE an open think block is recoverable once per request: the
@@ -1023,4 +1034,26 @@ test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via Thin
     try testing.expectEqualSlices(u32, &.{ 99, 100 }, fix.tokens.items);
     try testing.expect(!fix.was_pad_only);
     try testing.expectEqual(@as(?*mtp_plan.ThinkBound, null), gen.sampling.think_bound);
+}
+
+test "token_sink: loopTrimEnabled initializes atomically across concurrent callers" {
+    const saved = swapLoopTrimForTest(null);
+    defer _ = swapLoopTrimForTest(saved);
+
+    const Runner = struct {
+        var mismatches: std.atomic.Value(u32) = .init(0);
+        fn run(expected: bool) void {
+            for (0..200) |_| {
+                if (loopTrimEnabled() != expected) _ = mismatches.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    Runner.mismatches.store(0, .release);
+    const expected = loopTrimEnabled();
+    _ = swapLoopTrimForTest(null);
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Runner.run, .{expected});
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), Runner.mismatches.load(.acquire));
 }

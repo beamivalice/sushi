@@ -1888,7 +1888,9 @@ pub const Scheduler = struct {
         self.leavePassBatch(&.{slot});
     }
 
-    fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
+    /// Releases one pass reference on each slot in `slots` and wakes any waiter when an `in_pass` hits 0.
+    /// Caller must NOT hold `self.queue_mu`.
+    pub fn leavePassBatch(self: *Scheduler, slots: []const *Slot) void {
         var wake = false;
         for (slots) |s| {
             if (s.in_pass.fetchSub(1, .seq_cst) == 1 and self.pass_waiters.load(.seq_cst) > 0) {
@@ -3749,13 +3751,25 @@ fn deinitSlotsReturningPool(slots: []const *Slot) void {
 
 /// Kill switch for prefill-side interleaving (SUSHI_PREFILL_INTERLEAVE=0: a prefill that started runs to its end
 /// before another, at its own width, and the streams tick once after each). Default ON.
-var prefill_interleave_cached: ?bool = null;
+var prefill_interleave_cached: std.atomic.Value(u8) = .init(0);
+
 pub fn prefillInterleaveEnabled() bool {
-    if (prefill_interleave_cached) |v| return v;
+    const cached = prefill_interleave_cached.load(.acquire);
+    if (cached != 0) return cached == 2;
     const raw = std.c.getenv("SUSHI_PREFILL_INTERLEAVE");
     const on = raw == null or !std.mem.eql(u8, std.mem.sliceTo(raw.?, 0), "0");
-    prefill_interleave_cached = on;
+    prefill_interleave_cached.store(if (on) 2 else 1, .release);
     return on;
+}
+
+fn swapPrefillInterleaveForTest(next: ?bool) ?bool {
+    const encoded: u8 = if (next) |on| (if (on) 2 else 1) else 0;
+    const prev = prefill_interleave_cached.swap(encoded, .acq_rel);
+    return switch (prev) {
+        0 => null,
+        1 => false,
+        else => true,
+    };
 }
 
 pub var prefill_decode_share: f32 = 0.25;
@@ -6845,21 +6859,22 @@ test "a shutdown drain ends a queued request with an error, a client cancel ends
 
 
 test "decode share: the default is 0.25 and reaches /props" {
-    const saved = prefill_interleave_cached;
-    defer prefill_interleave_cached = saved;
-    prefill_interleave_cached = true;
+    const saved = swapPrefillInterleaveForTest(true);
+    defer _ = swapPrefillInterleaveForTest(saved);
     try testing.expectEqual(@as(f32, 0.25), prefill_decode_share);
     try testing.expectEqual(@as(f32, 0.25), prefillDecodeShare());
 }
 
 test "decode share: the kill switch disables the effective share" {
     const saved_share = prefill_decode_share;
-    const saved_interleave = prefill_interleave_cached;
-    defer { prefill_decode_share = saved_share; prefill_interleave_cached = saved_interleave; }
+    const saved_interleave = swapPrefillInterleaveForTest(false);
+    defer {
+        prefill_decode_share = saved_share;
+        _ = swapPrefillInterleaveForTest(saved_interleave);
+    }
     prefill_decode_share = 0.5;
-    prefill_interleave_cached = false;
     try testing.expectEqual(@as(f32, 0), prefillDecodeShare());
-    prefill_interleave_cached = true;
+    _ = swapPrefillInterleaveForTest(true);
     try testing.expectEqual(@as(f32, 0.5), prefillDecodeShare());
     try testing.expectEqual(std.math.maxInt(u64), sched_policy.decodeShareBudgetNs(std.math.maxInt(u64), 0.9));
 }
@@ -6907,9 +6922,8 @@ test "prefill pick: the loop runs the request with the fewest units left, one it
     slots[0].prefill.?.hot_matched = 0;
     // With the interleave off a prefill that started runs to its end before another gets a unit.
     {
-        const saved = prefill_interleave_cached;
-        defer prefill_interleave_cached = saved;
-        prefill_interleave_cached = false;
+        const saved = swapPrefillInterleaveForTest(false);
+        defer _ = swapPrefillInterleaveForTest(saved);
         try testing.expectEqual(slots[0], pickPrefillSlot(&sch).?);
     }
     // One not started yet runs before any that has, whatever they have left: admission waits on it.
@@ -10003,4 +10017,177 @@ test "CancelReason and complete(): normal or errored detach leaves cancelled fal
     shut.cancelForShutdown();
     try testing.expectEqual(CancelReason.shutdown, shut.cancelReason());
     try testing.expect(shut.cancelledResult() == .err);
+}
+
+test "cullDecodingWith holds Slot.in_pass across finalization so complete() waits before cleanup" {
+    const allocator = testing.allocator;
+    var sch = Scheduler.initForTest(testing.io, allocator);
+    defer sch.decoding.deinit(allocator);
+
+    var slot = Slot.initForTest(testing.io, allocator, testSlotModel());
+    slot.bindCtxForTest();
+    slot.deferred_finish_reason = "stop";
+    defer _ = sch.popCleanupLocked();
+    try sch.decoding.append(allocator, &slot);
+
+    const Harness = struct {
+        var sch_ptr: *Scheduler = undefined;
+        var slot_ptr: *Slot = undefined;
+        var entered_finish: std.atomic.Value(bool) = .init(false);
+        var completer_done: std.atomic.Value(bool) = .init(false);
+        var finished_before_complete: bool = false;
+        var timed_out: bool = false;
+        var held_in_pass: u32 = 0;
+
+        fn completer() void {
+            var wait: @import("test_wait.zig").Bounded = .{ .what = "cullDecodingWith test entered_finish" };
+            while (!entered_finish.load(.acquire)) wait.tick() catch return;
+            sch_ptr.complete(slot_ptr);
+            completer_done.store(true, .release);
+        }
+
+        const HookOps = struct {
+            pub fn publishLiveKvResidency(s: *Scheduler) void {
+                PrefixOps.publishLiveKvResidency(s);
+            }
+            pub fn commitsAtCull(sl: *const Slot) bool {
+                return PrefixOps.commitsAtCull(sl);
+            }
+            pub fn finishSlot(s: *Scheduler, sl: *Slot, reason: []const u8) void {
+                entered_finish.store(true, .release);
+                var wait: @import("test_wait.zig").Bounded = .{ .what = "cullDecodingWith test complete contention" };
+                while (!completer_done.load(.acquire) and s.pass_waiters.load(.acquire) == 0) {
+                    wait.tick() catch {
+                        timed_out = true;
+                        break;
+                    };
+                }
+                held_in_pass = sl.in_pass.load(.acquire);
+                finished_before_complete = !completer_done.load(.acquire);
+                PrefixOps.finishSlot(s, sl, reason);
+            }
+            pub fn releaseState(sl: *Slot) void {
+                PrefixOps.releaseState(sl);
+            }
+            pub fn requestEnded(sl: *Slot) void {
+                PrefixOps.requestEnded(sl);
+            }
+            pub fn syncParked(m: *LoadedModel) void {
+                PrefixOps.syncParked(m);
+            }
+            pub fn publishModelReserved(s: *Scheduler, m: *LoadedModel) void {
+                PrefixOps.publishModelReserved(s, m);
+            }
+            pub fn publishHotCacheResidency(s: *Scheduler) void {
+                PrefixOps.publishHotCacheResidency(s);
+            }
+            pub fn ranOther(s: *Scheduler) void {
+                PrefixOps.ranOther(s);
+            }
+            pub fn prepareCommit(sl: *Slot) !void {
+                return PrefixOps.prepareCommit(sl);
+            }
+            pub fn prepareCommitLabel(sl: *Slot) []const u8 {
+                return PrefixOps.prepareCommitLabel(sl);
+            }
+            pub fn publishLive(s: *Scheduler, sl: *Slot, hc: *prefix_cache_mod.HotPrefixCache, total_tokens: []const u32) void {
+                PrefixOps.publishLive(s, sl, hc, total_tokens);
+            }
+            pub fn commitOwn(
+                hc: *prefix_cache_mod.HotPrefixCache,
+                sl: *Slot,
+                gen_opt: ?*Generator,
+                total_tokens: []const u32,
+                ssm_cps: ?[]trunk.SSMCheckpoint,
+                prompt_len: usize,
+            ) bool {
+                return PrefixOps.commitOwn(hc, sl, gen_opt, total_tokens, ssm_cps, prompt_len);
+            }
+            pub fn mtpHeadCommit(sl: *Slot, t: *trunk.Trunk, own_rows: bool) ?sched.HeadParts {
+                return PrefixOps.mtpHeadCommit(sl, t, own_rows);
+            }
+            pub fn handoffHistory(sl: *Slot, cps: []trunk.SSMCheckpoint) void {
+                PrefixOps.handoffHistory(sl, cps);
+            }
+            pub fn cancelledNeedsCheckpoints(sl: *const Slot) bool {
+                return PrefixOps.cancelledNeedsCheckpoints(sl);
+            }
+            pub fn cancelledEntryLabel(sl: *const Slot) []const u8 {
+                return PrefixOps.cancelledEntryLabel(sl);
+            }
+            pub fn writeThrough(
+                hc: *prefix_cache_mod.HotPrefixCache,
+                sl: *Slot,
+                entry_id: *?u64,
+                tokens: []const u32,
+                media: prefix_cache_mod.MediaStamp,
+                cps: []trunk.SSMCheckpoint,
+                prompt_end: bool,
+                st: mlx.mlx_stream,
+            ) bool {
+                return PrefixOps.writeThrough(hc, sl, entry_id, tokens, media, cps, prompt_end, st);
+            }
+            pub fn finishSpec(sl: *Slot, g: *Generator) void {
+                PrefixOps.finishSpec(sl, g);
+            }
+            pub fn finishSpecAtCleanup(sl: *Slot) void {
+                PrefixOps.finishSpecAtCleanup(sl);
+            }
+            pub fn resetTables(xfm: *Trunk) void {
+                PrefixOps.resetTables(xfm);
+            }
+            pub fn closeRequest(cfg: *const ModelConfig) void {
+                PrefixOps.closeRequest(cfg);
+            }
+        };
+
+        fn noopCommit(_: *Scheduler, _: *Slot) void {}
+    };
+
+    Harness.sch_ptr = &sch;
+    Harness.slot_ptr = &slot;
+    Harness.entered_finish = .init(false);
+    Harness.completer_done = .init(false);
+    Harness.finished_before_complete = false;
+    Harness.timed_out = false;
+    Harness.held_in_pass = 0;
+
+    var joined = false;
+    const th = try std.Thread.spawn(.{}, Harness.completer, .{});
+    defer if (!joined) th.join();
+
+    prefix_ops.cullDecodingWith(&sch, Harness.HookOps, Harness.noopCommit);
+    th.join();
+    joined = true;
+
+    try testing.expect(!Harness.timed_out);
+    try testing.expect(Harness.finished_before_complete);
+    try testing.expectEqual(@as(u32, 1), Harness.held_in_pass);
+    try testing.expectEqual(@as(u32, 0), slot.in_pass.load(.acquire));
+    try testing.expect(slot.isDetached());
+    try testing.expect(slot.finished);
+}
+
+test "prefillInterleaveEnabled and prefillDecodeShare stay race-free across concurrent callers" {
+    const saved = swapPrefillInterleaveForTest(null);
+    defer _ = swapPrefillInterleaveForTest(saved);
+
+    const Runner = struct {
+        var mismatches: std.atomic.Value(u32) = .init(0);
+        fn run(expected: bool) void {
+            for (0..200) |_| {
+                if (prefillInterleaveEnabled() != expected) _ = mismatches.fetchAdd(1, .monotonic);
+                const expected_share: f32 = if (expected) prefill_decode_share else 0;
+                if (prefillDecodeShare() != expected_share) _ = mismatches.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    Runner.mismatches.store(0, .release);
+    const expected = prefillInterleaveEnabled();
+    _ = swapPrefillInterleaveForTest(null);
+
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Runner.run, .{expected});
+    for (&threads) |t| t.join();
+    try testing.expectEqual(@as(u32, 0), Runner.mismatches.load(.acquire));
 }
