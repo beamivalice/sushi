@@ -44,6 +44,7 @@ pub const Probe = struct {
     ced_skip: bool = false,
     route_spec: bool = true,
     lazy_head: bool = false,
+    lm_head_nax: bool = false,
     draft_heads: Heads = .conf,
     draft_short: bool = false,
     keep: usize = 0,
@@ -402,6 +403,8 @@ fn recordOnePass(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usize, 
             },
             .joined => {
                 const n = probe.groups.len;
+                const push = m.pushRowsLmHeadNax(if (probe.lm_head_nax) true else null);
+                defer push.end();
                 const armed = m.arm(.rows);
                 defer armed.end();
                 armed.lazyHead(probe.lazy_head);
@@ -666,6 +669,18 @@ pub fn record(m: *Model, gpa: std.mem.Allocator, reach: usize, chunk_max: usize,
                     .route_spec = m.route_spec,
                 });
                 probes += 1;
+                if (nrows > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and m.dspark_exact and exl3.kernels.gemmNaxOn()) {
+                    try measureProbe(m, p, .{
+                        .phase = .joined,
+                        .rows = nrows,
+                        .groups = groups[0..nrows],
+                        .ns = ns[0..nrows],
+                        .lazy_head = m.lazy_head,
+                        .route_spec = m.route_spec,
+                        .lm_head_nax = true,
+                    });
+                    probes += 1;
+                }
                 if (m.dspark != null and nrows >= 3) {
                     const v_w: u32 = @intCast(@min(@as(usize, m.cfg.dspark.block) + 1, nrows));
                     if (v_w >= 2) {
@@ -1063,6 +1078,10 @@ pub const GroupTicks = struct {
         var ns: [16]usize = @splat(at);
         try sink.run(self.m, self.gpa, self.reach, .{ .phase = .joined, .rows = total, .groups = groups, .ns = ns[0..groups.len], .lazy_head = self.m.lazy_head, .route_spec = self.m.route_spec });
         self.ran += 1;
+        if (total > @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) and self.m.dspark_exact and exl3.kernels.gemmNaxOn()) {
+            try sink.run(self.m, self.gpa, self.reach, .{ .phase = .joined, .rows = total, .groups = groups, .ns = ns[0..groups.len], .lazy_head = self.m.lazy_head, .route_spec = self.m.route_spec, .lm_head_nax = true });
+            self.ran += 1;
+        }
         _ = &ns;
     }
 

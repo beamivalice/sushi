@@ -1724,10 +1724,11 @@ pub const trunk_rows: report.Bench = .{
     .steps = 64,
     .axes = &.{
         .{ .name = "shape", .values = &trunk_shape_names, .numeric = false },
-        .{ .name = "rows", .values = &.{ "1", "2", "3", "5", "8", "256" } },
+        .{ .name = "rows", .values = &.{ "1", "2", "3", "5", "8", "9", "12", "16", "256" } },
     },
     // simd: the SIMD rows arm at every width, the per-shape alternative to exact's NAX that keeps a row's bytes.
-    .arms = &.{ "served", "exact", "gemv", "mxfp8", "affine4", "floor", "simd" },
+    // nax: forces NAX on every shape (including lm_head at rows <= NAX_ROWS_MAX).
+    .arms = &.{ "served", "exact", "gemv", "mxfp8", "affine4", "floor", "simd", "nax" },
     .ref = "served",
     .opts = &.{
         .{ .name = "k", .help = "the trunk's bits a weight (4, the 1.75bpw pack's, by default; 5 the 2.7bpw pack's); the head stays K6" },
@@ -1792,11 +1793,11 @@ fn trunkStep(t: Trunk, s: mlx.mlx_stream, i: usize, x: mlx.mlx_array) anyerror!m
     const dec = kernels.SPEC1_W15;
     const sh = t.sh;
     switch (t.arm) {
-        0, 1, 2, 6 => {
+        0, 1, 2, 6, 7 => {
             const served = t.rows <= @as(usize, @intCast(project_rows.PROJECT_ROWS_MAX));
-            const opts: root.linear.Opts = .{ .rows = .{ .exact = t.arm == 1, .wide = t.arm == 1 } };
+            const opts: root.linear.Opts = .{ .rows = .{ .exact = t.arm == 1 or t.arm == 7, .wide = t.arm == 1 or t.arm == 7 } };
             root.linear.force_arm = if (t.arm == 2 and served) .gemv else if (t.arm == 6 and served) .rows else null;
-            project_rows.nax_force = if (t.arm == 6) false else null;
+            project_rows.nax_force = if (t.arm == 6) false else if (t.arm == 7) true else null;
             defer {
                 root.linear.force_arm = null;
                 project_rows.nax_force = null;
@@ -1945,7 +1946,7 @@ fn runTrunkRows(run: *report.Run) anyerror!void {
             const label = try std.fmt.allocPrint(run.a, "{s} G{d} [{d}x{d}] n{d} rows {d}", .{ sh.name, g, sh.out, sh.in, sh.n, rows });
             try run.interleave(label, TrunkSample{ .s = s, .x0 = x0, .t = t, .steps = run.steps(64) }, sampleTrunk);
             const bytes: f64 = @floatFromInt(trunkBytes(sh));
-            for ([_][]const u8{ "served", "exact", "floor" }) |arm| {
+            for ([_][]const u8{ "served", "exact", "nax", "floor" }) |arm| {
                 if (!run.hasArm(arm)) continue;
                 try run.metric(arm, "MB", "MB", bytes / 1e6);
                 const us = run.lastMedianNs(arm) / 1e3;
