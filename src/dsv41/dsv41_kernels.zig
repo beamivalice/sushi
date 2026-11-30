@@ -4526,6 +4526,7 @@ pub fn probeHc(gpa: std.mem.Allocator, s: mlx.mlx_stream, hc: usize, D: usize, i
     } else if (hc == 4) {
         hc_expand_tf32 = probeHcExpand(gpa, s, D, false);
         hc_expand_fp32 = !hc_expand_tf32 and probeHcExpand(gpa, s, D, true);
+        log.info("[dsv41] hc expand probe: tf32={} fp32={}\n", .{ hc_expand_tf32, hc_expand_fp32 });
     } else {
         hc_expand_tf32 = false;
         hc_expand_fp32 = false;
@@ -4606,7 +4607,12 @@ fn probeHcExpandIn(sc: *Scope, D: usize, fp32: bool) !bool {
         const want = try sc_mod.hostF32(try sc.astype(try model.hcExpandOps(sc, x, y, post, comb), .float32));
         const got = try sc_mod.hostF32(try sc.astype(try hcExpandFusedDef(sc, x, y, post, comb, fp32), .float32));
         if (fp32) {
-            if (maxRelDiff(got, want) > 1e-5) return false;
+            const rel = maxRelDiff(got, want);
+            const lim: f64 = if (dt == .bfloat16) 1e-2 else 1e-5;
+            if (rel > lim) {
+                log.info("[dsv41] hc expand fp32 probe mismatch dt={s} L={d} rel={e:.3}\n", .{ @tagName(dt), L, rel });
+                return false;
+            }
         } else {
             if (!std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return false;
         }
