@@ -459,7 +459,8 @@ pub fn rearmDeclinedTiers(
     rearm_sw.reset();
     if (!armed) return;
     reviseHotCacheBudgets(revise_target);
-    publishHotCacheResidency(revise_target.residency);
+    // `reviseHotCacheBudgets` already publishes residency when a resolver is present.
+    if (revise_target.prefix_cache_mem_resolver == null) publishHotCacheResidency(revise_target.residency);
 }
 
 /// `--gpu-warm-secs` (0 = off): how long after its last prefill or decode the idle inference
@@ -902,6 +903,8 @@ test "control_plane: rearmDeclinedTiers skips held models, rearms idle ones, and
     try testing.expectEqualStrings("idle", Hooks.rearmed_id.?);
     try testing.expectEqualStrings("SSD-cache setting changed", Hooks.rearm_why.?);
     try testing.expectEqual(sched_policy.rearmWaitNs(true), wait_ns);
+    try testing.expectEqual(@as(u64, 1), gen.load(.acquire));
+    try testing.expectEqual(@as(u32, 0), declined.load(.acquire));
 
     var live_unflushed = std.atomic.Value(bool).init(true);
     flushLiveStates(testing.io, reg, &live_unflushed, "idle", Hooks.flushResident, Hooks.syncParked);

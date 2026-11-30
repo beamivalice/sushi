@@ -10317,3 +10317,25 @@ test "two schedulers hold distinct Services and test seams without cross-talk" {
     try testing.expectEqual(@as(?u32, null), sch_a.cancel_after_chunks_for_test);
     try testing.expectEqual(@as(?u32, 2), sch_b.cancel_after_chunks_for_test);
 }
+
+test "coldLoadDisk with bills takes the SSD ask and the checkpoint stride the settings hold now, not the boot snapshot" {
+    const server_state = @import("server_state.zig");
+    const saved = bills.diskAsk();
+    defer server_state.setDiskAsk(saved.bytes, saved.source);
+
+    var sch = Scheduler.initForTest(std.testing.io, std.testing.allocator);
+    sch.services.storage = .{
+        .disk_ask = &bills.diskAsk,
+        .effective_ssm_stride = &bills.effectiveSsmCheckpointStride,
+    };
+
+    server_state.setDiskAsk(0, .model_settings);
+    const off = coldLoadDisk(sch.services.storage, 256, 32, false);
+    try testing.expectEqual(@as(u64, 0), off.bytes);
+    try testing.expectEqual(@as(u32, 0), off.stride);
+
+    server_state.setDiskAsk(40 << 30, .model_settings);
+    const on = coldLoadDisk(sch.services.storage, 256, 32, false);
+    try testing.expectEqual(@as(u64, 40 << 30), on.bytes);
+    try testing.expectEqual(@as(u32, 256), on.stride);
+}

@@ -755,54 +755,56 @@ test "token_sink: plannerOutputClock tracks decode gap between publishes" {
     try testing.expectEqual(@as(f32, 40), gen.mtp_planner_max_gap_ms);
 }
 
+const TestGuardOps = struct {
+    commit_calls: u32 = 0,
+    commit_stopped: bool = false,
+    commit_emitted: []const u32 = &.{},
+    drafter_resumed: ?u32 = null,
+    drafter_stopped: bool = false,
+    mtp_resumed: bool = false,
+    constraint_recovery: Generator.ConstraintRecovery = .refused,
+
+    fn forceConstraintTransition(self: *@This(), gen: *Generator, allocator: std.mem.Allocator) !Generator.ConstraintRecovery {
+        if (self.constraint_recovery == .committed) {
+            const tok = self.constraint_recovery.committed;
+            try gen.generated_ids.append(allocator, tok);
+            gen.completion_tokens += 1;
+            return self.constraint_recovery;
+        }
+        return gen.forceConstraintTransition(allocator);
+    }
+
+    fn commitForcedTokens(self: *@This(), gen: *Generator, allocator: std.mem.Allocator, _: []const u32) !Generator.ForcedCommit {
+        self.commit_calls += 1;
+        for (self.commit_emitted) |t| {
+            try gen.generated_ids.append(allocator, t);
+            gen.completion_tokens += 1;
+        }
+        const copy = try allocator.dupe(u32, self.commit_emitted);
+        return .{ .emitted = copy, .stopped = self.commit_stopped };
+    }
+
+    fn drafterResumeAfterForced(
+        self: *@This(),
+        gen: *Generator,
+        allocator: std.mem.Allocator,
+    ) anyerror!@typeInfo(@TypeOf(gen.drafterResumeAfterForced(allocator))).error_union.payload {
+        if (self.drafter_stopped) return .stopped;
+        if (self.drafter_resumed) |closer| {
+            try gen.generated_ids.append(allocator, closer);
+            gen.completion_tokens += 1;
+            return .{ .resumed = closer };
+        }
+        return .refused;
+    }
+
+    fn mtpResumeAfterForced(self: *@This(), _: *Generator, _: std.mem.Allocator) !bool {
+        return self.mtp_resumed;
+    }
+};
+
 test "token_sink: loop guard recovery vs cut, constraint activation, and think-bound close" {
-    const FakeOps = struct {
-        commit_calls: u32 = 0,
-        commit_stopped: bool = false,
-        commit_emitted: []const u32 = &.{},
-        drafter_resumed: ?u32 = null,
-        drafter_stopped: bool = false,
-        mtp_resumed: bool = false,
-        constraint_recovery: Generator.ConstraintRecovery = .refused,
-
-        fn forceConstraintTransition(self: *@This(), gen: *Generator, allocator: std.mem.Allocator) !Generator.ConstraintRecovery {
-            if (self.constraint_recovery == .committed) {
-                const tok = self.constraint_recovery.committed;
-                try gen.generated_ids.append(allocator, tok);
-                gen.completion_tokens += 1;
-                return self.constraint_recovery;
-            }
-            return gen.forceConstraintTransition(allocator);
-        }
-
-        fn commitForcedTokens(self: *@This(), gen: *Generator, allocator: std.mem.Allocator, _: []const u32) !Generator.ForcedCommit {
-            self.commit_calls += 1;
-            for (self.commit_emitted) |t| {
-                try gen.generated_ids.append(allocator, t);
-                gen.completion_tokens += 1;
-            }
-            const copy = try allocator.dupe(u32, self.commit_emitted);
-            return .{ .emitted = copy, .stopped = self.commit_stopped };
-        }
-
-        fn drafterResumeAfterForced(
-            self: *@This(),
-            gen: *Generator,
-            allocator: std.mem.Allocator,
-        ) anyerror!@typeInfo(@TypeOf(gen.drafterResumeAfterForced(allocator))).error_union.payload {
-            if (self.drafter_stopped) return .stopped;
-            if (self.drafter_resumed) |closer| {
-                try gen.generated_ids.append(allocator, closer);
-                gen.completion_tokens += 1;
-                return .{ .resumed = closer };
-            }
-            return .refused;
-        }
-
-        fn mtpResumeAfterForced(self: *@This(), _: *Generator, _: std.mem.Allocator) !bool {
-            return self.mtp_resumed;
-        }
-    };
+    const FakeOps = TestGuardOps;
 
     // 1. Answer-side loop (not in think) -> loop cut with trim_start and repetition_loop details.
     {
@@ -954,4 +956,71 @@ test "token_sink: loop guard recovery vs cut, constraint activation, and think-b
         try testing.expect(tb.fired);
         try testing.expectEqual(@as(u32, 0), ops.commit_calls);
     }
+}
+
+test "token_sink: closeThoughtOnLoopWith lazily initializes think_bound via ThinkingHooks when null" {
+    const tokenizer_mod = @import("../tokenizer.zig");
+    var reg = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("lazy-tb", "/lazy-tb", 1);
+    var tok = tokenizer_mod.Tokenizer.initEmpty(testing.allocator);
+    defer tok.deinit();
+    entry.tokenizer = &tok;
+    defer entry.tokenizer = null;
+
+    const prompt = [_]u32{ 11, 12 };
+    const Hook = struct {
+        var calls: u32 = 0;
+        var expected_model: ?*model_registry_mod.LoadedModel = null;
+        var expected_tok: ?*const tokenizer_mod.Tokenizer = null;
+        var expected_prompt: []const u32 = &.{};
+
+        fn closeBound(
+            alloc: std.mem.Allocator,
+            model: *model_registry_mod.LoadedModel,
+            t: *const tokenizer_mod.Tokenizer,
+            p: []const u32,
+            enable_thinking: bool,
+        ) ?mtp_plan.ThinkBound {
+            if (model != expected_model.? or t != expected_tok.?) return null;
+            if (!std.mem.eql(u32, p, expected_prompt) or !enable_thinking) return null;
+            calls += 1;
+            const forced = alloc.dupe(u32, &.{ 99, 100 }) catch return null;
+            return .{ .budget = 1000, .opener_id = 10, .closer_id = 100, .forced = forced, .in_think = true };
+        }
+    };
+    Hook.calls = 0;
+    Hook.expected_model = entry;
+    Hook.expected_tok = &tok;
+    Hook.expected_prompt = &prompt;
+
+    var gen = testGen(&.{});
+    defer gen.generated_ids.deinit(testing.allocator);
+    gen.max_tokens = 512;
+    for (0..50) |_| try gen.generated_ids.appendSlice(testing.allocator, &.{ 7, 8, 9 });
+    gen.completion_tokens = @intCast(gen.generated_ids.items.len);
+    try testing.expectEqual(@as(?*mtp_plan.ThinkBound, null), gen.sampling.think_bound);
+
+    var fix = SinkFixture{
+        .allocator = testing.allocator,
+        .max_tokens = 512,
+        .completion_tokens = gen.completion_tokens,
+        .model = entry,
+        .full_prompt = &prompt,
+        .enable_thinking = true,
+    };
+    defer fix.deinit();
+    var target = fix.target();
+    var ops = TestGuardOps{ .commit_emitted = &.{ 99, 100 } };
+    const thinking: services_mod.ThinkingHooks = .{ .loop_close_bound = &Hook.closeBound };
+
+    try testing.expectEqual(GuardOutcome.spent, try runLoopGuardsWith(&target, &gen, false, thinking, &ops));
+    try testing.expectEqual(@as(u32, 1), Hook.calls);
+    try testing.expectEqual(@as(u32, 1), ops.commit_calls);
+    try testing.expect(gen.think_closed_by_loop);
+    try testing.expect(gen.spec_disabled_runtime);
+    try testing.expectEqual(mtp_plan.SpecDisableReason.think_bound, gen.spec_disable_reason);
+    try testing.expectEqualSlices(u32, &.{ 99, 100 }, fix.tokens.items);
+    try testing.expect(!fix.was_pad_only);
+    try testing.expectEqual(@as(?*mtp_plan.ThinkBound, null), gen.sampling.think_bound);
 }
