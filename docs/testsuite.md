@@ -59,8 +59,9 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 - `zig build test-host` builds `src/tests_host.zig`, a root that links no MLX: a file in it that reaches MLX fails the
   link. The build reads that root's imports, and each arch folder's `pub const host_tests` in its `arch_tests.zig`, as the
   host list, and no MLX domain may also select a host file's tests. An arch's other test files are its `pub const
-  tests` ([placement](engine-arch-seam.md#adding-an-architecture)): `src/tests.zig` walks the enabled archs' lists, so
-  a test file is added to its arch's `arch_tests.zig`, never to a root.
+  tests` ([placement](engine-arch-seam.md#adding-an-architecture)): each arch domain has its own root
+  (`src/tests_<domain>.zig`), and `src/tests_host.zig` imports each arch's `host_tests`, so a test file is added to its
+  arch's `arch_tests.zig`, never to a root.
   The host binary is filtered to the tests of those files (`hostFilters` in build.zig); its module is built with
   `build_options.host_tier`, under which a live GPU read (`gpu_mem.zig`) panics and the NAX probe answers false.
   Every `<arch>/<arch>_bill.zig` is a host file too, by its `_bill` stem; `bills.zig` reaches the enabled archs' through the registry.
@@ -72,23 +73,26 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 
   | binary | holds |
   |---|---|
-  | `test-cooler` | the Sushi Cooler contract: a run step per family file (`cooler-load`, `-manifest`, `-pool`, `-prefill-bill`, `-requests`, `-restore`), one per family's fault sweeps (`cooler-load-fault`, `-requests-fault`), two for the cells on held loads (`cooler-held-requests`, `-held-restore`) and one per late cell |
+  | `test-cooler`, `test-cooler-requests` | the Sushi Cooler contract split across two balanced binaries (both selected by `-Dtest-step=test-cooler`): `test-cooler` runs load/manifest/pool/prefill-bill/load-fault/late steps (`cooler-load`, `-manifest`, `-pool`, `-prefill-bill`, `-load-fault-mlx`, `-load-fault-pool`, late cells); `test-cooler-requests` runs request/restore/fault/held steps (`cooler-requests`, `-restore`, `-requests-fault-spec`, `-requests-fault-rows`, `-held-requests`, `-held-restore`, `cooler-late-dsv41-group-dspark`) |
   | `test-deepseek`, `test-qwen`, `test-glm`, `test-mimo`, `test-hy4` | `src/dsv41/`, `src/qwen4/`, `src/glm5/`, `src/mimo2/`, `src/hy4flash/`, less their prefix-cache files |
-  | `test-kernels` | `src/tensor/` and the shared kernels (attention, verify, MoE, FP8, MTP, DFlash, hyper-connections, MLX and Metal glue) |
+  | `test-kernels` | `src/tensor/` and the shared kernels (attention, verify, MoE, FP8, MTP, DFlash, hyper-connections, MLX and Metal glue), split via `SUSHI_TEST_SELECT` into `test-kernels-core`, `test-kernels-affine-f16`, `test-kernels-affine-bf16`, `test-kernels-route` plus late cells |
   | `test-generate` | generation, the scheduler, MTP and DFlash rounds, sampling, the KV and SSM caches, the trunk |
   | `test-load` | `src/arch/`, the model and its loader, registry, discovery, owned weights, expert I/O, Engram tables, the Cooler side, imatrix, KLD, live bills |
   | `test-server` | the HTTP server and its APIs, the CLI, launch and main |
   | `test-prefix-cache` | the prefix cache and its CAS SSD tier |
 
+  Each MLX domain compiles its own root file (`src/tests_<domain>.zig`, `src/tests.zig` for `load`) so Zig's AstGen
+  import scanner visits only that domain's files and editing one domain keeps the other domain binaries cache-warm.
   A domain holds the test files of its folders and the `src/` files it lists (a listed file leaves its folder's
-  domain); a test file that no domain holds, or that two list, fails the configure by name, so a new shared file is
-  placed in a domain in the landing that adds it. A domain's binary runs as one or more run steps, each a process with
-  its own `SUSHI_TEST_SELECT` (the prefix `<path>.` of each of its files), and the configure fails a test that the steps
-  would run other than once.
-  The exl3 tests run as one binary per area of `exl3_test_bins` (build.zig): `test-exl3-experts` (the expert
-  kernels, rate groups, windows, prefill grid), `test-exl3-trunk` (the trellis linears) and `test-exl3-format`
-  (root, device, kernel source, codebook tables, side cache, layout, pack). A file with tests that the table does not
-  list, lists twice or whose filter selects a test of another binary is refused at configure, by name.
+  domain); a test file that no domain holds, that two list, or that its domain root omits fails the configure by name,
+  so a new shared file is placed in a domain and its domain root in the landing that adds it. A domain's binary runs
+  as one or more run steps, each a process with its own `SUSHI_TEST_SELECT` (the prefix `<path>.` of each of its files),
+  and the configure fails a test that the steps would run other than once.
+  The exl3 tests run as one binary per area of `exl3_test_bins` (build.zig): `test-exl3-experts` (split via
+  `SUSHI_TEST_SELECT` into `test-exl3-experts-kernels` for `expert_exl3_kernels` and `test-exl3-experts-groups` for
+  rate groups, `project_rows`, windows, and prefill grid), `test-exl3-trunk` (the trellis linears) and
+  `test-exl3-format` (root, device, kernel source, codebook tables, side cache, layout, pack). A file with tests that
+  the table does not list, lists twice or whose filter selects a test of another binary is refused at configure, by name.
   `test-encoder` builds only when the run's `-Dtest-filter` selects one of its tests (or there is none).
   `test-sushibar` runs `src/sushibar_main.zig`'s tests (AppKit views read back, no MLX) under the same rule.
 - **A binary that runs no test fails.** Zig reports a test binary whose filters select nothing as a pass, so each MLX
@@ -130,10 +134,13 @@ Every test has exactly one of these purposes. A test that fits none is not writt
 - Every test compile and run step declares its peak RSS (`max_rss`: a domain's `compile_gib` and `run_gib` in
   build.zig, `exl3_test_bins` alike), so `zig build test --maxrss <bytes>` runs only the steps that fit at once. A
   compile's is its measured cold MaxRSS; a run's is generous, since RSS does not see Metal. A step that can load the
-  Qwen cut (`test-cooler`, `test-qwen`, `test-exl3-trunk`) declares 16 GiB under `-Dfixture-cut=true`, which a run that
-  sets `QWEN4_TEST_MODEL` passes (`tests/gate.sh` does): without it such a step fails before its first test, naming
-  the flag (`SUSHI_TEST_FIXTURE_CUT`). Without `--maxrss` the budget is the machine's RAM (`hw.memsize`); a box under
-  the largest bound refuses the build by name.
+  Qwen cut (`test-cooler`, `test-cooler-requests`, `test-qwen`, `test-exl3-trunk`, excluding non-cut steps marked
+  `.holds_cut = false` such as `cooler-prefill-bill`) declares `cut_run_gib` (12 GiB) under `-Dfixture-cut=true`, which
+  a run that sets `QWEN4_TEST_MODEL` passes (`tests/gate.sh` does): without it such a step fails before its first test,
+  naming the flag (`SUSHI_TEST_FIXTURE_CUT`). Unfiltered full-suite runs register steps longest-pole-first and gate
+  shorter steps (`weight < 40`) behind `lint_step` so every heavy pole claims its RSS slot at `t = 0` without
+  head-of-line blocking on Zig's LIFO `memory_blocked_steps` stack. Without `--maxrss` the budget is the machine's RAM
+  (`hw.memsize`); a box under the largest bound refuses the build by name.
 - **The Sushi Cooler contract** (`src/cooler_contract_test.zig`, its runner and helpers, and its cells in one file per
   family, `cooler_<family>_test.zig`, each a run step of `test-cooler`; tests `cooler contract:`) runs on the tiny fixtures of
   every arch that declares `cooler_contract`: the side, every weight in an owned region, a request and the model's
@@ -305,8 +312,8 @@ on, and it runs every time, so a new or edited file is always read. A report rea
   `\n` (`"{s}"` alone passes: a line built whole): the logger adds no line end, so the next line starts on that one.
   `arch-test-unlisted` flags a file that declares a test and sits beside an `arch_tests.zig` that does not import
   it: the domains select tests by listed file, so its tests would never run.
-  `test-unrooted` flags any other `src/` file that declares a test and that no test root (`tests.zig`,
-  `tests_host.zig`, `test_rest.zig`, the exl3 and encoder roots) imports: Zig runs only the tests a root reaches.
+  `test-unrooted` flags any other `src/` file that declares a test and that no test root (the per-domain `tests*.zig`
+  roots, `tests_host.zig`, `test_rest.zig`, the exl3, encoder and sushibar roots) imports: Zig runs only the tests a root reaches.
   `template-text-search` flags, outside `src/template/` and tests, a `mem.` search (`indexOf`, `count`, `startsWith`,
   ...) whose arguments name a template's source (`chat_template`, `template`, `tmpl`, `tpl`, `template_source`): a
   word in the text may sit in a comment or a comparison, so the server asks the compiled template's facts
@@ -382,8 +389,9 @@ Timing code still inside a `SUSHI_*_UBENCH` test block moves there.
   `test-mimo`, `test-glm`, `test-deepseek`, `test-hy4`), and a name that is no run step fails. A new test file of an arch is listed in that
   arch's `arch_tests.zig` (`pub const tests`, or `host_tests` for an MLX-free file), never in `src/tests.zig`.
   A source file with tests at its bottom is listed too: the domains select tests by listed file, so an unlisted
-  file's tests never run (lint `arch-test-unlisted`). A shared file with tests is imported from `src/tests.zig`, or
-  `src/tests_host.zig` when MLX-free (lint `test-unrooted`), and an MLX one is listed in its domain (`test_domains`).
+  file's tests never run (lint `arch-test-unlisted`). A shared file with tests is imported from its domain's
+  `src/tests_<domain>.zig` root (`src/tests.zig` for `load`), or `src/tests_host.zig` when MLX-free (lint
+  `test-unrooted`), and an MLX one is listed in its domain (`test_domains`).
 - A shared file (`trunk.zig`, `server.zig`, `generate.zig`, `scheduler.zig`, `prefix_cache.zig`, the EXL3 kernels)
   holds only `shared` tests. Code for one arch lives in that arch's files, and so do its tests.
 - A scenario across several modules, or a table of real captures, is its own `<topic>_test.zig`.
@@ -477,17 +485,22 @@ unexplained drop means tests were not built, and blocks the push.
 makes a clean worktree of the commit (no untracked file can mask a missing one) and runs, under `taskpolicy -a`,
 `zig build lint`, `zig build ubench` and `zig build test -Doptimize=ReleaseFast --summary all` with the tiny-fixture
 envs of `tests/lib/fixture_envs.sh`, `-Dtest-log`, `--maxrss` of the test budget and, when the envs name the Qwen cut,
-`-Dfixture-cut=true`, with `tests/hermetic_guards.sh` running beside the test step. The budget is 72 GiB on a box of
-96 GiB or more (M5 Max: at most four 16 GiB cut steps at once), 20 GiB and `-j8` on 32 GiB or more (M1 Max); a
-smaller box refuses until `--test-budget-gib` names one. Each test's log line shows as it lands; at the end
+`-Dfixture-cut=true`, with `tests/hermetic_guards.sh` running beside the test step. The budget is 192 GiB on a box of
+256 GiB or more (M5 Ultra), 144 GiB on 192 GiB or more, 72 GiB on 96 GiB or more (M5 Max), 20 GiB and `-j8` on 32 GiB
+or more (M1 Max); a smaller box refuses until `--test-budget-gib` names one. Each test's log line shows as it lands; at the end
 `tests/lib/test_log.py` prints the per-step table (tests, pass, skip, fail, wall), the 10 slowest tests and, last,
 every failed test with the error block the build runner printed for it.
 `--continue <prior-ref>` reruns only what changed: every run step is keyed (`tests/lib/test_keys.py`) by its test
-binary's code and data (not its UUID, signature or symbol tables, which every build changes), its env, the box,
-`lib/mlx`, the tracked files that are not Zig or docs, the SUSHI_/MLX_/fixture env and every fixture folder's
-contents; a step whose key is the prior gate's and whose run there ended whole is left out (`-Dtest-skip-step`) and
-its prior lines go into the log, and the record names the reuse (`reused.from`, `reused.steps`). Lint, ubench and the
-guards always run; in doubt, a step reruns. With the domains, an edit to one domain's tests reruns that domain. The
+binary's code and data (not its UUID, signature or symbol tables, which every build changes), its env, `sushi.metallib`
+and `src/tensor/metallib/*.h` when the step uses metallib, the box, `lib/mlx`, tracked runtime test fixtures
+(`src/**/fixtures/**`, `src/encoder/calib/**`, `tests/fixtures/**`), the SUSHI_/MLX_/fixture env and every fixture
+folder's contents; a step whose key is the prior gate's and whose run there ended whole is left out (`-Dtest-skip-step`)
+and its prior lines go into the log, and the record names the reuse (`reused.from`, `reused.steps`). Build version
+metadata lives in its own `version_options` module (imported only by `src/version.zig` and wired only into `sushi`,
+`test-host`, and `test-server`), so bumping `.version` in `build.zig.zon` keeps all other test binaries cache-warm and
+reusable under `--continue`. Lint, ubench and the
+guards always run; in doubt, a step reruns. With per-domain roots, an edit to one domain's tests recompiles and reruns
+only that domain. The
 worktree is `~/.sushi/runs/gate/worktree` for every gate, since a binary holds its sources' paths: one a running gate
 holds (`worktree.pid`) refuses the gate, one a stopped gate left is removed with a line saying so.
 Its zig builds share a persistent local cache, `~/.sushi/runs/gate/zig-cache` (`--cache-dir`), so a fresh worktree is
