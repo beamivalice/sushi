@@ -1480,6 +1480,7 @@ fn warmLayerLinearDims(cfg: *const trunk_mod.ModelConfig, lw: *const @import("..
             try warmLinear(cfg, &la.z, hidden);
             try warmLinear(cfg, &la.a, hidden);
             try warmLinear(cfg, &la.b, hidden);
+            try warmLinear(cfg, &la.ab, hidden);
             try warmLinear(cfg, &la.out, out_in);
         },
     }

@@ -103,6 +103,7 @@ pub const SSMCacheEntry = struct {
     spec_ple_fixed: ?mlx.mlx_array = null,
     spec_a_fixed: ?mlx.mlx_array = null,
     spec_b_fixed: ?mlx.mlx_array = null,
+    spec_ab_fixed: ?mlx.mlx_array = null,
     qsa_key_alt: mlx_pages.InPlace = .none,
     qsa_pooled_alt: mlx_pages.InPlace = .none,
 };
@@ -575,6 +576,7 @@ pub fn ssmZeroFixed(entry: *SSMCacheEntry) void {
     entry.spec_ple_fixed = null;
     entry.spec_a_fixed = null;
     entry.spec_b_fixed = null;
+    entry.spec_ab_fixed = null;
     entry.qsa_key_alt = .none;
     entry.qsa_pooled_alt = .none;
 }
@@ -589,7 +591,7 @@ pub fn ssmFreeFixed(entry: *SSMCacheEntry) void {
             }
         }
     }
-    inline for (.{ &entry.spec_state_fixed, &entry.spec_conv_fixed, &entry.spec_ple_fixed, &entry.spec_a_fixed, &entry.spec_b_fixed }) |slot| {
+    inline for (.{ &entry.spec_state_fixed, &entry.spec_conv_fixed, &entry.spec_ple_fixed, &entry.spec_a_fixed, &entry.spec_b_fixed, &entry.spec_ab_fixed }) |slot| {
         if (slot.*) |arr| {
             _ = mlx.mlx_array_free(arr);
             slot.* = null;

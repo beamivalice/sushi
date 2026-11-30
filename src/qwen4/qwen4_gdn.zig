@@ -2797,17 +2797,26 @@ pub fn gatedDeltaNetProjected(
     defer _ = mlx.mlx_array_free(z_proj);
     defer _ = mlx.mlx_array_free(a_proj);
     defer _ = mlx.mlx_array_free(b_proj);
+    var ab_packed = false;
     if (projected) |values| {
         qkv = values.qkv;
         z_proj = values.z;
         a_proj = values.a;
         b_proj = values.b;
+        ab_packed = la.ab != .absent and mlx.getShape(a_proj)[2] == 2 * num_v_heads;
     } else {
         const proj = try gdnProjGpu(self, x, la);
         qkv = proj.qkv;
         z_proj = proj.z;
-        a_proj = try self.qmatmul(x, &la.a);
-        b_proj = try self.qmatmul(x, &la.b);
+        if (la.ab != .absent) {
+            a_proj = try self.qmatmul(x, &la.ab);
+            b_proj = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&b_proj, a_proj));
+            ab_packed = true;
+        } else {
+            a_proj = try self.qmatmul(x, &la.a);
+            b_proj = try self.qmatmul(x, &la.b);
+        }
     }
     // Scale scalars + the parameter-free rms_norm ones-weight (mlx-c
     // requires a non-empty weight) are cached on the Trunk — they
@@ -2936,7 +2945,16 @@ pub fn gatedDeltaNetProjected(
                 if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
                 ssm.spec_state_seq = .{ .ctx = null };
                 ssm.spec_replay.deinit();
-                if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
+                if (ab_packed and ssm.spec_ab_fixed != null) {
+                    const ab_view = try ssm_cache.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                    defer _ = mlx.mlx_array_free(ab_view);
+                    var fixed_inputs = inputs;
+                    fixed_inputs.a = ab_view;
+                    fixed_inputs.b = ab_view;
+                    const pre_state = ssm.ssm_state;
+                    ssm.ssm_state = .{ .ctx = null };
+                    try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
+                } else if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
                     const a_view = try ssm_cache.storeFixed(&ssm.spec_a_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                     defer _ = mlx.mlx_array_free(a_view);
                     const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
@@ -3004,7 +3022,16 @@ pub fn gatedDeltaNetProjected(
             if (ssm.spec_state_seq.ctx != null) _ = mlx.mlx_array_free(ssm.spec_state_seq);
             ssm.spec_state_seq = .{ .ctx = null };
             ssm.spec_replay.deinit();
-            if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
+            if (ab_packed and ssm.spec_ab_fixed != null) {
+                const ab_view = try ssm_cache.storeFixed(&ssm.spec_ab_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
+                defer _ = mlx.mlx_array_free(ab_view);
+                var fixed_inputs = inputs;
+                fixed_inputs.a = ab_view;
+                fixed_inputs.b = ab_view;
+                const pre_state = ssm.ssm_state;
+                ssm.ssm_state = .{ .ctx = null };
+                try ssm.spec_replay.hold(pre_state, geo, fixed_inputs);
+            } else if (ssm.spec_a_fixed != null and ssm.spec_b_fixed != null) {
                 const a_view = try ssm_cache.storeFixed(&ssm.spec_a_fixed, inputs.a, @intCast(mlx.mlx_array_size(inputs.a)), self.s);
                 defer _ = mlx.mlx_array_free(a_view);
                 const b_view = try ssm_cache.storeFixed(&ssm.spec_b_fixed, inputs.b, @intCast(mlx.mlx_array_size(inputs.b)), self.s);
@@ -3078,11 +3105,11 @@ pub fn gatedDeltaNetProjected(
             .qkv_off = 0,
             .qkv_stride = conv_dim,
             .b = b_proj,
-            .b_off = 0,
-            .b_stride = num_v_heads,
+            .b_off = if (ab_packed) num_v_heads else 0,
+            .b_stride = if (ab_packed) 2 * num_v_heads else num_v_heads,
             .a = a_proj,
             .a_off = 0,
-            .a_stride = num_v_heads,
+            .a_stride = if (ab_packed) 2 * num_v_heads else num_v_heads,
             .A_log = la.A_log,
             .dt_bias = la.dt_bias,
             .conv_state = incoming_conv,
@@ -3118,7 +3145,24 @@ pub fn gatedDeltaNetProjected(
                 ssm.spec_conv_input = conv_input;
             }
         }
-        if (diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK")) gdnCheckFused(self, la, qkv, incoming_conv, b_proj, a_proj, &pre, layer_idx, num_k_heads, num_v_heads, dk, dv, batch, seq_len) catch |e| log.warn("[gdn-check] failed: {s}\n", .{@errorName(e)});
+        if (diagEnvOnCached(&gdn_check_env, "QWEN4_GDN_CHECK")) {
+            var ck_a: mlx.mlx_array = .{};
+            var ck_b: mlx.mlx_array = .{};
+            defer if (ck_a.ctx != null) {
+                _ = mlx.mlx_array_free(ck_a);
+            };
+            defer if (ck_b.ctx != null) {
+                _ = mlx.mlx_array_free(ck_b);
+            };
+            if (ab_packed) {
+                const strides3 = [_]c_int{ 1, 1, 1 };
+                ck_a = mlx.mlx_array_new();
+                ck_b = mlx.mlx_array_new();
+                mlx.check(mlx.mlx_slice(&ck_a, a_proj, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, num_v_heads }, 3, &strides3, 3, self.s)) catch {};
+                mlx.check(mlx.mlx_slice(&ck_b, b_proj, &[_]c_int{ 0, 0, num_v_heads }, 3, &[_]c_int{ batch, seq_len, 2 * num_v_heads }, 3, &strides3, 3, self.s)) catch {};
+            }
+            gdnCheckFused(self, la, qkv, incoming_conv, if (ck_b.ctx != null) ck_b else b_proj, if (ck_a.ctx != null) ck_a else a_proj, &pre, layer_idx, num_k_heads, num_v_heads, dk, dv, batch, seq_len) catch |e| log.warn("[gdn-check] failed: {s}\n", .{@errorName(e)});
+        }
         if (ssm.conv_state.ctx != null) _ = mlx.mlx_array_free(ssm.conv_state);
         ssm.conv_state = .{ .ctx = null };
         if (ssm.conv_fixed[0] != null) {
@@ -3218,13 +3262,32 @@ pub fn gatedDeltaNetProjected(
     // [B, S, Hv]. KDA: one value per KEY CHANNEL — [B, S, Hv*Dk], which the
     // `_vec` kernel variant indexes.
     const vector_gate = cfg.kda_vector_gate;
-    const g = g_fused orelse try computeGdnGate(self, la.A_log, a_proj, la.dt_bias);
+    var a_unpacked: mlx.mlx_array = .{};
+    defer if (a_unpacked.ctx != null) {
+        _ = mlx.mlx_array_free(a_unpacked);
+    };
+    var b_unpacked: mlx.mlx_array = .{};
+    defer if (b_unpacked.ctx != null) {
+        _ = mlx.mlx_array_free(b_unpacked);
+    };
+    if (ab_packed and (g_fused == null or beta_fused == null)) {
+        const strides3 = [_]c_int{ 1, 1, 1 };
+        if (g_fused == null) {
+            a_unpacked = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&a_unpacked, a_proj, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ batch, seq_len, num_v_heads }, 3, &strides3, 3, self.s));
+        }
+        if (beta_fused == null) {
+            b_unpacked = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&b_unpacked, b_proj, &[_]c_int{ 0, 0, num_v_heads }, 3, &[_]c_int{ batch, seq_len, 2 * num_v_heads }, 3, &strides3, 3, self.s));
+        }
+    }
+    const g = g_fused orelse try computeGdnGate(self, la.A_log, if (a_unpacked.ctx != null) a_unpacked else a_proj, la.dt_bias);
     defer _ = mlx.mlx_array_free(g);
 
     // beta = sigmoid(b)
     const beta = beta_fused orelse blk: {
         var bt = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_sigmoid(&bt, b_proj, self.s)); // [B, S, Hv]
+        try mlx.check(mlx.mlx_sigmoid(&bt, if (b_unpacked.ctx != null) b_unpacked else b_proj, self.s)); // [B, S, Hv]
         break :blk bt;
     };
     defer _ = mlx.mlx_array_free(beta);

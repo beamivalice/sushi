@@ -1605,6 +1605,45 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
             try maybeTransposeForBf16(&la.a_w, la.a_s, &owned_bf16, allocator, s);
             try maybeTransposeForBf16(&la.b_w, la.b_s, &owned_bf16, allocator, s);
             try maybeTransposeForBf16(&la.out_w, la.out_s, &owned_bf16, allocator, s);
+            // Stack `in_proj_a` + `in_proj_b` along the output axis when they share format and shape
+            // (`[2*Hv, packed_K]` quantized or `[hidden, 2*Hv]` pre-transposed dense), cutting two tiny
+            // projections per GDN layer into one.
+            if (!config.kda_vector_gate and !@import("trunk_stq.zig").isStq(la.a_w) and !@import("trunk_stq.zig").isStq(la.b_w)) {
+                const aw_sh = mlx.getShape(la.a_w);
+                const bw_sh = mlx.getShape(la.b_w);
+                const same_w = aw_sh.len == 2 and bw_sh.len == 2 and
+                    aw_sh[0] == bw_sh[0] and aw_sh[1] == bw_sh[1] and
+                    mlx.mlx_array_dtype(la.a_w) == mlx.mlx_array_dtype(la.b_w);
+                const both_dense = la.a_s.ctx == null and la.b_s.ctx == null and la.a_b.ctx == null and la.b_b.ctx == null;
+                const both_quant = la.a_s.ctx != null and la.b_s.ctx != null and
+                    (la.a_b.ctx != null) == (la.b_b.ctx != null) and
+                    std.mem.eql(c_int, mlx.getShape(la.a_s), mlx.getShape(la.b_s)) and
+                    mlx.mlx_array_dtype(la.a_s) == mlx.mlx_array_dtype(la.b_s) and
+                    (la.a_b.ctx == null or (std.mem.eql(c_int, mlx.getShape(la.a_b), mlx.getShape(la.b_b)) and
+                        mlx.mlx_array_dtype(la.a_b) == mlx.mlx_array_dtype(la.b_b)));
+                if (same_w and (both_dense or both_quant)) {
+                    const concatOwned = struct {
+                        fn run(a: mlx.mlx_array, b: mlx.mlx_array, ax: c_int, owned: *std.ArrayList(mlx.mlx_array), alloc: std.mem.Allocator, st: mlx.mlx_stream) !mlx.mlx_array {
+                            var cat = mlx.mlx_array_new();
+                            errdefer _ = mlx.mlx_array_free(cat);
+                            const pair = [_]mlx.mlx_array{ a, b };
+                            const vec = mlx.mlx_vector_array_new_data(&pair, 2);
+                            defer _ = mlx.mlx_vector_array_free(vec);
+                            try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, ax, st));
+                            try owned.append(alloc, cat);
+                            return cat;
+                        }
+                    }.run;
+                    const axis: c_int = if (both_dense) 1 else 0;
+                    la.ab_w = try concatOwned(la.a_w, la.b_w, axis, &owned_bf16, allocator, s);
+                    if (both_quant) {
+                        la.ab_s = try concatOwned(la.a_s, la.b_s, 0, &owned_bf16, allocator, s);
+                        if (la.a_b.ctx != null) {
+                            la.ab_b = try concatOwned(la.a_b, la.b_b, 0, &owned_bf16, allocator, s);
+                        }
+                    }
+                }
+            }
         } else if (qkv_split_rows) {
             // MiMo V2 supports both converter-split projections and the HF
             // native fused QKV tensor. The latter is split by explicit row
