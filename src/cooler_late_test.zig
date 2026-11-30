@@ -261,6 +261,41 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
         if (first_late == null and mlx.engine.latePipelines() != late) first_late = "the interleave chunk";
     }
 
+    // 2c. Follow-up prefill past 8192 tokens (past QSA_GATHER_MIN_KV_DEFAULT and sliding-window/indexer thresholds),
+    // ending in an unaligned chunk (`805` rows when planned reach holds it, else `69`) so multi-span tails and
+    // context-depth-keyed attention kernels are exercised after the served warm.
+    {
+        const chunk: usize = if (cooler.config.static_prefill_chunk != 0) cooler.config.static_prefill_chunk else 4096;
+        const plan_reach: usize = @max(@as(usize, @import("bills.zig").planReach(&cooler.config)), 2 * chunk + 128);
+        const follow_len: usize = if (plan_reach >= 8192 + 805 + 16)
+            8192 + 805 + 1
+        else if (plan_reach >= 8192 + 69 + 16)
+            8192 + 69 + 1
+        else if (plan_reach >= chunk + 805 + 16)
+            chunk + 805 + 1
+        else
+            0;
+        if (follow_len > 0) {
+            const prompt = try a.alloc(u32, follow_len);
+            defer a.free(prompt);
+            const vocab = @max(cooler.config.vocab_size, 1);
+            for (prompt, 0..) |*t, i| t.* = (ids[i % ids.len] +% @as(u32, @intCast((i / ids.len) % 61))) % vocab;
+            const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+            defer turn.end();
+            defer arch_sched.endRequest(&cooler.config);
+            var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
+            defer tok.deinit();
+            try cooler.xfm.resetCache();
+            var job = try G.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
+            defer job.deinit();
+            while (try job.step(chunk) == .more) {}
+            var gen = try job.finish();
+            defer gen.deinit(a);
+            while (try gen.next(a)) |_| {}
+            if (first_late == null and mlx.engine.latePipelines() != late) first_late = "a follow-up prefill past 8192 tokens";
+        }
+    }
+
     // 3. Served request that restores live state behind its reply.
     {
         var long: [1300]u32 = undefined;
@@ -295,7 +330,49 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 
+/// A dense-KV (`--kv-quant off`) Cooler load followed by a follow-up prefill past `QSA_GATHER_MIN_KV_DEFAULT = 8192`:
+/// with NAX gather off (non-NAX hardware or non-release `block_topk`), the gather path only engages past 8192 keys, so
+/// served warm must pre-compile `gatherQsa256` before the seal.
+fn checkLateDenseFollowUp(comptime C: type, dir: []const u8, ids: []const u32) !void {
+    const a = testing.allocator;
+    const G = @import("generate.zig").Generator;
+    const qsa_gather = @import("qwen4/qwen4_qsa_gather.zig");
+    const prev_nax = qsa_gather.qsa_nax_override;
+    qsa_gather.qsa_nax_override = false;
+    defer qsa_gather.qsa_nax_override = prev_nax;
+    var cooler: Load = undefined;
+    try cooler.prepare(C, dir, true);
+    cooler.config.overrides.kv_quant = @import("kv_quant.zig").KVQuantConfig.dense;
+    const verify_cap: ?usize = if (@hasDecl(C, "specTokens")) G.mtpVerifyDraftsMax(&cooler.config) else null;
+    try cooler.loadServedWith(dir, verify_cap);
+    defer _ = cooler.close();
+
+    const late = mlx.engine.latePipelines();
+    mlx.engine.late_names.clear();
+    const chunk: usize = if (cooler.config.static_prefill_chunk != 0) cooler.config.static_prefill_chunk else 4096;
+    const follow_len: usize = 8192 + 69 + 1;
+    const prompt = try a.alloc(u32, follow_len);
+    defer a.free(prompt);
+    const vocab = @max(cooler.config.vocab_size, 1);
+    for (prompt, 0..) |*t, i| t.* = (ids[i % ids.len] +% @as(u32, @intCast((i / ids.len) % 61))) % vocab;
+    const turn = arch_handle.turnFor(cooler.h, &cooler.config);
+    defer turn.end();
+    defer arch_sched.endRequest(&cooler.config);
+    var tok = @import("tokenizer.zig").Tokenizer.initEmpty(a);
+    defer tok.deinit();
+    try cooler.xfm.resetCache();
+    var job = try G.PrefillJob.init(io, a, cooler.xfm, &tok, prompt, 4, .{ .temperature = 0 }, &.{}, .{ .pinned_prefill_chunk = chunk });
+    defer job.deinit();
+    while (try job.step(chunk) == .more) {}
+    var gen = try job.finish();
+    defer gen.deinit(a);
+    while (try gen.next(a)) |_| {}
+    errdefer std.debug.print("cooler contract (kv_quant=off): follow-up prefill past 8192 tokens compiled:\n{f}", .{mlx.engine.late_names.snapshot()});
+    try testing.expectEqual(late, mlx.engine.latePipelines());
+}
+
 test "cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies" {
+    try contract.servedOn("qwen4", &.{"QWEN4_STQ_TINY"}, checkLateDenseFollowUp);
     try contract.servedOn("qwen4", &.{ "QWEN4_STQ_TINY", "QWEN4_BF16_TINY" }, checkLateFixture);
 }
 

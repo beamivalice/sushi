@@ -3563,12 +3563,16 @@ pub const Model = struct {
                 }
             }
         }
-        // The prepared gated write's pipeline, made at load as a chunk's spans take it.
+        // Multi-span gated attention writes (prepared STQ and unprepared dense/BF16 tails) and short-tail ring/sparse
+        // attention pipelines, made at load as follow-up chunks with unaligned remainders take them.
         if (mlx.engine.isStream(self.s)) {
             const hy4_absorb = @import("hy4_absorb.zig");
-            const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, dtype: mlx.mlx_dtype, gate_dt: mlx.mlx_dtype };
+            const GatedKey = struct { h: c_int, nope: c_int, v: c_int, latent: c_int, o_in_dt: mlx.mlx_dtype, gate_dt: mlx.mlx_dtype, suh_dt: ?mlx.mlx_dtype };
+            const RingKey = struct { h: c_int, latent: c_int, rope: c_int, n: c_int, sparse: bool };
             var seen_gated: [16]GatedKey = undefined;
             var seen_gated_n: usize = 0;
+            var seen_ring: [16]RingKey = undefined;
+            var seen_ring_n: usize = 0;
             var warmed_v: [2]bool = .{ false, false };
             for (self.layers[0..self.config.layers]) |*layer| {
                 const kind: usize = @intFromBool(layer.indexer != null);
@@ -3586,47 +3590,114 @@ pub const Model = struct {
                         try mlx.check(mlx.mlx_array_eval(out));
                     }
                 }
-                const bank = layer.attn.o.stq orelse continue;
                 const h = layer.geometry.heads;
                 const v = layer.geometry.v;
-                if (@rem(h * v, 128) != 0) continue;
+                const o_in_dt = fwd.linearInputDtype(layer.attn.o);
                 const gate_dt: mlx.mlx_dtype = if (layer.attn.gate.stq == null and mlx.mlx_array_dtype(layer.attn.gate.w) == .float32) .float32 else .bfloat16;
-                const gkey: GatedKey = .{ .h = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent, .dtype = mlx.mlx_array_dtype(bank.suh), .gate_dt = gate_dt };
+                const suh_dt: ?mlx.mlx_dtype = if (layer.attn.o.stq) |bank| mlx.mlx_array_dtype(bank.suh) else null;
+                const gkey: GatedKey = .{ .h = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent, .o_in_dt = o_in_dt, .gate_dt = gate_dt, .suh_dt = suh_dt };
                 var gdup = false;
                 for (seen_gated[0..seen_gated_n]) |sg| if (std.meta.eql(sg, gkey)) {
                     gdup = true;
                     break;
                 };
-                if (gdup) continue;
-                if (seen_gated_n < seen_gated.len) {
-                    seen_gated[seen_gated_n] = gkey;
-                    seen_gated_n += 1;
+                if (!gdup) {
+                    if (seen_gated_n < seen_gated.len) {
+                        seen_gated[seen_gated_n] = gkey;
+                        seen_gated_n += 1;
+                    }
+                    const ag: hy4_absorb.Geometry = .{ .heads = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent };
+                    // Short-tail gated write into `rows_block` (unprepared, when `rem_o` is not a GEMM width or W_o is dense).
+                    {
+                        var o: Ops = .{ .s = self.s };
+                        defer o.deinit();
+                        const u = try o.zeros(&.{ h, 1, v }, .float32);
+                        const g = try o.zeros(&.{ 1, h * v }, gate_dt);
+                        const dst = try o.slot();
+                        try mlx.check(mlx.engine.freshArray(dst, &.{ 1, h * v }, o_in_dt));
+                        if (hy4_chain.gatedIntoApplies(self.s, u, g, dst.*)) {
+                            try hy4_chain.gatedInto(self.s, u, g, dst.*, 0);
+                            try mlx.check(mlx.mlx_array_eval(dst.*));
+                        }
+                        if (layer.attn.o.stq) |bank| if (@rem(h * v, 128) == 0) {
+                            const dst_p = try o.slot();
+                            try mlx.check(mlx.engine.freshArray(dst_p, &.{ 1, h * v }, .float16));
+                            if (hy4_chain.gatedPreparedIntoApplies(self.s, u, g, bank.suh, dst_p.*)) {
+                                try hy4_chain.gatedPreparedInto(self.s, u, g, bank.suh, dst_p.*, 0);
+                                try mlx.check(mlx.mlx_array_eval(dst_p.*));
+                            }
+                        };
+                    }
+                    // Wide-span gated write (unprepared `.bfloat16`/`.float32` into `rows_block`, standalone `.float32`, and prepared STQ `.float16`).
+                    {
+                        const wrows: c_int = hy4_absorb.max_rows + 1;
+                        var ow: Ops = .{ .s = self.s };
+                        defer ow.deinit();
+                        const uw = try ow.zeros(&.{ h, wrows, ag.latent }, .float32);
+                        const gw = try ow.zeros(&.{ wrows, h * v }, gate_dt);
+                        const dstw = try ow.slot();
+                        try mlx.check(mlx.engine.freshArray(dstw, &.{ wrows, h * v }, o_in_dt));
+                        if (hy4_absorb.wideSgGatedApplies(self.s, uw, layer.attn.kv_b, ag, gw, dstw.*)) {
+                            try hy4_absorb.valueOutWideSgGatedInto(self.s, uw, layer.attn.kv_b, ag, gw, dstw.*, 0);
+                            try mlx.check(mlx.mlx_array_eval(dstw.*));
+                        }
+                        if (hy4_absorb.wideSgGatedApplies(self.s, uw, layer.attn.kv_b, ag, gw, null)) {
+                            const out = try ow.own(try hy4_absorb.valueOutWideSgGated(self.s, uw, layer.attn.kv_b, ag, gw));
+                            try mlx.check(mlx.mlx_array_eval(out));
+                        }
+                        if (layer.attn.o.stq) |bank| if (@rem(h * v, 128) == 0) {
+                            const dst_pw = try ow.slot();
+                            try mlx.check(mlx.engine.freshArray(dst_pw, &.{ wrows, h * v }, .float16));
+                            if (hy4_absorb.wideSgPreparedIntoApplies(self.s, uw, layer.attn.kv_b, ag, gw, bank.suh, dst_pw.*)) {
+                                try hy4_absorb.valueOutWideSgPreparedInto(self.s, uw, layer.attn.kv_b, ag, gw, bank.suh, dst_pw.*, 0);
+                                try mlx.check(mlx.mlx_array_eval(dst_pw.*));
+                            }
+                        };
+                    }
                 }
-                var o: Ops = .{ .s = self.s };
-                defer o.deinit();
-                const u = try o.slot();
-                try mlx.check(mlx.mlx_zeros(u, &[_]c_int{ h, 1, v }, 3, .float32, self.s));
-                const g = try o.slot();
-                try mlx.check(mlx.mlx_zeros(g, &[_]c_int{ 1, h * v }, 2, gate_dt, self.s));
-                const dst = try o.slot();
-                try mlx.check(mlx.engine.freshArray(dst, &.{ 1, h * v }, .float16));
-                if (hy4_chain.gatedPreparedIntoApplies(self.s, u.*, g.*, bank.suh, dst.*)) {
-                    try hy4_chain.gatedPreparedInto(self.s, u.*, g.*, bank.suh, dst.*, 0);
-                    try mlx.check(mlx.mlx_array_eval(dst.*));
-                }
-                const wrows: c_int = hy4_absorb.max_rows + 1;
-                const ag: hy4_absorb.Geometry = .{ .heads = h, .nope = layer.geometry.nope, .v = v, .latent = layer.geometry.latent };
-                var ow: Ops = .{ .s = self.s };
-                defer ow.deinit();
-                const uw = try ow.slot();
-                try mlx.check(mlx.mlx_zeros(uw, &[_]c_int{ h, wrows, ag.latent }, 3, .float32, self.s));
-                const gw = try ow.slot();
-                try mlx.check(mlx.mlx_zeros(gw, &[_]c_int{ wrows, h * v }, 2, gate_dt, self.s));
-                const dstw = try ow.slot();
-                try mlx.check(mlx.engine.freshArray(dstw, &.{ wrows, h * v }, .float16));
-                if (hy4_absorb.wideSgPreparedIntoApplies(self.s, uw.*, layer.attn.kv_b, ag, gw.*, bank.suh, dstw.*)) {
-                    try hy4_absorb.valueOutWideSgPreparedInto(self.s, uw.*, layer.attn.kv_b, ag, gw.*, bank.suh, dstw.*, 0);
-                    try mlx.check(mlx.mlx_array_eval(dstw.*));
+                // Multi-span short tail (`2 <= rows <= verify_rows_max` when `direct_layer = false`):
+                // sliding layers take `attendGatedRing` -> `causalLatent` (`ringKeysAs(.bfloat16)` + `steel*Groups`);
+                // sparse layers past `thr` take `attendRowsGated` -> `rowsLatent` (`steel*Groups` / `steel*`).
+                const is_sparse = layer.indexer != null;
+                const r_n: c_int = if (is_sparse) blk: {
+                    const ig = self.indexerGeometry();
+                    break :blk ig.group_topk * ig.ratio;
+                } else @intCast(self.config.window);
+                if (r_n > 0) {
+                    const rkey: RingKey = .{ .h = h, .latent = layer.geometry.latent, .rope = layer.geometry.rope, .n = r_n, .sparse = is_sparse };
+                    var rdup = false;
+                    for (seen_ring[0..seen_ring_n]) |sr| if (std.meta.eql(sr, rkey)) {
+                        rdup = true;
+                        break;
+                    };
+                    if (!rdup) {
+                        if (seen_ring_n < seen_ring.len) {
+                            seen_ring[seen_ring_n] = rkey;
+                            seen_ring_n += 1;
+                        }
+                        if (!is_sparse) {
+                            var o: Ops = .{ .s = self.s };
+                            defer o.deinit();
+                            const t_tail: c_int = 2;
+                            const ql = try o.zeros(&.{ h, t_tail, layer.geometry.latent }, .float32);
+                            const qp = try o.zeros(&.{ h, t_tail, layer.geometry.rope }, .float32);
+                            const c_win = try o.zeros(&.{ r_n + t_tail - 1, layer.geometry.latent }, .float32);
+                            const pe_win = try o.zeros(&.{ r_n + t_tail - 1, layer.geometry.rope }, .bfloat16);
+                            const u = try fwd.causalLatent(&o, ql, qp, c_win, pe_win, layer.attn, layer.geometry, .{ .causal = .{ .p0 = r_n - 1, .window = r_n, .ring_p0 = r_n } });
+                            try mlx.check(mlx.mlx_array_eval(u));
+                        } else if (hy4_chain.steelScoresGroupsFits(h, r_n, layer.geometry.latent, layer.geometry.rope) and hy4_chain.steelValuesGroupsFits(h, r_n, layer.geometry.latent)) {
+                            var o: Ops = .{ .s = self.s };
+                            defer o.deinit();
+                            const t_tail: c_int = 2;
+                            const ql = try o.zeros(&.{ h, t_tail, layer.geometry.latent }, .float32);
+                            const qp = try o.zeros(&.{ h, t_tail, layer.geometry.rope }, .float32);
+                            const c_g = try o.zeros(&.{ t_tail * r_n, layer.geometry.latent }, .float32);
+                            const pe_g = try o.zeros(&.{ t_tail * r_n, layer.geometry.rope }, .bfloat16);
+                            const keep = try o.zeros(&.{ t_tail, r_n }, .bool_);
+                            const u = try fwd.rowsLatent(&o, ql, qp, c_g, pe_g, keep, layer.attn, layer.geometry);
+                            try mlx.check(mlx.mlx_array_eval(u));
+                        }
+                    }
                 }
             }
         }

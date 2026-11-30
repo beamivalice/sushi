@@ -4046,7 +4046,7 @@ test "server: /props keeps its whole memory object with no model, before a load 
             var parsed = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
             defer parsed.deinit();
             const mem = parsed.value.object.get("memory") orelse return error.NoMemory;
-            for ([_][]const u8{ "active_bytes", "cache_bytes", "kv_cache_bytes", "owned_bytes", "max_safe_context" }) |key| {
+            for ([_][]const u8{ "active_bytes", "cache_bytes", "kv_cache_bytes", "owned_bytes", "max_safe_context", "process_active_bytes", "process_peak_bytes", "process_metal_bytes" }) |key| {
                 if (mem.object.get(key) == null) {
                     std.debug.print("{s} /props memory lacks {s}: {s}\n", .{ what, key, body });
                     return error.MemoryKeyMissing;
