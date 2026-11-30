@@ -42,21 +42,56 @@ pub const Before = struct {
 
     /// What Metal allocated for the load past every buffer the engine and MLX count: the pipelines the warm compiled
     /// before the seal, with whatever else the driver keeps for them. A remainder, so never below 0. The pool's free
-    /// buffers from before the load that it released (the warm's trim) left Metal's count, not the load's.
-    fn pipelinesSince(b: Before) u64 {
+    /// buffers from before the load that it released (the warm's trim) left Metal's count, not the load's. Aliased
+    /// buffers (`EngineHeld.aliased`, e.g. expert slabs mapped over the static arena's tail) appear in Metal's count
+    /// under both the backing buffer and each aliased buffer, so their delta is excluded here rather than charged to
+    /// pipelines.
+    pub fn pipelinesSince(b: Before) u64 {
         const m = gpu_mem.metalAllocated();
-        const released = b.held.free -| gpu_mem.engineHeld().free;
-        const counted = @as(i128, b.heldSince()) + (@as(i128, m.mlx) - @as(i128, b.mlx)) - @as(i128, released);
-        const rest = @as(i128, m.metal) - @as(i128, b.metal) - counted;
-        return if (rest > 0) @intCast(rest) else 0;
+        const h = gpu_mem.engineHeld();
+        return pipelinesRemainder(
+            b.heldSinceFrom(h, model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic)),
+            b.metal,
+            m.metal,
+            b.mlx,
+            m.mlx,
+            b.held.free -| h.free,
+            b.held.aliased,
+            h.aliased,
+        );
+    }
+
+    fn heldSinceFrom(b: Before, h: gpu_mem.EngineHeld, weights_now: u64, slots_now: u64) u64 {
+        return (h.pool -| b.held.pool) +| (h.free -| b.held.free) +| (h.arena -| b.held.arena) +| (weights_now -| b.weights) +| (slots_now -| b.slots);
+    }
+
+    /// Pure remainder calculation behind `pipelinesSince`, kept pure so host-tier tests can verify every signed delta
+    /// (free-pool trims, MLX delta, and aliased Metal buffer delta across initial loads, multi-model loads, and
+    /// rollbacks) without a live GPU.
+    fn pipelinesRemainder(
+        held_since: u64,
+        metal_before: u64,
+        metal_now: u64,
+        mlx_before: u64,
+        mlx_now: u64,
+        released_free: u64,
+        aliased_before: u64,
+        aliased_now: u64,
+    ) u64 {
+        const counted = @as(i128, held_since) +
+            (@as(i128, mlx_now) - @as(i128, mlx_before)) +
+            (@as(i128, aliased_now) - @as(i128, aliased_before)) -
+            @as(i128, released_free);
+        const rest = @as(i128, metal_now) - @as(i128, metal_before) - counted;
+        if (rest <= 0) return 0;
+        return @intCast(@min(rest, @as(i128, std.math.maxInt(u64))));
     }
 
     /// What this load holds as Metal holds it: the pool buffers it took into use and the free ones added since (a free
     /// buffer it reused was the pool's before it), its arena, and the regions the loader mapped and the expert slabs,
     /// whole pages (the engine's mapped count is the arrays' bytes).
     pub fn heldSince(b: Before) u64 {
-        const h = gpu_mem.engineHeld();
-        return (h.pool -| b.held.pool) +| (h.free -| b.held.free) +| (h.arena -| b.held.arena) +| (model_mod.owned_bytes.load(.monotonic) -| b.weights) +| (expert_io.slab_bytes.load(.monotonic) -| b.slots);
+        return b.heldSinceFrom(gpu_mem.engineHeld(), model_mod.owned_bytes.load(.monotonic), expert_io.slab_bytes.load(.monotonic));
     }
 
     /// What this load added to the active bytes (`gpu_mem.activeBytes`), whose mapped part is the arrays' bytes.
@@ -491,4 +526,97 @@ test "static bill: postReleaseRefusal yields wait when unreleasable .parked shor
     idle_by_line[@intFromEnum(ledger.Line.parked)] = 25 * mb;
     const pinned_idle: ledger.Snapshot = .{ .budget = 100 * mb, .committed = 65 * mb, .by_line = idle_by_line };
     try testing.expectEqualStrings(too_big, postReleaseRefusal(pinned_idle, 40 * mb).?);
+}
+
+test "static bill: pipelinesRemainder excludes aliased Metal buffer delta across initial loads, multi-model loads, and rollbacks" {
+    // 1. Plain load (no arena-tail aliasing): Metal delta past held + MLX is real pipelines.
+    const held_plain: u64 = (8_579 + 102_725 + 498 + 2_167) * mb;
+    try testing.expectEqual(29 * mb, Before.pipelinesRemainder(
+        held_plain,
+        4 * mb,
+        4 * mb + held_plain + 29 * mb,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ));
+
+    // 2. Arena-tail aliased load (reproducing streamed DS4.1 at --ssd-budget-gb 108):
+    //    Metal counts both the 2,167 MB arena and the 1,894 MB aliased layer slabs wrapped over its tail.
+    const held_aliased: u64 = (8_579 + 96_823 + 497 + 2_167) * mb;
+    const aliased_layer: u64 = 1_894 * mb;
+    try testing.expectEqual(29 * mb, Before.pipelinesRemainder(
+        held_aliased,
+        4 * mb,
+        4 * mb + held_aliased + aliased_layer + 29 * mb,
+        0,
+        0,
+        0,
+        0,
+        aliased_layer,
+    ));
+
+    // 3. Combined with free-pool trim (`released_free`) and MLX delta.
+    try testing.expectEqual(29 * mb, Before.pipelinesRemainder(
+        held_aliased,
+        500 * mb,
+        500 * mb + held_aliased + aliased_layer + 16 * mb - 128 * mb + 29 * mb,
+        64 * mb,
+        80 * mb,
+        128 * mb,
+        0,
+        aliased_layer,
+    ));
+
+    // 4. Multi-model baseline: model A already holds `aliased_layer` at `Before.now()`.
+    //    4a. Model B does not alias: aliased delta is 0.
+    const base_metal: u64 = 110_000 * mb;
+    const held_b: u64 = 12_000 * mb;
+    try testing.expectEqual(12 * mb, Before.pipelinesRemainder(
+        held_b,
+        base_metal,
+        base_metal + held_b + 12 * mb,
+        0,
+        0,
+        0,
+        aliased_layer,
+        aliased_layer,
+    ));
+    //    4b. Model B also aliases 512 MB: only B's +512 MB delta is excluded.
+    const aliased_b: u64 = 512 * mb;
+    try testing.expectEqual(12 * mb, Before.pipelinesRemainder(
+        held_b,
+        base_metal,
+        base_metal + held_b + aliased_b + 12 * mb,
+        0,
+        0,
+        0,
+        aliased_layer,
+        aliased_layer + aliased_b,
+    ));
+
+    // 5. Mid-window unalias / rollback (`aliased_now < aliased_before`): signed delta cancels Metal's drop.
+    try testing.expectEqual(29 * mb, Before.pipelinesRemainder(
+        held_b,
+        base_metal,
+        base_metal - aliased_layer + held_b + 29 * mb,
+        0,
+        0,
+        0,
+        aliased_layer,
+        0,
+    ));
+
+    // 6. Negative remainder clamps cleanly to 0.
+    try testing.expectEqual(@as(u64, 0), Before.pipelinesRemainder(
+        held_b,
+        base_metal,
+        base_metal,
+        0,
+        0,
+        0,
+        0,
+        aliased_layer,
+    ));
 }
