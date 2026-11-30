@@ -3051,42 +3051,156 @@ fn anthropicCallBuffers(call_head: []const u8) !void {
     try std.testing.expectEqual(@as(u32, 3), block_index);
 }
 
-/// Remainder of `reasoning` past the `already` bytes streamed (in raw `reasoning` coordinates), capped to `budget`.
-/// When `budget >= 0`, `reasoningWithinBudget` drops structural tag leads, so `already` maps to its lead-free byte count.
-fn unstreamedBudgetedReasoning(
-    allocator: std.mem.Allocator,
-    tok: *const Tokenizer,
-    reasoning: []const u8,
-    already: usize,
-    budget: i32,
-) !struct { capped: server_mod.BudgetedReasoning, rest: ?[]const u8 } {
-    const capped = try reasoningWithinBudget(allocator, tok, reasoning, budget);
-    const offset = if (budget >= 0) think_tags.bareLen(reasoning[0..@min(already, reasoning.len)]) else already;
-    return .{ .capped = capped, .rest = think_tags.unstreamedReasoning(capped.text, offset) };
-}
+const unstreamedBudgetedReasoning = think_tags.unstreamedBudgetedReasoning;
 
-test "unstreamedBudgetedReasoning aligns already-streamed offset across structural tag leads" {
+test "anthropic SSE characterization: message_start, thinking, text, tool_use, message_delta, message_stop" {
     const a = std.testing.allocator;
-    const lead = think_tags.Reading.call_token.lead();
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
+    var tok = try byteTokenizerForTests(a, arena_state.allocator(), &.{ "<|im_end|>", "<think>", "</think>", "<tool_call>", "</tool_call>" });
     defer deinitTestTokenizer(&tok);
-    const streamed_prefix = try std.mem.concat(a, u8, &.{ "plan ", lead, "<tool_call> " });
-    defer a.free(streamed_prefix);
-    const full = try std.mem.concat(a, u8, &.{ streamed_prefix, "more" });
-    defer a.free(full);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+    const open_id = tok.specialTokenId("<think>").?;
+    const close_id = tok.specialTokenId("</think>").?;
+    const call_open_id = tok.specialTokenId("<tool_call>").?;
+    const call_close_id = tok.specialTokenId("</tool_call>").?;
 
-    const unbounded = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, -1);
-    defer if (unbounded.capped.owned) a.free(unbounded.capped.text);
-    try std.testing.expectEqualStrings("more", unbounded.rest.?);
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.tokenizer = &tok;
+    lm.chat_config = &chat_cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
 
-    const within = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 100);
-    defer if (within.capped.owned) a.free(within.capped.text);
-    try std.testing.expectEqualStrings("more", within.rest.?);
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.cleanup_queue.deinit(a);
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
 
-    // Bare text is "plan <tool_call> more": 5 ("plan ") + 1 (<tool_call>) + 1 (" ") + 2 ("mo") = 9 tokens.
-    const cut = try unstreamedBudgetedReasoning(a, &tok, full, streamed_prefix.len, 9);
-    defer if (cut.capped.owned) a.free(cut.capped.text);
-    try std.testing.expectEqualStrings("mo", cut.rest.?);
+    const call_json = "{\"name\":\"get_time\",\"arguments\":{}}";
+    var seq = std.ArrayList(u32).empty;
+    defer seq.deinit(a);
+    try seq.appendSlice(a, &.{ open_id, 'r', close_id, 'h', 'i', '.', '\n', call_open_id });
+    for (call_json) |b| try seq.append(a, b);
+    try seq.append(a, call_close_id);
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        tokens: []const u32,
+        abort: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                if (self.abort.load(.acquire)) {
+                    self.sch.queue_mu.unlock(self.sch.io);
+                    return;
+                }
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prompt_tokens = 15;
+            slot.cached_tokens = 3;
+            slot.completion_tokens = @intCast(self.tokens.len);
+            for (self.tokens) |t| slot.pushToken(t);
+            slot.markFinished("stop");
+        }
+        fn shutdown(self: *@This()) void {
+            self.abort.store(true, .release);
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            self.sch.queue_cond.broadcast(self.sch.io);
+            self.sch.queue_mu.unlock(self.sch.io);
+        }
+    };
+
+    const prompt = [_]u32{ 'a', 'b' };
+    const eos = [_]u32{eos_id};
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_time\",\"parameters\":{\"type\":\"object\"}}}]";
+    const thought: generation_stream.ThoughtResume = .{
+        .chat_config = &chat_cfg,
+        .messages = &.{},
+        .tools_json = tools,
+        .tool_choice_instruction = null,
+        .enable_thinking = true,
+        .effort = null,
+        .stops = &.{},
+        .has_tools = true,
+        .allow_parallel = true,
+        .tool_choice = .auto,
+    };
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+    var driver = Driver{ .sch = &sch, .tokens = seq.items };
+    const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    handleAnthropicStreaming(a, &conn, &lm, &tok, &prompt, 64, .{}, &eos, &.{}, "m", true, tools, true, true, -1, 15, false, false, false, null, &.{}, 0, .{}, null, 0, &thought, 201) catch |err| {
+        driver.shutdown();
+        _ = std.c.close(sv[0]);
+        t.join();
+        return err;
+    };
+    driver.shutdown();
+    _ = std.c.close(sv[0]);
+    t.join();
+
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [2048]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+    const raw = wire_buf.items;
+    errdefer std.debug.print("anthropic wire:\n{s}\n", .{raw});
+
+    try std.testing.expect(std.mem.startsWith(u8, raw, "HTTP/1.1 200 OK\r\n"));
+    const ms = std.mem.indexOf(u8, raw, "event: message_start\n").?;
+    const ping = std.mem.indexOf(u8, raw, "event: ping\n").?;
+    const th_start = std.mem.indexOf(u8, raw, "\"index\":0,\"content_block\":{\"type\":\"thinking\"").?;
+    const th_delta = std.mem.indexOf(u8, raw, "\"thinking\":\"r\"").?;
+    const txt_start = std.mem.indexOf(u8, raw, "\"index\":1,\"content_block\":{\"type\":\"text\"").?;
+    const txt_delta = std.mem.indexOf(u8, raw, "\"text\":\"h\"").?;
+    const tool_start = std.mem.indexOf(u8, raw, "\"index\":2,\"content_block\":{\"type\":\"tool_use\"").?;
+    const tool_input = std.mem.indexOf(u8, raw, "\"partial_json\":\"{}\"").?;
+    const md = std.mem.indexOf(u8, raw, "event: message_delta\n").?;
+    const stop_evt = std.mem.indexOf(u8, raw, "event: message_stop\n").?;
+    try std.testing.expect(ms < ping and ping < th_start and th_start < th_delta and th_delta < txt_start and txt_start < txt_delta and txt_delta < tool_start and tool_start < tool_input and tool_input < md and md < stop_evt);
+
+    var thinking_out = std.ArrayList(u8).empty;
+    defer thinking_out.deinit(a);
+    var text_out = std.ArrayList(u8).empty;
+    defer text_out.deinit(a);
+    var lines = std.mem.splitScalar(u8, raw, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
+        const p = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+        defer p.deinit();
+        const obj = p.value.object;
+        if (obj.get("delta")) |dv| if (dv == .object) {
+            if (dv.object.get("thinking")) |tv| if (tv == .string) try thinking_out.appendSlice(a, tv.string);
+            if (dv.object.get("text")) |xv| if (xv == .string) try text_out.appendSlice(a, xv.string);
+        };
+    }
+    try std.testing.expectEqualStrings("r", thinking_out.items);
+    try std.testing.expectEqualStrings("hi.", text_out.items);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"name\":\"get_time\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "\"stop_reason\":\"tool_use\"") != null);
 }

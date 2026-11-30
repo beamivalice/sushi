@@ -9,7 +9,7 @@ const rule = @import("rule.zig");
 pub const name = "reply-bypass";
 pub const reason = "a surface calls reply.parseToolCallsForRequest, builds a stream's result with StreamingTokenStream.result and reads an Ask's normalize from generate.payloadRouted";
 
-const surfaces = [_][]const u8{ "src/anthropic.zig", "src/responses_api.zig", "src/completions.zig", "src/server.zig", "src/generation_stream.zig" };
+const surfaces = [_][]const u8{ "src/anthropic.zig", "src/responses_api.zig", "src/completions.zig", "src/server.zig", "src/generation_stream.zig", "src/reply_stream.zig", "src/stream_pump.zig" };
 
 pub fn check(arena: std.mem.Allocator, tree: *const Ast, report: rule.Report) !void {
     for (surfaces) |s| {
