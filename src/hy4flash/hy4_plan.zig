@@ -607,6 +607,7 @@ fn isNarrowForward(m: *const Model, p: *const Plans, ids: []const u32, vision: ?
 pub fn run(m: *Model, ids: []const u32, vision: ?Model.VisionRows, readout: Readout) !mlx.mlx_array {
     const p = m.plans orelse return m.forwardServed(ids, vision, readout);
     const req_ = m.reqConst();
+    if (m.bound) |r| if (!m.isParkedSeat(r) and m.logits_fixed[0] != null) try m.makeRequestLogits(r);
     if (!isNarrowForward(m, p, ids, vision, req_)) return wide(m, p, ids, vision, readout);
     var narrow = try p.host.beginNarrow();
     defer narrow.deinit();
@@ -715,6 +716,7 @@ pub fn beginJoined(m: *Model, segs: []const Model.Seg) !ArenaHost.NarrowGuard {
         log.err("[plan] a joined tick of {d} rows: the load plans joined ticks up to {d}\n", .{ segs.len, p.joined });
         return error.Hy4RowsWidth;
     }
+    if (m.logits_fixed[0] != null) for (segs) |sg| try m.makeRequestLogits(sg.request);
     return p.host.beginNarrow();
 }
 
@@ -810,6 +812,7 @@ pub fn beginJoinedGroups(m: *Model, groups: []const Model.Group) !ArenaHost.Narr
         log.err("[plan] a joined group tick of {d} rows: the load plans joined ticks up to {d}\n", .{ total_rows, p.joined });
         return error.Hy4RowsWidth;
     }
+    if (m.logits_fixed[0] != null) for (groups) |g| try m.makeRequestLogits(g.request);
     return p.host.beginNarrow();
 }
 

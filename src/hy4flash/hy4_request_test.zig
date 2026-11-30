@@ -2192,3 +2192,133 @@ test "hy4 restoreEnd single-row: held > bill fallback reads m.own even when slot
     try testing.expectEqual(false, hy4_prefix.liveRecord(&hc.arch.hy4flash, 0).?.ready);
     try testing.expectEqual(@as(usize, 0), hc.arch.hy4flash.recs[0].points.items.len);
 }
+
+test "hy4 seats: parked seat keeps logits_fixed on the slot Request so mid-decode cancel reuse never hits PlanEscape (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const core = @import("../tensor/core.zig");
+    const hy4_plan = @import("hy4_plan.zig");
+    const h = try hy4_held.acquire(.stq_openLight);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    const xfm = @import("../arch/handle.zig").trunk(h.ld.h);
+    const m = xfm.arch_state.hy4flash.model.?;
+    const seats_was = m.seats.len;
+    try m.setSeats(1);
+    defer m.setSeats(seats_was) catch @panic("hy4 test: a seat is still in use after its entry went");
+    var sv: Served = undefined;
+    try sv.init(h.ld, h.dir);
+    defer sv.deinit();
+    sv.releaseParked();
+
+    // Part A: direct seat handoff while req_a's logits view is STILL LIVE (simulating an uncompleted slot's
+    // `pending.logits`). Even without `Generator.dropPending()`, `parkSeat`/`takeSeat` keep `logits_fixed` on the
+    // slot Request so `req_b` never inherits a non-sole block and trips `error.PlanEscape` on its 2nd narrow forward.
+    {
+        try testing.expect(m.plans != null and m.logits_fixed[0] != null);
+        var req_a: hy4_model.Request = .{ .gpa = a, .kv = m.plans.?.kv };
+        defer req_a.deinit();
+        var req_b: hy4_model.Request = .{ .gpa = a, .kv = m.plans.?.kv };
+        defer req_b.deinit();
+
+        m.takeSeat(&req_a, 0);
+        const view_a = blk: {
+            const lent = m.lend(&req_a);
+            defer lent.end();
+            try m.reserveFor(32);
+            const p0 = try hy4_plan.run(m, ids[0..@min(ids.len, 8)], null, .last);
+            _ = mlx.mlx_array_free(p0);
+            break :blk try hy4_plan.run(m, ids[0..1], null, .last);
+        };
+        defer _ = mlx.mlx_array_free(view_a);
+
+        // Park seat 0 while `view_a` still holds a live view on `req_a.logits_fixed`.
+        m.parkSeat(&req_a);
+        try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > 0);
+        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
+        try testing.expect(req_a.logits_fixed[0] != null and req_a.logits_fixed[1] != null);
+
+        // `trimSeat` (`m.lend(&seat.req)` + `m.reserveFor(seat.req.pos)`) must NOT allocate logits onto parked `seat.req`.
+        {
+            const lent = m.lend(&m.seats[0].req);
+            defer lent.end();
+            try m.reserveFor(m.seats[0].req.pos);
+        }
+        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
+
+        // Slot B takes seat 0 while `view_a` is STILL LIVE and runs narrow planned forwards holding one view across the next.
+        m.takeSeat(&req_b, 0);
+        defer m.parkSeat(&req_b);
+        try testing.expect(req_b.logits_fixed[0] == null and req_b.logits_fixed[1] == null);
+        const before = core.stats();
+        {
+            const lent = m.lend(&req_b);
+            defer lent.end();
+            try m.reserveFor(32);
+            var held: ?mlx.mlx_array = null;
+            defer if (held) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            for (0..3) |step| {
+                const v = try hy4_plan.run(m, ids[step .. step + 1], null, .last);
+                if (held) |old| {
+                    _ = mlx.mlx_array_free(old);
+                }
+                held = v;
+            }
+            // Defense in depth: `pickSolePair` skips the block held by `held`, and refuses inside a plan if both are held.
+            const held_idx: u1 = req_b.logits_turn ^ 1;
+            req_b.logits_turn = held_idx;
+            try testing.expectEqual(held_idx ^ 1, try hy4_model.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+            const v2 = try hy4_plan.run(m, ids[3..4], null, .last);
+            defer _ = mlx.mlx_array_free(v2);
+            var narrow = try m.plans.?.host.beginNarrow();
+            defer narrow.deinit();
+            try testing.expectError(error.Hy4LogitsBlocksHeld, hy4_model.pickSolePair(&req_b.logits_fixed, &req_b.logits_turn, m.s));
+        }
+        const after = core.stats();
+        try testing.expectEqual(before.wide_executions, after.wide_executions);
+        try testing.expect(after.executions >= before.executions + 4);
+    }
+    m.dropSeat(0);
+
+    // Part B: full scheduler mid-decode cancel path (Slot A cancelled mid-decode on a prompt long enough to capture a
+    // prefill live point, culled BEFORE its connection thread completes/drains it; Slot B takes seat 0, rolls back to
+    // the live point, and runs 4 narrow decode ticks before Slot A completes).
+    {
+        const prompt = try a.alloc(u32, 600);
+        defer a.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = ids[(i * 3 + 1) % ids.len];
+        const slot_a = try submitPending(&sv, prompt, 12, false);
+        defer endSlot(&sv, slot_a);
+        try scheduler.runPrefill(&sv.sch, slot_a);
+        try sv.sch.decoding.append(a, slot_a);
+        var one_a = [_]*scheduler.Slot{slot_a};
+        try scheduler.runDecodeTick(&sv.sch, &one_a);
+        try testing.expectEqual(@as(?[]const u8, null), slot_a.error_code);
+        try testing.expect(slot_a.legacy_gen.?.pending != null);
+
+        // Client A disconnects mid-decode: `cullDecoding` commits, drops `pending`, and parks seat 0 BEFORE `endSlot(slot_a)`.
+        slot_a.cancelled.store(true, .release);
+        scheduler.cullDecoding(&sv.sch);
+        try testing.expect(slot_a.legacy_gen.?.pending == null);
+        try testing.expect(m.seats[0].holder == null and m.seats[0].req.pos > 0);
+        try testing.expect(m.seats[0].req.logits_fixed[0] == null and m.seats[0].req.logits_fixed[1] == null);
+
+        // Slot B takes seat 0 while Slot A is still uncompleted and runs 4 narrow decode ticks with zero PlanEscape.
+        const slot_b = try submitPending(&sv, prompt, 6, false);
+        defer endSlot(&sv, slot_b);
+        try scheduler.runPrefill(&sv.sch, slot_b);
+        try testing.expect(slot_b.cached_tokens > 0);
+        try testing.expectEqual(@as(?u8, 0), slot_b.request.?.as(.hy4flash).?.seat);
+        try sv.sch.decoding.append(a, slot_b);
+        const before_dec = core.stats();
+        var one_b = [_]*scheduler.Slot{slot_b};
+        for (0..4) |_| if (slot_b.joinsTick()) try scheduler.runDecodeTick(&sv.sch, &one_b);
+        const after_dec = core.stats();
+        try testing.expectEqual(@as(?[]const u8, null), slot_b.error_code);
+        try testing.expectEqual(before_dec.wide_executions, after_dec.wide_executions);
+        try testing.expect(slot_b.legacy_gen.?.generated_ids.items.len >= 3);
+        scheduler.cullDecoding(&sv.sch);
+    }
+}

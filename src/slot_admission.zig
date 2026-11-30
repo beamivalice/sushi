@@ -223,12 +223,13 @@ pub fn sharesRestoredEntry(s: *const Slot) bool {
     return false;
 }
 
-/// True when any live slot of `model` restored from `entry_id` (shared buffers or a checkout), so the token pool
-/// counts it once inside that slot's reservation and no eviction may take it.
+/// True when any live slot of `model` restored `entry_id` whole (matching `restoreEntry`'s whole-take rule),
+/// so the token pool counts it once inside that slot's reservation and no eviction may take it. Partial restores
+/// (`!s.restored_whole`) do not satisfy this because the slot's reservation does not cover `e.tokens.len`.
 pub fn hasLiveEntryId(sch: *Scheduler, model: usize, entry_id: u64) bool {
     if (entry_id == 0) return false;
     for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
-        if (@intFromPtr(s.model) == model and slotHoldsAdmission(s) and s.restored_entry == entry_id) return true;
+        if (@intFromPtr(s.model) == model and slotHoldsAdmission(s) and s.restored_whole and s.restored_entry == entry_id) return true;
     };
     return false;
 }
@@ -270,9 +271,13 @@ pub const EntryIdSet = struct {
         return self.addLiveExcluding(a, sch, model, null);
     }
 
+    /// Entry ids held by live slots of `model` (excluding `exclude`): whole-entry restores (whose reservation
+    /// covers the entry) plus any slot still sharing buffers of its restored entry (including partial restores
+    /// before COW). Once a partial restore has COW'd (`!sharesRestoredEntry`), its donor is evictable again.
     pub fn addLiveExcluding(self: *EntryIdSet, a: std.mem.Allocator, sch: *Scheduler, model: usize, exclude: ?*const Slot) !void {
         for ([_][]const *Slot{ sch.decoding.items, sch.prefilling.items, sch.cleanup_queue.items }) |list| for (list) |s| {
             if (s == exclude or @intFromPtr(s.model) != model or !slotHoldsAdmission(s) or s.restored_entry == 0) continue;
+            if (!s.restored_whole and !sharesRestoredEntry(s)) continue;
             try self.add(a, s.restored_entry);
         };
     }
@@ -401,12 +406,18 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
             if (v != .reclaim) continue;
             const cfg = s.model.config orelse continue;
             const hc = if (s.model.prefix_cache) |*h| h else continue;
-            const live = liveFor(sch, @intFromPtr(s.model));
+            const model_id = @intFromPtr(s.model);
+            const live = liveFor(sch, model_id);
             var protect: EntryIdSet = .{};
             defer protect.deinit(sch.allocator);
-            protect.addLive(sch.allocator, sch, @intFromPtr(s.model)) catch continue;
+            protect.addLive(sch.allocator, sch, model_id) catch continue;
+            var credited: EntryIdSet = .{};
+            defer credited.deinit(sch.allocator);
             const match = hc.restoreEntry(s.full_prompt, restoreKey(s));
-            const own = if (match.id != 0 and !protect.contains(match.id)) match.tokens else 0;
+            // `own` subtracts only entries actually counted in `retainedTokensFor` (`!hasLiveEntryId`), even when
+            // `protect` also shields a partially-restored entry whose buffers a live slot still shares.
+            const own = if (match.id != 0 and !hasLiveEntryId(sch, model_id, match.id)) match.tokens else 0;
+            if (own > 0) credited.add(sch.allocator, match.id) catch continue;
             protect.add(sch.allocator, match.id) catch continue;
             // A candidate this tick admits is not live yet: its reservation is held and its restore match kept.
             var sib_reserved: u64 = 0;
@@ -416,8 +427,14 @@ pub fn admitWithinCaps(sch: *Scheduler, to_prefill: []*Slot, refused: []*Slot) A
                 if (ov != .admit or o.model != s.model) continue;
                 sib_reserved +|= slotReservation(o);
                 const m = hc.restoreEntry(o.full_prompt, restoreKey(o));
-                if (m.id == 0 or protect.contains(m.id)) continue;
-                sib_own +|= m.tokens;
+                if (m.id == 0) continue;
+                if (!hasLiveEntryId(sch, model_id, m.id) and !credited.contains(m.id)) {
+                    sib_own +|= m.tokens;
+                    credited.add(sch.allocator, m.id) catch {
+                        protect_oom = true;
+                        break;
+                    };
+                }
                 protect.add(sch.allocator, m.id) catch {
                     protect_oom = true;
                     break;
@@ -1342,6 +1359,7 @@ fn kvCapSlot(model: *model_registry_mod.LoadedModel, prompt: []u32, max_tokens: 
     s.growth_commit = 0;
     s.admitted_held = 0;
     s.restored_entry = restored_entry;
+    s.restored_whole = restored_entry != 0;
     return s;
 }
 
@@ -1697,4 +1715,133 @@ test "hybrid admission neither credits nor protects an entry with shed checkpoin
         try testing.expectEqual(@as(usize, 1), tick.admits);
         try testing.expectEqual(@as(usize, 0), hc.entries.items.len);
     }
+}
+
+test "partial RAM restore does not undercount retainedTokensFor or block reclaim after COW while still protecting active shared views" {
+    const a = testing.allocator;
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.max_kv_tokens = 250;
+    var model: model_registry_mod.LoadedModel = undefined;
+    const hc = kvCapModel(&cfg, &model);
+    defer model.prefix_cache.?.deinit();
+
+    // Entry 1 (200 tokens): donor for a partial restore (`live` only reserves 80 tokens < 200).
+    var donor_tokens: [200]u32 = undefined;
+    for (&donor_tokens, 0..) |*t, i| t.* = @intCast(1000 + i);
+    try hc.entries.append(a, try admissionTestEntry(a, &donor_tokens, 1));
+    hc.entries.items[0].id = 1;
+
+    var live_prompt: [60]u32 = undefined;
+    for (&live_prompt, 0..) |*t, i| t.* = @intCast(1000 + i);
+    var live = kvCapSlot(&model, &live_prompt, 20, 1);
+    live.restored_whole = false; // partial restore: `slotReservation(live) == 80 << 200`
+
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
+    defer sch.prefilling.deinit(a);
+    try sch.decoding.append(a, &live);
+
+    // (a) Actively shared partial restore (`shared_view == true`, pre-COW):
+    // Entry 1 MUST still count in `retainedTokensFor` (200 tokens), AND MUST be protected from eviction while shared.
+    var shared_entries = [_]trunk.KVCacheEntry{std.mem.zeroes(trunk.KVCacheEntry)};
+    shared_entries[0].initialized = true;
+    shared_entries[0].shared_view = true;
+    live.cache.entries = &shared_entries;
+
+    try testing.expect(sharesRestoredEntry(&live));
+    try testing.expect(!hasLiveEntryId(&sch, @intFromPtr(&model), 1));
+    try testing.expectEqual(@as(u64, 200), retainedTokensFor(&sch, &model));
+    {
+        var protect: EntryIdSet = .{};
+        defer protect.deinit(a);
+        try protect.addLive(a, &sch, @intFromPtr(&model));
+        try testing.expect(protect.contains(1));
+    }
+
+    // While entry 1 is shared by `live`, a candidate matching entry 1 WHOLE alongside an unrelated entry 2 (100 tokens,
+    // older) and an innocent entry 3 (15 tokens, newer) must get `own_retained = 200` credit and evict ONLY entry 2
+    // (never over-evicting entry 3 or touching entry 1).
+    var other_tokens: [100]u32 = undefined;
+    for (&other_tokens, 0..) |*t, i| t.* = @intCast(5000 + i);
+    try hc.entries.append(a, try admissionTestEntry(a, &other_tokens, 2));
+    hc.entries.items[1].id = 2;
+    var keep_tokens: [15]u32 = undefined;
+    for (&keep_tokens, 0..) |*t, i| t.* = @intCast(7000 + i);
+    try hc.entries.append(a, try admissionTestEntry(a, &keep_tokens, 3));
+    hc.entries.items[2].id = 3;
+    cfg.max_kv_tokens = 320; // live (80) + entry 3 (15) + whole cand (220) = 315 <= 320 once entry 2 (100) goes
+    var whole_cand = kvCapSlot(&model, &donor_tokens, 20, 0);
+    try sch.pending.append(a, &whole_cand);
+    var planned: [16]*Slot = undefined;
+    var refused: [16]*Slot = undefined;
+    const tick_shared = admitWithinCaps(&sch, &planned, &refused);
+    try testing.expectEqual(@as(usize, 1), tick_shared.admits);
+    try testing.expectEqual(@as(usize, 2), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 1), hc.entries.items[0].id);
+    try testing.expectEqual(@as(u64, 3), hc.entries.items[1].id);
+    sch.pending.clearRetainingCapacity();
+
+    // (b) After COW (`shared_view == false`): partial restore no longer shares entry 1's buffers, so entry 1
+    // STILL counts in `retainedTokensFor` AND is no longer protected from `.reclaim` eviction.
+    shared_entries[0].shared_view = false;
+    try testing.expect(!sharesRestoredEntry(&live));
+    try testing.expect(!hasLiveEntryId(&sch, @intFromPtr(&model), 1));
+    try testing.expectEqual(@as(u64, 215), retainedTokensFor(&sch, &model));
+    {
+        var protect: EntryIdSet = .{};
+        defer protect.deinit(a);
+        try protect.addLive(a, &sch, @intFromPtr(&model));
+        try testing.expect(!protect.contains(1));
+    }
+
+    cfg.max_kv_tokens = 250; // live (80) + entry 3 (15) + unrelated cand (120) = 215 <= 250 once oldest entry 1 (200) goes
+    var unrel_prompt: [100]u32 = undefined;
+    for (&unrel_prompt, 0..) |*t, i| t.* = @intCast(9000 + i);
+    var unrel_cand = kvCapSlot(&model, &unrel_prompt, 20, 0);
+    try sch.pending.append(a, &unrel_cand);
+    const tick_cow = admitWithinCaps(&sch, &planned, &refused);
+    try testing.expectEqual(@as(usize, 1), tick_cow.admits);
+    try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+    try testing.expectEqual(@as(u64, 3), hc.entries.items[0].id);
+}
+
+test "releaseRequestState clears restored_entry and restored_whole so culled slots stop pinning hot-cache entries" {
+    const a = testing.allocator;
+    var cfg = ModelConfig{ .model_type = "qwen4_exp", .num_hidden_layers = 0 };
+    cfg.max_kv_tokens = 200;
+    var model: model_registry_mod.LoadedModel = undefined;
+    const hc = kvCapModel(&cfg, &model);
+    defer model.prefix_cache.?.deinit();
+
+    var toks: [60]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(300 + i);
+    try hc.entries.append(a, try admissionTestEntry(a, &toks, 1));
+    hc.entries.items[0].id = 42;
+
+    // A mid-decode cancelled slot sitting in `cleanup_queue` awaiting `drainSlots` (`finished == false, error_code == null`).
+    var culled = kvCapSlot(&model, &toks, 20, 42);
+    culled.ledger = null;
+
+    var sch = submitTestScheduler(a, 8);
+    defer sch.pending.deinit(a);
+    defer sch.decoding.deinit(a);
+    defer sch.cleanup_queue.deinit(a);
+    defer sch.prefilling.deinit(a);
+    try sch.cleanup_queue.append(a, &culled);
+
+    const model_id = @intFromPtr(&model);
+    try testing.expect(hasLiveEntryId(&sch, model_id, 42));
+    try testing.expectEqual(@as(u64, 0), retainedTokensFor(&sch, &model));
+
+    scheduler_mod.releaseRequestState(&culled, "slot release");
+    try testing.expectEqual(@as(u64, 0), culled.restored_entry);
+    try testing.expect(!culled.restored_whole);
+    try testing.expect(!hasLiveEntryId(&sch, model_id, 42));
+    try testing.expectEqual(@as(u64, 60), retainedTokensFor(&sch, &model));
+    var protect: EntryIdSet = .{};
+    defer protect.deinit(a);
+    try protect.addLive(a, &sch, model_id);
+    try testing.expect(!protect.contains(42));
 }

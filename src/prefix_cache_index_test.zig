@@ -442,6 +442,72 @@ test "HotPrefixCache: restoreEntry enforces hybrid checkpoint restorability for 
     }
 }
 
+test "HotPrefixCache: restoreEntry declines SSD-first hybrid entries that restoreWouldPinEntry declines" {
+    const a = testing.allocator;
+    const dense = kv_quant.KVQuantConfig.dense;
+    const hybrid_key: HotPrefixCache.RestoreKey = .{
+        .has_tools = false,
+        .vision_key = 0,
+        .media_start = null,
+        .media_chain = &.{},
+        .quant_config = dense,
+        .require_ssm_checkpoint = true,
+    };
+    const makeCp = struct {
+        fn build(alloc: std.mem.Allocator, pos: usize) ![]trunk_mod.SSMCheckpoint {
+            const cps = try alloc.alloc(trunk_mod.SSMCheckpoint, 1);
+            errdefer alloc.free(cps);
+            const layers = try alloc.alloc(trunk_mod.SSMCacheEntrySnapshot, 1);
+            layers[0] = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = true };
+            cps[0] = .{ .pos = pos, .layers = layers };
+            return cps;
+        }
+    }.build;
+
+    const min_bytes: u64 = 64 * 1024 * 1024;
+    var entry_toks: [650]u32 = undefined;
+    for (&entry_toks, 0..) |*t, i| t.* = @intCast(i + 1);
+    var ext_prompt: [660]u32 = undefined;
+    @memcpy(ext_prompt[0..650], &entry_toks);
+    for (ext_prompt[650..], 0..) |*t, i| t.* = @intCast(2000 + i);
+
+    // Deliverable checkpoint at pos=10 -> 10 * 64 = 640 < 650 (lien in SSD-first mode when kv_bytes >= min_bytes).
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    cache.ssd_first = true;
+    cache.restore_pin_min_bytes = min_bytes;
+    try cache.entries.append(a, .{
+        .id = 1,
+        .tokens = try a.dupe(u32, &entry_toks),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = min_bytes,
+        .ssm_checkpoints = try makeCp(a, 10),
+        .ssm_bytes = 0,
+    });
+
+    // SSD-first lien: restoreEntry must return empty (matching lookupImpl).
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&ext_prompt, hybrid_key).id);
+    try testing.expectEqual(@as(u64, 0), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+
+    // Below byte floor: NOT a lien -> credited.
+    cache.entries.items[0].kv_bytes = min_bytes - 1;
+    try testing.expectEqual(@as(u64, 650), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+    cache.entries.items[0].kv_bytes = min_bytes;
+
+    // Non-SSD-first: lien guard off -> credited.
+    cache.ssd_first = false;
+    try testing.expectEqual(@as(u64, 650), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+    cache.ssd_first = true;
+
+    // Deliverable checkpoint at pos=11 -> 11 * 64 = 704 >= 650: NOT a lien -> credited even in SSD-first mode.
+    cache.entries.items[0].ssm_checkpoints.?[0].pos = 11;
+    try testing.expectEqual(@as(u64, 1), cache.restoreEntry(&ext_prompt, hybrid_key).id);
+    try testing.expectEqual(@as(u64, 650), cache.restoreEntry(&ext_prompt, hybrid_key).tokens);
+}
+
 test "HotPrefixCache: restore clamps an inflated snapshot to the matched length (sliding mask crash)" {
     // Root cause of a broadcast_shapes crash (mask 16890 vs KV 16892 at ~16K ctx): a snapshot committed with a KV buffer
     // LONGER than its logical token count — PLD/speculative decode leaves stale
