@@ -1106,6 +1106,66 @@ test "hy4 request: a served reply's end point serves the next turn that adds to 
     try testing.expect(next >= end);
 }
 
+test "hy4 request: a next turn whose history came back through the tokenizer, spelled its way, restores where the turn that carries the forwarded ids does and says its tokens (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const h = try hy4_held.acquire(.stq_resident);
+    const ids = try hy4_contract.prompt(a, h.dir);
+    defer a.free(ids);
+    var tok = try @import("../tokenizer.zig").loadTokenizer(testing.io, a, h.dir);
+    defer tok.deinit();
+    const prompt = try a.alloc(u32, 600);
+    defer a.free(prompt);
+    for (prompt, 0..) |*t, i| t.* = ids[(i * 7 + 2) % ids.len];
+    // The token a template ends a turn with: an added token, which bounds the reply's text in the next prompt.
+    var added = tok.special_tokens.valueIterator();
+    const turn_end: u32 = while (added.next()) |id| {
+        if (id.* < h.ld.config.vocab_size) break id.*;
+    } else return error.SkipZigTest;
+    var want: std.ArrayList(u32) = .empty;
+    defer want.deinit(a);
+    var want_reused: u32 = 0;
+    for ([_]bool{ false, true }) |through_tokenizer| {
+        var sv: Served = undefined;
+        try sv.init(h.ld, h.dir);
+        defer sv.deinit();
+        sv.entry.tokenizer = &tok;
+        var r: u32 = 0;
+        var first = try sv.request(prompt, 4, &r);
+        defer first.deinit(a);
+        var turn: std.ArrayList(u32) = .empty;
+        defer turn.deinit(a);
+        try turn.appendSlice(a, prompt);
+        try turn.appendSlice(a, first.items);
+        if (through_tokenizer) {
+            // A client sends text, and the tokenizer spells it its own way: other ids for the same bytes.
+            const text = try tok.decode(a, turn.items);
+            defer a.free(text);
+            const spelled = try tok.encode(a, text);
+            defer a.free(spelled);
+            // The fixture's ids are no encoding of their text, so the two turns differ from early in the prompt.
+            try testing.expect(!std.mem.eql(u32, spelled, turn.items));
+            const back = try tok.decode(a, spelled);
+            defer a.free(back);
+            try testing.expectEqualStrings(text, back);
+            turn.clearRetainingCapacity();
+            try turn.appendSlice(a, spelled);
+        }
+        try turn.appendSlice(a, &.{ turn_end, ids[3] });
+        var next = try sv.request(turn.items, 3, &r);
+        defer next.deinit(a);
+        if (!through_tokenizer) {
+            want_reused = sv.reused;
+            try want.appendSlice(a, next.items);
+            try testing.expect(want_reused >= prompt.len + first.items.len);
+            continue;
+        }
+        errdefer std.debug.print("the turn spelled by the tokenizer reused {d} tokens, the forwarded ids {d}\n", .{ sv.reused, want_reused });
+        try testing.expectEqual(want_reused, sv.reused);
+        try testing.expectEqualSlices(u32, want.items, next.items);
+    }
+}
+
 /// One conversation through `Served`: each `say` is a request over all of it so far, whose reply and one new token join it.
 const Conversation = struct {
     turn: std.ArrayList(u32) = .empty,
@@ -1700,7 +1760,7 @@ test "hy4 seats: a short turn restored from a shared SSD system prompt does not 
         defer cache.deinit();
         cache.step = 512;
         var cps = [1]@import("../trunk.zig").SSMCheckpoint{cp};
-        hy4_prefix.writeThrough(hc, m, &cache, prompt_b[0..512], false, .{}, null, &cps, m.s);
+        hy4_prefix.writeThrough(hc, m, &cache, prompt_b[0..512], false, .{}, null, &cps, .prompt_end, m.s);
         hc.disk.?.drainWriter();
         try testing.expectEqual(@as(usize, 1), hc.disk.?.entryCount());
     }

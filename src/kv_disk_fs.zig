@@ -314,22 +314,6 @@ pub const Fs = struct {
 
     // ── accounting ──
 
-    /// The volume's free bytes expressed in logical file bytes: the layer holds `physical` bytes where the files hold
-    /// `logical`. Both are read under a single VFS lock so concurrent writes cannot skew them.
-    pub fn freeAsFiles(self: *const Fs, free: u64) u64 {
-        return self.freeAsFilesWith(free, 0);
-    }
-
-    /// Same as `freeAsFiles`, adding `held_logical` (e.g. the tier's own `total_bytes`) BEFORE subtracting `logical`
-    /// so deduplicated layers where `logical > free + physical` do not clamp `freeAsFiles` to 0 and over-report space.
-    pub fn freeAsFilesWith(self: *const Fs, free: u64, held_logical: u64) u64 {
-        const sp = self.vfs.spaceBytes();
-        const total: u128 = @as(u128, free) + @as(u128, sp.physical) + @as(u128, held_logical);
-        const logical: u128 = @as(u128, sp.logical);
-        if (total <= logical) return 0;
-        return @intCast(@min(total - logical, std.math.maxInt(u64)));
-    }
-
     /// Gives the volume back the layer's dead bytes.
     pub fn reclaim(self: *const Fs) void {
         _ = self.vfs.reclaim();
@@ -339,6 +323,11 @@ pub const Fs = struct {
     /// record an empty layer keeps (`prefix_vfs.state_record_bytes`).
     pub fn heldBytes(self: *const Fs) u64 {
         return self.vfs.bytesBeyondEmpty();
+    }
+
+    /// The bytes the tier's live files hold on the volume: `heldBytes` less what deleted files left unpunched.
+    pub fn liveBytes(self: *const Fs) u64 {
+        return self.vfs.liveBytesBeyondEmpty();
     }
 
     /// Folds the layer's journal into its snapshot, so the records of what was deleted stop holding the volume.

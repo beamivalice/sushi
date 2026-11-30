@@ -43,6 +43,7 @@ pub fn writeThrough(
     prompt: []const u32,
     media: @import("../prefix_cache.zig").MediaStamp,
     cps: []@import("../trunk.zig").SSMCheckpoint,
+    prompt_end: bool,
     s: @import("../mlx.zig").mlx_stream,
 ) bool {
     _ = entry_id;
@@ -50,7 +51,7 @@ pub fn writeThrough(
     const lent = lendSlot(slot);
     defer if (lent) |l| l.end();
     hc.commit_media_chain = slot.media_chain;
-    hy4_prefix.writeThrough(hc, m, &slot.cache, prompt, slot.has_tools, media, slot.restored_disk, cps, s);
+    hy4_prefix.writeThrough(hc, m, &slot.cache, prompt, slot.has_tools, media, slot.restored_disk, cps, if (prompt_end) .prompt_end else .chunk, s);
     return true;
 }
 

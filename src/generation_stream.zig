@@ -348,6 +348,8 @@ const StopSpec = struct {
     stops: []const []const u8 = &.{},
     /// Completions decode the raw continuation (null = chat decode); true drops flagged special tokens.
     completion_skip_special: ?bool = null,
+    /// The client sent the prompt as token ids (`SubmitParams.keep_ids`).
+    keep_ids: bool = false,
 };
 
 /// Feeds the stream path's `Gate` token by token. The answer is still cut by `stop_sequences.earliest`
@@ -594,6 +596,7 @@ pub fn nonStreamingViaScheduler(
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = full_prompt,
+        .keep_ids = stop.keep_ids,
         .cached_tokens = cached_tokens,
         .has_tools = has_tools,
         .enable_thinking = enable_thinking,
@@ -912,7 +915,7 @@ pub fn handleNonStreamingGeneration(
                 try allocator.alloc(u8, 0);
             defer allocator.free(tc_timings_field);
 
-            const tc_details = try formatReasoningDetails(allocator, tok, deliveredReasoning(budget_truncated_reasoning, tc_think_split.reasoning_content) orelse "");
+            const tc_details = try formatReasoningDetails(allocator, tok, reading, opens_think, result.token_ids, deliveredReasoning(budget_truncated_reasoning, tc_think_split.reasoning_content) orelse "");
             defer allocator.free(tc_details);
             const tc_usage_obj = try formatChatUsage(allocator, result.prompt_tokens, result.completion_tokens, result.cached_tokens, tc_details);
             defer allocator.free(tc_usage_obj);
@@ -964,7 +967,7 @@ pub fn handleNonStreamingGeneration(
     var reasoning_json: []const u8 = "";
     var reasoning_allocated = false;
     const reasoning_text = deliveredReasoning(budget_truncated_reasoning, think_split.reasoning_content);
-    const usage_details_json = try formatReasoningDetails(allocator, tok, reasoning_text orelse "");
+    const usage_details_json = try formatReasoningDetails(allocator, tok, reading, opens_think, result.token_ids, reasoning_text orelse "");
     defer allocator.free(usage_details_json);
     if (reasoning_text) |reasoning| {
         const escaped_reasoning = try jsonEscape(allocator, reasoning);
@@ -1536,14 +1539,14 @@ pub fn handleStreamingGeneration(
     // `return_progress`: llama.cpp ships a 0% progress chunk as soon as prompt
     // processing starts; ours names the whole prompt's token count at once, so
     // a client sizing the bar needs no later chunk to learn it.
-    const progress_total = slot_handle.?.full_prompt.len;
+    const progress_fallback: usize = prompt_ids.len;
     var progress_sent: ?PrefillNumbers = null;
     var progress_sent_at: i64 = 0;
     var progress_window = false;
     var progress_final = false;
     if (return_progress) {
-        try sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_total, 0, 0, 0);
-        progress_sent = .{ .cache = 0, .processed = 0, .time_ms = 0 };
+        try sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_fallback, 0, 0, 0);
+        progress_sent = .{ .total = progress_fallback, .cache = 0, .processed = 0, .time_ms = 0 };
         progress_sent_at = nowMsMonotonic(stream.io);
     }
 
@@ -1624,6 +1627,9 @@ pub fn handleStreamingGeneration(
     // Tokenize concatenated delivered text; SSE boundaries are not token boundaries.
     var delivered_reasoning = std.ArrayList(u8).empty;
     defer delivered_reasoning.deinit(allocator);
+    // The ids as generated, for the usage chunk's reasoning count.
+    var generated_ids = std.ArrayList(u32).empty;
+    defer generated_ids.deinit(allocator);
     var reasoning_tokens_sent: usize = 0; // reasoning deltas actually emitted (the budget is counted in these)
     var think_tokens: i32 = 0; // count of tokens generated in think block
     var budget_exhausted = false; // true when reasoning budget hit
@@ -1642,7 +1648,10 @@ pub fn handleStreamingGeneration(
         if (reply_over or (stopped and !arms_wait)) break;
         if (stopped) reply_over = true;
         const token_id: u32 = if (reply_over) 0 else switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
-            .token => |t| t,
+            .token => |t| got: {
+                if (include_usage) try generated_ids.append(allocator, t);
+                break :got t;
+            },
             .done => if (stop_gate.hasHeld() or reply_dec.hasHeld()) flush: {
                 tail_flush = true;
                 break :flush 0;
@@ -1667,11 +1676,11 @@ pub fn handleStreamingGeneration(
                 // nothing new keeps the plain keepalive.
                 if (return_progress and !progress_final and ts.delivered == 0) {
                     const s = ts.slot.?;
-                    const n = PrefillNumbers.of(s);
+                    const n = PrefillNumbers.of(s, progress_fallback);
                     if (n.movedFrom(progress_sent.?)) {
                         const now = nowMsMonotonic(stream.io);
                         if (!progress_window or now - progress_sent_at >= PROGRESS_INTERVAL_MS) {
-                            sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_total, n.cache, n.processed, n.time_ms) catch {
+                            sendSSEProgressChunk(allocator, stream, chat_id, model_name, n.total, n.cache, n.processed, n.time_ms) catch {
                                 logClientCancel("progress write failed (client disconnected)", request_id);
                                 ts.slot.?.cancel();
                                 client_gone = true;
@@ -1695,15 +1704,15 @@ pub fn handleStreamingGeneration(
         };
         if (return_progress and !progress_final) {
             progress_final = true;
-            if (progress_sent.?.processed != progress_total) {
-                const n = PrefillNumbers.of(ts.slot.?);
-                sendSSEProgressChunk(allocator, stream, chat_id, model_name, progress_total, n.cache, progress_total, n.time_ms) catch {
+            const fin = PrefillNumbers.finalOf(ts.slot.?, progress_fallback);
+            if (progress_sent.?.processed != fin.processed or progress_sent.?.total != fin.total) {
+                sendSSEProgressChunk(allocator, stream, chat_id, model_name, fin.total, fin.cache, fin.processed, fin.time_ms) catch {
                     logClientCancel("progress write failed (client disconnected)", request_id);
                     ts.slot.?.cancel();
                     client_gone = true;
                     break;
                 };
-                progress_sent = .{ .cache = n.cache, .processed = progress_total, .time_ms = n.time_ms };
+                progress_sent = fin;
                 progress_sent_at = nowMsMonotonic(stream.io);
             }
         }
@@ -2161,7 +2170,7 @@ pub fn handleStreamingGeneration(
         // the ending twice (PR #147's doubled truncation banner). The
         // final chunk above listed what content had left unlisted.
         if (include_usage) {
-            const details = try formatReasoningDetails(allocator, tok, delivered_reasoning.items);
+            const details = try formatReasoningDetails(allocator, tok, reading, opens_think, generated_ids.items, delivered_reasoning.items);
             defer allocator.free(details);
             const usage_json = try formatChatUsage(allocator, total_prompt, ts.completion_tokens, ts.cached_tokens, details);
             defer allocator.free(usage_json);
@@ -2313,22 +2322,41 @@ fn sendSSEChunk(
 /// report the latest numbers at this cadence instead of flooding the stream.
 pub const PROGRESS_INTERVAL_MS: i64 = 250;
 
-/// The numbers one `prompt_progress` chunk carries, read off a slot's atomics.
+/// The numbers one `prompt_progress` chunk carries, read off a slot's atomics, with `cache <= processed <= total`
+/// guaranteed even if respelling changed `full_prompt.len` after submission.
 pub const PrefillNumbers = struct {
+    total: u64,
     cache: u64,
     processed: u64,
     time_ms: u64,
 
-    pub fn of(slot: *const scheduler_mod.Slot) PrefillNumbers {
+    pub fn of(slot: *const scheduler_mod.Slot, fallback_total: usize) PrefillNumbers {
+        const raw_processed = slot.prefill_progress.processed.load(.acquire);
+        const raw_cache = slot.prefill_progress.cache.load(.acquire);
+        const raw_total = slot.prefill_progress.total.load(.acquire);
+        const total: u64 = if (raw_total > 0) raw_total else fallback_total;
+        const processed = @min(raw_processed, total);
+        const cache = @min(raw_cache, processed);
         return .{
-            .cache = slot.prefill_progress.cache.load(.monotonic),
-            .processed = slot.prefill_progress.processed.load(.monotonic),
+            .total = total,
+            .cache = cache,
+            .processed = processed,
             .time_ms = slot.prefill_progress.elapsed_ms.load(.monotonic),
         };
     }
 
+    pub fn finalOf(slot: *const scheduler_mod.Slot, fallback_total: usize) PrefillNumbers {
+        const n = of(slot, fallback_total);
+        return .{
+            .total = n.total,
+            .cache = @min(n.cache, n.total),
+            .processed = n.total,
+            .time_ms = n.time_ms,
+        };
+    }
+
     pub fn movedFrom(self: PrefillNumbers, seen: PrefillNumbers) bool {
-        return self.processed != seen.processed or self.time_ms != seen.time_ms or self.cache != seen.cache;
+        return self.processed != seen.processed or self.time_ms != seen.time_ms or self.cache != seen.cache or self.total != seen.total;
     }
 };
 
@@ -2337,7 +2365,7 @@ fn sendSSEProgressChunk(
     stream: *Conn,
     chat_id: i64,
     model_name: []const u8,
-    total: usize,
+    total: u64,
     cache: u64,
     processed: u64,
     time_ms: u64,
@@ -2362,7 +2390,7 @@ pub fn sendCompletionProgressChunk(
     cmpl_id: i64,
     created_ts: i64,
     model_name: []const u8,
-    total: usize,
+    total: u64,
     cache: u64,
     processed: u64,
     time_ms: u64,
@@ -2705,15 +2733,20 @@ pub fn contextOverflowMessage(buf: []u8, prompt_tokens: usize, ctx: usize, kv_ca
 }
 
 /// Delivered reasoning is a subset of completion_tokens, not an additional charge.
-fn formatReasoningDetails(allocator: std.mem.Allocator, tok: *const tokenizer_mod.Tokenizer, text: []const u8) ![]u8 {
-    const bare = try think_tags.withoutLead(allocator, text);
-    defer if (bare) |b| allocator.free(b);
-    const clean = bare orelse text;
-    if (clean.len == 0) return reasoningDetailsJson(allocator, 0);
-    const ids = try tok.encode(allocator, clean);
-    defer allocator.free(ids);
-    return reasoningDetailsJson(allocator, ids.len);
+fn formatReasoningDetails(
+    allocator: std.mem.Allocator,
+    tok: *const tokenizer_mod.Tokenizer,
+    reading: think_tags.Reading,
+    opens_think: bool,
+    generated: []const u32,
+    text: []const u8,
+) ![]u8 {
+    return reasoningDetailsJson(allocator, try reasoningTokens(allocator, tok, reading, opens_think, generated, text));
 }
+
+/// The generated tokens the delivered reasoning `text` is made of (`think_tags.reasoningTokenCount`), never a
+/// `tok.encode` re-encoding.
+pub const reasoningTokens = think_tags.reasoningTokenCount;
 
 fn reasoningDetailsJson(allocator: std.mem.Allocator, count: usize) ![]u8 {
     return std.fmt.allocPrint(allocator, ",\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}", .{count});
@@ -3513,6 +3546,203 @@ test "reasoning usage preserves totals and reports zero" {
     }
 }
 
+test "reasoning usage counts the tokens the model generated, where the tokenizer would merge two of them; a capped reasoning counts the token it cuts" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    // One merged token `ab` the encoder prefers; the model wrote `a` and `b` apart.
+    try tok.vocab.put("ab", 300);
+    try tok.id_to_token.put(300, "ab");
+    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    const reading = think_tags.readingOf(&tok);
+    const generated = [_]u32{ 256, 'a', 'b', 'c', 257, 'a', 'b' };
+    const by_text = try tok.encode(a, "abc");
+    defer a.free(by_text);
+    try std.testing.expectEqual(@as(usize, 2), by_text.len);
+    try std.testing.expectEqual(@as(usize, 3), try reasoningTokens(a, &tok, reading, false, &generated, "abc"));
+    try std.testing.expectEqual(@as(usize, 2), try reasoningTokens(a, &tok, reading, false, &generated, "ab"));
+    // One merged token cut by a cap still counts once.
+    try std.testing.expectEqual(@as(usize, 1), try reasoningTokens(a, &tok, reading, false, &.{ 256, 300, 'c', 257 }, "a"));
+    // Text absent from generated thoughts never falls back to tok.encode.
+    try std.testing.expectEqual(@as(usize, 0), try reasoningTokens(a, &tok, reading, false, &generated, "zzz"));
+    try std.testing.expectEqual(@as(usize, 0), try reasoningTokens(a, &tok, reading, false, &generated, ""));
+}
+
+test "reasoningTokens avoids think tag and visible content collisions and multi-thought tok.encode fallback" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tok.vocab.put("ab", 300);
+    try tok.id_to_token.put(300, "ab");
+    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    try tok.vocab.put("cd", 301);
+    try tok.id_to_token.put(301, "cd");
+    try tok.merge_ranks.put(.{ .left = "c", .right = "d" }, 1);
+    try tok.vocab.put("ok", 302);
+    try tok.id_to_token.put(302, "ok");
+    try tok.merge_ranks.put(.{ .left = "o", .right = "k" }, 2);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const reading = think_tags.readingOf(&tok);
+
+    // (a) Thought "think" inside <think>think</think>ok split into 5 tokens -> 5 (not 1 inside <think>).
+    try std.testing.expectEqual(@as(usize, 5), try reasoningTokens(a, &tok, reading, false, &.{ open_id, 't', 'h', 'i', 'n', 'k', close_id, 302 }, "think"));
+    // (b) Prior visible content "ok" (1 token) + thought "o"+"k" (2 tokens) -> 2 (not 1).
+    try std.testing.expectEqual(@as(usize, 2), try reasoningTokens(a, &tok, reading, false, &.{ 302, open_id, 'o', 'k', close_id }, "ok"));
+    // (c) Multi-thought <think>a+b</think>mid<think>c+d</think> joined by "\n\n" -> 4 (no tok.encode merge / synthetic "\n\n").
+    try std.testing.expectEqual(@as(usize, 4), try reasoningTokens(a, &tok, reading, false, &.{ open_id, 'a', 'b', close_id, 'm', 'i', 'd', open_id, 'c', 'd', close_id }, "ab\n\ncd"));
+}
+
+test "return_progress keeps cache <= processed <= total and stays monotonic when respelling lengthens full_prompt" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    var cfg = @import("model.zig").ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.cleanup_queue.deinit(a);
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos: u32,
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            // Simulate respelling lengthening 10 -> 15 tokens, then restoring 14 cached tokens.
+            slot.prefill_progress.total.store(15, .release);
+            slot.prefill_progress.cache.store(14, .release);
+            slot.prefill_progress.processed.store(14, .release);
+            slot.prefill_progress.elapsed_ms.store(5, .monotonic);
+            slot.notePrefillProgress();
+            // Give the stream loop a brief moment to emit the mid-prefill progress chunk before token 0.
+            var ts = std.c.timespec{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+            slot.prompt_tokens = 15;
+            slot.cached_tokens = 14;
+            slot.completion_tokens = 1;
+            slot.pushToken('o');
+            slot.pushToken(self.eos);
+            slot.markFinished("stop");
+        }
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, std.testing.io);
+
+    var driver = Driver{ .sch = &sch, .eos = eos_id };
+    const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    const prompt: [10]u32 = @splat('a');
+    const eos = [_]u32{eos_id};
+    handleStreamingGeneration(
+        a,
+        &conn,
+        &lm,
+        &tok,
+        &prompt,
+        8,
+        .{},
+        &eos,
+        &.{},
+        "m",
+        false,
+        true,
+        false,
+        null,
+        false,
+        false,
+        -1,
+        false,
+        false,
+        false,
+        null,
+        &.{},
+        0,
+        .{},
+        null,
+        0,
+        null,
+        7,
+    ) catch |e| {
+        t.join();
+        _ = std.c.close(sv[0]);
+        return e;
+    };
+    _ = std.c.close(sv[0]);
+    t.join();
+
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+
+    var prev_processed: i64 = -1;
+    var last_total: i64 = 0;
+    var last_processed: i64 = 0;
+    var last_cache: i64 = 0;
+    var progress_chunks: usize = 0;
+    var lines = std.mem.splitScalar(u8, wire_buf.items, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+        defer parsed.deinit();
+        const pp_val = parsed.value.object.get("prompt_progress") orelse continue;
+        const pp = pp_val.object;
+        const total = pp.get("total").?.integer;
+        const cache = pp.get("cache").?.integer;
+        const processed = pp.get("processed").?.integer;
+        try std.testing.expect(cache <= processed);
+        try std.testing.expect(processed <= total);
+        try std.testing.expect(processed >= prev_processed);
+        prev_processed = processed;
+        last_total = total;
+        last_processed = processed;
+        last_cache = cache;
+        progress_chunks += 1;
+    }
+    try std.testing.expect(progress_chunks >= 2);
+    try std.testing.expectEqual(@as(i64, 15), last_total);
+    try std.testing.expectEqual(@as(i64, 15), last_processed);
+    try std.testing.expectEqual(@as(i64, 14), last_cache);
+}
+
 test "reasoning usage tokenization ignores SSE boundaries" {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmpty(a);
@@ -3524,15 +3754,21 @@ test "reasoning usage tokenization ignores SSE boundaries" {
     try tok.vocab.put("a", 1);
     try tok.vocab.put("b", 2);
     try tok.vocab.put("ab", 3);
+    try tok.id_to_token.put(1, "a");
+    try tok.id_to_token.put(2, "b");
+    try tok.id_to_token.put(3, "ab");
     try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
     var delivered = std.ArrayList(u8).empty;
     defer delivered.deinit(a);
     try delivered.appendSlice(a, "a");
     try delivered.appendSlice(a, "b");
-    const details = try formatReasoningDetails(a, &tok, delivered.items);
+    const details = try formatReasoningDetails(a, &tok, .text, true, &.{3}, delivered.items);
     defer a.free(details);
     try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":1}", details);
-    const empty = try formatReasoningDetails(a, &tok, "");
+    const split = try formatReasoningDetails(a, &tok, .text, true, &.{ 1, 2 }, delivered.items);
+    defer a.free(split);
+    try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":2}", split);
+    const empty = try formatReasoningDetails(a, &tok, .text, true, &.{3}, "");
     defer a.free(empty);
     try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":0}", empty);
 }
@@ -3544,12 +3780,17 @@ test "formatReasoningDetails strips structural tag leads before counting tokens"
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const reading = think_tags.readingOf(&tok);
+    const generated = [_]u32{ open_id, 'a', 'b', call_id, close_id };
     const with_lead = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
     defer a.free(with_lead);
-    const details = try formatReasoningDetails(a, &tok, with_lead);
+    const details = try formatReasoningDetails(a, &tok, reading, false, &generated, with_lead);
     defer a.free(details);
     try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":3}", details);
-    const lone = try formatReasoningDetails(a, &tok, lead);
+    const lone = try formatReasoningDetails(a, &tok, reading, false, &generated, lead);
     defer a.free(lone);
     try std.testing.expectEqualStrings(",\"completion_tokens_details\":{\"reasoning_tokens\":0}", lone);
 }

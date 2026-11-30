@@ -1228,10 +1228,11 @@ pub const Generator = struct {
 
     /// SSD-first write-through: called at every completed prefill chunk with the absolute KV
     /// position and the SSM checkpoints so far, so a cancelled prefill leaves a restorable prefix.
-    /// The hook may `release` a checkpoint whose state it has put on SSD; its position stays listed.
+    /// The hook may `release` a checkpoint whose state it has put on SSD; its position stays listed. `prompt_end`:
+    /// the position is the prefill's last, where the prompt's own restore point stands.
     pub const WriteThroughHook = struct {
         ctx: *anyopaque,
-        call: *const fn (ctx: *anyopaque, abs_kv_pos: usize, cps: []SSMCheckpoint) void,
+        call: *const fn (ctx: *anyopaque, abs_kv_pos: usize, cps: []SSMCheckpoint, prompt_end: bool) void,
     };
 
     /// An owner's price of the next chunk's width, asked between two steps (`PrefillJob.repriceWidth`, `confirmWiden`).
@@ -1449,12 +1450,8 @@ pub const Generator = struct {
             // above must not densify checkpoint spacing (16× more captures at
             // 255K ctx otherwise). nextChunkEnd already shortens a chunk to land
             // on stride boundaries, so a capped chunk stays compatible.
-            // The stride covers the base a load ran with: the named max, else 8192 (a bound-free load keeps its old grid),
-            // for every load. Only a per-request loop that cannot widen (its option off) needs no more than its chunk.
-            const cp_stride_base: usize = if ((@import("bills.zig").perRequestPrefillChunkEnabled(&xfm.config) or xfm.config.static_prefill_chunk != 0) and !options.adaptive_chunk_width)
-                PREFILL_CHUNK
-            else
-                @max(PREFILL_CHUNK, @import("bills.zig").checkpointStrideBase(&xfm.config));
+            // The stride covers the chunk and the load's hold grid (`bills.walkStrideBase`), the bills' own reading.
+            const cp_stride_base: usize = @import("bills.zig").walkStrideBase(&xfm.config, PREFILL_CHUNK, options.adaptive_chunk_width);
             const ssm_cp_stride: usize = if (!want_ssm_cp)
                 0
             else if (arch_request != null)
@@ -1951,7 +1948,7 @@ pub const Generator = struct {
             if (options.prefill_wake) |w| w.call(w.ctx);
             // Persist this chunk now: the KV bytes for [0, pos) are final.
             if (options.write_through_hook) |wt| {
-                wt.call(wt.ctx, self.pos + self.ssm_cp_offset, self.ssm_checkpoints.items);
+                wt.call(wt.ctx, self.pos + self.ssm_cp_offset, self.ssm_checkpoints.items, self.pos == self.loop_end);
             }
             // The next chunk's width is priced at this boundary, after the `mlx_clear_cache` (steady state).
             self.reprice_due = options.width_priced and self.adapt_chunked and self.pos < self.loop_end;
@@ -2009,7 +2006,7 @@ pub const Generator = struct {
                         return e;
                     };
                     // DeepSeek's shared point leaves before the final span appends to the rows it views.
-                    if (prefix_arch.restorePointModel(xfm)) if (options.write_through_hook) |wt| wt.call(wt.ctx, final_abs, self.ssm_checkpoints.items);
+                    if (prefix_arch.restorePointModel(xfm)) if (options.write_through_hook) |wt| wt.call(wt.ctx, final_abs, self.ssm_checkpoints.items, true);
                     self.ssm_cp_peak = @max(self.ssm_cp_peak, @as(u32, @intCast(self.ssm_checkpoints.items.len)));
                     // The head's own QSA leftover at this position: its ring is 32 rows and
                     // the clamp back to this checkpoint comes a whole generated tail later.

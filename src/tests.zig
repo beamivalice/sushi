@@ -172,6 +172,7 @@ test {
     _ = @import("kv_disk_restore.zig");
     _ = @import("kv_disk_persist.zig");
     _ = @import("kv_disk_index.zig");
+    _ = @import("live_points.zig");
     _ = @import("kv_disk_restore_test.zig");
     _ = @import("kv_disk_persist_test.zig");
     _ = @import("kv_disk_index_test.zig");

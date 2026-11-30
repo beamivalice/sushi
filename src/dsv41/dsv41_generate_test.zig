@@ -2728,7 +2728,7 @@ test "dsv41 engine: a restore point the MLX route wrote to the SSD tier restores
         ctx.cache.step = point;
         const cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &fx.xfm.defaultCtx(), point, true)).?;
-        dsv41_prefix.writeThroughDsv41(&hc, fx.model(), ctx.cache, prompt[0..point], false, .{}, cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, fx.model(), ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(fx.model()));
         _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
         hc.flushPendingDisk(fx.xfm.s);
@@ -4757,7 +4757,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
         var cps = [1]trunk_mod.SSMCheckpoint{(try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &fx.xfm.defaultCtx(), point, true)).?};
         defer cps[0].deinit(a);
         mlx.engine.fault.arm(1);
-        dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, &cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, &cps, .chunk);
         mlx.engine.fault.disarm();
         try testing.expectEqual(@as(usize, 0), hc.disk.?.entryCount());
         try testing.expect(!mlx.errorPending());
@@ -4767,7 +4767,7 @@ test "dsv41 engine: a write-through or a restore that fails and is handled leave
     {
         const cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &fx.xfm.defaultCtx(), point, true)).?;
-        dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(m));
         _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
         hc.flushPendingDisk(fx.xfm.s);
@@ -4845,7 +4845,7 @@ test "dsv41 engine: a Cooler load writes a restore point to the SSD tier and res
         errdefer c.names.deinit(a);
         const cps = try a.alloc(trunk_mod.SSMCheckpoint, 1);
         cps[0] = (try dsv41_prefix.captureCheckpoint(a, &fx.xfm, &fx.xfm.defaultCtx(), point, true)).?;
-        dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, "prefill");
+        dsv41_prefix.writeThroughDsv41(&hc, m, ctx.cache, prompt[0..point], false, .{}, cps, .chunk);
         try testing.expect(cps[0].isReleased());
         try dsv41_prefix.markRows(ctx.cache, @import("dsv41_model.zig").stateStream(m));
         _ = try hc.commitWithState(ctx.cache, prompt[0..point], false, 0, cps, null, null);
@@ -5290,10 +5290,12 @@ test "dsv41 generator: under a write-through every restore point the tier takes 
     // The tier's part: past its floor it takes every point it is shown and releases it, the newest too.
     const Tier = struct {
         seen: [256]usize = undefined,
+        ends: [256]bool = undefined,
         n: usize = 0,
-        fn call(ctx: *anyopaque, pos: usize, cps: []SSMCheckpoint) void {
+        fn call(ctx: *anyopaque, pos: usize, cps: []SSMCheckpoint, prompt_end: bool) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.seen[self.n] = pos;
+            self.ends[self.n] = prompt_end;
             self.n += 1;
             if (pos < floor) return;
             for (cps) |*cp| cp.release();
@@ -5307,6 +5309,9 @@ test "dsv41 generator: under a write-through every restore point the tier takes 
     defer gen.deinit(a);
     // Points at 256, 512 and 768 and the prompt-end snapshot at 1369, which the tier sees before the final span runs.
     try testing.expectEqual(@as(usize, 1369), tier.seen[tier.n - 1]);
+    // Only that call is told the prompt ends there: a chunk's write may keep no point off the tier's grid.
+    try testing.expect(tier.n > 1);
+    for (tier.seen[0..tier.n], tier.ends[0..tier.n]) |pos, end| try testing.expectEqual(pos == 1369, end);
     try testing.expectEqual(@as(usize, 4), gen.ssm_checkpoints.items.len);
     for (gen.ssm_checkpoints.items) |*cp| try testing.expect(cp.isReleased());
     var got: std.ArrayList(u32) = .empty;
@@ -5374,7 +5379,7 @@ test "dsv41 generator: a chunked prefill tells the model the tokens after each c
     // The hook runs once a chunk and once more at the prompt end, before the final span.
     const Count = struct {
         n: usize = 0,
-        fn call(ctx: *anyopaque, _: usize, _: []SSMCheckpoint) void {
+        fn call(ctx: *anyopaque, _: usize, _: []SSMCheckpoint, _: bool) void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.n += 1;
         }

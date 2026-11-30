@@ -877,7 +877,7 @@ test "a stale clear never deletes the root a tier opens while the clear holds it
     try testing.expect(second.private_root);
 }
 
-test "prefix_cache_admin: runClear syncs static_bill .parked on clear" {
+test "prefix_cache_admin: a clear drops the tier's held restore points, which are the load's host line and never on the static bill's parked line" {
     const io = testing.io;
     const a = testing.allocator;
     const kv_disk_cache = @import("kv_disk_cache.zig");
@@ -916,10 +916,12 @@ test "prefix_cache_admin: runClear syncs static_bill .parked on clear" {
     });
     d.held_bytes = d.held.items[0].bytes.len;
     static_bill.syncParked(entry);
-    try testing.expectEqual(@as(u64, 18), l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), l.of(.parked));
 
     var req: ClearRequest = .{ .entry = entry, .action = .clear };
     runClear(io, &req);
     try testing.expectEqual(ClearOutcome.cleared, req.outcome);
     try testing.expectEqual(@as(u64, 0), l.of(.parked));
+    try testing.expectEqual(@as(u64, 0), d.held_bytes);
+    try testing.expectEqual(@as(usize, 0), d.held.items.len);
 }

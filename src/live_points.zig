@@ -31,13 +31,32 @@ pub fn anyUnflushed(points: anytype, disk: ?*const DiskTier) bool {
     return false;
 }
 
-/// Releases the stored points of `cps` off the tier's row-segment grid: their rows past the last segment would be
-/// written again by the next point, so they stay the live record's only. True when a point is left to write.
-pub fn releaseOffGrid(disk: *const DiskTier, cps: []trunk.SSMCheckpoint) bool {
-    const span: usize = if (disk.grown) |g| g.span else 0;
+/// Where in its request a write-through stands: after a prefill chunk, at the prompt's end, or inside the reply (a
+/// thought's point, the reply's end).
+pub const Stage = enum {
+    chunk,
+    prompt_end,
+    decode,
+
+    /// The position of the one point off the grid this write may take to the tier, for a request `seated` or not.
+    pub fn tip(stage: Stage, seated: bool, top: usize) ?usize {
+        return if (seated or stage == .chunk) null else top;
+    }
+};
+
+/// The tier's row-segment grid, 0 where its points are stored whole.
+pub fn gridSpan(disk: *const DiskTier) usize {
+    return if (disk.grown) |g| g.span else 0;
+}
+
+/// Releases the stored points of `cps` off the row-segment grid of `span` tokens: their rows past the last segment
+/// would be written again by the next point. The one exception is `tip`, the point at the end of a prompt or a reply
+/// whose request keeps no live record (`Stage.tip`): no later write of that request covers it. A prefill chunk's point
+/// off the grid is never written, whoever the request is. True when a point is left to write.
+pub fn releaseOffGrid(span: usize, cps: []trunk.SSMCheckpoint, tip: ?usize) bool {
     var pending = false;
     for (cps) |*cp| {
-        if (!cp.isReleased() and span != 0 and cp.pos % span != 0) cp.release();
+        if (!cp.isReleased() and span != 0 and cp.pos % span != 0 and cp.pos != tip) cp.release();
         pending = pending or !cp.isReleased();
     }
     return pending;
@@ -140,4 +159,31 @@ pub fn flush(ctx: anytype, hc: *pc.HotPrefixCache, points: anytype, rec: Record,
     const w = write(hc, cache.entries, cache.config, rec.tokens[0..top], rec.has_tools, media, rec.media_chain, rec.restored, cps.items, rec.base, s);
     if (w.id) |id| markOnDisk(points, d, id);
     return .{ .points = cps.items.len, .top = top, .bytes = w.bytes, .id = w.id };
+}
+
+test "a write-through takes a point off the row-segment grid to the tier only as the tip of a request with no live record, never after a prefill chunk" {
+    const t = std.testing;
+    const Case = struct { stage: Stage, seated: bool, written: []const usize };
+    for ([_]Case{
+        .{ .stage = .chunk, .seated = true, .written = &.{8192} },
+        .{ .stage = .chunk, .seated = false, .written = &.{8192} },
+        .{ .stage = .prompt_end, .seated = true, .written = &.{8192} },
+        .{ .stage = .prompt_end, .seated = false, .written = &.{ 8192, 12288 } },
+        .{ .stage = .decode, .seated = false, .written = &.{ 8192, 12288 } },
+        .{ .stage = .decode, .seated = true, .written = &.{8192} },
+    }) |c| {
+        // Points at 4096 (a chunk's, off the grid), 8192 (on it) and 12288 (the write's top, off it).
+        var cps = [_]trunk.SSMCheckpoint{ .{ .pos = 4096, .layers = &.{} }, .{ .pos = 8192, .layers = &.{} }, .{ .pos = 12288, .layers = &.{} } };
+        try t.expectEqual(true, releaseOffGrid(8192, &cps, c.stage.tip(c.seated, 12288)));
+        var n: usize = 0;
+        for (cps) |cp| if (!cp.isReleased()) {
+            try t.expectEqual(c.written[n], cp.pos);
+            n += 1;
+        };
+        try t.expectEqual(c.written.len, n);
+    }
+    // A tier that stores its points whole has no grid, and a write with nothing left says so.
+    var whole = [_]trunk.SSMCheckpoint{.{ .pos = 4096, .layers = &.{} }};
+    try t.expectEqual(true, releaseOffGrid(0, &whole, null));
+    try t.expectEqual(false, releaseOffGrid(8192, &whole, null));
 }

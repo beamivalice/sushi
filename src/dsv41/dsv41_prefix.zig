@@ -57,6 +57,20 @@ pub const Lives = struct {
     }
 };
 
+/// Record `i`'s tokens, null past the last (`prefix_arch.liveRecord`).
+pub fn liveRecord(cs: *const Lives, i: usize) ?prefix_arch.LiveRecord {
+    if (i >= cs.recs.len) return null;
+    const r = &cs.recs[i];
+    return .{
+        .tokens = r.tokens,
+        .has_tools = r.has_tools,
+        .quant = r.quant,
+        .vision_key = r.vision_key,
+        .media_start = if (r.media_start) |m| @as(usize, m) else null,
+        .ready = r.ready,
+    };
+}
+
 /// A one-row load's record (seat 0's on a load that joins rows).
 pub fn liveOf(hc: *pc.HotPrefixCache) *Live {
     if (comptime !prefix_arch.has("dsv41")) unreachable;
@@ -818,15 +832,15 @@ const Handled = struct {
 
 /// DeepSeek's write-through: the request's restore points on the tier's row-segment grid go to the SSD tier and every
 /// point leaves RAM at once, the newest too: the writer has copied each into its own bounded host buffers when the
-/// commit returns. A point off the grid is kept live only (`Live`), whatever the tier does. Below the tier's floor nothing
-/// is written: the points stay for the commit and are kept live, so the next turn rolls back to them as above it.
-/// `held` names the phase that waited on the writer, for the log.
-pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, held: []const u8) void {
+/// commit returns. A point off the grid is kept live only (`Live`); a request with no record writes one, its tip
+/// (`live_points.Stage.tip` of `stage`). Below the tier's floor nothing is written: the points stay for the commit
+/// and are kept live, so the next turn rolls back to them as above it.
+pub fn writeThroughDsv41(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     const meta = self.takeCommitMeta();
-    writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, held);
+    writeThroughChain(self, m, cache, prompt, has_tools, media, meta.media_chain, meta.restored, cps, stage);
 }
 
-fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []SSMCheckpoint, held: []const u8) void {
+fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *transformer.KVCache, prompt: []const u32, has_tools: bool, media: pc.MediaStamp, chain: []const pc.MediaSpan, restored: ?kv_disk_cache.RestoredRows, cps: []SSMCheckpoint, stage: live_points.Stage) void {
     const s = dsv41_model.stateStream(m);
     if (self.disk == null) return;
     const handled = Handled.begin();
@@ -845,16 +859,14 @@ fn writeThroughChain(self: *pc.HotPrefixCache, m: *dsv41_model.Model, cache: *tr
         };
     }
     // A point off the row-segment grid stays live, and reaches the tier at the handover. A joined request with no seat
-    // keeps no record: every point goes to the tier, one off the grid with the rows past the last segment in its own file.
-    if (live) |l| {
-        keepLive(self, l, m, cps);
-        if (!live_points.releaseOffGrid(&self.disk.?, cps)) return;
-    }
+    // keeps no record: its tip goes to the tier, with the rows past the last segment in its own file.
+    if (live) |l| keepLive(self, l, m, cps);
+    if (!live_points.releaseOffGrid(live_points.gridSpan(&self.disk.?), cps, stage.tip(live != null, prompt.len))) return;
     var sw = io_util.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
     const w = live_points.write(self, cache.entries, cache.config, prompt, has_tools, media, chain, restored, cps, restoredBase(self, m), s);
     if (w.id) |id| if (live) |l| live_points.markOnDisk(l.points.items, &self.disk.?, id);
     // The prefill waits here while the writer's bounded buffer is full: the stall a slow SSD costs.
-    log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt.len, @as(f64, @floatFromInt(w.bytes)) / 1e9, held, sw.read() / std.time.ns_per_ms });
+    log.info("[dsv41-prefix] restore points to SSD at {d}: {d:.2} GB staged, {s} held {d} ms\n", .{ prompt.len, @as(f64, @floatFromInt(w.bytes)) / 1e9, if (stage == .decode) "decode" else "prefill", sw.read() / std.time.ns_per_ms });
 }
 
 /// Rows below this position are the running request's restore, taken from a stored entry: its live record's, else
@@ -883,7 +895,7 @@ pub fn writeDecodePointDsv41(self: *pc.HotPrefixCache, cache: *transformer.KVCac
     const meta = self.takeCommitMeta();
     var cps = [1]SSMCheckpoint{try captureShared(self.allocator, m, tokens.len)};
     defer cps[0].deinit(self.allocator);
-    writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, "decode");
+    writeThroughChain(self, m, cache, tokens, has_tools, media, meta.media_chain, meta.restored, &cps, .decode);
 }
 
 /// A finished request's state stands right behind `pos`, the reply the next prompt repeats: one more point of the
@@ -1211,7 +1223,7 @@ test "dsv41 Live.preparePointSlot preserves rollback anchor when open and writeT
     dummy_model.s = mlx.gpuStream();
     var dummy_cache: KVCache = .{ .entries = &.{}, .step = 0, .allocator = a, .config = .dense };
     // hc.disk == null -> early return, yet commit_restored and commit_media_chain must both be cleared.
-    writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, "test");
+    writeThroughDsv41(&hc, &dummy_model, &dummy_cache, &.{ 1, 2 }, false, .{}, &.{}, .chunk);
     try testing.expectEqual(@as(?kv_disk_cache.RestoredRows, null), hc.commit_restored);
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
 }

@@ -1973,7 +1973,7 @@ const SsdRig = struct {
             var kv = try KVCache.initWithConfig(testing.allocator, r.m.config.layers, .engine_default);
             defer kv.deinit();
             kv.step = at;
-            prefix.writeThrough(&r.hc, r.m, &kv, prompt[0..at], false, .{}, null, cps.items, r.es);
+            prefix.writeThrough(&r.hc, r.m, &kv, prompt[0..at], false, .{}, null, cps.items, .chunk, r.es);
             d.drainWriter();
         }
         tokens.clearRetainingCapacity();

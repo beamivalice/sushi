@@ -116,7 +116,7 @@ pub fn open(config: *ModelConfig, b: Before) error{OutOfMemory}!u64 {
         log.info("[ledger] budget {d} MB (--memory-budget-gb, inside the {d} MB the planning ceiling leaves beside MLX and the other models); the load holds {d} MB so far\n", .{ l.budget() / mb, room / mb, held / mb })
     else
         log.info("[ledger] budget {d} MB (the planning ceiling less what MLX and the other models hold); the load holds {d} MB so far\n", .{ l.budget() / mb, held / mb });
-    return l.budget() -| held -| bills.BILL_MARGIN_BYTES;
+    return l.budget() -| held -| bills.BILL_MARGIN_BYTES -| bills.heldPointsBill(config);
 }
 
 /// The load ends or fails: its ledger goes with it.
@@ -134,7 +134,9 @@ pub fn close(config: *ModelConfig) void {
 /// the widest narrower chunk that holds it (`bills.chunkHoldingContext`, its arena measured dry from the plans).
 pub fn seal(config: *ModelConfig, b: Before, arena: bills.ArenaAt) !void {
     const l = config.static_ledger.?;
-    const bill = b.modelBill();
+    var bill = b.modelBill();
+    // The restore points the SSD tier holds in RAM: a fixed budget, never released for an admission.
+    bill.host = bills.heldPointsBill(config);
     var why: ledger.Refusal = undefined;
     bill.reserveOn(l, &why) catch {
         log.err("[ledger] the model bill of {d} MB is past the budget of {d} MB ({t} refused at {d} MB committed)\n", .{ bill.sum() / mb, l.budget() / mb, why.line, why.committed / mb });
@@ -283,15 +285,15 @@ pub fn holdBill(config: *const ModelConfig, prompt_len: usize, max_tokens: u32, 
 const too_big = "This request does not fit in this model's memory budget; nothing ran.\nTo serve it:\n- Lower max_tokens, shorten the prompt or send fewer or smaller images.";
 const must_wait = "This request fits this model's memory budget only once the running request ends; nothing ran.\nTo serve it:\n- Retry once the running request ends.";
 
-/// Bytes held parked in `entry.prefix_cache` (non-checked-out RAM entries plus SSD-tier held points waiting in RAM).
-/// Checked-out entries belong to an active slot already reserved on `.state` and are never evicted on admission.
+/// Bytes held parked in `entry.prefix_cache`: its non-checked-out RAM entries. The SSD tier's held points are the
+/// load's host line (`bills.heldPointsBill`). Checked-out entries belong to an active slot already reserved on
+/// `.state` and are never evicted on admission.
 fn hotCacheParkedBytes(entry: *const model_registry.LoadedModel) u64 {
     const hc = if (entry.prefix_cache) |*p| p else return 0;
     var total: u64 = 0;
     for (hc.entries.items) |e| {
         if (e.checkout == null) total +|= e.kv_bytes;
     }
-    if (hc.disk) |*d| total +|= d.held_bytes;
     return total;
 }
 
@@ -300,18 +302,12 @@ pub fn parkedBytes(entry: *model_registry.LoadedModel) u64 {
     return sched.parkedStateBytes(entry) +| hotCacheParkedBytes(entry);
 }
 
-/// Admission reclaims `.parked` memory until `ask.bytes` went: the SSD-held points leave RAM first (their copy is on
-/// the tier), then what the arch parks and the RAM tier's sessions, each least recently used first with the waiting
-/// prompt's own last. What that covers stays.
+/// Admission reclaims `.parked` memory until `ask.bytes` went: what the arch parks, then the RAM tier's sessions,
+/// each least recently used first with the waiting prompt's own last. What that covers stays. The SSD tier's held
+/// points are the load's fixed host line and stay too.
 fn releaseParked(entry: *model_registry.LoadedModel, ask: sched.ParkedAsk) void {
     const before = parkedBytes(entry);
-    if (entry.prefix_cache) |*hc| if (hc.disk) |*d| {
-        if (d.held.items.len > 0) {
-            if (entry.handle) |h| d.flushHeld("admission", @import("arch/handle.zig").stream(h));
-        }
-    };
-    var left = ask.bytes -| (before -| parkedBytes(entry));
-    if (left == 0) return;
+    var left = ask.bytes;
     sched.releaseParked(entry, .{
         .bytes = left,
         .prompt = ask.prompt,

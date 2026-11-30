@@ -1205,6 +1205,11 @@ test "cooler contract: a prefill its caller steps forwards one chunk a step, and
                 var abort_opts = options;
                 abort_opts.ctx = ctx;
                 abort_opts.ssm_checkpoint_stride = @intCast(width);
+                // A prefill checkpoints at the load's hold grid, which a named chunk max sets: here the chunk, so the
+                // first step leaves a point.
+                const max_was = ld.xfm.config.overrides.prefill_chunk_max;
+                defer ld.xfm.config.overrides.prefill_chunk_max = max_was;
+                ld.xfm.config.overrides.prefill_chunk_max = @intCast(width);
                 var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, abort_opts);
                 defer job.deinit();
                 try testing.expectEqual(Generator.PrefillJob.Step.more, try job.step(0));
@@ -1361,6 +1366,10 @@ test "cooler contract: PrefillJob cancel_flag salvages checkpoints into cancelle
                 var cancel_opts = options;
                 cancel_opts.ctx = ctx;
                 cancel_opts.ssm_checkpoint_stride = @intCast(width);
+                // The hold grid is the chunk here (a named chunk max), so the first step leaves a point to salvage.
+                const max_was = ld.xfm.config.overrides.prefill_chunk_max;
+                defer ld.xfm.config.overrides.prefill_chunk_max = max_was;
+                ld.xfm.config.overrides.prefill_chunk_max = @intCast(width);
                 cancel_opts.cancel_flag = &cancelled;
                 cancel_opts.cancelled_checkpoint_sink = &sink;
                 var job = try Generator.PrefillJob.init(io, a, ld.xfm, &tok, long, 6, .{ .temperature = 0.0 }, &.{}, cancel_opts);

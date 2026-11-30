@@ -1435,9 +1435,9 @@ fn handleResponsesInner(
     // ── envelope ──
     const is_incomplete = std.mem.eql(u8, status_str, "incomplete");
     const is_completed_status = std.mem.eql(u8, status_str, "completed") or is_incomplete;
-    // reasoning token count for usage.output_tokens_details (re-encode of the
-    // split reasoning text — exact modulo merge boundaries).
-    const reasoning_tok_count: u32 = responsesReasoningTokenCount(allocator, tok, reasoning_text);
+    // reasoning token count for usage.output_tokens_details: counts the generated
+    // tokens backing the delivered reasoning, never a tok.encode re-encoding.
+    const reasoning_tok_count: u32 = responsesReasoningTokenCount(allocator, tok, reading, opens_think, result.token_ids, reasoning_text);
     const envelope = try buildResponsesEnvelope(
         stream.io,
         allocator,
@@ -2584,15 +2584,39 @@ test "Responses history keeps reasoning as reasoning_content, as an input replay
     try testing.expectEqualStrings("fresh thought", stored.history[2].reasoning_content.?);
 }
 
-fn responsesReasoningTokenCount(allocator: std.mem.Allocator, tok: *const tokenizer_mod.Tokenizer, reasoning_text: ?[]const u8) u32 {
+fn responsesReasoningTokenCount(
+    allocator: std.mem.Allocator,
+    tok: *const tokenizer_mod.Tokenizer,
+    reading: think_tags.Reading,
+    opens_think: bool,
+    generated: []const u32,
+    reasoning_text: ?[]const u8,
+) u32 {
     const rt = reasoning_text orelse return 0;
-    const bare = think_tags.withoutLead(allocator, rt) catch return 0;
-    defer if (bare) |b| allocator.free(b);
-    const clean = bare orelse rt;
-    if (clean.len == 0) return 0;
-    const rids = tok.encode(allocator, clean) catch return 0;
-    defer allocator.free(rids);
-    return @intCast(rids.len);
+    if (rt.len == 0) return 0;
+    const count = generation_stream.reasoningTokens(allocator, tok, reading, opens_think, generated, rt) catch return 0;
+    return @intCast(count);
+}
+
+test "responsesReasoningTokenCount counts generated tokens rather than re-encoding merged text" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    try tok.vocab.put("ab", 300);
+    try tok.id_to_token.put(300, "ab");
+    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    try tok.vocab.put("cd", 301);
+    try tok.id_to_token.put(301, "cd");
+    try tok.merge_ranks.put(.{ .left = "c", .right = "d" }, 1);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const reading = think_tags.readingOf(&tok);
+    // Model wrote 'a' and 'b' apart (2 tokens), while tok.encode("ab") merges them into 1.
+    try testing.expectEqual(@as(u32, 2), responsesReasoningTokenCount(a, &tok, reading, false, &.{ open_id, 'a', 'b', close_id, 'x' }, "ab"));
+    // Multi-thought turn joined by "\n\n" counts all 4 split generated tokens, never merging or billing "\n\n".
+    try testing.expectEqual(@as(u32, 4), responsesReasoningTokenCount(a, &tok, reading, false, &.{ open_id, 'a', 'b', close_id, 'm', open_id, 'c', 'd', close_id }, "ab\n\ncd"));
 }
 
 test "storeResponse strips structural tag leads from stored history" {
@@ -2620,10 +2644,15 @@ test "storeResponse strips structural tag leads from stored history" {
     defer arena_state.deinit();
     var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{ "<think>", "</think>", "<tool_call>" });
     defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const reading = think_tags.readingOf(&tok);
+    const generated = [_]u32{ open_id, 'a', 'b', call_id, close_id };
     const rtext = try std.mem.concat(a, u8, &.{ "ab", lead, "<tool_call>" });
     defer a.free(rtext);
-    try testing.expectEqual(@as(u32, 3), responsesReasoningTokenCount(a, &tok, rtext));
-    try testing.expectEqual(@as(u32, 0), responsesReasoningTokenCount(a, &tok, lead));
+    try testing.expectEqual(@as(u32, 3), responsesReasoningTokenCount(a, &tok, reading, false, &generated, rtext));
+    try testing.expectEqual(@as(u32, 0), responsesReasoningTokenCount(a, &tok, reading, false, &generated, lead));
 }
 
 test "deinitGlobalResponseStore frees stored responses" {

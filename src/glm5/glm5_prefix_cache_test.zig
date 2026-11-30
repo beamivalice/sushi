@@ -976,18 +976,7 @@ test "GLM SSD-only: the disk budget evicts the least recently used conversation"
     for (&prompts, 0..) |*p, k| for (p, 0..) |*t, i| {
         t.* = @intCast((i * (k + 3) + k + i / 7) % 4);
     };
-    // Measure one entry, then allow two.
-    var one: u64 = 0;
-    {
-        var hc = try glmSsdOnlyCache(io, base, "glm-ssd-probe", 0, false);
-        defer hc.deinit();
-        var turn = try GlmTurn.run(&fx.net, 8, &prompts[0], &.{ 512, 88 }, &.{0});
-        _ = try turn.commit(&hc, &prompts[0], 0, null);
-        hc.flushPendingDisk(s);
-        hc.disk.?.drainWriter();
-        one = hc.disk.?.total_bytes;
-    }
-    var hc = try glmSsdOnlyCache(io, base, "glm-ssd-budget", one * 5 / 2, false);
+    var hc = try glmSsdOnlyCache(io, base, "glm-ssd-budget", 0, false);
     defer hc.deinit();
     for (&prompts) |*p| {
         var turn = try GlmTurn.run(&fx.net, 8, p, &.{ 512, 88 }, &.{0});
@@ -995,8 +984,11 @@ test "GLM SSD-only: the disk budget evicts the least recently used conversation"
         hc.flushPendingDisk(s);
         hc.disk.?.drainWriter();
     }
+    try testing.expectEqual(@as(usize, 3), hc.disk.?.entryCount());
+    // A byte under what the three hold on the volume: one conversation goes, the least recently used.
+    hc.disk.?.max_bytes = hc.disk.?.budgetBytes() - 1;
+    hc.disk.?.enforceBudget();
     try testing.expectEqual(@as(usize, 2), hc.disk.?.entryCount());
-    try testing.expect(hc.disk.?.total_bytes <= one * 5 / 2);
     var warm = try glm5_prefix.servedRequest(8);
     defer warm.deinit();
     const again: [3][601]u32 = .{ prompts[0] ++ [_]u32{1}, prompts[1] ++ [_]u32{1}, prompts[2] ++ [_]u32{1} };

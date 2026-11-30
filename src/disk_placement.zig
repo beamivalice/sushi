@@ -1214,11 +1214,11 @@ test "DiskTier: a restart on a nearly full volume keeps what the tier already ho
     // The live bound holds the entries it was given and follows the free space back up toward the cap.
     second.armTestSpace(free, total);
     second.refreshDiskBudget();
-    try testing.expectEqual(second.fs.freeAsFiles(free) - DISK_FREE_RESERVE + second.total_bytes, second.max_bytes);
+    try testing.expectEqual(free + second.diskBytes() - DISK_FREE_RESERVE, second.max_bytes);
     try testing.expectEqual(@as(usize, 2), second.entryCount());
     second.armTestSpace(free + 8 * 1024 * 1024 * 1024, total);
     second.refreshDiskBudget();
-    try testing.expectEqual(second.fs.freeAsFiles(free + 8 * 1024 * 1024 * 1024) - DISK_FREE_RESERVE + second.total_bytes, second.max_bytes);
+    try testing.expectEqual(free + 8 * 1024 * 1024 * 1024 + second.diskBytes() - DISK_FREE_RESERVE, second.max_bytes);
 
     // An explicit flag is the budget as given, whatever the volume holds or leaves.
     const flag = resolveDiskBudget(true, 3 * held, 32, 262144, 18_400, free, held).?;
@@ -1356,7 +1356,7 @@ test "DiskTier: on one volume the content-addressed layer deduplicates identical
     tier.armTestSpace(free_cas, total);
     tier.refreshDiskBudget();
     try testing.expectEqual(@as(usize, 2), tier.entryCount());
-    try testing.expectEqual(free_plain - DISK_FREE_RESERVE + tier.total_bytes, tier.max_bytes);
+    try testing.expectEqual(free_cas - DISK_FREE_RESERVE + tier.diskBytes(), tier.max_bytes);
 }
 
 test "DiskTier: the free-space probe runs only before a store, never for a copy already on disk" {

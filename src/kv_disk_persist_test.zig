@@ -351,7 +351,7 @@ test "DiskTier: an evicted record leaves its highest point inside the prefix a s
         tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
         try commitDonorAndHeir(&tier, s, 450, &.{577});
         heir_id = tier.entries.items[1].id;
-        tier.max_bytes = tier.total_bytes - 1;
+        tier.max_bytes = tier.budgetBytes() - 1;
         tier.gcToBudget();
         try testing.expectEqual(@as(usize, 1), tier.entryCount());
         const m = tier.bestHybridMatch(&probe, false, kv_quant.KVQuantConfig.dense, std.math.maxInt(u32), .{}) orelse return error.TestExpectedMatch;
@@ -381,7 +381,7 @@ test "DiskTier row-segment share: an evicted split-row record bequeaths its high
         defer tier.deinit();
         try commitDonorAndHeir(&tier, s, 450, &.{577});
         heir_id = tier.entries.items[1].id;
-        tier.max_bytes = tier.total_bytes - 1;
+        tier.max_bytes = tier.budgetBytes() - 1;
         tier.gcToBudget();
         try testing.expectEqual(@as(usize, 1), tier.entryCount());
         const m = tier.bestHybridMatch(&probe, false, kv_quant.KVQuantConfig.dense, std.math.maxInt(u32), .{}) orelse return error.TestExpectedMatch;
@@ -441,7 +441,7 @@ test "DiskTier row-segment share: an evicted split-row record leaves no point to
         try testing.expectEqual(@as(u32, 0), tier.entries.items[1].inherited_grown);
         try testing.expectEqual(@as(u32, if (arm == 0) 0 else 3), tier.entries.items[1].inherited_chunks);
 
-        tier.max_bytes = tier.total_bytes - 1;
+        tier.max_bytes = tier.budgetBytes() - 1;
         tier.gcToBudget();
         try testing.expectEqual(@as(usize, 1), tier.entryCount());
         try testing.expectEqualSlices(u32, &.{577}, tier.entries.items[0].ssm_positions);
@@ -544,7 +544,7 @@ test "DiskTier row-segment share: multi-image media_chain links segments past im
     try testing.expectEqual(try uniqueDirBytes(io, &tier), tier.total_bytes);
 
     // Evicting entry 1 bequeaths its grid point at 384 to entry 2 because segments 1..3 are hard-linked.
-    tier.max_bytes = tier.total_bytes - 1;
+    tier.max_bytes = tier.budgetBytes() - 1;
     tier.gcToBudget();
     try testing.expectEqual(@as(usize, 1), tier.entryCount());
     try testing.expectEqualSlices(u32, &.{ 384, 577 }, tier.entries.items[0].ssm_positions);
@@ -624,7 +624,7 @@ test "DiskTier: an evicted record leaves no point to an entry whose rows below i
     // The synchronous legacy arm shares no chunk: the second record wrote its own rows.
     try commitDonorAndHeir(&tier, s, 450, &.{577});
     try testing.expectEqual(@as(u32, 0), tier.entries.items[1].inherited_chunks);
-    tier.max_bytes = tier.total_bytes - 1;
+    tier.max_bytes = tier.budgetBytes() - 1;
     tier.gcToBudget();
     try testing.expectEqualSlices(u32, &.{577}, tier.entries.items[0].ssm_positions);
 }
@@ -2217,6 +2217,118 @@ test "DiskTier chunk share: total_bytes is bytes on disk whichever holder dies f
     }
 }
 
+test "DiskTier budget: the cap is measured in bytes on the volume, so two records the layer stores once are both kept under a cap their file sizes pass" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 600, 8, 0.0, .float32);
+    const toks = chunkShareTokens(520);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-physical", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+    // The same rows under two keys: no chunk is linked, and the layer stores their equal blocks once.
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.a, false, null, s);
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.a, true, null, s);
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    try testing.expect(tier.budgetBytes() < tier.total_bytes);
+    tier.max_bytes = tier.total_bytes - 1;
+    tier.enforceBudget();
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    // Under what the volume holds, one goes.
+    tier.max_bytes = tier.budgetBytes() - 1;
+    tier.gcToBudget();
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+}
+
+test "DiskTier budget: room is made by the least recently used record whose removal frees it, not by an older one whose chunks an heir links" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(testing.allocator, 3);
+    defer cache.deinit();
+    try fillCache(&cache, s, 3, 600, 8, 0.0, .float32);
+    var other = try KVCache.init(testing.allocator, 3);
+    defer other.deinit();
+    try fillCache(&other, s, 3, 600, 8, 5000.0, .float32);
+    const toks = chunkShareTokens(520);
+    var alone: [600]u32 = undefined;
+    for (&alone, 0..) |*t, i| t.* = @intCast(40000 + i);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-victim", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+    // Oldest first: a donor, a record of another conversation, then the donor's heir, which links its whole chunks.
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.a, false, null, s);
+    _ = try tier.appendCommit(other.entries, other.step, other.config, &alone, false, null, s);
+    _ = try tier.appendCommit(cache.entries, cache.step, cache.config, &toks.b, false, null, s);
+    try testing.expectEqual(@as(usize, 3), tier.entryCount());
+    const ids = [3]u64{ tier.entries.items[0].id, tier.entries.items[1].id, tier.entries.items[2].id };
+    const frees = [3]u64{ tier.bytesFreedByRemoving(&tier.entries.items[0]), tier.bytesFreedByRemoving(&tier.entries.items[1]), tier.bytesFreedByRemoving(&tier.entries.items[2]) };
+    try testing.expect(frees[0] < frees[1]);
+    // Short by more than the donor's own files: only the other conversation's record makes the room.
+    const need = frees[0] + 1;
+    try testing.expectEqual(@as(?usize, 1), tier.evictionVictim(need));
+    tier.max_bytes = tier.budgetBytes() - need;
+    tier.gcToBudget();
+    try testing.expectEqual(@as(usize, 2), tier.entryCount());
+    for (tier.entries.items) |e| try testing.expect(e.id == ids[0] or e.id == ids[2]);
+    // No single removal frees a shortfall this large: the largest goes, the most recently used last.
+    try testing.expectEqual(@as(?usize, 0), tier.evictionVictim(std.math.maxInt(u64)));
+}
+
+test "DiskTier budget: a commit that takes the tier over its cap by more than any older record frees keeps the record it wrote, and the older ones go least recently used first" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var small_a = try KVCache.init(testing.allocator, 3);
+    defer small_a.deinit();
+    try fillCache(&small_a, s, 3, 600, 8, 0.0, .float32);
+    var small_c = try KVCache.init(testing.allocator, 3);
+    defer small_c.deinit();
+    try fillCache(&small_c, s, 3, 600, 8, 5000.0, .float32);
+    var large = try KVCache.init(testing.allocator, 3);
+    defer large.deinit();
+    try fillCache(&large, s, 3, 2400, 8, 90000.0, .float32);
+    var ta: [600]u32 = undefined;
+    var tc: [600]u32 = undefined;
+    var tb: [2400]u32 = undefined;
+    for (&ta, 0..) |*t, i| t.* = @intCast(10_000 + i);
+    for (&tc, 0..) |*t, i| t.* = @intCast(20_000 + i);
+    for (&tb, 0..) |*t, i| t.* = @intCast(30_000 + i);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-newest", 0, 128);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.armTestSpace(1024 * 1024 * 1024 * 1024, 2048 * 1024 * 1024 * 1024);
+    _ = try tier.appendCommit(small_a.entries, small_a.step, small_a.config, &ta, false, null, s);
+    _ = try tier.appendCommit(small_c.entries, small_c.step, small_c.config, &tc, false, null, s);
+    _ = try tier.appendCommit(large.entries, large.step, large.config, &tb, false, null, s);
+    try testing.expectEqual(@as(usize, 3), tier.entryCount());
+    const newest_id = tier.entries.items[2].id;
+    const frees = [3]u64{ tier.bytesFreedByRemoving(&tier.entries.items[0]), tier.bytesFreedByRemoving(&tier.entries.items[1]), tier.bytesFreedByRemoving(&tier.entries.items[2]) };
+    // Short by more than either small record frees, and by less than the new one does.
+    const need = frees[0] + frees[1] - 1;
+    try testing.expect(need > frees[0] and need > frees[1] and need <= frees[2]);
+    try testing.expectEqual(@as(?usize, 0), tier.evictionVictim(need));
+    tier.max_bytes = tier.budgetBytes() - need;
+    tier.gcToBudget();
+    try testing.expectEqual(@as(usize, 1), tier.entryCount());
+    try testing.expectEqual(newest_id, tier.entries.items[0].id);
+    // One record left: it is cut by `enforceBudget`, never evicted here.
+    try testing.expectEqual(@as(?usize, null), tier.evictionVictim(1));
+}
+
 test "DiskTier chunk share: a writer-armed tier beside a RAM tier links like SSD-first" {
     // With both tiers on, every turn of one conversation lands a new disk entry; the link spares
     // each a rewrite of the whole conversation.
@@ -2582,5 +2694,63 @@ test "kv_disk_persist: appendSsmOnly frees qsa_segs on writeMeta failure" {
     });
     // appendSsmOnly dupes qsa_segs inside persistQsaHistory, then fails in writeMeta; testing.allocator catches any leak!
     try testing.expectError(error.IsDir, tier.appendSsmOnly(0, null, null, null, &.{}, s));
+}
+
+test "kv_disk_persist: appendCommitWith uses max(restored.rows, rows_base) as landed so superseded off-grid points are pruned" {
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 10_500, 4, 0.0, .float32);
+    const toks = try testing.allocator.alloc(u32, 10_500);
+    defer testing.allocator.free(toks);
+    for (toks, 0..) |*t, i| t.* = @intCast(100 + i);
+
+    var srcs: [5][3]trunk.SSMCacheEntry = undefined;
+    for (&srcs, 0..) |*sr, i| sr.* = buildHybridEntries(s, 11.0 + 10.0 * @as(f64, @floatFromInt(i)), 22.0 + 10.0 * @as(f64, @floatFromInt(i)));
+    defer for (&srcs) |*sr| freeHybridEntries(sr);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-b4-landed", 0, 2048);
+    defer tier.deinit();
+    tier.ssd_first = true;
+    tier.hold_stride = 8192;
+    tier.armTestSpace(1 << 40, 2 << 40);
+
+    // Seed entry with grid point 8192 and off-grid points 9000, 9500, 10000.
+    var first = [_]trunk.SSMCheckpoint{
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[0], 8192, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[1], 9000, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[2], 9500, s),
+        try trunk.captureSsmCheckpoint(testing.allocator, &srcs[3], 10_000, s),
+    };
+    defer for (&first) |*cp| cp.deinit(testing.allocator);
+    _ = try tier.appendCommit(cache.entries, 10_000, cache.config, toks[0..10_000], false, &first, s);
+    tier.drainWriter();
+    const id = tier.entries.items[0].id;
+    try testing.expectEqualSlices(u32, &.{ 8192, 9000, 9500, 10_000 }, tier.entries.items[0].ssm_positions);
+
+    // Turn 2: restored from SSD at 9000 on Turn 1, then advanced live rollback base to 10000 (`rows_base = 10000`).
+    // Committing a new point at 10200 must prune superseded off-grid points below 10000 (including 9500)!
+    var next = [_]trunk.SSMCheckpoint{try trunk.captureSsmCheckpoint(testing.allocator, &srcs[4], 10_200, s)};
+    defer next[0].deinit(testing.allocator);
+    tier.rows_base = 10_000;
+    defer tier.rows_base = std.math.maxInt(u32);
+    _ = try tier.appendCommitWith(.{
+        .kv_entries = cache.entries,
+        .step = 10_500,
+        .config = cache.config,
+        .tokens = toks,
+        .has_tools = false,
+        .ssm_checkpoints = &next,
+        .restored = .{ .id = id, .rows = 9000 },
+    }, s, .{});
+    tier.drainWriter();
+    try testing.expectEqualSlices(u32, &.{ 8192, 10_000, 10_200 }, tier.entries.items[0].ssm_positions);
+    try testing.expect(!tier.holdsPoint(id, 9500));
 }
 

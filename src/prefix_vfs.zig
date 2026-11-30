@@ -1425,6 +1425,17 @@ pub const Vfs = struct {
         return self.logical_total;
     }
 
+    /// What the live files hold on the volume, beyond an empty layer: `bytesBeyondEmpty` less `deadBytes`, read
+    /// under one lock. It falls as a file is deleted, whether or not its pages have been punched yet.
+    pub fn liveBytesBeyondEmpty(self: *Vfs) u64 {
+        self.lock();
+        defer self.unlock();
+        var dead: u64 = 0;
+        var it = self.packs.valueIterator();
+        while (it.next()) |p| dead +|= p.size -| p.live_bytes -| p.holes;
+        return self.physicalLocked() -| dead -| if (self.snapshot_len > 0) state_record_bytes else 0;
+    }
+
     /// Pack bytes no live file references and the volume still holds: freed blocks, abandoned staging, failed
     /// writes, less the pages `reclaim` punched.
     pub fn deadBytes(self: *Vfs) u64 {

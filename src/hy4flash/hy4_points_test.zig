@@ -193,7 +193,7 @@ test "hy4 points: a live point, a stored point and its write-through, a publish,
             out.* = try prefix.captureKept(testing.allocator, mm, p);
         }
         fn through(rr: *Rig, k: *const KVCache, prompt: []const u32, list: []@import("../ssm_cache.zig").SSMCheckpoint) !void {
-            prefix.writeThrough(&rr.hc, rr.m, k, prompt, false, .{}, null, list, rr.es);
+            prefix.writeThrough(&rr.hc, rr.m, k, prompt, false, .{}, null, list, .chunk, rr.es);
             rr.hc.disk.?.drainWriter();
         }
         fn publish(rr: *Rig, tokens: []const u32) !void {
@@ -422,7 +422,7 @@ test "hy4 points: a restore from SSD reads the point's files straight into the r
         kv.step = 512;
         var cps: [1]@import("../ssm_cache.zig").SSMCheckpoint = .{try prefix.captureKept(a, m, 512)};
         defer cps[0].deinit(a);
-        prefix.writeThrough(&r.hc, m, &kv, ids[0..512], false, .{}, null, &cps, r.es);
+        prefix.writeThrough(&r.hc, m, &kv, ids[0..512], false, .{}, null, &cps, .chunk, r.es);
         d.drainWriter();
     }
     _ = mlx.mlx_array_free(try m.forwardReadout(ids[512..602], .none));
@@ -518,7 +518,7 @@ test "hy4 points: a write-through or end point that stops before writing leaves 
     const chain = [_]pc.MediaSpan{.{ .start = 8, .key = k_img1 }};
     // No SSD tier: nothing is written, whatever the chain.
     hc.commit_media_chain = &chain;
-    prefix.writeThrough(&hc, s.r.m, &kv, s.ids[0..16], false, .{}, null, &.{}, s.r.es);
+    prefix.writeThrough(&hc, s.r.m, &kv, s.ids[0..16], false, .{}, null, &.{}, .chunk, s.r.es);
     try testing.expectEqual(@as(usize, 0), hc.commit_media_chain.len);
     hc.commit_media_chain = &chain;
     prefix.writeEndPoint(&hc, s.r.m, &kv, s.ids[0..16], false, .{}, null);

@@ -520,6 +520,7 @@ pub fn restoreEnd(slot: *Slot, xfm: *Trunk) void {
 }
 
 /// A write-through prefill chunk the arch stores its own way (true), or the generic hybrid write (false).
+/// `prompt_end`: the chunk is the prefill's last (`Generator.WriteThroughHook`).
 pub fn writeThrough(
     hc: *pc.HotPrefixCache,
     slot: *Slot,
@@ -527,11 +528,12 @@ pub fn writeThrough(
     prompt: []const u32,
     media: pc.MediaStamp,
     cps: []trunk.SSMCheckpoint,
+    prompt_end: bool,
     s: mlx.mlx_stream,
 ) bool {
     const tag = tagOfSlot(slot) orelse return false;
     return switch (tag) {
-        inline else => |t| if (comptime has(t, "writeThrough")) S(t).writeThrough(hc, slot, entry_id, prompt, media, cps, s) else false,
+        inline else => |t| if (comptime has(t, "writeThrough")) S(t).writeThrough(hc, slot, entry_id, prompt, media, cps, prompt_end, s) else false,
     };
 }
 

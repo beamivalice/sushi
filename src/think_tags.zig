@@ -221,6 +221,71 @@ pub const ReplyDecoder = struct {
         return self.carry[0..n];
     }
 
+    /// Single-token append counterpart to `decode` reusing caller-owned `out` and `scratch` buffers.
+    /// Returns the byte offset where any previously-carried bytes ended (`flush_end`) and this token's own byte span
+    /// `[token_from, token_to)` inside `out`.
+    pub fn decodeAppend(
+        self: *ReplyDecoder,
+        allocator: std.mem.Allocator,
+        tok: *const Tokenizer,
+        id: u32,
+        out: *std.ArrayList(u8),
+        scratch: *std.ArrayList(u8),
+    ) !struct { flush_end: usize, token_from: usize, token_to: usize } {
+        const before = out.items.len;
+        if (self.reading == .text) {
+            try tok.decodeAppend(allocator, id, out);
+            return .{ .flush_end = before, .token_from = before, .token_to = out.items.len };
+        }
+        const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
+        if (markedSpelling(tok, self.reading, think, id)) |spelling| {
+            if (self.carry_len > 0) {
+                try out.appendSlice(allocator, self.carry[0..self.carry_len]);
+                self.carry_len = 0;
+            }
+            const flush_end = out.items.len;
+            try out.appendSlice(allocator, tag_lead);
+            try out.appendSlice(allocator, spelling);
+            return .{ .flush_end = flush_end, .token_from = flush_end, .token_to = out.items.len };
+        }
+        scratch.clearRetainingCapacity();
+        const had_carry = self.carry_len > 0;
+        if (had_carry) {
+            try scratch.appendSlice(allocator, self.carry[0..self.carry_len]);
+            self.carry_len = 0;
+        }
+        try tok.decodeAppend(allocator, id, scratch);
+        if (std.mem.indexOfScalar(u8, scratch.items, tag_lead[0]) == null) {
+            try out.appendSlice(allocator, scratch.items);
+            return .{
+                .flush_end = if (had_carry) out.items.len else before,
+                .token_from = before,
+                .token_to = out.items.len,
+            };
+        }
+        var from: usize = 0;
+        while (std.mem.indexOfPos(u8, scratch.items, from, tag_lead)) |at| {
+            try out.appendSlice(allocator, scratch.items[from..at]);
+            try out.appendSlice(allocator, "\u{fffd}");
+            from = at + tag_lead.len;
+        }
+        const tail = scratch.items[from..];
+        const hold: usize = if (std.mem.endsWith(u8, tail, tag_lead[0..2]))
+            2
+        else if (std.mem.endsWith(u8, tail, tag_lead[0..1]))
+            1
+        else
+            0;
+        try out.appendSlice(allocator, tail[0 .. tail.len - hold]);
+        @memcpy(self.carry[0..hold], tail[tail.len - hold ..]);
+        self.carry_len = @intCast(hold);
+        return .{
+            .flush_end = if (had_carry) out.items.len else before,
+            .token_from = before,
+            .token_to = out.items.len,
+        };
+    }
+
     pub fn decode(self: *ReplyDecoder, allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32) ![]u8 {
         if (self.reading == .text) return tok.decode(allocator, &.{id});
         const think = thinkTokens(tok) orelse return error.ThinkTokensMissing;
@@ -1233,7 +1298,159 @@ fn skipContentChannelTag(reading: Reading, text: []const u8, start: usize) usize
 }
 
 /// A byte range of the text a reply was generated as.
-const Span = struct { from: usize, to: usize };
+pub const Span = struct { from: usize, to: usize };
+
+/// Byte spans `[from, to)` of every thought body inside `text` (decoded under `reading` via `ReplyDecoder`), in order,
+/// excluding opener/closer tags, visible content, and trimmed leaked call markup. Matches the exact block grammar of
+/// `normalizeEmbeddedThinkBlocks` + `splitThinkBlock`. Caller owns the returned slice.
+pub fn thoughtBodySpans(reading: Reading, allocator: std.mem.Allocator, text: []const u8, opened_by_template: bool) ![]Span {
+    var spans = std.ArrayList(Span).empty;
+    errdefer spans.deinit(allocator);
+    const appendSlice = struct {
+        fn run(al: std.mem.Allocator, list: *std.ArrayList(Span), base: []const u8, sub: []const u8) !void {
+            if (sub.len == 0) return;
+            const from = @intFromPtr(sub.ptr) - @intFromPtr(base.ptr);
+            try list.append(al, .{ .from = from, .to = from + sub.len });
+        }
+    }.run;
+
+    var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    var pos: usize = 0;
+    var closed_blocks: usize = 0;
+
+    // Template-opened leading block: a close tag before any opener.
+    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
+        const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
+        if (lc.pos < open_pos) {
+            const body = trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n "));
+            try appendSlice(allocator, &spans, text, body);
+            closed_blocks += 1;
+            pos = skipContentChannelTag(reading, text, lc.after);
+        }
+    }
+
+    while (nextThinkOpenIn(&tags, text, pos)) |o| {
+        const found: ?TagAt = tool_reading.firstOutsideCalls(text, o.after, true, &tags, if (o.is_think_style) .think_close else .channel_close);
+        if (found) |close| {
+            const body = trimThoughtMarkup(reading, std.mem.trim(u8, text[o.after..close.pos], "\n "));
+            try appendSlice(allocator, &spans, text, body);
+            closed_blocks += 1;
+            pos = skipContentChannelTag(reading, text, close.pos + close.len);
+        } else {
+            const raw_body = if (closed_blocks > 0 or o.pos > 0)
+                std.mem.trim(u8, text[o.after..], "\n ")
+            else
+                std.mem.trimStart(u8, text[o.after..], "\n ");
+            const body = trimLeakedToolMarkup(reading, raw_body);
+            try appendSlice(allocator, &spans, text, body);
+            return spans.toOwnedSlice(allocator);
+        }
+    }
+
+    if (closed_blocks == 0 and opened_by_template) {
+        const body = trimLeakedToolMarkup(reading, std.mem.trimStart(u8, text, "\n "));
+        try appendSlice(allocator, &spans, text, body);
+    }
+    return spans.toOwnedSlice(allocator);
+}
+
+/// The generated tokens the delivered reasoning `delivered_text` is made of: single-pass decode through
+/// `ReplyDecoder`, thought-body span extraction (never matching `<think>`/`</think>` tags, visible prose, or
+/// synthetic `"\n\n"` multi-thought joins), capped to the delivered bytes, with zero `tok.encode` re-encoding.
+pub fn reasoningTokenCount(
+    allocator: std.mem.Allocator,
+    tok: *const Tokenizer,
+    reading: Reading,
+    opens_think: bool,
+    generated: []const u32,
+    delivered_text: []const u8,
+) !usize {
+    if (delivered_text.len == 0 or generated.len == 0) return 0;
+    const bare_owned = try withoutLead(allocator, delivered_text);
+    defer if (bare_owned) |b| allocator.free(b);
+    const bare = bare_owned orelse delivered_text;
+    if (bare.len == 0) return 0;
+
+    var raw = std.ArrayList(u8).empty;
+    defer raw.deinit(allocator);
+    var scratch = std.ArrayList(u8).empty;
+    defer scratch.deinit(allocator);
+    const tok_spans = try allocator.alloc(Span, generated.len);
+    defer allocator.free(tok_spans);
+
+    var dec: ReplyDecoder = .{ .reading = reading };
+    var carry_start: ?usize = null;
+    for (generated, 0..) |id, i| {
+        const prev_carry = dec.carry_len;
+        const step = try dec.decodeAppend(allocator, tok, id, &raw, &scratch);
+        if (prev_carry > 0 and step.flush_end > tok_spans[carry_start.?].from) {
+            for (carry_start.?..i) |ci| tok_spans[ci].to = step.flush_end;
+        }
+        tok_spans[i] = .{ .from = step.token_from, .to = step.token_to };
+        if (dec.carry_len == 0) {
+            carry_start = null;
+        } else if (carry_start == null) {
+            carry_start = i;
+        }
+    }
+    const tail = dec.flush();
+    if (tail.len > 0) {
+        try raw.appendSlice(allocator, tail);
+        if (carry_start) |cs| {
+            for (cs..generated.len) |ci| tok_spans[ci].to = raw.items.len;
+        }
+    }
+
+    const body_spans = try thoughtBodySpans(reading, allocator, raw.items, opens_think);
+    defer allocator.free(body_spans);
+
+    var single_fallback: [1]Span = undefined;
+    var active: []Span = body_spans;
+    if (body_spans.len > 0) {
+        var bi: usize = 0;
+        var matched_any = false;
+        for (body_spans) |*s| {
+            if (bi >= bare.len) {
+                s.to = s.from;
+                continue;
+            }
+            // Multi-thought delivery joins consecutive non-empty thought bodies with synthetic "\n\n".
+            if (matched_any and std.mem.startsWith(u8, bare[bi..], "\n\n")) {
+                bi += 2;
+            }
+            var p = s.from;
+            var matched_end = s.from;
+            while (p < s.to and bi < bare.len) {
+                if (reading != .text and std.mem.startsWith(u8, raw.items[p..s.to], tag_lead)) {
+                    p += tag_lead.len;
+                    continue;
+                }
+                if (raw.items[p] != bare[bi]) break;
+                p += 1;
+                bi += 1;
+                matched_end = p;
+            }
+            if (matched_end > s.from) matched_any = true;
+            s.to = matched_end;
+        }
+    } else if (std.mem.indexOf(u8, raw.items, bare)) |from| {
+        // Constrained protocols that route a tag-less reasoning prefix before the payload byte.
+        single_fallback[0] = .{ .from = from, .to = from + bare.len };
+        active = single_fallback[0..1];
+    } else {
+        return 0;
+    }
+
+    var count: usize = 0;
+    var si: usize = 0;
+    for (tok_spans) |ts| {
+        if (ts.from == ts.to) continue;
+        while (si < active.len and (active[si].to <= ts.from or active[si].from == active[si].to)) si += 1;
+        if (si >= active.len) break;
+        if (ts.to > active[si].from) count += 1;
+    }
+    return count;
+}
 
 /// The pieces of `text[from..to]` between its think/thought closers, appended to `spans`: a stream drops a closer's marker
 /// token (`ContentStream.deliver`), and a closer inside a code span is text on both. Whether any closer was cut.
@@ -3580,4 +3797,76 @@ test "openThoughtFlush and settledReasoning hold back trailing tabs and carriage
     try testing.expectEqual(@as(usize, "plan".len), openThoughtFlush(.text, "plan\t", false).ship);
     try testing.expectEqual(@as(usize, "plan".len), openThoughtFlush(.text, "plan\r", false).ship);
     try testing.expectEqual(@as(usize, "plan\tmore".len), openThoughtFlush(.text, "plan\tmore", false).ship);
+}
+
+test "reasoningTokenCount: counts split thought tokens without tag/content collisions or tok.encode fallback" {
+    const a = testing.allocator;
+    const tokenizer_mod = @import("tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena, &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    // Add merged vocab tokens so any accidental tok.encode fallback would return a smaller merged count.
+    try tok.vocab.put("ab", 300);
+    try tok.id_to_token.put(300, "ab");
+    try tok.merge_ranks.put(.{ .left = "a", .right = "b" }, 0);
+    try tok.vocab.put("cd", 301);
+    try tok.id_to_token.put(301, "cd");
+    try tok.merge_ranks.put(.{ .left = "c", .right = "d" }, 1);
+    try tok.vocab.put("ok", 302);
+    try tok.id_to_token.put(302, "ok");
+    try tok.merge_ranks.put(.{ .left = "o", .right = "k" }, 2);
+    try tok.vocab.put("think", 303);
+    try tok.id_to_token.put(303, "think");
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const reading = readingOf(&tok);
+    try testing.expectEqual(Reading.call_token, reading);
+
+    // (a) Thought text "think" inside <think>think</think>ok split into 5 tokens -> 5 (never 1 inside `<think>`).
+    const gen_a = [_]u32{ open_id, 't', 'h', 'i', 'n', 'k', close_id, 302 };
+    try testing.expectEqual(@as(usize, 5), try reasoningTokenCount(a, &tok, reading, false, &gen_a, "think"));
+    try testing.expectEqual(@as(usize, 5), try reasoningTokenCount(a, &tok, .text, false, &gen_a, "think"));
+
+    // (b) Prior visible content "ok" (1 token) + thought "o"+"k" (2 tokens) -> 2 (never 1 matching prior content).
+    const gen_b = [_]u32{ 302, open_id, 'o', 'k', close_id };
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, false, &gen_b, "ok"));
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, .text, false, &gen_b, "ok"));
+
+    // (c) Multi-thought <think>a+b</think>mid<think>c+d</think> joined by "\n\n" -> 4 generated tokens
+    // (never merged via tok.encode and never billing synthetic "\n\n").
+    const gen_c = [_]u32{ open_id, 'a', 'b', close_id, 'm', 'i', 'd', open_id, 'c', 'd', close_id };
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, reading, false, &gen_c, "ab\n\ncd"));
+    try testing.expectEqual(@as(usize, 4), try reasoningTokenCount(a, &tok, .text, false, &gen_c, "ab\n\ncd"));
+
+    // (d) Split UTF-8 tag_lead (U+FDD1 -> U+FFFD) inside thought counts all 3 generated byte tokens;
+    // partial 0xEF right before </think> counts 1 (never counting </think>).
+    const gen_d = [_]u32{ open_id, 0xEF, 0xB7, 0x91, close_id, 'x' };
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, reading, false, &gen_d, "\u{fffd}"));
+    const gen_d2 = [_]u32{ open_id, 0xEF, close_id };
+    try testing.expectEqual(@as(usize, 1), try reasoningTokenCount(a, &tok, reading, false, &gen_d2, "\xef"));
+
+    // (e) Budget-capped prefix and merged token cut: counts only delivered prefix tokens; empty -> 0; absent -> 0.
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, false, &gen_c, "ab"));
+    try testing.expectEqual(@as(usize, 1), try reasoningTokenCount(a, &tok, reading, false, &.{ open_id, 300, 'c', close_id }, "a"));
+    try testing.expectEqual(@as(usize, 0), try reasoningTokenCount(a, &tok, reading, false, &gen_c, ""));
+    try testing.expectEqual(@as(usize, 0), try reasoningTokenCount(a, &tok, reading, false, &gen_c, "zzz"));
+
+    // (f) Template-opened thought (opens_think = true): closed and unclosed.
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, true, &.{ 'a', 'b', close_id, 'x' }, "ab"));
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, true, &.{ 'a', 'b' }, "ab"));
+
+    // (g) Gemma channel multi-thought & tag word collision ("thought" inside `<|channel>thought\nthought<channel|>`).
+    try tok.vocab.put("<|channel>thought\n", 304);
+    try tok.id_to_token.put(304, "<|channel>thought\n");
+    try tok.vocab.put("<channel|>", 305);
+    try tok.id_to_token.put(305, "<channel|>");
+    const gen_g = [_]u32{ 304, 't', 'h', 'o', 'u', 'g', 'h', 't', 305, 'm', 304, 'a', 'b', 305 };
+    try testing.expectEqual(@as(usize, 9), try reasoningTokenCount(a, &tok, .text, false, &gen_g, "thought\n\nab"));
+
+    // (h) Closed thought trimmed by `trimThoughtMarkup` counts only the delivered prefix tokens.
+    const call_id = tok.special_tokens.get("<tool_call>").?;
+    const gen_h = [_]u32{ open_id, 'a', 'b', call_id, 'x', '<', '/', 't', 'o', 'o', 'l', '_', 'c', 'a', 'l', 'l', '>', close_id, 'o', 'k' };
+    try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, false, &gen_h, "ab"));
 }

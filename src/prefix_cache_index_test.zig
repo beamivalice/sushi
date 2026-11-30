@@ -99,6 +99,173 @@ test "HotPrefixCache: findBestMatch returns longest shared prefix" {
     try testing.expectEqual(@as(?@TypeOf(m), null), cache.findBestMatch(&lookup_ids, false, 0, kv_quant.KVQuantConfig.affine(4)));
 }
 
+test "HotPrefixCache: a prompt that renders the last reply in the tokenizer's merged tokens is respelled as the entry that holds the reply, and then matches it to the reply's end" {
+    const tokenizer_mod = @import("tokenizer.zig");
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A byte tokenizer with two specials and one merged token: `.` then two newlines, which a model writes apart.
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena, &.{ "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const merged: u32 = 300;
+    var name: std.ArrayList(u8) = .empty;
+    for (".\n\n") |b| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+        try name.appendSlice(arena, buf[0..n]);
+    }
+    try tok.id_to_token.put(merged, name.items);
+    try testing.expect(!tok.isAddedId(merged) and tok.isAddedId(256));
+
+    // The entry holds turn 1 as it was forwarded: the prompt, then the reply as generated (`.`, `\n`, `\n`).
+    const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
+    // Turn 2 renders that reply as text, which the tokenizer encodes with its merged token.
+    const prompt = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', merged, 'd', 'o', 'n', 'e', 257, 256, 'n', 'e', 'x', 't' };
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+    try cache.entries.append(a, .{
+        .tokens = try a.dupe(u32, &record),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = trunk_mod.KVQuantConfig.dense },
+        .last_used = 1,
+        .quant_config = kv_quant.KVQuantConfig.dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    // Token for token the prompt leaves the entry inside the reply.
+    try testing.expectEqual(@as(usize, 7), @import("prefix_policy.zig").commonPrefixLen(&prompt, &record, record.len));
+    const dense = kv_quant.KVQuantConfig.dense;
+    const next = (try cache.respelledPrompt(a, &prompt, false, dense, tok.speller())) orelse return error.TestExpectedRespell;
+    defer a.free(next);
+    try testing.expectEqual(prompt.len + 2, next.len);
+    try testing.expectEqualSlices(u32, &record, next[0..record.len]);
+    try testing.expectEqualSlices(u32, prompt[12..], next[record.len..]);
+    // The same text: a second pass finds nothing to change, and so does a prompt of another conversation.
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, next, false, dense, tok.speller()));
+    const other = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '!', 'd', 'o', 'n', 'e', 257 };
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &other, false, dense, tok.speller()));
+    // A record the request cannot restore from (run with tools, or under another KV width) is not followed.
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, true, dense, tok.speller()));
+    var other_width = dense;
+    other_width.bits = 8;
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, other_width, tok.speller()));
+    // A record holding an id with no text is skipped, and the next one still serves.
+    try cache.entries.insert(a, 0, .{
+        .tokens = try a.dupe(u32, &.{ 256, 'h', 'i', 257, 256, 'o', 'k', 9999, 'x' }),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = trunk_mod.KVQuantConfig.dense },
+        .last_used = 2,
+        .quant_config = dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    const again = (try cache.respelledPrompt(a, &prompt, false, dense, tok.speller())) orelse return error.TestExpectedRespell;
+    defer a.free(again);
+    try testing.expectEqualSlices(u32, next, again);
+    // The records' stamp moves when one is rewritten in place at the same length.
+    const stamp = cache.recordsStamp();
+    cache.entries.items[1].tokens[record.len - 1] = 'x';
+    try testing.expect(stamp != cache.recordsStamp());
+}
+
+test "HotPrefixCache: respelledPrompt skips ineligible records (pending_disk quant, checkout, media ceiling) and recordsStamp tracks eligibility flips" {
+    const tokenizer_mod = @import("tokenizer.zig");
+    const prefix_cache_evict = @import("prefix_cache_evict.zig");
+    const prefix_arch = @import("arch/prefix.zig");
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena, &.{ "<|im_start|>", "<|im_end|>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const merged: u32 = 300;
+    var name: std.ArrayList(u8) = .empty;
+    for (".\n\n") |b| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(tok.byte_to_unicode[b], &buf);
+        try name.appendSlice(arena, buf[0..n]);
+    }
+    try tok.id_to_token.put(merged, name.items);
+
+    const record = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', '.', '\n', '\n', 'd', 'o', 'n', 'e' };
+    const prompt = [_]u32{ 256, 'h', 'i', 257, 256, 'o', 'k', merged, 'd', 'o', 'n', 'e', 257, 256, 'n', 'e', 'x', 't' };
+    const dense = kv_quant.KVQuantConfig.dense;
+    const q4 = kv_quant.KVQuantConfig.affine(4);
+
+    var cache = HotPrefixCache.init(a, 4);
+    defer cache.deinit();
+
+    // (a) pending_disk with mismatched quant is skipped; matching quant is followed.
+    cache.pending_disk = .{
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = q4 },
+        .tokens = try a.dupe(u32, &record),
+        .has_tools = false,
+    };
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
+    const q4_hit = (try cache.respelledPrompt(a, &prompt, false, q4, tok.speller())) orelse return error.TestExpectedRespell;
+    a.free(q4_hit);
+    const s_pending = cache.recordsStamp();
+    cache.pending_disk.?.snapshot.config = dense;
+    try testing.expect(s_pending != cache.recordsStamp());
+    cache.pending_disk.?.deinit(a);
+    cache.pending_disk = null;
+
+    // (b) Checked-out RAM entry is skipped and flipping checkout moves recordsStamp.
+    try cache.entries.append(a, .{
+        .tokens = try a.dupe(u32, &record),
+        .has_tools = false,
+        .snapshot = .{ .entries = try a.alloc(trunk_mod.KVCacheEntry, 0), .step = 0, .allocator = a, .config = dense },
+        .last_used = 1,
+        .quant_config = dense,
+        .kv_bytes = 0,
+        .ssm_checkpoints = null,
+        .ssm_bytes = 0,
+    });
+    const s_free = cache.recordsStamp();
+    prefix_cache_evict.beginCheckout(&cache.entries.items[0], 1, .whole);
+    try testing.expect(s_free != cache.recordsStamp());
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
+    prefix_cache_evict.endCheckout(&cache.entries.items[0]);
+    try testing.expectEqual(s_free, cache.recordsStamp());
+
+    // (c) Media RAM entry is clipped at media_start (or 0 when media_start == null) for text-only prompts,
+    // and flipping media / tools flags moves recordsStamp.
+    const s_text = cache.recordsStamp();
+    cache.entries.items[0].vision_key = 0xBEEF;
+    cache.entries.items[0].media_start = 7; // before the merged token at index 7
+    try testing.expect(s_text != cache.recordsStamp());
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
+    const s_ms7 = cache.recordsStamp();
+    cache.entries.items[0].media_start = null; // unknown boundary -> 0 usable tokens
+    try testing.expect(s_ms7 != cache.recordsStamp());
+    try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
+    cache.entries.items[0].vision_key = 0;
+    const s_tools0 = cache.recordsStamp();
+    cache.entries.items[0].has_tools = true;
+    try testing.expect(s_tools0 != cache.recordsStamp());
+    cache.entries.items[0].has_tools = false;
+
+    // (d) Arch live record: unready dsv41 record is skipped and flipping ready moves recordsStamp.
+    if (comptime prefix_arch.has("dsv41")) {
+        cache.entries.items[0].has_tools = true; // exclude RAM entry so only live record can serve
+        cache.arch.dsv41.recs[0].tokens = try a.dupe(u32, &record);
+        cache.arch.dsv41.recs[0].has_tools = false;
+        cache.arch.dsv41.recs[0].quant = dense;
+        cache.arch.dsv41.recs[0].ready = false;
+        const s_unready = cache.recordsStamp();
+        try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
+        cache.arch.dsv41.recs[0].ready = true;
+        try testing.expect(s_unready != cache.recordsStamp());
+        const live_hit = (try cache.respelledPrompt(a, &prompt, false, dense, tok.speller())) orelse return error.TestExpectedRespell;
+        a.free(live_hit);
+        cache.arch.dsv41.recs[0].quant = q4;
+        try testing.expectEqual(@as(?[]u32, null), try cache.respelledPrompt(a, &prompt, false, dense, tok.speller()));
+    }
+}
+
 test "HotPrefixCache: an entry holding the request's first images restores up to the new one" {
     // An agent turn appends a screenshot to a conversation that already holds
     // one: the previous turn's entry carries the first image's rows, keyed by

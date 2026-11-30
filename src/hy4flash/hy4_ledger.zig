@@ -8,7 +8,6 @@ const bills = @import("../bills.zig");
 const hy4_config = @import("hy4_config.zig");
 const hy4_model = @import("hy4_model.zig");
 const pool_class = @import("../tensor/pool_class.zig");
-const prefill_plan = @import("../prefill_plan.zig");
 
 pub const Terms = ledger.RequestTerms;
 
@@ -138,8 +137,7 @@ pub fn logitsBytes(c: *const hy4_config.Config, joined: u64) u64 {
 /// is taken.
 pub fn checkpointCap(config: *const model_mod.ModelConfig, chunk: u64) u64 {
     const base = bills.effectiveSsmCheckpointStride(bills.launch_state.ssm_checkpoint_stride, bills.launch_state.prefix_cache_capacity, bills.launch_state.prefix_cache_ram_enabled, bills.diskBytesFor(config));
-    const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
-    const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
+    const stride: u64 = bills.walkStride(config, base, chunk);
     if (stride == 0 or bills.launch_state.prefix_cache_ram_enabled or bills.diskBytesFor(config) == 0) return 0;
     return bills.launch_state.disk_writer_permit_bytes;
 }

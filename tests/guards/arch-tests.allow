@@ -108,7 +108,6 @@ cooler contract: a Qwen turn that ends beside another row, on a joined plain tic
 cooler contract: a Qwen turn that ends on a padded joined tick, its recurrent state in the group's merged arrays, leaves the group at its finish and its reply-end restore point
 cooler contract: a held Qwen restore point another conversation pushes out of RAM is written, not dropped, and restores
 cooler contract: a held Qwen restore point restores the same tokens as its file after a flush
-cooler contract: a held Qwen restore point whose write fails as it gives way to a staged write mid-commit leaves no listed point without bytes
 cooler contract: a regenerated Qwen turn restores from its own prompt end, live and after a flush
 cooler contract: a rewind past a Qwen conversation's held restore points restores from the grid point, the same tokens every time
 cooler contract: a second DeepSeek model's own lessee reading counts only its own lent pools free, not the first model's, on Sushi Cooler and on MLX
@@ -129,7 +128,7 @@ cooler contract: after a Cooler load's served warm, lengths, restore and bench c
 cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen cut
 cooler contract: after a Cooler load's served warm, lengths, widest chunk, restore and bench compile no kernel, on the Qwen tinies
 cooler contract: every exit of a DeepSeek pool's release, read-back and heal, one refused step or two included, and of an unload mid-lease, on Sushi Cooler and on MLX, publishes as lent what the pools left free in admission's reading and, at a stranded layer, the workspace its heal makes, and admission never reads more than at rest nor than a heal leaves
-cooler contract: held Qwen restore points give way to a staged write that needs the writer's permit
+cooler contract: held Qwen restore points are the load's own budget: a commit that fills the writer's permit writes none of them, and a point whose write fails as the cap sheds it is not listed
 cooler contract: the first served DeepSeek request after a Cooler load's warm starts from the state the second does, and a streamed load's first wide prefill is served through a late-unwiring borrow (issue 107)
 cooler contract: three DeepSeek DSpark requests decoding at once run grouped DSpark rounds, each its solo DSpark text greedy and seeded, and the one left alone drafts again
 deepseek pre-tokenizer: a split that runs out of memory at any allocation frees all it made

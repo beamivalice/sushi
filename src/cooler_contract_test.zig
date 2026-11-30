@@ -895,6 +895,8 @@ pub const Served = struct {
             scheduler.drainSlots(sch, sch.cleanup_queue.items);
             sch.cleanup_queue.clearRetainingCapacity();
         }
+        // As admission reads a waiting prompt (`admitPendingLocked`).
+        scheduler.respellPrompt(slot);
         _ = sch.pending.orderedRemove(0);
         try scheduler.runPrefill(sch, slot);
         // The prefill's end counts the hit and clears the slot's tier; the cache still names it.

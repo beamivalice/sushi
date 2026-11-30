@@ -914,7 +914,8 @@ Engram runs before the layer's attention pre-mix and adds into the four streams.
   and an entry's rows go once into segments of `row_span` (8,192) tokens, which an heir links by hard link below the
   position it restored or rolled back to (`DiskTier.rows_base`, `Live.base`).
   - The write-through (`writeThrough`, `always_write_through`) stores the prefill's points on that grid and releases
-    every point at once, the writer having copied what it stages; a point off the grid is its live point only.
+    every point at once, the writer having copied what it stages; a point off the grid is its live point only, or,
+    for a request with no record, its tip (`live_points.Stage.tip`: the prompt's end, never a chunk's).
   - The live record's points reach SSD where its state is about to be lost (`flushLive`): a lookup the record cannot
     serve (another conversation, a deeper stored point), the handover, and the scheduler's flush (unload, 300 s idle,
     shutdown, `hy4_sched.flushResident`). A finished request keeps one point where its state stands, behind its reply,

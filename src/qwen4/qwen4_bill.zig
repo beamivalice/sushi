@@ -13,7 +13,6 @@ const ledger = @import("../ledger.zig");
 const kv_cache = @import("../kv_cache.zig");
 const kv_disk_cache = @import("../kv_disk_cache.zig");
 const mtp_mod = @import("../mtp.zig");
-const prefill_plan = @import("../prefill_plan.zig");
 const pool_class = @import("../tensor/pool_class.zig");
 
 // Hooks: bills.zig reaches these through the arch's `bill` declaration; a hook returns null where it has no say.
@@ -100,8 +99,7 @@ pub fn ledgerTerms(config: *const model_mod.ModelConfig, kv_bits: u64, chunk: u6
 
     const per_cp = config.ssmCheckpointBytes();
     const base = bills.launchCheckpointStride(config);
-    const widen_cap: usize = if (bills.adaptivePrefillChunkEnabled(config)) bills.checkpointStrideBase(config) else 0;
-    const stride: u64 = prefill_plan.effectiveSsmCheckpointStride(base, @max(@as(usize, @intCast(chunk)), widen_cap));
+    const stride: u64 = bills.walkStride(config, base, chunk);
     const disk_on = stride > 0 and bills.diskTierOn(config) and !bills.launch_state.prefix_cache_ram_enabled;
     const copy_cap: u64 = if (disk_on) bills.launch_state.disk_writer_permit_bytes else 0;
     // With a disk tier, `ssmCheckpointCap` caps prefill retention to `SSM_RESIDENT_MAX - 1`, so peak simultaneous

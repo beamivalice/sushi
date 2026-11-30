@@ -286,12 +286,12 @@ pub fn handleCompletions(
     const eos_slice = requestEosSlice(config, req);
 
     if (is_stream) {
-        handleStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, include_usage, return_progress, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, req_id) catch |err| {
+        handleStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, include_usage, return_progress, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, prompt == .ids, req_id) catch |err| {
             log.err("  -> streaming error: {}\n", .{err});
             sendGenerationError(allocator, stream, err, .completions) catch {};
         };
     } else {
-        handleNonStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, req_id) catch |err| {
+        handleNonStreamingCompletion(allocator, stream, lm, tok, prompt_ids, effective_max_tokens, sampling, eos_slice, req.flag("ignore_eos") orelse false, stop_sequences.items, model_name, enable_drafter, enable_mtp, allow_batch_mtp, cache_key, kv_quant_override, prompt == .ids, req_id) catch |err| {
             log.err("  -> {s}\n", .{@errorName(err)});
             sendGenerationError(allocator, stream, err, .completions) catch {};
         };
@@ -351,7 +351,7 @@ pub fn completeIds(allocator: std.mem.Allocator, lm: *LoadedModel, ids: []const 
     const enable_mtp = admitMtpForCtx(spec_request.mtp, ids.len);
     const spec = requestSpecModes(spec_request.drafter, enable_mtp, lm.dflash != null, mtpCapable(lm), sampling);
 
-    return nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, getTimeoutNs(), null, &.{}, requestCacheKey(root), .{}, parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true }, null, null);
+    return nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, ids, ids, clampMaxTokens(max_tokens, true, ids.len, effective_ctx), sampling, requestEosSlice(config, req), 0, false, false, spec.use_drafter, spec.use_mtp, spec_request.allow_batch_mtp, getTimeoutNs(), null, &.{}, requestCacheKey(root), .{}, parseKvQuantOverride(root), null, .{ .stops = &.{}, .completion_skip_special = true, .keep_ids = true }, null, null);
 }
 
 fn handleNonStreamingCompletion(
@@ -371,6 +371,8 @@ fn handleNonStreamingCompletion(
     allow_batch_mtp: bool,
     cache_key: u64,
     kv_quant_override: ?trunk.KVQuantConfig,
+    /// The prompt came as token ids, which are kept as sent (`SubmitParams.keep_ids`).
+    prompt_is_ids: bool,
     req_id: u64,
 ) !void {
     var timer = Stopwatch.init(stream.io);
@@ -381,7 +383,7 @@ fn handleNonStreamingCompletion(
     const use_drafter = spec.use_drafter;
 
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, kv_quant_override, stream, .{ .stops = stop_sequences, .completion_skip_special = skip_special }, null, req_id);
+    const result = try nonStreamingViaScheduler(allocator, server_state.global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, kv_quant_override, stream, .{ .stops = stop_sequences, .completion_skip_special = skip_special, .keep_ids = prompt_is_ids }, null, req_id);
     defer result.deinit(allocator);
 
     // Text completion is a raw continuation: FIM clients rely on exact
@@ -461,6 +463,8 @@ fn handleStreamingCompletion(
     allow_batch_mtp: bool,
     cache_key: u64,
     kv_quant_override: ?trunk.KVQuantConfig,
+    /// The prompt came as token ids, which are kept as sent (`SubmitParams.keep_ids`).
+    prompt_is_ids: bool,
     req_id: u64,
 ) !void {
     const cmpl_id = nextCompletionId(&server_state.completion_id_counter, nowMs(stream.io));
@@ -481,6 +485,7 @@ fn handleStreamingCompletion(
         .model = lm,
         .prompt_ids = prompt_ids,
         .full_prompt = prompt_ids,
+        .keep_ids = prompt_is_ids,
         .cached_tokens = 0,
         .has_tools = false,
         .enable_thinking = false,
@@ -508,14 +513,14 @@ fn handleStreamingCompletion(
 
     // `return_progress`: the 0% chunk llama.cpp ships as prompt processing
     // starts; it names the whole prompt's token count at once.
-    const progress_total = slot_handle.?.full_prompt.len;
+    const progress_fallback: usize = prompt_ids.len;
     var progress_sent: ?PrefillNumbers = null;
     var progress_sent_at: i64 = 0;
     var progress_window = false;
     var progress_final = false;
     if (return_progress) {
-        try sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, progress_total, 0, 0, 0);
-        progress_sent = .{ .cache = 0, .processed = 0, .time_ms = 0 };
+        try sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, progress_fallback, 0, 0, 0);
+        progress_sent = .{ .total = progress_fallback, .cache = 0, .processed = 0, .time_ms = 0 };
         progress_sent_at = nowMsMonotonic(stream.io);
     }
 
@@ -551,11 +556,11 @@ fn handleStreamingCompletion(
                 // nothing new keeps the plain keepalive.
                 if (return_progress and !progress_final and ts.delivered == 0) {
                     const s = slot_handle.?;
-                    const n = PrefillNumbers.of(s);
+                    const n = PrefillNumbers.of(s, progress_fallback);
                     if (n.movedFrom(progress_sent.?)) {
                         const now = nowMsMonotonic(stream.io);
                         if (!progress_window or now - progress_sent_at >= PROGRESS_INTERVAL_MS) {
-                            sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, progress_total, n.cache, n.processed, n.time_ms) catch {
+                            sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, n.total, n.cache, n.processed, n.time_ms) catch {
                                 generation_stream.logClientCancel("progress write failed (client disconnected)", req_id);
                                 slot_handle.?.cancel();
                                 client_gone = true;
@@ -579,15 +584,15 @@ fn handleStreamingCompletion(
         };
         if (return_progress and !progress_final) {
             progress_final = true;
-            if (progress_sent.?.processed != progress_total) {
-                const n = PrefillNumbers.of(slot_handle.?);
-                sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, progress_total, n.cache, progress_total, n.time_ms) catch {
+            const fin = PrefillNumbers.finalOf(slot_handle.?, progress_fallback);
+            if (progress_sent.?.processed != fin.processed or progress_sent.?.total != fin.total) {
+                sendCompletionProgressChunk(allocator, stream, cmpl_id, created_ts, model_name, fin.total, fin.cache, fin.processed, fin.time_ms) catch {
                     generation_stream.logClientCancel("progress write failed (client disconnected)", req_id);
                     slot_handle.?.cancel();
                     client_gone = true;
                     break;
                 };
-                progress_sent = .{ .cache = n.cache, .processed = progress_total, .time_ms = n.time_ms };
+                progress_sent = fin;
                 progress_sent_at = nowMsMonotonic(stream.io);
             }
         }
@@ -858,4 +863,116 @@ test "completions spec: a request's own switches outrank the model's defaults, a
     moe.num_experts = 8;
     try testing.expect(!requestSpec(&moe, try rootOf(a, "{}"), false, true, false).mtp);
     try testing.expect(requestSpec(&moe, try rootOf(a, "{}"), false, true, true).mtp);
+}
+
+test "completions return_progress keeps cache <= processed <= total and stays monotonic when respelling lengthens full_prompt" {
+    const a = testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena_state.allocator(), &.{"<|im_end|>"});
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const eos_id = tok.specialTokenId("<|im_end|>").?;
+
+    var cfg = model_mod.ModelConfig{ .num_hidden_layers = 0 };
+    var lm: LoadedModel = undefined;
+    lm.id = "";
+    lm.path = "";
+    lm.config = &cfg;
+    lm.handle = null;
+    lm.dflash = null;
+    lm.drafter_block_size = 0;
+    lm.mtp = null;
+    lm.mtp_depth = 0;
+    lm.prefix_cache = null;
+
+    var sch = scheduler_mod.submitTestScheduler(a, 2);
+    defer {
+        for (sch.cleanup_queue.items) |s| s.deinit();
+        sch.cleanup_queue.deinit(a);
+        sch.pending.deinit(a);
+        sch.prefilling.deinit(a);
+        sch.decoding.deinit(a);
+    }
+    const prev_sch = server_state.global_scheduler;
+    server_state.global_scheduler = &sch;
+    defer server_state.global_scheduler = prev_sch;
+
+    const Driver = struct {
+        sch: *scheduler_mod.Scheduler,
+        eos: u32,
+        fn run(self: *@This()) void {
+            self.sch.queue_mu.lockUncancelable(self.sch.io);
+            while (self.sch.pending.items.len == 0) {
+                self.sch.queue_cond.waitUncancelable(self.sch.io, &self.sch.queue_mu);
+            }
+            const slot = self.sch.pending.items[0];
+            self.sch.queue_mu.unlock(self.sch.io);
+            slot.prefill_progress.total.store(15, .release);
+            slot.prefill_progress.cache.store(14, .release);
+            slot.prefill_progress.processed.store(14, .release);
+            slot.prefill_progress.elapsed_ms.store(5, .monotonic);
+            slot.notePrefillProgress();
+            var ts = std.c.timespec{ .sec = 0, .nsec = 30 * std.time.ns_per_ms };
+            _ = std.c.nanosleep(&ts, null);
+            slot.prompt_tokens = 15;
+            slot.cached_tokens = 14;
+            slot.completion_tokens = 1;
+            slot.pushToken('o');
+            slot.pushToken(self.eos);
+            slot.markFinished("stop");
+        }
+    };
+
+    var sv: [2]std.posix.fd_t = undefined;
+    try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    defer _ = std.c.close(sv[1]);
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, testing.io);
+
+    var driver = Driver{ .sch = &sch, .eos = eos_id };
+    const t = try std.Thread.spawn(.{}, Driver.run, .{&driver});
+    const prompt: [10]u32 = @splat('a');
+    const eos = [_]u32{eos_id};
+    handleStreamingCompletion(a, &conn, &lm, &tok, &prompt, 8, .{}, &eos, true, &.{}, "m", false, true, false, false, false, 0, null, false, 9) catch |e| {
+        t.join();
+        _ = std.c.close(sv[0]);
+        return e;
+    };
+    _ = std.c.close(sv[0]);
+    t.join();
+
+    var wire_buf = std.ArrayList(u8).empty;
+    defer wire_buf.deinit(a);
+    var tmp: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(sv[1], &tmp, tmp.len);
+        if (n <= 0) break;
+        try wire_buf.appendSlice(a, tmp[0..@intCast(n)]);
+    }
+
+    var prev_processed: i64 = -1;
+    var last_total: i64 = 0;
+    var last_processed: i64 = 0;
+    var progress_chunks: usize = 0;
+    var lines = std.mem.splitScalar(u8, wire_buf.items, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "data: {")) continue;
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, line["data: ".len..], .{});
+        defer parsed.deinit();
+        const pp_val = parsed.value.object.get("prompt_progress") orelse continue;
+        const pp = pp_val.object;
+        const total = pp.get("total").?.integer;
+        const cache = pp.get("cache").?.integer;
+        const processed = pp.get("processed").?.integer;
+        try testing.expect(cache <= processed);
+        try testing.expect(processed <= total);
+        try testing.expect(processed >= prev_processed);
+        prev_processed = processed;
+        last_total = total;
+        last_processed = processed;
+        progress_chunks += 1;
+    }
+    try testing.expect(progress_chunks >= 2);
+    try testing.expectEqual(@as(i64, 15), last_total);
+    try testing.expectEqual(@as(i64, 15), last_processed);
 }
