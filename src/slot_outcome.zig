@@ -185,9 +185,10 @@ fn finishOutcome(reason: []const u8, latched: ?[]const u8) metrics_mod.Outcome {
     return .success;
 }
 
-/// Outcome of a slot the cleanup drain sees without `finishSlot` having recorded it, read only from
-/// state the inference thread set. `cancelled` is never consulted: `Scheduler.complete` sets it on
-/// every completion, normal ones included.
+/// Outcome of a slot the cleanup drain sees without `finishSlot` having recorded it. Checks
+/// `error_code` and `finished` first, then switches on `slot.cancelReason()`: `Scheduler.complete`
+/// sets `detached` (leaving `cancelled = false` / `cancelReason() == .none`) on normal or errored
+/// completions, while true cancellations and unfinished detaches record a `CancelReason`.
 fn cleanupOutcome(slot: anytype) metrics_mod.Outcome {
     if (slot.error_code != null) return .failed;
     if (slot.finished) return finishOutcome(slot.finish_reason, null);
@@ -571,7 +572,7 @@ test "outcome: a disconnect during decode never reaches finishSlot and the drain
     try testing.expectEqual(@as(u64, 0), m.generation_tokens_total.load());
 }
 
-test "outcome: a normal completion is success once even though complete() sets cancelled, with its totals" {
+test "outcome: a normal completion is success once while complete() sets detached and leaves cancelled false, with its totals" {
     var m = metrics_mod.Metrics.init();
     for ([_][]const u8{ "stop", "length" }) |reason| {
         var s = OutcomeStub{};
