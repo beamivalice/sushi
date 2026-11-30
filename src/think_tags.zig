@@ -903,7 +903,7 @@ pub const MarkupCut = struct {
     pub fn sendable(self: *MarkupCut, reading: Reading, unsent: []const u8) usize {
         if (!self.on) return unsent.len;
         if (self.cut) return 0;
-        if (leakedToolMarkupStart(reading, unsent)) |at| {
+        if (tool_reading.markupStartStreaming(reading, unsent)) |at| {
             self.cut = true;
             return std.mem.trimEnd(u8, unsent[0..at], "\n\r\t ").len;
         }
@@ -915,7 +915,7 @@ pub const MarkupCut = struct {
     pub fn thoughtSendable(self: *const MarkupCut, reading: Reading, unsent: []const u8) usize {
         if (!self.on) return unsent.len;
         // A code span the opener stands in waits with it: its backtick says the opener is quoted.
-        if (leakedToolMarkupStart(reading, unsent)) |at| return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len;
+        if (tool_reading.markupStartStreaming(reading, unsent)) |at| return std.mem.trimEnd(u8, unsent[0 .. openCodeSpanStart(unsent[0..at]) orelse at], "\n\r\t ").len;
         return if (markupPending(unsent)) 0 else unsent.len;
     }
 
@@ -1218,7 +1218,7 @@ pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking
         // never leak into visible content.
         if (lastUnclosedThinkOpenIn(&tags, text)) |o| {
             const content = std.mem.trimEnd(u8, std.mem.trimStart(u8, text[0..o.pos], "\n "), "\n ");
-            const reasoning = std.mem.trim(u8, text[o.after..], "\n ");
+            const reasoning = std.mem.trimStart(u8, text[o.after..], "\n ");
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
                 .content = content,
@@ -1240,10 +1240,15 @@ pub fn splitThinkBlockKeepingMarkup(reading: Reading, text: []const u8, thinking
     return .{ .reasoning_content = null, .content = text };
 }
 
+fn startsWithThinkOpen(reading: Reading, text: []const u8) bool {
+    return thinkOpenLenAt(reading, text) != null or
+        (reading.readsChannel() and std.mem.startsWith(u8, text, "<|channel>thought"));
+}
+
 /// The reasoning of a thought that has no close yet and starts `text` (its literal opener, or the
 /// template's), or null when `text` does not start one.
 fn openThoughtBody(reading: Reading, text: []const u8, opened_by_template: bool) ?[]const u8 {
-    if (thinkOpenLenAt(reading, text) != null or (reading.readsChannel() and std.mem.startsWith(u8, text, "<|channel>thought"))) {
+    if (startsWithThinkOpen(reading, text)) {
         const start: usize = if (thinkOpenLenAt(reading, text)) |l| l else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
         return std.mem.trimStart(u8, text[start..], "\n ");
     }
@@ -1297,6 +1302,185 @@ fn skipContentChannelTag(reading: Reading, text: []const u8, start: usize) usize
     return pos;
 }
 
+/// Whether the last think/channel close tag outside calls in `text` ends the text
+/// (only `"\n "` or an optional content channel opener follows it).
+/// Byte length of the visible prose prefix in `text` BEFORE the first think/channel
+/// block starts. Returns `0` when `opened_by_template` is true or when `text` begins
+/// with a think/channel opener or an implicit leading close tag.
+pub fn firstThoughtPrefixLen(reading: Reading, text: []const u8, opened_by_template: bool) usize {
+    if (opened_by_template) return 0;
+    var tags: Tags = .{ .reading = reading };
+    const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
+    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
+        if (lc.pos < open_pos) return 0;
+    }
+    return open_pos;
+}
+
+/// Byte index immediately after the last closed think/channel thought (and any
+/// following `skipContentChannelTag` whitespace/content-channel tag) in `text`,
+/// or `null` when `text` contains no closed thought.
+pub fn lastClosedThoughtEnd(reading: Reading, text: []const u8, opened_by_template: bool) ?usize {
+    var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
+    var pos: usize = 0;
+    var last_end: ?usize = null;
+    const starts_with_open = startsWithThinkOpen(reading, text);
+
+    if (nextThinkCloseIn(&tags, text, 0)) |lc| {
+        const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
+        if (lc.pos < open_pos or (opened_by_template and !starts_with_open)) {
+            pos = skipContentChannelTag(reading, text, lc.after);
+            last_end = pos;
+        }
+    }
+
+    while (nextThinkOpenIn(&tags, text, pos)) |o| {
+        const close = tool_reading.firstOutsideCalls(text, o.after, true, &tags, if (o.is_think_style) .think_close else .channel_close) orelse break;
+        pos = skipContentChannelTag(reading, text, close.pos + close.len);
+        last_end = pos;
+    }
+
+    return last_end;
+}
+
+/// Strip any orphan think/channel close tags in `text[0..open_pos]` before the first
+/// think/channel opener (or `text.len` if none). Returns `null` when no close tag precedes
+/// the first opener.
+pub fn stripLeadingOrphanClosers(reading: Reading, allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+    var tags: Tags = .{ .reading = reading };
+    const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
+    const first_close = nextThinkCloseIn(&tags, text, 0) orelse return null;
+    if (first_close.pos >= open_pos) return null;
+
+    var spans = std.ArrayList(Span).empty;
+    defer spans.deinit(allocator);
+    _ = try spansWithoutClosers(reading, allocator, &spans, text, 0, open_pos);
+
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    for (spans.items) |s| {
+        if (s.from < s.to) try out.appendSlice(allocator, text[s.from..s.to]);
+    }
+    try out.appendSlice(allocator, text[open_pos..]);
+    return try out.toOwnedSlice(allocator);
+}
+
+pub const SpanContext = struct {
+    owned: ?[]u8 = null,
+    text: []const u8,
+    pad_len: usize = 0,
+
+    pub fn deinit(self: *const SpanContext, allocator: std.mem.Allocator) void {
+        if (self.owned) |o| allocator.free(o);
+    }
+};
+
+fn openCodeSpanPad(reading: Reading, full_buf: []const u8, delivered: usize, out_pad: *[6]u8) []const u8 {
+    if (reading != .text or delivered == 0) return "";
+    const line_start = if (std.mem.lastIndexOfScalar(u8, full_buf[0..delivered], '\n')) |nl| nl + 1 else 0;
+    const prefix = full_buf[line_start..delivered];
+    if (prefix.len == 0) return "";
+    var span = CodeSpan{};
+    span.feed(prefix);
+    if (span.open == null and (span.run == 0 or span.run >= 3)) return "";
+    var n: usize = 0;
+    if (span.open != null) {
+        out_pad[n] = '`';
+        n += 1;
+        out_pad[n] = 'x';
+        n += 1;
+    }
+    if (span.run > 0 and span.run < 3) {
+        for (0..span.run) |_| {
+            out_pad[n] = '`';
+            n += 1;
+        }
+    }
+    return out_pad[0..n];
+}
+
+/// Return `full_buf[delivered..]`, prepending the active inline code-span state from the
+/// current line of `full_buf[0..delivered]` when a backtick span is still open or ends mid-run.
+pub fn spanContextSlice(reading: Reading, allocator: std.mem.Allocator, full_buf: []const u8, delivered: usize) !SpanContext {
+    var pad_buf: [6]u8 = undefined;
+    const pad = openCodeSpanPad(reading, full_buf, delivered, &pad_buf);
+    const tail = full_buf[delivered..];
+    if (pad.len == 0) return .{ .text = tail };
+    const joined = try std.mem.concat(allocator, u8, &.{ pad, tail });
+    return .{ .owned = joined, .text = joined, .pad_len = pad.len };
+}
+
+/// Segments parsed from the tail of `think_buf` after a closing tag when the plain stream
+/// held multiple tokens behind an unresolved code span until `\n` or EOS.
+pub const CloseTail = struct {
+    pre_content: []const u8 = "",
+    closed_reasoning: []const u8 = "",
+    had_closed_thought: bool = false,
+    post_content: []const u8 = "",
+    content: []const u8 = "",
+    open_thought: []const u8 = "",
+    bufs: [3]?[]u8 = .{ null, null, null },
+
+    pub fn deinit(self: *CloseTail, allocator: std.mem.Allocator) void {
+        for (self.bufs) |b| if (b) |slice| allocator.free(slice);
+    }
+};
+
+fn splitTrailingOpenThought(clean: []const u8, open: ?ThinkOpen) struct { vis: []const u8, open: []const u8 } {
+    if (open) |o| {
+        return .{
+            .vis = std.mem.trimEnd(u8, std.mem.trimStart(u8, clean[0..o.pos], "\n "), "\n "),
+            .open = clean[o.pos..],
+        };
+    }
+    return .{ .vis = std.mem.trimStart(u8, clean, "\n "), .open = "" };
+}
+
+/// Decompose the slice immediately after a closing think/channel tag in the plain stream's `think_buf`.
+pub fn parseCloseTail(reading: Reading, allocator: std.mem.Allocator, after: []const u8) !CloseTail {
+    const start = skipContentChannelTag(reading, after, 0);
+    const s = after[start..];
+    if (s.len == 0) return .{};
+
+    // Strip any orphan close tags preceding the first opener before looking for closed thoughts,
+    // since `lastClosedThoughtEnd` treats a leading close as an unprompted block boundary.
+    const s_stripped = try stripLeadingOrphanClosers(reading, allocator, s);
+    errdefer if (s_stripped) |b| allocator.free(b);
+    const clean_s = s_stripped orelse s;
+
+    const cut = lastClosedThoughtEnd(reading, clean_s, false) orelse {
+        const tail = splitTrailingOpenThought(clean_s, nextThinkOpen(reading, clean_s, 0));
+        return .{
+            .content = tail.vis,
+            .open_thought = tail.open,
+            .bufs = .{ s_stripped, null, null },
+        };
+    };
+
+    const head = clean_s[0..cut];
+    const rest = clean_s[cut..];
+    const prefix_len = firstThoughtPrefixLen(reading, head, false);
+    const pre_content = std.mem.trimEnd(u8, std.mem.trimStart(u8, head[0..prefix_len], "\n "), "\n ");
+    const post_head = head[prefix_len..];
+    const post_norm = try normalizeEmbeddedThinkBlocks(reading, allocator, post_head, false);
+    errdefer if (post_norm) |b| allocator.free(b);
+    const post_split = splitThinkBlock(reading, post_norm orelse post_head, true, false);
+
+    const rest_stripped = try stripLeadingOrphanClosers(reading, allocator, rest);
+    errdefer if (rest_stripped) |b| allocator.free(b);
+    const clean_rest = rest_stripped orelse rest;
+    const tail = splitTrailingOpenThought(clean_rest, nextThinkOpen(reading, clean_rest, 0));
+    return .{
+        .pre_content = pre_content,
+        .closed_reasoning = post_split.reasoning_content orelse "",
+        .had_closed_thought = true,
+        .post_content = post_split.content,
+        .content = tail.vis,
+        .open_thought = tail.open,
+        .bufs = .{ s_stripped, post_norm, rest_stripped },
+    };
+}
+
 /// A byte range of the text a reply was generated as.
 pub const Span = struct { from: usize, to: usize };
 
@@ -1318,15 +1502,23 @@ pub fn thoughtBodySpans(reading: Reading, allocator: std.mem.Allocator, text: []
     var pos: usize = 0;
     var closed_blocks: usize = 0;
 
-    // Template-opened leading block: a close tag before any opener.
+    const starts_with_open = startsWithThinkOpen(reading, text);
+
+    // Template-opened leading block: a close tag before any opener, or (when the
+    // prompt opened the thought and the reply did not start with its own opener)
+    // everything up to the first close tag.
     if (nextThinkCloseIn(&tags, text, 0)) |lc| {
         const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
-        if (lc.pos < open_pos) {
+        if (lc.pos < open_pos or (opened_by_template and !starts_with_open)) {
             const body = trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n "));
             try appendSlice(allocator, &spans, text, body);
             closed_blocks += 1;
             pos = skipContentChannelTag(reading, text, lc.after);
         }
+    } else if (opened_by_template and !starts_with_open) {
+        const body = trimLeakedToolMarkup(reading, std.mem.trimStart(u8, text, "\n "));
+        try appendSlice(allocator, &spans, text, body);
+        return spans.toOwnedSlice(allocator);
     }
 
     while (nextThinkOpenIn(&tags, text, pos)) |o| {
@@ -1337,7 +1529,7 @@ pub fn thoughtBodySpans(reading: Reading, allocator: std.mem.Allocator, text: []
             closed_blocks += 1;
             pos = skipContentChannelTag(reading, text, close.pos + close.len);
         } else {
-            const raw_body = if (closed_blocks > 0 or o.pos > 0)
+            const raw_body = if (closed_blocks > 0)
                 std.mem.trim(u8, text[o.after..], "\n ")
             else
                 std.mem.trimStart(u8, text[o.after..], "\n ");
@@ -1519,13 +1711,16 @@ pub fn normalizeEmbeddedThinkBlocks(reading: Reading, allocator: std.mem.Allocat
     var first_block_leading = false;
     var pos: usize = 0;
 
+    const starts_with_open = startsWithThinkOpen(reading, text);
+
     // Template-opened leading block: a close tag BEFORE any opener (Qwen
     // renders `…assistant\n<think>\n` into the prompt, so output starts
-    // mid-thought and contains only the close).
+    // mid-thought and contains only the close), or through the first close when
+    // the prompt opened the thought and the reply did not start with an opener.
     var tags: Tags = .{ .reading = reading, .opened = opened_by_template };
     if (nextThinkCloseIn(&tags, text, 0)) |lc| {
         const open_pos = if (nextThinkOpenIn(&tags, text, 0)) |o| o.pos else text.len;
-        if (lc.pos < open_pos) {
+        if (lc.pos < open_pos or (opened_by_template and !starts_with_open)) {
             try reasoning_parts.append(allocator, trimThoughtMarkup(reading, std.mem.trim(u8, text[0..lc.pos], "\n ")));
             style_think = lc.is_think_style;
             style_set = true;
@@ -1972,6 +2167,10 @@ pub const ThinkScan = struct {
     tag_in_span: bool = false,
     tag_scan: usize = 0,
     span_open: ?usize = null,
+    /// Memoized state for trailing unclosed opener after a close (`lastUnclosedThinkOpen` equivalent).
+    trailing_scan_from: usize = 0,
+    trailing_open: ?ThinkOpen = null,
+    has_trailing_unclosed: bool = false,
     /// Bytes examined by the last call, INCLUDING the exact full re-scan the
     /// tool-markup case falls back to. Test-visible: the invariant is that this
     /// stays FLAT as the buffer grows for traffic with no tool markup — which
@@ -2070,6 +2269,7 @@ pub const ThinkScan = struct {
                 if (close_floor) |cf| if (self.close == null and !self.saw_tool_marker) {
                     self.close = tool_reading.outsideCalls(self.reading, self.opened, buf, @max(tags_from, cf), .think_close);
                 };
+                if (!self.saw_tool_marker) self.updateTrailingUnclosed(buf, tags_from);
             }
             self.checked_upto = buf.len;
         }
@@ -2080,7 +2280,31 @@ pub const ThinkScan = struct {
             // split, so this runs for a handful of tokens, not a whole block.
             const close_floor: ?usize = if (self.initial_thought) 0 else if (self.open) |o| o.pos + o.len else null;
             self.close = if (close_floor) |cf| tool_reading.outsideCalls(self.reading, self.opened, buf, cf, .think_close) else null;
+            self.has_trailing_unclosed = lastUnclosedThinkOpen(self.reading, buf) != null;
             self.last_scan_span = buf.len;
+        }
+    }
+
+    fn updateTrailingUnclosed(self: *ThinkScan, buf: []const u8, tags_from: usize) void {
+        var tags: Tags = .{ .reading = self.reading };
+        while (true) {
+            if (self.trailing_open == null) {
+                const open_from = @max(self.trailing_scan_from, tags_from);
+                self.trailing_open = nextThinkOpenIn(&tags, buf, open_from);
+            }
+            const o = self.trailing_open orelse {
+                self.has_trailing_unclosed = false;
+                return;
+            };
+            const close_from = @max(o.after, tags_from);
+            const close = tool_reading.firstOutsideCalls(buf, close_from, true, &tags, if (o.is_think_style) .think_close else .channel_close);
+            if (close) |c| {
+                self.trailing_scan_from = c.pos + c.len;
+                self.trailing_open = null;
+                continue;
+            }
+            self.has_trailing_unclosed = true;
+            return;
         }
     }
 };
@@ -2226,7 +2450,12 @@ pub fn streamThinkGateScan(
         (scan.reading == .text and std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
         endsWithPartialThinkOpen(scan.reading, buf);
     if (!has_thinking) return .flush_text;
-    return if (scan.saw_channel_close or scan.close != null) .split_think else .hold_thinking;
+    if (!(scan.saw_channel_close or scan.close != null)) return .hold_thinking;
+    // A buffer that re-opened a thought after an earlier close (or ends with a partial opener)
+    // is still mid-thought; keep holding until it closes or EOS flushes the whole buffer.
+    if (scan.has_trailing_unclosed or endsWithPartialThinkOpen(scan.reading, buf))
+        return .hold_thinking;
+    return .split_think;
 }
 
 /// The gate over a whole buffer: the stream's scan (`streamThinkGateScan`) run once to its end.
@@ -3869,4 +4098,119 @@ test "reasoningTokenCount: counts split thought tokens without tag/content colli
     const call_id = tok.special_tokens.get("<tool_call>").?;
     const gen_h = [_]u32{ open_id, 'a', 'b', call_id, 'x', '<', '/', 't', 'o', 'o', 'l', '_', 'c', 'a', 'l', 'l', '>', close_id, 'o', 'k' };
     try testing.expectEqual(@as(usize, 2), try reasoningTokenCount(a, &tok, reading, false, &gen_h, "ab"));
+}
+
+test "thoughtBodySpans and reasoningTokenCount: template-opened thought containing an inner <think> token keeps leading text through close or end" {
+    const a = testing.allocator;
+    const tokenizer_mod = @import("tokenizer.zig");
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tok = try tokenizer_mod.byteTokenizerForTests(a, arena, &.{ "<think>", "</think>", "<tool_call>" });
+    defer tokenizer_mod.deinitTestTokenizer(&tok);
+    const open_id = tok.special_tokens.get("<think>").?;
+    const close_id = tok.special_tokens.get("</think>").?;
+    const reading = readingOf(&tok);
+    try testing.expectEqual(Reading.call_token, reading);
+
+    // Closed inner opener in a template-opened thought (.text and .call_token).
+    const closed_text = " " ++ "<think>xy\n</think>ans";
+    const closed_spans = try thoughtBodySpans(.text, a, closed_text, true);
+    defer a.free(closed_spans);
+    try testing.expectEqual(@as(usize, 1), closed_spans.len);
+    try testing.expectEqualStrings("<think>xy", closed_text[closed_spans[0].from..closed_spans[0].to]);
+
+    const closed_tok_text = " " ++ tag_lead ++ "<think>xy\n" ++ tag_lead ++ "</think>ans";
+    const closed_tok_spans = try thoughtBodySpans(reading, a, closed_tok_text, true);
+    defer a.free(closed_tok_spans);
+    try testing.expectEqual(@as(usize, 1), closed_tok_spans.len);
+    try testing.expectEqualStrings(tag_lead ++ "<think>xy", closed_tok_text[closed_tok_spans[0].from..closed_tok_spans[0].to]);
+
+    const gen_closed = [_]u32{ ' ', open_id, 'x', 'y', '\n', close_id, 'a' };
+    try testing.expectEqual(@as(usize, 3), try reasoningTokenCount(a, &tok, reading, true, &gen_closed, "<think>xy"));
+
+    // Unclosed inner opener in a template-opened thought (.text and .call_token).
+    const unclosed_text = "plan <think>more";
+    const unclosed_spans = try thoughtBodySpans(.text, a, unclosed_text, true);
+    defer a.free(unclosed_spans);
+    try testing.expectEqual(@as(usize, 1), unclosed_spans.len);
+    try testing.expectEqualStrings("plan <think>more", unclosed_text[unclosed_spans[0].from..unclosed_spans[0].to]);
+
+    const unclosed_tok_text = " " ++ tag_lead ++ "<think>more";
+    const unclosed_tok_spans = try thoughtBodySpans(reading, a, unclosed_tok_text, true);
+    defer a.free(unclosed_tok_spans);
+    try testing.expectEqual(@as(usize, 1), unclosed_tok_spans.len);
+    try testing.expectEqualStrings(tag_lead ++ "<think>more", unclosed_tok_text[unclosed_tok_spans[0].from..unclosed_tok_spans[0].to]);
+
+    const gen_unclosed = [_]u32{ ' ', open_id, 'm', 'o', 'r', 'e' };
+    try testing.expectEqual(@as(usize, 5), try reasoningTokenCount(a, &tok, reading, true, &gen_unclosed, "<think>more"));
+}
+
+test "stripLeadingOrphanClosers: strips closers before first opener while preserving code spans and calls" {
+    const a = testing.allocator;
+    // Zero-alloc null when no leading closer or when opener precedes closer.
+    try testing.expectEqual(@as(?[]u8, null), try stripLeadingOrphanClosers(.text, a, "plain text"));
+    try testing.expectEqual(@as(?[]u8, null), try stripLeadingOrphanClosers(.text, a, "<think>a</think>b"));
+    try testing.expectEqual(@as(?[]u8, null), try stripLeadingOrphanClosers(.text, a, "pre<think>a</think>b"));
+    try testing.expectEqual(@as(?[]u8, null), try stripLeadingOrphanClosers(.text, a, "code `</think>` ok"));
+    try testing.expectEqual(@as(?[]u8, null), try stripLeadingOrphanClosers(.text, a, "<tool_call>{\"a\":\"</think>\"}</tool_call>"));
+
+    // Strips orphan close(s) before opener and before end, preserving trailing opener block.
+    const s1 = (try stripLeadingOrphanClosers(.text, a, "x\n```</think>\n`")).?;
+    defer a.free(s1);
+    try testing.expectEqualStrings("x\n```\n`", s1);
+
+    const s2 = (try stripLeadingOrphanClosers(.text, a, "a</think>b</think><think>t</think>c")).?;
+    defer a.free(s2);
+    try testing.expectEqualStrings("ab<think>t</think>c", s2);
+
+    const s3 = (try stripLeadingOrphanClosers(.token, a, "a" ++ tag_lead ++ "</think>b" ++ tag_lead ++ "<think>t" ++ tag_lead ++ "</think>c")).?;
+    defer a.free(s3);
+    try testing.expectEqualStrings("ab" ++ tag_lead ++ "<think>t" ++ tag_lead ++ "</think>c", s3);
+}
+
+test "streamThinkGate2: close followed by unclosed or partial opener keeps holding" {
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(.text, "```</think><think>\n`", true, false, true));
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(.text, "plan</think>mid<thin", true, false, true));
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(.token, "```" ++ tag_lead ++ "</think>" ++ tag_lead ++ "<think>\n`<th", true, false, true));
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate2(.text, "```</think><think>x</think>", true, false, true));
+}
+
+test "lastClosedThoughtEnd: finds end past last closed thought and ignores trailing unclosed openers" {
+    const a = testing.allocator;
+    _ = a;
+    try testing.expectEqual(@as(?usize, null), lastClosedThoughtEnd(.text, "plain text", false));
+    try testing.expectEqual(@as(?usize, null), lastClosedThoughtEnd(.text, "<think>unclosed", false));
+    try testing.expectEqual(@as(?usize, "a</think> ".len), lastClosedThoughtEnd(.text, "a</think> b ", true));
+    try testing.expectEqual(@as(?usize, "<think>t</think>\n\n".len), lastClosedThoughtEnd(.text, "<think>t</think>\n\nb ", false));
+    try testing.expectEqual(@as(?usize, "pre<think>t1</think>mid<think>t2</think>\n".len), lastClosedThoughtEnd(.text, "pre<think>t1</think>mid<think>t2</think>\ntail", false));
+    try testing.expectEqual(@as(?usize, "a</think>".len), lastClosedThoughtEnd(.text, "a</think><think>unclosed", true));
+    const tok_sample = tag_lead ++ "<think>\n```" ++ tag_lead ++ "</think>\n\nb ";
+    try testing.expectEqual(@as(?usize, (tag_lead ++ "<think>\n```" ++ tag_lead ++ "</think>\n\n").len), lastClosedThoughtEnd(.token, tok_sample, true));
+}
+
+test "firstThoughtPrefixLen: separates pre-first-thought prose from leading thought blocks" {
+    try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "pre<think>u</think>", true));
+    try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "<think>u</think>", false));
+    try testing.expectEqual(@as(usize, 0), firstThoughtPrefixLen(.text, "plan</think>mid", false));
+    try testing.expectEqual(@as(usize, 1), firstThoughtPrefixLen(.text, " <think>u</think>mid", false));
+    try testing.expectEqual(@as(usize, "pre<function foo>".len), firstThoughtPrefixLen(.text, "pre<function foo><think>u</think>B", false));
+    try testing.expectEqual(@as(usize, "plain".len), firstThoughtPrefixLen(.text, "plain", false));
+}
+
+test "ThinkScan: per-token work stays flat after a close while holding a reopened unclosed thought" {
+    var scan: ThinkScan = .{ .reading = .text };
+    var buf = std.ArrayList(u8).empty;
+    defer buf.deinit(testing.allocator);
+    try buf.appendSlice(testing.allocator, "<think>first</think>mid<think>");
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGateScan(buf.items, true, false, false, &scan));
+    var max_span: usize = 0;
+    for (0..400) |_| {
+        try buf.appendSlice(testing.allocator, "token words and more ");
+        try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGateScan(buf.items, true, false, false, &scan));
+        max_span = @max(max_span, scan.last_scan_span);
+    }
+    try testing.expect(max_span <= 64);
+    try buf.appendSlice(testing.allocator, "</think>");
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGateScan(buf.items, true, false, false, &scan));
 }

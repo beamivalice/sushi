@@ -150,7 +150,7 @@ fn functionReadsAsCall(text: []const u8, at: usize, scan: *Scan) bool {
 /// quote included) with a `<param` element or a `</function>` after it; text that stops inside the opener counts.
 fn functionCutReads(text: []const u8, at: usize, scan: *Scan) bool {
     const after = at + "<function".len;
-    if (after >= text.len) return true;
+    if (after >= text.len) return scan.complete;
     if (text[after] == '=') return functionReadsAsCall(text, at, scan);
     if (!std.ascii.isWhitespace(text[after])) return false;
     const gt = scan.gt.find(text, after);
@@ -267,6 +267,9 @@ pub const Scan = struct {
     /// Reading a text for calls (the default) or looking for leaked markup to cut: the cut takes an opener alone as
     /// markup, quoted in a code span or not, whatever follows it.
     strict: bool = true,
+    /// False while streaming (`MarkupCut.sendable`): an incomplete opener at the buffer end (`<function`) waits rather
+    /// than committing an irreversible cut before its next byte arrives.
+    complete: bool = true,
     /// Which openers the text's reading takes (`leadBefore`).
     reading: think_tags.Reading,
 
@@ -782,8 +785,18 @@ pub const lone_markup = [_][]const u8{ "<｜DSML｜", "</｜DSML｜" };
 /// Where unparsed call markup starts in `text`: the first call opener of any family the reading takes (one whose opener
 /// alone is prose counts where its own reading holds, a wrapper's opener always) or DSML markup; null with none.
 pub fn markupStart(reading: think_tags.Reading, text: []const u8) ?usize {
+    return markupStartIn(reading, text, true);
+}
+
+/// Like `markupStart` for an in-flight stream buffer where more bytes may still decide a trailing opener.
+pub fn markupStartStreaming(reading: think_tags.Reading, text: []const u8) ?usize {
+    return markupStartIn(reading, text, false);
+}
+
+fn markupStartIn(reading: think_tags.Reading, text: []const u8, complete: bool) ?usize {
     var scan = Scan.init(reading);
     scan.strict = false;
+    scan.complete = complete;
     var cut: ?usize = if (nextOpener(text, 0, &scan)) |o| o.at - o.lead else null;
     for (lone_markup) |m| if (std.mem.indexOf(u8, text, m)) |p| {
         if (cut == null or p < cut.?) cut = p;

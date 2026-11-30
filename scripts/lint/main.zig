@@ -65,6 +65,7 @@ const rules = .{
     @import("errdefer_handover.zig"),
     @import("pack_state_seam.zig"),
     @import("usage_hand_built.zig"),
+    @import("slice_after_clear.zig"),
 };
 
 const skipped_dirs = [_][]const u8{ "zig-cache", ".zig-cache", "zig-out", "lib" };

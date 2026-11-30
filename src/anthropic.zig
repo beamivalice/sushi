@@ -1507,7 +1507,7 @@ fn handleAnthropicStreaming(
                     .hold_thinking => {
                         // Safe to stream: the tool gate just returned false, so these bytes
                         // are reasoning. Each iteration is one token, so the budget counts them.
-                        if (!budget_exhausted) if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
+                        if (!budget_exhausted and !think_scan.unresolved) if (think_tags.heldThoughtSoFarScan(undelivered, opens_think, think_closed, &tool_scan, &thought_scan)) |settled| {
                             if (think_tags.unstreamedReasoning(settled, reasoning_streamed)) |fresh| {
                                 try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, fresh);
                                 reasoning_streamed = settled.len;
@@ -1520,14 +1520,35 @@ fn handleAnthropicStreaming(
                         };
                     },
                     .split_think => {
-                        // Complete think block — split once: thinking block
-                        // first, then the visible remainder as text. Reasoning
-                        // ships regardless of the request's thinking flag.
-                        const split = think_tags.splitThinkBlock(reading, undelivered, true, opens_think and !think_closed);
+                        // Complete think block — split once: pre-thought prose,
+                        // closed thoughts, and live post-thought tail.
+                        const ctx = try think_tags.spanContextSlice(reading, allocator, buf, text_delivered);
+                        defer ctx.deinit(allocator);
+                        const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
+                        defer if (stripped) |s| allocator.free(s);
+                        const split_src = stripped orelse ctx.text;
+                        const cut_at = think_tags.lastClosedThoughtEnd(reading, split_src, opens_think and !think_closed) orelse split_src.len;
+                        const head = split_src[0..cut_at];
+                        const tail = split_src[cut_at..];
+                        const opened = opens_think and !think_closed;
+                        const prefix_len = think_tags.firstThoughtPrefixLen(reading, head, opened);
+                        const pre_raw = if (prefix_len > ctx.pad_len) head[ctx.pad_len..prefix_len] else "";
+                        const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+                        if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
+                            .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                            else => {},
+                        };
+                        const pre_held = try content.finish(allocator, true);
+                        if (pre_held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, pre_held);
+
+                        const post = head[prefix_len..];
+                        const split_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
+                        defer if (split_norm) |n| allocator.free(n);
+                        const split = think_tags.splitThinkBlock(reading, split_norm orelse post, true, opened);
                         if (!budget_exhausted) if (split.reasoning_content) |rc| {
-                            const tail = try unstreamedBudgetedReasoning(allocator, tok, rc, reasoning_streamed, reasoning_budget);
-                            defer if (tail.capped.owned) allocator.free(tail.capped.text);
-                            if (tail.rest) |rest| {
+                            const r_tail = try unstreamedBudgetedReasoning(allocator, tok, rc, reasoning_streamed, reasoning_budget);
+                            defer if (r_tail.capped.owned) allocator.free(r_tail.capped.text);
+                            if (r_tail.rest) |rest| {
                                 try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
                             }
                         };
@@ -1535,10 +1556,22 @@ fn handleAnthropicStreaming(
                         if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
                         reasoning_streamed = 0;
                         content.endPart();
-                        if (split.content.len > 0) switch (try content.deliver(allocator, split.content)) {
-                            .send => |bytes| try emitAnthropicText(allocator, stream, block_index, &text_block_open, bytes),
-                            else => {},
-                        };
+                        if (split.content.len > 0) {
+                            switch (try content.deliver(allocator, split.content)) {
+                                .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                                else => {},
+                            }
+                            content.endPart();
+                        }
+                        if (tail.len > 0) {
+                            const tail_stripped = try think_tags.stripLeadingOrphanClosers(reading, allocator, tail);
+                            defer if (tail_stripped) |ts_buf| allocator.free(ts_buf);
+                            const tail_clean = think_tags.trimLeakedToolMarkup(reading, tail_stripped orelse tail);
+                            if (tail_clean.len > 0) switch (try content.deliver(allocator, tail_clean)) {
+                                .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                                else => {},
+                            };
+                        }
                         for (token_texts.items) |tt| allocator.free(tt);
                         token_texts.clearRetainingCapacity();
                         text_buf.clearRetainingCapacity();
@@ -1549,10 +1582,13 @@ fn handleAnthropicStreaming(
                         think_closed = true;
                     },
                     .flush_text => {
-                        for (token_texts.items) |tt| {
-                            defer allocator.free(tt);
-                            try content.arrive(allocator, tt);
+                        var moved = token_texts;
+                        token_texts = .empty;
+                        defer {
+                            for (moved.items) |tt| allocator.free(tt);
+                            moved.deinit(allocator);
                         }
+                        for (moved.items) |tt| try content.arrive(allocator, tt);
                         // The gate flushes no think tag that waits on a backtick's partner: what it flushed is read as it stands.
                         while (try content.ready(allocator, false, true)) |r| switch (r) {
                             .opens => unreachable,
@@ -1561,7 +1597,6 @@ fn handleAnthropicStreaming(
                                 else => {},
                             },
                         };
-                        token_texts.clearRetainingCapacity();
                         text_delivered = text_buf.items.len;
                         thought_scan.reset();
                     },
@@ -1575,6 +1610,8 @@ fn handleAnthropicStreaming(
             if (token_text.len > 0) try content.arrive(allocator, token_text);
             while (try content.ready(allocator, channel_armed, reply_over)) |r| switch (r) {
                 .opens => |opener| {
+                    const part_tail = try content.finish(allocator, true);
+                    if (part_tail.len > 0) try emitAnthropicText(allocator, stream, block_index, &text_block_open, part_tail);
                     content.endPart();
                     channel_armed = false;
                     in_think_block = true;
@@ -1656,17 +1693,53 @@ fn handleAnthropicStreaming(
                     block_index += 1;
                 }
                 const after = m.pos + m.len;
-                var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
-                if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>\n")) content_after = content_after[11..];
-                if (reading.readsChannel() and std.mem.startsWith(u8, content_after, "<|channel>")) content_after = content_after[10..];
-                content_after = std.mem.trimStart(u8, content_after, "\n ");
-                if (content_after.len > 0) switch (try content.deliver(allocator, content_after)) {
-                    .send => |bytes| try emitAnthropicText(allocator, stream, block_index, &text_block_open, bytes),
+                var close_tail = try think_tags.parseCloseTail(reading, allocator, think_buf.items[after..]);
+                defer close_tail.deinit(allocator);
+                if (close_tail.pre_content.len > 0) switch (try content.deliver(allocator, close_tail.pre_content)) {
+                    .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
                     else => {},
                 };
-                think_buf.clearRetainingCapacity();
-                in_think_block = false;
+                if (close_tail.had_closed_thought) {
+                    const pre_tail = try content.finish(allocator, true);
+                    if (pre_tail.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, pre_tail);
+                    if (!budget_exhausted and close_tail.closed_reasoning.len > 0) {
+                        try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, close_tail.closed_reasoning);
+                    }
+                    join.close();
+                    if (thinking_block_open) {
+                        try closeAnthropicThinkingBlock(allocator, stream, block_index);
+                        thinking_block_open = false;
+                        block_index += 1;
+                    }
+                    content.endPart();
+                    if (close_tail.post_content.len > 0) {
+                        switch (try content.deliver(allocator, close_tail.post_content)) {
+                            .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                            else => {},
+                        }
+                        content.endPart();
+                    }
+                }
+                if (close_tail.content.len > 0) switch (try content.deliver(allocator, close_tail.content)) {
+                    .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                    else => {},
+                };
+                const next_think: ?[]u8 = if (close_tail.open_thought.len > 0) try allocator.dupe(u8, close_tail.open_thought) else null;
+                defer if (next_think) |nt| allocator.free(nt);
+                if (next_think != null) {
+                    const part_tail = try content.finish(allocator, true);
+                    if (part_tail.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, part_tail);
+                    content.endPart();
+                }
                 think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
+                think_buf.clearRetainingCapacity();
+                if (next_think) |nt| {
+                    try think_buf.appendSlice(allocator, nt);
+                    in_think_block = true;
+                    skipped_think_open = false;
+                } else {
+                    in_think_block = false;
+                }
             } else if (skipped_think_open) {
                 // Flush what the closed thought will certainly deliver: a partial
                 // close tag, a trailing "\n " run and a split code point wait.
@@ -1790,26 +1863,78 @@ fn handleAnthropicStreaming(
             // passes trimLeakedToolMarkup, so the unparsed-markup cut the old
             // thinking-off arm did still happens).
             {
-                var full_text = std.ArrayList(u8).empty;
-                defer full_text.deinit(allocator);
-                for (token_texts.items) |t| try full_text.appendSlice(allocator, t);
-                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, full_text.items, opens_think and !think_closed);
+                const ctx = try think_tags.spanContextSlice(reading, allocator, text_buf.items, text_delivered);
+                defer ctx.deinit(allocator);
+                const stripped = if (think_closed) try think_tags.stripLeadingOrphanClosers(reading, allocator, ctx.text) else null;
+                defer if (stripped) |s| allocator.free(s);
+                const flush_src = stripped orelse ctx.text;
+                const flush_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, flush_src, opens_think and !think_closed);
                 defer if (flush_norm) |n| allocator.free(n);
-                const flush_text: []const u8 = flush_norm orelse full_text.items;
+                const flush_text: []const u8 = flush_norm orelse flush_src;
                 const think_split = think_tags.splitThinkBlock(reading, flush_text, true, opens_think and !think_closed);
-                const held = try content.finish(allocator, join.closed and think_split.content.len == 0);
-                if (held.len > 0) try emitAnthropicText(allocator, stream, block_index, &text_block_open, held);
-                if (!budget_exhausted) if (think_split.reasoning_content) |reasoning| {
-                    const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
-                    defer if (tail.capped.owned) allocator.free(tail.capped.text);
-                    if (tail.rest) |rest| {
-                        try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
+                if (think_split.closed) {
+                    const opened = opens_think and !think_closed;
+                    const prefix_len = think_tags.firstThoughtPrefixLen(reading, flush_src, opened);
+                    const pre_raw = if (prefix_len > ctx.pad_len) flush_src[ctx.pad_len..prefix_len] else "";
+                    const pre_body = think_tags.trimLeakedToolMarkup(reading, std.mem.trimEnd(u8, pre_raw, "\n "));
+                    if (pre_body.len > 0) switch (try content.deliver(allocator, pre_body)) {
+                        .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                        else => {},
+                    };
+                    const held = try content.finish(allocator, true);
+                    if (held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, held);
+
+                    const post = flush_src[prefix_len..];
+                    const post_norm = try think_tags.normalizeEmbeddedThinkBlocks(reading, allocator, post, opened);
+                    defer if (post_norm) |n| allocator.free(n);
+                    const post_split = think_tags.splitThinkBlock(reading, post_norm orelse post, true, opened);
+                    if (!budget_exhausted) if (post_split.reasoning_content) |reasoning| {
+                        const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
+                        defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                        if (tail.rest) |rest| {
+                            try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
+                        }
+                    };
+                    if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
+                    join.close();
+                    content.endPart();
+                    if (post_split.content.len > 0) switch (try content.deliver(allocator, post_split.content)) {
+                        .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                        else => {},
+                    };
+                    const tail = try content.finish(allocator, join.closed);
+                    if (tail.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, tail);
+                } else if (think_split.reasoning_content != null or think_tags.nextThinkOpen(reading, flush_src, 0) != null or (opens_think and !think_closed)) {
+                    if (think_split.content.len > ctx.pad_len) {
+                        const pre_content = if (!content.lead and flush_norm == null)
+                            flush_src[ctx.pad_len .. (@intFromPtr(think_split.content.ptr) - @intFromPtr(flush_src.ptr)) + think_split.content.len]
+                        else
+                            think_split.content[ctx.pad_len..];
+                        switch (try content.deliver(allocator, pre_content)) {
+                            .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                            else => {},
+                        }
                     }
-                };
-                if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
-                if (think_split.content.len > 0) {
-                    content.started = true;
-                    try emitAnthropicText(allocator, stream, block_index, &text_block_open, think_split.content);
+                    const held = try content.finish(allocator, true);
+                    if (held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, held);
+                    if (!budget_exhausted) if (think_split.reasoning_content) |raw_r| {
+                        const reasoning = join.cutTail(raw_r);
+                        const tail = try unstreamedBudgetedReasoning(allocator, tok, reasoning, reasoning_streamed, reasoning_budget);
+                        defer if (tail.capped.owned) allocator.free(tail.capped.text);
+                        if (tail.rest) |rest| {
+                            try emitAnthropicThinking(allocator, stream, &block_index, &text_block_open, &thinking_block_open, &join, rest);
+                        }
+                    };
+                    if (thinking_block_open) try closeAnthropicBlock(allocator, stream, &block_index, &text_block_open, &thinking_block_open);
+                    content.endPart();
+                } else {
+                    const tail_content = if (!content.lead) think_tags.trimLeakedToolMarkup(reading, flush_src[ctx.pad_len..]) else think_split.content[ctx.pad_len..];
+                    if (tail_content.len > 0) switch (try content.deliver(allocator, tail_content)) {
+                        .send => |bytes| try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, bytes),
+                        else => {},
+                    };
+                    const held = try content.finish(allocator, join.closed);
+                    if (held.len > 0) try emitAnthropicTextClosingThink(allocator, stream, &block_index, &text_block_open, &thinking_block_open, held);
                 }
             }
         }
@@ -2025,6 +2150,19 @@ fn emitAnthropicText(allocator: std.mem.Allocator, stream: *Conn, index: u32, te
     try emitAnthropicTextDelta(allocator, stream, index, text);
 }
 
+/// Emit visible text after closing any still-open thinking block so block indices never collide.
+fn emitAnthropicTextClosingThink(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    block_index: *u32,
+    text_block_open: *bool,
+    thinking_block_open: *bool,
+    text: []const u8,
+) !void {
+    if (thinking_block_open.*) try closeAnthropicBlock(allocator, stream, block_index, text_block_open, thinking_block_open);
+    try emitAnthropicText(allocator, stream, block_index.*, text_block_open, text);
+}
+
 /// A thinking delta, led by the blank line that joins a later thought to an earlier one (`ThoughtJoin`).
 /// A thought after visible text gets its own block: a block once stopped takes no more deltas.
 fn emitAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u32, text_open: *bool, thinking_open: *bool, join: *think_tags.ThoughtJoin, delta: []const u8) !void {
@@ -2238,6 +2376,31 @@ test "anthropic stream: a thought after visible text ends the text block and tak
         \\{"type":"content_block_delta","index":2,"delta":{"type":"thinking_delta","thinking":" A"}}
         \\{"type":"content_block_delta","index":2,"delta":{"type":"signature_delta","signature":"sushi-local"}}
         \\{"type":"content_block_stop","index":2}
+        \\
+    , events.out.items);
+}
+
+test "anthropic stream: emitAnthropicTextClosingThink closes an open thinking block before starting text" {
+    const a = std.testing.allocator;
+    var events = AnthropicEventLog{ .allocator = a };
+    defer events.out.deinit(a);
+    var bridge: WsBridge = .{ .impl = &events, .sendTextFn = &AnthropicEventLog.record };
+    var conn: Conn = undefined;
+    conn.ws_mode = &bridge;
+
+    var index: u32 = 0;
+    var text_open = false;
+    var thinking_open = true;
+    try emitAnthropicTextClosingThink(a, &conn, &index, &text_open, &thinking_open, "mid");
+    try closeAnthropicBlock(a, &conn, &index, &text_open, &thinking_open);
+    try std.testing.expectEqual(@as(u32, 2), index);
+    try std.testing.expect(!text_open and !thinking_open);
+    try std.testing.expectEqualStrings(
+        \\{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sushi-local"}}
+        \\{"type":"content_block_stop","index":0}
+        \\{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+        \\{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"mid"}}
+        \\{"type":"content_block_stop","index":1}
         \\
     , events.out.items);
 }
