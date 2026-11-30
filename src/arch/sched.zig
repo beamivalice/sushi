@@ -634,7 +634,7 @@ const known_hooks = [_][]const u8{
     "cancelledNeedsCheckpoints", "handoffHistory",     "mtpHeadCommit",        "restoreTarget",         "restoreEnd",       "writeThrough",
     "nativeDflashArmed",         "thoughtGrid",        "armThoughtPoint",      "afterSpecBlock",        "endRequest",       "resetForRetry",
     "flushResident",             "logCheckpointsKept", "prepare_commit_label", "cancelled_entry_label", "rows_company_min", "joined_rows_min",
-    "parkState",                 "parkedBesideLive",   "restorePause",         "restoreResume",
+    "parkState",                 "parkedBesideLive",   "restorePause",         "restoreResume",         "allowsHostedNarrow",
 };
 
 fn isHook(comptime name: []const u8) bool {
