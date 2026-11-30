@@ -27,7 +27,7 @@ const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("io_util.zig");
-const build_options = @import("build_options");
+const version_mod = @import("version.zig");
 const nowSecs = io_util.nowSecs;
 const testing = std.testing;
 const server = @import("server.zig");
@@ -952,7 +952,7 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
     const vision = try std.fmt.allocPrint(allocator, "{{\"loaded\":{},\"source\":{f},\"streamed_tower_bytes\":{d},\"streamed_encode_bytes\":{d}}}", .{ st.vision.loaded, json_text.Str{ .s = st.vision.source }, st.vision.tower_bytes, st.vision.encode_bytes });
     defer allocator.free(vision);
     return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":{f},\"engine\":{f},\"kv_quant\":{f},\"kv_cache\":{{\"scheme\":{f},\"source\":{f}}},\"prefill_chunk\":{d},\"mtp\":{{\"loaded\":{},\"default_on\":{},\"source\":{f},\"depth\":{d},\"depth_source\":{f},\"adaptive\":{},\"max_ctx\":{d}}},\"drafter\":{f},\"max_concurrent\":{d},\"max_kv_tokens\":{d},\"reserved_tokens\":{d},\"prefill_decode_share\":{d},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d},\"disk_used_bytes\":{d},\"disk_written_bytes\":{d},\"disk_entries\":{d}{s}}},\"vision\":{s}}}", .{
-        js(build_options.version),                          js(st.engine),
+        js(version_mod.current),                            js(st.engine),
         js(st.kv_quant),                                    js(st.kv_cache.label()),
         js(st.kv_cache.sourceName()),
         st.prefill_chunk,
@@ -1310,7 +1310,7 @@ test "settingsPropsJson: /props names the effective serving settings a benchmark
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
     const st = (parsed.value.object.get("settings") orelse return error.MissingSettings).object;
-    try testing.expectEqualStrings(build_options.version, st.get("version").?.string);
+    try testing.expectEqualStrings(version_mod.current, st.get("version").?.string);
     try testing.expectEqualStrings("4", st.get("kv_quant").?.string);
     const kv_cache = st.get("kv_cache").?.object;
     try testing.expectEqualStrings("kv4", kv_cache.get("scheme").?.string);

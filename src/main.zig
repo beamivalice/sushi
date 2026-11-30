@@ -62,7 +62,7 @@ const update_mod = @import("update.zig");
 const repack_mod = @import("repack.zig");
 const sampler = @import("sampler.zig");
 
-pub const VERSION: []const u8 = build_options.version;
+pub const VERSION: []const u8 = version_mod.current;
 
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
 
