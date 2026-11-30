@@ -419,7 +419,7 @@ test "cooler contract: a warmed DeepSeek load runs grouped DSpark rounds of thre
         try testing.expectEqual(@as(usize, 0), together.failed);
         try testing.expect(together.last_alone_rounds > 0);
     }
-    errdefer std.debug.print("cooler contract: compiled after the warm:\n{s}", .{mlx.engine.late_names.text()});
+    errdefer std.debug.print("cooler contract: compiled after the warm:\n{f}", .{mlx.engine.late_names.snapshot()});
     try testing.expectEqual(late, mlx.engine.latePipelines());
     try testing.expectEqual(wide, D.groupWideTicks());
     try testing.expect(D.groupPlanTicks() > planned);

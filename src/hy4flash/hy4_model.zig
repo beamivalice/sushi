@@ -3773,6 +3773,21 @@ pub const Model = struct {
         return self.engramDeltaWith(l, hs, rows, t, null);
     }
 
+    fn gatherDiskEngram(self: *Model, d: *const engram_mod.Table, module: usize, mine: []const u32, pf: ?*engram_mod.Prefetch) !Arr {
+        if (mlx.engine.dryOn()) return d.dequantDry(self.gpa, mine.len, self.s);
+        if (pf) |p| {
+            if (p.take(0, module, 0)) |raw| {
+                defer raw.deinit(self.gpa);
+                return d.dequant(raw, mine.len, self.s);
+            } else |_| {}
+        }
+        if (try d.tryReadCached(self.gpa, mine)) |raw| {
+            defer raw.deinit(self.gpa);
+            return d.dequant(raw, mine.len, self.s);
+        }
+        return d.gather(self.gpa, mine, self.s);
+    }
+
     fn engramDeltaWith(self: *Model, l: usize, hs: Arr, rows: ?EngramRows, t: c_int, pf: ?*engram_mod.Prefetch) !Arr {
         const e = self.layers[l].engram orelse return hs;
         const r = rows orelse return hs;
@@ -3781,19 +3796,10 @@ pub const Model = struct {
         const cols: c_int = @intCast(self.hash.?.cols());
         const n_ids: usize = @intCast(t * cols);
         const mine = r.ids[e.module * n_ids ..][0..n_ids];
-        const gathered = if (e.disk) |*d| blk: {
-            if (pf) |p| {
-                if (p.take(0, e.module, 0)) |raw| {
-                    defer raw.deinit(self.gpa);
-                    break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-                } else |_| {}
-            }
-            if (try d.tryReadCached(self.gpa, mine)) |raw| {
-                defer raw.deinit(self.gpa);
-                break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-            }
-            break :blk try o.own(try d.gather(self.gpa, mine, self.s));
-        } else try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
+        const gathered = if (e.disk) |*d|
+            try o.own(try self.gatherDiskEngram(d, e.module, mine, pf))
+        else
+            try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
         const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(self.config.engram.head_dim) });
         const live = try o.own(mlx.mlx_array_new_data(r.live.ptr, &[_]c_int{t}, 1, .float32));
         return o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, null));
@@ -3849,19 +3855,10 @@ pub const Model = struct {
             const cols: c_int = @intCast(self.hash.?.cols());
             const n_ids: usize = @intCast(t * cols);
             const mine = r.ids[e.module * n_ids ..][0..n_ids];
-            const gathered = if (e.disk) |*d| blk: {
-                if (engram_pf) |pf| {
-                    if (pf.take(0, e.module, 0)) |raw| {
-                        defer raw.deinit(self.gpa);
-                        break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-                    } else |_| {}
-                }
-                if (try d.tryReadCached(self.gpa, mine)) |raw| {
-                    defer raw.deinit(self.gpa);
-                    break :blk try o.own(try d.dequant(raw, n_ids, self.s));
-                }
-                break :blk try o.own(try d.gather(self.gpa, mine, self.s));
-            } else try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
+            const gathered = if (e.disk) |*d|
+                try o.own(try self.gatherDiskEngram(d, e.module, mine, engram_pf))
+            else
+                try o.take(e.table, try o.own(mlx.mlx_array_new_data(mine.ptr, &[_]c_int{t * cols}, 1, .uint32)), 0);
             const table_rows = try o.reshape(gathered, &.{ t, cols, @intCast(c.engram.head_dim) });
             const live = try o.own(mlx.mlx_array_new_data(r.live.ptr, &[_]c_int{t}, 1, .float32));
             with_engram = try keep.own(try o.result(try fwd.engramAdd(&o, hs, table_rows, live, e.tensors, at)));

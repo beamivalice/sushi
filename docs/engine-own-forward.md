@@ -696,7 +696,8 @@ Each one cost a wrong result or a large slowdown before it was a rule.
   every pipeline, for as long as that load lives and no longer; and a test that compiles after the seal on purpose
   says so with its reason (`mlx.engine.allowLatePipelines(why)`), for that test alone. A warmed load is held to its
   warm once no light load lives beside it. Counting `latePipelines()` one test at a time left every other test
-  blind to a warm's miss.
+  blind to a warm's miss. Late-name readers (`core.late_names.snapshot` / `copy`) copy out under `late_mu` rather
+  than returning a slice into shared mutable storage.
 <a id="dry-makes"></a>
 - **A dry execution can make its pipelines** (`core.dry_makes`): a dry recording looks no pipeline up and caches none
   (`core.dry_pipeline`); with the flag each kernel site makes the pipeline a real launch would (`kernel.launchPipeline`,

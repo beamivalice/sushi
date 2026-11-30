@@ -143,6 +143,9 @@ fn sharedClose(w: *std.Io.Writer) bool {
 fn acquireShared(s: mlx.mlx_stream) !*Shared {
     if (shared_state) |*sh| return sh;
     hy4_held.releaseHeld();
+    // Re-enter the engine scope AFTER releasing any held Cooler load (`unhold()` clears `active`).
+    const scope = mlx.engine.enter(s);
+    defer scope.end();
     const gpa = std.heap.smp_allocator;
     const c = try hy4_config.parseText(hy4_config.release_config);
     try @import("../hc_kernels.zig").probeIdentity(s, c.hc_mult, c.dim);
@@ -162,7 +165,7 @@ fn acquireShared(s: mlx.mlx_stream) !*Shared {
         .drafter = drafter,
         .sheet = undefined,
     };
-    test_rest.held = .{ .holds = 1, .rest = sharedRest, .close = sharedClose };
+    test_rest.held = .{ .holds = 0, .rest = sharedRest, .close = sharedClose };
     shared_state.?.sheet = contract.Sheet.now();
     return &shared_state.?;
 }
@@ -198,9 +201,9 @@ test "hy4 plan audit: a dry model of the release plans decode, verify at every b
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
+    const sh = try acquireShared(s);
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    const sh = try acquireShared(s);
     const c = sh.c;
     const m = sh.m;
     var drafter = &sh.drafter;
@@ -272,9 +275,9 @@ test "hy4 plan audit: a dry model of the release builds the plans of its one-row
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
+    const sh = try acquireShared(s);
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    const sh = try acquireShared(s);
     const c = sh.c;
     const m = sh.m;
     var tower = try @import("hy4_vision.zig").Tower.init(a, c.vision.?, &sh.w);
@@ -330,9 +333,9 @@ test "hy4 plan audit: the release's prefill chunks, at every depth their selecti
     mlx.engine.enabled = true;
     defer @import("../test_support.zig").restoreEngine(was);
     const s = mlx.engine.stream();
+    const sh = try acquireShared(s);
     const scope = mlx.engine.enter(s);
     defer scope.end();
-    const sh = try acquireShared(s);
     defer closeShared();
     const c = sh.c;
     const m = sh.m;

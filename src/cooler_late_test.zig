@@ -291,7 +291,7 @@ fn checkLateFixture(comptime C: type, dir: []const u8, ids: []const u32) !void {
         if (first_late == null and mlx.engine.latePipelines() != late) first_late = "the release bench's first request";
     }
 
-    errdefer std.debug.print("cooler contract: from {?s} on, requests compiled:\n{s}", .{ first_late, mlx.engine.late_names.text() });
+    errdefer std.debug.print("cooler contract: from {?s} on, requests compiled:\n{f}", .{ first_late, mlx.engine.late_names.snapshot() });
     try testing.expectEqual(late, mlx.engine.latePipelines());
 }
 
@@ -407,7 +407,7 @@ test "cooler contract: after a Cooler load's warm, and after one whose served wa
                 defer _ = ld.close();
                 try testing.expectEqual(@as(u32, if (load == 0) 1 else 0), cooler_warm.runs_for_test - runs);
                 const r = (try lendingPrefill(&ld, dir, ids)) orelse return error.SkipZigTest;
-                errdefer std.debug.print("cooler contract: load {d}: a prefill that lent {d} pools compiled:\n{s}", .{ load, r.released, mlx.engine.late_names.text() });
+                errdefer std.debug.print("cooler contract: load {d}: a prefill that lent {d} pools compiled:\n{f}", .{ load, r.released, mlx.engine.late_names.snapshot() });
                 try testing.expect(r.released > 0);
                 try testing.expectEqual(@as(u64, 0), r.late);
             }

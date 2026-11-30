@@ -142,7 +142,7 @@ fn besideSealed(comptime ta: registry.Tag) !bool {
                 var second: Load = undefined;
                 try second.open(B, db, true);
                 defer _ = second.close();
-                errdefer std.debug.print("cooler contract: the second load's warm ({s} beside {s}) counted late:\n{s}", .{ B.fixtures[0], A.fixtures[0], mlx.engine.late_names.text() });
+                errdefer std.debug.print("cooler contract: the second load's warm ({s} beside {s}) counted late:\n{f}", .{ B.fixtures[0], A.fixtures[0], mlx.engine.late_names.snapshot() });
                 try testing.expectEqual(late, mlx.engine.latePipelines());
                 try testing.expect(mlx.engine.sealed());
             }
