@@ -301,6 +301,15 @@ pub fn mtpGroupable(slot: *const Slot) bool {
     };
 }
 
+/// Whether this slot's next decode tick is strictly narrow (never invokes `beginWide` or wide-phase fallback) and
+/// safe to execute inside a hosted fill-wait tick while another model's Cooler execution is suspended.
+pub fn allowsHostedNarrow(slot: *const Slot) bool {
+    const tag = tagOfSlot(slot) orelse return true;
+    return switch (tag) {
+        inline else => |t| if (comptime has(t, "allowsHostedNarrow")) S(t).allowsHostedNarrow(slot) else true,
+    };
+}
+
 /// Does another slot of this one's model decode this tick (a drafting slot or a plain batchable one)?
 pub fn rowsInCompany(slot: *const Slot, drafting: []const *Slot, plain: []const *Slot) bool {
     var company: usize = 0;

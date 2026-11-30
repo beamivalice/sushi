@@ -526,6 +526,7 @@ pub const Breakdown = struct {
     union_members: u64 = 0,
     copy_ns: u64 = 0,
     unions: u64 = 0,
+    hosted_ns: u64 = 0,
     route_linear: RouteClass = .{},
     route_full: RouteClass = .{},
     probe: bool = false,
@@ -535,6 +536,39 @@ pub const Breakdown = struct {
         return if (self.wall_ns > accounted) self.wall_ns - accounted else 0;
     }
 };
+
+/// Cooperative fill-wait yield hook armed by the scheduler around a streamed model's prefill or decode forward.
+/// When an SSD fill is in flight and another resident model has ready narrow decoding slots, the inference thread
+/// suspends the active execution context and runs hosted narrow decode ticks of that other model until the fill
+/// completes or no ready hosted slots remain. Zero overhead when unarmed or when `has_ready` returns false.
+pub const FillWaitHook = struct {
+    ctx: *anyopaque,
+    host_model: usize,
+    has_ready: *const fn (*anyopaque, usize) bool,
+    /// Runs one hosted narrow decode tick of another model and returns its wall-clock duration in nanoseconds,
+    /// or null if no eligible hosted slot ran.
+    yield_tick: *const fn (*anyopaque, usize) ?u64,
+};
+
+pub const FillWaitGuard = struct {
+    prev: ?FillWaitHook,
+
+    pub fn end(self: FillWaitGuard) void {
+        active_fill_wait_hook = self.prev;
+    }
+};
+
+var active_fill_wait_hook: ?FillWaitHook = null;
+
+pub fn armFillWaitHook(hook: FillWaitHook) FillWaitGuard {
+    const prev = active_fill_wait_hook;
+    active_fill_wait_hook = hook;
+    return .{ .prev = prev };
+}
+
+pub fn activeFillWaitHook() ?FillWaitHook {
+    return active_fill_wait_hook;
+}
 
 pub const Options = struct {
     io_workers: usize = FILL_WORKERS,
@@ -1797,6 +1831,7 @@ const LayerStats = struct {
     host_routes: u64 = 0,
     fill_ns: u64 = 0,
     compute_ns: u64 = 0,
+    hosted_ns: u64 = 0,
 };
 
 /// A rate-grouped layer under streaming: one slot pool per rate group, each with its own cache over the group's
@@ -2706,6 +2741,9 @@ pub const Engine = struct {
     fill_bytes_total: u64 = 0,
     bulk_bytes_read: u64 = 0,
     fill_ns_total: u64 = 0,
+    hosted_ns_forward: u64 = 0,
+    hosted_ns_total: u64 = 0,
+    hosted_ticks_total: u64 = 0,
     /// Full cache copies a route took to be able to undo itself (`CacheUndo`).
     cache_snapshots: u64 = 0,
     /// The ages a hit-only resolve overwrote, kept between routes.
@@ -2767,7 +2805,7 @@ pub const Engine = struct {
         cv: std.Io.Condition = .init,
         quit: bool = false,
         has_job: bool = false,
-        done: bool = true,
+        done: std.atomic.Value(bool) = .init(true),
         pool: *io_mod.FillPool,
         fds: []const std.c.fd_t,
         plan: ?io_mod.FillPlan = null,
@@ -2790,7 +2828,7 @@ pub const Engine = struct {
                 self.mu.lockUncancelable(io);
                 self.elapsed_ns = elapsed;
                 self.err = if (outcome) |_| null else |e| e;
-                self.done = true;
+                self.done.store(true, .release);
                 self.cv.broadcast(io);
             }
         }
@@ -3161,6 +3199,7 @@ pub const Engine = struct {
         for (self.layers) |*layer| layer.stats = .{};
         self.route_linear = .{};
         self.route_full = .{};
+        self.hosted_ns_forward = 0;
         self.forward_clock = Clock.init();
     }
 
@@ -3184,11 +3223,12 @@ pub const Engine = struct {
 
     pub fn finishForward(self: *Engine, rows: usize) void {
         self.forward_count += 1;
-        const wall_ns = self.forward_clock.lap();
+        const wall_ns = self.forward_clock.lap() -| self.hosted_ns_forward;
         var acc = Breakdown{
             .forward = self.forward_count,
             .rows = rows,
             .wall_ns = wall_ns,
+            .hosted_ns = self.hosted_ns_forward,
             .route_linear = self.route_linear,
             .route_full = self.route_full,
             .probe = self.route_full.x_wait_ns + self.route_linear.x_wait_ns > 0,
@@ -3649,37 +3689,85 @@ pub const Engine = struct {
         task.plan = plan;
         task.err = null;
         task.elapsed_ns = 0;
-        task.done = false;
+        task.done.store(false, .release);
         task.has_job = true;
         task.cv.broadcast(io);
         task.mu.unlock(io);
     }
 
+    const TaskWaitResult = struct {
+        elapsed_ns: u64,
+        err: ?anyerror,
+    };
+
+    fn yieldWhileTaskRuns(self: *Engine, task: *PrefillTask, hook: FillWaitHook, layer_index: ?u16) void {
+        if (mlx.errorPending()) return;
+        const saved_exec = core.suspendExecution() catch return;
+        const saved_gemm = sushi_exl3.linear.GemmScope.suspendScope();
+        const saved_decode = sushi_exl3.kernels.activeDecode();
+        const saved_hook = active_fill_wait_hook;
+        active_fill_wait_hook = null;
+        defer {
+            active_fill_wait_hook = saved_hook;
+            if (core.hasOpenPass()) core.submit() catch core.close();
+            sushi_exl3.kernels.setDecodeParams(saved_decode);
+            sushi_exl3.linear.GemmScope.resumeScope(saved_gemm);
+            core.resumeExecution(saved_exec);
+        }
+
+        var hosted_ns: u64 = 0;
+        var hosted_ticks: u64 = 0;
+        while (!task.done.load(.acquire) and hook.has_ready(hook.ctx, hook.host_model)) {
+            const tick_ns = hook.yield_tick(hook.ctx, hook.host_model) orelse break;
+            hosted_ns +|= tick_ns;
+            hosted_ticks += 1;
+        }
+        self.hosted_ns_forward +|= hosted_ns;
+        self.hosted_ns_total +|= hosted_ns;
+        self.hosted_ticks_total +|= hosted_ticks;
+        if (layer_index) |li| if (li < self.layers.len) {
+            self.layers[li].stats.hosted_ns +|= hosted_ns;
+        };
+    }
+
+    fn waitPrefillTaskWithYield(self: *Engine, task: *PrefillTask, layer_index: ?u16) TaskWaitResult {
+        if (!task.done.load(.acquire)) {
+            if (active_fill_wait_hook) |hook| {
+                if (core.canSuspendExecution() and hook.has_ready(hook.ctx, hook.host_model)) {
+                    self.yieldWhileTaskRuns(task, hook, layer_index);
+                }
+            }
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        task.mu.lockUncancelable(io);
+        while (!task.done.load(.acquire)) task.cv.wait(io, &task.mu) catch {};
+        var plan = task.plan;
+        task.plan = null;
+        const fill_err = task.err;
+        task.err = null;
+        const elapsed = task.elapsed_ns;
+        task.mu.unlock(io);
+        if (plan) |*p| p.deinit();
+        return .{ .elapsed_ns = elapsed, .err = fill_err };
+    }
+
     /// Joins an active `startPrefillSplit`, publishes filled slabs, and remaps `occurrences` via the split map.
     pub fn finishPrefillSplit(self: *Engine, occurrences: []const u16) !Prepared {
         if (self.prefill_task) |task| {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            task.mu.lockUncancelable(io);
-            while (!task.done) task.cv.wait(io, &task.mu) catch {};
-            var plan = task.plan;
-            task.plan = null;
-            const fill_err = task.err;
-            task.err = null;
-            const elapsed = task.elapsed_ns;
-            task.mu.unlock(io);
-            if (plan) |*p| p.deinit();
+            const layer_idx: ?u16 = if (self.prefill_prep) |*prep| if (prep.staged) |st| st.layer else null else null;
+            const res = self.waitPrefillTaskWithYield(task, layer_idx);
             if (self.prefill_spans) |spans| {
                 var bytes: u64 = 0;
                 for (spans) |sv| bytes += sv.len;
-                self.fill_ns_total += elapsed;
-                if (self.prefill_prep) |*prep| if (prep.staged) |st| {
-                    self.layers[st.layer].stats.fill_ns += elapsed;
-                };
+                self.fill_ns_total += res.elapsed_ns;
+                if (layer_idx) |li| {
+                    self.layers[li].stats.fill_ns += res.elapsed_ns;
+                }
                 self.fill_bytes_total += bytes;
                 self.allocator.free(spans);
                 self.prefill_spans = null;
             }
-            if (fill_err) |e| {
+            if (res.err) |e| {
                 self.cancelPrefillSplit();
                 return e;
             }
@@ -3705,7 +3793,7 @@ pub const Engine = struct {
         if (self.prefill_task) |task| {
             const io = std.Io.Threaded.global_single_threaded.io();
             task.mu.lockUncancelable(io);
-            while (!task.done) task.cv.wait(io, &task.mu) catch {};
+            while (!task.done.load(.acquire)) task.cv.wait(io, &task.mu) catch {};
             var plan = task.plan;
             task.plan = null;
             task.err = null;
@@ -3731,9 +3819,41 @@ pub const Engine = struct {
         if (spans.len == 0) return;
         const pool = self.io_pool orelse return error.MissingFillPool;
         var plan = try io_mod.FillPlan.init(self.allocator, spans, COALESCE_MAX, pool.opts.workers, false);
-        defer plan.deinit();
+        var plan_owned = true;
+        defer if (plan_owned) plan.deinit();
         var bytes: u64 = 0;
         for (spans) |span_value| bytes += span_value.len;
+        const can_yield = blk: {
+            const hook = active_fill_wait_hook orelse break :blk false;
+            if (self.prefill_prep != null) break :blk false;
+            if (mlx.errorPending() or !core.canSuspendExecution()) break :blk false;
+            break :blk hook.has_ready(hook.ctx, hook.host_model);
+        };
+        if (can_yield) {
+            if (self.ensurePrefillTask()) |task| {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                task.mu.lockUncancelable(io);
+                const idle = task.done.load(.acquire) and task.plan == null;
+                if (idle) {
+                    task.plan = plan;
+                    plan_owned = false;
+                    task.err = null;
+                    task.elapsed_ns = 0;
+                    task.done.store(false, .release);
+                    task.has_job = true;
+                    task.cv.broadcast(io);
+                }
+                task.mu.unlock(io);
+                if (!plan_owned) {
+                    const res = self.waitPrefillTaskWithYield(task, layer_index);
+                    self.fill_ns_total += res.elapsed_ns;
+                    self.layers[layer_index].stats.fill_ns += res.elapsed_ns;
+                    if (res.err) |e| return e;
+                    self.fill_bytes_total += bytes;
+                    return;
+                }
+            } else |_| {}
+        }
         var clock = Clock.init();
         try pool.submit(self.fds, &plan);
         const outcome = pool.join();
@@ -9044,4 +9164,161 @@ test "expert stream: warm_cache_only clamps uncached picks per rate group with z
         try t.expect(dst[0] != dst[3]);
         try t.expectError(error.ExpertOutOfRange, Engine.clampCacheToReady(t.allocator, &cache, &.{6}, dst[0..1]));
     }
+}
+
+test "expert stream: FillWaitHook bypasses when idle and yields hosted ticks during runFill while excluding hosted_ns from fill_ns and wall_ns" {
+    const t = std.testing;
+    try mlx.requireGpu();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeGroupedExl3FixtureWith(tmp.dir, 4);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    const source_file = try tmp.dir.readFileAlloc(t.io, "grouped.safetensors", t.allocator, .limited(2 << 20));
+    defer t.allocator.free(source_file);
+
+    const was_enabled = mlx.engine.enabled;
+    mlx.engine.enabled = true;
+    defer {
+        mlx.engine.close();
+        mlx.engine.enabled = was_enabled;
+    }
+    const s = mlx.engine.stream();
+    const geometry: Geometry = .{
+        .layers = 3,
+        .experts = 8,
+        .hidden = 128,
+        .intermediate = 128,
+        .first_moe_layer = 1,
+        .exl3_n = 48,
+        .union_within_cache = true,
+    };
+    const whole = blk: {
+        var resident = try Engine.initWithOptions(t.allocator, path, geometry, 64 << 20, s, .{ .layout = .exl3_k4, .defer_resident_load = true });
+        defer resident.deinit();
+        break :blk resident.plan.cache_bytes;
+    };
+    var eng = try Engine.initWithOptions(t.allocator, path, geometry, whole / 2, s, .{ .layout = .exl3_k4 });
+    defer eng.deinit();
+
+    // Mount a tiny shared wide arena so `core.beginWide()` is suspendable during fill waits.
+    try core.arenaFor(.{ .g = 256 << 10, .h = 64 << 10, .replicas = 2, .alignment = 256 });
+    defer core.arenaRelease() catch {};
+
+    // 1. Hook armed with has_ready == false: zero yield calls, synchronous path runs untouched.
+    const IdleCtx = struct {
+        has_calls: u64 = 0,
+        yield_calls: u64 = 0,
+        fn hasReady(p: *anyopaque, _: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.has_calls += 1;
+            return false;
+        }
+        fn yieldTick(p: *anyopaque, _: usize) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.yield_calls += 1;
+            return 1_000_000;
+        }
+    };
+    {
+        var idle: IdleCtx = .{};
+        const guard = armFillWaitHook(.{
+            .ctx = &idle,
+            .host_model = 0x1111,
+            .has_ready = IdleCtx.hasReady,
+            .yield_tick = IdleCtx.yieldTick,
+        });
+        defer guard.end();
+        try core.beginWide();
+        defer core.abortWide();
+        var prep = try eng.prepareHost(1, &.{ 0, 1 });
+        prep.deinit();
+        try t.expect(idle.has_calls > 0);
+        try t.expectEqual(@as(u64, 0), idle.yield_calls);
+        try t.expectEqual(@as(u64, 0), eng.hosted_ticks_total);
+    }
+    try t.expectEqual(@as(?FillWaitHook, null), activeFillWaitHook());
+
+    // 2. Hook armed with has_ready == true and FillPool.job_hook holding the read open until 2 hosted ticks run.
+    const ActiveCtx = struct {
+        var gate_release: std.atomic.Value(bool) = .init(false);
+        ticks: u64 = 0,
+        saw_suspended: bool = true,
+        saw_hook_cleared: bool = true,
+        saw_gemm_detached: bool = true,
+        host_model_seen: usize = 0,
+
+        fn holdJob(_: *io_mod.FillPool, idx: usize) void {
+            if (idx != 0) return;
+            var spins: usize = 0;
+            while (!gate_release.load(.acquire) and spins < 500) : (spins += 1) {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 1_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+        fn hasReady(p: *anyopaque, _: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            return self.ticks < 2;
+        }
+        fn yieldTick(p: *anyopaque, host_model: usize) ?u64 {
+            const self: *@This() = @ptrCast(@alignCast(p));
+            self.host_model_seen = host_model;
+            if (!core.isSuspended()) self.saw_suspended = false;
+            if (activeFillWaitHook() != null) self.saw_hook_cleared = false;
+            // Opening a fresh GemmScope inside hosted tick succeeds only because suspended GemmScope was detached!
+            if (sushi_exl3.linear.GemmScope.begin()) |gs| {
+                gs.end();
+            } else |_| {
+                self.saw_gemm_detached = false;
+            }
+            // Mutate decode params inside hosted tick; outer decode params must be restored on resume.
+            sushi_exl3.kernels.setDecodeParams(.{ .codebook = .pair1, .window = .w16 });
+            self.ticks += 1;
+            if (self.ticks >= 2) gate_release.store(true, .release);
+            // Report 5 ms hosted tick (independent of SSD fill_ns).
+            return 5 * std.time.ns_per_ms;
+        }
+    };
+    ActiveCtx.gate_release.store(false, .release);
+    eng.io_pool.?.job_hook = ActiveCtx.holdJob;
+    defer eng.io_pool.?.job_hook = null;
+
+    var active_ctx: ActiveCtx = .{};
+    const guard = armFillWaitHook(.{
+        .ctx = &active_ctx,
+        .host_model = 0x2222,
+        .has_ready = ActiveCtx.hasReady,
+        .yield_tick = ActiveCtx.yieldTick,
+    });
+    defer guard.end();
+
+    const outer_decode: @TypeOf(sushi_exl3.kernels.activeDecode()) = .{ .codebook = .alpha, .window = .w15 };
+    sushi_exl3.kernels.setDecodeParams(outer_decode);
+    defer sushi_exl3.kernels.setDecodeParams(.mul1);
+
+    eng.beginForward();
+    try core.beginWide();
+    {
+        defer core.abortWide();
+        const outer_gs = try sushi_exl3.linear.GemmScope.begin();
+        defer outer_gs.end();
+        // Evict/miss experts 2, 3 on layer 1 to force an SSD fill through `runFill`.
+        var prep = try eng.prepareHost(1, &.{ 2, 3 });
+        prep.deinit();
+        // Verify suspended context, GemmScope, decode params, and hook are restored intact.
+        try t.expect(!core.isSuspended());
+        try t.expect(activeFillWaitHook() != null);
+        try t.expectEqual(outer_decode, sushi_exl3.kernels.activeDecode());
+    }
+    eng.finishForward(4);
+
+    try t.expectEqual(@as(u64, 2), active_ctx.ticks);
+    try t.expectEqual(@as(usize, 0x2222), active_ctx.host_model_seen);
+    try t.expect(active_ctx.saw_suspended);
+    try t.expect(active_ctx.saw_hook_cleared);
+    try t.expect(active_ctx.saw_gemm_detached);
+    try t.expectEqual(@as(u64, 2), eng.hosted_ticks_total);
+    try t.expectEqual(@as(u64, 10 * std.time.ns_per_ms), eng.hosted_ns_total);
+    try t.expectEqual(@as(u64, 10 * std.time.ns_per_ms), eng.breakdown().hosted_ns);
+    try expectReadySlotsHoldTheirExperts(&eng, source_file);
 }

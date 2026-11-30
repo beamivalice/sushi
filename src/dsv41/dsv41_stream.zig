@@ -506,6 +506,7 @@ pub const StqStream = struct {
         const local = try sc.ints(slots, mlx.getShape(idx));
         _ = clock.lap();
         const fill_before = self.engine.layers[@intCast(layer)].stats.fill_ns;
+        const hosted_before = self.engine.layers[@intCast(layer)].stats.hosted_ns;
         var early: exl3.rate_groups.EarlyPlanes = .{};
         defer early.deinit();
         const dry_gl = if (dry) (self.engine.layers[layer].grouped orelse return error.Dsv41StqLayerNotGrouped) else null;
@@ -576,8 +577,11 @@ pub const StqStream = struct {
             var start = Start{ .early = &early, .rb = prepared.ragged orelse return error.Dsv41StqLayerNotGrouped, .stall_ns = self.stall_ns };
             try self.engine.fillStaged(&prepared, &start, Start.ready);
         }
-        // The staged fill runs inside this span; fill_ms already reports it.
-        if (!dry) self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (self.engine.layers[@intCast(layer)].stats.fill_ns - fill_before));
+        // The staged fill and any hosted decode ticks run inside this span; fill_ms and hosted_ns account for them separately.
+        if (!dry) {
+            const st_now = self.engine.layers[@intCast(layer)].stats;
+            self.engine.noteExpertCompute(@intCast(layer), clock.lap() -| (st_now.fill_ns - fill_before) -| (st_now.hosted_ns - hosted_before));
+        }
         return out;
     }
 };

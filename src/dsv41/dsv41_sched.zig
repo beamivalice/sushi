@@ -65,6 +65,19 @@ pub fn batches(config: *const ModelConfig) bool {
     return joinedRows(config) > 1;
 }
 
+pub fn allowsHostedNarrow(slot: *const Slot) bool {
+    const h = slot.model.handle orelse return false;
+    if (!arch_handle.onEngine(h, slot.model.config)) return true;
+    const xfm = arch_handle.trunk(h);
+    const m = xfm.arch_state.dsv41.model orelse return false;
+    const p = m.plans orelse return true;
+    if (p.host.narrow_arena == null) return false;
+    if (slot.legacy_gen) |*g| {
+        if (g.drafter_on and !dsv41_plan.groupPlanned(m)) return false;
+    }
+    return true;
+}
+
 pub fn sampleJoinedRows(
     xfm: *Trunk,
     gens: []const *Generator,

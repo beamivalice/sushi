@@ -104,6 +104,21 @@ pub fn modelBatches(xfm: *const Trunk) bool {
     return qwen4_forward.supportsBatchedGdnDecode(xfm);
 }
 
+pub fn allowsHostedNarrow(slot: *const Slot) bool {
+    const h = slot.model.handle orelse return false;
+    if (!arch_handle.onEngine(h, slot.model.config)) return true;
+    const xfm = arch_handle.trunk(h);
+    if (xfm.arch_state.qwen4.plans) |p| {
+        if (p.host.narrow_arena == null) return false;
+    }
+    const verify_max: usize = @min(@import("../mtp.zig").MAX_DEPTH + 1, 17);
+    if (slot.legacy_gen) |*g| {
+        if (g.mtp_hist_stash) |stash| if (1 + stash.n > verify_max) return false;
+        if (g.dflash != null and slot.enable_drafter and g.dflash_block_size > verify_max) return false;
+    }
+    return true;
+}
+
 /// A GDN slot without recurrent state yet cannot merge.
 pub fn readyToBatch(xfm: *const Trunk, ctx: *ForwardCtx) bool {
     return !qwen4_forward.supportsBatchedGdnDecode(xfm) or qwen4_forward.batchedGdnReady(xfm, &.{ctx});
