@@ -4,18 +4,23 @@ const std = @import("std");
 const testing = std.testing;
 const mlx = @import("../mlx.zig");
 const core = @import("../tensor/core.zig");
+const plan = @import("../tensor/plan/plan_api.zig");
 const contract = @import("../cooler_contract_test.zig");
+const scheduler = @import("../scheduler.zig");
+const generate = @import("../generate.zig");
 const hy4_contract = @import("hy4_contract.zig");
 const hy4_held = @import("hy4_held.zig");
 const sampler = @import("../sampler.zig");
 const hy4_model = @import("hy4_model.zig");
+const hy4_drafter = @import("hy4_drafter.zig");
+const hy4_sched = @import("hy4_sched.zig");
 const sample_plan = @import("hy4_sample_plan.zig");
 const fwd = @import("hy4_forward.zig");
 
 /// A served load of `dir` whose draws read a reserved-token mask, made as a load with a tokenizer makes it
 /// (`sampler.installSuppressMask`), before its warm plans.
-fn openMasked(ld: *contract.Load, dir: []const u8) !void {
-    try ld.prepare(hy4_held.Drafting, dir, true);
+fn openMaskedWith(ld: *contract.Load, comptime Prep: type, dir: []const u8) !void {
+    try ld.prepare(Prep, dir, true);
     ld.config.test_skip_warm = true;
     try ld.load(dir);
     errdefer ld.discard();
@@ -24,9 +29,13 @@ fn openMasked(ld: *contract.Load, dir: []const u8) !void {
     try ld.serve();
 }
 
+fn openMasked(ld: *contract.Load, dir: []const u8) !void {
+    return openMaskedWith(ld, hy4_held.Drafting, dir);
+}
+
 /// Logits of every row of the load's first block, distinct enough that a draw and an argmax depend on them.
 fn fillLogits(a: std.mem.Allocator, m: *hy4_model.Model) !void {
-    const rows: usize = @intCast(fwd.verify_rows_max);
+    const rows: usize = @intCast(m.logits_rows);
     const vocab: usize = m.config.vocab;
     const host = try a.alloc(f32, rows * vocab);
     defer a.free(host);
@@ -78,7 +87,7 @@ fn checkAllMixes(a: std.mem.Allocator, ld: *contract.Load) !void {
     defer m.reset();
     const st = &m.plans.?.sample;
     try testing.expect(st.planned);
-    try testing.expectEqual(@as(u8, if (m.plans.?.drafter != null) @intCast(fwd.verify_rows_max) else 0), st.rows_max);
+    try testing.expectEqual(sample_plan.sampleRowsMax(m, m.plans.?), st.rows_max);
     try fillLogits(a, m);
     const all = try sample_plan.mixes(a, st);
     defer a.free(all);
@@ -379,4 +388,227 @@ test "hy4 sample plan: on a GPU that grants the draw fewer threads than its wide
     defer core.closePool(.open) catch {};
     const got = try serve(a, &ld, ids[0..24], .{ .temperature = 0.8, .seed = 11 }, .{}, &.{}, true);
     try testing.expect(got.n > 0);
+}
+
+fn sliceLogitsView(m: *hy4_model.Model, row_off: usize, rows: usize) !mlx.mlx_array {
+    const vocab: c_int = @intCast(m.config.vocab);
+    var head = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(head);
+    try mlx.check(mlx.mlx_slice(
+        &head,
+        m.logits_fixed[0].?,
+        &[_]c_int{ @intCast(row_off), 0 },
+        2,
+        &[_]c_int{ @intCast(row_off + rows), vocab },
+        2,
+        &[_]c_int{ 1, 1 },
+        2,
+        m.s,
+    ));
+    var view = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(view);
+    try mlx.check(mlx.mlx_reshape(&view, head, &[_]c_int{ 1, @intCast(rows), vocab }, 3, m.s));
+    return view;
+}
+
+test "hy4 sample plan: multi-slot batched verdicts run as ONE narrow execution with zero PlanEscape, clean canaries, and greedy/seeded parity (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    hy4_held.releaseHeld();
+    var ld: contract.Load = undefined;
+    try openMaskedWith(&ld, hy4_held.ResidentHy4, dir);
+    defer _ = ld.close();
+    const turn = hy4_contract.openTurn(ld.h, &ld.config);
+    defer turn.end();
+    defer @import("../arch/sched.zig").endRequest(&ld.config);
+    const m = ld.xfm.arch_state.hy4flash.model.?;
+    defer m.reset();
+    const p = m.plans orelse return error.TestUnplanned;
+    const joined = p.joined;
+    if (joined < 4 or p.drafter == null or m.config.dfly.draft == 0) return error.SkipZigTest;
+
+    const st = &p.sample;
+    try testing.expect(st.planned);
+    try testing.expect(st.rows_max >= joined);
+    try fillLogits(a, m);
+
+    const max_slots = sample_plan.max_verdict_rows;
+    const Case = struct {
+        cuts: [max_slots]usize,
+        n: usize,
+    };
+    var cases: [2]Case = undefined;
+    var n_cases: usize = 0;
+
+    // Case 0: max verifying slots (joined / 2 slots x 2 rows).
+    const n_max = joined / 2;
+    @memset(cases[0].cuts[0..n_max], 2);
+    cases[0].n = n_max;
+    n_cases = 1;
+
+    // Case 1: strictly ascending widths [2, 3, 4, ...] up to v_max.
+    const v_max = @min(
+        @min(@as(usize, m.config.dfly.draft) + 1, @as(usize, @intCast(fwd.verify_rows_max))),
+        @min(joined, @as(usize, @intCast(@max(m.logits_rows, 0)))),
+    );
+    const n_asc = sample_plan.fillAscendingCuts(joined, v_max, &cases[1].cuts);
+    if (n_asc >= 2) {
+        cases[1].n = n_asc;
+        n_cases = 2;
+    } else if (v_max > 2 and 2 + v_max <= joined) {
+        cases[1].cuts[0] = 2;
+        cases[1].cuts[1] = v_max;
+        cases[1].n = 2;
+        n_cases = 2;
+    }
+
+    var ids_buf: [max_slots]u32 = undefined;
+    for (&ids_buf, 0..) |*id, i| id.* = @intCast(i + 1);
+    const suppress = ld.xfm.suppress_mask;
+
+    for (cases[0..n_cases]) |cs| {
+        var views: [max_slots]mlx.mlx_array = @splat(mlx.mlx_array_new());
+        defer for (views[0..cs.n]) |v| if (v.ctx != null) {
+            _ = mlx.mlx_array_free(v);
+        };
+        var slots: [max_slots]scheduler.Slot = undefined;
+        var batch: [max_slots]*scheduler.Slot = undefined;
+        var ids_slices: [max_slots][]const u32 = undefined;
+        var verify_idx: [max_slots]usize = undefined;
+        var row_off: usize = 0;
+        for (cs.cuts[0..cs.n], 0..) |cut, si| {
+            views[si] = try sliceLogitsView(m, row_off, cut);
+            row_off = (row_off + cut) % @as(usize, @intCast(m.logits_rows));
+            slots[si] = scheduler.Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+            var g: generate.Generator = undefined;
+            g.xfm = ld.xfm;
+            g.generated_ids = .empty;
+            g.sampling = if (si % 2 == 0)
+                .{ .temperature = 0.0, .suppress_mask = suppress, .draw_root = 100 + si }
+            else
+                .{ .temperature = 0.8, .top_k = 40, .top_p = 0.95, .min_p = 0.05, .seed = 7, .suppress_mask = suppress, .draw_root = 200 + si };
+            slots[si].legacy_gen = g;
+            batch[si] = &slots[si];
+            ids_slices[si] = ids_buf[0..cut];
+            verify_idx[si] = si;
+        }
+
+        // Reference pool verdicts.
+        var want: [max_slots]hy4_drafter.rounds.Verdict = undefined;
+        for (0..cs.n) |si| {
+            want[si] = try hy4_drafter.rounds.verdictOf(hy4_drafter.rounds.verdictInFor(&slots[si].legacy_gen.?, views[si], ids_slices[si], null));
+        }
+
+        // Planned batched verdicts: ONE narrow execution, zero wide fallbacks, zero pool asks, clean canaries.
+        const pool_was = core.poolGate();
+        try core.closePool(.census);
+        defer core.closePool(pool_was) catch {};
+        core.arena_check.byte = 0xFF;
+        defer core.arena_check.byte = null;
+        const hits = core.arena_check.hits;
+        const before = core.stats();
+
+        var got: [max_slots]hy4_drafter.rounds.Verdict = undefined;
+        try hy4_sched.evalGroupVerdicts(
+            ld.xfm,
+            batch[0..cs.n],
+            verify_idx[0..cs.n],
+            views[0..cs.n],
+            ids_slices[0..cs.n],
+            true,
+            got[0..cs.n],
+        );
+
+        const after = core.stats();
+        try testing.expect(!plan.arenaActive());
+        try testing.expectEqual(@as(u64, 1), after.executions - before.executions);
+        try testing.expectEqual(before.wide_executions, after.wide_executions);
+        try testing.expectEqual(before.closed_asks, after.closed_asks);
+        try testing.expectEqual(before.asks, after.asks);
+        try testing.expectEqual(hits, core.arena_check.hits);
+        for (0..cs.n) |si| {
+            try testing.expectEqual(want[si], got[si]);
+        }
+    }
+}
+
+test "hy4 sample plan: batched verdict error before run.end cleans LazyVerdict and aborts narrow arena cleanly (HY4_STQ_TINY)" {
+    try mlx.requireGpu();
+    const a = testing.allocator;
+    const dir = std.mem.span(std.c.getenv("HY4_STQ_TINY") orelse return error.SkipZigTest);
+    hy4_held.releaseHeld();
+    var ld: contract.Load = undefined;
+    try openMaskedWith(&ld, hy4_held.ResidentHy4, dir);
+    defer _ = ld.close();
+    const turn = hy4_contract.openTurn(ld.h, &ld.config);
+    defer turn.end();
+    defer @import("../arch/sched.zig").endRequest(&ld.config);
+    const m = ld.xfm.arch_state.hy4flash.model.?;
+    defer m.reset();
+    const p = m.plans orelse return error.TestUnplanned;
+    if (p.joined < 4 or p.drafter == null or m.config.dfly.draft == 0) return error.SkipZigTest;
+    try fillLogits(a, m);
+
+    const pool_was = core.poolGate();
+    try core.closePool(.census);
+    defer core.closePool(pool_was) catch {};
+    core.arena_check.byte = 0xFF;
+    defer core.arena_check.byte = null;
+    const hits = core.arena_check.hits;
+
+    var views: [3]mlx.mlx_array = @splat(mlx.mlx_array_new());
+    defer for (&views) |v| if (v.ctx != null) {
+        _ = mlx.mlx_array_free(v);
+    };
+    var slots: [3]scheduler.Slot = undefined;
+    var batch: [3]*scheduler.Slot = undefined;
+    const verify_idx = [_]usize{ 0, 1, 2 };
+    const ids = [_]u32{ 1, 2 };
+    const ids_slices = [_][]const u32{ &ids, &ids, &ids };
+    const suppress = ld.xfm.suppress_mask;
+    for (0..3) |si| {
+        // Slot 2 has only 1 logits row for 2 draft+t1 ids so verdictBegin fails with MtpVerifyBlockShape
+        // after slots 0 and 1 already allocated LazyVerdict on the narrow arena.
+        views[si] = try sliceLogitsView(m, si * 2, if (si == 2) 1 else 2);
+        slots[si] = scheduler.Slot.initForTest(testing.io, testing.allocator, scheduler.testSlotModel());
+        var g: generate.Generator = undefined;
+        g.xfm = ld.xfm;
+        g.generated_ids = .empty;
+        g.sampling = switch (si) {
+            0 => .{ .temperature = 0.0, .suppress_mask = suppress, .draw_root = 10 },
+            1 => .{ .temperature = 0.8, .top_p = 0.95, .seed = 7, .suppress_mask = suppress, .draw_root = 20 },
+            else => .{ .temperature = 0.8, .top_p = 0.95, .suppress_mask = suppress, .draw_root = 30 },
+        };
+        slots[si].legacy_gen = g;
+        batch[si] = &slots[si];
+    }
+
+    var verdicts: [3]hy4_drafter.rounds.Verdict = undefined;
+    try testing.expectError(
+        error.MtpVerifyBlockShape,
+        hy4_sched.evalGroupVerdicts(ld.xfm, &batch, &verify_idx, &views, &ids_slices, true, &verdicts),
+    );
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
+
+    // Fix slot 2 and verify the narrow arena recovers with zero PlanEscape on the next planned batched execution.
+    _ = mlx.mlx_array_free(views[2]);
+    views[2] = try sliceLogitsView(m, 4, 2);
+    try hy4_sched.evalGroupVerdicts(ld.xfm, &batch, &verify_idx, &views, &ids_slices, true, &verdicts);
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
+
+    // Also verify explicit sample_plan.begin -> LazyVerdict.deinit() -> sample_plan.fail() cleanup before end().
+    try testing.expect(try sample_plan.begin(m, .{ .entry = .verdict, .rows = 4, .suppress = true, .greedy = false }));
+    var lv = try hy4_drafter.rounds.verdictBegin(hy4_drafter.rounds.verdictInFor(&slots[1].legacy_gen.?, views[1], &ids, null));
+    lv.deinit();
+    sample_plan.fail(m);
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
+
+    try testing.expect(try sample_plan.begin(m, .{ .entry = .verdict, .rows = 2, .suppress = true, .greedy = true }));
+    try sample_plan.end(m);
+    try testing.expect(!plan.arenaActive());
+    try testing.expectEqual(hits, core.arena_check.hits);
 }
