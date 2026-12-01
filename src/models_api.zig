@@ -25,8 +25,10 @@ const streaming_budget = @import("streaming_budget.zig");
 const model_settings = @import("model_settings.zig");
 const metrics = @import("status.zig");
 const arch_chat = @import("arch/chat.zig");
+const arch_config = @import("arch/config.zig");
 const arch_flags = @import("arch/flags.zig");
 const arch_serve = @import("arch/serve.zig");
+const cooler_side = @import("cooler_side.zig");
 const residency_policy = @import("residency_policy.zig");
 const update_mod = @import("update.zig");
 const pack_update = @import("pack_update.zig");
@@ -750,8 +752,8 @@ const PreviewEstimate = struct {
 };
 
 /// Lightweight pre-load estimate for dry-run preview (`GET /v1/models/load-preview`): reads only the tiny
-/// `config.json` stub metadata and saved `model-settings.json` overrides outside `registry.mutex`, never mapping
-/// weights or touching GPU state.
+/// `config.json` stub metadata (and, when needed on opt-out unquantized packs, `model.safetensors.index.json`)
+/// plus saved `model-settings.json` overrides outside `registry.mutex`, never mapping weights or touching GPU state.
 fn estimateForPreview(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -762,15 +764,46 @@ fn estimateForPreview(
     streaming_index_complete: bool,
 ) PreviewEstimate {
     const sm = model_discovery.readStubMeta(io, allocator, path);
+    const effective_arch = if (arch_hint.len > 0) arch_hint else sm.modelType();
     const o = settings.lookup(path);
-    var probe_cfg = model_mod.ModelConfig{ .model_type = arch_hint };
+    var probe_cfg = model_mod.ModelConfig{
+        .model_type = effective_arch,
+        .quant_bits = sm.quant_bits,
+    };
+    if (sm.quantized_experts) {
+        probe_cfg.expert_layout = .exl3_k4;
+        probe_cfg.expert_quant_codebook = sm.expert_quant_codebook;
+    }
+    if (sm.trunk_quant_codebook) |cb| {
+        probe_cfg.trunk_quant = .{ .codebook = cb };
+        probe_cfg.trunk_quant_rate = sm.trunk_quant_rate;
+    }
+    const arch_tag = arch_config.tagOf(&probe_cfg);
+    probe_cfg.cooler.flag = if (arch_tag) |t| (if (model_mod.cooler_off.contains(t)) false else null) else null;
+    const has_cooler_opt_out = if (arch_tag) |tag| switch (tag) {
+        inline else => |t| arch_config.coolerOptOut(t) != null,
+    } else false;
+    if (has_cooler_opt_out and !sm.quantized_experts and sm.quant_bits == 0 and sm.trunk_quant_rate == null) {
+        // `ModelConfig.expert_layout` defaults to `.bf16_fused`; probe `model.safetensors.index.json`
+        // so non-BF16/missing-index opt-out packs do not inherit `.bf16_fused` by default.
+        const probed: ?expert_quant.Layout = if (std.math.cast(u16, sm.num_hidden_layers)) |layers| blk: {
+            if (layers == 0) break :blk null;
+            const first_moe: u16 = std.math.cast(u16, sm.first_moe_layer) orelse 0;
+            break :blk expert_quant.layoutOfDirWithFirstMoe(allocator, io, effective_arch, path, layers, first_moe);
+        } else null;
+        probe_cfg.expert_layout = probed orelse .quantized_split;
+    }
+    if (comptime @import("builtin").is_test) {
+        const test_on_cooler: ?bool = if (server_state.global_scheduler) |sch| sch.test_on_cooler else server_state.server_config.test_on_cooler;
+        if (test_on_cooler) |on| cooler_side.forTest(&probe_cfg, on);
+    }
     probe_cfg.overrides.cooler = arch_flags.coolerSettingOf(&probe_cfg, o);
     probe_cfg.stampCooler();
     const on_ledger = bills.ledgerArch(&probe_cfg);
 
     const sch_mem_tenths: u32 = if (server_state.global_scheduler) |sch| sch.memory_budget_tenths else 0;
     const sch_ssd_bytes: u64 = if (server_state.global_scheduler) |sch| sch.ssd_budget_bytes else 0;
-    const supports_streaming = expert_quant.isExpertStreamingArch(arch_hint) and streaming_index_complete;
+    const supports_streaming = expert_quant.isExpertStreamingArch(effective_arch) and streaming_index_complete;
     const budget = streaming_budget.resolveBudget(
         sch_mem_tenths,
         sch_ssd_bytes,
@@ -970,13 +1003,13 @@ pub fn handleModelsLoadPreview(allocator: std.mem.Allocator, stream: *Conn, raw_
         }.lt);
     }
 
-    // Outside lock: read settings ONCE and compute stub estimates for non-ready targets.
+    // Outside lock: read settings ONCE and compute stub estimates for all targets (including `.ready`
+    // entries so a concurrent `.ready -> .unloaded` transition between Lock #1 and Lock #2 never sees 0 bytes).
     var settings_path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const settings_path = registry.settings_path orelse model_settings.defaultPath(&settings_path_buf);
     var settings = model_settings.load(allocator, stream.io, settings_path);
     defer settings.deinit();
     for (targets.items) |*t| {
-        if (t.state == .ready) continue;
         t.est = estimateForPreview(allocator, stream.io, &settings, t.path, t.bytes_on_disk, t.arch_hint, t.streaming_index_complete);
     }
     const fallback_ceiling = bills_machine.ceilingNowStatic().planning();
@@ -2188,4 +2221,129 @@ test "models_api: renderLoadPreviewEntry emits valid JSON for donor cede, unload
     try t.expectEqualStrings("donor\"a", ro.get("pinned").?.array.items[0].string);
     try t.expectEqual(@as(i64, 220), ro.get("bounds").?.object.get("cap").?.integer);
     try t.expect(ro.get("caps") == null);
+}
+
+test "models_api: estimateForPreview classifies ledger eligibility across quantized, unquantized, cooler opt-out, and empty arch_hint stubs" {
+    const t = std.testing;
+    const io = t.io;
+    const arch_reg = @import("arch/registry.zig");
+
+    const saved_test_cooler = server_state.server_config.test_on_cooler;
+    const saved_global_sch = server_state.global_scheduler;
+    const saved_cooler_off = model_mod.cooler_off;
+    defer {
+        server_state.server_config.test_on_cooler = saved_test_cooler;
+        server_state.global_scheduler = saved_global_sch;
+        model_mod.cooler_off = saved_cooler_off;
+    }
+    server_state.global_scheduler = null;
+    server_state.server_config.test_on_cooler = true;
+    model_mod.cooler_off = .empty;
+
+    var empty_settings = try model_settings.parse(t.allocator, "{}");
+    defer empty_settings.deinit();
+
+    const spec1_eq = "{\"format\":\"stq\",\"k\":4,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}";
+    const spec1_tq = "{\"format\":\"stq\",\"k\":6,\"codebook\":\"spec1\",\"window\":15,\"codebook_table\":\"spec1-w15\",\"codebook_digest\":\"37f72431\"}";
+    const mcg_eq = "{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\"}";
+    const mcg_tq = "{\"format\":\"exl3\",\"k\":4,\"codebook\":\"mcg\"}";
+
+    const Helper = struct {
+        fn makePack(
+            dir_name: []const u8,
+            parent: std.Io.Dir,
+            cfg_json: []const u8,
+            index_json: ?[]const u8,
+            path_buf: *[std.fs.max_path_bytes]u8,
+        ) ![]const u8 {
+            try parent.createDir(io, dir_name, .default_dir);
+            var sub = try parent.openDir(io, dir_name, .{});
+            defer sub.close(io);
+            try sub.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+            if (index_json) |idx| {
+                try sub.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+            }
+            const len = try sub.realPath(io, path_buf);
+            return path_buf[0..len];
+        }
+    };
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    var case_name: []const u8 = "init";
+    errdefer std.debug.print("estimateForPreview failed at case={s}\n", .{case_name});
+
+    if (comptime @hasField(arch_reg.Tag, "qwen4")) {
+        // 1. qwen4_exp STQ spec1 (with and without trunk_quant spec1) -> on_ledger = true.
+        case_name = "q-stq-full";
+        const stq_full = try Helper.makePack("q-stq-full", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ spec1_tq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_full, 1 << 30, "qwen4_exp", true).on_ledger);
+        // Empty arch_hint (as from registerLaunchFolder / --model) falls back to sm.modelType().
+        case_name = "q-stq-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_full, 1 << 30, "", true).on_ledger);
+
+        case_name = "q-stq-notq";
+        const stq_notq = try Helper.makePack("q-stq-notq", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":8,\"group_size\":64},\"expert_quant\":" ++ spec1_eq ++ "}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, stq_notq, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 2. qwen4_exp EXL3 mcg experts or mcg trunk -> on_ledger = false.
+        case_name = "q-mcg-exp";
+        const mcg_exp = try Helper.makePack("q-mcg-exp", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ mcg_eq ++ "}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_exp, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-mcg-trunk";
+        const mcg_trunk = try Helper.makePack("q-mcg-trunk", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"expert_quant\":" ++ spec1_eq ++ ",\"trunk_quant\":" ++ mcg_tq ++ "}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, mcg_trunk, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        // 3. qwen4_exp affine 4-bit -> on_ledger = false.
+        case_name = "q-aff4";
+        const affine4 = try Helper.makePack("q-aff4", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256,\"quantization\":{\"bits\":4,\"group_size\":64}}", null, &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, affine4, 1 << 30, "qwen4_exp", false).on_ledger);
+
+        // 4. qwen4_exp unquantized BF16 fused index -> on_ledger = true; without BF16 keys -> on_ledger = false.
+        case_name = "q-bf16";
+        const bf16_idx =
+            \\{"weight_map":{
+            \\  "model.language_model.layers.0.mlp.experts.gate_up_proj":"s0.safetensors",
+            \\  "model.language_model.layers.0.mlp.experts.down_proj":"s0.safetensors",
+            \\  "model.language_model.layers.1.mlp.experts.gate_up_proj":"s0.safetensors",
+            \\  "model.language_model.layers.1.mlp.experts.down_proj":"s0.safetensors"
+            \\}}
+        ;
+        const bf16_pack = try Helper.makePack("q-bf16", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256}", bf16_idx, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, bf16_pack, 1 << 30, "qwen4_exp", true).on_ledger);
+
+        case_name = "q-nobf16";
+        const no_bf16_pack = try Helper.makePack("q-nobf16", tmp.dir, "{\"model_type\":\"qwen4_exp\",\"num_hidden_layers\":2,\"hidden_size\":256}", "{\"weight_map\":{}}", &pbuf);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, no_bf16_pack, 1 << 30, "qwen4_exp", false).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "dsv41")) {
+        // 5. deepseek_v41: on_ledger = true by default, false when CLI cooler_off flag or model-settings opt-out is set.
+        case_name = "ds-default";
+        const ds_pack = try Helper.makePack("ds-pack", tmp.dir, "{\"model_type\":\"deepseek_v41\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+
+        case_name = "ds-flag-off";
+        model_mod.cooler_off.insert(.dsv41);
+        try t.expect(!estimateForPreview(t.allocator, io, &empty_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+        model_mod.cooler_off = .empty;
+
+        case_name = "ds-setting-off";
+        const ds_settings_json = try std.fmt.allocPrint(t.allocator, "{{{f}:{{\"ds41_cooler\":false}}}}", .{json_text.Str{ .s = ds_pack }});
+        defer t.allocator.free(ds_settings_json);
+        var ds_settings = try model_settings.parse(t.allocator, ds_settings_json);
+        defer ds_settings.deinit();
+        try t.expect(!estimateForPreview(t.allocator, io, &ds_settings, ds_pack, 1 << 30, "deepseek_v41", true).on_ledger);
+    }
+
+    if (comptime @hasField(arch_reg.Tag, "hy4flash")) {
+        // 6. hy_v4_flash: always on_ledger = true, including with empty arch_hint fallback.
+        case_name = "hy-default";
+        const hy_pack = try Helper.makePack("hy-pack", tmp.dir, "{\"model_type\":\"hy_v4_flash\",\"num_hidden_layers\":2,\"hidden_size\":256}", null, &pbuf);
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "hy_v4_flash", true).on_ledger);
+        case_name = "hy-empty-hint";
+        try t.expect(estimateForPreview(t.allocator, io, &empty_settings, hy_pack, 1 << 30, "", true).on_ledger);
+    }
 }

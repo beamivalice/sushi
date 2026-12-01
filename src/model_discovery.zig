@@ -1179,6 +1179,7 @@ pub const StubMeta = struct {
     expert_quant_rate: ?expert_quant.expert_exl3.Rate = null,
     expert_quant_codebook: expert_quant.expert_exl3.Codebook = .mul1,
     trunk_quant_rate: ?expert_quant.expert_exl3.Rate = null,
+    trunk_quant_codebook: ?expert_quant.expert_exl3.Codebook = null,
     /// The pack carries an `expert_quant` block: its routed experts are already
     /// packed, at widths this config does not state one number for.
     quantized_experts: bool = false,
@@ -1258,7 +1259,10 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         meta.expert_quant_rate = spec.rate;
         meta.expert_quant_codebook = spec.codebook;
     } else |_| {};
-    if (root.get("trunk_quant")) |b| meta.trunk_quant_rate = if (sushi_exl3.parseQuantBlock(b)) |spec| spec.rate else |_| null;
+    if (root.get("trunk_quant")) |b| if (sushi_exl3.parseQuantBlock(b)) |spec| {
+        meta.trunk_quant_rate = spec.rate;
+        meta.trunk_quant_codebook = spec.codebook;
+    } else |_| {};
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
         cfgU32(root, text_cfg, "n_routed_experts") > 0;

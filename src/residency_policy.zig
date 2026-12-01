@@ -527,20 +527,41 @@ pub fn planDonorCede(
     }
 
     var parked_total: u64 = 0;
-    // Pass 2: flush parked prefix state above seal floor only for remaining shortfall.
-    if (left > 0) {
-        for (out[0..n_donors]) |*act| {
-            if (left == 0) break;
+    // Pass 2: flush parked prefix state above seal floor only for remaining shortfall,
+    // visiting donors in post-Pass-1 remaining parked order (`parked_avail` desc, LRU asc, index asc)
+    // to match `model_load.cedeDonorsForLoad`'s second `collectLedgerDonors` ranking.
+    while (left > 0) {
+        var best_pos: ?usize = null;
+        var best_avail: u64 = 0;
+        var best_lru: i128 = 0;
+        var best_idx: usize = 0;
+        for (out[0..n_donors], 0..) |act, pos| {
+            if (act.parked_bytes > 0) continue;
             const e = findByIndex(entries, act.index).?;
             const parked_avail = e.cedable_after_parked -| e.cedable_now;
-            const take = @min(left, parked_avail);
-            if (take == 0) continue;
-            act.parked_bytes = take;
-            act.total_bytes +|= take;
-            act.budget_after -|= take;
-            left -= take;
-            parked_total +|= take;
+            if (parked_avail == 0) continue;
+            const better = if (best_pos == null)
+                true
+            else if (parked_avail != best_avail)
+                parked_avail > best_avail
+            else if (e.last_used_ns != best_lru)
+                e.last_used_ns < best_lru
+            else
+                e.index < best_idx;
+            if (better) {
+                best_pos = pos;
+                best_avail = parked_avail;
+                best_lru = e.last_used_ns;
+                best_idx = e.index;
+            }
         }
+        const pos = best_pos orelse break;
+        const take = @min(left, best_avail);
+        out[pos].parked_bytes = take;
+        out[pos].total_bytes +|= take;
+        out[pos].budget_after -|= take;
+        left -= take;
+        parked_total +|= take;
     }
 
     // Compact to active donors (`total_bytes > 0`) preserving ranked order.
@@ -1101,4 +1122,88 @@ test "residency_policy: deterministic 256 GB multi-model co-residence stress pre
             try testing.expect(nl_total <= policy.max_resident_mem);
         }
     }
+}
+
+test "residency_policy: planDonorCede Pass-2 ranks by post-Pass-1 remaining parked headroom matching runtime" {
+    // Donor A: idle=100, parked=10 (total cedable=110 -> ranked first in Pass 1).
+    // Donor B: idle=0, parked=50 (total cedable=50 -> ranked second in Pass 1, but first in Pass 2 after A's idle is gone).
+    const entries = [_]Entry{
+        .{
+            .index = 0,
+            .state = .ready,
+            .last_used_ns = 10,
+            .is_ledger = true,
+            .ledger_budget = 210,
+            .ledger_floor = 100,
+            .cedable_now = 100,
+            .cedable_after_parked = 110,
+        },
+        .{
+            .index = 1,
+            .state = .ready,
+            .last_used_ns = 20,
+            .is_ledger = true,
+            .ledger_budget = 150,
+            .ledger_floor = 100,
+            .cedable_now = 0,
+            .cedable_after_parked = 50,
+        },
+    };
+    var out: [4]DonorAction = undefined;
+
+    // Shortfall 120: Pass 1 takes 100 idle from A; Pass 2 takes 20 parked from B ONLY (leaving A's parked untouched).
+    const plan120 = planDonorCede(&entries, null, &.{}, 120, &out);
+    try testing.expectEqual(@as(usize, 2), plan120.len);
+    try testing.expectEqual(@as(u64, 120), plan120.total_given);
+    try testing.expectEqual(@as(u64, 100), plan120.idle_given);
+    try testing.expectEqual(@as(u64, 20), plan120.parked_given);
+    try testing.expectEqual(@as(u64, 0), plan120.shortfall_remaining);
+    try testing.expectEqual(@as(usize, 0), out[0].index);
+    try testing.expectEqual(@as(u64, 100), out[0].idle_bytes);
+    try testing.expectEqual(@as(u64, 0), out[0].parked_bytes);
+    try testing.expectEqual(@as(u64, 100), out[0].total_bytes);
+    try testing.expectEqual(@as(usize, 1), out[1].index);
+    try testing.expectEqual(@as(u64, 0), out[1].idle_bytes);
+    try testing.expectEqual(@as(u64, 20), out[1].parked_bytes);
+    try testing.expectEqual(@as(u64, 20), out[1].total_bytes);
+
+    // Shortfall 155: Pass 1 takes 100 idle from A; Pass 2 drains all 50 parked from B, then 5 parked from A.
+    const plan155 = planDonorCede(&entries, null, &.{}, 155, &out);
+    try testing.expectEqual(@as(usize, 2), plan155.len);
+    try testing.expectEqual(@as(u64, 155), plan155.total_given);
+    try testing.expectEqual(@as(u64, 100), plan155.idle_given);
+    try testing.expectEqual(@as(u64, 55), plan155.parked_given);
+    try testing.expectEqual(@as(u64, 0), plan155.shortfall_remaining);
+    try testing.expectEqual(@as(u64, 100), out[0].idle_bytes);
+    try testing.expectEqual(@as(u64, 5), out[0].parked_bytes);
+    try testing.expectEqual(@as(u64, 50), out[1].parked_bytes);
+
+    // Equal post-Pass-1 parked_avail ties break by LRU ascending (older last_used_ns flushed first).
+    const tied = [_]Entry{
+        .{
+            .index = 0,
+            .state = .ready,
+            .last_used_ns = 90,
+            .is_ledger = true,
+            .ledger_budget = 220,
+            .ledger_floor = 100,
+            .cedable_now = 100,
+            .cedable_after_parked = 120,
+        },
+        .{
+            .index = 1,
+            .state = .ready,
+            .last_used_ns = 10,
+            .is_ledger = true,
+            .ledger_budget = 120,
+            .ledger_floor = 100,
+            .cedable_now = 0,
+            .cedable_after_parked = 20,
+        },
+    };
+    const plan_tie = planDonorCede(&tied, null, &.{}, 110, &out);
+    try testing.expectEqual(@as(u64, 100), plan_tie.idle_given);
+    try testing.expectEqual(@as(u64, 10), plan_tie.parked_given);
+    try testing.expectEqual(@as(u64, 0), out[0].parked_bytes);
+    try testing.expectEqual(@as(u64, 10), out[1].parked_bytes);
 }
