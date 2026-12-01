@@ -385,12 +385,32 @@ const gemm_sorted_i8_p = common.nhwParams(&.{ common.fcInt("IDIM"), common.fcInt
 
 const dense_nax_i8_p = common.nhwParams(&.{ common.fcInt("IDIM"), common.fcInt("ODIM"), common.fcInt("INV_SW_H") });
 
+const dense_row32_i8_ins = [_]InputSlot{
+    common.inSlot("x", common.fix(.int8)),
+    common.inSlot("xs", common.fix(.float32)),
+    common.inSlot("trellis", common.fix(.uint16)),
+    common.inSlot("svh", common.fix(.float16)),
+};
+
+const dense_row32_i8_p = [_]custom.ParamSpec{
+    .{ .name = "Y", .kind = .io_dtype, .dtypes = &common.floats },
+    common.fcInt("NHW"),
+    common.fcInt("IDIM"),
+    common.fcInt("ODIM"),
+    common.fcInt("ROWS"),
+    common.fcInt("GROUPS"),
+    common.fcInt("NSPLIT"),
+    common.fcInt("FOLD"),
+    common.fcInt("INV_SW_H"),
+};
+
 pub const gemm_nax_specs =
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_TM_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_SOURCE), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_i8_tm", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_TM_SOURCE), &gemm_i8_ins, &common.gemm_outs, &gemm_sorted_i8_p) ++
     common.pairCodecSpecs("sushi_exl3_dense_nax_i8", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_i8.GEMM_NAX_I8_DENSE_SOURCE), &.{ common.inSlot("x", common.fix(.int8)), common.inSlot("xs", common.fix(.float32)), common.inSlot("trellis", common.fix(.uint16)) }, &common.gemm_outs, &dense_nax_i8_p) ++
+    common.pairCodecSpecs("sushi_exl3_dense_row32_i8", true, common.hdr_scalar_rows_nax, common.hdr_pair1_rows_nax, common.srcSingleClean(src_i8.DENSE_ROW32_I8_SOURCE), &dense_row32_i8_ins, &.{common.outSlot("y", common.par("Y"))}, &dense_row32_i8_p) ++
     common.pairCodecSpecs("sushi_exl3_k4_gemm_nax_ref", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(src_f16.GEMM_NAX_REFERENCE_SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p) ++
     common.pairCodecSpecs("sushi_exl3_trunk_dense_nax", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(trunk_gemm.DENSE_SOURCE), &.{common.inSlot("trellis", common.fix(.uint16))}, &.{common.outSlot("y", common.fix(.float16))}, &dense_nax_p) ++
     common.pairCodecSpecs("sushi_prefill_grid_transpose", true, common.hdr_scalar_nax, common.hdr_pair1_nax, common.srcSingleClean(prefill_grid.SOURCE), &common.gemm_ins, &common.gemm_outs, &common.gemm_sorted_p);

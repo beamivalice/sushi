@@ -363,3 +363,374 @@ pub const MID_MULTI_I8_SOURCE: [:0]const u8 = src_f16.metalReplaceFound(
     ,
     i8QuantBlock("yd", "yd_s", "d", "ODIM", "xb", "false"),
 );
+
+/// Row-1..32 dense INT8 NAX projection reading L2-resident pre-quantized `(x, xs)` from `PREPARE_I8_SOURCE`,
+/// using 8 simdgroups (`BN=128`, 16 cols/SG) with dual M-tile (`16x16x32` for `ROWS <= 16`, `32x16x32` for
+/// `ROWS = 17..32`), zero threadgroup barriers in the K loop, 8 KB epilogue TG memory, and fused `H128 * svh`
+/// output store when `FOLD != 0` (`NSPLIT == 1`) or `ROWS_FINISH_SOURCE`-compatible f32 partials when `FOLD == 0`.
+pub const DENSE_ROW32_I8_SOURCE: [:0]const u8 =
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\const uint IT = uint(IDIM) / TILE;
+    \\const uint OT = uint(ODIM) / TILE;
+    \\const uint KB_TOT = uint(IDIM) / 128u;
+    \\const uint ob = uint(threadgroup_position_in_grid.x);
+    \\const uint split = uint(threadgroup_position_in_grid.y);
+    \\const uint grp = uint(threadgroup_position_in_grid.z);
+    \\const uint kb0 = (split * KB_TOT) / uint(NSPLIT);
+    \\const uint kb1 = ((split + 1u) * KB_TOT) / uint(NSPLIT);
+    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+    \\const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\const float psc = 0.08838834764831845f;
+    \\const short2 origin = nax_origin(lane);
+    \\const uint row_base = grp * uint(ROWS);
+    \\const uint last_r = uint(ROWS) - 1u;
+    \\const uint col_off = sg * 16u + uint(origin.x);
+    \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
+    \\const device uint *wp = trellis_g + ((size_t)(kb0 * 8u) * (size_t)OT + (size_t)(ob * 8u + sg)) * PACKED_W;
+    \\threadgroup float ep[16 * 128];
+    \\if (uint(ROWS) <= 16u) {
+    \\  constexpr auto desc_mul = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\  constexpr auto desc_acc = matmul2d_descriptor(16, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\  matmul2d<desc_mul, execution_simdgroup> op_mul;
+    \\  matmul2d<desc_acc, execution_simdgroup> op_acc;
+    \\  float acc[8];
+    \\  for (uint i = 0u; i < 8u; i++) acc[i] = 0.0f;
+    \\  const uint r0 = min(uint(origin.y), last_r);
+    \\  const uint r1 = min(uint(origin.y) + 8u, last_r);
+    \\  const device int8_t *x0 = x + (size_t)(row_base + r0) * (size_t)IDIM + uint(origin.x);
+    \\  const device int8_t *x1 = x + (size_t)(row_base + r1) * (size_t)IDIM + uint(origin.x);
+    \\  const size_t xsb0 = (size_t)(row_base + r0) * (size_t)KB_TOT;
+    \\  const size_t xsb1 = (size_t)(row_base + r1) * (size_t)KB_TOT;
+    \\  for (uint kb = kb0; kb < kb1; kb++) {
+    \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+    \\    thread uint *ap = (thread uint *)&left;
+    \\    thread uint *bp = (thread uint *)&right;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint sub = 0u; sub < 4u; sub++) {
+    \\      const uint k_off = kb * 128u + sub * 32u;
+    \\      ap[0] = *(const device uint *)(x0 + k_off);
+    \\      ap[1] = *(const device uint *)(x1 + k_off);
+    \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
+    \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
+    \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
+    \\      wp += 2u * (size_t)OT * PACKED_W;
+    \\      bp[0] = t0.x; bp[1] = t0.y; bp[2] = t1.x; bp[3] = t1.y;
+    \\      if (sub == 0u) op_mul.run(left, right, cT);
+    \\      else op_acc.run(left, right, cT);
+    \\    }
+    \\    const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb];
+    \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f), 0)) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = nax_i8_deq(cT[0u + c], s0, acc[0u + c]);
+    \\        acc[4u + c] = nax_i8_deq(cT[4u + c], s1, acc[4u + c]);
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = metal::fma(float(cT[0u + c]), s0, acc[0u + c]);
+    \\        acc[4u + c] = metal::fma(float(cT[4u + c]), s1, acc[4u + c]);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (FOLD != 0) {
+    \\    if (uint(origin.y) < uint(ROWS))
+    \\      *(threadgroup float4 *)(ep + uint(origin.y) * 128u + col_off) = float4(acc[0], acc[1], acc[2], acc[3]) * sw_f32;
+    \\    if (uint(origin.y) + 8u < uint(ROWS))
+    \\      *(threadgroup float4 *)(ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(acc[4], acc[5], acc[6], acc[7]) * sw_f32;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const uint ob_col = ob * 128u + lane;
+    \\    const device half *sv_g = svh + (size_t)grp * (size_t)ODIM + ob_col;
+    \\    const float4 sv = float4(float(sv_g[0]), float(sv_g[32]), float(sv_g[64]), float(sv_g[96]));
+    \\    for (uint lr = sg; lr < uint(ROWS); lr += 8u) {
+    \\      const threadgroup float *pr = ep + lr * 128u + lane;
+    \\      const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\      const size_t yoff = (size_t)(row_base + lr) * (size_t)ODIM + ob_col;
+    \\      exl3_store(y + yoff, v.x * psc * sv.x);
+    \\      exl3_store(y + yoff + 32u, v.y * psc * sv.y);
+    \\      exl3_store(y + yoff + 64u, v.z * psc * sv.z);
+    \\      exl3_store(y + yoff + 96u, v.w * psc * sv.w);
+    \\    }
+    \\  } else {
+    \\    if (uint(origin.y) < uint(ROWS)) {
+    \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\      for (uint c = 0u; c < 4u; c++) exl3_store(y + y0 + c, acc[c] * sw_f32);
+    \\    }
+    \\    if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\      for (uint c = 0u; c < 4u; c++) exl3_store(y + y1 + c, acc[4u + c] * sw_f32);
+    \\    }
+    \\  }
+    \\} else {
+    \\  constexpr auto desc_mul = matmul2d_descriptor(32, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\  constexpr auto desc_acc = matmul2d_descriptor(32, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\  matmul2d<desc_mul, execution_simdgroup> op_mul;
+    \\  matmul2d<desc_acc, execution_simdgroup> op_acc;
+    \\  float acc[16];
+    \\  for (uint i = 0u; i < 16u; i++) acc[i] = 0.0f;
+    \\  const uint r0 = min(uint(origin.y), last_r);
+    \\  const uint r1 = min(uint(origin.y) + 8u, last_r);
+    \\  const uint r2 = min(uint(origin.y) + 16u, last_r);
+    \\  const uint r3 = min(uint(origin.y) + 24u, last_r);
+    \\  const device int8_t *x0 = x + (size_t)(row_base + r0) * (size_t)IDIM + uint(origin.x);
+    \\  const device int8_t *x1 = x + (size_t)(row_base + r1) * (size_t)IDIM + uint(origin.x);
+    \\  const device int8_t *x2 = x + (size_t)(row_base + r2) * (size_t)IDIM + uint(origin.x);
+    \\  const device int8_t *x3 = x + (size_t)(row_base + r3) * (size_t)IDIM + uint(origin.x);
+    \\  const size_t xsb0 = (size_t)(row_base + r0) * (size_t)KB_TOT;
+    \\  const size_t xsb1 = (size_t)(row_base + r1) * (size_t)KB_TOT;
+    \\  const size_t xsb2 = (size_t)(row_base + r2) * (size_t)KB_TOT;
+    \\  const size_t xsb3 = (size_t)(row_base + r3) * (size_t)KB_TOT;
+    \\  for (uint kb = kb0; kb < kb1; kb++) {
+    \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+    \\    thread uint *ap = (thread uint *)&left;
+    \\    thread uint *bp = (thread uint *)&right;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint sub = 0u; sub < 4u; sub++) {
+    \\      const uint k_off = kb * 128u + sub * 32u;
+    \\      ap[0] = *(const device uint *)(x0 + k_off);
+    \\      ap[1] = *(const device uint *)(x1 + k_off);
+    \\      ap[2] = *(const device uint *)(x0 + k_off + 16u);
+    \\      ap[3] = *(const device uint *)(x1 + k_off + 16u);
+    \\      ap[4] = *(const device uint *)(x2 + k_off);
+    \\      ap[5] = *(const device uint *)(x3 + k_off);
+    \\      ap[6] = *(const device uint *)(x2 + k_off + 16u);
+    \\      ap[7] = *(const device uint *)(x3 + k_off + 16u);
+    \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
+    \\      wp += 2u * (size_t)OT * PACKED_W;
+    \\      bp[0] = t0.x; bp[1] = t0.y; bp[2] = t1.x; bp[3] = t1.y;
+    \\      if (sub == 0u) op_mul.run(left, right, cT);
+    \\      else op_acc.run(left, right, cT);
+    \\    }
+    \\    const float s0 = xs[xsb0 + kb], s1 = xs[xsb1 + kb], s2 = xs[xsb2 + kb], s3 = xs[xsb3 + kb];
+    \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f) || (s2 < 0.0f) || (s3 < 0.0f), 0)) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = nax_i8_deq(cT[0u + c], s0, acc[0u + c]);
+    \\        acc[4u + c] = nax_i8_deq(cT[4u + c], s1, acc[4u + c]);
+    \\        acc[8u + c] = nax_i8_deq(cT[8u + c], s2, acc[8u + c]);
+    \\        acc[12u + c] = nax_i8_deq(cT[12u + c], s3, acc[12u + c]);
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = metal::fma(float(cT[0u + c]), s0, acc[0u + c]);
+    \\        acc[4u + c] = metal::fma(float(cT[4u + c]), s1, acc[4u + c]);
+    \\        acc[8u + c] = metal::fma(float(cT[8u + c]), s2, acc[8u + c]);
+    \\        acc[12u + c] = metal::fma(float(cT[12u + c]), s3, acc[12u + c]);
+    \\      }
+    \\    }
+    \\  }
+    \\  if (FOLD != 0) {
+    \\    const uint ob_col = ob * 128u + lane;
+    \\    const device half *sv_g = svh + (size_t)grp * (size_t)ODIM + ob_col;
+    \\    const float4 sv = float4(float(sv_g[0]), float(sv_g[32]), float(sv_g[64]), float(sv_g[96]));
+    \\    for (uint pass = 0u; pass < 2u; pass++) {
+    \\      const uint r_base = pass * 16u;
+    \\      if (r_base >= uint(ROWS)) break;
+    \\      const uint pass_rows = min(16u, uint(ROWS) - r_base);
+    \\      if (pass > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      const thread float *ap_f = acc + pass * 8u;
+    \\      if (uint(origin.y) < pass_rows)
+    \\        *(threadgroup float4 *)(ep + uint(origin.y) * 128u + col_off) = float4(ap_f[0], ap_f[1], ap_f[2], ap_f[3]) * sw_f32;
+    \\      if (uint(origin.y) + 8u < pass_rows)
+    \\        *(threadgroup float4 *)(ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(ap_f[4], ap_f[5], ap_f[6], ap_f[7]) * sw_f32;
+    \\      threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\      for (uint lr = sg; lr < pass_rows; lr += 8u) {
+    \\        const threadgroup float *pr = ep + lr * 128u + lane;
+    \\        const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\        const size_t yoff = (size_t)(row_base + r_base + lr) * (size_t)ODIM + ob_col;
+    \\        exl3_store(y + yoff, v.x * psc * sv.x);
+    \\        exl3_store(y + yoff + 32u, v.y * psc * sv.y);
+    \\        exl3_store(y + yoff + 64u, v.z * psc * sv.z);
+    \\        exl3_store(y + yoff + 96u, v.w * psc * sv.w);
+    \\      }
+    \\    }
+    \\  } else {
+    \\    if (uint(origin.y) < uint(ROWS)) {
+    \\      const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\      for (uint c = 0u; c < 4u; c++) exl3_store(y + y0 + c, acc[c] * sw_f32);
+    \\    }
+    \\    if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\      const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\      for (uint c = 0u; c < 4u; c++) exl3_store(y + y1 + c, acc[4u + c] * sw_f32);
+    \\    }
+    \\    if (uint(origin.y) + 16u < uint(ROWS)) {
+    \\      const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\      for (uint c = 0u; c < 4u; c++) exl3_store(y + y2 + c, acc[8u + c] * sw_f32);
+    \\    }
+    \\    if (uint(origin.y) + 24u < uint(ROWS)) {
+    \\      const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\      for (uint c = 0u; c < 4u; c++) exl3_store(y + y3 + c, acc[12u + c] * sw_f32);
+    \\    }
+    \\  }
+    \\}
+;
+
+/// Single-pass fused row-1..32 INT8 NAX projection (`suh * H128 -> int8` in TG memory overlaid with `ep[16*128]`
+/// for 8 KB total TG mem, 8 SGs `BN=128`, `32x16x32` MMA, fused `H128 * svh` epilogue when `FOLD != 0`).
+/// Kept alongside `DENSE_ROW32_I8_SOURCE` for direct M5 Ultra microbench comparison of fused vs L2-prequant input prep.
+pub const ROWS_NAX_I8_SINGLE_SOURCE: [:0]const u8 =
+    \\const uint sg = uint(simdgroup_index_in_threadgroup);
+    \\const uint lane = uint(thread_index_in_simdgroup);
+    \\constexpr uint TILE = 16u;
+    \\constexpr uint XQ_STRIDE = 144u;
+    \\constexpr uint N = uint(NHW);
+    \\constexpr uint PACKED_W = N / 2u;
+    \\const uint IT = uint(IDIM) / TILE;
+    \\const uint OT = uint(ODIM) / TILE;
+    \\const uint KB_TOT = uint(IDIM) / 128u;
+    \\const uint ob = uint(threadgroup_position_in_grid.x);
+    \\const uint split = uint(threadgroup_position_in_grid.y);
+    \\const uint grp = uint(threadgroup_position_in_grid.z);
+    \\const uint kb0 = (split * KB_TOT) / uint(NSPLIT);
+    \\const uint kb1 = ((split + 1u) * KB_TOT) / uint(NSPLIT);
+    \\const half inv_sw_h = as_type<half>(ushort(uint(INV_SW_H)));
+    \\const float sw_f32 = 1.0f / float(inv_sw_h);
+    \\const float psc = 0.08838834764831845f;
+    \\const short2 origin = nax_origin(lane);
+    \\const uint row_base = grp * uint(ROWS);
+    \\const uint last_r = uint(ROWS) - 1u;
+    \\const uint col_off = sg * 16u + uint(origin.x);
+    \\const device uint *trellis_g = (const device uint *)trellis + (size_t)grp * (size_t)IT * (size_t)OT * PACKED_W;
+    \\const device uint *wp = trellis_g + ((size_t)(kb0 * 8u) * (size_t)OT + (size_t)(ob * 8u + sg)) * PACKED_W;
+    \\const device half *suh_g = suh + (size_t)grp * (size_t)IDIM;
+    \\threadgroup union {
+    \\  struct { int8_t xq[32 * XQ_STRIDE]; float xs[32]; } prep;
+    \\  float ep[16 * 128];
+    \\} tgm;
+    \\constexpr auto desc_mul = matmul2d_descriptor(32, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply);
+    \\constexpr auto desc_acc = matmul2d_descriptor(32, 16, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    \\matmul2d<desc_mul, execution_simdgroup> op_mul;
+    \\matmul2d<desc_acc, execution_simdgroup> op_acc;
+    \\float acc[16];
+    \\for (uint i = 0u; i < 16u; i++) acc[i] = 0.0f;
+    \\const uint r0 = min(uint(origin.y), last_r);
+    \\const uint r1 = min(uint(origin.y) + 8u, last_r);
+    \\const uint r2 = min(uint(origin.y) + 16u, last_r);
+    \\const uint r3 = min(uint(origin.y) + 24u, last_r);
+    \\const threadgroup int8_t *xq0 = tgm.prep.xq + r0 * XQ_STRIDE + uint(origin.x);
+    \\const threadgroup int8_t *xq1 = tgm.prep.xq + r1 * XQ_STRIDE + uint(origin.x);
+    \\const threadgroup int8_t *xq2 = tgm.prep.xq + r2 * XQ_STRIDE + uint(origin.x);
+    \\const threadgroup int8_t *xq3 = tgm.prep.xq + r3 * XQ_STRIDE + uint(origin.x);
+    \\for (uint kb = kb0; kb < kb1; kb++) {
+    \\  if (kb > kb0) threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  const uint k = kb * 128u;
+    \\  const float4 sh = float4(float(suh_g[k + lane]), float(suh_g[k + lane + 32u]), float(suh_g[k + lane + 64u]), float(suh_g[k + lane + 96u]));
+    \\  for (uint r = sg; r < uint(ROWS); r += 8u) {
+    \\    const size_t xb = (size_t)(row_base + r) * (size_t)IDIM + k;
+    \\
+++ i8Load4Block("x_pre") ++
+    \\
+    \\    const float4 v = exl3_h128(float4(x0 * sh.x, x1 * sh.y, x2 * sh.z, x3 * sh.w), lane);
+    \\    const float va = max(max(metal::abs(v.x), metal::abs(v.y)), max(metal::abs(v.z), metal::abs(v.w)));
+    \\    const bool fin = (simd_sum(uint(!metal::isfinite(va))) == 0u);
+    \\    const float vm = simd_max(va);
+    \\    const bool tiny = fin && !x_pre && (vm > 0.0f) && (vm < 0x1.0p-110f);
+    \\    const float vmu = tiny ? ldexp(vm, 64) : vm;
+    \\    const float vi = (fin && vmu > 0.0f) ? (127.0f / vmu) : 0.0f;
+    \\    threadgroup int8_t *qr = tgm.prep.xq + r * XQ_STRIDE;
+    \\    qr[lane] = char(clamp(int(metal::rint((tiny ? ldexp(v.x, 64) : v.x) * vi)), -127, 127));
+    \\    qr[lane + 32u] = char(clamp(int(metal::rint((tiny ? ldexp(v.y, 64) : v.y) * vi)), -127, 127));
+    \\    qr[lane + 64u] = char(clamp(int(metal::rint((tiny ? ldexp(v.z, 64) : v.z) * vi)), -127, 127));
+    \\    qr[lane + 96u] = char(clamp(int(metal::rint((tiny ? ldexp(v.w, 64) : v.w) * vi)), -127, 127));
+    \\    if (lane == 0u) {
+    \\      const float vst = vmu * (psc / 127.0f);
+    \\      tgm.prep.xs[r] = fin ? ((vmu > 0.0f && (x_pre || tiny)) ? -vst : vst) : NAN;
+    \\    }
+    \\  }
+    \\  threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\  {
+    \\    auto left = op_mul.get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto right = op_mul.get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    \\    auto cT = op_mul.get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(left)>, metal::remove_addrspace_t<decltype(right)>, int32_t>();
+    \\    thread uint *ap = (thread uint *)&left;
+    \\    thread uint *bp = (thread uint *)&right;
+    \\    #pragma clang loop unroll(full)
+    \\    for (uint sub = 0u; sub < 4u; sub++) {
+    \\      const uint k_off = sub * 32u;
+    \\      ap[0] = *(const threadgroup uint *)(xq0 + k_off);
+    \\      ap[1] = *(const threadgroup uint *)(xq1 + k_off);
+    \\      ap[2] = *(const threadgroup uint *)(xq0 + k_off + 16u);
+    \\      ap[3] = *(const threadgroup uint *)(xq1 + k_off + 16u);
+    \\      ap[4] = *(const threadgroup uint *)(xq2 + k_off);
+    \\      ap[5] = *(const threadgroup uint *)(xq3 + k_off);
+    \\      ap[6] = *(const threadgroup uint *)(xq2 + k_off + 16u);
+    \\      ap[7] = *(const threadgroup uint *)(xq3 + k_off + 16u);
+    \\      const uint2 t0 = nax_wfrag_i8_k<N>(wp, lane, inv_sw_h);
+    \\      const uint2 t1 = nax_wfrag_i8_k<N>(wp + (size_t)OT * PACKED_W, lane, inv_sw_h);
+    \\      wp += 2u * (size_t)OT * PACKED_W;
+    \\      bp[0] = t0.x; bp[1] = t0.y; bp[2] = t1.x; bp[3] = t1.y;
+    \\      if (sub == 0u) op_mul.run(left, right, cT);
+    \\      else op_acc.run(left, right, cT);
+    \\    }
+    \\    const float s0 = tgm.prep.xs[r0], s1 = tgm.prep.xs[r1], s2 = tgm.prep.xs[r2], s3 = tgm.prep.xs[r3];
+    \\    if (__builtin_expect((s0 < 0.0f) || (s1 < 0.0f) || (s2 < 0.0f) || (s3 < 0.0f), 0)) {
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = nax_i8_deq(cT[0u + c], s0, acc[0u + c]);
+    \\        acc[4u + c] = nax_i8_deq(cT[4u + c], s1, acc[4u + c]);
+    \\        acc[8u + c] = nax_i8_deq(cT[8u + c], s2, acc[8u + c]);
+    \\        acc[12u + c] = nax_i8_deq(cT[12u + c], s3, acc[12u + c]);
+    \\      }
+    \\    } else {
+    \\      #pragma clang loop unroll(full)
+    \\      for (uint c = 0u; c < 4u; c++) {
+    \\        acc[0u + c] = metal::fma(float(cT[0u + c]), s0, acc[0u + c]);
+    \\        acc[4u + c] = metal::fma(float(cT[4u + c]), s1, acc[4u + c]);
+    \\        acc[8u + c] = metal::fma(float(cT[8u + c]), s2, acc[8u + c]);
+    \\        acc[12u + c] = metal::fma(float(cT[12u + c]), s3, acc[12u + c]);
+    \\      }
+    \\    }
+    \\  }
+    \\}
+    \\if (FOLD != 0) {
+    \\  const uint ob_col = ob * 128u + lane;
+    \\  const device half *sv_g = svh + (size_t)grp * (size_t)ODIM + ob_col;
+    \\  const float4 sv = float4(float(sv_g[0]), float(sv_g[32]), float(sv_g[64]), float(sv_g[96]));
+    \\  for (uint pass = 0u; pass < 2u; pass++) {
+    \\    const uint r_base = pass * 16u;
+    \\    if (r_base >= uint(ROWS)) break;
+    \\    const uint pass_rows = min(16u, uint(ROWS) - r_base);
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    const thread float *ap_f = acc + pass * 8u;
+    \\    if (uint(origin.y) < pass_rows)
+    \\      *(threadgroup float4 *)(tgm.ep + uint(origin.y) * 128u + col_off) = float4(ap_f[0], ap_f[1], ap_f[2], ap_f[3]) * sw_f32;
+    \\    if (uint(origin.y) + 8u < pass_rows)
+    \\      *(threadgroup float4 *)(tgm.ep + (uint(origin.y) + 8u) * 128u + col_off) = float4(ap_f[4], ap_f[5], ap_f[6], ap_f[7]) * sw_f32;
+    \\    threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\    for (uint lr = sg; lr < pass_rows; lr += 8u) {
+    \\      const threadgroup float *pr = tgm.ep + lr * 128u + lane;
+    \\      const float4 v = exl3_h128(float4(pr[0], pr[32], pr[64], pr[96]), lane);
+    \\      const size_t yoff = (size_t)(row_base + r_base + lr) * (size_t)ODIM + ob_col;
+    \\      exl3_store(y + yoff, v.x * psc * sv.x);
+    \\      exl3_store(y + yoff + 32u, v.y * psc * sv.y);
+    \\      exl3_store(y + yoff + 64u, v.z * psc * sv.z);
+    \\      exl3_store(y + yoff + 96u, v.w * psc * sv.w);
+    \\    }
+    \\  }
+    \\} else {
+    \\  if (uint(origin.y) < uint(ROWS)) {
+    \\    const size_t y0 = (size_t)((row_base + uint(origin.y)) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y0 + c, acc[c] * sw_f32);
+    \\  }
+    \\  if (uint(origin.y) + 8u < uint(ROWS)) {
+    \\    const size_t y1 = (size_t)((row_base + uint(origin.y) + 8u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y1 + c, acc[4u + c] * sw_f32);
+    \\  }
+    \\  if (uint(origin.y) + 16u < uint(ROWS)) {
+    \\    const size_t y2 = (size_t)((row_base + uint(origin.y) + 16u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y2 + c, acc[8u + c] * sw_f32);
+    \\  }
+    \\  if (uint(origin.y) + 24u < uint(ROWS)) {
+    \\    const size_t y3 = (size_t)((row_base + uint(origin.y) + 24u) * uint(NSPLIT) + split) * (size_t)ODIM + ob * 128u + col_off;
+    \\    for (uint c = 0u; c < 4u; c++) exl3_store(y + y3 + c, acc[12u + c] * sw_f32);
+    \\  }
+    \\}
+;

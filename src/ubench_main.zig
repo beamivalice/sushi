@@ -36,6 +36,7 @@ const registry = [_]report.Bench{
     exl3_ubench.prefill_gemm,
     exl3_ubench.dense_i8_prefill,
     exl3_ubench.moe_i8_prefill,
+    exl3_ubench.exl3_row32_i8_bench,
     exl3_ubench.trunk_rows,
     exl3_ubench.wo_pair,
     exl3_ubench.trunk_launches,
