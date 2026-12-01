@@ -221,7 +221,7 @@ pub fn build(b: *std.Build) void {
     }
     // Pure, MLX-free host-tier coverage of `src/exl3/policy.zig` under `zig build test-host`
     // (on `zig build test`, `test-exl3-format` already runs it, so it stays off `test_step` and `runs.plan`).
-    if (exl3PolicyHostFilters(b, test_filter)) |policy_filters| {
+    if (runs.isSelected("test-host", .{ null, null, null })) if (exl3PolicyHostFilters(b, test_filter)) |policy_filters| {
         const policy_host_mod = b.createModule(.{
             .root_source_file = b.path("src/exl3/policy.zig"),
             .target = target,
@@ -244,7 +244,7 @@ pub fn build(b: *std.Build) void {
         run_policy_host.step.max_rss = host_run_gib * gib;
         test_host_step.dependOn(&run_policy_host.step);
         if (test_filter == null) test_host_step.dependOn(countGuard(b, count_guard, policy_host_tests));
-    }
+    };
     const ScheduledRun = struct { run: *std.Build.Step.Run, weight: u16 };
     var scheduled_runs: std.ArrayList(ScheduledRun) = .empty;
     var count_guards: std.ArrayList(*std.Build.Step) = .empty;
@@ -1745,6 +1745,15 @@ const TestRuns = struct {
         return false;
     }
 
+    fn isSelected(self: *const TestRuns, name: []const u8, groups: [3]?[]const u8) bool {
+        for (self.skip) |s| if (std.mem.eql(u8, s, name)) return false;
+        if (self.only.len > 0) {
+            for (self.only) |s| if (matchesStep(name, groups, s)) return true;
+            return false;
+        }
+        return true;
+    }
+
     /// The run step `name` of `compile` with `env` set, or null when `-Dtest-skip-step` names it. Its RSS bound for
     /// `--maxrss` is `run_gib` (Metal is not in RSS, so it is generous); a step that can load the Qwen cut holds
     /// `cut_run_gib` under `-Dfixture-cut=true`, and without it its runner refuses QWEN4_TEST_MODEL.
@@ -1765,10 +1774,7 @@ const TestRuns = struct {
         if (holds_cut) all.append(b.allocator, .{ "SUSHI_TEST_FIXTURE_CUT", if (self.fixture_cut) "1" else "0" }) catch @panic("OOM");
         self.plan.append(b.allocator, .{ .step = name, .binary = b.fmt("tests/{s}", .{compile.name}), .metallib = uses_metallib, .env = all.items }) catch @panic("OOM");
         self.plan_groups.append(b.allocator, groups) catch @panic("OOM");
-        for (self.skip) |s| if (std.mem.eql(u8, s, name)) return null;
-        if (self.only.len > 0) for (self.only) |s| {
-            if (matchesStep(name, groups, s)) break;
-        } else return null;
+        if (!self.isSelected(name, groups)) return null;
         const run = b.addRunArtifact(compile);
         runEveryTime(run);
         run.setName(b.fmt("run {s}", .{name}));
@@ -2243,6 +2249,16 @@ test "split steps claim listed files while .rest claims the rest, and -Dtest-ste
     try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "test-cooler-requests"));
     try std.testing.expect(TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "test-cooler"));
     try std.testing.expect(!TestRuns.matchesStep("cooler-requests-fault-spec", .{ "cooler-requests-fault", "test-cooler-requests", "test-cooler" }, "cooler-load"));
+
+    const none = [3]?[]const u8{ null, null, null };
+    const default_runs: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{}, .only = &.{} };
+    try std.testing.expect(default_runs.isSelected("test-host", none));
+    const skipped_host: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{"test-host"}, .only = &.{} };
+    try std.testing.expect(!skipped_host.isSelected("test-host", none));
+    try std.testing.expect(skipped_host.isSelected("test-qwen", none));
+    const only_qwen: TestRuns = .{ .b = undefined, .log = null, .fixture_cut = false, .skip = &.{}, .only = &.{"test-qwen"} };
+    try std.testing.expect(!only_qwen.isSelected("test-host", none));
+    try std.testing.expect(only_qwen.isSelected("test-qwen", none));
 }
 
 test "wave-1 long-pole steps fit within the 72 GiB M5 Max budget with -Dfixture-cut=true" {

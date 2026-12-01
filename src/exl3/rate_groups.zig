@@ -1754,7 +1754,7 @@ fn gatedStage(k_in: GatedFoldKey) !*const FusedStage {
     return gated_stages.getPtr(k).?;
 }
 
-/// `moeRagged`'s decode chain with the gated shared expert `sh` riding its pair and down launches, for one to eight rows
+/// `moeRagged`'s decode chain with the gated shared expert `sh` riding its pair and down launches, for one to sixteen rows
 /// of `x` [1, rows, hidden]: the routed sum plus `sigmoid(gate) * shared`, bf16, in `x`'s shape. `gate` [rows] is the
 /// shared-expert gate's bf16 logit unless `sh.logit` names its bank. Null where the chain or the riders do not serve the
 /// inputs (the prepared chain, a prefill-only bank); nothing has run then.

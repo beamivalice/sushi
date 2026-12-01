@@ -13,7 +13,7 @@ pub const PROJECT_ROWS_MAX: c_int = 8;
 /// Maximum rows a single NAX 16-row MMA tile serves on the same sums.
 pub const NAX_ROWS_MAX: c_int = 16;
 /// Maximum rows served by the gated shared-expert rider chain.
-pub const GATED_FOLD_MAX_ROWS: c_int = 8;
+pub const GATED_FOLD_MAX_ROWS: c_int = NAX_ROWS_MAX;
 /// Maximum top-k per row held by the finish-reduce threadgroup (one simdgroup per slot).
 pub const REDUCE_MAX_TOPK: c_int = 32;
 /// Default member bucket for expert-grouped multi-row decode (pairs keep two output tiles per TG).
@@ -670,8 +670,9 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
         defer scope.end();
         const is_nax = prof.has(.matrix_g17);
         for (cases) |c| {
-            for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16 }) |rows| {
+            for ([_]c_int{ 1, 2, 3, 4, 8, 9, 16, 17 }) |rows| {
                 const nslots = rows * c.geo.topk;
+                const in_decode = rows <= 16;
 
                 // Mode 1: .none
                 const p_none = decodePolicyCurrent(.none, c.geo, rows, nslots, true, .{});
@@ -687,19 +688,20 @@ test "exl3 policy: ragged decode matrix across all three SharedModes, geometries
 
                 // Mode 2: .ungated_fused
                 const p_uf = decodePolicyCurrent(.ungated_fused, c.geo, rows, nslots, true, .{});
-                try t.expectEqual(c.want_uf_prep, p_uf.eligible);
-                try t.expectEqual(c.want_uf_prep, p_uf.prepared);
+                const want_uf_elig = c.want_uf_prep and in_decode;
+                try t.expectEqual(want_uf_elig, p_uf.eligible);
+                try t.expectEqual(want_uf_elig, p_uf.prepared);
                 try t.expect(p_uf.shared_first);
-                const want_uf_group: c_int = if (c.want_uf_prep and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
+                const want_uf_group: c_int = if (want_uf_elig and rows >= 2 and c.want_group_ok and nslots <= DECODE_GROUP_MAX_SLOTS) 2 else 0;
                 try t.expectEqual(want_uf_group, p_uf.group);
-                const want_snax = c.want_uf_prep and is_nax and rows >= 3 and c.want_nax_3;
+                const want_snax = want_uf_elig and is_nax and rows >= 3 and c.want_nax_3;
                 try t.expectEqual(want_snax, p_uf.shared_nax);
                 try t.expectEqual(if (want_snax) c.want_pair_nsplit else 1, p_uf.shared_pair_nsplit);
                 try t.expectEqual(if (want_snax) c.want_down_nsplit else 1, p_uf.shared_down_nsplit);
 
-                // Mode 3: .gated_rider
+                // Mode 3: .gated_rider (1..16 eligible on non-wide geometries; 17 ineligible)
                 const p_gr = decodePolicyCurrent(.gated_rider, c.geo, rows, nslots, false, .{});
-                try t.expectEqual(!c.want_uf_prep and rows <= GATED_FOLD_MAX_ROWS, p_gr.eligible);
+                try t.expectEqual(!c.want_uf_prep and in_decode, p_gr.eligible);
                 try t.expectEqual(if (rows == 1) c.want_gated_1 else c.want_gated_2, p_gr.gated_mode);
                 try t.expectEqual(@as(c_int, 0), p_gr.group);
                 try t.expect(!p_gr.shared_nax);

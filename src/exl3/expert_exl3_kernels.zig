@@ -3302,14 +3302,11 @@ pub fn moeSwigluFusedWithShared(
     const rows: c_int = if (xsh.len == 1) 1 else xsh[0];
     const topk = @divExact(nslots, rows);
     const inter = tsh[2] * 16;
-    const up = policy.uniformDecodePolicy(
-        .{ .hidden = hidden, .inter = inter, .experts = tsh[0], .topk = topk },
-        rows,
-        nslots,
-        mlx.mlx_array_dtype(x) == .bfloat16,
-        out_dtype == .bfloat16,
-        uniformOverrides(),
-    );
+    const geo: policy.Geometry = .{ .hidden = hidden, .inter = inter, .experts = tsh[0], .topk = topk };
+    const ov = uniformOverrides();
+    const out_bf16 = out_dtype == .bfloat16;
+    const x_bf16 = policy.uniformPreparedMid(geo, rows, out_bf16, ov) and mlx.mlx_array_dtype(x) == .bfloat16;
+    const up = policy.uniformDecodePolicy(geo, rows, nslots, x_bf16, out_bf16, ov);
     const prepared = up.prepared_mid;
     const group = up.group_ask;
     // A one-row pair keeps preparing its own K span: the extra prepare dispatch costs it more than it saves.
@@ -7255,6 +7252,36 @@ test "exl3 prepared mid keys on MiMo and multi-row Flash-Next geometry, never on
     try std.testing.expect(preparedMidOn(2560, 640, 512, 10, 9, .bfloat16));
     try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 10, .bfloat16));
     try std.testing.expect(!preparedMidOn(2560, 640, 512, 10, 4, .float16));
+}
+
+test "exl3 uniform decode short-circuits x dtype query when prepared-mid is off" {
+    try mlx.requireGpu();
+    const s = mlx.gpuStream();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var f = try moeFixture(alloc, .{ .e = 4, .hidden = 256, .inter = 128, .topk = 2, .rows = 1, .rate = .{ .n = 64 }, .dec = .mul1, .seed = 99 });
+    defer f.deinit();
+    const xb = try alloc.alloc(u16, f.xf.len);
+    for (f.xf, xb) |v, *b| b.* = @truncate(@as(u32, @bitCast(v)) >> 16);
+    const x_bf16 = try host_side.made(mlx.mlx_array_new_data(xb.ptr, &.{ 1, 256 }, 2, .bfloat16));
+    defer _ = mlx.mlx_array_free(x_bf16);
+    const a = f.arrays;
+    for ([_]struct { x: mlx.mlx_array, dt: mlx.mlx_dtype }{
+        .{ .x = a[8], .dt = .float16 },
+        .{ .x = x_bf16, .dt = .bfloat16 },
+    }) |case| {
+        var queries: u64 = 0;
+        for (0..2) |_| {
+            const before = mlx.query_count;
+            const out = try moeSwigluFused(s, case.x, a[0], a[3], a[4], a[1], a[3], a[4], a[2], a[5], a[6], a[7], a[9], case.dt);
+            queries = mlx.query_count - before;
+            defer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        // 6 shape queries in moeSwigluFusedWithShared (no eager mlx_array_dtype(x)) + 5 in pairGemv + 3 in downGemvFusedMid = 14.
+        try std.testing.expectEqual(@as(u64, 14), queries);
+    }
 }
 
 fn n48FunnelCase(cb: exl3.Codebook, rows: usize, seed: u64, decode: bool, prepared: ?bool) !void {
