@@ -1112,14 +1112,14 @@ test "hy4 stq served: the pack's expert banks are checked at the experts' own wi
 test "hy4 stq served: a streamed load's budget and fill peak price no union workspace at the release's geometry, as the engine allocates none (Hy4 routes within its cache)" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const model_load = @import("../model_load.zig");
+    const streaming_budget = @import("../streaming_budget.zig");
     const ep = @import("../expert_plan.zig");
     var config = try model_mod.parseConfigText(io, a, "", @import("hy4_config.zig").release_config);
     defer config.deinit(a);
     // A K2.25 PAIR1 pack's store as it reports itself: one union set, its experts 2.0 MB; the K6 trunk 6.28 GB.
     config.expert_shape = .{ .union_sets = 1 };
     const per: u64 = 2_009_000;
-    const r = try model_load.resolveExpertCache(18 << 30, &config, .{ .trunk = 6_280_000_000, .mtp = 0 }, false, per);
+    const r = try streaming_budget.resolveExpertCache(18 << 30, &config, .{ .trunk = 6_280_000_000, .mtp = 0 }, false, per);
     try testing.expectEqual(@as(u64, 0), r.ledger.?.workspace_bytes);
     const cache = try ep.cachePlanBytesForGeometry(r.cache_bytes, config.expertGeometry(), per);
     try testing.expectEqual(@as(u64, 0), cache.workspace_bytes);
@@ -1140,17 +1140,19 @@ test "hy4 stq served: a request that omits max_tokens gets the release's served 
 test "hy4 stq served: with no flag and no setting the release takes the RAM-tier default of its Mac" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-    const model_load = @import("../model_load.zig");
+    const streaming_budget = @import("../streaming_budget.zig");
     var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     try testing.expect(config.serve_defaults.ram_budget);
-    try testing.expectEqual(model_load.ramTier(@import("../status.zig").getTotalMemBytes()), model_load.ramDefaultTierFor(&config));
+    try testing.expectEqual(streaming_budget.ramTier(@import("../status.zig").getTotalMemBytes()), streaming_budget.ramDefaultTierFor(&config));
 }
 
 test "hy4 stq served: the RAM-tier default holds every routed expert resident, its vision tower beside them, on a 192 or 256 GB Mac and on a 128 GB one, and 390 of 512 slots on a 96 GB one" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const model_load = @import("../model_load.zig");
+    const streaming_budget = @import("../streaming_budget.zig");
+    const bills_machine = @import("../bills_machine.zig");
     var config = try model_mod.parseConfigText(io, a, "", hy4_config.release_config);
     defer config.deinit(a);
     // The 4bpw pack: a 6.28 GB trunk and 512 slots a layer of 3.557 MB experts (74.68 GB), none of Engram's tables
@@ -1161,7 +1163,7 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
     const all = @as(u64, config.expertLayerCount()) * config.keptExperts() * per;
     config.expert_shape = .{ .union_sets = 1, .all_bytes = all };
     const split: model_mod.ResidentSplit = .{ .trunk = 6_280_000_000, .mtp = 0, .vision = 630_000_000 };
-    const r = try model_load.resolveExpertCache(1 << 50, &config, split, vision, per);
+    const r = try streaming_budget.resolveExpertCache(1 << 50, &config, split, vision, per);
     const need = r.ledger.?.trunk_bytes + r.ledger.?.vision_bytes + r.ledger.?.cache_bytes;
     try testing.expect(r.ledger.?.resident);
     try testing.expectEqual(@as(u16, 512), r.ledger.?.slots_per_layer);
@@ -1172,15 +1174,15 @@ test "hy4 stq served: the RAM-tier default holds every routed expert resident, i
         }
     };
     // Each tier's working set is 75% of its RAM, less an 8 GiB margin and the 4 GiB request bill beside the budget.
-    for ([_]struct { tier: model_load.RamTier, ram: u64, slots: u16 }{
+    for ([_]struct { tier: streaming_budget.RamTier, ram: u64, slots: u16 }{
         .{ .tier = .gb256, .ram = 256, .slots = 512 },
         .{ .tier = .gb192, .ram = 192, .slots = 512 },
         .{ .tier = .gb128, .ram = 128, .slots = 512 },
         .{ .tier = .gb96, .ram = 96, .slots = 390 },
     }) |c| {
-        const limits = model_load.BudgetLimits{ .ceiling = c.ram * GiB * 3 / 4, .ceiling_name = "the GPU working-set limit", .margin = 8 * GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
-        const d = model_load.ramDefaultBudget(c.tier, need, 4 * GiB, limits, Flat{});
-        const planned = try model_load.resolveExpertCache(d.bytes, &config, split, vision, per);
+        const limits = bills_machine.BudgetLimits{ .ceiling = c.ram * GiB * 3 / 4, .ceiling_name = "the GPU working-set limit", .margin = 8 * GiB, .user_wire = 0, .user_wire_name = "", .user_wire_margin = GiB };
+        const d = streaming_budget.ramDefaultBudget(c.tier, need, 4 * GiB, limits, Flat{});
+        const planned = try streaming_budget.resolveExpertCache(d.bytes, &config, split, vision, per);
         errdefer std.debug.print("{s}: budget {d} GiB, slots {d}, cache {d} B\n", .{ @tagName(c.tier), d.bytes >> 30, planned.ledger.?.slots_per_layer, planned.cache_bytes });
         try testing.expectEqual(c.slots, planned.ledger.?.slots_per_layer);
     }

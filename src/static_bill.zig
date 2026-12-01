@@ -7,6 +7,7 @@ const ledger = @import("ledger.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const gpu_mem = @import("gpu_mem.zig");
 const model_mod = @import("model.zig");
 const expert_io = @import("expert_io.zig");
@@ -144,7 +145,7 @@ pub fn budgetShortfall(b: Before, target: u64) u64 {
 /// model, bounds it where given, so the load's bill and its requests together stay under it. The machine's room bounds
 /// it otherwise, and always from above.
 pub fn budgetWithin(room: u64, config: *const ModelConfig) u64 {
-    const given = bills.memoryBudgetTenthsToBytes(config.expert_memory_budget_tenths);
+    const given = streaming_budget.memoryBudgetTenthsToBytes(config.expert_memory_budget_tenths);
     return if (given > 0) @min(room, given) else room;
 }
 

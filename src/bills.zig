@@ -16,7 +16,6 @@ const prefix_cache_mod = @import("prefix_cache.zig");
 const kv_disk_cache = @import("kv_disk_cache.zig");
 const disk_placement = @import("disk_placement.zig");
 const scheduler_mod = @import("scheduler.zig");
-const model_load = @import("model_load.zig");
 const slot_admission = @import("slot_admission.zig");
 const model_registry_mod = @import("model_registry.zig");
 const model_settings = @import("model_settings.zig");
@@ -77,9 +76,9 @@ pub fn mtpHeadDefaultOn(config: *const model_mod.ModelConfig) bool {
 
 /// THIS model's MTP decision and its source, the answer the load log and `/props` read.
 pub fn mtpChoiceFor(config: *const model_mod.ModelConfig) model_settings.MtpChoice {
-    if (launch_state.global_scheduler) |sch| return model_load.mtpChoiceFor(sch.mtp, config);
+    if (launch_state.global_scheduler) |sch| return model_settings.MtpChoice.resolve(sch.mtp, config.overrides.mtp, model_settings.default_mtp);
     const flag: ?bool = launch_state.configured_mtp orelse (if (launch_state.server_config.default_force_mtp) @as(?bool, true) else null);
-    return model_load.mtpChoiceFor(flag, config);
+    return model_settings.MtpChoice.resolve(flag, config.overrides.mtp, model_settings.default_mtp);
 }
 
 /// THIS model's KV scheme and its source, the one answer the load log, `/props` and every bill read.
@@ -309,85 +308,6 @@ pub fn getEffectiveContextLength(config: *const model_mod.ModelConfig) u32 {
     return autoContextFor(config);
 }
 
-pub fn parseSsdBudgetGb(raw: []const u8) error{InvalidSsdBudgetGb}!u64 {
-    const gb = std.fmt.parseInt(u64, raw, 10) catch return error.InvalidSsdBudgetGb;
-    if (gb == 0 or gb > 512) return error.InvalidSsdBudgetGb;
-    return std.math.mul(u64, gb, 1 << 30) catch return error.InvalidSsdBudgetGb;
-}
-
-/// Strict 1-decimal-digit parser for `--memory-budget-gb <N[.d]>`: accepts positive integers (`1..512`)
-/// or 1-decimal-digit numbers (`0.1..512.0`), strictly rejecting `<= 0`, `> 512.0`, `> 1` decimal digit,
-/// trailing dot (`45.`), leading dot (`.5`), signs (`+`, `-`), underscores, or non-numeric input.
-/// Returns exact tenths of GiB (`1..5120`).
-pub fn parseMemoryBudgetGbTenths(raw: []const u8) error{InvalidMemoryBudgetGb}!u32 {
-    if (raw.len == 0) return error.InvalidMemoryBudgetGb;
-    const dot = std.mem.indexOfScalar(u8, raw, '.');
-    const whole_slice: []const u8 = if (dot) |d| blk: {
-        // Must have at least one digit before '.' and exactly one digit after '.'.
-        if (d == 0 or d + 2 != raw.len) return error.InvalidMemoryBudgetGb;
-        break :blk raw[0..d];
-    } else raw;
-    var whole: u64 = 0;
-    for (whole_slice) |c| {
-        if (c < '0' or c > '9') return error.InvalidMemoryBudgetGb;
-        whole = whole * 10 + (c - '0');
-        if (whole > 512) return error.InvalidMemoryBudgetGb;
-    }
-    var frac: u64 = 0;
-    if (dot) |d| {
-        const fc = raw[d + 1];
-        if (fc < '0' or fc > '9') return error.InvalidMemoryBudgetGb;
-        frac = fc - '0';
-    }
-    const tenths = whole * 10 + frac;
-    if (tenths == 0 or tenths > bills_refusal.memory_budget_max_tenths) return error.InvalidMemoryBudgetGb;
-    return @intCast(tenths);
-}
-
-/// Exact bytes for a budget expressed in tenths of GiB: `floor(tenths * GiB / 10)`.
-pub fn memoryBudgetTenthsToBytes(tenths: u32) u64 {
-    if (tenths == 0) return 0;
-    return (@as(u64, tenths) * (1 << 30)) / 10;
-}
-
-pub fn parseMemoryBudgetGb(raw: []const u8) error{InvalidMemoryBudgetGb}!u64 {
-    return memoryBudgetTenthsToBytes(try parseMemoryBudgetGbTenths(raw));
-}
-
-/// Exact smallest tenths of GiB `t` such that `memoryBudgetTenthsToBytes(t) >= bytes`.
-pub fn bytesToMemoryBudgetTenthsCeil(bytes: u64) u32 {
-    if (bytes == 0) return 0;
-    const num: u128 = @as(u128, bytes) * 10;
-    const t = std.math.divCeil(u128, num, 1 << 30) catch unreachable;
-    return @intCast(@min(t, std.math.maxInt(u32)));
-}
-
-/// Exact largest tenths of GiB `t` such that `memoryBudgetTenthsToBytes(t) <= bytes`.
-pub fn bytesToMemoryBudgetTenthsFloor(bytes: u64) u32 {
-    const num: u128 = (@as(u128, bytes) + 1) * 10 - 1;
-    const t = num / (1 << 30);
-    return @intCast(@min(t, std.math.maxInt(u32)));
-}
-
-pub const budget_flags_conflict_msg = "cannot pass both --memory-budget-gb and --ssd-budget-gb; use --memory-budget-gb <n[.d]> (--ssd-budget-gb is deprecated)";
-pub const budget_settings_conflict_msg = "cannot set both memory_budget_gb and ssd_budget_gb in model-settings.json; remove ssd_budget_gb and use memory_budget_gb (--memory-budget-gb)";
-pub const ssd_budget_flag_deprecated_msg = "warning: --ssd-budget-gb is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to --memory-budget-gb <n[.d]> for total RAM budgeting";
-pub const ssd_budget_setting_deprecated_msg = "warning: model-settings.json \"ssd_budget_gb\" is deprecated and will be removed in Sushi 2.0 (it budgets weights only); switch to \"memory_budget_gb\" (--memory-budget-gb) for total RAM budgeting";
-
-pub fn checkBudgetFlagConflict(memory_budget_bytes: u64, ssd_budget_bytes: u64) error{ConflictingBudgetFlags}!void {
-    if (memory_budget_bytes > 0 and ssd_budget_bytes > 0) return error.ConflictingBudgetFlags;
-}
-
-pub fn ssdBudgetAdmits(budget_bytes: u64, kv_bytes: u64, limit: u64) bool {
-    return budget_bytes +| kv_bytes <= limit;
-}
-
-/// PURE: the `iogpu.wired_limit_mb` value that would admit this plan — quoted by the refusal.
-pub fn wiredLimitMbForBudget(budget_bytes: u64, kv_bytes: u64) u64 {
-    const MB: u64 = 1024 * 1024;
-    return (budget_bytes +| kv_bytes +| (MB - 1)) / MB;
-}
-
 /// What a request at the model's default context bills beside the ssd budget with its prefill borrowed from the decoder
 /// pools (`dsv41-memory`): the state, the restore points in flight and a decode block's working set.
 pub fn defaultRequestBill(config: *const model_mod.ModelConfig) u64 {
@@ -396,11 +316,6 @@ pub fn defaultRequestBill(config: *const model_mod.ModelConfig) u64 {
     probe.expert_streaming = false;
     probe.expert_borrow_bytes = std.math.maxInt(u64) / 2;
     return prefillNeededAtChunk(&probe, config.defaultContext(), 0, 16, PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1], .{});
-}
-
-pub fn expertStreamingLoadFits(ceiling: u64, active_mem: u64, resident_bytes: u64, cache_bytes: u64, bounce_bytes: u64, fill_peak_bytes: u64, serving_bytes: u64) bool {
-    const needed = active_mem +| resident_bytes +| cache_bytes +| bounce_bytes +| fill_peak_bytes +| serving_bytes;
-    return needed <= ceiling;
 }
 
 /// Explicit or session-pinned context for a resident-budgeted load:
@@ -445,13 +360,6 @@ pub fn expertStreamingServingBytes(config: *const model_mod.ModelConfig) u64 {
     return prefillNeededAtChunk(config, @max(seq, chunk), 2048, defaultKvBits(config), chunk, .{}) -| config.expert_fill_peak_bytes -| config.expertPoolBytes();
 }
 
-/// What a streamed load must leave under its ceiling beside what it holds: a request's working set at the planned
-/// context, the served warm's narrowest chunk (which lends no decoder pool), and an image encode.
-fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
-    const warm = if (ledgerArch(config)) 0 else warmFloorChunkBytes(config);
-    return @max(@max(expertStreamingServingBytes(config), warm), config.expert_vision_encode_bytes);
-}
-
 /// What a load on the ledger commits beside its weights and slots that is known before it loads: the bill's margin,
 /// its fixed held-restore-points host line (`heldPointsBill`), and the lower bound of its arena, the forward of the
 /// narrowest chunk it may fix (`warmFloorChunkBytes`, respecting `--prefill-chunk-min` since an arena only grows with
@@ -459,89 +367,6 @@ fn expertStreamingBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
 /// the same budget (`static_bill.budgetWithin`), refuses a load whose measured bill is past it. 0 for a load off the ledger.
 pub fn ledgerBesideLoadBytes(config: *const model_mod.ModelConfig) u64 {
     return if (ledgerArch(config)) BILL_MARGIN_BYTES +| heldPointsBill(config) +| warmFloorChunkBytes(config) else 0;
-}
-
-/// What a streamed load holds beside its ssd budget: the planned KV and, under `--vision`, its largest image encode.
-pub fn expertStreamingBesideBudgetBytes(config: *const model_mod.ModelConfig) u64 {
-    return expertStreamingPlannedKvBytes(config) +| config.expert_vision_encode_bytes;
-}
-
-pub const ExpertCacheRefusal = struct {
-    err: error{ SsdBudgetExceedsWiredLimit, ExpertCacheDoesNotFit },
-    refusal: bills_refusal.LoadMemoryRefusal,
-    /// What it was read against, which the budget it names is priced on.
-    readings: bills_machine.FitReadings,
-};
-
-/// PURE: the refusal of a streamed load whose ssd budget and planned KV pass the GPU limit as a whole, or whose expert
-/// cache, workspace and serving state do not fit the ceiling beside what is loaded; null when it fits.
-pub fn expertCacheRefusal(config: *const model_mod.ModelConfig, resident_bytes: u64, r: bills_machine.FitReadings) ?ExpertCacheRefusal {
-    if (!config.expert_streaming) return null;
-    const c = r.ceiling;
-    const declared = c.floor() != null;
-    const budget = config.expert_ssd_budget_bytes;
-    if (budget > 0) {
-        const beside = expertStreamingBesideBudgetBytes(config);
-        // The ceiling the preflight and admission read: a declared limit's floor, else Metal's working set.
-        const limit = c.planning();
-        if (!ssdBudgetAdmits(budget, beside, limit)) return .{
-            .err = error.SsdBudgetExceedsWiredLimit,
-            .refusal = .{
-                .needed = budget +| beside,
-                .avail = .{ .bytes = limit, .free = null, .gpu = if (declared) null else limit, .declared = if (declared) limit else null },
-                .wired_limit_mb = (c.declared orelse 0) >> 20,
-                // The budget is admitted against the limit as a whole, less what stays unplanned under it.
-                .wired_beside = c.unplanned,
-                .total_ram = c.total_ram,
-                .check = .budget,
-            },
-            .readings = r,
-        };
-    }
-    const ceiling = c.runtime(r.active +| r.cache, r.free);
-    if (expertStreamingConfigFits(config, ceiling, r.active, resident_bytes)) return null;
-    const room = ceiling -| r.active;
-    const avail: bills_machine.SushiAvailable = if (declared)
-        .{ .bytes = room, .free = null, .declared = room }
-    else
-        .{ .bytes = room, .free = r.cache +| r.free, .gpu = c.working_set -| r.active };
-    return .{ .err = error.ExpertCacheDoesNotFit, .refusal = .{
-        .needed = expertStreamingFitNeed(config, 0, resident_bytes),
-        .avail = avail,
-        .wired_limit_mb = (c.declared orelse 0) >> 20,
-        .wired_beside = r.active +| c.unplanned,
-        .total_ram = c.total_ram,
-        .check = .fit,
-    }, .readings = r };
-}
-
-/// The live check a streamed load runs once its plan is applied (`model_load`'s fit resolver).
-pub fn expertCacheFitForLoad(config: *const model_mod.ModelConfig, resident_bytes: u64) ?ExpertCacheRefusal {
-    return expertCacheRefusal(config, resident_bytes, bills_machine.FitReadings.nowFor(ledgerArch(config)));
-}
-
-/// What the streamed load's fit check holds under its ceiling: `active` and the load's resident, cache, workspace,
-/// bounce and the request or warm beside it.
-pub fn expertStreamingFitNeed(config: *const model_mod.ModelConfig, active_mem: u64, resident_bytes: u64) u64 {
-    return active_mem +| resident_bytes +| config.expert_cache_bytes +| config.expert_bounce_bytes +|
-        model_load.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes) +| expertStreamingBesideLoadBytes(config);
-}
-
-pub fn expertStreamingConfigFits(config: *const model_mod.ModelConfig, ceiling: u64, active_mem: u64, resident_bytes: u64) bool {
-    return expertStreamingLoadFits(
-        ceiling,
-        active_mem,
-        resident_bytes,
-        config.expert_cache_bytes,
-        config.expert_bounce_bytes,
-        model_load.loadStagingBytes(config, config.expert_fill_peak_bytes, config.expert_workspace_bytes),
-        expertStreamingBesideLoadBytes(config),
-    );
-}
-
-pub fn rowSsdBudgetGb(effective_bytes: u64, setting_gb: u32) u32 {
-    if (effective_bytes > 0) return @intCast(effective_bytes >> 30);
-    return setting_gb;
 }
 
 /// PURE budget math (no MLX/Metal calls — unit-testable): the largest context
@@ -1418,7 +1243,7 @@ pub fn chunkHoldingContext(config: *const model_mod.ModelConfig, b: ChunkBounds,
 }
 
 /// `budget`: the room a request has beside the weights once they are resident (`model_load.preflightServing`).
-pub fn loadServingBill(config: *const model_mod.ModelConfig, budget: u64) ?model_load.LoadServingBill {
+pub fn loadServingBill(config: *const model_mod.ModelConfig, budget: u64) ?@import("scheduler/services.zig").LoadServingBill {
     if (!model_mod.usesSushiQuantMemoryBill(config)) return null;
     const context = manualContext(config);
     if (context == 0) return null;
@@ -3856,6 +3681,7 @@ test "every enabled arch's bill is part of the build" {
 }
 
 test "a load that fixed a chunk narrower than the SSD tier's hold grid walks and checkpoints at the grid, as an adaptive one does" {
+    const model_load = @import("model_load.zig");
     for ([_]u32{ 512, 2048, 4096, 8192 }) |chunk| {
         var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .static_prefill_chunk = chunk };
         // No point is taken off the grid the tier holds its points on, and a chunk splits only on that grid.
@@ -3950,10 +3776,10 @@ test "Sushi quant memory rejects an oversized context with an exact maximum at K
     try std.testing.expectEqual(@as(u32, 8192), loadServingBill(&cfg, budget).?.requested_context);
     try std.testing.expectEqual(@as(u64, 8), loadServingBill(&cfg, budget).?.kv_bits);
     cfg.expert_layout = .mxfp4_individual;
-    try std.testing.expectEqual(@as(?model_load.LoadServingBill, null), loadServingBill(&cfg, budget));
+    try std.testing.expectEqual(@as(?@import("scheduler/services.zig").LoadServingBill, null), loadServingBill(&cfg, budget));
     cfg.expert_layout = .exl3_k4;
     cfg.expert_streaming = true;
-    try std.testing.expectEqual(@as(?model_load.LoadServingBill, null), loadServingBill(&cfg, budget));
+    try std.testing.expectEqual(@as(?@import("scheduler/services.zig").LoadServingBill, null), loadServingBill(&cfg, budget));
 }
 
 test "admission's headroom is the ceiling less MLX's bytes, and never wraps" {
@@ -4044,15 +3870,6 @@ test "clampedPrefixCacheMem: the budget never exceeds what the weights leave und
     try t.expectEqual(@as(u64, 1), clampedPrefixCacheMem(40 * GB, 64 * GB, 70 * GB, 6 * GB, 4 * GB));
 }
 
-test "bf16 expert cache admission bills cache workspace bounce and resident trunk" {
-    const gb: u64 = 1_000_000_000;
-    const fill_peak: u64 = 2 * 5_033_164_800 + 127 * 9_830_400 + 536_870_912;
-    const serving: u64 = 9 * gb;
-    const needed = 10 * gb + 16 * gb + 60 * gb + 536_870_912 + fill_peak + serving;
-    try std.testing.expect(expertStreamingLoadFits(needed, 10 * gb, 16 * gb, 60 * gb, 536_870_912, fill_peak, serving));
-    try std.testing.expect(!expertStreamingLoadFits(needed - 1, 10 * gb, 16 * gb, 60 * gb, 536_870_912, fill_peak, serving));
-}
-
 test "a default context is served when the margined bill admits it, else the margined memory ceiling" {
     const t = std.testing;
     const dflt: u32 = 1_000_000;
@@ -4079,13 +3896,6 @@ test "a default context is served when the margined bill admits it, else the mar
     try t.expectEqual(@as(u32, 300_000), resolvedContextForLoad(0, 300_000, 4_000_000 * MiB, 0, 0, 0, 890, 1_048_576, dflt));
 }
 
-test "a loaded streamed row reports its effective budget, an unloaded one the setting" {
-    try std.testing.expectEqual(@as(u32, 60), rowSsdBudgetGb(60 << 30, 0));
-    try std.testing.expectEqual(@as(u32, 48), rowSsdBudgetGb(0, 48));
-    try std.testing.expectEqual(@as(u32, 60), rowSsdBudgetGb(60 << 30, 48));
-    try std.testing.expectEqual(@as(u32, 0), rowSsdBudgetGb(0, 0));
-}
-
 test "a load's served warm prefills at most the widest ladder chunk the headroom holds with nothing borrowed, stepping down as it shrinks" {
     const t = std.testing;
     var cfg = fixtures.qwen4ExpLive364kConfig();
@@ -4103,22 +3913,6 @@ test "a load's served warm prefills at most the widest ladder chunk the headroom
     try t.expectEqual(@as(u32, 4096), widestChunkAdmitted(&cfg, kv_bits, 8192, unborrowed(&cfg, 4096)));
     try t.expectEqual(@as(u32, 2048), widestChunkAdmitted(&cfg, kv_bits, 2048, std.math.maxInt(u64)));
     try t.expectEqual(@as(u32, 0), widestChunkAdmitted(&cfg, kv_bits, 8192, unborrowed(&cfg, 512) - 1));
-}
-
-test "ssd budget parses GiB and admits against the wired limit" {
-    const t = std.testing;
-    const GiB: u64 = 1 << 30;
-    try t.expectEqual(100 * GiB, try parseSsdBudgetGb("100"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("0"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("513"));
-    try t.expectError(error.InvalidSsdBudgetGb, parseSsdBudgetGb("100.5"));
-    // The sysctl is the limit when it is set; otherwise Metal's recommended working set.
-    try t.expectEqual(120 * GiB, (bills_machine.Ceiling{ .declared = 120 * GiB, .working_set = 96 * GiB }).planning());
-    try t.expectEqual(96 * GiB, (bills_machine.Ceiling{ .working_set = 96 * GiB }).planning());
-    try t.expect(ssdBudgetAdmits(80 * GiB, 8 * GiB, 96 * GiB));
-    try t.expect(!ssdBudgetAdmits(100 * GiB, 8 * GiB, 96 * GiB));
-    try t.expectEqual(@as(u64, 110_592), wiredLimitMbForBudget(100 * GiB, 8 * GiB));
-    try t.expectEqual(@as(u64, 1), wiredLimitMbForBudget(1, 0));
 }
 
 test "planHotCache: the budget is MONOTONE in the ask" {
@@ -7127,6 +6921,7 @@ test "bill pin: requestContextRefusal" {
 }
 
 test "bill pin: the machine-limit arithmetic" {
+    const streaming_budget = @import("streaming_budget.zig");
     var got = fixtures.PinGot{};
     const mb: u64 = 1 << 20;
     got.add(bills_machine.physicalMemoryCeiling(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 20 * fixtures.pin_gib));
@@ -7136,9 +6931,9 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_machine.wiredLimitFloor(null, 128 * fixtures.pin_gib, fixtures.pin_gib));
     got.add((bills_machine.Ceiling{ .working_set = 100 * fixtures.pin_gib }).planning());
     got.add((bills_machine.Ceiling{ .declared = 110 * fixtures.pin_gib, .working_set = 100 * fixtures.pin_gib }).planning());
-    got.add(ssdBudgetAdmits(80 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
-    got.add(ssdBudgetAdmits(95 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
-    got.add(wiredLimitMbForBudget(80 * fixtures.pin_gib, 10 * fixtures.pin_gib));
+    got.add(streaming_budget.ssdBudgetAdmits(80 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(streaming_budget.ssdBudgetAdmits(95 * fixtures.pin_gib, 10 * fixtures.pin_gib, 100 * fixtures.pin_gib));
+    got.add(streaming_budget.wiredLimitMbForBudget(80 * fixtures.pin_gib, 10 * fixtures.pin_gib));
     got.add(bills_machine.wiredUnplannedBytes(fixtures.pin_gib, 0));
     got.add(bills_machine.wiredUnplannedBytes(fixtures.pin_gib, 900 * mb));
     got.add(bills_machine.gpuFloorFrom(28_960 * mb, 28_280 * mb, 60 * mb));
@@ -7152,8 +6947,8 @@ test "bill pin: the machine-limit arithmetic" {
     got.add(bills_machine.mlxCacheLimitBytes(128 * fixtures.pin_gib));
     got.add(bills_machine.mlxCacheLimitBytes(16 * fixtures.pin_gib));
     got.add(bills_machine.wireLimitMbFor(100 * fixtures.pin_gib));
-    got.add(rowSsdBudgetGb(96 * fixtures.pin_gib, 80));
-    got.add(rowSsdBudgetGb(0, 80));
+    got.add(streaming_budget.rowSsdBudgetGb(96 * fixtures.pin_gib, 80));
+    got.add(streaming_budget.rowSsdBudgetGb(0, 80));
     got.add(effectiveSsmCheckpointStride(256, 32, false, 4 * fixtures.pin_gib));
     got.add(effectiveSsmCheckpointStride(256, 0, true, 4 * fixtures.pin_gib));
     try fixtures.pinEq("machineLimits", &.{
@@ -7165,6 +6960,7 @@ test "bill pin: the machine-limit arithmetic" {
 }
 
 test "bill pin: the streamed-load fit" {
+    const streaming_budget = @import("streaming_budget.zig");
     try fixtures.pinConfigs("expertStreaming", &.{
         65536,      1006731264, 4679639040, 3154214912, 1,          0,          65536,      978283392,
         5371112800, 3125767040, 1,          0,          65536,      585941504,  5012268760, 2733425152,
@@ -7180,18 +6976,11 @@ test "bill pin: the streamed-load fit" {
             g.add(expertStreamingPlannedSeq(&s));
             g.add(expertStreamingPlannedKvBytes(&s));
             g.add(expertStreamingServingBytes(&s));
-            g.add(expertStreamingBesideBudgetBytes(&s));
-            g.add(expertStreamingConfigFits(&s, 100 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
-            g.add(expertStreamingConfigFits(&s, 20 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+            g.add(streaming_budget.expertStreamingBesideBudgetBytes(&s));
+            g.add(streaming_budget.expertStreamingConfigFits(&s, 100 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
+            g.add(streaming_budget.expertStreamingConfigFits(&s, 20 * fixtures.pin_gib, 5 * fixtures.pin_gib, 20 * fixtures.pin_gib));
         }
     }.run);
-}
-
-test "bill pin: expertStreamingLoadFits" {
-    var got = fixtures.PinGot{};
-    got.add(expertStreamingLoadFits(100 * fixtures.pin_gib, 10 * fixtures.pin_gib, 16 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 9 * fixtures.pin_gib));
-    got.add(expertStreamingLoadFits(80 * fixtures.pin_gib, 10 * fixtures.pin_gib, 16 * fixtures.pin_gib, 60 * fixtures.pin_gib, fixtures.pin_gib, fixtures.pin_gib, 9 * fixtures.pin_gib));
-    try fixtures.pinEq("expertStreamingLoadFits", &.{ 1, 0 }, got.slice());
 }
 
 test "bill pin: the SSD ask and tier" {
@@ -7375,22 +7164,6 @@ pub fn rerankCoarseBill(split: model_mod.ResidentSplit, config: *const model_mod
     const hidden: u64 = config.hidden_size;
     const pool_class = @import("tensor/pool_class.zig");
     return pool_class.poolBytes(rows * hidden * coarse_bits / 8) + 2 * pool_class.poolBytes(rows * (hidden / 64) * 2);
-}
-
-/// PURE: the largest whole-GiB ssd budget below `budget` whose streamed load fits `avail`, priced by the load's own
-/// planner (`planner.needAt(budget_bytes)`, null where it refuses the budget); 0 when none does. Past the planner's
-/// smallest budget the need only grows with the budget, so the search halves.
-pub fn streamedBudgetThatFits(budget: u64, avail: u64, planner: anytype) u64 {
-    const active = if (comptime @hasDecl(@TypeOf(planner), "prepared")) planner.prepared() else planner;
-    var lo: u64 = 0;
-    var hi: u64 = budget >> 30;
-    while (hi - lo > 1) {
-        const mid = lo + (hi - lo) / 2;
-        const need = active.needAt(mid << 30);
-        if (need == null or need.? <= avail) lo = mid else hi = mid;
-    }
-    if (lo == 0 or active.needAt(lo << 30) == null) return 0;
-    return lo;
 }
 
 /// What a load's warmup allocates above its billed weights: the measured peak over the billed bytes at
@@ -7683,32 +7456,6 @@ test "a long cold prompt admitted at the edge runs its first chunk at a width wh
     };
 }
 
-test "the ssd budget a refused streamed load names is the largest the planner itself fits, never one it refuses" {
-    const gib: u64 = 1 << 30;
-    // The planner's cache is whole slots of 0.385 GB past fixed terms, and it refuses a budget below those and two slots.
-    const Planner = struct {
-        fixed: u64,
-        pub fn needAt(p: @This(), budget: u64) ?u64 {
-            const slot: u64 = 385_000_000;
-            if (budget < p.fixed + 2 * slot) return null;
-            return p.fixed + (budget - p.fixed) / slot * slot + (3 * gib);
-        }
-    };
-    const planner = Planner{ .fixed = 9 * gib };
-    var avail: u64 = 10 * gib;
-    while (avail < 40 * gib) : (avail += 100 << 20) {
-        const fits = streamedBudgetThatFits(18 * gib, avail, planner);
-        if (fits == 0) {
-            var b: u64 = 1;
-            while (b < 18) : (b += 1) if (planner.needAt(b * gib)) |need| try testing.expect(need > avail);
-            continue;
-        }
-        try testing.expect(fits < 18);
-        try testing.expect(planner.needAt(fits * gib).? <= avail);
-        if (fits + 1 < 18) try testing.expect(planner.needAt((fits + 1) * gib).? > avail);
-    }
-}
-
 test "a refused request's message never shows its need equal to what is available" {
     const mb: u64 = 1 << 20;
     for ([_]u32{ 0, 2048 }) |fitting| {
@@ -7717,54 +7464,6 @@ test "a refused request's message never shows its need equal to what is availabl
         errdefer std.debug.print("{s}\n", .{msg});
         try testing.expect(std.mem.indexOf(u8, msg, "needs 4.9 GB and 4.8 GB is available") != null);
     }
-}
-
-test "a streamed load whose ssd budget passes the GPU limit is refused in the load refusal's one text, its GPU limit capped by RAM" {
-    const gib: u64 = 1 << 30;
-    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
-    cfg.expert_ssd_budget_bytes = 150 * gib;
-    var buf: [2048]u8 = undefined;
-    // A 128 GB Mac at macOS's default limit: no raise can hold 150 GB.
-    const small = expertCacheRefusal(&cfg, 0, .{ .ceiling = .{ .working_set = 96 * gib, .total_ram = 128 * gib } }).?;
-    try testing.expectEqual(error.SsdBudgetExceedsWiredLimit, small.err);
-    const text = bills_refusal.loadMemoryRefusalText(&buf, small.refusal);
-    errdefer std.debug.print("{s}\n", .{text});
-    try testing.expect(std.mem.indexOf(u8, text, "It needs 150.0 GB for SSD streaming and the context it plans, and the GPU memory limit (macOS's default) is 96.0 GB: about 54.0 GB short.\n") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "This Mac cannot give the GPU enough memory for it") != null);
-    try testing.expect(std.mem.indexOf(u8, text, "sudo sysctl") == null);
-    // The preflight's skip does not skip this check, so it is not offered.
-    try testing.expect(std.mem.indexOf(u8, text, "--skip-mem-preflight") == null);
-    // A 256 GB Mac can raise its limit to hold it.
-    // Its declared limit's floor is the limit less what stays unplanned under it, which the raise holds too.
-    const big = expertCacheRefusal(&cfg, 0, .{ .ceiling = .{ .working_set = 192 * gib, .declared = 141 * gib, .total_ram = 256 * gib, .margin = gib, .unplanned = gib } }).?;
-    const raised = bills_refusal.loadMemoryRefusalText(&buf, big.refusal);
-    try testing.expect(std.mem.indexOf(u8, raised, "the GPU memory limit (iogpu.wired_limit_mb = 144384 MB) leaves 140.0 GB once 1.0 GB stays unplanned under it: about 10.0 GB short.") != null);
-    try testing.expect(std.mem.indexOf(u8, raised, "sudo sysctl iogpu.wired_limit_mb=154700 ") != null);
-}
-
-test "a streamed load whose expert cache does not fit its ceiling is refused with the figures, the bound and its actions" {
-    const gib: u64 = 1 << 30;
-    var cfg = model_mod.ModelConfig{ .model_type = "deepseek_v41", .expert_streaming = true };
-    cfg.expert_cache_bytes = gib;
-    var buf: [2048]u8 = undefined;
-    // 2 GiB loaded under a 3 GiB working set leaves 1 GiB; the load needs its 1 GiB cache and 0.5 GiB resident beside the rest.
-    const readings = bills_machine.FitReadings{ .ceiling = .{ .working_set = 3 * gib, .total_ram = 64 * gib, .margin = gib, .unplanned = gib }, .active = 2 * gib, .free = 10 * gib };
-    const r = expertCacheRefusal(&cfg, gib / 2, readings).?;
-    try testing.expectEqual(error.ExpertCacheDoesNotFit, r.err);
-    try testing.expectEqual(expertStreamingFitNeed(&cfg, 0, gib / 2), r.refusal.needed);
-    const text = bills_refusal.loadMemoryRefusalText(&buf, r.refusal);
-    errdefer std.debug.print("{s}\n", .{text});
-    try testing.expect(std.mem.indexOf(u8, text, "and the GPU memory limit (macOS's default) leaves 1.0 GB beside what is already loaded: about ") != null);
-    try testing.expect(std.mem.indexOf(u8, text, " 10.0 GB of RAM is free.\n") != null);
-    var cmd: [192]u8 = undefined;
-    try testing.expect(std.mem.indexOf(u8, text, bills_machine.wireLimitsCommand(&cmd, bills_machine.wiredLimitMbThatFits(r.refusal.needed, 3 * gib, 64 * gib).?)) != null);
-    try testing.expect(std.mem.indexOf(u8, text, "--skip-mem-preflight") == null);
-    // Under a declared limit the ceiling is its floor, and the refusal names that limit.
-    var floored = readings;
-    floored.ceiling.declared = 2048 << 20;
-    const f = expertCacheRefusal(&cfg, gib / 2, floored).?;
-    try testing.expect(std.mem.indexOf(u8, bills_refusal.loadMemoryRefusalText(&buf, f.refusal), "the GPU memory limit (iogpu.wired_limit_mb = 2048 MB) leaves 0.0 GB beside what is already loaded") != null);
-    try testing.expect(expertCacheRefusal(&cfg, gib / 2, .{ .ceiling = .{ .working_set = 64 * gib }, .free = 64 * gib }) == null);
 }
 
 test "a request a non-Sushi bill refuses shows its need above what is available and names the max_tokens that fits" {
@@ -7787,25 +7486,6 @@ test "a context refusal whose prompt alone does not fit names no zero maximum, a
     try testing.expect(std.mem.indexOf(u8, text, "Maximum context: 0") == null);
     try testing.expect(std.mem.indexOf(u8, text, "the request needs 277 MB and 274 MB is available, and the prompt alone does not fit.") != null);
     try testing.expect(std.mem.indexOf(u8, text, "\n- Quit other apps or unload another model on the Models page, then retry.") != null);
-}
-
-test "the ssd budget is admitted against the ceiling the preflight and admission read: a declared limit's floor" {
-    const gib: u64 = 1 << 30;
-    const mib: u64 = 1 << 20;
-    var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .expert_streaming = true };
-    // M1's 32 GB Mac: iogpu.wired_limit_mb 28000, its floor 26976 MB under the 1 GiB margin, the ceiling it logs.
-    const m1 = bills_machine.FitReadings{ .ceiling = .{ .declared = 28000 * mib, .working_set = 21 * gib, .total_ram = 32 * gib, .margin = gib, .unplanned = gib } };
-    cfg.expert_ssd_budget_bytes = 27 * gib;
-    const r = expertCacheRefusal(&cfg, 0, m1) orelse return error.TestExpectedRefusal;
-    try testing.expectEqual(error.SsdBudgetExceedsWiredLimit, r.err);
-    try testing.expectEqual(@as(?u64, 26976 * mib), r.refusal.avail.bytes);
-    // M1's --ssd-budget-gb 30: no GPU limit this Mac can wire holds it, so none is offered.
-    cfg.expert_ssd_budget_bytes = 30 * gib;
-    var buf: [2048]u8 = undefined;
-    const text = bills_refusal.loadMemoryRefusalText(&buf, expertCacheRefusal(&cfg, 0, m1).?.refusal);
-    errdefer std.debug.print("{s}\n", .{text});
-    try testing.expect(std.mem.indexOf(u8, text, "sudo sysctl") == null);
-    try testing.expect(std.mem.indexOf(u8, text, "This Mac cannot give the GPU enough memory for it") != null);
 }
 
 test "a request refusal offers a smaller pack only when the load found one, and one built without that fact offers none" {
@@ -8012,6 +7692,7 @@ test "max_kv_tokens is a token pool, never a bill: the same request holds the sa
 }
 
 test "a reload that lowers max_kv_tokens holds the frozen auto context under the cap" {
+    const model_load = @import("model_load.zig");
     var cfg = model_mod.ModelConfig{ .model_type = "qwen4_exp", .max_position_embeddings = 262_144 };
     cfg.pinned_context = 200_000;
     model_load.applyModelSettings(&cfg, .{ .max_kv_tokens = 4096 });
@@ -8220,125 +7901,6 @@ test "bill hot-path dedup, regrow early-out, and shared hold/terms match the nai
             }
         }
     }
-}
-
-test "parseMemoryBudgetGbTenths: strict 1-decimal-digit parser and exact GiB bytes" {
-    const t = std.testing;
-    const GiB: u64 = 1 << 30;
-    try t.expectEqual(@as(u32, 460), try parseMemoryBudgetGbTenths("46"));
-    try t.expectEqual(@as(u32, 455), try parseMemoryBudgetGbTenths("45.5"));
-    try t.expectEqual(@as(u32, 460), try parseMemoryBudgetGbTenths("46.0"));
-    try t.expectEqual(@as(u32, 5), try parseMemoryBudgetGbTenths("0.5"));
-    try t.expectEqual(@as(u32, 1), try parseMemoryBudgetGbTenths("0.1"));
-    try t.expectEqual(@as(u32, 5120), try parseMemoryBudgetGbTenths("512"));
-    try t.expectEqual(@as(u32, 5120), try parseMemoryBudgetGbTenths("512.0"));
-
-    try t.expectEqual(@as(u64, 46) * GiB, try parseMemoryBudgetGb("46"));
-    try t.expectEqual((@as(u64, 455) * GiB) / 10, try parseMemoryBudgetGb("45.5"));
-    try t.expectEqual((@as(u64, 5) * GiB) / 10, try parseMemoryBudgetGb("0.5"));
-    try t.expectEqual(@as(u64, 512) * GiB, try parseMemoryBudgetGb("512.0"));
-
-    for ([_][]const u8{
-        "",      "0",     "0.0",   "45.25", "45.00", "45.",  ".5",
-        "-1",    "-0.5",  "+46",   "45_0",  "512.1", "513",  "abc",
-        " 46",   "46 ",   "45.5.0", "1e2",
-    }) |bad| {
-        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGbTenths(bad));
-        try t.expectError(error.InvalidMemoryBudgetGb, parseMemoryBudgetGb(bad));
-    }
-
-    // Exact rounding invariant: passing the rounded-up tenths always yields >= bytes, and tenths-1 yields < bytes.
-    for ([_]u64{
-        1,
-        memoryBudgetTenthsToBytes(1),
-        memoryBudgetTenthsToBytes(1) + 1,
-        memoryBudgetTenthsToBytes(455) - 1,
-        memoryBudgetTenthsToBytes(455),
-        memoryBudgetTenthsToBytes(455) + 1,
-        46 * GiB,
-        46 * GiB + 1,
-        512 * GiB,
-    }) |bytes| {
-        const ceil_t = bytesToMemoryBudgetTenthsCeil(bytes);
-        try t.expect(memoryBudgetTenthsToBytes(ceil_t) >= bytes);
-        if (ceil_t > 1) try t.expect(memoryBudgetTenthsToBytes(ceil_t - 1) < bytes);
-    }
-
-    var buf: [16]u8 = undefined;
-    try t.expectEqualStrings("46", bills_refusal.formatTenthsGb(&buf, 460));
-    try t.expectEqualStrings("45.5", bills_refusal.formatTenthsGb(&buf, 455));
-    try t.expectEqualStrings("0.5", bills_refusal.formatTenthsGb(&buf, 5));
-    try t.expectEqualStrings("46.0", bills_refusal.formatTenthsGbDecimal(&buf, 460));
-    try t.expectEqualStrings("45.5", bills_refusal.formatTenthsGbDecimal(&buf, 455));
-}
-
-test "budget flags: mutual exclusion and Sushi 2.0 deprecation messages" {
-    const t = std.testing;
-    try checkBudgetFlagConflict(0, 0);
-    try checkBudgetFlagConflict(460, 0);
-    try checkBudgetFlagConflict(0, 41 << 30);
-    try t.expectError(error.ConflictingBudgetFlags, checkBudgetFlagConflict(460, 41 << 30));
-    try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--memory-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, budget_flags_conflict_msg, "--ssd-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "--memory-budget-gb") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_flag_deprecated_msg, "Sushi 2.0") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "memory_budget_gb") != null);
-    try t.expect(std.mem.indexOf(u8, ssd_budget_setting_deprecated_msg, "Sushi 2.0") != null);
-}
-
-test "resolveStreamedColdLoadGate: total_memory keeps ev.breakdown.total_need_bytes (including cooler_bytes) and weights_only uses planned config plus ledgerBesideLoadBytes" {
-    if (!fixtures.archBuilt("qwen4")) return error.SkipZigTest;
-    const t = std.testing;
-    const gib: u64 = 1 << 30;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const a = t.allocator;
-
-    var tmp = t.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/model-configs/qwen4_exp.json") });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    var cfg = try model_mod.parseConfig(io, a, root);
-    defer cfg.deinit(a);
-    cfg.expert_quant_codebook = .spec1;
-    @import("cooler_side.zig").forTest(&cfg, true);
-
-    const layers: u64 = cfg.expertLayerCount();
-    const experts: u64 = cfg.keptExperts();
-    const per_expert: u64 = 1_600_000;
-    const assistant_bytes: u64 = 750 * 1024 * 1024;
-    const geom: model_load.StreamingGeometry = .{
-        .layout = .exl3_k4,
-        .raw_split = .{ .trunk = 12 * gib, .mtp = 0, .vision = 0 },
-        .bill = .{
-            .expert_bytes = per_expert,
-            .shape = .{
-                .all_bytes = layers * experts * per_expert,
-                .pool_bytes = cfg.expertPoolBytes(),
-            },
-        },
-    };
-    const pack = model_load.packFromGeometry(&geom, &cfg, assistant_bytes);
-    try t.expect(ledgerArch(&pack.streamed));
-    const total_budget: u64 = 48 * gib;
-    const ev = (try model_load.solveMemoryBudgetForPack(&pack, total_budget, false, 0, false)).fits;
-    try t.expect(ev.breakdown.cooler_bytes >= BILL_MARGIN_BYTES);
-    try t.expectEqual(ledgerBesideLoadBytes(&ev.config), ev.breakdown.cooler_bytes);
-
-    // (a) Under .total_memory: Stage-1 eviction estimate MUST equal ev.breakdown.total_need_bytes (including cooler_bytes).
-    const gate_total = (try model_load.resolveStreamedColdLoadGate(&pack, .total_memory, total_budget, false, false, false)).gate_bytes;
-    try t.expectEqual(ev.breakdown.total_need_bytes, gate_total);
-
-    // (b) Under .weights_only: Stage-1 eviction estimate MUST apply plan to a config copy and include ledgerBesideLoadBytes + assistant_bytes.
-    const w_budget = ev.breakdown.weights_budget_bytes;
-    const plan = try model_load.planFromPack(&pack, w_budget, false);
-    var planned = pack.streamed;
-    model_load.applyStreamingPlan(&planned, plan, w_budget);
-    const resident = plan.split.trunk +| plan.split.mtp +| plan.split.vision;
-    const want_weights = loadRequirementBytes(&planned, resident, false, 0) +| ledgerBesideLoadBytes(&planned);
-    const gate_weights = (try model_load.resolveStreamedColdLoadGate(&pack, .weights_only, w_budget, false, false, false)).gate_bytes;
-    try t.expectEqual(want_weights, gate_weights);
-    try t.expect(gate_weights >= resident +| ledgerBesideLoadBytes(&planned));
 }
 
 test "a load bills weights, then the larger of the measured warmup and the context bill" {

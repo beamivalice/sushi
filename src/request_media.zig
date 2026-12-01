@@ -443,11 +443,7 @@ fn mediaKindRefusal(messages: []const chat_mod.Message, flat: FlatMedia, has_tow
 /// every block's f32 pixels, and three bf16 copies of the soft-token rows.
 pub fn visionEncodeBill(config: *const model_mod.ModelConfig, images: []const chat_mod.ImageData, videos: []const chat_mod.VideoData, rows: usize) struct { bytes: u64, largest_group_patches: u64 } {
     const in = mediaInputs(config, images, videos);
-    const worst = in.worst;
-    const input_bytes = in.input_bytes;
-    if (arch_media.mediaBill(config, worst, input_bytes, rows)) |bytes| return .{ .bytes = bytes, .largest_group_patches = worst };
-    const output_bytes = @as(u64, rows) * @max(config.qv_out_hidden, 1) * 2;
-    return .{ .bytes = arch_media.scratchBytes(config, worst) + input_bytes + 3 * output_bytes, .largest_group_patches = worst };
+    return .{ .bytes = arch_media.encodeBillFor(config, in.worst, in.input_bytes, rows), .largest_group_patches = in.worst };
 }
 
 /// The largest block's patches, and every block's f32 pixels as the host holds them for the encode (decoded, whatever

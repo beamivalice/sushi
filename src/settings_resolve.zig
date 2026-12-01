@@ -4,6 +4,8 @@ const std = @import("std");
 const model_settings = @import("model_settings.zig");
 const model_mod = @import("model.zig");
 const arch_config = @import("arch/config.zig");
+const arch_sched = @import("arch/sched.zig");
+const sched_policy = @import("sched_policy.zig");
 const prefill_plan = @import("prefill_plan.zig");
 
 /// Where a load's value for one key came from. A request's own field outranks all of them.
@@ -135,6 +137,38 @@ pub fn chunkBounds(config: *const model_mod.ModelConfig) BoundsPick {
 /// The widest chunk a no-flag load ran with: the model's max where a bound named it, else the widest rung (8192, the
 /// old global default). A bound-free load keeps every figure it had, and the checkpoint stride it must cover.
 pub const chunk_rung_top: u32 = static_chunk_rungs[0];
+
+/// The rows one batched tick of this model carries: the arch's own bound, else the shared batch width. An exclusive
+/// model has one.
+pub fn maxConcurrentCapFor(config: *const model_mod.ModelConfig) u32 {
+    if (arch_config.exclusiveDecode(config)) return 1;
+    return @intCast(arch_sched.rowCap(config) orelse sched_policy.MAX_BATCH_GROUP);
+}
+
+pub const ConcurrencyPick = struct { value: u32, source: model_mod.ConcurrencySource };
+
+pub fn concurrencyPick(config: *const model_mod.ModelConfig) ConcurrencyPick {
+    if (server_state.max_concurrent_flag) |v| return .{ .value = v, .source = .flag };
+    if (config.overrides.max_concurrent) |v| return .{ .value = v, .source = .model_key };
+    if (server_state.maxConcurrentFile()) |v| return .{ .value = v, .source = .server_key };
+    return .{ .value = 1, .source = .default };
+}
+
+/// Resolves `max_concurrent` onto the config: `--max-concurrent`, else the model's key, else the saved
+/// `server.max_concurrent`, else 1. A value is held to the model's own batched width. An arch whose decode state can
+/// never batch (`exclusiveDecode`) is fixed at 1; a model that owns its state only at runtime (DeepSeek when it does not
+/// serve rows, a streamed GLM) is left to the admission gate's runtime `ownsModuleDecodeState` answer. Silent: it runs
+/// again once the streaming plan sets residency (`streaming_budget.applyStreamingPlan`), which a resident load's rows read, and
+/// `model_load.logConcurrency` names a held value once the load has its own.
+pub fn resolveConcurrency(config: *model_mod.ModelConfig) void {
+    const pick = concurrencyPick(config);
+    config.max_kv_tokens = config.overrides.max_kv_tokens orelse 0;
+    // A context frozen by an earlier load never outlives a lower cap.
+    const cap = config.contextCap();
+    if (cap > 0 and config.pinned_context > cap) config.pinned_context = cap;
+    config.max_concurrent_source = pick.source;
+    config.max_concurrent = if (arch_config.exclusiveDecode(config)) 1 else @min(pick.value, maxConcurrentCapFor(config));
+}
 
 const testing = std.testing;
 const model_load = @import("model_load.zig");

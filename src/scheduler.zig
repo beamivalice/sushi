@@ -87,6 +87,7 @@ const vision_queue = @import("vision_queue.zig");
 const model_load = @import("model_load.zig");
 const bills = @import("bills.zig");
 const bills_refusal = @import("bills_refusal.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const sched = @import("arch/sched.zig");
 const arch_prefix = @import("arch/prefix.zig");
 
@@ -1291,7 +1292,7 @@ const SlotTestCtx = struct {
 /// drafter). Re-exported from `control_plane`.
 pub const load_refusal_cap = control_plane.load_refusal_cap;
 pub const BudgetRevise = control_plane.BudgetRevise;
-pub const LoadRequest = control_plane.LoadRequestFor(model_load.FitResolver);
+pub const LoadRequest = control_plane.LoadRequestFor(streaming_budget.FitResolver);
 pub const UnloadRequest = control_plane.UnloadRequest;
 pub const LoadReport = control_plane.LoadReport;
 pub const AdminCmd = control_plane.AdminCmdFor(LoadRequest, prefix_cache_admin.ClearRequest);
@@ -1331,7 +1332,7 @@ pub const Scheduler = struct {
     prefix_cache_disk_resolver: ?model_load.DiskResolver,
     memory_budget_tenths: u32 = 0,
     ssd_budget_bytes: u64,
-    expert_cache_fit_resolver: ?model_load.FitResolver,
+    expert_cache_fit_resolver: ?streaming_budget.FitResolver,
     ssm_checkpoint_stride: u32,
     ssm_checkpoint_max: u32,
     /// Launch-flag MTP settings, retained (same rationale as the prefix-cache
@@ -2193,8 +2194,8 @@ pub const Scheduler = struct {
         var n_victims: usize = 0;
 
         if (self.memory_budget_tenths == 0 and self.ssd_budget_bytes == 0 and owned.config.overrides.budget_settings_conflict) {
-            log.err("{s}\n", .{bills.budget_settings_conflict_msg});
-            rep.record(bills.budget_settings_conflict_msg);
+            log.err("{s}\n", .{streaming_budget.budget_settings_conflict_msg});
+            rep.record(streaming_budget.budget_settings_conflict_msg);
             return error.ConflictingBudgetSettings;
         }
         // Single-pass CheckpointCatalog opened ONCE across both the cold-load gate and the
@@ -2202,7 +2203,7 @@ pub const Scheduler = struct {
         var gate_catalog = model_load.openLoadCatalog(self.io, self.allocator, entry.path, owned.config);
         defer if (gate_catalog) |*c| c.deinit();
 
-        const settings_choice = model_load.resolveBudget(
+        const settings_choice = streaming_budget.resolveBudget(
             self.memory_budget_tenths,
             self.ssd_budget_bytes,
             owned.config.overrides.memory_budget_tenths,
@@ -2218,7 +2219,7 @@ pub const Scheduler = struct {
                 owned.config.expertStreamingRequired(),
                 settings_budget,
             )) blk: {
-                if (settings_budget == 0 and model_load.ramDefaultTierFor(owned.config) == null) return error.ExpertStreamingRequired;
+                if (settings_budget == 0 and streaming_budget.ramDefaultTierFor(owned.config) == null) return error.ExpertStreamingRequired;
                 const mtp = model_load.mtpChoiceFor(self.mtp, owned.config);
                 const head_supported = if (gate_catalog) |*c|
                     model_load.streamedHeadSupportedFromCatalog(self.io, self.allocator, c, owned.config)
@@ -2237,12 +2238,12 @@ pub const Scheduler = struct {
                 else
                     try model_load.computeStreamingGeometryForDir(self.io, self.allocator, entry.path, owned.config);
                 const load_vision = model_load.coldLoadVision(owned.config, true);
-                const pack = model_load.packFromGeometry(&geom, owned.config, assistant_bytes);
-                const gate_budget: model_load.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
+                const pack = streaming_budget.packFromGeometry(&geom, owned.config, assistant_bytes);
+                const gate_budget: streaming_budget.SsdBudgetChoice = if (settings_choice.mode == .total_memory or settings_budget > 0)
                     settings_choice
                 else
-                    .{ .bytes = model_load.ramDefaultFromGeometry(self.io, owned.config, &geom, model_load.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
-                const gate_solved = model_load.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
+                    .{ .bytes = model_load.ramDefaultFromGeometry(self.io, owned.config, &geom, streaming_budget.ramDefaultTierFor(owned.config).?, load_vision, assistant_bytes, null).bytes, .origin = .ram_default, .setting_ignored = false };
+                const gate_solved = streaming_budget.resolveStreamedColdLoadGate(&pack, gate_budget.mode, gate_budget.bytes, load_vision, mtp.on, true) catch |e| {
                     if (e == error.SsdBudgetBelowResident) {
                         var text_buf: [512]u8 = undefined;
                         const text = model_load.ssdBudgetBelowRefusalFromGeometry(&text_buf, owned.config, &geom, entry.path, gate_budget, load_vision, assistant_bytes);
@@ -2256,7 +2257,7 @@ pub const Scheduler = struct {
                         const src: bills_refusal.BudgetSource = if (settings_choice.origin == .flag) .flag else .setting;
                         var text_buf: [640]u8 = undefined;
                         if (ts.below_vision) {
-                            const text = model_load.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
+                            const text = streaming_budget.memoryBudgetVisionRefusal(&text_buf, settings_choice.tenths, pack.split.vision, ts.min_tenths, src);
                             log.err("{s}\n", .{text});
                             rep.record(text);
                             return error.SsdBudgetBelowVision;
@@ -7911,7 +7912,7 @@ test "ensureLoaded: a streamed pack with no ssd budget is gated at its RAM-tier 
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     var cfg = try model_mod.parseConfig(io, testing.allocator, dir);
     defer cfg.deinit(testing.allocator);
-    if (model_load.ramDefaultTierFor(&cfg) == null) return error.SkipZigTest;
+    if (streaming_budget.ramDefaultTierFor(&cfg) == null) return error.SkipZigTest;
 
     var reg = try ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
     defer reg.deinit();

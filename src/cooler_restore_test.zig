@@ -6,6 +6,7 @@ const testing = std.testing;
 const mlx = @import("mlx.zig");
 const arch_handle = @import("arch/handle.zig");
 const model_load = @import("model_load.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const arch_sched = @import("arch/sched.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 const contract = @import("cooler_contract_test.zig");
@@ -346,7 +347,7 @@ test "cooler contract: a streamed Qwen Cooler load decodes one row per forward, 
                 const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
                     break model_load.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
                 } else return error.TestUnexpectedResult;
-                model_load.applyStreamingPlan(&ld.config, plan, budget);
+                streaming_budget.applyStreamingPlan(&ld.config, plan, budget);
                 if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
                 try testing.expect(ld.config.expert_streaming and !ld.config.expert_resident);
             }
@@ -511,7 +512,7 @@ test "cooler contract: a Qwen turn that ends on a padded joined tick, its recurr
                 const plan = while (budget <= 64 << 30) : (budget += 1 << 30) {
                     break model_load.planExpertStreamingWith(io, a, &ld.config, dir, budget, false, 0) catch continue;
                 } else return error.TestUnexpectedResult;
-                model_load.applyStreamingPlan(&ld.config, plan, budget);
+                streaming_budget.applyStreamingPlan(&ld.config, plan, budget);
                 if (ld.config.expert_source_dir == null) ld.config.expert_source_dir = try a.dupe(u8, dir);
                 // As a launch that asks for MTP on a streamed pack keeps it: the end point is an MTP request's.
                 ld.config.stream_mtp_head = true;

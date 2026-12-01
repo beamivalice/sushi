@@ -5,7 +5,6 @@ const sushi_exl3 = @import("sushi_exl3");
 const device = sushi_exl3.device;
 const model_mod = @import("model.zig");
 const log = @import("log.zig");
-const model_load = @import("model_load.zig");
 const model_settings = @import("model_settings.zig");
 const metrics = @import("status.zig");
 const testing = std.testing;
@@ -317,9 +316,26 @@ pub fn readSysctlU64(name: [*:0]const u8) u64 {
     return if (sysctlbyname(name, @ptrCast(&v), &len, null, 0) == 0 and len == @sizeOf(u64)) v else 0;
 }
 
+/// What bounds a default budget: the residency limit and the user-wire cap, each with the bytes kept unplanned under it.
+pub const BudgetLimits = struct {
+    /// `iogpu.wired_limit_mb` in bytes; 0 = unset, the macOS default.
+    wired_limit: u64 = 0,
+    ceiling: u64,
+    ceiling_name: []const u8,
+    margin: u64,
+    user_wire: u64,
+    user_wire_name: []const u8,
+    user_wire_margin: u64,
+    /// What the planner's need at the default must fit (`streaming_budget.ramDefaultBudget`): the free RAM for a preflight's need, 0 for a
+    /// `LoadPlanner`'s, which is 0 where every check admits; null = unread.
+    free: ?u64 = null,
+    /// What a step-down by `free` is said to fit (`RamDefault.bound_by`).
+    free_name: []const u8 = "free RAM",
+};
+
 /// The limits a default `--ssd-budget-gb` must fit: the residency limit (the declared wired limit, else Metal's working
 /// set) and the lower user-wire sysctl, each less what stays unplanned under it.
-pub fn defaultBudgetLimitsFor(static_bill: bool) model_load.BudgetLimits {
+pub fn defaultBudgetLimitsFor(static_bill: bool) BudgetLimits {
     const wire = [2]u64{ readSysctlU64("vm.global_user_wire_limit"), readSysctlU64("vm.user_wire_limit") };
     const wire_bind: usize = if (wire[0] == 0 or (wire[1] != 0 and wire[1] < wire[0])) 1 else 0;
     const c = if (static_bill) ceilingNowStatic() else ceilingNow();
@@ -335,7 +351,7 @@ pub fn defaultBudgetLimitsFor(static_bill: bool) model_load.BudgetLimits {
     };
 }
 
-pub fn defaultBudgetLimits() model_load.BudgetLimits {
+pub fn defaultBudgetLimits() BudgetLimits {
     return defaultBudgetLimitsFor(false);
 }
 

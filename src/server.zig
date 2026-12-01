@@ -59,6 +59,7 @@ const settings_api = @import("settings_api.zig");
 const bills = @import("bills.zig");
 const bills_machine = @import("bills_machine.zig");
 const bills_refusal = @import("bills_refusal.zig");
+const streaming_budget = @import("streaming_budget.zig");
 const static_bill = @import("static_bill.zig");
 const vision_queue = @import("vision_queue.zig");
 const arch_fx = @import("arch_fixtures_test.zig");
@@ -82,15 +83,9 @@ pub const effectiveSsmCheckpointStride = bills.effectiveSsmCheckpointStride;
 pub const getEffectiveContextLength = bills.getEffectiveContextLength;
 pub const contextKvHold = bills.contextKvHold;
 pub const parseWiredMarginGib = bills_machine.parseWiredMarginGib;
-pub const parseSsdBudgetGb = bills.parseSsdBudgetGb;
-pub const parseMemoryBudgetGbTenths = bills.parseMemoryBudgetGbTenths;
-pub const parseMemoryBudgetGb = bills.parseMemoryBudgetGb;
-const ssdBudgetAdmits = bills.ssdBudgetAdmits;
 const warnUserWireLimit = bills_refusal.warnUserWireLimit;
 const mlxCacheLimitBytes = bills_machine.mlxCacheLimitBytes;
 pub const currentGpuMemoryCeiling = bills_machine.currentGpuMemoryCeiling;
-pub const expertCacheFitForLoad = bills.expertCacheFitForLoad;
-pub const rowSsdBudgetGb = bills.rowSsdBudgetGb;
 pub const memoryContextRefusalMessage = bills.memoryContextRefusalMessage;
 const loadServingBill = bills.loadServingBill;
 pub const prefixCacheMemForLoad = bills.prefixCacheMemForLoad;
@@ -4195,11 +4190,11 @@ test "a streamed --vision load proves its largest image encode beside the budget
     if (!arch_media.claimed(&cfg)) return;
     cfg.expert_streaming = true;
     const kv = bills.expertStreamingPlannedKvBytes(&cfg);
-    try std.testing.expectEqual(kv, bills.expertStreamingBesideBudgetBytes(&cfg));
+    try std.testing.expectEqual(kv, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
     cfg.expert_vision_encode_bytes = request_media.largestImageEncodeBytes(&cfg);
     try std.testing.expect(cfg.expert_vision_encode_bytes > 1 << 30);
-    try std.testing.expectEqual(kv + cfg.expert_vision_encode_bytes, bills.expertStreamingBesideBudgetBytes(&cfg));
-    try std.testing.expect(!ssdBudgetAdmits(32 << 30, bills.expertStreamingBesideBudgetBytes(&cfg), (32 << 30) + kv));
+    try std.testing.expectEqual(kv + cfg.expert_vision_encode_bytes, streaming_budget.expertStreamingBesideBudgetBytes(&cfg));
+    try std.testing.expect(!streaming_budget.ssdBudgetAdmits(32 << 30, streaming_budget.expertStreamingBesideBudgetBytes(&cfg), (32 << 30) + kv));
 }
 
 test "the concurrency verdict: a resident GLM and qwen4 batch, an exclusive model queues, another MoE interleaves" {
